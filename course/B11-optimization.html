@@ -1,0 +1,1039 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B11 优化方法 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B11">
+<main>
+
+<h1>B11 优化方法：GD、SGD、动量、RMSProp、Adam、学习率调度</h1>
+<p class="subtitle">训练模型，多半就是在求一个损失函数的最小值：调整参数，让模型在数据上的误差尽量小。本章从最朴素的办法开始：每次往下坡方向走一小步，这叫梯度下降。先弄清楚它为什么有时走得很慢，答案是一个叫「条件数」的量。然后针对不同的麻烦逐个引入改进：谷底又窄又长，用动量；数据太多，每步只看一小批；各个参数的尺度相差很大，给每个参数配自己的步长（AdaGrad、RMSProp、Adam）；小批量带来噪声，让步长随时间减小，也就是学习率调度。最后讲牛顿法和 L-BFGS，它们还利用曲面的弯曲程度，参数不多时，往往几步到几十步就能到底。这些方法会放在同样的曲面上比较。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表是本章的路线。每一行都从第一行的梯度下降改出来，各解决一个麻烦。公式现在看不懂没关系，第 3 节会逐个讲。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>更新规则（核心）</th><th>解决的问题</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>梯度下降（GD）</td><td>$\bm w\leftarrow\bm w-\eta\nabla f$：参数减去「步长 × 梯度」</td><td>最基本的做法，后面都和它比</td><td>3.1</td></tr>
+<tr><td>动量 / Nesterov</td><td>$\bm v\leftarrow\beta\bm v-\eta\nabla f,\ \bm w\leftarrow\bm w+\bm v$：保留一部分上一步的速度</td><td>曲面像狭长的峡谷时（病态），GD 太慢</td><td>3.2</td></tr>
+<tr><td>随机梯度下降（SGD）</td><td>用一小批数据的梯度代替全部数据的梯度</td><td>数据很多，每步都看一遍太贵</td><td>3.3</td></tr>
+<tr><td>学习率调度</td><td>让步长随时间变化：预热、阶梯、余弦退火</td><td>小批量的噪声让 SGD 停不到最小值上</td><td>3.3</td></tr>
+<tr><td>AdaGrad / RMSProp / Adam</td><td>每个坐标的步子，各自除以「过去梯度平方的累计或滑动平均」的平方根</td><td>各参数的尺度不同；有些参数很少收到梯度</td><td>3.4</td></tr>
+<tr><td>牛顿法 / L-BFGS</td><td>$\bm w\leftarrow\bm w-H^{-1}\nabla f$，或用近似的 $H^{-1}$</td><td>参数少时，用曲率换来极少的步数</td><td>3.5</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">梯度与海森矩阵（求导的规则见 <a href="A11-linear-regression.html">A11</a>）</div>
+  <p><strong>梯度</strong> $\nabla f$ 是函数对每个参数分别求导，再排成一列。它指向上升最快的方向，所以要下坡就往反方向走。<strong>海森矩阵</strong> $H$（Hessian）是二阶导数排成的矩阵，描述曲面在各个方向上弯得多厉害。弯曲的程度叫<strong>曲率</strong>。</p>
+  <p>本章会反复用一个例子：$f=\frac12(w_1^2+10w_2^2)$。它的梯度是 $(w_1,\ 10w_2)$，海森矩阵是 $\begin{pmatrix}1&0\\0&10\end{pmatrix}$。意思是：沿 $w_2$ 方向的弯曲程度是沿 $w_1$ 方向的 10 倍。在点 $(10,1)$ 处，梯度是 $(10,10)$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">特征值与特征向量（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>矩阵只拉伸、不转向的方向叫特征向量，拉伸的倍数叫特征值。海森矩阵是对称的，它的特征向量两两垂直，可以当一套新的坐标轴。沿这些轴看，曲面在各个方向上的弯曲互不相干，特征值就是那个方向上的曲率。</p>
+  <p>上面的例子里，特征值是 1 和 10，方向正好是两条坐标轴。一般的曲面，峡谷是斜的，换到特征向量的坐标轴上看，就和这个例子一样了。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">二阶泰勒展开（一维的情形见 <a href="A05-transformations-moments.html">A05</a>）</div>
+  <p>在当前位置附近，光滑函数可以用一条抛物线来近似：$f(w+d)\approx f(w)+f'(w)\,d+\frac12f''(w)\,d^2$。第一项是现在的高度，第二项是坡度，第三项是弯曲。参数有很多个时，坡度换成梯度，弯曲换成海森矩阵。</p>
+  <p>例如 $f(w)=e^w$，在 $w=0$ 处高度、坡度、弯曲都是 1。走 $d=0.1$，近似值是 $1+0.1+0.005=1.105$，真实值是 $1.10517$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">指数加权平均</div>
+  <p>想知道一串数「最近大概多大」，又不想把历史都存下来，可以用 $m_t=\beta m_{t-1}+(1-\beta)g_t$：旧的平均占 $\beta$，新来的数占 $1-\beta$。展开以后，越早的数权重越小。</p>
+  <p>取 $\beta=0.9$，最新的数权重是 0.1，前一个是 0.09，再前一个是 0.081，每往前一步乘一次 0.9。最近 10 个数的权重加起来约 0.65，所以常说它「大约平均了最近 $1/(1-\beta)=10$ 步」。动量、RMSProp、Adam 都建立在这个式子上。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>学习率（步长）$\eta$</td><td>learning rate / step size</td><td>梯度前面乘的那个数，决定每一步迈多大。两个名字指同一个东西</td></tr>
+<tr><td>梯度下降（GD）</td><td>gradient descent</td><td>反复往梯度的反方向走一步。每步用全部数据算梯度，也叫全批量</td></tr>
+<tr><td>凸</td><td>convex</td><td>碗的形状。好处是没有「假的」最低点</td></tr>
+<tr><td>$L$-光滑</td><td>$L$-smooth</td><td>坡度不会突然变化：走一小段路，梯度的变化最多是路程的 $L$ 倍</td></tr>
+<tr><td>$\mu$-强凸</td><td>$\mu$-strongly convex</td><td>碗在每个方向上都真的弯，曲率至少是 $\mu$，没有完全平的地方</td></tr>
+<tr><td>条件数 $\kappa$</td><td>condition number</td><td>最陡和最平两个方向的曲率之比。越大，梯度下降走得越慢</td></tr>
+<tr><td>病态</td><td>ill-conditioned</td><td>条件数很大，曲面像一条狭长的峡谷</td></tr>
+<tr><td>线性收敛</td><td>linear convergence</td><td>误差每步乘以同一个小于 1 的数。画在对数纵轴上是一条直线，所以叫「线性」</td></tr>
+<tr><td>二次收敛</td><td>quadratic convergence</td><td>误差每步大约平方一次：0.01、0.0001、0.00000001</td></tr>
+<tr><td>动量 / 重球法</td><td>momentum / heavy ball</td><td>每一步保留一部分上一步的速度，像一个有惯性的球</td></tr>
+<tr><td>Nesterov 加速梯度</td><td>Nesterov accelerated gradient</td><td>动量的改进版：先按惯性往前探一步，在那里算梯度</td></tr>
+<tr><td>谱半径</td><td>spectral radius</td><td>矩阵的特征值里，绝对值最大的那个。反复乘这个矩阵时，长期来看每次缩放的倍数就是它</td></tr>
+<tr><td>随机梯度下降（SGD）</td><td>stochastic gradient descent</td><td>每次只用一小批数据算下坡方向，走一小步</td></tr>
+<tr><td>批量 $B$ / 小批量</td><td>batch size / mini-batch</td><td>每一步用多少个样本来算梯度</td></tr>
+<tr><td>epoch</td><td>epoch</td><td>把全部数据过一遍，叫一个 epoch</td></tr>
+<tr><td>学习率调度</td><td>learning rate schedule</td><td>事先定好学习率怎样随时间变化</td></tr>
+<tr><td>预热</td><td>warmup</td><td>训练刚开始的一小段，让学习率从接近 0 慢慢升上去</td></tr>
+<tr><td>AdaGrad</td><td>adaptive gradient</td><td>每个坐标的步子，除以它自己过去全部梯度平方和的平方根</td></tr>
+<tr><td>RMSProp</td><td>root mean square propagation</td><td>和 AdaGrad 一样，但只看最近一段时间的梯度平方</td></tr>
+<tr><td>Adam</td><td>adaptive moment estimation</td><td>动量加上 RMSProp，再修正刚起步时的偏差</td></tr>
+<tr><td>一阶矩 / 二阶矩</td><td>first / second moment</td><td>在 Adam 里，指梯度的滑动平均，和梯度平方的滑动平均</td></tr>
+<tr><td>AdamW</td><td>Adam with decoupled weight decay</td><td>把「每步缩小一点参数」从梯度里拿出来单独做的 Adam</td></tr>
+<tr><td>鞍点</td><td>saddle point</td><td>梯度为 0，但不是最低点：一个方向往上弯，另一个方向往下弯，像马鞍</td></tr>
+<tr><td>一阶 / 二阶方法</td><td>first / second-order method</td><td>只用梯度的叫一阶方法；还用曲率的叫二阶方法</td></tr>
+<tr><td>牛顿法</td><td>Newton's method</td><td>用一个二次曲面贴住当前位置，直接跳到这个二次曲面的最低点</td></tr>
+<tr><td>L-BFGS</td><td>limited-memory BFGS</td><td>近似的牛顿法：不算海森矩阵，从最近几步的梯度变化里推测曲率。BFGS 是四位作者姓氏的首字母</td></tr>
+<tr><td>线搜索</td><td>line search</td><td>方向定好以后，试几个步长，挑一个能让函数值下降得够多的</td></tr>
+<tr><td>泛化</td><td>generalization</td><td>模型在没见过的数据上表现如何</td></tr>
+<tr><td>$O(\cdot)$ 记号</td><td>big-O</td><td>只看变化的快慢，不管前面的常数。例如 $O(p^2)$：$p$ 变成 2 倍，它大约变成 4 倍</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A07 最大似然：训练很多模型，就是让负的对数似然最小；A12 的 Newton 法与 Fisher scoring（也叫费希尔得分法），本章把 Newton 法写作牛顿法</li>
+      <li>B04 的逻辑回归，以及拟合它的 IRLS（迭代加权最小二乘）</li>
+      <li>多元微积分：梯度、海森矩阵、泰勒展开；特征值。看上面的回顾框就够</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>用条件数解释 GD 为何慢，并推导最优步长与收敛速度</li>
+      <li>说清动量、Adam 每一项的作用，包括 Adam 的偏差校正</li>
+      <li>为 SGD 选择批量与学习率调度</li>
+      <li>判断何时该用二阶方法</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：在雾中下山</h2>
+<p>你站在山坡上，雾很大，看不见谷底，只能感觉到脚下的坡度，这就是梯度。你的办法是：每一步都往最陡的下坡方向走。坡越陡，步子越大。本章里要分清两个词：「步长」$\eta$ 是一个倍数，由你来定；「步子」是实际迈出的距离，等于步长乘以坡度。</p>
+<p>如果山谷像一个圆碗，最陡的方向正好指向碗底，这个办法很有效。如果山谷是一条狭长的峡谷，两侧是峭壁，沿着谷底却几乎是平的，麻烦就来了。站在峭壁上，最陡的方向几乎正对着对面的峭壁，而不是沿着峡谷往前。于是你在两侧之间来回反弹，沿峡谷前进得极慢。</p>
+<p>把步长调大一点行不行？只能调大一点点。超过某个限度，在陡的方向上就会冲到对面更高的地方，越跳越高。步长的上限由最陡的方向决定，平缓的方向只能陪着用同一个小步长，慢慢挪。</p>
+<p>这种「有的方向很陡、有的方向很平」的情况叫<strong id="gl-1">病态</strong>（ill-conditioning）。金融数据里很常见，来源主要有两个：</p>
+<ul>
+  <li><strong>因子高度相关。</strong>两个因子几乎总是一起涨跌，把它们的系数一个加一点、一个减一点，预测几乎不变，损失在这个方向上就很平。</li>
+  <li><strong>量纲相差几个数量级。</strong>例如一列是市值，以十亿计，另一列是日收益率，百分之几。两个系数各动一个单位，对损失的影响天差地别。</li>
+</ul>
+<p>解决的思路有三类：</p>
+<ol>
+  <li><strong>带着惯性走</strong>，也就是动量。来回反弹的部分一左一右，互相抵消；沿峡谷的部分方向一致，越积越快。</li>
+  <li><strong>每个参数用不同的步长</strong>，也就是自适应方法。量纲的问题还有一个更省事的办法：先把特征标准化。</li>
+  <li><strong>量出山谷有多弯，直接跳到谷底</strong>，也就是牛顿法。</li>
+</ol>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 梯度下降与条件数</h3>
+<p>第 2 节说，峡谷越狭长，下山越慢。这一节把它变成数字：步长最大能取多少？取多少最快？最快又有多快？先要有办法量出「最陡的方向有多弯、最平的方向有多弯」，这就是下面两个定义。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">光滑性与强凸性</div>
+  <p style="margin:0">$f$ 称为 $L$-光滑，若 $\|\nabla f(\bm a)-\nabla f(\bm b)\|\le L\|\bm a-\bm b\|$（二阶可微时，即海森矩阵的特征值的绝对值 $\le L$）；称为 $\mu$-强凸，若海森矩阵的特征值处处 $\ge\mu\gt0$。<strong>条件数</strong> $\kappa=L/\mu$。</p>
+</div>
+<p>$L$ 是曲率的上限，对应峡谷两侧的峭壁；$\mu$ 是曲率的下限，对应平缓的谷底。两者之比 $\kappa$ 就是峡谷的狭长程度。$\kappa=1$ 是正圆的碗。</p>
+<p>条件数有多大，看一个例子。用两个标准化的因子做最小二乘，相关系数是 0.95。损失取残差平方和除以 $2n$，海森矩阵就正好是它们的相关矩阵，特征值是 $1+0.95$ 和 $1-0.95$，所以 $\kappa=1.95/0.05=39$。除以别的常数也一样：$L$ 和 $\mu$ 同时变，$\kappa$ 不变。</p>
+
+<p>先在二次函数 $f(\bm w)=\frac12\bm w\T A\bm w$ 上分析，因为这里每一步都能精确算出来。$A$ 是对称矩阵，也就是 $f$ 的海森矩阵，特征值从小到大是 $\mu=\lambda_{\min}\le\dots\le\lambda_{\max}=L$，最小值在 $\bm w=\bm0$。这个结论不只对二次函数有用：由泰勒展开，光滑函数在极小值附近都近似二次。只要极小值处的海森矩阵没有等于 0 的特征值，接近谷底时的表现就和这里一样。</p>
+<p>思路是：先写出走一步的结果，再把它拆到各个特征方向上，每个方向就变成「反复乘以同一个数」；然后问，这些数里最差的那个怎样才能最小。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm w_{t+1} &= \bm w_t-\eta A\bm w_t=(I-\eta A)\bm w_t && \nabla f=A\bm w\text{，代入更新规则} \\
+\bm w_t &= \sum_i(1-\eta\lambda_i)^t\,c_i\,\bm u_i && \text{沿特征向量 }\bm u_i\text{ 分解，各方向独立收缩} \\
+\text{收敛} &\iff |1-\eta\lambda_i|\lt1\ \forall i\iff 0\lt\eta\lt 2/L && \text{步长超过 }2/L\text{ 就在最陡的方向上发散} \\
+\min_\eta\max_i|1-\eta\lambda_i| &= \frac{L-\mu}{L+\mu}=\frac{\kappa-1}{\kappa+1},\quad \eta^*=\frac2{L+\mu} && \text{最陡与最缓方向收缩得一样快时最优} \\
+\text{误差缩到原来的 }\varepsilon\text{ 倍所需步数} &\approx \frac{\log(1/\varepsilon)}{-\log\frac{\kappa-1}{\kappa+1}}\approx\frac\kappa2\log\frac1\varepsilon && \kappa\text{ 较大时，步数与 }\kappa\text{ 成正比}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第 2 行。</strong>把起点写成特征向量的组合 $\bm w_0=\sum_ic_i\bm u_i$，$c_i$ 是起点在第 $i$ 个方向上的坐标。矩阵 $A$ 作用在 $\bm u_i$ 上只是乘以 $\lambda_i$，所以 $I-\eta A$ 作用一次就是乘以 $1-\eta\lambda_i$，走 $t$ 步就乘 $t$ 次。</li>
+  <li><strong>第 3 行。</strong>反复乘一个数，要趋于 0，它的绝对值必须小于 1。$1-\eta\lambda_i\gt-1$ 要求 $\eta\lt2/\lambda_i$，其中最严的是曲率最大的方向，$\lambda_i=L$。</li>
+  <li><strong>第 4 行。</strong>整体快慢由收缩得最慢的方向决定。步长小，最平的方向慢；步长大，最陡的方向来回跳，也慢。两边一样快时最好，习题 2 把它推一遍。</li>
+  <li><strong>第 5 行。</strong>设每步乘以 $\rho$，要让 $\rho^t=\varepsilon$，两边取对数就得到前一半。$\kappa$ 大时，$-\log\frac{\kappa-1}{\kappa+1}\approx\frac2\kappa$，得到后一半。例如 $\kappa=100$ 时左边是 0.0200007，右边是 0.02。</li>
+</ul>
+<p>这一串算下来，结论是：用最好的步长，误差每步乘以 $\frac{\kappa-1}{\kappa+1}$。$\kappa$ 越大，这个数越接近 1，走得越慢。</p>
+
+<div class="box example">
+  <div class="box-title">梯度下降，手算几步</div>
+  <p>还用回顾框里的 $f=\frac12(w_1^2+10w_2^2)$，从 $(10,1)$ 出发，$f=55$。这里 $\mu=1$，$L=10$，$\kappa=10$，发散的边界是 $2/L=0.2$。每走一步，$w_1$ 乘以 $1-\eta$，$w_2$ 乘以 $1-10\eta$。</p>
+  <p class="step"><b>步长 0.1</b>$w_1$ 每步乘 0.9，$w_2$ 乘 0。第一步到 $(9,0)$，陡的方向一步到底；平的方向每步只缩 10%。</p>
+  <p class="step"><b>最优步长</b>$\eta^*=2/(1+10)=0.182$。$w_1$ 每步乘 0.818，$w_2$ 每步乘 $-0.818$：$(10,1)\to(8.18,-0.82)\to(6.69,0.67)$。$w_2$ 的符号来回变，这就是之字形。两个方向缩得一样快，倍数正好是 $\frac{10-1}{10+1}=0.818$。</p>
+  <p class="step"><b>步长 0.25</b>超过了 0.2。$w_2$ 每步乘 $-1.5$：$1\to-1.5\to2.25\to-3.375$，越跳越远。</p>
+</div>
+
+<p>Python [1] 在 50 维的二次函数上验证。$\kappa=10,100,1000$ 时，实测的每步收缩率都和 $(\kappa-1)/(\kappa+1)$ 一致。让 $f$ 降到原来的百万分之一，也就是下降 $10^6$ 倍，分别要 27、265、2650 步：条件数变成 10 倍，步数大约也变成 10 倍。</p>
+<p>函数不是二次、只是凸的，还有没有保证？有，只是弱一些。下面 $\bm w^*$ 是最小值点，$f^*$ 是最小值。取 $\eta=1/L$，GD 满足</p>
+$$f(\bm w_t)-f^*\le\frac{L\|\bm w_0-\bm w^*\|^2}{2t}$$
+<p>分母上是步数 $t$，所以步数翻倍，误差的上界才减半。如果函数还是 $\mu$-强凸的，就回到「每步乘以同一个数」的速度：$f(\bm w_t)-f^*$ 每步至少缩到原来的 $1-1/\kappa$ 倍，$t$ 步后缩到 $(1-1/\kappa)^t$ 倍以下。这种速度叫<strong>线性收敛</strong>。</p>
+
+<div class="viz" id="viz-gd">
+  <p class="viz-title"><span class="viz-no">图 1</span>梯度下降在病态二次函数上：之字形与发散</p>
+  <p class="viz-desc">这张图让你看步长怎样决定路径的形状。左图是等高线和 GD 走过的路径；右图横轴是迭代次数，纵轴是 $f$，用对数刻度，所以直线越陡说明收敛越快。滑块上的步长以 $2/L$ 为单位：1 就是发散的边界，最优步长 $\eta^*=2/(L+\mu)$ 对应 $\kappa/(\kappa+1)$。函数是 $f=\frac12(\lambda_1u^2+\lambda_2v^2)$，$\lambda_1=1$，$\lambda_2=\kappa$，$(u,v)$ 为旋转 30° 的坐标，所以峡谷是斜的。</p>
+  <div class="controls" id="ctl-gd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gd-p"></div>
+    <div class="sc-chart" id="ch-gd-f"></div>
+  </div>
+  <div id="ro-gd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\kappa=20$，把「步长 $\eta$ / $(2/L)$」从 0.3 慢慢增大到 1.05，看左图路径的形状和右图直线的斜率。</li>
+      <li>把 $\kappa$ 从 2 增大到 100，每次都把步长调到最优，也就是读数里「即滑块」后面的那个值。看读数最后的「约需多少步」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>步长小于 0.5：路径不来回跳，先沿陡的方向滑到谷底线，再沿平的方向慢慢挪。超过 0.5：陡的方向上每一步都冲过谷底，开始走之字形，越接近 1 摆得越厉害。超过 1：发散。0.5 是分界，因为这时 $\eta=1/L$，陡方向的倍数 $1-\eta L$ 正好是 0；再大就变成负数，每步都换到对面。</li>
+      <li>右图里直线的斜率就是收敛速率，读数里的实测速率和理论值 $\max_i|1-\eta\lambda_i|$ 基本一致。</li>
+      <li>步长取最优时，$\kappa=10$ 约需 70 步，$\kappa=100$ 约需 691 步。即使把步长调到最好，步数仍然和 $\kappa$ 成正比。这里数的是参数误差缩小 $10^6$ 倍，Python [1] 数的是 $f$，两边的步数不能直接比。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 动量与 Nesterov 加速</h3>
+<p>步长调到最好，GD 的步数还是和 $\kappa$ 成正比。问题出在它没有记忆：每一步只看脚下的坡度，不知道自己刚从对面弹回来。<strong id="gl-2">重球法</strong>（heavy ball，Polyak 1964）给它加上惯性：每一步除了梯度，还保留上一步位移的 $\beta$ 倍。</p>
+<p>惯性为什么有用，看两种情形。设每步的速度是「0.9 × 旧速度 + 新的推力」：</p>
+<ul>
+  <li>推力一直是同方向的 1，这是沿着谷底的情形。速度依次是 1、1.9、2.71，最后接近 10。</li>
+  <li>推力一正一负，$1,-1,1,-1$，这是在峭壁之间反弹的情形。速度最后只在 $\pm0.53$ 之间摆动。</li>
+</ul>
+<p>同样大小的推力，方向一致时被放大约 10 倍，来回变号时反而减半。这个 10 就是 $1/(1-\beta)$。</p>
+<p>能快多少？下面的推导分三步：把更新规则写成一个递推；看这个递推每步缩小多少；挑出让最差方向也最快的 $\eta$ 和 $\beta$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm v_{t+1} &= \beta\bm v_t-\eta\nabla f(\bm w_t),\qquad \bm w_{t+1}=\bm w_t+\bm v_{t+1} && \bm v\text{：「速度」，过去各步梯度的累积，越早的权重越小} \\
+\begin{pmatrix}w_{t+1}\\ w_t\end{pmatrix} &= \underbrace{\begin{pmatrix}1+\beta-\eta\lambda & -\beta\\ 1 & 0\end{pmatrix}}_{T_\lambda}\begin{pmatrix}w_t\\ w_{t-1}\end{pmatrix} && \text{二次函数上，沿曲率为 }\lambda\text{ 的特征方向} \\
+\eta^* &= \frac4{(\sqrt L+\sqrt\mu)^2},\quad \beta^*=\Big(\frac{\sqrt\kappa-1}{\sqrt\kappa+1}\Big)^2 && \text{使所有 }T_\lambda\text{ 的谱半径相等} \\
+\rho(T_\lambda) &= \sqrt{\beta^*}=\frac{\sqrt\kappa-1}{\sqrt\kappa+1} && \text{步数从 }\propto\kappa\text{ 降到 }\propto\sqrt\kappa
+\end{aligned}
+$$
+</div>
+<p><strong>第 1 行到第 2 行。</strong>沿一个特征方向，梯度是 $\lambda w_t$；上一步的速度就是上一步的位移，$v_t=w_t-w_{t-1}$。代进去：</p>
+$$w_{t+1}=w_t+\beta(w_t-w_{t-1})-\eta\lambda w_t=(1+\beta-\eta\lambda)\,w_t-\beta\,w_{t-1}$$
+<p>新位置由前两步的位置决定，所以把相邻两步放在一起，写成一个 $2\times2$ 矩阵 $T_\lambda$。走一步就是乘一次 $T_\lambda$，长期每步缩小多少，由它的<strong>谱半径</strong> $\rho(T_\lambda)$ 决定，也就是特征值里绝对值最大的那个。</p>
+<p><strong>第 2 行到第 3 行。</strong>先看谱半径最小能到多少。$T_\lambda$ 的两个特征值，是方程 $z^2-(1+\beta-\eta\lambda)z+\beta=0$ 的两个根，由 $\det(T_\lambda-zI)=0$ 展开得到。二次方程两根的乘积等于常数项，这里是 $\beta$。两个数乘起来是 $\beta$，绝对值较大的那个就不会小于 $\sqrt\beta$。所以谱半径的下限是 $\sqrt\beta$。</p>
+<p>什么时候刚好达到下限？两个根的绝对值一样大的时候，都是 $\sqrt\beta$。两个根相等时是这样；两个根是一对共轭复数时也是这样，因为共轭复数的绝对值相同。二次方程的根相等或者共轭，条件是判别式不大于 0：</p>
+$$(1+\beta-\eta\lambda)^2-4\beta\le0$$
+<p>也就是 $1+\beta-\eta\lambda$ 在 $-2\sqrt\beta$ 和 $2\sqrt\beta$ 之间。移项，$\eta\lambda$ 就在 $1+\beta-2\sqrt\beta$ 和 $1+\beta+2\sqrt\beta$ 之间，这两个数正好是完全平方：</p>
+$$(1-\sqrt\beta)^2\le\eta\lambda\le(1+\sqrt\beta)^2$$
+<p>这时谱半径就是 $\sqrt\beta$，所以 $\beta$ 越小越快。要对从 $\mu$ 到 $L$ 的所有曲率都成立，又要 $\beta$ 尽量小，就让两头刚好卡住：$\sqrt{\eta\mu}=1-\sqrt\beta$，$\sqrt{\eta L}=1+\sqrt\beta$。两式相加，得 $\sqrt\eta\,(\sqrt\mu+\sqrt L)=2$，解出 $\eta^*$；两式相除，得 $\sqrt\kappa=\frac{1+\sqrt\beta}{1-\sqrt\beta}$，解出 $\beta^*$。</p>
+<p><strong>第 4 行。</strong>这时每个方向的谱半径都是 $\sqrt{\beta^*}$。和 GD 的 $\frac{\kappa-1}{\kappa+1}$ 对照，只是把 $\kappa$ 换成了 $\sqrt\kappa$。条件数是 100 的问题，动量走起来就像条件数是 10 的问题。</p>
+<p>用数字看：$\kappa=100$ 时，GD 每步的速率是 0.980，动量是 0.818。Python [2] 中，使 $f$ 下降 $10^6$ 倍，GD 需 265 步，重球 49 步，Nesterov 45 步。</p>
+<p>按速率也可以直接估计步数。$f$ 是参数误差的平方量级，$f$ 下降 $10^6$ 倍，相当于参数误差缩小 $10^3$ 倍。用 $\ln10^{-3}/\ln\rho$ 来算，GD 约 345 步，重球约 34 步。实测和估计有出入。重球实测 49 步，要多一些。原因是：两头刚好卡住时，$T_\lambda$ 的两个特征值相等，误差的样子是 $t\rho^t$ 而不是 $\rho^t$，前面多出一个随步数增长的 $t$。GD 反过来，实测只要 265 步。因为 $f$ 一开始主要来自中间那些缩得很快的方向，它们很快消失，$f$ 先降了一大截。</p>
+
+<p><strong>Nesterov 加速梯度</strong>改了一处：先按惯性往前走一步，在那个位置算梯度。</p>
+$$\bm v_{t+1}=\beta\bm v_t-\eta\nabla f(\bm w_t+\beta\bm v_t)$$
+<p>好处是能提前发现要冲过头，早一点刹车。它的理论保证也更强。对一般的光滑凸函数，只要让 $\beta$ 按特定的规则随步数增大，误差就以 $O(1/t^2)$ 的速度下降，而 GD 的保证只有 $O(1/t)$。只用梯度的方法，最坏情况下不可能比 $O(1/t^2)$ 更快，第 4 节有准确的说法。</p>
+<p>动量还可以这样理解。走了一段时间以后，$\bm v$ 就是过去梯度的指数加权平均，乘以 $-\eta/(1-\beta)$。所以在梯度方向一致的地方，有效步长放大了 $1/(1-\beta)$ 倍，$\beta=0.9$ 时为 10 倍；在来回振荡的方向上，正负抵消。</p>
+
+<div class="viz" id="viz-mom">
+  <p class="viz-title"><span class="viz-no">图 2</span>动量参数 $\beta$：从之字形到加速</p>
+  <p class="viz-desc">这张图让你看惯性加多少合适：太少没有用，太多会冲过头。左图是路径，右图是 $f$ 随迭代次数的变化，纵轴是对数。橙色是当前 $(\eta,\beta)$ 的重球法，蓝色是最优步长的 GD，绿色是理论最优 $(\eta^*,\beta^*)$ 的重球法。函数和图 1 一样是旋转的二次函数，$\kappa=50$。步长滑块是一个乘数，1 表示取这个 $\beta$ 下的最优步长 $\eta_{\text{opt}}(\beta)$：$\beta\ge\beta^*$ 时用 $\eta^*_{\text{HB}}=4/(\sqrt L+\sqrt\mu)^2$，否则用 $2(1+\beta)/(L+\mu)$；$\beta=0$ 时就是 GD 的最优步长。</p>
+  <div class="controls" id="ctl-mom"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mom-p"></div>
+    <div class="sc-chart" id="ch-mom-f"></div>
+  </div>
+  <div id="ro-mom"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>第二个滑块「步长 / $\eta_{\text{opt}}(\beta)$」下面简称步长乘数，让它保持 1。把「动量 $\beta$」从 0 慢慢增大到 0.99。$\beta=0$ 就是 GD。</li>
+      <li>$\beta=0.97$，把步长乘数从 1 调到 0.2，看左图的路径和读数里的谱半径。</li>
+      <li>$\beta$ 调回 0.5，步长乘数先调回 1，再加一格到 1.05。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\beta$ 从 0 增大，收敛先变快，到 0.6 上下最快。再大就反而变慢：惯性太强，路径绕着最小值转圈，这叫欠阻尼振荡。默认设置下，$f$ 下降 $10^6$ 倍，$\beta=0.6$ 约需 29 步，$\beta=0.9$ 约需 107 步，GD 超过 120 步。</li>
+      <li>读数里的「最优重球」取理论值 $\beta^*\approx0.57$，却要 39 步，比 $\beta=0.6$ 还多。原因是「最优」指长期每步缩得最快，不是前几十步用得最少。正好取 $\beta^*$ 时，误差前面多一个随步数增长的 $t$，也就是正文里的 $t\rho^t$，开头会吃亏。$\beta$ 稍大一点，这个 $t$ 就没有了。</li>
+      <li>$\beta=0.97$ 时，步长缩到五分之一，谱半径还是 0.985。原因是 $\beta$ 超过 $\beta^*$ 以后，在很宽的一段步长里，速率都只由 $\sqrt\beta$ 决定。这时该调小的是 $\beta$，不是步长。</li>
+      <li>$\beta=0.5$ 时，步长乘数到 1.05 就发散了：$\beta\le\beta^*$ 时，最优步长已经贴着发散的边界。$\beta$ 更大时余地大一些，$\beta=0.9$ 要到 1.25 才发散。</li>
+      <li>读数里的实测速率和谱半径 $\max_\lambda\rho(T_\lambda)$ 对得上。$\beta$ 很大时会略有出入，因为 $f$ 一边降一边上下波动，取哪两个时刻来量，结果就差一点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 随机梯度下降与学习率调度</h3>
+<p>前面每走一步，都要用全部数据算一次梯度。训练的目标通常是每个样本的损失的平均，叫经验风险：$f(\bm w)=\frac1n\sum_i\ell_i(\bm w)$，$\ell_i$ 是第 $i$ 个样本的损失。样本有一百万个，走一步就要算一百万个梯度，太贵。</p>
+<p>随机梯度下降（SGD）的办法是抽样：每步随机抽 $B$ 个样本，用它们的平均梯度代替全体的：</p>
+$$\bm g_t=\frac1B\sum_{i\in\mathcal B_t}\nabla\ell_i(\bm w_t)$$
+<p>$\mathcal B_t$ 是第 $t$ 步抽到的那一小批。这和民意调查一样：抽 1000 个人的平均，就能大致代表全国。小批量梯度 $\bm g_t$ 是全梯度的<strong>无偏</strong>估计，也就是反复抽很多次，平均正好等于全梯度。单次抽样有误差，方差 $\approx\sigma^2/B$，批量越大，误差越小。$\sigma^2$ 是单个样本梯度的方差；梯度是向量，这里把各个坐标的方差加起来，算成一个数。每步的成本降为全批量的 $B/n$。</p>
+<p>代价是，每一步的方向都带噪声。看一个最小的例子：数据只有两个数，1 和 3，用 $\ell_i=\frac12(w-y_i)^2$ 求均值，最小值在 $w=2$。站在 $w=2$ 上，全梯度是 0，本来应该停下。可是抽到 1，梯度是 $+1$；抽到 3，梯度是 $-1$。SGD 每一步都会被推开 $\eta$ 那么远，永远停不住。</p>
+<p>下面把这件事写成式子。思路是：先看一步能降多少、噪声又抬高多少，再看两者什么时候打平。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E f(\bm w_{t+1}) &\le f(\bm w_t)-\eta\big(1-\tfrac{L\eta}2\big)\|\nabla f(\bm w_t)\|^2+\frac{L\eta^2}2\cdot\frac{\sigma^2}B && L\text{-光滑给出的上界；噪声项 }\propto\eta^2/B \\
+\text{常数 }\eta\text{：}\ \E f(\bm w_t)-f^* &\to O\Big(\frac{\eta\,\sigma^2}{\mu B}\Big) && f\text{ 强凸、}\eta\text{ 不太大时，停在「噪声球」里} \\
+\textstyle\sum_t\eta_t=\infty,\quad\sum_t\eta_t^2\lt\infty &\Rightarrow \bm w_t\to\bm w^* && \text{Robbins–Monro 条件，例如 }\eta_t\propto1/t
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第 1 行</strong>来自「$L$-光滑」：函数不会比一个曲率为 $L$ 的抛物面升得更高。走一步的位移记作 $\bm d$，写成式子是
+    $$f(\bm w_t+\bm d)\le f(\bm w_t)+\nabla f(\bm w_t)\T\bm d+\tfrac L2\|\bm d\|^2$$
+    把 $\bm d=-\eta\bm g_t$ 代进去，再取平均。$\bm g_t$ 平均等于全梯度，所以第二项变成 $-\eta\|\nabla f\|^2$。$\|\bm g_t\|^2$ 的平均，等于 $\|\nabla f\|^2$ 加上噪声的方差 $\sigma^2/B$，所以第三项变成 $\frac{L\eta^2}2\big(\|\nabla f\|^2+\frac{\sigma^2}B\big)$。把含 $\|\nabla f\|^2$ 的两项合起来，就是第 1 行。它的中间一项是沿梯度下降的收获，坡越陡收获越大；最后一项是噪声带来的损失，和 $\eta^2$ 成正比。</li>
+  <li><strong>第 2 行。</strong>越接近最小值，坡越平，收获越小，噪声的损失却不变，迟早打平。在哪里打平？先要知道离最小值还差 $f-f^*$ 时，坡至少有多陡。$\mu$-强凸时有 $\|\nabla f\|^2\ge2\mu(f-f^*)$。拿 $f=\frac12\lambda w^2$ 验一下：坡度的平方是 $\lambda^2w^2=2\lambda f$，而 $\lambda\ge\mu$。再取 $\eta\le1/L$，括号里的 $1-\frac{L\eta}2$ 至少是 $\frac12$，所以第 1 行的中间一项每步至少减掉 $\eta\mu(f-f^*)$。令它等于噪声的损失 $\frac{L\eta^2\sigma^2}{2B}$，解出 $f-f^*=\frac{L}{2}\cdot\frac{\eta\sigma^2}{\mu B}$。意思是：$f$ 平均降到离最小值大约这么高，就不保证能再降了。去掉常数 $\frac L2$，就是第 2 行的 $O(\cdot)$。学习率减半，这个高度减半；批量加倍，也减半。</li>
+  <li><strong>第 3 行</strong>说，要真正走到最小值，学习率必须越来越小，但不能小得太快。两个条件各管一头，习题 4 细讲。</li>
+</ul>
+<p>所以实践中不用固定的学习率，而是事先定好它怎样随时间变化，这就是<strong>学习率调度</strong>。开始时离最小值很远，用较大的 $\eta$ 快速接近，噪声球大一点也无所谓；后期减小 $\eta$，把噪声球缩小。常见的几种：</p>
+<ul>
+  <li><strong>阶梯衰减</strong>：每隔若干个 epoch 乘 0.1。</li>
+  <li><strong>$1/t$ 衰减、指数衰减</strong>：按固定的公式平滑变小。</li>
+  <li><strong>余弦退火</strong>：$\eta_t=\frac{\eta_0}2(1+\cos\frac{\pi t}T)$，$T$ 是总步数。开头和结尾变化慢，中间降得快。例如 $\eta_0=0.1$，走到四分之一时是 0.085，一半时是 0.05，四分之三时是 0.015，结束时是 0。</li>
+  <li><strong id="gl-3">预热</strong>（warmup）：训练深度网络时常加在最前面，用几百步让学习率从接近 0 线性升到 $\eta_0$。原因是刚开始时，一些要靠积累才准的统计量还不可靠，例如 Adam 估计的梯度大小（3.4 节），或 BatchNorm 用的均值和方差（B12），这时步子不宜太大。</li>
+</ul>
+<p>效果有多大？Python [3] 在逻辑回归上同样跑 30 个 epoch。常数学习率停在离最优损失约 $6\times10^{-4}$ 的地方，余弦调度降到约 $1\times10^{-5}$，相差 50 多倍。</p>
+<p><strong>批量大小</strong>怎么选？看过同样多的数据，也就是同样的 epoch 数，小批量更新次数多，但每步噪声大；大批量噪声小，但更新次数少。有一条经验法则叫线性缩放（Goyal et al. 2017）：批量乘以 $k$，学习率也乘以 $k$。在一定范围内，这样训练的轨迹差不多。</p>
+
+<div class="viz" id="viz-sgd">
+  <p class="viz-title"><span class="viz-no">图 3</span>SGD：噪声球与学习率调度</p>
+  <p class="viz-desc">这张图让你看噪声球长什么样，以及减小学习率怎样把它缩小。左图是全样本损失的等高线，和所选调度下 SGD 的路径，叉号为最小值。右图横轴是 epoch，纵轴是离最小损失还差多少，$f-f^*$，用对数刻度；除了四种调度，还画了全批量 GD，它用同样的 $\eta_0$、看同样多的样本。阶梯调度在第 7、14 个 epoch 各乘 0.1。模型是线性回归 $y=w_1x_1+w_2x_2+\varepsilon$，$n=500$，$x_1,x_2$ 相关系数 0.8，共 20 个 epoch。</p>
+  <div class="controls" id="ctl-sgd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sgd-p"></div>
+    <div class="sc-chart" id="ch-sgd-f"></div>
+  </div>
+  <div id="ro-sgd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>批量 4，左图调度选「常数」：路径最后在最小值附近怎样运动？</li>
+      <li>切换到「余弦」与「1/t」，看左图最小值附近那团路径有没有缩小。右图加粗的线是当前选的调度，看它后半段还降不降。</li>
+      <li>切回「常数」，把 $\eta_0$ 减半到 0.05，看右图常数学习率的平台。再把 $\eta_0$ 调回 0.1，批量先增大到 16，再增大到 128。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>常数学习率很快接近最小值，然后在一团噪声云里随机游走，误差不再下降，在一个平台上下跳。</li>
+      <li>余弦与阶梯调度前期和常数一样快；后期学习率变小，云团跟着收缩，误差继续下降几个数量级。「1/t」在前几个 epoch 略慢，因为学习率在第 1 个 epoch 后就减半了；它后期的表现取决于 $\eta_0$，$\eta_0$ 太小时会明显落后。</li>
+      <li>平台的平均高度大致与 $\eta/B$ 成正比：$\eta_0$ 减半，或批量加大到 16，平台都会降低。单看最后一点会有很大的偶然性，要看整段的平均高度。</li>
+      <li>批量加到 128 时，最终误差反而变大。这不是噪声：每个 epoch 只更新 3 次，20 个 epoch 一共 60 步，还没走到最小值附近。</li>
+      <li>同样是这个道理，看过同样多的样本，小批量 SGD 前几个 epoch 远快于全批量 GD，后者每个 epoch 只更新一次。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.4 自适应学习率：AdaGrad、RMSProp、Adam</h3>
+<p>到这里为止，所有参数共用一个学习率。如果各个参数的梯度大小相差很多，这个学习率就很难定：照顾梯度大的参数，步子就得小，梯度小的参数几乎不动。文本数据是典型的例子，常见词几乎每批都出现，生僻词很久才出现一次，对应的参数很少收到梯度。</p>
+<p>自适应方法的思路是：给每个坐标配自己的步长。做法是把这个坐标的梯度，除以它自己过去梯度的典型大小。梯度一直很大的坐标，步子缩小；梯度小或者很少出现的坐标，步子放大。</p>
+<p>三种方法一个接一个改进，差别在于「过去梯度的典型大小」怎么算。下面 $\bm g_t$ 是第 $t$ 步的（小批量）梯度，平方、开根号、除法都是逐个坐标做的。$\epsilon$ 是一个很小的数，只为防止除以 0。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{AdaGrad：}\ \bm G_t &= \bm G_{t-1}+\bm g_t^2,\quad \bm w_{t+1}=\bm w_t-\frac{\eta}{\sqrt{\bm G_t}+\epsilon}\bm g_t && \text{累积全部历史，除数只增不减} \\
+\text{RMSProp：}\ \bm v_t &= \rho\bm v_{t-1}+(1-\rho)\bm g_t^2,\quad \bm w_{t+1}=\bm w_t-\frac{\eta}{\sqrt{\bm v_t}+\epsilon}\bm g_t && \text{只看最近 }\approx1/(1-\rho)\text{ 步} \\
+\text{Adam：}\ \bm m_t &= \beta_1\bm m_{t-1}+(1-\beta_1)\bm g_t,\quad \bm v_t=\beta_2\bm v_{t-1}+(1-\beta_2)\bm g_t^2 && \text{一阶矩（动量）+ 二阶矩（RMSProp）} \\
+\hat{\bm m}_t &= \frac{\bm m_t}{1-\beta_1^t},\quad \hat{\bm v}_t=\frac{\bm v_t}{1-\beta_2^t} && \text{偏差校正：早期估计偏向 0（习题 3）} \\
+\bm w_{t+1} &= \bm w_t-\eta\,\frac{\hat{\bm m}_t}{\sqrt{\hat{\bm v}_t}+\epsilon} && \text{默认 }\beta_1=0.9,\ \beta_2=0.999,\ \epsilon=10^{-8}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>AdaGrad</strong> 把过去所有梯度的平方加起来，开根号当除数。很少收到梯度的参数，除数小，偶尔来一次就能走一大步，所以适合稀疏特征，也就是大部分取值是 0 的特征。毛病是除数只会变大，走久了步子越来越小，可能还没到就走不动了。</li>
+  <li><strong>RMSProp</strong> 把「全部加起来」换成指数加权平均，旧的梯度会被慢慢忘掉，步子不会一路缩小到 0。这里的 $\rho$ 是旧平均占的比例，图 4 里取 0.9，大约看最近 10 步。它和 3.1 节的收缩倍数、3.2 节的谱半径不是一回事，只是用了同一个字母。</li>
+  <li><strong>Adam</strong> 在 RMSProp 的基础上，把分子也换成梯度的指数加权平均 $\bm m_t$，这就是动量。$\bm m_t$ 叫一阶矩，$\bm v_t$ 叫二阶矩。它的 $\bm v_t$ 是梯度平方的平均，不是 3.2 节的速度，只是习惯上用了同一个字母。</li>
+  <li><strong>偏差校正</strong>解决刚起步的问题。平均值从 $\bm m_0=\bm v_0=\bm0$ 开始算，早期会偏向 0。第一步时 $\bm m_1=0.1\,\bm g_1$，只有真实梯度的十分之一。除以 $1-\beta_1^1=0.1$，正好补回来。步数多了以后，$\beta_1^t$ 趋于 0，校正自动失效。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">Adam 的第一步，手算一遍</div>
+  <p>$f=\frac12(100\,w_1^2+0.01\,w_2^2)$，从 $(1,1)$ 出发，$\eta=0.01$。图 5 用的就是这个函数。梯度是 $\bm g_1=(100,\ 0.01)$，两个坐标差一万倍。</p>
+  <p class="step"><b>第 1 步</b>两个平均值：$\bm m_1=0.1\,\bm g_1=(10,\ 0.001)$，$\bm v_1=0.001\,\bm g_1^2=(10,\ 10^{-7})$。</p>
+  <p class="step"><b>第 2 步</b>校正：$\hat{\bm m}_1=\bm m_1/0.1=(100,\ 0.01)$，$\hat{\bm v}_1=\bm v_1/0.001=(10^4,\ 10^{-4})$，正好还原成梯度和梯度的平方。</p>
+  <p class="step"><b>第 3 步</b>相除：$\hat{\bm m}_1/\sqrt{\hat{\bm v}_1}=(100/100,\ 0.01/0.01)=(1,1)$。两个坐标都走 $\eta=0.01$，到 $(0.99,0.99)$。一万倍的差距消失了。</p>
+  <p class="step"><b>不校正</b>$\bm m_1/\sqrt{\bm v_1}=(10/\sqrt{10},\ \dots)=(3.16,\ 3.16)$，第一步就迈出 $3.16\eta$，比打算的大三倍多。</p>
+</div>
+
+<p>由此看出 Adam 的特点：每个坐标的位移大约是 $|\Delta w|\approx\eta\cdot|\hat m|/\sqrt{\hat v}\le\eta$，最后这个不等号只是大致成立。梯度整体放大 100 倍，分子分母一起放大，步子不变。所以它像是「带动量的符号梯度下降」：主要看梯度的正负号，不太看大小。好处是学习率不用跟着梯度的大小重新调，同一个默认值在很多问题上都能先用起来，因此成为深度学习的默认选择。但学习率本身仍然要调：每步最多走多远，几乎就由 $\eta$ 决定。</p>
+<p>代价有两个：</p>
+<ul>
+  <li><strong>学习率固定时，不保证停在最小值上。</strong>到了最小值附近，梯度很小，等旧的大梯度被忘掉，除数也变得很小，步子又可能变大，把参数推出来。Python [5] 在 Rosenbrock 函数上就看到了：过程中曾到过 $f\approx5\times10^{-32}$，跑完 5000 步时却在 $3\times10^{-5}$。所以 Adam 也要配合学习率衰减。</li>
+  <li><strong>在一些问题上泛化不如调好的 SGD + 动量。</strong>也就是训练损失降得快，但在新数据上的表现未必更好。</li>
+</ul>
+<p>Adam 还有一个常用的变体，叫 <strong>AdamW</strong>（Loshchilov &amp; Hutter 2019），改的是正则化。为了防止过拟合，常在损失里加 L2 惩罚，让参数不要太大。对普通的 SGD，这等于每步把参数按同一比例缩小一点，叫<strong>权重衰减</strong>。在 Adam 里，惩罚的梯度也会被 $\sqrt{\hat v}$ 除一遍，各个参数缩小的比例就不一样了，两件事不再等价。AdamW 把权重衰减从梯度中分离出来，直接作用在参数上。习题 7 有细节。</p>
+
+<div class="viz" id="viz-race">
+  <p class="viz-title"><span class="viz-no">图 4</span>六种优化器在同一损失曲面上的路径</p>
+  <p class="viz-desc">这张图让几种优化器从同一点出发，比谁先到、走的是什么路。勾选要比较的优化器，点「播放」，每帧 10 步，共 1500 步。<strong>点击等高线图</strong>可更换起点。右图横轴是迭代次数，纵轴是 $f-f_{\min}$，用对数刻度。每种优化器在每个曲面上都有一个预设的学习率，写在读数里，「学习率乘数」统一缩放它们。四个曲面是：病态二次，斜着的狭长峡谷，$\kappa=50$；Rosenbrock，$f=(1-x)^2+100(y-x^2)^2$，谷底是一条弯曲的、很平的沟，最小值在 $(1,1)$；鞍点，$y=0$ 附近几乎没有下坡；Himmelblau，有 4 个同样低的极小值。</p>
+  <div class="controls" id="ctl-race"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-race-p" style="height:460px"></div>
+    <div class="sc-chart" id="ch-race-f" style="height:460px"></div>
+  </div>
+  <div id="ro-race"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>Rosenbrock：点「播放」，比较谁先到达 $(1,1)$。</li>
+      <li>病态二次：播放，看 GD 与动量的路径形状，再看右图谁降得快。然后把学习率乘数调到 ×2.0 重来一次，看完调回 ×1.0。换曲面时它不会自动复位。</li>
+      <li>鞍点：先勾上「AdaGrad」。默认起点的 $y$ 几乎为 0。播放，看谁最先离开鞍点。</li>
+      <li>Himmelblau：先用默认起点播放，看各优化器是否落到同一个极小值。再点一下 $(1,1)$ 附近换个起点，重新播放。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li><strong>Rosenbrock</strong>：所有方法都很快掉进弯曲的谷底，之后沿着平缓的谷底爬行，因为这里梯度很小。Adam 最先到达 $(1,1)$ 附近，1500 步时误差约 $10^{-7}$。动量比 GD 快，勾上 Nesterov 看也一样，但 1500 步时还没到。</li>
+      <li><strong>病态二次</strong>：GD 之字形前进；动量冲过谷底，再摆回来，越摆越小。右图里动量降得最快，GD 其次。RMSProp 和 Adam 一开始沿对角线走：每个坐标的梯度都除以了自己的典型大小，这叫归一化，所以 $x$ 和 $y$ 两个坐标的步子几乎一样大。它们在这里并不占便宜，Adam 比 GD 慢得多：峡谷是斜着的，陡和平的方向都不与坐标轴平行，逐个坐标缩放消除不了病态。RMSProp 最后停在 0.03 左右不再下降，因为学习率固定，它在谷底两侧来回跳，每个坐标的幅度约 $\pm\eta/2$。学习率乘数到 ×2.0 时，GD 发散，它的步长超过了 $2/L$。</li>
+      <li><strong>鞍点</strong>：GD、动量在 $y\approx0$ 附近停留很久，因为这里梯度几乎为 0。从默认起点出发，动量约 150 步才离开，GD 约 240 步。RMSProp、Adam、AdaGrad 把微小的梯度放大，几步到三十几步就离开。</li>
+      <li><strong>Himmelblau</strong>：从默认起点出发，GD 和动量落到左下角的极小值，RMSProp、Adam 和 AdaGrad 落到左上角。从 $(1,1)$ 附近出发，都落到右上角。学习率也可能改变落点。所以对非凸的问题，最后得到什么解，和用哪个优化器有关。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-adam">
+  <p class="viz-title"><span class="viz-no">图 5</span>Adam 的逐坐标步长与偏差校正</p>
+  <p class="viz-desc">这张图让你看两件事：Adam 怎样让两个尺度相差悬殊的坐标走得一样快，以及不做偏差校正会怎样。函数和上面手算的一样，$f=\frac12(100\,w_1^2+0.01\,w_2^2)$，两个坐标的曲率相差 $10^4$ 倍。左图是每一步在两个坐标上走了多远，$|\Delta w_j|$；右图是离最小值还有多远，$|w_j|$；纵轴都是对数，低于 $10^{-12}$ 的按 $10^{-12}$ 画。实线是 Adam，虚线「未校正」是同一学习率下不做偏差校正的 Adam，点线是 GD，步长 $1/L=0.01$。起点默认为 $(1,1)$，重新采样时随机取 $[0.5,2]^2$ 中的点。从 $(1,1)$ 出发时，Adam 的 w₁ 和 w₂ 两条线几乎重合。</p>
+  <div class="controls" id="ctl-adam"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-adam-s"></div>
+    <div class="sc-chart" id="ch-adam-w"></div>
+  </div>
+  <div id="ro-adam"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>看左图前 10 步：Adam 在两个坐标上的步子是否一样大？不做偏差校正时呢？</li>
+      <li>把 $\beta_2$ 从 0.999 降到 0.99，再降到 0.9。看读数里未校正的首步，和右图 Adam 曲线的后半段。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Adam 第一步在两个坐标上都恰好移动 $\eta$，尽管梯度相差 $10^4$ 倍，因为每个坐标都除以了自己的梯度大小。GD 只有一个步长，它由最陡的 $w_1$ 决定，所以在 $w_2$ 上几乎不动：1000 步后 $|w_2|$ 仍有 0.905。</li>
+      <li>不做偏差校正时，$\beta_2=0.999$ 的第一步是 $\eta\cdot\frac{1-\beta_1}{\sqrt{1-\beta_2}}\approx3.16\eta$，明显过大。换成别的 $\beta_2$，0.99 时正好是 $\eta$，0.9 时是 $0.316\eta$，反而偏小。偏大还是偏小，看分子和分母哪个被低估得更厉害。$\beta_2$ 越接近 1，这一偏差持续越久。</li>
+      <li>$\beta_2=0.999$ 时，大约 100 步以后步子越来越小，$|w_j|$ 一路降到图的下限。原因是 $\bm v_t$ 记得约 1000 步，早期的大梯度还留在除数里，压住了步子。</li>
+      <li>$\beta_2=0.9$ 时，约 200 步以后 $|w_j|$ 不再下降，一直在 $10^{-4}$ 上下的范围里波动。这时 $\bm v_t$ 只记得约 10 步，梯度变小，除数也跟着变小，步子就停不下来。这就是上面说的「学习率固定时，不保证停在最小值上」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>图 4 里出现过另一种麻烦：<strong>鞍点</strong>。那里梯度是 0，但不是最低点，一个方向往上弯，另一个方向往下弯。优化器走到附近，会误以为到底了。下面专门看它们各要多久才能离开。</p>
+
+<div class="viz" id="viz-saddle">
+  <p class="viz-title"><span class="viz-no">图 6</span>逃离鞍点</p>
+  <p class="viz-desc">这张图让你看优化器会在鞍点附近停多久。函数是 $f=x^2-y^2+\frac14y^4$：原点是鞍点，真正的极小值在 $y=\pm\sqrt2$。三种优化器都从 $(1,y_0)$ 出发，$y_0$ 是离「山脊」有多偏，越小越难离开。左图是损失曲面和路径，可拖动旋转；右图横轴是迭代次数，纵轴是 $|y_t|$，对数刻度。$|y|\gt1$ 算作离开了鞍点，也就是右图的虚线。</p>
+  <div class="controls" id="ctl-saddle"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-saddle-3d" style="height:420px"></div>
+    <div class="sc-chart" id="ch-saddle" style="height:420px"></div>
+  </div>
+  <div id="ro-saddle"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「初始偏离 $\log_{10}y_0$」从 $-2$ 拖到 $-12$，也就是 $y_0$ 从 $10^{-2}$ 减小到 $10^{-12}$，看 GD 离开所需的步数。</li>
+      <li>把 $\log_{10}y_0$ 调回 $-8$，加一点「梯度噪声 $\sigma$」，例如 $\sigma=10^{-3}$，滑块上显示 0.0010。它给每一步梯度的每个坐标加上标准差为 $\sigma$ 的随机数，模拟小批量带来的误差。噪声只加给 GD 和动量，所以 Adam 的线不会变。</li>
+      <li>旋转左图：沿 $x$ 方向是向上弯的碗，沿 $y$ 方向是向下弯的山脊，原点正好在马鞍的中心。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图，默认 $y_0=10^{-8}$。GD 的路径是一个「L」形：先沿 $x$ 方向滑到马鞍中心，约 30 步，这一方向是碗，收敛很快；在那里停留约 170 步；最后沿 $y$ 方向掉进山谷 $y=\pm\sqrt2$。动量在 $x$ 方向冲过原点、来回摆动，最远到 $x\approx-0.6$，然后才离开。Adam 不等 $x$ 收敛，在 $x\approx0.08$ 处 $|y|$ 就已经超过 1，路径是斜的。</li>
+      <li>GD 离开得慢，是因为在原点附近，$y$ 方向的梯度约为 $-2y$，$y$ 很小，梯度也很小。每一步 $|y|$ 只乘以 $1+2\eta=1.1$，所以从 $y_0$ 长到 1，步数 $\approx\log(1/y_0)/\log(1+2\eta)$。$y_0=10^{-8}$ 时算出来是 193 步，实测 197 步。$y_0$ 每缩小一万倍，只多停约 97 步：停留时间按对数增长。</li>
+      <li>加了噪声，GD 离开得更快：噪声会把点推离山脊，不必等 $10^{-8}$ 慢慢长大。Python [6] 是 196 步对 105 步；代码从第 0 步数起，所以没有噪声时比图上少 1。Adam 把微小的梯度归一化，约 20 步就离开，而且几乎不受 $y_0$ 影响。</li>
+      <li>一般认为，高维非凸问题里鞍点远多于局部极小值。这是 SGD 和自适应方法实际表现良好的原因之一。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 二阶方法：牛顿法与 L-BFGS</h3>
+<p>前面的方法都只看坡度，曲率要么靠调步长来应付，要么靠历史梯度去猜。如果参数不多，可以直接把曲率算出来，也就是海森矩阵 $H$。知道了每个方向有多弯，就知道该往哪走、走多远。</p>
+<p>牛顿法每一步做两件事：先用二阶泰勒展开，拿一个二次曲面贴住当前位置；再直接跳到这个二次曲面的最低点。下面前三行是牛顿法，最后一行是不想算 $H$ 时的替代办法。</p>
+<div class="derive">
+$$
+\begin{aligned}
+f(\bm w+\bm d) &\approx f(\bm w)+\nabla f\T\bm d+\tfrac12\bm d\T H\bm d && \text{二阶泰勒展开} \\
+\bm d_{\text{Newton}} &= -H^{-1}\nabla f && H\text{ 正定时，二次模型的精确最小值点} \\
+\|\bm w_{t+1}-\bm w^*\| &\le C\|\bm w_t-\bm w^*\|^2 && \text{在最小值附近二次收敛：有效数字大约每步翻倍} \\
+\text{BFGS：}\ B_{t+1}\bm s_t &= \bm y_t,\quad \bm s_t=\bm w_{t+1}-\bm w_t,\ \bm y_t=\nabla f_{t+1}-\nabla f_t && \text{用梯度之差构造海森矩阵的近似 }B\text{（割线条件）}
+\end{aligned}
+$$
+</div>
+<p><strong>第 1 行到第 2 行。</strong>把右边对 $\bm d$ 求导，得 $\nabla f+H\bm d$，令它等于 $\bm0$，解出 $\bm d=-H^{-1}\nabla f$。和 GD 比，学习率 $\eta$ 换成了 $H^{-1}$：弯得厉害的方向走短一点，平的方向走长一点。这里要求 $H$ <strong>正定</strong>，也就是特征值全为正，曲面是一个碗；在鞍点附近，这一步可能跳向错误的地方。离最小值较远时，近似也可能不准，所以实际的程序会加线搜索或信赖域。线搜索是试几个步长，挑一个能让 $f$ 下降得够多的；信赖域是限制一步最多走多远。</p>
+
+<div class="box example">
+  <div class="box-title">牛顿法，手算两个例子</div>
+  <p class="step"><b>二次函数，一步到底</b>还是 $f=\frac12(w_1^2+10w_2^2)$，从 $(10,1)$ 出发。梯度是 $(10,10)$，$H^{-1}$ 把它的两个分量分别除以 1 和 10，得到 $(10,1)$。减去它，直接到 $(0,0)$。只要 $f$ 是碗形的二次函数，牛顿法都是一步收敛，因为二次模型就是它自己。3.1 节里，GD 用最好的步长，每步也只能缩到 0.818 倍。</p>
+  <p class="step"><b>不是二次函数，误差每步平方</b>$f(w)=w-\ln w$，最小值在 $w=1$。$f'=1-1/w$，$f''=1/w^2$，牛顿法的新位置是 $w-\frac{1-1/w}{1/w^2}=2w-w^2$。从 0.5 出发，依次是 0.75、0.9375、0.9961、0.99998。离 1 的误差是 0.5、0.25、0.0625、0.0039、0.000015，每一个都是前一个的平方。这就是第 3 行说的二次收敛，这个例子里常数 $C=1$。换一个函数，$C$ 会不同，但它是固定的数，所以误差越小，每步缩得越厉害。</p>
+</div>
+
+<p>牛顿法还有一个好处：对坐标做线性变换，它走的路径不变，这叫<strong>仿射不变</strong>。例如没有惩罚项时，把某一列特征从百分数改成小数，条件数会变，GD 的快慢跟着变，而牛顿法每一步得到的预测都和原来一样。所以条件数不再重要。代价在每一步：$p$ 个参数的海森矩阵有 $p^2$ 个数，要 $O(p^2)$ 的内存；解一次线性方程要 $O(p^3)$ 次运算。$p=1000$ 时，$p^3$ 是十亿；$p$ 再大 10 倍，运算量大 1000 倍。B04 拟合逻辑回归的 IRLS 就是牛顿法。</p>
+<p>参数再多一些，就用近似的办法。<strong>BFGS</strong> 不算海森矩阵，而是从梯度的变化里推测它。一维时很好理解：走了 $s$ 这么远，坡度变了 $y$，那么曲率大约是 $y/s$。上面第 4 行是它的多维版本：要求近似矩阵 $B_{t+1}$ 能解释刚刚看到的这次变化。这里的 $B$ 是海森矩阵的近似，不是 3.3 节的批量大小。</p>
+<p><strong>L-BFGS</strong> 更省：连 $B$ 都不存，只保留最近 $m$ 对 $(\bm s,\bm y)$，例如 $m=10$，用一种叫两次循环递推的算法直接算出 $B^{-1}\nabla f$，每步只要 $O(mp)$。中等规模、光滑、能用全批量算梯度的问题，它是首选。scikit-learn 的 <code>LogisticRegression</code> 默认就用它。Python [3] 用 scipy 的 L-BFGS 拟合同一个逻辑回归，19 次迭代达到最优。</p>
+<p>既然这么快，深度学习为什么不用？牛顿法是因为参数太多，$H$ 存不下也算不起。L-BFGS 没有这个问题，它的麻烦是噪声：每步只看一小批数据时，两次梯度之差里大部分可能是抽样误差，估出来的曲率不可靠。所以深度学习仍以一阶方法为主。</p>
+
+<div class="viz" id="viz-newton">
+  <p class="viz-title"><span class="viz-no">图 7</span>逻辑回归：一阶 vs 二阶方法</p>
+  <p class="viz-desc">这张图比较四种方法各要多少步，以及特征的尺度乱了以后谁会受影响。横轴为迭代次数，纵轴为 $f-f^*$，对数刻度。滑块 s 控制各特征的尺度：从 1 到 $10^{\text{s}}$ 递增，s = 0 表示尺度都一样，相当于已标准化。模型是模拟的逻辑回归，$n=400$，$p=10$，L2 惩罚 $\lambda=0.01$。GD 用 $\eta=1/L$，Nesterov 用 $\eta=1/L$、$\beta=(\sqrt\kappa-1)/(\sqrt\kappa+1)$，L-BFGS 用 $m=10$，牛顿法用精确的海森矩阵；后两种都带回溯线搜索，也就是先试整步，下降不够就减半。</p>
+  <div class="controls" id="ctl-newton"></div>
+  <div class="sc-chart" id="ch-newton"></div>
+  <div id="ro-newton"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>s = 0 时，看读数：各方法要多少步到 $10^{-10}$？再看牛顿法前 6 步的误差是怎样变小的。</li>
+      <li>把 s 先调到 1，再调到 2。s = 2 时，最大的特征是最小的 100 倍。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>s = 0 的默认数据上，牛顿法 5 步，L-BFGS 11 步，Nesterov 55 步，GD 196 步。牛顿法最后几步的误差大约每次平方一次：$10^{-4}$、$5\times10^{-8}$、$10^{-14}$，这就是二次收敛。但牛顿法的每一步要贵得多，步数少不等于总时间一定短。</li>
+      <li>尺度跨度增大后，$\kappa$ 从 92 涨到二十多万，GD 与 Nesterov 几乎停滞，200 步也到不了 $10^{-10}$。原因是特征放大 100 倍，对应方向的曲率大约放大 $100^2$ 倍。</li>
+      <li>L-BFGS 也会变慢：s = 1 时约 29 步，s = 2 时 60 步还没到。它的曲率是从走过的几步里一点点推测出来的，各方向相差越悬殊，推测得越慢。</li>
+      <li>牛顿法几乎不受影响，仍是 5–6 步，靠的就是仿射不变。只是「几乎」，因为 L2 惩罚没有跟着特征一起缩放。</li>
+      <li>由此得到一条实用的建议：用一阶方法之前，先标准化特征。这是最便宜的<strong>预条件</strong>，也就是先换一套坐标，把峡谷变得圆一些，再开始下山。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b11">
+  <summary>验证：GD 收敛速率 = $(\kappa-1)/(\kappa+1)$、步长 $2/L$ 的发散边界、重球最优谱半径、小批量梯度无偏、Adam 首步长度与偏差、牛顿法一步收敛、L-BFGS 收敛、鞍点逃离步数公式、习题数值</summary>
+  <p class="verify-intro muted">页面内手写的各优化器与解析结论对照（固定种子）；Python 参考值来自 <code>code/B11_optim.py</code>（与 scikit-learn 的 <code>AdamOptimizer</code>、<code>SGDOptimizer</code> 及 scipy 对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-2">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>一阶方法的速度由条件数决定：GD 的步数 $\propto\kappa$，动量 / Nesterov 的步数 $\propto\sqrt\kappa$。标准化特征、批归一化（B12）都有助于降低 $\kappa$。</li>
+    <li>在二次函数上，$\eta\gt2/L$ 时 GD 发散。实践中训练损失突然变成 NaN（数值溢出），第一个要怀疑的就是学习率太大。</li>
+    <li>学习率固定时，SGD 一般只能走到噪声球里。要收敛到最小值，需要衰减学习率，或者逐步增大批量。</li>
+    <li>Adam 每步的位移通常不超过 $\eta$ 左右，与梯度的尺度无关。它同样需要配合学习率衰减；正则化用 AdamW。</li>
+    <li>非凸问题（例如神经网络）有很多极小值，优化器、学习率、初始化共同决定落到哪一个。训练损失相同，泛化可以不同。优化过程本身会偏向某一类解，这叫「隐式正则化」。</li>
+  </ul>
+</div>
+<p>最后一个问题：只用梯度，还能不能比 Nesterov 更快？下面的定理说，参数很多、步数远少于参数个数时，最坏情况下快不了多少。它给出的是下界：不管多聪明的方法，只要只查询梯度，总能找到一个让它慢成这样的函数。定理里的「维数」就是参数个数。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">一阶方法的下界（Nemirovski &amp; Yudin 1983；这里的形式见 Nesterov 2004）</div>
+  <p style="margin:0">对于只能查询梯度的方法，在 $L$-光滑凸函数类上，最坏情况下 $f(\bm w_t)-f^*\ge\frac{3L\|\bm w_0-\bm w^*\|^2}{32(t+1)^2}$，其中步数 $t$ 不超过（维数 − 1）的一半；在 $\mu$-强凸类上，维数足够高时，误差 $\|\bm w_t-\bm w^*\|$ 的收敛速率不可能好于 $\big(\frac{\sqrt\kappa-1}{\sqrt\kappa+1}\big)^t$。Nesterov 加速梯度（1983）和这两个下界同一量级：要达到同样的精度，它需要的步数最多是下界的常数倍。所以在这个意义上它是「最优」的一阶方法。</p>
+</div>
+<p>第一个式子的分母是 $(t+1)^2$，和 Nesterov 的 $O(1/t^2)$ 同一量级。第二个就是 3.2 节重球法在二次函数上的速率。</p>
+<p>3.5 节的 BFGS 也只查询梯度，为什么能快得多？因为下界只管步数少于维数一半的时候。维数不高时，步数一多，BFGS 就能从梯度的变化里一点点攒出曲率，后面越走越快。第 7 节 Python [5] 的 Rosenbrock 函数只有 2 维，BFGS 走了 37 步，早已不在下界管的范围内。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>选优化方法，主要看三件事：参数有多少，数据能不能每步都过一遍，函数光不光滑。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>避免</th></tr></thead>
+<tbody>
+<tr><td>参数少（$p\lt$ 几千）、能用全部数据算梯度、函数光滑。例如广义线性模型（GLM）、逻辑回归、投资组合优化的光滑部分</td><td>牛顿法 / IRLS、L-BFGS：步数少，不用调学习率</td><td>手调学习率的 GD</td></tr>
+<tr><td>$n$ 很大、凸问题（大规模线性模型）</td><td>SGD + 学习率衰减；或方差缩减方法（SAG、SVRG 等），利用以前算过的梯度来抵消抽样噪声</td><td>每步都算全梯度：太贵</td></tr>
+<tr><td>深度网络、Transformer</td><td>AdamW + 预热 + 余弦衰减；卷积神经网络（CNN）中也常用 SGD + 动量</td><td>全程用常数学习率：最后停在噪声球里</td></tr>
+<tr><td>稀疏特征（文本、推荐）</td><td>AdaGrad、Adam：少见的特征也能走得动</td><td>所有坐标同一步长</td></tr>
+<tr><td>有不可微部分（L1 惩罚，也就是系数绝对值之和）</td><td>坐标下降（B03）；近端梯度（ISTA，以及加了 Nesterov 加速的 FISTA）：先对光滑部分走一步梯度，再对惩罚做一次软阈值</td><td>直接对 $|w|$ 求「梯度」：它在 0 处有尖角，没有导数</td></tr>
+<tr><td>拿不到梯度、每次评估都很贵</td><td>贝叶斯优化（B10）；Nelder–Mead，一种只比较函数值大小的搜索方法</td><td>用有限差分凑梯度：每个参数都要多算一次函数</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>前面的章节已经用过这里的方法。</strong>A07 用牛顿法求没有现成公式的最大似然估计；A12 用 Newton 法拟合广义线性模型，也提到了用平均曲率代替实际曲率的 Fisher scoring；B04 拟合逻辑回归的 IRLS 就是牛顿法。B03 的 Lasso 有不可微的惩罚，用的是坐标下降，另一种常用的解法是近端梯度。B10 的贝叶斯优化是另一个极端：完全不用梯度，适合每次评估都很贵的函数。</p>
+<p><strong>后面的神经网络离不开这一章。</strong>B12 的反向传播只负责算梯度，怎么用梯度由本章决定。BatchNorm、残差连接（B13）、合理的初始化，也都有让损失曲面更好走的作用，可以看作在改善条件数。B15 的 Transformer 通常用 AdamW 加预热来训练。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B11 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B04」与「B12」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B04：逻辑回归的 IRLS 就是牛顿法；B12：反向传播计算梯度，优化器使用梯度。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码做六件事，编号和输出里的 [1]–[6] 对应：[1] 在二次函数上验证 GD 的理论速率；[2] 比较 GD、重球和 Nesterov；[3] 在乳腺癌数据的逻辑回归上，比较 GD 和 SGD 的学习率调度与批量；[4] 手写 Adam 与 Nesterov，和 scikit-learn 神经网络内部的优化器逐步对照；[5] 在 Rosenbrock 函数上，比较六种一阶方法与 BFGS、牛顿法；[6] 逃离鞍点。完整脚本见 <a href="code/B11_optim.py"><code>code/B11_optim.py</code></a>。</p>
+<pre><code class="language-python" id="code-b11">"""B11 优化方法 —— 梯度下降的收敛速度与条件数、动量 / Nesterov、SGD 与学习率调度、AdaGrad / RMSProp / Adam
+（手写 vs scikit-learn 内部的优化器实现）、Rosenbrock 函数上的比较、牛顿法与 L-BFGS、鞍点。
+运行：python B11_optim.py   （Python 3.13+，numpy、scipy、scikit-learn）
+数据：scikit-learn 自带的乳腺癌数据（load_breast_cancer，569 × 30）与模拟函数。
+"""
+import numpy as np
+from scipy.optimize import minimize, rosen, rosen_der
+from sklearn.datasets import load_breast_cancer
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network._stochastic_optimizers import AdamOptimizer, SGDOptimizer
+from sklearn.preprocessing import StandardScaler
+
+rng = np.random.default_rng(111)
+
+# ---------- 1. 二次函数上的梯度下降：条件数决定速度 ----------
+def gd_quad(lam, eta, x0, iters, beta=0.0, nesterov=False):
+    x = x0.copy(); v = np.zeros_like(x); hist = [0.5 * np.sum(lam * x ** 2)]
+    for _ in range(iters):
+        g = lam * (x + beta * v) if nesterov else lam * x
+        v = beta * v - eta * g; x = x + v; hist.append(0.5 * np.sum(lam * x ** 2))
+    return np.array(hist)
+print("[1] f(x) = ½ Σ λ_i x_i²，λ ∈ [1, κ]（50 维），步长 η = 2/(L+μ)：")
+for kappa in [10, 100, 1000]:
+    lam = np.linspace(1, kappa, 50); x0 = np.ones(50)
+    h = gd_quad(lam, 2 / (kappa + 1), x0, 20000)
+    rate_obs = (h[200] / h[100]) ** (1 / 100)                                  # f 的每步缩减 = 速率²
+    print(f"    κ={kappa:&lt;5} 理论 ‖x‖ 每步收缩 (κ−1)/(κ+1) = {(kappa - 1) / (kappa + 1):.4f}   实测 {np.sqrt(rate_obs):.4f}   "
+          f"到 f &lt; 1e-6·f₀ 需 {np.argmax(h &lt; 1e-6 * h[0])} 步")
+
+# ---------- 2. 动量：最优参数下速率 (√κ−1)/(√κ+1) ----------
+print("[2] 重球动量（Polyak）与 Nesterov，κ = 100：")
+kappa = 100; lam = np.linspace(1, kappa, 50); x0 = np.ones(50)
+eta_hb = 4 / (np.sqrt(kappa) + 1) ** 2; beta_hb = ((np.sqrt(kappa) - 1) / (np.sqrt(kappa) + 1)) ** 2
+for name, h in [("GD η=2/(L+μ)", gd_quad(lam, 2 / (kappa + 1), x0, 400)),
+                ("重球（最优 η, β）", gd_quad(lam, eta_hb, x0, 400, beta_hb)),
+                ("Nesterov η=1/L, β=(√κ−1)/(√κ+1)", gd_quad(lam, 1 / kappa, x0, 400, (np.sqrt(kappa) - 1) / (np.sqrt(kappa) + 1), True))]:
+    print(f"    {name:&lt;34} 到 f &lt; 1e-6·f₀ 需 {np.argmax(h &lt; 1e-6 * h[0])} 步")
+print(f"    理论收缩：GD {(kappa - 1) / (kappa + 1):.4f}/步（约 {np.log(1e-3) / np.log((kappa - 1) / (kappa + 1)):.0f} 步使 ‖x‖ 缩小 1000 倍），"
+      f"动量 {(np.sqrt(kappa) - 1) / (np.sqrt(kappa) + 1):.4f}/步（约 {np.log(1e-3) / np.log((np.sqrt(kappa) - 1) / (np.sqrt(kappa) + 1)):.0f} 步）")
+
+# ---------- 3. 逻辑回归：GD、SGD 与学习率调度 ----------
+X, y = load_breast_cancer(return_X_y=True); X = StandardScaler().fit_transform(X); X = np.c_[np.ones(len(X)), X]; n, p = X.shape
+lam_reg = 1e-2
+loss = lambda w: np.mean(np.logaddexp(0, X @ w) - y * (X @ w)) + 0.5 * lam_reg * w[1:] @ w[1:]
+def grad(w, idx=None):
+    Xi, yi = (X, y) if idx is None else (X[idx], y[idx])
+    g = Xi.T @ (1 / (1 + np.exp(-Xi @ w)) - yi) / len(yi); g[1:] += lam_reg * w[1:]; return g
+sk = LogisticRegression(C=1 / (lam_reg * n), tol=1e-12, max_iter=10000).fit(X[:, 1:], y)
+w_star = np.r_[sk.intercept_, sk.coef_.ravel()]; f_star = loss(w_star)
+r = minimize(loss, np.zeros(p), jac=grad, method="L-BFGS-B", options={"gtol": 1e-12, "maxiter": 5000})
+print(f"[3] 乳腺癌逻辑回归（L2，λ={lam_reg}）：sklearn 最优损失 {f_star:.8f}   scipy L-BFGS {r.fun:.8f}（{r.nit} 次迭代）")
+
+def run_sgd(eta0, batch, epochs, sched, seed=0):
+    r_ = np.random.default_rng(seed); w = np.zeros(p); t = 0; T = epochs * (n // batch); out = []
+    for ep in range(epochs):
+        perm = r_.permutation(n)
+        for b in range(n // batch):
+            eta = {"常数": eta0, "1/t": eta0 / (1 + t / (n // batch)), "余弦": 0.5 * eta0 * (1 + np.cos(np.pi * t / T)),
+                   "阶梯": eta0 * 0.1 ** (ep // (epochs // 3))}[sched]
+            w -= eta * grad(w, perm[b * batch:(b + 1) * batch]); t += 1
+        out.append(loss(w) - f_star)
+    return np.array(out)
+gd = [np.zeros(p)]
+for _ in range(300):
+    gd.append(gd[-1] - 0.5 * grad(gd[-1]))
+print(f"    全批量 GD（η=0.5）300 步后损失差 {loss(gd[-1]) - f_star:.2e}")
+for sched in ["常数", "1/t", "阶梯", "余弦"]:
+    res = np.mean([run_sgd(0.5, 16, 30, sched, s) for s in range(5)], 0)
+    print(f"    SGD 批量 16，η₀=0.5，{sched:&lt;3}：第 5 / 15 / 30 个 epoch 后平均损失差 {res[4]:.2e} / {res[14]:.2e} / {res[29]:.2e}")
+for B in [4, 32, 256]:
+    res = np.mean([run_sgd(0.1, B, 30, "常数", s) for s in range(5)], 0)
+    print(f"    SGD 常数 η=0.1，批量 {B:&lt;3}：30 个 epoch 后损失差 {res[-1]:.2e}（每个 epoch {n // B} 次更新）")
+
+
+# ---------- 4. 自适应方法：手写 vs scikit-learn 的 Adam / SGD(Nesterov) 实现 ----------
+def adam_hand(w, gfun, steps, lr=1e-3, b1=0.9, b2=0.999, eps=1e-8):
+    m = np.zeros_like(w); v = np.zeros_like(w); w = w.copy(); traj = []
+    for t in range(1, steps + 1):
+        g = gfun(w); m = b1 * m + (1 - b1) * g; v = b2 * v + (1 - b2) * g * g
+        w -= lr * (m / (1 - b1 ** t)) / (np.sqrt(v / (1 - b2 ** t)) + eps); traj.append(w.copy())
+    return np.array(traj)
+w0 = rng.normal(size=p) * 0.1
+traj = adam_hand(w0, grad, 200, lr=0.05)
+ws = [w0.copy()]; opt = AdamOptimizer(ws, learning_rate_init=0.05); sk_traj = []
+for _ in range(200):
+    opt.update_params(ws, [grad(ws[0])]); sk_traj.append(ws[0].copy())
+print(f"[4] 手写 Adam vs sklearn AdamOptimizer（200 步）：轨迹最大差 {np.abs(traj - np.array(sk_traj)).max():.1e}   最终损失差 {loss(traj[-1]) - f_star:.2e}")
+wn = [w0.copy()]; optn = SGDOptimizer(wn, learning_rate_init=0.1, momentum=0.9, nesterov=True); w_h = w0.copy(); vel = np.zeros(p)
+for _ in range(200):
+    optn.update_params(wn, [grad(wn[0])])
+    g = grad(w_h); vel = 0.9 * vel - 0.1 * g; w_h = w_h + 0.9 * vel - 0.1 * g          # sklearn 的 Nesterov 形式
+print(f"    手写 Nesterov（sklearn 的「先走动量再修正」形式）vs sklearn SGDOptimizer：最大差 {np.abs(w_h - wn[0]).max():.1e}")
+
+
+# ---------- 5. Rosenbrock 函数 ----------
+def optimize(name, x0, steps, lr):
+    x = np.array(x0, float); m = np.zeros(2); v = np.zeros(2); G = np.zeros(2); hist = [rosen(x)]
+    for t in range(1, steps + 1):
+        g = rosen_der(x)
+        if name == "GD":
+            x -= lr * g
+        elif name == "动量":
+            m = 0.9 * m - lr * g; x += m
+        elif name == "Nesterov":
+            g = rosen_der(x + 0.9 * m); m = 0.9 * m - lr * g; x += m
+        elif name == "AdaGrad":
+            G += g * g; x -= lr * g / (np.sqrt(G) + 1e-8)
+        elif name == "RMSProp":
+            v = 0.9 * v + 0.1 * g * g; x -= lr * g / (np.sqrt(v) + 1e-8)
+        elif name == "Adam":
+            m = 0.9 * m + 0.1 * g; v = 0.999 * v + 0.001 * g * g; x -= lr * (m / (1 - 0.9 ** t)) / (np.sqrt(v / (1 - 0.999 ** t)) + 1e-8)
+        hist.append(rosen(x))
+        if not np.isfinite(hist[-1]):
+            break
+    return x, np.array(hist)
+print("[5] Rosenbrock f=(1−x)²+100(y−x²)²，起点 (−1.5, 2)，最小值 (1,1)：")
+for name, lr in [("GD", 1e-3), ("动量", 2e-4), ("Nesterov", 2e-4), ("AdaGrad", 0.5), ("RMSProp", 1e-2), ("Adam", 5e-2)]:
+    xf, h = optimize(name, [-1.5, 2], 5000, lr)
+    hit = np.argmax(h &lt; 1e-6) if np.any(h &lt; 1e-6) else None
+    print(f"    {name:&lt;8}（η={lr:g}）：5000 步后 f={h[-1]:.2e}，x=({xf[0]:.4f}, {xf[1]:.4f})   过程中最小 f={h.min():.1e}   f&lt;1e-6 用了 {hit if hit else '&gt;5000'} 步")
+from scipy.optimize import rosen_hess
+for meth in ["BFGS", "trust-exact"]:
+    rr = minimize(rosen, [-1.5, 2], jac=rosen_der, hess=rosen_hess if meth == "trust-exact" else None, method=meth)
+    print(f"    {meth:&lt;11}（{'拟牛顿' if meth == 'BFGS' else '牛顿 + 信赖域'}）：{rr.nit} 次迭代，f={rr.fun:.2e}，梯度计算 {rr.njev} 次")
+
+# ---------- 6. 鞍点：f = x² − y² + y⁴/4 ----------
+print("[6] 鞍点 f=x²−y²+y⁴/4（原点为鞍点，极小值在 y=±√2）：从 (1, 1e-8) 出发，GD η=0.05：")
+for noise in [0.0, 1e-3]:
+    r_ = np.random.default_rng(0); z = np.array([1.0, 1e-8]); esc = None
+    for t in range(2000):
+        g = np.array([2 * z[0], -2 * z[1] + z[1] ** 3]) + noise * r_.normal(size=2); z -= 0.05 * g
+        if esc is None and abs(z[1]) &gt; 1:
+            esc = t
+    print(f"    梯度噪声 σ={noise:g}：{'第 ' + str(esc) + ' 步离开鞍点' if esc else '2000 步内未离开'}，最终 (x, y)=({z[0]:.3f}, {z[1]:.3f})")</code></pre>
+<div class="code-out" id="out-b11">[1] f(x) = ½ Σ λ_i x_i²，λ ∈ [1, κ]（50 维），步长 η = 2/(L+μ)：
+    κ=10    理论 ‖x‖ 每步收缩 (κ−1)/(κ+1) = 0.8182   实测 0.8182   到 f &lt; 1e-6·f₀ 需 27 步
+    κ=100   理论 ‖x‖ 每步收缩 (κ−1)/(κ+1) = 0.9802   实测 0.9802   到 f &lt; 1e-6·f₀ 需 265 步
+    κ=1000  理论 ‖x‖ 每步收缩 (κ−1)/(κ+1) = 0.9980   实测 0.9980   到 f &lt; 1e-6·f₀ 需 2650 步
+[2] 重球动量（Polyak）与 Nesterov，κ = 100：
+    GD η=2/(L+μ)                       到 f &lt; 1e-6·f₀ 需 265 步
+    重球（最优 η, β）                        到 f &lt; 1e-6·f₀ 需 49 步
+    Nesterov η=1/L, β=(√κ−1)/(√κ+1)    到 f &lt; 1e-6·f₀ 需 45 步
+    理论收缩：GD 0.9802/步（约 345 步使 ‖x‖ 缩小 1000 倍），动量 0.8182/步（约 34 步）
+[3] 乳腺癌逻辑回归（L2，λ=0.01）：sklearn 最优损失 0.09959138   scipy L-BFGS 0.09959138（19 次迭代）
+    全批量 GD（η=0.5）300 步后损失差 2.69e-05
+    SGD 批量 16，η₀=0.5，常数 ：第 5 / 15 / 30 个 epoch 后平均损失差 9.78e-04 / 6.67e-04 / 5.84e-04
+    SGD 批量 16，η₀=0.5，1/t：第 5 / 15 / 30 个 epoch 后平均损失差 2.67e-03 / 1.10e-03 / 6.59e-04
+    SGD 批量 16，η₀=0.5，阶梯 ：第 5 / 15 / 30 个 epoch 后平均损失差 9.78e-04 / 1.23e-04 / 4.08e-05
+    SGD 批量 16，η₀=0.5，余弦 ：第 5 / 15 / 30 个 epoch 后平均损失差 8.85e-04 / 1.32e-04 / 1.06e-05
+    SGD 常数 η=0.1，批量 4  ：30 个 epoch 后损失差 4.00e-04（每个 epoch 142 次更新）
+    SGD 常数 η=0.1，批量 32 ：30 个 epoch 后损失差 1.05e-03（每个 epoch 17 次更新）
+    SGD 常数 η=0.1，批量 256：30 个 epoch 后损失差 3.26e-02（每个 epoch 2 次更新）
+[4] 手写 Adam vs sklearn AdamOptimizer（200 步）：轨迹最大差 1.4e-06   最终损失差 2.65e-06
+    手写 Nesterov（sklearn 的「先走动量再修正」形式）vs sklearn SGDOptimizer：最大差 6.7e-16
+[5] Rosenbrock f=(1−x)²+100(y−x²)²，起点 (−1.5, 2)，最小值 (1,1)：
+    GD      （η=0.001）：5000 步后 f=6.51e-03，x=(0.9194, 0.8449)   过程中最小 f=6.5e-03   f&lt;1e-6 用了 &gt;5000 步
+    动量      （η=0.0002）：5000 步后 f=8.91e-05，x=(0.9906, 0.9812)   过程中最小 f=8.9e-05   f&lt;1e-6 用了 &gt;5000 步
+    Nesterov（η=0.0002）：5000 步后 f=9.08e-05，x=(0.9905, 0.9810)   过程中最小 f=9.1e-05   f&lt;1e-6 用了 &gt;5000 步
+    AdaGrad （η=0.5）：5000 步后 f=2.67e-03，x=(0.9484, 0.8992)   过程中最小 f=2.7e-03   f&lt;1e-6 用了 &gt;5000 步
+    RMSProp （η=0.01）：5000 步后 f=2.25e-02，x=(0.9787, 0.9727)   过程中最小 f=2.2e-02   f&lt;1e-6 用了 &gt;5000 步
+    Adam    （η=0.05）：5000 步后 f=3.03e-05，x=(0.9955, 0.9913)   过程中最小 f=4.9e-32   f&lt;1e-6 用了 1386 步
+    BFGS       （拟牛顿）：37 次迭代，f=1.97e-16，梯度计算 44 次
+    trust-exact（牛顿 + 信赖域）：25 次迭代，f=7.85e-18，梯度计算 23 次
+[6] 鞍点 f=x²−y²+y⁴/4（原点为鞍点，极小值在 y=±√2）：从 (1, 1e-8) 出发，GD η=0.05：
+    梯度噪声 σ=0：第 196 步离开鞍点，最终 (x, y)=(0.000, 1.414)
+    梯度噪声 σ=0.001：第 105 步离开鞍点，最终 (x, y)=(-0.000, -1.414)</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 理论和实测一致。</strong>每步收缩率与 $(\kappa-1)/(\kappa+1)$ 到 4 位小数都相同，所需步数大约与 $\kappa$ 成正比。</li>
+  <li><strong>[2] 动量快得多。</strong>$\kappa=100$ 时，步数从 265 降到 45–49，是原来的五分之一到六分之一。按速率估计，重球应该省到十分之一左右，34 步对 345 步。实际没省那么多，原因在 3.2 节讲过：GD 开头降得比估计快，重球开头比估计慢。</li>
+  <li><strong>[3] 先确认答案对，再比较快慢。</strong>scikit-learn 与 scipy 的 L-BFGS 给出同一个最优值，可以当作标准。常数学习率的 SGD 停在 $10^{-4}$ 量级，余弦调度又往下降了一个数量级以上。最后三行比较批量：同样 30 个 epoch，批量 256 的损失差最大，因为它每个 epoch 只更新 2 次，还没走到。</li>
+  <li><strong>[4] 手写的实现是对的。</strong>手写 Adam 与 scikit-learn 的 <code>AdamOptimizer</code> 轨迹基本一致。相差约 $10^{-6}$，是因为 $\epsilon$ 加的位置不同：scikit-learn 把 $\epsilon$ 加在未校正的 $\sqrt v$ 上。Nesterov 的差别在 $10^{-15}$ 以下，只是计算机的舍入误差。</li>
+  <li><strong>[5] 利用曲率的方法在小问题上优势巨大。</strong>Rosenbrock 上，六种一阶方法各跑 5000 步，只有 Adam 降到过 $10^{-6}$ 以下，用了 1386 步，而且没有停住，跑完时又回到约 $3\times10^{-5}$。BFGS 用 37 次迭代、牛顿 + 信赖域用 25 次，就降到 $10^{-16}$ 甚至更低。</li>
+  <li><strong>[6] 噪声帮了忙。</strong>加上梯度噪声，离开鞍点从 196 步减到 105 步。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>损失不降就减小学习率。</strong>学习率太大只是原因之一。也可能是学习率太小、特征没标准化、梯度算错了，或者数据有问题。先逐项排查：梯度用有限差分检查，也就是把参数动一点点，看损失的变化和梯度对不对得上；再拿一小批数据训练，确认模型能过拟合它，也就是把训练损失压得很低。连这一点都做不到，多半是代码有错，或者模型太简单。</li>
+  <li><strong>损失震荡就说明学习率太大。</strong>SGD 每一步看的是不同的小批量，损失本身就会上下跳，学习率合适时也一样。要看平滑后的曲线，或者验证集上的损失，再下判断。</li>
+  <li><strong>把 Adam 的 L2 惩罚当作权重衰减。</strong>惩罚的梯度在 Adam 里会被 $\sqrt{\hat v}$ 除一遍，各个参数缩小的比例不同，和 SGD 里的效果不一样。想要真正的权重衰减，用 AdamW。</li>
+  <li><strong>改了批量不改学习率。</strong>批量加倍，同样的 epoch 里更新次数减半，学习率不变就可能训练不够。通常把学习率也相应增大，并配合预热，再看效果调整。</li>
+  <li><strong>认为优化器只影响速度。</strong>凸问题里，只要都收敛，结果差不多。非凸问题里，不同的优化器可能落到不同的解，泛化也不同。比较两个模型时，要么固定同一套优化器设置，要么各自都调到最好，否则分不清是模型好还是优化器好。</li>
+  <li><strong>金融数据中使用平方损失的普通 GD。</strong>平方损失的梯度与误差成正比。收益率是厚尾的，偶尔出现一个极端值，梯度就非常大，一步把参数推得很远。可以用梯度裁剪，给梯度的长度设一个上限；或者用 Huber 这类稳健损失，误差大时只按直线增长（D09）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>一个二次函数的条件数 $\kappa=100$，最小值点是 $\bm w^*$。用最优步长的 GD，误差每步乘以 $\frac{\kappa-1}{\kappa+1}$；用最优参数的重球法，误差每步大约乘以 $\frac{\sqrt\kappa-1}{\sqrt\kappa+1}$。要使 $\|\bm w-\bm w^*\|$ 缩小 $10^6$ 倍，各需约多少步？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：每步乘以 $\rho$，要让 $\rho^t=10^{-6}$，取对数得 $t=\ln10^{-6}/\ln\rho$。</p>
+    <p>GD：$\rho=99/101$，$\ln10^{-6}/\ln(99/101)=13.82/0.0200\approx691$ 步。</p>
+    <p>重球：$\rho=9/11$，$\ln10^{-6}/\ln(9/11)=13.82/0.2007\approx69$ 步。</p>
+    <p>两者相差约 10 倍，正是 $\sqrt\kappa=10$。条件数越大，动量省下的步数越多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>对 $f=\frac12\bm w\T A\bm w$，其中 $A$ 对称，特征值 $\lambda_i$ 最小是 $\mu\gt0$、最大是 $L$，$\kappa=L/\mu$。用固定步长 $\eta$ 做梯度下降。推导收敛最快的步长 $\eta^*=2/(L+\mu)$ 及对应的速率。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：每个特征方向每步乘以 $1-\eta\lambda_i$，整体快慢由绝对值最大的那个决定，记作 $\rho(\eta)$。先说明它只可能出现在 $\mu$ 或 $L$ 处，再选 $\eta$ 让它最小。</p>
+    $$
+    \begin{aligned}
+    \rho(\eta) &= \max_i|1-\eta\lambda_i|=\max\big(|1-\eta\mu|,\ |1-\eta L|\big) && |1-\eta\lambda|\text{ 关于 }\lambda\text{ 是 V 形，最大值在端点} \\
+    1-\eta\mu &= \eta L-1\ \Rightarrow\ \eta^*=\frac2{L+\mu} && \text{左边随 }\eta\text{ 减小，右边随 }\eta\text{ 增大，相等时最大值最小} \\
+    \rho(\eta^*) &= 1-\frac{2\mu}{L+\mu}=\frac{L-\mu}{L+\mu}=\frac{\kappa-1}{\kappa+1} && \text{最后一步分子分母同除以 }\mu
+    \end{aligned}
+    $$
+    <p>第 2 行去掉了绝对值：步长合适时，最平的方向还没走到底，$1-\eta\mu$ 为正；最陡的方向已经走过头，$1-\eta L$ 为负，绝对值是 $\eta L-1$。得到的速率满足 $\|\bm w_t\|\le\rho^t\|\bm w_0\|$，也就是误差每步至少缩到 $\frac{\kappa-1}{\kappa+1}$ 倍。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>Adam 的一阶矩是 $\bm m_t=\beta_1\bm m_{t-1}+(1-\beta_1)\bm g_t$，$\bm m_0=\bm0$；二阶矩 $\bm v_t$ 同理，用 $\beta_2$ 平均 $\bm g_t^2$。设梯度平稳，每一步的期望都一样，$\E\bm g_t=\bm g$。证明 $\E\bm m_t=(1-\beta_1^t)\bm g$，并说明不做偏差校正时 Adam 第一步的位移。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把递推一直展开到第 1 步，写成过去梯度的加权和，再对权重求和。第 $s$ 步的梯度到第 $t$ 步时，已经被乘了 $t-s$ 次 $\beta_1$。</p>
+    $$
+    \begin{aligned}
+    \bm m_t &= (1-\beta_1)\textstyle\sum_{s=1}^t\beta_1^{t-s}\bm g_s && \bm m_0=\bm0\text{，把递推逐步展开} \\
+    \E\bm m_t &= (1-\beta_1)\bm g\textstyle\sum_{k=0}^{t-1}\beta_1^k=(1-\beta_1^t)\bm g && \text{等比数列；同理 }\E\bm v_t=(1-\beta_2^t)\E\bm g^2 \\
+    \text{第一步（不校正）：}\ \frac{m_1}{\sqrt{v_1}} &= \frac{(1-\beta_1)g}{\sqrt{1-\beta_2}\,|g|}=\frac{0.1}{\sqrt{0.001}}\operatorname{sign}(g)\approx3.16\operatorname{sign}(g) && \text{校正后为 }\operatorname{sign}(g)\text{，即位移 }\eta
+    \end{aligned}
+    $$
+    <p>所以除以 $1-\beta_1^t$ 正好把偏差补回来。$\operatorname{sign}(g)$ 是梯度的正负号。不校正时，分子缩小到 0.1 倍，分母却缩小到 $\sqrt{0.001}\approx0.032$ 倍，分母缩得更多，第一步就迈出约 $3.16\eta$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 4</div>
+  <p>SGD 第 $t$ 步的学习率是 $\eta_t$，每步用 $B$ 个样本，单个样本梯度的方差是 $\sigma^2$。为什么常数学习率的 SGD 不收敛到最小值？Robbins–Monro 条件 $\sum\eta_t=\infty$、$\sum\eta_t^2\lt\infty$ 各自的作用是什么？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>为什么停不住。</strong>在最小值处，全梯度为 0，但单个样本或小批量的梯度一般不为 0，方差是 $\sigma^2/B$。所以每一步都会被噪声推离最小值，位移约为 $\eta\cdot$ 噪声。推离和拉回打平时，误差 $\propto\eta\sigma^2/B$。学习率不变，误差就停在这里。</p>
+    <p><strong>$\sum\eta_t=\infty$</strong>：步长加起来没有上限，才能从任何起点走到最小值。如果衰减太快，例如 $\eta_t=0.5^t$，所有步长之和只有 1，可能还没走到就停了。</p>
+    <p><strong>$\sum\eta_t^2\lt\infty$</strong>：每一步噪声带来的方差与 $\eta_t^2$ 成正比，这个条件让累积的方差有限，也就要求步长最终足够小。</p>
+    <p>$\eta_t=c/t$ 同时满足两条。$c/\sqrt t$ 不满足第二条，但可以配合迭代平均（Polyak–Ruppert）：不取最后一步的参数，而取整条路径上参数的平均，让噪声互相抵消。对一般的凸问题，这样也能达到最优的速度量级，至多差一个对数因子。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>批量 256、学习率 0.1 时训练良好。线性缩放法则说：批量乘以 $k$，学习率也乘以 $k$。批量改为 2048 时，学习率应设为多少？每个 epoch 的更新次数变为原来的几分之一？</p>
+  <details><summary>查看答案</summary>
+    <p>批量是原来的 $2048/256=8$ 倍，所以学习率是 $0.1\times2048/256=0.8$。一个 epoch 的样本总数不变，更新次数变为 $1/8$。</p>
+    <p>为什么可以这样换：批量 $B$、学习率 $\eta$ 走 $k$ 步，与批量 $kB$、学习率 $k\eta$ 走 1 步，看的是同样多的样本。只要这 $k$ 步里梯度变化不大，两边的位移就差不多。</p>
+    <p>它有两个限制。学习率大时，训练初期不稳定，要配合预热。批量超过某个「临界批量」以后，梯度的噪声已经很小，再加大批量也得不到更多好处，线性缩放就失效了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>指数加权平均 $m_t=\beta m_{t-1}+(1-\beta)g_t$ 的「有效窗口」约为 $1/(1-\beta)$ 步。Adam 默认 $\beta_1=0.9$、$\beta_2=0.999$，一阶矩与二阶矩分别平均了大约多少步？最近 $1/(1-\beta)$ 步的权重之和是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>$\beta_1=0.9$：约 10 步。$\beta_2=0.999$：约 1000 步。</p>
+    <p>往前数第 $k$ 步的权重是 $(1-\beta)\beta^k$，$k$ 从 0 开始。由等比数列求和，最近 $N=1/(1-\beta)$ 步的权重之和 $=1-\beta^N\approx1-e^{-1}\approx0.632$。约等号在 $\beta$ 接近 1 时成立，因为 $\beta^N=(1-\frac1N)^N\approx e^{-1}$。所以「有效窗口」只装了约 63% 的权重，更早的历史还占约 37%。</p>
+    <p>含义：二阶矩反映的是很长一段时间的梯度尺度。梯度的大小突然变化时，它反应很慢，这也是需要预热的原因之一。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>用 Adam 训练一个预测日收益的网络，参数是 $\bm w$，学习率是 $\eta$，L2 惩罚系数为 $\lambda$，直接把 $\lambda\bm w$ 加到梯度上。为什么这样的正则化效果与 SGD 中不同？AdamW 怎么做？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>SGD 里</strong>，惩罚让每步多出 $-\eta\lambda\bm w$，每个参数都按同一比例 $\eta\lambda$ 缩小，这就是权重衰减。</p>
+    <p><strong>Adam 里</strong>，梯度连同 $\lambda\bm w$ 这一项，会逐坐标除以 $\sqrt{\hat v}$。历史梯度大的参数，惩罚也被除小了，衰减得少；历史梯度小的参数衰减得多。于是 L2 惩罚不再是对所有参数等比例的收缩，与 SGD 中的权重衰减不等价。实践中，这样做的泛化常常更差。</p>
+    <p><strong>AdamW</strong> 用不含惩罚的梯度做 Adam 更新，然后单独执行 $\bm w\leftarrow\bm w-\eta\lambda\bm w$，恢复了「每步按同一比例收缩所有权重」的含义。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>两个问题：一个是投资组合优化，参数个数 $p=50$，目标光滑、凸，能精确计算梯度与海森矩阵；另一个是神经网络，参数个数 $p=10^7$。分别该用什么优化方法？为什么？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：看海森矩阵算不算得起，以及梯度能不能算准。</p>
+    <p><strong>$p=50$：牛顿法。</strong>有约束时，用以牛顿步为核心的内点法或序列二次规划（SQP）。海森矩阵只有 $50^2=2500$ 个元素，每步 $O(p^3)\approx10^5$ 次运算，一眨眼就算完。它是二次收敛，接近最小值后几步就到机器精度，也不需要调学习率。</p>
+    <p><strong>$p=10^7$：SGD + 动量或 AdamW，加学习率调度。</strong>海森矩阵有 $10^{14}$ 个元素，存不下也算不起。而且数据量大，只能用小批量梯度，曲率估计的噪声太大，近似的二阶方法也难用上。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§10.7 拟合神经网络：§10.7.1 反向传播、§10.7.2 正则化与随机梯度下降（含早停）、§10.7.3 Dropout。</li>
+  <li><strong>ESL</strong>（2nd ed.）§11.4 拟合神经网络（反向传播、学习率）、§11.5 训练中的问题（初始化、过拟合、输入的尺度）；§4.4.1 逻辑回归的牛顿–拉弗森（IRLS）。</li>
+  <li><strong>Murphy PML</strong>（2022）第 8 章优化：§8.2 一阶方法（步长、收敛速率、动量）、§8.3 二阶方法（牛顿法、BFGS 与 L-BFGS）、§8.4 随机梯度下降（学习率调度、方差缩减、预条件 SGD：AdaGrad、RMSProp、Adam）。</li>
+  <li>补充：Nocedal &amp; Wright (2006) <em>Numerical Optimization</em> 第 2、3、6、7 章；Bottou, Curtis &amp; Nocedal (2018) <em>Optimization Methods for Large-Scale Machine Learning</em>；Kingma &amp; Ba (2015) Adam；Loshchilov &amp; Hutter (2019) AdamW；Goyal et al. (2017) 线性缩放与预热。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const TH = Math.PI / 6, CA = Math.cos(TH), SA = Math.sin(TH);
+  /* 旋转二次函数：f = ½(λ1 u² + λ2 v²) */
+  const quad = (l1, l2) => ({ f: (x, y) => { const u = CA * x + SA * y, v = -SA * x + CA * y; return 0.5 * (l1 * u * u + l2 * v * v); }, g: (x, y) => { const u = CA * x + SA * y, v = -SA * x + CA * y; return [CA * l1 * u - SA * l2 * v, SA * l1 * u + CA * l2 * v]; } });
+  const logGrid = (S, xr, yr, nx = 90, ny = 80, tf = v => v) => { const X = M.linspace(xr[0], xr[1], nx), Y = M.linspace(yr[0], yr[1], ny); return { X, Y, Z: Y.map(y => X.map(x => tf(S.f(x, y)))) }; };
+  const contourTrace = (P, G, extra = {}) => ({ type: 'contour', x: G.X, y: G.Y, z: G.Z, colorscale: [[0, SC.alpha(P.c[0], 0.35)], [1, P.surface]], showscale: false, contours: { coloring: 'heatmap', showlines: true }, line: { color: SC.alpha(P.ink, 0.2), width: 0.6 }, ncontours: 22, hoverinfo: 'skip', ...extra });
+  /* 通用二维优化器 */
+  function optStep(st, S, name, lr) { const x = st.x, t = ++st.t; let g = name === 'nest' ? S.g(x[0] + 0.9 * st.m[0], x[1] + 0.9 * st.m[1]) : S.g(x[0], x[1]); for (let k = 0; k < 2; k++) { if (name === 'gd') x[k] -= lr * g[k]; else if (name === 'mom' || name === 'nest') { st.m[k] = 0.9 * st.m[k] - lr * g[k]; x[k] += st.m[k]; } else if (name === 'adagrad') { st.G[k] += g[k] ** 2; x[k] -= lr * g[k] / (Math.sqrt(st.G[k]) + 1e-8); } else if (name === 'rmsprop') { st.v[k] = 0.9 * st.v[k] + 0.1 * g[k] ** 2; x[k] -= lr * g[k] / (Math.sqrt(st.v[k]) + 1e-8); } else { st.m[k] = 0.9 * st.m[k] + 0.1 * g[k]; st.v[k] = 0.999 * st.v[k] + 0.001 * g[k] ** 2; x[k] -= lr * (st.m[k] / (1 - 0.9 ** t)) / (Math.sqrt(st.v[k] / (1 - 0.999 ** t)) + 1e-8); } } }
+  const newSt = x0 => ({ x: x0.slice(), m: [0, 0], v: [0, 0], G: [0, 0], t: 0 });
+  /* 小型线性代数 */
+  const dot = (a, b) => a.reduce((t, v, i) => t + v * b[i], 0);
+  function solveSPD(A, b) { const n = b.length, L = M.range(0, n).map(() => new Float64Array(n)); for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) { let s = A[i][j]; for (let k = 0; k < j; k++) s -= L[i][k] * L[j][k]; L[i][j] = i === j ? Math.sqrt(Math.max(s, 1e-300)) : s / L[j][j]; } const z = new Float64Array(n); for (let i = 0; i < n; i++) { let s = b[i]; for (let k = 0; k < i; k++) s -= L[i][k] * z[k]; z[i] = s / L[i][i]; } const x = new Float64Array(n); for (let i = n - 1; i >= 0; i--) { let s = z[i]; for (let k = i + 1; k < n; k++) s -= L[k][i] * x[k]; x[i] = s / L[i][i]; } return Array.from(x); }
+  const spec2 = (a, b, c, d) => { const tr = a + d, det = a * d - b * c, disc = tr * tr / 4 - det; return disc >= 0 ? Math.max(Math.abs(tr / 2 + Math.sqrt(disc)), Math.abs(tr / 2 - Math.sqrt(disc))) : Math.sqrt(det); };
+
+  /* ====================== 图 1：GD 与条件数 ====================== */
+  (function () {
+    const s = { kappa: 20, frac: 0.6 }, N = 60;
+    const ro = SC.readout('ro-gd');
+    let seeder;
+    const gen = R => { const a = 2 * Math.PI * R.random(); s.x0 = [2.6 * Math.cos(a), 2.6 * Math.sin(a)]; };
+    SC.slider('ctl-gd', { label: '条件数 $\\kappa$', min: 1, max: 100, step: 1, value: s.kappa, fmt: v => v.toFixed(0), onInput: v => { s.kappa = v; up(); } });
+    SC.slider('ctl-gd', { label: '步长 $\\eta$ / $(2/L)$', min: 0.05, max: 1.1, step: 0.01, value: s.frac, onInput: v => { s.frac = v; up(); } });
+    seeder = SC.seedControl('ctl-gd', { seed: 111, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    s.r = run();
+    function run() { const S = quad(1, s.kappa), eta = s.frac * 2 / s.kappa, path = [s.x0.slice()], fs = [S.f(...s.x0)]; let x = s.x0.slice(); for (let t = 0; t < N; t++) { const g = S.g(x[0], x[1]); x = [x[0] - eta * g[0], x[1] - eta * g[1]]; path.push(x); fs.push(S.f(...x)); if (!isFinite(fs[fs.length - 1]) || fs[fs.length - 1] > 1e8) break; } return { S, eta, path, fs }; }
+    function up() { s.r = run(); chP.update(); chF.update(); }
+    const chP = SC.chart('ch-gd-p', P => { const G = logGrid(s.r.S, [-3, 3], [-3, 3], 80, 80, v => Math.log10(v + 1e-2)), pa = s.r.path.filter(p => Math.abs(p[0]) < 50 && Math.abs(p[1]) < 50); return { data: [contourTrace(P, G), { x: pa.map(p => p[0]), y: pa.map(p => p[1]), mode: 'lines+markers', line: { color: P.c[1], width: 2 }, marker: { size: 5, color: P.c[1] }, name: 'GD 路径', hoverinfo: 'skip' }, { x: [0], y: [0], mode: 'markers', marker: { symbol: 'x', size: 12, color: P.ink }, name: '最小值', hoverinfo: 'skip' }], layout: { showlegend: false, xaxis: { title: { text: 'w₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'w₂' }, range: [-3, 3], scaleanchor: 'x' } } }; });
+    const chF = SC.chart('ch-gd-f', P => { const fs = s.r.fs, k = s.kappa, eta = s.r.eta, th = Math.max(Math.abs(1 - eta), Math.abs(1 - eta * k)), m = Math.min(40, fs.length - 1), obs = Math.sqrt((fs[m] / fs[Math.floor(m / 2)]) ** (1 / (m - Math.floor(m / 2)))), opt = (k - 1) / (k + 1), steps = th < 1 ? Math.log(1e-6) / Math.log(th) : Infinity;
+      ro.set(`$\\eta=${F(eta, 4)}$（$\\eta^*=2/(L+\\mu)=${F(2 / (k + 1), 4)}$，即滑块 ${(k / (k + 1)).toFixed(2)}） &nbsp;·&nbsp; 理论速率 $\\max|1-\\eta\\lambda_i|=${F(th, 4)}$，实测 $${F(obs, 4)}$ &nbsp;·&nbsp; 最优速率 $(\\kappa-1)/(\\kappa+1)=${F(opt, 4)}$ &nbsp;·&nbsp; ${th >= 1 ? '<b>发散</b>' : `误差缩小 $10^6$ 倍约需 ${Math.ceil(steps)} 步`}`);
+      return { data: [{ x: M.range(0, fs.length), y: fs.map(v => Math.max(v, 1e-30)), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 4 }, name: 'f', hovertemplate: '第 %{x} 步<br>f=%{y:.3e}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '迭代次数' }, range: [0, N] }, yaxis: { title: { text: 'f(w)（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+    up();
+  })();
+
+  /* ====================== 图 2：动量 ====================== */
+  (function () {
+    const s = { beta: 0.5, frac: 1 }, K = 50, N = 120, S = quad(1, K), bStar = ((Math.sqrt(K) - 1) / (Math.sqrt(K) + 1)) ** 2, eStar = 4 / (1 + Math.sqrt(K)) ** 2;
+    const ro = SC.readout('ro-mom');
+    let seeder;
+    const gen = R => { const a = 2 * Math.PI * R.random(); s.x0 = [2.6 * Math.cos(a), 2.6 * Math.sin(a)]; };
+    const etaOpt = b => (b >= bStar ? eStar : 2 * (1 + b) / (K + 1));
+    const hb = (eta, beta) => { let x = s.x0.slice(), xp = x.slice(); const path = [x.slice()], fs = [S.f(...x)]; for (let t = 0; t < N; t++) { const g = S.g(x[0], x[1]), xn = [x[0] - eta * g[0] + beta * (x[0] - xp[0]), x[1] - eta * g[1] + beta * (x[1] - xp[1])]; xp = x; x = xn; path.push(x.slice()); fs.push(S.f(...x)); } return { path, fs }; };
+    SC.slider('ctl-mom', { label: '动量 $\\beta$', min: 0, max: 0.99, step: 0.01, value: s.beta, onInput: v => { s.beta = v; up(); } });
+    SC.slider('ctl-mom', { label: '步长 / $\\eta_{\\text{opt}}(\\beta)$', min: 0.1, max: 1.5, step: 0.05, value: s.frac, onInput: v => { s.frac = v; up(); } });
+    seeder = SC.seedControl('ctl-mom', { seed: 112, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    s.cur = hb(s.frac * etaOpt(s.beta), s.beta); s.gd = hb(2 / (K + 1), 0); s.opt = hb(eStar, bStar);
+    function up() { s.cur = hb(s.frac * etaOpt(s.beta), s.beta); s.gd = hb(2 / (K + 1), 0); s.opt = hb(eStar, bStar); chP.update(); chF.update(); }
+    const chP = SC.chart('ch-mom-p', P => { const G = logGrid(S, [-3, 3], [-3, 3], 80, 80, v => Math.log10(v + 1e-2)), tr = (r, c, n) => { const pa = r.path.slice(0, 60).filter(p => Math.abs(p[0]) < 4 && Math.abs(p[1]) < 4); return { x: pa.map(p => p[0]), y: pa.map(p => p[1]), mode: 'lines', line: { color: c, width: 2 }, name: n, hoverinfo: 'skip' }; }; return { data: [contourTrace(P, G), tr(s.gd, P.c[0], 'GD（η = 2/(L+μ)）'), tr(s.opt, P.c[2], '重球（最优）'), tr(s.cur, P.c[1], '重球（当前）')], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'w₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'w₂' }, range: [-3, 3], scaleanchor: 'x' } } }; });
+    const chF = SC.chart('ch-mom-f', P => { const eta = s.frac * etaOpt(s.beta), rho = Math.max(spec2(1 + s.beta - eta, -s.beta, 1, 0), spec2(1 + s.beta - eta * K, -s.beta, 1, 0)), f = s.cur.fs, obs = Math.sqrt((f[N] / f[N / 2]) ** (2 / N)), stp = r => { const i = r.fs.findIndex(v => v < 1e-6 * r.fs[0]); return i < 0 ? `>${N}` : i; };
+      ro.set(`当前 $\\eta=${F(eta, 4)}$，$\\beta=${F(s.beta, 2)}$：迭代矩阵谱半径 $\\max_\\lambda\\rho(T_\\lambda)=${F(rho, 4)}$，实测 $${F(obs, 4)}$ &nbsp;·&nbsp; 理论最优 $\\beta^*=${F(bStar, 3)}$，速率 $${F((Math.sqrt(K) - 1) / (Math.sqrt(K) + 1), 4)}$ &nbsp;·&nbsp; $f$ 下降 $10^6$ 倍所需步数：GD ${stp(s.gd)}，最优重球 ${stp(s.opt)}，当前 ${stp(s.cur)}`);
+      const tr = (r, c, n) => ({ x: M.range(0, N + 1), y: r.fs.map(v => Math.max(v, 1e-30)), mode: 'lines', line: { color: c, width: 2.5 }, name: n, hoverinfo: 'skip' }); return { data: [tr(s.gd, P.c[0], 'GD'), tr(s.opt, P.c[2], '重球（最优）'), tr(s.cur, P.c[1], '重球（当前）')], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '迭代次数' } }, yaxis: { title: { text: 'f(w)（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+    up();
+  })();
+
+  /* ====================== 图 3：SGD 与调度 ====================== */
+  (function () {
+    const s = { B: 4, eta: 0.1, sched: 'const' }, n = 500, EP = 20, SCH = { const: '常数', inv: '1/t', step: '阶梯（×0.1 于第 7、14 epoch）', cos: '余弦' };
+    const ro = SC.readout('ro-sgd');
+    let seeder;
+    const gen = R => { s.R = R; s.X = M.range(0, n).map(() => { const a = R.normal(), b = 0.8 * a + 0.6 * R.normal(); return [a, b]; }); s.y = s.X.map(x => 1.5 * x[0] - 0.8 * x[1] + 0.5 * R.normal()); const A = [[0, 0], [0, 0]], c = [0, 0]; s.X.forEach((x, i) => { for (let a = 0; a < 2; a++) { c[a] += x[a] * s.y[i] / n; for (let b = 0; b < 2; b++) A[a][b] += x[a] * x[b] / n; } }); s.A = A; s.c = c; s.wst = solveSPD(A, c); s.yy = s.y.reduce((t, v) => t + v * v, 0) / n; s.perm = M.range(0, EP).map(() => { const p = M.range(0, n); for (let i = n - 1; i > 0; i--) { const k = Math.floor(R.random() * (i + 1)); [p[i], p[k]] = [p[k], p[i]]; } return p; }); comp(); };
+    const fFull = w => 0.5 * (dot(w, [dot(s.A[0], w), dot(s.A[1], w)]) - 2 * dot(s.c, w) + s.yy);
+    const comp = () => { s.fst = fFull(s.wst); const nb = Math.floor(n / s.B), T = EP * nb; s.res = {}; Object.keys(SCH).forEach(sc => { let w = [-1, 2]; const path = [w.slice()], gap = [fFull(w) - s.fst]; let t = 0; for (let ep = 0; ep < EP; ep++) { const p = s.perm[ep]; for (let b = 0; b < nb; b++) { const eta = sc === 'const' ? s.eta : sc === 'inv' ? s.eta / (1 + t / nb) : sc === 'step' ? s.eta * 0.1 ** Math.floor(ep / 7) : 0.5 * s.eta * (1 + Math.cos(Math.PI * t / T)); let g0 = 0, g1 = 0; for (let k = b * s.B; k < (b + 1) * s.B; k++) { const x = s.X[p[k]], r = dot(x, w) - s.y[p[k]]; g0 += r * x[0]; g1 += r * x[1]; } w = [w[0] - eta * g0 / s.B, w[1] - eta * g1 / s.B]; t++; if (sc === s.sched && (ep >= EP - 3 || t % Math.max(1, Math.floor(nb / 20)) === 0)) path.push(w.slice()); } gap.push(Math.max(fFull(w) - s.fst, 1e-16)); } s.res[sc] = { path, gap }; }); let w = [-1, 2]; const gd = [fFull(w) - s.fst]; for (let ep = 0; ep < EP; ep++) { const g = [dot(s.A[0], w) - s.c[0], dot(s.A[1], w) - s.c[1]]; w = [w[0] - s.eta * g[0], w[1] - s.eta * g[1]]; gd.push(Math.max(fFull(w) - s.fst, 1e-16)); } s.gd = gd; };
+    SC.slider('ctl-sgd', { label: '批量 $B$', min: 0, max: 7, step: 1, value: 2, fmt: v => String(2 ** v), onInput: v => { s.B = 2 ** v; comp(); up(); } });
+    SC.slider('ctl-sgd', { label: '$\\eta_0$', min: 0.01, max: 0.5, step: 0.01, value: s.eta, onInput: v => { s.eta = v; comp(); up(); } });
+    SC.segmented('ctl-sgd', { label: '左图调度', options: Object.entries(SCH).map(([value, label]) => ({ value, label: label.split('（')[0] })), value: s.sched, onChange: v => { s.sched = v; comp(); up(); } });
+    seeder = SC.seedControl('ctl-sgd', { seed: 113, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chP.update(); chF.update(); }
+    const chP = SC.chart('ch-sgd-p', P => { const X = M.linspace(-1.5, 2.5, 70), Y = M.linspace(-2, 2.5, 70), pa = s.res[s.sched].path; return { data: [{ type: 'contour', x: X, y: Y, z: Y.map(b => X.map(a => Math.log10(fFull([a, b]) - s.fst + 1e-4))), colorscale: [[0, SC.alpha(P.c[0], 0.35)], [1, P.surface]], showscale: false, contours: { coloring: 'heatmap', showlines: true }, line: { color: SC.alpha(P.ink, 0.2), width: 0.6 }, ncontours: 18, hoverinfo: 'skip' }, { x: pa.map(p => p[0]), y: pa.map(p => p[1]), mode: 'lines+markers', line: { color: P.c[1], width: 1 }, marker: { size: 3, color: P.c[1] }, name: 'SGD 路径', hoverinfo: 'skip' }, { x: [s.wst[0]], y: [s.wst[1]], mode: 'markers', marker: { symbol: 'x', size: 13, color: P.ink }, name: '最小值', hoverinfo: 'skip' }], layout: { showlegend: false, xaxis: { title: { text: 'w₁' }, range: [-1.5, 2.5], constrain: 'domain' }, yaxis: { title: { text: 'w₂' }, range: [-2, 2.5], scaleanchor: 'x' } } }; });
+    const chF = SC.chart('ch-sgd-f', P => { const ex = v => v.toExponential(1).replace(/e([+-]\d+)/, (m, e) => `\\times10^{${+e}}`); ro.set(`批量 ${s.B}（每 epoch ${Math.floor(n / s.B)} 次更新），$\\eta_0=${F(s.eta, 2)}$ &nbsp;·&nbsp; 20 个 epoch 后 $f-f^*$：` + Object.entries(SCH).map(([k, l]) => `${l.split('（')[0]} $${ex(s.res[k].gap[EP])}$`).join('，') + `，全批量 GD $${ex(s.gd[EP])}$`); const cols = { const: P.c[1], inv: P.c[4], step: P.c[6], cos: P.c[2] }; return { data: [...Object.entries(SCH).map(([k, l]) => ({ x: M.range(0, EP + 1), y: s.res[k].gap, mode: 'lines+markers', line: { color: cols[k], width: k === s.sched ? 3.5 : 2 }, marker: { size: 5 }, name: 'SGD ' + l.split('（')[0], hovertemplate: 'epoch %{x}<br>%{y:.2e}<extra>' + l + '</extra>' })), { x: M.range(0, EP + 1), y: s.gd, mode: 'lines', line: { color: P.c[0], width: 2, dash: 'dash' }, name: '全批量 GD', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: 'epoch（遍历数据的次数）' } }, yaxis: { title: { text: 'f − f*（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 4：优化器比赛 ====================== */
+  (function () {
+    const SURF = {
+      quad: { name: '病态二次（κ = 50）', ...quad(1, 50), xr: [-3, 3], yr: [-3, 3], x0: [-2.5, 2], fmin: 0, lr: { gd: 0.035, mom: 0.005, nest: 0.005, adagrad: 0.8, rmsprop: 0.05, adam: 0.1 }, tf: v => Math.log10(v + 1e-3) },
+      rosen: { name: 'Rosenbrock', f: (x, y) => (1 - x) ** 2 + 100 * (y - x * x) ** 2, g: (x, y) => [-2 * (1 - x) - 400 * x * (y - x * x), 200 * (y - x * x)], xr: [-2, 2], yr: [-1, 3], x0: [-1.5, 2], fmin: 0, lr: { gd: 0.0015, mom: 0.0003, nest: 0.0003, adagrad: 0.8, rmsprop: 0.005, adam: 0.05 }, tf: v => Math.log10(v + 1e-2) },
+      saddle: { name: '鞍点', f: (x, y) => x * x - y * y + y ** 4 / 4, g: (x, y) => [2 * x, -2 * y + y ** 3], xr: [-2, 2], yr: [-2.2, 2.2], x0: [1.8, 1e-4], fmin: -1, lr: { gd: 0.02, mom: 0.005, nest: 0.005, adagrad: 0.3, rmsprop: 0.02, adam: 0.05 }, tf: v => v },
+      himmel: { name: 'Himmelblau（4 个极小值）', f: (x, y) => (x * x + y - 11) ** 2 + (x + y * y - 7) ** 2, g: (x, y) => [4 * x * (x * x + y - 11) + 2 * (x + y * y - 7), 2 * (x * x + y - 11) + 4 * y * (x + y * y - 7)], xr: [-5, 5], yr: [-5, 5], x0: [-0.3, -0.9], fmin: 0, lr: { gd: 0.01, mom: 0.002, nest: 0.002, adagrad: 0.5, rmsprop: 0.05, adam: 0.1 }, tf: v => Math.log10(v + 0.1) },
+    };
+    const OPT = { gd: 'GD', mom: '动量', nest: 'Nesterov', adagrad: 'AdaGrad', rmsprop: 'RMSProp', adam: 'Adam' }, NMAX = 1500;
+    const s = { surf: 'rosen', on: { gd: true, mom: true, nest: false, adagrad: false, rmsprop: true, adam: true }, mult: 0 };
+    const ro = SC.readout('ro-race');
+    let seeder;
+    const reset = () => { const S = SURF[s.surf]; s.x0 = s.x0c || S.x0.slice(); s.st = {}; s.path = {}; s.fs = {}; Object.keys(OPT).forEach(o => { s.st[o] = newSt(s.x0); s.path[o] = [s.x0.slice()]; s.fs[o] = [S.f(...s.x0) - S.fmin]; }); s.t = 0; s.G = logGrid(S, S.xr, S.yr, 90, 80, S.tf); };
+    const advance = k => { const S = SURF[s.surf]; for (let i = 0; i < k && s.t < NMAX; i++) { s.t++; Object.keys(OPT).forEach(o => { const st = s.st[o]; if (!isFinite(st.x[0]) || Math.abs(st.x[0]) > 1e6) return; optStep(st, S, o, S.lr[o] * 2 ** s.mult); s.path[o].push(st.x.slice()); s.fs[o].push(S.f(...st.x) - S.fmin); }); } };
+    SC.segmented('ctl-race', { label: '曲面', options: Object.entries(SURF).map(([value, v]) => ({ value, label: v.name.split('（')[0] })), value: s.surf, onChange: v => { s.surf = v; s.x0c = null; reset(); up(); } });
+    Object.entries(OPT).forEach(([k, l]) => SC.checkbox('ctl-race', { label: l, value: s.on[k], onChange: v => { s.on[k] = v; up(); } }));
+    SC.slider('ctl-race', { label: '学习率乘数', min: -3, max: 3, step: 0.5, value: 0, fmt: v => '×' + (2 ** v).toFixed(v < 0 ? 3 : 1), onInput: v => { s.mult = v; reset(); up(); } });
+    SC.animator('ctl-race', { interval: 40, step: () => { advance(10); up(); return s.t < NMAX; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-race', { seed: 114, fixed: true, onResample: R => { const S = SURF[s.surf]; s.x0c = [S.xr[0] + (S.xr[1] - S.xr[0]) * (0.1 + 0.8 * R.random()), S.yr[0] + (S.yr[1] - S.yr[0]) * (0.1 + 0.8 * R.random())]; reset(); up(); } });
+    reset();
+    const cols = P => ({ gd: P.c[0], mom: P.c[1], nest: P.c[6], adagrad: P.c[3], rmsprop: P.c[4], adam: P.c[2] });
+    function up() { chP.update(); chF.update(); }
+    const chP = SC.chart('ch-race-p', P => { const S = SURF[s.surf], C = cols(P); return { data: [contourTrace(P, s.G), ...Object.keys(OPT).filter(o => s.on[o]).flatMap(o => { const pa = s.path[o].filter(p => isFinite(p[0]) && Math.abs(p[0]) < 100 && Math.abs(p[1]) < 100), last = pa[pa.length - 1]; return [{ x: pa.map(p => p[0]), y: pa.map(p => p[1]), mode: 'lines', line: { color: C[o], width: 2.2 }, name: OPT[o], hoverinfo: 'skip' }, { x: [last[0]], y: [last[1]], mode: 'markers', marker: { color: C[o], size: 10, line: { color: P.surface, width: 1.5 } }, showlegend: false, hoverinfo: 'skip' }]; }), { x: [s.x0[0]], y: [s.x0[1]], mode: 'markers', marker: { symbol: 'star', size: 13, color: P.ink }, name: '起点', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x（点击更换起点）' }, range: S.xr, constrain: 'domain' }, yaxis: { title: { text: 'y' }, range: S.yr, scaleanchor: 'x' }, hovermode: 'closest' } }; });
+    chP.el.on('plotly_click', ev => { const p = ev.points && ev.points[0]; if (!p) return; s.x0c = [p.x, p.y]; reset(); up(); });
+    const chF = SC.chart('ch-race-f', P => { const S = SURF[s.surf], C = cols(P); ro.set(`${S.name}，第 ${s.t} / ${NMAX} 步 &nbsp;·&nbsp; ` + Object.keys(OPT).filter(o => s.on[o]).map(o => { const st = s.st[o]; return `${OPT[o]}（$\\eta=${F(S.lr[o] * 2 ** s.mult, 4)}$）$f-f_{\\min}=${isFinite(st.x[0]) ? F(Math.max(s.fs[o][s.fs[o].length - 1], 0), 2) : '\\text{发散}'}$，位置 $(${F(st.x[0], 2)},${F(st.x[1], 2)})$`; }).join('；')); return { data: Object.keys(OPT).filter(o => s.on[o]).map(o => ({ x: M.range(0, s.fs[o].length), y: s.fs[o].map(v => Math.max(Math.abs(v), 1e-16)), mode: 'lines', line: { color: C[o], width: 2.2 }, name: OPT[o], hovertemplate: '第 %{x} 步<br>%{y:.2e}<extra>' + OPT[o] + '</extra>' })), layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '迭代次数' }, range: [0, NMAX] }, yaxis: { title: { text: s.surf === 'saddle' ? '|f − f_min|（对数；鞍点处为 1）' : 'f − f_min（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 5：Adam 内部 ====================== */
+  (function () {
+    const s = { b2: 0.999, eta: 0.01 }, N = 1000, L = [100, 0.01];
+    const ro = SC.readout('ro-adam');
+    let seeder;
+    const runAdam = (bc, eta, b2) => { let w = s.w0.slice(), m = [0, 0], v = [0, 0]; const st = [[], []], ws = [[Math.abs(w[0])], [Math.abs(w[1])]]; for (let t = 1; t <= N; t++) for (let k = 0; k < 2; k++) { const g = L[k] * w[k]; m[k] = 0.9 * m[k] + 0.1 * g; v[k] = b2 * v[k] + (1 - b2) * g * g; const mh = bc ? m[k] / (1 - 0.9 ** t) : m[k], vh = bc ? v[k] / (1 - b2 ** t) : v[k], d = eta * mh / (Math.sqrt(vh) + 1e-8); w[k] -= d; st[k].push(Math.abs(d)); ws[k].push(Math.abs(w[k])); } return { st, ws }; };
+    const runGD = () => { let w = s.w0.slice(); const st = [[], []], ws = [[Math.abs(w[0])], [Math.abs(w[1])]]; for (let t = 1; t <= N; t++) for (let k = 0; k < 2; k++) { const d = 0.01 * L[k] * w[k]; w[k] -= d; st[k].push(Math.abs(d)); ws[k].push(Math.abs(w[k])); } return { st, ws }; };
+    SC.slider('ctl-adam', { label: '学习率 $\\eta$', min: -3, max: -1, step: 0.1, value: Math.log10(s.eta), fmt: v => (10 ** v).toPrecision(2), onInput: v => { s.eta = 10 ** v; up(); } });
+    SC.segmented('ctl-adam', { label: '$\\beta_2$', options: [{ value: '0.9', label: '0.9' }, { value: '0.99', label: '0.99' }, { value: '0.999', label: '0.999' }], value: '0.999', onChange: v => { s.b2 = +v; up(); } });
+    seeder = SC.seedControl('ctl-adam', { seed: 115, fixed: true, onResample: R => { s.w0 = [0.5 + 1.5 * R.random(), 0.5 + 1.5 * R.random()]; up(); } });
+    s.w0 = [1, 1];
+    s.a = runAdam(true, s.eta, s.b2); s.n = runAdam(false, s.eta, s.b2); s.g = runGD();
+    function up() { s.a = runAdam(true, s.eta, s.b2); s.n = runAdam(false, s.eta, s.b2); s.g = runGD(); chS.update(); chW.update(); }
+    const x = M.range(1, N + 1);
+    const tr = (P, arr, k, dash, name) => ({ x: k === null ? M.range(0, N + 1) : x, y: arr.map(v => Math.max(v, 1e-12)), mode: 'lines', line: { color: P.c[name.includes('w₁') ? 0 : 1], width: 2, dash }, name, hoverinfo: 'skip' });
+    const chS = SC.chart('ch-adam-s', P => { ro.set(`第 1 步位移：Adam $(${F(s.a.st[0][0], 4)},\\ ${F(s.a.st[1][0], 4)})$（$=\\eta$），未校正 $(${F(s.n.st[0][0], 4)},\\ ${F(s.n.st[1][0], 4)})$（$=${F(s.n.st[0][0] / s.eta, 3)}\\eta$），GD $(${F(s.g.st[0][0], 3)},\\ ${F(s.g.st[1][0], 6)})$ &nbsp;·&nbsp; 1000 步后 $|w_2|$：Adam $${F(s.a.ws[1][N], 3)}$，GD $${F(s.g.ws[1][N], 3)}$`); return { data: [tr(P, s.a.st[0], 0, 'solid', 'Adam w₁'), tr(P, s.a.st[1], 1, 'solid', 'Adam w₂'), tr(P, s.n.st[0], 0, 'dash', '未校正 w₁'), tr(P, s.n.st[1], 1, 'dash', '未校正 w₂'), tr(P, s.g.st[0], 0, 'dot', 'GD w₁'), tr(P, s.g.st[1], 1, 'dot', 'GD w₂')], layout: { legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: '迭代次数（对数）' }, type: 'log' }, yaxis: { title: { text: '每步位移 |Δw_j|（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+    const chW = SC.chart('ch-adam-w', P => ({ data: [tr(P, s.a.ws[0], null, 'solid', 'Adam w₁'), tr(P, s.a.ws[1], null, 'solid', 'Adam w₂'), tr(P, s.n.ws[0], null, 'dash', '未校正 w₁'), tr(P, s.n.ws[1], null, 'dash', '未校正 w₂'), tr(P, s.g.ws[0], null, 'dot', 'GD w₁'), tr(P, s.g.ws[1], null, 'dot', 'GD w₂')], layout: { legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: '迭代次数' } }, yaxis: { title: { text: '|w_j|（对数）' }, type: 'log', exponentformat: 'power' } } }));
+    up();
+  })();
+
+  /* ====================== 图 6：鞍点 ====================== */
+  (function () {
+    const s = { y0: -8, noise: 0 }, N = 600, eta = 0.05, S = { f: (x, y) => x * x - y * y + y ** 4 / 4, g: (x, y) => [2 * x, -2 * y + y ** 3] };
+    const ro = SC.readout('ro-saddle');
+    let seeder;
+    const gen = R => { s.R = R; s.z = M.range(0, N).map(() => [R.normal(), R.normal()]); };
+    const run = name => { const st = newSt([1, 10 ** s.y0]), ys = [Math.abs(st.x[1])], path = [st.x.slice()]; let esc = null; for (let t = 0; t < N; t++) { const g0 = S.g; const Sn = { g: (x, y) => { const g = g0(x, y); return name === 'adam' ? g : [g[0] + s.noise * s.z[t][0], g[1] + s.noise * s.z[t][1]]; } }; optStep(st, Sn, name, name === 'adam' ? 0.05 : eta); ys.push(Math.abs(st.x[1])); path.push(st.x.slice()); if (esc === null && Math.abs(st.x[1]) > 1) esc = t + 1; } return { ys, esc, path }; };
+    SC.slider('ctl-saddle', { label: '初始偏离 $\\log_{10}y_0$', min: -12, max: -1, step: 0.5, value: s.y0, onInput: v => { s.y0 = v; up(); } });
+    SC.slider('ctl-saddle', { label: '梯度噪声 $\\sigma$（GD、动量）', min: 0, max: 0.01, step: 0.0005, value: s.noise, fmt: v => v.toFixed(4), onInput: v => { s.noise = v; up(); } });
+    seeder = SC.seedControl('ctl-saddle', { seed: 116, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { ch3.update(); ch.update(); }
+    const ch3 = SC.chart('ch-saddle-3d', P => {
+      const gx = M.linspace(-1.2, 1.2, 41), gy = M.linspace(-2.1, 2.1, 61), z = gy.map(y => gx.map(x => S.f(x, y)));
+      const ax = (t, r) => ({ title: { text: t }, range: r, color: P.ink2, gridcolor: P.grid, zerolinecolor: P.axis, backgroundcolor: P.surface, showbackground: true });
+      const NM = { gd: 'GD', mom: '动量', adam: 'Adam' }, col = { gd: P.c[0], mom: P.c[1], adam: P.c[2] };
+      const paths = Object.keys(NM).map(k => { const pth = run(k).path.filter(v => Math.abs(v[0]) <= 1.25 && Math.abs(v[1]) <= 2.15); return { type: 'scatter3d', mode: 'lines', x: pth.map(v => v[0]), y: pth.map(v => v[1]), z: pth.map(v => S.f(v[0], v[1]) + 0.04), line: { color: col[k], width: 6 }, name: NM[k], hovertemplate: NM[k] + '<br>x=%{x:.3f}, y=%{y:.2e}<extra></extra>' }; });
+      const pts = { type: 'scatter3d', mode: 'markers+text', x: [0, 0, 0], y: [0, Math.SQRT2, -Math.SQRT2], z: [0.06, -0.94, -0.94], text: ['鞍点', '极小', '极小'], textposition: 'top center', textfont: { color: P.ink, size: 11 }, marker: { size: 4, color: P.ink }, showlegend: false, hoverinfo: 'skip' };
+      return { data: [{ type: 'surface', x: gx, y: gy, z, colorscale: [[0, SC.alpha(P.c[6], 0.9)], [0.5, SC.alpha(P.ink2, 0.25)], [1, SC.alpha(P.c[3], 0.9)]], opacity: 0.75, showscale: false, hoverinfo: 'skip', contours: { z: { show: true, usecolormap: false, color: P.grid, width: 1, start: -1, end: 2, size: 0.25 } } }, ...paths, pts],
+        layout: { uirevision: 'saddle', margin: { l: 0, r: 0, t: 10, b: 0 }, legend: { orientation: 'h', y: 1.04 }, scene: { aspectmode: 'manual', aspectratio: { x: 1, y: 1.4, z: 0.7 }, xaxis: ax('x', [-1.2, 1.2]), yaxis: ax('y', [-2.1, 2.1]), zaxis: ax('f', [-1.1, 2]), camera: { eye: { x: 1.7, y: 1.1, z: 0.9 } } } } };
+    });
+    const ch = SC.chart('ch-saddle', P => { const r = { gd: run('gd'), mom: run('mom'), adam: run('adam') }, th = Math.log(1 / 10 ** s.y0) / Math.log(1 + 2 * eta), NM = { gd: 'GD（η = 0.05）', mom: '动量（η = 0.05, β = 0.9）', adam: 'Adam（η = 0.05）' };
+      ro.set(Object.keys(NM).map(k => `${NM[k]}：${r[k].esc ? `第 ${r[k].esc} 步离开` : `${N} 步内未离开`}`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 无噪声 GD 的估计 $\\log(1/y_0)/\\log(1+2\\eta)\\approx${F(th, 0)}$ 步`);
+      return { data: Object.keys(NM).map((k, i) => ({ x: M.range(0, N + 1), y: r[k].ys.map(v => Math.max(v, 1e-16)), mode: 'lines', line: { color: [P.c[0], P.c[1], P.c[2]][i], width: 2.5 }, name: NM[k], hovertemplate: '第 %{x} 步<br>|y|=%{y:.2e}<extra></extra>' })).concat([{ x: [0, N], y: [1, 1], mode: 'lines', line: { color: P.ink2, dash: 'dot', width: 1.5 }, name: '|y| = 1（离开）', hoverinfo: 'skip' }]), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '迭代次数' } }, yaxis: { title: { text: '|y_t|（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 7：一阶 vs 二阶 ====================== */
+  function makeLogit(R, n, p, span) { const sc = M.range(0, p).map(j => 10 ** (span * j / (p - 1))), Z = M.range(0, n).map(() => { const f = R.normal(); return M.range(0, p).map(() => 0.5 * f + R.normal()); }), wt = M.range(0, p).map(() => R.normal()), X = Z.map(z => z.map((v, j) => v * sc[j])), y = Z.map(z => (R.random() < 1 / (1 + Math.exp(-dot(z, wt))) ? 1 : 0)); return { X, y, n, p }; }
+  function logitFns(D, lam) { const { X, y, n, p } = D; const f = w => { let s = 0; X.forEach((x, i) => { const z = dot(x, w); s += Math.max(z, 0) + Math.log1p(Math.exp(-Math.abs(z))) - y[i] * z; }); return s / n + 0.5 * lam * dot(w, w); }; const g = w => { const G = w.map(v => lam * v); X.forEach((x, i) => { const r = (1 / (1 + Math.exp(-dot(x, w))) - y[i]) / n; for (let j = 0; j < p; j++) G[j] += r * x[j]; }); return G; }; const H = w => { const Hm = M.range(0, p).map(j => M.range(0, p).map(k => (j === k ? lam : 0))); X.forEach(x => { const q = 1 / (1 + Math.exp(-dot(x, w))), c = q * (1 - q) / n; for (let j = 0; j < p; j++) for (let k = 0; k < p; k++) Hm[j][k] += c * x[j] * x[k]; }); return Hm; }; return { f, g, H }; }
+  function lbfgs(fn, w0, iters, m = 10) { let w = w0.slice(), g = fn.g(w), f = fn.f(w); const S = [], Y = [], out = [f]; for (let it = 0; it < iters; it++) { let q = g.slice(); const al = []; for (let i = S.length - 1; i >= 0; i--) { const r = 1 / dot(Y[i], S[i]), a = r * dot(S[i], q); al[i] = a; q = q.map((v, j) => v - a * Y[i][j]); } const gam = S.length ? dot(S[S.length - 1], Y[Y.length - 1]) / dot(Y[Y.length - 1], Y[Y.length - 1]) : 1 / Math.sqrt(dot(g, g) + 1e-300); let d = q.map(v => v * gam); for (let i = 0; i < S.length; i++) { const r = 1 / dot(Y[i], S[i]), b = r * dot(Y[i], d); d = d.map((v, j) => v + S[i][j] * (al[i] - b)); } d = d.map(v => -v); let t = 1; const gd = dot(g, d); let wn, fnv; for (let k = 0; k < 50; k++) { wn = w.map((v, j) => v + t * d[j]); fnv = fn.f(wn); if (fnv <= f + 1e-4 * t * gd) break; t *= 0.5; } const gn = fn.g(wn), sv = wn.map((v, j) => v - w[j]), yv = gn.map((v, j) => v - g[j]); if (dot(sv, yv) > 1e-12) { S.push(sv); Y.push(yv); if (S.length > m) { S.shift(); Y.shift(); } } w = wn; g = gn; f = fnv; out.push(f); } return { w, out }; }
+  function newton(fn, w0, iters) { let w = w0.slice(); const out = [fn.f(w)]; for (let it = 0; it < iters; it++) { const g = fn.g(w), d = solveSPD(fn.H(w), g).map(v => -v), f0 = fn.f(w); let t = 1; while (fn.f(w.map((v, j) => v + t * d[j])) > f0 + 1e-4 * t * dot(g, d) && t > 1e-8) t *= 0.5; w = w.map((v, j) => v + t * d[j]); out.push(fn.f(w)); } return { w, out }; }
+  function powerMax(A) { let v = A.map(() => 1); for (let it = 0; it < 200; it++) { const u = A.map(r => dot(r, v)), nr = Math.sqrt(dot(u, u)); v = u.map(x => x / nr); } return dot(v, A.map(r => dot(r, v))); }
+  (function () {
+    const s = { span: 0 }, N = 200, lam = 0.01;
+    const ro = SC.readout('ro-newton');
+    let seeder;
+    const gen = R => { s.R = R; s.seed = Math.floor(R.random() * 1e6); comp(); };
+    const comp = () => { const D = makeLogit(SC.rng(s.seed), 400, 10, s.span), fn = logitFns(D, lam), p = 10, w0 = new Array(p).fill(0), nt = newton(fn, w0, 30), fst = Math.min(...nt.out), XtX = M.range(0, p).map(j => M.range(0, p).map(k => D.X.reduce((t, x) => t + x[j] * x[k], 0) / D.n)), Lc = powerMax(XtX) / 4 + lam, kap = Lc / lam;
+      const gd = [fn.f(w0)]; let w = w0.slice(); for (let t = 0; t < N; t++) { const g = fn.g(w); w = w.map((v, j) => v - g[j] / Lc); gd.push(fn.f(w)); }
+      const nes = [fn.f(w0)]; let x = w0.slice(), yv = w0.slice(); const be = (Math.sqrt(kap) - 1) / (Math.sqrt(kap) + 1); for (let t = 0; t < N; t++) { const g = fn.g(yv), xn = yv.map((v, j) => v - g[j] / Lc); yv = xn.map((v, j) => v + be * (v - x[j])); x = xn; nes.push(fn.f(x)); }
+      const lb = lbfgs(fn, w0, 60); s.res = { gd, nes, lb: lb.out, nt: nt.out }; s.fst = fst; s.kap = kap; };
+    SC.slider('ctl-newton', { label: '特征尺度跨度 s（$\\log_{10}$）', min: 0, max: 2, step: 0.25, value: s.span, onInput: v => { s.span = v; comp(); ch.update(); } });
+    seeder = SC.seedControl('ctl-newton', { seed: 117, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-newton', P => { const NM = { gd: 'GD（1/L）', nes: 'Nesterov', lb: 'L-BFGS（m = 10）', nt: '牛顿法' }, C = { gd: P.c[0], nes: P.c[6], lb: P.c[2], nt: P.c[1] }, hit = k => { const i = s.res[k].findIndex(v => v - s.fst < 1e-10); return i < 0 ? `>${s.res[k].length - 1}` : i; };
+      ro.set(`条件数上界 $\\kappa=L/\\lambda\\approx${F(s.kap, 0)}$ &nbsp;·&nbsp; 达到 $f-f^*\\lt10^{-10}$ 的迭代次数：` + Object.keys(NM).map(k => `${NM[k]} ${hit(k)}`).join('，') + ` &nbsp;·&nbsp; 牛顿法前 6 步的误差 ${s.res.nt.slice(0, 6).map(v => (v - s.fst).toExponential(0)).join(' → ')}`);
+      return { data: Object.keys(NM).map(k => ({ x: M.range(0, s.res[k].length), y: s.res[k].map(v => Math.max(v - s.fst, 1e-16)), mode: 'lines+markers', marker: { size: k === 'nt' || k === 'lb' ? 6 : 0 }, line: { color: C[k], width: 2.5 }, name: NM[k], hovertemplate: '第 %{x} 次<br>%{y:.2e}<extra>' + NM[k] + '</extra>' })), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '迭代次数' }, range: [0, N] }, yaxis: { title: { text: 'f − f*（对数）' }, type: 'log', exponentformat: 'power', range: [-16, 1] } } }; });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a05', label: 'A12 GLM / MLE', x: 9, y: 15, chapter: 'A12', tip: '最大似然（A07）的牛顿–拉弗森、费希尔得分（IRLS）' },
+    { id: 'b02', label: 'B03 正则化', x: 9, y: 50, chapter: 'B03', tip: '坐标下降、近端梯度（Lasso）' },
+    { id: 'b03', label: 'B04 逻辑回归', x: 9, y: 85, chapter: 'B04', tip: 'IRLS = 牛顿法' },
+    { id: 'self', label: 'B11 优化方法', x: 38, y: 50, self: true, tip: 'GD、动量、SGD、Adam、牛顿法' },
+    { id: 'b10', label: 'B10 高斯过程', x: 68, y: 15, chapter: 'B10', tip: '贝叶斯优化：无梯度的另一极' },
+    { id: 'b12', label: 'B12 神经网络', x: 68, y: 50, chapter: 'B12', tip: '反向传播算梯度，优化器用梯度' },
+    { id: 'b15', label: 'B15 Transformer', x: 68, y: 85, chapter: 'B15', tip: 'AdamW + 预热 + 余弦衰减' },
+  ], [
+    { from: 'a05', to: 'self' }, { from: 'b02', to: 'self' }, { from: 'b03', to: 'self' },
+    { from: 'b10', to: 'self' }, { from: 'self', to: 'b12' }, { from: 'self', to: 'b15' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b11', () => {
+    const rows = [];
+    { const k = 30, S = quad(1, k), eta = 2 / (k + 1); let x = [1.3, -0.7]; const f0 = []; for (let t = 0; t < 200; t++) { const g = S.g(x[0], x[1]); x = [x[0] - eta * g[0], x[1] - eta * g[1]]; f0.push(Math.hypot(x[0], x[1])); } rows.push({ name: 'Python [1]：最优步长 GD 每步收缩 = $(\\kappa-1)/(\\kappa+1)$（$\\kappa=30$）', analytic: (k - 1) / (k + 1), numeric: (f0[199] / f0[99]) ** (1 / 100), tol: 1e-6 }); }
+    { const S = quad(1, 10), run = eta => { let x = [1, 1]; for (let t = 0; t < 100; t++) { const g = S.g(x[0], x[1]); x = [x[0] - eta * g[0], x[1] - eta * g[1]]; } return S.f(...x); }; rows.push({ name: '$\\eta=1.02\\cdot2/L$ 发散，$0.98\\cdot2/L$ 收敛（1 = 正确）', analytic: 1, numeric: run(1.02 * 0.2) > 1e3 && run(0.98 * 0.2) < 1e-3 ? 1 : 0, tol: 0 }); }
+    { const K = 50, be = ((Math.sqrt(K) - 1) / (Math.sqrt(K) + 1)) ** 2, et = 4 / (1 + Math.sqrt(K)) ** 2, rho = Math.max(...[1, 5, 20, 50].map(l => spec2(1 + be - et * l, -be, 1, 0))); rows.push({ name: '重球最优参数：谱半径 $=(\\sqrt\\kappa-1)/(\\sqrt\\kappa+1)$', analytic: (Math.sqrt(K) - 1) / (Math.sqrt(K) + 1), numeric: rho, tol: 1e-8 }); }
+    { const R = SC.rng(1101), X = M.range(0, 40).map(() => [R.normal(), R.normal()]), y = X.map(x => x[0] - x[1] + R.normal()), w = [0.3, 0.2], gfull = [0, 1].map(j => X.reduce((t, x, i) => t + (dot(x, w) - y[i]) * x[j], 0) / 40), gb = M.range(0, 8).map(b => [0, 1].map(j => X.slice(5 * b, 5 * b + 5).reduce((t, x, i) => t + (dot(x, w) - y[5 * b + i]) * x[j], 0) / 5)); rows.push({ name: '小批量梯度在所有批上的平均 = 全梯度（无偏）', analytic: gfull[0], numeric: M.mean(gb.map(g => g[0])), tol: 1e-12 }); }
+    { const S = { g: (x, y) => [100 * x, 0.01 * y] }, st = newSt([1, 1]); optStep(st, S, 'adam', 0.01); rows.push({ name: 'Adam 第 1 步：每个坐标都移动 $\\eta$（$w_2$ 的梯度只有 0.01）', analytic: 0.01, numeric: 1 - st.x[1], tol: 1e-6 }); }
+    rows.push({ name: '习题 3：不校正时首步 $=\\eta(1-\\beta_1)/\\sqrt{1-\\beta_2}$', analytic: 0.1 / Math.sqrt(0.001), numeric: 3.1623, tol: 1e-4 });
+    { const S = quad(1, 50), A = [[CA * CA + 50 * SA * SA, CA * SA - 50 * SA * CA], [CA * SA - 50 * SA * CA, SA * SA + 50 * CA * CA]], x0 = [2, -1], g = S.g(...x0), d = solveSPD(A, g); rows.push({ name: '牛顿法在二次函数上一步到达最小值（$\\|\\bm w_1\\|$）', analytic: 0, numeric: Math.hypot(x0[0] - d[0], x0[1] - d[1]), tol: 1e-12 }); }
+    { const D = makeLogit(SC.rng(1102), 200, 6, 0.5), fn = logitFns(D, 0.01), lb = lbfgs(fn, new Array(6).fill(0), 80), nt = newton(fn, new Array(6).fill(0), 25), g = fn.g(lb.w); rows.push({ name: 'L-BFGS 与牛顿法收敛到同一最小值（$f$ 之差）', analytic: Math.min(...nt.out), numeric: lb.out[lb.out.length - 1], tol: 1e-10 }); rows.push({ name: 'L-BFGS 终点梯度范数 ≈ 0', analytic: 0, numeric: Math.sqrt(dot(g, g)), tol: 1e-6 }); }
+    { const S = { g: (x, y) => [2 * x, -2 * y + y ** 3] }, st = newSt([1, 1e-8]); let t = 0; while (Math.abs(st.x[1]) <= 1 && t < 5000) { optStep(st, S, 'gd', 0.05); t++; } rows.push({ name: 'Python [6]：无噪声 GD 从 $y_0=10^{-8}$ 离开鞍点的步数', analytic: 196, numeric: t - 1, tol: 1 }); }
+    rows.push({ name: '习题 1：GD 约 691 步', analytic: 691, numeric: Math.log(1e-6) / Math.log(99 / 101), tol: 1 });
+    rows.push({ name: '习题 1：重球约 69 步', analytic: 69, numeric: Math.log(1e-6) / Math.log(9 / 11), tol: 1 });
+    rows.push({ name: '习题 6：最近 $1/(1-\\beta)$ 步的权重和 $\\approx1-e^{-1}$（$\\beta=0.999$）', analytic: 1 - Math.exp(-1), numeric: 1 - 0.999 ** 1000, tol: 2e-4 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

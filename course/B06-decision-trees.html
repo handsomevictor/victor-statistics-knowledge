@@ -1,0 +1,1124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B06 决策树 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B06">
+<main>
+
+<h1>B06 决策树：信息增益、基尼系数、剪枝</h1>
+<p class="subtitle">决策树（decision tree）用一连串是非题做预测。例如「负债率不超过 0.4 吗？」，按答案走向左边或右边，再问下一题，走到底就得到结论。每问一题，就把数据沿一个特征切成两半，最后切成许多小矩形，每个矩形只给一个预测值。这一章讲三件事：每一步该问哪道题，问到什么时候该停、多余的题怎么删，以及单棵树为什么不稳定。树的优点是一眼能读懂，也不用事先规定关系的形状；缺点是换一批数据，树可能就变了样。B07 会讲怎样把很多棵树合起来，弥补这个缺点。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表是这一章的五个核心概念。公式现在看不懂没有关系，第 3 节会逐个讲。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>概念</th><th>一句话</th><th>公式</th></tr></thead>
+<tbody>
+<tr><td>CART</td><td>每次一分为二，每一刀都平行于坐标轴；每个叶子给一个常数作预测</td><td>$\hat f(\bm x)=\sum_{m}c_m\mathbb 1(\bm x\in R_m)$</td></tr>
+<tr><td>基尼不纯度</td><td>有放回地随机抽两个样本，类别不同的概率</td><td>$G=\sum_kp_k(1-p_k)$</td></tr>
+<tr><td>熵 / 信息增益</td><td>熵衡量类别有多难猜；信息增益是切一刀以后，熵平均降低了多少</td><td>$H=-\sum_kp_k\log_2p_k$</td></tr>
+<tr><td>回归树</td><td>每个叶子取均值，切在让平方误差最小的地方</td><td>$\min\sum_{R_L}(y-\bar y_L)^2+\sum_{R_R}(y-\bar y_R)^2$</td></tr>
+<tr><td>代价复杂度剪枝</td><td>总代价 = 误差 + $\alpha\times$ 叶子数，越小越好</td><td>$R_\alpha(T)=R(T)+\alpha|T|$</td></tr>
+</tbody></table></div>
+<p>第一行的公式可以这样读：$R_1,R_2,\dots$ 是切出来的矩形，$c_m$ 是第 $m$ 个矩形的预测值。$\mathbb 1(\cdot)$ 表示括号里的条件成立时记 1，不成立时记 0。一个样本只会落进一个矩形，所以这个和里只有一项不是 0，也就是它所在矩形的预测值。</p>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">以 2 为底的对数</div>
+  <p>$\log_2x$ 问的是：2 的几次方等于 $x$。所以 $\log_28=3$，$\log_2\tfrac14=-2$。对数能把连续翻倍变成计数：8 个可能，每问一题排除一半，$\log_28=3$ 题就能找到答案。</p>
+  <p>熵用的正是这个想法。一件事的概率是 $p$，它发生时带来的意外程度记作 $-\log_2p$，单位叫比特（bit）。概率 1/2 的事是 1 比特，概率 1/4 的事是 2 比特，必然发生的事是 0 比特。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">凹函数与 Jensen 不等式（<a href="A05-transformations-moments.html">A05</a>）</div>
+  <p>A05 讲的凸函数是碗形，凹函数正好倒过来，是拱形。在拱形曲线上任取两点连一条线段，线段总在曲线下方。写成式子就是：先平均再代入，不小于先代入再平均。</p>
+  <p>例子：$I(p)=2p(1-p)$ 是拱形。取 $p=0.2$ 和 $p=0.6$，函数值是 0.32 和 0.48，平均是 0.40。先把两个 $p$ 平均成 0.4 再代入，得到 0.48，更大。3.1 会用它说明，为什么切一刀总能让节点变纯一些。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">偏差与方差（<a href="B01-learning-framework.html">B01</a>）</div>
+  <p>设想换很多批训练数据，每批都训练一次模型。所有模型的平均预测和真值差多少，是偏差，来自模型太简单。单次预测围着这个平均晃得多厉害，是方差，来自模型太灵活，把每批数据里的噪声也学了进去。后一种毛病叫过拟合。深的树偏差小、方差大，浅的树正好相反。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">交叉验证与 1-SE 规则（<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>把数据分成几份，轮流留一份当考题，其余用来训练，再把几次成绩取平均，这叫交叉验证（cross-validation，CV）。它用来在几个候选模型里挑一个。</p>
+  <p>第一名和后几名的差距常常只是运气，所以要先知道运气有多大。标准误（standard error，SE）就是量它的：换一批数据，这个平均成绩大概会晃多少。1-SE 规则说：成绩与第一名相差不到 1 个标准误的模型里，选最简单的。例如最好的准确率是 0.87、标准误 0.01，那么 0.86 以上的模型都算「差不多」，挑其中最简单的。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">自助法（<a href="A10-resampling.html">A10</a>）</div>
+  <p>想知道「换一批数据，结果会变多少」，可手上只有一批数据。自助法（bootstrap）的办法是：从这 $n$ 个样本里有放回地抽 $n$ 个，当作一批新数据，重复很多次。有的样本会被抽到两三次，有的一次也没抽到，平均约 63% 的样本会出现。3.5 用它来看树有多不稳定。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>节点 / 根节点</td><td>node / root</td><td>树上的一个位置，装着走到这里的那些样本。根节点在最上面，装着全部训练样本</td></tr>
+<tr><td>叶子</td><td>leaf</td><td>不再往下切的节点，在这里给出预测</td></tr>
+<tr><td>分裂</td><td>split</td><td>用一道「$x_j\le t$ 吗」的题，把一个节点分成左右两个子节点</td></tr>
+<tr><td>深度</td><td>depth</td><td>从根节点走到最远的叶子，要回答几道题</td></tr>
+<tr><td>CART</td><td>classification and regression trees</td><td>分类与回归树，最常用的一种决策树做法，scikit-learn 用的就是它的一个版本</td></tr>
+<tr><td>不纯度</td><td>impurity</td><td>一个节点里的类别有多混杂。只有一类时是 0，各类一样多时最大</td></tr>
+<tr><td>基尼不纯度 $G$</td><td>Gini impurity</td><td>有放回地抽两个样本，类别不同的概率。也叫基尼系数，但和衡量收入差距的那个基尼系数不是一回事</td></tr>
+<tr><td>熵 $H$</td><td>entropy</td><td>平均的意外程度：类别越难猜，熵越大。单位是比特</td></tr>
+<tr><td>误分率 $E$</td><td>misclassification rate</td><td>在节点里全猜最多的那一类，会猜错多大比例</td></tr>
+<tr><td>增益 / 信息增益</td><td>gain / information gain</td><td>切一刀以后，不纯度平均降低了多少。用熵来算时，叫信息增益</td></tr>
+<tr><td>SSE</td><td>sum of squared errors</td><td>平方误差之和：节点里每个数与节点均值之差，平方后相加。回归树用它代替不纯度</td></tr>
+<tr><td>贪心</td><td>greedy</td><td>每一步只挑眼前最好的，不考虑对后面的影响，也不回头修改</td></tr>
+<tr><td>剪枝</td><td>pruning</td><td>先长一棵大树，再把不划算的分支剪掉</td></tr>
+<tr><td>1-SE 规则</td><td>one-standard-error rule</td><td>和最好成绩相差不到 1 个标准误（SE）的模型里，选最简单的</td></tr>
+<tr><td>最弱链接</td><td>weakest link</td><td>平均每个叶子贡献最小的那个分支，剪枝时先剪它</td></tr>
+<tr><td>MDI</td><td>mean decrease in impurity</td><td>平均不纯度下降：每个特征在树的分裂里一共贡献了多少，常被当作重要性</td></tr>
+<tr><td>置换重要性</td><td>permutation importance</td><td>把某个特征的数值随机打乱，看模型在测试集上变差多少</td></tr>
+<tr><td>外推</td><td>extrapolation</td><td>在训练数据的范围之外做预测</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01 条件概率。熵的概念不要求学过，3.1 会从头讲</li>
+      <li>B01 偏差–方差与模型复杂度；B02 交叉验证与 1-SE 规则；B04 分类器的决策边界</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手算基尼 / 熵的增益，解释为什么生长树时不用误分率</li>
+      <li>手写 CART 的分裂搜索，理解贪心生长与代价复杂度剪枝</li>
+      <li>解释单棵树为何不稳定、为何难以表示斜向边界</li>
+      <li>看出基于不纯度的特征重要性偏向哪些特征，改用置换重要性</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：二十个问题</h2>
+<p>「二十个问题」是一种猜谜游戏：对方心里想一样东西，你只能问是非题。会玩的人不会一上来就问「是大象吗」，而是问「是动物吗」。因为不管回答是或否，剩下的可能性都会少很多。<strong>好问题的标准，是问完之后不确定性降得最多。</strong></p>
+<p>决策树做的就是这件事。它要猜的是样本的标签，例如一个客户会不会违约。能问的题只有一种：「某个特征不超过某个数吗？」，写成 $x_j\le t$。它把所有这样的题都试一遍，挑出让两边的标签最「纯」的那一道。纯的意思是：一边几乎全是违约，另一边几乎全是正常。然后对两边分别重复。</p>
+<p>用信用评分举例。第一题问「负债率 ≤ 0.4？」。答「是」的客户，接着问「过去一年逾期次数 ≤ 1？」。这样一路问下去，走到底的每个叶子就是一类客户，这类客户在历史数据里的违约率，就是对新客户的预测。</p>
+<p>这样的模型有两个好处。一是能直接读懂，每个预测都能说出理由。二是能自然地表达交互作用，也就是一个特征的影响取决于另一个特征。「负债率高<em>且</em>收入低」就是树上的一条路径，不需要你事先想到要把这两个变量放在一起看。</p>
+<p>代价也有两个：</p>
+<ul>
+  <li><strong>每一刀都只能平行于坐标轴。</strong>一道题只涉及一个特征。如果真实的边界是斜的，例如「负债超过收入的一半」，树只能用很多级小台阶去逼近它。</li>
+  <li><strong>第一刀影响后面的一切。</strong>后面的每一刀，都是在前面切出来的小块里再切。数据稍有变动，第一刀可能就换了位置，整棵树也可能跟着变样。</li>
+</ul>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 不纯度与分裂准则</h3>
+<p>要挑「最好的一刀」，先得有一把尺子，量出一个节点有多混杂。这把尺子叫不纯度函数。节点记作 $t$，其中第 $k$ 类所占的比例记作 $p_k$，不纯度记作 $I(t)$。它要满足两点：节点里只有一类时等于 0，各类一样多时最大。常用的不纯度有三种：</p>
+<ul>
+  <li><strong id="gl-2">基尼</strong>（Gini impurity）：从节点里有放回地随机抽两个样本，类别不同的概率。第一个抽到第 $k$ 类的概率是 $p_k$，第二个不是第 $k$ 类的概率是 $1-p_k$，两者相乘，再对所有类别相加。</li>
+  <li><strong id="gl-3">熵</strong>（entropy）：平均的意外程度。抽到第 $k$ 类带来的意外是 $-\log_2p_k$，用概率 $p_k$ 加权平均就是熵。一半对一半时最难猜，熵是 1 比特。1/4 对 3/4 时，少见的那一类带来 $-\log_2\tfrac14=2$ 比特的意外，常见的那一类只有 $-\log_2\tfrac34\approx0.415$ 比特，加权平均是 $\tfrac14\times2+\tfrac34\times0.415\approx0.811$ 比特。只有一类时毫无悬念，熵是 0。</li>
+  <li><strong id="gl-4">误分率</strong>（misclassification rate）：全猜最多的那一类，猜错的比例。</li>
+</ul>
+<p>有了尺子，一刀的好坏就是：切之前的不纯度，减去切之后的不纯度。切之后有两个子节点，要按样本数加权平均，因为一个装着 90 个样本的节点比装着 10 个的更重要。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">三种不纯度（二分类时 $p=p_1$）</div>
+  <p style="margin:0">基尼：$G=\sum_kp_k(1-p_k)=2p(1-p)$；熵：$H=-\sum_kp_k\log_2p_k$；误分率：$E=1-\max_kp_k=\min(p,1-p)$。分裂 $s$ 把 $n_t$ 个样本分成 $n_L,n_R$，<strong>增益</strong>为 $\Delta I(s)=I(t)-\frac{n_L}{n_t}I(L)-\frac{n_R}{n_t}I(R)$；用熵时称为<strong>信息增益</strong>（information gain）。CART 默认用基尼。</p>
+</div>
+<p>框里的 $L$ 和 $R$ 指左、右两个子节点，$n_t,n_L,n_R$ 是三个节点各自的样本数。字母 $t$ 在这一章有两个意思：写在 $I(t)$、$n_t$ 里是节点，写在 $x_j\le t$ 里是阈值。</p>
+<p>用熵的有两种早期算法，它们和 CART 不同，遇到类别特征时可以一刀切成很多份，每种取值一份。ID3 直接用信息增益挑分裂。它有个毛病：份数越多，每一份越小，越容易显得纯，所以会偏爱取值多的特征。C4.5 是它的改进版，把信息增益再除以一个惩罚数。这个惩罚数也是用熵的公式算的，但代入的不是各类别的比例，而是样本分到各份的比例。切成的份数越多、越均匀，惩罚数越大，得分就被压得越低。</p>
+
+<p><strong>为什么生长时不用误分率？</strong>最后关心的往往就是分错多少，直接拿误分率来挑分裂，看起来最自然。问题是它太迟钝，会漏掉有用的分裂。看一个例子。父节点有 40 个正例、40 个负例，正例可以理解成违约的客户。两种切法如下，括号里的 (30/10) 表示这个子节点有 30 个正例、10 个负例：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>切法</th><th>误分率增益</th><th>基尼增益</th><th>熵增益（比特）</th></tr></thead>
+<tbody>
+<tr><td>方案 A：(30/10 | 10/30)</td><td>0.25</td><td>0.125</td><td>0.189</td></tr>
+<tr><td>方案 B：(20/40 | 20/0)</td><td>0.25</td><td>0.167</td><td>0.311</td></tr>
+</tbody></table></div>
+<p>两种切法都从错 40 个变成错 20 个，所以误分率认为一样好。但方案 B 切出了一个<strong>纯</strong>叶子：那 20 个正例已经分清楚了，以后只要处理另外 60 个。基尼和熵都能看出这个差别，都选 B。习题 1 会让你把这张表算一遍。</p>
+<p>误分率还有更糟的时候：分裂明明有用，它给的增益却是 0。设 100 个客户里有 20 个违约。按负债率切成两半，低的 50 人里有 2 人违约，高的 50 人里有 18 人违约。这一刀把 4% 和 36% 两种风险分开了，很有价值。但两边违约的都不到一半，都会猜「不违约」，猜错的还是 $2+18=20$ 人，所以误分率的增益是 0。基尼则从 0.32 降到 0.269，增益是 0.051。</p>
+<p>原因在函数的形状。基尼和熵是拱形，误分率是两段直线拼成的折线。下面的推导分三行：先把增益写成「曲线高度减去连线高度」，再用拱形说明它总是正的，最后看折线差在哪里。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Delta I &= I(p_t)-\big[w_LI(p_L)+w_RI(p_R)\big],\quad p_t=w_Lp_L+w_Rp_R && w_L=n_L/n_t\text{，}w_R=n_R/n_t \\
+I\text{ 严格凹} &\Rightarrow I(w_Lp_L+w_Rp_R)\gt w_LI(p_L)+w_RI(p_R)\ \text{（只要 }p_L\ne p_R\text{）} && \text{Jensen（詹森）不等式，增益为正} \\
+E=\min(p,1-p) &\ \text{在 }[0,\tfrac12]\text{ 与 }[\tfrac12,1]\text{ 上分段线性} && p_L,p_R\text{ 在 }\tfrac12\text{ 同侧时 }\Delta E=0
+\end{aligned}
+$$
+</div>
+<p>二分类时，不纯度只由类别 1 的比例 $p$ 决定，所以框里的 $I(t)$、$I(L)$ 在这里写成 $I(p_t)$、$I(p_L)$，$p_t$ 是父节点的违约比例。第一行里的 $w_L,w_R$ 是两个子节点的样本占比。父节点的违约比例，正好是两个子节点比例的加权平均。用刚才的 100 个客户核对：$0.5\times4\%+0.5\times36\%=20\%$。所以增益就是「先平均再代入」减去「先代入再平均」。第二行：曲线是拱形时，前者更大，差是正的。第三行：两个子节点落在折线的同一段上时，连线和曲线重合，差是 0。</p>
+<p>结论是：用基尼或熵，只要一刀让两边的比例不同，增益就大于 0，哪怕改进很小也看得见。用误分率，只要两边猜的还是同一类，增益就是 0。</p>
+
+<div class="viz" id="viz-imp">
+  <p class="viz-title"><span class="viz-no">图 1</span>不纯度函数与一次分裂的增益</p>
+  <p class="viz-desc">这张图把「增益」画成看得见的一段高度，再比较三种尺子会切在哪里。左图横轴是类别 1 的比例 $p$，纵轴是不纯度。熵除以了 2，这样三条曲线的最高点都是 0.5，方便比较。每条曲线上，点线连着左、右两个子节点。实心圆是父节点，正下方的空心圆在连线上，是两个子节点的加权平均。两个圆之间的竖线就是增益。右图横轴是阈值 $t$，也就是切在哪里，纵轴是切在那里的增益。底部的点是数据：两类各 60 个，类别 1 的位置整体靠右。这里的 $t$ 都是阈值。</p>
+  <div class="controls" id="ctl-imp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-imp-f"></div>
+    <div class="sc-chart" id="ch-imp-g"></div>
+  </div>
+  <div id="ro-imp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>慢慢拖动「阈值 $t$」，看左图里空心圆离正上方的实心圆有多远。三种尺子的竖线叠在同一个位置，最上面的橙色那条盖住了另外两条，所以看圆圈更清楚。再对照右图，「当前 t」那条线碰到的三条曲线，高度是不是跟着一起变？</li>
+      <li>把 $t$ 拖到 −2 附近。这时左边只剩几个点，而且全是类别 0，已经纯了。增益大吗？</li>
+      <li>在右图里找三条曲线各自的最高点，它们在同一个位置吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图：基尼和熵是拱形，空心圆总在曲线下方，所以只要两边比例不同，增益就为正。误分率是折线。这份数据的父节点恰好是一半对一半，两个子节点总在 0.5 的两侧，所以误分率也有增益。如果父节点像上面的例子那样是 20% 对 80%，两点就可能落在同一段直线上，增益为 0。</li>
+      <li>$t=-2$ 时，左边虽然纯，增益却很小，默认数据下基尼增益只有约 0.03。因为左边只有 7 个样本，权重太小。好的分裂既要纯，又要分得出足够多的样本。</li>
+      <li>右图：默认数据下，基尼和熵的最高点都在 $t\approx-0.94$，误分率的在 $t\approx-0.30$。基尼和熵选的位置，左边 36 个样本里只有 2 个是类别 1，几乎是纯的。误分率不看重这一点，只看总共分错几个。</li>
+      <li>多点几次「重新采样」，三者选的位置常常相同，其中基尼和熵最常一致。实践中，用这两种准则长出来的树通常差不多。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 贪心生长</h3>
+<p>会给一刀打分了，下一步是在所有可能的刀里找最好的。每个特征上可以切的位置看似无穷多，其实只有有限种。把节点里的样本按 $x_j$ 从小到大排好，阈值落在两个相邻的数之间，不管具体在哪里，训练样本的分法都一样。所以每个空档只要试一次，习惯上取中点。</p>
+
+<div class="box example">
+  <div class="box-title">8 笔贷款，手工长一棵树</div>
+  <p class="step"><b>第 1 步：排序。</b>只有一个特征，负债率。「违约」一行里，1 是违约，0 是正常。一共 3 个违约，$p=3/8$，根节点的基尼是 $2\times\frac38\times\frac58\approx0.469$。</p>
+  <div class="table-wrap"><table class="std">
+  <tbody>
+  <tr><td>负债率</td><td>0.1</td><td>0.2</td><td>0.3</td><td>0.4</td><td>0.5</td><td>0.6</td><td>0.7</td><td>0.8</td></tr>
+  <tr><td>违约</td><td>0</td><td>0</td><td>0</td><td>0</td><td>1</td><td>0</td><td>1</td><td>1</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 2 步：给一刀打分。</b>切在 0.45。左边 4 笔全部正常，基尼是 0。右边 4 笔有 3 笔违约，基尼是 $2\times\frac34\times\frac14=0.375$。加权平均是 $\frac48\times0+\frac48\times0.375\approx0.188$，增益约为 0.281。</p>
+  <p class="step"><b>第 3 步：把 7 个空档都试一遍。</b></p>
+  <div class="table-wrap"><table class="std">
+  <tbody>
+  <tr><td>阈值</td><td>0.15</td><td>0.25</td><td>0.35</td><td>0.45</td><td>0.55</td><td>0.65</td><td>0.75</td></tr>
+  <tr><td>基尼增益</td><td>0.040</td><td>0.094</td><td>0.169</td><td><strong>0.281</strong></td><td>0.102</td><td>0.260</td><td>0.112</td></tr>
+  </tbody></table></div>
+  <p>0.45 最大，第一刀就切在这里。</p>
+  <p class="step"><b>第 4 步：对两边重复。</b>左边已经纯了，停下。右边 4 笔再试三个空档，0.65 的增益最大。切开后，右边两笔全部违约，停下。左边剩下 0.5 和 0.6 两笔，一笔违约一笔正常，再切在 0.55。所有叶子都纯了，这棵树有 4 个叶子。</p>
+</div>
+
+<p>电脑也是这样做的，只是把计数做得更省事。样本排好序之后，从左往右扫一遍，每经过一个样本，就更新左右两边各类的个数。这样扫一次就能得到全部阈值的增益，不用每次重新数。所以一个特征的主要工夫花在排序上，复杂度是 $O(n\log n)$，意思是样本数翻倍，时间只比翻倍稍多一点。</p>
+<p>对每个特征 $j$ 都做一遍，在所有的 $(j,t)$ 组合里取增益最大的那个，把节点切开。然后对两个子节点重复，直到满足下面任何一条就停：节点已经纯了；达到规定的最大深度；怎么切都会让某一边的样本数少于规定的下限。最后这条就是后面图里的「叶子最少样本数」：下限是 15 时，会切出不足 15 个样本的叶子的切法，一律不考虑。</p>
+<p>这种做法叫<strong>贪心</strong>：每一步只挑眼前最好的，不看后面，也不反悔。它不保证得到全局最好的树。为什么不直接找最好的？因为可能的树太多，找最优树在一般情形下是 NP 难的，意思是没有已知的快速算法能保证找到。</p>
+<p>贪心会在什么地方吃亏？典型的例子是「异或」数据：$x_1$ 和 $x_2$ 同号时是一类，异号时是另一类，看起来像 2×2 的棋盘。单看任何一个特征，不管切在哪里，两边都差不多是一半对一半，增益几乎为 0。可是只要先在 0 附近切开 $x_1$，再切 $x_2$，马上就能分清楚。第一刀的价值要到第二刀才显出来，而贪心看不到这一点。</p>
+
+<p>还有一个先后顺序的问题：手上有好几个叶子都能切，先切哪个？下面的图 2 先切最划算的，也就是「增益乘以节点样本数」最大的那个。每个叶子怎么切，只看它自己的样本，所以不管先切哪个，一直切到停，长出来的是同一棵树。先切最划算的，好处是中途随时可以停。scikit-learn 用 <code>max_leaf_nodes</code> 限制叶子总数时，就是这样长的。</p>
+
+<div class="viz" id="viz-grow">
+  <p class="viz-title"><span class="viz-no">图 2</span>逐步分裂：特征空间划分与树结构同步</p>
+  <p class="viz-desc">这张图让你看着一棵树一刀一刀长出来。每一步执行的，都是当前最划算的那一刀。左图是特征空间，两个轴是 $x_1$ 和 $x_2$，矩形是当前的叶子。矩形的颜色表示哪一类占多数，越深表示越纯，最新的一刀用粗线标出。右图是对应的树，纵轴是深度。方块是内部节点，旁边写着分裂规则，答「是」走左边。圆点是叶子，越大表示样本越多，颜色表示类别 1 的比例 $\hat p$。最新分裂的节点带一个圈。训练数据有 200 个点，测试准确率在 2000 个新样本上计算。打开页面时已经执行了 6 步。</p>
+  <div class="controls" id="ctl-grow"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-grow-p" style="height:430px"></div>
+    <div class="sc-chart" id="ch-grow-t" style="height:430px"></div>
+  </div>
+  <div id="ro-grow"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「两团」，点「重置」，再点 4 次「单步」。每切一刀，对照左右两图，找出它对应树上的哪个节点。</li>
+      <li>点「播放」，直到停止，看读数里的训练准确率和测试准确率。再把「叶子最少样本数」调到 1，重新播放到停止，比较两次的结果。</li>
+      <li>选「异或」，一步一步点「单步」，看读数里的「加权基尼下降」。第 1 步是多少？第 4、5 步呢？</li>
+      <li>选回「两团」，把「叶子最少样本数」调到 15 再播放。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>树的每个节点都对应左图的一个矩形，它的左右子节点是这个矩形切开后的两半。叶子就是最后留下的矩形。</li>
+      <li>「两团」数据的第一刀就把测试准确率从 0.50 提到 0.83，切到第 3 刀是 0.86，之后基本不再提高。叶子最少样本数是 3 时，切到停止有 23 个叶子，训练准确率 0.925，测试准确率 0.860。改成 1 以后，树会一直切到训练准确率 100%，默认数据下有 32 个叶子，测试准确率反而降到 0.835。后面这些分裂是在给个别的点单独划一块地方，学的是噪声，也就是过拟合。</li>
+      <li>「异或」数据的第 1 步只下降约 5，同样 200 个点的「两团」是约 53。这里的读数是增益乘以节点的样本数。第一刀甚至没有切在 0 附近，而是切在靠边的地方，因为在贪心看来哪里都差不多，只好跟着一点偶然的波动走。到了第 4、5 步，区域已经被 $x_2$ 切开，这时在 0 附近切 $x_1$，每步都下降约 20，测试准确率一路升到约 0.86。</li>
+      <li>叶子最少样本数调到 15，只切 7 刀就停了，只有 8 个叶子，测试准确率约 0.856，比切到底更好。每个叶子必须有足够多的样本，就没法为个别的点单独划地方。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 回归树</h3>
+<p>前面预测的是类别。如果要预测的是数值，例如下个月的收益，「纯不纯」就没法数类别了。换成平方误差即可：一个节点里的 $y$ 越接近，用一个常数去预测的误差就越小。分裂的办法和 3.2 完全一样，只换这把尺子。</p>
+<p>下面三行依次回答三个问题：叶子里填什么数，一刀的增益是多少，最后的预测函数长什么样。$\text{SSE}$（sum of squared errors）是节点里每个 $y_i$ 与节点均值之差的平方和，$\Rightarrow$ 右边的 $c^*$ 是最好的常数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\min_{c}\sum_{i\in R}(y_i-c)^2 &\Rightarrow c^*=\bar y_R && \text{对 }c\text{ 求导，令 }-2\textstyle\sum_{i\in R}(y_i-c)=0\text{，解出 }c\text{ 是均值} \\
+\text{SSE}(t)-\text{SSE}(L)-\text{SSE}(R) &= \frac{n_Ln_R}{n_t}\,(\bar y_L-\bar y_R)^2 && \text{总平方和 = 组内 + 组间，下降的是组间，见习题 3} \\
+\hat f(x) &= \sum_{m=1}^{|T|}\bar y_{R_m}\,\mathbb 1(x\in R_m) && \text{落进哪个叶子，就报那个叶子的均值。}|T|\text{ 是叶子数}
+\end{aligned}
+$$
+</div>
+<p>第二行告诉我们，回归树喜欢什么样的分裂：两边的均值差得远，而且两边的样本数都不太少。$n_Ln_R$ 在两边各占一半时最大。</p>
+
+<div class="box example">
+  <div class="box-title">4 个点的回归树</div>
+  <p class="step"><b>第 1 步：切之前。</b>$x=1,2,3,4$，$y=2,4,10,12$。均值是 7，离均值的差是 −5、−3、3、5，平方和是 $25+9+9+25=68$。</p>
+  <p class="step"><b>第 2 步：切在 2.5。</b>左边是 2 和 4，均值 3，平方和 2。右边是 10 和 12，均值 11，平方和也是 2。一共从 68 降到 4，下降 64。</p>
+  <p class="step"><b>第 3 步：用公式核对。</b>$\frac{2\times2}{4}\times(3-11)^2=64$，一致。</p>
+  <p class="step"><b>第 4 步：和别的切法比。</b>切在 1.5 或 3.5 都只下降约 33.3。所以第一刀切在 2.5，这棵一刀的树在 $x\le2.5$ 时预测 3，否则预测 11。</p>
+</div>
+
+<p>分类树和回归树其实用的是同一把尺子。把两类标签写成 0 和 1，违约比例 $p$ 就是均值。节点里有 $np$ 个 1，每个离均值 $1-p$；有 $n(1-p)$ 个 0，每个离均值 $p$。平方和是 $np(1-p)^2+n(1-p)p^2=np(1-p)$，正好是基尼 $2p(1-p)$ 的 $n/2$ 倍。基尼增益里，左右两边本来就按样本数加权，所以平方和的下降总是基尼增益的 $n_t/2$ 倍。同一个节点里 $n_t$ 是固定的，两种尺子给所有切法排的名次一样，选出来的是同一刀。</p>
+<p>回归树有一个重要的限制：它只能报出训练集里算好的那几个叶子均值。预测点跑到训练数据的范围之外，还是落进最边上的叶子，报的还是那个均值，这叫<strong>常数外推</strong>。对价格这样有趋势的序列，后果很严重：树的预测永远不会超过训练期的最高价。习题 8 会细看这个问题。</p>
+
+<div class="viz" id="viz-reg">
+  <p class="viz-title"><span class="viz-no">图 3</span>回归树：分段常数逼近</p>
+  <p class="viz-desc">这张图用一级一级的台阶去拟合一条光滑曲线，看台阶多少才合适。左图的点是训练数据，点线是真函数 $\sin x$，粗线是深度为 $d$ 的回归树。右图横轴是深度，纵轴是均方误差（MSE），两条线分别是训练 MSE 和测试 MSE，水平的点线是噪声方差。数据是 $y=\sin x+$ 噪声，噪声标准差 0.3，$x\in[0,6]$，150 个训练点。</p>
+  <div class="controls" id="ctl-reg"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-reg-f"></div>
+    <div class="sc-chart" id="ch-reg-e"></div>
+  </div>
+  <div id="ro-reg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「深度 $d$」从 1 一级一级加到 10，左图看台阶的形状，右图看两条误差线。</li>
+      <li>勾选「显示外推区间」，看 $x\gt6$ 处的预测。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>深度 1 只有两级台阶，太粗。深度 3–4 已经能描出正弦的形状，测试误差也在这里最低，默认数据下是深度 3，约 0.11。再往深处加，训练误差继续下降，测试误差却慢慢回升。到深度 8 以上，台阶已经在追逐单个的点，拟合的是噪声。</li>
+      <li>平均来说，测试误差不会低于噪声方差 0.09。这部分是数据自带的随机波动，再好的模型也预测不了。</li>
+      <li>$x\gt6$ 时，预测是一条水平线，等于最右边那个叶子的均值。真函数在这里已经往上走了，树却毫无反应。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 代价复杂度剪枝</h3>
+<p>前两张图都说明，树长得太大会过拟合。什么时候该停？一个办法是增益太小就停。但异或的例子说明这样会错过好东西：第一刀增益很小，后面的却很大。更稳妥的办法是先长一棵很大的树 $T_0$，再回头把不划算的分支剪掉，这叫剪枝。</p>
+<p>「划不划算」怎么算？给每个叶子定一个价钱 $\alpha$。多一个叶子，误差会降一点，但要多付 $\alpha$。降下来的误差抵不过价钱，就不值得留。从 $T_0$ 上剪掉一些分支得到的树叫子树，写成 $T\subseteq T_0$。每棵子树的总代价是：</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">代价复杂度（cost-complexity, Breiman et al. 1984）</div>
+  <p style="margin:0">$R_\alpha(T)=R(T)+\alpha|T|$，其中 $R(T)=\sum_{m}\frac{n_m}{N}I(m)$ 为叶节点的加权不纯度（scikit-learn 用生长时的同一种不纯度，默认是基尼；ESL 也讨论用误分率），$|T|$ 为叶子数。对每个 $\alpha\ge0$，存在唯一的最小子树 $T_\alpha$ 使 $R_\alpha$ 最小；$\alpha$ 从 0 增大，$T_\alpha$ 构成一个嵌套序列 $T_0\supset T_1\supset\dots\supset\{\text{根}\}$。</p>
+</div>
+<p>框里的 $m$ 数遍所有叶子，$n_m$ 是第 $m$ 个叶子的样本数，$N$ 是训练样本总数。这里的 $R(\cdot)$ 不是前面的矩形，而是树在训练集上的加权不纯度。<strong>讲剪枝时说的「误差」都指它，不是分错的比例。</strong>例如 3.2 的 8 笔贷款，如果一刀不切，$R$ 就是根节点的基尼 0.469；而全猜「正常」只会分错 $3/8=0.375$。ESL 是第 10 节列出的教材。</p>
+<p>「唯一的最小子树」是说：如果有几棵子树的总代价并列最低，其中一定有一棵是最小的，包含在其他几棵里面，就取它。「嵌套」是说：$\alpha$ 越大，树越小，而且小的树总是从大的树上继续剪出来的，不会剪掉的又长回来。这一点很有用：不用搜索所有子树，只要沿着一条路一直剪下去。</p>
+<p>先剪哪里？看某个内部节点 $t$。从 $t$ 往下的整个分支记作 $T_t$。现在有两种选择：把 $T_t$ 整个剪掉，让 $t$ 自己变成叶子；或者保留。先说清这两种情况的误差怎么算：</p>
+<ul>
+  <li>$t$ 变成叶子，误差是 $R(t)=\frac{n_t}{N}I(t)$，也就是 $t$ 的不纯度，乘以它的样本占全部训练样本的比例。例如 $t$ 装着 8 笔里的 4 笔，基尼是 0.375，那么 $R(t)=\frac48\times0.375\approx0.188$。</li>
+  <li>保留分支，误差是 $R(T_t)$，也就是把分支里每个叶子的这个数加起来。</li>
+</ul>
+<p>树的其余部分在两种选择下完全一样，所以只要比较这一块的代价：</p>
+<div class="derive">
+$$
+\begin{aligned}
+R_\alpha(\{t\}) &= R(t)+\alpha && \text{把 }t\text{ 剪成一个叶子：误差是 }R(t)\text{，付一个叶子的钱} \\
+R_\alpha(T_t) &= R(T_t)+\alpha|T_t| && \text{保留以 }t\text{ 为根的分支：误差较小，但要付 }|T_t|\text{ 个叶子的钱} \\
+R_\alpha(\{t\})\le R_\alpha(T_t) &\iff \alpha\ge g(t)=\frac{R(t)-R(T_t)}{|T_t|-1} && \text{把含 }\alpha\text{ 的项移到一边，再除以 }|T_t|-1
+\end{aligned}
+$$
+</div>
+<p>$g(t)$ 可以读作：这个分支里，<strong>每多一个叶子，平均换来多少误差下降</strong>。分子是整个分支带来的下降，分母是它多用了几个叶子。价钱 $\alpha$ 超过这个数，分支就不值得留。所以 $\alpha$ 从 0 慢慢涨上去时，最先被剪掉的，是 $g(t)$ 最小的节点下面的分支，它叫最弱链接。剪完之后，重新计算剩下节点的 $g$，再剪下一个。</p>
+
+<div class="box example">
+  <div class="box-title">给 8 笔贷款的树剪枝</div>
+  <p class="step"><b>第 1 步：算每个内部节点的 $R(t)$。</b>接着用 3.2 的树，$N=8$。它有 3 个内部节点，4 个叶子全是纯的，所以每个分支的 $R(T_t)$ 都是 0。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>节点</th><th>样本</th><th>$R(t)$</th><th>叶子数</th><th>$g(t)$</th></tr></thead>
+  <tbody>
+  <tr><td>根节点</td><td>全部 8 笔</td><td>$\frac88\times0.469=0.469$</td><td>4</td><td>$0.469/3\approx0.156$</td></tr>
+  <tr><td>节点 A：负债率大于 0.45</td><td>4 笔</td><td>$\frac48\times0.375\approx0.188$</td><td>3</td><td>$0.188/2\approx0.094$</td></tr>
+  <tr><td>节点 B：0.5 和 0.6 那两笔</td><td>2 笔</td><td>$\frac28\times0.5=0.125$</td><td>2</td><td>$0.125/1=0.125$</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 2 步：剪最弱的。</b>A 的 $g$ 最小，先剪它。A 变成叶子，下面的 B 也跟着没了。剩下 2 个叶子：负债率不超过 0.45 的预测正常，超过的预测违约概率 3/4。</p>
+  <p class="step"><b>第 3 步：重新算根节点。</b>现在它的分支还有误差 0.188，只多用 1 个叶子，$g=(0.469-0.188)/1=0.281$。</p>
+  <p class="step"><b>第 4 步：读结果。</b>$\alpha$ 小于 0.094，保留 4 个叶子；在 0.094 和 0.281 之间，2 个叶子；再大，只剩根节点。被剪掉的是什么？原来的树专门给负债率 0.6 的那一笔划了一小段，说「0.55 到 0.65 之间不违约」。这更像是碰巧，剪掉它很合理。</p>
+</div>
+
+<p>一般情形也是这样，得到一列临界值 $0=\alpha_0\lt\alpha_1\lt\dots$ 与对应的子树。Python [3] 手写了这个过程，得到的序列与 scikit-learn 的 <code>cost_complexity_pruning_path</code> 完全一致。</p>
+<p>最后一个问题：$\alpha$ 取多大？不能用训练误差来选，它永远说不剪最好。用交叉验证（B02）：每次留一份当考题，在其余数据上重新长树，按候选的各个 $\alpha$ 剪枝，再看考题上的成绩。成绩用分错的比例来算，因为最后看重的是预测对不对。图 4 右图的纵轴就是它，不是前面的 $R$。各次长出来的树不一样，叶子数没法一一对应，但「一个叶子多少钱」可以共用，所以选的是 $\alpha$，不是叶子数。实践中常配合 1-SE 规则，在成绩差不多的里面选更小的树。</p>
+
+<div class="viz" id="viz-prune">
+  <p class="viz-title"><span class="viz-no">图 4</span>剪枝路径：从完整树到树桩</p>
+  <p class="viz-desc">这张图把一棵大树一步一步剪小，看剪到哪里最好。倒数第二步只剩一刀、两个叶子，这样的树叫树桩（stump）。最后一步连这一刀也剪掉，只剩根节点。左图是当前 $\alpha$ 下剪枝后的划分。右图横轴是叶子数，对数刻度，越往左树越小；纵轴是误差率，也就是分错的比例。三条线是训练误差、5 折 CV 误差和测试误差，CV 误差上的竖线是 ± 1 标准误，圆圈是当前这棵树。测试误差用 3000 个新样本计算。数据是 $y=\mathbb 1(x_1+0.5x_2^2-0.5+0.6\varepsilon\gt0)$，$\varepsilon$ 是标准正态噪声，300 个训练点。Python 脚本用的是同一个公式，但有 400 个训练点，还多了两个没用的特征，所以两边的数字不同。</p>
+  <div class="controls" id="ctl-prune"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-prune-p"></div>
+    <div class="sc-chart" id="ch-prune-e"></div>
+  </div>
+  <div id="ro-prune"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「$\alpha$ 序号 $k$」是第几次剪枝，对应正文里的临界值 $\alpha_k$。把它拖到 0，看完整树的划分。再慢慢往右拖，一直剪到只剩根节点。$k$ 越大，叶子的价钱越高，树越小，所以右图的圆圈是往左走的。</li>
+      <li>点「CV 最优」与「1-SE 规则」，看它们各停在几个叶子。</li>
+      <li>多点几次「重新采样」，看读数里两种规则选的叶子数。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>叶子越多，训练误差越低，完整树是 0。测试误差和 CV 误差则大致是 U 形：太小的树抓不住规律，太大的树学了噪声。最低点多半在 5–15 个叶子。</li>
+      <li>完整树的测试误差明显高于剪枝后的树。默认数据下，60 个叶子的误差是 0.225，剪到 7 个叶子是 0.190。Python [4] 的情况一样，用准确率来说，61 个叶子是 0.771，8 个叶子是 0.830。</li>
+      <li>默认数据下，两种规则恰好都选 7 个叶子。重新采样后，1-SE 规则选的树不会更大，常常更小，测试误差通常差不多，有时略高。它用一点点精度，换一棵更容易读懂的树。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 不稳定性与轴平行边界</h3>
+<p>剪枝能控制过拟合，但树还有两个毛病是剪不掉的。这一节分别看：一是不稳定，二是画不好斜的边界。</p>
+<p><strong>不稳定。</strong>树是高方差的估计量，换一批数据，结果可能变很多。原因在于分裂是「选一个」，不是「取平均」。两个位置的增益只差一点点时，几个样本的变动就能让第一名换人，阈值会跳到别处，有时连特征都会换。根节点一变，下面每个节点拿到的样本都变了，变化就一层一层传下去。</p>
+<p>Python [5] 用 200 个自助样本各长一棵树，看它们差多少。根节点每次都选同一个特征，但阈值在 $[-0.36,0.70]$ 之间变动，跨度很大。再看预测：对同一个测试点，200 棵树各报一个概率，算出这些概率的方差，再对各个测试点取平均。深树是 0.0944，深度 2 的树是 0.0218，相差 4 倍多。开方以后更直观：对同一个点，各棵深树报的概率，通常在平均值上下晃 0.31 左右；深度 2 的树只晃 0.15 左右。</p>
+<p>B07 的方法正是从这个缺点出发的。深树虽然晃得厉害，平均起来却大致是对的，也就是方差高、偏差低。把很多棵这样的树平均起来，各自的晃动会抵消一部分。自助抽样很多次、各长一棵树、再取平均，这个做法叫 bagging。再让每次分裂只能从随机的一部分特征里选，就是随机森林。</p>
+
+<div class="viz" id="viz-boot">
+  <p class="viz-title"><span class="viz-no">图 5</span>不稳定性：自助样本上的 20 棵树</p>
+  <p class="viz-desc">这张图让你看到：数据只是重抽了一遍，树的边界就能差多少。训练数据只有一份，200 个点。每次有放回地重抽 200 个点，长一棵树，一共 20 棵。细线是每棵树的决策边界，也就是预测概率 $\hat p=0.5$ 的地方。粗线是把 20 棵树的概率平均后得到的边界，也就是 B07 的 bagging。虚线是真实边界。</p>
+  <div class="controls" id="ctl-boot"></div>
+  <div class="sc-chart" id="ch-boot" style="height:440px"></div>
+  <div id="ro-boot"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「完全生长」与「深度 2」之间切换，比较细线的分散程度。</li>
+      <li>看读数：单棵树的平均准确率是多少，20 棵平均后是多少？两种树各看一遍。</li>
+      <li>看读数最后的「前 6 棵树的根节点」，阈值相差多大？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>完全生长的树，细线彼此差别很大，到处是小块。但粗线相对平滑，更接近真实边界。默认数据下，单棵树的准确率平均是 0.765，20 棵平均后是 0.798，比其中最好的一棵还高。各棵树的错误不一样，平均时抵消了一部分。</li>
+      <li>深度 2 的树彼此更像，方差小，单棵的准确率反而更高，默认数据下平均约 0.796，但平均后只升到约 0.802。深树涨了约 0.03，浅树涨了不到 0.01。原因是 bagging 降低的是方差，对偏差帮助很小。深树的毛病主要是方差，平均的好处就大。浅树晃动较小，能抵消的不多；它们共同的毛病是太粗糙，这是偏差，平均去不掉。</li>
+      <li>既然两种树平均后差不多，B07 为什么要平均深树？因为这份数据的边界很简单，切两三刀就能描出大概，浅树不吃亏。边界复杂时，例如图 2 的「圆」，深度 2 的树平均以后仍然太粗糙，会明显不如深树的平均。</li>
+      <li>默认数据下，前 6 棵树的根节点都选 $x_1$，阈值从 −0.13 到 0.25。第一刀就已经不一样了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>只能横着切、竖着切。</strong>每道题只问一个特征，所以每一刀都平行于坐标轴，叫轴平行划分。真实边界如果是斜线，树只能用台阶去凑。下一张图把边界慢慢转斜，数一数要多少级台阶。</p>
+
+<div class="viz" id="viz-axis">
+  <p class="viz-title"><span class="viz-no">图 6</span>轴平行划分：斜边界需要台阶</p>
+  <p class="viz-desc">这张图看边界转斜以后，树要多用多少叶子。真实边界是一条过原点的直线，规则是类别 $=\mathbb 1(x_1\cos\theta+x_2\sin\theta\gt0)$。$\theta$ 是与边界垂直的方向和 $x_1$ 轴的夹角，所以边界本身与 $x_1$ 轴夹角为 $\theta+90^\circ$。$\theta=0^\circ$ 时边界是竖线，$90^\circ$ 时是横线，$45^\circ$ 时最斜。数据没有噪声，$n=400$ 个训练点均匀分布在 $[-1,1]^2$。左图是深度为 $d$ 的树的划分，虚线是真实边界。右图横轴是 $\theta$，实线是完全生长的树需要的叶子数，虚线是深度为 $d$ 的树的测试误差，单位是百分点。</p>
+  <div class="controls" id="ctl-axis"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-axis-p"></div>
+    <div class="sc-chart" id="ch-axis-n"></div>
+  </div>
+  <div id="ro-axis"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「边界法向角 $\theta$」分别拖到 0 和 45，看读数：完全生长的树各需要几个叶子？</li>
+      <li>停在 45，把「树深度 $d$」从 2 加到 8，看左图的台阶和读数里的准确率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>边界与坐标轴平行，也就是 $0^\circ$ 或 $90^\circ$ 时，一刀就够，只要 2 个叶子。转斜以后，需要的叶子越来越多，中间一段多半是十几到二十个，划分呈阶梯状。右图的曲线有起伏，最高点不一定正好在 $45^\circ$，因为只用了一份 400 个点的数据，每个角度的结果都带一点运气。多点几次「重新采样」，总的趋势是越靠近 $45^\circ$ 越费叶子。</li>
+      <li>样本越多，台阶通常也越多，因为更多的点落在边界附近，要切得更细才能分清。Python [6] 用了 $n=1000$ 个点，$45^\circ$ 时需要 32 个叶子。</li>
+      <li>$\theta=45^\circ$ 时，深度从 2 加到 6，默认数据下测试准确率从 0.873 升到 0.966，之后不再变化。因为这时训练点已经全部分对，树不会再长。</li>
+      <li>逻辑回归（B04）只需 3 个参数，就能表示任意角度的直线。如果知道边界的大致方向，可以先构造一个新特征，例如 $\theta=45^\circ$ 时，边界是 $x_1+x_2=0$，就加入 $x_1+x_2$。对这个新特征来说，一刀就够了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 特征重要性</h3>
+<p>树建好以后，常会被问：哪个特征最重要？最省事的答案是看每个特征在长树时出了多少力。把以特征 $j$ 分裂的所有节点找出来，每个节点的增益乘以它的样本占比，加起来，再除以所有特征的总和，让它们合计为 1。这叫平均不纯度下降（mean decrease in impurity, MDI），也就是 scikit-learn 里的 <code>feature_importances_</code>。</p>
+<p>问题是这个数<strong>有偏</strong>，会高估取值多的特征。有两个原因：</p>
+<ul>
+  <li><strong>取值多，抽奖的次数就多。</strong>一个 0/1 特征只有一种切法。一个连续特征在 100 个样本的节点里有 99 种切法，就算它是纯噪声，99 次里挑最好的，也很容易「碰巧」切出看起来不错的结果。</li>
+  <li><strong>在训练集上打分。</strong>这些碰巧的分裂降低了训练集的不纯度，MDI 就照单全收，不管它们对新数据有没有用。树越深、节点越小，这种分裂越多。</li>
+</ul>
+<p>更可靠的做法是<strong id="gl-1">置换重要性</strong>（permutation importance）。拿训练好的模型和一份没用过的测试集，把特征 $j$ 那一列的数值随机打乱，让它和标签失去联系，再看性能下降多少。下降得多，说明这个模型真的靠它预测；几乎不变，说明这个模型没怎么靠它，或者有别的特征能代替它。例如准确率从 0.70 降到 0.50，重要性就是 0.20。B17 会进一步讨论，包括几个特征彼此相关时的麻烦。</p>
+
+<div class="viz" id="viz-imp2">
+  <p class="viz-title"><span class="viz-no">图 7</span>不纯度重要性的偏差</p>
+  <p class="viz-desc">这张图用一个已知答案的例子，检验两种重要性谁说得对。三个特征里只有 $x_1$ 有用。$x_1$ 是 0/1 的信号，标签 $y=x_1$，但有 30% 的标签被随机翻转，所以最好的模型平均也只有 0.7 的准确率，读数里叫「贝叶斯上限」。$x_2$ 是连续的纯噪声，服从 $\N(0,1)$。$x_3$ 是 0/1 的纯噪声。横轴是特征，纵轴是重要性。一组柱子是在训练集上算的 MDI，另一组是在测试集上算的置换重要性，也就是准确率的下降，取 20 次打乱的平均。训练点和测试点各 500 个。两种重要性的单位不同，只比较各自内部谁高谁低。</p>
+  <div class="controls" id="ctl-imp2"></div>
+  <div class="sc-chart" id="ch-imp2"></div>
+  <div id="ro-imp2"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「叶子最少样本数」是 1 时，两种重要性各把谁排在第一？</li>
+      <li>把它慢慢拖到 50，看 $x_1$ 和 $x_2$ 的 MDI 怎样变化，也看读数里的测试准确率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>树很深时，连续噪声 $x_2$ 的 MDI 远远超过真正的信号 $x_1$，默认数据下是 0.83 比 0.12。$x_1$ 只有两个取值，同一条路径上切过一次就没得切了；$x_2$ 却可以一直切下去，下面的小节点几乎都归它。Python [7] 限制每个叶子至少 5 个样本，仍然是 0.60 比 0.33。</li>
+      <li>置换重要性则清楚地显示只有 $x_1$ 有用。$x_2$ 和 $x_3$ 都在 0 附近，可能是小的正数，也可能是负数。负数的意思是打乱以后反而稍好。没有用的特征，这个数本来就会在 0 上下随机波动，所以离 0 很近时，不管正负，都读成「看不出它有用」。</li>
+      <li>叶子最少样本数越大，噪声分裂越少，MDI 的偏差越轻。到 50 时，默认数据下 $x_1$ 升到 0.84，但纯噪声 $x_2$ 仍有 0.16，没有完全消失。测试准确率同时从约 0.56 升到 0.74。它比 0.7 还高一点，是因为这 500 个测试点里恰好翻转得少。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b06">
+  <summary>验证：不纯度增益小例子、分裂搜索 vs 暴力枚举、回归分裂的增益公式、代价复杂度序列的性质、MDI 归一化、习题数值</summary>
+  <p class="verify-intro muted">页面内手写 CART 的结果与暴力枚举和解析公式对照（固定种子）；Python 参考值来自 <code>code/B06_trees.py</code>（手写 CART 与 scikit-learn 的 <code>DecisionTreeClassifier</code> / <code>DecisionTreeRegressor</code>、剪枝路径逐项对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">优点</div>
+  <ul style="margin:0">
+    <li><strong>可解释。</strong>小树可以直接画出来，写成「如果……就……」的规则。</li>
+    <li><strong>对特征的单调变换不变。</strong>单调变换指不改变大小顺序的变换，例如取对数、换单位。树只用到排序，所以训练样本的分法不变，不需要标准化，$x_j$ 上的离群值也影响不大。</li>
+    <li><strong>自动处理交互作用与非线性，</strong>不需要事先指定形式。</li>
+    <li><strong>可处理类别特征。</strong>例如「行业」，设它有 $K$ 种取值，没有大小顺序。先算每个行业里 $y$ 的平均值 $\bar y$，二分类时就是这个行业的违约比例。再按 $\bar y$ 从低到高排好，只需检查 $K-1$ 个候选分裂。8 个行业只要试 7 种切法，不用试遍 127 种分组（习题 4）。这个捷径对回归和二分类成立，不管 $K$ 有多大；要预测的标签有三类或更多时，它不再保证找到最优的分法。</li>
+    <li><strong>可处理缺失值。</strong>经典 CART 用替代分裂（surrogate splits）：某个样本缺了要问的特征，就改用另一个分法最相近的特征来决定它走哪边。</li>
+    <li><strong>预测快。</strong>一次预测只要从根走到叶子，时间是 $O(\text{深度})$。</li>
+  </ul>
+</div>
+<p>「不变」有一个小例外。阈值取两个相邻数的中点，变换之后中点会移动。例如相邻的取值是 2 和 8，中点是 5；取对数再切，换算回来的中点是 4。训练样本分得一样，但一个数值为 4.5 的新样本会被分到不同的一边。这种差别通常很小。</p>
+<p>另外，上面说的是 CART 这种方法能做到的，软件不一定都实现了。scikit-learn 的决策树没有替代分裂，但从 1.3 版起可以直接接收缺失值，用的是另一种办法：找分裂时，把缺失的样本整体放到左边试一次、右边试一次，留增益大的那种。类别特征则要先编码成数字。</p>
+<div class="box prop" id="fx-4">
+  <div class="box-title">缺点</div>
+  <ul style="margin:0">
+    <li><strong>高方差、不稳定</strong>（图 5）。单棵树的预测精度通常不如其他方法。</li>
+    <li><strong>轴平行、分段常数。</strong>难以表示斜向或光滑的关系（图 3、6），不能外推。</li>
+    <li><strong>贪心生长不保证全局最优，</strong>异或数据就是例子（图 2）。</li>
+    <li><strong>MDI 特征重要性有偏</strong>（图 7）。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>一句话概括：要让人看懂规则，用一棵浅树；要预测得准，用很多棵树。具体场景见下表。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>建议</th></tr></thead>
+<tbody>
+<tr><td>需要向业务方展示、可审计的规则，例如授信政策、合规</td><td>浅树，深度 3–5，剪枝后使用</td></tr>
+<tr><td>追求预测精度的表格数据</td><td>不要用单棵树，用随机森林或梯度提升（B07）</td></tr>
+<tr><td>探索性分析：找交互作用、把客户分群</td><td>浅树很好用，但结构不稳定。用自助法重抽几十次，只相信反复出现的分裂</td></tr>
+<tr><td>关系光滑、近似线性，或需要外推</td><td>用线性模型，或广义可加模型（GAM），它把每个变量的平滑曲线相加。树只能给出阶梯</td></tr>
+<tr><td>时间序列中的价格水平等非平稳特征，也就是均值、波动这类统计规律会随时间变的量</td><td>先变换成收益率、比率这类平稳的量。树无法外推</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>k 近邻（KNN，B04）。</strong>两者都是「局部」方法：看附近的训练样本是什么，就预测什么。区别在于谁算「附近」。KNN 按距离找最近的 $k$ 个，所有特征一视同仁。树的「附近」是同一个叶子，由数据决定，倾向于只沿有用的特征切。所以树通常比 KNN 更能抵抗无关特征，B04 讲的维度灾难也较轻。</li>
+  <li><strong>正则化（B03）。</strong>正则化是在损失后面加一项惩罚，防止模型太复杂。剪枝是同一个思想：$\alpha|T|$ 就是对叶子数的惩罚。它只数个数、不管大小，这类惩罚叫 $L_0$ 惩罚。选 $\alpha$ 用 B02 的交叉验证，和选 $\lambda$ 一样。</li>
+  <li><strong>集成学习（B07）。</strong>bagging 与随机森林平均很多深树，用来降方差。boosting 依次叠加很多浅树，每一棵修正前面的错误，用来降偏差。</li>
+  <li><strong>可解释性（B17）。</strong>SHAP（Shapley additive explanations）把一次预测拆成各个特征的贡献。直接按定义算很慢，但对树有专门的快速算法，叫 TreeSHAP。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B06 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的章节，右边是用到本章的章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B07」：集成方法分别解决了单棵树的哪个缺点？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>Bagging 和随机森林解决高方差（图 5）。Boosting 用很多浅树一步步减小偏差，也能逼近斜向和光滑的边界（图 6）。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码先手写两样东西，再与 scikit-learn 对照：一是 CART，分类用基尼，回归用平方误差；二是最弱链接剪枝，与 <code>cost_complexity_pruning_path</code> 比较。后半部分检验前面讲过的几个结论：交叉验证选 $\alpha$、自助样本上的不稳定、斜边界、MDI 与置换重要性。完整脚本见 <a href="code/B06_trees.py"><code>code/B06_trees.py</code></a>。</p>
+<pre><code class="language-python" id="code-b06">"""B06 决策树 —— 不纯度（基尼、熵、误分率）、手写 CART（分类 / 回归）与 scikit-learn 对照、
+代价复杂度剪枝（最弱链接）与交叉验证、树的不稳定性、轴平行划分的局限、基于不纯度的特征重要性的偏差。
+运行：python B06_trees.py   （Python 3.13+，numpy、scikit-learn）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+
+rng = np.random.default_rng(106)
+
+# ---------- 1. 不纯度与信息增益：一个小例子 ----------
+gini = lambda p: 1 - np.sum(p ** 2)
+entropy = lambda p: -np.sum(p[p &gt; 0] * np.log2(p[p &gt; 0]))
+miscls = lambda p: 1 - p.max()
+parent, L, R = np.array([40, 40]), np.array([30, 10]), np.array([10, 30])        # 方案 A
+L2, R2 = np.array([20, 40]), np.array([20, 0])                                    # 方案 B
+for name, f in [("基尼", gini), ("熵（比特）", entropy), ("误分率", miscls)]:
+    g = lambda l, r: f(parent / 80) - (l.sum() * f(l / l.sum()) + r.sum() * f(r / r.sum())) / 80
+    print(f"[1] {name:&lt;6}：父节点 {f(parent / 80):.4f}   方案 A (30/10 | 10/30) 增益 {g(L, R):.4f}   方案 B (20/40 | 20/0) 增益 {g(L2, R2):.4f}")
+
+
+# ---------- 2. 手写 CART（分类：基尼；回归：平方误差）----------
+def best_split(X, y, idx, crit, min_leaf):
+    best = (0.0, None, None)
+    n = len(idx)
+    for j in range(X.shape[1]):
+        o = idx[np.argsort(X[idx, j], kind="stable")]; xs = X[o, j]; ys = y[o]
+        if crit == "gini":
+            c1 = np.cumsum(ys); nl = np.arange(1, n + 1); c1r = c1[-1] - c1; nr = n - nl
+            with np.errstate(invalid="ignore", divide="ignore"):
+                il = 1 - (c1 / nl) ** 2 - (1 - c1 / nl) ** 2; ir = 1 - (c1r / nr) ** 2 - (1 - c1r / nr) ** 2
+            parent_imp = 1 - (c1[-1] / n) ** 2 - (1 - c1[-1] / n) ** 2
+            score = n * parent_imp - (nl * il + nr * np.nan_to_num(ir))          # 加权不纯度的下降
+        else:
+            s1 = np.cumsum(ys); s2 = np.cumsum(ys ** 2); nl = np.arange(1, n + 1); nr = n - nl
+            sse_l = s2 - s1 ** 2 / nl
+            with np.errstate(invalid="ignore", divide="ignore"):
+                sse_r = (s2[-1] - s2) - (s1[-1] - s1) ** 2 / nr
+            score = (s2[-1] - s1[-1] ** 2 / n) - (sse_l + np.nan_to_num(sse_r))
+        ok = (nl &gt;= min_leaf) &amp; (nr &gt;= min_leaf) &amp; np.r_[xs[1:] &gt; xs[:-1], False]
+        if ok.any():
+            k = np.argmax(np.where(ok, score, -np.inf))
+            if score[k] &gt; best[0] + 1e-12:
+                best = (score[k], j, (xs[k] + xs[k + 1]) / 2)
+    return best
+
+
+def grow(X, y, idx, crit="gini", depth=0, max_depth=99, min_leaf=1):
+    node = {"n": len(idx), "value": y[idx].mean(), "idx": idx}
+    if depth &lt; max_depth and len(idx) &gt;= 2 * min_leaf:
+        g, j, t = best_split(X, y, idx, crit, min_leaf)
+        if j is not None:
+            m = X[idx, j] &lt;= t
+            node.update(feat=j, thr=t, left=grow(X, y, idx[m], crit, depth + 1, max_depth, min_leaf), right=grow(X, y, idx[~m], crit, depth + 1, max_depth, min_leaf))
+    return node
+
+
+def predict(node, x):
+    while "feat" in node:
+        node = node["left"] if x[node["feat"]] &lt;= node["thr"] else node["right"]
+    return node["value"]
+
+
+def leaves(node):
+    return 1 if "feat" not in node else leaves(node["left"]) + leaves(node["right"])
+
+
+X = rng.normal(size=(400, 4)); y = ((X[:, 0] + 0.5 * X[:, 1] ** 2 - 0.5 + 0.6 * rng.normal(size=400)) &gt; 0).astype(int)
+Xt = rng.normal(size=(4000, 4)); yt = ((Xt[:, 0] + 0.5 * Xt[:, 1] ** 2 - 0.5 + 0.6 * rng.normal(size=4000)) &gt; 0).astype(int)
+for d in [2, 4, None]:
+    mine = grow(X, y, np.arange(400), "gini", max_depth=d or 99)
+    sk = DecisionTreeClassifier(max_depth=d, random_state=0).fit(X, y)
+    pm = np.array([predict(mine, x) for x in Xt])
+    print(f"[2] 分类树 max_depth = {d}：手写叶子 {leaves(mine)} / sklearn {sk.get_n_leaves()}   测试集概率完全相同的比例 {np.mean(np.abs(pm - sk.predict_proba(Xt)[:, 1]) &lt; 1e-12):.4f}   "
+          f"训练准确率 {sk.score(X, y):.3f}   测试准确率 {sk.score(Xt, yt):.3f}" + ("（深树中有增益完全相同的候选分裂，sklearn 随机打乱特征顺序决定取哪个）" if d is None else ""))
+xr = np.sort(rng.uniform(0, 6, 200)); yr = np.sin(xr) + rng.normal(0, 0.3, 200)
+mine = grow(xr[:, None], yr, np.arange(200), "mse", max_depth=3)
+sk = DecisionTreeRegressor(max_depth=3).fit(xr[:, None], yr)
+grid = np.linspace(0, 6, 601)
+print(f"    回归树 max_depth = 3：手写与 sklearn 预测最大差 {np.abs(np.array([predict(mine, [g]) for g in grid]) - sk.predict(grid[:, None])).max():.1e}，叶子 {leaves(mine)}")
+
+
+# ---------- 3. 代价复杂度剪枝：最弱链接序列 vs sklearn ----------
+def prune_path(root, N):
+    """R(t) = n_t/N · Gini(t)（与 sklearn 相同）；每步剪掉 g(t) = (R(t) − R(T_t)) / (|T_t| − 1) 最小的内部节点。"""
+    def R(t):
+        p = t["value"]; return t["n"] / N * (1 - p ** 2 - (1 - p) ** 2)
+    def stats(t):
+        if "feat" not in t:
+            return R(t), 1
+        a, b = stats(t["left"]), stats(t["right"]); return a[0] + b[0], a[1] + b[1]
+    alphas = [0.0]
+    while "feat" in root:
+        cand = []
+        def walk(t):
+            if "feat" in t:
+                rt, nl = stats(t); cand.append(((R(t) - rt) / (nl - 1), t)); walk(t["left"]); walk(t["right"])
+        walk(root)
+        g = min(c[0] for c in cand)
+        for gc, t in cand:                                                  # 同一 α 下所有并列的节点一起剪
+            if gc &lt;= g + 1e-12 and "feat" in t:
+                for k in ["feat", "thr", "left", "right"]:
+                    t.pop(k)
+        alphas.append(max(g, alphas[-1]))
+    return np.array(alphas)
+full = grow(X, y, np.arange(400), "gini")
+a_mine = prune_path(full, 400)
+a_sk = DecisionTreeClassifier(random_state=0).fit(X, y).cost_complexity_pruning_path(X, y).ccp_alphas
+print(f"[3] 剪枝序列长度：手写 {len(a_mine)} / sklearn {len(a_sk)}   α 最大差 {np.abs(np.unique(np.round(a_mine, 12)) - np.unique(np.round(a_sk, 12))).max():.1e}   "
+      f"最大的 6 个 α：{np.round(a_sk[-6:], 4)}")
+
+# ---------- 4. 用交叉验证选 α（含 1-SE 规则）----------
+cv = []
+for a in a_sk[:-1]:
+    s = cross_val_score(DecisionTreeClassifier(ccp_alpha=a, random_state=0), X, y, cv=10)
+    cv.append((a, s.mean(), s.std() / np.sqrt(10), DecisionTreeClassifier(ccp_alpha=a, random_state=0).fit(X, y).get_n_leaves()))
+cv = np.array(cv); k = np.argmax(cv[:, 1]); k1 = np.max(np.where(cv[:, 1] &gt;= cv[k, 1] - cv[k, 2])[0])
+for name, i in [("CV 最优", k), ("1-SE 规则", k1)]:
+    m = DecisionTreeClassifier(ccp_alpha=cv[i, 0], random_state=0).fit(X, y)
+    print(f"[4] {name}：α = {cv[i, 0]:.4f}，叶子 {int(cv[i, 3])}，CV 准确率 {cv[i, 1]:.3f} ± {cv[i, 2]:.3f}，测试准确率 {m.score(Xt, yt):.3f}")
+print(f"    不剪枝：叶子 {int(cv[0, 3])}，测试准确率 {DecisionTreeClassifier(random_state=0).fit(X, y).score(Xt, yt):.3f}")
+
+# ---------- 5. 不稳定性：自助样本上的根节点分裂与预测方差 ----------
+roots, preds_deep, preds_small = [], [], []
+for b in range(200):
+    i = rng.integers(0, 400, 400)
+    deep = DecisionTreeClassifier(random_state=0).fit(X[i], y[i]); small = DecisionTreeClassifier(max_depth=2, random_state=0).fit(X[i], y[i])
+    roots.append((deep.tree_.feature[0], round(deep.tree_.threshold[0], 2)))
+    preds_deep.append(deep.predict_proba(Xt[:500])[:, 1]); preds_small.append(small.predict_proba(Xt[:500])[:, 1])
+feats = np.array([r[0] for r in roots]); th = np.array([r[1] for r in roots])
+print(f"[5] 200 个自助样本：根节点特征 x₀ 占 {np.mean(feats == 0):.0%}、x₁ 占 {np.mean(feats == 1):.0%}；x₀ 的阈值范围 [{th[feats == 0].min():.2f}, {th[feats == 0].max():.2f}]")
+print(f"    预测概率的平均方差：深树 {np.mean(np.var(preds_deep, 0)):.4f}   深度 2 {np.mean(np.var(preds_small, 0)):.4f}   "
+      f"200 棵深树的平均（bagging）测试准确率 {np.mean((np.mean(preds_deep, 0) &gt; 0.5) == yt[:500]):.3f} vs 单棵深树 {np.mean((preds_deep[0] &gt; 0.5) == yt[:500]):.3f}")
+
+# ---------- 6. 轴平行划分的局限：边界方向与所需叶子数 ----------
+print("[6] 线性边界 x₁ cos θ + x₂ sin θ &gt; 0（无噪声，n = 1000），深度 4 的树 / 逻辑回归 的测试准确率：")
+for deg in [0, 15, 30, 45]:
+    t = np.radians(deg); Xa = rng.uniform(-1, 1, (1000, 2)); ya = (Xa @ [np.cos(t), np.sin(t)] &gt; 0).astype(int)
+    Xb = rng.uniform(-1, 1, (5000, 2)); yb = (Xb @ [np.cos(t), np.sin(t)] &gt; 0).astype(int)
+    tr = DecisionTreeClassifier(max_depth=4).fit(Xa, ya); full_t = DecisionTreeClassifier().fit(Xa, ya)
+    print(f"    θ = {deg:&gt;2}°：树（深度 4）{tr.score(Xb, yb):.3f}   完全生长的树需要 {full_t.get_n_leaves():&gt;3} 个叶子   逻辑回归 {LogisticRegression(C=1e4).fit(Xa, ya).score(Xb, yb):.3f}")
+
+# ---------- 7. 不纯度特征重要性偏向「取值多」的特征 ----------
+n = 1000
+Z = np.c_[rng.integers(0, 2, n), rng.normal(size=n), rng.integers(0, 2, n)]      # 二值信号、连续噪声、二值噪声
+yz = Z[:, 0].astype(int) ^ (rng.random(n) &lt; 0.3).astype(int)
+Za, Zb, ya_, yb_ = train_test_split(Z, yz, test_size=0.5, random_state=0)
+m = DecisionTreeClassifier(min_samples_leaf=5, random_state=0).fit(Za, ya_)
+pi = permutation_importance(m, Zb, yb_, n_repeats=30, random_state=0).importances_mean
+print(f"[7] 不纯度重要性（MDI）：信号 {m.feature_importances_[0]:.3f}  连续噪声 {m.feature_importances_[1]:.3f}  二值噪声 {m.feature_importances_[2]:.3f}   "
+      f"测试集置换重要性：{pi[0]:.3f} / {pi[1]:.3f} / {pi[2]:.3f}")</code></pre>
+<div class="code-out" id="out-b06">[1] 基尼    ：父节点 0.5000   方案 A (30/10 | 10/30) 增益 0.1250   方案 B (20/40 | 20/0) 增益 0.1667
+[1] 熵（比特） ：父节点 1.0000   方案 A (30/10 | 10/30) 增益 0.1887   方案 B (20/40 | 20/0) 增益 0.3113
+[1] 误分率   ：父节点 0.5000   方案 A (30/10 | 10/30) 增益 0.2500   方案 B (20/40 | 20/0) 增益 0.2500
+[2] 分类树 max_depth = 2：手写叶子 4 / sklearn 4   测试集概率完全相同的比例 1.0000   训练准确率 0.828   测试准确率 0.800
+[2] 分类树 max_depth = 4：手写叶子 15 / sklearn 15   测试集概率完全相同的比例 1.0000   训练准确率 0.900   测试准确率 0.835
+[2] 分类树 max_depth = None：手写叶子 61 / sklearn 61   测试集概率完全相同的比例 0.9347   训练准确率 1.000   测试准确率 0.771（深树中有增益完全相同的候选分裂，sklearn 随机打乱特征顺序决定取哪个）
+    回归树 max_depth = 3：手写与 sklearn 预测最大差 3.3e-16，叶子 8
+[3] 剪枝序列长度：手写 25 / sklearn 25   α 最大差 0.0e+00   最大的 6 个 α：[0.006  0.0092 0.02   0.0269 0.038  0.1797]
+[4] CV 最优：α = 0.0060，叶子 8，CV 准确率 0.873 ± 0.014，测试准确率 0.830
+[4] 1-SE 规则：α = 0.0092，叶子 7，CV 准确率 0.868 ± 0.014，测试准确率 0.836
+    不剪枝：叶子 61，测试准确率 0.771
+[5] 200 个自助样本：根节点特征 x₀ 占 100%、x₁ 占 0%；x₀ 的阈值范围 [-0.36, 0.70]
+    预测概率的平均方差：深树 0.0944   深度 2 0.0218   200 棵深树的平均（bagging）测试准确率 0.804 vs 单棵深树 0.782
+[6] 线性边界 x₁ cos θ + x₂ sin θ &gt; 0（无噪声，n = 1000），深度 4 的树 / 逻辑回归 的测试准确率：
+    θ =  0°：树（深度 4）0.999   完全生长的树需要   2 个叶子   逻辑回归 0.999
+    θ = 15°：树（深度 4）0.981   完全生长的树需要  16 个叶子   逻辑回归 0.997
+    θ = 30°：树（深度 4）0.964   完全生长的树需要  21 个叶子   逻辑回归 0.998
+    θ = 45°：树（深度 4）0.949   完全生长的树需要  32 个叶子   逻辑回归 1.000
+[7] 不纯度重要性（MDI）：信号 0.329  连续噪声 0.601  二值噪声 0.070   测试集置换重要性：0.075 / -0.021 / -0.004</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 误分率分不出两个方案，</strong>基尼与熵都偏好产生纯叶子的方案 B。</li>
+  <li><strong>[2] 手写的树与 scikit-learn 对得上。</strong>深度 2 和 4 时预测完全相同，回归树也一致，最大差 $3.3\times10^{-16}$ 只是舍入误差。完全生长时叶子数相同，但有 6.5% 的测试点预测不同。原因是深处的节点样本很少，常有几个分裂的增益一模一样，scikit-learn 随机打乱特征顺序来决定取哪个。这也说明，深树的结构有一部分是任意的。</li>
+  <li><strong>[3] 剪枝序列与 scikit-learn 完全一致。</strong></li>
+  <li><strong>[4] 剪枝很值得。</strong>CV 选出 8 个叶子的树，测试准确率 0.830。不剪枝有 61 个叶子，只有 0.771，低了约 6 个百分点。1-SE 规则选 7 个叶子，准确率相当。</li>
+  <li><strong>[5] 根节点的阈值在自助样本间大幅变动。</strong>200 棵深树平均后，准确率是 0.804，其中一棵单独用是 0.782。代码里的特征从 0 开始编号，所以输出里的 x₀ 就是正文的 $x_1$。</li>
+  <li><strong>[6] 边界越斜，树越吃力。</strong>从 0° 转到 45°，完全生长的树从 2 个叶子增加到 32 个，深度 4 的树准确率从 0.999 降到 0.949。逻辑回归始终接近 1。</li>
+  <li><strong>[7] MDI 把最高的重要性给了连续噪声。</strong>置换重要性正确地只认 $x_1$。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>根据一棵树的结构下结论，</strong>例如「最重要的变量就是根节点那个」。根节点只是在这一份样本里得分最高，有时和第二名只差一点点。换一个自助样本，阈值会变，有时连特征也会变（图 5）。下结论之前，先重抽很多次，看这个分裂是否反复出现。</li>
+  <li><strong>相信 <code>feature_importances_</code>。</strong>它在训练集上计算，又偏向取值多的特征，纯噪声也可能排第一（图 7）。应该用测试集上的置换重要性。SHAP（B17）不能代替它：SHAP 说明的是模型用了哪些特征。如果树已经过拟合，把噪声学了进去，噪声特征的 SHAP 值也会很大。</li>
+  <li><strong>不剪枝，也不限制深度。</strong>scikit-learn 的默认参数会一直长到每个叶子都纯，训练准确率 100% 只说明树背下了答案，不说明它能预测。应该用交叉验证选 $\alpha$、最大深度或叶子最少样本数。</li>
+  <li><strong>以为树需要标准化。</strong>做了没有坏处，也没有用处，因为树只看大小顺序。真正有用的是针对斜向关系构造特征，例如两个变量的比率或差值。</li>
+  <li><strong>用树预测有趋势的变量的水平。</strong>树不能外推，特征超出训练范围以后，预测就停在最边上那个叶子的均值。应该改成预测收益率这类平稳的量（习题 8）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>父节点有 40 个正例、40 个负例。方案 A 分成 (30+, 10−) 与 (10+, 30−)；方案 B 分成 (20+, 40−) 与 (20+, 0−)。分别用误分率、基尼、熵计算两个方案的增益。增益是父节点的不纯度，减去两个子节点不纯度按样本数的加权平均。</p>
+  <details><summary>查看答案</summary>
+    <p>先写出每个节点的正例比例 $p$，代入 $E=\min(p,1-p)$、$G=2p(1-p)$、$H=-p\log_2p-(1-p)\log_2(1-p)$，再加权相减。</p>
+    <p>父节点：$p=0.5$，所以 $E=0.5$，$G=0.5$，$H=1$。</p>
+    <p>方案 A：子节点 $p=0.75,0.25$，各占一半，两边的不纯度相同。</p>
+    <ul>
+      <li>误分率：$0.5-0.25=0.25$。</li>
+      <li>基尼：每边 $2\cdot0.75\cdot0.25=0.375$，增益 $0.125$。</li>
+      <li>熵：每边 $H(0.25)=0.811$，增益 $0.189$。</li>
+    </ul>
+    <p>方案 B：左边 60 个样本，$p=1/3$，占 3/4；右边 20 个，$p=1$，占 1/4。右边是纯的，三种不纯度都是 0，只算左边。</p>
+    <ul>
+      <li>误分率：$0.5-\frac34\cdot\frac13=0.25$。</li>
+      <li>基尼：左边 $2\cdot\frac13\cdot\frac23=\frac49$，增益 $0.5-\frac34\cdot\frac49=0.167$。</li>
+      <li>熵：$H(1/3)=0.918$，增益 $1-\frac34\cdot0.918=0.311$。</li>
+    </ul>
+    <p>误分率认为两个方案一样好；基尼和熵都偏好切出纯节点的 B。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 2</div>
+  <p>既然最终评价指标往往是误分率，为什么生长树时用基尼或熵，而剪枝时（ESL 建议）可以用误分率？</p>
+  <details><summary>查看答案</summary>
+    <p>因为两个阶段的任务不同。</p>
+    <p>生长时，一刀好不好，要看它有没有为后面铺路，所以需要一把灵敏的尺子。基尼和熵严格凹，只要两边的类别比例不同，增益就为正，也会奖励切出纯节点的分裂。误分率是两段直线（图 1 左图），两边猜的类别不变时增益就是 0，很多有用的分裂会被它漏掉。</p>
+    <p>剪枝时，树已经长好，不用再为后面铺路，评估的是最终这棵子树的预测表现。这时用和目标一致的误分率就很合理。scikit-learn 没有这样做，剪枝时仍用生长时的不纯度，默认是基尼。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>回归树的节点 $t$ 有 $n_t$ 个样本，一次分裂把它分成左边 $n_L$ 个、右边 $n_R$ 个，两边 $y$ 的均值是 $\bar y_L$ 和 $\bar y_R$。平方误差 SSE 是每个 $y_i$ 与所在节点均值之差的平方和。证明这次分裂使平方误差下降 $\frac{n_Ln_R}{n_t}(\bar y_L-\bar y_R)^2$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先把总平方和拆成「组内」和「组间」两部分，下降的正是组间那部分；再把组间部分用两边均值之差写出来。</p>
+    <p>先看左边的样本。把 $y_i-\bar y_t$ 写成 $(y_i-\bar y_L)+(\bar y_L-\bar y_t)$，平方后求和。交叉项里有 $\sum_{i\in L}(y_i-\bar y_L)$，离均值的差加起来是 0，所以交叉项消失，只剩 $\text{SSE}(L)+n_L(\bar y_L-\bar y_t)^2$。右边同理，于是：</p>
+    $$
+    \begin{aligned}
+    \text{SSE}(t) &= \sum_{i\in t}(y_i-\bar y_t)^2=\text{SSE}(L)+\text{SSE}(R)+n_L(\bar y_L-\bar y_t)^2+n_R(\bar y_R-\bar y_t)^2 && \text{组内 + 组间} \\
+    \bar y_t &= \frac{n_L\bar y_L+n_R\bar y_R}{n_t}\ \Rightarrow\ \bar y_L-\bar y_t=\frac{n_R}{n_t}(\bar y_L-\bar y_R),\quad \bar y_R-\bar y_t=-\frac{n_L}{n_t}(\bar y_L-\bar y_R) && \\
+    \text{下降量} &= n_L\frac{n_R^2}{n_t^2}\Delta^2+n_R\frac{n_L^2}{n_t^2}\Delta^2=\frac{n_Ln_R}{n_t}\Delta^2,\quad\Delta=\bar y_L-\bar y_R && n_L+n_R=n_t
+    \end{aligned}
+    $$
+    <p>第二行用的是：总均值等于两边均值的加权平均。代入 $\bar y_L-\bar y_t$，再用 $n_t-n_L=n_R$ 化简就得到。第三行把第二行代回组间部分，提出 $n_Ln_R$，括号里剩下 $n_R+n_L=n_t$，和分母约掉一个 $n_t$。</p>
+    <p>所以分裂偏好两侧均值差得远，而且两侧样本数比较均衡的切分。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>$n=1000$ 个样本、$p=20$ 个连续特征，每个特征的取值各不相同。根节点有多少个候选分裂？若某个特征是有 8 个取值的类别变量，取值之间没有大小顺序，二分类时需要检查多少个分裂？</p>
+  <details><summary>查看答案</summary>
+    <p>连续特征只要数空档。1000 个不同的数之间有 999 个空档，也就是 999 个阈值，所以共 $20\times999=19980$ 个。</p>
+    <p>无序类别没有空档可数，要数的是「把 8 个类别分成两组」的分法。每个类别可以去左边或右边，共 $2^8$ 种；左右互换是同一种分法，所以除以 2；再去掉有一边是空的那一种，得到 $2^{8-1}-1=127$ 种。</p>
+    <p>但二分类或回归时不用全试。把类别按类内 $\bar y$ 排序后，一定有一个最优分法就是这个顺序上的某个切点（Fisher 1958；ESL §9.2.4），所以只需检查 7 个。这里的 $\bar y$ 在二分类时就是该类别里正例的比例。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>剪枝时，一棵树的代价是 $R_\alpha(T)=R(T)+\alpha|T|$：误差加上 $\alpha$ 乘以叶子数。设剪枝序列中 $T_{k+1}$ 是在 $\alpha_{k+1}$ 处，把 $T_k$ 的某个内部节点 $t$ 下面的分支 $T_t$ 剪掉得到的。证明 $R_{\alpha_{k+1}}(T_k)=R_{\alpha_{k+1}}(T_{k+1})$，即两棵树在临界值处代价相同。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是把两棵树的代价相减。它们只在 $t$ 这里不同，别处的误差和叶子数都抵消了。剪掉之后，误差从 $R(T_t)$ 变成 $R(t)$，叶子数从 $|T_t|$ 变成 1。</p>
+    $$
+    \begin{aligned}
+    R_\alpha(T_k)-R_\alpha(T_{k+1}) &= \big[R(T_t)-R(t)\big]+\alpha\big(|T_t|-1\big) && \text{两棵树只在 }t\text{ 处不同，其余部分相减为 0} \\
+    &= (|T_t|-1)\big[\alpha-g(t)\big] && \text{提出 }|T_t|-1\text{，其中 }g(t)=\frac{R(t)-R(T_t)}{|T_t|-1} \\
+    &= 0\quad\text{当 }\alpha=\alpha_{k+1}=g(t) && \alpha\lt g(t)\text{ 时保留分支更优，}\alpha\gt g(t)\text{ 时剪掉更优}
+    \end{aligned}
+    $$
+    <p>所以 $\alpha_{k+1}$ 正好是剪与不剪打平的价钱。如果有几个节点的 $g$ 并列最小，会同时剪掉。对每个剪掉的分支都做同样的计算，差都是 0，结论不变。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>某内部节点 $t$ 如果变成叶子，误差是 $R(t)=0.10$。保留它下面的分支，则有 4 个叶子，误差是 $R(T_t)=0.04$。求临界值 $g(t)$，也就是每多一个叶子平均换来的误差下降。$\alpha=0.01$ 与 $\alpha=0.03$ 时，是否剪掉这个分支？</p>
+  <details><summary>查看答案</summary>
+    <p>分支让误差下降 0.06，多用了 3 个叶子，所以 $g(t)=(0.10-0.04)/(4-1)=0.02$。每个叶子值 0.02，价钱比它低就留，比它高就剪。</p>
+    <ul>
+      <li>$\alpha=0.01\lt0.02$：保留。核对：保留的代价 $R_\alpha(T_t)=0.04+0.04=0.08\lt0.11$，剪掉的代价是 $0.10+0.01=0.11$。</li>
+      <li>$\alpha=0.03\gt0.02$：剪掉。核对：保留的代价 $0.04+0.12=0.16\gt0.13$，剪掉的代价是 $0.10+0.03=0.13$。</li>
+    </ul>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>一个违约模型用随机森林训练，也就是很多棵树取平均。「客户 ID 的数值」在它的 <code>feature_importances_</code> 中排第二。这说明什么？如何确认？</p>
+  <details><summary>查看答案</summary>
+    <p>有两种可能的解释。</p>
+    <p>第一种，很可能是 MDI 的偏差。客户 ID 的取值极多，几乎每人一个，深树可以在小节点上用它「记住」个别样本（图 7）。</p>
+    <p>第二种是泄漏，也就是模型用到了它本不该用的信息。如果 ID 按开户时间分配，而违约率随时间变化，ID 实际上编码了时间。</p>
+    <p>确认方法是在留出集上计算置换重要性。如果接近 0，说明模型在新数据上并不靠它，排第二多半是 MDI 的偏差。如果明显为正，就去检查 ID 与时间的关系，并改用前推验证：永远用过去训练，用未来检验（B18）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>用 2015–2022 年的数据训练一棵回归树，以「过去 20 日均价」为特征预测下一日收盘价。2023 年该资产价格创出新高并持续上涨。树的预测会怎样？如何改进？</p>
+  <details><summary>查看答案</summary>
+    <p>均价超过训练期的范围以后，所有样本都落入「均价最高」的那个叶子。树报的一直是训练期这个叶子的平均收盘价，也就是一条水平线。价格涨得越高，低估得越多。树不能外推。</p>
+    <p>改进有两条路。一是预测平稳的目标，例如收益率，而不是价格水平；特征也换成平稳量，例如价格偏离均线的百分比、波动率。二是把树和能外推的模型组合起来，例如先用线性模型拟合趋势，再用树拟合剩下的部分。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§8.1 决策树基础：§8.1.1 回归树（含代价复杂度剪枝算法 8.1）、§8.1.2 分类树（基尼与熵）、§8.1.3 树与线性模型的比较、§8.1.4 优缺点。</li>
+  <li><strong>ESL</strong>（2nd ed.）§9.2 基于树的方法：§9.2.2 回归树（最弱链接剪枝）、§9.2.3 分类树、§9.2.4 其他问题（类别特征、损失矩阵、缺失值的替代分裂、为何二叉、不稳定性、缺乏光滑性）；§10.13.1 相对重要性。</li>
+  <li><strong>Murphy PML</strong>（2022）§18.1 分类与回归树（CART）：§18.1.2 模型拟合、§18.1.3 正则化、§18.1.5 优缺点。</li>
+  <li>补充：Breiman, Friedman, Olshen &amp; Stone (1984) <em>Classification and Regression Trees</em>；Strobl et al. (2007) 关于 MDI 偏差的分析。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ---------- 不纯度 ---------- */
+  const IMP = { gini: p => 2 * p * (1 - p), entropy: p => (p <= 0 || p >= 1 ? 0 : -(p * Math.log2(p) + (1 - p) * Math.log2(1 - p))), mis: p => Math.min(p, 1 - p) };
+
+  /* ---------- CART：X 为 n×p 数组，y 为 0/1（分类）或实数（回归） ---------- */
+  function bestSplit(X, y, idx, crit, minLeaf) {
+    const n = idx.length, p = X[0].length; let best = { gain: 1e-12, feat: -1, thr: 0 };
+    if (n < 2 * minLeaf) return best;
+    let S = 0, S2 = 0; idx.forEach(i => { S += y[i]; S2 += y[i] * y[i]; });
+    const impP = crit === 'mse' ? S2 - S * S / n : n * IMP[crit](S / n);
+    for (let j = 0; j < p; j++) {
+      const o = idx.slice().sort((a, b) => X[a][j] - X[b][j]); let s = 0, s2 = 0;
+      for (let k = 0; k < n - 1; k++) {
+        const v = y[o[k]]; s += v; s2 += v * v; const nl = k + 1, nr = n - nl;
+        if (nl < minLeaf || nr < minLeaf || X[o[k + 1]][j] <= X[o[k]][j]) continue;
+        const g = crit === 'mse' ? impP - (s2 - s * s / nl) - ((S2 - s2) - (S - s) ** 2 / nr) : impP - nl * IMP[crit](s / nl) - nr * IMP[crit]((S - s) / nr);
+        if (g > best.gain + 1e-12) best = { gain: g, feat: j, thr: (X[o[k]][j] + X[o[k + 1]][j]) / 2 };
+      }
+    }
+    return best;
+  }
+  let NODE_ID = 0;
+  function mkNode(X, y, idx, depth, box) { let s = 0; idx.forEach(i => (s += y[i])); return { id: NODE_ID++, idx, n: idx.length, val: idx.length ? s / idx.length : 0, depth, box }; }
+  function splitNode(X, y, nd, sp, crit, minLeaf) {
+    const L = nd.idx.filter(i => X[i][sp.feat] <= sp.thr), R = nd.idx.filter(i => X[i][sp.feat] > sp.thr), bl = nd.box.map(r => r.slice()), br = nd.box.map(r => r.slice());
+    bl[sp.feat][1] = sp.thr; br[sp.feat][0] = sp.thr;
+    Object.assign(nd, { feat: sp.feat, thr: sp.thr, gain: sp.gain, left: mkNode(X, y, L, nd.depth + 1, bl), right: mkNode(X, y, R, nd.depth + 1, br) });
+  }
+  function growFull(X, y, crit = 'gini', maxDepth = 99, minLeaf = 1, box) {
+    const root = mkNode(X, y, M.range(0, X.length), 0, box || X[0].map(() => [-Infinity, Infinity]));
+    (function rec(nd) { if (nd.depth >= maxDepth) return; const sp = bestSplit(X, y, nd.idx, crit, minLeaf); if (sp.feat < 0) return; splitNode(X, y, nd, sp, crit, minLeaf); rec(nd.left); rec(nd.right); })(root);
+    return root;
+  }
+  const isLeaf = (nd, a = -1) => nd.feat === undefined || (nd.pa !== undefined && nd.pa <= a);
+  function predict(nd, x, a = -1) { while (!isLeaf(nd, a)) nd = x[nd.feat] <= nd.thr ? nd.left : nd.right; return nd.val; }
+  function leavesOf(nd, a = -1) { return isLeaf(nd, a) ? [nd] : [...leavesOf(nd.left, a), ...leavesOf(nd.right, a)]; }
+  function internalOf(nd, a = -1) { return isLeaf(nd, a) ? [] : [nd, ...internalOf(nd.left, a), ...internalOf(nd.right, a)]; }
+  /* 最弱链接剪枝：给每个内部节点记录被剪掉的 α（pa）；返回临界 α 序列 */
+  function prunePath(root, N) {
+    const R = nd => nd.n / N * IMP.gini(nd.val), alphas = [0];
+    internalOf(root).forEach(nd => delete nd.pa);
+    while (!isLeaf(root, Infinity) && root.pa === undefined) {
+      const live = nd => nd.feat !== undefined && nd.pa === undefined, stats = nd => (!live(nd) ? [R(nd), 1] : (() => { const a = stats(nd.left), b = stats(nd.right); return [a[0] + b[0], a[1] + b[1]]; })());
+      const cand = []; (function walk(nd) { if (!live(nd)) return; const [rt, nl] = stats(nd); cand.push([(R(nd) - rt) / (nl - 1), nd]); walk(nd.left); walk(nd.right); })(root);
+      const g = Math.max(Math.min(...cand.map(c => c[0])), alphas[alphas.length - 1]);
+      cand.forEach(([gc, nd]) => { if (gc <= g + 1e-12) nd.pa = g; });
+      alphas.push(g);
+    }
+    return alphas;
+  }
+  const R_T = (root, N, a) => leavesOf(root, a).reduce((t, l) => t + l.n / N * IMP.gini(l.val), 0);
+
+  /* ---------- 数据 ---------- */
+  function data2(R, kind, n) { const X = [], y = []; for (let i = 0; i < n; i++) { let x, k; if (kind === 'blobs') { k = i % 2; x = [R.normal() * 0.9 + (k ? 0.9 : -0.9), R.normal() * 0.9 + (k ? 0.6 : -0.6)]; } else if (kind === 'xor') { x = [R.random() * 6 - 3, R.random() * 6 - 3]; k = (x[0] * x[1] > 0) !== (R.random() < 0.1) ? 1 : 0; } else if (kind === 'diag') { x = [R.random() * 6 - 3, R.random() * 6 - 3]; k = (x[0] + x[1] + 0.8 * R.normal() > 0) ? 1 : 0; } else { x = [R.random() * 6 - 3, R.random() * 6 - 3]; k = (Math.hypot(x[0], x[1]) + 0.3 * R.normal() < 1.8) ? 1 : 0; } X.push(x); y.push(k); } return { X, y }; }
+  function dataQ(R, n) { const X = [], y = []; for (let i = 0; i < n; i++) { const x = [R.normal(), R.normal()]; X.push(x); y.push(x[0] + 0.5 * x[1] ** 2 - 0.5 + 0.6 * R.normal() > 0 ? 1 : 0); } return { X, y }; }
+  const acc = (root, D, a = -1) => M.mean(D.X.map((x, i) => ((predict(root, x, a) > 0.5 ? 1 : 0) === D.y[i] ? 1 : 0)));
+  const clip = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const leafColor = (P, p, a = 0.5) => SC.alpha(p > 0.5 ? P.c[1] : P.c[0], 0.08 + a * Math.abs(2 * p - 1));
+  function partShapes(P, root, a, lim, newest) { const sh = leavesOf(root, a).map(l => ({ type: 'rect', layer: 'below', x0: clip(l.box[0][0], lim[0], lim[1]), x1: clip(l.box[0][1], lim[0], lim[1]), y0: clip(l.box[1][0], lim[2], lim[3]), y1: clip(l.box[1][1], lim[2], lim[3]), fillcolor: leafColor(P, l.val), line: { color: SC.alpha(P.ink2, 0.6), width: 1 } })); if (newest && newest.feat !== undefined) { const b = newest.box; sh.push(newest.feat === 0 ? { type: 'line', x0: newest.thr, x1: newest.thr, y0: clip(b[1][0], lim[2], lim[3]), y1: clip(b[1][1], lim[2], lim[3]), line: { color: P.c[2], width: 4 } } : { type: 'line', y0: newest.thr, y1: newest.thr, x0: clip(b[0][0], lim[0], lim[1]), x1: clip(b[0][1], lim[0], lim[1]), line: { color: P.c[2], width: 4 } }); } return sh; }
+  const scat = (P, D, sz = 6) => [0, 1].map(k => ({ x: D.X.filter((_, i) => D.y[i] === k).map(v => v[0]), y: D.X.filter((_, i) => D.y[i] === k).map(v => v[1]), mode: 'markers', marker: { color: P.c[k], size: sz, symbol: k ? 'diamond' : 'circle', line: { color: P.surface, width: 1 } }, name: `类别 ${k}`, hoverinfo: 'skip' }));
+
+  /* ====================== 图 1：不纯度与增益 ====================== */
+  (function () {
+    const s = { t: 0 };
+    const ro = SC.readout('ro-imp');
+    let seeder;
+    const gen = R => { s.x = []; s.y = []; for (let i = 0; i < 120; i++) { const k = i % 2; s.x.push(R.normal() * 1.1 + (k ? 0.9 : -0.9)); s.y.push(k); } s.o = M.range(0, 120).sort((a, b) => s.x[a] - s.x[b]); };
+    const stats = t => { let nl = 0, cl = 0, nr = 0, cr = 0; s.x.forEach((v, i) => { if (v <= t) { nl++; cl += s.y[i]; } else { nr++; cr += s.y[i]; } }); return { nl, nr, pl: nl ? cl / nl : 0, pr: nr ? cr / nr : 0, pp: (cl + cr) / (nl + nr) }; };
+    const gainOf = (st, f) => f(st.pp) - (st.nl * f(st.pl) + st.nr * f(st.pr)) / (st.nl + st.nr);
+    const half = { gini: IMP.gini, entropy: p => IMP.entropy(p) / 2, mis: IMP.mis };
+    SC.slider('ctl-imp', { label: '阈值 $t$', min: -3, max: 3, step: 0.02, value: s.t, onInput: v => { s.t = v; up(); } });
+    seeder = SC.seedControl('ctl-imp', { seed: 21, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chF.update(); chG.update(); }
+    const chF = SC.chart('ch-imp-f', P => {
+      const ps = M.linspace(0, 1, 201), st = stats(s.t), wl = st.nl / (st.nl + st.nr), cols = { gini: P.c[0], entropy: P.c[2], mis: P.c[1] }, nm = { gini: '基尼', entropy: '熵 / 2', mis: '误分率' };
+      const tr = Object.keys(half).map(k => ({ x: ps, y: ps.map(half[k]), line: { color: cols[k], width: 2.5, dash: k === 'mis' ? 'dash' : 'solid' }, name: nm[k], hoverinfo: 'skip' }));
+      const chords = Object.keys(half).map(k => ({ x: [st.pl, st.pr], y: [half[k](st.pl), half[k](st.pr)], mode: 'lines+markers', line: { color: cols[k], width: 1.2, dash: 'dot' }, marker: { size: 7, color: cols[k] }, showlegend: false, hoverinfo: 'skip' }));
+      const avg = Object.keys(half).map(k => ({ x: [st.pp, st.pp], y: [wl * half[k](st.pl) + (1 - wl) * half[k](st.pr), half[k](st.pp)], mode: 'lines+markers', line: { color: cols[k], width: 3 }, marker: { size: 9, symbol: ['circle-open', 'circle'], color: cols[k] }, showlegend: false, hoverinfo: 'skip' }));
+      return { data: [...tr, ...chords, ...avg], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '类别 1 的比例 p' }, range: [0, 1] }, yaxis: { title: { text: '不纯度' }, range: [0, 0.55] } } };
+    });
+    const chG = SC.chart('ch-imp-g', P => {
+      const ts = M.linspace(-3, 3, 241), st = stats(s.t), GG = {}, G = k => (GG[k] = GG[k] || ts.map(t => gainOf(stats(t), half[k]))); const top = Math.max(...G('mis'), ...G('gini'), ...G('entropy')) * 1.08;
+      ro.set(`阈值 $t=${F(s.t, 2)}$：左 ${st.nl} 个（$p_L=${F(st.pl, 3)}$），右 ${st.nr} 个（$p_R=${F(st.pr, 3)}$）&nbsp;·&nbsp; 增益：基尼 $${F(gainOf(st, half.gini), 4)}$，熵/2 $${F(gainOf(st, half.entropy), 4)}$，误分率 $${F(gainOf(st, half.mis), 4)}$`);
+      return { data: [
+        { x: ts, y: G('gini'), line: { color: P.c[0], width: 2.5 }, name: '基尼增益', hoverinfo: 'skip' },
+        { x: ts, y: G('entropy'), line: { color: P.c[2], width: 2.5 }, name: '熵/2 增益', hoverinfo: 'skip' },
+        { x: ts, y: G('mis'), line: { color: P.c[1], width: 2.5, dash: 'dash', shape: 'hv' }, name: '误分率增益', hoverinfo: 'skip' },
+        { x: [s.t, s.t], y: [-0.03, top], line: { color: P.ink2, width: 1.5 }, name: '当前 t', hoverinfo: 'skip' },
+        { x: s.x.filter((_, i) => !s.y[i]), y: s.x.filter((_, i) => !s.y[i]).map(() => -0.015), mode: 'markers', marker: { color: P.c[0], size: 6, opacity: 0.6 }, name: '类别 0', hoverinfo: 'skip' },
+        { x: s.x.filter((_, i) => s.y[i]), y: s.x.filter((_, i) => s.y[i]).map(() => -0.03), mode: 'markers', marker: { color: P.c[1], size: 6, symbol: 'diamond', opacity: 0.6 }, name: '类别 1', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.2 }, xaxis: { title: { text: '阈值 t（一维特征 x）' }, range: [-3, 3] }, yaxis: { title: { text: '增益 ΔI' }, range: [-0.04, top] } } };
+    });
+  })();
+
+  /* ====================== 图 2：逐步分裂 ====================== */
+  (function () {
+    const s = { kind: 'blobs', crit: 'gini', minLeaf: 3 }, LIM = [-3, 3, -3, 3];
+    const ro = SC.readout('ro-grow');
+    let seeder;
+    const reset = () => { NODE_ID = 0; s.root = mkNode(s.D.X, s.D.y, M.range(0, s.D.X.length), 0, [[-Infinity, Infinity], [-Infinity, Infinity]]); s.leaves = [s.root]; s.newest = null; s.steps = 0; s.hist = [{ k: 1, tr: acc(s.root, s.D), te: acc(s.root, s.T) }]; };
+    const gen = R => { s.D = data2(R, s.kind, 200); s.T = data2(R, s.kind, 2000); reset(); };
+    function step() { let best = null, bl = null; s.leaves.forEach(l => { if (l.sp === undefined) l.sp = bestSplit(s.D.X, s.D.y, l.idx, s.crit, s.minLeaf); if (l.sp.feat >= 0 && (!best || l.sp.gain > best.gain)) { best = l.sp; bl = l; } }); if (!best) return false; splitNode(s.D.X, s.D.y, bl, best, s.crit, s.minLeaf); s.leaves = s.leaves.filter(l => l !== bl).concat([bl.left, bl.right]); s.newest = bl; s.steps++; s.hist.push({ k: s.leaves.length, tr: acc(s.root, s.D), te: acc(s.root, s.T) }); return true; }
+    SC.segmented('ctl-grow', { label: '数据', options: [{ value: 'blobs', label: '两团' }, { value: 'xor', label: '异或' }, { value: 'diag', label: '斜线' }, { value: 'circle', label: '圆' }], value: s.kind, onChange: v => { s.kind = v; gen(seeder.rng()); up(); } });
+    SC.segmented('ctl-grow', { label: '准则', options: [{ value: 'gini', label: '基尼' }, { value: 'entropy', label: '熵' }], value: s.crit, onChange: v => { s.crit = v; reset(); up(); } });
+    SC.slider('ctl-grow', { label: '叶子最少样本数', min: 1, max: 20, step: 1, value: s.minLeaf, fmt: v => v.toFixed(0), onInput: v => { s.minLeaf = v; reset(); for (let i = 0; i < 6; i++) step(); up(); } });
+    SC.animator('ctl-grow', { interval: 350, step: () => { const r = step(); up(); return r; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-grow', { seed: 22, fixed: false, onResample: R => { gen(R); for (let i = 0; i < 6; i++) step(); up(); } });
+    gen(seeder.rng()); for (let i = 0; i < 6; i++) step();
+    function up() { chP.update(); chT.update(); }
+    const chP = SC.chart('ch-grow-p', P => {
+      const h = s.hist[s.hist.length - 1], nb = s.newest;
+      ro.set(`第 ${s.steps} 步：${s.leaves.length} 个叶子，训练准确率 $${F(h.tr, 3)}$，测试准确率 $${F(h.te, 3)}$${nb ? ` &nbsp;·&nbsp; 最新分裂：$x_${nb.feat + 1}\\le${F(nb.thr, 2)}$（节点 ${nb.n} 个样本，加权${s.crit === 'gini' ? '基尼' : '熵'}下降 $${F(nb.gain, 2)}$）` : ''} &nbsp;·&nbsp; 测试准确率历史：${s.hist.filter((_, i) => i % Math.max(1, Math.ceil(s.hist.length / 8)) === 0 || i === s.hist.length - 1).map(v => v.te.toFixed(3)).join(' → ')}`);
+      return { data: scat(P, s.D), layout: { shapes: partShapes(P, s.root, -1, LIM, nb), legend: { orientation: 'h', y: 1.08 }, xaxis: { title: { text: 'x₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-3, 3], scaleanchor: 'x' } } };
+    });
+    const chT = SC.chart('ch-grow-t', P => {
+      let cnt = 0; const pos = new Map(); (function lay(nd) { if (nd.feat === undefined) { pos.set(nd, cnt++); return; } lay(nd.left); lay(nd.right); pos.set(nd, (pos.get(nd.left) + pos.get(nd.right)) / 2); })(s.root);
+      const ex = [], ey = [], nodes = []; (function walk(nd) { nodes.push(nd); if (nd.feat !== undefined) { [nd.left, nd.right].forEach(c => { ex.push(pos.get(nd), pos.get(c), null); ey.push(-nd.depth, -c.depth, null); walk(c); }); } })(s.root);
+      const inn = nodes.filter(n => n.feat !== undefined), lv = nodes.filter(n => n.feat === undefined), maxD = Math.max(...nodes.map(n => n.depth)), showTxt = inn.length <= 14;
+      return { data: [
+        { x: ex, y: ey, mode: 'lines', line: { color: P.ink2, width: 1.2 }, hoverinfo: 'skip', showlegend: false },
+        { x: inn.map(n => pos.get(n)), y: inn.map(n => -n.depth), mode: showTxt ? 'markers+text' : 'markers', text: inn.map(n => `x${n.feat === 0 ? '₁' : '₂'}≤${n.thr.toFixed(2)}`), textposition: 'top center', textfont: { size: 10, color: P.ink }, marker: { size: 10, color: P.surface, line: { color: P.ink, width: 1.5 }, symbol: 'square' }, name: '内部节点（左支 = 是）', hovertemplate: inn.map(n => `x${n.feat + 1} ≤ ${n.thr.toFixed(3)}<br>n = ${n.n}，p̂ = ${n.val.toFixed(2)}<extra></extra>`) },
+        { x: lv.map(n => pos.get(n)), y: lv.map(n => -n.depth), mode: 'markers', marker: { size: lv.map(n => 6 + 14 * Math.sqrt(n.n / s.D.X.length)), color: lv.map(n => n.val), cmin: 0, cmax: 1, colorscale: [[0, P.c[0]], [0.5, P.surface], [1, P.c[1]]], line: { color: P.ink2, width: 1 } }, name: '叶子（颜色 = p̂）', hovertemplate: lv.map(n => `叶子：n = ${n.n}<br>p̂(类别 1) = ${n.val.toFixed(2)}<extra></extra>`) },
+        ...(s.newest ? [{ x: [pos.get(s.newest)], y: [-s.newest.depth], mode: 'markers', marker: { size: 22, color: 'rgba(0,0,0,0)', line: { color: P.c[2], width: 3 } }, name: '最新分裂', hoverinfo: 'skip' }] : []),
+      ], layout: { legend: { orientation: 'h', y: 1.08 }, xaxis: { visible: false, range: [-0.8, Math.max(cnt - 0.2, 1)] }, yaxis: { title: { text: '深度' }, range: [-maxD - 0.6, 0.7], tickvals: M.range(0, maxD + 1).map(d => -d), ticktext: M.range(0, maxD + 1).map(String), zeroline: false } } };
+    });
+  })();
+
+  /* ====================== 图 3：回归树 ====================== */
+  (function () {
+    const s = { d: 3, ext: false };
+    const ro = SC.readout('ro-reg');
+    let seeder;
+    const gen = R => { s.x = M.range(0, 150).map(() => 6 * R.random()); s.y = s.x.map(v => Math.sin(v) + 0.3 * R.normal()); s.xt = M.range(0, 2000).map(() => 6 * R.random()); s.yt = s.xt.map(v => Math.sin(v) + 0.3 * R.normal()); s.trees = M.range(1, 11).map(d => growFull(s.x.map(v => [v]), s.y, 'mse', d, 1)); s.err = s.trees.map(t => ({ tr: M.mean(s.x.map((v, i) => (predict(t, [v]) - s.y[i]) ** 2)), te: M.mean(s.xt.map((v, i) => (predict(t, [v]) - s.yt[i]) ** 2)) })); };
+    SC.slider('ctl-reg', { label: '深度 $d$', min: 1, max: 10, step: 1, value: s.d, fmt: v => v.toFixed(0), onInput: v => { s.d = v; up(); } });
+    SC.checkbox('ctl-reg', { label: '显示外推区间 $x\\in[6,8]$', value: s.ext, onChange: v => { s.ext = v; up(); } });
+    seeder = SC.seedControl('ctl-reg', { seed: 23, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chF.update(); chE.update(); }
+    const chF = SC.chart('ch-reg-f', P => {
+      const t = s.trees[s.d - 1], hi = s.ext ? 8 : 6, g = M.linspace(0, hi, 801), e = s.err[s.d - 1];
+      ro.set(`深度 $${s.d}$：${leavesOf(t).length} 个叶子 &nbsp;·&nbsp; 训练 MSE $${F(e.tr, 4)}$，测试 MSE $${F(e.te, 4)}$（噪声方差 0.09，平均来说测试 MSE 不会更低）${s.ext ? ` &nbsp;·&nbsp; $x=7.5$ 处预测 $${F(predict(t, [7.5]), 3)}$，真值 $\\sin7.5=${F(Math.sin(7.5), 3)}$` : ''}`);
+      return { data: [
+        { x: s.x, y: s.y, mode: 'markers', marker: { color: SC.alpha(P.ink2, 0.5), size: 5 }, name: '训练数据', hoverinfo: 'skip' },
+        { x: g, y: g.map(Math.sin), line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '真函数 sin x', hoverinfo: 'skip' },
+        { x: g, y: g.map(v => predict(t, [v])), line: { color: P.c[0], width: 3, shape: 'hv' }, name: `回归树（深度 ${s.d}）`, hovertemplate: 'x=%{x:.2f}<br>ŷ=%{y:.3f}<extra></extra>' },
+        ...(s.ext ? [{ x: [6, 6], y: [-2, 2], line: { color: P.c[1], width: 1.5, dash: 'dash' }, name: '训练范围边界', hoverinfo: 'skip' }] : []),
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: 'x' }, range: [0, hi] }, yaxis: { title: { text: 'y' }, range: [-2, 2] } } };
+    });
+    const chE = SC.chart('ch-reg-e', P => ({ data: [
+      { x: M.range(1, 11), y: s.err.map(e => e.tr), mode: 'lines+markers', line: { color: P.c[0], width: 3 }, name: '训练 MSE', hovertemplate: '深度 %{x}<br>%{y:.4f}<extra></extra>' },
+      { x: M.range(1, 11), y: s.err.map(e => e.te), mode: 'lines+markers', line: { color: P.c[1], width: 3 }, name: '测试 MSE', hovertemplate: '深度 %{x}<br>%{y:.4f}<extra></extra>' },
+      { x: [1, 10], y: [0.09, 0.09], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '噪声方差', hoverinfo: 'skip' },
+      { x: [s.d], y: [s.err[s.d - 1].te], mode: 'markers', marker: { size: 16, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 3 } }, name: '当前', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '深度 d' }, dtick: 1 }, yaxis: { title: { text: '均方误差' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 4：剪枝路径 ====================== */
+  (function () {
+    const s = { k: 0 }, LIM = [-3, 3, -3, 3];
+    const ro = SC.readout('ro-prune');
+    let seeder, slK;
+    const gen = R => {
+      s.D = dataQ(R, 300); s.T = dataQ(R, 3000); s.root = growFull(s.D.X, s.D.y, 'gini', 99, 1, [[-Infinity, Infinity], [-Infinity, Infinity]]); s.alphas = prunePath(s.root, 300);
+      const ev = s.alphas.map((a, i) => (i + 1 < s.alphas.length ? Math.sqrt(Math.max(a, 1e-9) * s.alphas[i + 1]) : a * 1.01)), folds = M.range(0, 300).map(i => i % 5), errs = ev.map(() => []);
+      for (let f = 0; f < 5; f++) { const tr = { X: s.D.X.filter((_, i) => folds[i] !== f), y: s.D.y.filter((_, i) => folds[i] !== f) }, va = { X: s.D.X.filter((_, i) => folds[i] === f), y: s.D.y.filter((_, i) => folds[i] === f) }, rt = growFull(tr.X, tr.y, 'gini', 99, 1, [[-Infinity, Infinity], [-Infinity, Infinity]]); prunePath(rt, tr.X.length); ev.forEach((a, i) => errs[i].push(1 - acc(rt, va, a))); }
+      s.path = s.alphas.map((a, i) => ({ a, leaves: leavesOf(s.root, a).length, tr: 1 - acc(s.root, s.D, a), te: 1 - acc(s.root, s.T, a), cv: M.mean(errs[i]), se: M.sd(errs[i]) / Math.sqrt(5) }));
+      const best = s.path.reduce((b, p, i) => (p.cv < s.path[b].cv ? i : b), 0); s.best = best; s.one = s.path.reduce((b, p, i) => (p.cv <= s.path[best].cv + s.path[best].se ? i : b), best);
+      if (slK) slK.el.max = s.alphas.length - 1; s.k = Math.min(s.k, s.alphas.length - 1);
+    };
+    seeder = SC.seedControl('ctl-prune', { seed: 24, fixed: false, onResample: R => { gen(R); s.k = s.best; slK.set(s.k, false); up(); } });
+    gen(seeder.rng()); s.k = s.best;
+    slK = SC.slider('ctl-prune', { label: '$\\alpha$ 序号 $k$（0 = 完整树）', min: 0, max: s.alphas.length - 1, step: 1, value: s.k, fmt: v => v.toFixed(0), onInput: v => { s.k = Math.min(v, s.alphas.length - 1); up(); } });
+    SC.button('ctl-prune', { label: 'CV 最优', onClick: () => { s.k = s.best; slK.set(s.k, false); up(); } });
+    SC.button('ctl-prune', { label: '1-SE 规则', onClick: () => { s.k = s.one; slK.set(s.k, false); up(); } });
+    function up() { chP.update(); chE.update(); }
+    const chP = SC.chart('ch-prune-p', P => {
+      const p = s.path[s.k], a = p.a + 1e-12;
+      ro.set(`$k=${s.k}$（共 ${s.alphas.length - 1} 次剪枝）：$\\alpha_k=${F(p.a, 4)}$，${p.leaves} 个叶子 &nbsp;·&nbsp; 训练误差 $${F(p.tr, 3)}$，CV 误差 $${F(p.cv, 3)}\\pm${F(p.se, 3)}$，测试误差 $${F(p.te, 3)}$ &nbsp;·&nbsp; CV 最优 ${s.path[s.best].leaves} 个叶子（测试 $${F(s.path[s.best].te, 3)}$），1-SE ${s.path[s.one].leaves} 个叶子（测试 $${F(s.path[s.one].te, 3)}$），完整树 ${s.path[0].leaves} 个叶子（测试 $${F(s.path[0].te, 3)}$）`);
+      return { data: scat(P, s.D, 5), layout: { shapes: partShapes(P, s.root, a, LIM, null), showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-3, 3], scaleanchor: 'x' } } };
+    });
+    const chE = SC.chart('ch-prune-e', P => {
+      const L = s.path.map(p => p.leaves), cur = s.path[s.k];
+      return { data: [
+        { x: L, y: s.path.map(p => p.tr), mode: 'lines+markers', line: { color: P.c[0], width: 2.5, shape: 'hv' }, marker: { size: 5 }, name: '训练误差', hovertemplate: '%{x} 叶<br>%{y:.3f}<extra>训练</extra>' },
+        { x: L, y: s.path.map(p => p.cv), error_y: { type: 'data', array: s.path.map(p => p.se), color: SC.alpha(P.c[2], 0.5), thickness: 1 }, mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, marker: { size: 5 }, name: '5 折 CV 误差', hovertemplate: '%{x} 叶<br>%{y:.3f}<extra>CV</extra>' },
+        { x: L, y: s.path.map(p => p.te), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 5 }, name: '测试误差', hovertemplate: '%{x} 叶<br>%{y:.3f}<extra>测试</extra>' },
+        { x: [cur.leaves], y: [cur.te], mode: 'markers', marker: { size: 16, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 3 } }, name: '当前', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '叶子数 |T|（对数）' }, type: 'log', tickvals: [1, 2, 5, 10, 20, 50, 100] }, yaxis: { title: { text: '误差率' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 5：自助样本 ====================== */
+  (function () {
+    const s = { mode: 'full' }, G = M.linspace(-3, 3, 61);
+    const ro = SC.readout('ro-boot');
+    let seeder;
+    const gen = R => { s.D = dataQ(R, 200); s.T = dataQ(R, 2000); s.boots = M.range(0, 20).map(() => M.range(0, 200).map(() => Math.floor(R.random() * 200))); fit(); };
+    const fit = () => { const d = s.mode === 'full' ? 99 : 2; s.trees = s.boots.map(b => growFull(b.map(i => s.D.X[i]), b.map(i => s.D.y[i]), 'gini', d, 1)); s.Z = s.trees.map(t => G.map(yv => G.map(xv => predict(t, [xv, yv])))); s.Zm = G.map((_, i) => G.map((_, j) => M.mean(s.Z.map(z => z[i][j])))); s.accs = s.trees.map(t => acc(t, s.T)); s.accBag = M.mean(s.T.X.map((x, i) => ((M.mean(s.trees.map(t => predict(t, x))) > 0.5 ? 1 : 0) === s.T.y[i] ? 1 : 0))); s.rootF = s.trees.map(t => `x${t.feat + 1}≤${t.thr.toFixed(2)}`); };
+    SC.segmented('ctl-boot', { label: '树', options: [{ value: 'full', label: '完全生长' }, { value: 'd2', label: '深度 2' }], value: s.mode, onChange: v => { s.mode = v; fit(); ch.update(); } });
+    seeder = SC.seedControl('ctl-boot', { seed: 25, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-boot', P => {
+      const th = M.linspace(-3, 3, 121);
+      ro.set(`单棵树测试准确率：平均 $${F(M.mean(s.accs), 3)}$（范围 $${F(Math.min(...s.accs), 3)}$–$${F(Math.max(...s.accs), 3)}$）&nbsp;·&nbsp; 20 棵平均（bagging）$${F(s.accBag, 3)}$ &nbsp;·&nbsp; 前 6 棵树的根节点：${s.rootF.slice(0, 6).join('，')}`);
+      return { data: [
+        ...s.Z.map((z, i) => ({ type: 'contour', x: G, y: G, z, contours: { start: 0.5, end: 0.5, size: 1, coloring: 'none' }, line: { color: SC.alpha(P.c[4], 0.45), width: 1.2 }, showscale: false, hoverinfo: 'skip', showlegend: i === 0, name: '单棵树的边界' })),
+        { type: 'contour', x: G, y: G, z: s.Zm, contours: { start: 0.5, end: 0.5, size: 1, coloring: 'none' }, line: { color: P.c[2], width: 4 }, showscale: false, hoverinfo: 'skip', showlegend: true, name: '20 棵平均的边界' },
+        { x: th.map(v => 0.5 - 0.5 * v * v), y: th, line: { color: P.ink, width: 2, dash: 'dash' }, name: '真实边界 x₁ = 0.5 − 0.5x₂²', hoverinfo: 'skip' },
+        ...scat(P, s.D, 5),
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-3, 3], scaleanchor: 'x' } } };
+    });
+  })();
+
+  /* ====================== 图 6：轴平行 ====================== */
+  (function () {
+    const s = { th: 45, d: 4 }, LIM = [-1, 1, -1, 1], THS = M.range(0, 19).map(i => i * 5);
+    const ro = SC.readout('ro-axis');
+    let seeder;
+    const mk = (R, n, deg) => { const t = deg * Math.PI / 180, X = [], y = []; for (let i = 0; i < n; i++) { const x = [2 * R.random() - 1, 2 * R.random() - 1]; X.push(x); y.push(x[0] * Math.cos(t) + x[1] * Math.sin(t) > 0 ? 1 : 0); } return { X, y }; };
+    const box = [[-1, 1], [-1, 1]];
+    const gen = R => { s.U = M.range(0, 400).map(() => [2 * R.random() - 1, 2 * R.random() - 1]); s.V = M.range(0, 3000).map(() => [2 * R.random() - 1, 2 * R.random() - 1]); s.curve = THS.map(deg => { const D = lab(s.U, deg), T = lab(s.V, deg), full = growFull(D.X, D.y, 'gini', 99, 1, box), dd = growFull(D.X, D.y, 'gini', s.d, 1, box); return { deg, leaves: leavesOf(full).length, acc: acc(dd, T) }; }); };
+    const lab = (U, deg) => { const t = deg * Math.PI / 180; return { X: U, y: U.map(x => (x[0] * Math.cos(t) + x[1] * Math.sin(t) > 0 ? 1 : 0)) }; };
+    SC.slider('ctl-axis', { label: '边界法向角 $\\theta$（°）', min: 0, max: 90, step: 5, value: s.th, fmt: v => v.toFixed(0), onInput: v => { s.th = v; chP.update(); chN.update(); } });
+    SC.slider('ctl-axis', { label: '树深度 $d$', min: 1, max: 10, step: 1, value: s.d, fmt: v => v.toFixed(0), onInput: v => { s.d = v; s.curve.forEach(c => { const D = lab(s.U, c.deg), T = lab(s.V, c.deg); c.acc = acc(growFull(D.X, D.y, 'gini', s.d, 1, box), T); }); chP.update(); chN.update(); } });
+    seeder = SC.seedControl('ctl-axis', { seed: 26, fixed: false, onResample: R => { gen(R); chP.update(); chN.update(); } });
+    gen(seeder.rng());
+    const chP = SC.chart('ch-axis-p', P => {
+      const D = lab(s.U, s.th), T = lab(s.V, s.th), t = growFull(D.X, D.y, 'gini', s.d, 1, box), c = s.curve.find(v => v.deg === s.th), tr = s.th * Math.PI / 180;
+      ro.set(`$\\theta=${s.th}^\\circ$：深度 ${s.d} 的树有 ${leavesOf(t).length} 个叶子，测试准确率 $${F(acc(t, T), 3)}$ &nbsp;·&nbsp; 完全生长的树需要 ${c.leaves} 个叶子 &nbsp;·&nbsp; 逻辑回归只需 3 个参数（$\\beta_0,\\beta_1,\\beta_2$）`);
+      return { data: [{ x: [-Math.sin(tr) * 1.5, Math.sin(tr) * 1.5], y: [Math.cos(tr) * 1.5, -Math.cos(tr) * 1.5], line: { color: P.ink, width: 2, dash: 'dash' }, name: '真实边界', hoverinfo: 'skip' }, ...scat(P, D, 4)],
+        layout: { shapes: partShapes(P, t, -1, LIM, null), legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x₁' }, range: [-1, 1], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-1, 1], scaleanchor: 'x' } } };
+    });
+    const chN = SC.chart('ch-axis-n', P => ({ data: [
+      { x: THS, y: s.curve.map(c => c.leaves), mode: 'lines+markers', line: { color: P.c[0], width: 3 }, name: '完全生长需要的叶子数', hovertemplate: 'θ=%{x}°<br>%{y} 叶<extra></extra>' },
+      { x: THS, y: s.curve.map(c => 100 * (1 - c.acc)), mode: 'lines+markers', line: { color: P.c[1], width: 3, dash: 'dash' }, name: `深度 ${s.d} 的测试误差（%）`, hovertemplate: 'θ=%{x}°<br>误差 %{y:.1f}%<extra></extra>' },
+      { x: [s.th, s.th], y: [0, Math.max(...s.curve.map(c => c.leaves))], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '当前 θ', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '边界法向角 θ（°）' }, dtick: 15 }, yaxis: { title: { text: '叶子数 / 误差（%）' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 7：特征重要性 ====================== */
+  function mdi(root, p) { const imp = new Array(p).fill(0); internalOf(root).forEach(nd => { imp[nd.feat] += nd.n * IMP.gini(nd.val) - nd.left.n * IMP.gini(nd.left.val) - nd.right.n * IMP.gini(nd.right.val); }); const s = imp.reduce((a, b) => a + b, 0); return imp.map(v => v / s); }
+  function permImp(R, root, T, reps = 20) { const base = acc(root, T); return [0, 1, 2].map(j => M.mean(M.range(0, reps).map(() => { const perm = M.range(0, T.X.length); for (let i = perm.length - 1; i > 0; i--) { const k = Math.floor(R.random() * (i + 1)); [perm[i], perm[k]] = [perm[k], perm[i]]; } return base - acc(root, { X: T.X.map((x, i) => { const z = x.slice(); z[j] = T.X[perm[i]][j]; return z; }), y: T.y }); }))); }
+  (function () {
+    const s = { ml: 1 };
+    const ro = SC.readout('ro-imp2');
+    let seeder;
+    const mk = (R, n) => { const X = [], y = []; for (let i = 0; i < n; i++) { const x = [R.random() < 0.5 ? 1 : 0, R.normal(), R.random() < 0.5 ? 1 : 0]; X.push(x); y.push(R.random() < 0.3 ? 1 - x[0] : x[0]); } return { X, y }; };
+    const gen = R => { s.R = R; s.D = mk(R, 500); s.T = mk(R, 500); fit(); };
+    const fit = () => { const t = growFull(s.D.X, s.D.y, 'gini', 99, s.ml); s.leaves = leavesOf(t).length; s.mdi = mdi(t, 3); s.pi = permImp(s.R, t, s.T); s.acc = acc(t, s.T); };
+    SC.slider('ctl-imp2', { label: '叶子最少样本数', min: 1, max: 50, step: 1, value: s.ml, fmt: v => v.toFixed(0), onInput: v => { s.ml = v; fit(); ch.update(); } });
+    seeder = SC.seedControl('ctl-imp2', { seed: 27, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-imp2', P => {
+      const names = ['x₁ 二值信号', 'x₂ 连续噪声', 'x₃ 二值噪声'];
+      ro.set(`叶子最少 ${s.ml} 个样本：树有 ${s.leaves} 个叶子，测试准确率 $${F(s.acc, 3)}$（贝叶斯上限 0.7）&nbsp;·&nbsp; MDI：$${s.mdi.map(v => F(v, 3)).join('\\ /\\ ')}$ &nbsp;·&nbsp; 置换重要性：$${s.pi.map(v => F(v, 3)).join('\\ /\\ ')}$`);
+      return { data: [
+        { type: 'bar', x: names, y: s.mdi, marker: { color: P.c[0] }, name: 'MDI（训练集，归一化）', hovertemplate: '%{x}<br>%{y:.3f}<extra>MDI</extra>' },
+        { type: 'bar', x: names, y: s.pi, marker: { color: P.c[2] }, name: '置换重要性（测试集准确率下降）', hovertemplate: '%{x}<br>%{y:.3f}<extra>置换</extra>' },
+      ], layout: { barmode: 'group', bargap: 0.3, legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '特征' } }, yaxis: { title: { text: '重要性' } } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b01', label: 'B01 学习框架', x: 9, y: 18, chapter: 'B01', tip: '偏差–方差、模型复杂度' },
+    { id: 'b02', label: 'B02 模型评估', x: 9, y: 50, chapter: 'B02', tip: '交叉验证选 α、1-SE 规则' },
+    { id: 'b04', label: 'B04 分类基础', x: 9, y: 84, chapter: 'B04', tip: 'KNN：另一种局部方法' },
+    { id: 'self', label: 'B06 决策树', x: 38, y: 50, self: true, tip: '贪心分裂、代价复杂度剪枝' },
+    { id: 'b07', label: 'B07 集成学习', x: 68, y: 15, chapter: 'B07', tip: 'Bagging 降方差，boosting 降偏差' },
+    { id: 'b17', label: 'B17 可解释性', x: 68, y: 50, chapter: 'B17', tip: '置换重要性、TreeSHAP' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 68, y: 85, chapter: 'B18', tip: '非平稳与外推、泄漏' },
+  ], [
+    { from: 'b01', to: 'self' }, { from: 'b02', to: 'self' }, { from: 'b04', to: 'self' },
+    { from: 'self', to: 'b07' }, { from: 'self', to: 'b17' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b06', () => {
+    const rows = [], gainP = (f, l, r) => { const n = l[0] + l[1] + r[0] + r[1], pp = (l[0] + r[0]) / n; return f(pp) - ((l[0] + l[1]) * f(l[0] / (l[0] + l[1])) + (r[0] + r[1]) * f(r[0] / (r[0] + r[1]))) / n; };
+    rows.push({ name: 'Python [1]：方案 A 基尼增益 0.125', analytic: 0.125, numeric: gainP(IMP.gini, [30, 10], [10, 30]), tol: 1e-12 });
+    rows.push({ name: 'Python [1]：方案 B 基尼增益 0.1667', analytic: 1 / 6, numeric: gainP(IMP.gini, [20, 40], [20, 0]), tol: 1e-12 });
+    rows.push({ name: 'Python [1]：方案 B 信息增益 0.3113 比特', analytic: 0.3113, numeric: gainP(IMP.entropy, [20, 40], [20, 0]), tol: 1e-4 });
+    rows.push({ name: 'Python [1]：误分率增益 A = B = 0.25', analytic: gainP(IMP.mis, [30, 10], [10, 30]), numeric: gainP(IMP.mis, [20, 40], [20, 0]), tol: 1e-12 });
+    { const R = SC.rng(601), D = dataQ(R, 60), idx = M.range(0, 60), sp = bestSplit(D.X, D.y, idx, 'gini', 1); let best = 0; for (let j = 0; j < 2; j++) D.X.forEach(xa => { const t = xa[j], L = idx.filter(i => D.X[i][j] <= t), Rr = idx.filter(i => D.X[i][j] > t); if (!L.length || !Rr.length) return; const pl = M.mean(L.map(i => D.y[i])), pr = M.mean(Rr.map(i => D.y[i])), pp = M.mean(D.y); best = Math.max(best, 60 * IMP.gini(pp) - L.length * IMP.gini(pl) - Rr.length * IMP.gini(pr)); });
+      rows.push({ name: '分裂搜索（扫描 + 累计计数）= 暴力枚举的最大增益', analytic: best, numeric: sp.gain, tol: 1e-10 }); }
+    { const R = SC.rng(602), x = M.range(0, 50).map(() => 6 * R.random()), y = x.map(v => Math.sin(v) + 0.3 * R.normal()), sp = bestSplit(x.map(v => [v]), y, M.range(0, 50), 'mse', 1), L = x.map((v, i) => i).filter(i => x[i] <= sp.thr), Rr = x.map((v, i) => i).filter(i => x[i] > sp.thr), yl = M.mean(L.map(i => y[i])), yr = M.mean(Rr.map(i => y[i]));
+      rows.push({ name: '习题 3：SSE 下降 $=\\frac{n_Ln_R}{n_t}(\\bar y_L-\\bar y_R)^2$', analytic: L.length * Rr.length / 50 * (yl - yr) ** 2, numeric: sp.gain, tol: 1e-9 });
+      let bb = Infinity; x.forEach(t => { const a = y.filter((_, i) => x[i] <= t), b = y.filter((_, i) => x[i] > t); if (!a.length || !b.length) return; const ma = M.mean(a), mb = M.mean(b); bb = Math.min(bb, a.reduce((s, v) => s + (v - ma) ** 2, 0) + b.reduce((s, v) => s + (v - mb) ** 2, 0)); });
+      const my = M.mean(y); rows.push({ name: '深度 1 回归树 = 暴力搜索的最优两段常数', analytic: bb, numeric: y.reduce((s, v) => s + (v - my) ** 2, 0) - sp.gain, tol: 1e-9 }); }
+    { const R = SC.rng(603), D = dataQ(R, 200), root = growFull(D.X, D.y, 'gini', 99, 1, [[-Infinity, Infinity], [-Infinity, Infinity]]);
+      rows.push({ name: '完全生长的树训练准确率 = 1（无重复点）', analytic: 1, numeric: acc(root, D), tol: 0 });
+      const al = prunePath(root, 200); let mono = 1; for (let i = 1; i < al.length; i++) if (al[i] < al[i - 1] - 1e-15) mono = 0;
+      rows.push({ name: '剪枝临界值 $\\alpha_k$ 单调不减，最终剪到根', analytic: 1, numeric: mono && leavesOf(root, al[al.length - 1] + 1e-12).length === 1 ? 1 : 0, tol: 0, note: `${al.length - 1} 次剪枝` });
+      let mx = 0; for (let k = 1; k < al.length; k++) { const a = al[k], before = R_T(root, 200, al[k - 1] + 1e-13) + a * leavesOf(root, al[k - 1] + 1e-13).length, after = R_T(root, 200, a + 1e-13) + a * leavesOf(root, a + 1e-13).length; mx = Math.max(mx, Math.abs(before - after)); }
+      rows.push({ name: '习题 5：临界值处 $R_{\\alpha_{k+1}}(T_k)=R_{\\alpha_{k+1}}(T_{k+1})$（最大差）', analytic: 0, numeric: mx, tol: 1e-12 });
+      const imp = mdi(root, 2); rows.push({ name: 'MDI 归一化后之和 = 1', analytic: 1, numeric: imp[0] + imp[1], tol: 1e-12 }); }
+    rows.push({ name: '习题 4：候选分裂数 $20\\times999$', analytic: 19980, numeric: 20 * 999, tol: 0 });
+    rows.push({ name: '习题 4：8 个类别的二分法 $2^7-1$', analytic: 127, numeric: 2 ** 7 - 1, tol: 0 });
+    rows.push({ name: '习题 6：$g(t)=(0.10-0.04)/3$', analytic: 0.02, numeric: (0.10 - 0.04) / 3, tol: 1e-12 });
+    rows.push({ name: '基尼 = 两次抽样类别不同的概率（$p=0.3$）', analytic: 2 * 0.3 * 0.7, numeric: 1 - 0.3 ** 2 - 0.7 ** 2, tol: 1e-12 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

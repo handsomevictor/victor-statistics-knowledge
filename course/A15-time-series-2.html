@@ -1,0 +1,1167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A15 时间序列 II · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A15">
+<main>
+
+<h1>A15 时间序列 II：GARCH、协整与 VAR</h1>
+<p class="subtitle">A14 的 ARMA（自回归移动平均）模型用过去预测<em>平均水平</em>。但金融收益的平均水平几乎预测不了，能预测的是<em>波动</em>：大波动之后往往跟着大波动。本章先用 ARCH / GARCH 描述波动怎样随时间变化。然后从一个序列走到多个序列：几个到处漂的价格，可能被一根「看不见的绳子」拴在一起，这叫协整；几个平稳的序列，可能互相影响，描述它们的工具叫向量自回归（VAR）。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong>为什么风险模型在平静期之后的崩盘中频频失效？明天、下个月的波动率该预测成多少？两只股票的价差是真的会回归，还是只是巧合？利率变动会怎样在几个月内传导到汇率和股市？</p>
+<p>前两个问题用 GARCH 回答，第三个用协整，第四个用 VAR。三个模型回答的是不同的问题，可以分开学：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>模型</th><th>刻画什么</th><th>核心方程</th><th>典型用途</th></tr></thead>
+<tbody>
+<tr><td>GARCH(1,1)</td><td>波动率能持续多久：昨天波动大，今天的方差也偏大</td><td>$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$</td><td>算在险价值（VaR）、期权定价、波动率目标（按预测的波动调整仓位）</td></tr>
+<tr><td>协整</td><td>两个到处漂的序列之间，有没有长期稳定的关系</td><td>$y_t-\beta x_t\sim\text{I}(0)$，也就是这个组合是平稳的</td><td>配对交易、期现套利（赌期货和现货的价格靠拢）、汇率均衡</td></tr>
+<tr><td>VAR($p$)</td><td>几个平稳序列怎样互相影响</td><td>$\bm y_t=\bm c+A_1\bm y_{t-1}+\dots+\bm\varepsilon_t$</td><td>宏观冲击的传导、脉冲响应、预测</td></tr>
+</tbody></table></div>
+<p>两个缩写很像，不要混淆。VaR（Value at Risk）是在险价值，一个亏损数字；VAR（vector autoregression）是向量自回归，一个模型。</p>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">条件期望与全期望公式（<a href="A01-probability.html">A01</a>）</div>
+  <p>条件期望是「知道某些信息之后，平均是多少」。本章的信息是「到昨天为止知道的一切」，记作 $\mathcal F_{t-1}$。所以 $\E[r_t\mid\mathcal F_{t-1}]$ 就是站在昨天收盘时，对今天收益的预测。</p>
+  <p>全期望公式说：先在每种情况下求平均，再对各种情况求平均，得到的就是总平均，$\E\big[\E[X\mid\mathcal F]\big]=\E[X]$。例如一半的日子方差是 1，另一半是 9，那么长期来看，方差平均是 $0.5\times1+0.5\times9=5$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">AR(1)、ARMA(1,1) 与半衰期（<a href="A14-time-series-1.html">A14</a>）</div>
+  <p>AR(1) 是「今天 = 昨天的 $\phi$ 倍 + 新冲击」：$x_t=\phi x_{t-1}+\varepsilon_t$。$|\phi|\lt1$ 时序列平稳，也就是统计规律不随时间变。它的自相关函数（ACF，序列和自己 $k$ 期之前的相关系数）是 $\phi^k$。</p>
+  <p>ARMA(1,1) 再加上昨天的冲击：$x_t=c+\phi x_{t-1}+\varepsilon_t+\theta\varepsilon_{t-1}$。从滞后 1 期往后，它的 ACF 也是每期乘以 $\phi$。</p>
+  <p>半衰期是偏离缩小一半要多久：解 $\phi^h=0.5$，得 $h=\ln0.5/\ln\phi$。$\phi=0.9$ 时约 6.6 期，$\phi=0.98$ 时约 34 期。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">单位根、I(1) 与单位根检验（<a href="A14-time-series-1.html">A14</a>）</div>
+  <p>随机游走 $y_t=y_{t-1}+\varepsilon_t$ 就是 $\phi=1$ 的 AR(1)。冲击永远留在里面，序列到处漂，这叫有单位根。差分一次（用今天减昨天）就变平稳的序列记作 I(1)，本来就平稳的记作 I(0)。对数价格通常是 I(1)，收益是 I(0)。</p>
+  <p>检验有没有单位根，常用 Dickey–Fuller 检验（DF 检验）。把 $y_t=\phi y_{t-1}+\varepsilon_t$ 两边减去 $y_{t-1}$，得到 $\Delta y_t=(\phi-1)y_{t-1}+\varepsilon_t$。所以拿 $\Delta y_t$ 对 $y_{t-1}$ 回归，系数就是 $\phi-1$：有单位根时是 0，平稳时是负数。检验看这个系数的 $t$ 统计量，原假设是「有单位根」。统计量越负，越像平稳；足够负才能拒绝，带常数项时 5% 的临界值约为 $-2.86$，不是常见的 $-1.645$。回归里再加几期滞后的 $\Delta y$，就是增广版本（augmented DF，ADF）。</p>
+  <p>两个毫无关系的 I(1) 序列直接做回归，常常得到「高度显著」的系数，这叫伪回归。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">最大似然与似然比检验（<a href="A07-point-estimation.html">A07</a>、<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>最大似然估计（MLE）在所有参数取值里，选让手上这批数据最可能出现的那一组。通常最大化对数似然 $\ell$，没有现成公式时就让计算机去搜索。</p>
+  <p>似然比检验（LR）比较「加约束」和「不加约束」两种情况下最好的 $\ell$ 差多少，统计量是差值的 2 倍。加了一个约束时，如果约束是对的、样本量又足够大，它近似服从 $\chi^2_1$ 分布，只有 5% 的机会超过 3.84。所以超过 3.84，就在 5% 水平上拒绝这个约束。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">特征值：矩阵反复相乘会怎样（<a href="A16-multivariate.html">A16</a> 还会细讲特征值）</div>
+  <p>一个数反复乘以 0.6 会趋于 0，反复乘以 1.1 会越来越大。矩阵也类似，决定结果的是特征值 $\lambda$。如果 $A\bm v=\lambda\bm v$，那么 $A^h\bm v=\lambda^h\bm v$：沿着这个方向，每乘一次就放大 $\lambda$ 倍。</p>
+  <p>所有特征值的绝对值都小于 1，$A^h$ 才会趋于 0。绝对值里最大的那个叫谱半径。特征值也可能是一对复数，这时「绝对值」指复数的模 $\sqrt{a^2+b^2}$，反复相乘的结果会一边转圈一边变化，看上去就是上下振荡。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>波动率聚集</td><td>volatility clustering</td><td>大涨大跌的日子后面，往往还是大涨大跌；平静的日子后面，往往还是平静</td></tr>
+<tr><td>条件方差</td><td>conditional variance</td><td>站在昨天收盘时，对今天方差的预测，记作 $\sigma_t^2$。不看任何信息、对所有日子取平均的方差，叫无条件方差</td></tr>
+<tr><td>新息</td><td>innovation</td><td>这一期新出现、用过去预测不到的那部分变动。也叫冲击</td></tr>
+<tr><td>ARCH / GARCH</td><td>(generalized) autoregressive conditional heteroskedasticity</td><td>（广义）自回归条件异方差模型：用过去的涨跌幅和过去的方差，推算今天的方差</td></tr>
+<tr><td>持续性</td><td>persistence</td><td>GARCH(1,1) 里的 $\alpha+\beta$。方差偏离长期水平之后，平均来说，每过一天还剩下多大比例的偏离</td></tr>
+<tr><td>长期方差</td><td>long-run variance</td><td>GARCH 的方差最终回到的平均水平。和 A06 里算标准误用的「长期方差」不是一回事</td></tr>
+<tr><td>鞅差</td><td>martingale difference</td><td>根据过去的一切信息，下一期的平均值都是 0 的序列。过去的信息对预测平均值没有帮助，对预测幅度却可能有用，GARCH 收益就是这样</td></tr>
+<tr><td>ARCH-LM 检验</td><td>ARCH Lagrange multiplier test</td><td>检验波动率有没有聚集：看昨天、前天的平方收益能不能预测今天的</td></tr>
+<tr><td>杠杆效应</td><td>leverage effect</td><td>同样幅度，下跌之后的波动比上涨之后更大</td></tr>
+<tr><td>GJR-GARCH</td><td>Glosten–Jagannathan–Runkle</td><td>给下跌多加一份反应的 GARCH，名字来自三位作者</td></tr>
+<tr><td>EGARCH</td><td>exponential GARCH</td><td>指数 GARCH：对方差的对数建模，所以方差不会算成负数</td></tr>
+<tr><td>IGARCH</td><td>integrated GARCH</td><td>单整 GARCH：$\alpha+\beta=1$ 的情形，波动没有长期水平可回</td></tr>
+<tr><td>EWMA</td><td>exponentially weighted moving average</td><td>指数加权平均：越近的数据权重越大，权重按固定比例往回递减</td></tr>
+<tr><td>VaR</td><td>Value at Risk</td><td>在险价值。99% 一日 VaR，就是 99% 的日子里单日亏损不会超过的那个数</td></tr>
+<tr><td>违约（突破）</td><td>violation / exceedance</td><td>本章指某天的实际亏损超过了 VaR。和借钱不还的「违约」无关</td></tr>
+<tr><td>VaR 回测</td><td>VaR backtest</td><td>拿历史数据检查：亏损超过 VaR 的天数对不对，是不是挤在一起</td></tr>
+<tr><td>协整</td><td>cointegration</td><td>两个序列各自到处漂，但它们的某个组合不漂</td></tr>
+<tr><td>EG 两步法</td><td>Engle–Granger two-step</td><td>先回归求出价差，再检验价差有没有单位根</td></tr>
+<tr><td>超相合</td><td>superconsistency</td><td>估计误差按 $1/n$ 缩小，比通常的 $1/\sqrt n$ 快得多</td></tr>
+<tr><td>误差修正模型</td><td>error correction model, ECM</td><td>今天的变动里，有一部分是在把昨天的偏离拉回来。写成多个变量的版本叫 VECM</td></tr>
+<tr><td>VAR</td><td>vector autoregression</td><td>向量自回归：几个序列一起，用大家的过去预测每一个</td></tr>
+<tr><td>脉冲响应</td><td>impulse response function, IRF</td><td>今天给某个变量一次冲击，之后每一期各个变量会变多少</td></tr>
+<tr><td>Granger 因果</td><td>Granger causality</td><td>已经知道 $y$ 自己的过去之后，$x$ 的过去还能不能帮忙预测 $y$。说的是预测，不是真正的因果</td></tr>
+<tr><td>结构突变</td><td>structural break</td><td>模型的参数在某个时点突然变了，例如波动率整体上了一个台阶</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A14 平稳性、AR / ARMA、单位根与 DF 检验、伪回归</li>
+      <li>A07 最大似然；A08 似然比与 $\chi^2$ 检验；A03 厚尾分布</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>识别波动率聚集，估计 GARCH，并解释持续性、半衰期与长期波动</li>
+      <li>做多步波动率预测与 VaR 回测</li>
+      <li>用 Engle–Granger 两步法检验协整，建立误差修正模型</li>
+      <li>估计 VAR，判断平稳性，计算脉冲响应，做 Granger 因果检验</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：波动率有记忆，收益没有</h2>
+<p>看一段每天的收益。<em>方向</em>几乎猜不到：今天涨了，明天涨跌仍然差不多各半。<em>幅度</em>却成团出现：平静几个月，再剧烈几周。这个现象叫<strong id="gl-1">波动率聚集</strong>（volatility clustering），Mandelbrot (1963) 最早描述了它。</p>
+<p>用相关系数来说，就是今天和昨天的收益几乎不相关，$\Corr(r_t,r_{t-1})\approx0$；但收益的平方是正相关的，$\Corr(r_t^2,r_{t-1}^2)\gt0$。平方去掉了正负号，只留下幅度。所以收益<em>不相关</em>，但<em>不独立</em>：昨天的收益告诉不了你今天往哪边走，却能告诉你今天大概走多远。</p>
+<p>波动时高时低，还带来第二个现象：把所有日子放在一起看，极端值特别多，这叫厚尾。厚尾用峰度来量，正态分布的峰度是 3，越大说明极端值越多。</p>
+<p>算一个小例子。假设一半日子平静，日波动 1%；一半日子动荡，日波动 3%；每天的收益都服从正态分布。单位用百分数，两种日子的方差是 1 和 9，合起来的方差是 5。正态分布的四次方平均等于「3 × 方差的平方」，两种日子平均下来是 $3\times(1+81)/2=123$。峰度等于 $123/5^2=4.92$，大于 3。每一天都是正态的，混在一起却有了厚尾。</p>
+
+<div class="viz" id="viz-cluster">
+  <p class="viz-title"><span class="viz-no">图 1</span>波动率聚集：收益不相关，但平方收益相关</p>
+  <p class="viz-desc">这张图要让你看到：只看收益的自相关，发现不了波动率聚集；要看平方收益的。上图是 1500 天的日收益。下方两图的横轴是隔了几天，柱子是相隔这么多天的相关系数：左边用收益算，右边用平方收益算。虚线是 $\pm1.96/\sqrt n$，如果每天的数据互相独立，约 95% 的柱子会落在两条虚线之间。两种数据可以切换：一种来自 3.1 节的 GARCH(1,1)（$\alpha=0.08,\beta=0.90$，长期日波动 1%），另一种是方差相同、每天互不影响的正态收益。</p>
+  <div class="controls" id="ctl-cluster"></div>
+  <div class="sc-chart" id="ch-cl-r" style="height:240px"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cl-a1"></div>
+    <div class="sc-chart" id="ch-cl-a2"></div>
+  </div>
+  <div id="ro-cluster"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「GARCH(1,1)」与「独立同分布正态」之间切换，比较上图：哪一种有明显的平静期和动荡期？</li>
+      <li>两种情况下，各看一遍下方左右两张图，数一数有几根柱子伸出虚线。</li>
+      <li>停在 GARCH，多点几次「重新采样」，留意读数里的峰度。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图里，两种数据的柱子大多在虚线之间，忽正忽负，没有规律。只看收益的自相关，发现不了波动率聚集。</li>
+      <li>左图里，GARCH 伸出虚线的柱子往往会多一两根，这不说明收益真的相关。虚线是按每天互相独立的数据算的；波动时高时低时，样本相关系数会晃得更厉害。</li>
+      <li>右图就不同了。GARCH 的平方收益，几十个滞后上的柱子大多伸出虚线，而且几乎全是正的，慢慢变矮。原因是一次大波动的影响要很多天才消退。独立同分布的数据没有这种现象。</li>
+      <li>GARCH 的峰度几乎总是大于 3，独立同分布的约为 3。波动率自己的变化，就足以制造厚尾。</li>
+      <li>GARCH 峰度的理论值是 4.43，读数却大多在 3.2 到 4.5 之间。峰度主要由极少数特别大的波动决定，1500 天里常常碰不到几次，所以多数路径会算低，偶尔有一条算得很高。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 ARCH 与 GARCH</h3>
+<p>我们想给每一天的波动率一个预测值。最省事的办法是取最近 20 天收益的标准差。它有两个毛病：19 天前的暴跌和昨天的暴跌权重一样；那次暴跌一旦滑出窗口，估计值又会突然掉下来。更合理的做法是让旧消息的影响逐渐变淡，GARCH 就是这样做的。</p>
+<p>模型分两层。第一层说，今天的收益等于「今天的波动率」乘以「一个标准化的随机数」。第二层说，今天的波动率由过去的涨跌幅和过去的波动率算出来。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">GARCH($p,q$)（Engle 1982；Bollerslev 1986）</div>
+  <p style="margin:0">$r_t=\sigma_tz_t$，其中 $z_t\iid$，均值 0、方差 1，服从正态分布或标准化的 $t$ 分布。方差按下式更新：$$\sigma_t^2=\omega+\sum_{i=1}^q\alpha_ir_{t-i}^2+\sum_{j=1}^p\beta_j\sigma_{t-j}^2,\qquad\omega\gt0,\ \alpha_i,\beta_j\ge0.$$ $\sigma_t^2=\Var(r_t\mid\mathcal F_{t-1})$ 是<strong>条件方差</strong>，在 $t-1$ 时已知。$p=0$ 时没有过去的方差那几项，叫 ARCH($q$)。</p>
+</div>
+<p>$z_t$ 叫新息，是今天才出现、事先猜不到的部分。$\sigma_t$ 昨天收盘时就能算出来。参数都不小于 0，是为了保证算出来的方差是正的。</p>
+<p>实践中两类滞后各取一期，几乎总是够用。这就是 GARCH(1,1)：</p>
+$$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$$
+<p>今天的方差由三份加起来：</p>
+<ul>
+  <li>$\omega$ 是保底的常数，方差不会低于它。</li>
+  <li>$\alpha r_{t-1}^2$ 是对昨天行情的反应。昨天涨跌越大，今天的预期波动越大。$\alpha$ 决定反应有多强。</li>
+  <li>$\beta\sigma_{t-1}^2$ 是记忆。昨天的预期波动高，今天也不会一下子降下来。$\beta$ 决定记得多牢。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">一次 3% 的下跌之后，波动率怎样变化</div>
+  <p>收益以百分数计，取 $\omega=0.02$、$\alpha=0.08$、$\beta=0.90$。昨天的预期波动率是 1%，所以方差是 1。</p>
+  <p class="step"><b>第 1 天</b>昨天跌了 3%，平方是 9。今天的方差是 $0.02+0.08\times9+0.90\times1=1.64$，波动率 $\sqrt{1.64}\approx1.28\%$。</p>
+  <p class="step"><b>第 2 天</b>第 1 天只涨了 0.5%，平方是 0.25。方差是 $0.02+0.08\times0.25+0.90\times1.64=1.516$，波动率约 1.23%。</p>
+  <p class="step"><b>第 3 天</b>第 2 天没有涨跌。方差是 $0.02+0+0.90\times1.516\approx1.384$，波动率约 1.18%。</p>
+  <p>波动率一天就跳上去，却要很多天才慢慢降下来。这就是波动率聚集。如果收益用小数写（3% 写成 0.03），平方会小一万倍，$\omega$ 也要跟着变成 $2\times10^{-6}$，其他参数不变。后面的习题和代码用的就是小数单位。</p>
+</div>
+
+<h4>从这个式子能推出什么</h4>
+<p>下面推三个性质。第 1 行说明收益前后不相关，用的是 $z_t$ 与过去无关。第 2、3 行求长期的平均方差，办法是两边取平均。最后两行把方差的式子改写成平方收益自己的式子，这就要引入 $v_t=r_t^2-\sigma_t^2$，也就是「实际的平方收益减去预测」。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[r_t\mid\mathcal F_{t-1}] &= \sigma_t\E[z_t]=0,\qquad \Cov(r_t,r_{t-k})=\E[\sigma_tz_t\,r_{t-k}]=0 && z_t\text{ 独立于过去，可以单独取平均，而 }\E[z_t]=0 \\
+\E[r_t^2] &= \E[\sigma_t^2]=\omega+\alpha\E[r_{t-1}^2]+\beta\E[\sigma_{t-1}^2] && \text{全期望公式，用到 }\E[r_t^2\mid\mathcal F_{t-1}]=\sigma_t^2 \\
+\bar\sigma^2 &= \omega+(\alpha+\beta)\bar\sigma^2\ \Rightarrow\ \bar\sigma^2=\frac{\omega}{1-\alpha-\beta} && \text{平稳时每天都相同，记作 }\bar\sigma^2\text{；需 }\alpha+\beta\lt1 \\
+r_t^2-v_t &= \omega+\alpha r_{t-1}^2+\beta(r_{t-1}^2-v_{t-1}) && \text{把 }\sigma_t^2=r_t^2-v_t\text{ 代入 GARCH 式，昨天的也一样} \\
+r_t^2 &= \omega+(\alpha+\beta)r_{t-1}^2+v_t-\beta v_{t-1},\quad v_t=r_t^2-\sigma_t^2 && \text{移项整理}
+\end{aligned}
+$$
+</div>
+<p><strong>第一个结论：收益不相关。</strong>站在昨天看，今天收益的平均值总是 0。所以 GARCH 不预测方向。</p>
+<p><strong>第二个结论：波动率有一个长期水平 $\bar\sigma$。</strong>上面算例的参数给出 $\bar\sigma^2=0.02/(1-0.98)=1$，长期日波动 1%。如果 $\alpha+\beta\ge1$，这个平均值就不存在。</p>
+<p><strong>第三个结论：平方收益是一个 ARMA(1,1)。</strong>把推导的最后一行和回顾框里的 ARMA(1,1) 对照：$r_t^2$ 就是那里的 $x_t$，$\alpha+\beta$ 是自回归系数 $\phi$，$v_t$ 是冲击，$-\beta$ 是 $\theta$。$v_t$ 能当冲击，是因为 $\sigma_t^2$ 正好是对 $r_t^2$ 的预测，预测误差的平均值是 0：$\E[v_t\mid\mathcal F_{t-1}]=0$。这样的序列叫<strong>鞅差</strong>，它和自己的过去不相关。</p>
+<p>有了这个对照，回顾框里 ARMA(1,1) 的结论可以直接拿来用。滞后每多一期，$r_t^2$ 的 ACF 就乘以一次 $\alpha+\beta$，所以按 $(\alpha+\beta)^k$ 的速度衰减。$\alpha+\beta$ 叫<strong>持续性</strong>。方差受到冲击后，偏离平均缩小一半需要的天数，也就是半衰期，是 $\ln0.5/\ln(\alpha+\beta)$。持续性是 0.98 时，约 34 天。</p>
+
+<h4>厚尾有多厚</h4>
+<p>第 2 节说过，波动时高时低会带来厚尾。假设新息服从正态分布，GARCH(1,1) 的峰度可以算出来。峰度是 $\E[r_t^4]$ 除以 $\E[r_t^2]^2$，所以关键是求四次方的平均。记 $m=\E[\sigma_t^4]$、$s=\alpha+\beta$。思路是：把 GARCH 式两边平方再取平均，得到一个只含 $m$ 的方程，然后解出来。</p>
+<p>三个数的和平方后有六项，逐项取平均：</p>
+<ul>
+  <li>含 $\omega$ 的三项是 $\omega^2$、$2\omega\alpha r_{t-1}^2$ 和 $2\omega\beta\sigma_{t-1}^2$。$r_{t-1}^2$ 和 $\sigma_{t-1}^2$ 的平均都是 $\bar\sigma^2$，所以后两项合起来是 $2\omega s\bar\sigma^2$。</li>
+  <li>两个平方项是 $\alpha^2r_{t-1}^4$ 和 $\beta^2\sigma_{t-1}^4$，平均是 $3\alpha^2m$ 和 $\beta^2m$。其中的 3 来自下面第 1 行。</li>
+  <li>交叉项是 $2\alpha\beta r_{t-1}^2\sigma_{t-1}^2$。因为 $r_{t-1}^2=\sigma_{t-1}^2z_{t-1}^2$，而 $z_{t-1}^2$ 的平均是 1，又与 $\sigma_{t-1}$ 无关，所以 $\E[r_{t-1}^2\sigma_{t-1}^2]=\E[\sigma_{t-1}^4]=m$，这一项的平均是 $2\alpha\beta m$。</li>
+</ul>
+<div class="derive">
+$$
+\begin{aligned}
+\E[r_t^4] &= \E[\sigma_t^4]\,\E[z_t^4]=3m && \text{标准正态的四次方平均是 3} \\
+m &= \omega^2+2\omega s\bar\sigma^2+(3\alpha^2+2\alpha\beta+\beta^2)m && \text{GARCH 式平方后取平均，}\E[r_{t-1}^2\sigma_{t-1}^2]=m \\
+(1-s^2-2\alpha^2)\,m &= \omega^2+2\omega s\bar\sigma^2=(1-s^2)\bar\sigma^4 && 3\alpha^2+2\alpha\beta+\beta^2=s^2+2\alpha^2\text{；再代入 }\omega=(1-s)\bar\sigma^2
+\end{aligned}
+$$
+</div>
+<p>解出 $m$，再算 $3m/\bar\sigma^4$，就得到峰度 $\kappa$。</p>
+<p>平方收益相隔一天的自相关 $\rho_1(r^2)$ 也能算。前面说过，平方收益是 ARMA(1,1)，而 ARMA(1,1) 的一阶自相关有现成的公式：</p>
+$$\rho_1=\frac{(1+\phi\theta)(\phi+\theta)}{1+2\phi\theta+\theta^2}$$
+<p>把 $\phi=\alpha+\beta$、$\theta=-\beta$ 代进去整理，就得到 $\rho_1(r^2)$。两个结果写在一起：</p>
+$$\kappa=\frac{3\big(1-(\alpha+\beta)^2\big)}{1-(\alpha+\beta)^2-2\alpha^2}\gt3,\qquad\rho_1(r^2)=\frac{\alpha(1-\alpha\beta-\beta^2)}{1-2\alpha\beta-\beta^2}.$$
+<p>两个式子都要看 $\alpha$。$\alpha=0$ 时，波动率不对行情作反应，峰度回到正态的 3，自相关是 0。$\alpha$ 越大，分母里减去的 $2\alpha^2$ 越大，尾巴越厚。用算例的参数，峰度是 4.43，一阶自相关约 0.205。分母必须是正的，否则四次方的平均是无穷大，峰度不存在。</p>
+
+<h4>怎样估计参数</h4>
+<p>给定一组参数，从第一天开始逐日递推，就能算出每天的 $\sigma_t^2$。然后看实际收益在这些波动率下出现的可能性有多大。新息为正态时，对数似然是：</p>
+$$\ell=-\frac12\sum_t\big[\log(2\pi\sigma_t^2)+r_t^2/\sigma_t^2\big]$$
+<p>方括号里的两项互相制约。预测的波动太小，一次大涨大跌就会让 $r_t^2/\sigma_t^2$ 变得很大；预测的波动太大，$\log\sigma_t^2$ 又会变大。例如某天跌了 3%，在 1%、3%、10% 三种预测波动下，这一天的对数似然约是 −5.42、−2.52、−3.27。预测 3% 得分最高，太小和太大都会被扣分。</p>
+<p>这个式子没有现成的解，要让计算机搜索让 $\ell$ 最大的参数，也就是 A07 的数值最大似然。实践中常把新息换成标准化的 $t$ 分布，因为扣除波动率的变化之后，真实收益的尾巴仍然比正态厚。</p>
+
+<h4>怎样检验有没有波动率聚集</h4>
+<p>用 Engle 的 ARCH-LM 检验（ARCH Lagrange multiplier test）。做法是把今天的平方收益 $r_t^2$ 对过去 $q$ 天的平方收益 $r_{t-1}^2,\dots,r_{t-q}^2$ 做回归。没有聚集时，过去帮不上忙，回归的 $R^2$ 应该接近 0，并且</p>
+$$nR^2\ \dot\sim\ \chi^2_q$$
+<p>$n$ 是样本量，$\dot\sim$ 表示「近似服从」。$nR^2$ 明显偏大，就说明存在波动率聚集。</p>
+
+<div class="viz" id="viz-garch">
+  <p class="viz-title"><span class="viz-no">图 2</span>GARCH 参数如何塑造波动路径</p>
+  <p class="viz-desc">这张图让你分清 $\alpha$ 和 $\beta$ 各管什么。横轴是交易日。上图是模型算出的条件波动率，已乘以 $\sqrt{252}$ 换成年化（$\sigma_t\sqrt{252}$），虚线是长期水平。下图是日收益，阴影是 $\pm2\sigma_t$ 的范围。无论怎么调参数，用的都是同一串标准正态冲击 $z_t$，所以路径的差别全部来自参数。只要 $\alpha+\beta\lt1$，改变这两个参数时 $\omega$ 会自动调整，让长期年化波动率保持不变。</p>
+  <div class="controls" id="ctl-garch"></div>
+  <div class="sc-chart" id="ch-g-s" style="height:260px"></div>
+  <div class="sc-chart" id="ch-g-r" style="height:260px"></div>
+  <div id="ro-garch"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\alpha+\beta=0.98$，比较 $(\alpha,\beta)=(0.02,0.96)$ 与 $(0.15,0.83)$，看上图的曲线有多尖，再看读数里的波动范围。</li>
+      <li>固定 $\alpha=0.08$，把 $\beta$ 从 0.5 慢慢拉到 0.91，看高波动期持续多久，以及读数里的半衰期。</li>
+      <li>让 $\alpha+\beta$ 超过 1，例如 $\alpha=0.12$、$\beta=0.90$，看上图的曲线和读数。再试刚好等于 1 的 $\alpha=0.08$、$\beta=0.92$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\alpha$ 管反应速度。$\alpha=0.02$ 时，默认路径的年化波动率只在约 13% 到 18% 之间缓慢变化；$\alpha=0.15$ 时，一次大涨跌就让它立刻跳起来，范围扩大到约 6% 到 26%。后一组的理论峰度显示为 $\infty$，因为峰度公式的分母已经不是正数了。</li>
+      <li>$\beta$ 管记忆。$\alpha$ 固定时，$\beta$ 越大，持续性越接近 1，波动率在高位停留越久。$\beta=0.5$ 时半衰期只有 1.3 天，$\beta=0.90$ 时约 34 天，$\beta=0.91$ 时是 69 天。理论峰度也随之升高。</li>
+      <li>$\alpha+\beta\ge1$ 时，长期的平均方差不存在，读数会提示「IGARCH / 爆炸」，图里的虚线也不再有意义。$\alpha=0.12$、$\beta=0.90$ 时，默认路径的年化波动率会冲到 300% 以上，因为每次大波动的影响还没退完，又叠上了新的。</li>
+      <li>刚好等于 1 的情形叫 IGARCH，3.2 节会讲。它不一定往上冲：$\alpha=0.08$、$\beta=0.92$ 时，默认路径反而慢慢掉到接近 0。这里 $\omega$ 取了几乎为 0 的值，没有保底，平静的日子一多，波动率就一路往下走。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 非对称与其他扩展</h3>
+<p>GARCH 有一个明显的简化：它只看 $r_{t-1}^2$，所以涨 3% 和跌 3% 的效果一样。股票市场不是这样。同样的幅度，下跌之后波动上升得更多，这叫<strong>杠杆效应</strong>。有两种常用的改法。</p>
+<p><strong>GJR-GARCH</strong> 给下跌多加一份反应（GJR 是三位作者 Glosten、Jagannathan、Runkle 的首字母）：</p>
+$$\sigma_t^2=\omega+(\alpha+\gamma\mathbb 1[r_{t-1}\lt0])r_{t-1}^2+\beta\sigma_{t-1}^2$$
+<p>$\mathbb 1[r_{t-1}\lt0]$ 是一个开关：昨天跌了就是 1，否则是 0。所以昨天上涨时反应系数是 $\alpha$，下跌时是 $\alpha+\gamma$。假如涨跌各占一半，$\gamma$ 平均只有一半时间起作用，持续性就变成 $\alpha+\beta+\gamma/2$。</p>
+<p><strong>EGARCH</strong>（exponential GARCH，指数 GARCH）改为对 $\log\sigma_t^2$ 建模。对数可以是负数，再取指数后方差一定是正的，所以参数不必限制为非负。</p>
+<p>怎样比较这些模型对消息的反应？固定其他条件，把今天的 $\sigma_t^2$ 画成昨天收益 $r_{t-1}$ 的函数，这条线叫<strong id="gl-2">新闻冲击曲线</strong>（news impact curve）。「新闻」指的就是昨天的涨跌：涨是好消息，跌是坏消息。图 3 画的就是它。</p>
+<p>还有一个反过来的方向：不是把模型变复杂，而是变简单。<strong>EWMA</strong>（exponentially weighted moving average，指数加权平均）只有一个参数 $\lambda$，由风险管理系统 RiskMetrics 推广开来，对日数据取 $\lambda=0.94$：</p>
+$$\sigma_t^2=\lambda\sigma_{t-1}^2+(1-\lambda)r_{t-1}^2$$
+<p>把右边的 $\sigma_{t-1}^2$ 一层层代进去，就看得出它是过去平方收益的加权平均。昨天的权重是 6%，前天是 $6\%\times0.94=5.64\%$，再往前每天都乘以 0.94。</p>
+<p>和 GARCH(1,1) 对照，这就是 $\alpha=0.06$、$\beta=0.94$，满足 $\omega=0,\alpha+\beta=1$。$\alpha+\beta=1$ 的 GARCH 叫 IGARCH（integrated GARCH，单整 GARCH）。IGARCH 没有长期水平可回。EWMA 又没有常数 $\omega$，所以它对未来每一天的方差预测都一样，画出来是一条水平线。</p>
+<p>为什么每天乘以 0.94，预测却不往下掉？设今天是 $T$，明天的方差 $\sigma_{T+1}^2$ 已经算出来了。预测后天时，明天的 $r^2$ 还不知道，要用它的平均值代替，这个平均值就是明天的方差。代进去得到 $0.94\sigma_{T+1}^2+0.06\sigma_{T+1}^2=\sigma_{T+1}^2$，和明天一样。再往后每一天也是如此。</p>
+
+<div class="viz" id="viz-nic">
+  <p class="viz-title"><span class="viz-no">图 3</span>新闻冲击曲线：对称 GARCH vs GJR-GARCH</p>
+  <p class="viz-desc">这张图比较两个模型对好消息和坏消息的反应。横轴是昨日收益 $r_{t-1}$，单位是标准差的个数，左边是下跌，右边是上涨。纵轴是今日条件年化波动率。虚线是对称的 GARCH，实线是 GJR。设定昨日的条件方差正好是日波动 1% 对应的水平，$\beta$ 固定为 0.9。</p>
+  <div class="controls" id="ctl-nic"></div>
+  <div class="sc-chart" id="ch-nic"></div>
+  <div id="ro-nic"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「杠杆项 $\gamma$」拉到 0：两条线还分得开吗？曲线左右对称吗？</li>
+      <li>放回 $\gamma=0.1$：同样是 3 个标准差，下跌和上涨之后的今日波动率各是多少？读数里有答案。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\gamma=0$ 时两条线重合，是一条左右对称、中间低两边高的曲线，因为模型只看平方。</li>
+      <li>$\gamma=0.1$ 时，GJR 的左半边更陡。跌 3 个标准差后，今日年化波动率是 23.8%；涨 3 个标准差后只有 18.4%。坏消息比好消息更能推高波动。</li>
+      <li>左边的数可以手算。日收益以百分数计，长期方差是 1，图里就取 $\omega=1-$ 持续性。现在持续性 $\alpha+\beta+\gamma/2$ 正好是 1，所以 $\omega=0$。方差是 $(0.05+0.1)\times9+0.9\times1=2.25$，日波动 1.5%，乘以 $\sqrt{252}$ 就是 23.8%。</li>
+      <li>读数提示 GJR「持续性 ≥ 1」，意思是它的长期方差此时已不存在，只有 GARCH 的长期日波动还是 1%。把 $\gamma$ 降到 0.08，提示就会消失，两个模型的长期日波动都是 1%，左右的差别仍然很明显。</li>
+      <li>这种不对称在股票指数里很显著，在汇率里通常很弱。汇率的涨和跌只是站在哪一种货币的角度看，没有哪一边天然是坏消息。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 波动率预测</h3>
+<p>有了明天的方差 $\sigma_{T+1}^2$，怎样预测后天、下个月？这里 $T$ 是今天，$h$ 是往后数第几天。</p>
+<p>后天的方差要用到明天收益的平方 $r_{T+1}^2$。明天还没到，只能用这个平方的平均值代替，而它正好就是明天的方差：$\E[r_{T+1}^2\mid\mathcal F_T]=\sigma_{T+1}^2$。原因是收益的平均值为 0，所以方差就是平方的平均。代进 GARCH 式，后天的预测是 $\omega+(\alpha+\beta)\sigma_{T+1}^2$。再往后每一天都照此办理。</p>
+<p>推导分三步。先对 GARCH 式取平均，写出相邻两天的预测之间的关系。再两边减去长期方差 $\bar\sigma^2$，看「离长期水平还有多远」每天怎么变。最后把一段时间的方差加起来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\sigma_{T+h}^2\mid\mathcal F_T] &= \omega+(\alpha+\beta)\E[\sigma_{T+h-1}^2\mid\mathcal F_T] && \text{平方收益用平均值代替：}\E[r_{T+h-1}^2\mid\mathcal F_T]=\E[\sigma_{T+h-1}^2\mid\mathcal F_T],\ h\ge2 \\
+\E[\sigma_{T+h}^2\mid\mathcal F_T]-\bar\sigma^2 &= (\alpha+\beta)\big(\E[\sigma_{T+h-1}^2\mid\mathcal F_T]-\bar\sigma^2\big) && \text{两边减去 }\bar\sigma^2=\omega+(\alpha+\beta)\bar\sigma^2 \\
+\E[\sigma_{T+h}^2\mid\mathcal F_T] &= \bar\sigma^2+(\alpha+\beta)^{h-1}\big(\sigma_{T+1}^2-\bar\sigma^2\big) && \text{从 }T+1\text{ 到 }T+h\text{ 共 }h-1\text{ 步，每步乘一次 }\alpha+\beta \\
+\Var\Big(\sum_{h=1}^Hr_{T+h}\,\Big|\,\mathcal F_T\Big) &= \sum_{h=1}^H\E[\sigma_{T+h}^2\mid\mathcal F_T] && \text{收益互不相关，和的方差等于方差的和}
+\end{aligned}
+$$
+</div>
+<p>第三行是主要结论：第 $h$ 天的预测 = 长期方差 + 还没消退的偏离。偏离每天乘以 $\alpha+\beta$，所以预测会逐渐回到长期水平。</p>
+
+<div class="box example">
+  <div class="box-title">预测未来三天的方差</div>
+  <p>收益以百分数计，长期方差 $\bar\sigma^2=1$，持续性 0.98。市场正在动荡，明天的预测波动率是 2%，也就是 $\sigma_{T+1}^2=4$，比长期方差高出 3。</p>
+  <p class="step"><b>第 1 步</b>明天：方差 4。</p>
+  <p class="step"><b>第 2 步</b>后天：偏离剩 $3\times0.98=2.94$，方差 $1+2.94=3.94$。</p>
+  <p class="step"><b>第 3 步</b>第三天：偏离剩 $3\times0.98^2\approx2.88$，方差约 3.88。</p>
+  <p class="step"><b>第 4 步</b>持有三天：方差加起来是 $4+3.94+3.88=11.82$，波动率 $\sqrt{11.82}\approx3.44\%$。</p>
+  <p>如果直接用 $\sqrt3\times2\%$，得到 3.46%，略微偏高。三天只差一点，时间拉长，差距就会变大：21 天是 8.54% 对 9.17%。</p>
+</div>
+
+<p>所以 $H$ 天的波动率不是简单的 $\sqrt H\sigma_{T+1}$。那个算法默认未来每天都和明天一样动荡。在高波动期，波动预计会回落，真实的预测比它小；在低波动期，波动预计会回升，真实的预测比它大。</p>
+<p>把不同持有期的平均波动率连成一条线，就是「波动率期限结构」。期权的隐含波动率（从期权价格反推出来的波动率）随到期时间变化，这是其中一个原因。</p>
+
+<div class="viz" id="viz-fcst">
+  <p class="viz-title"><span class="viz-no">图 4</span>波动率预测与期限结构</p>
+  <p class="viz-desc">这张图显示，波动率预测怎样回到长期水平。长期年化波动率是 16%（日 1%），两张图里都画成虚线。左图横轴是预测期 $h$，曲线是未来第 $h$ 天的波动预测 $\sqrt{\E[\sigma_{T+h}^2]}$，已换成年化。右图横轴是持有期 $H$，曲线是持有 $H$ 天的平均年化波动率：把 $H$ 天的方差求平均，乘以 252，再开根号，即 $\sqrt{\frac{252}{H}\sum_{h\le H}\E[\sigma_{T+h}^2]}$。右图的横轴是对数刻度。</p>
+  <div class="controls" id="ctl-fcst"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-f-d"></div>
+    <div class="sc-chart" id="ch-f-t"></div>
+  </div>
+  <div id="ro-fcst"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>当前日波动 2%（年化约 32%），持续性 0.98：读数里，21 天的平均年化波动是多少？</li>
+      <li>把「当前日波动」调到 0.6%：两条曲线变成向上还是向下？</li>
+      <li>放回 2%，把「持续性」拉到最大的 0.999：曲线还会回到虚线吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>当前波动 2% 时，曲线向下走：短期高，长期回落到 16%。21 天的平均年化波动是 29.57%，低于当前的 31.7%，因为后面的日子预计会平静一些。</li>
+      <li>当前波动 0.6% 时，曲线向上走。市场现在很平静，但模型认为平静不会一直持续。</li>
+      <li>持续性越高，回归越慢。到 0.999 时半衰期约 693 天，预测几乎是一条水平线，和 EWMA 差不多。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 VaR 回测</h3>
+<p>波动率预测最常见的用途是算在险价值（Value at Risk，VaR）。99% 一日 VaR 是这样一个数：99% 的日子里，单日亏损不会超过它。收益服从均值为 0 的正态分布时，它等于 $2.326$ 倍的日波动率，因为正态变量比平均值低 2.326 个标准差以上的机会是 1%。例如一个 100 万元的组合，日波动 1%，VaR 约为 2.33 万元；日波动升到 2%，VaR 就要翻倍，约 4.65 万元。</p>
+<p>怎么知道算出来的 VaR 对不对？拿历史数据检查，这叫回测。某天的亏损超过了 VaR，叫一次「违约」（C06 叫「突破」，和借钱不还无关）。如果 VaR 是对的，违约应该满足两条：平均 100 天发生一次；每次发生都<em>独立</em>，不会挤在一起。</p>
+<p><strong>Kupiec 检验看次数对不对。</strong>设 $n$ 天里违约了 $x$ 次，实际违约率是 $\hat p=x/n$，目标违约率是 $p$，这里 $p=0.01$。它是一个似然比检验。最能解释数据的违约率，总是实际观察到的 $\hat p$。检验要看的是，换成目标违约率 $p$ 之后，解释得差了多少：</p>
+$$\text{LR}=-2\log\frac{(1-p)^{n-x}p^x}{(1-\hat p)^{n-x}\hat p^x}\ \dot\sim\ \chi^2_1$$
+<p>分子是目标违约率下出现 $x$ 次的可能性，分母是实际违约率下的。两者一样时 LR 是 0。差得越远，LR 越大，超过 3.84 就在 5% 水平上判定 VaR 不准。次数太多或太少都会被拒绝。</p>
+
+<div class="box example">
+  <div class="box-title">一年 250 天，违约 6 次，算多吗</div>
+  <p>按 1% 算，250 天平均应该违约 2.5 次，实际是 6 次。</p>
+  <p class="step"><b>第 1 步</b>实际违约率 $\hat p=6/250=0.024$。</p>
+  <p class="step"><b>第 2 步</b>分子的对数：$244\ln0.99+6\ln0.01\approx-30.083$。</p>
+  <p class="step"><b>第 3 步</b>分母的对数：$244\ln0.976+6\ln0.024\approx-28.306$。</p>
+  <p class="step"><b>第 4 步</b>$\text{LR}=-2\times(-30.083+28.306)\approx3.55$，小于 3.84。p 值约 0.06，还不能拒绝。</p>
+  <p>违约 7 次时，LR 约为 5.50，就会被拒绝了。注意 6 次已经是目标的两倍多，检验却没有拒绝。一年的数据里违约太少，很难判断 VaR 准不准。</p>
+</div>
+
+<p><strong>Christoffersen 检验再看有没有挤在一起。</strong>它比较「昨天违约时，今天违约的概率」和「昨天没违约时，今天违约的概率」。VaR 正确时，两个概率应该一样。如果昨天违约之后，今天违约的概率明显更高，就说明违约成簇。</p>
+<p>只用一个固定的波动率算 VaR，在平静期会过于保守，在动荡期又会连续违约。用随时间变化的条件波动率，违约会分布得均匀得多。</p>
+
+<div class="viz" id="viz-var">
+  <p class="viz-title"><span class="viz-no">图 5</span>99% VaR 回测：恒定波动 vs EWMA vs GARCH</p>
+  <p class="viz-desc">这张图比较三种 VaR 的违约有没有挤在一起。灰线是 1500 天的 GARCH 日收益，蓝线是 99% VaR 的位置（$-2.326\hat\sigma_t$），收益跌破蓝线的日子标成粉色圆点，就是违约日。「恒定波动」用全部 1500 天的标准差，等于偷看了未来，在现实里还得不到这么好的估计。「GARCH（真实参数）」用的是生成数据的那组参数。</p>
+  <div class="controls" id="ctl-var"></div>
+  <div class="sc-chart" id="ch-var"></div>
+  <div id="ro-var"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>切换三种方法，看蓝线的形状，以及粉色圆点落在哪些时段。</li>
+      <li>停在「恒定波动」，多点几次「重新采样」，留意读数里「违约后次日再违约的比例」。再用同样的办法看 GARCH。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>恒定波动的蓝线是平的。违约的圆点往往挤在几段高波动期，因为那时每天的波动都大，线却没有往下移。</li>
+      <li>EWMA 和 GARCH 的蓝线随市场起伏，圆点分散在整个样本里，违约率接近 1%。</li>
+      <li>「次日再违约的比例」跳动很大。1500 天里违约只有十几二十次，默认这条路径上恒定波动的比例恰好是 0，有的路径却超过 10%。要用更长的数据才看得清。第 7 节的代码做了 5000 天，结果在输出的第 [5] 条，下文把这样的输出记作 Python [5]。其中恒定波动是 7%，GARCH 是 2%，理想值是 1%。</li>
+      <li>恒定波动的总违约率也常常偏高，Python [5] 里是 1.42%。原因是收益有厚尾，而 2.326 倍这个倍数是按正态分布算的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 协整与误差修正</h3>
+<p>从这里开始，问题换成两个序列之间的关系。两个代币的价格各自到处漂，你想做配对交易，赌它们的价差会回来。可是 A14 讲过，两个无关的随机游走也常常「看起来」有关系。需要一个办法，分清真的被拴在一起和碰巧走得近。</p>
+<p>先把「被拴在一起」说清楚。想象一个醉汉牵着一条狗。两者各走各的，都不知道会走到哪里，但绳子让它们的距离不会越来越大。价格就是各自的位置，价差就是两者的距离。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">协整（cointegration，Engle &amp; Granger 1987）</div>
+  <p style="margin:0">若 $x_t,y_t$ 都是 I(1)，但存在 $\beta$ 使 $u_t=y_t-\beta x_t$ 为 I(0)（平稳），则称二者协整，$(1,-\beta)$ 为协整向量。经济含义：两者各自像随机游走，但被一个长期均衡关系拴在一起，偏离会被修正。</p>
+</div>
+<p>$\beta$ 是两者的换算比例。例如 $\beta=1.5$，表示 $x$ 涨 1 块，$y$ 长期来看跟着涨 1.5 块。$u_t$ 就是价差。它平稳，说明价差会围绕一个固定水平来回，不会一去不回。</p>
+
+<h4>怎样检验：Engle–Granger 两步法</h4>
+<p>$\beta$ 通常不知道，所以要先估计，再检验：</p>
+<ol>
+  <li>用最小二乘（OLS）估计 $y_t=a+\beta x_t+u_t$，得到 $\hat\beta$ 和残差 $\hat u_t$。残差就是估计出来的价差。</li>
+  <li>对残差 $\hat u_t$ 做 ADF 检验。原假设是残差有单位根，也就是两者<em>不</em>协整。拒绝了，才算找到了协整的证据。</li>
+</ol>
+<p>协整成立时，第一步的 $\hat\beta$ 会随样本变长很快地靠近真值：误差按 $1/n$ 缩小，而不是通常的 $1/\sqrt n$，这叫超相合。原因是 $x_t$ 会漂得很远。$\beta$ 只要偏一点，残差里就会留下一大块跟着 $x_t$ 漂的东西，最小二乘很容易发现。</p>
+<p>第二步有一个陷阱：<strong>不能用 DF 临界值</strong>。普通的 DF 检验，数据是现成的。这里的残差却是挑出来的：OLS 从所有 $\beta$ 里，专门选了让残差方差最小的那个，也就是看起来最平稳的那个。即使两个序列毫无关系，挑出来的残差也比普通的随机游走「更像平稳」，统计量会更偏负。所以门槛要更严：两个变量、带常数时，5% 临界值约为 $-3.34$，而不是 $-2.86$。</p>
+
+<h4>偏离怎样被拉回来：误差修正模型</h4>
+<p>协整只说价差会回来，没说回来得多快。下面的定理把协整翻译成一个可以估计的方程。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">Granger 表示定理</div>
+  <p style="margin:0">若 $x_t,y_t$ 协整，则它们有误差修正表示（error correction model，ECM）：$$\Delta y_t=c+\gamma\,(y_{t-1}-\beta x_{t-1})+\sum_i\delta_i\Delta x_{t-i}+\sum_j\eta_j\Delta y_{t-j}+\varepsilon_t,\quad\gamma\lt0.$$ $\gamma$ 是调整速度：每期修正上期偏离的 $|\gamma|$ 比例，价差半衰期 $\ln0.5/\ln(1+\gamma)$。多变量时用 Johansen 的极大似然方法估计协整秩与协整向量。</p>
+</div>
+<p>这个式子说，$y$ 今天的变动 $\Delta y_t$ 来自两部分。</p>
+<ul>
+  <li>第一部分 $\gamma\,(y_{t-1}-\beta x_{t-1})$ 是修正。昨天 $y$ 比「应有的价格」高，括号里就偏大，乘上负的 $\gamma$，今天就倾向于往下走。</li>
+  <li>第二部分是短期的联动。$\delta_i$ 表示 $x$ 在 $i$ 天前的变动，对今天的 $y$ 影响有多大；$i$ 从 0 开始，所以也包括当天的 $\Delta x_t$。$\eta_j$ 表示 $y$ 自己在 $j$ 天前的变动影响有多大，$j$ 从 1 开始。</li>
+</ul>
+<p>习题 6 推导的是这个方程最简单的版本，只留当天的 $\Delta x_t$ 这一项，框里的半衰期公式在这个版本里正好成立。这里的 $\gamma$ 是调整速度，和 3.2 节 GJR 的杠杆项 $\gamma$ 只是用了同一个字母。</p>
+<p>框里写的是 $y$ 往回调的情形。一般来说，两个序列里至少有一个会往回调。有时 $y$ 不动，是 $x$ 去追 $y$，这时修正项出现在 $\Delta x_t$ 的方程里。</p>
+<p>框里最后一句说的是多个变量的情形。三个以上的变量之间，可能不止一条「绳子」，独立的协整关系有几条，就叫协整秩。Engle–Granger 两步法一次只能找一条，Johansen 方法能同时估计条数和每一条的系数。</p>
+
+<div class="box example">
+  <div class="box-title">价差高了 2 块，明天会怎样</div>
+  <p>设长期关系是 $y=1.5x$，调整速度 $\gamma=-0.1$，不考虑常数项和随机冲击。昨天 $x=20$、$y=32$。</p>
+  <p class="step"><b>第 1 步</b>$y$ 的均衡价格是 $1.5\times20=30$，所以偏离是 $32-30=2$。</p>
+  <p class="step"><b>第 2 步</b>假设 $x$ 今天不动。修正项是 $-0.1\times2=-0.2$，$y$ 预计从 32 跌到 31.8。</p>
+  <p class="step"><b>第 3 步</b>偏离变成 1.8，下一天再修正 0.18，变成 1.62。每天剩下 90%。</p>
+  <p class="step"><b>第 4 步</b>偏离减半要 $\ln0.5/\ln0.9\approx6.6$ 天。</p>
+  <p>$x$ 今天如果涨了 1 块，$y$ 还会因为短期联动跟着涨，涨多少由短期系数 $\delta_0$ 决定。在习题 6 那个最简单的版本里，$\delta_0$ 正好等于 $\beta$，也就是涨 1.5 块，然后再叠加 $-0.2$ 的修正。</p>
+</div>
+
+<div class="viz" id="viz-coint">
+  <p class="viz-title"><span class="viz-no">图 6</span>协整的一对资产</p>
+  <p class="viz-desc">这张图显示协整的两条价格长什么样，以及检验什么时候认得出来。横轴都是时间。左图是两条价格：$x_t$ 是随机游走，$y_t=2+1.5x_t+u_t$。右图是第一步回归的残差，也就是估计出来的价差，虚线是 $\pm2$ 个标准差。价差 $u_t$ 是 AR(1)，系数是 $\phi$。$\phi$ 越接近 1，价差回来得越慢；$\phi=1$ 时价差自己也成了随机游走，两者不再协整。读数里的「EG 统计量」就是第二步的检验统计量。</p>
+  <div class="controls" id="ctl-coint"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-co-p"></div>
+    <div class="sc-chart" id="ch-co-s"></div>
+  </div>
+  <div id="ro-coint"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认的 $\phi=0.9$：EG 统计量低于临界值 $-3.34$ 吗？$\hat\beta$ 离 1.5 多远？</li>
+      <li>把 $\phi$ 拉到 1：右图的价差还围绕 0 来回吗？EG 统计量变成多少？</li>
+      <li>设 $\phi=0.98$、$n=250$：这时两者确实协整，检验看得出来吗？再把 $n$ 加到 2000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\phi=0.9$ 时，两条价格一起漂，价差围绕 0 来回。EG 统计量是 $-4.28$，低于 $-3.34$，拒绝「不协整」。$\hat\beta=1.4989$，和 1.5 几乎一样。换一条路径误差会大一些，Python [7] 同样是 500 期，得到 1.41。</li>
+      <li>$\phi=1$ 时，价差自己也到处漂。统计量只有约 $-1.76$，不能拒绝，$\hat\beta$ 也偏离了 1.5。在这样的一对资产上做配对交易，价差可能很久都不回来，很容易亏钱。</li>
+      <li>$\phi=0.98$、$n=250$ 时，两者真的协整，但统计量只有约 $-1.65$，检验看不出来。价差的半衰期约 34 期，250 期里来不及回归几次，看上去和随机游走很像。A14 的 DF 检验有同样的毛病。$n$ 加到 2000，统计量降到约 $-5.02$，才能确认。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-eg">
+  <p class="viz-title"><span class="viz-no">图 7</span>为什么 EG 检验需要更严格的临界值</p>
+  <p class="viz-desc">这张图用模拟验证：用错临界值，会把毫无关系的两个序列当成协整。横轴是检验统计量，纵轴是密度。蓝色：每次生成两个<em>独立</em>的随机游走，先回归，再对残差做 DF 回归，记下 $t$ 统计量，这是 EG 检验在原假设下的分布。橙色：对单个随机游走直接做 DF 检验，这是 A14 的 DF 分布。各模拟 1500 次。两条竖线是各自的 5% 临界值。</p>
+  <div class="controls" id="ctl-eg"></div>
+  <div class="sc-chart" id="ch-eg"></div>
+  <div id="ro-eg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>比较两个直方图的位置。再看读数：如果误用 $-2.86$，有多少对独立的随机游走会被错判为「协整」？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>蓝色整体比橙色靠左约 0.5。原因就是上面说的：残差是挑过的，看起来更平稳。</li>
+      <li>误用 $-2.86$ 时，约 15% 毫无关系的价格对被判为协整，是名义 5% 的三倍。用 $-3.34$ 时，比例回到约 5%。</li>
+      <li>如果你在几百对资产里挑「最协整」的一对，误判还会更多，因为检验做得越多，碰巧通过的也越多。这是 A09 的多重检验问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 向量自回归 VAR</h3>
+<p>协整处理的是到处漂的序列。如果几个序列本来就平稳，例如收益、利率的变动，我们想问的是另一件事：一个变量今天动了一下，其他变量之后会怎样？单变量的 AR 模型只看自己的过去，回答不了。向量自回归（vector autoregression，VAR）让每个变量都对<em>所有</em>变量的过去做回归。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">VAR($p$)（Sims 1980）</div>
+  <p style="margin:0">$\bm y_t=\bm c+A_1\bm y_{t-1}+\dots+A_p\bm y_{t-p}+\bm\varepsilon_t$，$\bm y_t\in\R^k$，$\bm\varepsilon_t$ 为白噪声，协方差 $\Sigma$。每个方程的右边相同，所以逐个方程做 OLS 就是有效的（也是高斯 MLE）。</p>
+</div>
+<p>$\bm y_t$ 把今天的 $k$ 个变量排成一列，$p$ 是往回看几期。写成矩阵很紧凑，其实就是几个普通的回归方程。两个变量、只看一期、不带常数时，把它展开：</p>
+$$
+\begin{aligned}
+y_{1,t} &= a_{11}y_{1,t-1}+a_{12}y_{2,t-1}+\varepsilon_{1,t} \\
+y_{2,t} &= a_{21}y_{1,t-1}+a_{22}y_{2,t-1}+\varepsilon_{2,t}
+\end{aligned}
+$$
+<p>对角线上的 $a_{11}$、$a_{22}$ 是各自的记忆。$a_{12}$ 表示变量 2 昨天的值对变量 1 今天的影响，$a_{21}$ 反过来。两个方程右边的变量完全一样，所以分开做两次最小二乘就行，合在一起估计也不会更准。</p>
+
+<h4>脉冲响应与平稳性</h4>
+<p>今天给变量 1 一次大小为 1 的冲击，明天、后天两个变量各变多少？这叫脉冲响应（impulse response function，IRF）。先手算两期。</p>
+<div class="box example">
+  <div class="box-title">一次冲击怎样传下去</div>
+  <p>取 $a_{11}=0.5$、$a_{12}=0.2$、$a_{21}=0.1$、$a_{22}=0.4$，也就是图 8 的默认设置。今天变量 1 受到大小为 1 的冲击，之后不再有新的冲击。</p>
+  <p class="step"><b>第 0 期</b>变量 1 是 1，变量 2 是 0。</p>
+  <p class="step"><b>第 1 期</b>变量 1：$0.5\times1+0.2\times0=0.5$。变量 2：$0.1\times1+0.4\times0=0.1$。冲击传到了变量 2。</p>
+  <p class="step"><b>第 2 期</b>变量 1：$0.5\times0.5+0.2\times0.1=0.27$。变量 2：$0.1\times0.5+0.4\times0.1=0.09$。</p>
+  <p>第 2 期的 0.27 里，0.25 是变量 1 自己的记忆，0.02 是绕道变量 2 又传回来的。这样一期一期算下去，就是反复乘以同一个矩阵 $A$。</p>
+</div>
+<p>下面用矩阵把同样的事写成一般的公式。第 1 行把模型反复代入自己，把今天写成过去所有冲击的总和：$h$ 期之前的冲击，到今天已经乘了 $h$ 次 $A$，所以系数是 $A^h$。这种只用冲击的加权和来写序列的形式，叫移动平均（MA）形式，$\infty$ 表示一直加到无穷远的过去。第 2 行说明什么时候这些影响会消退。后两行给出脉冲响应。$\bm e_j$ 是第 $j$ 个位置为 1、其余为 0 的向量，表示「只冲击第 $j$ 个变量」。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm y_t &= A\bm y_{t-1}+\bm\varepsilon_t=\sum_{h\ge0}A^h\bm\varepsilon_{t-h} && \text{VAR(1)，把 }\bm y_{t-1},\bm y_{t-2},\dots\text{ 依次代入（向量 MA}(\infty)\text{）} \\
+\text{平稳} &\iff A\text{ 的所有特征值 }|\lambda_i|\lt1 && A^h\to0\text{ 当且仅当谱半径}\lt1\text{，旧冲击的影响才会消失} \\
+\frac{\partial\bm y_{t+h}}{\partial\varepsilon_{j,t}} &= A^h\bm e_j && \text{脉冲响应：第 }j\text{ 个冲击 }h\text{ 期后的影响，就是 }A^h\text{ 的第 }j\text{ 列} \\
+\text{正交化 IRF} &= A^hP\bm e_j,\quad\Sigma=PP\T && \text{Cholesky 分解，}P\text{ 是下三角矩阵；结果依赖变量排序}
+\end{aligned}
+$$
+</div>
+<p>刚才的手算就是第 3 行：$A\bm e_1=(0.5,0.1)\T$，$A^2\bm e_1=(0.27,0.09)\T$。</p>
+<p><strong>第 4 行为什么要「正交化」？</strong>「只冲击变量 1」在现实里常常不成立：两个变量同一天的冲击往往相关，例如利率和汇率会对同一条新闻作出反应。正交化把相关的冲击拆成互不相关的几份，办法是对冲击的协方差矩阵 $\Sigma$ 做 Cholesky 分解，也就是写成「下三角矩阵乘以自己的转置」。</p>
+<p>看一个例子。两个冲击的方差都是 1，相关系数 0.5，那么</p>
+$$\Sigma=\begin{pmatrix}1&0.5\\0.5&1\end{pmatrix},\qquad P\approx\begin{pmatrix}1&0\\0.5&0.866\end{pmatrix}$$
+<p>$P$ 的第一列说，第 1 份冲击当天就让变量 1 动 1、变量 2 动 0.5。第二列说，第 2 份冲击当天只影响变量 2。右上角的 0 是分解方法规定的，不是数据告诉我们的。把两个变量的顺序对调，就变成变量 2 当天能影响变量 1，反过来不行。所以报告结果时必须说明变量的顺序，并给出这样排的理由。</p>
+
+<h4>往回看多期时怎样判断平稳</h4>
+<p>VAR($p$) 可以改写成一个更大的 VAR(1)，叫伴随形式（companion form）。办法是把今天和昨天的变量叠成一个长向量。以两期为例，省略常数项：</p>
+$$\begin{pmatrix}\bm y_t\\\bm y_{t-1}\end{pmatrix}=\begin{pmatrix}A_1&A_2\\I&0\end{pmatrix}\begin{pmatrix}\bm y_{t-1}\\\bm y_{t-2}\end{pmatrix}+\begin{pmatrix}\bm\varepsilon_t\\\bm 0\end{pmatrix}$$
+<p>第一行就是原来的模型，第二行只是说「昨天等于昨天」。中间的大矩阵叫伴随矩阵。它的特征值全部小于 1（按绝对值），整个系统就平稳。</p>
+
+<h4>Granger 因果</h4>
+<p>我们还想知道，变量 $x$ 对预测 $y$ 有没有用。做法是比较两个回归：一个只用 $y$ 自己的过去，另一个再加上 $x$ 的过去。如果加上之后残差平方和明显变小，也就是 $x$ 的滞后系数不全为零，就说 $x$ <strong>Granger 导致</strong> $y$。「明显」用 A08 的 $F$ 检验来判断。</p>
+<p>名字里虽然有「因果」，说的只是「可预测性」。圣诞卡的销量能帮忙预测圣诞节快到了，但并不是卡片带来了圣诞节。</p>
+
+<div class="viz" id="viz-irf">
+  <p class="viz-title"><span class="viz-no">图 8</span>VAR(1) 的脉冲响应</p>
+  <p class="viz-desc">这张图显示一次冲击怎样在两个变量之间传递、消退。模型是 $\bm y_t=A\bm y_{t-1}+\bm\varepsilon_t$，$A=\begin{pmatrix}a_{11}&a_{12}\\a_{21}&a_{22}\end{pmatrix}$，四个滑块就是 $A$ 的四个元素。横轴是受冲击后的期数 $h$，纵轴是响应。左图：变量 1 受到大小为 1 的冲击后，两个变量的响应 $A^h\bm e_1$。右图：变量 2 受到冲击后的响应 $A^h\bm e_2$。这里没有做正交化。</p>
+  <div class="controls" id="ctl-irf"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-irf-1"></div>
+    <div class="sc-chart" id="ch-irf-2"></div>
+  </div>
+  <div id="ro-irf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $a_{21}$ 拉到 0，看左图里「变量 2 的响应」：变量 1 的冲击还传得过去吗？</li>
+      <li>设 $a_{12}=0.5,a_{21}=-0.5$，另外两个保持默认：曲线会上下振荡吗？看读数里的特征值。</li>
+      <li>把 $a_{12}$、$a_{21}$ 放回 0.2 和 0.1，把 $a_{11}$、$a_{22}$ 一起往上加，直到读数里的谱半径超过 1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$a_{21}=0$ 时，左图里变量 2 的响应一直是 0。变量 2 的方程里没有变量 1，冲击无路可走。这时变量 1 不 Granger 导致变量 2。</li>
+      <li>第二组设置下，特征值是一对复数 $0.45\pm0.497i$，曲线上下振荡，幅度越来越小。两个变量互相推着走：变量 1 高，会把变量 2 压低；变量 2 低，又把变量 1 拉下来。A14 的 AR(2) 遇到复根时也是这样。模约为 0.67，它越接近 1，衰减越慢。</li>
+      <li>$a_{11}=a_{22}=0.9$ 时，谱半径已经是 1.041，变量 1 的冲击先减弱，随后又越来越大。两个变量单独看都会衰减，互相传递却让整个系统失控。所以判断平稳要看特征值，不能只看对角线。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a15">
+  <summary>验证：GARCH 的无条件方差、峰度、$r^2$ 自相关、预测公式、VaR 回测、EG 临界值、ECM 与 VAR 脉冲响应</summary>
+  <p class="verify-intro muted">理论公式与页面内的蒙特卡洛模拟对照（固定种子）；Python 参考值来自 <code>code/A15_time_series_2.py</code>（numpy / scipy）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-5">
+  <div class="box-title">GARCH(1,1) 的关键数字</div>
+  <ul style="margin:0">
+    <li>长期方差 $\bar\sigma^2=\omega/(1-\alpha-\beta)$；持续性 $\alpha+\beta$；半衰期 $\ln0.5/\ln(\alpha+\beta)$。</li>
+    <li>$r_t^2$ 是 ARMA(1,1)。它的 ACF 从 $\rho_1$ 起，按 $(\alpha+\beta)^k$ 的速度衰减，所以持续性决定衰减快慢。起点 $\rho_1$ 主要由 $\alpha$ 决定：持续性同为 0.98 时，$\alpha=0.02$ 的 $\rho_1$ 只有 0.03，$\alpha=0.08$ 的约为 0.205。</li>
+    <li>四次方的平均（四阶矩）存在，需要 $(\alpha+\beta)^2+2\alpha^2\lt1$，这是新息为正态时的条件。不满足时，理论峰度是无穷大。</li>
+    <li>股票日数据的典型取值：$\alpha\approx0.05$–0.10，$\beta\approx0.88$–0.94，持续性 0.97–0.995。</li>
+    <li>持续性很难估准。小样本里估计值平均偏低；如果波动率的水平在样本中途突然换了台阶（结构突变），而模型没有考虑，估计值又会被推到接近 1。模型只能把「一直停在高位」解释成「忘得特别慢」。</li>
+  </ul>
+</div>
+<div class="box thm" id="fx-6">
+  <div class="box-title">协整的性质</div>
+  <ul style="margin:0">
+    <li>$\hat\beta$ 的误差以 $1/n$ 的速度缩小（超相合）。但它的 $t$ 统计量不服从标准的 $t$ 或正态分布，不能直接套用 1.96。要给 $\beta$ 算置信区间，用动态 OLS（在回归里加上 $\Delta x_t$ 的前后几期来修正），或者 Johansen 方法。</li>
+    <li>$k$ 个 I(1) 变量最多有 $k-1$ 个独立的协整关系。假如有 $k$ 个，就有 $k$ 个平稳的组合，相当于 $k$ 个方程、$k$ 个未知数，可以反过来解出每个变量。每个变量就成了几个平稳组合的加权和，自己也平稳，和 I(1) 矛盾。</li>
+    <li>变量之间有协整时，不能只把它们差分后做 VAR。差分只留下每天的变动，丢掉了「离均衡有多远」，也就漏掉了误差修正项。应该用向量误差修正模型（vector error correction model，VECM）：在差分的 VAR 里，把误差修正项加回去。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>需求</th><th>首选</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>日频 VaR、波动率目标</td><td>GARCH(1,1) + $t$ 新息；想省事就用 EWMA</td><td>最极端的那部分亏损，GARCH 仍可能低估。可以配合历史模拟（直接用过去的收益当作未来的可能情况），或过滤历史模拟（先用 GARCH 除去波动率的变化，再做历史模拟）</td></tr>
+<tr><td>股指波动、期权</td><td>GJR / EGARCH，能处理下跌后波动更大的杠杆效应</td><td>期权的隐含波动率里含有风险溢价，也就是买保险多付的钱，不等于对波动率的预测</td></tr>
+<tr><td>日内高频数据</td><td>已实现波动率（RV，由日内各小段收益的平方和算出）+ HAR 模型（用过去一天、一周、一个月的波动率预测明天）</td><td>取样太密，买卖价来回跳动会被当成波动，这叫微观结构噪声；开盘和收盘的波动天然更大，要先处理这种日内季节性</td></tr>
+<tr><td>多资产协方差</td><td>DCC-GARCH（动态条件相关：每个资产各配一个 GARCH，相关系数再随时间变化）、因子模型（A16）</td><td>参数随资产数平方增长：10 个资产的协方差矩阵有 55 个数，100 个资产有 5050 个</td></tr>
+<tr><td>配对交易 / 均衡关系</td><td>EG 或 Johansen 检验 + ECM</td><td>协整关系会断裂，要在样本外验证；挑了很多对时，要考虑多重检验</td></tr>
+<tr><td>宏观冲击传导、多变量预测</td><td>VAR / BVAR（贝叶斯 VAR：用先验把系数往 0 或简单的取值拉，A13）</td><td>滞后系数有 $k^2p$ 个，10 个变量、4 期滞后就是 400 个，容易过拟合。脉冲响应（IRF）还依赖识别假设，也就是「谁当天能影响谁」的规定</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>往前看。</strong>GARCH 的参数用 A07 的数值最大似然估计；它的平方收益就是 A14 的 ARMA；它的厚尾和 A03 的 $t$ 分布来源相同，都是把方差不同的正态分布混在一起。协整接着 A14 的单位根和伪回归往下走：同样是两个到处漂的序列，如果真的被拴在一起，回归就有意义，还能用来交易。VAR 是 A11 的回归同时做好几个方程，Granger 因果检验就是 A08 的 $F$ 检验。</p>
+<p><strong>往后看。</strong>A16 的多元分布与因子模型说明，资产很多时怎样简化协方差矩阵。B14 的循环神经网络（RNN / LSTM）也是一期一期往下推，但有两点和 VAR 不同。VAR 用昨天的观测值 $\bm y_{t-1}$ 乘以矩阵推出今天；RNN 保存一组看不见的内部数值，叫状态，用昨天的状态和今天的输入推出今天的状态。另外，RNN 的更新规则不是线性的。</p>
+<p>本章的模型在后面还会直接用到：C06 用 GARCH 加极值理论算 VaR 并回测，D08 用协整做配对交易。B18 则讨论，市场的统计规律随时间改变时，机器学习模型应该怎样训练和检验。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 9</span>A15 在全课中的位置</p>
+  <p class="viz-desc">箭头表示哪一章的内容会用到另一章里。悬停节点查看具体的联系，点击可以跳到那一章。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A14」与「A16」：它们和 A15 分别是什么关系？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A14 提供分析单个序列的工具：平稳性和单位根。A16 提供多个变量之间的协方差结构。A15 处在两者中间：既看前后几天的关系，也看不同变量之间的关系。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码把本章的内容按顺序做一遍。[1]–[2] 模拟 GARCH 收益，检验波动率聚集；[3]–[4] 估计参数，预测波动率；[5]–[6] 用几种波动率算 VaR 并回测；[7]–[8] 检验协整，拟合误差修正模型；[9] 估计 VAR，算特征值、脉冲响应和 Granger 因果。完整脚本见 <a href="code/A15_time_series_2.py"><code>code/A15_time_series_2.py</code></a>。</p>
+<pre><code class="language-python" id="code-a15">"""A15 时间序列 II —— 波动率聚集、ARCH/GARCH（MLE、预测、VaR 回测）、协整（Engle–Granger、误差修正）、VAR。
+运行：python A15_time_series_2.py   （Python 3.13+，numpy、scipy）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats, optimize
+
+rng = np.random.default_rng(15)
+
+
+def acf(x, K):
+    x = np.asarray(x) - np.mean(x)
+    return np.array([x[: len(x) - k] @ x[k:] / (x @ x) for k in range(K + 1)])
+
+
+def garch_sim(n, omega, alpha, beta, burn=1000, dist="normal"):
+    z = rng.standard_normal(n + burn) if dist == "normal" else rng.standard_t(6, n + burn) / np.sqrt(6 / 4)
+    s2 = np.empty(n + burn); r = np.empty(n + burn)
+    s2[0] = omega / (1 - alpha - beta)
+    for t in range(n + burn):
+        if t &gt; 0:
+            s2[t] = omega + alpha * r[t - 1] ** 2 + beta * s2[t - 1]
+        r[t] = np.sqrt(s2[t]) * z[t]
+    return r[burn:], np.sqrt(s2[burn:])
+
+
+def garch_filter(r, omega, alpha, beta):
+    s2 = np.empty_like(r); s2[0] = r.var()
+    for t in range(1, len(r)):
+        s2[t] = omega + alpha * r[t - 1] ** 2 + beta * s2[t - 1]
+    return s2
+
+
+def garch_nll(params, r):
+    omega, alpha, beta = params
+    if omega &lt;= 0 or alpha &lt; 0 or beta &lt; 0 or alpha + beta &gt;= 1:
+        return 1e10
+    s2 = garch_filter(r, omega, alpha, beta)
+    return 0.5 * np.sum(np.log(2 * np.pi * s2) + r**2 / s2)
+
+
+# ---------- 1. 典型事实：收益几乎不相关，平方收益高度相关，厚尾 ----------
+om, al, be = 2e-6, 0.08, 0.90                                  # 无条件日方差 ω/(1−α−β) = 1e-4（日波动 1%）
+r, sig = garch_sim(20_000, om, al, be)
+k_th = 3 * (1 - (al + be) ** 2) / (1 - (al + be) ** 2 - 2 * al**2)
+iid = 0.01 * rng.standard_normal(20_000)
+print(f"[1] GARCH(1,1) ω={om}, α={al}, β={be}：收益 ACF(1..3) " + " ".join(f"{v:+.3f}" for v in acf(r, 3)[1:]) +
+      "   r² 的 ACF(1..3) " + " ".join(f"{v:.3f}" for v in acf(r**2, 3)[1:]) +
+      f"   峰度 {stats.kurtosis(r, fisher=False):.2f}（理论 {k_th:.2f}）   日波动 {r.std():.4f}（理论 {np.sqrt(om / (1 - al - be)):.4f}）")
+print(f"    同方差 iid 对照：r² 的 ACF(1) {acf(iid**2, 1)[1]:+.3f}   峰度 {stats.kurtosis(iid, fisher=False):.2f}")
+
+# ---------- 2. ARCH–LM 检验（Engle 1982） ----------
+def arch_lm(x, q=5):
+    y = x[q:] ** 2
+    X = np.column_stack([np.ones(len(y))] + [x[q - i - 1: len(x) - i - 1] ** 2 for i in range(q)])
+    b = np.linalg.lstsq(X, y, rcond=None)[0]
+    e = y - X @ b
+    r2 = 1 - e @ e / np.sum((y - y.mean()) ** 2)
+    return len(y) * r2, stats.chi2.sf(len(y) * r2, q)
+for name, x in [("GARCH 收益", r[:2000]), ("iid 正态", iid[:2000])]:
+    LM, p = arch_lm(x)
+    print(f"[2] ARCH-LM（q = 5，n = 2000）{name}：LM = nR² = {LM:.1f}   p = {p:.2e}")
+
+# ---------- 3. GARCH 的最大似然估计 ----------
+x = r[:3000]
+res = optimize.minimize(garch_nll, x0=[x.var() * 0.05, 0.05, 0.9], args=(x,), method="Nelder-Mead",
+                        options={"xatol": 1e-10, "fatol": 1e-8, "maxiter": 20_000})
+o_h, a_h, b_h = res.x
+print(f"[3] MLE（n = 3000）：ω̂ = {o_h:.2e}  α̂ = {a_h:.4f}  β̂ = {b_h:.4f}   持续性 α̂+β̂ = {a_h + b_h:.4f}（真值 {al + be}）   "
+      f"半衰期 ln0.5/ln(α+β) = {np.log(0.5) / np.log(a_h + b_h):.1f} 天（真值 {np.log(0.5) / np.log(al + be):.1f}）")
+
+# ---------- 4. 波动率预测：均值回归到长期水平 ----------
+s2_bar = om / (1 - al - be)
+s2_next = 4e-4                                                   # 当前预测日方差：2% 日波动（高波动期）
+fc = {h: np.sqrt(s2_bar + (al + be) ** (h - 1) * (s2_next - s2_bar)) for h in [1, 10, 50, 250]}
+print("[4] 当前日波动 2%、长期 1%，σ_(T+h) 预测：" + "   ".join(f"h={h}: {v:.4f}" for h, v in fc.items()))
+print(f"    未来 21 天累计方差 → 月波动 {np.sqrt(sum(s2_bar + (al + be) ** (h - 1) * (s2_next - s2_bar) for h in range(1, 22))):.4f}"
+      f"（若用 √21 × 当前 2%：{np.sqrt(21) * 0.02:.4f}；若用长期 1%：{np.sqrt(21) * 0.01:.4f}）")
+
+# ---------- 5. VaR 回测：恒定波动 vs GARCH ----------
+x = r[3000:8000]
+s2_f = garch_filter(np.r_[r[:3000], x], om, al, be)[3000:]       # 用真实参数的一步预测方差
+z99 = stats.norm.ppf(0.01)
+viol_c = x &lt; z99 * x.std()
+viol_g = x &lt; z99 * np.sqrt(s2_f)
+def cluster(v):                                                  # 违约之后第二天又违约的条件频率
+    return np.mean(v[1:][v[:-1]]) if v[:-1].sum() else np.nan
+print(f"[5] 99% VaR 回测（5000 天）：恒定波动 违约率 {viol_c.mean():.4f}，违约后次日再违约 {cluster(viol_c):.3f}   "
+      f"GARCH 违约率 {viol_g.mean():.4f}，次日再违约 {cluster(viol_g):.3f}（独立时应 ≈ 0.01）")
+
+# ---------- 6. EWMA（RiskMetrics，λ = 0.94）= ω = 0 的 IGARCH ----------
+lam = 0.94
+s2_e = np.empty_like(x); s2_e[0] = x[:50].var()
+for t in range(1, len(x)):
+    s2_e[t] = lam * s2_e[t - 1] + (1 - lam) * x[t - 1] ** 2
+print(f"[6] EWMA λ = 0.94：99% VaR 违约率 {np.mean(x &lt; z99 * np.sqrt(s2_e)):.4f}   与 GARCH 方差预测的相关 {np.corrcoef(s2_e, s2_f)[0, 1]:.3f}")
+
+# ---------- 7. 协整：Engle–Granger 两步法 ----------
+def adf_t(e):
+    de, el = np.diff(e), e[:-1]
+    X = np.c_[np.ones(len(de)), el]
+    b = np.linalg.lstsq(X, de, rcond=None)[0]
+    u = de - X @ b
+    se = np.sqrt(u @ u / (len(de) - 2) * np.linalg.inv(X.T @ X)[1, 1])
+    return b[1] / se
+def eg_stat(y, x):
+    X = np.c_[np.ones(len(x)), x]
+    b = np.linalg.lstsq(X, y, rcond=None)[0]
+    return adf_t(y - X @ b), b
+n = 500
+px = np.cumsum(rng.standard_normal(n))
+spread = np.zeros(n)
+for t in range(1, n):
+    spread[t] = 0.9 * spread[t - 1] + rng.standard_normal()
+py = 2.0 + 1.5 * px + spread
+t_eg, b_eg = eg_stat(py, px)
+null = np.array([eg_stat(np.cumsum(rng.standard_normal(n)), np.cumsum(rng.standard_normal(n)))[0] for _ in range(5000)])
+print(f"[7] 协整对（β = 1.5，价差 AR(1) φ = 0.9）：β̂ = {b_eg[1]:.4f}   EG 统计量 {t_eg:.2f}   "
+      f"零分布（两个独立随机游走）5% 分位数 {np.quantile(null, 0.05):.2f}（DF 单变量为 −2.86，EG 渐近约 −3.34）")
+print(f"    若误用 DF 临界值 −2.86：独立随机游走被判为协整的比例 {np.mean(null &lt; -2.86):.3f}")
+
+# ---------- 8. 误差修正模型 ----------
+dy, dx = np.diff(py), np.diff(px)
+ect = (py - b_eg[0] - b_eg[1] * px)[:-1]
+X = np.c_[np.ones(n - 1), ect, dx]
+g = np.linalg.lstsq(X, dy, rcond=None)[0]
+print(f"[8] ECM：Δy_t = c + γ·(y − β̂x)_(t−1) + δ·Δx_t：γ̂ = {g[1]:.4f}（真值 φ − 1 = −0.1）   δ̂ = {g[2]:.4f}（真值 1.5）   "
+      f"价差半衰期 ln0.5/ln(1+γ̂) = {np.log(0.5) / np.log(1 + g[1]):.1f} 期")
+
+# ---------- 9. VAR(1)：OLS、平稳性、脉冲响应、Granger 因果 ----------
+A = np.array([[0.5, 0.2], [0.0, 0.4]])                          # 变量 2 → 变量 1，反之没有
+n = 1000
+Y = np.zeros((n, 2))
+for t in range(1, n):
+    Y[t] = A @ Y[t - 1] + rng.standard_normal(2)
+X = np.c_[np.ones(n - 1), Y[:-1]]
+B = np.linalg.lstsq(X, Y[1:], rcond=None)[0]                    # 每个方程分别 OLS
+A_hat = B[1:].T
+eig = np.linalg.eigvals(A_hat)
+irf = [np.linalg.matrix_power(A_hat, h)[:, 1] for h in range(6)]
+print(f"[9] VAR(1) Â = [[{A_hat[0, 0]:.3f}, {A_hat[0, 1]:.3f}], [{A_hat[1, 0]:.3f}, {A_hat[1, 1]:.3f}]]   特征值模 " +
+      ", ".join(f"{abs(v):.3f}" for v in eig) + "   变量 2 的单位冲击对变量 1 的响应 h=0..5：" + " ".join(f"{v[0]:.3f}" for v in irf))
+def granger_F(y, x, p=1):                                        # x 是否 Granger 导致 y
+    T = len(y)
+    Xu = np.c_[np.ones(T - p), y[:-p], x[:-p]]
+    Xr = np.c_[np.ones(T - p), y[:-p]]
+    rss = lambda X: np.sum((y[p:] - X @ np.linalg.lstsq(X, y[p:], rcond=None)[0]) ** 2)
+    F = (rss(Xr) - rss(Xu)) / p / (rss(Xu) / (T - p - Xu.shape[1]))
+    return F, stats.f.sf(F, p, T - p - Xu.shape[1])
+Fst21, p21 = granger_F(Y[:, 0], Y[:, 1]); Fst12, p12 = granger_F(Y[:, 1], Y[:, 0])
+print(f"    Granger：变量 2 → 变量 1  F = {Fst21:.1f}, p = {p21:.1e}   变量 1 → 变量 2  F = {Fst12:.2f}, p = {p12:.3f}")</code></pre>
+<div class="code-out" id="out-a15">[1] GARCH(1,1) ω=2e-06, α=0.08, β=0.9：收益 ACF(1..3) +0.001 +0.008 +0.003   r² 的 ACF(1..3) 0.220 0.183 0.186   峰度 4.30（理论 4.43）   日波动 0.0101（理论 0.0100）
+    同方差 iid 对照：r² 的 ACF(1) +0.011   峰度 2.98
+[2] ARCH-LM（q = 5，n = 2000）GARCH 收益：LM = nR² = 98.1   p = 1.31e-19
+[2] ARCH-LM（q = 5，n = 2000）iid 正态：LM = nR² = 3.7   p = 5.96e-01
+[3] MLE（n = 3000）：ω̂ = 2.96e-06  α̂ = 0.0888  β̂ = 0.8803   持续性 α̂+β̂ = 0.9690（真值 0.98）   半衰期 ln0.5/ln(α+β) = 22.0 天（真值 34.3）
+[4] 当前日波动 2%、长期 1%，σ_(T+h) 预测：h=1: 0.0200   h=10: 0.0187   h=50: 0.0145   h=250: 0.0101
+    未来 21 天累计方差 → 月波动 0.0854（若用 √21 × 当前 2%：0.0917；若用长期 1%：0.0458）
+[5] 99% VaR 回测（5000 天）：恒定波动 违约率 0.0142，违约后次日再违约 0.070   GARCH 违约率 0.0098，次日再违约 0.020（独立时应 ≈ 0.01）
+[6] EWMA λ = 0.94：99% VaR 违约率 0.0122   与 GARCH 方差预测的相关 0.977
+[7] 协整对（β = 1.5，价差 AR(1) φ = 0.9）：β̂ = 1.4123   EG 统计量 -4.74   零分布（两个独立随机游走）5% 分位数 -3.35（DF 单变量为 −2.86，EG 渐近约 −3.34）
+    若误用 DF 临界值 −2.86：独立随机游走被判为协整的比例 0.156
+[8] ECM：Δy_t = c + γ·(y − β̂x)_(t−1) + δ·Δx_t：γ̂ = -0.0918（真值 φ − 1 = −0.1）   δ̂ = 1.5499（真值 1.5）   价差半衰期 ln0.5/ln(1+γ̂) = 7.2 期
+[9] VAR(1) Â = [[0.512, 0.217], [-0.056, 0.397]]   特征值模 0.464, 0.464   变量 2 的单位冲击对变量 1 的响应 h=0..5：0.000 0.217 0.197 0.133 0.078 0.042
+    Granger：变量 2 → 变量 1  F = 58.1, p = 5.8e-14   变量 1 → 变量 2  F = 4.31, p = 0.038</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 收益不相关，平方收益相关。</strong>收益的 ACF 都在 0.01 以内，平方收益的约为 0.2，而且衰减很慢。峰度是 4.3，理论值是 4.43；即使有两万天的数据，峰度的抽样误差仍然不小。</li>
+  <li><strong>[2] ARCH-LM 检验认得出 GARCH。</strong>用 5 期滞后时，5% 临界值约为 11.07。GARCH 收益的统计量是 98.1，远远超过；独立正态收益是 3.7，没有超过。</li>
+  <li><strong>[3] 半衰期很难估准。</strong>用 3000 天数据，持续性的估计值是 0.969，真值是 0.98，看上去只差一点。换成半衰期，却是 22 天对 34 天。持续性接近 1 时，很小的误差也会让半衰期差很多。</li>
+  <li><strong>[4] 不能简单乘以 $\sqrt{21}$。</strong>当前日波动 2%，用 $\sqrt{21}\times2\%$ 估计月波动得到 9.2%，考虑回落后是 8.5%，前者高估约 7%。</li>
+  <li><strong>[5] 恒定波动的 VaR 违约成簇。</strong>违约之后第二天再违约的比例是 7%，GARCH 是 2%，理想值是 1%。</li>
+  <li><strong>[7] EG 检验要用自己的临界值。</strong>模拟出的 5% 分位数是 −3.35。误用 −2.86 时，15.6% 的独立随机游走对会被判为协整。</li>
+  <li><strong>[8] 误差修正模型找回了调整速度。</strong>估计每期修正约 9.2% 的偏离，真值是 10%。</li>
+  <li><strong>[9] Granger 检验有对有错。</strong>数据是按「变量 2 影响变量 1，反过来没有影响」生成的。检验正确找到了「2 → 1」，p 值非常小，$p\approx10^{-14}$ 的量级。反方向得到 $p=0.038$，在 5% 水平上也算「显著」，但真实系数是 0，所以这是误报。真实系数为 0 时，5% 水平的检验平均每 20 次就会误报 1 次。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「波动率可预测 ⇒ 收益可预测」。</strong>GARCH 预测的是收益的<em>幅度</em>，不是方向。它能说明天可能波动 2%，说不出是涨还是跌。预测出来的波动率应该用来调整仓位大小和 VaR，不能用来判断买还是卖。</li>
+  <li><strong>用 $\sqrt{252}\times$ 今日波动作为年化风险。</strong>这样算，等于默认未来一年每天都和今天一样。波动会回到长期水平，今天动荡，就会高估；今天平静，就会低估。估计较长时期的风险，应该用期限结构（图 4）。</li>
+  <li><strong>持续性接近 1 就认为是 IGARCH。</strong>常常是假象：样本中途波动率换了台阶，没有考虑这个突变的 GARCH 就会把持续性估得很高。先画出波动率看看有没有台阶，再分段估计，比较各段的持续性。</li>
+  <li><strong>用 DF 临界值检验协整残差。</strong>残差是最小二乘挑出来的，本来就更像平稳序列，用 DF 临界值会把约 15% 的无关价格对误判为协整。必须用 EG / MacKinnon 临界值，它们是专门为这种残差模拟出来的（图 7）。</li>
+  <li><strong>相关性高 = 协整。</strong>收益的相关，说的是两者每天是否一起动；协整，说的是两者的价格长期是否分不开。两只收益相关 0.9 的股票可以不协整：每天差一点，日积月累就越离越远。反过来，每天的相关不高，长期也可能协整。做配对交易要检验价差，不能只看相关系数。</li>
+  <li><strong>把 Granger 因果解读为真实因果。</strong>它只说明「预测上有用」。可能是共同的第三个因素先影响 $x$、后影响 $y$，也可能是人们预期到 $y$ 要变，提前改变了 $x$。要谈因果，需要 C01、C02 的方法。</li>
+  <li><strong>正交化脉冲响应不报告变量排序。</strong>Cholesky 分解假设：排在前面的变量当期就能影响后面的，反过来不行。改变顺序，可能完全改变结论。要写明顺序和理由，再换一种顺序，看结论变不变。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>GARCH 收益是 $r_t=\sigma_tz_t$，$\sigma_t^2$ 由过去的收益算出，$z_t$ 独立同分布、均值 0。解释为什么它「不相关但不独立」，并说明这对 A06 中「独立同分布」中心极限定理的适用性意味着什么。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>不相关：</strong>$z_t$ 与过去独立、均值为 0，所以无论昨天发生了什么，今天收益的平均值都是 0，$\Cov(r_t,r_{t-k})=0$。</p>
+    <p><strong>不独立：</strong>$\sigma_t^2$ 里含有 $r_{t-1}^2$，昨天涨跌大，今天的 $r_t^2$ 平均也大。知道昨天，会改变对今天幅度的判断，所以两者不独立。</p>
+    <p><strong>对中心极限定理的影响：</strong>独立同分布的版本不能直接用。但收益是鞅差序列，有一个专门的鞅中心极限定理。波动平稳、天数又足够多时，样本均值仍然近似正态。受影响的是和平方有关的量：样本方差、相关系数、峰度和尾部概率。它们用到的平方收益前后相关，有效的信息比天数少，按独立数据算出的标准误会偏小。这时要改用异方差自相关稳健标准误（heteroskedasticity and autocorrelation consistent，HAC，A11 讲过）。它既允许噪声大小不一，又允许前后几期相关。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>GARCH(1,1) 模型 $\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$，收益用小数表示，$\omega=2\times10^{-6}$，$\alpha=0.08$，$\beta=0.90$。求长期日波动、年化波动（252 天）、半衰期，以及新息为正态时的峰度。</p>
+  <details><summary>查看答案</summary>
+    <p>先算出持续性 $\alpha+\beta=0.98$，再逐个代入公式。</p>
+    <p><strong>长期波动：</strong>$\bar\sigma^2=2\times10^{-6}/0.02=10^{-4}$，开根号得日波动 1%，年化 $\sqrt{252}\times1\%\approx15.9\%$。</p>
+    <p><strong>半衰期：</strong>$\ln0.5/\ln0.98\approx34.3$ 天。</p>
+    <p><strong>峰度：</strong>$(\alpha+\beta)^2=0.9604$，$2\alpha^2=0.0128$，所以</p>
+    $$3(1-0.9604)/(1-0.9604-0.0128)=3\times0.0396/0.0268\approx4.43$$
+    <p>也就是说，长期年化波动约 16%；方差受到冲击后，偏离平均要一个多月才消退一半；收益的尾巴比正态厚。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>GARCH(1,1) 模型 $\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$。证明平方收益满足 ARMA(1,1)：$r_t^2=\omega+(\alpha+\beta)r_{t-1}^2+v_t-\beta v_{t-1}$，其中 $v_t=r_t^2-\sigma_t^2$ 是平方收益的预测误差，并说明 $v_t$ 不相关。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：用 $\sigma_t^2=r_t^2-v_t$ 把式子里看不见的方差全部换掉，只留下 $r^2$ 和 $v$。最后再看 $v_t$ 的条件平均。</p>
+    $$
+    \begin{aligned}
+    \sigma_t^2 &= \omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2 && \text{GARCH(1,1) 的定义} \\
+    r_t^2-v_t &= \omega+\alpha r_{t-1}^2+\beta(r_{t-1}^2-v_{t-1}) && \text{今天和昨天都用 }\sigma_s^2=r_s^2-v_s\text{ 代换} \\
+    r_t^2 &= \omega+(\alpha+\beta)r_{t-1}^2+v_t-\beta v_{t-1} && \text{把 }v_t\text{ 移到右边，合并 }r_{t-1}^2 \\
+    \E[v_t\mid\mathcal F_{t-1}] &= \E[r_t^2\mid\mathcal F_{t-1}]-\sigma_t^2=0 && \sigma_t^2\text{ 本来就是 }r_t^2\text{ 的条件平均}
+    \end{aligned}
+    $$
+    <p>最后一行说明 $v_t$ 是鞅差。昨天为止的信息已知时，$v_{t-k}$ 是一个已知的数，所以 $\E[v_tv_{t-k}]=\E\big[v_{t-k}\E[v_t\mid\mathcal F_{t-1}]\big]=0$，也就是 $v_t$ 与过去的 $v$ 不相关。这里要求 $v_t$ 的方差有限。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>沿用习题 2 的参数：长期方差 $10^{-4}$，持续性 0.98。今天是第 $T$ 天，收盘后模型预测明天的条件日波动为 2%。求 10 天后那一天的波动预测（日），以及未来 21 天的累计（月）波动。</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.3 节的公式：预测方差 = 长期方差 + 还没消退的偏离。明天的方差是 $(2\%)^2=4\times10^{-4}$，偏离是 $3\times10^{-4}$。</p>
+    <p><strong>第 10 天。</strong>从明天到第 10 天走 9 步，偏离乘以 $0.98^9\approx0.8337$：</p>
+    $$\E\sigma_{T+10}^2=10^{-4}+0.98^9\times(4\times10^{-4}-10^{-4})=10^{-4}+0.8337\times3\times10^{-4}\approx3.50\times10^{-4}$$
+    <p>开根号，日波动约 1.87%。</p>
+    <p><strong>21 天累计。</strong>把每天的方差加起来。长期部分是 21 个 $10^{-4}$；偏离部分是等比数列 $1+0.98+\dots+0.98^{20}$，和为 $\frac{1-0.98^{21}}{0.02}\approx17.29$：</p>
+    $$\sum_{h=1}^{21}\E\sigma_{T+h}^2=21\times10^{-4}+3\times10^{-4}\times\frac{1-0.98^{21}}{0.02}\approx21\times10^{-4}+3\times10^{-4}\times17.29\approx7.29\times10^{-3}$$
+    <p>开根号，月波动约 8.54%。直接用 $\sqrt{21}\times2\%=9.17\%$ 会高估，因为没有考虑波动率预计会回落。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>EWMA 模型 $\sigma_t^2=\lambda\sigma_{t-1}^2+(1-\lambda)r_{t-1}^2$，$\lambda=0.94$。昨日条件波动 1%，昨日收益 −3%。今日条件波动是多少？若随后 10 天收益都为 0，波动降到多少？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>今天：</strong>昨日的方差是 $10^{-4}$，收益的平方是 $9\times10^{-4}$。</p>
+    $$\sigma^2=0.94\times10^{-4}+0.06\times9\times10^{-4}=1.48\times10^{-4}$$
+    <p>波动约 1.217%。</p>
+    <p><strong>10 天后：</strong>收益为 0 时，第二项消失，方差每天乘以 0.94：$1.48\times10^{-4}\times0.94^{10}\approx0.797\times10^{-4}$，波动约 0.893%。</p>
+    <p>它已经低于最初的 1%。市场一直不动，EWMA 的波动率就会一直衰减到 0。GARCH 有保底的 $\omega$，不会这样，这是两者的关键差别。</p>
+    <p>这和 3.2 节「EWMA 的预测是一条水平线」并不矛盾。水平线是今天对未来的预测，未来的 $r^2$ 用平均值代替；这里是收益真的连续为 0 之后，逐日更新的结果。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>设 $x_t$ 为随机游走。价差 $u_t$ 是平稳的 AR(1)：$u_t=\phi u_{t-1}+e_t$，其中 $0\lt\phi\lt1$，$e_t$ 是新的冲击。又设 $y_t=\beta x_t+u_t$。证明 $\Delta y_t$ 满足误差修正形式 $\Delta y_t=(\phi-1)(y_{t-1}-\beta x_{t-1})+\beta\Delta x_t+e_t$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先把 $y_t$ 差分，再用 AR(1) 把价差的变动写成「昨天价差的倍数 + 新冲击」，最后把昨天的价差换回 $x$ 和 $y$。</p>
+    $$
+    \begin{aligned}
+    \Delta y_t &= \beta\Delta x_t+\Delta u_t && \text{对 }y_t=\beta x_t+u_t\text{ 两边差分} \\
+    \Delta u_t &= u_t-u_{t-1}=(\phi-1)u_{t-1}+e_t && \text{代入 }u_t=\phi u_{t-1}+e_t \\
+    \Delta y_t &= (\phi-1)(y_{t-1}-\beta x_{t-1})+\beta\Delta x_t+e_t && \text{代入 }u_{t-1}=y_{t-1}-\beta x_{t-1}
+    \end{aligned}
+    $$
+    <p>所以调整速度是 $\gamma=\phi-1\lt0$。价差自己每期剩下 $\phi$ 的比例，和 $y$ 每期修正 $1-\phi$ 的偏离，是同一件事的两种说法。Python [8] 用 $\phi=0.9$ 的数据估计，得到 $\hat\gamma=-0.092$，真值是 −0.1。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>VAR(1) 模型 $\bm y_t=A\bm y_{t-1}+\bm\varepsilon_t$，$A=\begin{pmatrix}0.5&0.2\\0.1&0.4\end{pmatrix}$。求特征值并判断平稳性；求变量 2 的单位冲击在 $h=1,2$ 期对变量 1 的影响。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>特征值。</strong>2×2 矩阵的特征值满足 $\lambda^2-(\operatorname{tr}A)\lambda+\det A=0$。对角线之和 $\operatorname{tr}A=0.9$，行列式是 $0.5\times0.4-0.2\times0.1$，也就是 $\det A=0.18$。解出来：</p>
+    $$\lambda=\frac{0.9\pm\sqrt{0.81-0.72}}{2}=0.6,\ 0.3$$
+    <p>两个都小于 1，也就是都在单位圆内：平稳。</p>
+    <p><strong>脉冲响应。</strong>冲击变量 2，就是从 $\bm e_2=(0,1)\T$ 出发，每期乘一次 $A$。第 1 期 $A\bm e_2=(0.2,0.4)\T$，对变量 1 的影响是 0.2。第 2 期 $A^2\bm e_2=A(0.2,0.4)\T=(0.18,0.18)\T$，影响是 0.18。</p>
+    <p>变量 1 受到的影响从 0.2 变成 0.18，衰减很慢，因为它一边在忘记，一边还在从变量 2 那里接收新的推动。图 8 的默认设置就是这个矩阵，右图和读数里能查到这两个数。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§10.5.2：时间序列预测中的滞后特征；本章的条件方差与协整超出了 ISLR 的范围。</li>
+  <li><strong>ESL</strong>（2nd ed.）没有覆盖 GARCH、协整与 VAR；其 §3.4（收缩方法）是大规模 VAR 正则化（如 Lasso-VAR）的基础。</li>
+  <li><strong>Murphy PML</strong>：续作 <em>Probabilistic Machine Learning: Advanced Topics</em>（2023）第 29 章状态空间模型。这类模型假设背后有一个看不见的状态在逐期变化，我们只看到由它产生的观测。VAR 是线性、正态情形下的特例。随机波动率模型是非线性的版本：和 GARCH 不同，它的波动率自己另有一份随机冲击，不能由过去的收益直接算出来。</li>
+  <li>补充（本章的主要参考）：Tsay, <em>Analysis of Financial Time Series</em>（3rd ed.）第 3 章（条件异方差）、第 8 章（VAR 与协整）；Hamilton, <em>Time Series Analysis</em> 第 11 章（VAR）、第 19 章（协整）、第 21 章（ARCH）；Engle (1982)、Bollerslev (1986)、Engle &amp; Granger (1987)、Sims (1980) 原始论文；Christoffersen, <em>Elements of Financial Risk Management</em>（VaR 回测）。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const A252 = Math.sqrt(252);
+
+  /* ---------- 工具 ---------- */
+  function acf(x, K) { const n = x.length, m = M.mean(x); let g0 = 0; for (const v of x) g0 += (v - m) ** 2; return M.range(0, K + 1).map(k => { let s = 0; for (let t = k; t < n; t++) s += (x[t] - m) * (x[t - k] - m); return s / g0; }); }
+  function garchPath(z, om, al, be, gam = 0) { const n = z.length, s2 = new Array(n), r = new Array(n); const pers = al + be + gam / 2; s2[0] = pers < 1 ? om / (1 - pers) : 1e-4; for (let t = 0; t < n; t++) { if (t > 0) s2[t] = om + (al + (r[t - 1] < 0 ? gam : 0)) * r[t - 1] ** 2 + be * s2[t - 1]; r[t] = Math.sqrt(s2[t]) * z[t]; } return { r, s: s2.map(Math.sqrt) }; }
+  const kurtTh = (a, b) => 3 * (1 - (a + b) ** 2) / (1 - (a + b) ** 2 - 2 * a * a);
+  const rho1Th = (a, b) => a * (1 - a * b - b * b) / (1 - 2 * a * b - b * b);
+  const kurt = x => { const m = M.mean(x); let s2 = 0, s4 = 0; for (const v of x) { const d = (v - m) ** 2; s2 += d; s4 += d * d; } const n = x.length; return (s4 / n) / (s2 / n) ** 2; };
+  function slr(x, y) { const n = x.length, mx = M.mean(x), my = M.mean(y); let sxy = 0, sxx = 0, syy = 0; for (let i = 0; i < n; i++) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) ** 2; syy += (y[i] - my) ** 2; } const b = sxy / sxx, a = my - b * mx, rss = syy - b * sxy, se = Math.sqrt(rss / (n - 2) / sxx); return { a, b, t: b / se }; }
+  function dfT(y) { const dy = [], yl = []; for (let t = 1; t < y.length; t++) { dy.push(y[t] - y[t - 1]); yl.push(y[t - 1]); } return slr(yl, dy).t; }
+  function egStat(y, x) { const o = slr(x, y), u = y.map((v, i) => v - o.a - o.b * x[i]); return { t: dfT(u), a: o.a, b: o.b, u }; }
+  const rw = (R, n) => { const x = [0]; for (let t = 1; t < n; t++) x.push(x[t - 1] + R.normal()); return x; };
+  const matMul = (A, B) => A.map(r => B[0].map((_, j) => r.reduce((s, v, k) => s + v * B[k][j], 0)));
+  const eig2 = A => { const tr = A[0][0] + A[1][1], det = A[0][0] * A[1][1] - A[0][1] * A[1][0], d = tr * tr / 4 - det; return d >= 0 ? [{ re: tr / 2 + Math.sqrt(d), im: 0 }, { re: tr / 2 - Math.sqrt(d), im: 0 }] : [{ re: tr / 2, im: Math.sqrt(-d) }, { re: tr / 2, im: -Math.sqrt(-d) }]; };
+  const kupiec = (x, n, p) => { const ph = x / n, l0 = (n - x) * Math.log(1 - p) + x * Math.log(p), l1 = x === 0 ? n * Math.log(1) : (n - x) * Math.log(1 - ph) + x * Math.log(ph); const LR = -2 * (l0 - l1); return { LR, p: 1 - M.chi2Cdf(LR, 1) }; };
+
+  /* ====================== 图 1：波动率聚集 ====================== */
+  (function () {
+    const s = { mode: 'garch', z: [], r: [] }, n = 1500;
+    const ro = SC.readout('ro-cluster');
+    let seeder;
+    const build = () => { s.r = s.mode === 'garch' ? garchPath(s.z, 2e-6, 0.08, 0.9).r : s.z.map(v => 0.01 * v); };
+    const gen = R => { s.z = Array.from({ length: n }, () => R.normal()); build(); };
+    SC.segmented('ctl-cluster', { label: '收益', options: [{ value: 'garch', label: 'GARCH(1,1)' }, { value: 'iid', label: '独立同分布正态' }], value: s.mode, onChange: v => { s.mode = v; build(); up(); } });
+    seeder = SC.seedControl('ctl-cluster', { seed: 15, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chR.update(); chA1.update(); chA2.update(); }
+    const K = 30, ks = M.range(1, K + 1), bd = 1.96 / Math.sqrt(n);
+    const band = P => [{ x: [0.5, K + 0.5], y: [bd, bd], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '±1.96/√n', hoverinfo: 'skip' }, { x: [0.5, K + 0.5], y: [-bd, -bd], line: { color: P.ink2, width: 1.5, dash: 'dash' }, showlegend: false, hoverinfo: 'skip' }];
+    const chR = SC.chart('ch-cl-r', P => {
+      const a2 = acf(s.r.map(v => v * v), 1)[1];
+      ro.set(`${s.mode === 'garch' ? 'GARCH' : '独立同分布'}：日波动 $${F(100 * M.sd(s.r), 3)}\\%$ &nbsp;·&nbsp; 峰度 $${F(kurt(s.r), 2)}$（正态 3${s.mode === 'garch' ? `，GARCH 理论 $${F(kurtTh(0.08, 0.9), 2)}$` : ''}）&nbsp;·&nbsp; $\\hat\\rho_1(r)=${F(acf(s.r, 1)[1], 3)}$，$\\hat\\rho_1(r^2)=${F(a2, 3)}$${s.mode === 'garch' ? `（理论 $${F(rho1Th(0.08, 0.9), 3)}$）` : ''}`);
+      return { data: [{ x: M.range(0, n), y: s.r.map(v => 100 * v), line: { color: P.c[0], width: 1 }, name: '日收益', hovertemplate: '第 %{x} 天<br>%{y:.2f}%<extra></extra>' }], layout: { margin: { t: 10 }, showlegend: false, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '日收益（%）' }, range: [-7, 7] } } };
+    });
+    const chA1 = SC.chart('ch-cl-a1', P => ({ data: [{ type: 'bar', x: ks, y: acf(s.r, K).slice(1), marker: { color: SC.alpha(P.c[0], 0.7) }, name: 'ACF(r)', hovertemplate: 'k=%{x}<br>%{y:.3f}<extra></extra>' }, ...band(P)], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: '收益的 ACF' }, range: [-0.15, 0.4] } } }));
+    const chA2 = SC.chart('ch-cl-a2', P => ({ data: [{ type: 'bar', x: ks, y: acf(s.r.map(v => v * v), K).slice(1), marker: { color: SC.alpha(P.c[1], 0.7) }, name: 'ACF(r²)', hovertemplate: 'k=%{x}<br>%{y:.3f}<extra></extra>' }, ...band(P)], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: '平方收益的 ACF' }, range: [-0.15, 0.4] } } }));
+  })();
+
+  /* ====================== 图 2：GARCH 参数 ====================== */
+  (function () {
+    const s = { al: 0.08, be: 0.9, vol: 16, z: [] }, n = 1000;
+    const ro = SC.readout('ro-garch');
+    let seeder;
+    SC.slider('ctl-garch', { label: '$\\alpha$', min: 0, max: 0.3, step: 0.005, value: s.al, fmt: v => v.toFixed(3), onInput: v => { s.al = v; up(); } });
+    SC.slider('ctl-garch', { label: '$\\beta$', min: 0, max: 0.99, step: 0.005, value: s.be, fmt: v => v.toFixed(3), onInput: v => { s.be = v; up(); } });
+    SC.slider('ctl-garch', { label: '长期年化波动（%）', min: 5, max: 40, step: 1, value: s.vol, fmt: v => v.toFixed(0), onInput: v => { s.vol = v; up(); } });
+    seeder = SC.seedControl('ctl-garch', { seed: 2, fixed: false, onResample: R => { s.z = Array.from({ length: n }, () => R.normal()); up(); } });
+    { const R0 = seeder.rng(); s.z = Array.from({ length: n }, () => R0.normal()); }
+    let path;
+    const calc = () => { const p = s.al + s.be, s2b = (s.vol / 100 / A252) ** 2, om = p < 1 ? s2b * (1 - p) : 1e-9; path = garchPath(s.z, om, s.al, s.be); };
+    calc();
+    function up() { calc(); chS.update(); chR.update(); }
+    const pers = () => s.al + s.be;
+    const chS = SC.chart('ch-g-s', P => {
+      const p = pers(), vs = path.s.map(v => 100 * A252 * v), k4 = (p * p + 2 * s.al * s.al < 1) ? kurtTh(s.al, s.be) : Infinity;
+      ro.set(`持续性 $\\alpha+\\beta=${F(p, 3)}$ &nbsp;·&nbsp; ${p < 1 ? `$\\omega=${F((s.vol / 100 / A252) ** 2 * (1 - p), 8)}$，半衰期 $${F(Math.log(0.5) / Math.log(p), 1)}$ 天 &nbsp;·&nbsp; 理论峰度 $${Number.isFinite(k4) ? F(k4, 2) : '\\infty'}$ &nbsp;·&nbsp; $\\rho_1(r^2)=${Number.isFinite(k4) ? F(rho1Th(s.al, s.be), 3) : '—'}$` : '<strong>$\\alpha+\\beta\\ge1$：无条件方差不存在（IGARCH / 爆炸），此处取 $\\omega\\approx0$</strong>'} &nbsp;·&nbsp; 本路径年化波动范围 $[${F(Math.min(...vs), 1)}\\%,\\ ${F(Math.max(...vs), 1)}\\%]$`);
+      return { data: [
+        { x: M.range(0, n), y: vs, line: { color: P.c[1], width: 1.8 }, name: '条件年化波动 σ_t·√252', hovertemplate: '第 %{x} 天<br>%{y:.1f}%<extra></extra>' },
+        { x: [0, n], y: [s.vol, s.vol], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '长期水平', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, margin: { t: 30 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '年化波动（%）' }, rangemode: 'tozero' } } };
+    });
+    const chR = SC.chart('ch-g-r', P => {
+      const ts = M.range(0, n), b = path.s.map(v => 200 * v);
+      return { data: [
+        { x: [...ts, ...ts.slice().reverse()], y: [...b, ...b.map(v => -v).reverse()], fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.15), line: { width: 0 }, name: '±2σ_t', hoverinfo: 'skip' },
+        { x: ts, y: path.r.map(v => 100 * v), line: { color: P.c[0], width: 1 }, name: '日收益', hovertemplate: '第 %{x} 天<br>%{y:.2f}%<extra></extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, margin: { t: 30 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '日收益（%）' } } } };
+    });
+    up();
+  })();
+
+  /* ====================== 图 3：新闻冲击曲线 ====================== */
+  (function () {
+    const s = { al: 0.05, gam: 0.1, be: 0.9 };
+    const ro = SC.readout('ro-nic');
+    SC.slider('ctl-nic', { label: '$\\alpha$', min: 0, max: 0.2, step: 0.005, value: s.al, fmt: v => v.toFixed(3), onInput: v => { s.al = v; ch.update(); } });
+    SC.slider('ctl-nic', { label: '杠杆项 $\\gamma$', min: 0, max: 0.2, step: 0.005, value: s.gam, fmt: v => v.toFixed(3), onInput: v => { s.gam = v; ch.update(); } });
+    const ch = SC.chart('ch-nic', P => {
+      const s2b = 1e-4, xs = M.linspace(-5, 5, 201), pg = s.al + s.be, pj = s.al + s.be + s.gam / 2, noG = pg >= 1 - 1e-9, noJ = pj >= 1 - 1e-9;
+      const omG = Math.max(0, s2b * (1 - pg)), omJ = s2b * (1 - pj);
+      const g = xs.map(e => 100 * A252 * Math.sqrt(omG + s.al * (e * 0.01) ** 2 + s.be * s2b)), j = xs.map(e => 100 * A252 * Math.sqrt(Math.max(omJ, 0) + (s.al + (e < 0 ? s.gam : 0)) * (e * 0.01) ** 2 + s.be * s2b));
+      const at = e => 100 * A252 * Math.sqrt(Math.max(omJ, 0) + (s.al + (e < 0 ? s.gam : 0)) * (e * 0.01) ** 2 + s.be * s2b);
+      ro.set(`$\\beta=0.9$ 固定，${noG ? '两模型的<strong>持续性 ≥ 1</strong>，都没有长期方差（$\\omega$ 取 0）' : noJ ? 'GARCH 的长期日波动为 1%；GJR 的<strong>持续性 ≥ 1</strong>，没有长期方差（$\\omega$ 取 0）' : '两模型长期日波动均为 1%（$\\omega$ 已调整）'}&nbsp;·&nbsp; GJR：昨日 $-3\\sigma$ 后今日年化波动 $${F(at(-3), 1)}\\%$，$+3\\sigma$ 后 $${F(at(3), 1)}\\%$`);
+      return { data: [
+        { x: xs, y: g, line: { color: P.c[0], width: 2.5, dash: 'dash' }, name: `GARCH（α = ${s.al}）`, hovertemplate: 'r_{t−1} = %{x:.1f}σ<br>%{y:.1f}%<extra></extra>' },
+        { x: xs, y: j, line: { color: P.c[1], width: 3 }, name: `GJR（γ = ${s.gam}）`, hovertemplate: 'r_{t−1} = %{x:.1f}σ<br>%{y:.1f}%<extra></extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '昨日收益 r_{t−1}（标准差个数）' } }, yaxis: { title: { text: '今日条件年化波动（%）' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 4：波动预测 ====================== */
+  function volFc(s0, sb, p, H) { return M.range(1, H + 1).map(h => sb + p ** (h - 1) * (s0 - sb)); }
+  (function () {
+    const s = { cur: 2, p: 0.98 }, sb = 1e-4, H = 250;
+    const ro = SC.readout('ro-fcst');
+    SC.slider('ctl-fcst', { label: '当前日波动（%）', min: 0.4, max: 4, step: 0.1, value: s.cur, onInput: v => { s.cur = v; up(); } });
+    SC.slider('ctl-fcst', { label: '持续性 $\\alpha+\\beta$', min: 0.8, max: 0.999, step: 0.001, value: s.p, fmt: v => v.toFixed(3), onInput: v => { s.p = v; up(); } });
+    function up() { chD.update(); chT.update(); }
+    const chD = SC.chart('ch-f-d', P => {
+      const f = volFc((s.cur / 100) ** 2, sb, s.p, H), hs = M.range(1, H + 1);
+      return { data: [
+        { x: hs, y: f.map(v => 100 * A252 * Math.sqrt(v)), line: { color: P.c[1], width: 3 }, name: '日波动预测（年化）', hovertemplate: 'h=%{x}<br>%{y:.1f}%<extra></extra>' },
+        { x: [1, H], y: [100 * A252 * 0.01, 100 * A252 * 0.01], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '长期水平', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '预测期 h（交易日）' } }, yaxis: { title: { text: '年化波动（%）' }, range: [0, 70] } } };
+    });
+    const chT = SC.chart('ch-f-t', P => {
+      const f = volFc((s.cur / 100) ** 2, sb, s.p, H), cum = []; let c = 0; f.forEach(v => { c += v; cum.push(c); });
+      const term = cum.map((v, i) => 100 * Math.sqrt(252 * v / (i + 1))), Hs = M.range(1, H + 1);
+      ro.set(`当前年化 $${F(s.cur * A252, 1)}\\%$ &nbsp;·&nbsp; 半衰期 $${F(Math.log(0.5) / Math.log(s.p), 1)}$ 天 &nbsp;·&nbsp; 21 天平均年化波动 $${F(term[20], 2)}\\%$（月波动 $${F(100 * Math.sqrt(cum[20]), 2)}\\%$，$\\sqrt{21}\\times$当前 $=${F(s.cur * Math.sqrt(21), 2)}\\%$）&nbsp;·&nbsp; 250 天 $${F(term[249], 2)}\\%$`);
+      return { data: [
+        { x: Hs, y: term, line: { color: P.c[0], width: 3 }, name: '持有期平均年化波动', hovertemplate: 'H=%{x}<br>%{y:.2f}%<extra></extra>' },
+        { x: [1, H], y: [100 * A252 * 0.01, 100 * A252 * 0.01], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '长期水平', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '持有期 H（交易日）' }, type: 'log' }, yaxis: { title: { text: '年化波动（%）' }, range: [0, 70] } } };
+    });
+    up();
+  })();
+
+  /* ====================== 图 5：VaR 回测 ====================== */
+  function varBacktest(r, method) { const n = r.length, z = -2.326348, sd = M.sd(r), s2g = []; let sg = 1e-4, se = M.variance(r.slice(0, 50)); const v = []; for (let t = 0; t < n; t++) { let sig; if (method === 'const') sig = sd; else if (method === 'ewma') { if (t > 0) se = 0.94 * se + 0.06 * r[t - 1] ** 2; sig = Math.sqrt(se); } else { if (t > 0) sg = 2e-6 + 0.08 * r[t - 1] ** 2 + 0.9 * sg; sig = Math.sqrt(sg); } v.push(z * sig); s2g.push(sig); } const viol = r.map((x, t) => x < v[t]); let a = 0, b = 0; for (let t = 1; t < n; t++) if (viol[t - 1]) { a++; if (viol[t]) b++; } return { v, viol, rate: viol.filter(Boolean).length / n, clus: a ? b / a : NaN, x: viol.filter(Boolean).length }; }
+  (function () {
+    const s = { m: 'const', r: [] }, n = 1500;
+    const ro = SC.readout('ro-var');
+    let seeder;
+    const gen = R => { s.r = garchPath(Array.from({ length: n }, () => R.normal()), 2e-6, 0.08, 0.9).r; };
+    SC.segmented('ctl-var', { label: 'VaR 方法', options: [{ value: 'const', label: '恒定波动' }, { value: 'ewma', label: 'EWMA λ=0.94' }, { value: 'garch', label: 'GARCH（真实参数）' }], value: s.m, onChange: v => { s.m = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-var', { seed: 4, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-var', P => {
+      const b = varBacktest(s.r, s.m), ts = M.range(0, n), k = kupiec(b.x, n, 0.01);
+      ro.set(`违约 ${b.x} 次 / ${n} 天，违约率 $${F(b.rate, 4)}$（目标 0.01）&nbsp;·&nbsp; Kupiec LR $=${F(k.LR, 2)}$，$p=${F(k.p, 3)}$ &nbsp;·&nbsp; 违约后次日再违约的比例 $${Number.isFinite(b.clus) ? F(b.clus, 3) : '—'}$（独立时 ≈ 0.01）`);
+      return { data: [
+        { x: ts, y: s.r.map(v => 100 * v), line: { color: SC.alpha(P.ink2, 0.7), width: 1 }, name: '日收益', hovertemplate: '第 %{x} 天<br>%{y:.2f}%<extra></extra>' },
+        { x: ts, y: b.v.map(v => 100 * v), line: { color: P.c[0], width: 2 }, name: '−VaR(99%)', hovertemplate: '第 %{x} 天<br>VaR %{y:.2f}%<extra></extra>' },
+        { x: ts.filter(t => b.viol[t]), y: ts.filter(t => b.viol[t]).map(t => 100 * s.r[t]), mode: 'markers', marker: { color: P.c[4] || '#d33', size: 8, line: { color: P.surface, width: 1.5 } }, name: '违约', hovertemplate: '第 %{x} 天<br>%{y:.2f}%<extra>违约</extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '日收益（%）' } } } };
+    });
+  })();
+
+  /* ====================== 图 6：协整对 ====================== */
+  (function () {
+    const s = { phi: 0.9, n: 500, e1: [], e2: [] };
+    const ro = SC.readout('ro-coint');
+    let seeder;
+    const gen = R => { s.e1 = Array.from({ length: 2000 }, () => R.normal()); s.e2 = Array.from({ length: 2000 }, () => R.normal()); };
+    SC.slider('ctl-coint', { label: '价差 $\\phi$', min: 0.5, max: 1, step: 0.01, value: s.phi, onInput: v => { s.phi = v; up(); } });
+    SC.slider('ctl-coint', { label: '$n$', min: 100, max: 2000, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; up(); } });
+    seeder = SC.seedControl('ctl-coint', { seed: 7, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    let D;
+    function build() { const n = s.n, x = [0], u = [0]; for (let t = 1; t < n; t++) { x.push(x[t - 1] + s.e1[t]); u.push(s.phi * u[t - 1] + s.e2[t]); } const y = x.map((v, i) => 2 + 1.5 * v + u[i]); D = { x, y, eg: egStat(y, x) }; }
+    function up() { build(); chP.update(); chS.update(); }
+    build();
+    const chP = SC.chart('ch-co-p', P => ({ data: [
+      { x: M.range(0, s.n), y: D.x, line: { color: P.c[0], width: 1.5 }, name: 'x（资产 A）', hoverinfo: 'skip' },
+      { x: M.range(0, s.n), y: D.y, line: { color: P.c[1], width: 1.5 }, name: 'y（资产 B）', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: '价格（对数，示意）' } } } }));
+    const chS = SC.chart('ch-co-s', P => {
+      const u = D.eg.u, sd = M.sd(u), hl = s.phi < 1 ? Math.log(0.5) / Math.log(s.phi) : Infinity;
+      ro.set(`$\\hat\\beta=${F(D.eg.b, 4)}$（真值 1.5）&nbsp;·&nbsp; EG 统计量 $${F(D.eg.t, 2)}$ ${D.eg.t < -3.34 ? '&lt; −3.34：<strong>拒绝「不协整」</strong>' : '≥ −3.34：不能拒绝「不协整」'} &nbsp;·&nbsp; 真实价差半衰期 ${Number.isFinite(hl) ? `$${F(hl, 1)}$ 期` : '∞（不协整）'}`);
+      return { data: [
+        { x: M.range(0, s.n), y: u, line: { color: P.c[2], width: 1.3 }, name: '残差 û_t = y − â − β̂x', hoverinfo: 'skip' },
+        { x: [0, s.n], y: [2 * sd, 2 * sd], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '±2 sd', hoverinfo: 'skip' },
+        { x: [0, s.n], y: [-2 * sd, -2 * sd], line: { color: P.ink2, width: 1.5, dash: 'dash' }, showlegend: false, hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: '估计的价差' } } } };
+    });
+    up();
+  })();
+
+  /* ====================== 图 7：EG 零分布 ====================== */
+  function egNull(R, n, reps) { const eg = [], df = []; for (let r = 0; r < reps; r++) { eg.push(egStat(rw(R, n), rw(R, n)).t); df.push(dfT(rw(R, n))); } return { eg, df }; }
+  (function () {
+    const s = { n: 250, d: null };
+    const ro = SC.readout('ro-eg');
+    let seeder;
+    const gen = R => { s.d = egNull(R, s.n, 1500); };
+    SC.slider('ctl-eg', { label: '$n$', min: 100, max: 1000, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-eg', { seed: 10, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-eg', P => {
+      const he = M.histogram(s.d.eg, -7, 2, 54), hd = M.histogram(s.d.df, -7, 2, 54);
+      ro.set(`5% 分位数：EG $${F(M.quantile(s.d.eg, 0.05), 2)}$，DF $${F(M.quantile(s.d.df, 0.05), 2)}$ &nbsp;·&nbsp; 两个独立随机游走被 $-2.86$ 判为「协整」的比例 $${F(s.d.eg.filter(v => v < -2.86).length / s.d.eg.length, 3)}$；用 $-3.34$ 时 $${F(s.d.eg.filter(v => v < -3.34).length / s.d.eg.length, 3)}$`);
+      return { data: [
+        { type: 'bar', x: he.centers, y: he.density, width: he.width * 0.92, marker: { color: SC.alpha(P.c[0], 0.6) }, name: 'EG（残差的 DF t）', hovertemplate: '%{x:.2f}<br>%{y:.3f}<extra></extra>' },
+        { type: 'bar', x: hd.centers, y: hd.density, width: hd.width * 0.92, marker: { color: SC.alpha(P.c[1], 0.45) }, name: '单变量 DF', hovertemplate: '%{x:.2f}<br>%{y:.3f}<extra></extra>' },
+        { x: [-3.34, -3.34], y: [0, 0.7], line: { color: P.c[0], width: 2, dash: 'dash' }, name: 'EG 5%：−3.34', hoverinfo: 'skip' },
+        { x: [-2.86, -2.86], y: [0, 0.7], line: { color: P.c[1], width: 2, dash: 'dot' }, name: 'DF 5%：−2.86', hoverinfo: 'skip' },
+      ], layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '检验统计量' }, range: [-7, 2] }, yaxis: { title: { text: '密度' }, range: [0, 0.7] } } };
+    });
+  })();
+
+  /* ====================== 图 8：VAR 脉冲响应 ====================== */
+  (function () {
+    const s = { A: [[0.5, 0.2], [0.1, 0.4]] }, H = 20;
+    const ro = SC.readout('ro-irf');
+    [['a_{11}', 0, 0], ['a_{12}', 0, 1], ['a_{21}', 1, 0], ['a_{22}', 1, 1]].forEach(([lab, i, j]) => SC.slider('ctl-irf', { label: `$${lab}$`, min: -1, max: 1.2, step: 0.05, value: s.A[i][j], onInput: v => { s.A[i][j] = v; up(); } }));
+    function up() { ch1.update(); ch2.update(); }
+    const irf = j => { let v = j === 0 ? [[1], [0]] : [[0], [1]]; const out = [v]; for (let h = 1; h <= H; h++) { v = matMul(s.A, v); out.push(v); } return out.map(m => [m[0][0], m[1][0]]); };
+    const mk = (j, P) => { const r = irf(j), hs = M.range(0, H + 1); return { data: [
+      { x: hs, y: r.map(v => v[0]), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 5 }, name: '变量 1 的响应', hovertemplate: 'h=%{x}<br>%{y:.3f}<extra></extra>' },
+      { x: hs, y: r.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 5 }, name: '变量 2 的响应', hovertemplate: 'h=%{x}<br>%{y:.3f}<extra></extra>' },
+      { x: [0, H], y: [0, 0], line: { color: P.axis, width: 1 }, showlegend: false, hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: `变量 ${j + 1} 受冲击后的期数 h` } }, yaxis: { title: { text: '响应' }, range: [-1.2, 1.5] } } }; };
+    const ch1 = SC.chart('ch-irf-1', P => {
+      const e = eig2(s.A), mod = e.map(z => Math.hypot(z.re, z.im)), rho = Math.max(...mod);
+      ro.set(`特征值 ${e[0].im ? `$${F(e[0].re, 3)}\\pm${F(Math.abs(e[0].im), 3)}i$` : `$${F(e[0].re, 3)}$、$${F(e[1].re, 3)}$`}，谱半径 $${F(rho, 3)}$：${rho < 1 ? '<strong>平稳</strong>' : '<strong>不平稳</strong>'} &nbsp;·&nbsp; 变量 2 冲击对变量 1 的影响 $h=1,2$：$${F(irf(1)[1][0], 3)}$、$${F(irf(1)[2][0], 3)}$ &nbsp;·&nbsp; ${Math.abs(s.A[1][0]) < 1e-9 ? '$a_{21}=0$：变量 1 不 Granger 导致变量 2' : ''}`);
+      return mk(0, P);
+    });
+    const ch2 = SC.chart('ch-irf-2', P => mk(1, P));
+  })();
+
+  /* ====================== 图 9：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a03', label: 'A03 连续分布', x: 9, y: 18, chapter: 'A03', tip: '厚尾、t 分布、混合分布' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 50, chapter: 'A07', tip: 'GARCH 的数值 MLE' },
+    { id: 'a14', label: 'A14 时间序列 I', x: 9, y: 82, chapter: 'A14', tip: 'ARMA、单位根、伪回归' },
+    { id: 'self', label: 'A15 时间序列 II', x: 38, y: 50, self: true, tip: 'GARCH、协整、VAR' },
+    { id: 'a16', label: 'A16 多元统计', x: 66, y: 18, chapter: 'A16', tip: '协方差矩阵、因子模型、Copula' },
+    { id: 'a13', label: 'A13 贝叶斯', x: 66, y: 50, chapter: 'A13', tip: '贝叶斯 VAR 的收缩先验；随机波动率的 MCMC' },
+    { id: 'b14', label: 'B14 序列模型', x: 66, y: 82, chapter: 'B14', tip: 'RNN / LSTM：非线性状态更新' },
+    { id: 'b18', label: 'B18 金融 ML', x: 92, y: 50, chapter: 'B18', tip: '统计规律随时间变时，怎样训练和检验模型' },
+  ], [
+    { from: 'a03', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'a14', to: 'self' },
+    { from: 'self', to: 'a16' }, { from: 'a13', to: 'self' }, { from: 'self', to: 'b14' }, { from: 'a16', to: 'b18' }, { from: 'b14', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a15', () => {
+    const rows = [];
+    // GARCH 理论 vs 长模拟
+    { const R = SC.rng(71), z = Array.from({ length: 400000 }, () => R.normal()), g = garchPath(z, 2e-6, 0.08, 0.9).r.slice(2000);
+      rows.push({ name: '无条件方差 $\\omega/(1-\\alpha-\\beta)=10^{-4}$', analytic: 1e-4, numeric: M.variance(g), tol: 3e-6 });
+      rows.push({ name: '收益 $\\rho_1\\approx0$', analytic: 0, numeric: acf(g, 1)[1], tol: 0.01 });
+      const a2 = acf(g.map(v => v * v), 3);
+      rows.push({ name: '$\\rho_1(r^2)$ 理论公式（0.205）', analytic: rho1Th(0.08, 0.9), numeric: a2[1], tol: 0.02 });
+      rows.push({ name: '$\\rho_2(r^2)/\\rho_1(r^2)\\approx\\alpha+\\beta$', analytic: 0.98, numeric: a2[2] / a2[1], tol: 0.06 });
+      rows.push({ name: '峰度公式 4.43（长模拟，峰度估计噪声大）', analytic: kurtTh(0.08, 0.9), numeric: kurt(g), tol: 0.35 }); }
+    rows.push({ name: '习题 2：峰度 $3\\times0.0396/0.0268$', analytic: 4.433, numeric: kurtTh(0.08, 0.9), tol: 5e-4 });
+    rows.push({ name: '习题 2：半衰期 $\\ln0.5/\\ln0.98$', analytic: 34.31, numeric: Math.log(0.5) / Math.log(0.98), tol: 0.01 });
+    rows.push({ name: '习题 2：年化 $\\sqrt{252}\\times1\\%$', analytic: 15.87, numeric: 100 * A252 * 0.01, tol: 0.01 });
+    // 预测公式 vs 蒙特卡洛
+    { const R = SC.rng(72), N = 60000, h = 10; let acc = 0; for (let i = 0; i < N; i++) { let s2 = 4e-4, r = 0; for (let k = 1; k <= h; k++) { if (k > 1) s2 = 2e-6 + 0.08 * r * r + 0.9 * s2; r = Math.sqrt(s2) * R.normal(); } acc += r * r; }
+      rows.push({ name: '习题 4：$\\E[r_{T+10}^2]$ 公式 vs 模拟', analytic: volFc(4e-4, 1e-4, 0.98, 10)[9], numeric: acc / N, tol: 4 * 3.5e-4 * Math.sqrt(2 / N) * 2 }); }
+    rows.push({ name: 'Python [4]：$h=10$ 日波动 0.0187', analytic: 0.0187, numeric: Math.sqrt(volFc(4e-4, 1e-4, 0.98, 10)[9]), tol: 5e-5 });
+    { const f = volFc(4e-4, 1e-4, 0.98, 21); rows.push({ name: 'Python [4] / 习题 4：月波动 0.0854', analytic: 0.0854, numeric: Math.sqrt(f.reduce((a, b) => a + b, 0)), tol: 5e-5 }); }
+    // EWMA
+    rows.push({ name: '习题 5：EWMA 波动 1.217%', analytic: 1.217, numeric: 100 * Math.sqrt(0.94e-4 + 0.06 * 9e-4), tol: 5e-4 });
+    rows.push({ name: '习题 5：10 天后 0.893%', analytic: 0.893, numeric: 100 * Math.sqrt(1.48e-4 * 0.94 ** 10), tol: 5e-4 });
+    // VaR 回测
+    { const R = SC.rng(73), r = garchPath(Array.from({ length: 30000 }, () => R.normal()), 2e-6, 0.08, 0.9).r, bg = varBacktest(r, 'garch'), bc = varBacktest(r, 'const');
+      rows.push({ name: 'GARCH VaR 违约率 ≈ 0.01', analytic: 0.01, numeric: bg.rate, tol: 0.0025 });
+      rows.push({ name: 'GARCH 违约后次日再违约 ≈ 0.01', analytic: 0.01, numeric: bg.clus, tol: 0.012 });
+      rows.push({ name: '恒定波动：违约成簇（次日再违约比例 &gt; 2 × GARCH 的比例）', analytic: 1, numeric: bc.clus > 2 * bg.clus ? 1 : 0, tol: 0, note: `恒定 ${bc.clus.toFixed(3)}，GARCH ${bg.clus.toFixed(3)}` }); }
+    { const k = kupiec(10, 1000, 0.01); rows.push({ name: 'Kupiec：违约率恰好 1% 时 LR = 0', analytic: 0, numeric: k.LR, tol: 1e-10 }); }
+    // EG 临界值
+    { const d = egNull(SC.rng(74), 500, 3000); rows.push({ name: 'Python [7]：EG 5% 分位数 ≈ −3.35', analytic: -3.35, numeric: M.quantile(d.eg, 0.05), tol: 0.08 }); rows.push({ name: 'Python [7]：误用 −2.86 的错判率 ≈ 0.156', analytic: 0.156, numeric: d.eg.filter(v => v < -2.86).length / d.eg.length, tol: 0.025 }); rows.push({ name: '单变量 DF 5% 分位数 ≈ −2.86', analytic: -2.86, numeric: M.quantile(d.df, 0.05), tol: 0.08 }); }
+    // ECM（习题 6）
+    { const R = SC.rng(75), n = 20000, x = [0], u = [0]; for (let t = 1; t < n; t++) { x.push(x[t - 1] + R.normal()); u.push(0.9 * u[t - 1] + R.normal()); } const y = x.map((v, i) => 1.5 * v + u[i]); const du = [], ul = []; for (let t = 1; t < n; t++) { du.push((y[t] - y[t - 1]) - 1.5 * (x[t] - x[t - 1])); ul.push(y[t - 1] - 1.5 * x[t - 1]); }
+      rows.push({ name: '习题 6：ECM 调整速度 $\\gamma=\\phi-1=-0.1$', analytic: -0.1, numeric: slr(ul, du).b, tol: 0.01 }); }
+    // VAR
+    { const A = [[0.5, 0.2], [0.1, 0.4]], e = eig2(A); rows.push({ name: '习题 7：特征值 0.6', analytic: 0.6, numeric: e[0].re, tol: 1e-12 }); rows.push({ name: '习题 7：特征值 0.3', analytic: 0.3, numeric: e[1].re, tol: 1e-12 });
+      const A2 = matMul(A, A); rows.push({ name: '习题 7：$A^2\\bm e_2$ 第一分量 0.18', analytic: 0.18, numeric: A2[0][1], tol: 1e-12 }); }
+    { const A = [[0.5, 0.2], [0, 0.4]], R = SC.rng(76), n = 50000; let y = [0, 0]; const Y = []; for (let t = 0; t < n; t++) { y = [A[0][0] * y[0] + A[0][1] * y[1] + R.normal(), A[1][0] * y[0] + A[1][1] * y[1] + R.normal()]; Y.push(y); }
+      // 方程 1 的 OLS（两个回归元，无常数）
+      let s11 = 0, s12 = 0, s22 = 0, r1 = 0, r2 = 0; for (let t = 1; t < n; t++) { const a = Y[t - 1][0], b = Y[t - 1][1], c = Y[t][0]; s11 += a * a; s12 += a * b; s22 += b * b; r1 += a * c; r2 += b * c; } const det = s11 * s22 - s12 * s12;
+      rows.push({ name: 'VAR：逐方程 OLS 估计 $a_{12}=0.2$', analytic: 0.2, numeric: (s11 * r2 - s12 * r1) / det, tol: 0.015 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

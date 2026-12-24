@@ -1,0 +1,2170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G07 低秩方法：矩阵补全、推荐与压缩感知 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="G07">
+<main>
+
+<h1>G07 低秩方法：矩阵补全、推荐与压缩感知</h1>
+<p class="subtitle">交易所的「用户 × 代币」表格里，绝大多数格子是空的。多家交易所拼成的报价表里，时不时冒出一个坏点。一个上千维的信号，只测量了寥寥几次。这三个问题有一个共同的难处：要求的数比手上的数据多，照理说没有唯一答案。它们也有一个共同的出路：数据背后的结构比表面上简单得多。用户的偏好由少数几个因素决定，坏点只占少数格子，信号只有少数几个分量不是 0。只要这样的结构成立，答案往往能准确地找回来，而且用的是有可靠解法的凸优化。本章先讲奇异值分解（SVD）和 Eckart–Young 定理，再依次讲矩阵补全、协同过滤、鲁棒 PCA 和压缩感知。最后把矩阵补全放回缺失数据的框架里，看缺失不随机时它会怎样出错。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>一个矩阵最好的低秩近似是什么？误差是多少？</td><td>SVD、Eckart–Young 定理</td><td>3.1</td></tr>
+<tr><td>什么样的数据真是低秩的？有噪声时该截到第几个成分？</td><td>因子结构、光滑性、噪声边、尖峰模型</td><td>3.2</td></tr>
+<tr><td>只看到一小部分元素，凭什么能补全？</td><td>秩最小化、核范数、凸包络</td><td>3.3</td></tr>
+<tr><td>补全算法是什么？要多少观测？什么时候必然失败？</td><td>奇异值软阈值、soft-impute、非相干性、相变</td><td>3.4</td></tr>
+<tr><td>推荐系统怎样做？只有「交易过」没有「不喜欢」怎么办？</td><td>隐因子模型、交替最小二乘（ALS）、隐式反馈</td><td>3.5</td></tr>
+<tr><td>矩阵里混着大幅坏点，PCA 被带偏怎么办？</td><td>鲁棒 PCA（主成分追踪）、交替方向乘子法（ADMM）</td><td>3.6</td></tr>
+<tr><td>稀疏向量能从很少的线性测量中恢复吗？</td><td>基追踪、零空间性质、受限等距性质（RIP）、相变、与 Lasso 的关系</td><td>3.7</td></tr>
+<tr><td>缺失非随机时，补全会怎样出错？能修吗？</td><td>组合：低秩补全 + C09 缺失机制 + 逆倾向加权</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">奇异值分解与 PCA（<a href="A16-multivariate.html">A16</a>、<a href="B09-dimensionality-reduction.html">B09</a>）</div>
+  <p>奇异值分解（singular value decomposition，SVD）把一张大表拆成几张最简单的表相加，并按重要程度排好序。任意 $n_1\times n_2$ 实矩阵 $X$ 都可以写成</p>
+  $$X=UDV\T=\sum_{i=1}^{q}d_i\bm u_i\bm v_i\T,\qquad q=\min(n_1,n_2).$$
+  <p>每一项 $d_i\bm u_i\bm v_i\T$ 都是一张最简单的表：所有的行都是同一行的倍数。$d_1\ge\dots\ge d_q\ge0$ 叫<strong>奇异值</strong>，是第 $i$ 张表的大小。$\bm u_i$、$\bm v_i$ 叫左、右奇异向量，它们是 $U$、$V$ 的列。各个 $\bm u_i$ 长度为 1、两两垂直，各个 $\bm v_i$ 也是。</p>
+  <p>不等于 0 的奇异值有几个，矩阵的<strong>秩</strong>就是几：真正独立的行只有这么多，其余的行都能由它们组合出来。奇异值可以从特征分解得到，因为 $X\T X=VD^2V\T$，也就是说 $d_i^2$ 是 $X\T X$ 的特征值。</p>
+  <p>主成分分析（PCA）就是先把每列减去均值，再做 SVD。第 $i$ 个主成分的方差为 $d_i^2/(n-1)$，$n$ 是行数。只留前 $k$ 项叫「截断 SVD」。B09 说过它是最好的秩 $k$ 近似，但没有证明；3.1 会补上证明。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">因子模型与 Marchenko–Pastur 噪声带（<a href="A16-multivariate.html">A16</a>、<a href="D05-portfolio-covariance.html">D05</a>、<a href="D07-asset-pricing.html">D07</a>）</div>
+  <p>因子模型说：很多资产的涨跌来自少数几个共同来源，再加上各自的噪声。把 $N$ 个资产 $T$ 期的收益排成 $T\times N$ 矩阵 $R$。$K$ 因子模型 $\bm r_t=B\bm f_t+\bm\varepsilon_t$ 写成矩阵就是 $R=FB\T+E$。$FB\T$ 的秩是 $K$，$E$ 是噪声。所以因子模型就是「低秩矩阵加噪声」。相应的协方差矩阵是 $B\Sigma_fB\T+D$，这里的 $D$ 是各资产自己的噪声方差（A16 3.4、D05 3.8）。</p>
+  <p>怎么知道一个成分是信号，还是噪声碰巧凑出来的？Marchenko–Pastur 定律给出噪声能凑到多大（D05 3.7）。若 $E$ 的元素独立、方差 $\sigma^2$，则 $E\T E/T$ 的特征值落在 $[\sigma^2(1-\sqrt q)^2,\sigma^2(1+\sqrt q)^2]$ 里，其中 $q=N/T$。这是 $T$、$N$ 都很大时的极限结果。</p>
+  <p>把上端换算成奇异值：乘以 $T$ 再开方，得到 $\sigma\sqrt T(1+\sqrt{N/T})=\sigma(\sqrt T+\sqrt N)$。所以纯噪声矩阵的最大奇异值约为 $\sigma(\sqrt T+\sqrt N)$，本章把它叫做<strong>噪声边</strong>。超出噪声边的奇异值才可能是信号。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">岭回归与 Lasso 的软阈值（<a href="B03-regularization.html">B03</a>）</div>
+  <p>两种惩罚，两种效果。岭回归罚系数的平方和，把系数整体往 0 压，但一般不会正好压成 0。$\min_{\bm\beta}\|\bm y-X\bm\beta\|^2+\lambda\|\bm\beta\|^2$ 的解是 $\hat{\bm\beta}=(X\T X+\lambda I)^{-1}X\T\bm y$。</p>
+  <p>Lasso 罚绝对值之和，这种惩罚叫 L1。只有一个数时，问题是 $\min_\beta\frac12(z-\beta)^2+\lambda|\beta|$：既要靠近 $z$，又要绝对值小。解是软阈值 $S_\lambda(z)=\operatorname{sign}(z)(|z|-\lambda)_+$，其中 $(\cdot)_+$ 表示负数当作 0。绝对值不到 $\lambda$ 的直接归零，超过的往 0 的方向减掉 $\lambda$。取 $\lambda=1$：3 变成 2，0.5 变成 0。</p>
+  <p>「找一个离 $z$ 不远、惩罚又小的折中点」这个操作叫<strong>近端算子</strong>，记作 $\operatorname{prox}_{\lambda|\cdot|}(z)$。对绝对值惩罚来说，它就是 $S_\lambda$。本章把软阈值用到奇异值上（3.4），把岭回归用作 ALS 的每一步（3.5），把 L1 用到未知数比方程多的方程组上（3.7）。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">缺失机制与逆概率加权（<a href="C09-missing-data.html">C09</a>、<a href="C02-causal-inference-2.html">C02</a>）</div>
+  <p>数据缺了，先要问为什么缺。缺失指示 $R_{ij}=1$ 表示 $(i,j)$ 被观测到。三种情况：</p>
+  <ul>
+    <li><strong>MCAR</strong>，完全随机缺失：$R$ 与数据无关。</li>
+    <li><strong>MAR</strong>，随机缺失：$R$ 只依赖观测到的部分。</li>
+    <li><strong>MNAR</strong>，非随机缺失：$R$ 依赖没看到的那个值本身。</li>
+  </ul>
+  <p>MAR 与 MNAR 无法仅凭观测数据区分（C09 3.1）。</p>
+  <p>补救的办法是加权。如果每个格子被观测到的概率 $\pi_{ij}$ 已知，就给看到的格子乘上 $1/\pi_{ij}$：概率只有 0.05 的格子一旦出现，就让它代表 20 个同类。再除以权重之和，得到 Hájek 加权均值 $\sum R_{ij}x_{ij}/\pi_{ij}\big/\sum R_{ij}/\pi_{ij}$。样本越多，它越靠近总体均值（C09 3.3、C02 3.2）。$\pi$ 很小时，个别权重会大得惊人，所以常给 $\pi$ 设一个下限，这叫截断。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">崩溃点与稳健 z 分数（<a href="D09-robust-quantile.html">D09</a>、<a href="E09-market-data-quality.html">E09</a>）</div>
+  <p>崩溃点问的是：坏掉多大比例的数据，就能把估计值带到任意远？均值是 0，一个坏点就够了；中位数是 50%。</p>
+  <p>稳健 z 分数用来找离群的点。它量一个数离大家有多远，但用中位数代替均值，用绝对离差中位数（MAD）代替标准差：$z_i=(x_i-\operatorname{med})/(1.4826\cdot\operatorname{MAD})$。MAD 是「离中位数的距离」的中位数，乘 1.4826 是为了在正态数据上和标准差对齐。E09 用它在同一时刻的多家报价之间找坏报价。</p>
+  <p>PCA 用的是最小二乘，和均值一样会被少数大坏点带偏。3.6 的鲁棒 PCA 是它在矩阵层面的稳健版本。</p>
+</div>
+
+<h3>本章依赖哪些章，比它们多了什么</h3>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>前置章节</th><th>那里讲到哪里</th><th>本章多走的一步</th></tr></thead>
+<tbody>
+<tr><td>A16、B09</td><td>PCA = 截断 SVD；Eckart–Young 作为结论</td><td>Eckart–Young 的证明（Weyl 不等式）与谱范数版本；有噪声时截断秩怎么选（噪声边、尖峰模型）</td></tr>
+<tr><td>D05、D07</td><td>因子模型的协方差、Marchenko–Pastur 上界</td><td>把因子结构用在数据矩阵本身：补上缺失、去掉噪声、分离坏点</td></tr>
+<tr><td>B03</td><td>Lasso、软阈值、坐标下降</td><td>软阈值作用在奇异值上（核范数的近端算子）；未知数比方程多时，L1 什么时候能准确找回答案（压缩感知）</td></tr>
+<tr><td>C09、C02</td><td>缺失机制、多重插补、逆概率加权</td><td>用低秩结构补全整块矩阵；指出补全定理暗含的「均匀随机采样」假设；MNAR 下的补全偏差与加权修正</td></tr>
+<tr><td>D09、E09</td><td>稳健统计、坏报价的稳健 z</td><td>矩阵层面的稳健分解（低秩 + 稀疏）以及什么时候分不开</td></tr>
+<tr><td>B11</td><td>梯度下降、牛顿法</td><td>近端梯度（soft-impute 是步长为 1 的近端梯度）与 ADMM（鲁棒 PCA）</td></tr>
+</tbody></table></div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>截断 SVD</td><td>truncated SVD</td><td>只保留最大的 $k$ 个奇异值和对应的奇异向量：$X_k=\sum_{i\le k}d_i\bm u_i\bm v_i\T$</td></tr>
+<tr><td>Frobenius 范数</td><td>Frobenius norm</td><td>把所有元素的平方加起来再开根号，量矩阵的总大小：$\|X\|_F=\sqrt{\sum_{ij}x_{ij}^2}=\sqrt{\sum_id_i^2}$</td></tr>
+<tr><td>谱范数</td><td>spectral norm</td><td>矩阵最多能把一个单位向量拉长多少倍，也就是最大的奇异值：$\|X\|_2=d_1$</td></tr>
+<tr><td>核范数</td><td>nuclear norm</td><td>奇异值之和：$\|X\|_*=\sum_id_i$。约束它，矩阵的秩就会变低，就像 L1 让系数变稀疏</td></tr>
+<tr><td>凸包络</td><td>convex envelope</td><td>处处不超过某个函数的凸函数里，最高的那一个：从下面托住它的「最贴身的碗」</td></tr>
+<tr><td>矩阵补全</td><td>matrix completion</td><td>只观测到部分元素，恢复整个（低秩）矩阵</td></tr>
+<tr><td>非相干性</td><td>incoherence</td><td>信息摊在很多行和很多列上，而不是集中在少数几个格子里</td></tr>
+<tr><td>奇异值软阈值</td><td>singular value thresholding (SVT)</td><td>每个奇异值都减去 $\lambda$，不够减的归零：$(d_i-\lambda)_+$。它是核范数的近端算子</td></tr>
+<tr><td>soft-impute</td><td>soft-impute</td><td>反复「用当前估计填空 → 做奇异值软阈值」的补全算法</td></tr>
+<tr><td>协同过滤</td><td>collaborative filtering</td><td>参考其他人的行为，猜一个用户会不会喜欢他没碰过的东西</td></tr>
+<tr><td>隐因子模型</td><td>latent factor model</td><td>每个用户、每个物品各用一个很短的向量描述，两个向量的内积就是偏好分：$x_{ui}\approx\bm p_u\T\bm q_i$</td></tr>
+<tr><td>交替最小二乘</td><td>alternating least squares (ALS)</td><td>轮流来：固定物品向量，用岭回归解用户向量；再反过来</td></tr>
+<tr><td>隐式反馈</td><td>implicit feedback</td><td>只有行为（交易、点击），没有显式评分，也没有明确的负反馈</td></tr>
+<tr><td>鲁棒 PCA</td><td>robust PCA</td><td>把矩阵拆成低秩部分加稀疏部分：$M=L+S$。$L$ 是正常结构，$S$ 是坏点</td></tr>
+<tr><td>主成分追踪</td><td>principal component pursuit (PCP)</td><td>做鲁棒 PCA 的凸优化：$\min\|L\|_*+\lambda\|S\|_1$ s.t. $L+S=M$，s.t. 表示「满足约束」</td></tr>
+<tr><td>压缩感知</td><td>compressed sensing</td><td>信号的绝大部分分量是 0 时，用远少于维数的测量次数把它找回来</td></tr>
+<tr><td>基追踪</td><td>basis pursuit (BP)</td><td>在所有对得上测量结果的向量里，选绝对值之和最小的：$\min\|\bm x\|_1$ s.t. $A\bm x=\bm y$</td></tr>
+<tr><td>零空间性质</td><td>null space property (NSP)</td><td>被 $A$ 变成 0 的向量，都不会集中在少数几个坐标上</td></tr>
+<tr><td>受限等距性质</td><td>restricted isometry property (RIP)</td><td>稀疏向量经过 $A$ 之后，长度几乎不变</td></tr>
+<tr><td>相变</td><td>phase transition</td><td>测量数越过某条分界线时，成功率在很窄的范围内从 0 跳到 1</td></tr>
+<tr><td>噪声边</td><td>noise (bulk) edge</td><td>全是噪声的矩阵，最大奇异值大约到哪里：$\sigma(\sqrt{n_1}+\sqrt{n_2})$</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A16 / B09：SVD、PCA、特征分解</li>
+      <li>D05：Marchenko–Pastur、因子模型协方差</li>
+      <li>B03：岭回归、Lasso、软阈值</li>
+      <li>C09：缺失机制、逆概率加权</li>
+      <li>D09 / E09：崩溃点、稳健 z</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>证明 Eckart–Young，用噪声边判断该保留几个成分</li>
+      <li>解释核范数为什么能代替秩，手算 2×2 的补全并预言它何时失败</li>
+      <li>手写 soft-impute、ALS（显式与隐式）、鲁棒 PCA 与基追踪</li>
+      <li>说出补全与压缩感知的恢复条件（非相干、均匀采样、RIP），并用模拟展示条件不满足时的失败</li>
+      <li>识别推荐数据中的缺失非随机，用逆倾向加权与探索数据修正偏差</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：空格子比数据多，为什么还能填</h2>
+<p>设想一个交易所，有 50 万名活跃用户、800 个可交易代币。把每个用户在每个代币上的交易次数排成一张表，一行一个用户，一列一个代币。格子里也可以放持有期收益或满意度评分。这张表是 $500000\times800$ 的，共 4 亿个格子。一个典型用户只碰过十来个代币，所以有数据的格子大约只有 1%。运营问：「给每个用户推荐他还没交易过、但很可能感兴趣的代币。」这等于要填出那 99% 的空格子。</p>
+<p>几种朴素的做法都不好用。按热度推荐，对所有人推的都一样。把空格当 0 再做 PCA，等于假设「没交易就是不喜欢」。给每个用户单独做回归，每人只有十来个数据，学不到什么。</p>
+<p>能填的原因是<strong>结构</strong>。用户的偏好大概由少数几个维度决定：愿意冒多大风险，更喜欢 Meme、DeFi 还是公链生态，追不追新币。代币也可以用同样几个维度描述。于是每个用户是一个很短的向量，每个代币也是，偏好就是两个向量的内积：对应的维度相乘，再加起来。这样一来，整张表其实只由这些短向量决定。维度有 $r$ 个，表的秩就最多是 $r$，例如 5。</p>
+<p>数一数未知数。秩 $r$ 的 $n_1\times n_2$ 矩阵只有 $r(n_1+n_2-r)$ 个自由参数，3.2 会推导。$r=5$ 时约 250 万个，而手上有约 400 万个观测。问题从「4 亿个未知数」变成了「250 万个未知数」，数据第一次比未知数多。</p>
+<p>不过只多 1.6 倍还不够宽裕，3.4 会看到理论上还要再乘一个对数因子。另外，每个用户至少要有 $r$ 个观测，才定得出他的 $r$ 个数。只碰过一两个代币的用户仍然补不准，只能给一个往平均水平靠的估计，这叫<strong>冷启动</strong>。这套办法在实战中很有用：2006–2009 年的 Netflix Prize 电影评分竞赛里，矩阵分解是获胜方案的核心组件之一。</p>
+<p>「有结构，所以少量观测就够」还出现在另外两处。</p>
+<ul>
+  <li><strong>报价矩阵</strong>。8 家交易所、5 个代币的分钟价格排成一张表，共 40 列。本质上只有 5 条价格路径，加上各家的固定价差，秩很低。坏点只占极少数格子。把表拆成「低秩 + 稀疏」两部分，坏点就露出来了。稀疏的意思是绝大部分是 0。而且不需要事先知道哪几列是同一个代币。</li>
+  <li><strong>稀疏信号</strong>。一个 1000 维的向量，只有 10–15 个分量不是 0，但不知道是哪几个。做 100 次随机的线性测量，就能精确找回它。如果有 20 个非零分量，100 次就正好落在成败的分界线上，要 150 次左右才稳。这叫压缩感知。它和 B03 的 Lasso 解的是同一个优化问题，只是问法相反：Lasso 问哪些特征有用，压缩感知问至少要测几次。</li>
+</ul>
+<p>三个问题的思路是一样的：</p>
+<ol>
+  <li>真实对象很简单：矩阵的秩低，或者向量的非零分量少。</li>
+  <li>直接找「最简单的那个答案」太难。要在各种组合里挑，目前没有已知的快速算法。</li>
+  <li>换一个容易的目标。不数非零分量有几个，改成让绝对值之和最小；不数秩是几，改成让奇异值之和最小。换完以后目标函数是碗形的，没有假的最低点，计算机能可靠地解出来。</li>
+  <li>在合适的条件下，容易问题的答案恰好就是原来要找的答案。条件大致是：看到哪些格子、怎么测量、坏点落在哪里，都是随机的。</li>
+</ol>
+<p>条件<em>不成立</em>时会怎样，本章同样关心：用户几乎没有数据，某一列整体偏高，特征之间高度相关，或者缺失本身就不随机。加密市场新币多，用户的活跃度又差别极大，这些情形尤其常见。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 SVD 与 Eckart–Young 定理</h3>
+<p>后面好几节都要用到同一个问题的答案：一张大表，如果只准用 $k$ 张「所有行都成比例」的简单表去拼，怎样拼最像？拼完还差多少？先在 $2\times2$ 的情形看清楚，再给一般的定理。</p>
+<p>把矩阵 $A$ 看成一个动作：输入一个向量，输出一个向量。让输入 $\bm x$ 沿单位圆走一圈，$2\times2$ 矩阵 $A$ 的输出会走出一个椭圆。SVD 说的是：总能在输入的圆上找到两个互相垂直的方向 $\bm v_1,\bm v_2$，它们的输出正好落在椭圆的两条主轴上，也就是 $d_1\bm u_1,d_2\bm u_2$。长半轴的长度是 $d_1=\|A\|_2$，短半轴的长度是 $d_2$。</p>
+<p>秩 1 的矩阵只能输出一条线上的点，所以会把圆压成一条线段。「最好的秩 1 近似」就是把椭圆压扁成它的长轴。丢掉的恰好是短轴方向，代价是 $d_2$。下面的定理说，这在任意维度都成立：要最好的秩 $k$ 近似，就保留最大的 $k$ 个奇异值，其余丢掉。</p>
+
+<div class="box thm" id="fx-1">
+  <div class="box-title">Eckart–Young（–Mirsky）定理</div>
+  <p>设 $X$ 的 SVD 为 $\sum_{i=1}^qd_i\bm u_i\bm v_i\T$，$X_k=\sum_{i=1}^kd_i\bm u_i\bm v_i\T$（$0\le k\lt q$）。则对所有秩不超过 $k$ 的矩阵 $B$：</p>
+  $$\|X-B\|_F^2\ \ge\ \|X-X_k\|_F^2=\sum_{i\gt k}d_i^2,\qquad \|X-B\|_2\ \ge\ \|X-X_k\|_2=d_{k+1}.$$
+  <p>条件只有「$B$ 的秩 $\le k$」，对 $X$ 没有任何要求（不必对称、不必满秩）。当 $d_k\gt d_{k+1}$ 时 Frobenius 意义下的最优解唯一。</p>
+</div>
+<p>两个不等式用了两把尺子。Frobenius 范数量的是所有格子加起来的总误差，它的平方等于被丢掉的奇异值的平方和。谱范数量的是最坏的那个方向上差多少，等于丢掉的奇异值里最大的那个。不管用哪把尺子，截断 SVD 都做到了最小。区别在于是不是只有它一个：用 Frobenius 范数量，只要 $d_k\gt d_{k+1}$，最好的就只有它；用谱范数量，可能还有别的矩阵和它一样好。</p>
+
+<p><strong>证明。</strong>思路是：先找到一批向量，秩为 $k$ 的 $B$ 对它们毫无作用，全变成 0，而 $X$ 仍把它们拉得很长。在这些向量上，$X-B$ 至少有 $X$ 那么大，误差就小不了。</p>
+<p>需要一个工具，用「拉长多少倍」来刻画第 $\ell$ 个奇异值，叫 <strong>Courant–Fischer 刻画</strong>：</p>
+$$d_\ell(Y)=\max_{\dim\mathcal S=\ell}\ \min_{\bm x\in\mathcal S,\|\bm x\|=1}\|Y\bm x\|$$
+<p>这个式子分两层读。先固定一个 $\ell$ 维的子空间 $\mathcal S$，看里面被 $Y$ 拉得最短的单位向量有多长，这是 $\min$。再换各种 $\ell$ 维子空间，让这个「最短」尽量大，这是 $\max$。最好的选择是前 $\ell$ 个右奇异向量张成的空间，里面最短的是 $\bm v_\ell$，长度正好是 $d_\ell$。换别的子空间也不会更好：任何 $\ell$ 维子空间，都和 $\bm v_\ell,\bm v_{\ell+1},\dots$ 张成的空间至少有一个共同方向，而那个方向上的长度不超过 $d_\ell$。这其实就是 $Y\T Y$ 的特征值的极大极小原理，两边开了平方。</p>
+<p>证明里只用到它的一个推论：<em>只要找到一个 $\ell$ 维子空间，其中每个单位向量的长度都至少是 $c$，就有 $d_\ell(Y)\ge c$</em>。</p>
+<p>记 $\mathcal V_j=\operatorname{span}(\bm v_1,\dots,\bm v_j)$ 是前 $j$ 个右奇异向量张成的空间。$n_2$ 是 $X$ 的列数，也就是这些向量的长度。$\ker B$ 是被 $B$ 变成 0 的所有向量，叫 $B$ 的零空间。对 $\mathcal V_{i+k}$ 里的单位向量，写成 $\bm x=\sum_jc_j\bm v_j$，$\sum_jc_j^2=1$。下面的 $i$ 从 1 数起：每取一个 $i$，就得到误差矩阵 $X-B$ 第 $i$ 大奇异值的一个下界。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\dim\ker B\ \ge\ n_2-k && B\text{ 的秩不超过 }k\text{；零空间维数}=n_2-\text{秩} \\
+&\dim(\mathcal V_{i+k}\cap\ker B)\ \ge\ (i+k)+(n_2-k)-n_2=i && \text{两个子空间的维数之和超出 }n_2\text{ 多少，至少就重叠多少} \\
+&\bm x\in\mathcal V_{i+k}\cap\ker B,\ \|\bm x\|=1:\ \|(X-B)\bm x\|=\|X\bm x\|\ge d_{i+k} && B\bm x=\bm 0\text{；}\|X\bm x\|^2=\textstyle\sum_{j\le i+k}d_j^2c_j^2\text{，每个 }d_j\ge d_{i+k} \\
+&\Rightarrow\ d_i(X-B)\ \ge\ d_{i+k}(X),\quad i=1,\dots,q-k && \text{重叠部分至少 }i\text{ 维，用上面的推论} \\
+&\|X-B\|_2=d_1(X-B)\ge d_{k+1}(X) && \text{取 }i=1\text{：得到谱范数版本} \\
+&\|X-B\|_F^2=\sum_{i}d_i(X-B)^2\ge\sum_{i=1}^{q-k}d_{i+k}(X)^2=\sum_{i\gt k}d_i(X)^2 && \|\cdot\|_F^2\text{ 等于奇异值的平方和，逐项用第 4 行} \\
+&X-X_k=\sum_{i\gt k}d_i\bm u_i\bm v_i\T\ \Rightarrow\ \text{两个下界都取到等号} && \text{截断 SVD 的误差正好等于下界}
+\end{aligned}
+$$
+</div>
+<p>第 4 行是关键，它是 Weyl 不等式的一个特例。意思是：减去一个秩为 $k$ 的矩阵，最多只能「消掉」$k$ 个奇异值，剩下的第 $i$ 大，不会小于原来的第 $i+k$ 大。</p>
+<p>由定理可以得到两个常用的结论。</p>
+<ul>
+  <li>只留 $k$ 个成分时，相对误差是 $\sqrt{\sum_{i\gt k}d_i^2/\sum_id_i^2}$。所以「奇异值掉得快」和「低秩近似效果好」是一回事。</li>
+  <li>$X_k=U_kU_k\T X$，其中 $U_k$ 是前 $k$ 个左奇异向量。最优近似就是把 $X$ 的每一列投影到这 $k$ 个方向张成的子空间上。</li>
+</ul>
+<p>Python [1] 用一个 $60\times40$ 的矩阵检查定理。$k=5$ 时，截断 SVD 的误差平方是 14.9721，和 $\sum_{i\gt5}d_i^2$ 完全相等，重构结果与 scikit-learn 的 <code>TruncatedSVD</code> 只差 $1.8\times10^{-15}$。再把矩阵投影到 2000 个随机选的 5 维子空间，同样是秩 5 的近似，其中误差最小的也有最优误差的 2.8 倍。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：手算 $A=\begin{pmatrix}3&0\\4&5\end{pmatrix}$ 的 SVD 与最佳秩 1 近似</div>
+  <p class="step"><b>第 1 步（奇异值）</b>奇异值的平方是 $A\T A$ 的特征值，先算 $A\T A=\begin{pmatrix}3&4\\0&5\end{pmatrix}\begin{pmatrix}3&0\\4&5\end{pmatrix}=\begin{pmatrix}25&20\\20&25\end{pmatrix}$。特征值 $\mu$ 使 $\det(A\T A-\mu I)=0$，也就是 $(25-\mu)^2=400$，解出 $\mu=45$ 或 $5$。所以 $d_1=\sqrt{45}=6.7082$，$d_2=\sqrt5=2.2361$。检查：$d_1^2+d_2^2=50=\|A\|_F^2=9+16+25$。</p>
+  <p class="step"><b>第 2 步（奇异向量）</b>$\mu=45$ 的特征向量是 $\bm v_1=(1,1)/\sqrt2$。把它送进 $A$：$A\bm v_1=(3,9)/\sqrt2$，长度 $\sqrt{90/2}=\sqrt{45}=d_1$，和第 1 步一致。除以长度，得到 $\bm u_1=A\bm v_1/d_1=(1,3)/\sqrt{10}=(0.3162,0.9487)$。</p>
+  <p class="step"><b>第 3 步（秩 1 近似）</b>$A_1=d_1\bm u_1\bm v_1\T=\sqrt{45}\cdot\frac{1}{\sqrt{10}}\cdot\frac1{\sqrt2}\begin{pmatrix}1&1\\3&3\end{pmatrix}=\frac32\begin{pmatrix}1&1\\3&3\end{pmatrix}=\begin{pmatrix}1.5&1.5\\4.5&4.5\end{pmatrix}$。第二行是第一行的 3 倍，所以秩是 1。</p>
+  <p class="step"><b>第 4 步（误差）</b>$A-A_1=\begin{pmatrix}1.5&-1.5\\-0.5&0.5\end{pmatrix}$，$\|A-A_1\|_F^2=2.25+2.25+0.25+0.25=5=d_2^2$。这个差本身的秩也是 1，只有一个不为 0 的奇异值，所以谱范数同样是 $\sqrt5=2.2361=d_2$。两种范数下的误差都等于被丢掉的奇异值，与定理一致。图 1 的默认值就是这个矩阵，Python [1] 给出同样的数。</p>
+</div>
+
+<div class="viz" id="viz-svd">
+  <p class="viz-title"><span class="viz-no">图 1</span>SVD 的几何：单位圆 → 椭圆，最佳秩 1 近似 → 线段</p>
+  <p class="viz-desc">这张图让你看到「丢掉短轴」是什么意思。拖动 $2\times2$ 矩阵 $A$ 的四个元素。灰色为单位圆，蓝色是它经过 $A$ 之后变成的椭圆。橙色与绿色箭头为两条半轴 $d_1\bm u_1$、$d_2\bm u_2$。红色线段是单位圆经过最佳秩 1 近似 $A_1$ 之后的样子。</p>
+  <div class="controls" id="ctl-svd"></div>
+  <div class="sc-chart" id="ch-svd" style="height:380px"></div>
+  <div id="ro-svd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认值即算例 1：在读数里核对 $d_1$、$d_2$、$A_1$ 与误差。</li>
+      <li>把 $a_{22}$ 从 5 慢慢调到 0，看椭圆的形状和读数里的 $d_2$。</li>
+      <li>调成 $a_{11}=a_{22}$、$a_{12}=a_{21}=0$，也就是对角线相等、其余为 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>秩 1 近似总是把椭圆压成沿长轴的线段。读数中 $\|A-A_1\|_F$ 与 $\|A-A_1\|_2$ 始终等于 $d_2$，因为丢掉的只有短轴。</li>
+      <li>$a_{22}$ 变小时，椭圆越来越扁，$d_2$ 和误差一起变小。到 0 时矩阵的第二列全是 0，本身就是秩 1，椭圆缩成一条线段，误差也是 0。</li>
+      <li>调成 $a_{11}=a_{22}$、其余为 0 时，椭圆变成圆，$d_1=d_2$，任何方向都可以当「长轴」，最佳秩 1 近似不唯一。这就是定理要求 $d_k\gt d_{k+1}$ 才有唯一性的原因。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 低秩假设何时成立：因子、光滑性与噪声</h3>
+<p>3.1 说了怎样做低秩近似，还没说真实数据适不适合这样做。真实数据几乎从来不是精确低秩的。大家说「低秩」，实际意思是：<strong>奇异值迅速衰减，少数几个成分承载了绝大部分能量</strong>，剩下的看起来像噪声。「能量」指奇异值的平方，所有奇异值的平方加起来就是 $\|X\|_F^2$。</p>
+<p>近似低秩的数据，常见的来源有三种：</p>
+<ul>
+  <li><strong>因子结构</strong>（A16、D05、D07）：$R=FB\T+E$。加密市场的「市场因子」很强，再加几个板块因子，就解释了大部分共同涨跌。但每个币自己的噪声 $E$ 不是低秩的，它在每个方向上都有一份。</li>
+  <li><strong>光滑性</strong>：$x_{ij}=f(s_i,t_j)$，且 $f$ 随两个变量平滑变化。例如按「日期 × 期限」排成的收益率曲线：相邻期限的利率差不多，不会乱跳，所以少数几个形状就能拼出每一天的曲线。G09 的 Nelson–Siegel 模型用水平、斜率、曲率三个因子描述曲线。只要每天用同一个衰减参数，这三条形状就固定不变，整张表正好是一个秩 3 的表示。</li>
+  <li><strong>潜在偏好</strong>：偏好分是内积 $\bm p_u\T\bm q_i$，分数矩阵是低秩的。但很多时候只看得到「大于 0 还是不大于 0」，也就是 $\mathbb 1\{\bm p_u\T\bm q_i\gt0\}$。这个 0/1 矩阵并<em>不</em>低秩，因为一刀切成 0 和 1，就不再是几个因子的加权和了。这时要在低秩的分数外面再套一个像逻辑回归那样的函数，或者用 3.5 的隐式反馈模型。</li>
+</ul>
+<p>Python [2] 造了四种 $500\times100$ 的矩阵，数一数要几个成分才能凑够 90% 的能量。期限结构只要 2 个，因子收益要 3 个，都是低秩的。秩 3 矩阵取符号之后要 15 个，独立噪声要 79 个。再看 99%：期限结构还是 2 个，因子收益却跳到 78 个。原因是因子收益剩下的那一点能量，是每个币自己的噪声，均匀摊在所有方向上，只能一个一个地凑。</p>
+
+<p><strong>自由度。</strong>秩 $r$ 的 $n_1\times n_2$ 矩阵到底有多少个可以自由选的数？知道了它，才知道补全至少要多少个观测。办法是：数一数 SVD 里一共有几个数，再减去它们必须满足的约束。秩是 $r$，只要写不为 0 的 $r$ 项，这叫紧凑 SVD。约束来自奇异向量长度为 1、两两垂直。例如 $U_r\T U_r=I$ 是一个 $r\times r$ 的对称矩阵等式，上下两半重复，不同的方程只有 $r(r+1)/2$ 个。</p>
+<div class="derive">
+$$
+\begin{aligned}
+X &= U_r D_r V_r\T,\quad U_r\in\R^{n_1\times r},\ D_r=\operatorname{diag}(d_1,\dots,d_r),\ V_r\in\R^{n_2\times r} && \text{紧凑 SVD} \\
+\#\text{参数} &= n_1r+r+n_2r && U_r,\ D_r,\ V_r\text{ 的元素个数} \\
+\#\text{约束} &= \tfrac{r(r+1)}2+\tfrac{r(r+1)}2=r(r+1) && U_r\T U_r=I,\ V_r\T V_r=I\text{，各 }r(r+1)/2\text{ 个方程} \\
+\text{自由度} &= r(n_1+n_2+1)-r(r+1)=r(n_1+n_2-r) && \text{相减}
+\end{aligned}
+$$
+</div>
+<p>$n_1=n_2=n$ 时约为 $2nr$，远小于格子总数 $n^2$。补全有希望，靠的就是这个差距。但它只是必要条件。观测数少于自由度，一定无法唯一确定整个矩阵。多于自由度时，还要看观测落在哪些格子里，3.4 会讲。</p>
+
+<p><strong>噪声会把小成分淹没。</strong>现在回答「有噪声时该保留几个成分」。设 $X=L+E$。$L=\sum_{i\le r}\theta_i\bm u_i\bm v_i\T$ 是秩 $r$ 的信号，$\theta_i$ 是真实的奇异值。$E$ 是噪声，元素独立、均值 0、方差 $\sigma^2$。我们只看得到 $X$，它的奇异值 $\hat d$ 既有信号的份，也有噪声的份。下面的结论说 $\hat d$ 会落在哪里。它来自随机矩阵理论，D05 的 Marchenko–Pastur 定律是同一理论的特征值版本。</p>
+<div class="box prop" id="fx-2">
+  <div class="box-title">噪声边与尖峰模型（Benaych-Georges &amp; Nadakuditi 2012）</div>
+  <p>当 $n_1,n_2\to\infty$、$n_2/n_1$ 固定时：纯噪声 $E$ 的最大奇异值趋于 $\sigma(\sqrt{n_1}+\sqrt{n_2})$（噪声边）。对信号奇异值 $\theta$：</p>
+  $$\hat d\ \to\ \begin{cases}\dfrac{\sqrt{(\theta^2+n_1\sigma^2)(\theta^2+n_2\sigma^2)}}{\theta}, & \theta\gt\sigma(n_1n_2)^{1/4}\quad\text{（突出噪声边，可检测）}\\[2mm] \sigma(\sqrt{n_1}+\sqrt{n_2}), & \theta\le\sigma(n_1n_2)^{1/4}\quad\text{（被噪声带吞没）}\end{cases}$$
+  <p>即使 $\theta$ 高于门槛，对应的样本奇异向量与真实奇异向量也只是部分对齐，越接近门槛对齐越差。条件：噪声独立同分布（或足够接近）、信号的秩固定、两个维数同阶增长。</p>
+</div>
+<p>框里有两条线，别混了。第一条是<strong>可检测门槛</strong> $\sigma(n_1n_2)^{1/4}$，用来和真实的 $\theta$ 比。$\theta$ 低于它，信号就完全混进噪声里，从观测的奇异值看不出它存在。第二条是<strong>噪声边</strong> $\sigma(\sqrt{n_1}+\sqrt{n_2})$，用来和观测到的 $\hat d$ 比。$\hat d$ 明显高过它，才像是信号。上面一行的公式还说明，$\hat d$ 总比 $\theta$ 大，因为噪声也贡献了一份。$\theta$ 越大，这份贡献占的比例越小。</p>
+<p>由此有一个反直觉的结论：<strong>最优截断秩可以小于真实秩</strong>。刚高于门槛的弱成分确实存在，但从数据里算出来的方向几乎全是噪声，留下它等于往结果里加噪声。</p>
+<p>Python [2] 做了一次。矩阵 $200\times80$，$\sigma=1$，真实秩是 4，奇异值 $\theta=(80,50,30,12)$。噪声边是 23.09，门槛是 11.25。第 4 个信号 $\theta=12$ 只比门槛高一点。观测到的前 6 个奇异值是 82.13、51.42、33.00、22.53、21.95、21.49。前三个明显突出。第 4 个的理论位置是 23.13，只比噪声边高出约 0.05。这两个数都是矩阵无穷大时的极限；矩阵只有 $200\times80$ 时，实际的奇异值会在极限附近晃动。这一次第 4 个观测值是 22.53，比噪声边还低，和后面的 21.95、21.49 连成一片，看不出它是信号。</p>
+<p>那该留几个？把 $k=0,\dots,8$ 都试一遍，和真实的 $L$ 比：留 3 个的误差是 <strong>31.01</strong>，最小；留 4 个反而升到 36.88。留 2 个是 39.56，也不好。算一下误差的平方就明白了。不留第 4 个成分，损失很小：真实的第 4 个成分只值 $12^2=144$。留下它，代价却很大：放进来的是样本里的第 4 个成分，大小是 $22.53^2\approx508$。如果它的方向和还没拟合到的真实信号完全无关，误差平方会整整增加 508；方向对得越准，增加得越少，对得很准才会下降。这里只对上了一点点，所以误差平方从约 962 涨到约 1360，增加了约 398。换噪声重复 200 次，$k=4$ 一次也没赢过 $k=3$。</p>
+<p>实际操作时，只保留明显超出噪声边的成分。如果矩阵是 $n\times n$ 的方阵，并且 $\sigma$ 已知，Gavish 与 Donoho（2014）给出了一条现成的线：奇异值小于 $\frac4{\sqrt3}\sqrt n\,\sigma\approx2.31\sqrt n\,\sigma$ 的全部丢掉。这条线略高于噪声边 $2\sqrt n\,\sigma$，道理和上面一样：刚冒出噪声边的成分不值得留。</p>
+
+<div class="viz" id="viz-spec">
+  <p class="viz-title"><span class="viz-no">图 2</span>奇异值谱、噪声边与截断秩</p>
+  <p class="viz-desc">这张图让你看到弱信号怎样被噪声淹没，以及为什么少留一个成分反而更准。120 名用户 × 60 个代币，真实信号秩 4，奇异值 $\theta=s\cdot(60,40,25,10)$，噪声标准差 $\sigma$。左图是奇异值从大到小的排列：蓝点为观测值，橙菱形为真实 $\theta$，虚线为噪声边 $\sigma(\sqrt{n_1}+\sqrt{n_2})$，点线为可检测门槛 $\sigma(n_1n_2)^{1/4}$。右图横轴是保留的成分数 $k$，橙线为与真实 $L$ 的相对误差，灰线为与观测 $X$ 的相对残差。</p>
+  <div class="controls" id="ctl-spec"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-spec-s" style="height:340px"></div>
+    <div class="sc-chart" id="ch-spec-e" style="height:340px"></div>
+  </div>
+  <div id="ro-spec"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $s=1$、$\sigma=1$：左图第 4 个蓝点在哪里？右图最优 $k$ 是几？</li>
+      <li>把信号强度 $s$ 调到 2，再调到 0.6。</li>
+      <li>把截断秩 $k$ 从 0 拖到 12，对比右图的两条曲线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认设置下，第 4 个信号 $\theta_4=10$ 只略高于门槛 9.21。它在观测谱中混在噪声带顶部，算出来的方向不可信，所以最优截断秩是 3 而不是 4。</li>
+      <li>$s=2$ 时第 4 个奇异值越过了噪声边，值得保留，最优 $k$ 变成 4。$s=0.6$ 时连第 3 个也离噪声边很近，最优 $k$ 多半降到 2。</li>
+      <li>灰线随 $k$ 一路下降，因为成分越多，和手上的数据越像，这是 Eckart–Young。橙线却是 U 形，因为过了最优点再保留的都是噪声。只看灰线选 $k$，会选得太大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-when">
+  <p class="viz-title"><span class="viz-no">图 3</span>四种矩阵的奇异值谱：哪些是低秩的？</p>
+  <p class="viz-desc">这张图比较四种 $200\times60$ 的矩阵，看哪些真的只靠几个成分就够。每个矩阵都先减去各列的均值。四种分别是：3 因子收益加上每个币自己的噪声（特质噪声）；期限结构，每天一条三因子光滑曲线，加微小测量误差；秩 3 矩阵的符号 $\mathbb 1\{\bm u\T\bm v\gt0\}$；独立噪声。左图是每个奇异值相对最大那个的大小 $d_i/d_1$，纵轴取对数。右图是前 $k$ 个成分的累计能量占比 $\sum_{i\le k}d_i^2/\sum_id_i^2$。</p>
+  <div class="controls" id="ctl-when"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-when-s" style="height:330px"></div>
+    <div class="sc-chart" id="ch-when-c" style="height:330px"></div>
+  </div>
+  <div id="ro-when"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把特质噪声 $\sigma_\varepsilon$ 从 0.3 调到 2，只看「因子收益」那条线。</li>
+      <li>多次重新采样，看读数里「达到 90% 所需成分数」是否稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>期限结构：前 2–3 个成分之后断崖式下跌，1 个成分即达 90%、2 个即达 99%，几次重新采样都如此。因为光滑曲线只由水平、斜率、曲率三个因子生成。这里三个因子的形状又很接近，变动大多能合并到同一个方向上，第一个成分就占了绝大部分能量。</li>
+      <li>因子收益：第 3 个成分之后，从陡降变成平台。平台就是特质噪声，$\sigma_\varepsilon$ 越大，平台越高，凑够 90% 需要的成分越多。实测 $\sigma_\varepsilon=0.3$ 时约 3 个，2 时约 29–35 个。0.8 时在 3–9 个之间跳，因为累计曲线恰好在 90% 附近走平，差一点点就要多拿好几个。</li>
+      <li>二值符号：衰减得很慢。生成它的是秩 3 矩阵，但切成 0 和 1 之后，约 12 个成分才到 90%，40 个以上才到 99%。</li>
+      <li>独立噪声：累计曲线接近一条斜直线，60 个成分里约 45 个才凑够 90%。没有哪个方向特别重要，低秩近似帮不上忙。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) 奇异值为 $(10,4,2,1)$，最佳秩 2 近似的 Frobenius 相对误差是多少？(b) $1000\times200$ 的矩阵秩为 5，自由度是多少？(c) $n_1=n_2=400$、$\sigma=1$ 时，信号奇异值至少要多大才可能被检测到？噪声边在哪里？</p>
+  <p><strong>答</strong>：(a) 丢掉的是 2 和 1，所以是 $\sqrt{(4+1)/(100+16+4+1)}=\sqrt{5/121}=0.203$。(b) $5\times(1000+200-5)=5975$，而元素总数是 20 万。(c) 门槛 $(400\cdot400)^{1/4}=20$，和真实的 $\theta$ 比；噪声边 $\sqrt{400}+\sqrt{400}=40$，和观测到的奇异值比。</p>
+</details>
+
+<h3>3.3 矩阵补全：核范数是秩的凸替身</h3>
+<p>现在表里有空格了，SVD 没法直接做。能对上观测值的填法有无穷多种，凭什么选其中一种？低秩假设给了答案：选秩最低的那种，也就是最简单的那种。</p>
+<p>先定记号。观测位置的集合记为 $\Omega\subseteq\{1..n_1\}\times\{1..n_2\}$，一共 $|\Omega|=m$ 个。$P_\Omega(X)$ 表示「只留下观测到的格子，其余写成 0」。$P_\Omega^\perp(X)=X-P_\Omega(X)$ 正好相反，只留下没观测到的格子。最直接的补全问题是：在所有对得上观测值的 $Z$ 里，找秩最小的。</p>
+$$\min_Z\ \operatorname{rank}(Z)\quad\text{s.t.}\quad P_\Omega(Z)=P_\Omega(X).$$
+<p>这个问题写得出来，却解不动。秩只取整数，轻轻改动一个格子，秩要么不变，要么一下跳一级，没有坡度可以顺着往下走。这类问题一般是 NP 难的，意思是目前没有已知的快速算法，规模一大就算不完。</p>
+<p>出路和 B03 的 Lasso 一样。那里想让非零系数的个数 $\|\bm x\|_0$ 尽量小，也解不动，就换成绝对值之和 $\|\bm x\|_1$。矩阵的秩是「非零奇异值的个数」，那就换成奇异值之和，也就是<strong>核范数</strong> $\|Z\|_*=\sum_id_i(Z)$。这个替换不只是模仿。下面的定理说，只要奇异值都不超过 1，那么在所有「处处不超过秩」的凸函数里，核范数是最贴近秩的那一个。</p>
+
+<div class="box thm" id="fx-3">
+  <div class="box-title">核范数是秩的凸包络（Fazel 2002）</div>
+  <p>在谱范数单位球 $\{Z:\|Z\|_2\le1\}$ 上，$\operatorname{rank}(Z)$ 的凸包络（处处不超过它的凸函数中最大的那个）是 $\|Z\|_*$。向量版本：在 $\{\bm x:\|\bm x\|_\infty\le1\}$ 上，$\|\bm x\|_0$ 的凸包络是 $\|\bm x\|_1$。</p>
+</div>
+<p>只有一个数时，画张图就能看明白。「非零个数」这个函数在 $x=0$ 处是 0，在 $[-1,1]$ 的其他地方都是 1。要从下面托住它，又要是凸的，最高只能是从原点到 $(1,1)$ 和 $(-1,1)$ 的两条直线，也就是 $|x|$。</p>
+<p>下面把向量版本逐行证明。矩阵版本是把同样的计算用在奇异值上，还需要 3.4 的 von Neumann 迹不等式。工具是共轭函数 $g^*(\bm y)=\sup_{\bm x}[\bm y\T\bm x-g(\bm x)]$，也就是直线 $\bm y\T\bm x$ 最多能高出 $g$ 多少。对它再取一次共轭，得到 $g^{**}$，叫双共轭。凸分析里有一个现成的结论：在这样的有界集合上，双共轭就是凸包络。所以只要算两次共轭。取 $g(\bm x)=\|\bm x\|_0$，定义域限制在 $\|\bm x\|_\infty\le1$，也就是每个分量的绝对值都不超过 1：</p>
+<div class="derive">
+$$
+\begin{aligned}
+g^*(\bm y) &= \sup_{\|\bm x\|_\infty\le1}\Big[\sum_iy_ix_i-\sum_i\mathbb 1\{x_i\ne0\}\Big]=\sum_i\sup_{|x_i|\le1}\big[y_ix_i-\mathbb 1\{x_i\ne0\}\big] && \text{各坐标分开求} \\
+&= \sum_i\max\big(0,\ |y_i|-1\big)=\sum_i(|y_i|-1)_+ && x_i=0\text{ 得 0，否则 }|y_i|-1 \\
+g^{**}(\bm x) &= \sup_{\bm y}\Big[\sum_ix_iy_i-\sum_i(|y_i|-1)_+\Big]=\sum_i\sup_{y_i}\big[x_iy_i-(|y_i|-1)_+\big] && \text{再取共轭，仍可分开} \\
+&\text{当 }|y_i|\le1:\ x_iy_i\le|x_i|;\quad\text{当 }|y_i|\gt1:\ x_iy_i-|y_i|+1\le1-|y_i|(1-|x_i|)\le|x_i| && \text{上界是 }|x_i| \\
+g^{**}(\bm x) &= \sum_i|x_i|=\|\bm x\|_1 && y_i=\operatorname{sign}(x_i)\text{ 取到上界}
+\end{aligned}
+$$
+</div>
+<p>第 1 行能把求和拿到外面，是因为各个坐标互不影响。第 2 行：$x_i$ 不为 0 就要付 1 的代价，既然付了，最好取 $x_i=\operatorname{sign}(y_i)$，赚到 $|y_i|$。第 4 行的后一半分两步：先用 $x_iy_i\le|x_i||y_i|$，整理成 $1-|y_i|(1-|x_i|)$；再因为 $|y_i|\gt1$ 而 $1-|x_i|\ge0$，把 $|y_i|$ 换成 1 只会变大，得到 $|x_i|$。</p>
+<p>算下来，非零个数的凸包络就是 L1。注意定理里「单位球」这个限定：只有每个分量都不超过 1 时，$\|\bm x\|_1$ 才不会超过 $\|\bm x\|_0$。例如 $x=5$，非零个数是 1，绝对值却是 5。如果分量的上界不是 1 而是 10，凸包络就变成 $\|\bm x\|_1/10$，只差一个常数倍。最小化一个函数，和最小化它的常数倍，解是一样的。所以真实数据的奇异值远大于 1 时，照样可以用核范数代替秩。</p>
+<p>把秩换成核范数，补全问题就变成下面两种。没有噪声时，观测值必须完全对上。有噪声时允许有误差，用 $\lambda$ 调节「对得上」和「够简单」之间的轻重，$\lambda$ 越大，解越简单。</p>
+$$\min_Z\ \|Z\|_*\quad\text{s.t.}\quad P_\Omega(Z)=P_\Omega(X)\qquad\text{（无噪声）};\qquad \min_Z\ \tfrac12\|P_\Omega(X-Z)\|_F^2+\lambda\|Z\|_*\qquad\text{（有噪声）}.$$
+<p>不过，凸包络只是「最好的凸下界」，不保证找回秩最小的解。用最小的例子就能看到它什么时候成功、什么时候失败。$2\times2$ 矩阵只有两个奇异值，满足 $d_1^2+d_2^2=\|M\|_F^2$ 和 $d_1d_2=|\det M|$。把 $d_1+d_2$ 平方再开方，核范数就有了直接的公式，不用做 SVD：</p>
+$$\|M\|_*=d_1+d_2=\sqrt{d_1^2+d_2^2+2d_1d_2}=\sqrt{\|M\|_F^2+2|\det M|}.$$
+
+<div class="box example">
+  <div class="box-title">算例 2：只缺一个元素的 $2\times2$ 矩阵</div>
+  <p>$M(x)=\begin{pmatrix}a&b\\c&x\end{pmatrix}$，$a,b,c\gt0$ 已知，$x$ 缺失。秩 1 补全是 $x=bc/a$，这时两行成比例，$\det=ax-bc=0$。核范数最小的补全是什么？会是同一个 $x$ 吗？</p>
+  <p class="step"><b>第 1 步（写出目标）</b>核范数最小，等于它的平方最小：$f(x)=\|M(x)\|_*^2=a^2+b^2+c^2+x^2+2|ax-bc|$。绝对值在 $x=bc/a$ 处换号，所以分两段。$x\ge bc/a$ 时 $f'=2x+2a\gt0$，一直递增。$x\lt bc/a$ 时 $f'=2x-2a$，导数为 0 的点是 $x=a$。</p>
+  <p class="step"><b>第 2 步（分情况）</b>若 $a\ge bc/a$，也就是 $a^2\ge bc$，那么 $x=a$ 不在左段内，左段一直递减，右段一直递增，最小点就是折点 $x^*=bc/a$。核范数找到了秩 1 补全。若 $a^2\lt bc$，最小点是 $x^*=a$，补全结果秩为 2，没找到。</p>
+  <p class="step"><b>第 3 步（失败的例子）</b>取 $(a,b,c)=(1,2,3)$，$a^2=1\lt bc=6$。左段 $f=x^2-2x+26=(x-1)^2+25$，在 $x^*=1$ 取最小，$\|M\|_*=5$。而秩 1 补全 $x=6$ 处 $\|M\|_*=\sqrt{50}=7.071$，比 5 大。所以核范数选了一个秩 2 的补全。</p>
+  <p class="step"><b>第 4 步（成功的例子）</b>取 $(a,b,c)=(3,2,1)$，$a^2=9\ge bc=2$，$x^*=2/3=bc/a$，成功。这时 $\det=0$，核范数就等于 Frobenius 范数。把 $x=bc/a$ 代进四个平方之和，可以分解成乘积：$a^2+b^2+c^2+\frac{b^2c^2}{a^2}=\frac{(a^2+b^2)(a^2+c^2)}{a^2}$。所以 $\|M\|_*=\sqrt{(a^2+b^2)(a^2+c^2)}/a=\sqrt{13\cdot10}/3=3.8006$。</p>
+  <p class="step"><b>第 5 步（什么时候失败）</b>设真实矩阵是秩 1 的 $\bm u\bm v\T$，各分量为正。那么 $a=u_1v_1$，缺失元素 $x=u_2v_2$。条件 $a^2\ge bc=u_1u_2v_1v_2$ 两边约掉 $u_1v_1$，就是 $u_1v_1\ge u_2v_2$：<strong>缺失的元素不能比观测到的对角元 $a$ 大</strong>。核范数偏爱小的数，缺的恰好是一个「尖峰」时，它会把尖峰填低。3.4 的非相干性条件，防的就是这种情形。图 4 可以复现这两组数，Python [3] 用数值优化给出同样的 $x^*$ 与核范数。</p>
+</div>
+
+<div class="viz" id="viz-nuc">
+  <p class="viz-title"><span class="viz-no">图 4</span>核范数最小 vs 秩最小：一个缺失元素</p>
+  <p class="viz-desc">这张图让你看到核范数什么时候能找到秩 1 的填法。矩阵是 $M(x)=\begin{pmatrix}a&b\\c&x\end{pmatrix}$，横轴是缺失元素填成多少。蓝线是核范数 $\|M(x)\|_*$，灰虚线是 $\|M(x)\|_F$，绿点线是较小的奇异值 $d_2(x)$，它降到 0 的地方就是秩 1 补全。橙色竖线为核范数最小点 $x^*$，绿色竖线为秩 1 补全 $bc/a$。</p>
+  <div class="controls" id="ctl-nuc"></div>
+  <div class="sc-chart" id="ch-nuc" style="height:340px"></div>
+  <div id="ro-nuc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $(1,2,3)$：橙色竖线停在哪里？绿色竖线在哪里？</li>
+      <li>把 $a$ 从 1 慢慢调到 3，观察两条竖线何时重合。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认时橙线停在 $x=a=1$，绿线在 6，读数显示「失败」。$a$ 调到 2.5 起两条线重合，因为这时 $a^2=6.25$ 超过了 $bc=6$。一般地，$a^2\lt bc$ 时分开，$a^2\ge bc$ 时重合于 $bc/a$。</li>
+      <li>蓝线在 $x=bc/a$ 处有一个折角，$a$ 较大时更明显。它来自公式里 $|\det|$ 的绝对值，左右两边的斜率分别是 $(x\mp a)/\|M\|_*$。左边斜率为负、右边为正时，折角就是最低点，把解「卡」在秩 1 上。</li>
+      <li>灰虚线没有折角，最低点永远在 $x=0$，和秩毫无关系。所以把目标换成 Frobenius 范数是不行的，只会把空格填成 0。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 soft-impute 与恢复条件</h3>
+<p>3.3 把补全写成了一个凸问题，这一节做两件事：先推导一个能解它的算法，再回答「要看到多少格子、看到哪些格子，答案才可信」。</p>
+
+<p><strong>第一步：没有空格时怎么解。</strong>先看一个更简单的问题：$\min_Z\frac12\|Z-Y\|_F^2+\lambda\|Z\|_*$，其中 $Y$ 是完整的矩阵。它要找一个折中：既离 $Y$ 近，核范数又小。这就是第 1 节回顾过的近端算子，只是从一个数换成了一个矩阵。</p>
+<p>答案可以猜到。对一个数，解是软阈值：减去 $\lambda$，不够减的归零。对一个矩阵，核范数是奇异值之和，那就对每个奇异值做软阈值。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">奇异值软阈值（Cai, Candès &amp; Shen 2010）</div>
+  <p>设 $Y=U\operatorname{diag}(\bm d)V\T$。则 $\operatorname{prox}_{\lambda\|\cdot\|_*}(Y)=\argmin_Z\frac12\|Z-Y\|_F^2+\lambda\|Z\|_*=U\operatorname{diag}\big((\bm d-\lambda)_+\big)V\T=:\operatorname{SVT}_\lambda(Y)$。</p>
+</div>
+<p>证明的思路是：先求出目标最低能低到哪里，再检查上面的答案正好达到这个最低值。难点在于 $Z$ 的奇异向量可以和 $Y$ 的不同。<strong>von Neumann 迹不等式</strong>解决了这一点：$\operatorname{tr}(Z\T Y)\le\sum_id_i(Z)d_i(Y)$，当 $Z$ 与 $Y$ 共享奇异向量时取等号。左边是两个矩阵对应元素相乘再求和，衡量它们有多「对齐」。不等式说，奇异值给定以后，奇异向量方向相同时对齐得最好。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\tfrac12\|Z-Y\|_F^2 &= \tfrac12\|Z\|_F^2+\tfrac12\|Y\|_F^2-\operatorname{tr}(Z\T Y) && \text{展开平方} \\
+&\ge \tfrac12\sum_is_i^2+\tfrac12\sum_id_i^2-\sum_is_id_i=\tfrac12\sum_i(s_i-d_i)^2 && s_i=d_i(Z)\text{；von Neumann 迹不等式} \\
+\text{目标} &\ge \sum_i\Big[\tfrac12(s_i-d_i)^2+\lambda s_i\Big] && \text{加上 }\lambda\|Z\|_*=\lambda\sum_is_i \\
+\min_{s_i\ge0}\ \tfrac12(s_i-d_i)^2+\lambda s_i &\Rightarrow s_i=(d_i-\lambda)_+ && \text{逐个求最小：B03 的软阈值} \\
+Z &= U\operatorname{diag}\big((\bm d-\lambda)_+\big)V\T && \text{奇异向量取得和 }Y\text{ 相同，第 2 行就成了等号}
+\end{aligned}
+$$
+</div>
+<p>用算例 1 的矩阵试一次。取 $\lambda=1$，奇异值 $(6.708,2.236)\to(5.708,1.236)$，与 Python [4] 一致。取 $\lambda=3$，这时 $\lambda\gt d_2$，第二个奇异值不够减，变成 $(3.708,0)$，秩从 2 降到 1。所以 SVT 同时做了两件事：把所有奇异值压小，并把小于 $\lambda$ 的成分整个去掉。</p>
+
+<p><strong>第二步：有空格时怎么办。</strong>原来的目标是 $f(Z)+\lambda\|Z\|_*$，其中 $f(Z)=\frac12\|P_\Omega(X-Z)\|_F^2$ 只看观测到的格子。$f$ 是光滑的，可以求梯度；$\|Z\|_*$ 有尖角，但它的近端算子刚刚求出来了。这种「光滑 + 有尖角」的目标，用<strong>近端梯度</strong>来解：先沿 $f$ 的负梯度走一步，再做一次近端算子。步长取多少，要看梯度变化得有多快。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\nabla f(Z) &= -P_\Omega(X-Z) && \text{没观测到的格子不进损失，梯度为 0} \\
+\|\nabla f(Z)-\nabla f(Z')\|_F &= \|P_\Omega(Z-Z')\|_F\le\|Z-Z'\|_F && \text{把一些格子换成 0，长度只会变短} \\
+Z^{(t+1)} &= \operatorname{prox}_{\lambda\|\cdot\|_*}\big(Z^{(t)}-1\cdot\nabla f(Z^{(t)})\big) && \text{近端梯度，步长取 }1/\text{Lipschitz 常数}=1 \\
+&= \operatorname{SVT}_\lambda\big(P_\Omega(X)+P_\Omega^\perp(Z^{(t)})\big) && Z+P_\Omega(X-Z)=P_\Omega(X)+P_\Omega^\perp(Z)
+\end{aligned}
+$$
+</div>
+<p>第 2 行说，$Z$ 变动多少，梯度最多也变动多少，倍数不超过 1。这个倍数叫 Lipschitz 常数，步长取它的倒数。第 4 行的括号里是一张填满的表：观测到的格子用真实数据，没观测到的用当前估计。于是整个算法一句话就能说完：<em>用当前估计填满空格，做一次奇异值软阈值，重复。</em>这就是 Mazumder、Hastie 与 Tibshirani（2010）的 soft-impute。</p>
+<p>近端梯度的理论保证，目标每一步都不会上升，并以 $O(1/t)$ 的速度收敛到全局最优：步数翻倍，离最优值的差距上限减半。实际使用时，先取大的 $\lambda$，再逐步减小，每次从上一个解出发，这叫热启动。这样得到一整条「$\lambda$ 从大到小」的解，和 B03 的 Lasso 路径一样，然后用留出的数据选 $\lambda$。</p>
+<p>效果怎样？Python [4] 用 $400\times120$、秩 4、噪声 0.3 的矩阵，只给看 10% 的格子，比较没看到的格子上的 RMSE，也就是平均误差的大小。$L$ 的标准差是 1.00，所以误差 1 左右就等于没学到什么。</p>
+<ul>
+  <li>每列填这一列的均值，相当于按热度推荐：1.022。空格补 0 再做截断 SVD：0.995。两种都等于没学到。</li>
+  <li>soft-impute，$\lambda$ 用留出的 10% 观测来选：0.555，误差少了将近一半。</li>
+  <li>已知真实秩是 4 的 ALS，3.5 会讲：0.339，更好。</li>
+</ul>
+<p>soft-impute 输在哪里？它的解秩是 30，远大于 4。核范数用同一个 $\lambda$ 管两件事：压小奇异值，去掉小成分。为了不把真实成分压得太狠，$\lambda$ 只能取小，于是许多小的噪声成分也留了下来。已知秩的方法往往更准，但它不是凸问题，不保证找到全局最优。凸方法的好处是一定能解到最优，并且有下面的理论保证。</p>
+
+<p><strong>第三步：什么时候能恢复？</strong>先看两种一定补不出来的情形。</p>
+<ol>
+  <li>整张表只有一个格子不是 0，例如 $e_1e_1\T$，只有左上角是 1。那个格子没被看到，就只能猜 0。信息全集中在一个格子上，这叫<strong>相干</strong>。</li>
+  <li>某一行一个观测都没有，例如刚注册的新用户。这一行填什么都不违反数据。</li>
+</ol>
+<p>防第一种，要求信息摊得开，也就是<em>非相干</em>。防第二种，要求观测<em>足够多，而且分布均匀</em>。非相干性可以量出来：</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">非相干性</div>
+  <p>设 $L$ 的秩为 $r$，紧凑 SVD 为 $U\Sigma V\T$，$U\in\R^{n_1\times r}$。各行的相干度</p>
+  $$\mu(U)=\frac{n_1}{r}\max_{1\le i\le n_1}\|U\T\bm e_i\|^2\ \in\ \Big[1,\ \frac{n_1}{r}\Big],$$
+  <p>$\|U\T\bm e_i\|^2$ 是第 $i$ 行「承载」的那部分能量，平均值为 $r/n_1$。$\mu=1$ 表示能量完全均摊（最好），$\mu=n_1/r$ 表示有一行的能量达到上限 1（尖峰，最坏）。$\mu(V)$ 同理。</p>
+</div>
+<p>$\bm e_i$ 是第 $i$ 个位置为 1、其余为 0 的向量，所以 $U\T\bm e_i$ 就是 $U$ 的第 $i$ 行。$\mu$ 等于「能量最多的那一行」是「平均一行」的多少倍。拿 4 行、秩 1 来算：$\bm u=(\frac12,\frac12,\frac12,\frac12)$ 时每行的能量都是 $\frac14$，$\mu=4\times\frac14=1$；$\bm u=(1,0,0,0)$ 时第一行占了全部，$\mu=4\times1=4$。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">精确补全（Candès &amp; Recht 2009；Candès &amp; Tao 2010；Recht 2011）</div>
+  <p>设 $L\in\R^{n_1\times n_2}$ 的秩为 $r$，$\mu(U),\mu(V)\le\mu_0$，并满足一个附加的非相干条件（$\|UV\T\|_\infty\le\mu_1\sqrt{r/(n_1n_2)}$）。$\Omega$ 是从所有元素中<strong>均匀随机</strong>抽取的 $m$ 个位置。则存在常数 $C$，当</p>
+  $$m\ \ge\ C\max(\mu_0,\mu_1^2)\,r\,(n_1+n_2)\log^2(n_1+n_2)$$
+  <p>时，核范数最小化问题以高概率有唯一解且等于 $L$。反过来（Candès &amp; Tao 2010），在均匀采样下任何方法都需要 $m\gtrsim\mu_0\,r\,n\log n$（$n=\max(n_1,n_2)$）。有噪声时，误差与噪声水平成正比（Candès &amp; Plan 2010）。</p>
+</div>
+<p>先看主要的部分。$r(n_1+n_2)$ 大致就是 3.2 数出来的自由度。所以定理说：需要的观测数，是自由度乘上一个对数因子，再乘上一个反映「信息摊得有多开」的系数。信息越集中，$\mu_0$ 越大，要看的格子越多。附加条件里的 $\|UV\T\|_\infty$ 是 $UV\T$ 中绝对值最大的元素，限制的也是尖峰。$\gtrsim$ 表示「不计常数倍，至少要这么多」。</p>
+<p><strong>对数因子从哪里来？</strong>来自第二种失败：每一行至少要被看到一次，秩 $r$ 时至少 $r$ 次。随机抽格子就像抽赠券：想集齐所有行，总有几行迟迟抽不到，所以要多抽不少。以秩 1、$n\times n$ 的矩阵为例，设每个元素独立地以概率 $p$ 被观测，算一算要多大的 $p$，才能让「存在空行」的概率不超过 $\delta$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(\text{第 }i\text{ 行没有观测}) &= (1-p)^n\approx e^{-pn} && \text{该行 }n\text{ 个元素都没被抽到；}p\text{ 很小时 }1-p\approx e^{-p} \\
+\P(\text{存在空行}) &\le n\,e^{-pn} && \text{至少一行出事的概率，不超过各行概率之和} \\
+n\,e^{-pn}\le\delta\ &\Leftrightarrow\ pn\ge\log(n/\delta) && \text{两边取对数，整理} \\
+m=pn^2 &\ge n\log(n/\delta) && \text{总观测数 = 每行平均观测数 }pn\text{ 乘以行数 }n
+\end{aligned}
+$$
+</div>
+<p>所以即使自由度只有 $2n$ 左右，观测数也必须多一个 $\log n$ 因子。举个例子：1000 行，平均每行看到 5 个，听起来不少，但某一行完全没被看到的概率是 $e^{-5}\approx0.0067$，1000 行里平均有 6.7 行是空的。</p>
+<p>定理里最容易被忽略的条件是<strong>均匀随机</strong>。它等于假设缺失是 MCAR，也就是谁缺和任何东西都无关（C09）。真实数据两样都不满足。一是不均匀：少数用户交易很多，多数用户只有几笔，图 5、图 6 能看到后果。二是不随机：用户自己挑代币，3.8 专门讲。</p>
+<p><strong>实际需要多少观测？</strong>Python [5] 在无噪声的 $40\times40$ 矩阵上，换不同的秩和观测比例来试，相对误差 $\lt10^{-2}$ 就算成功，每种设置只重复 2 次。soft-impute 的 $\lambda$ 一路减到接近 0。结果是：秩 1 和秩 2 要 $p\ge0.5$ 才稳定成功，$r=4$ 要 $p\ge0.6$，$r=6$ 要 $p\ge0.8$。而这几种秩的自由度，只占格子总数的 0.049、0.098、0.19、0.28。需要的观测大约是自由度的 3–10 倍。</p>
+<p>秩越大，这个倍数反而越小：秩 1 约 10 倍，秩 6 约 3 倍。这并不是理论的预言，按 $m\approx Crn\log n$，倍数和 $r$ 基本无关。原因大致是：随机抽样有多有少，要让运气最差的那一行也凑够 $r$ 个观测，就得多抽一份余量。秩 1 时一行只需要 1 个，余量占了大头；秩越高，余量占的比例越小，倍数就越低。另外 $p\le1$，秩 6 时哪怕全看到，也只有 $1/0.278\approx3.6$ 倍，所以秩高时倍数本来就不可能大。</p>
+<p>秩低的时候，已知秩的 ALS 需要的观测更少：秩 1 时 $p=0.3$ 就稳定成功，秩 2 时是 $p=0.4$，而 soft-impute 都要 0.5。到了秩 6，两者没有差别，都要 $p\ge0.8$。</p>
+
+<div class="viz" id="viz-si">
+  <p class="viz-title"><span class="viz-no">图 5</span>soft-impute 补全与长尾用户</p>
+  <p class="viz-desc">这张图让你看到两件事：$\lambda$ 太大或太小都不好；观测太少的用户补不准。60 名用户 × 40 个代币，真实秩 $r$，噪声 0.2。左图横轴是迭代步数，灰线是观测元素上的训练 RMSE，橙线是未观测元素上相对真实 $L$ 的测试 RMSE。右图每个点是一名用户，横轴是他的观测个数，取对数，纵轴是他的测试 RMSE；竖线为 $r$，红点是观测少于 $r$ 个的用户。「长尾」采样指少数用户很活跃、多数用户很少交易：用户 $u$ 的观测概率 $\propto(u+1)^{-0.9}$，最高不超过 0.95。因为有这个上限，实际平均比例略低于 $p$，见读数。</p>
+  <div class="controls" id="ctl-si"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-si-c" style="height:330px"></div>
+    <div class="sc-chart" id="ch-si-u" style="height:330px"></div>
+  </div>
+  <div id="ro-si"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>均匀采样、$p=0.25$：在读数里比较 soft-impute 与按列均值的 RMSE。</li>
+      <li>把 $\lambda$ 从 2 调到 0.2，再调到 6，看测试 RMSE 和解的秩。</li>
+      <li>切换到「长尾」，看右图竖线左边的红点。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认 $\lambda=2$：测试 RMSE 先降后平，停在约 0.45–0.60，解的秩 4–6。按列均值约 1.0–1.1。</li>
+      <li>$\lambda=0.2$：秩升到约 20，测试 RMSE 约 0.8。惩罚太轻，把噪声也拟合进去了。$\lambda=6$：秩只剩 2–3，测试 RMSE 约 0.75–0.99。惩罚太重，真实成分也被压掉了。</li>
+      <li>灰线不一定一路下降，$\lambda=0.2$ 时会多次小幅回升，$\lambda=6$ 时有时也会。这不是算法出错：保证不上升的是整个目标函数，也就是误差加惩罚，不是训练 RMSE 这一部分。</li>
+      <li>长尾采样下有 5–14 名用户的观测少于 $r$ 个，他们的测试 RMSE 通常更高：6 次以上重新采样中是 0.73–1.04，其余用户是 0.42–0.65。要定出一名用户的 $r$ 个数，至少得有 $r$ 个观测。不够的那部分由惩罚项决定，预测被压向 0，在这组模拟数据里大约就是平均水平。这就是冷启动。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-phase">
+  <p class="viz-title"><span class="viz-no">图 6</span>补全的相变：秩 × 观测比例</p>
+  <p class="viz-desc">这张图让你看到补全的成败有一条很清楚的分界线。矩阵是无噪声的 $30\times30$，用已知秩的 ALS 求解，$\lambda=10^{-6}$，40 轮。左图横轴是观测比例 $p$，纵轴是真实秩 $r$，颜色是成功率：每格 2 次重复，成功 = 相对误差 $\lt10^{-2}$。白色折线为自由度比 $r(2n-r)/n^2$，观测比例低于它一定失败。右图是每种秩「需要的观测比例」除以「自由度比」的倍数。</p>
+  <div class="controls" id="ctl-phase"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ph-h" style="height:340px"></div>
+    <div class="sc-chart" id="ch-ph-c" style="height:340px"></div>
+  </div>
+  <div id="ro-phase"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>均匀采样下重新采样几次，看边界的位置。</li>
+      <li>切换到「长尾」采样，看边界往哪边移。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>成功率在一条窄带内从 0 跳到 1，这叫相变。边界始终在白线右边，因为光凑够自由度还不够，还要保证每行每列都看到足够多次。</li>
+      <li>右图的倍数大体随 $r$ 下降：$r=1$–2 多在 2.3–7.6 倍，$r=5$–6 约 1.4–2.3 倍。秩越低，为了防止某些行观测太少而多抽的那份余量，占的比例越大。每格只重复 2 次，所以柱高会跳动。</li>
+      <li>切换到长尾采样，边界整体右移，也就是需要看到更多格子。多次重新采样，需要的观测比例多数是这样变的：$r=1$ 从 0.3 左右升到 0.4–0.6，$r=2$ 从 0.3–0.4 升到 0.5–0.7，$r=3$ 从 0.4–0.5 升到 0.6–0.9，$r\ge4$ 往往要 0.8 以上。有时到 0.9 仍不稳定，读数就显示「—」：$r\ge5$ 时很常见，默认种子下 $r=3$ 也是这样。原因是观测堆在少数几行，稀疏的行先失败；活跃的行又有 0.95 的上限，观测总数也少了一些。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3–3.4</summary>
+  <p>(a) $\operatorname{SVT}_2$ 作用于奇异值 $(5,3,1.5)$ 的矩阵，结果的奇异值与秩各是多少？(b) 为什么 soft-impute 的步长可以取 1？(c) $n=10000$ 的方阵、秩 1，要使所有行都至少有一个观测的概率 $\ge0.99$，每行平均至少要观测多少个元素？</p>
+  <p><strong>答</strong>：(a) $(3,1,0)$，秩 2。(b) 光滑部分 $\frac12\|P_\Omega(X-Z)\|_F^2$ 的梯度 Lipschitz 常数是 1，因为 $P_\Omega$ 是投影，不放大距离；步长取它的倒数。(c) 取 $\delta=0.01$，$pn\ge\log(n/\delta)=\log(10^6)=13.8$：平均每行约 14 个。而秩 1 的自由度是 $2n-1$，按自由度算，平均每行 2 个就够。</p>
+</details>
+
+<h3>3.5 协同过滤：隐因子模型与交替最小二乘</h3>
+<p>soft-impute 每一步都要对整张大表做 SVD，表很大时很费事。推荐系统换了一种写法：不去求整张表，直接求每个用户和每个代币的短向量。标准模型（Koren, Bell &amp; Volinsky 2009）是</p>
+$$\hat x_{ui}=\mu+b_u+c_i+\bm p_u\T\bm q_i,\qquad \bm p_u,\bm q_i\in\R^k,$$
+<p>用户 $u$ 对代币 $i$ 的预测分由四份相加。$\mu$ 是全局均值。$b_u$、$c_i$ 是用户与代币的偏置：有的人打分普遍偏高，有的代币谁都喜欢。最后一份 $\bm p_u\T\bm q_i$ 是去掉这些之后剩下的「口味匹配」。$k$ 是短向量的长度，叫因子数，要自己选。</p>
+<p>为了把推导写清楚，下面先去掉前三份，相当于数据已经减过均值。把所有用户的 $\bm p_u\T$ 一行一行叠起来，得到矩阵 $P$，每个用户一行；代币的 $\bm q_i\T$ 同样叠成 $Q$，每个代币一行。所有预测合起来就是 $PQ\T$。注意这里的 $P$ 是用户矩阵，和 3.3 的投影记号 $P_\Omega$ 无关；下面的 $P_{\Omega^i}$ 指 $P$ 中的若干行。要最小化的损失是「观测格子上的误差平方」加上「向量不能太长」的岭惩罚：</p>
+$$J(P,Q)=\frac12\sum_{(u,i)\in\Omega}\big(x_{ui}-\bm p_u\T\bm q_i\big)^2+\frac\lambda2\Big(\sum_u\|\bm p_u\|^2+\sum_i\|\bm q_i\|^2\Big).$$
+<p>把 $P$ 和 $Q$ 放在一起看，$J$ 不是凸的，因为预测是两个未知数相乘。但只要把 $Q$ 固定住，$\bm q_i$ 就成了已知的特征，预测对 $\bm p_u$ 是线性的，每个用户的问题就是一个普通的岭回归。所以可以轮流来：固定代币，解用户；再固定用户，解代币。这就是<strong>交替最小二乘（ALS）</strong>。对 $\bm p_u$ 求导，令导数为 0：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial J}{\partial\bm p_u} &= -\sum_{i\in\Omega_u}(x_{ui}-\bm p_u\T\bm q_i)\bm q_i+\lambda\bm p_u && \Omega_u=\{i:(u,i)\in\Omega\}\text{，用户 }u\text{ 交易过的代币} \\
+&= \Big(\sum_{i\in\Omega_u}\bm q_i\bm q_i\T+\lambda I\Big)\bm p_u-\sum_{i\in\Omega_u}x_{ui}\bm q_i=0 && (\bm p_u\T\bm q_i)\bm q_i=\bm q_i\bm q_i\T\bm p_u\text{，把含 }\bm p_u\text{ 的项合并} \\
+\bm p_u &= \big(Q_{\Omega_u}\T Q_{\Omega_u}+\lambda I\big)^{-1}Q_{\Omega_u}\T\bm x_{u,\Omega_u} && Q_{\Omega_u}\text{ 是 }Q\text{ 中 }\Omega_u\text{ 对应的行；与 B03 的岭回归解相同} \\
+\bm q_i &= \big(P_{\Omega^i}\T P_{\Omega^i}+\lambda I\big)^{-1}P_{\Omega^i}\T\bm x_{\Omega^i,i} && \text{同样的道理：固定 }P\text{，}\Omega^i\text{ 是交易过代币 }i\text{ 的用户}
+\end{aligned}
+$$
+</div>
+<p>每个半步都把一半变量解到了最优，所以 $J$ 不会上升。各个用户的方程互不相干，可以同时交给很多台机器算，这是 ALS 适合大规模数据的原因。代价是它只保证停在驻点，也就是「单独动哪一边都不能再改进」的地方，不一定是全局最优。</p>
+<p><strong>ALS 与核范数的联系。</strong>为什么惩罚写成 $\frac12(\|P\|_F^2+\|Q\|_F^2)$？因为它就是核范数的另一种写法（Srebro 等 2005）。先看一个数的情形。把 9 拆成两个数相乘：$3\times3$ 时，$\frac12(3^2+3^2)=9$；$1\times9$ 时，$\frac12(1^2+9^2)=41$。拆得最匀时最小，最小值正好是 9 本身。矩阵也一样：</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">核范数的变分刻画</div>
+  $$\|Z\|_*=\min_{P,Q:\ PQ\T=Z}\ \tfrac12\big(\|P\|_F^2+\|Q\|_F^2\big),$$
+  <p>最小值在 $P=U\Sigma^{1/2}$、$Q=V\Sigma^{1/2}$ 取到（$Z=U\Sigma V\T$），只要 $P,Q$ 的列数 $k\ge\operatorname{rank}(Z)$。</p>
+</div>
+<p>证明分两半：先说明任何拆法的惩罚都不小于 $\|Z\|_*$，再给出一种正好相等的拆法。$\langle A,B\rangle_F$ 表示两个矩阵对应元素相乘再求和，它不超过两个矩阵的 Frobenius 范数之积，这就是 Cauchy–Schwarz。$U$、$V$ 的列两两垂直，乘上 $U\T$ 相当于投影，长度只会变短。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\|Z\|_* &= \operatorname{tr}(U\T ZV)=\operatorname{tr}(U\T PQ\T V)=\big\langle P\T U,\ Q\T V\big\rangle_F && U\T ZV=\Sigma\text{；代入 }Z=PQ\T \\
+&\le \|P\T U\|_F\,\|Q\T V\|_F\ \le\ \|P\|_F\,\|Q\|_F && \text{Cauchy–Schwarz；投影不增加长度} \\
+&\le \tfrac12\big(\|P\|_F^2+\|Q\|_F^2\big) && ab\le\tfrac12(a^2+b^2) \\
+P=U\Sigma^{1/2},\ Q=V\Sigma^{1/2}:&\quad \tfrac12\big(\operatorname{tr}\Sigma+\operatorname{tr}\Sigma\big)=\|Z\|_* && \text{平分奇异值，等号成立}
+\end{aligned}
+$$
+</div>
+<p>由此得到一个很有用的事实：只要 $k$ 不小于核范数解的秩，$\min_{P,Q}J(P,Q)$ 与 soft-impute 的凸问题就有<strong>相同的全局最优值</strong>。ALS 是同一个凸问题换了一套变量。Python [6] 核对过：soft-impute 的解秩为 3，$\|\hat Z\|_*=118.8645=\frac12(\|P\|^2+\|Q\|^2)$；$k=8$ 的 ALS 收敛到同一个目标值 570.9891，两个解的最大差只有 $4.6\times10^{-5}$。</p>
+<p>那 ALS 会不会停在差的地方？在非相干、均匀采样、样本足够时，理论说这类分解问题没有「坏的」局部最优。Ge、Lee 与 Ma（2016）证明的是对称半正定情形，非对称情形有后续推广。条件不满足时，例如 3.8 的非随机采样，ALS 确实会停在差的解上。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：3 名用户 × 3 个代币的一轮 ALS</div>
+  <p>偏好分是 1–5，点号为未交易：$X=\begin{pmatrix}5&3&\cdot\\4&\cdot&1\\\cdot&1&2\end{pmatrix}$。取秩 $k=1$，每个用户、每个代币都只有一个数；$\lambda=1$。初值 $\bm q^{(0)}=(1,1,1)$、$\bm p^{(0)}=\bm 0$。这时所有预测都是 0，初始目标 $J=\frac12(25+9+16+1+1+4)+\frac12\cdot3=29.5$。</p>
+  <p class="step"><b>第 1 步（解用户）</b>$k=1$ 时，岭回归的公式变成一个除法：$p_u=\sum_{i\in\Omega_u}q_ix_{ui}\big/\big(\sum_{i\in\Omega_u}q_i^2+\lambda\big)$。用户 1 交易过代币 1 和 2，$p_1=(5+3)/(2+1)=2.6667$。同样，$p_2=(4+1)/3=1.6667$，$p_3=(1+2)/3=1$。目标降到 13.1667。</p>
+  <p class="step"><b>第 2 步（解代币）</b>现在 $p$ 固定，公式里 $p$ 和 $q$ 换个位置。代币 1 被用户 1 和 2 交易过：$q_1=(2.6667\cdot5+1.6667\cdot4)/(2.6667^2+1.6667^2+1)=20/10.889=1.8367$。$q_2=(2.6667\cdot3+1\cdot1)/(7.1111+1+1)=9/9.1111=0.9878$。$q_3=(1.6667\cdot1+1\cdot2)/(2.7778+1+1)=3.6667/4.7778=0.7674$。目标降到 9.2250。</p>
+  <p class="step"><b>第 3 步（预测）</b>空格的预测就是对应的 $p$ 乘 $q$：$\hat x_{13}=p_1q_3=2.6667\times0.7674=2.0465$，$\hat x_{22}=1.6667\times0.9878=1.6463$，$\hat x_{31}=1\times1.8367=1.8367$。</p>
+  <p class="step"><b>第 4 步（收敛）</b>继续迭代，目标收敛到 8.4335，三个预测变为 1.6527、1.7388、2.0399。数据只有 6 个，$\lambda=1$ 相对来说是很强的收缩，所有预测都被拉向 0。真实系统里 $\lambda$ 要用验证集选。图 7 逐步复现这些数，Python [6] 给出同样的结果。</p>
+</div>
+
+<div class="viz" id="viz-alsex">
+  <p class="viz-title"><span class="viz-no">图 7</span>ALS 逐步：算例 3</p>
+  <p class="viz-desc">这张图把算例 3 一步一步放给你看。拖动滑块逐个执行半步，奇数步解用户、偶数步解代币。左图是目标函数 $J$，纵轴取对数。右图是当前的 $\hat X=\bm p\bm q\T$，格子里写着「观测 → 拟合」或「? → 预测」。</p>
+  <div class="controls" id="ctl-alsex"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-alsex-o" style="height:320px"></div>
+    <div class="sc-chart" id="ch-alsex-m" style="height:320px"></div>
+  </div>
+  <div id="ro-alsex"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖到第 1、2 步，与算例 3 的数字对照。</li>
+      <li>一直拖到第 30 步。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>目标在每个半步都下降（29.5 → 13.17 → 9.23 → …），因为每个半步都是一次精确求解。前几步降得最快，之后趋于 8.43。</li>
+      <li>空格的预测在前几步变化明显，之后稳定在 1.65、1.74、2.04 附近。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>$k$ 和 $\lambda$ 怎么选？</strong>Python [6] 用 $500\times200$ 的矩阵来试，真实秩 5，只观测 8%，噪声 0.5。$\lambda=0.1$ 时严重过拟合：$k=10$ 的训练 RMSE 降到 0.198，测试 RMSE 却高达 1.970；就算用对了 $k=5$，测试也有 1.412。换成 $\lambda=5$，$k=5$、10、20 的测试 RMSE 是 0.616、0.653、0.668，差别很小。所以只要 $\lambda$ 足够大，把 $k$ 设大一点并不危险。这和变分刻画说的是一回事：惩罚项就是核范数，真正控制模型复杂度的是 $\lambda$，$k$ 只是一个上限。</p>
+
+<div class="viz" id="viz-als">
+  <p class="viz-title"><span class="viz-no">图 8</span>ALS 的收敛与过拟合</p>
+  <p class="viz-desc">这张图让你自己试 $k$ 和 $\lambda$ 的搭配。150 名用户 × 80 个代币，真实秩 4，噪声 0.5，观测比例 $p$。左图横轴是 ALS 轮次，灰线是观测元素上对 $X$ 的训练 RMSE，橙线是未观测元素上对真实 $L$ 的测试 RMSE。右图是 15 轮后的测试 RMSE 随因子数 $k$ 怎样变，橙色为当前 $\lambda$，灰色固定为 $\lambda=0.01$。</p>
+  <div class="controls" id="ctl-als"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-als-i" style="height:330px"></div>
+    <div class="sc-chart" id="ch-als-k" style="height:330px"></div>
+  </div>
+  <div id="ro-als"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\log_{10}\lambda$ 拖到 −2，也就是 $\lambda=0.01$，再把 $k$ 从 4 调到 12。</li>
+      <li>把 $\log_{10}\lambda$ 拖回 0.3，也就是 $\lambda\approx2$，再把 $k$ 从 4 调到 16。</li>
+      <li>把观测比例 $p$ 调到 0.1，再调到 0.4。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认 $p=0.25$、$\lambda=0.01$ 时，$k=12$ 的训练 RMSE 只有约 0.16，默认种子下测试 RMSE 却是 1.69，重新采样时多在 1.9 上下；$k=4$ 时测试只有约 0.36。训练误差很小、测试误差很大，这是典型的过拟合。右图灰线在 $k=3$–4 附近最低，之后上翘到 2 左右。灰线晃动较大：重新采样 20 次，$k=4$ 处有 3 次跳到 1 以上，因为 $\lambda$ 这么小时，ALS 偶尔停在差的驻点。</li>
+      <li>$\lambda\approx2$ 时，右图橙线在 $k\gt4$ 后只缓慢上升：$k=4$ 约 0.33–0.38，$k=16$ 约 0.47–0.54。多余的因子基本被惩罚项压到 0，相当于「关掉」了。</li>
+      <li>$p=0.1$ 时每人平均只有 8 个观测，$\lambda=0.01$ 连 $k=4$ 也严重过拟合，测试 RMSE 多在 2.4–3.5。只有足够大的 $\lambda$ 能把测试 RMSE 压到 0.8–0.9。</li>
+      <li>$p=0.1$ 时还有一个反常现象：灰线在 $k\le4$ 时最高，多在 2–3.5；$k$ 再大反而一路下降，$k=16$ 时只有 1.2–1.3。原因大致是：因子越多，能几乎完美拟合的解就越多；$k$ 超过每人的观测数（约 8 个）之后，更是有无穷多个。极小的岭惩罚大致会从中挑长度最小的那个。长度小的解比较温和，误差反而低一些，这叫隐式正则化。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>隐式反馈：只有「交易过」，没有「不喜欢」。</strong>交易所的数据大多是行为，例如交易次数、持仓时长。没交易可能是不喜欢，也可能只是没看到。两种简单的处理都有毛病。把没交易的格子当缺失，模型见到的全是正面例子，不知道什么是不受欢迎。全当作 0，又说得太肯定。</p>
+<p>Hu、Koren 与 Volinsky（2008）的做法是把<em>所有</em>格子都放进损失，但给每个格子不同的置信度：</p>
+$$\min_{P,Q}\sum_{u,i}c_{ui}\big(b_{ui}-\bm p_u\T\bm q_i\big)^2+\lambda\Big(\sum_u\|\bm p_u\|^2+\sum_i\|\bm q_i\|^2\Big),\qquad b_{ui}=\mathbb 1\{n_{ui}\gt0\},\quad c_{ui}=1+\alpha n_{ui}.$$
+<p>$n_{ui}$ 是交易次数。$b_{ui}$ 是目标值，交易过为 1，没交易过为 0；它和本节开头的用户偏置 $b_u$ 无关。$c_{ui}$ 是置信度，也就是这个格子的误差要算几倍。取 $\alpha=5$：没交易过的格子权重是 1，是一个弱的「0」；交易过 1 次的权重是 6，3 次的是 16，交易越多，越确定是「1」。</p>
+<p>固定一边之后，仍然是岭回归，只是带了权重：$\bm p_u=(Q\T C^uQ+\lambda I)^{-1}Q\T C^u\bm b_u$。$C^u=\operatorname{diag}(c_{u\cdot})$ 是用户 $u$ 的各个权重排成的对角矩阵。$\bm b_u$ 是他对所有代币的目标值 $b_{ui}$ 排成的向量。麻烦在于现在每个用户都要对所有代币求和。解决办法是把权重拆成「1」和「多出来的部分」：$Q\T C^uQ=Q\T Q+Q\T(C^u-I)Q$。前一项 $Q\T Q$ 对所有用户都一样，只算一次。后一项里，$C^u-I$ 只在交易过的少数代币上不为 0，算起来很快。</p>
+<p>Python [6] 用 600 名用户 × 150 个代币来比较，9.3% 的格子有交易。每个用户藏起一个交易过的代币，看它会不会出现在推荐的前 10 名里。随机推荐的命中率是 0.073，按热度是 0.268，隐式 ALS 是 0.382。只用交易过的格子做显式 ALS，只有 0.225，比按热度还差。</p>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 为什么 ALS 的每个半步都能直接写出解的公式，而 $P$、$Q$ 一起优化不能？(b) $k=1$、$\lambda=0.5$，用户交易过的两个代币的 $q$ 为 $(1,2)$、偏好分为 $(4,6)$，$p_u$ 是多少？(c) 隐式反馈模型里，为什么不能直接把没交易过的格子当成缺失？</p>
+  <p><strong>答</strong>：(a) 固定一组因子后，预测对另一组是线性的，损失是二次函数，就是岭回归。一起优化时，$\bm p\T\bm q$ 是两个未知数相乘，损失不是凸的。(b) $p=(4\cdot1+6\cdot2)/(1+4+0.5)=16/5.5=2.909$，分母的 $5.5$ 是 $1^2+2^2$ 加上 $\lambda=0.5$。(c) 那样模型只见过正面例子，不知道哪些组合不受欢迎，也就排不出先后。Python [6] 中显式 ALS 命中率 0.225，低于按热度的 0.268。</p>
+</details>
+
+<h3>3.6 鲁棒 PCA：低秩 + 稀疏</h3>
+<p>前面几节处理的是空格。这一节的表是满的，但有些格子是错的，而且不知道是哪些。</p>
+<p>报价矩阵 $M$ 的每一行是一分钟，每一列是一个「代币 × 交易所」的组合。它可以拆成三份。低秩部分 $L$，是几条价格路径加上各家的固定价差。稀疏部分 $S$，是偶尔出现的错价和单家闪崩。剩下是微小的噪声。</p>
+<p>直接用 PCA 找低秩部分会出问题。PCA 让误差的平方和最小，而一个 200bp 坏点的平方是 1bp 噪声的四万倍。为了照顾这一个坏点，主成分会被拉过去。D09 说均值的崩溃点为 0，这里是同一件事的矩阵版本。</p>
+<p>E09 的办法是稳健 z：同一分钟、同一资产的几家报价放在一起比，离中位数太远的就是坏报价。这需要事先知道哪些列报的是同一资产。下面的方法叫<strong>主成分追踪</strong>，不需要知道。它要求把 $M$ 拆成两份，一份秩要低，一份不为 0 的格子要少。两个要求分别用核范数和 L1 来表达：</p>
+$$\min_{L,S}\ \|L\|_*+\lambda\|S\|_1\quad\text{s.t.}\quad L+S=M,\qquad \|S\|_1=\sum_{ij}|s_{ij}|.$$
+<p>$\lambda$ 调节两份之间的分配。$\lambda$ 越大，往 $S$ 里放东西越贵，算法越倾向于把异常解释成 $L$ 的一部分。下面的定理给出了一个不用调的默认值，并说明什么时候能把两份完全分开。</p>
+<div class="box thm" id="fx-8">
+  <div class="box-title">主成分追踪的精确恢复（Candès, Li, Ma &amp; Wright 2011）</div>
+  <p>设 $M=L_0+S_0$，$n\times n$。若 (i) $L_0$ 满足非相干条件（参数 $\mu$），且 $\operatorname{rank}(L_0)\le\rho_rn\,\mu^{-1}(\log n)^{-2}$；(ii) $S_0$ 的支撑集是从所有位置中<strong>均匀随机</strong>选取的，大小不超过 $\rho_sn^2$（数值可以任意大）；其中 $\rho_r,\rho_s$ 是足够小的正常数——则取 $\lambda=1/\sqrt n$ 时，PCP 以至少 $1-cn^{-10}$ 的概率恰好恢复 $(L_0,S_0)$。矩形矩阵取 $\lambda=1/\sqrt{\max(n_1,n_2)}$。</p>
+</div>
+<p>PCP 是主成分追踪的缩写。支撑集指 $S_0$ 中不为 0 的那些位置。把条件说白一点：低秩部分的秩要足够低，信息要摊得开；坏点可以占到格子总数的一个固定比例，但这个比例要足够小；坏点的数值再大也没关系，但位置必须是随机的。满足这些，就能以极高的概率把两部分分毫不差地拆开。</p>
+<p>为什么需要这两个条件？因为有些矩阵既低秩又稀疏，归到哪一边都说得通。例如 $e_1e_1\T$ 只有一个格子不是 0，秩是 1，也是稀疏的。又例如全市场同一分钟闪崩，只坏了一行，算是稀疏的，但这一行本身就是一个秩 1 的矩阵。遇到这种情况，没有唯一正确的拆法。</p>
+<p><strong>算法。</strong>用的是 ADMM，交替方向乘子法（alternating direction method of multipliers），也叫不精确增广拉格朗日法。思路是：先用一项惩罚代替约束 $L+S=M$，再轮流更新 $L$ 和 $S$，最后调整一个「价格」矩阵 $Y$，让约束越来越严。$Y$ 是约束的乘子，$\mu\gt0$ 是惩罚的力度，这里的 $\mu$ 和定理里的非相干参数无关。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L_\mu(L,S,Y) &= \|L\|_*+\lambda\|S\|_1+\langle Y,M-L-S\rangle+\tfrac\mu2\|M-L-S\|_F^2 && \text{增广拉格朗日函数} \\
+&= \|L\|_*+\lambda\|S\|_1+\tfrac\mu2\big\|M-L-S+Y/\mu\big\|_F^2-\tfrac1{2\mu}\|Y\|_F^2 && \text{后两项配方} \\
+L &\leftarrow \argmin_L\ \|L\|_*+\tfrac\mu2\|L-(M-S+Y/\mu)\|_F^2=\operatorname{SVT}_{1/\mu}(M-S+Y/\mu) && \text{固定 }S\text{：奇异值软阈值} \\
+S &\leftarrow \argmin_S\ \lambda\|S\|_1+\tfrac\mu2\|S-(M-L+Y/\mu)\|_F^2=S_{\lambda/\mu}(M-L+Y/\mu) && \text{固定 }L\text{：逐元素软阈值} \\
+Y &\leftarrow Y+\mu(M-L-S) && \text{哪里没对上，就在哪里加价}
+\end{aligned}
+$$
+</div>
+<p>第 1 行由三份组成：原来的目标、乘子项、违反约束的平方惩罚。更新 $L$ 时把整个式子除以 $\mu$，就变成 3.4 的问题，只是 $\lambda$ 换成了 $1/\mu$。更新 $S$ 时每个格子互不影响，各自做 B03 的软阈值，阈值是 $\lambda/\mu$。右边带下标的 $S_{\lambda/\mu}(\cdot)$ 是软阈值函数，左边的 $S$ 才是稀疏矩阵。$\mu$ 的初值常取 $n_1n_2/(4\|M\|_1)$，迭代中逐步放大，本章每步 ×1.05。放大过快，约束会过早满足，算法就停在一个不是最优的点上。G08 系统讲 ADMM。</p>
+
+<p><strong>效果如何？</strong>Python [7] 造了 200 分钟 × 40 条序列，也就是 5 个代币 × 8 家交易所，单位 bp。价格每分钟波动约 10bp，各家的固定价差约 3bp，噪声 0.5bp。坏点位置随机，幅度 20–200bp。依次放入 1%、5%、10%、20% 的坏点，比较几种方法。</p>
+<ul>
+  <li><strong>鲁棒 PCA</strong>（robust PCA，RPCA），把 $|\hat s_{ij}|\gt10$bp 的格子判为坏点。召回率一直不低于 0.997，也就是几乎没有漏掉；精确率约 0.92–1.00，也就是报出来的基本是真的。恢复的 $L$ 的相对误差依次是 0.002、0.015、0.030、0.036，一直很小。</li>
+  <li><strong>普通 PCA</strong>，取 6 个成分，残差超过 5 倍稳健标准差的判为坏点。坏点只有 1% 时召回率是 0.988，看起来不错，但精确率只有 0.167，也就是报出来的六个里约有五个是误报。坏点再多，召回率就一路掉到 0.792、0.508、0.126。主成分被坏点拉过去之后，坏点「藏」进了主成分，残差反而不大。</li>
+  <li><strong>逐列稳健 z</strong>，每条序列只和自己的历史比。召回率不到 0.15，因为价格走势本身的起伏远大于坏点。</li>
+  <li><strong>截面稳健 z</strong>，就是 E09 的办法，已知哪 8 列是同一代币，在同一分钟内比较。召回率是 1.000、0.997、0.974、0.811，精确率 0.90–1.00。它与鲁棒 PCA 相当，只在 20% 坏点时落后。</li>
+</ul>
+<p>所以如果知道分组，简单的截面稳健 z 已经很好。<strong>RPCA 的优势在于不需要知道分组</strong>。</p>
+<p>为什么恢复得不是分毫不差？去掉噪声，只留 3% 坏点，$L$ 的相对误差是 $5.0\times10^{-3}$，很小，但不是机器精度意义上的 0。问题不在算法：验证块里有一个 $120\times40$、秩 2 的随机因子矩阵，同样 3% 坏点，误差小到 $10^{-7}$ 量级。原因在报价矩阵本身。5 条价格路径加 1 份固定价差，秩最多是 6，相对 40 列不算小。各列又是随机游走加常数，离定理要求的「秩远小于维数、非相干」还有距离。</p>
+<p><strong>两种它抓不到的异常</strong>，同样来自 Python [7]：</p>
+<ol>
+  <li>第 4 列从第 100 分钟起整体抬高 60bp，例如某交易所暂停提币之后的持续溢价。$\hat S$ 只拿走平均 6.4bp，$\hat L$ 吸收了 51.8bp。原因是「从某一刻起整列抬高」是一个阶梯乘以一列，秩只有 1，主成分追踪认为它是正常结构。这类问题要用专门的检测器，例如 D10 的变点检测。</li>
+  <li>第 120 分钟所有序列同时跌 150bp，全市场闪崩。$\hat L$ 吸收了 −141.7bp，几乎是全部。从业务上看，这样处理其实是对的：全市场一起跌，不是某一家报错了价。</li>
+</ol>
+
+<div class="viz" id="viz-rpca">
+  <p class="viz-title"><span class="viz-no">图 9</span>鲁棒 PCA 分解报价矩阵</p>
+  <p class="viz-desc">这张图让你比较普通 PCA 和鲁棒 PCA 怎样对待坏点。数据是 120 分钟 × 24 条序列（3 个代币 × 8 家交易所，单位 bp）。左图画选中的一条序列：灰线是观测值，黑虚线是真实低秩部分，橙线是 RPCA 的 $\hat L$，蓝线是 3 成分 PCA 的 $\hat L$，红叉为真实坏点。右图是坏点检测的精确率、召回率，以及 $\|\hat L-L\|_F/\|L\|_F$。四种方法的判定规则：RPCA 看 $|\hat s|\gt10$bp；PCA 看残差是否超过 5 倍稳健标准差；逐列稳健 z 在时间方向上看 $|z|\gt5$；截面稳健 z 在同一分钟、同一代币的 8 家之间看 $|z|\gt5$，需要知道分组。</p>
+  <div class="controls" id="ctl-rpca"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rp-t" style="height:340px"></div>
+    <div class="sc-chart" id="ch-rp-b" style="height:340px"></div>
+  </div>
+  <div id="ro-rpca"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「随机坏点」下把坏点比例 $\rho$ 从 0.02 调到 0.2，看左图的橙线和蓝线。</li>
+      <li>切换到「持续溢价（第 4 列）」，把「查看第几条序列」调到 4。</li>
+      <li>切换到「全市场闪崩（第 80 分钟）」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>随机坏点下，RPCA 的橙线贴着黑虚线，坏点比例 0.02–0.2 时召回率都在 0.99 以上。PCA 的蓝线被坏点拉出锯齿，召回率随坏点比例从约 0.96 降到 0.2–0.3。</li>
+      <li>持续溢价从第 60 分钟开始，+60bp。第 4 条序列的抬升大部分被 RPCA 的 $\hat L$ 跟了过去：重新采样中 $\hat L$ 吸收 33–60bp，$\hat S$ 只拿走 1–25bp。整列偏移是低秩的，不会被当作坏点。</li>
+      <li>全市场闪崩那一分钟，150bp 的下跌大部分留在 $\hat L$ 里，重新采样中约 107–150bp。整行一起动，和低秩结构难以区分。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) RPCA 的两步分别是什么算子？阈值各是多少？(b) $300\times50$ 的矩阵，默认 $\lambda$ 是多少？(c) 为什么「某交易所某一列从某时刻起整体偏移」不会被当作坏点？</p>
+  <p><strong>答</strong>：(a) $L$ 步是奇异值软阈值，阈值 $1/\mu$；$S$ 步是逐元素软阈值，阈值 $\lambda/\mu$。(b) 取较大的维数，$1/\sqrt{300}=0.0577$。(c) 这个偏移可以写成外积 $\bm 1_{t\ge t_0}\bm e_j\T$，也就是一个「$t_0$ 之后为 1」的列向量乘以「只有第 $j$ 列为 1」的行向量，秩是 1，放进低秩部分的代价很低。它的位置也不随机，违反定理条件。</p>
+</details>
+
+<h3>3.7 压缩感知：从少量测量恢复稀疏向量</h3>
+<p>前面恢复的是矩阵，这一节恢复向量。未知向量 $\bm x\in\R^n$ 只有 $s$ 个分量不是 0，叫 $s$-稀疏，但不知道是哪几个。我们做 $m\lt n$ 次线性测量，每次得到 $\bm x$ 的一个加权和，合起来写成 $\bm y=A\bm x$，$A$ 的每一行是一次测量的权重。方程比未知数少，解有无穷多个；但稀疏的解可能只有一个。</p>
+<p>和 3.3 一样，直接找非零个数最少的解，$\min\|\bm x\|_0$ s.t. $A\bm x=\bm y$，要在各种位置组合里挑，规模一大就算不动。换成绝对值之和：</p>
+$$\textbf{基追踪：}\quad\min_{\bm x}\ \|\bm x\|_1\quad\text{s.t.}\quad A\bm x=\bm y,$$
+<p>绝对值之和不是线性的，但可以把每个分量拆成正的部分减负的部分，$\bm x=\bm x^+-\bm x^-$，两部分都不小于 0。这样目标和约束都是线性的，基追踪就成了线性规划，有成熟的求解器。</p>
+<p>测量有噪声时，$\bm y=A\bm x+\bm e$，不能再要求方程严格成立，只要求误差不太大：$\min\|\bm x\|_1$ s.t. $\|A\bm x-\bm y\|_2\le\epsilon$。把约束改写成惩罚项，得到 $\min\frac12\|\bm y-A\bm x\|^2+\alpha\|\bm x\|_1$，正是 B03 的 Lasso。</p>
+
+<p><strong>什么时候 L1 能找回真值？</strong>两个向量的测量结果相同，它们的差 $\bm h$ 就满足 $A\bm h=\bm 0$，属于 $A$ 的零空间 $\ker A$。所以关键是零空间里的向量长什么样。如果某个 $\bm h$ 集中在少数几个坐标上，就会出问题。例如只测一次 $2x_1+x_2$，真值是 $(0,2)$。$\bm h=(1,-2)$ 的测量结果是 0，而且大部分集中在第 2 个坐标上。把它加到真值上，得到 $(1,0)$：测量结果没变，绝对值之和却从 2 降到 1，L1 就会选错。原因是 $\bm h$ 在真值非零的位置上抵消掉 2，在别处只添了 1。算例 4 会把这个例子完整算一遍。下面的条件排除了这种 $\bm h$。</p>
+<div class="box thm" id="fx-9">
+  <div class="box-title">零空间性质（NSP）⇔ 基追踪恢复所有 $s$-稀疏向量</div>
+  <p>$A$ 满足 $s$ 阶零空间性质，若对所有 $\bm h\in\ker A\setminus\{\bm 0\}$ 与所有 $|S|\le s$ 的下标集，$\|\bm h_S\|_1\lt\|\bm h_{S^c}\|_1$。则：基追踪对<em>每一个</em> $s$-稀疏的 $\bm x$ 都恰好返回 $\bm x$，当且仅当 $A$ 满足 $s$ 阶 NSP。</p>
+</div>
+<p>$\bm h_S$ 是只保留 $S$ 里那些坐标、其余写成 0 的向量，$S^c$ 是 $S$ 之外的坐标。条件说：不管挑哪 $s$ 个坐标，$\bm h$ 在这些坐标上的绝对值之和，都比在其余坐标上的小。</p>
+<p>先证「满足 NSP 就能恢复」。设 $\bm x$ 的支撑集为 $S$，基追踪的解为 $\hat{\bm x}=\bm x+\bm h$。思路是：假设解错了，$\bm h\ne\bm 0$，然后推出和 NSP 矛盾。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&A\hat{\bm x}=A\bm x\ \Rightarrow\ \bm h\in\ker A && \text{两者都满足约束，相减得 }A\bm h=\bm 0 \\
+&\|\bm x+\bm h\|_1\le\|\bm x\|_1 && \hat{\bm x}\text{ 是 L1 最小的，不会比真值 }\bm x\text{ 大} \\
+&\|\bm x_S+\bm h_S\|_1+\|\bm h_{S^c}\|_1\le\|\bm x_S\|_1 && \bm x\text{ 在 }S\text{ 之外全是 0，把两部分分开写} \\
+&\|\bm x_S\|_1-\|\bm h_S\|_1+\|\bm h_{S^c}\|_1\le\|\bm x_S\|_1 && \text{三角不等式 }\|\bm a+\bm b\|_1\ge\|\bm a\|_1-\|\bm b\|_1 \\
+&\|\bm h_{S^c}\|_1\le\|\bm h_S\|_1 && \text{两边消去 }\|\bm x_S\|_1 \\
+&\Rightarrow\ \bm h=\bm 0 && \text{若 }\bm h\ne\bm 0\text{，就与 NSP 的严格不等式矛盾}
+\end{aligned}
+$$
+</div>
+<p>反过来，如果 NSP 不成立，就有某个 $\bm h$ 和 $S$ 使 $\|\bm h_S\|_1\ge\|\bm h_{S^c}\|_1$。取真值为 $\bm h_S$，它是 $s$-稀疏的。由 $A\bm h=\bm 0$，$-\bm h_{S^c}$ 有同样的测量结果，而它的 L1 不比真值大。所以基追踪不能保证返回真值。</p>
+<p>NSP 说清了道理，却很难检查，因为要看零空间里的每一个向量。更常用的是一个更强的条件，对随机矩阵容易证明：</p>
+<div class="box thm" id="fx-10">
+  <div class="box-title">受限等距性质与恢复保证（Candès &amp; Tao 2005；Candès 2008；Baraniuk 等 2008）</div>
+  <p>$A$ 的 $s$ 阶 RIP 常数 $\delta_s$ 是满足 $(1-\delta)\|\bm z\|^2\le\|A\bm z\|^2\le(1+\delta)\|\bm z\|^2$（对所有 $s$-稀疏 $\bm z$）的最小 $\delta$。若 $\delta_{2s}\lt\sqrt2-1$，则基追踪恢复所有 $s$-稀疏向量（Candès 2008）；对一般的 $\bm x$ 与有噪声的测量，误差满足 $\|\hat{\bm x}-\bm x\|_2\le C_0\|\bm x-\bm x_s\|_1/\sqrt s+C_1\epsilon$（$\bm x_s$ 是 $\bm x$ 的最佳 $s$ 项近似）。若 $A$ 的元素独立同分布 $\N(0,1/m)$，则当 $m\ge C\delta^{-2}s\log(n/s)$ 时，$\delta_s\le\delta$ 以至少 $1-2e^{-cm}$ 的概率成立（Candès &amp; Tao 2005；Baraniuk 等 2008 的简洁证明）。</p>
+</div>
+<p>这个框里有三件事，分开说。</p>
+<ul>
+  <li><strong>条件是什么。</strong>RIP 是受限等距性质的缩写。$\delta_s$ 小，表示任何 $s$-稀疏向量经过 $A$ 之后，长度几乎不变。为什么看 $2s$？两个不同的 $s$-稀疏向量相减，最多有 $2s$ 个分量不是 0。如果这个差的长度不会被 $A$ 压到 0，两个向量的测量结果就不会相同，也就不会混淆。</li>
+  <li><strong>不完美时误差多大。</strong>误差由两份组成。一份是 $\bm x$ 离稀疏有多远：$\bm x_s$ 只保留 $\bm x$ 绝对值最大的 $s$ 个分量，其余的绝对值之和进入误差。另一份和测量噪声 $\epsilon$ 成正比。</li>
+  <li><strong>要测多少次。</strong>随机高斯矩阵只要 $s\log(n/s)$ 量级的测量。要定出 $s$ 个数，本来就要 $s$ 次左右的测量；多出来的对数因子，是「不知道是哪几个」的代价。这和补全的 $rn\log n$ 很像：自由度乘一个对数。</li>
+</ul>
+<p>不过 RIP 是<strong>充分而非必要</strong>的，在实际大小的问题上很保守。Python [8] 取 $m=50$、$n=100$ 的高斯矩阵，随机抽 2000 组、每组 8 列，算出 $\delta_8$ 至少是 1.414，远超 $\sqrt2-1\approx0.414$。要保证恢复 8-稀疏向量，定理看的是 $\delta_{16}$，那只会更大，所以定理什么也保证不了。但用这种大小的高斯矩阵去试，随机的 8-稀疏向量都能恢复。所以实际能力要看后面的相变图，而不是 RIP 常数。</p>
+
+<div class="box example">
+  <div class="box-title">算例 4：一个测量、两个未知数</div>
+  <p>测量 $2x_1+x_2=2$，也就是 $\bm a=(2,1)$，$y=2$。满足它的点是一条直线。L2 和 L1 会各选哪一个点？</p>
+  <p class="step"><b>第 1 步（L2 最小）</b>离原点最近的点，就是从原点向直线作垂线的垂足：$\hat{\bm x}_{L2}=\bm a\,y/\|\bm a\|^2=(2,1)\cdot2/5=(0.8,0.4)$。两个分量都非零，不稀疏，$\|\hat{\bm x}_{L2}\|_1=1.2$。</p>
+  <p class="step"><b>第 2 步（L1 最小）</b>把 $|x_1|+|x_2|$ 当成花费。$x_1$ 每花 1 单位，左边增加 2；$x_2$ 每花 1 单位，左边只增加 1。要凑到 2，全用 $x_1$ 最省：$(1,0)$ 处花费为 1，$(0,2)$ 处花费为 2。所以 $\hat{\bm x}_{L1}=(1,0)$，正好是稀疏的。从图上看：把菱形 $|x_1|+|x_2|\le t$ 从 0 开始吹大，第一次碰到直线的是它的一个顶点，而顶点都在坐标轴上。</p>
+  <p class="step"><b>第 3 步（何时恢复）</b>若真值是 $(1,0)$，L1 恢复成功。若真值是 $(0,2)$，它同样满足方程，也是 1-稀疏，但 L1 仍然给出 $(1,0)$，失败。用 NSP 检查：$\ker A$ 由 $\bm h=(1,-2)$ 张成，因为 $2\times1-2=0$。$S=\{1\}$ 时 $\|\bm h_S\|_1=1\lt\|\bm h_{S^c}\|_1=2$，满足。$S=\{2\}$ 时 $2\gt1$，不满足。所以只有一个测量时，能恢复的只是非零分量落在系数绝对值最大那个坐标上的 1-稀疏向量。图 10 复现这些数，Python [8] 用线性规划得到同样的解。</p>
+</div>
+
+<div class="viz" id="viz-cs2">
+  <p class="viz-title"><span class="viz-no">图 10</span>L1 为什么给出稀疏解：菱形碰直线</p>
+  <p class="viz-desc">这张图让你看到，L1 的解为什么总落在坐标轴上。黑线是一条测量直线 $a_1x_1+a_2x_2=y$，$y$ 由真值算出。橙色菱形是恰好碰到直线的 L1 球，蓝色虚线圆是恰好碰到直线的 L2 球。黑星为真值，橙点为 L1 解，蓝点为 L2 解。</p>
+  <div class="controls" id="ctl-cs2"></div>
+  <div class="sc-chart" id="ch-cs2" style="height:380px;max-width:620px;margin:0 auto"></div>
+  <div id="ro-cs2"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $\bm a=(2,1)$、真值在 $x_1$ 轴：对照算例 4。</li>
+      <li>把真值切换到 $x_2$ 轴，看橙点和黑星还在不在一起。</li>
+      <li>真值在 $x_2$ 轴时，把 $a_2$ 调到大于 $a_1$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>橙点总在坐标轴上，因为菱形最先碰到直线的是顶点。蓝点在两个系数都不为 0 时不会落在坐标轴上，因为圆没有角。</li>
+      <li>真值切换到 $x_2$ 轴后，橙点仍在 $x_1$ 轴上，恢复失败。把 $a_2$ 调到大于 $a_1$，橙点才跳到 $x_2$ 轴，与黑星重合。L1 总是选 $|a_i|$ 较大的那个坐标。</li>
+      <li>$|a_1|=|a_2|$ 时菱形的一条边与直线重合，边上每个点的花费都一样，解不唯一。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>相变：实际要测多少次。</strong>记 $\delta=m/n$，是测量数占维数的比例；$\rho=s/m$，是非零个数占测量数的比例。注意这里的 $\delta$ 和 RIP 常数不是一回事。Donoho 与 Tanner 表明，用高斯矩阵时，成功率在 $(\delta,\rho)$ 平面上沿一条曲线从 1 骤降到 0，而且很多别的随机矩阵也遵循同一条曲线。</p>
+<p>Python [8] 取 $n=80$，每种设置试 6 次。测量数是维数的一半，也就是 $\delta=0.5$ 时，$\rho=0.3$ 全部成功，$\rho=0.4$ 成功 83%，$\rho=0.5$ 全部失败，分界线就在 0.4 附近。换成个数：做 40 次测量，16 个非零分量正好落在分界线上。每种设置只试 6 次，83% 有运气成分；另外重复 200 次，成败大约各半。想要稳妥，非零分量要控制在 12 个左右，这时成功率约九成。测得越多，能容忍的非零个数比例也越高：$\delta=0.9$ 时，$\rho=0.6$ 仍全部成功。</p>
+<p><strong>列与列高度相关时。</strong>上面的理论针对随机设计，而回归里的特征常常高度相关，例如同一指标在 5 家交易所的版本。B03 3.6 说过，Lasso 会在相关的特征里「二选一」。Python [8] 造了这样的 $A$：20 组，每组 5 列几乎一样，组内相关约 0.92，$n=100$、$m=50$、$s=6$。</p>
+<ul>
+  <li>没有噪声时，基追踪依然 100% 成功，因为精确的方程能把微小的差别分辨出来。</li>
+  <li>加入 $\sigma=0.05$ 的噪声后，看 Lasso 最大的 6 个系数是不是正好落在 6 个真位置上。独立设计下每次都是，比例 1.00；相关设计下只有 0.60。相对误差也从 0.135 升到 0.384。</li>
+</ul>
+<p>所以<strong>相关设计伤害的是稳定性</strong>：噪声一来，同组的几列谁更像真值就说不准了，Lasso 选中哪一列带有运气成分。选完变量之后还能不能做检验，是 F03 讨论的问题。</p>
+
+<div class="viz" id="viz-cs">
+  <p class="viz-title"><span class="viz-no">图 11</span>压缩感知的相变与单次恢复</p>
+  <p class="viz-desc">这张图把「测多少次才够」画成一张地图，再让你在图上任选一点试一次。$n=40$。左图横轴是 $\delta=m/n$，纵轴是 $\rho=s/m$，颜色是独立高斯 $A$、无噪声基追踪的成功率，每格 2 次，成功 = 相对误差 $\lt10^{-3}$。白圈为当前的 $(m/n,s/m)$。右图是当前设置下的一次恢复：灰色竖线为真值，橙点为估计。$\sigma=0$ 时用基追踪，$\sigma\gt0$ 时用 Lasso，惩罚取 $\alpha=\sigma\sqrt{2\log n}$。「成组近重复列」为 8 组，每组 5 份副本，组内相关约 0.92；它只影响右图。</p>
+  <div class="controls" id="ctl-cs"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cs-h" style="height:340px"></div>
+    <div class="sc-chart" id="ch-cs-x" style="height:340px"></div>
+  </div>
+  <div id="ro-cs"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>测量数 $m=20$，把稀疏度 $s$ 从 3 逐步加到 12，看白圈何时越过边界、右图何时失败。</li>
+      <li>$s=5$、$m=25$，把噪声 $\sigma$ 调到 0.05，在两种设计之间切换，并重新采样几次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图的成功区在右下方：$\delta$ 大表示测得多，$\rho$ 小表示非零分量少，两样都让恢复变容易。边界很窄。</li>
+      <li>$s$ 增大时，白圈向上移动。$s$ 在 7–8，也就是 $\rho$ 接近 0.4 时穿过边界，默认种子下从 $s=7$ 开始失败。进入失败区后，右图的橙点大量偏离灰线，很多本该是 0 的位置冒出了非零的估计。靠近边界时有运气成分，重新采样可能成也可能败。</li>
+      <li>无噪声时两种设计都能恢复。有噪声时，独立设计下估计贴近真值；成组设计下，系数常常落到同组的另一份副本上，位置选错，误差变大。因为几份副本几乎一样，噪声足以让错的那份看起来更合适。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 基追踪为什么是线性规划？(b) $n=1000$、$s=10$，按 $m\approx Cs\log(n/s)$ 取 $C=2$，大约需要多少次测量？(c) 为什么 RIP 常数很大的矩阵仍可能恢复成功？</p>
+  <p><strong>答</strong>：(a) 令 $\bm x=\bm x^+-\bm x^-$，$\bm x^\pm\ge0$，则 $\|\bm x\|_1=\bm 1\T(\bm x^++\bm x^-)$ 是线性目标。这个等号要求每个坐标的正负两部分至少有一个是 0，而最优解自然满足，否则两边同时减小会更省。约束 $A(\bm x^+-\bm x^-)=\bm y$ 也是线性的。(b) $2\times10\times\log100=92$，远少于 1000。(c) RIP 要照顾<em>所有</em>稀疏向量，按最坏的情况给保证，是充分条件，不是必要条件。相变图衡量的是随机支撑集上的典型表现。</p>
+</details>
+
+<h3>3.8 组合：低秩补全遇上缺失非随机</h3>
+<p>3.4 的定理要求观测到的格子是<strong>均匀随机</strong>抽出来的。推荐数据几乎从来不是这样：人会自己挑代币，也会自己决定要不要评价。这一节把三章的工具放在一起，看看会错多少、能不能修。用到的是本章的低秩补全（ALS）、C09 的缺失机制，以及 C02、C09 的逆概率加权。</p>
+<p>把一次评分拆成两部分：$x_{ui}=L_{ui}+E_{ui}$。$L$ 是稳定的潜在偏好，是我们想知道的；$E$ 是这一次的运气。哪些格子被看到，常见的有两种不随机的方式：</p>
+<ul>
+  <li><strong>依赖个体噪声 $E$</strong>：「赚了才来评」。看到的分数偏高，高出来的部分是这次的运气，不是偏好。</li>
+  <li><strong>依赖潜在偏好 $L$</strong>：「看好才去买」。看到的都集中在 $L$ 大的格子，而 $L$ 小的格子模型几乎没见过，只能硬猜。</li>
+</ul>
+<p>两种都属于 MNAR，非随机缺失，因为 $E$ 和 $L$ 都没有直接被看到。</p>
+<p>Python [9] 模拟了这两种情形。矩阵 $200\times80$，秩 3，噪声 $\sigma=0.6$。每个格子被看到的概率由一个逻辑函数决定：$\operatorname{logit}\P(R_{ui}=1)=a+\gamma z_{ui}$。$z$ 取 $E_{ui}/\sigma$ 或 $L_{ui}$。$\gamma$ 是选择的强度，0 表示完全随机，越大越挑。$a$ 用来调整总量，让平均观测率保持在 20%。补全用推荐系统的标准做法：先减全局均值，再做秩 3 的 ALS。</p>
+<p>修正方法是<strong>逆倾向加权</strong>（inverse propensity weighting，IPW），也就是第 1 节回顾的逆概率加权。$\pi_{ui}$ 是格子被看到的概率，叫倾向。越不容易被看到的格子，一旦看到，就给越大的权重，让它代表那些没被看到的同类。用一个小例子看它为什么管用：20 个格子，10 个是 1 分，被看到的概率 0.5；10 个是 0 分，概率 0.1。平均会看到 5 个 1 分和 1 个 0 分，直接平均是 $5/6\approx0.83$，而真实平均是 0.5。加权之后，每个 1 分算 2 个，每个 0 分算 10 个，平均是 $(5\times2\times1+1\times10\times0)/(5\times2+1\times10)=0.5$，正好。</p>
+<p>用在补全上，就是每个观测格的损失乘以 $w_{ui}=1/\max(\pi_{ui},0.05)$，再归一化到均值 1；全局均值也用加权的 Hájek 形式。0.05 是截断的下限，防止个别权重太大。</p>
+<p>为什么这样加权是对的？先不管截断。固定一组预测值，$\ell_{ui}$ 是它在格子 $(u,i)$ 上的误差平方。所有 $x_{ui}$ 也看成给定的，只有「哪些格子被看到」，也就是 $R$，是随机的；式子里的 $\mid\cdot$ 就表示「给定所有 $x_{ui}$」。对加权后的损失取平均：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\Big[\sum_{u,i}\frac{R_{ui}}{\pi_{ui}}\ell_{ui}\Big] &= \sum_{u,i}\frac{\E[R_{ui}\mid\cdot]}{\pi_{ui}}\ell_{ui}=\sum_{u,i}\ell_{ui} && \E[R_{ui}\mid\cdot]=\pi_{ui}\text{，与分母约掉} \\
+&\text{加权的观测损失是「完整矩阵损失」的无偏估计} && \text{前提：}\pi_{ui}\gt0\text{ 且已知（或被正确估计）}
+\end{aligned}
+$$
+</div>
+<p>也就是说，对事先定好的任何一组预测值，虽然只看到一部分格子，加权后的损失平均下来，和看到整张表时的损失一样。</p>
+<p>结果如下，每行是 6 次重复的平均。偏差指未观测格上「预测的平均」减去「真实的平均」，正数表示整体猜高了。「朴素」指不加权。这里的倾向用的是真实值，实际中拿不到，所以 IPW 那一列是理想情况。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>选择依据</th><th>$\gamma$</th><th>观测均值（真值约 0）</th><th>朴素：偏差 / RMSE</th><th>真实倾向 IPW：偏差 / RMSE</th></tr></thead>
+<tbody>
+<tr><td>—（MCAR）</td><td>0</td><td>+0.003</td><td>+0.003 / 0.385</td><td>+0.003 / 0.385</td></tr>
+<tr><td>个体噪声 $E$</td><td>0.5</td><td>+0.235</td><td>+0.235 / 0.445</td><td>+0.007 / 0.400</td></tr>
+<tr><td>个体噪声 $E$</td><td>1</td><td>+0.413</td><td>+0.414 / 0.548</td><td>+0.036 / 0.434</td></tr>
+<tr><td>个体噪声 $E$</td><td>2</td><td>+0.621</td><td>+0.621 / 0.699</td><td>+0.193 / 0.452</td></tr>
+<tr><td>潜在偏好 $L$</td><td>0.5</td><td>+0.406</td><td>+0.395 / 0.621</td><td>+0.026 / 0.392</td></tr>
+<tr><td>潜在偏好 $L$</td><td>1</td><td>+0.718</td><td>+0.520 / 0.858</td><td>+0.130 / 0.445</td></tr>
+<tr><td>潜在偏好 $L$</td><td>2</td><td>+1.058</td><td>+0.943 / 1.333</td><td>+0.494 / 0.899</td></tr>
+</tbody></table></div>
+<p>表里有三个结论。</p>
+<ol>
+  <li><strong>依赖个体噪声时，偏差原封不动地传给所有空格。</strong>看第 3、4 列：观测均值高了多少，朴素补全就高了多少。「赚了才来评」让看到的每个格子都偏高，而且偏高的程度和位置无关。模型分不出这是运气还是偏好，低秩结构帮不上忙。</li>
+  <li><strong>依赖潜在偏好时更糟。</strong>$\gamma=1$ 时 RMSE 是 0.858，比完全随机时的 0.385 翻了一倍多。空格大多是用户不看好的，而模型只见过看好的，只能外推。</li>
+  <li><strong>用真实倾向加权，偏差大幅下降，但 $\gamma=2$ 时还剩一些。</strong>剩下的从哪来？把截断去掉，看偏差还剩多少。依赖 $E$ 时，偏差从 0.193 降到 0.024，几乎没了，说明剩下的主要是截断造成的；RMSE 只从 0.452 升到 0.473，所以这里截断换来的好处不大。依赖 $L$ 时，偏差只从 0.494 降到 0.286，还剩一大半。这一部分来自外推，以及 $\lambda$ 带来的收缩：不看好的格子样本太少，加权也补不回来。</li>
+</ol>
+<p><strong>把补全和非随机缺失放在一起时，有三个新的陷阱。</strong></p>
+<ol>
+  <li><strong>补全「看起来」处理了缺失。</strong>它的理论只在 MCAR 下成立。更麻烦的是，依赖 $E$ 的选择，仅凭观测到的数据无法排除，这就是 C09 说的 MAR 与 MNAR 不可区分。依赖 $L$ 的选择好一些：谁碰过哪些代币的 0/1 表 $R$，会留下和 $L$ 有关的低秩痕迹，可以部分检测出来。</li>
+  <li><strong>倾向从哪里来？</strong>选择只依赖看得到的特征时，可以像 C02 那样用倾向得分模型估计。依赖 $L$ 时，可以对 0/1 表 $R$ 拟合一个低秩模型来估计，这是 Ma &amp; Chen（2019）的思路，但对模型设定敏感。依赖 $E$ 时，倾向无法从数据里识别。</li>
+  <li><strong>验证集同样有偏。</strong>从观测格里留出的验证集，继承了同样的选择偏差，离线指标会偏乐观（Marlin &amp; Zemel 2009；Schnabel 等 2016）。可靠的办法是专门留一小部分流量，<strong>随机曝光</strong>代币给用户，不管模型怎么想。这批数据是 MCAR 的，可以用来估计偏差，也可以用来做无偏的评估。C03 讲怎样做随机分组。C11 的老虎机也会主动探索，但下一个给谁，取决于前面的结果，收集到的数据不是 MCAR；要拿来评估，得保留一份固定比例的随机流量，或者用 IPW 修正。</li>
+</ol>
+
+<div class="viz" id="viz-mnar">
+  <p class="viz-title"><span class="viz-no">图 12</span>缺失非随机下的补全偏差与逆倾向加权</p>
+  <p class="viz-desc">这张图让你看到，选择越强，补全错得越远，以及加权能救回多少。150 名用户 × 60 个代币，秩 3，噪声 0.6，平均观测 20%，$\operatorname{logit}\P(\text{观测})=a+\gamma z$。补全为「全局均值 + ALS（$k=3$，$\lambda=2$）」，IPW 使用真实倾向，截断在 0.05。左图取 300 个未观测格，横轴是真实 $L$，纵轴是预测值，橙点 = 朴素，绿点 = IPW，落在对角虚线上就是猜对了。右图是未观测格上的平均偏差随 $\gamma$ 的变化，灰线是观测均值的偏差。</p>
+  <div class="controls" id="ctl-mnar"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mn-s" style="height:340px"></div>
+    <div class="sc-chart" id="ch-mn-b" style="height:340px"></div>
+  </div>
+  <div id="ro-mnar"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选择依据为「个体噪声 $E$」，把 $\gamma$ 从 0 调到 2，看左图橙点的整体位置。</li>
+      <li>切换到「潜在偏好 $L$」，重复一遍，并多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\gamma=0$ 时，右图三条曲线都在 0 附近：完全随机的缺失不会带来偏差。</li>
+      <li>依赖 $E$ 时，朴素补全的偏差与观测均值的偏差几乎重合，$\gamma=2$ 时约 0.6，左图橙点整体在对角线上方。IPW 在 $\gamma\le1$ 时偏差大多在 ±0.06 内，6 次中有 1 次到 0.11；$\gamma=2$–2.5 升到 0.13–0.37，主要是截断的代价。</li>
+      <li>依赖 $L$ 时，朴素补全错得更多，$\gamma=2.5$ 时偏差为 0.91–1.42，RMSE 也更高。IPW 明显减小偏差，但 $\gamma=2.5$ 仍残留 0.53–0.85，因为不看好的格子几乎没有样本，加权也变不出数据来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 为什么依赖个体噪声的选择会让补全偏差 ≈ 观测均值的偏差？(b) IPW 为什么要截断倾向？截断带来什么？(c) 怎样设计数据收集，才能无偏地评估推荐模型？</p>
+  <p><strong>答</strong>：(a) 被观测格的噪声 $E$ 系统性偏正，偏多少和位置无关。全局均值把它当作「整体偏好更高」，填进所有空格。(b) 倾向很小时权重 $1/\pi$ 极大，可能让少数格子主导估计。截断限制了权重，代价是留下一些偏差。本章的模拟中，不截断的 RMSE 只略升，甚至在依赖 $L$ 时更低，所以是否截断要看权重的分布。(c) 留出一小部分随机曝光的数据，用来评估与校准。</p>
+</details>
+
+<details class="verify" id="verify-g07">
+  <summary>验证：算例 1 的 SVD、Eckart–Young、噪声边与尖峰模型、2×2 核范数公式与算例 2、SVT 的最优性、soft-impute 单调性、变分刻画、算例 3、RPCA、基追踪与算例 4、NSP、隐式 ALS 恒等式、IPW、凸包络</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛行使用固定种子）；Python 参考值来自 <code>code/G07_low_rank.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-11">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>低秩近似</strong>：截断 SVD 是 Frobenius 与谱范数下的最佳秩 $k$ 近似，误差分别为 $\sqrt{\sum_{i\gt k}d_i^2}$ 与 $d_{k+1}$（Eckart–Young）。</li>
+    <li><strong>有噪声时留几个成分</strong>：只有超出噪声边 $\sigma(\sqrt{n_1}+\sqrt{n_2})$ 的成分可靠。真实大小低于 $\sigma(n_1n_2)^{1/4}$ 的信号检测不到，最优截断秩可以小于真实秩。</li>
+    <li><strong>补全要多少观测</strong>：秩 $r$ 的 $n_1\times n_2$ 矩阵有 $r(n_1+n_2-r)$ 个自由度。均匀采样下，补全需要约 $rn\log n$ 个观测，核范数最小化在 $rn\log^2n$ 量级可证明成功。</li>
+    <li><strong>补全的算法</strong>：在奇异值都不超过 1 的范围内，核范数是秩的凸包络；它的近端算子是奇异值软阈值；soft-impute 是步长 1 的近端梯度。</li>
+    <li><strong>补全的前提</strong>：信息摊得开（非相干），观测的格子均匀随机。</li>
+    <li><strong>ALS 与核范数的联系</strong>：$\|Z\|_*=\min_{PQ\T=Z}\frac12(\|P\|_F^2+\|Q\|_F^2)$。因子数 $k$ 足够大时，带岭惩罚的矩阵分解与核范数补全有相同的全局最优；ALS 每半步是岭回归。</li>
+    <li><strong>鲁棒 PCA</strong>（$\|L\|_*+\lambda\|S\|_1$，$\lambda=1/\sqrt{\max(n_1,n_2)}$）：低秩部分的秩足够低且非相干、稀疏部分位置随机时，两部分能精确分离。整行 / 整列的污染分不开。</li>
+    <li><strong>压缩感知</strong>：零空间性质（NSP）成立 ⇔ 基追踪恢复所有 $s$-稀疏向量；$\delta_{2s}\lt\sqrt2-1$ 是充分条件；高斯测量需 $m\gtrsim s\log(n/s)$。</li>
+    <li><strong>缺失不随机时</strong>：补全定理暗含 MCAR。缺失非随机时，补全继承选择偏差，逆倾向加权（IPW）能部分修正。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>截断 SVD / PCA 去噪</td><td>矩阵没有空格，有少数几个强成分</td><td>噪声近似独立同分布，各处大小差不多</td><td>噪声厚尾，或各处大小不一；有大坏点；把弱成分也留下了</td><td>按噪声边 / Gavish–Donoho 选秩；鲁棒 PCA</td></tr>
+<tr><td>soft-impute（核范数）</td><td>中等规模的补全，想看整条正则化路径</td><td>近似低秩、非相干、MCAR</td><td>收缩使解的秩偏高；冷启动；MNAR</td><td>已知秩的 ALS；soft-impute 后再做去偏，也就是选好秩之后重新拟合大小</td></tr>
+<tr><td>显式 ALS / 矩阵分解</td><td>大规模评分数据，可并行</td><td>同上；$k$ 与 $\lambda$ 选得当</td><td>$\lambda$ 太小会过拟合；非随机采样下停在差的驻点</td><td>加偏置项；贝叶斯矩阵分解；IPW 加权</td></tr>
+<tr><td>隐式 ALS</td><td>只有交易 / 点击等行为数据</td><td>未交易 = 弱负反馈</td><td>曝光不均：用户可能只是没看到，不是不喜欢</td><td>对「有没有看到」也建模；探索数据；序列模型（B14、B15）</td></tr>
+<tr><td>鲁棒 PCA</td><td>多序列报价，因子结构加上偶发坏点</td><td>坏点稀疏且位置随机；低秩部分非相干</td><td>持续偏移、整行事件被吸收；每个格子都有较大噪声时，需调 $\lambda$</td><td>已知分组时用 E09 的截面稳健 z；变点检测（D10）</td></tr>
+<tr><td>基追踪 / Lasso（压缩感知）</td><td>可以自己设计测量，信号稀疏</td><td>随机测量（RIP / NSP）；稀疏度低于相变线</td><td>列与列相关，又有噪声；非零分量太多</td><td>弹性网（B03）；正交匹配追踪（OMP），每次选一个最相关的列；更多测量</td></tr>
+<tr><td>IPW 加权补全</td><td>已知或可以估计每个格子的曝光 / 观测倾向</td><td>倾向 $\gt0$ 且被正确估计</td><td>倾向依赖看不到的结果；极小的倾向让方差爆炸</td><td>随机曝光数据校准；敏感性分析（C09）；双稳健估计</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章只有一条主线：想要「简单」的解，但直接数个数算不动，就换成一个凸的范数。B03 用 L1 代替非零个数。本章用核范数代替秩（3.3），用核范数加 L1 拆出低秩和稀疏两部分（3.6），又把 L1 用回「方程比未知数少」的方程组（3.7）。每个算法的核心都是软阈值，分别用在一个数、每个格子、每个奇异值上。把它们串起来的是近端梯度与 ADMM，G08 系统讲。</p>
+<ul>
+  <li><strong>低秩从哪里来。</strong>A16、D05、D07 的因子结构。噪声边是 D05 中 Marchenko–Pastur 的奇异值版本。B09 的 PCA 是「数据完整、没有坏点」时的特例。</li>
+  <li><strong>和缺失数据的关系。</strong>补全是 C09 缺失数据插补的一种模型。3.8 说明它同样受缺失机制约束，修正它要借用 C02 的倾向得分，或者 C03 那样的随机分组；C11 的探索数据也能用，但要先加权。</li>
+  <li><strong>和异常检测的分工。</strong>不知道哪些序列有关联，又想找孤立的坏点，用鲁棒 PCA。已知哪些是同一资产的报价，用 E09 的截面比较。更一般的异常怎样定义、怎样评估，看 G06。</li>
+  <li><strong>和表示学习的关系。</strong>隐因子向量也是一种 embedding，也就是用一串数字表示一个用户或代币，偏好相近的，向量也靠近。C15 的表示学习是同一个想法。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>G07 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B03」「C09」与「D05」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B03：软阈值从系数推广到奇异值。C09：补全定理暗含 MCAR。D05：噪声边是 Marchenko–Pastur 的奇异值版本。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码把前面的结论逐个算一遍，能用现成库的地方就和库的结果对照。只用 numpy / scipy / scikit-learn，单线程运行，从十几秒到两分钟，视机器负载。输出各节对应正文：</p>
+<ul>
+  <li>[1]、[2] → 3.1–3.2：算例 1 的 SVD 与 Eckart–Young，对照 scikit-learn 的 <code>TruncatedSVD</code>；四种矩阵的谱、噪声边与尖峰模型。</li>
+  <li>[3]–[5] → 3.3–3.4：$2\times2$ 补全的核范数，对照 scipy 的数值优化；SVT 的最优性条件；soft-impute 与几种基线；补全相变。</li>
+  <li>[6] → 3.5：ALS 算例；岭回归子问题，对照 scikit-learn 的 <code>Ridge</code>；变分刻画；隐式反馈。</li>
+  <li>[7] → 3.6：鲁棒 PCA 与两个失效实验。</li>
+  <li>[8] → 3.7：基追踪（scipy 线性规划）、压缩感知相变、相关设计与 Lasso（scikit-learn）。</li>
+  <li>[9] → 3.8 的表：缺失非随机下的补全偏差。</li>
+</ul>
+<p>完整脚本见 <a href="code/G07_low_rank.py"><code>code/G07_low_rank.py</code></a>。</p>
+<pre><code class="language-python" id="code-g07">"""G07 低秩方法：SVD 与 Eckart–Young、低秩何时成立、核范数与矩阵补全（soft-impute）、相变、
+交替最小二乘（显式 / 隐式反馈）、鲁棒 PCA（主成分追踪）、压缩感知（基追踪、相变、Lasso）、缺失非随机下的补全偏差。
+
+只用 numpy / scipy / scikit-learn。场景：交易所的「用户 × 代币」交互矩阵、多交易所报价矩阵、期限结构矩阵。
+全部数据由模拟生成，数值只说明方法，不代表任何真实市场。
+"""
+import time
+import numpy as np
+from scipy import optimize, stats
+from sklearn.decomposition import TruncatedSVD
+from sklearn.linear_model import Ridge, Lasso
+
+np.set_printoptions(precision=4, suppress=True)
+T0 = time.time()
+
+
+def svt(Y, lam):
+    """奇异值软阈值：核范数的近端算子 prox_{λ||·||_*}(Y)。返回 (Z, 秩)。"""
+    U, d, Vt = np.linalg.svd(Y, full_matrices=False)
+    s = np.maximum(d - lam, 0.0)
+    k = int((s &gt; 0).sum())
+    return (U[:, :k] * s[:k]) @ Vt[:k], k
+
+
+def soft_impute(X, mask, lam, Z=None, iters=500, tol=1e-7, W=None):
+    """soft-impute：Z ← SVT_λ(P_Ω(X) + P_Ω⊥(Z))。W（0–1 权重）不为 None 时做加权版本。"""
+    Z = np.zeros_like(X) if Z is None else Z.copy()
+    for t in range(iters):
+        Y = np.where(mask, X, Z) if W is None else W * X + (1 - W) * Z
+        Zn, k = svt(Y, lam)
+        ch = np.linalg.norm(Zn - Z) ** 2 / max(np.linalg.norm(Z) ** 2, 1e-12)
+        Z = Zn
+        if ch &lt; tol:
+            break
+    return Z, k, t + 1
+
+
+def si_objective(X, mask, Z, lam):
+    return 0.5 * np.sum((X - Z)[mask] ** 2) + lam * np.linalg.svd(Z, compute_uv=False).sum()
+
+
+def als(X, mask, k, lam, iters=30, W=None, Q=None, seed=0, trace=False):
+    """交替最小二乘：每一步都是 n（或 m）个并行的 k 维岭回归。W 为每个元素的权重（默认 = 观测指示）。"""
+    n, m = X.shape
+    W = mask.astype(float) if W is None else W
+    if Q is None:
+        Q = np.random.default_rng(seed).normal(0, 1, (m, k)) / np.sqrt(k)
+    Q = Q.copy(); P = np.zeros((n, k)); hist = []
+    WX = W * np.where(mask, X, 0.0); I = lam * np.eye(k)
+    for t in range(iters):
+        G = (W @ (Q[:, :, None] * Q[:, None, :]).reshape(m, k * k)).reshape(n, k, k) + I   # Σ_i w_ui q_i q_iᵀ + λI
+        P = np.linalg.solve(G, (WX @ Q)[..., None])[..., 0]
+        G = (W.T @ (P[:, :, None] * P[:, None, :]).reshape(n, k * k)).reshape(m, k, k) + I
+        Q = np.linalg.solve(G, (WX.T @ P)[..., None])[..., 0]
+        if trace:
+            hist.append(0.5 * np.sum(W * (np.where(mask, X, 0.0) - P @ Q.T) ** 2) + 0.5 * lam * (np.sum(P ** 2) + np.sum(Q ** 2)))
+    return (P, Q, hist) if trace else P @ Q.T
+
+
+def rmse(A, B, sel):
+    return float(np.sqrt(np.mean((A - B)[sel] ** 2)))
+
+
+# =====================================================================
+print("[1] SVD 与 Eckart–Young")
+A = np.array([[3.0, 0.0], [4.0, 5.0]])
+U, d, Vt = np.linalg.svd(A)
+A1 = d[0] * np.outer(U[:, 0], Vt[0])
+print(f"    A = [[3,0],[4,5]]：AᵀA 的特征值 {np.linalg.eigvalsh(A.T @ A)[::-1]}，奇异值 σ = {d}（√45 = {np.sqrt(45):.4f}，√5 = {np.sqrt(5):.4f}）")
+print(f"    v₁ = {np.abs(Vt[0])}，u₁ = {np.abs(U[:, 0])}（= (1,3)/√10）")
+print(f"    秩 1 近似 A₁ = σ₁u₁v₁ᵀ =\n{A1}")
+print(f"    ‖A − A₁‖_F = {np.linalg.norm(A - A1):.4f}，‖A − A₁‖₂ = {np.linalg.norm(A - A1, 2):.4f}，都等于 σ₂；‖A‖_F² = {np.sum(A**2):.0f} = σ₁² + σ₂²")
+rng = np.random.default_rng(1)
+n1, n2, k = 60, 40, 5
+G = rng.normal(size=(n1, n2)) @ np.diag(0.8 ** np.arange(n2)) @ np.linalg.qr(rng.normal(size=(n2, n2)))[0]
+Ug, dg, Vgt = np.linalg.svd(G, full_matrices=False)
+Gk = (Ug[:, :k] * dg[:k]) @ Vgt[:k]
+tsvd = TruncatedSVD(n_components=k, algorithm="arpack", random_state=0).fit(G)
+Gsk = tsvd.transform(G) @ tsvd.components_
+rand_err = []
+for _ in range(2000):                       # 随机的秩 5 近似：把 G 投影到随机的 5 维列空间 / 行空间
+    Wq = np.linalg.qr(rng.normal(size=(n2, k)))[0]
+    rand_err.append(np.linalg.norm(G - G @ Wq @ Wq.T))
+print(f"    60×40 矩阵、k = 5：截断 SVD 误差² = {np.linalg.norm(G - Gk)**2:.4f}，Σ_{{i&gt;5}} σᵢ² = {np.sum(dg[k:]**2):.4f}；"
+      f"sklearn TruncatedSVD 重构与之相差 {np.abs(Gsk - Gk).max():.1e}")
+print(f"    2000 个随机秩 5 近似的误差 / 最优误差：最小 {min(rand_err) / np.linalg.norm(G - Gk):.3f}（都 &gt; 1）")
+
+# =====================================================================
+print("\n[2] 低秩何时成立：四种矩阵的奇异值谱（达到 90% / 99% 能量所需的成分数）")
+rng = np.random.default_rng(2)
+Tn, N = 500, 100
+
+
+def ncomp(M, q):
+    s = np.linalg.svd(M - M.mean(0), compute_uv=False) ** 2
+    return int(np.searchsorted(np.cumsum(s) / s.sum(), q) + 1)
+
+
+F = rng.normal(size=(Tn, 3)) * np.array([2.0, 1.0, 0.7]); B = rng.normal(size=(N, 3))
+mats = {
+    "因子收益（3 因子 + 特质噪声）": F @ B.T + 0.8 * rng.normal(size=(Tn, N)),
+    "期限结构（500 天 × 100 个期限，光滑曲线）": None,
+    "二值交互 1{uᵀv &gt; 0}（秩 3 的符号）": None,
+    "独立噪声": rng.normal(size=(Tn, N)),
+}
+tau = np.linspace(0.02, 1.0, N)                    # 期限（年）
+lv, sl, cu = [np.cumsum(rng.normal(0, s, Tn)) + c for s, c in [(0.002, 0.06), (0.003, -0.02), (0.003, 0.01)]]
+lam_ns = 0.5
+load2 = (1 - np.exp(-tau / lam_ns)) / (tau / lam_ns); load3 = load2 - np.exp(-tau / lam_ns)
+mats["期限结构（500 天 × 100 个期限，光滑曲线）"] = lv[:, None] + sl[:, None] * load2 + cu[:, None] * load3 + 0.0005 * rng.normal(size=(Tn, N))
+mats["二值交互 1{uᵀv &gt; 0}（秩 3 的符号）"] = (rng.normal(size=(Tn, 3)) @ rng.normal(size=(3, N)) &gt; 0).astype(float)
+for nm, M in mats.items():
+    print(f"    {nm:&lt;28s} 90%：{ncomp(M, 0.90):&gt;3d}   99%：{ncomp(M, 0.99):&gt;3d}")
+
+print("    噪声边与最优截断：200 用户 × 80 代币，信号奇异值 θ = (80, 50, 30, 12)，噪声 σ = 1")
+rng = np.random.default_rng(3)
+n, m, theta = 200, 80, np.array([80.0, 50.0, 30.0, 12.0])
+Uq = np.linalg.qr(rng.normal(size=(n, 4)))[0]; Vq = np.linalg.qr(rng.normal(size=(m, 4)))[0]
+Lt = (Uq * theta) @ Vq.T
+Xo = Lt + rng.normal(size=(n, m))
+Uo, do, Vot = np.linalg.svd(Xo, full_matrices=False)
+edge = np.sqrt(n) + np.sqrt(m)
+pred = np.sqrt((theta**2 + n) * (theta**2 + m)) / theta
+print(f"    噪声边 √n + √m = {edge:.2f}；可检测门槛 (nm)^(1/4) = {(n * m) ** 0.25:.2f}")
+print(f"    观测奇异值前 6 个 {do[:6]}；理论 √((θ²+n)(θ²+m))/θ = {pred}")
+errs = [np.linalg.norm((Uo[:, :kk] * do[:kk]) @ Vot[:kk] - Lt) for kk in range(9)]
+print(f"    截断秩 k = 0..8 时 ‖X̂_k − L‖_F：{np.round(errs, 2)}；最优 k = {int(np.argmin(errs))}（真实秩 4）")
+reps = []
+for s in range(200):
+    r2 = np.random.default_rng(1000 + s); Xr = Lt + r2.normal(size=(n, m))
+    Ur, dr, Vr = np.linalg.svd(Xr, full_matrices=False)
+    reps.append([np.linalg.norm((Ur[:, :kk] * dr[:kk]) @ Vr[:kk] - Lt) for kk in (3, 4)] + [dr[0]])
+reps = np.array(reps)
+print(f"    200 次重复：k = 3 的误差均值 {reps[:, 0].mean():.2f}，k = 4 的误差均值 {reps[:, 1].mean():.2f}；"
+      f"k = 4 更好的比例 {np.mean(reps[:, 1] &lt; reps[:, 0]):.2f}；最大奇异值均值 {reps[:, 2].mean():.2f}（理论 {pred[0]:.2f}）")
+
+# =====================================================================
+print("\n[3] 只缺一个元素的 2×2 矩阵：核范数最小的补全 vs 秩 1 补全")
+
+
+def nuc22(a, b, c, x):
+    return np.sqrt(a * a + b * b + c * c + x * x + 2 * abs(a * x - b * c))
+
+
+for (a, b, c) in [(1, 1, 1), (1, 2, 3), (3, 2, 1)]:
+    res = optimize.minimize_scalar(lambda x: nuc22(a, b, c, x), bounds=(-20, 20), method="bounded", options={"xatol": 1e-10})
+    x1 = b * c / a
+    xs = x1 if a * a &gt;= b * c else a
+    print(f"    [[{a},{b}],[{c},x]]：秩 1 补全 x = bc/a = {x1:.4f}（核范数 {nuc22(a, b, c, x1):.4f}）；"
+          f"核范数最小点 x* = {res.x:.4f}（核范数 {res.fun:.4f}，公式给出 {xs:.4f}）；数值核范数 {np.linalg.svd([[a, b], [c, res.x]], compute_uv=False).sum():.4f}")
+
+# =====================================================================
+print("\n[4] 奇异值软阈值与 soft-impute：400 用户 × 120 代币，秩 4，噪声 0.3")
+Ys = np.array([[3.0, 0.0], [4.0, 5.0]])
+Zs, _ = svt(Ys, 1.0)
+print(f"    算例：SVT₁(A) 的奇异值 {np.linalg.svd(Zs, compute_uv=False)}（= σ − 1）")
+rng = np.random.default_rng(4)
+Yr = rng.normal(size=(30, 20)); lam = 3.0
+Zr, kr = svt(Yr, lam)
+Uz, dz, Vzt = np.linalg.svd(Zr, full_matrices=False)
+Gm = (Yr - Zr) / lam
+print(f"    最优性条件 (Y − Z)/λ ∈ ∂‖Z‖_*：谱范数 {np.linalg.norm(Gm, 2):.6f} ≤ 1，"
+      f"U_kᵀ(Y−Z)V_k/λ 与单位阵的最大差 {np.abs(Uz[:, :kr].T @ Gm @ Vzt[:kr].T - np.eye(kr)).max():.1e}（k = {kr}）")
+n, m, r, sig = 400, 120, 4, 0.3
+Ut = rng.normal(size=(n, r)); Vt_ = rng.normal(size=(m, r)); L = Ut @ Vt_.T / np.sqrt(r)
+X = L + sig * rng.normal(size=L.shape)
+for p in [0.05, 0.10, 0.20]:
+    mask = rng.random(L.shape) &lt; p; test = ~mask
+    val = mask &amp; (rng.random(L.shape) &lt; 0.1); train = mask &amp; ~val
+    cm = np.array([X[mask[:, j], j].mean() if mask[:, j].any() else 0.0 for j in range(m)])
+    Uz0, dz0, Vz0 = np.linalg.svd(np.where(mask, X, 0) / p, full_matrices=False)
+    Z0 = (Uz0[:, :r] * dz0[:r]) @ Vz0[:r]
+    best = (np.inf, None, None); Zw = None
+    for lam in np.array([8, 6, 4, 3, 2, 1.5]) * np.sqrt(p / 0.1):      # λ 从大到小，热启动
+        Zw, kl, _ = soft_impute(X, train, lam, Z=Zw, iters=150, tol=1e-5)
+        e = rmse(Zw, X, val)
+        if e &lt; best[0]:
+            best = (e, lam, Zw)
+    Zsi, ksi, itsi = soft_impute(X, mask, best[1], Z=best[2], iters=300, tol=1e-6)
+    Zal = als(X, mask, r, 1.0, iters=30)
+    print(f"    p = {p:.2f}：列均值 {rmse(cm[None, :], L, test):.3f}  补零后截断 SVD {rmse(Z0, L, test):.3f}  "
+          f"soft-impute(λ={best[1]:.2f}, 解的秩 {ksi}) {rmse(Zsi, L, test):.3f}  ALS(k=4) {rmse(Zal, L, test):.3f}   （未观测元素上的 RMSE，L 的标准差 {L.std():.2f}）")
+mask = rng.random(L.shape) &lt; 0.1
+objs = []
+Z = np.zeros_like(X)
+for t in range(60):
+    Z, _ = svt(np.where(mask, X, Z), 3.0); objs.append(si_objective(X, mask, Z, 3.0))
+print(f"    soft-impute 目标函数单调下降：{np.all(np.diff(objs) &lt;= 1e-9)}；第 1、10、60 步 {objs[0]:.1f}、{objs[9]:.1f}、{objs[-1]:.1f}")
+
+# =====================================================================
+print("\n[5] 相变：无噪声 40×40，秩 r × 观测比例 p，相对误差 &lt; 1e-2 视为成功（2 次重复的成功率）")
+rng = np.random.default_rng(5)
+n = 40; ps = np.round(np.arange(0.1, 0.95, 0.1), 1)
+print("    p     " + "  ".join(f"{p:.1f}" for p in ps) + "      自由度比 r(2n−r)/n²")
+for meth in ["soft-impute", "ALS(已知秩)"]:
+    print(f"    —— {meth}")
+    for r in [1, 2, 4, 6]:
+        row = []
+        for p in ps:
+            ok = 0
+            for rep in range(2):
+                Lr = rng.normal(size=(n, r)) @ rng.normal(size=(r, n)); mk = rng.random((n, n)) &lt; p
+                if meth == "soft-impute":
+                    Z = np.zeros_like(Lr); lam0 = np.linalg.norm(np.where(mk, Lr, 0), 2)
+                    for lam in lam0 * 0.6 ** np.arange(1, 22):
+                        Z, _, _ = soft_impute(Lr, mk, lam, Z, iters=25, tol=1e-10)
+                else:
+                    Z = als(Lr, mk, r, 1e-6, iters=60, seed=rep)
+                ok += np.linalg.norm(Z - Lr) / np.linalg.norm(Lr) &lt; 1e-2
+            row.append(ok / 2)
+        print(f"    r={r}   " + "  ".join(f"{v:.1f}" for v in row) + f"      {r * (2 * n - r) / n**2:.3f}")
+
+# =====================================================================
+print("\n[6] 交替最小二乘（ALS）")
+R3 = np.array([[5, 3, 0], [4, 0, 1], [0, 1, 2]], float); M3 = R3 &gt; 0
+q = np.ones(3); lam = 1.0
+p_ = np.array([R3[u, M3[u]] @ q[M3[u]] / (q[M3[u]] @ q[M3[u]] + lam) for u in range(3)])
+q_ = np.array([R3[M3[:, i], i] @ p_[M3[:, i]] / (p_[M3[:, i]] @ p_[M3[:, i]] + lam) for i in range(3)])
+obj = lambda pp, qq: 0.5 * np.sum((R3 - np.outer(pp, qq))[M3] ** 2) + 0.5 * lam * (pp @ pp + qq @ qq)
+print(f"    算例（3 用户 × 3 代币，秩 1，λ = 1，q⁽⁰⁾ = 1）：目标 {obj(np.zeros(3), q):.4f} → p 步后 {obj(p_, q):.4f} → q 步后 {obj(p_, q_):.4f}")
+print(f"    p⁽¹⁾ = {p_}，q⁽¹⁾ = {q_}")
+print(f"    缺失元素的预测：(1,3) = {p_[0] * q_[2]:.4f}，(2,2) = {p_[1] * q_[1]:.4f}，(3,1) = {p_[2] * q_[0]:.4f}")
+pp, qq = p_.copy(), q_.copy()
+for t in range(200):
+    pp = np.array([R3[u, M3[u]] @ qq[M3[u]] / (qq[M3[u]] @ qq[M3[u]] + lam) for u in range(3)])
+    qq = np.array([R3[M3[:, i], i] @ pp[M3[:, i]] / (pp[M3[:, i]] @ pp[M3[:, i]] + lam) for i in range(3)])
+print(f"    收敛后目标 {obj(pp, qq):.4f}，预测 (1,3) = {pp[0] * qq[2]:.4f}，(2,2) = {pp[1] * qq[1]:.4f}，(3,1) = {pp[2] * qq[0]:.4f}")
+rng = np.random.default_rng(6)
+Qr = rng.normal(size=(15, 3)); yr = rng.normal(size=15)
+own = np.linalg.solve(Qr.T @ Qr + 2.0 * np.eye(3), Qr.T @ yr)
+skl = Ridge(alpha=2.0, fit_intercept=False).fit(Qr, yr).coef_
+print(f"    单个用户的子问题 = 岭回归：手写解与 sklearn Ridge 的最大差 {np.abs(own - skl).max():.1e}")
+n, m, r = 500, 200, 5
+Ut = rng.normal(size=(n, r)); Vt_ = rng.normal(size=(m, r)); L = Ut @ Vt_.T / np.sqrt(r)
+X = L + 0.5 * rng.normal(size=L.shape); mask = rng.random(L.shape) &lt; 0.08; test = ~mask
+print("    500 用户 × 200 代币，真实秩 5，观测 8%，噪声 0.5：训练 / 测试 RMSE（相对真实 L）")
+for kk in [2, 5, 10, 20]:
+    line = []
+    for lam in [0.1, 5.0]:
+        Z = als(X, mask, kk, lam, iters=20)
+        line.append(f"λ={lam:&lt;4} 训练 {rmse(Z, X, mask):.3f} 测试 {rmse(Z, L, test):.3f}")
+    print(f"    k = {kk:&lt;3d}" + "   |   ".join(line))
+# 变分恒等式：‖Z‖_* = min_{PQᵀ=Z} (‖P‖²+‖Q‖²)/2，于是 ALS（k 足够大）与 soft-impute 的全局最优值相同
+rng = np.random.default_rng(61)
+n, m = 60, 40
+L6 = rng.normal(size=(n, 3)) @ rng.normal(size=(3, m)); X6 = L6 + 0.3 * rng.normal(size=L6.shape); mk6 = rng.random(L6.shape) &lt; 0.4
+lam6 = 4.0
+Zs6, k6, _ = soft_impute(X6, mk6, lam6, iters=3000, tol=1e-13)
+Uz6, dz6, Vz6 = np.linalg.svd(Zs6, full_matrices=False)
+Pv, Qv = Uz6[:, :k6] * np.sqrt(dz6[:k6]), Vz6[:k6].T * np.sqrt(dz6[:k6])
+print(f"    变分恒等式：‖Ẑ‖_* = {dz6.sum():.4f}，(‖P‖²+‖Q‖²)/2 = {0.5 * (np.sum(Pv**2) + np.sum(Qv**2)):.4f}（P = U√D，Q = V√D）")
+Pa, Qa, h = als(X6, mk6, 8, lam6, iters=400, trace=True)
+print(f"    soft-impute 目标 {si_objective(X6, mk6, Zs6, lam6):.4f}（解的秩 {k6}）；ALS(k=8) 目标 {h[-1]:.4f}；两个解的最大差 {np.abs(Pa @ Qa.T - Zs6).max():.1e}")
+# 隐式反馈
+print("    隐式反馈：交易次数矩阵（只有「交易过」与「没交易过」，没有负反馈），每个用户留出一个交易过的代币")
+rng = np.random.default_rng(62)
+n, m, r = 600, 150, 4
+Ui = rng.normal(size=(n, r)); Vi = rng.normal(size=(m, r)); pop = rng.normal(0, 1, m)
+eta = -3.2 + pop[None, :] + Ui @ Vi.T / np.sqrt(r) * 1.3
+C = rng.poisson(np.exp(eta)).astype(float)
+users = np.where((C &gt; 0).sum(1) &gt;= 2)[0]
+held = {}
+Ctr = C.copy()
+for u in users:
+    j = rng.choice(np.where(C[u] &gt; 0)[0]); held[u] = j; Ctr[u, j] = 0
+Pm = (Ctr &gt; 0).astype(float)
+
+
+def implicit_als(Pm, Cn, k, lam, alpha, iters=12, seed=0):
+    """Hu–Koren–Volinsky：所有元素都进入损失，权重 c = 1 + α·次数；YᵀC_uY = YᵀY + Yᵀ(C_u − I)Y 只需稀疏部分。"""
+    n, m = Pm.shape; Cw = 1 + alpha * Cn; I = lam * np.eye(k)
+    Y = np.random.default_rng(seed).normal(0, 0.1, (m, k)); Xu = np.zeros((n, k))
+    for t in range(iters):
+        G = Y.T @ Y + ((Cw - 1) @ (Y[:, :, None] * Y[:, None, :]).reshape(m, k * k)).reshape(n, k, k) + I
+        Xu = np.linalg.solve(G, ((Cw * Pm) @ Y)[..., None])[..., 0]
+        G = Xu.T @ Xu + ((Cw - 1).T @ (Xu[:, :, None] * Xu[:, None, :]).reshape(n, k * k)).reshape(m, k, k) + I
+        Y = np.linalg.solve(G, ((Cw * Pm).T @ Xu)[..., None])[..., 0]
+    return Xu @ Y.T
+
+
+def hit10(S):
+    h = []
+    for u in users:
+        s = S[u].copy(); s[Ctr[u] &gt; 0] = -np.inf
+        h.append(held[u] in np.argsort(-s)[:10])
+    return np.mean(h)
+
+
+Simp = implicit_als(Pm, Ctr, 8, 1.0, 5.0)
+Sexp = als(Ctr, Ctr &gt; 0, 8, 1.0, iters=12)
+Spop = np.tile(Pm.sum(0), (n, 1)).astype(float)
+print(f"    {len(users)} 个用户、150 个代币，观测密度 {Pm.mean():.3f}；命中率@10：流行度 {hit10(Spop):.3f}，"
+      f"只用交易过的元素做显式 ALS {hit10(Sexp):.3f}，隐式 ALS（置信度 1+5c）{hit10(Simp):.3f}，随机 {10 / (m - Pm.sum(1).mean()):.3f}")
+
+# =====================================================================
+print("\n[7] 鲁棒 PCA（主成分追踪，ADMM）：200 分钟 × 40 条报价序列（5 个代币 × 8 个交易所），单位 bp")
+
+
+def soft(x, t):
+    return np.sign(x) * np.maximum(np.abs(x) - t, 0.0)
+
+
+def rpca(M, lam=None, iters=500, tol=1e-7):
+    """主成分追踪 min ‖L‖_* + λ‖S‖₁ s.t. L + S = M；不精确增广拉格朗日（ADMM），μ 每步放大 1.05 倍（放大太快会过早满足约束、停在非最优点）。"""
+    n1, n2 = M.shape
+    lam = lam or 1 / np.sqrt(max(n1, n2)); mu = n1 * n2 / (4 * np.abs(M).sum()); mu_max = mu * 1e6
+    L = np.zeros_like(M); S = np.zeros_like(M); Y = np.zeros_like(M)
+    for t in range(iters):
+        L, k = svt(M - S + Y / mu, 1 / mu)            # L 步：奇异值软阈值
+        S = soft(M - L + Y / mu, lam / mu)             # S 步：逐元素软阈值
+        Rm = M - L - S; Y += mu * Rm                   # 对偶上升
+        if np.linalg.norm(Rm) / np.linalg.norm(M) &lt; tol:
+            break
+        mu = min(mu * 1.05, mu_max)
+    return L, S, k, t + 1
+
+
+Tm, K, J = 200, 5, 8
+
+
+def make_quotes(rng, rho, noise=0.5, step=False, row=False):
+    f = rng.normal(0, 1, (Tm, 1)) * 8; idio = rng.normal(0, 1, (Tm, K)) * 6
+    paths = np.cumsum(f + idio, 0)
+    Lq = np.repeat(paths, J, axis=1) + rng.normal(0, 3, (K, J)).reshape(1, -1)
+    S0 = np.zeros_like(Lq); idx = rng.random(Lq.shape) &lt; rho
+    S0[idx] = rng.choice([-1, 1], idx.sum()) * rng.uniform(20, 200, idx.sum())
+    if step:
+        S0[100:, 3] += 60; idx[100:, 3] = True
+    if row:
+        S0[120, :] -= 150; idx[120, :] = True
+    return Lq, S0, idx, Lq + S0 + noise * rng.normal(size=Lq.shape)
+
+
+def pca_resid(M, k):
+    mu_ = M.mean(0); Uc, dc, Vc = np.linalg.svd(M - mu_, full_matrices=False)
+    Lp = (Uc[:, :k] * dc[:k]) @ Vc[:k] + mu_
+    return Lp, M - Lp
+
+
+rng = np.random.default_rng(7)
+print("    坏点比例  RPCA: ‖L̂−L‖/‖L‖  精确率 召回率 | PCA(6 成分): ‖L̂−L‖/‖L‖  精确率 召回率 | 逐列稳健 z: 召回率 | 截面稳健 z（已知分组）: 精确率 召回率")
+for rho in [0.01, 0.05, 0.10, 0.20]:
+    Lq, S0, idx, M = make_quotes(rng, rho)
+    Lh, Sh, kh, it = rpca(M)
+    sv = np.linalg.svd(Lh - Lh.mean(0), compute_uv=False); keff = int(np.sum(sv &gt; 0.01 * sv[0]))
+    det = np.abs(Sh) &gt; 10; tp = (det &amp; idx).sum()
+    Lp, Rr = pca_resid(M, 6); mad = 1.4826 * np.median(np.abs(Rr)); dp = np.abs(Rr) &gt; 5 * mad; tpp = (dp &amp; idx).sum()
+    med = np.median(M, 0); md = 1.4826 * np.median(np.abs(M - med), 0); dz_ = np.abs(M - med) / md &gt; 5
+    dx = np.zeros_like(idx)                                   # E09 式截面稳健 z：同一时刻、同一代币的 8 家交易所之间比较
+    for kk in range(K):
+        B = M[:, kk * J:(kk + 1) * J]; mb = np.median(B, 1, keepdims=True)
+        sb = np.maximum(1.4826 * np.median(np.abs(B - mb), 1, keepdims=True), 1.0)   # MAD 下限 1bp
+        dx[:, kk * J:(kk + 1) * J] = np.abs(B - mb) / sb &gt; 5
+    tpx = (dx &amp; idx).sum()
+    print(f"    {rho:.2f}      {np.linalg.norm(Lh - Lq) / np.linalg.norm(Lq):.4f}  {tp / max(det.sum(), 1):.3f}  {tp / idx.sum():.3f}  |"
+          f"  {np.linalg.norm(Lp - Lq) / np.linalg.norm(Lq):.4f}  {tpp / max(dp.sum(), 1):.3f}  {tpp / idx.sum():.3f}  |  {(dz_ &amp; idx).sum() / idx.sum():.3f}  |  {tpx / max(dx.sum(), 1):.3f}  {tpx / idx.sum():.3f}"
+          f"   （L̂ 有效秩 {keff}）")
+Lq, S0, idx, M = make_quotes(rng, 0.03, noise=0.0)
+Lh, Sh, kh, it = rpca(M)
+print(f"    无噪声、3% 坏点：‖L̂−L‖/‖L‖ = {np.linalg.norm(Lh - Lq) / np.linalg.norm(Lq):.1e}，‖Ŝ−S‖/‖S‖ = {np.linalg.norm(Sh - S0) / np.linalg.norm(S0):.1e}，L̂ 的秩 {kh}（真实秩 ≤ 6）")
+Lq, S0, idx, M = make_quotes(rng, 0.03, step=True)
+Lh, Sh, kh, it = rpca(M)
+print(f"    失效 1：第 4 列从第 100 分钟起整体抬高 60bp（持续溢价）→ Ŝ 只拿走平均 {Sh[100:, 3].mean():.1f}bp，L̂ 吸收 {(Lh - Lq)[100:, 3].mean():.1f}bp")
+Lq, S0, idx, M = make_quotes(rng, 0.03, row=True)
+Lh, Sh, kh, it = rpca(M)
+print(f"    失效 2：第 120 分钟所有序列同时 −150bp（全市场闪崩）→ Ŝ 在该行平均 {Sh[120].mean():.1f}bp，L̂ 吸收 {(Lh - Lq)[120].mean():.1f}bp")
+
+# =====================================================================
+print("\n[8] 压缩感知")
+
+
+def basis_pursuit(Am, y):
+    nn = Am.shape[1]
+    res = optimize.linprog(np.ones(2 * nn), A_eq=np.hstack([Am, -Am]), b_eq=y, bounds=(0, None), method="highs")
+    return res.x[:nn] - res.x[nn:]
+
+
+a = np.array([2.0, 1.0])
+x_l1 = basis_pursuit(a[None, :], np.array([2.0]))
+x_l2 = a * 2 / (a @ a)
+print(f"    算例 2x₁ + x₂ = 2：L1 最小解 {x_l1}（‖x‖₁ = {np.abs(x_l1).sum():.3f}），L2 最小解 {x_l2}（‖x‖₁ = {np.abs(x_l2).sum():.3f}）")
+rng = np.random.default_rng(8)
+n = 80; reps = 6
+print(f"    相变（n = {n}，高斯 A，基追踪 = 线性规划，{reps} 次重复的成功率；行：δ = m/n，列：ρ = s/m）")
+rhos = np.round(np.arange(0.1, 0.95, 0.1), 1)
+print("    δ\\ρ  " + " ".join(f"{v:4.1f}" for v in rhos))
+for delta in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
+    mm = int(round(delta * n)); row = []
+    for rho in rhos:
+        s_ = max(1, int(round(rho * mm))); ok = 0
+        for rep in range(reps):
+            Am = rng.normal(size=(mm, n)) / np.sqrt(mm); x0 = np.zeros(n)
+            x0[rng.choice(n, s_, replace=False)] = rng.normal(size=s_)
+            ok += np.linalg.norm(basis_pursuit(Am, Am @ x0) - x0) / np.linalg.norm(x0) &lt; 1e-4
+        row.append(ok / reps)
+    print(f"    {delta:.1f}  " + " ".join(f"{v:4.2f}" for v in row))
+# RIP 常数的下界（随机抽支撑集）
+Am = rng.normal(size=(50, 100)) / np.sqrt(50); dmax = 0
+for _ in range(2000):
+    Sx = rng.choice(100, 8, replace=False); ev = np.linalg.eigvalsh(Am[:, Sx].T @ Am[:, Sx])
+    dmax = max(dmax, 1 - ev[0], ev[-1] - 1)
+print(f"    m = 50、n = 100 的高斯 A：随机抽 2000 个大小为 8 的支撑集，δ₈ 至少 {dmax:.3f}（远超 √2 − 1；RIP 只是充分条件）")
+# 设计矩阵：独立高斯 vs 成组近重复列（20 个信号 × 5 份副本，如同一指标在 5 家交易所），无噪声与有噪声
+n, mm, s_, sg = 100, 50, 6, 0.05
+
+
+def design(kind):
+    Am = rng.normal(size=(mm, n)) if kind == "g" else np.repeat(rng.normal(size=(mm, 20)), 5, axis=1) + 0.3 * rng.normal(size=(mm, n))
+    return Am / np.linalg.norm(Am, axis=0)
+
+
+for kind, nm in [("g", "独立高斯列"), ("grp", "成组近重复列（组内相关约 0.92）")]:
+    ok = sup = 0; err = []
+    for rep in range(30):
+        x0 = np.zeros(n); x0[rng.choice(n, s_, replace=False)] = rng.choice([-1, 1], s_) * rng.uniform(0.5, 1.5, s_)
+        Am = design(kind)
+        ok += np.linalg.norm(basis_pursuit(Am, Am @ x0) - x0) / np.linalg.norm(x0) &lt; 1e-4
+        y = Am @ x0 + sg * rng.normal(size=mm)
+        las = Lasso(alpha=0.002, fit_intercept=False, max_iter=100000).fit(Am, y).coef_
+        sup += set(np.argsort(-np.abs(las))[:s_]) == set(np.flatnonzero(x0)); err.append(np.linalg.norm(las - x0) / np.linalg.norm(x0))
+    print(f"    n=100, m=50, s=6，{nm}：无噪声基追踪成功率 {ok / 30:.2f}；σ=0.05 时 Lasso 前 6 大恰为真支撑集的比例 {sup / 30:.2f}，相对误差均值 {np.mean(err):.3f}")
+# 有噪声：Lasso vs 最小范数
+n, mm, s_, sg = 200, 80, 10, 0.05
+x0 = np.zeros(n); x0[rng.choice(n, s_, replace=False)] = rng.choice([-1, 1], s_) * rng.uniform(0.5, 1.5, s_)
+Am = rng.normal(size=(mm, n)) / np.sqrt(mm); y = Am @ x0 + sg * rng.normal(size=mm)
+for al in [0.0005, 0.002, 0.01]:
+    las = Lasso(alpha=al, fit_intercept=False, max_iter=100000).fit(Am, y).coef_
+    print(f"    有噪声（n=200, m=80, s=10, σ=0.05）：Lasso(α={al}) 相对误差 {np.linalg.norm(las - x0) / np.linalg.norm(x0):.3f}，"
+          f"非零个数 {np.sum(np.abs(las) &gt; 1e-6)}，真支撑集全部入选 {set(np.flatnonzero(x0)) &lt;= set(np.flatnonzero(np.abs(las) &gt; 1e-6))}")
+mn = np.linalg.pinv(Am) @ y
+print(f"    对照：最小 L2 范数解相对误差 {np.linalg.norm(mn - x0) / np.linalg.norm(x0):.3f}")
+
+# =====================================================================
+print("\n[9] 组合：低秩补全 + 缺失非随机（200 用户 × 80 代币，秩 3，噪声 0.6，观测 20%；全局均值 + ALS(k=3, λ=2)；6 次重复，方括号为最小–最大）")
+print("    logit P(观测) = a + γ·z，z 取个体噪声 E/σ（「赚了才会来评分」）或潜在偏好 L（「看好才会去交易」）")
+print("    选择依据 γ   观测均值   未观测真值均值 | 朴素 ALS：偏差  RMSE | 真实倾向 IPW：偏差  RMSE")
+for on, gams in [("E", [0.0, 0.5, 1.0, 2.0]), ("L", [0.5, 1.0, 2.0])]:
+    for gam in gams:
+        rows_ = []
+        for seed in range(6):
+            r9 = np.random.default_rng(900 + seed)
+            n, m, r = 200, 80, 3
+            Lm = r9.normal(size=(n, r)) @ r9.normal(size=(r, m)) / np.sqrt(r)
+            E = 0.6 * r9.normal(size=Lm.shape); Xm = Lm + E
+            z = gam * (E / 0.6 if on == "E" else Lm)
+            a0 = optimize.brentq(lambda a_: np.mean(1 / (1 + np.exp(-(a_ + z)))) - 0.2, -30, 30)
+            pi = 1 / (1 + np.exp(-(a0 + z)))
+            mk = r9.random(Xm.shape) &lt; pi; mis = ~mk
+            mu0 = Xm[mk].mean()                                        # 全局均值 + 秩 3 残差（推荐系统的标准做法）
+            Zn = mu0 + als(Xm - mu0, mk, 3, 2.0, iters=25)
+            Wt = np.where(mk, 1 / np.maximum(pi, 0.05), 0.0); Wt /= Wt[mk].mean()   # 逆倾向权重，倾向截断在 0.05
+            mu1 = np.sum(Wt * np.where(mk, Xm, 0)) / Wt.sum()          # 加权（Hájek）全局均值
+            Zw = mu1 + als(Xm - mu1, mk, 3, 2.0, iters=25, W=Wt)
+            rows_.append([Xm[mk].mean(), Lm[mis].mean(), Zn[mis].mean() - Lm[mis].mean(), rmse(Zn, Lm, mis),
+                          Zw[mis].mean() - Lm[mis].mean(), rmse(Zw, Lm, mis)])
+        R_ = np.array(rows_); mu_ = R_.mean(0)
+        print(f"    {on}  {gam:.1f}    {mu_[0]:+.3f}     {mu_[1]:+.3f}        |  {mu_[2]:+.3f} [{R_[:, 2].min():+.2f},{R_[:, 2].max():+.2f}]  {mu_[3]:.3f}"
+              f" | {mu_[4]:+.3f} [{R_[:, 4].min():+.2f},{R_[:, 4].max():+.2f}]  {mu_[5]:.3f}")
+
+print("    γ = 2 时改变倾向截断下限（6 次重复的均值）：IPW 偏差 / RMSE")
+for on in ["E", "L"]:
+    line = []
+    for floor in [0.05, 0.01, 0.0]:
+        rows_ = []
+        for seed in range(6):
+            r9 = np.random.default_rng(900 + seed)
+            n, m, r = 200, 80, 3
+            Lm = r9.normal(size=(n, r)) @ r9.normal(size=(r, m)) / np.sqrt(r)
+            E = 0.6 * r9.normal(size=Lm.shape); Xm = Lm + E
+            z = 2.0 * (E / 0.6 if on == "E" else Lm)
+            a0 = optimize.brentq(lambda a_: np.mean(1 / (1 + np.exp(-(a_ + z)))) - 0.2, -30, 30)
+            pi = 1 / (1 + np.exp(-(a0 + z)))
+            mk = r9.random(Xm.shape) &lt; pi; mis = ~mk
+            Wt = np.where(mk, 1 / np.maximum(pi, floor if floor &gt; 0 else 1e-300), 0.0); Wt /= Wt[mk].mean()
+            mu1 = np.sum(Wt * np.where(mk, Xm, 0)) / Wt.sum()
+            Zw = mu1 + als(Xm - mu1, mk, 3, 2.0, iters=25, W=Wt)
+            rows_.append([Zw[mis].mean() - Lm[mis].mean(), rmse(Zw, Lm, mis)])
+        b_, r_ = np.mean(rows_, 0)
+        line.append(f"{'不截断' if floor == 0 else f'截断 {floor}'} {b_:+.3f} / {r_:.3f}")
+    print(f"    {on}：" + "；".join(line))
+
+print(f"\n总运行时间 {time.time() - T0:.1f} 秒")</code></pre>
+<p>运行输出：</p>
+<div class="code-out" id="out-g07">[1] SVD 与 Eckart–Young
+    A = [[3,0],[4,5]]：AᵀA 的特征值 [45.  5.]，奇异值 σ = [6.7082 2.2361]（√45 = 6.7082，√5 = 2.2361）
+    v₁ = [0.7071 0.7071]，u₁ = [0.3162 0.9487]（= (1,3)/√10）
+    秩 1 近似 A₁ = σ₁u₁v₁ᵀ =
+[[1.5 1.5]
+ [4.5 4.5]]
+    ‖A − A₁‖_F = 2.2361，‖A − A₁‖₂ = 2.2361，都等于 σ₂；‖A‖_F² = 50 = σ₁² + σ₂²
+    60×40 矩阵、k = 5：截断 SVD 误差² = 14.9721，Σ_{i&gt;5} σᵢ² = 14.9721；sklearn TruncatedSVD 重构与之相差 1.8e-15
+    2000 个随机秩 5 近似的误差 / 最优误差：最小 2.806（都 &gt; 1）
+
+[2] 低秩何时成立：四种矩阵的奇异值谱（达到 90% / 99% 能量所需的成分数）
+    因子收益（3 因子 + 特质噪声）            90%：  3   99%： 78
+    期限结构（500 天 × 100 个期限，光滑曲线）   90%：  2   99%：  2
+    二值交互 1{uᵀv &gt; 0}（秩 3 的符号）     90%： 15   99%： 71
+    独立噪声                         90%： 79   99%： 98
+    噪声边与最优截断：200 用户 × 80 代币，信号奇异值 θ = (80, 50, 30, 12)，噪声 σ = 1
+    噪声边 √n + √m = 23.09；可检测门槛 (nm)^(1/4) = 11.25
+    观测奇异值前 6 个 [82.1253 51.4154 32.9988 22.528  21.9466 21.4924]；理论 √((θ²+n)(θ²+m))/θ = [81.7466 52.7864 34.6089 23.1325]
+    截断秩 k = 0..8 时 ‖X̂_k − L‖_F：[99.72 61.82 39.56 31.01 36.88 42.85 47.86 52.15 55.93]；最优 k = 3（真实秩 4）
+    200 次重复：k = 3 的误差均值 32.40，k = 4 的误差均值 38.25；k = 4 更好的比例 0.00；最大奇异值均值 81.74（理论 81.75）
+
+[3] 只缺一个元素的 2×2 矩阵：核范数最小的补全 vs 秩 1 补全
+    [[1,1],[1,x]]：秩 1 补全 x = bc/a = 1.0000（核范数 2.0000）；核范数最小点 x* = 1.0000（核范数 2.0000，公式给出 1.0000）；数值核范数 2.0000
+    [[1,2],[3,x]]：秩 1 补全 x = bc/a = 6.0000（核范数 7.0711）；核范数最小点 x* = 1.0000（核范数 5.0000，公式给出 1.0000）；数值核范数 5.0000
+    [[3,2],[1,x]]：秩 1 补全 x = bc/a = 0.6667（核范数 3.8006）；核范数最小点 x* = 0.6667（核范数 3.8006，公式给出 0.6667）；数值核范数 3.8006
+
+[4] 奇异值软阈值与 soft-impute：400 用户 × 120 代币，秩 4，噪声 0.3
+    算例：SVT₁(A) 的奇异值 [5.7082 1.2361]（= σ − 1）
+    最优性条件 (Y − Z)/λ ∈ ∂‖Z‖_*：谱范数 1.000000 ≤ 1，U_kᵀ(Y−Z)V_k/λ 与单位阵的最大差 6.0e-15（k = 14）
+    p = 0.05：列均值 1.033  补零后截断 SVD 1.329  soft-impute(λ=1.06, 解的秩 25) 0.825  ALS(k=4) 0.803   （未观测元素上的 RMSE，L 的标准差 1.00）
+    p = 0.10：列均值 1.022  补零后截断 SVD 0.995  soft-impute(λ=1.50, 解的秩 30) 0.555  ALS(k=4) 0.339   （未观测元素上的 RMSE，L 的标准差 1.00）
+    p = 0.20：列均值 1.009  补零后截断 SVD 0.666  soft-impute(λ=2.12, 解的秩 40) 0.301  ALS(k=4) 0.168   （未观测元素上的 RMSE，L 的标准差 1.00）
+    soft-impute 目标函数单调下降：True；第 1、10、60 步 1499.4、1305.4、1188.9
+
+[5] 相变：无噪声 40×40，秩 r × 观测比例 p，相对误差 &lt; 1e-2 视为成功（2 次重复的成功率）
+    p     0.1  0.2  0.3  0.4  0.5  0.6  0.7  0.8  0.9      自由度比 r(2n−r)/n²
+    —— soft-impute
+    r=1   0.0  0.0  0.5  0.5  1.0  1.0  1.0  1.0  1.0      0.049
+    r=2   0.0  0.0  0.0  0.0  1.0  1.0  1.0  1.0  1.0      0.098
+    r=4   0.0  0.0  0.0  0.0  0.0  1.0  1.0  1.0  1.0      0.190
+    r=6   0.0  0.0  0.0  0.0  0.0  0.0  0.5  1.0  1.0      0.278
+    —— ALS(已知秩)
+    r=1   0.0  0.5  1.0  1.0  1.0  1.0  1.0  1.0  1.0      0.049
+    r=2   0.0  0.0  0.5  1.0  1.0  1.0  1.0  1.0  1.0      0.098
+    r=4   0.0  0.0  0.0  1.0  1.0  0.5  1.0  1.0  1.0      0.190
+    r=6   0.0  0.0  0.0  0.0  0.0  0.5  0.5  1.0  1.0      0.278
+
+[6] 交替最小二乘（ALS）
+    算例（3 用户 × 3 代币，秩 1，λ = 1，q⁽⁰⁾ = 1）：目标 29.5000 → p 步后 13.1667 → q 步后 9.2250
+    p⁽¹⁾ = [2.6667 1.6667 1.    ]，q⁽¹⁾ = [1.8367 0.9878 0.7674]
+    缺失元素的预测：(1,3) = 2.0465，(2,2) = 1.6463，(3,1) = 1.8367
+    收敛后目标 8.4335，预测 (1,3) = 1.6527，(2,2) = 1.7388，(3,1) = 2.0399
+    单个用户的子问题 = 岭回归：手写解与 sklearn Ridge 的最大差 2.8e-17
+    500 用户 × 200 代币，真实秩 5，观测 8%，噪声 0.5：训练 / 测试 RMSE（相对真实 L）
+    k = 2  λ=0.1  训练 0.809 测试 1.077   |   λ=5.0  训练 0.855 测试 0.877
+    k = 5  λ=0.1  训练 0.513 测试 1.412   |   λ=5.0  训练 0.588 测试 0.616
+    k = 10 λ=0.1  训练 0.198 测试 1.970   |   λ=5.0  训练 0.562 测试 0.653
+    k = 20 λ=0.1  训练 0.023 测试 1.310   |   λ=5.0  训练 0.550 测试 0.668
+    变分恒等式：‖Ẑ‖_* = 118.8645，(‖P‖²+‖Q‖²)/2 = 118.8645（P = U√D，Q = V√D）
+    soft-impute 目标 570.9891（解的秩 3）；ALS(k=8) 目标 570.9891；两个解的最大差 4.6e-05
+    隐式反馈：交易次数矩阵（只有「交易过」与「没交易过」，没有负反馈），每个用户留出一个交易过的代币
+    600 个用户、150 个代币，观测密度 0.093；命中率@10：流行度 0.268，只用交易过的元素做显式 ALS 0.225，隐式 ALS（置信度 1+5c）0.382，随机 0.073
+
+[7] 鲁棒 PCA（主成分追踪，ADMM）：200 分钟 × 40 条报价序列（5 个代币 × 8 个交易所），单位 bp
+    坏点比例  RPCA: ‖L̂−L‖/‖L‖  精确率 召回率 | PCA(6 成分): ‖L̂−L‖/‖L‖  精确率 召回率 | 逐列稳健 z: 召回率 | 截面稳健 z（已知分组）: 精确率 召回率
+    0.01      0.0018  1.000  1.000  |  0.0279  0.167  0.988  |  0.146  |  0.901  1.000   （L̂ 有效秩 5）
+    0.05      0.0151  0.918  1.000  |  0.1251  0.898  0.792  |  0.046  |  0.997  0.997   （L̂ 有效秩 5）
+    0.10      0.0297  0.924  0.999  |  0.2770  0.998  0.508  |  0.129  |  0.985  0.974   （L̂ 有效秩 5）
+    0.20      0.0362  0.915  0.997  |  0.2733  1.000  0.126  |  0.004  |  0.996  0.811   （L̂ 有效秩 5）
+    无噪声、3% 坏点：‖L̂−L‖/‖L‖ = 5.0e-03，‖Ŝ−S‖/‖S‖ = 2.2e-02，L̂ 的秩 6（真实秩 ≤ 6）
+    失效 1：第 4 列从第 100 分钟起整体抬高 60bp（持续溢价）→ Ŝ 只拿走平均 6.4bp，L̂ 吸收 51.8bp
+    失效 2：第 120 分钟所有序列同时 −150bp（全市场闪崩）→ Ŝ 在该行平均 -8.3bp，L̂ 吸收 -141.7bp
+
+[8] 压缩感知
+    算例 2x₁ + x₂ = 2：L1 最小解 [1. 0.]（‖x‖₁ = 1.000），L2 最小解 [0.8 0.4]（‖x‖₁ = 1.200）
+    相变（n = 80，高斯 A，基追踪 = 线性规划，6 次重复的成功率；行：δ = m/n，列：ρ = s/m）
+    δ\ρ   0.1  0.2  0.3  0.4  0.5  0.6  0.7  0.8  0.9
+    0.1  0.83 0.33 0.50 0.00 0.00 0.00 0.00 0.00 0.00
+    0.2  1.00 0.83 0.00 0.00 0.00 0.00 0.00 0.00 0.00
+    0.3  1.00 1.00 0.67 0.00 0.00 0.00 0.00 0.00 0.00
+    0.4  1.00 1.00 0.67 0.50 0.00 0.00 0.00 0.00 0.00
+    0.5  1.00 1.00 1.00 0.83 0.00 0.00 0.00 0.00 0.00
+    0.6  1.00 1.00 1.00 0.50 0.17 0.17 0.00 0.00 0.00
+    0.7  1.00 1.00 1.00 1.00 0.50 0.00 0.00 0.00 0.00
+    0.8  1.00 1.00 1.00 1.00 1.00 0.50 0.00 0.00 0.00
+    0.9  1.00 1.00 1.00 1.00 1.00 1.00 0.33 0.00 0.00
+    m = 50、n = 100 的高斯 A：随机抽 2000 个大小为 8 的支撑集，δ₈ 至少 1.414（远超 √2 − 1；RIP 只是充分条件）
+    n=100, m=50, s=6，独立高斯列：无噪声基追踪成功率 1.00；σ=0.05 时 Lasso 前 6 大恰为真支撑集的比例 1.00，相对误差均值 0.135
+    n=100, m=50, s=6，成组近重复列（组内相关约 0.92）：无噪声基追踪成功率 1.00；σ=0.05 时 Lasso 前 6 大恰为真支撑集的比例 0.60，相对误差均值 0.384
+    有噪声（n=200, m=80, s=10, σ=0.05）：Lasso(α=0.0005) 相对误差 0.129，非零个数 43，真支撑集全部入选 True
+    有噪声（n=200, m=80, s=10, σ=0.05）：Lasso(α=0.002) 相对误差 0.163，非零个数 12，真支撑集全部入选 True
+    有噪声（n=200, m=80, s=10, σ=0.05）：Lasso(α=0.01) 相对误差 0.763，非零个数 5，真支撑集全部入选 False
+    对照：最小 L2 范数解相对误差 0.735
+
+[9] 组合：低秩补全 + 缺失非随机（200 用户 × 80 代币，秩 3，噪声 0.6，观测 20%；全局均值 + ALS(k=3, λ=2)；6 次重复，方括号为最小–最大）
+    logit P(观测) = a + γ·z，z 取个体噪声 E/σ（「赚了才会来评分」）或潜在偏好 L（「看好才会去交易」）
+    选择依据 γ   观测均值   未观测真值均值 | 朴素 ALS：偏差  RMSE | 真实倾向 IPW：偏差  RMSE
+    E  0.0    +0.003     -0.003        |  +0.003 [-0.04,+0.04]  0.385 | +0.003 [-0.04,+0.04]  0.385
+    E  0.5    +0.235     -0.003        |  +0.235 [+0.21,+0.26]  0.445 | +0.007 [-0.01,+0.03]  0.400
+    E  1.0    +0.413     -0.001        |  +0.414 [+0.39,+0.44]  0.548 | +0.036 [+0.02,+0.06]  0.434
+    E  2.0    +0.621     -0.000        |  +0.621 [+0.60,+0.64]  0.699 | +0.193 [+0.16,+0.22]  0.452
+    L  0.5    +0.406     -0.103        |  +0.395 [+0.36,+0.45]  0.621 | +0.026 [+0.01,+0.04]  0.392
+    L  1.0    +0.718     -0.181        |  +0.520 [+0.44,+0.60]  0.858 | +0.130 [+0.10,+0.17]  0.445
+    L  2.0    +1.058     -0.265        |  +0.943 [+0.83,+1.08]  1.333 | +0.494 [+0.38,+0.63]  0.899
+    γ = 2 时改变倾向截断下限（6 次重复的均值）：IPW 偏差 / RMSE
+    E：截断 0.05 +0.193 / 0.452；截断 0.01 +0.063 / 0.461；不截断 +0.024 / 0.473
+    L：截断 0.05 +0.494 / 0.899；截断 0.01 +0.354 / 0.821；不截断 +0.286 / 0.799
+
+总运行时间 113.8 秒</div>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把「补得出来」当成「补得对」，还用观测格做验证。</strong>算法对任何空格都会给出一个数，但冷启动用户、新币、按偏好选择的数据都不满足定理的条件。留出的验证集继承同样的选择偏差，离线指标会偏乐观。应该留一小部分随机曝光的探索数据来验证。</li>
+  <li><strong>截断秩取「真实秩」，或者取「解释 90% 方差」的个数。</strong>弱成分在噪声中算出来的方向几乎全是噪声，留下反而更差。而 90% 这个比例和噪声有多大没有关系。应该看奇异值是否明显超出噪声边。</li>
+  <li><strong>忘了核范数会收缩。</strong>soft-impute 把每个奇异值都减去 $\lambda$，大的也不例外，所以恢复的数值系统性偏小。需要准确的大小时，选好秩之后，在选出的子空间里不带惩罚地重做一次最小二乘，或者改用已知秩的 ALS。</li>
+  <li><strong>以为鲁棒 PCA 能抓所有异常。</strong>它只分离「稀疏且位置随机」的异常。持续偏移、整行事件、缓慢漂移都会被当作正常结构吸收。这几类要另配检测器，例如 D10 的变点检测。</li>
+  <li><strong>把压缩感知的保证套到回归上。</strong>这些保证针对随机测量。回归中高度相关的特征不满足 RIP，有噪声时 Lasso 选出的变量不稳定，换一批数据可能就换一组。不要把选中的变量当作「真变量」报告（B03、F03）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>求 $A=\begin{pmatrix}2&2\\1&-1\end{pmatrix}$ 的奇异值、最佳秩 1 近似及其 Frobenius 误差。</p>
+  <details><summary>查看答案</summary>
+    <p>照算例 1 的步骤：先求 $A\T A$ 的特征值，再求最大奇异值对应的两个方向，最后拼出 $A_1$。</p>
+    <p>$A\T A=\begin{pmatrix}5&3\\3&5\end{pmatrix}$，特征值 8、2，所以 $d_1=2\sqrt2=2.828$，$d_2=\sqrt2=1.414$。特征值 8 的特征向量是 $\bm v_1=(1,1)/\sqrt2$，$A\bm v_1=(4,0)/\sqrt2$，除以长度得 $\bm u_1=(1,0)$。于是 $A_1=d_1\bm u_1\bm v_1\T=\begin{pmatrix}2&2\\0&0\end{pmatrix}$，$A-A_1=\begin{pmatrix}0&0\\1&-1\end{pmatrix}$，误差 $\sqrt2=d_2$。</p>
+    <p>这个矩阵的两行本来就互相垂直，所以秩 1 近似就是留下长的那一行，丢掉短的那一行。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>$\Omega$ 是观测到的位置，$P_\Omega$ 只保留这些位置，$P_\Omega^\perp$ 只保留其余位置。soft-impute 的每一步是 $Z^{(t+1)}=\operatorname{SVT}_\lambda\big(P_\Omega(X)+P_\Omega^\perp(Z^{(t)})\big)$。证明每一步都不增加目标 $g(Z)=\frac12\|P_\Omega(X-Z)\|_F^2+\lambda\|Z\|_*$。提示：构造 $Q(Z\mid\tilde Z)=\frac12\|P_\Omega(X)+P_\Omega^\perp(\tilde Z)-Z\|_F^2+\lambda\|Z\|_*$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$Q$ 是一个处处不低于 $g$、在当前点和 $g$ 相切的「上盖」。把上盖降到最低，$g$ 就不会升高。</p>
+    <p>先证 $Q$ 盖在 $g$ 上面。把误差按观测和未观测的位置分开，两部分没有重叠，平方可以直接相加：$\|P_\Omega(X)+P_\Omega^\perp(\tilde Z)-Z\|_F^2=\|P_\Omega(X-Z)\|_F^2+\|P_\Omega^\perp(\tilde Z-Z)\|_F^2\ge\|P_\Omega(X-Z)\|_F^2$。所以 $Q(Z\mid\tilde Z)\ge g(Z)$，且 $Z=\tilde Z$ 时取等号。</p>
+    <p>soft-impute 取的正是上盖的最低点：$Z^{(t+1)}=\argmin_ZQ(Z\mid Z^{(t)})=\operatorname{SVT}_\lambda(\cdot)$。于是 $g(Z^{(t+1)})\le Q(Z^{(t+1)}\mid Z^{(t)})\le Q(Z^{(t)}\mid Z^{(t)})=g(Z^{(t)})$。三步依次用了：$Q$ 在 $g$ 上面；$Z^{(t+1)}$ 是 $Q$ 的最低点；在当前点两者相等。</p>
+    <p>这类算法叫 MM，优化–最小化（majorization–minimization）。处理隐变量和缺失数据的 EM 算法（期望–最大化），单调性也是这样证明的（B08、C09）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>$M(x)=\begin{pmatrix}2&1\\1&x\end{pmatrix}$，$x$ 缺失。求核范数最小的 $x^*$ 与最小核范数，并判断它是否为秩 1 补全。</p>
+  <details><summary>查看答案</summary>
+    <p>用算例 2 的判别条件。$a=2$，$b=c=1$，$a^2=4\ge bc=1$，所以 $x^*=bc/a=0.5$，正是秩 1 补全。代入公式：$\|M\|_*^2=4+1+1+0.25+2|1-1|=6.25$，$\|M\|_*=2.5$。也可用 $\sqrt{(a^2+b^2)(a^2+c^2)}/a=\sqrt{25}/2=2.5$。缺的格子比左上角的 2 小，不是尖峰，所以核范数能找对。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>证明秩 $r$ 的 $n_1\times n_2$ 矩阵集合的维数是 $r(n_1+n_2-r)$，并说明为什么补全至少需要这么多个观测。</p>
+  <details><summary>查看答案</summary>
+    <p>第一种数法见 3.2。紧凑 SVD 有 $n_1r+r+n_2r$ 个数，正交约束 $U\T U=I$、$V\T V=I$ 各 $r(r+1)/2$ 个独立方程，相减得 $r(n_1+n_2-r)$。</p>
+    <p>第二种数法：把矩阵写成 $Z=PQ\T$，$P$ 是 $n_1\times r$，$Q$ 是 $n_2\times r$，一共 $(n_1+n_2)r$ 个参数。但有重复：对任意可逆的 $r\times r$ 矩阵 $G$，$PG$、$QG^{-\top}$ 给出同一个 $Z$。$G$ 有 $r^2$ 个数，减去这些重复，得到同样的答案。</p>
+    <p>每个观测相当于一个方程。观测少于维数时，方程比未知数少，满足观测的低秩矩阵如果存在，一般会连成一片，而不是只有一个，所以不可能唯一确定。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>$1000\times1000$ 的秩 1 矩阵，每个元素独立以概率 $p$ 被观测。要使「每一行都至少有一个观测」的概率不低于 0.99，$p$ 大约至少是多少？总观测数约多少？与自由度相比如何？</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.4 的办法。一行全空的概率约 $e^{-1000p}$，存在空行的概率不超过 1000 行加起来。要求 $1000\,e^{-1000p}\le0.01$ ⇒ $p\ge\ln(10^5)/1000=0.0115$，总观测约 $0.0115\times10^6=11500$。</p>
+    <p>自由度是 $1\times(1000+1000-1)=1999$。仅仅「每行至少一个」这个必要条件，就要求约 5.8 倍于自由度的观测。多出来的倍数，就是随机采样要付的对数代价。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>未知向量 $\bm x$ 有 3 个分量，只做了一次测量，结果是 $x_1+x_2+2x_3=1$。基追踪在满足测量的向量里选 $\|\bm x\|_1$ 最小的。它能恢复哪些 1-稀疏向量？用零空间性质（NSP）验证。</p>
+  <details><summary>查看答案</summary>
+    <p>和算例 4 一样，比较「每花 1 单位能凑出多少」。$x_3$ 的系数最大，全用它最省：$\hat{\bm x}=(0,0,0.5)$，$\|\hat{\bm x}\|_1=0.5$。所以只有真值为 $(0,0,0.5)$ 时恢复成功。真值是 $(1,0,0)$ 或 $(0,1,0)$ 时都失败。</p>
+    <p>用 NSP 验证。零空间是满足 $h_1+h_2+2h_3=0$ 的向量。先看 $S=\{1\}$：零空间含 $\bm h=(2,0,-1)$，$\|\bm h_S\|_1=2\gt\|\bm h_{S^c}\|_1=1$，不满足。$S=\{2\}$ 同理。再看 $S=\{3\}$：零空间中任意 $\bm h=(h_1,h_2,-(h_1+h_2)/2)$ 有 $|h_1+h_2|/2\lt|h_1|+|h_2|$（$\bm h\ne\bm 0$），满足。结论与直接计算一致：只有落在第 3 个坐标上的 1-稀疏向量能恢复。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>某交易所用矩阵分解给用户推荐代币，离线评估（从历史交易中随机留出 10%）显示命中率很高，上线后效果平平。给出至少两个统计上的解释与改进办法。</p>
+  <details><summary>查看答案</summary>
+    <p>离线和上线用的不是同一种数据，从这一点出发可以找到几个原因。</p>
+    <ol>
+      <li><strong>缺失非随机。</strong>历史交易是用户自己选的，留出集同样有偏，离线指标偏乐观。改进：用随机曝光的探索数据做评估，用逆倾向加权（IPW）训练。</li>
+      <li><strong>反馈回路。</strong>推荐本身改变了用户的行为，上线后的分布和历史数据不同。改进：持续留一小部分随机流量，定期重新训练和评估。</li>
+      <li><strong>冷启动。</strong>新币、新用户几乎没有观测。改进：加入代币与用户的内容特征。</li>
+      <li><strong>曝光问题。</strong>没交易不等于不喜欢，可能只是没看到。改进：记录哪些代币真的展示过，把「没看到」和「看到了没买」分开。</li>
+    </ol>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>证明 $\|Z\|_*=\max_{\|W\|_2\le1}\operatorname{tr}(W\T Z)$，也就是核范数是谱范数的对偶范数。并据此说明 $\partial\|Z\|_*$ 中包含 $UV\T$。这里 $Z=U\Sigma V\T$ 是紧凑 SVD，$\partial\|Z\|_*$ 是核范数在 $Z$ 处所有次梯度的集合。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先证右边不会超过左边，再找一个 $W$ 正好达到。</p>
+    <p>由 3.4 的 von Neumann 迹不等式，$\operatorname{tr}(W\T Z)\le\sum_id_i(W)d_i(Z)\le d_1(W)\sum_id_i(Z)\le\|Z\|_*$，最后一步用了 $d_1(W)=\|W\|_2\le1$。取 $W=UV\T$，它不为 0 的奇异值全是 1，所以 $\|UV\T\|_2=1$。代入得 $\operatorname{tr}(VU\T U\Sigma V\T)=\operatorname{tr}\Sigma=\|Z\|_*$，等号成立。</p>
+    <p>再看次梯度。核范数写成了 $\max_W\operatorname{tr}(W\T Z)$，也就是许多线性函数里最高的那个。这种函数在一点的次梯度，就是在该点取到最大值的那些 $W$，所以 $UV\T\in\partial\|Z\|_*$。更一般地，$\partial\|Z\|_*=\{UV\T+W_\perp:U\T W_\perp=0,\ W_\perp V=0,\ \|W_\perp\|_2\le1\}$。</p>
+    <p>它有什么用？3.4 的软阈值解 $Z$ 是不是最优，只要检查 $(Y-Z)/\lambda\in\partial\|Z\|_*$，也就是看 $(Y-Z)/\lambda$ 在不在这个集合里。Python [4] 和验证块都做了这个数值检查。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§12.3「Missing Values and Matrix Completion」：用迭代 SVD 做补全的入门讲法。它和本章的 soft-impute 思路相同，都是「用当前估计填空，再做一次低秩近似」；区别是它固定只留前 $M$ 个成分，不把奇异值减去 $\lambda$。<strong>ESL</strong>（2nd ed.）§14.5.1 SVD 与最佳低秩近似。</li>
+  <li>Hastie, Tibshirani &amp; Wainwright (2015) <em>Statistical Learning with Sparsity</em>：第 7 章矩阵分解、近似与补全（soft-impute、鲁棒 PCA），第 10 章信号近似与压缩感知。本章大体对应这两章。</li>
+  <li>Foucart &amp; Rauhut (2013) <em>A Mathematical Introduction to Compressive Sensing</em>；Wainwright (2019) <em>High-Dimensional Statistics</em>（低秩矩阵估计与 RIP 的非渐近理论）。</li>
+  <li>Eckart &amp; Young (1936) The approximation of one matrix by another of lower rank，<em>Psychometrika</em>；Gavish &amp; Donoho (2014) The optimal hard threshold for singular values is $4/\sqrt3$，<em>IEEE Trans. Inf. Theory</em>；Benaych-Georges &amp; Nadakuditi (2012) The singular values and vectors of low rank perturbations of large rectangular random matrices，<em>J. Multivariate Analysis</em>。</li>
+  <li>Fazel (2002) <em>Matrix Rank Minimization with Applications</em>（斯坦福博士论文）；Candès &amp; Recht (2009) Exact matrix completion via convex optimization，<em>Found. Comput. Math.</em>；Candès &amp; Tao (2010) The power of convex relaxation，<em>IEEE Trans. Inf. Theory</em>；Recht (2011) A simpler approach to matrix completion，<em>JMLR</em>；Cai, Candès &amp; Shen (2010) A singular value thresholding algorithm for matrix completion，<em>SIAM J. Optim.</em>；Mazumder, Hastie &amp; Tibshirani (2010) Spectral regularization algorithms for learning large incomplete matrices，<em>JMLR</em>。</li>
+  <li>Koren, Bell &amp; Volinsky (2009) Matrix factorization techniques for recommender systems，<em>IEEE Computer</em>；Hu, Koren &amp; Volinsky (2008) Collaborative filtering for implicit feedback datasets，<em>ICDM</em>；Srebro, Rennie &amp; Jaakkola (2005) Maximum-margin matrix factorization，<em>NIPS</em>；Ge, Lee &amp; Ma (2016) Matrix completion has no spurious local minimum，<em>NIPS</em>。</li>
+  <li>Candès, Li, Ma &amp; Wright (2011) Robust principal component analysis?，<em>J. ACM</em>；Chandrasekaran, Sanghavi, Parrilo &amp; Willsky (2011) Rank-sparsity incoherence for matrix decomposition，<em>SIAM J. Optim.</em>。</li>
+  <li>Donoho (2006) Compressed sensing，<em>IEEE Trans. Inf. Theory</em>；Candès, Romberg &amp; Tao (2006) Robust uncertainty principles，<em>IEEE Trans. Inf. Theory</em>；Candès (2008) The restricted isometry property and its implications for compressed sensing，<em>Comptes Rendus Mathématique</em>；Donoho &amp; Tanner (2009) Observed universality of phase transitions in high-dimensional geometry，<em>Phil. Trans. R. Soc. A</em>。</li>
+  <li>Marlin &amp; Zemel (2009) Collaborative prediction and ranking with non-random missing data，<em>RecSys</em>；Schnabel 等 (2016) Recommendations as treatments: debiasing learning and evaluation，<em>ICML</em>；Ma &amp; Chen (2019) Missing not at random in matrix completion，<em>NeurIPS</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ---------- 线性代数小工具（矩阵 = 行数组） ---------- */
+  const zeros = (n, m) => Array.from({ length: n }, () => new Float64Array(m));
+  const tr = A => { const n = A.length, m = A[0].length, B = zeros(m, n); for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) B[j][i] = A[i][j]; return B; };
+  const fro = A => { let s = 0; for (const r of A) for (const v of r) s += v * v; return Math.sqrt(s); };
+  const sub = (A, B) => A.map((r, i) => r.map((v, j) => v - B[i][j]));
+  /* 单边 Jacobi SVD：A (m×n) = U diag(s) Vᵀ；V0 为热启动用的右奇异向量（可选） */
+  function svd(A, V0) {
+    let m = A.length, n = A[0].length, T = false;
+    if (m < n) { A = tr(A); [m, n] = [n, m]; T = true; }
+    let V;
+    if (V0 && !T && V0.length === n) V = V0.map(v => Float64Array.from(v)); else V = Array.from({ length: n }, (_, j) => { const v = new Float64Array(n); v[j] = 1; return v; });
+    const W = V.map(v => { const w = new Float64Array(m); for (let i = 0; i < m; i++) { let s = 0; const r = A[i]; for (let k = 0; k < n; k++) s += r[k] * v[k]; w[i] = s; } return w; });
+    for (let sw = 0; sw < 40; sw++) {
+      let off = 0;
+      for (let p = 0; p < n - 1; p++) for (let q = p + 1; q < n; q++) {
+        const wp = W[p], wq = W[q]; let a = 0, b = 0, c = 0;
+        for (let i = 0; i < m; i++) { a += wp[i] * wp[i]; b += wq[i] * wq[i]; c += wp[i] * wq[i]; }
+        if (a * b === 0) continue; const rc = Math.abs(c) / Math.sqrt(a * b); if (rc < 1e-13) continue; if (rc > off) off = rc;
+        const z = (b - a) / (2 * c), t = (z >= 0 ? 1 : -1) / (Math.abs(z) + Math.sqrt(1 + z * z)), cs = 1 / Math.sqrt(1 + t * t), sn = cs * t;
+        for (let i = 0; i < m; i++) { const x = wp[i], y = wq[i]; wp[i] = cs * x - sn * y; wq[i] = sn * x + cs * y; }
+        const vp = V[p], vq = V[q];
+        for (let i = 0; i < n; i++) { const x = vp[i], y = vq[i]; vp[i] = cs * x - sn * y; vq[i] = sn * x + cs * y; }
+      }
+      if (off < 1e-11) break;
+    }
+    const s = W.map(w => Math.sqrt(w.reduce((a, v) => a + v * v, 0))), o = s.map((_, j) => j).sort((a, b) => s[b] - s[a]);
+    const S = o.map(j => s[j]), U = o.map(j => W[j].map(v => (s[j] > 1e-300 ? v / s[j] : 0))), Vs = o.map(j => V[j]);   // U, V 以「列向量数组」存储
+    return T ? { U: Vs, s: S, V: U, T: true } : { U, s: S, V: Vs, T: false };
+  }
+  /* 由 SVD 重构：只用前 k 个、奇异值替换为 d */
+  function recon(F, d, n, m) { const Z = zeros(n, m); d.forEach((dv, j) => { if (dv <= 0) return; const u = F.U[j], v = F.V[j]; for (let i = 0; i < n; i++) { const a = dv * u[i]; if (a === 0) continue; const r = Z[i]; for (let k = 0; k < m; k++) r[k] += a * v[k]; } }); return Z; }
+  /* 奇异值软阈值 */
+  function svtOp(Y, lam, Vw) { const F = svd(Y, Vw), d = F.s.map(v => Math.max(v - lam, 0)); return { Z: recon(F, d, Y.length, Y[0].length), rank: d.filter(v => v > 0).length, nuc: d.reduce((a, b) => a + b, 0), V: F.T ? null : F.V, s: F.s }; }
+  /* 小型线性方程组（部分主元高斯消元） */
+  function solve(A, y) { const n = y.length, a = A.map((r, i) => Array.from(r).concat([y[i]])); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c] / a[c][c]; for (let k = c; k <= n; k++) a[r][k] -= f * a[c][k]; } } return a.map((r, i) => r[n] / r[i]); }
+  const pq = (P, Q) => P.map(p => Q.map(q => { let s = 0; for (let a = 0; a < p.length; a++) s += p[a] * q[a]; return s; }));
+  /* 鲁棒 PCA（不精确增广拉格朗日 / ADMM；μ 逐步放大以加速） */
+  function rpcaRun(M, iters = 200) {
+    const n = M.length, m = M[0].length, lam = 1 / Math.sqrt(Math.max(n, m)); let l1 = 0; M.forEach(r => r.forEach(v => (l1 += Math.abs(v))));
+    let mu = n * m / (4 * l1); const muMax = mu * 1e6, nM = fro(M); let L = zeros(n, m), S = zeros(n, m), Y = zeros(n, m), Vw = null, it = 0, rk = 0; const T1 = zeros(n, m);
+    for (it = 0; it < iters; it++) {
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) T1[i][j] = M[i][j] - S[i][j] + Y[i][j] / mu;
+      const o = svtOp(T1, 1 / mu, Vw); L = o.Z; Vw = o.V; rk = o.rank; let rr = 0;
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) { const x = M[i][j] - L[i][j] + Y[i][j] / mu; S[i][j] = Math.sign(x) * Math.max(Math.abs(x) - lam / mu, 0); const e = M[i][j] - L[i][j] - S[i][j]; Y[i][j] += mu * e; rr += e * e; }
+      if (Math.sqrt(rr) / nM < 1e-7) break;
+      mu = Math.min(mu * 1.05, muMax);
+    }
+    return { L, S, it: it + 1, rank: rk };
+  }
+  /* 基追踪（ADMM）：min ‖x‖₁ s.t. Ax = y */
+  function chol(A) { const n = A.length, Lc = zeros(n, n); for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) { let s = A[i][j]; for (let k = 0; k < j; k++) s -= Lc[i][k] * Lc[j][k]; Lc[i][j] = i === j ? Math.sqrt(Math.max(s, 1e-300)) : s / Lc[j][j]; } return Lc; }
+  function cholSolve(Lc, b) { const n = b.length, y = new Float64Array(n), x = new Float64Array(n); for (let i = 0; i < n; i++) { let s = b[i]; for (let k = 0; k < i; k++) s -= Lc[i][k] * y[k]; y[i] = s / Lc[i][i]; } for (let i = n - 1; i >= 0; i--) { let s = y[i]; for (let k = i + 1; k < n; k++) s -= Lc[k][i] * x[k]; x[i] = s / Lc[i][i]; } return x; }
+  function bpADMM(A, y, iters = 600, rho = 1) {
+    const m = A.length, n = A[0].length, AAt = zeros(m, m); for (let i = 0; i < m; i++) for (let j = 0; j <= i; j++) { let s = 0; for (let k = 0; k < n; k++) s += A[i][k] * A[j][k]; AAt[i][j] = AAt[j][i] = s; }
+    const Lc = chol(AAt); let x = new Float64Array(n), z = new Float64Array(n), u = new Float64Array(n);
+    const proj = v => { const r = new Float64Array(m); for (let i = 0; i < m; i++) { let s = -y[i]; for (let k = 0; k < n; k++) s += A[i][k] * v[k]; r[i] = s; } const w = cholSolve(Lc, r), out = Float64Array.from(v); for (let i = 0; i < m; i++) for (let k = 0; k < n; k++) out[k] -= A[i][k] * w[i]; return out; };
+    for (let t = 0; t < iters; t++) { x = proj(z.map((v, k) => v - u[k])); z = x.map((v, k) => { const a = v + u[k]; return Math.sign(a) * Math.max(Math.abs(a) - 1 / rho, 0); }); for (let k = 0; k < n; k++) u[k] += x[k] - z[k]; }
+    return Array.from(z);
+  }
+  /* ISTA 求 Lasso：½‖y − Ax‖² + α‖x‖₁ */
+  function lassoISTA(A, y, alpha, iters = 1500) {
+    const m = A.length, n = A[0].length; let Lp = 0; { const F = svd(A); Lp = F.s[0] * F.s[0]; }
+    let x = new Float64Array(n);
+    for (let t = 0; t < iters; t++) { const r = new Float64Array(m); for (let i = 0; i < m; i++) { let s = -y[i]; for (let k = 0; k < n; k++) s += A[i][k] * x[k]; r[i] = s; }
+      const g = new Float64Array(n); for (let i = 0; i < m; i++) for (let k = 0; k < n; k++) g[k] += A[i][k] * r[i];
+      x = x.map((v, k) => { const a = v - g[k] / Lp; return Math.sign(a) * Math.max(Math.abs(a) - alpha / Lp, 0); }); }
+    return Array.from(x);
+  }
+  const randn = (R, n, m) => Array.from({ length: n }, () => Float64Array.from({ length: m }, () => R.normal()));
+  const orthCols = (R, n, r) => { const C = []; for (let j = 0; j < r; j++) { let v = Float64Array.from({ length: n }, () => R.normal()); for (const c of C) { let d = 0; for (let i = 0; i < n; i++) d += v[i] * c[i]; for (let i = 0; i < n; i++) v[i] -= d * c[i]; } let nv = 0; for (let i = 0; i < n; i++) nv += v[i] * v[i]; nv = Math.sqrt(nv); C.push(v.map(x => x / nv)); } return C; };
+  const expit = t => 1 / (1 + Math.exp(-t));
+  const fmtE = (x, d = 1) => (Math.abs(x) < 1e-3 && x !== 0 ? x.toExponential(d).replace('e', '\\times10^{') + '}' : F(x, 3));
+  const debounce = (f, ms) => { let t = null; return v => { clearTimeout(t); t = setTimeout(() => f(v), ms); }; };
+
+  /* ====================== 图 1：SVD 几何 ====================== */
+  (function () {
+    const s = { a: 3, b: 0, c: 4, d: 5 };
+    const ro = SC.readout('ro-svd');
+    [['a', '$a_{11}$'], ['b', '$a_{12}$'], ['c', '$a_{21}$'], ['d', '$a_{22}$']].forEach(([k, lb]) => SC.slider('ctl-svd', { label: lb, min: -5, max: 5, step: 0.5, value: s[k], fmt: v => v.toFixed(1), onInput: v => { s[k] = v; ch.update(); } }));
+    const th = M.linspace(0, 2 * Math.PI, 241);
+    const ch = SC.chart('ch-svd', P => {
+      const A = [[s.a, s.b], [s.c, s.d]], Fd = svd(A), d1 = Fd.s[0], d2 = Fd.s[1];
+      let u1 = Array.from(Fd.U[0]), v1 = Array.from(Fd.V[0]);
+      if (u1[0] < 0 || (u1[0] === 0 && u1[1] < 0)) { u1 = u1.map(x => -x); v1 = v1.map(x => -x); }
+      const u2 = d2 > 1e-12 ? Array.from(Fd.U[1]) : [-u1[1], u1[0]];
+      const A1 = [[d1 * u1[0] * v1[0], d1 * u1[0] * v1[1]], [d1 * u1[1] * v1[0], d1 * u1[1] * v1[1]]];
+      const img = B => th.map(t => [B[0][0] * Math.cos(t) + B[0][1] * Math.sin(t), B[1][0] * Math.cos(t) + B[1][1] * Math.sin(t)]);
+      const E = img(A), S1 = img(A1), Rg = Math.max(1.5, d1 * 1.1), D = [[A[0][0] - A1[0][0], A[0][1] - A1[0][1]], [A[1][0] - A1[1][0], A[1][1] - A1[1][1]]];
+      const eF = Math.sqrt(D.flat().reduce((x, y) => x + y * y, 0)), e2 = svd(D).s[0];
+      ro.set(`$d_1=${F(d1, 4)}$，$d_2=${F(d2, 4)}$ &nbsp;·&nbsp; $\\bm u_1=(${F(u1[0], 4)},\\ ${F(u1[1], 4)})$，$\\bm v_1=(${F(v1[0], 4)},\\ ${F(v1[1], 4)})$ &nbsp;·&nbsp; $A_1=\\begin{pmatrix}${F(A1[0][0], 3)}&${F(A1[0][1], 3)}\\\\${F(A1[1][0], 3)}&${F(A1[1][1], 3)}\\end{pmatrix}$ &nbsp;·&nbsp; $\\|A-A_1\\|_F=${F(eF, 4)}$，$\\|A-A_1\\|_2=${F(e2, 4)}$ &nbsp;·&nbsp; $\\|A\\|_F^2=${F(A.flat().reduce((x, y) => x + y * y, 0), 3)}=d_1^2+d_2^2$`);
+      return { data: [
+        { x: th.map(Math.cos), y: th.map(Math.sin), mode: 'lines', line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '单位圆' },
+        { x: E.map(p => p[0]), y: E.map(p => p[1]), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'A·单位圆' },
+        { x: S1.map(p => p[0]), y: S1.map(p => p[1]), mode: 'lines', line: { color: P.c[7], width: 4 }, name: 'A₁·单位圆（秩 1）' },
+        { x: [0, d1 * u1[0]], y: [0, d1 * u1[1]], mode: 'lines+markers', line: { color: P.c[1], width: 3 }, marker: { size: [0, 9], color: P.c[1] }, name: 'd₁u₁' },
+        { x: [0, d2 * u2[0]], y: [0, d2 * u2[1]], mode: 'lines+markers', line: { color: P.c[2], width: 3 }, marker: { size: [0, 9], color: P.c[2] }, name: 'd₂u₂' },
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x₁' }, range: [-Rg, Rg], zeroline: true }, yaxis: { title: { text: 'x₂' }, range: [-Rg, Rg], scaleanchor: 'x', zeroline: true } } };
+    });
+  })();
+
+  /* ====================== 图 2：谱与截断 ====================== */
+  (function () {
+    const s = { sc: 1, sig: 1, k: 3 }, n = 120, m = 60, base = [60, 40, 25, 10];
+    const ro = SC.readout('ro-spec');
+    let R0, D;
+    SC.slider('ctl-spec', { label: '信号强度 $s$', min: 0.4, max: 2.5, step: 0.1, value: s.sc, fmt: v => v.toFixed(1), onInput: v => { s.sc = v; up(); } });
+    SC.slider('ctl-spec', { label: '噪声 $\\sigma$', min: 0.5, max: 2, step: 0.1, value: s.sig, fmt: v => v.toFixed(1), onInput: v => { s.sig = v; up(); } });
+    SC.slider('ctl-spec', { label: '截断秩 $k$', min: 0, max: 12, step: 1, value: s.k, onInput: v => { s.k = v; chE.update(); } });
+    const seeder = SC.seedControl('ctl-spec', { seed: 72, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() {
+      const R = SC.rng(R0), U = orthCols(R, n, 4), V = orthCols(R, m, 4), E = randn(R, n, m), th = base.map(v => v * s.sc);
+      const L = zeros(n, m); for (let j = 0; j < 4; j++) for (let i = 0; i < n; i++) for (let k = 0; k < m; k++) L[i][k] += th[j] * U[j][i] * V[j][k];
+      const X = L.map((r, i) => r.map((v, k) => v + s.sig * E[i][k])), Fx = svd(X), nL = fro(L), nX = fro(X);
+      const errL = [], errX = []; for (let k = 0; k <= 12; k++) { const Z = recon(Fx, Fx.s.slice(0, k), n, m); errL.push(fro(sub(Z, L)) / nL); errX.push(fro(sub(Z, X)) / nX); }
+      D = { th, s: Fx.s, errL, errX, edge: s.sig * (Math.sqrt(n) + Math.sqrt(m)), thr: s.sig * Math.pow(n * m, 0.25) };
+    }
+    function up() { comp(); chS.update(); chE.update(); }
+    comp();
+    const chS = SC.chart('ch-spec-s', P => { const idx = M.range(1, 21);
+      return { data: [{ x: idx, y: D.s.slice(0, 20), mode: 'markers', marker: { size: 8, color: P.c[0] }, name: '观测奇异值' }, { x: [1, 2, 3, 4], y: D.th, mode: 'markers', marker: { size: 11, symbol: 'diamond-open', color: P.c[1], line: { width: 2 } }, name: '真实 θ' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.edge, y1: D.edge, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.thr, y1: D.thr, line: { color: P.c[2], dash: 'dot' } }],
+          annotations: [{ xref: 'paper', x: 1, y: D.edge, text: '噪声边', showarrow: false, xanchor: 'right', yanchor: 'bottom', font: { color: P.ink2, size: 11 } }, { xref: 'paper', x: 1, y: D.thr, text: '可检测门槛', showarrow: false, xanchor: 'right', yanchor: 'top', font: { color: P.c[2], size: 11 } }],
+          xaxis: { title: { text: '序号 i' } }, yaxis: { title: { text: '奇异值' }, rangemode: 'tozero' } } }; });
+    const chE = SC.chart('ch-spec-e', P => { const ks = M.range(0, 13), best = D.errL.indexOf(Math.min(...D.errL));
+      const pred = D.th.map(t => (t > D.thr ? Math.sqrt((t * t + n * s.sig ** 2) * (t * t + m * s.sig ** 2)) / t : D.edge));
+      ro.set(`噪声边 $${F(D.edge, 2)}$，门槛 $${F(D.thr, 2)}$ &nbsp;·&nbsp; 观测前 5 个奇异值 $${D.s.slice(0, 5).map(v => F(v, 2)).join(',\\ ')}$ &nbsp;·&nbsp; 尖峰公式预言 $${pred.map(v => F(v, 2)).join(',\\ ')}$ &nbsp;·&nbsp; 最优截断秩 $k^*=${best}$（真实秩 4） &nbsp;·&nbsp; 当前 $k=${s.k}$：$\\|\\hat X_k-L\\|_F/\\|L\\|_F=${F(D.errL[s.k], 3)}$`);
+      return { data: [{ x: ks, y: D.errL, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '与真实 L 的误差' }, { x: ks, y: D.errX, mode: 'lines+markers', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '与观测 X 的残差' }, { x: [best], y: [D.errL[best]], mode: 'markers', marker: { size: 14, symbol: 'star', color: P.c[2] }, name: '最优 k' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.k, x1: s.k, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }], xaxis: { title: { text: '截断秩 k' } }, yaxis: { title: { text: '相对 Frobenius 误差' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 3：四种矩阵的谱 ====================== */
+  (function () {
+    const s = { se: 0.8 }, n = 200, m = 60;
+    const ro = SC.readout('ro-when');
+    let R0, D;
+    SC.slider('ctl-when', { label: '特质噪声 $\\sigma_\\varepsilon$', min: 0.1, max: 2, step: 0.1, value: s.se, fmt: v => v.toFixed(1), onInput: v => { s.se = v; up(); } });
+    const seeder = SC.seedControl('ctl-when', { seed: 73, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const center = X => { const m2 = X[0].length, mu = new Array(m2).fill(0); X.forEach(r => r.forEach((v, j) => (mu[j] += v / X.length))); return X.map(r => r.map((v, j) => v - mu[j])); };
+    function comp() {
+      const R = SC.rng(R0), Fm = randn(R, n, 3).map(r => [2 * r[0], r[1], 0.7 * r[2]]), Bm = randn(R, m, 3), E = randn(R, n, m);
+      const fac = Fm.map((f, i) => Bm.map((b, j) => f[0] * b[0] + f[1] * b[1] + f[2] * b[2] + s.se * E[i][j]));
+      const tau = M.linspace(0.02, 1, m), l2 = tau.map(t => (1 - Math.exp(-t / 0.5)) / (t / 0.5)), l3 = l2.map((v, j) => v - Math.exp(-tau[j] / 0.5));
+      let lv = 0.06, sl = -0.02, cu = 0.01; const ts = [];
+      for (let i = 0; i < n; i++) { lv += 0.002 * R.normal(); sl += 0.003 * R.normal(); cu += 0.003 * R.normal(); ts.push(tau.map((_, j) => lv + sl * l2[j] + cu * l3[j] + 0.0005 * R.normal())); }
+      const Ub = randn(R, n, 3), Vb = randn(R, m, 3), bin = Ub.map(u => Vb.map(v => (u[0] * v[0] + u[1] * v[1] + u[2] * v[2] > 0 ? 1 : 0)));
+      const noi = randn(R, n, m);
+      D = [['因子收益', fac], ['期限结构', ts], ['二值符号', bin], ['独立噪声', noi]].map(([nm, X]) => { const sv = svd(center(X)).s, e = sv.map(v => v * v), tot = M.sum(e), cum = M.cumsum(e).map(v => v / tot);
+        return { nm, sv, cum, n90: cum.findIndex(v => v >= 0.9) + 1, n99: cum.findIndex(v => v >= 0.99) + 1 }; });
+    }
+    function up() { comp(); chS.update(); chC.update(); }
+    comp();
+    const chS = SC.chart('ch-when-s', P => ({ data: D.map((d, k) => ({ x: M.range(1, m + 1), y: d.sv.map(v => Math.max(v / d.sv[0], 1e-6)), mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[k], width: 2 }, name: d.nm })),
+      layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '序号 i' } }, yaxis: { title: { text: 'dᵢ / d₁（对数轴）' }, type: 'log' } } }));
+    const chC = SC.chart('ch-when-c', P => { ro.set(D.map(d => `${d.nm}：90% 需 $${d.n90}$ 个、99% 需 $${d.n99}$ 个`).join(' &nbsp;·&nbsp; '));
+      return { data: D.map((d, k) => ({ x: M.range(1, m + 1), y: d.cum, mode: 'lines', line: { color: P.c[k], width: 2.5 }, name: d.nm })),
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [0.9, 0.99].map(y => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color: P.ink2, dash: 'dot' } })), xaxis: { title: { text: '成分数 k' } }, yaxis: { title: { text: '累计能量占比' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 4：2×2 补全 ====================== */
+  const nuc22 = (a, b, c, x) => Math.sqrt(a * a + b * b + c * c + x * x + 2 * Math.abs(a * x - b * c));
+  const xstar22 = (a, b, c) => (a * a >= b * c ? (b * c) / a : a);
+  (function () {
+    const s = { a: 1, b: 2, c: 3 };
+    const ro = SC.readout('ro-nuc');
+    [['a', '$a$'], ['b', '$b$'], ['c', '$c$']].forEach(([k, lb]) => SC.slider('ctl-nuc', { label: lb, min: 0.2, max: 3, step: 0.1, value: s[k], fmt: v => v.toFixed(1), onInput: v => { s[k] = v; ch.update(); } }));
+    const ch = SC.chart('ch-nuc', P => {
+      const { a, b, c } = s, x1 = (b * c) / a, xs = xstar22(a, b, c), hi = Math.max(x1, a) + 3, xs_ = M.linspace(-2, hi, 400);
+      const d2 = x => { const f = Math.sqrt(a * a + b * b + c * c + x * x), dt = Math.abs(a * x - b * c); return Math.sqrt(Math.max(0, (f * f - Math.sqrt(Math.max(0, f ** 4 - 4 * dt * dt))) / 2)); };
+      const ok = Math.abs(xs - x1) < 1e-9;
+      ro.set(`$a^2=${F(a * a, 2)}$，$bc=${F(b * c, 2)}$ &nbsp;·&nbsp; 秩 1 补全 $x=bc/a=${F(x1, 4)}$，$\\|M\\|_*=${F(nuc22(a, b, c, x1), 4)}$ &nbsp;·&nbsp; 核范数最小 $x^*=${F(xs, 4)}$，$\\|M\\|_*=${F(nuc22(a, b, c, xs), 4)}$ &nbsp;·&nbsp; ${ok ? '<b>成功</b>：核范数找到了秩 1 补全' : '<b>失败</b>：$a^2\\lt bc$，核范数选了秩 2 的补全'}`);
+      return { data: [{ x: xs_, y: xs_.map(x => nuc22(a, b, c, x)), mode: 'lines', line: { color: P.c[0], width: 3 }, name: '‖M(x)‖*' }, { x: xs_, y: xs_.map(x => Math.sqrt(a * a + b * b + c * c + x * x)), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '‖M(x)‖F' }, { x: xs_, y: xs_.map(d2), mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dot' }, name: 'd₂(x)' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: xs, x1: xs, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], width: 3 } }, { type: 'line', x0: x1, x1: x1, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[2], width: 2, dash: 'dash' } }], xaxis: { title: { text: '缺失元素 x' } }, yaxis: { title: { text: '范数' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 5：soft-impute ====================== */
+  function lowRankData(R, n, m, r, sig) { const U = randn(R, n, r), V = randn(R, m, r), L = U.map(u => V.map(v => { let s = 0; for (let a = 0; a < r; a++) s += u[a] * v[a]; return s / Math.sqrt(r); })); return { L, X: L.map(row => row.map(v => v + sig * R.normal())) }; }
+  function maskOf(R, n, m, p, mode) { const a = M.range(0, n).map(u => Math.pow(u + 1, -0.9)), ma = M.mean(a); return M.range(0, n).map(u => M.range(0, m).map(() => (R.random() < (mode === 'tail' ? Math.min(0.95, p * a[u] / ma) : p) ? 1 : 0))); }
+  (function () {
+    const s = { r: 3, p: 0.25, lam: 2, mode: 'unif' }, n = 60, m = 40, sig = 0.2, iters = 80;
+    const ro = SC.readout('ro-si');
+    let R0, D;
+    SC.slider('ctl-si', { label: '真实秩 $r$', min: 1, max: 6, step: 1, value: s.r, onInput: debounce(v => { s.r = v; up(); }, 80) });
+    SC.slider('ctl-si', { label: '观测比例 $p$', min: 0.05, max: 0.6, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: debounce(v => { s.p = v; up(); }, 80) });
+    SC.slider('ctl-si', { label: '$\\lambda$', min: 0.2, max: 8, step: 0.2, value: s.lam, fmt: v => v.toFixed(1), onInput: debounce(v => { s.lam = v; up(); }, 80) });
+    SC.segmented('ctl-si', { label: '采样', options: [{ value: 'unif', label: '均匀' }, { value: 'tail', label: '长尾（活跃度幂律）' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    const seeder = SC.seedControl('ctl-si', { seed: 75, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() {
+      const R = SC.rng(R0), { L, X } = lowRankData(R, n, m, s.r, sig), W = maskOf(SC.rng(R0 + 1), n, m, s.p, s.mode);
+      let Z = zeros(n, m), Vw = null, rank = 0; const tr_ = [], te = [];
+      const rm = (A, B, sel) => { let se = 0, c = 0; for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (sel(i, j)) { se += (A[i][j] - B[i][j]) ** 2; c++; } return c ? Math.sqrt(se / c) : NaN; };
+      for (let t = 0; t < iters; t++) { const Y = X.map((row, i) => row.map((v, j) => (W[i][j] ? v : Z[i][j]))), o = svtOp(Y, s.lam, Vw); Z = o.Z; Vw = o.V; rank = o.rank; tr_.push(rm(Z, X, (i, j) => W[i][j])); te.push(rm(Z, L, (i, j) => !W[i][j])); }
+      const nobs = W.map(r => M.sum(r)), ue = M.range(0, n).map(i => { let se = 0, c = 0; for (let j = 0; j < m; j++) if (!W[i][j]) { se += (Z[i][j] - L[i][j]) ** 2; c++; } return c ? Math.sqrt(se / c) : NaN; });
+      const cm = M.range(0, m).map(j => { let sm = 0, c = 0; for (let i = 0; i < n; i++) if (W[i][j]) { sm += X[i][j]; c++; } return c ? sm / c : 0; });
+      D = { tr_, te, rank, nobs, ue, base: rm(L.map(r => r.map((_, j) => cm[j])), L, (i, j) => !W[i][j]), pobs: M.mean(nobs) / m };
+    }
+    function up() { comp(); chC.update(); chU.update(); }
+    comp();
+    const chC = SC.chart('ch-si-c', P => ({ data: [{ x: M.range(1, iters + 1), y: D.tr_, mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '训练 RMSE（观测格，对 X）' }, { x: M.range(1, iters + 1), y: D.te, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '测试 RMSE（未观测格，对 L）' }],
+      layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '迭代' } }, yaxis: { title: { text: 'RMSE' }, rangemode: 'tozero' } } }));
+    const chU = SC.chart('ch-si-u', P => { const pr = D.nobs.map((v, i) => [v, D.ue[i]]).filter(q => Number.isFinite(q[1])), lo = pr.filter(q => q[0] < s.r), hi = pr.filter(q => q[0] >= s.r);
+      ro.set(`实际观测比例 $${F(D.pobs, 3)}$ &nbsp;·&nbsp; soft-impute 测试 RMSE $${F(D.te[iters - 1], 3)}$（解的秩 ${D.rank}），按列均值 $${F(D.base, 3)}$ &nbsp;·&nbsp; 观测少于 $r$ 个的用户 ${lo.length} 名，平均 RMSE $${lo.length ? F(M.mean(lo.map(q => q[1])), 3) : '—'}$；其余用户 $${F(M.mean(hi.map(q => q[1])), 3)}$`);
+      return { data: [{ x: D.nobs.map(v => Math.max(v, 0.6)), y: D.ue, mode: 'markers', marker: { size: 7, color: D.nobs.map(v => (v < s.r ? P.c[7] : P.c[0])) }, hovertemplate: '观测 %{x} 个 · RMSE %{y:.3f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: s.r, x1: s.r, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '该用户的观测个数（对数轴）' }, type: 'log', tickvals: [1, 2, 3, 5, 10, 20, 40], ticktext: ['≤1', '2', '3', '5', '10', '20', '40'] }, yaxis: { title: { text: '该用户的测试 RMSE' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== ALS（按观测列表，供图 6、8、12 使用） ====================== */
+  function alsFit(X, W, k, lam, iters, R, opt = {}) {
+    const n = X.length, m = X[0].length, rows = M.range(0, n).map(u => { const o = []; for (let i = 0; i < m; i++) if (W[u][i]) o.push(i); return o; }), cols = M.range(0, m).map(i => { const o = []; for (let u = 0; u < n; u++) if (W[u][i]) o.push(u); return o; });
+    let Q = M.range(0, m).map(() => M.range(0, k).map(() => R.normal() / Math.sqrt(k))), P = M.range(0, n).map(() => new Array(k).fill(0));
+    const half = (Y, Fx, lists, get) => { for (let u = 0; u < lists.length; u++) { const G = M.range(0, k).map(a => { const r = new Array(k).fill(0); r[a] = lam; return r; }), b = new Array(k).fill(0);
+        for (const i of lists[u]) { const [w, x] = get(u, i), f = Fx[i]; for (let a = 0; a < k; a++) { b[a] += w * x * f[a]; for (let c = 0; c <= a; c++) G[a][c] += w * f[a] * f[c]; } }
+        for (let a = 0; a < k; a++) for (let c = a + 1; c < k; c++) G[a][c] = G[c][a];
+        Y[u] = solve(G, b); } };
+    for (let t = 0; t < iters; t++) { half(P, Q, rows, (u, i) => [W[u][i], X[u][i]]); half(Q, P, cols, (i, u) => [W[u][i], X[u][i]]); if (opt.onIter) opt.onIter(t, P, Q); }
+    return { P, Q, Z: pq(P, Q) };
+  }
+
+  /* ====================== 图 6：补全相变 ====================== */
+  (function () {
+    const s = { mode: 'unif' }, n = 30, ranks = [1, 2, 3, 4, 5, 6], ps = M.range(1, 10).map(v => v / 10);
+    const ro = SC.readout('ro-phase');
+    let R0, D;
+    SC.segmented('ctl-phase', { label: '采样', options: [{ value: 'unif', label: '均匀' }, { value: 'tail', label: '长尾（活跃度幂律）' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    const seeder = SC.seedControl('ctl-phase', { seed: 76, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() {
+      const R = SC.rng(R0), Zs = ranks.map(r => ps.map(p => { let ok = 0; for (let rep = 0; rep < 2; rep++) { const { L } = lowRankData(R, n, n, r, 0), W = maskOf(R, n, n, p, s.mode), f = alsFit(L, W, r, 1e-6, 40, R); ok += fro(sub(f.Z, L)) / fro(L) < 1e-2 ? 1 : 0; } return ok / 2; }));
+      const need = ranks.map((r, k) => { const j = Zs[k].findIndex((v, jj) => Zs[k].slice(jj).every(w => w >= 0.5)); return j < 0 ? NaN : ps[j]; });
+      D = { Zs, need, dof: ranks.map(r => (r * (2 * n - r)) / (n * n)) };
+    }
+    function up() { comp(); chH.update(); chC.update(); }
+    comp();
+    const chH = SC.chart('ch-ph-h', P => ({ data: [{ type: 'heatmap', x: ps, y: ranks, z: D.Zs, zmin: 0, zmax: 1, colorscale: SC.sequentialScale(P), colorbar: { title: { text: '成功率' }, len: 0.8 }, hovertemplate: 'p=%{x} · r=%{y} · 成功率 %{z}<extra></extra>' },
+      { x: D.dof, y: ranks, mode: 'lines+markers', line: { color: '#ffffff', width: 3 }, marker: { size: 6, color: '#ffffff' }, name: '自由度比', hoverinfo: 'skip' }],
+      layout: { showlegend: false, xaxis: { title: { text: '观测比例 p' }, range: [0.03, 0.97] }, yaxis: { title: { text: '真实秩 r' }, dtick: 1 } } }));
+    const chC = SC.chart('ch-ph-c', P => { const mult = D.need.map((v, k) => v / D.dof[k]);
+      ro.set(`稳定成功（此后各列成功率 ≥ 0.5）所需的最小观测比例：` + ranks.map((r, k) => `$r=${r}$：${Number.isFinite(D.need[k]) ? D.need[k].toFixed(1) : '—'}`).join('，') + ` &nbsp;·&nbsp; 对应的「所需 / 自由度」倍数：` + mult.map(v => (Number.isFinite(v) ? v.toFixed(1) : '—')).join('，'));
+      return { data: [{ type: 'bar', x: ranks, y: mult, marker: { color: P.c[1] }, text: mult.map(v => (Number.isFinite(v) ? v.toFixed(1) : '')), textposition: 'outside', cliponaxis: false }],
+        layout: { showlegend: false, xaxis: { title: { text: '真实秩 r' }, dtick: 1 }, yaxis: { title: { text: '所需观测比例 / 自由度比' }, range: [0, 1.18 * Math.max(1, ...mult.filter(Number.isFinite))] } } }; });
+  })();
+
+  /* ====================== 图 7：ALS 算例 ====================== */
+  const EX3 = [[5, 3, 0], [4, 0, 1], [0, 1, 2]], EX3W = EX3.map(r => r.map(v => (v > 0 ? 1 : 0)));
+  function als3(steps, lam = 1) { let p = [0, 0, 0], q = [1, 1, 1]; const hist = [];
+    const J = () => { let s = 0; for (let u = 0; u < 3; u++) for (let i = 0; i < 3; i++) if (EX3W[u][i]) s += (EX3[u][i] - p[u] * q[i]) ** 2; return 0.5 * s + 0.5 * lam * (M.sum(p.map(v => v * v)) + M.sum(q.map(v => v * v))); };
+    hist.push(J());
+    for (let t = 1; t <= steps; t++) { if (t % 2) p = [0, 1, 2].map(u => { let a = 0, b = lam; for (let i = 0; i < 3; i++) if (EX3W[u][i]) { a += q[i] * EX3[u][i]; b += q[i] * q[i]; } return a / b; });
+      else q = [0, 1, 2].map(i => { let a = 0, b = lam; for (let u = 0; u < 3; u++) if (EX3W[u][i]) { a += p[u] * EX3[u][i]; b += p[u] * p[u]; } return a / b; }); hist.push(J()); }
+    return { p, q, hist }; }
+  (function () {
+    const s = { t: 2 };
+    const ro = SC.readout('ro-alsex');
+    SC.slider('ctl-alsex', { label: '已执行的半步数', min: 0, max: 30, step: 1, value: s.t, onInput: v => { s.t = v; up(); } });
+    function up() { chO.update(); chM.update(); }
+    const full = als3(30).hist;
+    const chO = SC.chart('ch-alsex-o', P => ({ data: [{ x: M.range(0, 31), y: full, mode: 'lines+markers', line: { color: P.c[0], width: 2 }, marker: { size: 5 }, name: 'J' }, { x: [s.t], y: [full[s.t]], mode: 'markers', marker: { size: 14, color: P.c[1] }, name: '当前' }],
+      layout: { showlegend: false, xaxis: { title: { text: '半步' } }, yaxis: { title: { text: '目标函数 J' }, type: 'log' } } }));
+    const chM = SC.chart('ch-alsex-m', P => { const r = als3(s.t), Z = r.p.map(a => r.q.map(b => a * b));
+      ro.set(`第 ${s.t} 个半步 &nbsp;·&nbsp; $\\bm p=(${r.p.map(v => F(v, 4)).join(',\\ ')})$，$\\bm q=(${r.q.map(v => F(v, 4)).join(',\\ ')})$ &nbsp;·&nbsp; $J=${F(r.hist[s.t], 4)}$ &nbsp;·&nbsp; 预测 $\\hat x_{13}=${F(Z[0][2], 4)}$，$\\hat x_{22}=${F(Z[1][1], 4)}$，$\\hat x_{31}=${F(Z[2][0], 4)}$`);
+      const txt = Z.map((row, u) => row.map((v, i) => (EX3W[u][i] ? `${EX3[u][i]} → ${v.toFixed(2)}` : `? → ${v.toFixed(2)}`)));
+      return { data: [{ type: 'heatmap', z: Z, x: ['代币 1', '代币 2', '代币 3'], y: ['用户 1', '用户 2', '用户 3'], zmin: 0, zmax: 5, colorscale: SC.sequentialScale(P), text: txt, texttemplate: '%{text}', textfont: { size: 14 }, showscale: false, hoverinfo: 'skip' }],
+        layout: { xaxis: { side: 'top' }, yaxis: { autorange: 'reversed' } } }; });
+  })();
+
+  /* ====================== 图 8：ALS 模拟 ====================== */
+  (function () {
+    const s = { k: 4, ll: Math.log10(2), p: 0.25 }, n = 150, m = 80, r = 4, its = 15, ks = [1, 2, 3, 4, 6, 8, 12, 16];
+    const ro = SC.readout('ro-als');
+    let R0, Dat, Cur, Kc;
+    SC.slider('ctl-als', { label: '因子数 $k$', min: 1, max: 16, step: 1, value: s.k, onInput: debounce(v => { s.k = v; run(); chI.update(); chK.update(); }, 80) });
+    SC.slider('ctl-als', { label: '$\\log_{10}\\lambda$', min: -2, max: 1.5, step: 0.1, value: s.ll, fmt: v => `${v.toFixed(1)}（λ=${Math.pow(10, v).toFixed(2)}）`, onInput: debounce(v => { s.ll = v; full(); }, 120) });
+    SC.slider('ctl-als', { label: '观测比例 $p$', min: 0.05, max: 0.4, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: debounce(v => { s.p = v; data(); full(); }, 120) });
+    const seeder = SC.seedControl('ctl-als', { seed: 78, onResample: R => { R0 = Math.floor(R.random() * 1e9); data(); full(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const rmse = (Z, B, W, obs) => { let se = 0, c = 0; for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (!!W[i][j] === obs) { se += (Z[i][j] - B[i][j]) ** 2; c++; } return Math.sqrt(se / c); };
+    function data() { const R = SC.rng(R0); Dat = lowRankData(R, n, m, r, 0.5); Dat.W = maskOf(SC.rng(R0 + 7), n, m, s.p, 'unif'); }
+    function run() { const tr_ = [], te = []; const f = alsFit(Dat.X, Dat.W, s.k, Math.pow(10, s.ll), its, SC.rng(R0 + 3), { onIter: (t, P, Q) => { const Z = pq(P, Q); tr_.push(rmse(Z, Dat.X, Dat.W, true)); te.push(rmse(Z, Dat.L, Dat.W, false)); } }); Cur = { tr_, te }; }
+    function kcurve() { Kc = [Math.pow(10, s.ll), 0.01].map(lam => ks.map(k => rmse(alsFit(Dat.X, Dat.W, k, lam, its, SC.rng(R0 + 3)).Z, Dat.L, Dat.W, false))); }
+    function full() { run(); kcurve(); chI.update(); chK.update(); }
+    data(); run(); kcurve();
+    const chI = SC.chart('ch-als-i', P => ({ data: [{ x: M.range(1, its + 1), y: Cur.tr_, mode: 'lines+markers', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '训练 RMSE（对 X）' }, { x: M.range(1, its + 1), y: Cur.te, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '测试 RMSE（对 L）' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'ALS 轮次' } }, yaxis: { title: { text: 'RMSE' }, rangemode: 'tozero' } } }));
+    const chK = SC.chart('ch-als-k', P => { ro.set(`$k=${s.k}$，$\\lambda=${F(Math.pow(10, s.ll), 3)}$：15 轮后训练 RMSE $${F(Cur.tr_[its - 1], 3)}$，测试 RMSE $${F(Cur.te[its - 1], 3)}$ &nbsp;·&nbsp; 当前 $\\lambda$ 下测试 RMSE 最小的 $k=${ks[Kc[0].indexOf(Math.min(...Kc[0]))]}$（$${F(Math.min(...Kc[0]), 3)}$）；$\\lambda=0.01$ 时 $k=4$ 与 $k=12$ 分别为 $${F(Kc[1][3], 3)}$、$${F(Kc[1][6], 3)}$ &nbsp;·&nbsp; $L$ 的标准差约 1`);
+      return { data: [{ x: ks, y: Kc[0], mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: `λ=${Math.pow(10, s.ll).toFixed(2)}` }, { x: ks, y: Kc[1], mode: 'lines+markers', line: { color: P.ink2, width: 2, dash: 'dash' }, name: 'λ=0.01' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.k, x1: s.k, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }], xaxis: { title: { text: '因子数 k' } }, yaxis: { title: { text: '测试 RMSE' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 9：鲁棒 PCA ====================== */
+  (function () {
+    const s = { rho: 0.05, col: 1, kind: 'rand' }, T = 120, K = 3, J = 8, N = K * J;
+    const ro = SC.readout('ro-rpca');
+    let R0, D;
+    SC.slider('ctl-rpca', { label: '坏点比例 $\\rho$', min: 0, max: 0.3, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: debounce(v => { s.rho = v; up(); }, 120) });
+    SC.slider('ctl-rpca', { label: '查看第几条序列', min: 1, max: N, step: 1, value: s.col, onInput: v => { s.col = v; chT.update(); } });
+    SC.segmented('ctl-rpca', { label: '异常类型', options: [{ value: 'rand', label: '随机坏点' }, { value: 'step', label: '持续溢价（第 4 列）' }, { value: 'row', label: '全市场闪崩（第 80 分钟）' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    const seeder = SC.seedControl('ctl-rpca', { seed: 79, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() {
+      const R = SC.rng(R0), paths = new Array(K).fill(0), basis = M.range(0, N).map(() => 3 * R.normal()), L = zeros(T, N);
+      for (let t = 0; t < T; t++) { const f = 8 * R.normal(); for (let k = 0; k < K; k++) paths[k] += f + 6 * R.normal(); for (let j = 0; j < N; j++) L[t][j] = paths[Math.floor(j / J)] + basis[j]; }
+      const S = zeros(T, N), idx = M.range(0, T).map(() => new Array(N).fill(false));
+      for (let t = 0; t < T; t++) for (let j = 0; j < N; j++) if (R.random() < s.rho) { S[t][j] = (R.random() < 0.5 ? -1 : 1) * (20 + 180 * R.random()); idx[t][j] = true; }
+      if (s.kind === 'step') for (let t = 60; t < T; t++) { S[t][3] += 60; idx[t][3] = true; }
+      if (s.kind === 'row') for (let j = 0; j < N; j++) { S[80][j] -= 150; idx[80][j] = true; }
+      const Mx = L.map((r, t) => r.map((v, j) => v + S[t][j] + 0.5 * R.normal())), rp = rpcaRun(Mx, 200);
+      const mu = M.range(0, N).map(j => M.mean(Mx.map(r => r[j]))), Mc = Mx.map(r => r.map((v, j) => v - mu[j])), Fp = svd(Mc), Lp = recon(Fp, Fp.s.slice(0, K), T, N).map(r => r.map((v, j) => v + mu[j]));
+      const res = Mx.map((r, t) => r.map((v, j) => v - Lp[t][j])), madP = 1.4826 * M.quantile(res.flatMap(r => Array.from(r, Math.abs)), 0.5);
+      const zc = M.range(0, N).map(j => { const col = Mx.map(r => r[j]), md = M.quantile(col, 0.5), mad = 1.4826 * M.quantile(col.map(v => Math.abs(v - md)), 0.5); return { md, mad }; });
+      const pr = det => { let tp = 0, nd = 0, np = 0; for (let t = 0; t < T; t++) for (let j = 0; j < N; j++) { const d = det(t, j); if (d) nd++; if (idx[t][j]) np++; if (d && idx[t][j]) tp++; } return { P: nd ? tp / nd : NaN, R: np ? tp / np : NaN }; };
+      const nL = fro(L);
+      D = { L, Mx, idx, rp, Lp, mR: pr((t, j) => Math.abs(rp.S[t][j]) > 10), mP: pr((t, j) => Math.abs(res[t][j]) > 5 * madP), mZ: pr((t, j) => Math.abs(Mx[t][j] - zc[j].md) / zc[j].mad > 5), mX: pr((t, j) => { const g = Math.floor(j / J) * J, row = Array.from(Mx[t]).slice(g, g + J), md = M.quantile(row, 0.5), sd = Math.max(1.4826 * M.quantile(row.map(v => Math.abs(v - md)), 0.5), 1); return Math.abs(Mx[t][j] - md) / sd > 5; }), eR: fro(sub(rp.L, L)) / nL, eP: fro(sub(Lp, L)) / nL,
+        stepS: s.kind === 'step' ? M.mean(M.range(60, T).map(t => rp.S[t][3])) : NaN, stepL: s.kind === 'step' ? M.mean(M.range(60, T).map(t => rp.L[t][3] - L[t][3])) : NaN, rowS: s.kind === 'row' ? M.mean(rp.S[80]) : NaN, rowL: s.kind === 'row' ? M.mean(rp.L[80].map((v, j) => v - L[80][j])) : NaN };
+    }
+    function up() { comp(); chT.update(); chB.update(); }
+    comp();
+    const chT = SC.chart('ch-rp-t', P => { const j = s.col - 1, ts = M.range(0, T), bad = ts.filter(t => D.idx[t][j]);
+      return { data: [{ x: ts, y: D.Mx.map(r => r[j]), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.6), width: 1.5 }, name: '观测' }, { x: ts, y: D.L.map(r => r[j]), mode: 'lines', line: { color: P.ink, width: 2, dash: 'dash' }, name: '真实 L' },
+        { x: ts, y: D.Lp.map(r => r[j]), mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'PCA 的 L̂' }, { x: ts, y: D.rp.L.map(r => r[j]), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'RPCA 的 L̂' },
+        { x: bad, y: bad.map(t => D.Mx[t][j]), mode: 'markers', marker: { symbol: 'x', size: 9, color: P.c[7] }, name: '真实坏点' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '分钟' } }, yaxis: { title: { text: `序列 ${s.col}（代币 ${Math.floor(j / J) + 1}，交易所 ${(j % J) + 1}），bp` } } } }; });
+    const chB = SC.chart('ch-rp-b', P => { const nm = ['RPCA', 'PCA（3 成分）', '逐列稳健 z', '截面稳健 z（已知分组）'], mm = [D.mR, D.mP, D.mZ, D.mX];
+      ro.set(`RPCA：精确率 $${F(D.mR.P, 3)}$、召回率 $${F(D.mR.R, 3)}$，$\\|\\hat L-L\\|_F/\\|L\\|_F=${F(D.eR, 4)}$（${D.rp.it} 步） &nbsp;·&nbsp; PCA：精确率 $${F(D.mP.P, 3)}$、召回率 $${F(D.mP.R, 3)}$，$\\|\\hat L-L\\|_F/\\|L\\|_F=${F(D.eP, 4)}$ &nbsp;·&nbsp; 逐列稳健 z 召回率 $${F(D.mZ.R, 3)}$ &nbsp;·&nbsp; 截面稳健 z（已知分组）：精确率 $${F(D.mX.P, 3)}$、召回率 $${F(D.mX.R, 3)}$` +
+        (s.kind === 'step' ? ` &nbsp;·&nbsp; 持续溢价 60bp：$\\hat S$ 拿走 $${F(D.stepS, 3)}$bp，$\\hat L$ 吸收 $${F(D.stepL, 3)}$bp` : '') + (s.kind === 'row' ? ` &nbsp;·&nbsp; 闪崩 −150bp：$\\hat S$ 在该行平均 $${F(D.rowS, 3)}$bp，$\\hat L$ 吸收 $${F(D.rowL, 3)}$bp` : ''));
+      return { data: [{ type: 'bar', x: nm, y: mm.map(v => v.P), name: '精确率', marker: { color: P.c[0] } }, { type: 'bar', x: nm, y: mm.map(v => v.R), name: '召回率', marker: { color: P.c[1] } }, { type: 'bar', x: nm.slice(0, 2), y: [D.eR, D.eP], name: '‖L̂−L‖/‖L‖', marker: { color: P.c[2] } }],
+        layout: { barmode: 'group', legend: { orientation: 'h', y: 1.14 }, yaxis: { title: { text: '比例' }, range: [0, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 10：L1 几何 ====================== */
+  (function () {
+    const s = { a1: 2, a2: 1, ax: 1 };
+    const ro = SC.readout('ro-cs2');
+    SC.slider('ctl-cs2', { label: '$a_1$', min: 0.2, max: 3, step: 0.1, value: s.a1, fmt: v => v.toFixed(1), onInput: v => { s.a1 = v; ch.update(); } });
+    SC.slider('ctl-cs2', { label: '$a_2$', min: 0.2, max: 3, step: 0.1, value: s.a2, fmt: v => v.toFixed(1), onInput: v => { s.a2 = v; ch.update(); } });
+    SC.segmented('ctl-cs2', { label: '真值', options: [{ value: 1, label: '在 $x_1$ 轴：$(1,0)$' }, { value: 2, label: '在 $x_2$ 轴：$(0,2)$' }], value: s.ax, onChange: v => { s.ax = +v; ch.update(); } });
+    const ch = SC.chart('ch-cs2', P => {
+      const x0 = s.ax === 1 ? [1, 0] : [0, 2], y = s.a1 * x0[0] + s.a2 * x0[1], a2n = s.a1 ** 2 + s.a2 ** 2, l2 = [s.a1 * y / a2n, s.a2 * y / a2n], r2 = Math.hypot(...l2);
+      const tie = Math.abs(s.a1 - s.a2) < 1e-9, l1 = s.a1 >= s.a2 ? [y / s.a1, 0] : [0, y / s.a2], t1 = Math.abs(l1[0]) + Math.abs(l1[1]), ok = !tie && Math.hypot(l1[0] - x0[0], l1[1] - x0[1]) < 1e-9;
+      const xs = M.linspace(-3.5, 3.5, 2), th = M.linspace(0, 2 * Math.PI, 200);
+      ro.set(`$y=${F(y, 3)}$ &nbsp;·&nbsp; L1 解 $(${F(l1[0], 4)},\\ ${F(l1[1], 4)})$，$\\|\\hat{\\bm x}\\|_1=${F(t1, 4)}$ &nbsp;·&nbsp; L2 解 $(${F(l2[0], 4)},\\ ${F(l2[1], 4)})$，$\\|\\hat{\\bm x}\\|_1=${F(Math.abs(l2[0]) + Math.abs(l2[1]), 4)}$ &nbsp;·&nbsp; ${tie ? '<b>$|a_1|=|a_2|$：L1 解不唯一</b>' : ok ? '<b>L1 恢复成功</b>' : '<b>L1 恢复失败</b>（真值不在 $|a_i|$ 较大的坐标上）'}`);
+      return { data: [{ x: xs, y: xs.map(x => (y - s.a1 * x) / s.a2), mode: 'lines', line: { color: P.ink, width: 2 }, name: '测量直线' },
+        { x: [t1, 0, -t1, 0, t1], y: [0, t1, 0, -t1, 0], mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.15), line: { color: P.c[1], width: 2 }, name: 'L1 球' },
+        { x: th.map(t => r2 * Math.cos(t)), y: th.map(t => r2 * Math.sin(t)), mode: 'lines', line: { color: P.c[0], width: 2, dash: 'dash' }, name: 'L2 球' },
+        { x: [x0[0]], y: [x0[1]], mode: 'markers', marker: { symbol: 'star', size: 16, color: P.ink }, name: '真值' }, { x: [l1[0]], y: [l1[1]], mode: 'markers', marker: { size: 11, color: P.c[1] }, name: 'L1 解' }, { x: [l2[0]], y: [l2[1]], mode: 'markers', marker: { size: 11, color: P.c[0] }, name: 'L2 解' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x₁' }, range: [-3.5, 3.5], zeroline: true }, yaxis: { title: { text: 'x₂' }, range: [-3, 3.5], scaleanchor: 'x', zeroline: true } } };
+    });
+  })();
+
+  /* ====================== 图 11：压缩感知相变 ====================== */
+  function designMat(R, m, n, kind) { let A; if (kind === 'grp') { const Zg = randn(R, m, n / 5); A = M.range(0, m).map(i => Float64Array.from({ length: n }, (_, j) => Zg[i][Math.floor(j / 5)] + 0.3 * R.normal())); } else A = randn(R, m, n);
+    for (let j = 0; j < n; j++) { let s = 0; for (let i = 0; i < m; i++) s += A[i][j] ** 2; s = Math.sqrt(s); for (let i = 0; i < m; i++) A[i][j] /= s; } return A; }
+  function sparseVec(R, n, s) { const x = new Array(n).fill(0), id = R.shuffle(M.range(0, n)).slice(0, s); id.forEach(j => (x[j] = (R.random() < 0.5 ? -1 : 1) * (0.5 + R.random()))); return x; }
+  const mv = (A, x) => A.map(r => r.reduce((s, v, k) => s + v * x[k], 0));
+  const relErr = (a, b) => Math.sqrt(a.reduce((s, v, k) => s + (v - b[k]) ** 2, 0) / b.reduce((s, v) => s + v * v, 0));
+  (function () {
+    const s = { m: 20, s: 4, sig: 0, kind: 'g' }, n = 40, grid = M.range(1, 10).map(v => v / 10);
+    const ro = SC.readout('ro-cs');
+    let R0, H;
+    SC.slider('ctl-cs', { label: '测量数 $m$', min: 4, max: 38, step: 1, value: s.m, onInput: debounce(v => { s.m = v; one(); }, 60) });
+    SC.slider('ctl-cs', { label: '稀疏度 $s$', min: 1, max: 20, step: 1, value: s.s, onInput: debounce(v => { s.s = v; one(); }, 60) });
+    SC.slider('ctl-cs', { label: '噪声 $\\sigma$', min: 0, max: 0.1, step: 0.01, value: s.sig, fmt: v => v.toFixed(2), onInput: debounce(v => { s.sig = v; one(); }, 60) });
+    SC.segmented('ctl-cs', { label: '设计', options: [{ value: 'g', label: '独立高斯' }, { value: 'grp', label: '成组近重复列' }], value: s.kind, onChange: v => { s.kind = v; one(); } });
+    const seeder = SC.seedControl('ctl-cs', { seed: 81, onResample: R => { R0 = Math.floor(R.random() * 1e9); phase(); one(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function phase() { const R = SC.rng(R0); H = grid.map(rho => grid.map(dl => { const m = Math.round(dl * n), sp = Math.max(1, Math.round(rho * m)); let ok = 0; for (let rep = 0; rep < 2; rep++) { const A = designMat(R, m, n, 'g'), x0 = sparseVec(R, n, sp), xh = bpADMM(A, mv(A, x0), 400); ok += relErr(xh, x0) < 1e-3 ? 1 : 0; } return ok / 2; })); }
+    let One;
+    function one(draw = true) { const R = SC.rng(R0 + 11), A = designMat(R, s.m, n, s.kind), x0 = sparseVec(R, n, Math.min(s.s, n)), y = mv(A, x0).map(v => v + s.sig * R.normal());
+      const xh = s.sig > 0 ? lassoISTA(A, y, s.sig * Math.sqrt(2 * Math.log(n)), 1500) : bpADMM(A, y, 800);
+      const sup = new Set(x0.map((v, j) => (v ? j : -1)).filter(j => j >= 0)), top = M.range(0, n).sort((a, b) => Math.abs(xh[b]) - Math.abs(xh[a])).slice(0, sup.size);
+      One = { x0, xh, err: relErr(xh, x0), supOk: top.every(j => sup.has(j)) }; if (draw) { chH.update(); chX.update(); } }
+    phase(); one(false);
+    const chH = SC.chart('ch-cs-h', P => ({ data: [{ type: 'heatmap', x: grid, y: grid, z: H, zmin: 0, zmax: 1, colorscale: SC.sequentialScale(P), colorbar: { title: { text: '成功率' }, len: 0.8 }, hovertemplate: 'δ=%{x} · ρ=%{y} · 成功率 %{z}<extra></extra>' },
+      { x: [s.m / n], y: [Math.min(s.s / s.m, 1)], mode: 'markers', marker: { size: 16, symbol: 'circle-open', color: '#ffffff', line: { width: 3 } }, hoverinfo: 'skip' }],
+      layout: { showlegend: false, xaxis: { title: { text: 'δ = m/n（测量比例）' }, range: [0.05, 0.95] }, yaxis: { title: { text: 'ρ = s/m' }, range: [0.05, 0.95] } } }));
+    const chX = SC.chart('ch-cs-x', P => { const j = M.range(0, n), nz = j.filter(k => One.x0[k] !== 0);
+      ro.set(`$m=${s.m}$，$s=${s.s}$（$\\delta=${F(s.m / n, 3)}$，$\\rho=${F(s.s / s.m, 3)}$），${s.sig > 0 ? `Lasso（$\\alpha=${F(s.sig * Math.sqrt(2 * Math.log(n)), 3)}$）` : '基追踪'} &nbsp;·&nbsp; 相对误差 $${fmtE(One.err)}$ &nbsp;·&nbsp; 前 $s$ 大系数${One.supOk ? '<b>恰为</b>' : '<b>不是</b>'}真支撑集`);
+      return { data: [{ x: nz.flatMap(k => [k, k, null]), y: nz.flatMap(k => [0, One.x0[k], null]), mode: 'lines', line: { color: P.ink2, width: 3 }, name: '真值', hoverinfo: 'skip' }, { x: j, y: One.xh, mode: 'markers', marker: { size: 7, color: P.c[1] }, name: '估计' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '坐标 j（成组设计中每 5 个为一组）' } }, yaxis: { title: { text: '系数' } } } }; });
+  })();
+
+  /* ====================== 图 12：MNAR ====================== */
+  (function () {
+    const s = { on: 'E', g: 1 }, n = 150, m = 60, r = 3, sig = 0.6, gs = [0, 0.5, 1, 1.5, 2, 2.5];
+    const ro = SC.readout('ro-mnar');
+    let R0, Base, Cur, Curve;
+    SC.segmented('ctl-mnar', { label: '选择依据', options: [{ value: 'E', label: '个体噪声 $E$（赚了才评）' }, { value: 'L', label: '潜在偏好 $L$（看好才买）' }], value: s.on, onChange: v => { s.on = v; all(); } });
+    SC.slider('ctl-mnar', { label: '选择强度 $\\gamma$', min: 0, max: 2.5, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: debounce(v => { s.g = v; Cur = fit(s.g, true); chS.update(); chB.update(); }, 100) });
+    const seeder = SC.seedControl('ctl-mnar', { seed: 82, onResample: R => { R0 = Math.floor(R.random() * 1e9); base(); all(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function base() { const R = SC.rng(R0), U = randn(R, n, r), V = randn(R, m, r), L = U.map(u => V.map(v => (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / Math.sqrt(r))), E = M.range(0, n).map(() => M.range(0, m).map(() => sig * R.normal())), Ur = M.range(0, n).map(() => M.range(0, m).map(() => R.random())); Base = { L, E, Ur }; }
+    function fit(g, keep) {
+      const { L, E, Ur } = Base, z = L.map((row, i) => row.map((v, j) => g * (s.on === 'E' ? E[i][j] / sig : v)));
+      let lo = -30, hi = 30; for (let it = 0; it < 60; it++) { const a = (lo + hi) / 2; let mp = 0; z.forEach(row => row.forEach(v => (mp += expit(a + v)))); if (mp / (n * m) > 0.2) hi = a; else lo = a; }
+      const a0 = (lo + hi) / 2, pi = z.map(row => row.map(v => expit(a0 + v))), W = pi.map((row, i) => row.map((p, j) => (Ur[i][j] < p ? 1 : 0))), X = L.map((row, i) => row.map((v, j) => v + E[i][j]));
+      let so = 0, no = 0, sw = 0, swx = 0; const Wt = pi.map((row, i) => row.map((p, j) => (W[i][j] ? 1 / Math.max(p, 0.05) : 0)));
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (W[i][j]) { so += X[i][j]; no++; sw += Wt[i][j]; swx += Wt[i][j] * X[i][j]; }
+      const mu0 = so / no, mu1 = swx / sw, wm = sw / no, Wn = Wt.map(row => row.map(v => v / wm));
+      const Zn = alsFit(X.map(row => row.map(v => v - mu0)), W, 3, 2, 20, SC.rng(R0 + 5)).Z.map(row => row.map(v => v + mu0));
+      const Zw = alsFit(X.map(row => row.map(v => v - mu1)), Wn, 3, 2, 20, SC.rng(R0 + 5)).Z.map(row => row.map(v => v + mu1));
+      let tl = 0, bn = 0, bw = 0, en = 0, ew = 0, c = 0; const pts = [];
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) if (!W[i][j]) { tl += L[i][j]; bn += Zn[i][j]; bw += Zw[i][j]; en += (Zn[i][j] - L[i][j]) ** 2; ew += (Zw[i][j] - L[i][j]) ** 2; c++; if (keep && pts.length < 300 && (i * 31 + j * 17) % 7 === 0) pts.push([L[i][j], Zn[i][j], Zw[i][j]]); }
+      let tAll = 0; L.forEach(row => row.forEach(v => (tAll += v))); tAll /= n * m;
+      return { obsBias: mu0 - tAll, bn: (bn - tl) / c, bw: (bw - tl) / c, rn: Math.sqrt(en / c), rw: Math.sqrt(ew / c), pts, pobs: no / (n * m) };
+    }
+    function all() { Cur = fit(s.g, true); Curve = gs.map(g => fit(g, false)); chS.update(); chB.update(); }
+    base(); Cur = fit(s.g, true); Curve = gs.map(g => fit(g, false));
+    const chS = SC.chart('ch-mn-s', P => { const p = Cur.pts, lim = [-3.5, 3.5];
+      return { data: [{ x: lim, y: lim, mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'y = x', hoverinfo: 'skip' }, { x: p.map(v => v[0]), y: p.map(v => v[1]), mode: 'markers', marker: { size: 5, color: SC.alpha(P.c[1], 0.6) }, name: '朴素' }, { x: p.map(v => v[0]), y: p.map(v => v[2]), mode: 'markers', marker: { size: 5, color: SC.alpha(P.c[2], 0.6) }, name: 'IPW' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '真实 L（未观测格）' }, range: lim }, yaxis: { title: { text: '预测值' }, range: lim } } }; });
+    const chB = SC.chart('ch-mn-b', P => { ro.set(`$\\gamma=${F(s.g, 2)}$（实际观测率 $${F(Cur.pobs, 3)}$）&nbsp;·&nbsp; 观测均值的偏差 $${F(Cur.obsBias, 3)}$ &nbsp;·&nbsp; 朴素补全：偏差 $${F(Cur.bn, 3)}$，RMSE $${F(Cur.rn, 3)}$ &nbsp;·&nbsp; IPW：偏差 $${F(Cur.bw, 3)}$，RMSE $${F(Cur.rw, 3)}$`);
+      return { data: [{ x: gs, y: Curve.map(c => c.obsBias), mode: 'lines+markers', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '观测均值的偏差' }, { x: gs, y: Curve.map(c => c.bn), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '朴素补全的偏差' }, { x: gs, y: Curve.map(c => c.bw), mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, name: 'IPW 的偏差' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.g, x1: s.g, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, width: 1 } }], xaxis: { title: { text: '选择强度 γ' } }, yaxis: { title: { text: '未观测格的平均偏差' } } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 10, chapter: 'A16', tip: 'SVD、PCA 与因子模型：低秩的来源' },
+    { id: 'b09', label: 'B09 降维', x: 9, y: 30, chapter: 'B09', tip: 'PCA = 截断 SVD，Eckart–Young 作为结论' },
+    { id: 'd05', label: 'D05 组合与协方差', x: 9, y: 50, chapter: 'D05', tip: 'Marchenko–Pastur：噪声边的特征值版本' },
+    { id: 'b03', label: 'B03 正则化', x: 9, y: 70, chapter: 'B03', tip: '软阈值从系数推广到奇异值；Lasso = 有噪声的基追踪' },
+    { id: 'c09', label: 'C09 缺失数据', x: 9, y: 90, chapter: 'C09', tip: '补全定理暗含 MCAR；MNAR 下补全有偏' },
+    { id: 'self', label: 'G07 低秩方法', x: 47, y: 50, self: true, tip: '补全、协同过滤、鲁棒 PCA、压缩感知' },
+    { id: 'd09', label: 'D09 稳健统计', x: 85, y: 10, chapter: 'D09', tip: '鲁棒 PCA 是矩阵层面的稳健估计' },
+    { id: 'e09', label: 'E09 市场数据质量', x: 85, y: 28, chapter: 'E09', tip: '已知分组时用截面稳健 z 找坏报价' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 85, y: 46, chapter: 'C02', tip: '逆倾向加权修正非随机曝光' },
+    { id: 'f03', label: 'F03 高维推断 I', x: 85, y: 64, chapter: 'F03', tip: '相关设计下 Lasso 的选择不稳定，需要选择后推断' },
+    { id: 'g08', label: 'G08 凸优化', x: 85, y: 82, chapter: 'G08', tip: '近端梯度与 ADMM 的系统理论' },
+    { id: 'g06', label: 'G06 异常检测', x: 47, y: 92, chapter: 'G06', tip: '更一般的异常定义与无标签评估' },
+    { id: 'c15', label: 'C15 表示学习与检索', x: 47, y: 8, chapter: 'C15', tip: '隐因子向量也是一种 embedding' },
+  ], [
+    { from: 'a16', to: 'self' }, { from: 'b09', to: 'self' }, { from: 'd05', to: 'self' }, { from: 'b03', to: 'self' }, { from: 'c09', to: 'self' },
+    { from: 'd09', to: 'self' }, { from: 'e09', to: 'self' }, { from: 'c02', to: 'self' }, { from: 'self', to: 'f03' }, { from: 'self', to: 'g08' }, { from: 'self', to: 'g06' }, { from: 'self', to: 'c15' },
+  ], { height: 360 });
+
+  /* ====================== 验证块 ====================== */
+  SC.verify('verify-g07', () => {
+    const rows = [], R = SC.rng(7007);
+    const spec2 = A => svd(A).s[0];
+    // 算例 1
+    { const F1 = svd([[3, 0], [4, 5]]), u = F1.U[0], v = F1.V[0], A1 = [[0, 0], [0, 0]].map((r, i) => r.map((_, j) => F1.s[0] * u[i] * v[j]));
+      rows.push({ name: '算例 1：$d_1=\\sqrt{45}=6.7082$', analytic: Math.sqrt(45), numeric: F1.s[0], tol: 1e-10 });
+      rows.push({ name: '算例 1：$d_2=\\sqrt5=2.2361$', analytic: Math.sqrt(5), numeric: F1.s[1], tol: 1e-10 });
+      rows.push({ name: '算例 1：$A_1$ 的 $(2,1)$ 元素 $=4.5$', analytic: 4.5, numeric: A1[1][0], tol: 1e-10 });
+      rows.push({ name: '算例 1：$\\|A-A_1\\|_F=d_2$', analytic: Math.sqrt(5), numeric: fro(sub([[3, 0], [4, 5]], A1)), tol: 1e-10 }); }
+    // Eckart–Young
+    { const n = 30, m = 20, k = 4, X = randn(R, n, m), Fx = svd(X), Xk = recon(Fx, Fx.s.slice(0, k), n, m), D = sub(X, Xk);
+      rows.push({ name: 'Eckart–Young：$\\|X-X_4\\|_F^2=\\sum_{i\\gt4}d_i^2$（$30\\times20$ 随机矩阵）', analytic: M.sum(Fx.s.slice(k).map(v => v * v)), numeric: fro(D) ** 2, tol: 1e-8, relative: true });
+      rows.push({ name: 'Eckart–Young 谱范数版本：$\\|X-X_4\\|_2=d_5$', analytic: Fx.s[k], numeric: spec2(D), tol: 1e-8, relative: true });
+      let bad = 0; const best = fro(D);
+      for (let t = 0; t < 300; t++) { const Uq = orthCols(R, n, k), B = zeros(n, m); for (const q of Uq) { const qx = new Float64Array(m); for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) qx[j] += q[i] * X[i][j]; for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) B[i][j] += q[i] * qx[j]; } if (fro(sub(X, B)) < best - 1e-12) bad++; }
+      rows.push({ name: '300 个「投影到随机 4 维子空间」的秩 4 近似中，比截断 SVD 更好的个数', analytic: 0, numeric: bad, tol: 0 }); }
+    // 噪声边与尖峰模型（蒙特卡洛，固定种子）
+    { const n = 200, m = 80; let top = 0, edge = 0; const reps = 3;
+      for (let r = 0; r < reps; r++) { const E = randn(R, n, m); edge += svd(E).s[0] / reps; const u = orthCols(R, n, 1)[0], v = orthCols(R, m, 1)[0]; top += svd(E.map((row, i) => row.map((x, j) => x + 80 * u[i] * v[j]))).s[0] / reps; }
+      rows.push({ name: '噪声边：$200\\times80$ 纯噪声的最大奇异值 $\\approx\\sqrt{200}+\\sqrt{80}=23.09$', analytic: Math.sqrt(n) + Math.sqrt(m), numeric: edge, tol: 0.03, relative: true, note: '有限样本下略低于极限值（Tracy–Widom 波动约 $n^{-2/3}$ 量级）' });
+      rows.push({ name: '尖峰模型：$\\theta=80$ 时 $\\hat d_1\\approx\\sqrt{(\\theta^2+n_1)(\\theta^2+n_2)}/\\theta=81.75$', analytic: Math.sqrt((6400 + n) * (6400 + m)) / 80, numeric: top, tol: 0.01, relative: true }); }
+    // 2×2 核范数
+    { const A = [[R.normal(), R.normal()], [R.normal(), R.normal()]], det = A[0][0] * A[1][1] - A[0][1] * A[1][0], Fa = svd(A);
+      rows.push({ name: '$2\\times2$：$\\|M\\|_*=\\sqrt{\\|M\\|_F^2+2|\\det M|}$（随机矩阵）', analytic: Math.sqrt(fro(A) ** 2 + 2 * Math.abs(det)), numeric: Fa.s[0] + Fa.s[1], tol: 1e-10 });
+      const golden = f => { let a = -10, b = 20; const g = (Math.sqrt(5) - 1) / 2; for (let i = 0; i < 200; i++) { const c = b - g * (b - a), d = a + g * (b - a); if (f(c) < f(d)) b = d; else a = c; } return (a + b) / 2; };
+      const x1 = golden(x => nuc22(1, 2, 3, x)), x2 = golden(x => nuc22(3, 2, 1, x));
+      rows.push({ name: '算例 2：$(a,b,c)=(1,2,3)$ 的核范数最小点 $x^*=1$（黄金分割搜索）', analytic: 1, numeric: x1, tol: 1e-6 });
+      rows.push({ name: '算例 2：最小核范数 $=5$（用 SVD 计算）', analytic: 5, numeric: M.sum(svd([[1, 2], [3, x1]]).s), tol: 1e-8 });
+      rows.push({ name: '算例 2：秩 1 补全 $x=6$ 处 $\\|M\\|_*=\\sqrt{50}$', analytic: Math.sqrt(50), numeric: M.sum(svd([[1, 2], [3, 6]]).s), tol: 1e-10 });
+      rows.push({ name: '算例 2：$(3,2,1)$ 的核范数最小点 $x^*=bc/a=2/3$', analytic: 2 / 3, numeric: x2, tol: 1e-6 });
+      rows.push({ name: '习题 3：$(2,1,1)$ 的最小核范数 $=2.5$', analytic: 2.5, numeric: nuc22(2, 1, 1, golden(x => nuc22(2, 1, 1, x))), tol: 1e-8 }); }
+    // SVT
+    { const Y = randn(R, 20, 15), lam = 1.5, o = svtOp(Y, lam), G = sub(Y, o.Z).map(r => r.map(v => v / lam));
+      rows.push({ name: 'SVT 最优性：$\\|(Y-Z)/\\lambda\\|_2=1$（次梯度条件，$\\operatorname{rank}Z\\gt0$）', analytic: 1, numeric: spec2(G), tol: 1e-8 });
+      const obj = Z => 0.5 * fro(sub(Z, Y)) ** 2 + lam * M.sum(svd(Z).s), f0 = obj(o.Z); let bad = 0;
+      for (let t = 0; t < 100; t++) { const D = randn(R, 20, 15), sc = 0.05 * R.random(); if (obj(o.Z.map((r, i) => r.map((v, j) => v + sc * D[i][j]))) < f0 - 1e-10) bad++; }
+      rows.push({ name: 'SVT：100 个随机扰动中目标值更小的个数', analytic: 0, numeric: bad, tol: 0 }); }
+    // soft-impute 单调
+    { const { X } = lowRankData(R, 30, 20, 2, 0.3), W = maskOf(R, 30, 20, 0.4, 'unif'), lam = 1; let Z = zeros(30, 20), prev = Infinity, inc = 0;
+      for (let t = 0; t < 40; t++) { Z = svtOp(X.map((r, i) => r.map((v, j) => (W[i][j] ? v : Z[i][j]))), lam).Z; let s = 0; for (let i = 0; i < 30; i++) for (let j = 0; j < 20; j++) if (W[i][j]) s += (X[i][j] - Z[i][j]) ** 2; const g = 0.5 * s + lam * M.sum(svd(Z).s); if (g > prev + 1e-9) inc++; prev = g; }
+      rows.push({ name: 'soft-impute：40 步中目标值上升的次数（MM 单调性）', analytic: 0, numeric: inc, tol: 0 }); }
+    // 变分刻画
+    { const U = orthCols(R, 15, 3), V = orthCols(R, 10, 3), d = [5, 3, 1], Z = zeros(15, 10); for (let a = 0; a < 3; a++) for (let i = 0; i < 15; i++) for (let j = 0; j < 10; j++) Z[i][j] += d[a] * U[a][i] * V[a][j];
+      const P = M.range(0, 15).map(i => [0, 1, 2].map(a => U[a][i] * Math.sqrt(d[a]))), Q = M.range(0, 10).map(j => [0, 1, 2].map(a => V[a][j] * Math.sqrt(d[a])));
+      rows.push({ name: '变分刻画：$\\tfrac12(\\|U\\Sigma^{1/2}\\|_F^2+\\|V\\Sigma^{1/2}\\|_F^2)=\\|Z\\|_*$', analytic: M.sum(svd(Z).s), numeric: 0.5 * (fro(P) ** 2 + fro(Q) ** 2), tol: 1e-9 });
+      let bad = 0; for (let t = 0; t < 200; t++) { const G = [0, 1, 2].map(() => [0, 1, 2].map(() => R.normal())), Gi = [0, 1, 2].map(c => solve(G, [0, 1, 2].map(r => (r === c ? 1 : 0)))); // Gi[c] = G^{-1} 的第 c 列
+        const P2 = P.map(p => [0, 1, 2].map(c => p[0] * G[0][c] + p[1] * G[1][c] + p[2] * G[2][c])), Q2 = Q.map(q => [0, 1, 2].map(c => q[0] * Gi[c][0] + q[1] * Gi[c][1] + q[2] * Gi[c][2]));
+        if (0.5 * (fro(P2) ** 2 + fro(Q2) ** 2) < M.sum(d) - 1e-9) bad++; }
+      rows.push({ name: '变分刻画：200 个随机分解 $Z=(PG)(QG^{-\\top})\\T$ 中 $\\tfrac12(\\|P\\|_F^2+\\|Q\\|_F^2)\\lt\\|Z\\|_*$ 的个数', analytic: 0, numeric: bad, tol: 0 }); }
+    // 算例 3
+    { const a1 = als3(1), a2 = als3(2), Z = a2.p.map(a => a2.q.map(b => a * b));
+      rows.push({ name: '算例 3：解用户后 $J=13.1667$', analytic: 13.1667, numeric: a1.hist[1], tol: 1e-4 });
+      rows.push({ name: '算例 3：解代币后 $J=9.2250$', analytic: 9.225, numeric: a2.hist[2], tol: 1e-4 });
+      rows.push({ name: '算例 3：预测 $\\hat x_{13}=2.0465$', analytic: 2.0465, numeric: Z[0][2], tol: 1e-4 });
+      rows.push({ name: '算例 3：收敛后 $J=8.4335$', analytic: 8.4335, numeric: als3(400).hist[400], tol: 1e-4 });
+      const p = a1.p, q = [1, 1, 1]; let g = 0; for (let u = 0; u < 3; u++) { let gu = 1 * p[u]; for (let i = 0; i < 3; i++) if (EX3W[u][i]) gu -= (EX3[u][i] - p[u] * q[i]) * q[i]; g = Math.max(g, Math.abs(gu)); }
+      rows.push({ name: 'ALS 半步是精确块最小化：解用户后 $\\max_u|\\partial J/\\partial p_u|=0$', analytic: 0, numeric: g, tol: 1e-12 });
+      rows.push({ name: '自测 3.5(b)：$p=16/5.5=2.909$（黄金分割搜索岭目标）', analytic: 16 / 5.5, numeric: (() => { let a = -10, b = 10; const g = (Math.sqrt(5) - 1) / 2, f = t => 0.5 * ((4 - t) ** 2 + (6 - 2 * t) ** 2) + 0.25 * t * t; for (let i = 0; i < 200; i++) { const c = b - g * (b - a), d = a + g * (b - a); if (f(c) < f(d)) b = d; else a = c; } return (a + b) / 2; })(), tol: 1e-6 }); }
+    // 隐式 ALS 的 Gram 恒等式
+    { const m = 25, k = 4, Y = randn(R, m, k), c = M.range(0, m).map(() => (R.random() < 0.2 ? 1 + 40 * R.random() : 1)); let md = 0;
+      for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) { let lhs = 0, yy = 0, ex = 0; for (let i = 0; i < m; i++) { lhs += c[i] * Y[i][a] * Y[i][b]; yy += Y[i][a] * Y[i][b]; if (c[i] !== 1) ex += (c[i] - 1) * Y[i][a] * Y[i][b]; } md = Math.max(md, Math.abs(lhs - yy - ex)); }
+      rows.push({ name: '隐式 ALS：$Q\\T C^uQ=Q\\T Q+Q\\T(C^u-I)Q$（只在交易过的代币上求和）', analytic: 0, numeric: md, tol: 1e-10 }); }
+    // RPCA
+    { const n = 120, m = 40, U = randn(R, n, 2), V = randn(R, m, 2), L = U.map(u => V.map(v => u[0] * v[0] + u[1] * v[1])), Mx = L.map(r => r.map(v => (R.random() < 0.03 ? v + (R.random() < 0.5 ? -1 : 1) * (5 + 5 * R.random()) : v))), rp = rpcaRun(Mx, 400);
+      rows.push({ name: '鲁棒 PCA：无噪声 $120\\times40$、秩 2、3% 坏点，$\\|\\hat L-L\\|_F/\\|L\\|_F\\lt10^{-5}$', analytic: 0, numeric: fro(sub(rp.L, L)) / fro(L), tol: 1e-5 }); }
+    // 基追踪
+    { const x = bpADMM([[2, 1]], [2], 2000);
+      rows.push({ name: '算例 4：基追踪 $\\min\\|x\\|_1$ s.t. $2x_1+x_2=2$ 给出 $x_1=1$', analytic: 1, numeric: x[0], tol: 1e-4 });
+      rows.push({ name: '算例 4：L2 最小解 $x_1=2\\cdot2/5=0.8$（在直线上黄金分割搜索 $\\min x_1^2+x_2^2$）', analytic: 0.8, numeric: (() => { let a = -5, b = 5; const g = (Math.sqrt(5) - 1) / 2, f = t => t * t + (2 - 2 * t) ** 2; for (let i = 0; i < 200; i++) { const c = b - g * (b - a), d = a + g * (b - a); if (f(c) < f(d)) b = d; else a = c; } return (a + b) / 2; })(), tol: 1e-6 });
+      { const xb = bpADMM([[2, 1]], [2], 2000); rows.push({ name: '算例 4：真值 $(0,2)$ 时 NSP 不满足，基追踪失败，$\\|\\hat{\\bm x}-(0,2)\\|=\\sqrt5$', analytic: Math.sqrt(5), numeric: Math.hypot(xb[0], xb[1] - 2), tol: 1e-4 }); }
+      const A = designMat(R, 30, 60, 'g'), x0 = sparseVec(R, 60, 4), xh = bpADMM(A, mv(A, x0), 800);
+      rows.push({ name: '基追踪：高斯 $A$，$m=30$、$n=60$、$s=4$ 精确恢复（相对误差）', analytic: 0, numeric: relErr(xh, x0), tol: 1e-3 }); }
+    // 凸包络（标量）
+    { const x = 0.4, ys = M.linspace(-5, 5, 20001), sup = Math.max(...ys.map(y => x * y - Math.max(Math.abs(y) - 1, 0)));
+      rows.push({ name: '凸包络：$g^{**}(0.4)=\\sup_y[0.4y-(|y|-1)_+]=0.4=|x|$', analytic: 0.4, numeric: sup, tol: 1e-9 }); }
+    // MNAR：选择依赖个体噪声时观测均值的偏差
+    { const a = -1.6, g = 1, phi = z => Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI), num = M.integrate(z => z * phi(z) * expit(a + g * z), -10, 10), den = M.integrate(z => phi(z) * expit(a + g * z), -10, 10);
+      let sz = 0, c = 0, sw = 0, swz = 0; for (let i = 0; i < 200000; i++) { const z = R.normal(), p = expit(a + g * z); if (R.random() < p) { sz += z; c++; sw += 1 / p; swz += z / p; } }
+      rows.push({ name: 'MNAR：$\\E[z\\mid R=1]$，$\\operatorname{logit}\\P(R=1)=-1.6+z$（数值积分 vs 20 万次模拟）', analytic: num / den, numeric: sz / c, tol: 0.01 });
+      rows.push({ name: 'IPW（Hájek）：$\\sum Rz/\\pi\\big/\\sum R/\\pi\\to\\E[z]=0$', analytic: 0, numeric: swz / sw, tol: 0.02 }); }
+    // 习题
+    { const Fe = svd([[2, 2], [1, -1]]);
+      rows.push({ name: '习题 1：$d_1=2\\sqrt2$', analytic: 2 * Math.SQRT2, numeric: Fe.s[0], tol: 1e-10 });
+      { const pp = Math.log(1e5) / 1000; rows.push({ name: '习题 5：$p=\\ln(10^5)/1000$ 时精确概率 $[1-(1-p)^{n}]^{n}\\approx0.99$（并集界的近似）', analytic: 0.99, numeric: Math.pow(1 - Math.pow(1 - pp, 1000), 1000), tol: 2e-3 }); } }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

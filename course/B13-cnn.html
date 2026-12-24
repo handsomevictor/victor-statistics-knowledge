@@ -1,0 +1,1113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B13 卷积神经网络 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B13">
+<main><h1>B13 卷积神经网络：卷积、池化、感受野、经典架构</h1>
+<p class="subtitle">卷积神经网络（convolutional neural network，CNN）用同一个小窗口扫过整张图，在每个位置找同样的局部花纹。它其实是一种加了两条限制的多层感知机（MLP，B12）：每个单元只看输入的一小块，这叫局部连接；所有位置用同一组权重，这叫权重共享。图像、音频和时间序列往往正好符合这两条：有意义的花纹是局部的，而且出现在哪里都是同一种花纹。本章先手算卷积，用动画看卷积核怎样滑过图像、生成特征图；再讲池化、平移等变性、感受野和卷积层的反向传播；然后看几个经典架构（LeNet → AlexNet → VGG → ResNet）；最后把一维卷积用到价格序列上。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>主题</th><th>核心问题</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>卷积</td><td>在一个小窗口里做加权求和；输入有多个通道时怎么办；输出有多大</td><td>3.1</td></tr>
+<tr><td>特征图与池化</td><td>一组卷积核提取一组特征；池化怎样把图缩小</td><td>3.2</td></tr>
+<tr><td>等变与不变</td><td>输入平移，特征图跟着平移；池化之后（近似）不变</td><td>3.3</td></tr>
+<tr><td>感受野</td><td>深层的一个单元「看到」输入的多大范围</td><td>3.4</td></tr>
+<tr><td>反向传播</td><td>卷积层的梯度怎么算；为什么算出来还是卷积</td><td>3.5</td></tr>
+<tr><td>归纳偏置</td><td>为什么 CNN 用更少的参数学得更好；什么时候反而更差</td><td>3.6</td></tr>
+<tr><td>经典架构</td><td>LeNet、AlexNet、VGG、Inception、ResNet 各自解决了什么；残差连接</td><td>3.7</td></tr>
+<tr><td>一维卷积</td><td>均线与动量都是卷积；怎样保证不偷看未来，又能看到很长的历史</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">全连接层、激活函数与 MLP（<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>一个神经网络单元做两件事。先把所有输入加权求和，再加一个常数（偏置）：$z=\bm w\T\bm x+b$。然后套一个非线性函数，叫激活函数。最常用的是 ReLU：$\max(0,z)$，正数原样通过，负数变成 0。</p>
+  <p>一层里的每个单元都和所有输入相连，就叫全连接层。把几个全连接层叠起来，就是多层感知机（multilayer perceptron，MLP）。全连接层的参数很多：784 个输入、100 个单元，就有 $784\times100+100=78\,500$ 个参数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">反向传播与上游梯度（<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>训练时要知道：每个参数动一点点，损失 $\mathcal L$ 会变多少。反向传播从损失出发，一层一层往回算。传到某一层输出 $y$ 的梯度 $\partial\mathcal L/\partial y$，叫这一层的上游梯度。再乘上这一层自己的导数，就得到损失对这一层参数和输入的梯度。</p>
+  <p>例如 $y=3x$，上游梯度是 2：$y$ 每增加 1，损失增加 2。$x$ 每增加 1，$y$ 增加 3，所以损失对 $x$ 的梯度是 $2\times3=6$。如果 $x$ 同时影响好几个输出，就把每条路上的结果加起来。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">训练分类网络时的几个词（<a href="B11-optimization.html">B11</a>、<a href="B04-classification.html">B04</a>）</div>
+  <p>分 10 类时，网络最后输出 10 个打分。softmax 把它们变成加起来等于 1 的概率，打分高的概率大。训练就是调参数，让正确类别的概率变高。</p>
+  <p>每次只用一小批样本来更新参数，这一小批的大小叫批量。把整个训练集用过一遍，叫一个 epoch。Adam 是一种常用的更新方法，它自动为每个参数调整步子的大小。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>卷积核</td><td>kernel / filter</td><td>一小块权重，例如 $3\times3$ 的 9 个数。它在图上滑动，每个位置都用这同一组数做加权求和</td></tr>
+<tr><td>互相关</td><td>cross-correlation</td><td>核不翻转，直接对齐、相乘、求和。深度学习里说的「卷积」其实是它</td></tr>
+<tr><td>通道</td><td>channel</td><td>同一张图的一层数据。彩色图有红、绿、蓝三个通道；网络中间每张特征图也是一个通道</td></tr>
+<tr><td>特征图</td><td>feature map</td><td>一个卷积核扫完整张图得到的结果，记录「这个花纹在哪里出现、有多明显」</td></tr>
+<tr><td>步长</td><td>stride</td><td>窗口每次移动几格</td></tr>
+<tr><td>补零</td><td>padding</td><td>在图的四周加几圈 0，让窗口也能对准边缘的像素，输出不会缩小太多</td></tr>
+<tr><td>im2col</td><td>image to column</td><td>一种计算技巧：把所有窗口摊平，排成一个大矩阵，卷积就变成一次矩阵乘法</td></tr>
+<tr><td>池化</td><td>pooling</td><td>把一小块区域概括成一个数，例如取最大值，图就缩小了</td></tr>
+<tr><td>全局平均池化</td><td>global average pooling</td><td>把一整张特征图取平均，只剩一个数</td></tr>
+<tr><td>等变</td><td>equivariance</td><td>输入怎么动，输出就跟着怎么动</td></tr>
+<tr><td>不变</td><td>invariance</td><td>输入动了，输出一点不变</td></tr>
+<tr><td>感受野</td><td>receptive field</td><td>某个单元的值，由输入里哪一块区域决定</td></tr>
+<tr><td>膨胀卷积</td><td>dilated convolution</td><td>核的各个元素不挨着，中间隔开几格，用同样多的参数看更大的范围</td></tr>
+<tr><td>因果卷积</td><td>causal convolution</td><td>只用当前和过去的值，不用未来的值</td></tr>
+<tr><td>时间卷积网络</td><td>temporal convolutional network, TCN</td><td>用因果膨胀卷积处理序列的网络</td></tr>
+<tr><td>转置卷积</td><td>transposed convolution</td><td>方向和普通卷积相反：由小图算出大图，权重可以学习</td></tr>
+<tr><td>归纳偏置</td><td>inductive bias</td><td>还没看数据，模型结构里就已经带着的假设</td></tr>
+<tr><td>残差连接</td><td>residual connection</td><td>把一层的输入直接加到它的输出上，这一层只需要学「改动多少」</td></tr>
+<tr><td>数据增强</td><td>data augmentation</td><td>把训练图片随机平移、旋转、裁剪，当作新样本来用</td></tr>
+<tr><td>预训练与微调</td><td>pretraining / fine-tuning</td><td>先在大数据集上训练好，再用自己的小数据集稍微调整</td></tr>
+<tr><td>Toeplitz 矩阵</td><td>Toeplitz matrix</td><td>每条从左上到右下的斜线上，数字都相同的矩阵</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B12 神经网络基础（MLP、反向传播、初始化）</li>
+      <li>B11 优化方法（Adam）</li>
+      <li>A14 时间序列中的 MA($q$) 模型与差分（只有 3.8 节用到）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手算卷积的输出、输出尺寸、参数量与感受野</li>
+      <li>说明权重共享为什么带来平移等变性，权重共享和局部连接又为什么省参数</li>
+      <li>写出卷积层的前向与反向传播，并看懂 im2col 实现</li>
+      <li>判断一个问题适不适合用 CNN，知道在金融时间序列上怎样用一维卷积</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一个滑动的模式探测器</h2>
+<p>假设要在一张 $28\times28$ 的图片里找「水平边缘」，也就是上面暗、下面亮（或者反过来）的地方。把图片直接喂给 MLP，第一层的每个隐藏单元都要和 784 个像素相连。更麻烦的是，MLP 为每个像素准备了单独的权重。在左上角学会了认边缘，到右下角还得从头再学一遍。</p>
+<p>可是边缘在哪里都长一个样。所以换一个办法：只学一个 $3\times3$ 的小探测器，让它从左到右、从上到下滑过整张图，在每个位置打一个分：「这里像不像我要找的花纹？」这个小探测器叫卷积核（kernel / filter），打出来的分数排成的图叫特征图（feature map）。</p>
+<p>这样做有两个好处。第一，参数少得多：核只有 9 个权重；如果用全连接层算出一张同样大小的图，要 $784\times784$ 个，约 61 万。第二，花纹不管出现在哪里，同一个核都能找到它。</p>
+<p>一层只能找到很小的花纹，所以要叠很多层。浅层的核通常找边缘和角；中间的层把边缘和角组合成纹理和部件；深层的单元能看到整张图，对应「这是一只猫」这样的判断。一个单元能看到的输入范围叫感受野，越往深处越大。层与层之间常常加入池化（pooling），把图一步步缩小，这样花纹稍微挪动一两个像素，结果变化不大。</p>
+<p>花纹是局部的、到处通用、由小拼成大：这几条都是我们事先塞进网络结构里的假设，叫做归纳偏置（inductive bias）。假设对的时候，例如自然图像，CNN 用少得多的参数和数据就能学得更好。假设不对的时候，它反而不如普通的 MLP。图 5 会演示这一点：把像素的顺序打乱，局部的花纹没有了，CNN 就学不动了。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 卷积运算</h3>
+<p>第 2 节说，卷积核在每个位置「打分」。这个分数怎么算？做法很简单：把核盖在图的一个小窗口上，对应位置相乘，再把乘积全部加起来。先用一张很小的图算一遍。</p>
+
+<div class="box example">
+  <div class="box-title">4×4 的图，3×3 的核，手算一遍</div>
+  <p class="step"><b>准备。</b>图里 1 是亮，0 是暗，亮块在右上方。核用图 1 里的「垂直边缘」：左列是负数，右列是正数。</p>
+  $$X=\begin{pmatrix}0&0&1&1\\0&0&1&1\\0&0&1&1\\0&0&0&0\end{pmatrix},\qquad K=\begin{pmatrix}-1&0&1\\-2&0&2\\-1&0&1\end{pmatrix}$$
+  <p class="step"><b>第 1 步，</b>把核盖在左上角的 $3\times3$ 窗口上。窗口的左列全是 0，乘什么都是 0；中列对应的权重是 0；右列全是 1，乘以 $1,2,1$。得分是 $1+2+1=4$。</p>
+  <p class="step"><b>第 2 步，</b>核向右移一格。窗口的左列还是 0，右列还是 1，得分仍是 4。</p>
+  <p class="step"><b>第 3 步，</b>回到最左边，向下移一格。窗口的右列变成 $1,1,0$，得分是 $1+2+0=3$。再向右移一格，也是 3。</p>
+  <p class="step"><b>结果。</b>核一共有 4 个位置可放，所以输出是 $2\times2$ 的图：$\begin{pmatrix}4&4\\3&3\end{pmatrix}$。</p>
+  <p class="step"><b>怎么读这些分数。</b>这个核算的是「右边的亮度减左边的亮度」。左暗右亮，得正分；左亮右暗，得负分；如果窗口里全是 1，左右抵消，得 $4-4=0$。所以它只对左右有明暗变化的地方有反应。</p>
+</div>
+
+<p>一般情形比上面多了四样东西。</p>
+<ul>
+  <li><strong>通道：</strong>彩色图有红、绿、蓝三层，每层叫一个通道。这时核也有三层，每层各自和对应的通道相乘，最后全部加在一起，仍然只得到一个数。</li>
+  <li><strong>多个核：</strong>一个核只找一种花纹。想找 $F$ 种，就用 $F$ 个核，得到 $F$ 张特征图。</li>
+  <li><strong>步长 $s$：</strong>窗口每次移动 $s$ 格。</li>
+  <li><strong>补零 $p$：</strong>先在图的四周加 $p$ 圈 0，再开始滑动。</li>
+</ul>
+<div class="box def" id="fx-1">
+  <div class="box-title">二维卷积层（实为互相关）</div>
+  <p>输入 $X\in\R^{C\times H\times W}$（$C$ 个通道，高 $H$、宽 $W$），$F$ 个卷积核 $K^{(f)}\in\R^{C\times k\times k}$，偏置 $b_f$，步长 $s$，四周补零 $p$ 圈。第 $f$ 张输出特征图（公式里的 $X$ 指补零之后的图，下标从 0 开始）：</p>
+  $$Y_{f,i,j}=b_f+\sum_{c=1}^{C}\sum_{u=0}^{k-1}\sum_{v=0}^{k-1}K^{(f)}_{c,u,v}\,X_{c,\;si+u,\;sj+v},\qquad \text{输出尺寸 }\Big\lfloor\frac{H+2p-k}{s}\Big\rfloor+1 .$$
+  <p style="margin:0">参数量为 $F(Ck^2+1)$，与图像大小无关。</p>
+</div>
+<p>三个求和号就是手算时做的事：$c$ 走遍各个通道，$u,v$ 走遍窗口里的行和列。$(si,sj)$ 是窗口左上角的位置。输出图往右走一格，窗口在输入上就往右走 $s$ 格。</p>
+<p>输出尺寸是在数「窗口有几个地方可放」。补零之后，图的高是 $H+2p$。窗口高 $k$，所以它的上边最多能到第 $H+2p-k$ 行。从第 0 行开始，每次走 $s$ 行，一共能放 $\lfloor(H+2p-k)/s\rfloor+1$ 次。$\lfloor\cdot\rfloor$ 是向下取整，最后不够一步的部分就不要了。上面的算例是 $\lfloor(4+0-3)/1\rfloor+1=2$。宽度的算法一样。</p>
+<p>参数量也容易数：每个核有 $C$ 层、每层 $k^2$ 个权重，加 1 个偏置，一共 $F$ 个核。图再大，也还是这些参数。</p>
+<p>有两种设置最常见。$k=3,p=1,s=1$ 时，输出和输入一样大，叫「same」填充。把 $s$ 换成 2，尺寸减半，例如 $8\times8$ 变成 $4\times4$。</p>
+<p>名字上有一个小麻烦。数学上的卷积要先把核上下、左右都翻转，再相乘求和，下标写成 $X_{i-u,j-v}$。深度学习框架不翻转，直接对齐相乘，这种运算严格说叫互相关（cross-correlation）。两者没有本质区别：核是从数据里学出来的，如果需要翻转的版本，网络直接学到翻转后的那组数就行了。Python [1] 核对过：我们的实现和 <code>scipy.signal.correlate2d</code> 一致；先把核翻转，再交给会自动翻转的 <code>convolve2d</code>，结果也一致。本章说「卷积」时，除非特别说明，都指不翻转的这一种。</p>
+<p>最后是怎么算得快。一个窗口一个窗口地循环，非常慢。常用的技巧叫 <strong>im2col</strong>（image to column）：把每个窗口里的数摊平成一行，所有窗口叠成一个大矩阵。上面的算例有 4 个窗口，每个窗口 9 个数，就得到一个 $4\times9$ 的矩阵。用它乘以摊平的核（9 个数），一次就得到 4 个输出。一般情形下，记输出图的高和宽为 $H_o$、$W_o$，矩阵的大小是 $(H_oW_o)\times(Ck^2)$。卷积就变成了一次矩阵乘法。计算库里专门做矩阵乘法的函数叫 GEMM（general matrix multiply，通用矩阵乘法），它在 CPU 和 GPU 上都被优化得极快。</p>
+
+<div class="viz" id="viz-slide">
+  <p class="viz-title"><span class="viz-no">图 1</span>卷积核滑过图像</p>
+  <p class="viz-desc">这张图把上面的手算搬到一张真的数字图片上。左边是一张 $8\times8$ 的手写数字，来自 sklearn 自带的 digits 数据集，像素值缩放到 0–1；如果选了补零，最外圈是 0。格子里的数越大，浅色主题下画得越深，深色主题下画得越亮。中间是 $3\times3$ 的卷积核。右边是输出的特征图，一格一格填出来，蓝色是正数，橙色是负数。黑框标出当前的窗口和它对应的输出格子。图下方的读数写出当前格子的算式：9 项乘积之和，只列出前三项。按钮里有两个核前面没讲过。「拉普拉斯」把上下左右四个邻居加起来，再减去中心的 4 倍，所以不管哪个方向的变化都有反应。「锐化」是原图减去拉普拉斯的结果，会让边缘更分明。</p>
+  <div class="controls" id="ctl-slide"></div>
+  <div class="sc-chart" id="ch-slide" style="height:400px"></div>
+  <div id="ro-slide"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点几次「单步」，对照左图的数字，手算一两个格子。也可以点「播放」看它自动滑完。</li>
+      <li>先选「垂直边缘」，再选「水平边缘」，各点一次「全部填满」，比较输出里正数和负数出现在哪里。</li>
+      <li>把步长改成 2、补零改成 1，看输出尺寸怎样变化。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>输出尺寸符合 $\lfloor(8+2p-3)/s\rfloor+1$。步长是 1 时，不补零得 6，补一圈零得 8；步长是 2 时，分别得 3 和 4。</li>
+      <li>边缘核在笔画的边界处输出很大的正数或负数：「垂直边缘」要从左往右看，「水平边缘」要从上往下看。走进笔画时，格子里的数由小变大，输出是正；走出笔画时，由大变小，输出是负。在数值均匀的区域输出接近 0，因为核的 9 个权重加起来是 0，正负抵消。</li>
+      <li>「模糊」核的 9 个权重都是 $1/9$，算的是窗口里 9 个数的平均。所以输出没有负数，看上去是原图的平滑版本。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 特征图与池化</h3>
+<p>一个核只能找一种花纹，所以一个卷积层会放很多个核。$F$ 个核给出 $F$ 张特征图，经过激活函数（通常是 ReLU）之后，作为下一层的 $F$ 个输入通道。于是下一层的核能同时看到「这里有没有水平边缘」「这里有没有垂直边缘」，再把它们组合成更复杂的花纹。</p>
+<p>特征图一多，数据量就很大，而且我们常常不关心花纹的精确位置。<strong id="gl-1">池化</strong>（pooling）用来把图缩小。它在每个通道上用一个 $2\times2$、步长 2 的窗口，把 4 个数概括成 1 个。取最大值的叫最大池化（max pooling），取平均的叫平均池化。例如窗口里是 $1,3,0,2$，最大池化得 3，平均池化得 1.5。这样图的高和宽各减半。池化只是取最大或取平均，没有需要学的参数。</p>
+<p>网络的末端常用<strong id="gl-2">全局平均池化</strong>（global average pooling）：把每个通道的整张图取平均，只留一个数，意思是「这种花纹在图里总体有多明显」。最后接一个全连接层来分类。</p>
+<p>还有一种看起来奇怪的 $1\times1$ 卷积。窗口只有一个像素，那它在算什么？别忘了核还有通道这一维：它在每个像素上，把 $C$ 个通道的值加权求和。这相当于在每个位置上都用同一个小的全连接层。它的主要用途是改变通道数，例如先把 256 个通道压成 64 个，再做较贵的 $3\times3$ 卷积。3.7 节的 Inception 和 ResNet 都这样省计算，这种先压窄再处理的结构叫瓶颈层。</p>
+
+<div class="viz" id="viz-fmap">
+  <p class="viz-title"><span class="viz-no">图 2</span>特征图：一组边缘检测核</p>
+  <p class="viz-desc">这张图让你看到：同一张输入，不同的核各自「看见」了什么。左边是 $24\times24$ 的输入图，点击格子可以画，也可以擦。右上是四个固定的 $3\times3$ 核给出的特征图，都补一圈零、步长 1，可以选择要不要经过 ReLU。蓝色是正数，橙色是负数，颜色越浓，绝对值越大。其中「水平边缘」和「垂直边缘」用的是经典的 Sobel 核，也就是 3.1 节那种核；另外两个找 ↘ 和 ↗ 方向的细线。右下是 $2\times2$ 最大池化之后的 $12\times12$ 图。</p>
+  <div class="controls" id="ctl-fmap"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-fmap-in" style="height:380px"></div>
+    <div class="sc-chart" id="ch-fmap-out" style="height:380px"></div>
+  </div>
+  <div id="ro-fmap"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「方框」：哪张特征图在上、下边有颜色？哪张在左、右边有颜色？再取消勾选「ReLU」看一次。</li>
+      <li>选「X」：两个斜线核的强响应各在哪一笔上？</li>
+      <li>在图上点几下添加像素；或选「手写数字」，再点「重新采样」换一个数字。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>水平边缘核只在方框的上、下边有响应，垂直边缘核只在左、右边有响应。关掉 ReLU 后，每条边的两侧会出现一蓝一橙两条响应。从左往右或从上往下看，走进线条的那一侧，数由 0 变 1，是蓝色；走出线条的那一侧，数由 1 变 0，是橙色。</li>
+      <li>斜线核对方框的横边和竖边几乎没有响应，只在角上有一点。原因是它每行、每列的权重之和都是 0。遇到横边时，窗口里每一行都是同一个数，乘上去正好抵消；竖边同理。</li>
+      <li>在「X」上，每个斜线核对与自己方向一致的那一笔响应最强；另一笔的两侧只有较弱的响应。边缘核对两笔都有响应，因为像素画的斜线其实是一级一级的小台阶。</li>
+      <li>池化后的图小了一半，但「哪里有什么花纹」大致还看得出来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 平移等变与不变</h3>
+<p>第 2 节说，花纹出现在哪里，同一个核都能找到它。这一节把这句话说准确。先看一个一维的小例子。</p>
+<p>输入是 8 个数的一条线：$0,0,1,1,0,0,0,0$，中间有一小段亮块。核是 $(-1,1)$，算的是「右边减左边」。输出是 $0,1,0,-1,0,0,0$：亮块开始的地方得 1，结束的地方得 $-1$。现在把亮块向右挪两格，输入变成 $0,0,0,0,1,1,0,0$，输出变成 $0,0,0,1,0,-1,0$。形状完全一样，也向右挪了两格。</p>
+<p>输入怎么挪，输出就跟着怎么挪，这叫<strong id="gl-4">等变</strong>（equivariance）。再看输出的最大值：挪之前是 1，挪之后还是 1。输入挪了，结果一点没变，这叫<strong id="gl-5">不变</strong>（invariance）。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">卷积的平移等变性</div>
+  <p style="margin:0">记 $T_{\bm\delta}$ 为把图像平移 $\bm\delta$ 的算子。卷积的步长为 1 时，只要不碰到边界，$\operatorname{Conv}(T_{\bm\delta}X)=T_{\bm\delta}\operatorname{Conv}(X)$：先平移再卷积，等于先卷积再平移（等变）。逐元素的激活函数也保持这一性质。全局池化把等变变成不变：$\max_{i,j}\operatorname{Conv}(T_{\bm\delta}X)_{ij}=\max_{i,j}\operatorname{Conv}(X)_{ij}$。步长为 2 的池化只对偶数平移严格等变，对奇数平移只是近似（Python [4]）。</p>
+</div>
+<p>为什么成立？思路是：写出平移后的图，代入卷积公式，再把下标重新归组。设图向下移 $\delta_1$ 行、向右移 $\delta_2$ 列。新图第 $(i,j)$ 格的值，来自旧图往回数的那一格：$(T_{\bm\delta}X)_{i,j}=X_{i-\delta_1,j-\delta_2}$。为了简短，下面只写一个通道，偏置也省去：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\operatorname{Conv}(T_{\bm\delta}X)_{i,j} &= \sum_{u,v}K_{u,v}\,(T_{\bm\delta}X)_{i+u,\,j+v} && \text{卷积的定义，输入换成平移后的图} \\
+&= \sum_{u,v}K_{u,v}\,X_{(i-\delta_1)+u,\,(j-\delta_2)+v} && \text{代入平移的定义，把 }\delta\text{ 和 }i,j\text{ 归在一起} \\
+&= \operatorname{Conv}(X)_{i-\delta_1,\,j-\delta_2} && \text{这正是原来的特征图，只是下标整体挪了 }\bm\delta
+\end{aligned}
+$$
+</div>
+<p>第二行能这样归组，是因为每个位置用的都是同一个 $K$。全连接层对每个位置用不同的权重，这一步就走不通，所以它没有这个性质。</p>
+<p>定理最后一句说，步长为 2 的池化，平移奇数格时只是近似等变。还用上面的例子。经过 ReLU，挪动前特征图的前 6 格是 $0,1,0,0,0,0$，每两格取最大值，得到 $1,0,0$。输入挪两格，特征图变成 $0,0,0,1,0,0$，池化得 $0,1,0$，正好挪一格。但如果输入只挪一格，特征图是 $0,0,1,0,0,0$，池化后也是 $0,1,0$。也就是说，挪一格和挪两格的结果一样：池化图没法挪「半格」。真实的图里，只挪一格还可能让池化后的数值本身发生变化。</p>
+<p>CNN 对旋转和缩放都不等变：核只会平移，不会转也不会放大。想让网络认得歪着的、大小不同的图，通常靠<strong>数据增强</strong>：训练时把图片随机旋转、裁剪、缩放，让网络自己见过这些样子。</p>
+
+<div class="viz" id="viz-equi">
+  <p class="viz-title"><span class="viz-no">图 3</span>平移等变：卷积 vs 全连接</p>
+  <p class="viz-desc">把一个数字在 $20\times20$ 的画布上向右平移 $\Delta x$ 个像素，看哪些量跟着动，哪些量不动。左边是平移后的输入，中间是水平边缘核给出的特征图（经过 ReLU），绿框标出位置 $(10,10)$。右图的横轴是 $\Delta x$，画了三个量：特征图的最大值（全局最大池化）、特征图在固定位置 $(10,10)$ 的值、一个权重随机的全连接单元 $\bm w\T\bm x$。三个量各自除以自己在所有 $\Delta x$ 上的最大绝对值，方便放在一起比较。</p>
+  <div class="controls" id="ctl-equi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-equi-m" style="height:340px"></div>
+    <div class="sc-chart" id="ch-equi-l" style="height:340px"></div>
+  </div>
+  <div id="ro-equi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖动「平移 $\Delta x$」，看中间的特征图怎样跟着移动。</li>
+      <li>看右图的三条曲线，哪条是水平线？</li>
+      <li>点「重新采样」，换一个数字和一个随机的全连接单元。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>特征图整体跟着输入平移，形状不变。读数里「先平移再卷积」与「先卷积再平移」的差一直是 0。</li>
+      <li>全局最大值是一条水平线：它只问「有没有」，不问「在哪里」，所以平移不影响它。</li>
+      <li>另外两条线上下起伏。固定位置只看 $(10,10)$ 这一格，数字挪过来有值，挪走了就是 0。全连接单元对每个像素有不同的权重，数字换了位置，加权和也就变了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 感受野</h3>
+<p>一个 $3\times3$ 的核只看得到 9 个像素，怎么可能认出一只猫？靠叠层。第 2 层的单元看第 1 层的 $3\times3$ 个单元，而这 9 个单元各自又看输入的 $3\times3$ 个像素。它们的窗口互相错开，合起来盖住输入的 $5\times5$。第 $l$ 层的一个单元，它的值由输入里哪一块区域决定，这块区域就叫它的<strong id="gl-3">感受野</strong>（receptive field）。感受野太小，网络就看不到完整的花纹，所以要会算它。</p>
+<p>下面只算一个方向上的长度 $r_l$，另一个方向一样。每层有三个数：核大小 $k_l$、步长 $s_l$、膨胀率 $d_l$。膨胀率的意思是：核的元素不挨着，相邻两个相距 $d_l$ 格，中间空出 $d_l-1$ 格；$d_l=1$ 就是普通卷积。</p>
+<p>还需要一个辅助量 $j_l=\prod_{m\le l}s_m$，也就是从第 1 层到第 $l$ 层的步长全部相乘，叫累计步长。它回答的是：第 $l$ 层相邻的两个单元，在输入上隔几个像素。例如做过一次步长 2 的池化，相邻两个单元对应的输入位置就隔了 2 个像素。</p>
+<p>思路是从输入开始，一层一层往上加：</p>
+<div class="derive">
+$$
+\begin{aligned}
+r_0 &= 1,\quad j_0=1 && \text{输入层的单元只看自己} \\
+r_l &= r_{l-1}+(k_l-1)\,d_l\,j_{l-1} && \text{多看到的长度 = 核跨过的格数 × 每格的像素数} \\
+j_l &= j_{l-1}\,s_l && \text{步长（含池化）让后面各层单元的间距成倍变大} \\
+L\text{ 层 }3\times3\text{、步长 1：}\ r_L &= 2L+1 && \text{每层加 }(3-1)\cdot1\cdot1=2\text{，线性增长：3 层就是 7} \\
+k=2,\ d_l=2^{l-1}\text{：}\ r_L &= 1+\textstyle\sum_{l=1}^{L}2^{l-1}=2^L && \text{膨胀率每层翻倍（WaveNet 的做法）：感受野随层数指数增长}
+\end{aligned}
+$$
+</div>
+<p>第二行是核心。从核的第一个元素走到最后一个，要跨过上一层的 $(k_l-1)d_l$ 格；每一格相当于输入上的 $j_{l-1}$ 个像素。两者相乘，就是这一层新增加的视野。</p>
+<p>最后一行的求和是 $1+2+4+\dots+2^{L-1}=2^L-1$，再加上开头的 1，就是 $2^L$。</p>
+
+<div class="box example">
+  <div class="box-title">算一次感受野：3×3 卷积和 2×2 池化交替两次</div>
+  <p class="step"><b>开始。</b>$r=1$，$j=1$。每过一层，先用旧的 $j$ 算 $r$，再更新 $j$。</p>
+  <p class="step"><b>第 1 步，</b>$3\times3$ 卷积，步长 1：$r=1+2\cdot1=3$，$j$ 还是 1。</p>
+  <p class="step"><b>第 2 步，</b>$2\times2$ 池化，步长 2：$r=3+1\cdot1=4$，$j$ 变成 2。</p>
+  <p class="step"><b>第 3 步，</b>$3\times3$ 卷积，步长 1：$r=4+2\cdot2=8$。同样是 $3\times3$ 的核，第 1 步只加了 2，这里加了 4，因为相邻单元在输入上已经隔了 2 个像素。</p>
+  <p class="step"><b>第 4 步，</b>$2\times2$ 池化，步长 2：$r=8+1\cdot2=10$，$j$ 变成 4。</p>
+  <p class="step">最后一层的每个单元能看到输入的 $10\times10$。Python [2] 逐层追踪依赖关系，数出来也是 10。</p>
+</div>
+
+<p>感受野的公式还解释了一个设计选择：为什么现在的网络爱用很多层 $3\times3$，而不用一层大核？三层 $3\times3$ 的感受野是 7，和一层 $7\times7$ 一样大。设每层输入和输出都是 $C$ 个通道，不算偏置，三层共有 $3\times9C^2=27C^2$ 个参数，一层 $7\times7$ 有 $49C^2$ 个。$27C^2\lt49C^2$，看得一样远，参数却少了近一半，中间还多了两次非线性。这就是 VGG（3.7 节）的论点。</p>
+
+<div class="viz" id="viz-rf">
+  <p class="viz-title"><span class="viz-no">图 4</span>感受野的增长（一维示意）</p>
+  <p class="viz-desc">这张图把「往回追踪」画了出来。最下面一行是长度 40 的输入，往上每行是一层卷积的输出，都不补零。点击最上层的任意一个单元，图上会标出它在每一层依赖哪些单元，并画出连线。最下面一行的橙色单元就是它的感受野。</p>
+  <div class="controls" id="ctl-rf"></div>
+  <div class="sc-chart" id="ch-rf" style="height:380px"></div>
+  <div id="ro-rf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>核大小 3、步长 1、膨胀「无（d=1）」：把层数从 1 加到 5，感受野怎样增长？</li>
+      <li>步长改成 2，层数从 1 加到 4：同样的层数，感受野大了多少？</li>
+      <li>步长改回 1，核大小选 2，膨胀选「指数（d=1,2,4,…）」：4 层时感受野是多少？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>步长 1、不膨胀时，每层只增加 $k-1=2$，依次是 3、5、7、9、11。步长 2 时是 3、7、15、31，增长快得多。读数里公式算出来的数和实际数出来的一致。</li>
+      <li>步长 2 时，第 5 层会提示「输入长度 40 不够」。每一层都把单元数减掉一半多，到第 5 层已经没有东西可算了。</li>
+      <li>核大小 2、指数膨胀时，4 层就看到 16 个输入。连线像一棵二叉树，这 16 个输入各被用到一次，既不漏也不重复。</li>
+      <li>两种办法的代价不同。步长让上层的单元变少，也就是分辨率下降；膨胀只在两端少掉一些单元，中间仍是一个挨一个，分辨率不变。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 卷积层的反向传播</h3>
+<p>训练卷积核，需要知道损失对每个权重的梯度。这里没有新原理。卷积层就是一个线性层，只是大部分连接不存在，剩下的连接共用同一组权重。唯一要当心的是「共用」：一个权重在很多位置都用过，它的梯度就是所有这些位置的贡献之和。</p>
+<p>先用四个数算一遍。</p>
+
+<div class="box example">
+  <div class="box-title">四个数、两个权重，手算梯度</div>
+  <p class="step"><b>前向。</b>输入 $x=(1,3,2,5)$，核 $w=(-1,1)$，输出 $y_i=w_0x_i+w_1x_{i+1}$，也就是「后一个减前一个」：$y=(2,-1,3)$。</p>
+  <p class="step"><b>上游梯度。</b>假设后面的网络传回来 $g=(1,0,2)$。意思是 $y_0$ 每增加 1，损失增加 1；$y_1$ 不影响损失；$y_2$ 每增加 1，损失增加 2。</p>
+  <p class="step"><b>对权重的梯度。</b>$w_0$ 在三个位置都用过，分别乘过 $x_0,x_1,x_2$。把三处的贡献加起来：$1\cdot1+0\cdot3+2\cdot2=5$。$w_1$ 乘过 $x_1,x_2,x_3$：$1\cdot3+0\cdot2+2\cdot5=13$。</p>
+  <p class="step"><b>对输入的梯度。</b>看每个 $x$ 参与了哪些输出。$x_0$ 只在 $y_0$ 里，系数是 $w_0$，梯度是 $1\cdot(-1)=-1$。$x_1$ 在 $y_0$ 里的系数是 $w_1$，在 $y_1$ 里的系数是 $w_0$，梯度是 $1\cdot1+0\cdot(-1)=1$。同样算出 $x_2$ 是 $-2$，$x_3$ 是 2。合起来是 $(-1,1,-2,2)$。</p>
+</div>
+
+<p>写成一般的公式（单通道、步长 1，上游梯度记作 $G=\partial\mathcal L/\partial Y$），每一行都是「把所有用到它的地方加起来」。当心字母 $b$：第二行的 $b$ 是偏置；第三、四行下标里的 $a,b$ 是像素的行号和列号，和偏置无关。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial\mathcal L}{\partial K_{u,v}} &= \sum_{i,j}G_{i,j}\,X_{i+u,\,j+v} && \text{在输出 }(i,j)\text{ 处，}K_{u,v}\text{ 乘的是 }X_{i+u,j+v}\text{。这是 }X\text{ 与 }G\text{ 的互相关} \\
+\frac{\partial\mathcal L}{\partial b} &= \sum_{i,j}G_{i,j} && \text{偏置在每个输出里都直接加了一次，系数是 1} \\
+\frac{\partial\mathcal L}{\partial X_{a,b}} &= \sum_{u,v}G_{a-u,\,b-v}\,K_{u,v} && \text{用到 }X_{a,b}\text{ 的，是输出 }(a-u,\,b-v)\text{，系数是 }K_{u,v} \\
+\text{最大池化：}\ \frac{\partial\mathcal L}{\partial A_{a,b}} &= \frac{\partial\mathcal L}{\partial P}\cdot\mathbb 1[A_{a,b}\text{ 是窗口最大值}] && \text{只有最大的那个数影响输出 }P\text{，梯度只流回它}
+\end{aligned}
+$$
+</div>
+<p>先看第三行的下标从哪里来。输出 $(i,j)$ 用到 $X_{a,b}$，条件是 $i+u=a$、$j+v=b$，反过来就是 $i=a-u$、$j=b-v$。$G$ 的下标如果超出范围，就当作 0。这一行的下标是相减的，所以它是数学上真正的卷积（要翻转核的那一种）。滑动时，窗口只要和 $G$ 有一格重叠就算数，这种模式叫 full，所以结果比 $G$ 大，正好和 $X$ 一样大。按本章的说法，就是「在 $G$ 四周补 $k-1$ 圈零，把核翻转，再做一次卷积」。</p>
+<p>第四行里，$A$ 是池化前的图，$P$ 是窗口的输出。$\mathbb 1[\cdot]$ 在括号里的条件成立时为 1，否则为 0。例如窗口里是 $1,3,0,2$，只有 3 决定了输出，梯度就全部给 3，另外三个数得 0。</p>
+<p>第三行还有一个用处。前向时，卷积把 4 个数变成 3 个；往回传时，3 个数变成 4 个。恢复的只是个数，不是原来的值：输入是 $(1,3,2,5)$，往回传得到的是 $(-1,1,-2,2)$。把这个「由小变大」的运算单独拿出来当一层用，权重自己学，就叫<strong id="gl-6">转置卷积</strong>（transposed convolution）。名字来自矩阵。把上面的小例子写成 $y=Wx$，往回传就是乘以 $W$ 的转置：</p>
+$$W=\begin{pmatrix}-1&1&0&0\\0&-1&1&0\\0&0&-1&1\end{pmatrix},\qquad \frac{\partial\mathcal L}{\partial x}=W\T g=\begin{pmatrix}-1\\1\\-2\\2\end{pmatrix}$$
+<p>步长为 1 时只放大一点点；步长为 2 的转置卷积大约放大一倍。生成图像、给每个像素分类的网络，都需要把小图放大回去，常用它来放大。B16 提到的 U-Net 就有这样的放大步骤。</p>
+<p>Python [3] 检查了代码里的梯度。做法是把每个参数动一点点，看损失实际变多少，叫有限差分。它和公式算出的梯度，相对误差只有 $5\times10^{-10}$ 左右，说明公式和代码都对。Python [3] 还验证了第三行：输入的梯度，确实等于上面说的 full 卷积。</p>
+
+<h3>3.6 归纳偏置：参数效率与它的代价</h3>
+<p>到底省了多少参数？把 $28\times28$ 的灰度图变成 32 张同样大小的特征图，全连接层需要约 $1.97\times10^7$ 个参数，也就是近两千万；$3\times3$ 卷积只要 $32\times(9+1)=320$ 个（Python [5]）。</p>
+<p>参数少，通常意味着模型不容易随数据乱晃，也就是方差小（B01），所以需要的数据也少。但这有一个前提：我们塞进去的假设要对。CNN 假设花纹是局部的，而且在哪里出现都一样。Python [6] 用三份数据来检验这句话。它把 sklearn 的 $8\times8$ 手写数字放进 $14\times14$ 的画布，放法有三种：</p>
+<ul>
+  <li><strong>数字居中：</strong>每张图都放在正中间。</li>
+  <li><strong>随机平移：</strong>每张图放在随机的位置。</li>
+  <li><strong>随机平移 + 打乱像素：</strong>再把 196 个像素按一个固定的顺序打乱。所有图用同一种打乱法，所以信息一点没少，只是原来相邻的像素不再相邻。</li>
+</ul>
+<p>表里是测试准确率，随便猜是 0.1 左右：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>模型（参数量）</th><th>数字居中</th><th>随机平移</th><th>随机平移 + 打乱像素</th></tr></thead>
+<tbody>
+<tr><td>小型 CNN（1 418）</td><td>0.913</td><td>0.889</td><td>0.276</td></tr>
+<tr><td>MLP 196-64-10（13 258）</td><td>0.977</td><td>0.677</td><td>0.667</td></tr>
+<tr><td>逻辑回归（1 970）</td><td>0.963</td><td>0.246</td><td>0.246</td></tr>
+</tbody></table></div>
+<p>一列一列看。</p>
+<ul>
+  <li><strong>居中时，MLP 和逻辑回归最好。</strong>每个像素的位置都对齐了，「第几行第几列亮不亮」本身就是很好的线索。这个小 CNN 用了全局平均池化，把位置信息丢掉了，反而吃亏。</li>
+  <li><strong>平移后，CNN 几乎不受影响，另外两个大幅下降。</strong>对 MLP 来说，同一个数字放在不同的位置，亮的是另一批像素，用到的是另一批权重，几乎等于一个新图案。</li>
+  <li><strong>打乱后，MLP 几乎不变，CNN 垮掉。</strong>全连接层本来就不管像素怎么排。CNN 只看相邻的 $3\times3$，而打乱后相邻的像素毫无关系，原来有用的假设变成了错误的限制。</li>
+</ul>
+
+<div class="viz" id="viz-bias">
+  <p class="viz-title"><span class="viz-no">图 5</span>在浏览器里训练 CNN 与 MLP</p>
+  <p class="viz-desc">这张图让你亲手重复上面的比较。左边是几张训练图片。右图的横轴是 epoch，也就是训练集用过几遍；纵轴是测试准确率。数据是 600 张 sklearn 手写数字，400 张训练、200 张测试，放进 $14\times14$ 的画布。CNN 的结构是：$3\times3$ 卷积（6 个核）→ ReLU → $2\times2$ 最大池化 → $3\times3$ 卷积（12 个核）→ ReLU → 全局平均池化 → 10 类 softmax，共 850 个参数。MLP 的结构是 196-32-10，约 6 600 个参数。两者都用 Adam 训练，学习率 0.01，批量 32。</p>
+  <div class="controls" id="ctl-bias"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bias-img" style="height:340px"></div>
+    <div class="sc-chart" id="ch-bias-acc" style="height:340px"></div>
+  </div>
+  <div id="ro-bias"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>数据选「随机平移」，点「播放」，训练 20 个 epoch，比较两条曲线。</li>
+      <li>换成「居中」，再换成「随机平移 + 打乱像素」，各训练一遍。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>随机平移时，默认设置下 CNN 起步较慢，前十来个 epoch 大多落在 MLP 后面；到第 20 个 epoch，它明显领先，大约是 65% 对 36%。而 CNN 的参数只有 MLP 的八分之一左右。点「重新采样」后，起步的快慢和领先的幅度会变，但训练到最后通常仍是 CNN 领先。</li>
+      <li>居中时反过来，MLP 学得更快也更好，因为像素的位置本身就有用。</li>
+      <li>打乱像素后，左图看上去像噪声，CNN 的准确率掉到和随便猜差不多。MLP 和没打乱时差不多，因为对它来说，打乱只是把输入的列换了个顺序。</li>
+      <li>这里的准确率都比上面的表低，因为训练图片更少、网络更小、训练的轮数也更少。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 经典架构</h3>
+<p>前面讲了零件，这一节看怎样拼成一个完整的网络。下表按时间排列了五个有名的架构。最后一列来自 ImageNet 图像分类比赛，要从 1000 类里认出图片是什么。网络给出 5 个最可能的答案，正确答案不在里面才算错，这叫 top-5 错误率。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>架构</th><th>年份</th><th>参数量</th><th>关键想法</th><th>ImageNet top-5 错误率</th></tr></thead>
+<tbody>
+<tr><td>LeNet-5</td><td>1998</td><td>约 6 万</td><td>卷积 + 池化 + 全连接；用来识别支票等单据上的手写数字</td><td>—</td></tr>
+<tr><td>AlexNet</td><td>2012</td><td>约 6 000 万</td><td>用 ReLU 代替 S 形激活函数；Dropout（训练时随机关掉一部分单元，防止过拟合，B12）；数据增强；用 GPU 训练</td><td>15.3%（集成）</td></tr>
+<tr><td>VGG-16</td><td>2014</td><td>约 1.38 亿</td><td>只用 $3\times3$ 卷积堆叠，加深到 16–19 层</td><td>7.3%（集成）</td></tr>
+<tr><td>GoogLeNet（Inception）</td><td>2014</td><td>约 680 万</td><td>同一层里并行使用几种大小的核；先用 $1\times1$ 卷积减少通道数；用全局平均池化代替大的全连接层</td><td>6.7%（集成）</td></tr>
+<tr><td>ResNet</td><td>2015</td><td>约 6 000 万（152 层）</td><td>残差连接 $\bm h_{l}=\bm h_{l-1}+F(\bm h_{l-1})$；批归一化（BatchNorm，把每层的数值拉回统一的尺度，B12）；能训练上百层</td><td>3.6%（集成）</td></tr>
+</tbody></table></div>
+<p>「集成」是指把好几个训练好的网络的预测合起来，成绩比单个网络好一些。参数量一列指单个网络。</p>
+<p>从表里能看出一条主线：网络越来越深，错误率越来越低。但加深并不容易。普通的网络叠到几十层以后，再加层，连训练误差都会变高。这说明不是过拟合，而是训练不动了。</p>
+<p>按理说，层数多了不该更差：多出来的层只要把输入原样输出，整个网络就和原来的浅网络一样好。原样输出叫恒等映射。难就难在，要让几层带非线性的变换学会原样输出。</p>
+<p><strong>残差连接</strong>（He et al. 2016）的办法是：把一个块的输入 $\bm h_{l-1}$ 直接加到它的输出上。写成式子就是：</p>
+$$\bm h_l=\bm h_{l-1}+F(\bm h_{l-1})$$
+<p>$F$ 是块里那几层算出来的结果。这样，这个块只需要学「在原来的基础上改动多少」。如果什么都不用改，$F$ 学成 0 就行，这通常比学会原样输出容易。所以说，每个块学的是对恒等映射的修正。</p>
+<p>深层网络还有另一个困难，B12 的 3.3 节讲过。反向传播时，梯度每往前传一层，就要乘一次这一层的导数。先用一维的情形感受一下：如果每层都乘 0.8，50 层之后只剩 $0.8^{50}\approx1.4\times10^{-5}$，最前面几层几乎收不到信号。这叫梯度消失。如果每层乘的数大于 1，梯度又会越滚越大，叫梯度爆炸。</p>
+<p>这两个困难不是一回事。He 等人的普通网络已经用了批归一化，他们检查过，梯度的大小是正常的。可是加层之后，训练误差照样变高。</p>
+<p>不过，残差连接对梯度消失也有帮助。把上面的式子两边对 $\bm h_{l-1}$ 求导，第一项对自己求导，得到单位矩阵 $I$；第二项得到 $F$ 的导数：</p>
+$$\frac{\partial\bm h_l}{\partial\bm h_{l-1}}=I+\frac{\partial F}{\partial\bm h_{l-1}}$$
+<p>多出来的单位矩阵 $I$ 就是关键。它对应一条直通的路：梯度沿着它往回走，不经过任何权重矩阵，原样传到前一层。所以即使 $F$ 的导数很小，梯度也不会因为连乘而消失。还是一维的例子，设 $F$ 的导数只有 $-0.02$。没有直通的路，每层就乘 $-0.02$，3 层之后，梯度的大小只剩百万分之八。加上直通的路，每层乘的是 $1-0.02=0.98$，50 层后还剩 $0.98^{50}\approx0.36$。</p>
+<p>残差连接是这些想法里影响最深远的一个，后来的 Transformer（B15）原样继承了它。ResNet 之后还有几个常见的名字：</p>
+<ul>
+  <li><strong>DenseNet：</strong>把网络分成几段，每一段叫一个密集块。在块的内部，每一层都直接接收块里前面所有层的输出。</li>
+  <li><strong>深度可分离卷积（MobileNet）：</strong>把一次卷积拆成两步。先在每个通道内部各自卷积，再用 $1\times1$ 卷积混合通道。计算量小得多，适合手机。</li>
+  <li><strong>EfficientNet：</strong>按固定的比例，同时放大网络的宽度、深度和输入图片的分辨率。</li>
+  <li><strong>ViT（Vision Transformer）：</strong>把图像切成小块，当作一串「词」，交给 Transformer 处理。</li>
+</ul>
+
+<div class="viz" id="viz-res">
+  <p class="viz-title"><span class="viz-no">图 6</span>残差连接让深层网络的梯度保持稳定</p>
+  <p class="viz-desc">这张图比较：梯度从最后一层往前传，有残差连接和没有残差连接，各剩多少。横轴是层，最左边是第 1 层；纵轴是损失对这一层输出的梯度大小 $\|\partial\mathcal L/\partial\bm h_l\|$，用对数刻度。看图时从右往左看，那才是梯度传播的方向。两个网络每层都有 64 个单元，为了简单，用全连接层代替卷积层，原理相同。普通网络：$\bm h_l=\tanh(W_l\bm h_{l-1})$。残差网络：$\bm h_l=\bm h_{l-1}+\frac1{\sqrt L}W_l\tanh(\bm h_{l-1})$，其中 $\frac1{\sqrt L}$ 是为了不让 $L$ 次相加累积得太大。权重是随机数，标准差为 $c/\sqrt{64}$，$c$ 就是滑块里的初始化系数，$c=1$ 相当于 B12 的 Xavier 初始化。输入是 200 个随机样本，损失取最后一层输出的一个随机线性组合。</p>
+  <div class="controls" id="ctl-res"></div>
+  <div class="sc-chart" id="ch-res"></div>
+  <div id="ro-res"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>层数 50、初始化系数 1：比较两条曲线，再看读数里第 1 层与最后一层梯度之比。</li>
+      <li>初始化系数改成 0.8，再改成 1.6。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>系数 $c=0.8$、50 层时，普通网络的梯度往前指数式缩小，第 1 层只有最后一层的约 $10^{-5}$。这就是梯度消失，和前面 $0.8^{50}$ 的估计大致吻合。</li>
+      <li>系数 1 时普通网络也会衰减，默认设置下剩约六分之一。</li>
+      <li>系数 1.6 时反过来，前面几层的梯度是最后一层的几十倍，这就是梯度爆炸。这时权重太大，输入的微小差别会被一层层放大，文献里把这种状态叫混沌区。</li>
+      <li>残差网络在这些系数下，各层梯度都在同一量级，比值约 1–1.5。直通的那条路保证了梯度能传到最前面，对初始化也就不那么挑剔。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.8 一维卷积与时间序列</h3>
+<p>到这里为止，核都在图上滑动。如果输入是一条价格序列，核就沿着时间滑动，这叫一维卷积。$k$ 个权重，每天算一次：</p>
+$$y_t=\sum_{u=0}^{k-1}w_u\,x_{t-u}$$
+<p>$u$ 是往回数几天：$w_0$ 乘今天的值，$w_1$ 乘昨天的值，一直到 $w_{k-1}$。注意这里的下标是 $t-u$，$u$ 越大越往过去走；3.1 节的下标是 $sj+v$，$v$ 越大越往右走。两种写法只差一次核的翻转。所以 3.5 节算「后一个减前一个」的核是 $(-1,1)$，在这里要写成 $(1,-1)$。</p>
+<p>工程上把这种运算叫线性滤波器。因为只用到最近 $k$ 个值，一次冲击过了 $k$ 天就完全没有影响，所以全名是有限冲激响应滤波器。A14 的 MA($q$) 模型也是同一种算法：把看不见的冲击序列，和核 $(1,\theta_1,\dots,\theta_q)$ 做一维卷积。</p>
+<p>技术分析里的很多指标，就是权重固定的一维卷积。用四天的价格 $1,3,2,5$ 算两个：</p>
+<ul>
+  <li><strong>均线：</strong>$k$ 日均线的核是 $(1/k,\dots,1/k)$。3 日均线在第 3 天是 $(1+3+2)/3=2$，第 4 天是 $(3+2+5)/3\approx3.33$。</li>
+  <li><strong>动量：</strong>$k$ 日动量 $p_t-p_{t-k}$ 的核是 $(1,0,\dots,0,-1)$，今天乘 1，$k$ 天前乘 $-1$，中间都是 0，一共 $k+1$ 个权重。1 日动量的核是 $(1,-1)$，从第 2 天起得到 $2,-1,3$，就是每天的涨跌，和 3.5 节的算例一样。</li>
+</ul>
+<p>Python [7] 用 10 日均线和 10 日动量核对过，和直接计算的结果一致。一维 CNN 做的事，就是不再由人指定权重，而是从数据里学出这些核，再用非线性把它们组合起来。</p>
+<p>用来预测时，有一条规矩不能破：卷积必须是<strong>因果</strong>（causal）的。$y_t$ 只能依赖 $x_t,x_{t-1},\dots$，不能用到 $t$ 之后的值，否则就是偷看了未来。B18 把这类错误叫数据泄漏。</p>
+<p>还有一个问题：想看过去一年的数据，难道核要有 250 多个权重？时间卷积网络（temporal convolutional network，TCN）和语音模型 WaveNet 的办法，是 3.4 节的膨胀卷积。以每层只用 $k=2$ 的核为例，膨胀率逐层翻倍：第 1 层看今天和昨天；第 2 层把相隔 2 天的两个结果合起来，就覆盖 4 天；第 3 层再把相隔 4 天的两个合起来，覆盖 8 天。这样 $L$ 层的感受野是 $2^L$，10 层就能覆盖 1 024 个时间步，而参数只随层数线性增长。</p>
+
+<div class="viz" id="viz-1d">
+  <p class="viz-title"><span class="viz-no">图 7</span>一维卷积：技术指标就是卷积核</p>
+  <p class="viz-desc">这张图让你看到：换一个核，就等于换一个技术指标。左图是所选的卷积核 $w_0,\dots,w_{k-1}$，横轴是往回数几天，$w_0$ 乘当天的价格。均线和动量上面讲过。「高斯平滑」也是加权平均，只是权重呈钟形，中间大、两头小。「高斯导数」的权重，较近的日子为正，较远的日子为负，中间平滑过渡，算的是平滑之后的涨跌速度。右上是价格；选平滑类的核时，会叠加卷积输出。右下单独画出卷积输出 $y_t=\sum_uw_u\,p_{t-u}$，前 $k-1$ 天的历史不够长，所以没有值。价格是模拟的几何随机游走，也就是每天按一个随机的百分比涨跌，不是真实数据。</p>
+  <div class="controls" id="ctl-1d"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-1d-k" style="height:380px"></div>
+    <div class="sc-chart" id="ch-1d-s" style="height:380px"></div>
+  </div>
+  <div id="ro-1d"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「均线」：把核长度 $k$ 从 5 调到 40，看曲线有多平滑、转折晚了多少。</li>
+      <li>核长度 $k$ 保持 40，先选「动量」，再选「高斯导数」，比较右下图的两条输出。滑块的 $k$ 是权重的个数，所以这时画的是 39 日动量 $p_t-p_{t-39}$。</li>
+      <li>「随机核」：点几次「重新采样」，看随机的权重会给出什么样的输出。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均线的 $k$ 越大越平滑，但转折点也越晚，滞后约 $(k-1)/2$ 天。因为它把过去 $k$ 天平均看待，这些天的「平均日期」就是 $(k-1)/2$ 天前。只用过去的数据来平滑，就一定有滞后。</li>
+      <li>动量核只用最前和最后两个价格，这两天的偶然波动会全部进到结果里，所以输出毛糙。高斯导数核相当于先平滑、再求变化，输出顺滑得多。两者都在度量趋势，只是加权方式不同。</li>
+      <li>比较时看形状，不要比高低。动量算的是这段时间一共涨了多少，高斯导数在这张图里算的是平均每天涨多少，所以数值小得多。</li>
+      <li>一维 CNN 的第一层就是一组这样的核，只是权重由数据学出。收益数据的噪声远大于信号，学出来的核往往不比手工指标更稳健，应该怎样检验，见 B18。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b13">
+  <summary>验证：卷积 = Toeplitz 矩阵乘法、输出尺寸公式、感受野公式 vs 实测、页面 CNN 的反向传播 vs 有限差分、平移等变、均线 = 卷积、残差网络的梯度、习题数值</summary>
+  <p class="verify-intro muted">页面内手写的卷积、池化与小型 CNN 与独立实现和解析结论对照（固定种子）；Python 参考值来自 <code>code/B13_cnn.py</code>（与 scipy 的 <code>correlate2d</code> / <code>convolve2d</code> 对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>卷积层是一种特殊的线性映射。</strong>把它写成矩阵，绝大多数元素是 0（局部连接），非零的元素反复出现（权重共享）。3.5 节的 $3\times4$ 矩阵 $W$ 就是一维的例子：每条斜线上的数字都相同，这叫 Toeplitz 矩阵。二维卷积对应的矩阵由许多小块拼成，小块的排列和每个小块内部都是这种结构，叫双重块 Toeplitz 矩阵。</li>
+    <li><strong>参数少，不等于计算少。</strong>参数量 $F(Ck^2+1)$ 与输入尺寸无关。但每个输出位置都要算一遍，所以计算量与「输出图的格子数 $\times\,FCk^2$」成正比。例如 $28\times28$ 的灰度图变成 32 张同样大的特征图，参数只有 320 个，乘法却要 $784\times32\times9\approx22.6$ 万次。</li>
+    <li><strong>等变与不变。</strong>步长为 1 的卷积和逐元素激活是平移等变的，全局池化是平移不变的。有步长的卷积和池化，只在平移量是步长的整数倍时才等变。原因是隔几格才取一个数。变化太快的细节，这样取样之后不会干净地消失，而是被错认成变化较慢的花纹，这种现象叫混叠（aliasing）。例如 $0,1,0,1,\dots$ 每两格取第一个，得到的全是 0；整体挪一格再取，得到的全是 1。所以现代 CNN 对只挪 1 个像素的图，判断也可能明显改变。</li>
+    <li><strong>感受野。</strong>核大小固定、步长为 1、不膨胀时，它随深度线性增长；每层都有步长或膨胀率逐层翻倍时，按几何级数增长。上面说的是理论上能看到的范围。实际上，靠近中心的像素影响大，边缘的影响很小。真正有显著影响的区域叫有效感受野，通常比理论感受野小得多，影响的大小近似呈高斯形状（Luo et al. 2016）。</li>
+    <li><strong>小核叠起来更划算。</strong>两层 $3\times3$ 卷积与一层 $5\times5$ 卷积感受野相同，但参数更少（$18C^2$ vs $25C^2$），还多一次非线性。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>只问一个问题：你的数据里，「相邻」有没有意义？有，同样的花纹又会出现在不同的位置，就适合用 CNN。没有，就不要用。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>图像分类、检测、分割（给每个像素分类）</td><td>拿预训练好的 CNN（ResNet、EfficientNet）来微调；数据多时也可以用 ViT</td><td>数据少时，一定要用预训练权重与数据增强</td></tr>
+<tr><td>音频、传感器、心电等一维信号</td><td>一维 CNN / TCN</td><td>用来预测时，卷积要是因果的；输入先标准化</td></tr>
+<tr><td>金融时间序列（收益、订单簿）</td><td>用小型的一维 CNN 提取一部分特征，并与线性模型、梯度提升树（GBDT，B07）比较（B18）</td><td>噪声远大于信号，大网络极易过拟合；训练和测试严格按时间先后划分</td></tr>
+<tr><td>价格走势图图片（Jiang, Kelly &amp; Xiu 2023）</td><td>论文报告，CNN 能从 K 线图中学出可预测收益的模式</td><td>图片只是价格序列的另一种编码，要与直接用序列的模型比较</td></tr>
+<tr><td>没有空间 / 时间结构的表格数据</td><td>GBDT（B07）、MLP</td><td>不要用 CNN：列的顺序是任意的，「局部」毫无意义。图 5 的打乱像素实验就是这种情形</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>先看 CNN 从哪里来：</p>
+<ul>
+  <li><strong>B12 的 MLP：</strong>CNN 是它的受限版本。局部连接让全连接矩阵的大部分元素变成 0，权重共享让剩下的元素重复出现，矩阵就成了 Toeplitz 形式。</li>
+  <li><strong>A14 的时间序列：</strong>移动平均和差分都是一维卷积的特例，MA($q$) 模型是对冲击序列做一维卷积。</li>
+  <li><strong>B05 的特征映射：</strong>两者都先把输入变成新的特征，再做分类。区别是，B05 的特征由核函数事先定好，CNN 的特征是学出来的。另外要当心同一个「核」字：B05 的核函数衡量两个样本有多像，本章的卷积核是一组权重，不是一回事。</li>
+</ul>
+<p>再看它通向哪里：</p>
+<ul>
+  <li><strong>B14 的 RNN（循环神经网络）：</strong>它一步一步读序列，每步更新一次记忆。TCN 用卷积做同样的事，可以替代它。</li>
+  <li><strong>B15 的注意力：</strong>可以看作一种特殊的卷积，权重不固定，由内容决定，而且感受野是整个输入。ViT 就把图像的小块当作词，交给注意力处理。</li>
+  <li><strong>B16 的扩散模型：</strong>常用 U-Net 去噪。U-Net 是一种 CNN，先把图缩小，再用转置卷积等办法放大回来。放大时，还把前面同样大小的特征图直接接过来，叫跳跃连接，用来找回细节。</li>
+  <li><strong>B17 的可解释性：</strong>主要讲对任何模型都能用的解释方法，例如 SHAP 和 LIME，它们估计每个输入特征对一次预测的贡献。想知道 CNN 看了图像的哪些部分，还有两种常用的办法，B17 没有展开。一种是显著图：用反向传播算输出对每个像素的梯度，画成一张图。另一种是 Grad-CAM，它看最后一层卷积的特征图：哪些位置对判断贡献大，就把哪里标亮。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B13 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A14」与「B15」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A14：移动平均就是一维卷积；B15：注意力是权重由内容决定的全局「卷积」。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码只用 numpy，把本章的内容从头实现了一遍，顺序是：</p>
+<ul>
+  <li>卷积的两种写法，逐个窗口循环和 im2col，并与 scipy 的结果对照。</li>
+  <li>感受野：公式和逐层追踪的结果对照。</li>
+  <li>卷积层的反向传播，用有限差分检查梯度。</li>
+  <li>平移等变与池化。</li>
+  <li>手写一个两层卷积的小型 CNN，在平移后的手写数字上与 MLP、逻辑回归比较。</li>
+</ul>
+<p>不用 PyTorch，是因为运行环境里没有安装，见 QUESTIONS.md。完整脚本见 <a href="code/B13_cnn.py"><code>code/B13_cnn.py</code></a>。</p>
+<pre><code class="language-python" id="code-b13">"""B13 卷积神经网络 —— 卷积（循环实现 / im2col，与 scipy 对照）、输出尺寸与感受野、卷积层的反向传播（梯度检查）、
+平移等变性、参数量对比、numpy 手写小型 CNN 在 sklearn digits 上训练（与 MLP、逻辑回归对比，并做「打乱像素」实验）、一维因果卷积。
+运行：python B13_cnn.py   （Python 3.13+，numpy、scipy、scikit-learn；环境中没有 PyTorch，见 QUESTIONS.md）
+数据：sklearn 自带的 digits（8×8 手写数字，1797 张）；其余为模拟数据。
+"""
+import numpy as np
+from scipy.signal import correlate2d, convolve2d
+from sklearn.datasets import load_digits
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
+
+rng = np.random.default_rng(113)
+
+# ---------- 1. 二维卷积（实为互相关）：循环 vs im2col vs scipy ----------
+def conv2d_loop(X, K, stride=1, pad=0):
+    X = np.pad(X, pad); k = K.shape[0]; H = (X.shape[0] - k) // stride + 1; W = (X.shape[1] - k) // stride + 1
+    out = np.zeros((H, W))
+    for i in range(H):
+        for j in range(W):
+            out[i, j] = np.sum(X[i * stride:i * stride + k, j * stride:j * stride + k] * K)
+    return out
+
+def im2col(X, k, stride=1):
+    """把每个 k×k 窗口拉成一行：卷积变成一次矩阵乘法（深度学习框架的常用实现）。X: (n, C, H, W)"""
+    n, C, H, W = X.shape; Ho = (H - k) // stride + 1; Wo = (W - k) // stride + 1
+    i0 = np.repeat(np.arange(k), k); j0 = np.tile(np.arange(k), k)
+    i = i0[None, :] + stride * np.repeat(np.arange(Ho), Wo)[:, None]; j = j0[None, :] + stride * np.tile(np.arange(Wo), Ho)[:, None]
+    cols = X[:, :, i, j]                                   # (n, C, Ho*Wo, k*k)
+    return cols.transpose(0, 2, 1, 3).reshape(n, Ho * Wo, C * k * k), Ho, Wo
+
+X = rng.normal(size=(9, 9)); K = rng.normal(size=(3, 3))
+a = conv2d_loop(X, K); b = correlate2d(X, K, mode="valid"); c = convolve2d(X, K[::-1, ::-1], mode="valid")
+cols, Ho, Wo = im2col(X[None, None], 3); d = (cols @ K.ravel()).reshape(Ho, Wo)
+print(f"[1] 9×9 输入、3×3 核：循环实现 vs scipy.correlate2d 最大差 {np.abs(a - b).max():.1e}；"
+      f"vs convolve2d(翻转核) {np.abs(a - c).max():.1e}；im2col 矩阵乘法 {np.abs(a - d).max():.1e}")
+print(f"    输出尺寸 ⌊(n+2p−k)/s⌋+1：n=9,k=3 → {a.shape[0]}；p=1 → {conv2d_loop(X, K, pad=1).shape[0]}；s=2 → {conv2d_loop(X, K, stride=2).shape[0]}；p=1,s=2 → {conv2d_loop(X, K, 2, 1).shape[0]}")
+
+# ---------- 2. 感受野：公式 vs 「冲激响应」实测 ----------
+def rf_formula(layers):
+    r, j = 1, 1                                            # r：感受野；j：累计步长（输出相邻单元在输入上的间距）
+    for k, s, dil in layers:
+        r += (k - 1) * dil * j; j *= s
+    return r
+def rf_empirical(layers):
+    """从最后一层的一个单元往回追踪：它依赖上一层的哪些位置，再上一层……直到输入（数出依赖集合的大小）。"""
+    dep = np.ones(1)
+    for k, s, dil in layers[::-1]:
+        new = np.zeros((len(dep) - 1) * s + (k - 1) * dil + 1)
+        for idx in np.nonzero(dep)[0]:
+            for t in range(k):
+                new[idx * s + t * dil] = 1
+        dep = new
+    return int(dep.sum())
+cases = {"3 层 3×3": [(3, 1, 1)] * 3, "5×5 一层": [(5, 1, 1)], "3×3 + 2×2 池化(s=2) 交替两次": [(3, 1, 1), (2, 2, 1), (3, 1, 1), (2, 2, 1)],
+         "膨胀卷积 d=1,2,4,8（k=2，WaveNet）": [(2, 1, 1), (2, 1, 2), (2, 1, 4), (2, 1, 8)]}
+print("[2] 感受野：" + "；".join(f"{name}：公式 {rf_formula(L)}，实测 {rf_empirical(L)}" for name, L in cases.items()))
+
+# ---------- 3. 卷积层的反向传播与梯度检查 ----------
+def conv_forward(X, W, b):
+    """X: (n, C, H, W)，W: (F, C, k, k) → (n, F, Ho, Wo)"""
+    F, C, k, _ = W.shape; cols, Ho, Wo = im2col(X, k)
+    out = cols @ W.reshape(F, -1).T + b                    # (n, Ho*Wo, F)
+    return out.transpose(0, 2, 1).reshape(len(X), F, Ho, Wo), cols
+def conv_backward(dOut, X, W, cols):
+    n, F, Ho, Wo = dOut.shape; k = W.shape[2]
+    d = dOut.reshape(n, F, -1).transpose(0, 2, 1)          # (n, Ho*Wo, F)
+    dW = np.einsum("npf,npq-&gt;fq", d, cols).reshape(W.shape); db = d.sum((0, 1))
+    dcols = d @ W.reshape(F, -1)                           # (n, Ho*Wo, C*k*k)：再「折回」到输入位置（col2im）
+    dX = np.zeros_like(X); C = X.shape[1]
+    dcols = dcols.reshape(n, Ho, Wo, C, k, k)
+    for i in range(k):
+        for j in range(k):
+            dX[:, :, i:i + Ho, j:j + Wo] += dcols[:, :, :, :, i, j].transpose(0, 3, 1, 2)
+    return dX, dW, db
+Xc = rng.normal(size=(2, 3, 7, 7)); Wc = rng.normal(size=(4, 3, 3, 3)); bc = rng.normal(size=4); U = rng.normal(size=(2, 4, 5, 5))
+out, cols = conv_forward(Xc, Wc, bc); dX, dW, db = conv_backward(U, Xc, Wc, cols)
+def num_grad(P, f, eps=1e-6):
+    g = np.zeros_like(P)
+    for idx in np.ndindex(P.shape):
+        o = P[idx]; P[idx] = o + eps; lp = f(); P[idx] = o - eps; lm = f(); P[idx] = o; g[idx] = (lp - lm) / (2 * eps)
+    return g
+L = lambda: np.sum(conv_forward(Xc, Wc, bc)[0] * U)
+rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(a + b)
+print(f"[3] 卷积层反向传播 vs 有限差分：∂L/∂W 相对误差 {rel(dW, num_grad(Wc, L)):.1e}，∂L/∂X {rel(dX, num_grad(Xc, L)):.1e}")
+print(f"    ∂L/∂X 等于「上游梯度与核的 full 卷积（卷积会自动翻转核）」：最大差 {np.abs(dX[0, 0] - sum(convolve2d(U[0, f], Wc[f, 0], mode='full') for f in range(4))).max():.1e}")
+
+# ---------- 4. 平移等变与池化的（近似）不变 ----------
+img = np.zeros((16, 16)); img[5:8, 4:10] = 1; img[8:11, 6:8] = 1
+Ksob = np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], float)
+f0 = correlate2d(img, Ksob, mode="same"); f1 = correlate2d(np.roll(img, (2, 3), (0, 1)), Ksob, mode="same")
+mp = lambda A: A.reshape(8, 2, 8, 2).max((1, 3))
+print(f"[4] 平移等变：conv(平移(x)) 与 平移(conv(x)) 的最大差 {np.abs(f1 - np.roll(f0, (2, 3), (0, 1))).max():.1e}；"
+      f"全局最大池化后的特征差 {abs(np.maximum(f1, 0).max() - np.maximum(f0, 0).max()):.1e}（完全不变）")
+f2 = correlate2d(np.roll(img, (1, 1), (0, 1)), Ksob, mode="same")
+print(f"    2×2 最大池化：平移 2 像素后池化图 = 平移 1 格（差 {np.abs(mp(np.maximum(f1 * 0 + correlate2d(np.roll(img, (2, 2), (0, 1)), Ksob, mode='same'), 0)) - np.roll(mp(np.maximum(f0, 0)), (1, 1), (0, 1))).max():.1e}）；"
+      f"平移 1 像素时池化图不是简单平移（差 {np.abs(mp(np.maximum(f2, 0)) - mp(np.maximum(f0, 0))).max():.2f}）：池化只带来局部、近似的不变性")
+
+# ---------- 5. 参数量：全连接 vs 卷积 ----------
+dense = 28 * 28 * 32 * 28 * 28 + 32 * 28 * 28; conv = 3 * 3 * 1 * 32 + 32
+print(f"[5] 28×28 灰度图 → 32 个 28×28 特征图：全连接 {dense:,} 个参数，3×3 卷积 {conv} 个（共享权重 + 局部连接）")
+C = 64
+print(f"    C={C} 通道：两层 3×3（感受野 5）{2 * 9 * C * C:,} vs 一层 5×5 {25 * C * C:,}；三层 3×3（感受野 7）{3 * 9 * C * C:,} vs 一层 7×7 {49 * C * C:,}（VGG 的论点）")
+
+# ---------- 6. 手写小型 CNN（numpy）vs MLP、逻辑回归：随机平移的数字与「打乱像素」实验 ----------
+D = load_digits(); yd = D.target; N = len(yd)
+def place(imgs, shifts):                                                               # 把 8×8 数字放进 14×14 画布的 (dy, dx) 位置
+    out = np.zeros((len(imgs), 14, 14))
+    for t, (im, (dy, dx)) in enumerate(zip(imgs, shifts)):
+        out[t, dy:dy + 8, dx:dx + 8] = im / 16.0
+    return out
+X_center = place(D.images, [(3, 3)] * N); X_shift = place(D.images, rng.integers(0, 7, (N, 2)))
+pix = rng.permutation(196)                                                             # 固定的像素置换（对所有图片相同）
+X_perm = X_shift.reshape(N, -1)[:, pix].reshape(N, 14, 14)
+order = rng.permutation(N); tr, te = order[:1200], order[1200:]
+
+def train_cnn(Xi, y, Xt, yt, F1=8, F2=16, epochs=25, lr=0.01, bs=32, seed=0):
+    """14×14 → conv3×3(F1, same) → ReLU → 2×2 最大池化 → 7×7×F1 → conv3×3(F2, same) → ReLU → 全局平均池化 → 全连接 10"""
+    r = np.random.default_rng(seed)
+    P = [r.normal(0, np.sqrt(2 / 9), (F1, 1, 3, 3)), np.zeros(F1), r.normal(0, np.sqrt(2 / (9 * F1)), (F2, F1, 3, 3)), np.zeros(F2),
+         r.normal(0, np.sqrt(1 / F2), (F2, 10)), np.zeros(10)]
+    m = [np.zeros_like(q) for q in P]; v = [np.zeros_like(q) for q in P]; t = 0
+    pad = lambda A: np.pad(A, ((0, 0), (0, 0), (1, 1), (1, 1)))
+    def fwd(Xb):
+        n = len(Xb); X0 = pad(Xb[:, None]); Z1, c1 = conv_forward(X0, P[0], P[1]); A1 = np.maximum(Z1, 0)
+        Ar = A1.reshape(n, F1, 7, 2, 7, 2); P1 = Ar.max((3, 5)); mask = Ar == P1[:, :, :, None, :, None]
+        X1 = pad(P1); Z2, c2 = conv_forward(X1, P[2], P[3]); A2 = np.maximum(Z2, 0); g = A2.mean((2, 3))
+        return dict(X0=X0, Z1=Z1, c1=c1, mask=mask, X1=X1, Z2=Z2, c2=c2, g=g, logits=g @ P[4] + P[5])
+    for ep in range(epochs):
+        for s0 in range(0, len(y), bs):
+            idx = np.arange(s0, min(s0 + bs, len(y)))                                  # 每个 epoch 末尾重新打乱顺序
+            n = len(idx); c = fwd(Xi[idx])
+            pr = np.exp(c["logits"] - c["logits"].max(1, keepdims=True)); pr /= pr.sum(1, keepdims=True)
+            d = pr; d[np.arange(n), y[idx]] -= 1; d /= n                                # softmax + 交叉熵
+            gW3 = c["g"].T @ d; gb3 = d.sum(0)
+            dA2 = np.broadcast_to((d @ P[4].T)[:, :, None, None] / 49, c["Z2"].shape)     # 全局平均池化：梯度均分到 7×7
+            dX1, gW2, gb2 = conv_backward(dA2 * (c["Z2"] &gt; 0), c["X1"], P[2], c["c2"])
+            dP1 = dX1[:, :, 1:-1, 1:-1]
+            dA1 = (c["mask"] * dP1[:, :, :, None, :, None]).reshape(n, F1, 14, 14)      # 最大池化：梯度只回到窗口最大值
+            _, gW1, gb1 = conv_backward(dA1 * (c["Z1"] &gt; 0), c["X0"], P[0], c["c1"])
+            t += 1
+            for k, g in enumerate([gW1, gb1, gW2, gb2, gW3, gb3]):
+                m[k] = 0.9 * m[k] + 0.1 * g; v[k] = 0.999 * v[k] + 0.001 * g * g
+                P[k] -= lr * (m[k] / (1 - 0.9 ** t)) / (np.sqrt(v[k] / (1 - 0.999 ** t)) + 1e-8)
+        perm = r.permutation(len(y)); Xi, y = Xi[perm], y[perm]
+    return np.mean(fwd(Xt)["logits"].argmax(1) == yt), sum(q.size for q in P)
+
+print("[6] digits 放进 14×14 画布（1200 训练 / 597 测试），测试准确率：      居中      随机平移   随机平移 + 打乱像素")
+for name in ["CNN", "MLP", "逻辑回归"]:
+    row = []
+    for Xi in [X_center, X_shift, X_perm]:
+        if name == "CNN":
+            a_te, npar = train_cnn(Xi[tr], yd[tr], Xi[te], yd[te])
+        else:
+            mdl = MLPClassifier(hidden_layer_sizes=(64,), max_iter=800, random_state=0) if name == "MLP" else LogisticRegression(max_iter=3000)
+            mdl.fit(Xi[tr].reshape(len(tr), -1), yd[tr]); a_te = mdl.score(Xi[te].reshape(len(te), -1), yd[te])
+            npar = sum(c.size for c in mdl.coefs_) + sum(c.size for c in mdl.intercepts_) if name == "MLP" else mdl.coef_.size + mdl.intercept_.size
+        row.append(a_te)
+    print(f"    {name:&lt;6}（{npar:&gt;6} 个参数）                              {row[0]:.3f}     {row[1]:.3f}      {row[2]:.3f}")
+
+# ---------- 7. 一维卷积：技术指标就是固定的卷积核；因果与膨胀 ----------
+p = np.cumsum(rng.normal(0, 1, 300)) + 100
+ma = np.convolve(p, np.ones(10) / 10, mode="valid")
+ma_loop = np.array([p[t - 9:t + 1].mean() for t in range(9, 300)])
+mom = np.convolve(p, np.r_[1, np.zeros(9), -1], mode="valid")                          # 动量 p_t − p_{t−10}（numpy 的 convolve 会翻转核）
+print(f"[7] 10 日均线 = 与 [1/10]*10 卷积（与逐日平均的差 {np.abs(ma - ma_loop).max():.1e}）；10 日动量 = 与 [1,0,…,0,−1] 卷积（差 {np.abs(mom - (p[10:] - p[:-10])).max():.1e}）")
+print(f"    因果膨胀卷积（k=2，d=1,2,…,2^(L−1)）：L 层的感受野 = 2^L，" + "，".join(f"L={L}: {rf_formula([(2, 1, 2 ** i) for i in range(L)])}" for L in [4, 6, 8, 10]) + "（参数随层数线性增长）")</code></pre>
+<div class="code-out" id="out-b13">[1] 9×9 输入、3×3 核：循环实现 vs scipy.correlate2d 最大差 8.9e-16；vs convolve2d(翻转核) 1.8e-15；im2col 矩阵乘法 8.9e-16
+    输出尺寸 ⌊(n+2p−k)/s⌋+1：n=9,k=3 → 7；p=1 → 9；s=2 → 4；p=1,s=2 → 5
+[2] 感受野：3 层 3×3：公式 7，实测 7；5×5 一层：公式 5，实测 5；3×3 + 2×2 池化(s=2) 交替两次：公式 10，实测 10；膨胀卷积 d=1,2,4,8（k=2，WaveNet）：公式 16，实测 16
+[3] 卷积层反向传播 vs 有限差分：∂L/∂W 相对误差 4.2e-10，∂L/∂X 5.7e-10
+    ∂L/∂X 等于「上游梯度与核的 full 卷积（卷积会自动翻转核）」：最大差 8.9e-16
+[4] 平移等变：conv(平移(x)) 与 平移(conv(x)) 的最大差 0.0e+00；全局最大池化后的特征差 0.0e+00（完全不变）
+    2×2 最大池化：平移 2 像素后池化图 = 平移 1 格（差 0.0e+00）；平移 1 像素时池化图不是简单平移（差 4.00）：池化只带来局部、近似的不变性
+[5] 28×28 灰度图 → 32 个 28×28 特征图：全连接 19,694,080 个参数，3×3 卷积 320 个（共享权重 + 局部连接）
+    C=64 通道：两层 3×3（感受野 5）73,728 vs 一层 5×5 102,400；三层 3×3（感受野 7）110,592 vs 一层 7×7 200,704（VGG 的论点）
+[6] digits 放进 14×14 画布（1200 训练 / 597 测试），测试准确率：      居中      随机平移   随机平移 + 打乱像素
+    CNN   （  1418 个参数）                              0.913     0.889      0.276
+    MLP   （ 13258 个参数）                              0.977     0.677      0.667
+    逻辑回归  （  1970 个参数）                              0.963     0.246      0.246
+[7] 10 日均线 = 与 [1/10]*10 卷积（与逐日平均的差 4.3e-14）；10 日动量 = 与 [1,0,…,0,−1] 卷积（差 0.0e+00）
+    因果膨胀卷积（k=2，d=1,2,…,2^(L−1)）：L 层的感受野 = 2^L，L=4: 16，L=6: 64，L=8: 256，L=10: 1024（参数随层数线性增长）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 循环、im2col、scipy 的结果只差 $10^{-15}$ 左右，这是计算机的舍入误差，可以认为完全一样。输出尺寸也符合 $\lfloor(n+2p-k)/s\rfloor+1$。</li>
+  <li>[2] 感受野公式的结果，和逐层追踪依赖关系数出来的完全一致。</li>
+  <li>[3] 卷积层的梯度通过了有限差分检查。输出里写的「上游梯度与核的 full 卷积」，就是 3.5 节的第三行：补零、翻转核、再滑动相乘。翻转由 <code>convolve2d</code> 自动完成，所以传进去的是原来的核。</li>
+  <li>[4] 平移等变严格成立；全局最大池化完全不变；$2\times2$ 池化在平移 2 个像素时正好挪一格，平移 1 个像素时就对不上了。</li>
+  <li>[5] 同样得到 32 张特征图，全连接层的参数是卷积的约 6 万倍，差了将近 5 个数量级。</li>
+  <li>[6] CNN 不怕平移，但打乱像素后就垮掉。MLP 正相反，怕平移，不怕打乱。</li>
+  <li>[7] 均线与动量都是一维卷积。指数膨胀的因果卷积 8 层就能覆盖 256 个交易日，约一年。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>认为 CNN 天生对平移、旋转、缩放不变。</strong>卷积只对平移等变，花纹挪了，特征图会跟着挪。$2\times2$ 池化带来的不变也只是局部的、近似的。旋转和缩放则完全没有保证。如果测试时会遇到歪的、大小不一的图，就用数据增强让网络在训练时见过。</li>
+  <li><strong>在表格数据上用 CNN。</strong>以为 CNN 强大，什么数据都能用。但表格的列可以随便换顺序，相邻的两列没有特别的关系，卷积的局部假设是错的（图 5）。应该用 GBDT、MLP 或线性模型。</li>
+  <li><strong>时间序列上用非因果卷积或「same」填充。</strong>「same」填充在两边各补一半的零，核以当天为中心，会用到未来的值。预测任务必须只在左侧补零，只看过去。</li>
+  <li><strong>从零训练大网络而数据很少。</strong>几千万个参数、几百张图片，几乎一定过拟合。先用在 ImageNet 等大数据集上预训练好的权重，冻结前几层，只微调后几层。前几层学到的多是边缘、纹理这类通用花纹，换一个任务仍然有用，这叫迁移学习。</li>
+  <li><strong>数据增强不符合问题的对称性。</strong>增强的前提是：变换之后，标签不变。数字「6」旋转 180° 就成了「9」；K 线图左右翻转，等于让时间倒流。每加一种增强，先问一句：变完之后，答案还是同一个吗？</li>
+  <li><strong>忽视感受野。</strong>以为层数够多就行。如果要识别的模式比最后一层的感受野还大，没有一个单元能看到它的全貌。设计网络时，先按 3.4 节的公式算一遍，不够就加层、加步长或加膨胀。反过来，也不要靠一两层 $7\times7$ 的大核来扩大范围，效果通常不如多层 $3\times3$。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>一张 $32\times32\times3$ 的彩色图（高 × 宽 × 通道数）依次经过三步：(a) 16 个 $5\times5$ 卷积核，补零与步长为 $p=2,s=2$；(b) $2\times2$ 最大池化，步长 2；(c) 32 个 $3\times3$ 卷积核，$p=0,s=1$。写出每一步的输出形状，以及 (a)、(c) 的参数量。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：尺寸用 $\lfloor(H+2p-k)/s\rfloor+1$ 算；输出的通道数就是核的个数；每个核的参数是「输入通道数 × 核面积 + 1 个偏置」。</p>
+    <ul>
+      <li>(a) 尺寸 $\lfloor(32+4-5)/2\rfloor+1=16$（$31/2=15.5$，向下取整得 15），形状 $16\times16\times16$。输入有 3 个通道，参数 $16\times(3\cdot25+1)=1\,216$。</li>
+      <li>(b) 高和宽减半，通道数不变，形状 $8\times8\times16$，没有参数。</li>
+      <li>(c) 尺寸 $8-3+1=6$，形状 $6\times6\times32$。输入现在有 16 个通道，参数 $32\times(16\cdot9+1)=4\,640$。</li>
+    </ul>
+    <p>第 (c) 步的核更小，参数却更多，因为输入的通道数从 3 变成了 16，核的个数也翻了一倍。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>网络依次为：$3\times3$ 卷积、$3\times3$ 卷积、$2\times2$ 池化（步长 2）、$3\times3$ 卷积、$2\times2$ 池化（步长 2）、$3\times3$ 卷积。所有卷积的步长都是 1。最后一层一个单元的感受野有多大？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：记两个数，感受野 $r$ 和累计步长 $j$（相邻单元在输入上隔几个像素），都从 1 开始。每过一层，先做 $r\leftarrow r+(k-1)j$，再做 $j\leftarrow js$。</p>
+    <div class="table-wrap"><table class="std">
+    <thead><tr><th>层</th><th>$r$</th><th>$j$</th></tr></thead>
+    <tbody>
+    <tr><td>$3\times3$ 卷积、$3\times3$ 卷积</td><td>$1\to3\to5$</td><td>1</td></tr>
+    <tr><td>$2\times2$ 池化</td><td>$5+1\cdot1=6$</td><td>$j=2$</td></tr>
+    <tr><td>$3\times3$ 卷积</td><td>$6+2\cdot2=10$</td><td>2</td></tr>
+    <tr><td>$2\times2$ 池化</td><td>$10+1\cdot2=12$</td><td>$j=4$</td></tr>
+    <tr><td>$3\times3$ 卷积</td><td>$12+2\cdot4=20$</td><td>4</td></tr>
+    </tbody></table></div>
+    <p>感受野为 $20\times20$。最后一层卷积一下子加了 8，而第一层只加了 2：池化之后，每一层卷积都看得更远。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>一维卷积把长度 $n$ 的输入 $x$ 变成 $y_i=\sum_{u=0}^{k-1}w_u x_{i+u}$（$i=0,\dots,n-k$），$w$ 是长度 $k$ 的核。损失 $\mathcal L$ 对输出的梯度已知，记作 $g_i=\partial\mathcal L/\partial y_i$。推导 $\partial\mathcal L/\partial w_u$ 和 $\partial\mathcal L/\partial x_a$，并说明后者是哪种运算。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：用链式法则。先问「这个变量出现在哪些 $y_i$ 里、系数是多少」，再把每条路上的 $g_i$ 乘系数加起来。</p>
+    $$
+    \begin{aligned}
+    \frac{\partial\mathcal L}{\partial w_u} &= \sum_i g_i\frac{\partial y_i}{\partial w_u}=\sum_{i}g_i\,x_{i+u} && y_i\text{ 里 }w_u\text{ 的系数是 }x_{i+u} \\
+    \frac{\partial\mathcal L}{\partial x_a} &= \sum_i g_i\frac{\partial y_i}{\partial x_a}=\sum_{u:\,0\le a-u\le n-k}g_{a-u}\,w_u && x_a\text{ 在 }y_{a-u}\text{ 里，系数是 }w_u \\
+    &= (g * w)_a && \text{真正的卷积，full 模式}
+    \end{aligned}
+    $$
+    <p>第一个结果是输入与 $g$ 的互相关，长度 $k$。</p>
+    <p>第二个结果的下标这样来：$y_i$ 含 $x_a$，当且仅当有某个 $u$ 使 $a=i+u$，也就是 $i=a-u$；$i$ 又必须在 $0$ 到 $n-k$ 之间，所以求和有范围限制。如果约定 $g$ 在范围之外都是 0，这就是数学上真正的卷积。它把长度 $n-k+1$ 的 $g$ 变回了长度 $n$，也就是转置卷积。可以用 3.5 节的例子核对：$w=(-1,1)$，$g=(1,0,2)$，得到 $(-1,1,-2,2)$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>设一维卷积 $y_i=\sum_u w_u x_{i+u}$。把输入向后平移 $\delta$ 格，得到 $x'_t=x_{t-\delta}$，对应的输出记作 $y'$。证明 $y'_i=y_{i-\delta}$（忽略边界）。再想一个反方向的问题：一般的全连接层 $y=W\bm x$，在什么条件下也有这个性质？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：第一问直接代入定义。第二问先把「等变」写成矩阵等式，再看它对 $W$ 的元素有什么要求。记 $T_\delta$ 为平移 $\delta$ 格的矩阵。</p>
+    $$
+    \begin{aligned}
+    y'_i &= \sum_u w_u\,x'_{i+u}=\sum_u w_u\,x_{i+u-\delta}=y_{i-\delta} && \text{代入 }x'\text{ 的定义，再用 }i+u-\delta=(i-\delta)+u \\
+    W T_\delta &= T_\delta W\ \text{对所有 }\delta && \text{先平移再乘 }W\text{，等于先乘 }W\text{ 再平移} \\
+    \Rightarrow W_{i,j} &= c_{i-j} && \text{比较两边的元素，得 }W_{i,j+\delta}=W_{i-\delta,j}\text{，所以元素只取决于 }i-j
+    \end{aligned}
+    $$
+    <p>第三行这样来。$T_\delta$ 把第 $j$ 个数搬到第 $j+\delta$ 个位置，所以它的第 $j$ 列只有第 $j+\delta$ 行是 1，其余是 0。于是 $WT_\delta$ 的第 $(i,j)$ 个元素是 $W_{i,j+\delta}$。$T_\delta W$ 是把 $W$ 的各行往下挪 $\delta$ 行，第 $(i,j)$ 个元素是 $W_{i-\delta,j}$。两者相等，说明行号和列号同时加 $\delta$，元素的值不变。</p>
+    <p>元素只取决于 $i-j$，就是每条斜线上的数字都相同，也就是 Toeplitz 矩阵。如果把序列的首尾接成一个圈，它就是循环矩阵。乘以这样的矩阵，每个输出用的都是同一组权重，只是位置错开，这正是卷积。</p>
+    <p>所以「平移等变的线性层」恰好就是卷积层：只要要求平移等变，权重共享就是必然的结果，不是随意的设计。但等变并没有要求核很小，核可以和输入一样长。只看一个小窗口，是另外加上的「局部」假设。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>用核大小 $k=2$、膨胀率 $1,2,4,\dots$ 逐层翻倍的因果卷积，覆盖过去 252 个交易日（约一年），至少需要几层？每层的输入和输出都是 $C=32$ 个通道，总参数量约多少？如果改用一层 $k=252$ 的普通卷积呢？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$L$ 层的感受野是 $2^L$，找最小的 $L$ 使它不小于 252。$2^7=128$ 不够，$2^L\ge252\Rightarrow L=8$，感受野 256。</p>
+    <p>一维核的参数是「输入通道数 × 核长度 + 1 个偏置」。每层 $32\times(32\cdot2+1)=2\,080$ 个，8 层共 $16\,640$ 个。</p>
+    <p>改用一层 $k=252$：$32\times(32\cdot252+1)=258\,080$ 个，是前者的 15 倍多，而且只有一次非线性。两种办法看到的历史差不多长，但膨胀卷积省得多，还能学到更复杂的规律。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>$1\times1$ 卷积有什么用？它的感受野是多少？把 256 个通道变成 64 个通道（$C_{\text{in}}=256\to C_{\text{out}}=64$）的 $1\times1$ 卷积有多少参数？</p>
+  <details><summary>查看答案</summary>
+    <p>它的感受野为 1，不看邻近的像素。它在每个像素上，把各个通道的值做同一种加权组合，等价于对每个位置施加同一个全连接层。</p>
+    <p>用途有两个。一是改变通道数：先用它把通道压少，后面的 $3\times3$ 卷积就便宜得多，这就是瓶颈层。二是后面接上激活函数之后，可以在通道之间做非线性的组合。</p>
+    <p>参数量：64 个核，每个核有 256 个权重和 1 个偏置，$64\times(256+1)=16\,448$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>图 5 中，打乱像素后 MLP 的准确率几乎不变，而 CNN 崩溃。用「归纳偏置」和「没有免费午餐」（没有一种学习算法在所有问题上都更好）解释这一现象。如果数据的每一列是一个选股因子，这对使用 CNN 有什么启示？</p>
+  <details><summary>查看答案</summary>
+    <p>先看 MLP。第一层的每个单元和所有像素相连。把像素换个顺序，只要把第一层的权重也换成同样的顺序，输出就完全一样。所以对 MLP 来说，打乱前后是同样难的问题。</p>
+    <p>再看 CNN。它的归纳偏置是：相邻的像素有关系，花纹是局部的，到处通用。自然图像符合这个假设，CNN 就能用少得多的参数取胜。像素打乱后，假设是错的，同样的约束反而限制了它。帮它赢的和让它输的，是同一个假设，这就是「没有免费午餐」。</p>
+    <p>因子数据的列顺序是任意的，没有「相邻」可言，CNN 的局部假设不成立。除非能先按某种有意义的结构排列，例如期限、行业、时间，否则应该用 MLP、GBDT 或线性模型。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>一位同事用 $k=21$ 的一维卷积，在日收益序列上训练模型，预测下一日的收益。他用了「same」填充，也就是核以当天为中心，两边各看 10 天。验证集上效果惊人。问题可能出在哪里？</p>
+  <details><summary>查看答案</summary>
+    <p>以当天为中心的核，在第 $t$ 天的输出用到了第 $t+1,\dots,t+10$ 天的数据，其中就包括要预测的下一日收益。模型等于看着答案答题。这叫前视偏差，是数据泄漏的一种。</p>
+    <p>应该改用因果卷积：只在左侧补 $k-1$ 个零，这里是 20 个，让输出 $y_t$ 只依赖 $x_{\le t}$。还要检查另外几处：特征的构造有没有用到未来；标准化用的均值和方差是不是只来自训练集；训练集和验证集是不是按时间先后划分的（B18）。</p>
+  </details>
+</div>
+
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§10.3 卷积神经网络：§10.3.1 卷积层、§10.3.2 池化层、§10.3.3 CNN 的结构、§10.3.4 数据增强、§10.3.5 用预训练分类器得到结果；§10.4 文档分类、§10.5 循环神经网络（一维序列）。</li>
+  <li><strong>ESL</strong>（2nd ed.）§11.7 例：手写邮编数据：比较五个网络 Net-1 至 Net-5，其中后几个加上了局部连接与权重共享，正是 CNN 的前身。</li>
+  <li><strong>Murphy PML</strong>（2022）第 14 章图像的神经网络：§14.2 常用层（卷积层、池化层、归一化层）、§14.3 常见架构（LeNet、AlexNet、GoogLeNet、ResNet、DenseNet、NAS）、§14.4 其他形式的卷积（膨胀卷积、转置卷积、深度可分离卷积）、§14.5 其他视觉任务；§15.3 一维 CNN 处理序列。</li>
+  <li>补充：Goodfellow, Bengio &amp; Courville (2016) <em>Deep Learning</em> 第 9 章；Dumoulin &amp; Visin (2016) <em>A guide to convolution arithmetic for deep learning</em>；LeCun et al. (1998)；Krizhevsky, Sutskever &amp; Hinton (2012)；Simonyan &amp; Zisserman (2015)；Szegedy et al. (2015)；He et al. (2016)；van den Oord et al. (2016) <em>WaveNet</em>；Bai, Kolter &amp; Koltun (2018) TCN；Jiang, Kelly &amp; Xiu (2023) <em>(Re-)Imag(in)ing Price Trends</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ---------- 数据：sklearn digits 的前 600 张（每个像素 0–16 编码为 a–q） ---------- */
+  const DSTR = 'aafnjbaaaanpkpfaadpcaliaaemaaiiaafiaajiaaelabmhaacofkmaaaagnkaaaaaamnfaaaaalqjaaaadpqgaaahpqqcaaaabqqdaaaabqqgaaaabqqgaaaaalqkaaaaaepmaaaadqpoaaaainiqaaaabgplaaabinpbaaajqqfaaaadnqqlfaaaadlqjaaahpnbaaaingpeaaacbnnaaaaacplbaaaaabmmbaaaaabkiaaaiefojaaahnnjaaaaablaaaaaahiaaaaabngccaaahpajiaafqkaqgaaepqnqbaaaadpkaaaaacqeaaaamkaaaaaaoqqoaaaanqpkbaaalqqhaaaaaehqhaaaaaeqjaaafemqeaaajqqkaaaaamnaaaaafqiaaaaanqdaaaaaonaaaaaapmhcaaaanqnqdaaahqlpiaaabjpldaaahinqpbaahhelmaaaaainbaaeiippgaaclppeaaaaaqfaaaaajpbaaaaanfaaaaaajoibaaaamoomaaaajkapeaaadqmocaaaeqqcaaadqikncaabpbdqiaaalqplbaaalmaaaaacqqqnaaadqmkoaaabqbmpaaaanqjpcaaaadajlaaaaajpeaaajmndaaaabjplaaaalqiogaacqkajjaabqeaiiaaeqeaiiaabqfbldaaammkkaaaabkndaaaaaaonbaaaafqqcaaaaoqmaaabkqqmaaadmoqjaaaaafqpaaaaaeqoaaaaabnqbaaafmbaaaaapohaaaaanbmaaaackaoaaaaacaqbaaaaagpaaaaajqpjicaadlinmeacjpojdaaenijqiaaaagopdaaaalocaaaaacplaaaaaacpeaabfgnqgaacmmnlaaaaaipbaaaabonbbaaakpdplaahqhbqiaajqnoqfaabkpqoaaaaabqkaaaaakpeaaafmnqqcaalqpieaaaiolbaaaaiqqoaaaabggqaaaaaafqdaaabfpnaaaaepqcaaaaaaipbaaaaamoaaaaadqhaaaaagqcaaaaahqqnfaaapqjjoaaadojcqcaaahpqlaaabipkaaadnpooaaafkakmaaaadfpkcaaaqqqqmaabimoidaaaaknaaaaaaljaaaaakhnjaaaajkmpcaaaelklaaaabqkbaaaamneaaaaambmaaaabkcoaaaaalofaaaaagoeaaaaalqkaaaaaioqcaaaabmmlaaaaaaaldaaaaaaflaaabeehqcaahqqnlbaadnlhaaaalqqqcaaeqjbocaaeqaaqcaaaqbamiaaapjangaaajojobaaacmneaaaaacqqcaaaaeqqcaabemqmaaahqqqmaaaadkqoaaaaaiqmaaaaagqqcaaaacmpeaaaiqfaaaabnlqaaaaakandaaaadbqbaaaaajmaaaaadpfaaaaaopiidaaahmmmnbabimpoeaadliimmaaaaacnhaaaacpmbaaaaanfaaaaaajnaaaahiopaaaaoplcaaaaaamcaaaaagobaaaaeqhiaaaanjaqgaagqklqaaaafknqaaaaaagqaaaaaamiaaaamiihaaadqqlhaaacobaaaaafofaaaaacpqjaaaaaacqcaaaaeiqeaaaalojaaaaabnodaaaaiqncaaacqqdaaaadqmbaaaafqofaaaadqqqqgaaboqqqmaaadmpohaaaaioocaaaagkplaaaaaaokaacilmqiaaiqqqqhaaaaalpbaaaajqhaaaaamnbaaaakleaaaaakpnnbaaailaoeaaaanpnaaablqqaaaabpdjkaaaaogpkaaaaiohbaaaajnhaaaaamqqcaaaamnqgaaaagqqoaaaaaacqdaaaaaajkaaadhmoqcaahmmmlaaakoldaaaeqngobaaeqcalhaaiqaakfaaiqaaoeaaiqabqbaaeqblpaaaalqmdaaaacniaaaaagqqgaaaafpnlaaaaahqpaaaaaaaodaaaaaahlaaaadeeqcaacpnoncacnqqqlaafqkfebaagqhdaaaajqqqgaaadielpaaaaabmpaaaaenqgaaacqpiaaaagnfiibaaiqqqqgaagqjgeaaagqqpfaaaaefpmaaaaadqjaaabinpdaaaeqpdaaaaaafocaaaabnlaaaaafqcaaaaagpfaaaabpqplbaacnobmjaaaeqhnjaaaafqpdaadpiigaaaeqqqncaadqjcaaaacqqpdaaaahgmjaaaaabokaaaafopcaaabpobaaaaagokcaaaappnpdaacqkanjaabqfamfaaaqdangaabpfgnbaaaqlokaaaahqlbaaaankbaaaafqohaaaaeqioaaaacoqqgaaaabejnbaaaaaangaaafifjoaaannpqnaaahhnqeaaanngmhaaakeklbaaaiqkaaaadoqaaaaaiilfaaaaekjiaaaablqgaaaabjqnhaaahoekmaaagpjqlaaaajlhoaaaaaaapcaaaaaalgaadnifofaaajonkbaaalkmeaaaamnjqbaaahnlqaaaabqoeaaaakqnaaaaaohmhaaaeoemnaaablomeaaaaajpbaaaaeqmaaaaapocldaaeqjeqkaajqlnqcaaajqqoaaaaaiqgaaaaajqcaaaaaamfaaaaacqmaaaabmqlaaacmqqkaaaglfpgaaaaabqjaaaaacqlaaaaadqiaaaaajpmaaaaehhoaaaaaaandaaejiknbaaeqpqqgaaaaaodaaaaajmaaaaaalhaaaaajqqqfaabokiqiaaaaahqdaadilpqlaaiqqpldaaacqhaaaaaiqbaaaaankaaaaaajqngaaaagfqqaaaaaipfaaaaafodaaaaaajpcaaaaaalmaaaeilpmaaalomiaaabpeaaaaacqqqocaagqliidaafqlfaaaaaloobaaaaafqhaaaagqqeaaaaooeaaaaaabljaaaaahqnaaaaeoqjaaakqlqiaaaaadqgaaaaadqiaaaaafqkaaaaacogaaaacpndaaaakplpaaadqgakaaaeqiadiaaiodaeiaadpbadhaaaolgofaaaempgaaaabpnbaaaahqoiaaaimjcncaahjbaggaafjaadjaaapcaimaaajpnqgaaaanoiaaaaafomcaaahpioeaaagcdnbaaaabneaaaabljaaaaiqnaaaaafoqlcaaaaagmndaaaadpkbaaaalkqeaaaambpgaaaadepeaaaagpgaaaepqjaaaaanqpjdaaaaejohaaadmqqgaaaklhqlaaaaacokaaflijqdaajqqqqjaabejqgaaaaaloaaaaaeqfaaaaaeiqfaaaajqilaaaafkancaaaanepcaaaajqiaaaaipofaaaaqfoeaaaagqmbaaaaaboodaaaaklniaaaahaniaaaaahpbaaeimpeaaagqqgaaaaacmmecaaaabnqfaaacopfaaaakqqpbaadqkkqeaafqaaogaafqgamhaabpnengaaalqqpaaaaclneaaaaaamnbaaaaiqpcaaakqqmaaaeqqqnaaaeheqgaaaaabqiaaaaabqiaaaaaammaaaaabjlaaaaanqqaaaaamhoaaaaaaohaaaafmmaaaahqqgaaaaejnqleaaaaajndaaaaknbaaablmhaaaacqmaaaaaeqlaaaaaeqpieaaaeqqnqgaaahqhnoaaaahppfaabkplbaaadiilmaaaaafopbaaaalpcaaaaaepcaaaaaamkaaaadekqbaaanqpkaaaakpoeaaaaegnqcaaaadqjaaaaabqgaaaaaakmaaaaaabqeaabjfgqhaaaomplcaaagnqgaaadqopqbaaafaiqcaaaaaiqdaadpqqqjaafnoqldaaaampbaaaaeqhaaaaaoqogaaaahkqqdaaaafqqbaaaacqiaaaaaamnbaaaaaeqhaaafjoqhaaanqqkbaadqqohbaabjjpqeaaaahqmbaaaajqcaaaaadphaaaaaajpaaabkkqqdaacnqmfaaaaagqeaaaabnpbaaablqfaaaaiqkakgaamqijqmaacpqqqhaaaaeqlaaaaahqdaaaaajkaaaaahqhaaaaannbaaaaaphaaaaaeqpmhaaacqmelkaaaiofjoaaaagmojaaaaklaaaaajqgaaaaapnaaaaaaokaaaaabpmicaaaamqqqkbaahqmmqeaaajpmfaaafoaaaaaamjaaaaaapdaaaaabqaaaaaabqcheaaadqqqqjaaappekqaaaeoqmhaaaajjaaaaadqjaaaadokacaaakqfhpbaaclpqnbaaaahqdaaaaagpaaaaaaeqfaaaagmngaaagqjmqcaahqjpnaaaalpqeaaaaamkaaaaadqeaaaaabqcaaaaaglaaaaaaaaohaaaaanqjaaaakqqhaaahqiqcaaabfgqgaaaaaeqgaaaaacqgaaaaaamlaaabnpmmfaaeqiigaaahnaaaaaaipnphaaabgfimaaaaaamlaaaacnobaaadokbaaaaabnkaaaahqqqhaaaiqnkpaaaiqccpdaafpcamhaabpgcqdaaalpnqaaaabpoiaaabmneaaaaeqqqdaaaeqqqkaaaagqoqaaaaaaaqeaaaaaanhaabcdhokaacmqomdaaannicaaafqqqmaaabpmaaaaaamnhbaaaaiqqmaaaaaejqdaaabfopbaaakqqgaaaaaajnaaaaacqqbaaaafjpaaaaaafoaaaaadphaaahqqlaaaaaloqhdaaaaajpjaadfongaaajqmkmaaagqdmlaaabnkqgaaaakqkaaaabpqkaaaaaqmqaaaaadpqfaaaaaalpeaaaadqqmaaaaioqmaaaafkqgaabhlqnaaajqqobaaadioqjaaaaablqmaaakmkaaaadqqqeaaahpdinaaaimaaobaaimaahiaafnaaeiaaaoiakiaaahmnmeaaaeolaaaadppqjaaainadpbaaimaaigaaimaaiiaafnbaiiaacpompgaaafqpiaaaaabonbaaaabqqdaaflpqqaaaepqqpaaaaaiqhaaaaakqdaaaaaiqgaaaaacnpcaaadoqoaaaannnqcaaabajpaaaajmpqkaaeqqqldaaaejocaaaacpjaaaaaenbaaaaaakpdaaaahqlaaaaanpbaaaaaplaaaaaaqnibaaaapqqpgaaakqoqocaabjpqlaacnpkeaaaafenpcaaaaalqeaaaaaqmaaaaaanlaaaaaainaaabgiomaaacmolbaaabnpcaaaagppjaaaajiknaaaafdmmaaaaadqgaaaafppbaaaagqpmmlaablnqqmaaaabqfaaaaafqlaaaaamqlaaahmqqhaaaeimqeaaaaajqcaaaaakqcaaaaadnfaaaachpnbaaaomjoiaaacaamiaaaaaangaafqqqqfaacfhnocaaaabpfaaaaaljaaaaaajqeaaabjqncaaaoqoiaaabppfqjaaafqqqiaaaacnqbaaaaalnaaaaaalnaaaaaaklaaaaadqkaaaaaiqaaaaaamoaaaaaaoqpgaaaamqmpgaaahqknoaaaajnlgaaanqpeaaaajinqdaaaaanqhaaaabqmaaaaaapkaaaaaaipaaaadgpqhaaapqqlbaaaabmibaaaaeqqbaaabnqlaaablqqmaaacmiqkaaaaaapiaaaaaeqeaaaaadneaaaeoqqmbaacmhoqgaaaafqkaaaaaeqhaaaaaeqgaaaaabplaaabikqkaaafqqpbaaaajnofaaaeqknqaaaanpoqbaaaadhqdaaaaaeqaaaaaabqdaabpfiqcaaahpqjaaaaalqfaaaaakqfaaaaeqqfaaalqqqdaaafioqcaaaaaoqcaaaaalqcaaaaaiqiaaaadmqkaaacommmaaafkaklaaaaabojcaaaiqqqkaaagqnhaaaaaqfaaaaafnaaaaaaalqiaaaagqndaaaaiqiaaaaanqcaaaaapqfaaaacqqqfaaabkqqoaaaaamqpaaabjqpkaaagqihqdaaaloqlbaabnqgaaaaipqdaaaafoklaaaaaphqdaaaalqiaaaaaadobaaaaanmbaaaahqfdaaadplfqcaafqllqgaaagmqndaaaabphaaaaacqhaaacpqqncaabkioqiaaaaaqpbaaaaaqiaaaaaaooaaaaaalqbaaconqqdaacpqofaaaabpnaaaaabqqfaaaahqqaaaaanqnaaaahqqnaaaablqnaaaaacqqaaaaaboqdaaaaacnaaaaaaipaaaaafqfcaaaapmbqeaaeqcjqiaaakoqqeaaaaaniaaaaaangaaaabmfaaaaajqodaaacqolnaaacqkaoeaaeqaameaaeqdalkaaanmiogaaadkqmbaaamqqiaaadqnifaaacqdaaaaaaqnjaaaaakqqhaaaaabknaaaaclqkaaaalqmaaaaenqqmdaadhenqgaaaaipfaaaaamiaaaaaahmaaaaaaemaaaabhmlaaaadpmcaaaaaaioeaaaahqhaaaaaokaaaaabqgaaaaadqqkaaaacqmogaaaamplkaaaaakniaaaajpfaaaaanonhaaaagoknbaaaajmpfaaaaaakkaaaaaahoaaadijppaaafmmjbaaaaflbaaaaaoocaaaafqfaaaaaipcaaaaaknaaaaaaoqqiaaaagqjpgaaaagoqiaaaaagkaaaaaaopaaaaakqqaaaahqqpaaadphpkaaaaaanlaaaaaapjaaaaaaipaaaaclqeaaaamjlpbaaacaeqaaaaacipbaaeqqqphaadgeqdaaaaaglaaaaaamhaaaaapqqmcaacqpmmdaaeqiaaaaaiqmeaaaaamqqaaaaaadqiaaacgjqiaaabpqpdaaaaakpaaaaalpdaaaahpeaaaaamlbdicaaemppqjaaaaiqicaaaakmaaaaaamjaaaaabkjaaaaajpeaaaabqfaaaaaeqbeoeaaeqmoqfaaabhqjaaaaacqeaaaaaknaaaaadlqnaaadppnqaaagicjoaaaaehpofaaeqqqogaabinmaaaaabqeaaaaadpbaaaaacqnbaaaagpqhaaaadgqiaaaaadqgaaaabnnaaaagoqeaaaajqqnkdaaaelpqkaaaejnfaaabqqmlaaaalifqaaaahknkaaaaeqnaaaaanpmaaaaaljofaaaaakqiaaaaaipiaaaadqmqeaaackbqeaaaaaioaaaaajpdaaadqoeaaaaepohbaaaaajmoeaaabkqiaaaalnkqaaaambeqbaaabanhaaaaajmaaaacnpbaaaaepoheaaaablopfaacpqqocaadqojkbaahqgaaaaadopgaaaaabnmaaaaaaiqaaaaajqlaaaadqnbaaaaajmppcaabpolqhaaacacqeaaacekpcaaanqqqjaaanqkbaaaagqbaaaaaljaaaaaaamobaaaajqkfaaaainfoaaaacoqqeaaaaaekkaaaaaaeqaaacgejqaaablqphaaagncaaaaeqqqlaaaamlbgbaaamokcaaaabimmaaaaaajoaaaaejqfaaaajoeaaaaaamnaaaaafqkaaaagqnlmcaamqkpqjaaeoqqmeaaaaonaaaaaaomaaaaaalnaaaaadgofaaaahppnaaaadonmaaaaaqnbaaaacqiaaaaakjoaaaaamepcaaaaepoaaaaafopeaaaaiqqoaaaafqqjaaaaapqbaaaabqnaaaaalpofaaaammipbaaafqqqcaaaaioaaaaafqlaaaabpobgaaahqfdqiaaiqioqcaaagoqlaaaaagqeaaaaakpaaaaamqhaaaacqfmdaaaaogdqcaaacoqmaaaaaakkaaaaaakiaaaaicnhaaaalqqdaaaadmkbaaabqqqkaaafqngqbaafqhandaafqeanhaabqiaohaaanonqdaaacnpgaaaafejkaaaakilqcaaaimoobaaafphaaaaaomaaaaabondaaaaamnfaaaaahqfaaaaablpiaaaamokqfaaaqhnqeaaajpnqeaaaaabpeaaaaaaqeaaiqojqeaaackppcaaahnpfaaaaiqqmaaaahqpdaaaagqfaaaaafqcaaaaaiqgaaaaammnaaaaafnkaaaaacmjaaaaalpmfaaaapfaoaaacpbajhaaekaahiaaamaaikaacpfkqbaaafomeaaaaaafpiaaaacpqjaaadpqqkaahqkiqhaaabaiqeaaaaalqbaaaaajqbaaaaaioaaacpqgaaaafqpoaaaafnkoaaaaaammaaaaabqhaaaaakpcaaaadqkigbaacpqqqhaadqqmmgaaaeefoiaaaaallaaaaaeqdaaaaaamlaaaaaajoaaaadhpeaaadqoeaaaaaadqdaaaaamqcaaaaiqqeaaahqpqmlaaiqqqndaaaahobaaaaagqaaaaaaeoaaaaeqqqkdaamqjimdaakqcaaaaadqmaaaaaahqjaaaaaamqbaaadkppbaaaeqndaaaaacpeaaaaalnaaaaaaqgaaaaadqhaaaaaeqqpfaaaeqfdnhaabojainaaacnqqiaaacppdaaaaioqlaaaaaaloaaaaaalodaaaemqqhaaalqmbaaaabogaaaaaembaaaaafmncaaadqoqnbaaeqjqmbaabjqpbaaabnqqfaaadqfmqaaadphomaaaagqndaaaafpfaaaaamlniaaaaljkqaaaadpqqbaaaaaaogaaaaaaniaaagdaogaaacnqpdaaamjmbaaaaoqqiaaadqjdpcaaeqbaqfaafmaaqfaadobeqeaaapmooaaaahmmcaaaaaahnfaaaaapqiaaabnqqdaaamqqqaaaiqdqnaaacdaqmaaaaaaqnaaaaaaimaaaanoibaaabqqqgaaaadfqiaaaaajqcaaaabqjaaaabqnaaaaafqleeaaabnommaaagqqphaaaclmqqfaaaaaopcaaaabqlaaaaaaooaaaaaafqjaaadhmqhaadqqplbaaaafoaaaaabpnaaaaajqnaaaafqpnaaaaiqqqpjaaaekoifaaaaimaaaaaahkaaaaepqqqeaaeqpjhbaaapobaaaaafqjaaaaaaoqaaaaaajqfaaadknqeaaafqqmaaaaaagobaaaacqkaaaaalpcaaaaannifaaacqomqdaabqlafmaaalpfmmaaaajpogaaadpobaaaanqqgaaaaeeqiaaaaabqkbaaahqqqiaaampqgaaaaaolaaaaaembaaaaadnndaaacommlaaaeqifpdaabnoqhaaaalqnbaaabqmnobaaannjqhaaadnqkbaaagnkeaaaeqpnnaaaeqoqqbaackqqqfaaaaadqfaaaaaaqiaaaaciqiaaahqojbaaacmeaaaabmqqdaaahqgenaaaiqganfaabqfahjaaaqiaimaaanooqkaaaeophaaaaaafodaaaaajqiaaaajqqfaabnpmqbaaemdkpaaaaaalmaaaaaaimaaaaaafneaaagnkdaaafplqlaaacgaqmaaaaaaqmaaaaahqgaaaafpkaaaaalqieaaaaionmeaablmogaaabgeiqhaaaaadqfaaaacojaaaaaeqhaaaaabonaaaaabmoaaafmpjbaaaaadqdaaaaakqlaaaaeqqiaaacomqfaaakqoqqlaafmnqidaaaacpdaaaaaemaaaacoqqnfaahqniibaakpaaaaaakqaaaaaahqgaaaaabmqiaaaabiqkaaaadqpbaaaaaaqhaaaaagqeaaaaalpaaaaaammaaaaaapqqiaaaamqnpiaaamqhnpaaablqpjaaakqobaaaaoqqhaaaabfqhaaaackqlgaahqqpmhaalkpkaaaaagqcaaaaanjaaaaaacnnbaaaaiqoeaaaafqkieaaabqqkcaacpnmaaaafmdpbaaaaodneaaaadpnbaaaafneaaaaapoofaaaamhiqbaaaenqqbaaaaaapcaaaaaaogaaachiqeaaagmnkaaaafokhaaaaqqqqdaadqkcqhaahqdamiaaiqbamiaahqfcqeaacqponaaaahpncaaaacngaaaaaeqpfaaaabpmpaaaaakqqbaaaaacqcaaaaaapfaaaeegqdaaacoqkaaafqqqlbaaeqpkibaaeqmaaaaabnqfaaaaagqnaaaaaakqeaaaaenqcaaacpqjaaaagqqqpkaajqnigfaamqbaaaaakqhaaaaadppdaaaaadqnaaaabfqjaaaajqlaaaaaafnbaaaaamnaaaaaaqiaaaaafqcaaaaaeqipjbaaeqqmplaabpoeolaaafookbaacpqqncaahqniidaaeqeaaaaaaqlaaaaaamqdaaaaacnlaaaadipiaaaacppbaaaaafqpbaaabpjkmaaadqbaqeaagqaalgaadqbaliaaeqedpeaabnnnobaaaenobaaaacnigaaaahooqaaaahjdqeaaafopqeaaaadcnfaaadaamgaabmgalhaaadmqqbaaagpndaaaanopmaaaaolnpfaaajqpiaaacqqqcaaaiqcokaaafqjolaaaaioncaaaagpgaaaaaolneaaaalhhnaaaafqqqbaaaaaaohaaaaaaknaaaclalmaaafqojeaaacneaaaaaiolaaaaakgofcaaacomoaaaabpncaaaalnobaaaanikeaaaaclqhaaaaainaaaaabqqaaaaahqqaaaabpqqaaaagqpqjcaagpqqqlaaaalqaaaaaakoaaaaaaaoqhaaaafqqiaaabmqqiaafoqqqfaabehqqiaaaacqqhaaaacqqdaaaaaqqaaaahqqqnaaaijippaaaaaeqhaaaeimqfaadqqqohaaadiqdaaaaapnaaaaahqdaaaaabikplaacopnqhaaagagocaaaadlmcaaacqqpiaaadnpcaaaaankaaaaabqfaaaabkqqlaaafkimqeaaaabkoaaaaagqeaaaaahqfaaaaabmqeaaacejqeaabpoleaaahqqqlcaafqmigbaajqbaaaaacqpdaaaaafqobaaaaacqkaaabhnqdaaaepqgaaaaaaamlbaaaabqqhaaaboqqhaaboqoqiaafmdiqhaaaaaiqeaaaaaiqbaaaaalmaaaagppdaaadqoonaaagpcbofaaiocajiaaiqeaiiaafqgaljaabqqoqjaaafopkbaaaakpbaaaafqqkaaaaoggpaaaeqeapdaafpfalfaaamlanfaaaiqqqdaaabiniaaaahppeaaaiqqqeaaaipiqeaaaaakpaaaaabpjaaaaagqcaaaaaiqiljaaajqqmdaabmokaaaafqqqeaaaaaeqeaaaaahpbaaaacpjaaaaajpcaaaaaqoiidaaakpnjeaaafqmcaaaaelqkaaaaaaolaaaaceoocaaanqqkeaaadkoaaaaaapfaaaaaglaaaaaafpndaaaampmoaaaammooaaaadqodaaaajopdaaabpfimbaaaqeeqeaaafqqmcaaalmaaaaahqqfaaaafnqiaaaaabqiaaaaahqfaaaaajpbaaaaaqpjhcaaamonmfaaacpnaaaaanqqjaaafqjgqeaafqdbohaagqeaqiaadqmgqmaaaoqqqeaaacnpiaaaaablofaaaajqqfaaakqqqbaafqqqqaaabflqqaaaaafqqaaaaaalqaaaaaalkaaaajqfaaaagqqpaaaahqoqcaaadgmqaaaaaapmaaaaahqgbdaaajqnpiaaahqqibaaaeogaaaaakpcaaaaaqlaaaaaanlaaaaadqmidaaacqoimjaaaqnemmaaagpqmbaaemnngaaagoinqaaaaaalqcaaaaaqpaaaaaamqdaaaaaeqjaaabemqiaacnqmgaaacppgaaaaaknqfaaaaacqjaaaaadqlaaaaaanobaaaaahqfaabegnpbaadpolcaaaappcaaaaaiplaaaaaamoaaaaahmqnjaahqqqkfaabfqoaaaaajpdaaaacqeaaaaabkpqndaafoffpiaaaaacpgaaaaajqaaaaaajqaaaaaaeqgaaacdnmaaaapnhaaaacoqoeaaaelfnmaaaaacphaaaaaeqeaaaaabnnbaaaaacqeaaabdlpcaabmqjcaaaaaalfaaaaaiqcaaaaepqdaaaamgqdaaafpapfdaagqqqleaaaaaoaaaaaaamcaaaaagodaaaacqlaaaaalpcaaaabpncaaaadqqqhaaaeqoinhaaamqfmkaaaaionfaaabogaaaaahqbaaaaankaaaaaaohaaaaadqkidaaaaqnmohaaaojelnaaacmqmeaaacolaaaaakqbaaaabqjaaaaaeqfaaaaafqmmlbaaeqokolaacpkgqkaaadpqkbaaaacpeaaaaaipbaaaabomaaaaagqmaaaaanqpecaajqqqqlaadiiqdaaaaadpaaaaagpfaaaabpppdaaacqgloaaaapopqbaaadikqfaaaaadqiaaaaekqiaaahmnmbaaaaalmaaaaadpoaaaaalqlaaaajqqkaaaeqmqmaaadkdqlaaaaaaqoaaaaaallaaacqqqofaajqlgidaajqcaaaaadqnbaaaaaiqmaaaaaamqeaaaablqgaaaeqqiaaaaaeplbaaacooqiaaaipcdnaaaeqaamhaahqaamiaadqgbojaaapqqqcaaaenogaaaakphaaaaeqnllaaakqmpqeaadmmoqeaaaaakqeaaaaajqeaaaeeppaaabmpmdaaaeqqqqfaalqifidaakqcaaaaadqgaaaaaaqjaaaaaamqcaaaaagqlaaaaeqmbaaaaadnmcaaaaonplaaaahaipaaaaaangaaaaadqeaaaaanlaaaaadqmibaaadqliaaaaknaaaaaaoplaaaaamjqicaaafoqlbaaadqkaaaaamlqaaaabqhqfaaaalqnbaaaafolaaaaapqpaaaaakiqbaaaaagoaaaaaamjaaaaabqdaaaaaiqmlaaaahqmhaaaacmmcaaaakqqjaaadqqipdaagqganiaaiqeapiaafqimqgaaapqqpcaaadnmdaaaaaohaaaabjqqdaaaeqillaaadqheqeaaiqeaqiaafqkanlaaanqqqjaaackngaaaaaahohaaaadqqjaaagpqqgaafqqqqcaaeiiqqaaaaadqqdaaaabnqaaaaaaipaaaaiqnaaaaahoqeaaaabmqnmbaalqqojaaakqobaaaaaojaaaaadqbaaaaamjaaaaaadodaaaaannaaaaaaqhaaaaafqdaaaaadqhecaaaeqqqqhaabopelpaaafoqmgaacoqmgaaabkioqbaaaaakpcaaaacqmaaaaadqmaaaaaalqcaaahkppcaadnlhcaaaakqjaaaaeqqqaaaacmjpaaaaaallaaaaabqhaaaaajqcaaaaapqifaaaalqqqcaaaaahpbaaaaalqaaaaaaqoaaaaakqpaaaamqqlaaafqgpmaaaabamqaaaaaaepeaaajqdaaaaalqobaaaaalqeaaaaaiqkbaabmqqqjaablqleaaaagqeaaaaallaaaaaapqldaaaaekppdaaaaaoqfaaaafqmaaaaadqlbaaaacnqjaaagpqmdaaapohbaaaaaadpgaaaaalqhaaaajqqeaaakqqqeaaeqhiqeaabeakqcaaaaahqbaaaaadqbaabmmnibaaaijpqcaaaadqkaaaaahqgaaaaafqkaaaaaahqhaaadipncaacoqkbaaaalqiaaaagqlnjaaahqajqaaacpmqqdaaafhhqeaaaaafqfaaadhqlaaaanqlbaaaaaeoofaaaajqqhaaafpqpdaaepqqmaaafqqqmaaaaamqnbaaaaiqqhaaaaeopgaaaepqqfaaagjlqlaaaaadqfaaaadoqkaaahqqldaaaipnaaaaafqhaaaaahocaaaaaaimbaaaabpmbaaaagqdaaaaahqbaaaabqqofaaabmqgojaaacqgkpaaaagqqlaaaakmdaaaaiqpoaaaafqkqbaaafqqkbaabqmqiaaabqdeqeaaamleqjaaackoneaaaahpbaaaaapqbaaaajqqcaaacqqqaaaakqqqqiaaippoifaaaalmaaaaaagpbaaaclqqibaacmjjqkaaaaaeqjaaaacpqaaaaadqoaaaaaanqdaaaelqiaaadpmeaaaaaabqlaaaaabqqeaaaaiqqaaaakqqqbaagqoqpaaabdfqmaaaaaeqmaaaaacpmaaaaacpiaaaaalqeaaaajqqaaaadpqqaaaamqqqogaagmoqmfaaaainaaaaaacobaaaaemkbaaadqnpkaaafqcbodaainaakiaaimaaiiaaioaaliaadqonqcaaaiqnfaaadpnmibaaeqommcaaaqeaaaaaamjaaaaaahqdaaaaaaoiaaaaafpkaaaacpqcaaaaaflqqiaaapoimpaaaaacojaaaaalmbaaaabqfaaaaabojaaaabepjaaaahqlcaaaaaloaaaaakqeaaaabplaaaaadqmicaaahqqmodaaeqiakjaabmpjokaaacknlbaaafphaaaaaoqqfaaaanoopaaaadloqdaaaaagqcaaaaaeqhaaaablqgaaaepqkaaaadpeaaaaamqcaaaabqhbaaaadqbgbaaadpimndaacqcahmaaanjejpaaadnqpfaaaaaknhaaaafqqlaaaeoqqhaadoqqqeaahqqqqeaaacnqqdaaaalqqaaaaacnqbaaajpqfaaaaqqqnaaaaadqlaaaachqnkaacpqqmeaadnqkaaaaahqcaaaaamnaaaaaanqmhaaaeqpmmdaaeqfaaaaadqjaaaaaapqcaaaaaeqoaaaabjoqaaaabnqkaaaaaadnbaaaaaiqdaaaabpqeaaaaiqqbaaacqoqfbaalqqqqkaafilqebaaaacqcaaaaaapjaaaaaiqfaaaabqqfaaaalqqbbaagqqqpjaahpqqkbaaabhqbaaaaabpfaaaahpgaaaaacopcaaaaafqgaaaaafqjcaafoqpleaafhmlaaaaaepbaaaaaklaaaaacpnaaaaamqqdaaaafnqeaaaaaiqeaaaaaiqeaaaaamqaaaaaaqqqogaabqqqmhaaacmmaaaaahqpjbaaagonpdaaabqqeaaaahqoaaaabpjqfaaacnnqkaaaablmfaaacppfaaaafqqlaaaajpqmaaaaaeqgaaaaaiqcaaaabonaaaaaeqooqfaacoqnjbaaaeoqeaaadqqqgaaaiqmqhaaadfmpaaaaaapmaaaaagqcaaaaaiqmfbaaaeqqpeaadlpmhbaaeqnljgaaepaaaaaadqiaaaaaalqiaaaaaanmaaaabhqdaaaafngaaaaaenjidaaafqommgaaiqbaaaaadqlbaaaaaiqjaaaaaakqaaaabbmoaaaaeoodaaaaaaanlaaaaaiqfaaaadpqeaaaaipqkbaaeqoqqlaahqnpodaaaaaqlaaaaaamlaaaadonbaaaajqqjaaaaiqlpbaaacoqpcaaagqqgaaaaplkmaaabqllpaaaafnphaaaacqkbaaaahqqmaaaadqqpaaaacqoaaaaaipqgaaaanijnaaaamkhqaaaadnpkaaaaafqdaaaabpqeaaaakqqbaaadqqpecaakqqqqmaabhongfaaaalmaaaaaaekaaaaahqlbaaabpmmmaaacqcgqcaabqggqgaaahqpqjaaaaaamlaaaddgqfaaaiqogaaaaconaaaaakppiaaacqhepaaaeqeanhaaeqbakiaaeqfbmlaabponqdaaadmnfaaaaampgaaaafqnpaaaacqqmbaaaalqobaaahqpkaaabqicofaaamkemhaaaclqndaaadmfaaaabpoqgaaagqagqgaafqloqeaaaikmqaaaabbhpbaaaikkqcaaacnohaaaafopcaaaanojkaaaapicpdaaalmjocaaahqocaaaanoqeaaadpiokaaaagqqiaaaaelpiaaaanqlnhaadqmaeiaagqfaeiaahjaajhaaekacpcaabqmokaaaaeoobaaaaanpiaaaabqqkaaaabqqiaaaaeqqcaaaalqoaaaacqqkaaaaanqpcaaaabnqeaaaagoiaaaagqkoeaaalfaleaaaegcqcaaaaanhaaaaahoaaaaaamkiieaaahooonaaakqkbaaagogqdaaafefpaaaaaamobaaaaadlpbaaaaaakiaaajiipgaaajppjaaaaameaaaaagpcaaaaaqfaeeaaepcdpjaacpqqqeaaaciqiaaaaaipaaaaaaljaaaaagimoaaafqpmhaaaiqneaaaacliolaaaaaaapbaaaaaaofaabjimobaaakpmdaaaadngaaaaakpcaaaacpdaaaaaeoaaaaaaeooqncaadqjbemaaaokfllaaadnpiaaaagqqqqkaagkioqdaaaaeqiaaackopgaaagqqqhaaaapjaaaaagqgaaaaaknbaaaaabknnbaabnkeoeaainahmaaacmopcaaaafppcaaaaihdndaaaiianeaaablqqcaaagmnfaaacqjipcaaimadpiaaepmqnbaaaccqgaaaaabqbaaaaafqaaaaadqoaaaaaeniaaaaanqphaaadqjgpgaaioaaeiaaimaaeiaaemaalgaaaokmobaaahplcaaaaaaoeaaaaadqlaaaaakqjaaaaanqhaaaamqqeaaabnmqfaaaaaeqjaaaaaaokaaaakqlaaaaipkpcaaallcqfaaahfgqdaaaabpkaaaaakqcaaaaamoikfaaamqqqpaaagpqkaaadqlpkaaaekkqeaaaaeqpdaaaabjqpcaaaaadqgaaadjmqfaaajqqiaaaaanmaaaaagqhaaaaappbbeaagqkjpoaajqqqqeaacimqjaaaaanqaaaaaaopbaaaapqqpjaagqnmmlcadpocaaaaagqfaaaaaaolaaaaaamiaaaabookaaaaanqdaaaaaanjaaaaaipfaaaaaoiaaaaacqdacaaaaqnqqgaabqlehmaaalmfnjaaabmplcaaaemqkaaaapmmlaaaabajhaaaaehpnhaagqqpkdaabemhaaaaacqcaaaaagmaaaaaacmqkaaaamhbneaadqaimaaaeqlobaaaahqgaaaaagmpcaaaaihneaaaadnqdaaaaeoqpbaafqieqhaainaeqmaahqpqndaaagmqeaaaaalmaaaaaaqhaaaaadqcaaaaafpmiaaaanqkndaafqjaieaaenbaeiaaeiaaieaaboaaldaaamjjpaaaaeopeaaaaaennaaaaakqqbaaadoqnaaaaiqqfaaadpqqeaaaeqqqgaaacipqjaaaaaeomaaabnqqeaaajpgniaaafkamkaaaaagqfaaaafqkaaaacqlaaaaafqniifaabkoqqqaaaiooeaaafmehmaaaecdnfaaaaaqpbaaaaadjobaaaaaahiaaadeenhaaalqpfaaaabldaaaaajqaaaaabqfabcaagqcbnkaahqjpnaaacjmqbaaaaaojaaaaacqhaaaaalhmpbaabqojgaaaimaaaaaafoppfaaabgekjaaaaaaelaaaakeniaaaamqkbaaaaembaaaaaonaaaaacqdaaaaahnaaaaaahmhmgcaaeppmnlaabnqflmaaafnqlbaaaenqqqkaalpmnqfaaaaamlaaabafpcaaaonppgaaapqpjcaaabqhaaaaagocaaaaaclqmcaaalhehiaafoeaieaacpjglaaaadqlaaaaajnlaaaaamkqbaaaacmqdaaaajqmcaaaaqdfkaaaaneoqeaaaeqqqhaaaadekeaaaaaaigaaambbndaaaipqjaaaacmpmbaaboooliaafqdaciaaioaagiaaemaajeaabqbbobaaaljliaaaacnobaaaadlnfaaaakmfqaaaahkgpeaaacnqogaaaaaahjaaaaaaelaaajhailaaadjqqgaaagiindaaboomjdaaeqicaaaaeqnphaaaaaadpaaaaaadpaaaaginiaaaajpiaaaaadijjaaagqmifaaalnaaaaaajqkfaaaaadinkbaaaaaakhaaafceniaaahqoiaaaaaipcaaaagqfaaaaamiaaaaaangaaaaaammqoaaaaopgilaadmofknaaaajqnfaabflpeaaaiqngcaaalhaaaaaalqqlcaaaaeefmdaaaaaaflaaabgaklaaacmqpcaaajqpobaabppfkhaagqbabiaainaaeiaahgaaggaafjaanbaaaqfmmaaaaipkbaaaahnqhaaacqgfmbaaemabqeaabmmnqdaaaaeinaaaaaaenaaaaidkkaaaagppdaaaaepokbaaahjajiaaaljcnhaaaepoeaaaagppbaaaeobnhaaahnbfnaaaahoqqbaaaemqmaaafqiemcaamgaaneaagqnqqhaaadebiiaaaaaaemaaaijcjjaaacnqpdaaafmpkbaacohejhaahphajiaabfplndaaadpqfaaaapjmhaaaapfimaaaaeoqlaaaaahkaaaaadpfaaaaallaccaafocbnhaahpciqdaadoqqiaaaaahqaaaaaagqcaaaahmjaaaaamqqbaaaalqqaaaaamqqaaaaanqqaaaaanqqaaaaboqqbaaaaemmjaaaagqqjaaaaojmlaaaabajgaaaabgqkgaaakqolfaaafpcaaaaadnaaaaaahiaaaaaablqqkaaanoimlaaaeaaneaaaaadpaaaacpqqjaaadnqibaaaahkaaaaaandaaaaahpqmaaaeqlmmaaachbnlaaaaanqgaaaaalpqdaaaaabpiaaafqmpiaaahqqncaaagoonlaaaomfecaadqqeaaaacllqdaaaaaahkaaaaaablaaaadhmiaaaaholbaaaaaknaaaaaanqfaaaaaqqeaaaadqqhaaaahqqjaaaajqqkaaaakqqoaaaabfhpiaaacnkdaaaakpmnbaaaqeageaacqdabhaafnfaciaaemaadiaaanfgnfaaafonibaaafnnfaaaaqqkpdaafqcbieaaenaaeiaaimaaghaafpaahhaaaqifpdaaafopjaaacpqhaaaakpkqcaaajlfqaaaaaamlaaaaafqcaaaadpiaaaaaipffidaadpqqqkaaafppcaaadqjqfaaafjbqbaaaaakjaaaaabqdaaaaajjaaaaaalohgcaaagqqpcaaadlqqeaaajmmqjaaaaabqiaaaajoqjaaabqqofaaaagqeaaaaaloaaaaabphaaaaaenqocaacpfeoeaaipgbpbaaeqqnkaaaabjqkaaaaeodogaaajkdniaaadpqlbaaahqqdaaahqjohaaakjaofaaaddeqcaaaaamlaaaaagqdaaaaampiidaaakqqqjaaaenlhaaaaoqnqcaafqeafhaaioaaeiaagjaaeiaacobaigaaanmjpcaaadqmfaaaaaalodaaaacqqcaaaalqoaaaadqqpaaabnqqnaaagqjpnaaaaaamqbaaaaajobaaclqmbaaajqjqeaaaoheqbaaagfjoaaaaadqfaaaaanoaaaaadqlimjaacpqqnqbaadmdaaaaanocaaaadkaaaaaaaadfdaaaekqqqeaagqeaijaaapmejmaaacnqoeaaclqpcaaampmqeaaaddgqcaaaacpmaaaaadqqmbaaaabgpkaaagmiolaabqqqldaaahoqlaaacqllqcaaaddpjaaaaakqiaaaaadopcaaaaabqgaaadmnpcaaagqmfaaaafqqqqlaagjffpiaaaaajlbaaadgqdaaafqqqhaaaeiqebaaabnkaaaaadqcaaaacnqqlaaaklemmaaabbeoiaaaacqqiaaaaahjqiaaaaaakmaaafjkqjaaapqnhaaabkqqgaaahojmmaaabbfpfaaaadqodaaaabloqgaaaaaamlaaahinqfaaapqmfaaaaboiaaaaaiqeaaaabqjabfaaiqfbmpaakqmlqgaadoqqiaaaaalqbaaaaanoaaaaacmiaaaaamnfaaaabqbaaaaacoaaaaaacqfkkeaaaqoignaaanjceoaaadkqqhaaacnnbaaaajnfaaaaanfaaaaaapcaaaaaapkjjcaaaqlilmaabolbenaaadlqpeaaabneaaaaafpcaaaaamhaaaaaaogaaaaaaqmpphaaaoogeobaajodeocaabhoqlaaaeqgaaaaampbaaaabqlaaaaaiqdaheaamqglqhaahqqpdaaaaeqkaaaaaeqgaaaaaajpqjaaaknemhaafobcpdaaeomqpaaaabbnhaaaaaepbaaaaaliaaaaaameaaaaabplbaaaacqqhaaaagqqfaaaaiqqeaaaajqnaaaaalqnaaaaalqlaaaaaboqdaaaackqeaabkqqpeaaaqqkbaaaapqqhaaaaflfpcaaaaaaljaaaadkqjaaaacqpcaaaafilfaaaanqmmaaabqjajdaadqgaggaadlbafgaaamaalgaaaofmpbaaagqncaaaadoqiaaadpiepbaaikadqiaadpnqobaaacfqeaaaaailaaaaaapcaaaaacnaaaaaafimqeaadqlhbaaadogeaaaafqmogaaaacaemaaaaaaekaaaagiohaaaahnhaaaaalqpfaaaiqoqiaaalkaqiaaadbgqcaaaabpkaaaaalpbaaaaaqommiaabpqqoiaaaenpjaaaeogfqaaahmccqaaaeqpohaaaajqqfaaaakgipcaaaljenlaaacoqpgaacpqpcaaaioioiaaahfcqfaaaaamnaaaaaipbaaaabphaaaaaeqjiicaacpqqqnaaadlqkaaaakqkogaaaphaliaadqcaiiaaemaajiaagpbamiaadpkipeaaafmojaaaahpjfaaaaoqopaaabqiegeaaepbagfaadlaahfaadlabncaabninnaaaagplbaaaaacnjaaaaahqpaaaaalqhaaaaapqcaaaahqoaaaaanqoaaaaaipqaaaaaadniaaaadlqpbaabqokqcaafmaimaaaabbnjaaaalqqncaaalopmfaaaapjaaaaaapfaaaaaaepbaaaaanibaaaagmaaaaaaikaaaaaanmlkaaaeqpilkaabhpedmaaaahpqiaaaiopgaaaeqmolaaaeibohaaaaaoqfaaaaalqqcaaaaabphaaaeliohaaalqqkaaaakqqhaaagpjomaaadfaniaaaaaknaaaaacqeaaaaamiaaaaaaqnlidaaamqqqfaaaaaklaaaaaaqnaaaaahqjaaaaanqdaaaakqqaaaaapqqeaaadmgqgaaaaaaknhaaadnqlaaaaomoqbaaagahpaaaaaamlaaaainqoeaafqqomeaaadqdaaaaainaaaaaacnnaaaaajqgaaaaaoqcaeaafqkbnpaahqqqqeaaaipqiaaaaaokaaaaabqlaaaaadlaaaaaamlaaaaabobaaaaacpaaaaaaeppqpcaabqieilaabqlhkmaaafkmphaaamqqnbaaepjmqcaaacalpaaaaamqeaaaaaiqnbaaaaagqgaaaeggqgaaamqqjaaaaampcaaaaanqiaaaaaoqjaaaaanqgaaaahqqdaaabqqqbaaaaiqqcaaaaajqhaaackolbaaahpiqeaaabbgpbaaaaapjaaaaabqpjbaaaabgpiaaciegphaacnqpjaaaackqnaaadqicqbaainacqgaagqmqqhaaaceimbaaaabpdaaaaajkaaaaabqdaaaaabohaaaaagqqbaaaahqpaaaaagqpaaaaagqpaaaaaeqqbaaaaeqqgaaaabpqiaaaagpqdaaadqmpiaaaaeaogaaaaacqgcaaaeoqqiaaapqhaaaaagqaaaaaahjaaaaaaalqcaaaahqicaaaaphaaaaaaqedbaaabqqqqeaaaomegmaaakqfkpaaaclqmiaaadkmmcaabnmgniaaiqiiobaafoqqdaaaamqpcaaadqcpkaaaeqimmaaaajqpdaaaaajlaaaaacpiaaaaalpbdiaagqeaomaamqelqfaajqqqlaaaaglqhaaaaakqeaaabmqkaaaahlhobaaaccdoaaaaadogaaaaamqqgaaaacafpgaableeniaacoqqnbaaadqlaaaaaaqqgaaaaanqhaaaaalqkaaaaamqgaaaadqqcaaaafqpaaaaadnpaaaaacpmaaaaajqfacaacpkalqbakqegqkaagqqqpbaaagnqeaaaaapnaaaaagqfaaaaadohaaaaaoqojaaaeqqlpdaafpgaeiaaiiaaeiaaflaaggaaankfpfaaacmoiaaaaflqmaaaaqmedaaaeqgdaaaaepqqjaaaaaadqgaaaaaalgaaaabipbaaagqnbaaaagnqkaaaenfeqaaaaabkiaaaaamqdaaaaadhpbaaaaaajiaaaigdlhaaaeoqlbaaabnhaaaaahocaaaaanfaaaaaaqdaaaaadqkmmdaadqlfjmaabnlenlaaabmqlcaaadlpncaacpliohaaioacncaadnqqpbaaaaaofaaaaahoaaaaabpeaaaaacqbaaaaabkoaaaaaioldaaaaqccaaaadnaaaaaaenagkdaadpnmkmaaakqefoaaaajpojaaaiqpiaaabqqqcaaacqqkaaaacqqmaaaagqqnaaaabqqlaaaaaqqkaaaaahppaaaaaiqqbaaabmkqfaaaaadqgaaaaagqcaaaemoqmfaamqqomfaaagnaaaaaaliaaaaacmnqpbaaiqolhaaaiqhaaaaahqqlbaaaacgpjaaaaaajpaaaabhqlaaabqqnbaaaaakoaaaaabqkaaaaakqbaaaaeqiadfaakpacpkaamqoqnbaacloqdaaaaaiqcaaaaahmaaaaadogaaaaaliaabaaeqdbkkaaiqmondaacmkqfaaaaagqaaaaaagnaaaaacnqnaaaaopoqaaaafakpaaaaaannaaaahoqqhaaaoqokdaaadpfaaaaaepaaaaaahmmcaaafpgkjaaalealgaaadacpcaaaabngaaaaallbaaaabqheecaaalmnolaaahnqlaaadqfeocaailbepcaadmoqiaaaaiqpbaaabpflmaaadqfhqbaaafoqpcaadpqnbaaaknjqeaaabbaqgaaaaakpbaaaakqdaaaadqhaaaaafqnmhcaacnnnqpaadnqjaaaakpnpcaaapeeqbaaaaafqcaaaabonaaaaakqfaaaaeqnikjbacqqomjbaahlmocaaiqjedaaakpfaaaaadmqoeaaaaacnqcaaaaaapjaaaceipjaaakqniaaaabjqqdaaaoliqiaaaeaapgaaaaahqdaaagmqqjaabqoqfaaaaciqaaaaaamhaaaaaafnqiaaaipghoaacqbblkaaeqpqqgaaaeefpbaaaaajiaaaaacpbaaaaagkaaaaekpqqoaalqoifcaagqiaaaaaakpbaaaaacqfaaaaaankaaaafkokaaaadqpdaaaaabphaaaaagqdaaaabqkabdaafqdbmpaalqiopdaagqqqfaaaabolaaaaacqmaaaaaeloeaaafnejhaaahkkncaaabjqpcaaaaihjmaaaamabofaaalgahiaaacpqpeaaadmpodaabqfaimaagqlcnhaacjpqeaaaadoqhaaaajfgpaaaalkhqcaaadmqnaaaaagqcaaaacppaaaaapqdcdaahqhdplaahqooqfaabhmqkaaaaahqeaaaaakpaaaaaacjqkaaahpihmaabpdalmaaiojnqiaabhhdneaaaaafnaaaaaakjaaaaaaoeaaaaflebaaaapqqlaaacqjcmeaagnaaggaadnaafjaadqaagiaaanmiqhaaaenmkaaaabnqoeaaclielhaagqddncaaajooeaaaahqkaaaaamkqbaaaalkpeaaaabopbaaaaajpmbaablmfpeaagoaanhaafqmmqeaaadioiaaaaacpbaaaaajkaaaaaakjaaaabjpqjaaagmbcqaaaabaioaaaaakpdaaaaahpfaaaaaaencaacheeodaaajqqkaaaajpfaaaadppqeaaakoajoaaaimaamfaaiiaakiaafoaamiaaaqhmqeaaajqphaaaaaanqgaaadlqqfaafqqqqeaaekjqqeaaaaanqeaaaaamqeaaaacqqhaaaabmofaaahofaaaafqqlaaaacocoaaaaaafqaaaaaaiqaaaaaalmaaaaalqoikaaahmmmpcaaimmodaaallkqcaaaaajnaaaaaoqnaaaaaiiqeaaadaaqeaabqjjpcaablopdaaaaacnbaaaaajpcaaaaeqqiaaaamjogaaafoanhbaajpmqqeaacijqkbaaaabncaaaamnmmmaaaqnmllaaaqnlcaaadqoqhaaaaaallaaaaaailaaabolpjaaaakomaaaaabloaaaaajqmaaaabqhaaaaahqffeaaahqqqqfaaaqnenhaaajqoqeaaablojaaaacmihgcaajqpqqfaanlakoaaaldcpeaaaaaljaaaaaiqeaaaaapmaaaaaeqcaaaaabgijdaaanpmlhaaanlajhaaafpppaaaaboqqaaaaljaqbaaajkknaaaadljcaaaahoniaaabpnooaaaannnqdaaaeonqeaaaaaameaaaaaaoeaahqjkpcaabinpiaaaaenmbaaacpoqnaaagqegqfaaipbamiaaimaamiaafnabniaabpkmqdaaagqneaaaabiqhaaaadqqmaaabpqqmaaadmpqmaaaaaiqkaaaaalqoaaaaalqqbaaaafnhaaaahndaaaaapqlaaaaaofpdaaaagcofaaaaaamiaaaaagqeeaaahqqqqdaagpgjjbaakqkaaaaiqoqcaaadpiqdaaaaalqhaaaaadkpcaaakaaoiaabqginiaabpqnkbaaaaleaaaaabqedaaaakjqeaaacofqcaaainhqlcaakqqqobaaaalnaaaaaalhaaaabiijniaacqqqojaadqcaaaaafqqpbaaafkipfaaaaaanhaaaapmqcaaaalqjaaaaaclneaaaamqnpaaaaqjbdaaaeqgojbaahqqqqgaabqoeqiaaamqnqcaaackqhaaaabiijmhaaiqmnqfaalgailaaapdbpdaaabakjaaaaadnbaaaaanhaaaaablbaaaaaflihaaadqljqeaaaodhpaaaafppdaaaakpobaaaenajhaaadlfnhaaaagkgaaaaafqlaaaaamnnlaaaanigqaaaahoqqeaaaahiohaaaeaaimaabplinlaaaflmodaaadmlbaaaboopiaaadqcfqbaaeqaaogaaeqaaliaadqcakiaaakpnqdaaabpogaaaaafpnbaaacoqqeaaaiqqqeaagpqqqbaadhkqqeaaaalqqbaaaamqqbaaaagombaaajlcaaaaiqomaaaajkfpaaaafkeqbaaaaafpaaaaacnjcbaaakqpopaaahjjmeaaadnnbaaaakpqhaaaafdpkaaaaaaqpbaachaeqiaafnaaojaaaoljqiaaadmniaaaaaemaaaaaamqiaaaaeqpiaaabpiohaaagqiooeaakqqqnbaaaacqeaaaaaencaaaagilooaabqqnmhaaaqhbaaaaeqqpbaaabfgnjaaaagamjaaaamkqeaaaakoiaaaaablogaaaaeqoeaaaamqcaaaacqqmfaaahqqqqdaadpfapnaaalqoqkaaaamnjbaaackkmpkaajqmipgaanjaembabqdbncaaafajhaaaaadnbaaaaamhaaaaaaocaaaaablofaaabqognbaajocaqeaafnagqbaabpqqmaaaafodneaaadphqbaaaalqiaaaadokdaaaakonpbaaameeqeaaagppqiaaabiioiaaacaajlaaaqkimmaaahmoogaaaeojaaaaanqqkaaaeqefqgaaioabpfaagqaaneaaepbhqbaacpoqhaaaaenjaaaaafolbaaaaqkonaaaaociqgaaamhkqiaaafqqpiaabdbcljaabpgemlaaagqomdaabonmifaaeqlmphaaiqqnbaaadjhphaaaaaaijaaaacagmaaaaqimlaaaamomeaaabimqqhaahqmmmfaaendaaaaaeqqnaaaacigpgaaaahajmaaaaqlnmaaaafnmfaaaabjolbaaakpjnfaadqhaaaaafqqqkaaahqlkqfaacqfamiaaakpnqfaaaajmhaaaalkmolaaaqqqqhaabqqqmaaabfclpaaaabacqaaadmadpaaagpinlaaaajojcaaaakpgaaaacqoqhaaaeqifqbaafmaamiaaijaamiaafmabpdaaenemnaaaajqneaaaajqlbaaafqkqjaaagobjpaaabpglqcaaahqpqhaaaadbljaadojjomaaamqqndaaaepndaaabqnqpbaagpaeqeaadpoqoaaaaeqqlaaaalmiqfaaaqkmqdaaahqnhaaabhmndaaahngpoaaagkanqaaabnnpqbaaaaebmiaaaaaamiaaamnfoiaaafmqlbaaafmjbaaaaqjpjaaacobkmaaaajoqlaaaadpqjaaaamkdnbaaalifqdaaaekidaaaaafoaaaaaanomaaaahngnaaacqdklaaagqnqqfaacijqlcaaaadqaaaaaahmaaaaaabmhaaaaajqqbaabhpqoaaaeqqqqaaaaadqqaaaaacqqdaaaagqqaaaaadpnaaaabilnpdaahqkkqfabndajoaadpacpeaafiaklaaaaacpeaaaaaioaaaaaanhaaaaagmmpqgacpqoqpdadqggqgaahpeolaaabcipdaaaabqjaaaaagqeaaaaaiqdaaaaagpocaaafqlomaaafldqfaaaaaoqhaaaaaikqdaabeaamhaahqfgqfaabipqmbaaadijlobaajqqqnaaaqfiaaaaeqqqgaaacjcjkaaaaaaiiaaaaimnfaaaafnkbaaaaafqiaaaaeqqiaaacpqqiaaaeimqfaaaaagqlaaaaagqmaaaaagqpbaaaaeplcaaacpkbaaacnmojaaagqbbocaaiqaakfaaiocaiiaagoaaiiaabomipgaaadnqibaaacpiaaaaahopiaaahpddpaaagqbajiaaemaaiiaaamdamhaaajnnpbaaabjmfaaaalpeaaaafqppaaaaaolqcaaaaaeqfaaaaaeqgaaaaahqkdaaalqqqqgaalqkfngaampdaaaagpmoaaaahfbqcaaaaaalhaaaaacpdaaaaaiobaaaamqmifaaajinphaaacmmmjcaajpmnqfaamiaikaabqddpcaabdamhaaaaaenaaaaaanjaaaaadpdaaaaadjohaaadplipcaaeqfcqhaaaepnqhaaaagqqbaaacpiqhaaaeqephaaaakpkaaaahncaaaalpmnaaaamhaqeaaaeeaoiaaaaaaohaaaaaeqdaaaamqqmjaaajmikoaaaepmcaaacphlkaaaeqaapbaagkaakiaaiiaagiaafmaaliaacqhiqcaaagpqiaaaahkaaaaaajqaaaaaagqfaaaaajqjaaaaaagobaaaaacqeaaaabeomebaahqqqqfaahpgaaaaeqjodaaacoangaaaacalkaaaaaangaaaaafphaaaajqqqpaaagphegbaaalmbaaaaiqjeaaaadeaaaaabacicaaafqqqocaacqjdnhaaalohqjaaabkokcaaadknhaaabonpoaaaapfojaaaaakqfaaaaahoqdaaefacqeaakqkiqdaaafmoiaaaadonaaaacqjqcaaaemdqaaaacjpqkbaaaaliqgaaagaamiaaaokfqhaaadnqlbaaaakmpqnaagpgeojaakgadocabobamgaaadafnaaaaabndaaaaagnaaaaaaogaaaaaenocaaaapklkaaadpcmgaaaadiqhaaaaaejqcaaakdangaaaqfhqdaaahnniaaaafojaaaabqnqaaaacnkoaaaaaeqqhaaaacefqeaaaaaaohaaaliiqeaaainpkaaaaafiaaaaabpkfaaaajlkkaaacpcogaaainfoneaalqqqodaaaadqaaaaaahkaaaaaampbaaaaeqnbaaabopcaaaaeqpkhaaahqqmqgaadqnaqmaaalqnqmaaabjnmeaaacpndaaaamqjeaaadqjaaaaadqomfaaaiqqqqaaafqpgqjaabnonqdaaadmokaaaacmqgaaaafqmeaaaapoaaaaacqoiiaaaeqqnpiaaeqlbmmaaalqmopaaabimmgaaaaejaaaaaamlaaaaaenqeaaaamgoeaaaeqjpndaaemmqogaaaaaqeaaaaacqdaaaakqnfaaahnfomaaajkanoaaaepnqpdaaacgdmiaaaaaamiaaamgfpeaaajnqiaaaaacqpdaaaaiqqeaaajqqoaaahqqqmaaaaaiqmaaaaahqmaaaaaeqqhaaaaanqhaaaemqqlcaapnilibacpnqiaaagqnnqcaahlccqgaaaaafpcaaajgnkaaaahonbaaaadokbaaacompobaagnadoiaafmaaliaaeoaamhaaboedqdaaaimmmaaaacpkdaaaahokhaaafqoqoaaahlajobaaeohlqfaaajppmiaaaabbijaaaolkpjaaajnnjaaaajnopnaaaqnmmfaaeqaaaaaaiqqlbaaabhiqmaaaaaajnaaaamimkaaaakqndaaaakncaaaaamqkaaaaahoqaaaaaacqbaaaaacqbaaaaeipaaaaaqqqnlaaaioilobaabhglbaaanlpqhaaanglqeaaadpqhaaaaepohaaabodbnaaacmcdmaaaabkibaaaanodaaaaeqplaaaahmeqaaaadgeqaaaaaajmaaaaabohaaaaboqkkcaaalmoogaaaepmbaaaamlnnbaadmaaogaaimaaliaaimaaiiaagnaalhaaeqhkpcaaahnmcaaaadqjaaaaeppqhaaaiqdhmaaagqdandaaikaamiaabpcajlaaanokpmaaadkqodaaaafqjaaaabnqgaaaanqqeaaafpqqfaaaaakqhaaaaajqiaaaaajqnaaaaafojaaaablmnofaahplkqgaakhacqcabqbamiaaclaeobaaaaboeaaaaaioaaaaaaphaaaaaajoeaaaagqmeaaabqlaaaaacqhdaaaaeqoqkaaadqpkqgaaamqhnjaaablqqjaaahnlaaaagqlqaaaadifqaaaaadpqgaaaaahiqfaagiaaljaaaqggogaaagpqkaaaallcaaaadqqiaaaagmiiaaaaafgmaaaaaaljaaaaaapgdfaaanqnpjaabmmmmbaaaagqgaaaaanqkaaaajqqgaaadqqqeaaafqqqgaaaaajqkaaaaaiqpaaaaaenlcaaagpikmcaakokmqbaajkbnhaaaeeimbaaaacpfaaaaaliaaaaadqaaaaaahoaaaaaaaahgaaaaagpgaaaabpfodaaamieqaaafqjkqeaablmooeaaaaaiiaaaaaalhaaaaajocaaaacqmaaaaakqhaaaaaqqqiaaaeqoipdaabpgallaaakphmqaaabjppkaaagplaaaagqnqaaaachnjaaaaadqpfaaaaadlqcaaaaaaqhaaaqlkqhaaafqpjaaaaaamiaaaaadqqaaaabnqlaaadpqqiaaaadhqiaaaaaeqiaaaaaeqoaaaaaaopfaaajkcaaaaiqqkaaaahheqcaaaaaiqfaaaaakqocaaaaacohaaalkelmaaaioqpgaaaekndaaaeqnqiaaafpaolaaadppqqbaaafjioiaaaaaamiaaajpkohaaaemolcaaaahqqhaaaaoqqeaacnqqmaaahqqqmaaaaakqiaaaaalqnaaaaakqqcaaaajqmcaaaeglogaaeqqmqhaagqcbqdaafqafoaaaacalkaaaaacpeaaaaaiqaaaaaahmaaaaaagoiaaaaiqmiaaadqodaaaagqqqlbaaiqneofaacqjaimaaakpgnjaaaaioqjaaaeglfaaacohcpaaaeiaakcaaaoiinbaaapkqhaaabkabkeaaamcagiaaagklhbaaaafjaaaaacoocaaaagolmaaadpdlkaaailankcaakqqqpdaaaekpaaaaaaijaaaacnqeaaaammmpaaaafchoaaaaadpphaaaaemmqdaaaaaaphaadqijqgaablmojaaaaahqmaaaahqqmaaadqqqiaaahqqqiaaaaalqmaaaaahqpaaaaagqqfaaaagppcaaaahgaaaaabpqhaaaainpgaaadqdmhbaaeojpqiaaemmqkcaaaafqaaaaaaeoaaaaadlgaaaaakoqcaaadpbllaaaemacqcaahmaamiaaeoabpiaacpoppbaaafnofaaacqmmohaadqjiieaacqkeaaaaeqnqeaaaadamkaaagdajlaaalljqdaaadmphaaaaagokaaaagqoqaaaafklqaaaaaajqmaaaaaadqhaaegadqiaafpjqnbaaajpiaaaaaagobaaaabqkaaaaanobaaaacqmkdaaafqpoqbaadqmapiaaalqjqiaaaalplbaaagmlaaaacqoolaaaipbiqaaadpflqfaaalqpoiaaaecdgmaacqnkomaaaimnnfaaaalqmbaaafqkqeaacpkaibaafqjbaaaaiqqjaaaacqkqgaaaalqqhaaaabinaaaaaaeooeaaabpqqcaacnqqqaaaiqqqqaaachiqqbaaaaeqqaaaaaeqqcaaaaeqpeaaacnqqqmaajpijqhaakkagobabqfbqeaaaeajnaaaaaepbaaaaaokaaaaadpeaaaabiilpkaaeqqlmgaaeqeaaaaabqpiaaaaaekqgaaaaaammaaagpjnkaaabnqneaaaaacqeaaaaakqgaaaaeqmpaaacnijoaaajqqqqgaacefopaaaaaaplaaaaaaniaaaaacoaaaaaakjaaaaabpilaaaamhmiaaafqmpofaainjqndaaaaaqeaaaaaaqgaaaacfflpfaamqonqdabojaglaaaqfbneaaabahlaaaaacmcaaaaakkaaaaaapfaaaablncaaaaippgaaaakjgoaaaadkekaaaaaalhaaaaacpdaaaacnqnlcaabmmmplaaadkodaaaiqlknaaahoabpcaacqjqqbaaamqppcaaamkaiiaaajmehmaaaclqqjaablmbaaaaiqmjaaaahihmaaaabbeoaaaaaaflaaaaaaljaaaaboqqpkaaanlimiaaaadpnbaaacpqqcaaankfpaaaagcliaaaaagocaaadiqiaaadqqqqiaabeefngaaaalppqjaaeqoijdaaemaaaaaagqpdaaaadllmaaaaaacqaaaacmjqaaaaalqiaaaaaciiimcaamqoopbaaojamgaaakcilaaaaacodaaaaajiaaaaaaoeaaaaadpaaaaaadkodaaaeqnplaaainbnqcaagqooogaaafhbliaabibaiiaacqliohaaafmojbaaadilnoaacnqnnnaabqaaaaaadqlkbaaadqookaaaaidjlaaaahpolaaaacmncaaaaaandaaaaalneaaaagoeqbaacodgoaaagqlmmaaachoqoaaaaaamiaaaaaapdaaaagkjeaaaaokqqbaaepbjqaaadqqqiaaaamoqfaaaambjmaaaaqgojaaaaimgbaaaafpphaaacqlqqiaacqfeqiaabmqqkaaaahqqfaaaapjokaaaaomqiaaaafombaaaaaflaaaaaaknaaaaaaqqgaaaajmqfaaacqeqhaaajqoqqdaadilqibaaaafnaaaaackqkaaaaojgqqaaaqgfolaaafooqgaaaaabqdaaadbeqdaacpnlnbaaadmneaaaacmoeaaaapmlnaaaeqebogaaemaaiiaagjaafiaadmbamiaaaimjqdaaaakndaaaafnniaaaaqlnqgaabqfcojaaajqqpaaaakqooaaafpeaqgaagohgqeaaahpqkaaaafnpgaaacqjqnaaaeoakqcaaeplpqbaaahkdniaaadaamfaaanleqeaaahoqlbaaailikaaadpimqeaadmadqcaaalkpkaaaaeqqgaaaahjeqaaaamlfqaaaadkjdaaaagpncaaabpkloaaacqdbqeaaemaboeaaekaapdaaemaapdaabnjlqcaaaemofaaaahocaaaaacqgaaaaacpjaaaaacqmaaaaacqqfaaaaadnnaaaagmoqmfaafqqqqpaacnlaaaaaloljaaaaphgmaaaaifjmaaaaabohaaaaahqaaaaabmmeebaabpqqqhaabjpfaaaaolflaaaepbeoaaaagbnjaaaaaaknbaaaaaaikaaamjeepaaabkqplbaabodaaaaaioadaaabqekmaaahocpfaaanolqqjaaiqqoeaaaaapjaaaaacqfaaaaajoqncaaanicgeaaaqcjiaaadpploeaafqgamcaafhadnaaaafhngaaaakqjaaaaabopeaaaajqkfaaabqkaaaaadqmfaaaaeqqqiaaabpheqeaaalneqjaaabmqqjaaajpqcaaaanjqeaaaacgqqmaaaoqoihaaadojaaaaadqdaaaaakqaaaaaamlaaaaaaafpncaaaamhlgaaaajmpbaaabiqeaaadpinaaaahmakhaaaamlkiaaaaagnkaaaadlpiaaadokfpcaaikadqeaaijbkqhaabpqjjhaaaaaafiaaaegfnhaaadqpibaaaajogaaaaknencaacoaakgaaejaagiaafiaaihaaclbajfaaaglendaaablqmaaaagnaaaaaaiqcaaaaagqdaaaaadpgaaaaaakkaaaaaadpaaaaahkomfbaagqqqqmaafqocaaabnoqiaaajpdqfaaakndqdaaaddlnaaaaaankaaaaacqqqkaaagqomjaaadkpgaaaeqjeqcaaioajkaaabehqcaaaaacphaaaaaabobaaamiblhaaagiqpfaaadqeaaaaamncfaaacqgkpbaajpdqlhaamqqplfaadjqdaaaaacqdaaaaagoaaaaaannnmeaabqffjeaaenacbaaafolqncaafpgajiaaadaakiaadofhpbaabjopeaaaaalqgaaaakqkaaaaaqdaaaaafoadaaaacqqnmbaacpdaihaaaiiakhaaablmpeaaaflqqfaadplkqeaaaeakoaaaahpqqmaaajqoebaaabohaaaaaeqeaaaaaiqaaaaaaajqgaaaaepgpaaaailjlaaaaiqocaaaalqnaaaagocmjaaafqlfneaaadinqjaaabmqocaaanldqfaaeoaapgaagminqfaaajmekiaaadaalfaaaqofpeaaadmqlbaaafpmeaaacpilqeaaijagqeaaiiackiaaihaanfaacoaaqcaaaoilkaaaaenoaaaaaiobaaaaahqdaaaaagqgaaaaagqjaaaaacqoaaaaaaiqdaaaammqqmeaahqqqmfaadnpbaaaepopkaaanncnjaaaokapjaaabbcqeaaaaajpbaaaacpqqqgaacpqkmeaaclmbaaacojjiaaakmangaaagfcncaaaaakjaaaaaabkjbaaaghamgaaabmqqfaaaaliaaaaacqfaaaaamkekaaagpcpiaaakmeqhgaakqpqogaadiqjaaaaaaolaaaabnoqphaaepddebaaenfifaaagqmiocaaaeaameaaaaabocaacmdljaaablqnbaaaacppdaaaanpidaaafqgaaaaaipfecaaaiqqqocaaeqhbniaaalmblnaaabmqqkaaaeqqqmaaaemlonaaaaaapjaaacikqjaaahnqofaaaadqfaaaaakpaaaaadqjaaaaacnogaaaaknfqaaaajjeoaaaaeppfaaaafqobaaaaogijaaaanhblfaaadlpqmaaaimnbaaafmcgnaaalfagmaaahkenpaaablmhmeaaaaaaejaaakfadnaaagmqnkaaaepoeaaaboiknbaafnaaqdaagmaandaahmaaodaabqaaodaaaklmoaaaablmdaaaackqlbaaannkqiaaeobiobaaepmpiaaaaghofaaabcamfaaaipgneaaaaflqdaaaanqqqnaaeqjifeaajphicaaalqqopbaabdaeqeaaaaaioaaaaliqgaaabpqkaaaaajimnbaadpifeaaagjcgcaaagqojneaachaahiaaaaaahkaaaifgodaaakopfaaaacnqiaaaalqgcaaacqiaaaaafqjbaaaafqqncaaabqgioaaaalkbqfaaadpqqdaaaimqqeaaapgkfaaaemcigaaaiooinfaadhaaiiaaaaaamcaaafcfmaaaahppcaaaaclnfaaabojioaaagnbcqcaahhaamfaahjaadjaacmaaelaaamgeohaaadnqjaaaadkpoeaacohjqiaahmdoqaaacoqnqaaaaaaaqaaabdaaoaaafpicqaaaaelqpaaaaagplcaaagnenfaaahlandaaacpnhaaadnmqcaaaipbjiaaaahoiqbaaaafmqcaaackokaaabpjjqbaahjajmaaahhdppaaacpphqbaaabcajeaaafneijaaabkpqgaaaajqjaaaadpfqaaaahmhmaaaabqqfaaaacqobaaadqijlaaaamnemiaaaaioqoaaaajlaaaaafodcaaaapcbodaafnanibaaindqogaagpqndaaaaajlaaaaaalhaaaaafobaaaaajqeaaaaamqeaaaaamqiaaaaajqlaaaaaaiqcaaaadipnliaafqqqqkaaekpqeaaanojqdaaacbfpaaaadenocaafqqqqiaaejmobaaaafpkaaaaagqeaaaaadpqqgaaadohpdaaaaaeoaaaacjpqoaaahqogcaaaaiiaaaaacqcaaaaafmaaaaaabkpkaaabnlimaaacjangaaaaaaqbaaaaaaokbaaaaabjkaaanhacqaaaclpqmaaalnmmdaafoeehcaahkbebaaaipompcaachaameaaaaabqdaabidkmaaabmqmcaaaacqfaaaaaeqkaaaaafqhaaaaaiqjaaaaapqocaaaahiokaaaampoqojaacknqkdaabplbaaaajmimaaabpbgqcaacmablgaafkaaleaacnaakdaaancdndaaabnqpbaaafqpeaaadpnnmaaahobaqfaamjablkaakkaahnaagpaaimaabohgplaaafpqodaaadlnbaaagqlngaabqialeaaaeeaqaaaaaaflaaaaaaijaaaaaamjefaaabonmpfaacoiaaaadokqbaaalicpaaaajibnaaaabdgkaaaaaajhaaaaaaojehdaaboqqniaajoqkaaaakgmnaaaaaannfaacmpqpoaacmqhabaaadpaaaaaaioaaaaaajlaaaaaaagoeaaaaencmaaaaigamaaaacmgoaaaabmqjaaaanlglaaaajlchiaaaafkpnaaahnobaaahpjnhaaafpdiiaaaabamfaaaaaboaaaaaakgaaaaacpfeeaaagqqnqgaaahnjbaaahpipfaabpcakiaaemaamhaafjaaodaaeoaalaaabqiilaaaaclofaaaakmaaaaaaiqbaaaaajqbaaaaamqfaaaaanqkaaaaabkpaaaaahmqmmeaahqqqqlaadnhaaaadpioaaaakiboaaaailfnaaaaaafmaaaaaaiiaaaaabmkhfcaacoomohaadmqgaaaanqmeaaadqjaaaaagnfeaaaaiodqcaaaeqenhaaaallloaaaadmqpaaaabjqgaaaeoklkaaamkangaaagheqfaaaaaahmbaaaaaaikaaaindaodaaaiqqndaaemqohaacqgahmaaahadndaaaabqgaaaaaajmaaaacaanfaadqhbmeaaadmqpcaaadimpqcaamoknpaaabbcogaaacinqiaaajqqkfaaabimbaaaaaoiaaaaacqfaaaaaagpmbaaemqmqdaapqgeqdaaefbpmaaaaahqkbaaadcephaaampiloaaabipqlaaaahnkaaaaknfnaaahmaiiaaaggdpbaaaaacnjaaaaaaalhaaafjbcmaaaajpqjaaaamkaaaaaeqfaaaaaphcobaagqcjqlaajojqpgaafqqqbaaaaclnaaaaaamnaaaaaakqgaaaalofaaaadqcaaaaaikaaaaaagqoldaaacoahnaaaakjbpcaaaaiqpbaaaajqgaaaaiqmfaaacqjaaaaagqgcaaaaiqqqhaaacqhhqeaaajndojaaaaiqqhaaaaipkaaaaingbaaabqcaaaaaelaaaaaaeqmmjcaabpbajkaaakjendaaaalpfaaaadpgaaaaboneaaaaeqfqhaaaiqiqjfaakqoqqjaadlqlcaaaaeqiaaaaafpeaaaaabiopfaaboiboiaahmahqiaaeommjiaaabdajiaaaaaangaaamkeqaaaaciqhaaaadpfaaaaafqkaaaaagqhaaaacmqjaaaaiqpoaaaaagdqgaaaagimpmkaacnqqplabjmnlaaadpeddaaafmhgaaaafqonhaaabiacmaaaaaacoaaaagckgaaaalqnbaaaaaqgaaaaalqqlaaaeqlnoaaahmbdnaaaekaaqaaacoabqbaaajhjoaaaablpdaaaaglngaaahoghnaaakhahkaaaenmpkaaaabeamaaaaaaalbaaaicamaaaagopmaaaajqqncaacpcddaaahjabeaaaimhnohaagqiafiaabdaajgaaadebpaaaahqmhaaaahpnaaaajqpqfaaamqfpgaaaahcnjaaaaabqhaaaaagqeaaaabpqmphaafqommlaaagokaaaadqhncaaaeqdobaaaalqjaaaafoqgaaadpebneaacolffmaaaagkppaaajpnaaaafohncaaamkbnaaaaehglaaaaaakgaaaaabpaaaaaajlagfaaalqqqqdaaclpcaaaamgljaaaelahqaaafgabqgaafeaakhaaakaakfaaancgmaaaaeqmbaaaabmodaaabnljnaaahlabqeaaigacpaaaemaapaaaapbbpaaaahkhnaaaabnqhaaaafncaaaaaeqhaaaaaeqeaaaaaeqgaaaaajqkaaaaaclpbaaaaknqpqjaadmqqlcaagoqnaaaajjjpaaaaaaojaaaackqqmaaanqmhdaaadogaaaaagqcaaaaaknaaaaaaagniaaaahqieaaadpcaaaaagmeaaaaaeqnndaaacpcfoaaaajkcpaaaaaipmaaaabhmdaaaeqmmkaaaojaliaaahfapeaaaaacohaaaaaacnjaaafkeaofaabjpqqi', DLAB = '012345678901234567890123456789095565098984177351002278201263373346664915095282001763217463139176843140536961754472822579548849089801234567890123456789012345678909556509898417735100227820126337334666491509528200176321731391768431405369617544728225548849089801234567890123456789012345678909556509898417735100227820126337334666491509528200176321746313917684314053696175447282257954884908930123456789012345678901234567890955650989841773510022782012633733466649150952820017632174631391768431405369617544728225795488490898012345678901234567890123456789095565098984177351002278201263373346664915095282001763';
+  const DIG = M.range(0, 600).map(i => ({ img: Float64Array.from({ length: 64 }, (_, k) => (DSTR.charCodeAt(i * 64 + k) - 97) / 16), y: +DLAB[i] }));
+  const heat = (P, sym) => (sym ? [[0, P.c[1]], [0.5, P.surface], [1, P.c[0]]] : [[0, P.surface], [1, P.ink]]);
+  const imgAxis = (extra = {}) => ({ showgrid: false, zeroline: false, showline: false, showticklabels: false, ticks: '', constrain: 'domain', ...extra });
+  /* 单通道 same / valid 互相关 */
+  function corr2(X, H, W, K, k, pad, stride = 1) { const Ho = Math.floor((H + 2 * pad - k) / stride) + 1, Wo = Math.floor((W + 2 * pad - k) / stride) + 1, out = new Float64Array(Ho * Wo); for (let i = 0; i < Ho; i++) for (let j = 0; j < Wo; j++) { let s = 0; for (let u = 0; u < k; u++) for (let v = 0; v < k; v++) { const a = i * stride + u - pad, b = j * stride + v - pad; if (a >= 0 && a < H && b >= 0 && b < W) s += K[u * k + v] * X[a * W + b]; } out[i * Wo + j] = s; } return { out, Ho, Wo }; }
+  const to2d = (A, H, W) => M.range(0, H).map(i => Array.from(A.slice(i * W, (i + 1) * W)));
+  const KERN = {
+    vedge: { label: '垂直边缘', k: [-1, 0, 1, -2, 0, 2, -1, 0, 1] },
+    hedge: { label: '水平边缘', k: [-1, -2, -1, 0, 0, 0, 1, 2, 1] },
+    blur: { label: '模糊', k: new Array(9).fill(1 / 9) },
+    sharp: { label: '锐化', k: [0, -1, 0, -1, 5, -1, 0, -1, 0] },
+    lap: { label: '拉普拉斯', k: [0, 1, 0, 1, -4, 1, 0, 1, 0] },
+    rand: { label: '随机', k: null },
+  };
+
+  /* ====================== 图 1：卷积核滑动 ====================== */
+  (function () {
+    const s = { kern: 'vedge', stride: 1, pad: 0, pos: 0 };
+    const ro = SC.readout('ro-slide');
+    let seeder;
+    const gen = R => { s.R = R; s.d = DIG[Math.floor(R.random() * 600)]; s.rk = M.range(0, 9).map(() => Math.round(R.normal() * 10) / 10); s.pos = 0; };
+    const K = () => (s.kern === 'rand' ? s.rk : KERN[s.kern].k);
+    const geom = () => { const n = 8 + 2 * s.pad, m = Math.floor((n - 3) / s.stride) + 1, X = new Float64Array(n * n); for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) X[(i + s.pad) * n + j + s.pad] = s.d.img[i * 8 + j]; return { n, m, X, Y: corr2(X, n, n, K(), 3, 0, s.stride).out }; };
+    SC.segmented('ctl-slide', { label: '卷积核', options: Object.entries(KERN).map(([value, o]) => ({ value, label: o.label })), value: s.kern, onChange: v => { s.kern = v; s.pos = 0; ch.update(); } });
+    SC.segmented('ctl-slide', { label: '步长', options: [{ value: '1', label: '1' }, { value: '2', label: '2' }], value: '1', onChange: v => { s.stride = +v; s.pos = 0; ch.update(); } });
+    SC.segmented('ctl-slide', { label: '补零', options: [{ value: '0', label: '0' }, { value: '1', label: '1' }], value: '0', onChange: v => { s.pad = +v; s.pos = 0; ch.update(); } });
+    SC.animator('ctl-slide', { interval: 350, step: () => { const g = geom(); s.pos = Math.min(s.pos + 1, g.m * g.m); ch.update(); return s.pos < g.m * g.m; }, reset: () => { s.pos = 0; ch.update(); } });
+    SC.button('ctl-slide', { label: '全部填满', onClick: () => { s.pos = 1e9; ch.update(); } });
+    seeder = SC.seedControl('ctl-slide', { seed: 131, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-slide', P => {
+      const g = geom(), k = K(), done = Math.min(s.pos, g.m * g.m), cur = Math.max(0, done - 1), ci = Math.floor(cur / g.m), cj = cur % g.m;
+      const Yshow = to2d(g.Y, g.m, g.m).map((r, i) => r.map((v, j) => (i * g.m + j < done ? v : null)));
+      const ymax = Math.max(1e-9, ...Array.from(g.Y).map(Math.abs)), kmax = Math.max(...k.map(Math.abs));
+      const ann = [];
+      for (let i = 0; i < g.n; i++) for (let j = 0; j < g.n; j++) { const v = g.X[i * g.n + j]; ann.push({ x: j, y: i, xref: 'x', yref: 'y', text: v === 0 ? '0' : v.toFixed(1), showarrow: false, font: { size: 9, color: v > 0.55 ? P.surface : P.ink2 } }); }
+      k.forEach((v, t) => ann.push({ x: t % 3, y: Math.floor(t / 3), xref: 'x2', yref: 'y2', text: Math.abs(v - 1 / 9) < 1e-9 ? '1/9' : String(Math.round(v * 100) / 100), showarrow: false, font: { size: 12, color: P.ink } }));
+      for (let t = 0; t < done; t++) { const i = Math.floor(t / g.m), j = t % g.m; if (g.m <= 8) ann.push({ x: j, y: i, xref: 'x3', yref: 'y3', text: g.Y[t].toFixed(1), showarrow: false, font: { size: 10, color: P.ink } }); }
+      const shapes = done > 0 ? [{ type: 'rect', xref: 'x', yref: 'y', x0: cj * s.stride - 0.5, x1: cj * s.stride + 2.5, y0: ci * s.stride - 0.5, y1: ci * s.stride + 2.5, line: { color: P.ink, width: 3 } }, { type: 'rect', xref: 'x3', yref: 'y3', x0: cj - 0.5, x1: cj + 0.5, y0: ci - 0.5, y1: ci + 0.5, line: { color: P.ink, width: 3 } }] : [];
+      if (done > 0) { const terms = M.range(0, 9).map(t => { const v = g.X[(ci * s.stride + Math.floor(t / 3)) * g.n + cj * s.stride + (t % 3)]; return `${v.toFixed(2)}\\times(${Math.round(k[t] * 100) / 100})`; }); ro.set(`输出尺寸 $\\lfloor(8+2\\cdot${s.pad}-3)/${s.stride}\\rfloor+1=${g.m}$ &nbsp;·&nbsp; 格子 $(${ci},${cj})$：$${terms.slice(0, 3).join('+')}+\\cdots=${F(g.Y[cur], 3)}$ &nbsp;·&nbsp; 数字标签 ${s.d.y}`); }
+      else ro.set(`输出尺寸 $\\lfloor(8+2\\cdot${s.pad}-3)/${s.stride}\\rfloor+1=${g.m}$ &nbsp;·&nbsp; 点「播放」或「单步」开始 &nbsp;·&nbsp; 数字标签 ${s.d.y}`);
+      return { data: [
+        { type: 'heatmap', z: to2d(g.X, g.n, g.n), xaxis: 'x', yaxis: 'y', colorscale: heat(P, false), zmin: 0, zmax: 1, showscale: false, hovertemplate: '(%{y},%{x}) = %{z:.2f}<extra>输入</extra>', xgap: 1, ygap: 1 },
+        { type: 'heatmap', z: to2d(Float64Array.from(k), 3, 3), xaxis: 'x2', yaxis: 'y2', colorscale: heat(P, true), zmin: -kmax, zmax: kmax, showscale: false, hovertemplate: '%{z:.2f}<extra>核</extra>', xgap: 2, ygap: 2 },
+        { type: 'heatmap', z: Yshow, xaxis: 'x3', yaxis: 'y3', colorscale: heat(P, true), zmin: -ymax, zmax: ymax, showscale: false, hovertemplate: '(%{y},%{x}) = %{z:.2f}<extra>输出</extra>', xgap: 1, ygap: 1 },
+      ], layout: { margin: { l: 10, r: 10, t: 30, b: 10 }, annotations: [...ann, { text: `输入（${g.n}×${g.n}）`, x: 0.2, y: 1.06, xref: 'paper', yref: 'paper', showarrow: false, font: { color: P.ink } }, { text: '核（3×3）', x: 0.535, y: 1.06, xref: 'paper', yref: 'paper', showarrow: false, font: { color: P.ink } }, { text: `输出（${g.m}×${g.m}）`, x: 0.83, y: 1.06, xref: 'paper', yref: 'paper', showarrow: false, font: { color: P.ink } }], shapes,
+        xaxis: imgAxis({ domain: [0, 0.42], range: [-0.5, g.n - 0.5] }), yaxis: imgAxis({ domain: [0, 1], autorange: 'reversed', scaleanchor: 'x' }),
+        xaxis2: imgAxis({ domain: [0.47, 0.6], range: [-0.5, 2.5] }), yaxis2: imgAxis({ domain: [0.35, 0.65], autorange: 'reversed', scaleanchor: 'x2' }),
+        xaxis3: imgAxis({ domain: [0.65, 1], range: [-0.5, g.m - 0.5] }), yaxis3: imgAxis({ domain: [0, 1], autorange: 'reversed', scaleanchor: 'x3' }) } };
+    });
+  })();
+
+  /* ====================== 图 2：特征图 ====================== */
+  (function () {
+    const N = 24, s = { shape: 'box', relu: true };
+    const ro = SC.readout('ro-fmap');
+    const FK = [{ n: '水平边缘', k: KERN.hedge.k }, { n: '垂直边缘', k: KERN.vedge.k }, { n: '斜线 ↘', k: [2, -1, -1, -1, 2, -1, -1, -1, 2] }, { n: '斜线 ↗', k: [-1, -1, 2, -1, 2, -1, 2, -1, -1] }];
+    let seeder;
+    const draw = () => { const X = new Float64Array(N * N), R = s.R, o = Math.floor(R.random() * 5) - 2, sz = Math.floor(R.random() * 5); const set = (i, j) => { if (i >= 0 && i < N && j >= 0 && j < N) X[i * N + j] = 1; };
+      if (s.shape === 'box') { const a = 4 + o + sz, b = 19 + o - sz; for (let t = a; t <= b; t++) { set(a, t); set(b, t); set(t, a); set(t, b); set(a + 1, t); set(b - 1, t); set(t, a + 1); set(t, b - 1); } }
+      else if (s.shape === 'x') { for (let t = 4; t < 20; t++) { set(t, t + o); set(t, t + 1 + o); set(t, 23 - t + o); set(t, 22 - t + o); } }
+      else if (s.shape === 'circle') { const r = 7 + Math.abs(o); for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) { const d = Math.hypot(i - 11.5, j - 11.5); if (Math.abs(d - r) < 1.1) set(i, j); } }
+      else { const d = DIG[Math.floor(R.random() * 600)]; s.lab = d.y; for (let i = 0; i < 24; i++) for (let j = 0; j < 24; j++) X[i * N + j] = d.img[Math.floor(i / 3) * 8 + Math.floor(j / 3)]; }
+      s.X = X; comp(); };
+    const comp = () => { s.maps = FK.map(f => { const c = corr2(s.X, N, N, f.k, 3, 1).out.map(v => (s.relu ? Math.max(v, 0) : v)); const p = new Float64Array(144); for (let i = 0; i < 12; i++) for (let j = 0; j < 12; j++) p[i * 12 + j] = Math.max(c[2 * i * N + 2 * j], c[2 * i * N + 2 * j + 1], c[(2 * i + 1) * N + 2 * j], c[(2 * i + 1) * N + 2 * j + 1]); return { c, p }; }); };
+    SC.segmented('ctl-fmap', { label: '输入', options: [{ value: 'box', label: '方框' }, { value: 'x', label: 'X' }, { value: 'circle', label: '圆' }, { value: 'digit', label: '手写数字' }], value: s.shape, onChange: v => { s.shape = v; draw(); up(); } });
+    SC.checkbox('ctl-fmap', { label: 'ReLU', value: s.relu, onChange: v => { s.relu = v; comp(); up(); } });
+    SC.button('ctl-fmap', { label: '清空画布', onClick: () => { s.X = new Float64Array(N * N); comp(); up(); } });
+    seeder = SC.seedControl('ctl-fmap', { seed: 132, fixed: false, onResample: R => { s.R = R; draw(); up(); } });
+    s.R = seeder.rng(); draw();
+    function up() { chI.update(); chO.update(); }
+    const chI = SC.chart('ch-fmap-in', P => ({ data: [{ type: 'heatmap', z: to2d(s.X, N, N), colorscale: heat(P, false), zmin: 0, zmax: 1, showscale: false, xgap: 1, ygap: 1, hovertemplate: '(%{y},%{x})<extra>点击切换</extra>' }], layout: { margin: { l: 10, r: 10, t: 30, b: 10 }, title: { text: '输入（点击画 / 擦）', font: { size: 13 } }, xaxis: imgAxis({ range: [-0.5, N - 0.5], constrain: 'domain' }), yaxis: imgAxis({ autorange: 'reversed', scaleanchor: 'x' }) } }));
+    chI.el.on('plotly_click', ev => { const pt = ev.points[0]; const i = pt.y, j = pt.x; s.X[i * N + j] = s.X[i * N + j] > 0.5 ? 0 : 1; comp(); up(); });
+    const chO = SC.chart('ch-fmap-out', P => { const data = [], lay = { margin: { l: 10, r: 10, t: 30, b: 10 }, annotations: [] }; const mx = Math.max(1e-9, ...s.maps.flatMap(m => Array.from(m.c).map(Math.abs)));
+      s.maps.forEach((m, f) => { [[m.c, N, 0], [m.p, 12, 1]].forEach(([A, n, row]) => { const id = f + 1 + 4 * row, ax = id === 1 ? '' : id; data.push({ type: 'heatmap', z: to2d(A, n, n), xaxis: 'x' + ax, yaxis: 'y' + ax, colorscale: heat(P, true), zmin: -mx, zmax: mx, showscale: false, hovertemplate: `${FK[f].n}<br>%{z:.2f}<extra></extra>` }); lay['xaxis' + ax] = imgAxis({ domain: [f * 0.25 + 0.01, f * 0.25 + 0.24], range: [-0.5, n - 0.5] }); lay['yaxis' + ax] = imgAxis({ domain: row ? [0, 0.44] : [0.53, 0.97], autorange: 'reversed' }); }); lay.annotations.push({ text: FK[f].n, x: f * 0.25 + 0.125, y: 1.04, xref: 'paper', yref: 'paper', showarrow: false, font: { size: 12, color: P.ink } }); });
+      lay.annotations.push({ text: '池化后（12×12）', x: 0.5, y: 0.5, xref: 'paper', yref: 'paper', showarrow: false, font: { size: 11, color: P.ink2 } });
+      const tot = s.maps.map(m => m.c.reduce((a, v) => a + Math.max(v, 0), 0)), best = tot.indexOf(Math.max(...tot));
+      const on = M.range(0, N * N).filter(t => s.X[t] > 0); ro.set(`输入：${on.length} 个非零像素${on.length ? `，左上角 $(${Math.min(...on.map(t => Math.floor(t / N)))},${Math.min(...on.map(t => t % N))})$` : ''} &nbsp;·&nbsp; 各核正响应之和：${FK.map((f, i) => `${f.n} $${F(tot[i], 1)}$`).join('，')} &nbsp;·&nbsp; 响应最强：<b>${FK[best].n}</b>${s.shape === 'digit' ? ` &nbsp;·&nbsp; 数字标签 ${s.lab}` : ''}`);
+      return { data, layout: lay }; });
+  })();
+
+  /* ====================== 图 3：平移等变 ====================== */
+  (function () {
+    const N = 20, s = { dx: 0 };
+    const ro = SC.readout('ro-equi');
+    let seeder;
+    const place = dx => { const X = new Float64Array(N * N); for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) X[(i + 6) * N + j + 1 + dx] = s.d.img[i * 8 + j]; return X; };
+    const fmap = X => corr2(X, N, N, KERN.hedge.k, 3, 1).out.map(v => Math.max(v, 0));
+    const gen = R => { s.d = DIG[Math.floor(R.random() * 600)]; s.w = Float64Array.from({ length: N * N }, () => R.normal()); s.curve = M.range(0, 12).map(dx => { const X = place(dx), f = fmap(X); return { gmax: Math.max(...f), fix: f[10 * N + 10], dense: X.reduce((a, v, i) => a + v * s.w[i], 0) }; }); };
+    SC.slider('ctl-equi', { label: '平移 $\\Delta x$', min: 0, max: 11, step: 1, value: 0, fmt: v => v.toFixed(0), onInput: v => { s.dx = v; up(); } });
+    seeder = SC.seedControl('ctl-equi', { seed: 133, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chM.update(); chL.update(); }
+    const chM = SC.chart('ch-equi-m', P => { const X = place(s.dx), f = fmap(X), f0 = fmap(place(0)); let err = 0; for (let i = 0; i < N; i++) for (let j = s.dx; j < N; j++) err = Math.max(err, Math.abs(f[i * N + j] - f0[i * N + j - s.dx])); const mx = Math.max(...f0, 1e-9);
+      ro.set(`$\\Delta x=${s.dx}$ &nbsp;·&nbsp; $\\max|\\operatorname{Conv}(T_{\\Delta x}X)-T_{\\Delta x}\\operatorname{Conv}(X)|=${F(err, 3)}$ &nbsp;·&nbsp; 全局最大值 $${F(Math.max(...f), 3)}$（$\\Delta x=0$ 时 $${F(Math.max(...f0), 3)}$）&nbsp;·&nbsp; 数字标签 ${s.d.y}`);
+      return { data: [{ type: 'heatmap', z: to2d(X, N, N), colorscale: heat(P, false), zmin: 0, zmax: 1, showscale: false, hoverinfo: 'skip' }, { type: 'heatmap', z: to2d(f, N, N), xaxis: 'x2', yaxis: 'y2', colorscale: [[0, P.surface], [1, P.c[0]]], zmin: 0, zmax: mx, showscale: false, hoverinfo: 'skip' }],
+        layout: { margin: { l: 10, r: 10, t: 30, b: 10 }, annotations: [{ text: '输入', x: 0.24, y: 1.07, xref: 'paper', yref: 'paper', showarrow: false, font: { color: P.ink } }, { text: '特征图', x: 0.76, y: 1.07, xref: 'paper', yref: 'paper', showarrow: false, font: { color: P.ink } }], shapes: [{ type: 'rect', xref: 'x2', yref: 'y2', x0: 9.5, x1: 10.5, y0: 9.5, y1: 10.5, line: { color: P.c[2], width: 2.5 } }, ...['', '2'].map(a => ({ type: 'rect', xref: 'x' + a, yref: 'y' + a, x0: -0.5, x1: N - 0.5, y0: -0.5, y1: N - 0.5, line: { color: P.axis, width: 1 } }))],
+          xaxis: imgAxis({ domain: [0, 0.48], range: [-0.5, N - 0.5] }), yaxis: imgAxis({ autorange: 'reversed', scaleanchor: 'x' }), xaxis2: imgAxis({ domain: [0.52, 1], range: [-0.5, N - 0.5] }), yaxis2: imgAxis({ autorange: 'reversed', scaleanchor: 'x2' }) } }; });
+    const chL = SC.chart('ch-equi-l', P => { const c = s.curve, nm = (k) => { const b = Math.max(...c.map(v => Math.abs(v[k]))) || 1; return c.map(v => v[k] / b); }, xs = M.range(0, 12);
+      return { data: [{ x: xs, y: nm('gmax'), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: '全局最大池化', hovertemplate: 'Δx=%{x}: %{y:.2f}<extra></extra>' }, { x: xs, y: nm('fix'), mode: 'lines+markers', line: { color: P.c[2], width: 2 }, name: '固定位置 (10,10)', hovertemplate: 'Δx=%{x}: %{y:.2f}<extra></extra>' }, { x: xs, y: nm('dense'), mode: 'lines+markers', line: { color: P.c[1], width: 2, dash: 'dash' }, name: '全连接单元', hovertemplate: 'Δx=%{x}: %{y:.2f}<extra></extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: s.dx, x1: s.dx, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '平移 Δx（像素）' }, dtick: 1 }, yaxis: { title: { text: '相对值（除以最大绝对值）' } } } }; });
+  })();
+
+  /* ====================== 图 4：感受野 ====================== */
+  (function () {
+    const NIN = 40, s = { L: 3, k: 3, stride: 1, dil: 'one', sel: null };
+    const ro = SC.readout('ro-rf');
+    const layers = () => M.range(0, s.L).map(l => ({ k: s.k, s: s.stride, d: s.dil === 'exp' ? 2 ** l : 1 }));
+    const build = () => { const Ls = layers(), len = [NIN]; Ls.forEach(c => len.push(Math.floor((len[len.length - 1] - (c.k - 1) * c.d - 1) / c.s) + 1)); const dep = (l, i) => { const c = Ls[l - 1]; return M.range(0, c.k).map(t => i * c.s + t * c.d); };
+      const pos = [M.range(0, NIN)]; for (let l = 1; l <= s.L; l++) { const arr = []; for (let i = 0; i < Math.max(len[l], 0); i++) { const d = dep(l, i).map(a => pos[l - 1][a]); arr.push((Math.min(...d) + Math.max(...d)) / 2); } pos.push(arr); } return { Ls, len, dep, pos }; };
+    let seeder;
+    SC.slider('ctl-rf', { label: '层数', min: 1, max: 5, step: 1, value: s.L, fmt: v => v.toFixed(0), onInput: v => { s.L = v; s.sel = null; ch.update(); } });
+    SC.segmented('ctl-rf', { label: '核大小', options: [{ value: '2', label: '2' }, { value: '3', label: '3' }, { value: '5', label: '5' }], value: '3', onChange: v => { s.k = +v; s.sel = null; ch.update(); } });
+    SC.segmented('ctl-rf', { label: '步长', options: [{ value: '1', label: '1' }, { value: '2', label: '2' }], value: '1', onChange: v => { s.stride = +v; s.sel = null; ch.update(); } });
+    SC.segmented('ctl-rf', { label: '膨胀', options: [{ value: 'one', label: '无（d=1）' }, { value: 'exp', label: '指数（d=1,2,4,…）' }], value: 'one', onChange: v => { s.dil = v; s.sel = null; ch.update(); } });
+    seeder = SC.seedControl('ctl-rf', { seed: 134, fixed: false, onResample: R => { s.R = R; const b = build(), n = b.len[s.L]; s.sel = n > 0 ? Math.floor(R.random() * n) : null; ch.update(); } });
+    s.R = seeder.rng();
+    const ch = SC.chart('ch-rf', P => { const b = build(), top = b.len[s.L];
+      if (top < 1) { ro.set(`输入长度 40 不够：第 ${b.len.findIndex(v => v < 1)} 层输出长度 $\\le0$。减少层数或核大小。`); return { data: [], layout: { xaxis: { visible: false }, yaxis: { visible: false } } }; }
+      const sel = s.sel == null || s.sel >= top ? Math.floor((top - 1) / 2) : s.sel, act = [new Set([sel])];
+      for (let l = s.L; l >= 1; l--) { const nx = new Set(); act[0].forEach(i => b.dep(l, i).forEach(a => nx.add(a))); act.unshift(nx); }
+      const ex = [], ey = []; for (let l = s.L; l >= 1; l--) act[l].forEach(i => b.dep(l, i).forEach(a => { ex.push(b.pos[l][i], b.pos[l - 1][a], null); ey.push(l, l - 1, null); }));
+      const data = [{ x: ex, y: ey, mode: 'lines', line: { color: SC.alpha(P.c[1], 0.6), width: 1.5 }, hoverinfo: 'skip', showlegend: false }];
+      for (let l = 0; l <= s.L; l++) { const xs = b.pos[l], on = xs.map((_, i) => act[l].has(i)); data.push({ x: xs, y: xs.map(() => l), mode: 'markers', marker: { size: l === s.L ? 13 : 10, color: on.map(o => (o ? P.c[1] : SC.alpha(P.c[0], 0.35))), line: { color: on.map(o => (o ? P.ink : 'rgba(0,0,0,0)')), width: 1 } }, customdata: xs.map((_, i) => i), hovertemplate: l === 0 ? '输入 %{customdata}<extra></extra>' : `第 ${l} 层 单元 %{customdata}<extra>${l === s.L ? '点击选择' : ''}</extra>`, showlegend: false }); }
+      const inSet = [...act[0]], span = Math.max(...inSet) - Math.min(...inSet) + 1; let r = 1, j = 1; b.Ls.forEach(c => { r += (c.k - 1) * c.d * j; j *= c.s; });
+      ro.set(`各层长度 ${b.len.join(' → ')} &nbsp;·&nbsp; 公式 $r_L=1+\\sum_l(k_l-1)d_l j_{l-1}=${r}$ &nbsp;·&nbsp; 实测：所选单元依赖输入中 ${inSet.length} 个单元，跨度 ${span}`);
+      return { data, layout: { xaxis: { title: { text: '输入位置' }, range: [-1, NIN], zeroline: false }, yaxis: { title: { text: '层' }, range: [-0.5, s.L + 0.5], dtick: 1, zeroline: false } } }; });
+    ch.el.on('plotly_click', ev => { const pt = ev.points.find(p => p.y === s.L && p.customdata != null); if (pt) { s.sel = pt.customdata; ch.update(); } });
+  })();
+
+  /* ---------- 图 5 用的小型 CNN 与 MLP ---------- */
+  function convF(x, C, H, W, Wt, b, Fn) { const out = new Float64Array(Fn * H * W); for (let f = 0; f < Fn; f++) for (let i = 0; i < H; i++) for (let j = 0; j < W; j++) { let s = b[f]; for (let c = 0; c < C; c++) for (let u = 0; u < 3; u++) { const a = i + u - 1; if (a < 0 || a >= H) continue; for (let v = 0; v < 3; v++) { const bb = j + v - 1; if (bb < 0 || bb >= W) continue; s += Wt[((f * C + c) * 3 + u) * 3 + v] * x[(c * H + a) * W + bb]; } } out[(f * H + i) * W + j] = s; } return out; }
+  function convB(dOut, x, C, H, W, Wt, Fn, gW, gb, needDx) { const dx = needDx ? new Float64Array(C * H * W) : null; for (let f = 0; f < Fn; f++) for (let i = 0; i < H; i++) for (let j = 0; j < W; j++) { const g = dOut[(f * H + i) * W + j]; if (!g) continue; gb[f] += g; for (let c = 0; c < C; c++) for (let u = 0; u < 3; u++) { const a = i + u - 1; if (a < 0 || a >= H) continue; for (let v = 0; v < 3; v++) { const bb = j + v - 1; if (bb < 0 || bb >= W) continue; const wi = ((f * C + c) * 3 + u) * 3 + v, xi = (c * H + a) * W + bb; gW[wi] += g * x[xi]; if (needDx) dx[xi] += g * Wt[wi]; } } } return dx; }
+  const F1 = 6, F2 = 12;
+  function cnnInit(R) { const n = a => new Float64Array(a); const W1 = n(F1 * 9).map(() => Math.sqrt(2 / 9) * R.normal()), W2 = n(F2 * F1 * 9).map(() => Math.sqrt(2 / (9 * F1)) * R.normal()), W3 = n(F2 * 10).map(() => Math.sqrt(1 / F2) * R.normal()); return [W1, n(F1), W2, n(F2), W3, n(10)]; }
+  function cnnFwd(P, x) { const z1 = convF(x, 1, 14, 14, P[0], P[1], F1), a1 = z1.map(v => (v > 0 ? v : 0)), p1 = new Float64Array(F1 * 49), arg = new Int32Array(F1 * 49);
+    for (let f = 0; f < F1; f++) for (let i = 0; i < 7; i++) for (let j = 0; j < 7; j++) { let best = -1, bi = 0; for (let u = 0; u < 2; u++) for (let v = 0; v < 2; v++) { const idx = (f * 14 + 2 * i + u) * 14 + 2 * j + v; if (a1[idx] > best) { best = a1[idx]; bi = idx; } } p1[(f * 7 + i) * 7 + j] = best; arg[(f * 7 + i) * 7 + j] = bi; }
+    const z2 = convF(p1, F1, 7, 7, P[2], P[3], F2), g = new Float64Array(F2); for (let f = 0; f < F2; f++) { let s = 0; for (let t = 0; t < 49; t++) { const v = z2[f * 49 + t]; if (v > 0) s += v; } g[f] = s / 49; }
+    const lo = new Float64Array(10); for (let c = 0; c < 10; c++) { let s = P[5][c]; for (let f = 0; f < F2; f++) s += g[f] * P[4][f * 10 + c]; lo[c] = s; } return { x, z1, p1, arg, z2, g, lo }; }
+  function cnnBwd(P, c, dlo, G) { for (let k = 0; k < 10; k++) { G[5][k] += dlo[k]; for (let f = 0; f < F2; f++) G[4][f * 10 + k] += c.g[f] * dlo[k]; }
+    const dz2 = new Float64Array(F2 * 49); for (let f = 0; f < F2; f++) { let dg = 0; for (let k = 0; k < 10; k++) dg += P[4][f * 10 + k] * dlo[k]; for (let t = 0; t < 49; t++) dz2[f * 49 + t] = c.z2[f * 49 + t] > 0 ? dg / 49 : 0; }
+    const dp1 = convB(dz2, c.p1, F1, 7, 7, P[2], F2, G[2], G[3], true), dz1 = new Float64Array(F1 * 196); for (let t = 0; t < F1 * 49; t++) { const i = c.arg[t]; if (c.z1[i] > 0) dz1[i] += dp1[t]; }
+    convB(dz1, c.x, 1, 14, 14, P[0], F1, G[0], G[1], false); }
+  function mlpInit(R) { const n = a => new Float64Array(a); return [n(196 * 32).map(() => Math.sqrt(2 / 196) * R.normal()), n(32), n(320).map(() => Math.sqrt(1 / 32) * R.normal()), n(10)]; }
+  function mlpFwd(P, x) { const h = new Float64Array(32); for (let j = 0; j < 32; j++) { let s = P[1][j]; for (let i = 0; i < 196; i++) if (x[i]) s += x[i] * P[0][i * 32 + j]; h[j] = s > 0 ? s : 0; } const lo = new Float64Array(10); for (let c = 0; c < 10; c++) { let s = P[3][c]; for (let j = 0; j < 32; j++) s += h[j] * P[2][j * 10 + c]; lo[c] = s; } return { x, h, lo }; }
+  function mlpBwd(P, c, dlo, G) { const dh = new Float64Array(32); for (let k = 0; k < 10; k++) { G[3][k] += dlo[k]; for (let j = 0; j < 32; j++) { G[2][j * 10 + k] += c.h[j] * dlo[k]; dh[j] += P[2][j * 10 + k] * dlo[k]; } } for (let j = 0; j < 32; j++) { if (c.h[j] <= 0) continue; G[1][j] += dh[j]; for (let i = 0; i < 196; i++) if (c.x[i]) G[0][i * 32 + j] += c.x[i] * dh[j]; } }
+  const softGrad = (lo, y, scale) => { const m = Math.max(...lo), e = lo.map(v => Math.exp(v - m)), z = e.reduce((a, b) => a + b, 0); return { d: e.map((v, k) => (v / z - (k === y ? 1 : 0)) * scale), loss: -Math.log(e[y] / z) }; };
+  function adam(P, G, st, lr) { st.t++; const c1 = 1 - 0.9 ** st.t, c2 = 1 - 0.999 ** st.t; P.forEach((p, q) => { const m = st.m[q], v = st.v[q], g = G[q]; for (let i = 0; i < p.length; i++) { m[i] = 0.9 * m[i] + 0.1 * g[i]; v[i] = 0.999 * v[i] + 0.001 * g[i] * g[i]; p[i] -= lr * (m[i] / c1) / (Math.sqrt(v[i] / c2) + 1e-8); } }); }
+  const adamNew = P => ({ t: 0, m: P.map(p => new Float64Array(p.length)), v: P.map(p => new Float64Array(p.length)) });
+
+  /* ====================== 图 5：CNN vs MLP ====================== */
+  (function () {
+    const s = { mode: 'shift' }, EP = 20;
+    const ro = SC.readout('ro-bias');
+    let seeder;
+    const gen = R => { s.R = R; s.shifts = DIG.map(() => [Math.floor(R.random() * 7), Math.floor(R.random() * 7)]); s.perm = M.range(0, 196); for (let i = 195; i > 0; i--) { const j = Math.floor(R.random() * (i + 1)); [s.perm[i], s.perm[j]] = [s.perm[j], s.perm[i]]; } s.seed = Math.floor(R.random() * 1e9); build(); };
+    const build = () => { s.X = DIG.map((d, t) => { const [dy, dx] = s.mode === 'center' ? [3, 3] : s.shifts[t], X = new Float64Array(196); for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) X[(i + dy) * 14 + j + dx] = d.img[i * 8 + j]; if (s.mode !== 'perm') return X; const Y = new Float64Array(196); for (let k = 0; k < 196; k++) Y[k] = X[s.perm[k]]; return Y; }); reset(); };
+    const reset = () => { const R = SC.rng(s.seed); s.cnn = cnnInit(R); s.mlp = mlpInit(R); s.oc = adamNew(s.cnn); s.om = adamNew(s.mlp); s.ep = 0; s.hist = [evalAcc()]; s.BR = SC.rng(s.seed + 7); };
+    const evalAcc = () => { let a = 0, b = 0; for (let t = 400; t < 600; t++) { const y = DIG[t].y, lc = cnnFwd(s.cnn, s.X[t]).lo, lm = mlpFwd(s.mlp, s.X[t]).lo; if (lc.indexOf(Math.max(...lc)) === y) a++; if (lm.indexOf(Math.max(...lm)) === y) b++; } return { ep: s.ep, cnn: a / 200, mlp: b / 200 }; };
+    const epoch = () => { const ord = M.range(0, 400); for (let i = 399; i > 0; i--) { const j = Math.floor(s.BR.random() * (i + 1)); [ord[i], ord[j]] = [ord[j], ord[i]]; }
+      for (let b0 = 0; b0 < 400; b0 += 32) { const idx = ord.slice(b0, b0 + 32), Gc = s.cnn.map(p => new Float64Array(p.length)), Gm = s.mlp.map(p => new Float64Array(p.length)); idx.forEach(t => { const y = DIG[t].y, cc = cnnFwd(s.cnn, s.X[t]); cnnBwd(s.cnn, cc, softGrad(cc.lo, y, 1 / idx.length).d, Gc); const cm = mlpFwd(s.mlp, s.X[t]); mlpBwd(s.mlp, cm, softGrad(cm.lo, y, 1 / idx.length).d, Gm); }); adam(s.cnn, Gc, s.oc, 0.01); adam(s.mlp, Gm, s.om, 0.01); }
+      s.ep++; s.hist.push(evalAcc()); };
+    SC.segmented('ctl-bias', { label: '数据', options: [{ value: 'center', label: '居中' }, { value: 'shift', label: '随机平移' }, { value: 'perm', label: '随机平移 + 打乱像素' }], value: s.mode, onChange: v => { s.mode = v; build(); up(); } });
+    SC.animator('ctl-bias', { interval: 30, step: () => { epoch(); up(); return s.ep < EP; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-bias', { seed: 135, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chI.update(); chA.update(); }
+    const chI = SC.chart('ch-bias-img', P => { const data = [], lay = { margin: { l: 10, r: 10, t: 20, b: 10 }, annotations: [] }; M.range(0, 8).forEach(t => { const id = t + 1, ax = id === 1 ? '' : id, r = Math.floor(t / 4), c = t % 4; data.push({ type: 'heatmap', z: to2d(s.X[t], 14, 14), xaxis: 'x' + ax, yaxis: 'y' + ax, colorscale: heat(P, false), zmin: 0, zmax: 1, showscale: false, hoverinfo: 'skip' }); lay['xaxis' + ax] = imgAxis({ domain: [c * 0.25 + 0.01, c * 0.25 + 0.24] }); lay['yaxis' + ax] = imgAxis({ domain: r ? [0, 0.44] : [0.52, 0.96], autorange: 'reversed' }); lay.annotations.push({ text: `标签 ${DIG[t].y}`, x: c * 0.25 + 0.125, y: r ? 0.475 : 1.0, xref: 'paper', yref: 'paper', showarrow: false, font: { size: 11, color: P.ink2 } }); }); return { data, layout: lay }; });
+    const chA = SC.chart('ch-bias-acc', P => { const h = s.hist[s.hist.length - 1]; ro.set(`epoch ${s.ep} / ${EP} &nbsp;·&nbsp; 测试准确率：CNN ${(100 * h.cnn).toFixed(1)}%（${s.cnn.reduce((a, p) => a + p.length, 0)} 个参数），MLP ${(100 * h.mlp).toFixed(1)}%（${s.mlp.reduce((a, p) => a + p.length, 0)} 个参数） &nbsp;·&nbsp; 随机猜测 10%`);
+      return { data: [{ x: s.hist.map(v => v.ep), y: s.hist.map(v => v.cnn), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: 'CNN', hovertemplate: 'epoch %{x}: %{y:.3f}<extra>CNN</extra>' }, { x: s.hist.map(v => v.ep), y: s.hist.map(v => v.mlp), mode: 'lines+markers', line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: 'MLP', hovertemplate: 'epoch %{x}: %{y:.3f}<extra>MLP</extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'epoch' }, range: [0, EP] }, yaxis: { title: { text: '测试准确率' }, range: [0, 1] } } }; });
+  })();
+
+  /* ====================== 图 6：残差连接 ====================== */
+  (function () {
+    const Wd = 64, n = 200, s = { L: 50, g: 1 };
+    const ro = SC.readout('ro-res');
+    let seeder;
+    const gen = R => { s.X = Float64Array.from({ length: n * Wd }, () => R.normal()); s.v = Float64Array.from({ length: Wd }, () => R.normal()); s.seed = Math.floor(R.random() * 1e9); comp(); };
+    const run = res => { const R = SC.rng(s.seed), Ws = M.range(0, s.L).map(() => Float64Array.from({ length: Wd * Wd }, () => s.g * Math.sqrt(1 / Wd) * R.normal())), Hs = [s.X], sc = 1 / Math.sqrt(s.L);
+      for (let l = 0; l < s.L; l++) { const H = Hs[l], O = new Float64Array(n * Wd), W = Ws[l]; for (let i = 0; i < n; i++) for (let j = 0; j < Wd; j++) { let t = 0; for (let k = 0; k < Wd; k++) { const h = H[i * Wd + k]; t += (res ? Math.tanh(h) : h) * W[k * Wd + j]; } O[i * Wd + j] = res ? H[i * Wd + j] + sc * t : Math.tanh(t); } Hs.push(O); }
+      let dH = new Float64Array(n * Wd); for (let i = 0; i < n; i++) for (let j = 0; j < Wd; j++) dH[i * Wd + j] = s.v[j] / n; const gn = new Array(s.L);
+      for (let l = s.L - 1; l >= 0; l--) { const H = Hs[l], Ho = Hs[l + 1], W = Ws[l], dT = new Float64Array(n * Wd); for (let t = 0; t < n * Wd; t++) dT[t] = res ? sc * dH[t] : dH[t] * (1 - Ho[t] * Ho[t]); gn[l] = Math.sqrt(dH.reduce((a, v) => a + v * v, 0));
+        const dN = new Float64Array(n * Wd); for (let i = 0; i < n; i++) for (let k = 0; k < Wd; k++) { let t = 0; for (let j = 0; j < Wd; j++) t += W[k * Wd + j] * dT[i * Wd + j]; const h = H[i * Wd + k]; dN[i * Wd + k] = res ? dH[i * Wd + k] + (1 - Math.tanh(h) ** 2) * t : t; } dH = dN; }
+      return gn; };
+    const comp = () => { s.plain = run(false); s.res = run(true); };
+    SC.slider('ctl-res', { label: '层数 $L$', min: 10, max: 80, step: 10, value: s.L, fmt: v => v.toFixed(0), onInput: v => { s.L = v; comp(); ch.update(); } });
+    SC.slider('ctl-res', { label: '初始化系数 $c$', min: 0.6, max: 1.6, step: 0.05, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; comp(); ch.update(); } });
+    seeder = SC.seedControl('ctl-res', { seed: 136, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-res', P => { const rat = a => a[0] / a[a.length - 1], ex = v => v.toExponential(1).replace(/e([+-]\d+)/, (m, e) => `\\times10^{${+e}}`); ro.set(`$L=${s.L}$，系数 $${F(s.g, 2)}$ &nbsp;·&nbsp; $\\|\\partial\\mathcal L/\\partial\\bm h_1\\|/\\|\\partial\\mathcal L/\\partial\\bm h_L\\|$：普通网络 $${ex(rat(s.plain))}$，残差网络 $${ex(rat(s.res))}$`);
+      const xs = M.range(1, s.L + 1), cl = a => a.map(v => Math.max(v, 1e-300));
+      return { data: [{ x: xs, y: cl(s.plain), mode: 'lines+markers', marker: { size: 5 }, line: { color: P.c[0], width: 2.5 }, name: '普通网络', hovertemplate: '第 %{x} 层<br>%{y:.3g}<extra>普通</extra>' }, { x: xs, y: cl(s.res), mode: 'lines+markers', marker: { size: 5 }, line: { color: P.c[1], width: 2.5 }, name: '残差网络', hovertemplate: '第 %{x} 层<br>%{y:.3g}<extra>残差</extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '层' } }, yaxis: { title: { text: '‖∂ℒ/∂h_l‖（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 7：一维卷积 ====================== */
+  (function () {
+    const T = 250, s = { kern: 'ma', k: 20 };
+    const ro = SC.readout('ro-1d');
+    const KN = { ma: '均线', mom: '动量', gauss: '高斯平滑', dgauss: '高斯导数', rand: '随机核' };
+    let seeder;
+    const gen = R => { let p = 100; s.p = M.range(0, T).map(() => (p *= Math.exp(0.0003 + 0.015 * R.normal()))); s.rk = M.range(0, 41).map(() => R.normal()); };
+    const kern = () => { const k = s.k, g = u => Math.exp(-0.5 * ((u - (k - 1) / 2) / (k / 6)) ** 2); let w;
+      if (s.kern === 'ma') w = new Array(k).fill(1 / k); else if (s.kern === 'mom') { w = new Array(k).fill(0); w[0] = 1; w[k - 1] = -1; }
+      else if (s.kern === 'gauss') { w = M.range(0, k).map(g); const z = w.reduce((a, b) => a + b, 0); w = w.map(v => v / z); }
+      else if (s.kern === 'dgauss') { w = M.range(0, k).map(u => -(u - (k - 1) / 2) * g(u)); const z = w.reduce((a, b, u) => a + b * u, 0); w = w.map(v => -v / z); }
+      else w = s.rk.slice(0, k).map(v => v / Math.sqrt(k)); return w; };
+    SC.segmented('ctl-1d', { label: '核', options: Object.entries(KN).map(([value, label]) => ({ value, label })), value: s.kern, onChange: v => { s.kern = v; up(); } });
+    SC.slider('ctl-1d', { label: '核长度 $k$', min: 3, max: 41, step: 1, value: s.k, fmt: v => v.toFixed(0), onInput: v => { s.k = v; up(); } });
+    seeder = SC.seedControl('ctl-1d', { seed: 137, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chK.update(); chS.update(); }
+    const chK = SC.chart('ch-1d-k', P => { const w = kern(); return { data: [{ type: 'bar', x: M.range(0, w.length), y: w, marker: { color: w.map(v => (v >= 0 ? P.c[0] : P.c[1])) }, hovertemplate: 'w_%{x} = %{y:.3f}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '滞后 u（0 = 当天）' } }, yaxis: { title: { text: '权重 w_u' } } } }; });
+    const chS = SC.chart('ch-1d-s', P => { const w = kern(), k = w.length, y = s.p.map((_, t) => (t < k - 1 ? null : w.reduce((a, wu, u) => a + wu * s.p[t - u], 0))), smooth = ['ma', 'gauss'].includes(s.kern), xs = M.range(0, T);
+      const lagNote = smooth ? `平滑核的平均滞后 $\\sum_u u\\,w_u=${F(w.reduce((a, b, u) => a + b * u, 0), 1)}$ 天` : `$\\sum_u w_u=${F(w.reduce((a, b) => a + b, 0), 2)}$（${Math.abs(w.reduce((a, b) => a + b, 0)) < 1e-9 ? '对价格水平不敏感，只看变化' : '含价格水平成分'}）`;
+      ro.set(`${KN[s.kern]}，$k=${k}$ &nbsp;·&nbsp; ${lagNote} &nbsp;·&nbsp; 输出在 $t\\lt${k - 1}$ 处无定义（因果卷积只用过去）`);
+      return { data: [{ x: xs, y: s.p, mode: 'lines', line: { color: P.ink2, width: 1.5 }, name: '价格', hoverinfo: 'skip' }, ...(smooth ? [{ x: xs, y, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '卷积输出', hoverinfo: 'skip' }] : []), { x: xs, y, xaxis: 'x2', yaxis: 'y2', mode: 'lines', line: { color: P.c[1], width: 2 }, name: '卷积输出 y_t', showlegend: !smooth, hovertemplate: 't=%{x}: %{y:.3f}<extra></extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { anchor: 'y', matches: 'x2', showticklabels: false }, yaxis: { domain: [0.55, 1], title: { text: '价格' } }, xaxis2: { anchor: 'y2', title: { text: '交易日 t' } }, yaxis2: { domain: [0, 0.45], title: { text: '输出 y_t' } } } }; });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b12', label: 'B12 神经网络', x: 9, y: 20, chapter: 'B12', tip: 'CNN = 局部连接 + 权重共享的 MLP' },
+    { id: 'a14', label: 'A14 时间序列 I', x: 9, y: 55, chapter: 'A14', tip: '移动平均 / 差分就是一维卷积' },
+    { id: 'b05', label: 'B05 核方法', x: 9, y: 88, chapter: 'B05', tip: '固定的特征映射 vs 学出来的卷积特征' },
+    { id: 'self', label: 'B13 CNN', x: 38, y: 50, self: true, tip: '卷积、池化、感受野、残差连接' },
+    { id: 'b14', label: 'B14 序列模型', x: 68, y: 12, chapter: 'B14', tip: 'TCN（因果膨胀卷积）是 RNN 的替代' },
+    { id: 'b15', label: 'B15 Transformer', x: 68, y: 38, chapter: 'B15', tip: '注意力 = 权重由内容决定的全局「卷积」；ViT' },
+    { id: 'b16', label: 'B16 生成模型', x: 68, y: 64, chapter: 'B16', tip: '扩散模型用 U-Net（转置卷积 + 跳跃连接）去噪' },
+    { id: 'b17', label: 'B17 可解释性', x: 68, y: 90, chapter: 'B17', tip: '对任何模型都能用的解释方法：SHAP、LIME 等' },
+  ], [
+    { from: 'b12', to: 'self' }, { from: 'a14', to: 'self' }, { from: 'b05', to: 'self' },
+    { from: 'self', to: 'b14' }, { from: 'self', to: 'b15' }, { from: 'self', to: 'b16' }, { from: 'self', to: 'b17' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b13', () => {
+    const rows = [], R = SC.rng(1301);
+    { const n = 7, k = 3, X = Float64Array.from({ length: n * n }, () => R.normal()), K = Float64Array.from({ length: 9 }, () => R.normal()), Y = corr2(X, n, n, K, k, 0).out, m = n - k + 1; let err = 0;
+      for (let r = 0; r < m * m; r++) { const i = Math.floor(r / m), j = r % m; let t = 0; for (let c = 0; c < n * n; c++) { const a = Math.floor(c / n) - i, b = (c % n) - j; const Tij = a >= 0 && a < k && b >= 0 && b < k ? K[a * k + b] : 0; t += Tij * X[c]; } err = Math.max(err, Math.abs(t - Y[r])); }
+      rows.push({ name: '卷积 = 稀疏（Toeplitz 结构）矩阵乘法（最大差）', analytic: 0, numeric: err, tol: 1e-12 }); }
+    [[8, 0, 1, 6], [8, 1, 1, 8], [8, 0, 2, 3], [8, 1, 2, 4]].forEach(([n, p, st, exp]) => rows.push({ name: `输出尺寸：$n=${n},k=3,p=${p},s=${st}$`, analytic: exp, numeric: corr2(new Float64Array(n * n), n, n, new Float64Array(9), 3, p, st).Ho, tol: 0 }));
+    { const rfE = Ls => { let dep = [0]; for (let l = Ls.length - 1; l >= 0; l--) { const c = Ls[l], nx = new Set(); dep.forEach(i => { for (let t = 0; t < c.k; t++) nx.add(i * c.s + t * c.d); }); dep = [...nx]; } return Math.max(...dep) - Math.min(...dep) + 1; }, rfF = Ls => { let r = 1, j = 1; Ls.forEach(c => { r += (c.k - 1) * c.d * j; j *= c.s; }); return r; };
+      const A = [{ k: 3, s: 1, d: 1 }, { k: 3, s: 1, d: 1 }, { k: 2, s: 2, d: 1 }, { k: 3, s: 1, d: 1 }, { k: 2, s: 2, d: 1 }, { k: 3, s: 1, d: 1 }], B = M.range(0, 8).map(l => ({ k: 2, s: 1, d: 2 ** l }));
+      rows.push({ name: '感受野：习题 2 的网络，公式 = 实测 = 20', analytic: 20, numeric: rfF(A) === rfE(A) ? rfE(A) : -1, tol: 0 });
+      rows.push({ name: '感受野：8 层指数膨胀因果卷积（$k=2$），公式 = 实测 = 256', analytic: 256, numeric: rfF(B) === rfE(B) ? rfE(B) : -1, tol: 0 }); }
+    { const Rr = SC.rng(1302), P = cnnInit(Rr), x = Float64Array.from({ length: 196 }, () => Math.max(0, Rr.normal())), y = 3, L = () => softGrad(cnnFwd(P, x).lo, y, 1).loss, G = P.map(p => new Float64Array(p.length)), c = cnnFwd(P, x); cnnBwd(P, c, softGrad(c.lo, y, 1).d, G);
+      [[0, '第 1 层卷积核'], [2, '第 2 层卷积核'], [4, '全连接层']].forEach(([q, nm]) => { let num = 0, den = 0; for (let i = 0; i < Math.min(P[q].length, 60); i++) { const o = P[q][i]; P[q][i] = o + 1e-6; const lp = L(); P[q][i] = o - 1e-6; const lm = L(); P[q][i] = o; const fd = (lp - lm) / 2e-6; num += (fd - G[q][i]) ** 2; den += (fd + G[q][i]) ** 2; } rows.push({ name: `页面 CNN 反向传播 vs 有限差分：${nm}（相对误差）`, analytic: 0, numeric: Math.sqrt(num / den), tol: 1e-5 }); }); }
+    { const n = 16, X = new Float64Array(n * n); for (let i = 4; i < 9; i++) for (let j = 3; j < 8; j++) X[i * n + j] = R.random(); const Xs = new Float64Array(n * n); for (let i = 0; i < n; i++) for (let j = 3; j < n; j++) Xs[i * n + j] = X[i * n + j - 3]; const a = corr2(X, n, n, KERN.hedge.k, 3, 1).out, b = corr2(Xs, n, n, KERN.hedge.k, 3, 1).out; let err = 0; for (let i = 0; i < n; i++) for (let j = 3; j < n; j++) err = Math.max(err, Math.abs(b[i * n + j] - a[i * n + j - 3])); rows.push({ name: '平移等变：$\\operatorname{Conv}(T X)=T\\operatorname{Conv}(X)$（最大差）', analytic: 0, numeric: err, tol: 1e-12 }); rows.push({ name: '全局最大池化平移不变（差）', analytic: 0, numeric: Math.abs(Math.max(...a) - Math.max(...b)), tol: 1e-12 }); }
+    { const p = M.range(0, 60).map(() => R.normal()), k = 10, w = new Array(k).fill(1 / k); let err = 0; for (let t = k - 1; t < 60; t++) { const y = w.reduce((a, wu, u) => a + wu * p[t - u], 0), ma = M.mean(p.slice(t - k + 1, t + 1)); err = Math.max(err, Math.abs(y - ma)); } rows.push({ name: 'Python [7]：10 日均线 = 与 $(1/10,\\dots,1/10)$ 的因果卷积', analytic: 0, numeric: err, tol: 1e-12 }); }
+    rows.push({ name: '习题 1：(a) 参数量 $16(3\\cdot25+1)$', analytic: 1216, numeric: 16 * (3 * 25 + 1), tol: 0 });
+    rows.push({ name: '习题 5：8 层膨胀卷积的参数量 $8\\cdot32(32\\cdot2+1)$', analytic: 16640, numeric: 8 * 32 * (64 + 1), tol: 0 });
+    rows.push({ name: '习题 6：$1\\times1$ 卷积 256→64 的参数量', analytic: 16448, numeric: 64 * 257, tol: 0 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

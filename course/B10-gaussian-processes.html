@@ -1,0 +1,998 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B10 高斯过程与贝叶斯优化 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B10">
+<main>
+
+<h1>B10 高斯过程与贝叶斯优化</h1>
+<p class="subtitle">很多时候，我们只看得到几个点，却要猜出整条曲线，还要说清楚每个地方猜得有多准。高斯过程（Gaussian process，GP）就是做这件事的。它不规定曲线是直线还是抛物线，只假设一条：任意挑几个位置，那里的函数值合起来服从多元正态分布，而且位置靠得近，函数值也相近。看到数据之后，用正态分布的条件公式一算，就得到一条预测曲线和一条误差带。误差带在数据附近窄，离数据越远越宽，等于模型自己说出「这里我不知道」。后半章用这条误差带做一件实际的事：有些函数每算一次都很贵，例如「某组超参数训练出来的模型有多好」。贝叶斯优化靠误差带决定下一次试哪里，用很少的次数找到好的答案。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>主题</th><th>核心问题</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>GP 先验与核</td><td>还没看数据时，怎么给「函数」定一个概率分布？核函数怎样决定曲线有多光滑、起伏多快、有没有周期？</td><td>3.1</td></tr>
+<tr><td>GP 回归</td><td>看到数据之后，预测曲线和误差带怎么算？它和核岭回归是什么关系？</td><td>3.2</td></tr>
+<tr><td>超参数</td><td>曲线该多平滑、噪声该算多大？用对数边际似然来选；为什么它不会一味偏爱复杂的模型</td><td>3.3</td></tr>
+<tr><td>核的组合</td><td>数据既有趋势又有季节性，怎样把几个核加起来、乘起来</td><td>3.4</td></tr>
+<tr><td>贝叶斯优化</td><td>每试一次都很贵，下一次该试哪里？三种打分办法（EI、UCB、PI），以及怎样在「探索」和「利用」之间取舍</td><td>3.5</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">多元正态的条件分布（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>两个量一起波动时，知道其中一个，就能把另一个猜得更准。设 $a$、$b$ 都是均值 0、方差 1 的正态变量，相关系数 0.8。没看到 $a$ 时，对 $b$ 的判断是「0 上下，标准差 1」。看到 $a=1$ 之后，判断变成「0.8 上下，标准差 0.6」：均值是 $0.8\times1$，方差是 $1-0.8^2=0.36$。</p>
+  <p>推广到向量。设 $\bm a$ 的协方差矩阵是 $A$，$\bm b$ 的是 $B$，两者之间的协方差是 $C$，均值都是 0，那么</p>
+  $$\bm b\mid\bm a\sim\N\big(C\T A^{-1}\bm a,\ B-C\T A^{-1}C\big)$$
+  <p>均值：把看到的 $\bm a$ 按相关程度折算过来。方差：$\bm b$ 原来的方差，减去被 $\bm a$ 解释掉的部分。GP 回归用的就是这一条公式。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">先验、后验与边际似然（<a href="A13-bayesian.html">A13</a>）</div>
+  <p>一枚硬币，正面概率可能是 0.5，也可能是 0.8，抛之前觉得各占一半，这是<strong>先验</strong>。抛 3 次，全是正面。在两种假设下，这个结果出现的概率分别是 $0.5^3=0.125$ 和 $0.8^3=0.512$，这是<strong>似然</strong>。</p>
+  <p>把似然按先验平均：$0.5\times0.125+0.5\times0.512=0.3185$，这是<strong>边际似然</strong>，也就是还没确定是哪枚硬币时，这批数据出现的概率。「正面概率是 0.8」的<strong>后验</strong>概率是 $0.5\times0.512/0.3185\approx0.80$。</p>
+  <p>本章把「哪枚硬币」换成「哪一条曲线」：先验是看数据之前，对曲线长什么样的判断；后验是看完数据之后的判断。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">核函数与 Gram 矩阵（<a href="B05-svm-kernels.html">B05</a>）</div>
+  <p>核函数 $k(\bm x,\bm x')$ 给两个点的相似程度打分。最常用的是 RBF 核 $e^{-\gamma\|\bm x-\bm x'\|^2}$：两点重合时是 1，越远越接近 0。本章把 $\gamma$ 写成 $1/(2\ell^2)$，$\ell$ 叫长度尺度。把 $n$ 个点两两打分，排成一张 $n\times n$ 的表，就是 Gram 矩阵 $K$。例如两个点 0 和 1，取 $\gamma=0.5$，也就是 $\ell=1$：</p>
+  $$K=\begin{pmatrix}1 & 0.61\\ 0.61 & 1\end{pmatrix}$$
+  <p>不是随便一个函数都能当核。要求是：不管挑哪些点，$K$ 都<strong>半正定</strong>，也就是对任何向量 $\bm v$ 都有 $\bm v\T K\bm v\ge0$。这叫 Mercer 条件。协方差矩阵也必须这样，因为 $\bm v\T K\bm v$ 是一个加权和的方差，方差不会是负数。所以核函数可以拿来当协方差用。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">岭回归与核岭回归（<a href="B03-regularization.html">B03</a>、<a href="B05-svm-kernels.html">B05</a>）</div>
+  <p>岭回归在误差平方和后面加一项 $\lambda\|\bm\beta\|^2$，把系数往 0 拉，防止过拟合。只有一个数据点 $x=1$、$y=1$ 时，不加惩罚的斜率是 1；取 $\lambda=0.25$，斜率变成 $1/(1+0.25)=0.8$。</p>
+  <p>核岭回归用同样的办法拟合曲线。预测是 $\hat f(\bm x)=\sum_i\alpha_ik(\bm x_i,\bm x)$：每个训练点在自己的位置放一个小山包，高度 $\alpha_i$ 由 $\bm\alpha=(K+\lambda I)^{-1}\bm y$ 算出，再把所有山包加起来。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Cholesky 分解（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>把一个正定矩阵写成「下三角矩阵 $L$ × 它的转置」，相当于给矩阵开平方。例如</p>
+  $$\begin{pmatrix}4 & 2\\ 2 & 5\end{pmatrix}=\begin{pmatrix}2 & 0\\ 1 & 2\end{pmatrix}\begin{pmatrix}2 & 1\\ 0 & 2\end{pmatrix}$$
+  <p>好处是解方程不用求逆。要解 $LL\T\bm a=\bm b$、$\bm b=(2,5)\T$，先解 $L\bm v=\bm b$：第一行 $2v_1=2$ 给出 $v_1=1$，代入第二行 $v_1+2v_2=5$ 给出 $v_2=2$。再解 $L\T\bm a=\bm v$，从最后一行往回代，得 $a_2=1$、$a_1=0$。三角矩阵的方程一行只多一个未知数，逐行代入就行，又快又稳定。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>高斯过程</td><td>Gaussian process, GP</td><td>给「未知函数」定的一个概率分布：任意几个位置上的函数值合起来是多元正态，靠得近的位置函数值也相近</td></tr>
+<tr><td>核函数（协方差函数）</td><td>kernel / covariance function</td><td>输入两个位置，输出这两处函数值的协方差。它决定曲线的样子</td></tr>
+<tr><td>长度尺度 $\ell$</td><td>length scale</td><td>两个位置隔多远，函数值就不怎么相关了</td></tr>
+<tr><td>信号方差 $\sigma_f^2$ / 噪声方差 $\sigma_n^2$</td><td>signal / noise variance</td><td>前者说曲线本身上下起伏多大，后者说每次观测掺进多大的随机误差</td></tr>
+<tr><td>RBF 核</td><td>radial basis function / squared exponential</td><td>也叫平方指数核。样本曲线非常光滑</td></tr>
+<tr><td>Matérn 核</td><td>Matérn kernel</td><td>一族核，用参数 $\nu$ 调曲线的光滑程度：$\nu$ 小就毛糙，$\nu$ 大就光滑</td></tr>
+<tr><td>置信带 / 预测区间</td><td>band / predictive interval</td><td>置信带也叫误差带，说的是「曲线本身大概在哪里」，预测区间说「下一个观测大概落在哪里」。后者多了一份观测噪声，所以更宽</td></tr>
+<tr><td>对数边际似然</td><td>log marginal likelihood, LML</td><td>把所有可能的曲线平均掉之后，这批数据出现的可能性，再取对数。用它给超参数打分，越大越好</td></tr>
+<tr><td>奥卡姆剃刀</td><td>Occam's razor</td><td>两个解释都说得通时，选简单的那个</td></tr>
+<tr><td>外推</td><td>extrapolation</td><td>在数据范围以外做预测</td></tr>
+<tr><td>RMSE</td><td>root mean squared error</td><td>预测误差平方的平均再开根号，大致是「平均错多少」</td></tr>
+<tr><td>贝叶斯优化</td><td>Bayesian optimization, BO</td><td>每次评估都很贵时的找最优点办法：用 GP 猜出整条曲线，再挑最值得试的下一个点</td></tr>
+<tr><td>采集函数</td><td>acquisition function</td><td>给每个候选点打分：下一次试这里值不值</td></tr>
+<tr><td>探索 / 利用</td><td>exploration / exploitation</td><td>探索是去不了解的地方试，利用是在已知好的地方附近继续试</td></tr>
+<tr><td>PI</td><td>probability of improvement</td><td>改进概率：这个点比目前最好的结果更好的概率有多大</td></tr>
+<tr><td>EI</td><td>expected improvement</td><td>期望改进：试这个点，平均能比目前最好的结果好多少</td></tr>
+<tr><td>LCB / UCB</td><td>lower / upper confidence bound</td><td>置信下界 / 上界：预测值减去（或加上）几个标准差，相当于「乐观地看，这里能有多好」。求最小用 LCB，求最大用 UCB</td></tr>
+<tr><td>遗憾</td><td>regret</td><td>本章指「目前找到的最好值」和「真正的最小值」差多少</td></tr>
+<tr><td>ARD</td><td>automatic relevance determination</td><td>自动相关性确定：每个输入变量各有一个长度尺度，由数据决定哪个变量重要</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A16 多元正态的条件分布；A13 的贝叶斯推断（先验、后验、边际似然）</li>
+      <li>B03 的岭回归；B05 的核函数与 Gram 矩阵</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>写出 GP 后验的均值与方差公式，并用 Cholesky 分解实现</li>
+      <li>解释对数边际似然中「数据拟合」与「复杂度惩罚」两项</li>
+      <li>为有趋势和季节性的数据设计组合核</li>
+      <li>实现基于期望改进的贝叶斯优化，并理解它何时优于随机搜索</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：只在有数据的地方有把握</h2>
+<p>期权交易员每天要给几十个到期日、几十个行权价报价，但真正有成交的合约只有少数。没有成交的地方，隐含波动率（由期权市价反推出来的波动率）该填多少？填出来的数又有多可靠？用多项式或样条，可以连出一条曲线，但它不告诉你哪里可信。GP 在给出曲线的同时，还给出一条误差带。在有成交的行权价附近，这条带子很窄。到了离现价很远、没人报价的行权价，带子逐渐变宽，一直宽到「等于没看过数据」的程度。</p>
+<p>GP 是怎么知道哪里不可信的？想象在看数据之前，纸上画着无数条可能的曲线，有的高有的低，但每一条都是连续起伏的。现在来了一个观测点，那些离这个点太远的曲线就基本被排除了。剩下的曲线在观测点附近挤成一束，走远之后又各自散开。这束曲线的中心就是预测，这束曲线的粗细就是不确定性。观测越多，被「捏住」的地方越多。</p>
+<p>这种「知道自己哪里不知道」的能力，还能用来省实验次数。训练一次深度模型、回测一次策略，可能要几个小时，你只试得起几十组参数。网格搜索把次数平均撒开，大半浪费在没希望的区域。随机搜索好一些，但前面试出来的结果，它完全不用。贝叶斯优化用 GP 拟合「参数 → 表现」这条曲线，再决定下一次试哪里。有两种地方值得试：一种是预测表现很好的地方，这叫<strong>利用</strong>；另一种是还不确定、但可能藏着惊喜的地方，这叫<strong>探索</strong>。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 GP 先验与核函数</h3>
+<p>我们想给「一条未知的曲线」定一个概率分布。麻烦在于，一条曲线上有无穷多个点，没法给每个点都写出分布。GP 的办法是只管有限个点：不管你挑哪几个位置，只要能说出那几处的函数值合起来服从什么分布，就够用了。这个分布选多元正态，因为它只需要均值和协方差，而且条件分布有现成公式。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">高斯过程</div>
+  <p style="margin:0">随机函数 $f$ 称为均值函数 $m(\bm x)$、协方差函数（核）$k(\bm x,\bm x')$ 的高斯过程，记作 $f\sim\mathcal{GP}(m,k)$，如果对任意有限个点 $\bm x_1,\dots,\bm x_n$，$(f(\bm x_1),\dots,f(\bm x_n))\sim\N(\bm m,K)$，其中 $K_{ij}=k(\bm x_i,\bm x_j)$。核必须使所有 $K$ 半正定（B05 的 Mercer 条件）。通常取 $m\equiv0$（或先减去样本均值）。</p>
+</div>
+<p>框里有两个函数要我们来定。均值函数 $m(\bm x)$ 说看数据之前，曲线大致在什么高度；$\bm m$ 就是它在那 $n$ 个位置上的值排成的向量。核 $k(\bm x,\bm x')$ 说两个位置的函数值有多大的协方差，曲线的性格全由它决定。$K$ 要当协方差矩阵用，所以必须半正定，否则会算出负的方差。</p>
+<p>为什么一个协方差公式就能让曲线连续起伏，而不是满图乱跳？看三个位置：0、0.1 和 3。用 RBF 核 $k=e^{-r^2/2}$，$r$ 是两点的距离。$f(0)$ 与 $f(0.1)$ 的相关系数是 0.995，两处的函数值几乎一样高。$f(0)$ 与 $f(3)$ 的相关系数只有 0.011，知道一个，对另一个几乎没有帮助。近处绑在一起，远处各走各的，画出来就是一条连续起伏的曲线。</p>
+<p>常用的核大多是<strong>平稳核</strong>：只看两点相差多少，也就是 $\bm x-\bm x'$，不看它们具体在哪里。下表里的平稳核更简单，只看距离 $r=\|\bm x-\bm x'\|$。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>核</th><th>$k(r)$</th><th>样本函数长什么样</th></tr></thead>
+<tbody>
+<tr><td>平方指数（RBF）</td><td>$\sigma_f^2\exp\!\big(-\frac{r^2}{2\ell^2}\big)$</td><td>无穷次可微，非常光滑</td></tr>
+<tr><td>Matérn $\nu=\tfrac12$（指数核）</td><td>$\sigma_f^2\exp(-r/\ell)$</td><td>连续但处处不可微，像锯齿。它就是 Ornstein–Uhlenbeck 过程：带弹簧的随机游走，离均值越远，往回拉得越狠（D03）。也可以看成 A14 的 AR(1) 的连续时间版</td></tr>
+<tr><td>Matérn $\nu=\tfrac32$</td><td>$\sigma_f^2(1+\sqrt3r/\ell)e^{-\sqrt3r/\ell}$</td><td>一次可微：有切线，但转弯处有些生硬</td></tr>
+<tr><td>Matérn $\nu=\tfrac52$</td><td>$\sigma_f^2(1+\sqrt5r/\ell+\tfrac{5r^2}{3\ell^2})e^{-\sqrt5r/\ell}$</td><td>两次可微；超参数优化的常用默认</td></tr>
+<tr><td>周期核</td><td>$\sigma_f^2\exp\!\big(-\frac{2\sin^2(\pi r/p)}{\ell^2}\big)$</td><td>周期为 $p$ 的函数：相隔整数个周期的两点，相关系数是 1</td></tr>
+<tr><td>线性核</td><td>$\sigma_f^2\,xx'$</td><td>过原点的直线（贝叶斯线性回归）。它不是平稳核：取值看位置本身，不只看两点相差多少</td></tr>
+</tbody></table></div>
+<p>「可微」在这里就是光滑程度：能求导的次数越多，曲线越光滑。Matérn 这一族用 $\nu$ 调光滑程度，公式看起来复杂，决定光滑程度的只有一件事：距离很近时，相关系数掉得多快。取 $\ell=1$、两点相距 0.1：Matérn 1/2 的相关系数已经掉到 0.905，RBF 还有 0.995。近处掉得快，相邻两点就可以有明显的高低差，曲线自然毛糙。</p>
+<p>公式里的两个超参数，各管一个方向：</p>
+<ul>
+  <li><strong>长度尺度</strong> $\ell$ 管横向，决定函数「多远之后就不相关了」。以 RBF 为例，距离为 $1\ell$、$2\ell$、$3\ell$ 时，相关系数约是 0.61、0.14、0.01。$\ell$ 小，函数摆动快；$\ell$ 大，函数在我们看的范围里近似直线。</li>
+  <li><strong>信号方差</strong> $\sigma_f^2$ 管纵向，决定函数值偏离均值的幅度。没看数据时，每一处的函数值约有 95% 的可能落在 $\pm2\sigma_f$ 以内。</li>
+</ul>
+
+<div class="viz" id="viz-prior">
+  <p class="viz-title"><span class="viz-no">图 1</span>GP 先验：不同核下的随机函数</p>
+  <p class="viz-desc">这张图让你看到：还没有任何数据时，选了某个核，就等于认为曲线大概长这样。左图是从 GP 先验中抽取的 5 条样本函数，灰带为 $\pm2\sigma_f$。右图是核函数 $k(r)/\sigma_f^2$，也就是两点的相关系数，随距离 $r$ 的衰减。画法是在 150 个格点上抽一次 150 维的多元正态，再把点连成线。</p>
+  <div class="controls" id="ctl-prior"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-prior-f"></div>
+    <div class="sc-chart" id="ch-prior-k"></div>
+  </div>
+  <div id="ro-prior"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选 RBF，把「长度尺度」从 0.3 拖到 5，看左图的起伏快慢，以及下方读数里「穿过 0 的平均次数」。</li>
+      <li>把「长度尺度」放回 1，依次切换 Matérn 1/2、3/2、5/2 与 RBF，比较样本的粗糙程度，同时看右图曲线在 $r=0$ 附近的形状。</li>
+      <li>选「周期」，改变周期 $p$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\ell$ 越小，起伏越密。$\ell=0.3$ 时，一条样本在 $[0,10]$ 上大约穿过 0 十次，平均每隔 $3\ell$ 左右穿过一次；$\ell=5$ 时平均不到一次。曲线掉头比穿过 0 更频繁，因为掉头时不一定越过 0：大约每 $\ell$ 到 $2\ell$ 就改变一次方向。所以 $\ell$ 可以直接当成「起伏的宽度」来读。$\sigma_f$ 只改变纵向幅度。</li>
+      <li>Matérn 1/2 的样本像随机游走一样锯齿状，$\nu$ 增大后逐渐变光滑，RBF 是 $\nu\to\infty$ 的极限。原因在右图：Matérn 1/2 的曲线一离开 $r=0$ 就直线下跌，RBF 在 $r=0$ 附近则是平的。核在 $r=0$ 附近越「平」，挨着的两点越难有高低差，函数就越光滑。</li>
+      <li>周期核的样本精确地以 $p$ 为周期重复。右图的相关系数每隔一个 $p$ 就回到 1。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 GP 回归：后验均值与方差</h3>
+<p>现在有了先验，也有了数据。数据带噪声：我们看到的不是 $f$ 本身，而是 $y_i=f(\bm x_i)+\varepsilon_i$，其中噪声 $\varepsilon_i\sim\N(0,\sigma_n^2)$，彼此独立。要问的是：在没有观测的位置，函数值是多少，有多确定？</p>
+<p>先看只有一个观测 $(x_1,y_1)$ 的情况。记 $k_*$ 为 $x_1$ 与待预测位置 $x_*$ 之间的协方差。看到的 $y_1$ 的方差是信号加噪声，$\sigma_f^2+\sigma_n^2$。套用前置回顾里的条件公式：</p>
+$$\text{均值}=\frac{k_*}{\sigma_f^2+\sigma_n^2}\,y_1,\qquad \text{方差}=\sigma_f^2-\frac{k_*^2}{\sigma_f^2+\sigma_n^2}$$
+<p>$x_*$ 离观测点越近，$k_*$ 越大，预测就越听 $y_1$ 的，方差也减得越多。噪声 $\sigma_n^2$ 越大，这个观测越不可信，预测就越往先验均值 0 靠。离得很远时 $k_*\approx0$，这个观测等于没看到。</p>
+<p>观测有很多个时，道理一样，只是要把数字换成矩阵。做法分两步：先把训练输出 $\bm y$ 和测试点的函数值 $\bm f_*$ 写成一个大的联合正态，再套 A16 的条件分布公式。用 $X$ 表示训练点，$X_*$ 表示测试点。和前置回顾里的符号这样对应：</p>
+<ul>
+  <li>已经看到的 $\bm a$ 是 $\bm y$，它的协方差 $A$ 是 $K+\sigma_n^2I$。$K$ 是训练点两两之间的协方差。</li>
+  <li>要猜的 $\bm b$ 是 $\bm f_*$，它的协方差 $B$ 是 $K_{**}$，也就是测试点两两之间的协方差。</li>
+  <li>两者之间的 $C$ 是 $K_*$，也就是训练点与测试点之间的协方差。</li>
+</ul>
+<div class="derive">
+$$
+\begin{aligned}
+\begin{pmatrix}\bm y\\ \bm f_*\end{pmatrix} &\sim \N\!\left(\bm0,\begin{pmatrix}K+\sigma_n^2I & K_*\\ K_*\T & K_{**}\end{pmatrix}\right) && K=k(X,X),\ K_*=k(X,X_*),\ K_{**}=k(X_*,X_*) \\
+\bm f_*\mid\bm y &\sim \N(\bar{\bm f}_*,\ \operatorname{cov}(\bm f_*)) && \text{联合正态里固定一部分，剩下的仍是正态（习题 2）} \\
+\bar{\bm f}_* &= K_*\T(K+\sigma_n^2I)^{-1}\bm y=K_*\T\bm\alpha && \text{记 }\bm\alpha=(K+\sigma_n^2I)^{-1}\bm y\text{，均值是 }n\text{ 个核函数的加权和} \\
+\operatorname{cov}(\bm f_*) &= K_{**}-K_*\T(K+\sigma_n^2I)^{-1}K_* && \text{先验方差减去数据带来的信息；与 }\bm y\text{ 无关}
+\end{aligned}
+$$
+</div>
+<p>第一行左上角多出的 $\sigma_n^2I$ 来自观测噪声：每个 $y_i$ 自己的方差多了一份 $\sigma_n^2$，而不同观测的噪声互不相关，所以只加在对角线上。最后两行就是整个 GP 回归：一个给出预测，一个给出误差带。</p>
+
+<div class="box example">
+  <div class="box-title">两个观测点的 GP，手算一遍</div>
+  <p class="step"><b>题目</b>RBF 核，$\sigma_f^2=1$，$\ell=1$，$\sigma_n^2=0.25$。在 $x=0$ 看到 $y=2$，在 $x=2$ 看到 $y=1$。预测 $x_*=1$（正中间）和 $x_*=5$（远处）的函数值。</p>
+  <p class="step"><b>第 1 步</b>训练点之间的协方差。两点相距 2，$k=e^{-2^2/2}=0.135$。对角线是 $1+0.25=1.25$：</p>
+  $$K+\sigma_n^2I=\begin{pmatrix}1.25 & 0.135\\ 0.135 & 1.25\end{pmatrix}$$
+  <p class="step"><b>第 2 步</b>解方程 $(K+\sigma_n^2I)\bm\alpha=\bm y$。行列式是 $1.25^2-0.135^2=1.544$，所以 $\alpha_1=(1.25\times2-0.135\times1)/1.544=1.53$，$\alpha_2=(1.25\times1-0.135\times2)/1.544=0.63$。</p>
+  <p class="step"><b>第 3 步</b>预测 $x_*=1$。它到两个训练点的距离都是 1，协方差都是 $e^{-1/2}=0.607$。均值是 $0.607\times(1.53+0.63)=1.31$。两个观测的平均是 1.5，预测比它低一些，因为先验认为函数在 0 附近，又知道观测有噪声，所以往 0 拉了一点。</p>
+  <p class="step"><b>第 4 步</b>$x_*=1$ 的方差。要减掉的是 $K_*\T(K+\sigma_n^2I)^{-1}K_*$。先解方程 $(K+\sigma_n^2I)\bm\beta=K_*$，两个训练点的位置对称，所以两个分量相同，都是 $0.6065/(1.25+0.1353)=0.4378$。再和 $K_*$ 对应相乘、相加：$2\times0.6065\times0.4378=0.531$，这是两个观测合起来解释掉的部分。剩下的方差是 $1-0.531=0.469$，标准差 0.68。没看数据时标准差是 1，现在小了约三成。</p>
+  <p class="step"><b>第 5 步</b>预测 $x_*=5$。它到两个训练点的距离是 5 和 3，协方差约是 0.000004 和 0.011，几乎为 0。均值约 0.007，方差约 0.9999：和没看过数据时一样。</p>
+</div>
+
+<p>点一多，就不能这样手算，也不该直接求逆矩阵：慢，而且数值不稳定。实际的做法是 Cholesky 分解。式子里的反斜杠 $L\backslash\bm b$ 表示「解方程 $L\bm u=\bm b$ 得到的 $\bm u$」，因为 $L$ 是三角矩阵，逐行代入就能解出来。</p>
+<ol>
+  <li>分解 $K+\sigma_n^2I=LL\T$。这一步最贵，计算量是 $O(n^3)$：点数翻倍，时间约变成 8 倍。</li>
+  <li>算均值要用的权重 $\bm\alpha=L\T\backslash(L\backslash\bm y)$：解两次三角方程，等于用逆矩阵乘 $\bm y$。</li>
+  <li>算 $\bm v=L\backslash K_*$，方差为 $k_{**}-\bm v\T\bm v$。这里 $k_{**}$ 是测试点自己的先验方差。能这样写，是因为 $K_*\T(LL\T)^{-1}K_*=(L^{-1}K_*)\T(L^{-1}K_*)=\bm v\T\bm v$。</li>
+</ol>
+<p>用上面的例子核对第 3 条：$x_*=1$ 时解出 $\bm v=(0.542,0.487)\T$，$\bm v\T\bm v=0.531$，正是第 4 步减掉的那个数。</p>
+<p>从均值和方差的公式，可以直接读出四件事：</p>
+<ul>
+  <li><strong>均值就是核岭回归。</strong>后验均值 $\bar f(\bm x)=\sum_i\alpha_ik(\bm x_i,\bm x)$ 与 B03 / B05 的<strong>核岭回归</strong>（正则化参数 $\sigma_n^2$）完全相同。Python [5] 用两种程序各算一遍，最大只差 $3.5\times10^{-14}$，是计算机的舍入误差。GP 多给出的是方差。</li>
+  <li><strong>超参数固定时，方差只看位置，不看 $\bm y$ 的值。</strong>不确定性来自「哪里有数据」，而不是「数据是否意外」。只要 $\ell$、$\sigma_f$、$\sigma_n$ 不变，就算某个观测高得离谱，误差带也不会因此变宽。$\bm y$ 只能间接起作用：3.3 节会用 $\bm y$ 来选超参数，超参数变了，带子才跟着变。这也带来一个局限：上面的模型假设噪声处处一样大，如果噪声本身在有的地方大、有的地方小（异方差），就需要别的模型。</li>
+  <li><strong>远离所有数据时，后验回到先验。</strong>这时 $K_*\to0$，均值 $\to0$、方差 $\to\sigma_f^2$。Python [1] 在数据左边的 $x=-1$ 处，后验标准差是 0.945，已经接近先验的 1；在数据中部只有 0.087。</li>
+  <li><strong>预测曲线和预测下一个观测，是两回事。</strong>前面的方差说的是 $f$。预测新观测 $y_*$ 时，方差要加上 $\sigma_n^2$，因为新观测自己也带噪声。</li>
+</ul>
+
+<div class="viz" id="viz-gp">
+  <p class="viz-title"><span class="viz-no">图 2</span>点击添加观测点，看 GP 后验的变化</p>
+  <p class="viz-desc">这张图让你亲手加数据，看预测和误差带怎么跟着变。<strong>在图中点击</strong>添加一个观测点；再点一次已有的点，可以删除它。粗线为后验均值。深色带是 $f$ 的 95% 区间，画的是均值 $\pm1.96\,\mathrm{sd}$，sd 是后验标准差。浅色带是新观测 $y$ 的 95% 预测区间，加上了噪声，所以更宽。细线为 3 条后验样本函数：看过数据之后，仍然说得通的曲线。</p>
+  <div class="controls" id="ctl-gp"></div>
+  <div class="sc-chart" id="ch-gp" style="height:440px"></div>
+  <div id="ro-gp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在右侧空白区域（$x$ 大于 8）点几下，看带子在点附近怎样收窄。</li>
+      <li>在同一个 $x$ 附近点两个 $y$ 值差很大的点，再把「噪声 $\sigma_n$」从 0.01 慢慢调大。</li>
+      <li>点「重新采样」回到 4 个点，再点「最大化边际似然」，看三个超参数被调到哪里。这个按钮的原理在 3.3 节。</li>
+      <li>上一步的按钮改动了三个滑块。先把「$\sigma_f$」调回 1、「噪声 $\sigma_n$」调回 0.15，再把「长度尺度」调得很小（0.2）和很大（5）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认设置下，在单独的观测点上，$f$ 的后验标准差从 1 降到 0.15 左右，和噪声 $\sigma_n$ 差不多。只看一次带噪声的观测，对 $f$ 的把握大约就是噪声那么准。附近的点多了，几次观测互相印证，标准差还会更小。离所有点超过 2–3 个长度尺度后，均值回到 0，带子宽度回到 $\pm1.96\sigma_f$，也就是先验。</li>
+      <li>$\sigma_n$ 很小时，等于告诉模型「观测几乎没有误差」，均值曲线只好穿过每个点，在两个矛盾的点之间剧烈摆动。$\sigma_n$ 增大后，模型承认两个点都可能有误差，曲线就从两点中间穿过。</li>
+      <li>$\ell$ 太小：每个点只管得着自己附近，均值在点之间迅速回到 0，像一排尖刺。$\ell$ 太大：曲线过于僵硬，穿不过数据。边际似然会在两者之间折中。</li>
+      <li>只有 4 个点时，「最大化边际似然」常把 $\sigma_n$ 推到滑块的最小值 0.01。点太少，模型分不清什么是噪声，干脆认为没有噪声，曲线就穿过每一个点。这时的误差带不能太当真。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 超参数：对数边际似然</h3>
+<p>图 2 里，$\ell$、$\sigma_f$、$\sigma_n$ 一变，预测就完全不同。该用哪一组？可以做交叉验证，但 GP 有更直接的办法：看哪一组超参数最容易产生手上这批数据。这个「容易程度」就是<strong>边际似然</strong>，也称证据（evidence）。「边际」的意思是，不去问具体是哪条曲线 $f$，而是把所有可能的曲线按先验平均掉，也就是对 $f$ 积分。剩下的问题只有一个：在这组超参数下，$\bm y$ 出现的概率密度是多少？</p>
+<p>这个积分不用真的去算。$\bm y$ 是曲线值加噪声，两者都是正态，所以 $\bm y$ 本身就是均值 0、协方差 $K_y=K+\sigma_n^2I$ 的多元正态。把 $\bm y$ 代进多元正态的密度公式，再取对数，就得到下面的第一行。把全部超参数记作 $\theta=(\ell,\sigma_f,\sigma_n)$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\log p(\bm y\mid X,\theta) &= \underbrace{-\tfrac12\bm y\T K_y^{-1}\bm y}_{\text{数据拟合}}\ \underbrace{-\tfrac12\log|K_y|}_{\text{复杂度惩罚}}\ -\tfrac n2\log2\pi && K_y=K+\sigma_n^2I;\ \bm y\sim\N(\bm0,K_y) \\
+\log|K_y| &= 2\textstyle\sum_i\log L_{ii} && |LL\T|=|L|^2\text{，三角矩阵的行列式是对角线之积} \\
+\frac{\partial}{\partial\theta_j}\log p &= \tfrac12\operatorname{tr}\!\Big((\bm\alpha\bm\alpha\T-K_y^{-1})\frac{\partial K_y}{\partial\theta_j}\Big) && \text{梯度有现成公式，可以用 L-BFGS 优化（多个起点）}
+\end{aligned}
+$$
+</div>
+<p>第一行有三项：</p>
+<ul>
+  <li><strong>数据拟合</strong> $-\tfrac12\bm y\T K_y^{-1}\bm y$：$\bm y$ 的样子和模型预期的差多远。越合拍，这一项越接近 0；越离谱，负得越多。</li>
+  <li><strong>复杂度惩罚</strong> $-\tfrac12\log|K_y|$：行列式 $|K_y|$ 量的是模型认为 $\bm y$ 可能落在多大一片范围里。什么样的数据都觉得可能，范围就大，扣分就多。</li>
+  <li>$-\tfrac n2\log2\pi$ 是常数，和超参数无关，比较时不用管。</li>
+</ul>
+<p>第二行是说，做 Cholesky 分解时顺带就把行列式算出来了，不用另花力气。第三行给出梯度，也就是把某个超参数 $\theta_j$ 调大一点点，得分会涨还是会跌：结果为正，就该把 $\theta_j$ 调大。式子里的 $\bm\alpha=K_y^{-1}\bm y$ 就是 3.2 节算均值用的那组权重，$\partial K_y/\partial\theta_j$ 是 $K_y$ 的每个元素对 $\theta_j$ 求导，$\operatorname{tr}$ 是迹，也就是对角线元素之和。有了梯度，就可以交给 L-BFGS 去找最大值，它是 B11 讲的一种近似牛顿法。</p>
+
+<div class="box example">
+  <div class="box-title">边际似然怎样在「灵活」和「僵硬」之间选</div>
+  <p class="step"><b>题目</b>两个观测点，$\sigma_f^2=1$，$\sigma_n^2=0.1$。比较两个极端的模型。灵活的模型：$\ell$ 极小，两处函数值互不相关。僵硬的模型：$\ell$ 极大，两处函数值几乎相同，相关系数是 1。</p>
+  <p class="step"><b>第 1 步</b>写出两个 $K_y$，算行列式。灵活的是 $1.1^2=1.21$，僵硬的是 $1.1^2-1^2=0.21$：</p>
+  $$K_y^{\text{灵活}}=\begin{pmatrix}1.1 & 0\\ 0 & 1.1\end{pmatrix},\qquad K_y^{\text{僵硬}}=\begin{pmatrix}1.1 & 1\\ 1 & 1.1\end{pmatrix}$$
+  <p class="step"><b>第 2 步</b>算数据拟合项 $-\tfrac12\bm y\T K_y^{-1}\bm y$。灵活的模型最好算，因为它的 $K_y$ 只有对角线上有数。两批数据的结果都是 $-\tfrac12(1/1.1+1/1.1)=-0.909$。僵硬的模型不用求逆：$K_y$ 乘 $(1,1)\T$ 恰好等于 $2.1$ 倍的 $(1,1)\T$，所以这一项是 $-\tfrac12\times2/2.1=-0.476$；乘 $(1,-1)\T$ 恰好等于 $0.1$ 倍，所以是 $-\tfrac12\times2/0.1=-10$。</p>
+  <p class="step"><b>第 3 步</b>加总。复杂度惩罚是 $-\tfrac12\log|K_y|$，灵活的是 $-\tfrac12\log1.21=-0.095$，僵硬的是 $-\tfrac12\log0.21=0.780$。名字叫惩罚，却可以是正数：行列式小于 1 时，对数是负的，乘上 $-\tfrac12$ 就成了正的。这不要紧，要看的是两个模型的差：灵活的比僵硬的低 0.875，这就是灵活要付的代价。常数项都是 $-\log2\pi=-1.838$。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>数据</th><th>模型</th><th>数据拟合</th><th>复杂度惩罚</th><th>总分</th></tr></thead>
+  <tbody>
+  <tr><td>$\bm y=(1,1)\T$，一样高</td><td>灵活</td><td>−0.909</td><td>−0.095</td><td>−2.842</td></tr>
+  <tr><td>$\bm y=(1,1)\T$，一样高</td><td>僵硬</td><td>−0.476</td><td>+0.780</td><td><strong>−1.534</strong></td></tr>
+  <tr><td>$\bm y=(1,-1)\T$，一高一低</td><td>灵活</td><td>−0.909</td><td>−0.095</td><td><strong>−2.842</strong></td></tr>
+  <tr><td>$\bm y=(1,-1)\T$，一高一低</td><td>僵硬</td><td>−10</td><td>+0.780</td><td>−11.058</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 4 步</b>读结果。僵硬的模型把赌注全押在「两个点差不多高」上，押中了得分更高，押错了输得很惨。灵活的模型两边都押一点，两批数据都是 −2.842，不会大输，也赢不了多少。所以，数据用不着灵活时，边际似然选僵硬、也就是更简单的模型；数据真的需要灵活时，它才选灵活的。</p>
+</div>
+
+<p>两项的拉锯就是自动的<strong>奥卡姆剃刀</strong>。长度尺度短的模型很灵活，什么样的数据来了都能应付，第一项不会太差：算例里两批数据都是 −0.909。但它能生成的数据集太多，概率被摊薄，$\log|K_y|$ 大，扣分也多。长度尺度长的模型很简单，扣分少，但数据一有起伏，第一项就很差，算例里掉到 −10。要避免这种扣分，它只能把 $\sigma_n$ 调大，把数据中的起伏解释为噪声。</p>
+<p>还有一个实际的麻烦：边际似然曲面常有不止一个山顶，也就是多个局部最优，每个山顶对应对数据的一种「解释」。Python [2] 的数据就有两种。一种是「曲线有起伏，噪声很小」：$\ell=0.575$，$\sigma_n^2\approx0.06$，得分 −15.7，是全局最优。另一种是「曲线基本是直的，所有起伏都是噪声」：把 $\ell$ 固定在 3 以上时，最优的 $\sigma_n^2\approx0.7$，得分只有 −26 左右。优化算法从一个起点出发，可能停在矮的山顶上，所以要换几个起点多跑几次，取得分最高的。</p>
+
+<div class="viz" id="viz-lml">
+  <p class="viz-title"><span class="viz-no">图 3</span>边际似然曲面：两种解释</p>
+  <p class="viz-desc">这张图把「哪组超参数得分高」画成一张地形图，让你点着看每一处对应的拟合。左图横轴是 $\log_{10}\ell$，纵轴是 $\log_{10}\sigma_n$，所以图上的坐标是 $(\log_{10}\ell,\log_{10}\sigma_n)$：读到 0 就是 1，读到 −1 就是 0.1，读到 1 就是 10。换算好的 $\ell$ 和 $\sigma_n$ 写在下方读数里。颜色越蓝，对数边际似然越高，等高线间隔 2。$\sigma_f$ 固定为数据标准差。<strong>点击</strong>曲面上任意位置，右图显示对应超参数下的拟合。橙色十字为全局最大值；如果还有局部最大值，会标一个绿色十字。样本很少时，最高点可能落在图的边缘，读数会注明。</p>
+  <div class="controls" id="ctl-lml"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lml-h"></div>
+    <div class="sc-chart" id="ch-lml-f"></div>
+  </div>
+  <div id="ro-lml"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点击橙色十字，再点击右上方（长度尺度大、噪声大）的区域，比较右图的两种拟合和读数里的对数边际似然。</li>
+      <li>把「样本量 $n$」从 20 增加到 60，再点一次右上方，看得分掉到多少。然后把 $n$ 减到 15，重新采样几次，留意有没有出现绿色十字。出现时，在读数里比较「全局最大」和「局部最大」的 LML 差几分。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>橙色十字在偏左下的位置，$\ell$ 短、噪声小，曲线跟着数据起伏：它把起伏当作信号。点右上方时，曲线几乎是直线，预测区间很宽：它把起伏当作噪声。</li>
+      <li>默认的 20 个点下，橙色十字处的得分是 −9，右上方约 −25。得分取过对数，差 16 分，就是这批数据出现的概率密度差 $e^{16}$ 倍，约 900 万倍，差距已经很大。</li>
+      <li>数据增多后，曲面变得更尖，正确解释的优势越来越明显：$n=60$ 时，右上方掉到 −70 上下，而橙色十字处仍在 −9 附近。</li>
+      <li>绿色十字是第二个山顶。出现绿色十字，不等于分不清，要看两个山顶差几分。$n=15$ 时常常只差几分，数据还不足以判断哪种解释对。$n=60$ 时即使出现，也往往低 50 分上下或更多，一点也不难判断。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>GP 的一大卖点是误差带。但误差带是用超参数算出来的，超参数错了，带子还可信吗？可以直接检验：另外产生一批新数据，数一数有多少落在 95% 预测区间里。这个比例叫<strong>覆盖率</strong>，理想情况是 95%。</p>
+
+<div class="viz" id="viz-cov">
+  <p class="viz-title"><span class="viz-no">图 4</span>置信带可信吗？超参数设错时的覆盖率</p>
+  <p class="viz-desc">这张图检验误差带有没有说大话。黑点是 20 个训练点，另外 500 个小点来自同一真实函数加噪声，没有参与拟合。新点落在 95% 预测区间内的为蓝色，之外的为橙色。两个滑块是乘数：把边际似然给出的最优 $\ell$ 和 $\sigma_n$ 放大或缩小若干倍，看覆盖率怎么变。</p>
+  <div class="controls" id="ctl-cov"></div>
+  <div class="sc-chart" id="ch-cov"></div>
+  <div id="ro-cov"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>乘数都为 1，看读数里的覆盖率。多点几次「重新采样」，看它是不是总在 95% 附近。</li>
+      <li>把「长度尺度乘数」调到 3 左右；再调到 0.3 左右。</li>
+      <li>长度尺度乘数放回 1，把「噪声乘数」调到 0.3 左右。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>乘数都为 1 时，覆盖率多数在 85% 到 98% 之间，但不稳定。默认那组数据只有 75.8%，主要是噪声被低估了：边际似然估出 $\sigma_n=0.128$，而真值是 0.2，带子就窄了。把「噪声乘数」调到 1.57，让 $\sigma_n$ 回到 0.2，覆盖率就升到约 90%。Python [4] 的那组数据相反，噪声估得偏大，覆盖率是 0.988。只有 20 个点时，超参数自己就估不准，而误差带没有把这份不确定算进去。</li>
+      <li>长度尺度过大：曲线过于平滑，系统性地偏离真实函数，带子却反而变窄，覆盖率大幅下降。带子为什么变窄？$\ell$ 大，等于告诉模型「隔得很远的点也高度相关」，它就以为 20 个点已经把整条曲线管住了。带子的宽度只看点的位置和超参数，不看曲线实际偏了多少。默认数据下乘 3 只剩约 28%；Python [4] 里乘 2 时是 0.753，乘 5 时只有 0.47。过于自信的不确定性比没有不确定性更危险，因为你会照着它去下注。</li>
+      <li>长度尺度过小：带子在点之间变宽，覆盖率比乘数为 1 时高。默认数据下乘 0.3，从 75.8% 升到约 91%；换别的数据，常常超过 95%。这是保守的错，代价是区间太宽、用处变小：默认数据下，平均宽度从 0.67 变成约 1.47。</li>
+      <li>噪声乘 0.3：带子整体变窄，默认数据下只套住约三分之一的新点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 核的组合</h3>
+<p>真实数据往往同时有几种规律。一家交易所的日成交量，可能既有逐年上升的趋势，又有每周重复的节奏。单独一个 RBF 核或周期核都装不下，怎么办？把核组合起来：两个核的和与积仍是核。</p>
+<ul>
+  <li><strong>相加</strong> $k_1+k_2$ 对应两个独立 GP 之和，例如趋势 + 季节性。两条互不相干的曲线叠在一起，协方差正好相加。</li>
+  <li><strong>相乘</strong> $k_1\times k_2$ 对应「调制」：两个核都认为相似，才算相似。例如 RBF × 周期，表示周期形状随时间缓慢变化。取周期为 1、RBF 的 $\ell=5$，看相隔 10 个周期的两点：单用周期核，相关系数是 1，形状一直不变；再乘上 RBF 的 $e^{-10^2/(2\times5^2)}=e^{-2}\approx0.14$，说明 10 个周期之后，形状已经变了很多。</li>
+</ul>
+<p>结构设计好的组合核能<strong>外推</strong>，也就是预测到数据范围以外。RBF 核在训练区间之外回到均值，因为那里离所有数据都远。周期核则会继续重复季节模式，因为在它看来，下个周期的同一位置和这个周期「很近」。</p>
+<p>核该怎么搭，也可以交给程序去试。Duvenaud 等（2013）从几个基本核出发，一步步尝试加一个核、乘一个核，每次留下得分最高的组合。得分用的是 BIC（贝叶斯信息准则）：取优化后的边际似然，再按超参数的个数扣分，免得核越搭越复杂。</p>
+
+<div class="viz" id="viz-comp">
+  <p class="viz-title"><span class="viz-no">图 5</span>趋势 + 季节性：用组合核外推</p>
+  <p class="viz-desc">这张图比较五种核谁能预测未来。后两种是组合核。「RBF + 周期」里，RBF 管趋势，周期核管季节。「RBF + RBF×周期」里，第一个 RBF 仍然管趋势，RBF×周期管季节，并且允许季节的形状慢慢变化。黑点是 $t\lt6$ 的训练数据，由线性趋势、周期为 1 的季节项和噪声相加而成。竖虚线右边的空心点是 $6\le t\lt8$ 的未来数据，不参与拟合。每种核的超参数都通过最大化边际似然得到，用的是 Nelder–Mead，一种不需要梯度的优化方法。</p>
+  <div class="controls" id="ctl-comp"></div>
+  <div class="sc-chart" id="ch-comp"></div>
+  <div id="ro-comp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换五种核，比较竖线右边的外推部分（$t\gt6$）。</li>
+      <li>对照读数中的边际似然（LML，越大越好）与外推 RMSE（预测误差，越小越好）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>RBF 与 Matérn：训练区间内拟合得很好，一过 $t=6$ 就很快回落到训练数据的平均值（图上约 1.15），趋势和季节性都丢掉了。为了跟上每个周期的起伏，它们把长度尺度选得很短，默认数据下 RBF 的 $\ell$ 约 0.2。所以走出两三个长度尺度，到 $t\approx6.5$ 时，就几乎等于没看过数据了。带子也随之变得很宽，等于承认自己不知道。</li>
+      <li>纯周期核：保留了季节形状，但抓不住趋势，只好把趋势当成噪声，所以带子处处都宽。</li>
+      <li>RBF + 周期（或 RBF + RBF×周期）：既延续趋势又延续季节性，外推误差最小，边际似然也最高。选核时没有用到未来数据，边际似然只看训练数据，就挑出了结构正确的模型。</li>
+      <li>Python [3] 用另一组数据，结论相同：LML 从约 −38 升到 2–4。但那里 RBF + 周期的外推 RMSE 是 0.711，比 RBF + RBF×周期的 0.149 差不少。原因是趋势那一份用的也是 RBF 核，估出来的长度尺度不够长，走出一段距离后，趋势同样会掉回均值。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 贝叶斯优化</h3>
+<p>现在用误差带做一件实际的事。有一个函数 $g(\bm x)$，我们不知道它的公式，也求不出导数，只能给它一个 $\bm x$，等很久，拿回一个数。这种函数叫黑箱函数。「某组超参数训练出来的验证误差」就是典型的例子。目标是用尽量少的评估找到 $g(\bm x)$ 的最小值。</p>
+<p>贝叶斯优化（BO）反复做三步：</p>
+<ol>
+  <li>用已有的观测拟合一个 GP，得到每个位置的预测和误差带。</li>
+  <li>用一个<strong id="gl-1">采集函数</strong>（acquisition function）$a(\bm x)$ 给每个候选点打分，选分数最高的那个。算采集函数只需要 GP，不用碰昂贵的 $g$，所以可以在成千上万个候选点上随便算。</li>
+  <li>在选中的点上真的评估一次 $g$，把结果加入数据，回到第一步。</li>
+</ol>
+<p>关键在第二步：怎样算「值得试」？记 $\mu(\bm x),\sigma(\bm x)$ 为后验均值与标准差，$g^+$ 为当前最好值，也就是目前见过的最小值。在 GP 眼里，$\bm x$ 处的函数值 $f(\bm x)$ 是一个正态变量，均值 $\mu$、标准差 $\sigma$。三种常用的打分办法，问的是三个不同的问题：</p>
+<ul>
+  <li><strong id="gl-2">改进概率</strong>（PI）：这里比 $g^+$ 更好的概率有多大？</li>
+  <li><strong id="gl-3">期望改进</strong>（EI）：试这里，平均能比 $g^+$ 好多少？没有变好就算改进 0。</li>
+  <li><strong id="gl-4">置信下界</strong>（LCB）：乐观地看，这里能低到多少？</li>
+</ul>
+<div class="derive">
+$$
+\begin{aligned}
+\text{PI}(\bm x) &= \P\big(f(\bm x)\lt g^+-\xi\big)=\Phi(z),\quad z=\frac{g^+-\xi-\mu(\bm x)}{\sigma(\bm x)} && \text{改进的概率：容易过度利用} \\
+\text{EI}(\bm x) &= \E\big[\max(g^+-f(\bm x),0)\big]=(g^+-\mu)\Phi(z_0)+\sigma\,\varphi(z_0),\ z_0=\frac{g^+-\mu}{\sigma} && \text{期望改进（Jones et al. 1998）} \\
+\text{LCB}(\bm x) &= \mu(\bm x)-\kappa\,\sigma(\bm x) && \text{置信下界：}\kappa\text{ 控制探索}
+\end{aligned}
+$$
+</div>
+<p>$\Phi$ 和 $\varphi$ 是标准正态的分布函数和密度函数。例如 $\Phi(0)=0.5$，$\varphi(0)\approx0.399$。三个式子分别这样读：</p>
+<ul>
+  <li><strong>PI</strong> 只看把握有多大，不管能好多少。紧挨着当前最好点的地方，几乎肯定能再好一丁点，PI 就很高，于是一直在原地附近打转，这叫过度利用。$\xi\ge0$ 是一个门槛：至少要好出 $\xi$ 才算改进。调大 $\xi$，可以逼它走远一些。</li>
+  <li><strong>EI</strong> 的两项正好对应利用与探索。第一项 $(g^+-\mu)\Phi(z_0)$ 在均值低于当前最好值时大，这是利用。第二项 $\sigma\,\varphi(z_0)$ 在不确定性大的地方大，那里可能有惊喜，这是探索。</li>
+  <li><strong>LCB</strong> 是预测值减去 $\kappa$ 个标准差，选它最小的点。$\kappa=0$ 时只看预测值，是纯利用；$\kappa$ 越大，越愿意去不确定的地方。求最大值时反过来加，叫 UCB，和 C11 多臂老虎机里的 UCB 是同一个思路：对不熟悉的选项乐观一点。</li>
+</ul>
+<p>EI 的公式是怎么来的？思路是：先用标准正态变量 $Z$ 表示函数值，$f(\bm x)=\mu+\sigma Z$；再把「没有改进就算 0」变成积分的上限，因为只有 $Z\lt z_0$ 时才有改进；最后分两块积分。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{EI} &= \int_{-\infty}^{z_0}(g^+-\mu-\sigma z)\,\varphi(z)\,dz && f\lt g^+\text{ 等价于 }Z\lt z_0\text{，其余部分改进为 0} \\
+&= (g^+-\mu)\int_{-\infty}^{z_0}\varphi(z)\,dz-\sigma\int_{-\infty}^{z_0}z\,\varphi(z)\,dz && \text{拆成两块，常数提到积分外} \\
+&= (g^+-\mu)\Phi(z_0)+\sigma\,\varphi(z_0) && \text{因为 }\varphi'(z)=-z\varphi(z)\text{，第二个积分等于 }-\varphi(z_0)
+\end{aligned}
+$$
+</div>
+
+<div class="box example">
+  <div class="box-title">下一组超参数试哪个，三种办法各算一遍</div>
+  <p class="step"><b>题目</b>调一个模型的超参数，目标是验证误差越小越好。目前最好的误差是 $g^+=0.30$。GP 对两个候选点的判断是：A 的 $\mu=0.28$、$\sigma=0.01$，很可能好一点点；B 的 $\mu=0.33$、$\sigma=0.10$，平均更差，但很不确定。</p>
+  <p class="step"><b>第 1 步</b>算 $z_0=(g^+-\mu)/\sigma$。A 是 $0.02/0.01=2$，B 是 $-0.03/0.10=-0.3$。</p>
+  <p class="step"><b>第 2 步</b>PI（取 $\xi=0$）是 $\Phi(z_0)$。A 是 $\Phi(2)=0.977$，B 是 $\Phi(-0.3)=0.382$。PI 选 A，因为 A 更有把握。</p>
+  <p class="step"><b>第 3 步</b>EI。查表得 $\varphi(2)=0.054$，$\varphi(-0.3)=0.381$。A 是 $0.02\times0.977+0.01\times0.054=0.020$，B 是 $-0.03\times0.382+0.10\times0.381=0.027$。EI 选 B：B 虽然多半不会更好，但万一更好，可能好很多，平均下来更划算。</p>
+  <p class="step"><b>第 4 步</b>LCB（取 $\kappa=2$）。A 是 $0.28-2\times0.01=0.26$，B 是 $0.33-2\times0.10=0.13$。LCB 选更低的 B。换成 $\kappa=0$ 只比均值，就会选 A。</p>
+</div>
+
+<p>BO 适合这样的问题：评估昂贵，维数不高（通常 $\le20$），没有梯度可用。维数一高，空间大得几百个点也铺不满，GP 难以覆盖空间，大部分地方都是「不知道」。另外 BO 自己也要花时间，每步都要重新拟合 GP，计算量是 $O(n^3)$。如果评估一次只要几毫秒，直接随机搜索，或者用进化算法（保留表现好的点，随机变一变再试），反而更快。</p>
+
+<div class="viz" id="viz-bo">
+  <p class="viz-title"><span class="viz-no">图 6</span>贝叶斯优化一步一步</p>
+  <p class="viz-desc">这张图让你一步步看算法怎样挑下一个点。目标是 Forrester 函数 $g(x)=(6x-2)^2\sin(12x-4)$，$x\in[0,1]$，一个常用的测试函数。它的全局最小值约 $-6.02$（在 $x\approx0.757$），另有一个局部最小值在 $x\approx0.14$，是给算法设的陷阱。上图是 GP 后验，每步都重新最大化边际似然；虚线是真实函数，算法看不到。上图的红色竖线是下一个评估点。下图是采集函数，最高处的红点就是选中的位置，和上图的竖线对齐。选 LCB 时，下图画的是 $-\text{LCB}$，所以三种办法都是选最高点。EI 也可以设门槛 $\xi$，做法是把公式里的 $g^+$ 换成 $g^+-\xi$；默认是 0，和上面的公式一致。</p>
+  <div class="controls" id="ctl-bo"></div>
+  <div class="sc-chart" id="ch-bo-f" style="height:330px"></div>
+  <div class="sc-chart" id="ch-bo-a" style="height:200px"></div>
+  <div id="ro-bo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选 EI，点「单步」10 次，看评估点集中在哪里。</li>
+      <li>换成 LCB，把参数 $\kappa$ 设为 0（纯利用），从头运行；再设为 5（强探索），从头运行。</li>
+      <li>选 PI，$\xi=0$，单步 10 次。再重新采样几次，看它是否会卡在局部最小值附近。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>EI 在利用和探索之间来回切换。默认数据下，前两步去了 0.75 和 0.79。那里挨着目前最好的初始点 $x\approx0.655$，预测值低，误差带又还宽，正好落进低谷。第 3 到第 5 步转去还没看过的地方：0.94、0.44 和 0 附近。确认别处没有更低的，评估点又回到低谷，集中在 $x\approx0.757$。大约 10 次评估就能把最小值定位得很准。</li>
+      <li>$\kappa=0$ 的 LCB 和 $\xi=0$ 的 PI 只追着当前最好点附近走。PI 尤其明显：每次只往前挪一点点，因为紧挨着最好点的地方最有把握再好一丁点。默认的初始点离谷底不远，它们还能走到或接近谷底。多重新采样几次，碰上三个初始点都不在真正的低谷附近时（例如 0.92、0.33、0.22），就常常困在左半边，停在 $x\approx0.14$ 的局部最小附近。</li>
+      <li>$\kappa=5$ 时，前几步把整个区间平均地铺一遍，所以到达谷底通常晚几步。换来的好处是不容易漏掉真正的低谷。</li>
+      <li>用 EI 时，每加入一个点，采集函数在该点处降为（接近）0。那里的函数值已经知道，再试一次不会有改进。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-race">
+  <p class="viz-title"><span class="viz-no">图 7</span>贝叶斯优化 vs 随机搜索</p>
+  <p class="viz-desc">这张图比较：同样的评估次数，谁离答案更近。横轴是评估次数。纵轴是「当前最好值与全局最小值之差」，叫<strong>遗憾</strong>，用对数刻度，每降一大格，误差缩小到十分之一。在 Forrester 函数上重复 15 次，每次 3 个随机初始点。曲线是 15 次重复的中位数，阴影为 25%–75% 分位数。BO 在 301 个格点上选点，不一定正好踩中最小值，所以遗憾的下限约为 $10^{-4}$。</p>
+  <div class="controls" id="ctl-race"></div>
+  <div class="sc-chart" id="ch-race"></div>
+  <div id="ro-race"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>比较 15 次评估后三条曲线的位置。</li>
+      <li>重新采样几次，看结论是否稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>BO（EI 或 LCB）的中位遗憾在 8–11 次评估后降到 $10^{-2}$ 以下，随机搜索 15 次后仍在 $10^{-1}$ 到 $1$ 的量级。Python [6] 重复了 30 次：15 次评估内找到全局最小的比例，BO 是 0.93–0.97，随机搜索只有 0.10。</li>
+      <li>前 3–5 次评估时差别不大，因为点太少，GP 还没学到函数形状。BO 的优势在于利用已有信息：每次评估越贵，省下的次数越值钱。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b10">
+  <summary>验证：GP 插值、后验方差与先验、边际似然（Cholesky vs 直接行列式）、线性核 = 贝叶斯线性回归、先验样本的协方差、EI 公式（蒙特卡洛）、边际似然的最优点梯度为零、习题数值</summary>
+  <p class="verify-intro muted">页面内手写的 GP（Cholesky）、Nelder–Mead 超参数优化与采集函数，与解析公式、直接计算和蒙特卡洛对照（固定种子）；Python 参考值来自 <code>code/B10_gp.py</code>（与 scikit-learn 对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-2">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>计算量</strong>：训练要 $O(n^3)$ 时间、$O(n^2)$ 内存，$n$ 上万就很困难。常见的近似办法有四种。诱导点 / 稀疏 GP：只用 $m$ 个代表点概括全部数据，计算量降到 $O(nm^2)$。随机傅里叶特征：用有限个随机的正弦、余弦函数近似核。结构化核：数据排在规则格点上时，$K$ 有重复的结构（Kronecker / Toeplitz），可以算得很快。GPU 上的共轭梯度：用迭代法近似解方程，不做分解，例如软件包 GPyTorch。</li>
+    <li><strong>维数</strong>：平稳核依赖欧氏距离。维数高时，点与点之间都差不多远，「附近」失去意义，这就是维数灾难。常用的补救是每个维度单独一个长度尺度，叫 ARD（automatic relevance determination，自动相关性确定）。$\ell_j$ 远大于某个变量的变化范围时，说明它怎么变函数都几乎不动。所以先把各个变量标准化，再比较 $1/\ell_j$：越小，该变量越不重要。不标准化就不能比，因为 $\ell_j$ 带着变量自己的单位，把「元」换成「分」，它就变成 100 倍。</li>
+    <li><strong>非高斯似然</strong>（分类、计数）：前面的公式靠「正态套正态还是正态」。观测是 0/1 或计数时，后验不再有现成公式，需要近似。常用的有拉普拉斯近似（在后验最高点放一个正态）、期望传播（逐个数据点地换成正态近似）和变分推断（找一个简单分布去贴近后验）。</li>
+    <li><strong>无限宽神经网络</strong>：随机初始化的单隐层网络，宽度 $\to\infty$ 时收敛到 GP（Neal 1996）。直观上，输出是很多个独立随机项之和，中心极限定理让它变成正态。后来的神经正切核（neural tangent kernel，NTK）理论沿着这条路，用核方法来分析很宽的网络在训练中怎么变化。神经网络本身见 B12。</li>
+  </ul>
+</div>
+<p>3.2 节说过，GP 的后验均值和核岭回归一样。下面的定理把这件事说完整。框里的 $\mathcal H_k$ 是核 $k$ 对应的函数空间，叫再生核希尔伯特空间（RKHS），可以理解为「用这个核的小山包能拼出来的所有曲线」。$\|f\|_{\mathcal H_k}$ 量曲线有多弯曲、多复杂，越平滑越小。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">GP 与核岭回归、样条</div>
+  <p style="margin:0">GP 后验均值 = 核岭回归的解 = RKHS 中带范数惩罚的最小化器 $\min_{f\in\mathcal H_k}\sum_i(y_i-f(\bm x_i))^2+\sigma_n^2\|f\|_{\mathcal H_k}^2$（表示定理）。特定的核对应三次光滑样条（ESL §5.8）。不同学派从「正则化」或「贝叶斯」出发，得到同一个预测；GP 视角额外给出了方差和选择超参数的边际似然。</p>
+</div>
+<p>框里的式子在找一条曲线，既要离数据近（第一项），又不能太弯（第二项）。噪声 $\sigma_n^2$ 越大，对弯曲罚得越重，曲线越平，和图 2 里调噪声滑块看到的一致。表示定理（B05）保证：虽然是在无穷多条曲线里找，答案一定能写成 $n$ 个小山包之和，也就是 $\sum_i\alpha_ik(\bm x_i,\bm x)$。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>避免</th></tr></thead>
+<tbody>
+<tr><td>样本少（$n\lt$ 几千）、函数光滑、需要知道预测有多不确定，例如曲线插值、实验设计</td><td>GP 回归（Matérn 5/2 + ARD）</td><td>只给一个预测值、不给误差带的方法</td></tr>
+<tr><td>昂贵的黑箱优化，维数 $\le20$，例如调超参数、调回测参数、工程设计</td><td>贝叶斯优化（EI / UCB）。能同时跑 $q$ 个实验时，用 q-EI 一次选出一批点</td><td>网格搜索</td></tr>
+<tr><td>$n$ 很大、高维表格数据</td><td>梯度提升（B07）、神经网络</td><td>不做近似的 GP：算不动，距离也失去意义</td></tr>
+<tr><td>评估很便宜、维数高的优化</td><td>随机搜索、进化算法、梯度方法（B11）</td><td>贝叶斯优化：花在拟合 GP 上的时间比评估还多</td></tr>
+<tr><td>噪声方差随 $x$ 变化，例如金融收益</td><td>异方差 GP（让噪声也随位置变）、分位数回归（D09）、GARCH（用最近的涨跌和波动预测今天的波动，A15）</td><td>直接相信同方差 GP 的置信带</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>往前看</strong>：GP 回归是 A16 多元正态条件分布的直接应用，也是 A13 贝叶斯推断在函数空间中的版本。A13 给几个参数定先验，这里给整条曲线定先验。用线性核时，曲线只能是直线，GP 就是贝叶斯线性回归（习题 3）。</li>
+  <li><strong>同一个答案，不同的来路</strong>：后验均值与 B03 的岭回归、B05 的核方法是同一个估计量。Matérn 1/2 核的 GP 是连续时间的 AR(1)，AR(1) 见 A14，它的连续版 Ornstein–Uhlenbeck 过程见 D03。</li>
+  <li><strong>往后看</strong>：B11 讲的优化方法大多靠梯度，贝叶斯优化是「无梯度、昂贵评估」的一支。它也常用来调 B07 / B12 的超参数。</li>
+  <li><strong>一个提醒</strong>：在策略回测上反复优化，等于从很多个结果里挑最好的，会带来多重检验与过拟合。这时需要 B18 的样本外检验，以及收缩夏普比率（deflated Sharpe ratio）：把试过多少次算进去，再判断夏普比率是不是真的高。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B10 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B03」与「B18」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B03：GP 后验均值与核岭回归相同；B18：用 BO 调策略参数时的过拟合风险。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>六个实验，对应前面各节：[1] 用 Cholesky 手写 GP 回归与对数边际似然，并与 scikit-learn 的 <code>GaussianProcessRegressor</code> 对照；[2] 最大化边际似然；[3] 季节性数据上的核组合；[4] 预测区间的覆盖率；[5] GP 均值与核岭回归；[6] 手写基于 EI 与 LCB 的贝叶斯优化，与随机搜索比较。完整脚本见 <a href="code/B10_gp.py"><code>code/B10_gp.py</code></a>。</p>
+<pre><code class="language-python" id="code-b10">"""B10 高斯过程与贝叶斯优化 —— GP 回归（Cholesky 手写 vs scikit-learn）、对数边际似然与超参数优化、核的选择与组合、
+预测区间的覆盖率、GP 均值 = 核岭回归、贝叶斯优化（期望改进 EI，手写）vs 随机搜索。
+运行：python B10_gp.py   （Python 3.13+，numpy、scipy、scikit-learn）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from scipy.linalg import cho_solve, cholesky
+from scipy.optimize import minimize
+from scipy.stats import norm
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C, ExpSineSquared, Matern, WhiteKernel
+from sklearn.kernel_ridge import KernelRidge
+
+rng = np.random.default_rng(110)
+f_true = lambda x: np.sin(3 * x) + 0.3 * x
+X = np.sort(rng.uniform(0, 5, 20)); y = f_true(X) + rng.normal(0, 0.2, 20)
+Xs = np.linspace(-1, 6, 300)
+
+
+# ---------- 1. GP 回归：手写 vs sklearn ----------
+def rbf(a, b, ell, sf2):
+    return sf2 * np.exp(-0.5 * (a[:, None] - b[None]) ** 2 / ell ** 2)
+
+def gp_post(X, y, Xs, ell, sf2, sn2):
+    K = rbf(X, X, ell, sf2) + sn2 * np.eye(len(X)); L = cholesky(K, lower=True)
+    alpha = cho_solve((L, True), y); Ks = rbf(X, Xs, ell, sf2)
+    mu = Ks.T @ alpha; v = cho_solve((L, True), Ks)
+    var = sf2 - np.sum(Ks * v, 0)
+    lml = -0.5 * y @ alpha - np.log(np.diag(L)).sum() - 0.5 * len(X) * np.log(2 * np.pi)
+    return mu, var, lml
+
+ell, sf2, sn2 = 0.8, 1.0, 0.04
+mu, var, lml = gp_post(X, y, Xs, ell, sf2, sn2)
+k_fixed = C(sf2, "fixed") * RBF(ell, "fixed") + WhiteKernel(sn2, "fixed")
+sk = GaussianProcessRegressor(k_fixed, optimizer=None).fit(X[:, None], y)
+mu_sk, sd_sk = sk.predict(Xs[:, None], return_std=True)
+print(f"[1] 固定超参数（ℓ={ell}, σ_f²={sf2}, σ_n²={sn2}）：均值最大差 {np.abs(mu - mu_sk).max():.1e}   "
+      f"标准差最大差 {np.abs(np.sqrt(var + sn2) - sd_sk).max():.1e}（sklearn 的 std 含噪声项）   "
+      f"对数边际似然 手写 {lml:.4f}  sklearn {sk.log_marginal_likelihood_value_:.4f}")
+print(f"    远离数据（x=-1）的后验标准差 {np.sqrt(var[0]):.3f} ≈ 先验 σ_f = {np.sqrt(sf2):.3f}；数据中部（x=2.5）{np.sqrt(var[np.argmin(abs(Xs - 2.5))]):.3f}")
+
+# ---------- 2. 超参数：最大化对数边际似然 ----------
+def nlml(logp):
+    e, s, n = np.exp(logp)
+    return -gp_post(X, y, X[:1], e, s, n)[2]
+best = min((minimize(nlml, np.log(p0), method="L-BFGS-B") for p0 in [[0.3, 1, 0.1], [1, 1, 0.01], [3, 2, 0.5]]), key=lambda r: r.fun)
+gp_opt = GaussianProcessRegressor(C(1.0) * RBF(1.0) + WhiteKernel(0.1), n_restarts_optimizer=5, random_state=0).fit(X[:, None], y)
+kp = gp_opt.kernel_.get_params()
+print(f"[2] 最大化对数边际似然：手写 ℓ={np.exp(best.x[0]):.3f} σ_f²={np.exp(best.x[1]):.3f} σ_n²={np.exp(best.x[2]):.4f} LML={-best.fun:.4f}   "
+      f"sklearn ℓ={kp['k1__k2__length_scale']:.3f} σ_f²={kp['k1__k1__constant_value']:.3f} σ_n²={kp['k2__noise_level']:.4f} LML={gp_opt.log_marginal_likelihood_value_:.4f}   （真实 σ_n²=0.04）")
+for e in [0.1, 0.3, 1, 3, 10]:
+    r = minimize(lambda lp: -gp_post(X, y, X[:1], e, np.exp(lp[0]), np.exp(lp[1]))[2], [0, np.log(0.1)], method="L-BFGS-B")
+    print(f"    固定 ℓ={e:&lt;4}：最优 σ_n²={np.exp(r.x[1]):.4f}   LML={-r.fun:8.3f}")
+
+# ---------- 3. 核的选择：季节性数据 ----------
+t = np.arange(0, 8, 0.1); ts = t[t &lt; 6]; tt = t[t &gt;= 6]
+g = lambda t: 0.4 * t + np.sin(2 * np.pi * t) + 0.3 * np.sin(4 * np.pi * t)
+yt = g(t) + rng.normal(0, 0.15, len(t)); ytr, yte = yt[t &lt; 6], yt[t &gt;= 6]
+kernels = {"RBF": C() * RBF() + WhiteKernel(),
+           "Matérn 5/2": C() * Matern(nu=2.5) + WhiteKernel(),
+           "周期": C() * ExpSineSquared(1.0, 1.0) + WhiteKernel(),
+           "RBF + 周期": C() * RBF(5.0) + C() * ExpSineSquared(1.0, 1.0) + WhiteKernel(),
+           "RBF + RBF×周期": C() * RBF(5.0) + C() * RBF(5.0) * ExpSineSquared(1.0, 1.0) + WhiteKernel()}
+print("[3] 季节性 + 趋势数据（训练 t&lt;6，外推到 6≤t&lt;8）：")
+for name, k in kernels.items():
+    gm = GaussianProcessRegressor(k, n_restarts_optimizer=3, normalize_y=True, random_state=0).fit(ts[:, None], ytr)
+    m, sd = gm.predict(tt[:, None], return_std=True)
+    print(f"    {name:&lt;14} LML {gm.log_marginal_likelihood_value_:8.2f}   外推 RMSE {np.sqrt(np.mean((m - yte) ** 2)):.3f}   95% 区间覆盖率 {np.mean(np.abs(m - yte) &lt; 1.96 * sd):.2f}")
+
+# ---------- 4. 预测区间的覆盖率：超参数设错 ----------
+Xte = rng.uniform(0, 5, 2000); yte_ = f_true(Xte) + rng.normal(0, 0.2, 2000)
+e_opt, s_opt, n_opt = np.exp(best.x)
+print("[4] 95% 预测区间在 2000 个新点上的覆盖率：" + "   ".join(
+    f"ℓ×{m_}: {np.mean(np.abs(gp_post(X, y, Xte, e_opt * m_, s_opt, n_opt)[0] - yte_) &lt; 1.96 * np.sqrt(gp_post(X, y, Xte, e_opt * m_, s_opt, n_opt)[1] + n_opt)):.3f}"
+    for m_ in [0.2, 0.5, 1, 2, 5]))
+
+# ---------- 5. GP 后验均值 = 核岭回归 ----------
+kr = KernelRidge(alpha=sn2 / sf2, kernel="rbf", gamma=0.5 / ell ** 2).fit(X[:, None], y)
+print(f"[5] GP 后验均值与核岭回归（α = σ_n²/σ_f²）预测的最大差 {np.abs(kr.predict(Xs[:, None]) - mu).max():.1e}")
+
+
+# ---------- 6. 贝叶斯优化（EI）vs 随机搜索 ----------
+forr = lambda x: (6 * x - 2) ** 2 * np.sin(12 * x - 4)           # Forrester 函数，[0,1] 上最小值约 -6.0207
+grid = np.linspace(0, 1, 2001); fmin = forr(grid).min()
+
+def fit_hyp(Xo, yo):
+    def nl(lp):
+        try:
+            return -gp_post(Xo, yo, Xo[:1], *np.exp(lp))[2]
+        except np.linalg.LinAlgError:
+            return 1e10
+    return np.exp(min((minimize(nl, np.log(p0), method="L-BFGS-B", bounds=[(-4, 1), (-3, 6), (-12, 0)]) for p0 in [[0.1, 10, 1e-4], [0.3, 30, 1e-3]]), key=lambda r: r.fun).x)
+
+def bo(seed, n_init=3, n_iter=12, acq="EI"):
+    r = np.random.default_rng(seed); Xo = r.uniform(0, 1, n_init); yo = forr(Xo); best_hist = [yo.min()]
+    for _ in range(n_iter):
+        m0 = yo.mean(); e, s, n = fit_hyp(Xo, yo - m0)
+        mu_, var_, _ = gp_post(Xo, yo - m0, grid, e, s, n); mu_ += m0; sd_ = np.sqrt(np.maximum(var_, 1e-12))
+        if acq == "EI":
+            z = (yo.min() - mu_) / sd_; a = (yo.min() - mu_) * norm.cdf(z) + sd_ * norm.pdf(z)
+        else:
+            a = -(mu_ - 2.0 * sd_)                                       # LCB（最小化时的 UCB），κ = 2
+        xn = grid[np.argmax(a)]; Xo = np.r_[Xo, xn]; yo = np.r_[yo, forr(xn)]; best_hist.append(yo.min())
+    return np.array(best_hist)
+
+runs = {"EI": np.array([bo(s) for s in range(30)]), "LCB": np.array([bo(s, acq="LCB") for s in range(30)])}
+rand = np.array([np.minimum.accumulate(forr(np.random.default_rng(1000 + s).uniform(0, 1, 15)))[2:] for s in range(30)])
+print(f"[6] Forrester 函数最小值 {fmin:.4f}；30 次重复，3 个随机初始点 + 12 次迭代后的平均遗憾（当前最好 − 全局最小）：")
+for name, R in [*runs.items(), ("随机搜索", rand)]:
+    print(f"    {name:&lt;5} 第 5 / 10 / 15 次评估后 {R[:, 2].mean() - fmin:7.3f} / {R[:, 7].mean() - fmin:7.3f} / {R[:, -1].mean() - fmin:7.3f}   "
+          f"15 次内找到全局最小（遗憾 &lt; 0.01）的比例 {np.mean(R[:, -1] - fmin &lt; 0.01):.2f}")</code></pre>
+<div class="code-out" id="out-b10">[1] 固定超参数（ℓ=0.8, σ_f²=1.0, σ_n²=0.04）：均值最大差 1.7e-09   标准差最大差 1.8e-10（sklearn 的 std 含噪声项）   对数边际似然 手写 -22.8495  sklearn -22.8495
+    远离数据（x=-1）的后验标准差 0.945 ≈ 先验 σ_f = 1.000；数据中部（x=2.5）0.087
+[2] 最大化对数边际似然：手写 ℓ=0.575 σ_f²=2.064 σ_n²=0.0588 LML=-15.6911   sklearn ℓ=0.575 σ_f²=2.064 σ_n²=0.0588 LML=-15.6911   （真实 σ_n²=0.04）
+    固定 ℓ=0.1 ：最优 σ_n²=0.0496   LML= -22.608
+    固定 ℓ=0.3 ：最优 σ_n²=0.0458   LML= -16.971
+    固定 ℓ=1   ：最优 σ_n²=0.0704   LML= -18.873
+    固定 ℓ=3   ：最优 σ_n²=0.7015   LML= -26.895
+    固定 ℓ=10  ：最优 σ_n²=0.6836   LML= -26.360
+[3] 季节性 + 趋势数据（训练 t&lt;6，外推到 6≤t&lt;8）：
+    RBF            LML   -38.49   外推 RMSE 1.568   95% 区间覆盖率 0.80
+    Matérn 5/2     LML   -40.09   外推 RMSE 1.569   95% 区间覆盖率 0.80
+    周期             LML   -42.44   外推 RMSE 1.536   95% 区间覆盖率 0.90
+    RBF + 周期       LML     1.93   外推 RMSE 0.711   95% 区间覆盖率 0.65
+    RBF + RBF×周期   LML     3.59   外推 RMSE 0.149   95% 区间覆盖率 1.00
+[4] 95% 预测区间在 2000 个新点上的覆盖率：ℓ×0.2: 0.996   ℓ×0.5: 0.991   ℓ×1: 0.988   ℓ×2: 0.753   ℓ×5: 0.470
+[5] GP 后验均值与核岭回归（α = σ_n²/σ_f²）预测的最大差 3.5e-14
+[6] Forrester 函数最小值 -6.0207；30 次重复，3 个随机初始点 + 12 次迭代后的平均遗憾（当前最好 − 全局最小）：
+    EI    第 5 / 10 / 15 次评估后   2.555 /   0.488 /   0.401   15 次内找到全局最小（遗憾 &lt; 0.01）的比例 0.93
+    LCB   第 5 / 10 / 15 次评估后   2.913 /   0.239 /   0.201   15 次内找到全局最小（遗憾 &lt; 0.01）的比例 0.97
+    随机搜索  第 5 / 10 / 15 次评估后   3.224 /   1.680 /   0.750   15 次内找到全局最小（遗憾 &lt; 0.01）的比例 0.10</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 手写的公式没有写错。</strong>均值、标准差、对数边际似然都与 scikit-learn 一致到 $10^{-9}$ 左右。远离数据处的后验标准差回到先验。</li>
+  <li><strong>[2] 两种解释，差距很清楚。</strong>手写的 L-BFGS 多起点优化与 scikit-learn 找到同一组超参数，得分 −15.7。强行把 $\ell$ 固定得很长时，最优噪声跳到 0.7 左右，这是「全是噪声」的解释，得分只有约 −26。</li>
+  <li><strong>[3] 结构对了才能外推。</strong>三个单独的核，外推 RMSE 都在 1.5 以上。同时包含趋势和周期的组合核，边际似然从约 −40 升到 2–4，外推误差明显下降，其中最好的 RBF + RBF×周期只有 0.15。注意，这里单独的「周期」核没有找到真实周期 1。优化停在了一个比全部数据还长得多的周期上，效果就像一个长度尺度很短的普通核。所以它的 LML 是 −42，和 RBF 差不多，不能和图 5 里的 −71 直接比。这也是优化停在局部最优的例子。</li>
+  <li><strong>[4] 误差带会说大话。</strong>长度尺度设成最优值的 5 倍，95% 区间的实际覆盖率掉到 47%。</li>
+  <li><strong>[5] GP 均值 = 核岭回归。</strong>代码里的核没有乘 $\sigma_f^2$，所以惩罚参数要相应写成 $\sigma_n^2/\sigma_f^2$，结果是一样的。</li>
+  <li><strong>[6] 贝叶斯优化省次数。</strong>EI 与 LCB 在 15 次评估内找到全局最小的比例为 93% 与 97%，随机搜索只有 10%。既然几乎都找到了，平均遗憾为什么还有 0.401 和 0.201？因为 30 次里有一两次没找到，停在函数值约为 0 的一段平坦处，离最小值差 6 左右。30 次里有 1 次差 6，平均就多出 $6/30=0.2$。所以图 7 用中位数，不用平均数。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>不标准化 $y$ 就用零均值 GP。</strong>零均值的意思是「没有数据时，猜 0」。如果 $y$ 都在 100 附近，一离开数据，预测就会掉到 0。应该先减去均值再拟合，预测时加回来，或者用 scikit-learn 的 <code>normalize_y</code> 选项。</li>
+  <li><strong>只优化一次边际似然。</strong>曲面有多个局部最优（图 3），一次优化可能停在矮的山顶上。应该换几个起点多次重启，并检查得到的长度尺度是否合理：不应小于数据点间距，也不应远大于数据范围。</li>
+  <li><strong>把 GP 的置信带当作一定可靠。</strong>带子是在「核选对了、超参数也对」的前提下算出来的，还假设噪声处处一样大。前提不成立，95% 的带子可能只套住一半的点（图 4）。应该留一部分数据，实际数一数覆盖率。</li>
+  <li><strong>用 RBF 核外推。</strong>训练区间内拟合得漂亮，不代表区间外也行。RBF / Matérn 只在数据附近有信息量，外推一个长度尺度左右，就开始回到先验均值。要外推，就把趋势、周期这些结构写进核或均值函数。</li>
+  <li><strong>直接求逆 $(K+\sigma_n^2I)^{-1}$。</strong>公式里写着逆矩阵，不等于代码里要去求它。两个训练点靠得很近时，$K$ 的两行几乎相同，求逆的数值误差会很大。应该用 Cholesky 分解，必要时在对角线上加一个微小的数，叫抖动（jitter）。</li>
+  <li><strong>用 BO 在回测上搜索几百组参数，然后报告最好的夏普比率。</strong>这是多重检验：几百个结果里最好的那个，多半有运气成分，样本外表现会显著回落。应该留一段从没用过的数据做最后检验，并按试验次数修正夏普比率。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>用 RBF 核，信号方差 $\sigma_f^2=1$，长度尺度 $\ell=1$，噪声方差 $\sigma_n^2=0.25$。只有一个观测 $(x,y)=(0,1)$。求 $x_*=1$ 处函数值 $f$ 的后验均值与后验方差。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：只有一个观测，矩阵都变成数字，直接代 3.2 节的单点公式。</p>
+    <p>两点的协方差是 $k_*=e^{-1/2}=0.6065$。观测自己的方差是信号加噪声，$K_y=1.25$。</p>
+    <p>均值 $=0.6065\times1/1.25=0.4852$；方差 $=1-0.6065^2/1.25=1-0.2943=0.7057$。</p>
+    <p>含义：观测值是 1，隔了一个长度尺度，只能「借」到约一半；方差从 1 降到 0.71，换成标准差是从 1 降到 0.84，误差带只窄了约 16%。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>训练输出 $\bm y=\bm f+\bm\varepsilon$，噪声 $\bm\varepsilon\sim\N(\bm0,\sigma_n^2I)$ 与 $f$ 独立；$\bm f_*$ 是测试点的函数值。$K$、$K_*$、$K_{**}$ 分别是训练点之间、训练点与测试点之间、测试点之间的协方差矩阵。由多元正态的条件分布推导 GP 后验均值与协方差公式。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先写出一般的条件分布公式，再认出 GP 里谁是「已知的那部分」，谁是「要猜的那部分」，逐个代入。</p>
+    $$
+    \begin{aligned}
+    \begin{pmatrix}\bm a\\ \bm b\end{pmatrix}\sim\N\!\left(\bm0,\begin{pmatrix}A & C\\ C\T & B\end{pmatrix}\right) &\Rightarrow \bm b\mid\bm a\sim\N\big(C\T A^{-1}\bm a,\ B-C\T A^{-1}C\big) && \text{A16 的条件分布（Schur 补）} \\
+    \bm a=\bm y,\ A=K+\sigma_n^2I,\ \bm b=\bm f_*,\ C=K_*,\ B=K_{**} &\Rightarrow \bar{\bm f}_*=K_*\T(K+\sigma_n^2I)^{-1}\bm y && \operatorname{cov}(\bm y,\bm f_*)=\operatorname{cov}(\bm f+\bm\varepsilon,\bm f_*)=K_* \\
+    &\phantom{\Rightarrow}\ \operatorname{cov}(\bm f_*)=K_{**}-K_*\T(K+\sigma_n^2I)^{-1}K_* && \text{噪声独立于 }f
+    \end{aligned}
+    $$
+    <p>噪声独立于 $f$ 用了两次。一次在 $A$：$\bm y$ 的协方差等于 $K$ 加上噪声的 $\sigma_n^2I$，没有交叉项。一次在 $C$：$\bm\varepsilon$ 与 $\bm f_*$ 无关，所以 $\bm y$ 与 $\bm f_*$ 的协方差里没有噪声。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>证明：线性核 $k(x,x')=\sigma_f^2xx'$ 的 GP 后验均值等于贝叶斯线性回归 $y=wx+\varepsilon$ 的后验预测均值，其中斜率的先验是 $w\sim\N(0,\sigma_f^2)$，噪声 $\varepsilon$ 的方差是 $\sigma_n^2$。记 $\bm x$ 为所有训练输入排成的向量。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：两边各算各的，再化成同一个式子。GP 那边要对 $n\times n$ 的矩阵求逆，用一个恒等式把它变成对一个数求倒数。</p>
+    $$
+    \begin{aligned}
+    \text{GP：}\ \bar f(x_*) &= \sigma_f^2x_*\bm x\T(\sigma_f^2\bm x\bm x\T+\sigma_n^2I)^{-1}\bm y && \text{代入 }K=\sigma_f^2\bm x\bm x\T \\
+    &= \sigma_f^2x_*(\sigma_f^2\bm x\T\bm x+\sigma_n^2)^{-1}\bm x\T\bm y && \text{推式恒等式 }\bm x\T(\bm x\bm x\T c+I)^{-1}=(c\,\bm x\T\bm x+1)^{-1}\bm x\T \\
+    \text{贝叶斯回归：}\ \E[w\mid\bm y] &= \frac{\bm x\T\bm y}{\bm x\T\bm x+\sigma_n^2/\sigma_f^2} && \text{正态先验 + 正态似然（A13）} \\
+    x_*\E[w\mid\bm y] &= \bar f(x_*) && \text{第二行分子、分母同除以 }\sigma_f^2\text{ 就是它}
+    \end{aligned}
+    $$
+    <p>推式恒等式取 $c=\sigma_f^2/\sigma_n^2$。它可以这样验证：$\bm x\T(c\,\bm x\bm x\T+I)=(c\,\bm x\T\bm x+1)\bm x\T$，两边展开都是 $c\,(\bm x\T\bm x)\bm x\T+\bm x\T$；再把左边的矩阵和右边的数分别移到对面，就是恒等式。</p>
+    <p>含义：给斜率定先验，和给整条直线定先验，是同一个模型的两种写法。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 4</div>
+  <p>选超参数时，如果只求训练误差最小，总会选到最灵活的模型，也就是最小的长度尺度、零噪声。最大化边际似然为什么不会这样？</p>
+  <details><summary>查看答案</summary>
+    <p>因为边际似然是 $\bm y$ 在模型下的<em>概率密度</em>，对所有可能的数据集积分必须为 1。总量固定，押得越分散，每一处就越少。</p>
+    <p>灵活的模型能生成各种各样的数据集，因而分配给任何一个特定数据集的概率都较小。$-\frac12\log|K_y|$ 正是这一「摊薄」的度量。只有当数据确实需要灵活性时，第一项的提升足够大，复杂模型才会胜出。</p>
+    <p>这是贝叶斯推断自带的奥卡姆剃刀。它与 BIC（贝叶斯信息准则）的 $\frac d2\log n$ 惩罚同源，$d$ 是参数个数，$n$ 是样本量：BIC 就是对边际似然做近似得到的（F02）。</p>
+    <p>但它不是万能的。超参数很多时，例如高维数据用 ARD，边际似然也可能对超参数过拟合。这时需要对超参数加先验，或者用交叉验证。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>用贝叶斯优化求最小值。某点函数值的后验均值 $\mu=0$，标准差 $\sigma=1$，当前最好值 $g^+=0$。求期望改进 EI。若 $\mu=0$、$\sigma=0.1$ 呢？若 $\mu=-1$、$\sigma=0.1$ 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先算 $z_0=(g^+-\mu)/\sigma$，再代入 EI $=(g^+-\mu)\Phi(z_0)+\sigma\varphi(z_0)$。</p>
+    <ul>
+      <li>$\mu=0,\sigma=1$：$z_0=0$，EI $=0\cdot\Phi(0)+1\cdot\varphi(0)=0.3989$。</li>
+      <li>$\mu=0,\sigma=0.1$：$z_0$ 仍是 0，EI $=0.1\times0.3989=0.0399$。均值一样，不确定性越大，期望改进越大。</li>
+      <li>$\mu=-1,\sigma=0.1$：$z_0=10$，EI $\approx1\cdot\Phi(10)+0.1\varphi(10)\approx1.000$。这个点几乎肯定比现在好 1，所以期望改进就是 1。</li>
+    </ul>
+    <p>前两问的改进全部来自不确定性，是探索；第三问的改进全部来自均值，是利用。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>期权的隐含波动率随行权价变化，画出来像一个微笑。你想用 GP 在行权价维度上插值某一期限的这条微笑曲线，手上有 20 个报价。你会怎样选核、均值函数与噪声？外推到深度虚值（行权价离现价很远）时要注意什么？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>输入</strong>：不直接用行权价，用对数在值程度 $\log(K/F)$ 或 delta，使尺度统一。这里 $K$ 是行权价，$F$ 是远期价格，delta 是期权价格对标的价格的敏感度。这样不同价位的标的才能用同一个长度尺度。</p>
+    <p><strong>均值函数</strong>：先用一个简单的参数形式拟合出大致的形状，例如二次函数，或者 SVI（stochastic volatility inspired，一种常用的五参数微笑公式）。让 GP 只建模剩下的残差。这样外推时，曲线回到合理的参数形状，而不是回到 0。</p>
+    <p><strong>核</strong>：微笑曲线通常比较光滑，用 Matérn 5/2 或 RBF。</p>
+    <p><strong>噪声</strong>：每个报价可靠程度不同，可以按买卖价差设定各自的噪声方差，价差越大，噪声越大。做法是把对角线上统一的 $\sigma_n^2$ 换成每个点各自的值，这叫异方差的对角项。</p>
+    <p><strong>外推</strong>：到了没有报价的深度虚值，GP 会回到均值函数、带子变宽，这正确地反映了不确定性。但 GP 不懂金融约束。期权价格必须对行权价是凸的，等价地说，蝶式价差的价格不能是负数，否则就有无风险套利。蝶式价差是三个等间距行权价的组合：买一份低的，卖两份中间的，买一份高的。价格不为负，就是说中间那个期权不贵于两边的平均，这正是「凸」的意思。这些条件不会被 GP 自动满足，需要额外检查，或者用带约束的 GP。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>用贝叶斯优化在 2015–2020 年的数据上调一个交易策略的 6 个参数，评估 200 次，最好的样本内夏普比率为 2.1。为什么这个数字不可信？如何评估？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>为什么不可信</strong>：BO 本身就是在「挑最大值」。200 次评估中最好的那个，包含了选择偏差。即使所有参数组合的真实夏普比率都为 0，200 个带噪声的结果里，最大的也会显著大于 0。这就是多重检验问题。而且 BO 会集中评估同一区域，评估之间高度相关，到底相当于独立试了多少次，很难算清。</p>
+    <p><strong>怎么评估</strong>：</p>
+    <ul>
+      <li>保留一段完全没参与优化的样本外数据，只在最后评估一次。或者做滚动的前推验证：永远用过去调参，用未来检验。</li>
+      <li>用收缩夏普比率（deflated Sharpe ratio）按试验次数修正：试得越多，要求的门槛越高。</li>
+      <li>检查最优参数附近的稳健性。参数稍微一变，表现仍然不错，像「高原」，比较可信；一变就垮，像「尖峰」，多半是碰巧。</li>
+    </ul>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 8</div>
+  <p>用 $n=10\,000$ 个训练点做精确 GP，也就是不用任何近似。对 $n\times n$ 的矩阵 $K$ 做 Cholesky 分解，约需多少次浮点运算（一次加法或乘法）？用双精度存储 $K$，每个数占 8 字节，需要多少内存？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>时间</strong>：Cholesky 约 $n^3/3\approx3.3\times10^{11}$ 次浮点运算。单核每秒 $10^{10}$ 次，约需半分钟。听起来不多，但超参数优化要重复几十到几百次。</p>
+    <p><strong>内存</strong>：$K$ 有 $10^8$ 个元素，$\times8$ 字节 $=800$ MB。</p>
+    <p>点数再多 10 倍，$n=10^5$ 时，时间变成 1000 倍，内存变成 100 倍，分别为 $3.3\times10^{14}$ 次与 80 GB，必须用近似方法。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）没有 GP 专章。相关的是第 7 章的光滑样条（§7.5，GP 均值的一个特例），以及 §2.2.2 的偏差–方差权衡：长度尺度就在调这个权衡。</li>
+  <li><strong>ESL</strong>（2nd ed.）§5.8 正则化与再生核希尔伯特空间，讲核岭回归 = GP 均值，以及表示定理。§5.4 光滑样条，§5.2.3 是用样条做平滑的一个例子。§8.3 讲贝叶斯方法，§8.4 讲自助法与贝叶斯推断的关系。</li>
+  <li><strong>Murphy PML</strong>（2022）§17.1 Mercer 核，§17.2 高斯过程，包括 GP 回归、边际似然、核学习。续篇 <em>Probabilistic Machine Learning: Advanced Topics</em>（2023）第 18 章讲高斯过程，§6.6 讲贝叶斯优化。</li>
+  <li>补充：Rasmussen &amp; Williams (2006) <em>Gaussian Processes for Machine Learning</em> 第 2、4、5 章，分别讲回归、核函数、超参数选择，是本章的标准参考。想看贝叶斯优化，从 Frazier (2018) <em>A Tutorial on Bayesian Optimization</em> 开始；期望改进由 Mockus 等人在 20 世纪 70 年代提出，让它流行起来的是 Jones, Schonlau &amp; Welch (1998)，他们的算法叫 EGO（efficient global optimization，高效全局优化）。用程序搜索核结构，见 Duvenaud et al. (2013)。</li>
+</ul>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ---------- 核与 GP ---------- */
+  const KERN = {
+    rbf: (r, l) => Math.exp(-0.5 * r * r / (l * l)),
+    m12: (r, l) => Math.exp(-Math.abs(r) / l),
+    m32: (r, l) => { const a = Math.sqrt(3) * Math.abs(r) / l; return (1 + a) * Math.exp(-a); },
+    m52: (r, l) => { const a = Math.sqrt(5) * Math.abs(r) / l; return (1 + a + a * a / 3) * Math.exp(-a); },
+    per: (r, l, p) => Math.exp(-2 * Math.sin(Math.PI * Math.abs(r) / p) ** 2 / (l * l)),
+  };
+  function chol(A) { const n = A.length, L = M.range(0, n).map(() => new Float64Array(n)); for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) { let s = A[i][j]; for (let k = 0; k < j; k++) s -= L[i][k] * L[j][k]; if (i === j) { if (s <= 0) return null; L[i][i] = Math.sqrt(s); } else L[i][j] = s / L[j][j]; } return L; }
+  const fwd = (L, b) => { const n = b.length, x = new Float64Array(n); for (let i = 0; i < n; i++) { let s = b[i]; for (let k = 0; k < i; k++) s -= L[i][k] * x[k]; x[i] = s / L[i][i]; } return x; };
+  const bwd = (L, b) => { const n = b.length, x = new Float64Array(n); for (let i = n - 1; i >= 0; i--) { let s = b[i]; for (let k = i + 1; k < n; k++) s -= L[k][i] * x[k]; x[i] = s / L[i][i]; } return x; };
+  /* kf(a,b) 返回 k(a,b)，sn2 噪声方差 */
+  function gpFit(X, y, kf, sn2) { const n = X.length, K = X.map((a, i) => X.map((b, j) => kf(a, b) + (i === j ? sn2 + 1e-10 : 0))), L = chol(K); if (!L) return null; const al = bwd(L, fwd(L, y)); let lml = -0.5 * y.reduce((t, v, i) => t + v * al[i], 0) - 0.5 * n * Math.log(2 * Math.PI); for (let i = 0; i < n; i++) lml -= Math.log(L[i][i]); return { X, L, al, lml, kf, sn2 }; }
+  function gpPred(g, xs) { return xs.map(x => { const ks = g.X.map(a => g.kf(a, x)), v = fwd(g.L, ks); return { mu: ks.reduce((t, k, i) => t + k * g.al[i], 0), var: Math.max(g.kf(x, x) - v.reduce((t, w) => t + w * w, 0), 0) }; }); }
+  function gpPredCov(g, xs) { const V = xs.map(x => fwd(g.L, g.X.map(a => g.kf(a, x)))); return xs.map((a, i) => xs.map((b, j) => g.kf(a, b) - V[i].reduce((t, w, k) => t + w * V[j][k], 0))); }
+  function mvnSample(mu, C, R, jit = 1e-6) { const n = mu.length, sc = Math.max(...C.map((r, i) => r[i]), 1e-12); let L = null, j = jit; while (!L && j < 1) { L = chol(C.map((r, a) => r.map((v, b) => v + (a === b ? j * sc : 0)))); j *= 10; } const z = M.range(0, n).map(() => R.normal()); return mu.map((m, i) => { let s = m; for (let k = 0; k <= i; k++) s += L[i][k] * z[k]; return s; }); }
+  function nelderMead(f, x0, step = 0.5, iters = 200) { const n = x0.length; let S = [x0.slice(), ...M.range(0, n).map(i => x0.map((v, j) => v + (i === j ? step : 0)))].map(x => ({ x, f: f(x) })); for (let it = 0; it < iters; it++) { S.sort((a, b) => a.f - b.f); const c = M.range(0, n).map(j => M.mean(S.slice(0, n).map(s => s.x[j]))), w = S[n], pt = t => c.map((v, j) => v + t * (w.x[j] - v)), r = pt(-1), fr = f(r); if (fr < S[0].f) { const e = pt(-2), fe = f(e); S[n] = fe < fr ? { x: e, f: fe } : { x: r, f: fr }; } else if (fr < S[n - 1].f) S[n] = { x: r, f: fr }; else { const k = pt(0.5), fk = f(k); if (fk < w.f) S[n] = { x: k, f: fk }; else S = S.map((s, i) => (i === 0 ? s : { x: s.x.map((v, j) => S[0].x[j] + 0.5 * (v - S[0].x[j])), f: f(s.x.map((v, j) => S[0].x[j] + 0.5 * (v - S[0].x[j]))) })); } } S.sort((a, b) => a.f - b.f); return S[0]; }
+  /* RBF/Matérn GP 的超参数优化：参数 = log(ℓ, σ_f², σ_n²) */
+  const mkK = (type, l, sf2) => (a, b) => sf2 * KERN[type](a - b, l);
+  function fitHyp(X, y, type = 'rbf', starts = [[0, 0, -3]], bounds = [[-4, 3], [-5, 6], [-14, 2]], iters = 150) { const f = p => { for (let i = 0; i < 3; i++) if (p[i] < bounds[i][0] || p[i] > bounds[i][1]) return 1e10; const g = gpFit(X, y, mkK(type, Math.exp(p[0]), Math.exp(p[1])), Math.exp(p[2])); return g ? -g.lml : 1e10; }; let best = null; starts.forEach(s => { const r = nelderMead(f, s, 0.7, iters); if (!best || r.f < best.f) best = r; }); return { l: Math.exp(best.x[0]), sf2: Math.exp(best.x[1]), sn2: Math.exp(best.x[2]), lml: -best.f }; }
+  const normPdf = z => Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+  const ftrue = x => Math.sin(3 * x) + 0.3 * x;
+  const forr = x => (6 * x - 2) ** 2 * Math.sin(12 * x - 4);
+  const band = (P, xs, lo, hi, color, name) => ({ x: [...xs, ...xs.slice().reverse()], y: [...hi, ...lo.slice().reverse()], fill: 'toself', fillcolor: color, line: { width: 0 }, name, hoverinfo: 'skip' });
+
+  /* ====================== 图 1：先验样本 ====================== */
+  (function () {
+    const s = { type: 'rbf', l: 1, sf: 1, p: 3 }, G = M.linspace(0, 10, 150);
+    const ro = SC.readout('ro-prior');
+    let seeder;
+    const gen = R => { s.R = R; s.z = M.range(0, 5).map(() => M.range(0, G.length).map(() => R.normal())); comp(); };
+    const comp = () => { const kf = (a, b) => s.sf ** 2 * KERN[s.type](a - b, s.l, s.p), C = G.map(a => G.map(b => kf(a, b))); let L = null, j = 1e-8; while (!L) { L = chol(C.map((r, a) => r.map((v, b) => v + (a === b ? j * s.sf ** 2 : 0)))); j *= 10; } s.samp = s.z.map(z => G.map((_, i) => { let v = 0; for (let k = 0; k <= i; k++) v += L[i][k] * z[k]; return v; })); };
+    SC.segmented('ctl-prior', { label: '核', options: [{ value: 'rbf', label: 'RBF' }, { value: 'm12', label: 'Matérn 1/2' }, { value: 'm32', label: 'Matérn 3/2' }, { value: 'm52', label: 'Matérn 5/2' }, { value: 'per', label: '周期' }], value: s.type, onChange: v => { s.type = v; comp(); up(); } });
+    SC.slider('ctl-prior', { label: '长度尺度 $\\ell$', min: 0.2, max: 5, step: 0.1, value: s.l, onInput: v => { s.l = v; comp(); up(); } });
+    SC.slider('ctl-prior', { label: '$\\sigma_f$', min: 0.2, max: 3, step: 0.1, value: s.sf, onInput: v => { s.sf = v; comp(); up(); } });
+    SC.slider('ctl-prior', { label: '周期 $p$（周期核）', min: 1, max: 6, step: 0.5, value: s.p, onInput: v => { s.p = v; comp(); up(); } });
+    seeder = SC.seedControl('ctl-prior', { seed: 101, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chF.update(); chK.update(); }
+    const chF = SC.chart('ch-prior-f', P => { const cross = s.samp.map(f => f.reduce((c, v, i) => c + (i && Math.sign(v) !== Math.sign(f[i - 1]) ? 1 : 0), 0)); ro.set(`${{ rbf: 'RBF', m12: 'Matérn 1/2', m32: 'Matérn 3/2', m52: 'Matérn 5/2', per: '周期' }[s.type]}，$\\ell=${F(s.l, 1)}$，$\\sigma_f=${F(s.sf, 1)}$，$p=${F(s.p, 1)}$${s.type === 'per' ? '' : '（仅周期核使用）'} &nbsp;·&nbsp; 5 条样本在 $[0,10]$ 上穿过 0 的平均次数 $${F(M.mean(cross), 1)}$`); return { data: [
+      band(P, G, G.map(() => -2 * s.sf), G.map(() => 2 * s.sf), SC.alpha(P.ink2, 0.12), '±2σ_f'),
+      ...s.samp.map((f, k) => ({ x: G, y: f, mode: 'lines', line: { color: P.c[k], width: 2 }, name: '样本 ' + (k + 1), hoverinfo: 'skip' })),
+    ], layout: { showlegend: false, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'f(x)' }, range: [-3.5 * s.sf, 3.5 * s.sf] } } }; });
+    const chK = SC.chart('ch-prior-k', P => { const r = M.linspace(0, 6, 200); return { data: [{ x: r, y: r.map(v => KERN[s.type](v, s.l, s.p)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'k(r)', hovertemplate: 'r=%{x:.2f}<br>k/σ²=%{y:.3f}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '距离 r = |x − x′|' } }, yaxis: { title: { text: '相关系数 k(r) / σ_f²' }, range: [-0.05, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 2：点击添加观测 ====================== */
+  (function () {
+    const s = { type: 'rbf', l: 1, sf: 1, sn: 0.15, showS: true, showT: false }, G = M.linspace(0, 10, 160);
+    const ro = SC.readout('ro-gp');
+    let seeder, sl = {};
+    const gen = R => { s.R = R; s.pts = [1.5, 3.2, 4.0, 7.0].map(x => [x, 0.6 * Math.sin(1.2 * x) + 0.15 * R.normal()]); s.z = M.range(0, 3).map(() => M.range(0, G.length).map(() => R.normal())); };
+    SC.segmented('ctl-gp', { label: '核', options: [{ value: 'rbf', label: 'RBF' }, { value: 'm32', label: 'Matérn 3/2' }], value: s.type, onChange: v => { s.type = v; ch.update(); } });
+    sl.l = SC.slider('ctl-gp', { label: '长度尺度 $\\ell$', min: 0.1, max: 6, step: 0.05, value: s.l, onInput: v => { s.l = v; ch.update(); } });
+    sl.sf = SC.slider('ctl-gp', { label: '$\\sigma_f$', min: 0.1, max: 3, step: 0.05, value: s.sf, onInput: v => { s.sf = v; ch.update(); } });
+    sl.sn = SC.slider('ctl-gp', { label: '噪声 $\\sigma_n$', min: 0.01, max: 1.5, step: 0.01, value: s.sn, onInput: v => { s.sn = v; ch.update(); } });
+    SC.button('ctl-gp', { label: '最大化边际似然', primary: true, onClick: () => { if (s.pts.length < 2) return; const X = s.pts.map(p => p[0]), y = s.pts.map(p => p[1]), h = fitHyp(X, y, s.type, [[0, 0, -3], [-1.5, -1, -2], [1.5, 0.5, -1]], [[Math.log(0.1), Math.log(6)], [Math.log(0.01), Math.log(9)], [Math.log(1e-4), Math.log(2.25)]]); sl.l.set(h.l, false); sl.sf.set(Math.sqrt(h.sf2), false); sl.sn.set(Math.sqrt(h.sn2), false); s.l = sl.l.get(); s.sf = sl.sf.get(); s.sn = sl.sn.get(); ch.update(); } });
+    SC.button('ctl-gp', { label: '清空', onClick: () => { s.pts = []; ch.update(); } });
+    SC.checkbox('ctl-gp', { label: '后验样本', value: s.showS, onChange: v => { s.showS = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-gp', { seed: 102, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-gp', P => {
+      const kf = mkK(s.type, s.l, s.sf ** 2), sn2 = s.sn ** 2;
+      let mu, sd, samp = [], lml = null;
+      if (s.pts.length) { const g = gpFit(s.pts.map(p => p[0]), s.pts.map(p => p[1]), kf, sn2), pr = gpPred(g, G); mu = pr.map(p => p.mu); sd = pr.map(p => Math.sqrt(p.var)); lml = g.lml; if (s.showS) { const C = gpPredCov(g, G); samp = s.z.map(z => { const R = { normal: (() => { let i = 0; return () => z[i++]; })() }; return mvnSample(mu, C, R); }); } }
+      else { mu = G.map(() => 0); sd = G.map(() => s.sf); if (s.showS) { const C = G.map(a => G.map(b => kf(a, b))); samp = s.z.map(z => { let i = 0; return mvnSample(mu, C, { normal: () => z[i++] }); }); } }
+      const imax = sd.indexOf(Math.max(...sd));
+      ro.set(`${s.pts.length} 个观测 &nbsp;·&nbsp; ${lml == null ? '（无数据：显示先验）' : `对数边际似然 $${F(lml, 2)}$`} &nbsp;·&nbsp; 后验 sd 最小 $${F(Math.min(...sd), 3)}$、最大 $${F(sd[imax], 3)}$（在 $x=${F(G[imax], 2)}$；先验 $\\sigma_f=${F(s.sf, 2)}$） &nbsp;·&nbsp; $\\ell=${F(s.l, 2)}$，$\\sigma_n=${F(s.sn, 3)}$`);
+      return { data: [
+        band(P, G, mu.map((m, i) => m - 1.96 * Math.sqrt(sd[i] ** 2 + sn2)), mu.map((m, i) => m + 1.96 * Math.sqrt(sd[i] ** 2 + sn2)), SC.alpha(P.c[0], 0.1), 'y 的 95% 预测区间'),
+        band(P, G, mu.map((m, i) => m - 1.96 * sd[i]), mu.map((m, i) => m + 1.96 * sd[i]), SC.alpha(P.c[0], 0.25), 'f 的 95% 区间'),
+        ...samp.map((f, k) => ({ x: G, y: f, mode: 'lines', line: { color: P.c[2 + k], width: 1.2 }, name: k ? undefined : '后验样本', showlegend: k === 0, hoverinfo: 'skip' })),
+        { x: G, y: mu, mode: 'lines', line: { color: P.c[0], width: 3 }, name: '后验均值', hovertemplate: 'x=%{x:.2f}<br>μ=%{y:.3f}<extra></extra>' },
+        { x: s.pts.map(p => p[0]), y: s.pts.map(p => p[1]), mode: 'markers', marker: { color: P.c[1], size: 11, line: { color: P.surface, width: 2 } }, name: '观测', hovertemplate: '(%{x:.2f}, %{y:.2f})<extra>观测</extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x（点击添加观测）' }, range: [0, 10], fixedrange: true }, yaxis: { title: { text: 'y' }, range: [-3, 3], fixedrange: true }, hovermode: 'closest', dragmode: false } };
+    });
+    ch.el.addEventListener('click', ev => { const fl = ch.el._fullLayout; if (!fl) return; const bb = ch.el.getBoundingClientRect(), xa = fl.xaxis, ya = fl.yaxis, px = ev.clientX - bb.left - xa._offset, py = ev.clientY - bb.top - ya._offset; if (px < 0 || px > xa._length || py < 0 || py > ya._length) return; const x = xa.p2l(px), y = ya.p2l(py), near = s.pts.findIndex(p => Math.abs(p[0] - x) < 0.12 && Math.abs(p[1] - y) < 0.15); if (near >= 0) s.pts.splice(near, 1); else s.pts.push([x, y]); ch.update(); });
+  })();
+
+  /* ====================== 图 3：边际似然曲面 ====================== */
+  (function () {
+    const s = { n: 20 }, LG = M.linspace(-1.3, 1.2, 46), SG = M.linspace(-2, 0.3, 42), G = M.linspace(-0.5, 5.5, 140);
+    const ro = SC.readout('ro-lml');
+    let seeder;
+    const gen = R => { s.R = R; s.base = M.range(0, 60).map(() => { const x = 5 * R.random(); return [x, ftrue(x) + 0.2 * R.normal()]; }); comp(); };
+    const comp = () => { const d = s.base.slice(0, s.n), X = d.map(p => p[0]), ym = M.mean(d.map(p => p[1])); s.X = X; s.y = d.map(p => p[1] - ym); s.ym = ym; s.sf2 = M.variance(s.y); s.Z = SG.map(ls => LG.map(ll => { const g = gpFit(X, s.y, mkK('rbf', 10 ** ll, s.sf2), (10 ** ls) ** 2); return g ? g.lml : NaN; })); const peaks = []; for (let i = 0; i < SG.length; i++) for (let j = 0; j < LG.length; j++) { const v = s.Z[i][j]; let ok = isFinite(v); for (let di = -1; di <= 1 && ok; di++) for (let dj = -1; dj <= 1; dj++) { if (!di && !dj) continue; const w = s.Z[i + di] && s.Z[i + di][j + dj]; if (w !== undefined && w > v) { ok = false; break; } } if (ok && i > 0 && j > 0 && i < SG.length - 1 && j < LG.length - 1) peaks.push({ ll: LG[j], ls: SG[i], v }); } peaks.sort((a, b) => b.v - a.v); let gm = null; s.Z.forEach((r, i) => r.forEach((v, j) => { if (isFinite(v) && (!gm || v > gm.v)) gm = { ll: LG[j], ls: SG[i], v, edge: true }; })); if (!peaks.length || gm.v > peaks[0].v) peaks.unshift(gm);  /* 小样本时最高点可能落在图的边缘 */ s.peaks = peaks.slice(0, 2); s.sel = s.sel && s.selKeep ? s.sel : { ll: s.peaks[0].ll, ls: s.peaks[0].ls }; s.selKeep = false; };
+    SC.slider('ctl-lml', { label: '样本量 $n$', min: 8, max: 60, step: 1, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; comp(); up(); } });
+    seeder = SC.seedControl('ctl-lml', { seed: 103, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chH.update(); chF.update(); }
+    const chH = SC.chart('ch-lml-h', P => { const mx = Math.max(...s.Z.flat().filter(isFinite)); return { data: [
+      { type: 'contour', x: LG, y: SG, z: s.Z.map(r => r.map(v => Math.max(v, mx - 30))), colorscale: [[0, P.surface], [1, P.c[0]]], contours: { coloring: 'heatmap', start: mx - 30, end: mx, size: 2, showlines: true }, line: { color: SC.alpha(P.ink, 0.25), width: 0.5 }, colorbar: { title: { text: 'LML', side: 'right' }, thickness: 12 }, hovertemplate: 'log₁₀ℓ=%{x:.2f}<br>log₁₀σₙ=%{y:.2f}<br>LML=%{z:.2f}<extra></extra>' },
+      ...s.peaks.map((p, k) => ({ x: [p.ll], y: [p.ls], mode: 'markers', marker: { symbol: 'x', size: 14, color: k ? P.c[2] : P.c[1], line: { color: P.ink, width: 1 } }, name: k ? '局部最大' : '全局最大', hoverinfo: 'skip' })),
+      { x: [s.sel.ll], y: [s.sel.ls], mode: 'markers', marker: { size: 12, color: 'rgba(0,0,0,0)', line: { color: P.ink, width: 2.5 } }, name: '当前选择', hoverinfo: 'skip' },
+    ], layout: { showlegend: false, xaxis: { title: { text: 'log₁₀ 长度尺度 ℓ' } }, yaxis: { title: { text: 'log₁₀ 噪声 σ_n' } } } }; });
+    chH.el.on('plotly_click', ev => { const p = ev.points && ev.points[0]; if (!p) return; s.sel = { ll: p.x, ls: p.y }; up(); });
+    const chF = SC.chart('ch-lml-f', P => { const l = 10 ** s.sel.ll, sn2 = (10 ** s.sel.ls) ** 2, g = gpFit(s.X, s.y, mkK('rbf', l, s.sf2), sn2), pr = gpPred(g, G), mu = pr.map(p => p.mu + s.ym), sd = pr.map(p => Math.sqrt(p.var + sn2));
+      ro.set(`选择 $\\ell=${F(l, 3)}$，$\\sigma_n=${F(Math.sqrt(sn2), 3)}$：对数边际似然 $${F(g.lml, 2)}$ &nbsp;·&nbsp; ${s.peaks.map((p, k) => `${k ? '局部' : '全局'}最大${p.edge ? '（在图的边缘）' : ''} $\\ell=${F(10 ** p.ll, 2)},\\sigma_n=${F(10 ** p.ls, 2)}$，LML $${F(p.v, 2)}$`).join('；')}（真实 $\\sigma_n=0.2$）`);
+      return { data: [band(P, G, mu.map((m, i) => m - 1.96 * sd[i]), mu.map((m, i) => m + 1.96 * sd[i]), SC.alpha(P.c[0], 0.2), '95% 预测区间'), { x: G, y: G.map(ftrue), mode: 'lines', line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '真实函数', hoverinfo: 'skip' }, { x: G, y: mu, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '后验均值', hoverinfo: 'skip' }, { x: s.X, y: s.y.map(v => v + s.ym), mode: 'markers', marker: { color: P.c[1], size: 8, line: { color: P.surface, width: 1.5 } }, name: '数据', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'y' }, range: [-2.5, 3.5] } } }; });
+  })();
+
+  /* ====================== 图 4：覆盖率 ====================== */
+  (function () {
+    const s = { ml: 0, mn: 0 }, G = M.linspace(0, 5, 150);
+    const ro = SC.readout('ro-cov');
+    let seeder;
+    const gen = R => { const X = M.range(0, 20).map(() => 5 * R.random()); s.X = X; s.y = X.map(x => ftrue(x) + 0.2 * R.normal()); s.ym = M.mean(s.y); s.yc = s.y.map(v => v - s.ym); s.h = fitHyp(X, s.yc, 'rbf', [[0, 0, -3], [-1, 0.5, -4], [1, 0, -1]]); s.T = M.range(0, 500).map(() => { const x = 5 * R.random(); return [x, ftrue(x) + 0.2 * R.normal()]; }); };
+    SC.slider('ctl-cov', { label: '长度尺度乘数', min: -1.5, max: 1.5, step: 0.05, value: s.ml, fmt: v => '×' + Math.exp(v).toFixed(2), onInput: v => { s.ml = v; ch.update(); } });
+    SC.slider('ctl-cov', { label: '噪声乘数', min: -1.5, max: 1.5, step: 0.05, value: s.mn, fmt: v => '×' + Math.exp(v).toFixed(2), onInput: v => { s.mn = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-cov', { seed: 104, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-cov', P => { const l = s.h.l * Math.exp(s.ml), sn2 = s.h.sn2 * Math.exp(2 * s.mn), g = gpFit(s.X, s.yc, mkK('rbf', l, s.h.sf2), sn2), pg = gpPred(g, G), pt = gpPred(g, s.T.map(t => t[0])), inside = s.T.map((t, i) => Math.abs(t[1] - s.ym - pt[i].mu) < 1.96 * Math.sqrt(pt[i].var + sn2)), cov = inside.filter(Boolean).length / inside.length, mu = pg.map(p => p.mu + s.ym), sd = pg.map(p => Math.sqrt(p.var + sn2));
+      ro.set(`边际似然最优：$\\ell=${F(s.h.l, 3)}$，$\\sigma_n=${F(Math.sqrt(s.h.sn2), 3)}$；当前 $\\ell=${F(l, 3)}$，$\\sigma_n=${F(Math.sqrt(sn2), 3)}$ &nbsp;·&nbsp; 95% 预测区间在 500 个新点上的覆盖率 <b>${(100 * cov).toFixed(1)}%</b> &nbsp;·&nbsp; 平均区间宽度 $${F(2 * 1.96 * M.mean(sd), 3)}$`);
+      return { data: [band(P, G, mu.map((m, i) => m - 1.96 * sd[i]), mu.map((m, i) => m + 1.96 * sd[i]), SC.alpha(P.c[0], 0.2), '95% 预测区间'), { x: G, y: mu, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '后验均值', hoverinfo: 'skip' },
+        { x: s.T.filter((_, i) => inside[i]).map(t => t[0]), y: s.T.filter((_, i) => inside[i]).map(t => t[1]), mode: 'markers', marker: { color: SC.alpha(P.c[0], 0.45), size: 4 }, name: '新点：区间内', hoverinfo: 'skip' },
+        { x: s.T.filter((_, i) => !inside[i]).map(t => t[0]), y: s.T.filter((_, i) => !inside[i]).map(t => t[1]), mode: 'markers', marker: { color: P.c[1], size: 6 }, name: '新点：区间外', hoverinfo: 'skip' },
+        { x: s.X, y: s.y, mode: 'markers', marker: { color: P.ink, size: 9, line: { color: P.surface, width: 1.5 } }, name: '训练点', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'y' } } } }; });
+  })();
+
+  /* ====================== 图 5：核组合 ====================== */
+  (function () {
+    const s = { k: 'sum' }, NAMES = { rbf: 'RBF', m52: 'Matérn 5/2', per: '周期', sum: 'RBF + 周期', prod: 'RBF + RBF×周期' }, TG = M.linspace(0, 8, 200);
+    const ro = SC.readout('ro-comp');
+    let seeder;
+    const g = t => 0.4 * t + Math.sin(2 * Math.PI * t) + 0.3 * Math.sin(4 * Math.PI * t);
+    /* 参数（对数）：rbf/m52: [ℓ, σ², σn²]; per: [ℓ, p, σ², σn²]; sum: [ℓ1, σ1², ℓp, p, σ2², σn²]; prod: [ℓ1, σ1², ℓ2, ℓp, p, σ2², σn²] */
+    const kfOf = (k, q) => { const e = q.map(Math.exp); if (k === 'rbf' || k === 'm52') return [(a, b) => e[1] * KERN[k](a - b, e[0]), e[2]]; if (k === 'per') return [(a, b) => e[2] * KERN.per(a - b, e[0], e[1]), e[3]]; if (k === 'sum') return [(a, b) => e[1] * KERN.rbf(a - b, e[0]) + e[4] * KERN.per(a - b, e[2], e[3]), e[5]]; return [(a, b) => e[1] * KERN.rbf(a - b, e[0]) + e[5] * KERN.rbf(a - b, e[2]) * KERN.per(a - b, e[3], e[4]), e[6]]; };
+    const X0 = { rbf: [0, 0, -3], m52: [0, 0, -3], per: [0, 0, 0, -3], sum: [Math.log(5), 0, 0, 0, 0, -3], prod: [Math.log(5), 0, Math.log(5), 0, 0, 0, -3] };
+    const gen = R => { s.t = M.range(0, 80).map(i => i * 0.1); s.y = s.t.map(t => g(t) + 0.15 * R.normal()); const tr = s.t.map((t, i) => i).filter(i => s.t[i] < 6); s.Xtr = tr.map(i => s.t[i]); const ytr = tr.map(i => s.y[i]); s.mu0 = M.mean(ytr); s.sd0 = M.sd(ytr); s.ytr = ytr.map(v => (v - s.mu0) / s.sd0); s.fits = {}; Object.keys(NAMES).forEach(k => { const f = q => { if (q.some(v => v < -12 || v > 6)) return 1e10; const [kf, sn2] = kfOf(k, q), gg = gpFit(s.Xtr, s.ytr, kf, sn2); return gg ? -gg.lml : 1e10; }; const r = nelderMead(f, X0[k], 0.4, 120 * X0[k].length), [kf, sn2] = kfOf(k, r.x), gg = gpFit(s.Xtr, s.ytr, kf, sn2), pr = gpPred(gg, TG); const mu = pr.map(p => p.mu * s.sd0 + s.mu0), sd = pr.map(p => Math.sqrt(p.var + sn2) * s.sd0), te = s.t.map((t, i) => i).filter(i => s.t[i] >= 6), pt = gpPred(gg, te.map(i => s.t[i])); s.fits[k] = { mu, sd, lml: -r.f - s.ytr.length * Math.log(s.sd0), rmse: Math.sqrt(M.mean(te.map((i, j) => (pt[j].mu * s.sd0 + s.mu0 - s.y[i]) ** 2))), cov: M.mean(te.map((i, j) => (Math.abs(pt[j].mu * s.sd0 + s.mu0 - s.y[i]) < 1.96 * Math.sqrt(pt[j].var + sn2) * s.sd0 ? 1 : 0))) }; }); };
+    SC.segmented('ctl-comp', { label: '核', options: Object.entries(NAMES).map(([value, label]) => ({ value, label })), value: s.k, onChange: v => { s.k = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-comp', { seed: 105, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-comp', P => { const f = s.fits[s.k]; ro.set(Object.entries(NAMES).map(([k, n]) => `${k === s.k ? '<b>' : ''}${n}：LML $${F(s.fits[k].lml, 1)}$，外推 RMSE $${F(s.fits[k].rmse, 3)}$${k === s.k ? '</b>' : ''}`).join(' &nbsp;·&nbsp; ')); const tr = s.t.map((_, i) => i).filter(i => s.t[i] < 6), te = s.t.map((_, i) => i).filter(i => s.t[i] >= 6); return { data: [
+      band(P, TG, f.mu.map((m, i) => m - 1.96 * f.sd[i]), f.mu.map((m, i) => m + 1.96 * f.sd[i]), SC.alpha(P.c[0], 0.2), '95% 预测区间'),
+      { x: TG, y: f.mu, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '后验均值', hoverinfo: 'skip' },
+      { x: tr.map(i => s.t[i]), y: tr.map(i => s.y[i]), mode: 'markers', marker: { color: P.ink, size: 5 }, name: '训练（t < 6）', hoverinfo: 'skip' },
+      { x: te.map(i => s.t[i]), y: te.map(i => s.y[i]), mode: 'markers', marker: { color: P.c[1], size: 6, symbol: 'circle-open', line: { width: 1.5 } }, name: '未来（不参与拟合）', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 6, x1: 6, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot', width: 1.5 } }], xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: 'y' } } } }; });
+  })();
+
+  /* ====================== 图 6：BO 单步 ====================== */
+  const GB = M.linspace(0, 1, 301);
+  function boStep(Xo, yo, acq, par) { const m0 = M.mean(yo), s0 = M.sd(yo) || 1, yc = yo.map(v => (v - m0) / s0), h = fitHyp(Xo, yc, 'm52', [[Math.log(0.2), 0, -6], [Math.log(0.05), 0, -6]], [[Math.log(0.01), Math.log(2)], [-5, 4], [-14, 0]], 100), g = gpFit(Xo, yc, mkK('m52', h.l, h.sf2), h.sn2), pr = gpPred(g, GB), mu = pr.map(p => p.mu * s0 + m0), sd = pr.map(p => Math.sqrt(p.var) * s0), best = Math.min(...yo);
+    const a = mu.map((m, i) => { const sg = Math.max(sd[i], 1e-9); if (acq === 'ei') { const z = (best - par - m) / sg; return (best - par - m) * M.normCdf(z) + sg * normPdf(z); } if (acq === 'pi') return M.normCdf((best - par - m) / sg); return -(m - par * sg); }); let ia = 0; a.forEach((v, i) => { if (v > a[ia]) ia = i; }); return { mu, sd, a, next: GB[ia], h }; }
+  (function () {
+    const s = { acq: 'ei', par: { ei: 0, pi: 0, lcb: 2 } };
+    const ro = SC.readout('ro-bo');
+    let seeder, slP;
+    const gen = R => { s.R = R; s.init = M.range(0, 3).map(() => R.random()); reset(); };
+    const reset = () => { s.X = s.init.slice(); s.y = s.X.map(forr); s.st = boStep(s.X, s.y, s.acq, s.par[s.acq]); };
+    const step = () => { if (s.X.length >= 20) return false; const x = s.st.next; s.X.push(x); s.y.push(forr(x)); s.st = boStep(s.X, s.y, s.acq, s.par[s.acq]); return s.X.length < 20; };
+    SC.segmented('ctl-bo', { label: '采集函数', options: [{ value: 'ei', label: 'EI' }, { value: 'lcb', label: 'LCB' }, { value: 'pi', label: 'PI' }], value: s.acq, onChange: v => { s.acq = v; slP.set(s.par[v], false); reset(); up(); } });
+    slP = SC.slider('ctl-bo', { label: '参数（EI/PI 的 $\\xi$，LCB 的 $\\kappa$）', min: 0, max: 5, step: 0.1, value: s.par.ei, onInput: v => { s.par[s.acq] = v; s.st = boStep(s.X, s.y, s.acq, v); up(); } });
+    SC.animator('ctl-bo', { interval: 700, step: () => { const r = step(); up(); return r; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-bo', { seed: 106, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chF.update(); chA.update(); }
+    const chF = SC.chart('ch-bo-f', P => { const st = s.st, ib = s.y.indexOf(Math.min(...s.y)); ro.set(`已评估 ${s.X.length} 次（3 个随机初始点）&nbsp;·&nbsp; 当前最好 $g(${F(s.X[ib], 3)})=${F(s.y[ib], 3)}$，遗憾 $${F(s.y[ib] + 6.0207, 3)}$ &nbsp;·&nbsp; 下一个点 $x=${F(st.next, 3)}$ &nbsp;·&nbsp; GP 超参数（Matérn 5/2，标准化后）$\\ell=${F(st.h.l, 3)}$`); return { data: [
+      band(P, GB, st.mu.map((m, i) => m - 1.96 * st.sd[i]), st.mu.map((m, i) => m + 1.96 * st.sd[i]), SC.alpha(P.c[0], 0.2), '95% 区间'),
+      { x: GB, y: GB.map(forr), mode: 'lines', line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '真实 g(x)（算法看不到）', hoverinfo: 'skip' },
+      { x: GB, y: st.mu, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'GP 均值', hoverinfo: 'skip' },
+      { x: s.X, y: s.y, mode: 'markers+text', text: s.X.map((_, i) => (i < 3 ? '' : String(i - 2))), textposition: 'top center', textfont: { size: 10, color: P.ink }, marker: { color: s.X.map((_, i) => (i < 3 ? P.ink : P.c[1])), size: 9, line: { color: P.surface, width: 1.5 } }, name: '已评估（数字 = 第几次迭代）', hoverinfo: 'skip' },
+      { x: [st.next, st.next], y: [-10, 18], mode: 'lines', line: { color: P.c[7], width: 2 }, name: '下一个点', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: 'x' }, range: [0, 1] }, yaxis: { title: { text: 'g(x)' }, range: [-9, 17] }, margin: { t: 50 } } }; });
+    const chA = SC.chart('ch-bo-a', P => ({ data: [{ x: GB, y: s.st.a, mode: 'lines', fill: 'tozeroy', fillcolor: SC.alpha(P.c[2], 0.2), line: { color: P.c[2], width: 2 }, name: '采集函数', hovertemplate: 'x=%{x:.3f}<br>a=%{y:.4g}<extra></extra>' }, { x: [s.st.next], y: [Math.max(...s.st.a)], mode: 'markers', marker: { color: P.c[7], size: 10 }, name: '最大值', hoverinfo: 'skip' }], layout: { showlegend: false, xaxis: { title: { text: 'x' }, range: [0, 1] }, yaxis: { title: { text: { ei: 'EI(x)', pi: 'PI(x)', lcb: '−LCB(x)' }[s.acq] } }, margin: { t: 10 } } }));
+  })();
+
+  /* ====================== 图 7：BO vs 随机搜索 ====================== */
+  (function () {
+    const s = {}, NE = 15, RUNS = 15;
+    const ro = SC.readout('ro-race');
+    let seeder;
+    const gen = R => { const curves = { ei: [], lcb: [], rand: [] }; for (let r = 0; r < RUNS; r++) { const init = M.range(0, 3).map(() => R.random()); ['ei', 'lcb'].forEach(a => { const X = init.slice(), y = X.map(forr); while (X.length < NE) { const st = boStep(X, y, a, a === 'lcb' ? 2 : 0); X.push(st.next); y.push(forr(st.next)); } let b = Infinity; curves[a].push(y.map(v => (b = Math.min(b, v)) + 6.0207)); }); const xr = [...init, ...M.range(0, NE - 3).map(() => R.random())]; let b = Infinity; curves.rand.push(xr.map(x => (b = Math.min(b, forr(x))) + 6.0207)); } s.c = curves; };
+    seeder = SC.seedControl('ctl-race', { seed: 107, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-race', P => { const q = (a, p) => M.range(0, NE).map(i => Math.max(M.quantile(s.c[a].map(c => c[i]), p), 1e-6)), NM = { ei: 'BO：EI', lcb: 'BO：LCB（κ = 2）', rand: '随机搜索' }, found = a => s.c[a].filter(c => c[NE - 1] < 0.01).length;
+      ro.set(`${NE} 次评估后：` + Object.keys(NM).map(a => `${NM[a]} 中位遗憾 $${F(q(a, 0.5)[NE - 1], 4)}$，找到全局最小（遗憾 $\\lt0.01$）${found(a)} / ${RUNS} 次`).join(' &nbsp;·&nbsp; '));
+      const x = M.range(1, NE + 1); return { data: Object.keys(NM).flatMap((a, k) => { const c = [P.c[0], P.c[2], P.c[1]][k]; return [band(P, x, q(a, 0.25), q(a, 0.75), SC.alpha(c, 0.15), NM[a] + ' 四分位'), { x, y: q(a, 0.5), mode: 'lines+markers', line: { color: c, width: 2.5 }, marker: { size: 6 }, name: NM[a], hovertemplate: '%{x} 次：%{y:.3g}<extra>' + NM[a] + '</extra>' }]; }).map(t => (t.fill ? { ...t, showlegend: false } : t)), layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 3.5, x1: 3.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot', width: 1 } }], xaxis: { title: { text: '评估次数（前 3 次为随机初始点）' }, dtick: 1 }, yaxis: { title: { text: '遗憾：当前最好 − 全局最小（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 15, chapter: 'A16', tip: '多元正态的条件分布 → GP 后验' },
+    { id: 'b02', label: 'B03 正则化', x: 9, y: 50, chapter: 'B03', tip: '惩罚参数取噪声方差时，核岭回归 = GP 后验均值' },
+    { id: 'b05', label: 'B05 SVM 与核方法', x: 9, y: 85, chapter: 'B05', tip: '核函数、Mercer 条件' },
+    { id: 'self', label: 'B10 高斯过程', x: 38, y: 50, self: true, tip: 'GP 回归、边际似然、贝叶斯优化' },
+    { id: 'b11', label: 'B11 优化方法', x: 68, y: 15, chapter: 'B11', tip: '贝叶斯优化：无梯度、昂贵评估' },
+    { id: 'b12', label: 'B12 神经网络', x: 68, y: 50, chapter: 'B12', tip: '无限宽网络 → GP；用 BO 调超参数' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 68, y: 85, chapter: 'B18', tip: '用 BO 调策略参数的过拟合风险' },
+  ], [
+    { from: 'a16', to: 'self' }, { from: 'b02', to: 'self' }, { from: 'b05', to: 'self' },
+    { from: 'self', to: 'b11' }, { from: 'self', to: 'b12' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b10', () => {
+    const rows = [], R = SC.rng(1001), X = M.range(0, 12).map(() => 5 * R.random()), y = X.map(x => ftrue(x) + 0.2 * R.normal()), kf = mkK('rbf', 0.8, 1);
+    { const g = gpFit(X, y, mkK('rbf', 0.3, 1), 1e-6), pr = gpPred(g, X); rows.push({ name: '噪声 → 0（$\\sigma_n^2=10^{-6}$）时后验均值穿过所有观测（最大偏差）', analytic: 0, numeric: Math.max(...pr.map((p, i) => Math.abs(p.mu - y[i]))), tol: 1e-3 }); }
+    { const g = gpFit(X, y, kf, 0.04), far = gpPred(g, [40])[0], pr = gpPred(g, M.linspace(0, 5, 50)); rows.push({ name: 'Python [1]：远离数据时后验方差 → 先验 $\\sigma_f^2$', analytic: 1, numeric: far.var, tol: 1e-10 }); rows.push({ name: '后验方差 ≤ 先验方差（50 个点上的最大超出）', analytic: 0, numeric: Math.max(0, ...pr.map(p => p.var - 1)), tol: 1e-12 });
+      const K = X.map((a, i) => X.map((b, j) => kf(a, b) + (i === j ? 0.04 + 1e-10 : 0))), n = X.length, A = K.map(r => r.slice()); let logdet = 0; for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r; [A[c], A[p]] = [A[p], A[c]]; logdet += Math.log(Math.abs(A[c][c])); for (let r = c + 1; r < n; r++) { const f = A[r][c] / A[c][c]; for (let k = c; k < n; k++) A[r][k] -= f * A[c][k]; } }
+      const Ki = M.range(0, n).map(i => bwd(chol(K), fwd(chol(K), M.range(0, n).map(j => (i === j ? 1 : 0))))), quad = y.reduce((t, a, i) => t + a * Ki[i].reduce((u, v, j) => u + v * y[j], 0), 0);
+      rows.push({ name: '对数边际似然：Cholesky = 直接用行列式与逆矩阵', analytic: -0.5 * quad - 0.5 * logdet - 0.5 * n * Math.log(2 * Math.PI), numeric: g.lml, tol: 1e-8 }); }
+    { const sf2 = 2, sn2 = 0.3, g = gpFit(X, y, (a, b) => sf2 * a * b, sn2), xs = 3.7, xty = X.reduce((t, x, i) => t + x * y[i], 0), xtx = X.reduce((t, x) => t + x * x, 0); rows.push({ name: '习题 3：线性核 GP 均值 = 贝叶斯线性回归', analytic: xs * xty / (xtx + sn2 / sf2), numeric: gpPred(g, [xs])[0].mu, tol: 1e-9 }); }
+    { const Rr = SC.rng(1002), G = [0, 0.5, 1.5], C = G.map(a => G.map(b => KERN.rbf(a - b, 1))), S = M.range(0, 20000).map(() => mvnSample([0, 0, 0], C, Rr, 1e-12)); rows.push({ name: '先验样本：$\\widehat{\\Cov}(f(0),f(1.5))$ vs $k(1.5)=e^{-1.125}$', analytic: Math.exp(-1.125), numeric: M.mean(S.map(v => v[0] * v[2])), tol: 0.03 }); }
+    { const mu = 0.3, sg = 0.8, best = 0.1, z = (best - mu) / sg, ei = (best - mu) * M.normCdf(z) + sg * normPdf(z), Rr = SC.rng(1003); let mc = 0; const N = 200000; for (let i = 0; i < N; i++) mc += Math.max(best - (mu + sg * Rr.normal()), 0); rows.push({ name: 'EI 闭式 = 蒙特卡洛 $\\E[\\max(g^+-f,0)]$', analytic: ei, numeric: mc / N, tol: 0.003 }); }
+    { const yc = y.map(v => v - M.mean(y)), h = fitHyp(X, yc, 'rbf', [[0, 0, -3], [-1, 0.5, -2]], undefined, 400), f = p => { const g = gpFit(X, yc, mkK('rbf', Math.exp(p[0]), Math.exp(p[1])), Math.exp(p[2])); return g.lml; }, p0 = [Math.log(h.l), Math.log(h.sf2), Math.log(h.sn2)], eps = 1e-4, grad = p0.map((_, j) => { const a = p0.slice(), b = p0.slice(); a[j] += eps; b[j] -= eps; return (f(a) - f(b)) / (2 * eps); }); rows.push({ name: 'Nelder–Mead 最优点处 LML 的梯度范数 ≈ 0', analytic: 0, numeric: Math.sqrt(grad.reduce((t, v) => t + v * v, 0)), tol: 0.02 }); }
+    { const k = Math.exp(-0.5); rows.push({ name: '习题 1：后验均值 $=0.4852$', analytic: 0.4852, numeric: gpPred(gpFit([0], [1], mkK('rbf', 1, 1), 0.25), [1])[0].mu, tol: 1e-4 }); rows.push({ name: '习题 1：后验方差 $=1-k^2/1.25$', analytic: 1 - k * k / 1.25, numeric: gpPred(gpFit([0], [1], mkK('rbf', 1, 1), 0.25), [1])[0].var, tol: 1e-10 }); }
+    rows.push({ name: '习题 5：$\\mu=0,\\sigma=1$ 时 EI $=\\varphi(0)$', analytic: 0.3989, numeric: normPdf(0), tol: 1e-4 });
+    rows.push({ name: 'Forrester 函数在格点上的最小值 ≈ −6.0207', analytic: -6.0207, numeric: Math.min(...M.linspace(0, 1, 20001).map(forr)), tol: 1e-4 });
+    rows.push({ name: '习题 8：$n=10^4$ 时 $n^3/3$', analytic: 3.333e11, numeric: 1e12 / 3, tol: 1e9 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

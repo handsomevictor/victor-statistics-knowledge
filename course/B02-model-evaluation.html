@@ -1,0 +1,1196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B02 模型评估 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B02">
+<main>
+
+<h1>B02 模型评估：交叉验证、分类指标、ROC / PR、校准与回归指标</h1>
+<p class="subtitle">B01 说过，模型在训练数据上的误差偏乐观，真正要看的是它在新数据上的误差，也就是测试误差。这一章接着回答两个实际问题。第一，<em>用什么指标</em>打分：为什么欺诈检测不能看准确率，ROC 和 PR 两种曲线各适合什么场合，模型报出来的概率能不能信。第二，<em>怎样估计</em>这个分数：数据怎么切分，估出来的分数有多不稳，哪些操作会不知不觉把考题漏给模型。例子来自信用违约、欺诈检测和收益预测。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表左边是评估模型时会依次遇到的问题，中间是回答它的工具。工具的名字现在不认识没有关系，本节后面的术语表和第 3 节会逐个解释。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>本章位置</th></tr></thead>
+<tbody>
+<tr><td>给定阈值，分类器犯了哪些错？</td><td>混淆矩阵、精确率、召回率、F1、MCC</td><td>3.1</td></tr>
+<tr><td>不依赖阈值，得分的排序能力如何？</td><td>ROC 曲线、AUC、PR 曲线、平均精确率（AP）</td><td>3.2</td></tr>
+<tr><td>阈值应该设在哪里？</td><td>代价敏感决策、贝叶斯最优阈值</td><td>3.3</td></tr>
+<tr><td>预测的概率可信吗？</td><td>校准曲线、Brier 分数及其分解、Platt 缩放、保序回归</td><td>3.4</td></tr>
+<tr><td>怎样用有限数据估计测试误差？</td><td>留出法、K 折、LOOCV、1-SE 规则、数据泄漏</td><td>3.5</td></tr>
+<tr><td>回归 / 收益预测好不好？</td><td>MSE、MAE、$R^2$、样本外 $R^2$</td><td>3.6</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+<p>本章的 $\log$ 都是自然对数。$\mathbb 1\{\cdot\}$ 表示括号里的条件成立时记 1，不成立时记 0。</p>
+
+<div class="box recap">
+  <div class="box-title">条件概率的方向，与贝叶斯公式（<a href="A01-probability.html">A01</a>）</div>
+  <p>$\P(A\mid B)$ 是「已经知道 $B$ 发生，$A$ 的概率」。把 $A$ 和 $B$ 对调，得到的是另一个数。</p>
+  <p>例子：100 笔贷款里有 10 笔违约。违约的 10 笔里，6 笔杠杆高；没违约的 90 笔里，18 笔杠杆高。所以 $\P(\text{高杠杆}\mid\text{违约})=6/10=0.6$，而 $\P(\text{违约}\mid\text{高杠杆})=6/24=0.25$。贝叶斯公式把两个方向连起来：</p>
+  $$\P(A\mid B)=\frac{\P(B\mid A)\,\P(A)}{\P(B)},\qquad\text{这里是 }\frac{0.6\times0.1}{0.24}=0.25$$
+</div>
+
+<div class="box recap">
+  <div class="box-title">两类错误（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>做一个「有没有」的判断，会犯两种错。第一类错误是误报：本来没有，却说有。第二类错误是漏报：本来有，却没发现。把门槛放松，漏报变少，误报变多；把门槛收紧，正好反过来。本章的「假正例率」是：所有「本来没有」的样本里，误报了多大比例。「召回率」是：所有「本来有」的样本里，发现了多大比例，等于 1 减去漏报的比例。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">逻辑回归与对数几率（<a href="A12-glm.html">A12</a>）</div>
+  <p>概率 $p$ 只能在 0 和 1 之间，不方便直接做加减。逻辑回归先把它换成对数几率，记作 logit，这样就可以取任何实数；算完再用 S 形函数 $\sigma$ 换回概率：</p>
+  $$\operatorname{logit}p=\log\frac{p}{1-p},\qquad\sigma(z)=\frac1{1+e^{-z}}$$
+  <p>例子：$p=0.5$ 对应 0，$p=0.9$ 对应 $\log9\approx2.20$，$p=0.1$ 对应 $-2.20$。对数几率离 0 越远，说明越有把握。3.4 修正「过分自信」的概率时，做的就是把对数几率往 0 缩。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">帽子矩阵与杠杆值（<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>最小二乘的拟合值是观测值的加权和，写成 $\hat{\bm y}=H\bm y$，$H$ 叫帽子矩阵。对角线上的 $H_{ii}$ 叫杠杆值，在 0 到 1 之间，表示第 $i$ 个点对它自己的拟合值有多大影响。所有杠杆值加起来记作 $\operatorname{tr}H$，等于模型的参数个数。</p>
+  <p>例子：模型只有一个常数，拟合值就是全体平均。3 个点时，每个点在平均里占 1/3，所以每个 $H_{ii}=1/3$，加起来是 1，正好是 1 个参数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">训练误差为什么偏乐观（<a href="B01-learning-framework.html">B01</a>）</div>
+  <p>参数是照着训练数据调的，顺带把其中的噪声也学进去了，所以训练误差平均来说比真实水平低。B01 算过：用最小二乘估 $p$ 个参数，噪声方差为 $\sigma^2$，偏低约 $2p\sigma^2/n$。例如 $p=5$、$\sigma^2=1$、$n=100$ 时偏低 0.1。</p>
+  <p>挑选也有同样的效果。从 200 个没用的策略里挑出历史成绩最好的，它的历史成绩几乎总是很好看，未来却没有任何优势。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>正例 / 负例</td><td>positive / negative</td><td>要找的那一类叫正例，也叫正类，例如欺诈、违约；其余叫负例或负类。「正」不代表好</td></tr>
+<tr><td>得分与阈值</td><td>score / threshold</td><td>模型给每个样本打的分，越高越像正例；分数超过阈值的，就报为正例</td></tr>
+<tr><td>正类比例 $\pi$</td><td>prevalence</td><td>全部样本里正例占多少，也叫患病率、基率</td></tr>
+<tr><td>混淆矩阵</td><td>confusion matrix</td><td>把「报得对不对」分成 TP、FP、FN、TN 四格来数的表</td></tr>
+<tr><td>召回率（真正例率）</td><td>recall / true positive rate, TPR</td><td>实际是正例的样本里，抓到了多少</td></tr>
+<tr><td>假正例率</td><td>false positive rate, FPR</td><td>实际是负例的样本里，误报了多少</td></tr>
+<tr><td>精确率</td><td>precision / positive predictive value, PPV</td><td>报出来的里面，有多少是真的</td></tr>
+<tr><td>F1</td><td>F1 score</td><td>把精确率和召回率合成一个数，只要有一个很低，F1 就低</td></tr>
+<tr><td>MCC</td><td>Matthews correlation coefficient</td><td>马修斯相关系数：真实类别和预测类别这两列 0/1 的相关系数</td></tr>
+<tr><td>ROC 曲线 / AUC</td><td>receiver operating characteristic / area under curve</td><td>阈值从严到松时，召回率对假正例率的曲线。AUC 是曲线下的面积，等于随机挑一个正例和一个负例，正例得分更高的概率</td></tr>
+<tr><td>PR 曲线 / AP</td><td>precision–recall curve / average precision</td><td>阈值从严到松时，精确率对召回率的曲线。AP 叫平均精确率，约等于曲线下的面积</td></tr>
+<tr><td>校准</td><td>calibration</td><td>说 70% 的那些事，真的有七成发生</td></tr>
+<tr><td>ECE</td><td>expected calibration error</td><td>期望校准误差：报的概率和实际比例平均差多少</td></tr>
+<tr><td>适当评分规则</td><td>proper scoring rule</td><td>一种给概率打分的办法：照实报概率，平均得分最好，虚报没有好处</td></tr>
+<tr><td>Brier 分数</td><td>Brier score</td><td>预测概率和 0/1 结果之差的平方，取平均，越小越好</td></tr>
+<tr><td>对数损失</td><td>log loss</td><td>给实际发生的结果报了多大概率，取对数再变号，越小越好。很有把握却错了，罚得很重</td></tr>
+<tr><td>Platt 缩放</td><td>Platt scaling</td><td>用两个参数的逻辑回归，把不准的概率修正过来</td></tr>
+<tr><td>保序回归</td><td>isotonic regression</td><td>只要求「只升不降」的拟合，结果是一级一级的台阶</td></tr>
+<tr><td>K 折交叉验证</td><td>K-fold cross-validation, CV</td><td>把数据分成 K 份，轮流留一份当考题，其余用来训练</td></tr>
+<tr><td>LOOCV</td><td>leave-one-out CV</td><td>留一法：每次只留一个样本当考题</td></tr>
+<tr><td>GCV</td><td>generalized cross-validation</td><td>广义交叉验证：用平均杠杆值近似留一法的结果</td></tr>
+<tr><td>1-SE 规则</td><td>one-standard-error rule</td><td>在和最好成绩相差不到 1 个标准误（SE）的模型里，选最简单的</td></tr>
+<tr><td>数据泄漏</td><td>data leakage</td><td>训练时不小心用到了考题里的信息，或者预测那一刻还不知道的信息</td></tr>
+<tr><td>MSE / RMSE / MAE</td><td>mean squared / root mean squared / mean absolute error</td><td>误差平方的平均；它的平方根；误差绝对值的平均</td></tr>
+<tr><td>样本外 $R^2$</td><td>out-of-sample $R^2$</td><td>在没见过的数据上，比「直接猜历史平均」好多少。可以是负数</td></tr>
+<tr><td>$\Delta\mathrm{CSSE}$</td><td>cumulative sum of squared error difference</td><td>累计平方误差差：从头到现在，模型的平方误差一共比历史均值少多少</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B01 风险、经验风险、训练误差的乐观度</li>
+      <li>A08 假设检验中的两类错误；A09 多重检验</li>
+      <li>A12 逻辑回归（用于 Platt 缩放）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>从混淆矩阵计算所有常用指标，说清楚正例很少时哪些指标会变、哪些不变</li>
+      <li>推导 AUC = $\P(S^+\gt S^-)$，知道什么时候看 ROC，什么时候看 PR</li>
+      <li>按业务代价设阈值；检查概率准不准，不准时把它修正过来</li>
+      <li>正确地做交叉验证，认出特征筛选和预处理里的泄漏</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：99% 准确率的欺诈模型</h2>
+<p>一家支付公司的交易里，0.5% 是欺诈。有人拿来一个模型，说准确率是 99.5%。听起来很好，但有一个什么都不做的办法也能做到：把所有交易都判为正常。1000 笔交易里有 5 笔欺诈，全判正常，对了 995 笔，准确率正好 99.5%，而欺诈一笔也没抓到。</p>
+<p>问题出在正常交易太多，准确率几乎全由它们决定。我们真正关心的是另外三件事：</p>
+<ul>
+  <li>被标记的交易中，有多少真的是欺诈？这叫<strong>精确率</strong>。它太低，人工审核的时间就都花在了误报上。</li>
+  <li>所有欺诈中，有多少被抓住了？这叫<strong>召回率</strong>。漏掉的每一笔都是损失。</li>
+  <li>模型说「这笔有 30% 的可能是欺诈」，那么这样的交易里，真的有 30% 是欺诈吗？这叫<strong>校准</strong>。要用概率来定价、算平均损失，就必须先过这一关。</li>
+</ul>
+<p>前两件事常常互相牵制，控制它们的是<strong>阈值</strong>。多数分类器其实先输出一个<em>得分</em>，表示有多像欺诈，然后由人定一条线，得分超过这条线的才标记。这条线就是阈值。线放低，抓到的欺诈更多，误报也更多；线抬高，情况相反。</p>
+<p>所以评估要分两步看。得分打得好不好，是模型的事；线画在哪里，要看漏掉一笔和误报一笔各要付出多少代价，是业务的事。3.1 先固定一条线来数错误，3.2 把所有的线都试一遍，3.3 再回答线该画在哪里。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 混淆矩阵与基于阈值的指标</h3>
+<p>先把阈值固定下来，数一数模型犯了哪些错。样本 $x$ 的得分记作 $s(x)$，阈值记作 $t$。得分超过阈值就报为正例，写成 $\hat y=\mathbb 1\{s(x)\gt t\}$。真实类别记作 $y$，正例是 1，负例是 0。下面用贷款举例，正例是「违约」。</p>
+<p>在测试集上，每个样本一定落在四格之一。名字里的「正 / 负」说模型报了什么，「真 / 假」说报得对不对：</p>
+<ul>
+  <li>真正例（true positive, TP）：报了违约，真的违约。</li>
+  <li>假正例（false positive, FP）：报了违约，其实没有。这是误报。</li>
+  <li>假负例（false negative, FN）：报了正常，其实违约。这是漏报。</li>
+  <li>真负例（true negative, TN）：报了正常，真的正常。</li>
+</ul>
+<p>这四个数排成的表叫混淆矩阵。再记正类比例（患病率，prevalence）$\pi=\P(Y=1)$，也就是全部样本里正例占多少。</p>
+
+<div class="box example">
+  <div class="box-title">1000 笔贷款，手算一遍</div>
+  <p class="step"><b>第 1 步：数四格。</b>1000 笔里有 100 笔违约，$\pi=0.1$。模型报了 150 笔违约，其中 60 笔是真的。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th></th><th>报违约</th><th>报正常</th><th>合计</th></tr></thead>
+  <tbody>
+  <tr><td>真的违约</td><td>TP = 60</td><td>FN = 40</td><td>100</td></tr>
+  <tr><td>没有违约</td><td>FP = 90</td><td>TN = 810</td><td>900</td></tr>
+  <tr><td>合计</td><td>150</td><td>850</td><td>1000</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 2 步：横着除。</b>违约的 100 笔里抓到 60 笔，召回率是 $60/100=0.6$。正常的 900 笔里误报了 90 笔，假正例率是 $90/900=0.1$。</p>
+  <p class="step"><b>第 3 步：竖着除。</b>报出来的 150 笔里 60 笔是真的，精确率是 $60/150=0.4$。</p>
+  <p class="step"><b>第 4 步：看准确率。</b>一共对了 $60+810=870$ 笔，准确率是 0.87。可是全部报正常的准确率是 0.9，反而更高。这就是第 2 节说的问题。</p>
+</div>
+
+<p>常用的指标都是这四个数的不同组合。第三列把它写成条件概率：竖线后面是分母里的人群，也就是「在谁里面数」。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>指标</th><th>定义</th><th>条件概率</th><th>别名 / 用途</th></tr></thead>
+<tbody>
+<tr><td>召回率 / 真正例率 TPR</td><td>$\frac{TP}{TP+FN}$</td><td>$\P(\hat y=1\mid y=1)$</td><td>又叫灵敏度（sensitivity）、检出率；等于 1 − 第二类错误率</td></tr>
+<tr><td>假正例率 FPR</td><td>$\frac{FP}{FP+TN}$</td><td>$\P(\hat y=1\mid y=0)$</td><td>等于 1 − 特异度（specificity）；就是第一类错误率</td></tr>
+<tr><td>精确率 / 阳性预测值</td><td>$\frac{TP}{TP+FP}$</td><td>$\P(y=1\mid\hat y=1)$</td><td>precision、PPV；审核队列中的命中率</td></tr>
+<tr><td>准确率</td><td>$\frac{TP+TN}{n}$</td><td>$\P(\hat y=y)$</td><td>$n$ 是样本总数。正例很少时没有参考价值</td></tr>
+<tr><td>F1</td><td>$\frac{2\cdot\text{精确率}\cdot\text{召回率}}{\text{精确率}+\text{召回率}}$</td><td>两者的调和平均</td><td>不看 TN；推广的 $F_\beta$ 把召回率看得比精确率重要 $\beta$ 倍：$\beta\gt1$ 偏重召回率，$\beta\lt1$ 偏重精确率</td></tr>
+<tr><td>MCC</td><td>$\frac{TP\cdot TN-FP\cdot FN}{\sqrt{(TP+FP)(TP+FN)(TN+FP)(TN+FN)}}$</td><td>$\Corr(y,\hat y)$</td><td>四个格子都用到，正例很少时比准确率可靠</td></tr>
+</tbody></table></div>
+<p>最后两个指标是想用一个数概括全局。F1 用的是调和平均，它向较小的那个数靠拢。精确率 0.9、召回率 0.1，普通平均是 0.5，看着还行；F1 只有 0.18，一眼就看出有一边很差。上面 1000 笔贷款的 F1 是 $2\times0.4\times0.6/(0.4+0.6)=0.48$。</p>
+<p>MCC 是马修斯相关系数（Matthews correlation coefficient）。把真实类别写成一列 0 和 1，预测类别也写成一列 0 和 1，两列的相关系数就是 MCC。1 表示全对，0 表示预测和真实没有关系，−1 表示全反。代入上面的四格，分子是 $60\times810-90\times40=45000$，分母是 $\sqrt{150\times100\times900\times850}\approx107121$，MCC 约为 0.42。如果全部报正常，预测列就是一个常数，看不出任何关系。这时公式的分子分母都是 0，习惯上记 MCC 为 0。准确率给它 0.9 分，MCC 给它 0 分。</p>
+<p>有些指标会随正类比例变，有些不会，看分母就知道。召回率只在实际是正例的样本里数，假正例率只在实际是负例的样本里数。所以只要两类样本各自的得分分布不变，不管正例多还是少，这两个数都不变。精确率在「报出来的」里面数，这里混着两类样本，所以强烈依赖 $\pi$。用贝叶斯公式可以把三者的关系写出来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{精确率} &= \P(y=1\mid\hat y=1)=\frac{\P(\hat y=1\mid y=1)\,\P(y=1)}{\P(\hat y=1)} && \text{贝叶斯公式，把条件的方向倒过来} \\
+&= \frac{\pi\cdot\mathrm{TPR}}{\pi\cdot\mathrm{TPR}+(1-\pi)\cdot\mathrm{FPR}} && \text{报出来的 = 抓对的 + 误报的} \\
+\pi=1\%,\ \mathrm{TPR}=0.9,\ \mathrm{FPR}=0.05\ &\Rightarrow\ \text{精确率}=\frac{0.009}{0.009+0.0495}\approx15\% && \text{代入一组看起来很好的指标}
+\end{aligned}
+$$
+</div>
+<p>第二行的分子是「是正例，也被报出来」的比例，分母再加上「是负例，却被误报」的比例。第三行换成欺诈检测来看，结果可能出乎意料：模型能抓到 90% 的欺诈，误报率只有 5%，报出来的却只有 15% 是真的。换成笔数就好懂了。10 000 笔交易里有 100 笔欺诈，抓到 90 笔；另外 9900 笔正常交易，误报 5%，是 495 笔。报出来一共 585 笔，真的只有 90 笔。误报率虽低，但正常交易的数量太大。忽略「正例本来就很少」而高估报警的可信度，叫基率谬误，A01 讲过。</p>
+
+<div class="viz" id="viz-thr">
+  <p class="viz-title"><span class="viz-no">图 1</span>拖动阈值：得分分布、混淆矩阵、ROC 与 PR 上的点同步变化</p>
+  <p class="viz-desc">这张图让你看到：阈值一动，四格和所有指标怎样一起变。左上是两类贷款的得分直方图和阈值线，得分在线右边的都报为违约。右上是混淆矩阵，数字是笔数，颜色深浅表示在同一真实类别里占多大比例。下面两张图把当前阈值画成一个橙点。左下是 ROC 曲线，横轴假正例率，纵轴召回率，实线是本次样本，虚线是理论值。右下是 PR 曲线，横轴召回率，纵轴精确率，灰色点线是随机乱报的精确率 $=\pi$，也就是正类比例。这两种曲线 3.2 会正式定义。数据是模拟的 4000 笔贷款：负类（未违约）的得分 $\sim\N(0,1)$，正类（违约）的得分 $\sim\N(d,1)$，$d$ 越大，两类分得越开。</p>
+  <div class="controls" id="ctl-thr"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-thr-h"></div>
+    <div class="sc-chart" id="ch-thr-cm"></div>
+  </div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-thr-roc"></div>
+    <div class="sc-chart" id="ch-thr-pr"></div>
+  </div>
+  <div id="ro-thr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「阈值 $t$」从 −2 慢慢拖到 4，看混淆矩阵的四个格子怎样此消彼长，两个橙点怎样沿曲线移动。</li>
+      <li>把「可分性 $d$」调到 0，两类的得分分布完全重合。ROC 曲线变成什么样？读数里的 AUC 是多少？</li>
+      <li>把 $d$ 调回 1.5、阈值调回 1，再把「正类比例 $\pi$」从 0.2 降到 0.02。哪些指标变了，哪些没变？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>阈值降低，报出来的变多，召回率和 FPR 一起上升，精确率通常下降。默认数据下，阈值从 1 降到 0，召回率从 0.71 升到 0.95，精确率从 0.53 降到 0.33。ROC 上的点往右上走，PR 上的点往右下走。想多抓，就得多接受误报。</li>
+      <li>$d=0$ 时，ROC 是对角线，AUC 约为 0.5，PR 曲线大致是高度为 $\pi$ 的水平线，只在最左端因为报出的笔数很少而乱跳。原因是得分里没有信息，按得分挑和随便挑一样。</li>
+      <li>正类比例降到 0.02，TPR、FPR、ROC、AUC 基本不变，小幅的晃动来自正例只剩几十个。精确率、F1 和 PR 曲线大幅下降，精确率从 0.53 掉到约 0.09：误报还是那么多，真违约却少了很多。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 ROC 曲线与 AUC；PR 曲线与 AP</h3>
+<p>3.1 的指标都要先定一个阈值。如果 A 模型在阈值 0.5 时更好，B 模型在阈值 0.3 时更好，该选谁？一个办法是把所有阈值都试一遍，把结果连成一条曲线，再比较整条曲线。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">ROC 与 PR</div>
+  <p style="margin:0"><strong>ROC 曲线</strong>（receiver operating characteristic）：阈值 $t$ 从 $+\infty$ 扫到 $-\infty$，点 $(\mathrm{FPR}(t),\mathrm{TPR}(t))$ 的轨迹；<strong>AUC</strong>（area under curve）为其下面积。<strong>PR 曲线</strong>：点 $(\text{召回率}(t),\text{精确率}(t))$ 的轨迹；<strong>平均精确率</strong>（average precision, AP）$=\sum_k(\text{召回}_k-\text{召回}_{k-1})\,\text{精确}_k$，近似 PR 曲线下面积。</p>
+</div>
+<p>阈值从 $+\infty$ 往下降，就是按得分从高到低，一个一个地把样本报出来。AP 公式里的 $k$ 是报到第几名。召回率只有在报出一个真正例时才会上升，所以 AP 就是：每抓到一个正例，记下此刻的精确率，最后取平均。</p>
+
+<div class="box example">
+  <div class="box-title">六笔贷款，把 AUC 和 AP 算出来</div>
+  <p class="step"><b>第 1 步：按得分排队，逐个报出。</b>六笔贷款里 3 笔违约、3 笔正常。每一行的三个指标，是报到这一名为止的结果。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>名次</th><th>得分</th><th>真实情况</th><th>召回率 TPR</th><th>FPR</th><th>精确率</th></tr></thead>
+  <tbody>
+  <tr><td>1</td><td>0.9</td><td>违约</td><td>1/3</td><td>0</td><td>1/1</td></tr>
+  <tr><td>2</td><td>0.8</td><td>正常</td><td>1/3</td><td>1/3</td><td>1/2</td></tr>
+  <tr><td>3</td><td>0.7</td><td>违约</td><td>2/3</td><td>1/3</td><td>2/3</td></tr>
+  <tr><td>4</td><td>0.6</td><td>正常</td><td>2/3</td><td>2/3</td><td>2/4</td></tr>
+  <tr><td>5</td><td>0.4</td><td>违约</td><td>1</td><td>2/3</td><td>3/5</td></tr>
+  <tr><td>6</td><td>0.2</td><td>正常</td><td>1</td><td>1</td><td>3/6</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 2 步：ROC 曲线下的面积。</b>遇到违约，曲线往上走 1/3；遇到正常，往右走 1/3。往右走了三次，当时的高度分别是 1/3、2/3、1，所以 $\mathrm{AUC}=\tfrac13\times\big(\tfrac13+\tfrac23+1\big)=\tfrac23$。</p>
+  <p class="step"><b>第 3 步：换一种算法，两两比较。</b>3 笔违约和 3 笔正常可以配成 9 对。得分 0.9 的违约赢了 3 对，0.7 的赢了 2 对，0.4 的赢了 1 对，一共赢 6 对，$6/9=\tfrac23$。和面积一样。</p>
+  <p class="step"><b>第 4 步：AP。</b>在第 1、3、5 名抓到违约，当时的精确率是 1、2/3、3/5，平均是 $\mathrm{AP}=\tfrac13\times\big(1+\tfrac23+\tfrac35\big)\approx0.756$。</p>
+</div>
+
+<p>第 2 步和第 3 步得到同一个数，不是巧合。ROC 曲线下的面积，就是正例在两两比较中获胜的概率：</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">AUC 的概率解释</div>
+  <p style="margin:0">设 $S^+$、$S^-$ 为独立抽取的正例与负例的得分，则 $\mathrm{AUC}=\P(S^+\gt S^-)$（得分有并列时加 $\tfrac12\P(S^+=S^-)$）。样本版本即 Mann–Whitney $U$ 统计量除以 $n_+n_-$。</p>
+</div>
+<p>$n_+$ 和 $n_-$ 是正例和负例的个数，$n_+n_-$ 就是能配出多少对。$U$ 是正例赢了多少对，上面的例子里 $U=6$。它来自统计里比较两组数谁更大的 Mann–Whitney 检验，C10 会讲。</p>
+<p>下面证明这个结论。思路是：先把面积写成积分，再把横轴从 FPR 换成阈值 $t$，最后认出这个积分就是一个概率。用到两个事实：$\mathrm{TPR}(t)=\P(S^+\gt t)$，$\mathrm{FPR}(t)=\P(S^-\gt t)$。$f_-$ 是负例得分的概率密度，$\Phi$ 是标准正态的分布函数，也就是标准正态小于某个数的概率。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathrm{AUC} &= \int_0^1\mathrm{TPR}\,d\,\mathrm{FPR}=\int_{+\infty}^{-\infty}\P(S^+\gt t)\,d\big[\P(S^-\gt t)\big] && \text{横轴改用 }t\text{：FPR 从 0 到 1，对应 }t\text{ 从 }+\infty\text{ 到 }-\infty \\
+&= \int_{-\infty}^{\infty}\P(S^+\gt t)\,f_-(t)\,dt && d\P(S^-\gt t)=-f_-(t)\,dt\text{，负号用来交换上下限} \\
+&= \P(S^+\gt S^-) && \text{先固定 }S^-=t\text{，再对 }t\text{ 的各种取值按概率加起来} \\
+\text{双正态：}\ S^+-S^- &\sim\N(d,2)\ \Rightarrow\ \mathrm{AUC}=\Phi(d/\sqrt2) && d=1\Rightarrow0.760,\ d=1.5\Rightarrow0.856
+\end{aligned}
+$$
+</div>
+<p>最后一行是图 1 的设定。两个独立的正态变量相减还是正态：均值相减，得 $d$；方差相加，得 $1+1=2$。差大于 0 的概率就是 $\Phi(d/\sqrt2)$。所以 $d=1.5$ 时，随机挑一笔违约和一笔正常，违约的得分更高的概率是 0.856。</p>
+<p>从这个结论可以看出 AUC 能告诉你什么，不能告诉你什么。</p>
+<ul>
+  <li><strong>它只衡量<em>排序</em>。</strong>给所有得分乘以 10，或者做任何严格递增的变换，谁排在谁前面都不变，AUC 也不变。所以它不关心阈值，也不关心得分当作概率准不准。</li>
+  <li><strong>它与 $\pi$ 无关。</strong>计算时正例和负例各抽一个，和两类各有多少没有关系。好处是，正类比例不同的样本之间也能比较。</li>
+  <li><strong>正例极少时，它会掩盖问题。</strong>AUC 把整条曲线平均了，而这时能用的只有左下角 FPR 很小的一小段，再往右误报就多得审不完。</li>
+</ul>
+<p>用数字看第三点。设正例占 0.5%，召回率是 50%。FPR 是 0.1% 时，精确率约 72%；FPR 升到 1%，精确率就只剩约 20%。在 ROC 图上，这两种情况只差横轴上的 0.009，几乎是同一个点；在 PR 图上，却是从 72% 直接掉到 20%。所以正例极少时，PR 曲线更能反映实际表现。还要记住，两种图的及格线不同。随机乱报的 AUC 是 0.5；而随机乱报时，报出来的里面正例的比例就是 $\pi$，所以 PR 曲线和 AP 的基线是 $\pi$。</p>
+
+<div class="viz" id="viz-prev">
+  <p class="viz-title"><span class="viz-no">图 2</span>类别不平衡：ROC 几乎不动，PR 大幅下沉</p>
+  <p class="viz-desc">这张图要看的是：同一个打分方法，只是正例变少，两种曲线的反应差多少。左边是 ROC 曲线，右边是 PR 曲线。粗的淡色线是 $\pi=50\%$ 时的参照，深色线是当前的 $\pi$，灰色点线是随机乱报，右图的水平虚线是 50% 精确率。测试集有 20 000 个样本，两类得分的可分性固定为 $d=1.5$。</p>
+  <div class="controls" id="ctl-prev"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-prev-roc"></div>
+    <div class="sc-chart" id="ch-prev-pr"></div>
+  </div>
+  <div id="ro-prev"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「正类比例 $\pi$」从 50% 降到 0.5%。看读数里的 AUC 和 AP 各变了多少。</li>
+      <li>把 $\pi$ 放在 1%。如果要求精确率至少 50%，召回率最多能到多少？读数的最后一项就是答案。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>AUC 一直在 0.85 左右，正例很少时略有抖动。AP 从 0.85 左右一路降到 0.1 以下。模型的排序能力没有变，变的是正例被淹没的程度。</li>
+      <li>$\pi=1\%$ 时，默认数据下最大召回率只有 0.024：205 个正例里只抓得到 5 个。想抓到大部分欺诈，就得接受审核队列里绝大多数是误报。</li>
+      <li>同样是 $\pi=1\%$，AP 约 0.11，看着很低，但随机乱报只有 0.01。所以报告 AP 时一定要同时报告 $\pi$，也可以报告「召回率达到某个数时的精确率」。只报 AUC 看不出这些。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 阈值是一个决策：代价敏感分类</h3>
+<p>曲线比较的是模型，真正使用时还是要选一个阈值。很多软件默认用 0.5，可是漏掉一笔违约和误拒一笔好贷款，代价差得很远。</p>
+<p>先看一笔贷款。模型说它有 10% 的可能违约。批了又违约，损失本金的 60%；拒了一笔好贷款，少赚相当于本金 3% 的利息。批，平均损失 $0.1\times0.6=0.06$；拒，平均损失 $0.9\times0.03=0.027$。所以应该拒，尽管它有 90% 的可能不违约。</p>
+<p>推广到一般情况。设误报（FP）的代价为 $c_{FP}$，漏报（FN）的代价为 $c_{FN}$，分对了代价为 0。假设模型给出的概率 $p(x)=\P(Y=1\mid x)$ 是准的。对每个样本，比较两种决策的平均代价，选便宜的那个：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\text{代价}\mid x,\ \hat y=1] &= c_{FP}\,(1-p(x)),\qquad \E[\text{代价}\mid x,\ \hat y=0]=c_{FN}\,p(x) && \text{报正例，错在它其实是负例；报负例，错在它其实是正例} \\
+\hat y=1\ \Leftrightarrow\ c_{FN}\,p(x) &\gt c_{FP}\,(1-p(x))\ \Leftrightarrow\ p(x)\gt p^*=\frac{c_{FP}}{c_{FP}+c_{FN}} && \text{报负例更贵时就报正例；移项解出 }p(x)
+\end{aligned}
+$$
+</div>
+<p>每个样本都选了更便宜的决策，总代价自然最低，所以 $p^*$ 就是最优阈值，也叫贝叶斯最优阈值。漏报越贵，$c_{FN}$ 越大，$p^*$ 越低，也就是稍有可疑就报。只有 $c_{FP}=c_{FN}$ 时，最优阈值才是 0.5。</p>
+<p>刚才的贷款里，$p^*=0.03/0.63\approx4.8\%$，分母 0.63 是 $0.03+0.6$。违约概率超过 4.8% 就该拒，远低于 0.5。</p>
+<p>这个推导有一个前提：<strong>要求概率是校准的</strong>，也就是模型说 5% 的那些贷款，真的有 5% 违约。如果模型总是报低，说 3% 的贷款其实有 10% 违约，按 $p^*$ 画线就会批准很多该拒的贷款。怎样检查和修正概率，是 3.4 的内容。</p>
+
+<div class="viz" id="viz-cost">
+  <p class="viz-title"><span class="viz-no">图 3</span>期望代价随概率阈值的变化</p>
+  <p class="viz-desc">这张图用模拟检查上面的公式：把每个阈值都试一遍，看代价最低的地方是不是 $p^*$。横轴是概率阈值，用对数刻度，好看清很小的阈值。纵轴是平均每个样本的代价，以误报一次的代价 $c_{FP}=1$ 为单位。绿色竖线是理论最优 $p^*=c_{FP}/(c_{FP}+c_{FN})$，灰色竖线是 0.5，橙点是曲线的最低点。数据是 20 000 个模拟样本，模型输出的就是真实概率 $p(x)$，所以完美校准。</p>
+  <div class="controls" id="ctl-cost"></div>
+  <div class="sc-chart" id="ch-cost"></div>
+  <div id="ro-cost"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「代价比」调到 $c_{FN}/c_{FP}=1$，漏报和误报一样贵。最优阈值在哪里？</li>
+      <li>调回 20。上面那笔贷款的代价比就是 $0.6/0.03=20$。用阈值 0.5，代价是最优的几倍？</li>
+      <li>代价比不动，拖动「正类比例 $\pi$」。绿色竖线动不动？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>代价比为 1 时 $p^*=0.5$。橙点落在它附近，不一定正好重合，因为最低点两边很平，差一点代价也几乎一样。</li>
+      <li>代价比为 20 时 $p^*\approx0.048$。用 0.5 的代价约为最优的 2 倍，因为阈值太高，大部分违约都漏掉了。</li>
+      <li>改变正类比例，$p^*$ 不动：它只由代价比决定。正例多还是少，已经反映在每个样本的概率 $p(x)$ 里，不需要在阈值里再算一次。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 概率校准</h3>
+<p>3.3 的阈值、贷款定价、平均损失的计算，都要直接用到概率的数值。排序对了还不够，数值也要对。怎样才算「数值对」？</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">校准（calibration）</div>
+  <p style="margin:0">预测概率 $q(x)$ 称为校准的，如果 $\P(Y=1\mid q(X)=q)=q$ 对所有 $q$ 成立：在所有被预测为 30% 的样本中，恰好 30% 是正例。<strong>校准曲线</strong>（可靠性图）把预测分箱，画出每箱的平均预测 vs 实际正例比例；<strong>期望校准误差</strong> $\mathrm{ECE}=\sum_b\frac{n_b}{n}\,|\bar y_b-\bar q_b|$。</p>
+</div>
+<p>单独一笔贷款要么违约，要么不违约，看不出「30%」对不对，所以要把预测相近的样本放进同一箱，看整箱。$b$ 是箱的编号，$n_b$ 是箱里的样本数，$\bar q_b$ 是箱里预测概率的平均，$\bar y_b$ 是箱里实际正例的比例。ECE 就是「报的」和「实际的」差多少，按各箱的样本数加权平均。0 表示每一箱都对上了。</p>
+<p>校准和排序是两回事。把一个校准的模型的输出全部平方，0.9 变成 0.81，0.2 变成 0.04，谁高谁低不变，所以 AUC 不变。但概率的数值已经错了。</p>
+<p>能不能用一个分数同时检查这两方面？可以，这类分数叫<strong id="gl-1">严格适当评分规则</strong>（strictly proper scoring rules）。「适当」是说：照实报出你相信的概率，平均得分最好。「严格」是说：只有照实报才最好。最常用的有两个，$q_i$ 是预测概率，$y_i$ 是 0 或 1 的结果，都是越小越好：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{Brier 分数} &= \frac1n\sum_i(q_i-y_i)^2,\qquad \text{对数损失}=-\frac1n\sum_i\big[y_i\log q_i+(1-y_i)\log(1-q_i)\big] && \text{期望值在 }q=p\text{ 时唯一最小} \\
+\text{Brier} &= \underbrace{\sum_b\tfrac{n_b}{n}(\bar q_b-\bar y_b)^2}_{\text{可靠性（越小越好）}}-\underbrace{\sum_b\tfrac{n_b}{n}(\bar y_b-\bar y)^2}_{\text{分辨率（越大越好）}}+\underbrace{\bar y(1-\bar y)}_{\text{不确定性}} && \text{Murphy 分解：每箱内的预测都相同时精确成立}
+\end{aligned}
+$$
+</div>
+<p>先看第一行为什么在 $q=p$ 时最小。设真实概率是 $p$，你报 $q$。Brier 分数的平均是 $p(1-q)^2+(1-p)q^2$，整理后等于 $(q-p)^2+p(1-p)$。后一项和你报什么无关，前一项只有 $q=p$ 时才是 0。例如 $p=0.3$，报 0.3 的平均得分是 0.21，报 0.1 或 0.5 都是 0.25。</p>
+<p>两个分数的差别在于怎样罚「很有把握却错了」。说只有 1% 的可能违约，结果违约了，Brier 是 $0.99^2\approx0.98$，最多也不会超过 1。对数损失是 $-\log0.01\approx4.6$，而且报得越接近 0，罚得越重，没有上限。</p>
+<p>第二行把 Brier 分数拆成三份，$\bar y$ 是全部样本里正例的比例。可靠性就是校准得好不好：每箱报的和实际的差多少。分辨率衡量能不能把样本分成风险高低不同的组，它和排序能力有关：各组的实际比例离总平均越远，分辨率越大。不确定性只取决于数据本身，换模型也改变不了。</p>
+
+<div class="box example">
+  <div class="box-title">十笔贷款的 Brier 分数，拆开看</div>
+  <p class="step"><b>第 1 步：数据。</b>甲组 5 笔，都报违约概率 0.2，实际 1 笔违约。乙组 5 笔，都报 0.8，实际 3 笔违约。甲组的实际比例是 0.2，报得准；乙组的实际比例是 0.6，报高了。总的违约比例 $\bar y=0.4$。</p>
+  <p class="step"><b>第 2 步：直接算 Brier。</b>甲组的平方误差之和是 $1\times0.8^2+4\times0.2^2=0.80$。乙组是 $3\times0.2^2+2\times0.8^2=1.40$。除以 10，得 $2.20/10=0.22$。</p>
+  <p class="step"><b>第 3 步：算三份。</b>两组各占一半。可靠性是 $\tfrac12\times0^2+\tfrac12\times(0.8-0.6)^2=0.02$。分辨率是 $\tfrac12\times(0.2-0.4)^2+\tfrac12\times(0.6-0.4)^2=0.04$。不确定性是 $0.4\times0.6=0.24$。</p>
+  <p class="step"><b>第 4 步：对一下。</b>$0.02-0.04+0.24=0.22$，和第 2 步一致。这里的 ECE 是 $\tfrac12\times0+\tfrac12\times0.2=0.1$。如果把乙组的预测从 0.8 改成 0.6，可靠性变成 0，Brier 降到 0.20，分组的能力一点没变。</p>
+</div>
+
+<p>例子最后把乙组的预测从 0.8 改成 0.6，这种做法叫<strong>重新校准</strong>：不重新训练模型，只把它报的概率修正一下。做法是另留一份没参加训练的数据，叫校准集，在上面学习一个单调映射 $g$，使 $g(q)$ 校准。不能用训练数据：模型在自己学过的数据上，看起来比实际更准，照着这种假象学出来的 $g$，到了新数据上就修正得不够。常用两种 $g$：</p>
+<ul>
+  <li><strong>Platt 缩放</strong>：$g(q)=\sigma\big(a+b\cdot\operatorname{logit}q\big)$。先把概率换成对数几率，乘以 $b$ 再加 $a$，然后换回概率。$a$ 和 $b$ 用校准集做一次两参数的逻辑回归得到（A12）。$b\lt1$ 把对数几率往 0 缩，修正过度自信；$b\gt1$ 往两边推，修正自信不足。例如 $a=0$、$b=0.4$ 时，0.9 的对数几率是 2.20，乘以 0.4 得 0.88，换回概率约 0.71。它只有两个参数，数据少时也稳定。</li>
+  <li><strong id="gl-2">保序回归</strong>（isotonic regression）：不规定 $g$ 的形状，只要求它单调不减，在所有这样的函数里找平方误差最小的。求解用 PAV（pool adjacent violators）算法，意思是「合并相邻的违规者」。把样本按预测从小到大排好，发现后面的反而比前面低，就把它们合并取平均。例如结果依次是 0、1、0、1、1，中间的 1 和 0 顺序反了，合并后变成 0、0.5、0.5、1、1。它更灵活，但需要更多数据，输出是一级一级的台阶。</li>
+</ul>
+<p>$g$ 只升不降，不会颠倒任何两个样本的顺序。Platt 缩放在 $b\gt0$ 时严格递增，AUC 完全不变。保序回归会把一些样本合并成同一个值，造成并列，AUC 通常略降。两者改善的都是 Brier 与对数损失中的可靠性部分。</p>
+<p>哪些模型需要重新校准？提升树、支持向量机（SVM）、朴素贝叶斯和过拟合的神经网络通常需要，原因各不相同。例如 SVM 输出的是样本离分界面有多远，本来就不是概率。朴素贝叶斯假设同一类里的各个特征互相独立；特征其实相关时，同一份证据被重复计算，概率就被推向 0 和 1。逻辑回归在模型设定正确时天然校准，「设定正确」是指真实的对数几率确实是所用特征的线性函数。</p>
+
+<div class="viz" id="viz-cal">
+  <p class="viz-title"><span class="viz-no">图 4</span>校准曲线：过度自信、自信不足与重新校准</p>
+  <p class="viz-desc">这张图让你认出过度自信和自信不足的样子，再看两种修正有没有用。左边是校准曲线，也叫可靠性图：横轴是每一箱的平均预测概率，纵轴是这一箱实际的正例比例，落在对角线上就是完美校准。预测按大小分成 10 个等宽的箱，点越大，箱里的样本越多。右边是预测概率的分布。模拟的设定是：真实概率 $p=\sigma(z)$，$z\sim\N(0,1.5^2)$，而模型报告 $q=\sigma(kz)$。排序完全正确，只是把对数几率放大了 $k$ 倍，$k\gt1$ 时过度自信，$k\lt1$ 时自信不足。重新校准在 2000 个独立校准样本上拟合，在 20 000 个测试样本上评估。</p>
+  <div class="controls" id="ctl-cal"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cal-r"></div>
+    <div class="sc-chart" id="ch-cal-h"></div>
+  </div>
+  <div id="ro-cal"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「自信程度 $k$」保持 2.5，方法选「原始」。校准曲线的右半段在对角线上方还是下方？左半段呢？</li>
+      <li>切换到「Platt 缩放」，再切换到「保序回归」。读数里的 ECE、Brier、AUC 各怎样变？</li>
+      <li>切回「原始」，把 $k$ 调到 0.5。右图的预测分布集中在哪里？左图的曲线比对角线陡还是平？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=2.5$ 时曲线比对角线平：右半段在下方，左半段在上方。预测 90% 左右的样本，实际只有约 70% 是正例；预测 10% 左右的，实际约 30%。右图的预测堆在 0 和 1 两端。这就是过度自信：话说得太满。</li>
+      <li>两种方法都把曲线拉回对角线。ECE 从约 0.13 降到 0.01–0.02，Brier 与对数损失也下降，AUC 基本不变。它们只改了刻度，没有改排序。Platt 估出的 $\hat b\approx1/k=0.4$，正好把放大的倍数除回去。</li>
+      <li>$k=0.5$ 时，预测往 0.5 附近挤，曲线比对角线更陡。报 25% 的实际只有约一成，报 75% 的实际约有九成。这是自信不足。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 交叉验证：用有限数据估计测试误差</h3>
+<p>指标选好了，接下来的问题是在哪些数据上算。不能用训练数据，分数会偏乐观。最直接的办法是<strong id="gl-3">留出法</strong>（hold-out）：把数据分为训练 / 验证 / 测试三份。训练集用来拟合参数；验证集用来在几个模型、几种超参数之间做选择，超参数是训练前要先定好的设置，例如多项式用几阶；测试集只用一次，报告最终表现。</p>
+<p>数据少时，留出法有两个毛病。一是考题太少，碰巧分到难题还是容易题，分数能差很多，也就是估计的方差很大。二是留出来的数据没有用来训练，浪费了。交叉验证让每个样本轮流当考题，两个毛病都能减轻：</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">K 折交叉验证（K-fold cross-validation）</div>
+  <p style="margin:0">把数据随机分为 $K$ 份 $\mathcal F_1,\dots,\mathcal F_K$。对每个 $k$，在其余 $K-1$ 份上训练 $\hat f^{-k}$，在 $\mathcal F_k$ 上计算误差 $E_k$。$\mathrm{CV}_K=\frac1K\sum_kE_k$，标准误 $\mathrm{SE}=\operatorname{sd}(E_1,\dots,E_K)/\sqrt K$。$K=n$ 即留一法（LOOCV）。</p>
+</div>
+<p>例如 100 个样本、$K=5$：每次用 80 个训练，拿剩下的 20 个考试，一共考 5 次，取平均。每个样本都恰好当过一次考题，而且考它的那个模型没见过它。上标 $-k$ 就是「训练时没用第 $k$ 份」。标准误用 5 次成绩的波动来估计平均分有多不稳：5 次成绩差得越多，SE 越大。</p>
+<p>考完手里有 5 个模型，最后用哪一个？都不用。这个平均分评价的是「这种建模方法」，不是其中某一个模型。选定方法以后，再用全部 100 个样本重新拟合一次，得到最终的模型。</p>
+<p>随机分份有一个前提：样本之间互相独立。时间序列不满足，要按时间顺序切分，见第 5 节和 B18。</p>
+<p><strong>$K$ 的选择</strong>是偏差和方差的权衡：</p>
+<ul>
+  <li>$K$ 小，偏差大。每次只用 $(K-1)/K$ 的数据训练，模型比用全部数据训练的稍差，所以 CV 误差略微偏高。$K=2$ 时只用了一半数据，偏得最多。</li>
+  <li>$K=n$ 就是 LOOCV。每次只少一个样本，几乎无偏。但 $n$ 个训练集几乎一模一样，$n$ 次的误差高度相关，平均起来不能像独立数据那样互相抵消，估计的方差反而可能较大。一般情况下还要训练 $n$ 次，计算也贵。</li>
+  <li>实践中 $K=5$ 或 $10$ 是好的折中。</li>
+</ul>
+<p>上面的 SE 公式也要打个折扣。它把 $K$ 次成绩当作互相独立，而这些模型共用了大部分训练数据，并不独立。所以它通常会<em>低估</em>不确定性，只能当作粗略的参考。</p>
+
+<p><strong>LOOCV 的捷径。</strong>LOOCV 看起来要重新拟合 $n$ 次，但有两种常用模型只要拟合一次：普通最小二乘（OLS），以及惩罚强度固定的岭回归。岭回归是加了惩罚的最小二乘，见 B03。它们的拟合值都能写成 $\hat{\bm y}=H\bm y$，$H$ 只由解释变量决定，不随 $\bm y$ 变。能这样写的模型叫线性平滑器。</p>
+<p>记 $\hat f^{-i}(x_i)$ 是删掉第 $i$ 个点后，对它的预测：</p>
+<div class="derive">
+$$
+\begin{aligned}
+y_i-\hat f^{-i}(x_i) &= \frac{y_i-\hat y_i}{1-H_{ii}} && \text{留一误差 = 普通残差除以（1 − 杠杆值），A11 和习题 7} \\
+\mathrm{CV}_n &= \frac1n\sum_{i=1}^n\Big(\frac{y_i-\hat y_i}{1-H_{ii}}\Big)^2\ \approx\ \frac{\overline{\text{err}}}{(1-\operatorname{tr}H/n)^2}=\mathrm{GCV} && \text{把每个 }H_{ii}\text{ 换成平均值 }\operatorname{tr}H/n
+\end{aligned}
+$$
+</div>
+<p>第一行说，普通残差要放大才是真正的预测误差。点的杠杆值越大，拟合线越迁就它，残差就显得越小，所以要放大得越多。把所有留一误差的平方加起来，得到的量在回归软件里常叫 PRESS（predicted residual sum of squares，预测残差平方和）。第二行的 $\overline{\text{err}}$ 是训练误差，也就是残差平方的平均。有些模型不容易逐个算出 $H_{ii}$，就用平均杠杆值代替，得到的近似叫广义交叉验证（generalized cross-validation, GCV）。</p>
+<p>注意，不是所有线性平滑器都能用这条捷径。例如 k 近邻平均，用离得最近的 $k$ 个点的平均值做预测。如果把每个点自己也算作近邻，它的拟合值也能写成 $H\bm y$，但用捷径算出来的不是真正的留一误差。</p>
+
+<div class="box example">
+  <div class="box-title">三个数的留一法</div>
+  <p class="step"><b>第 1 步：拟合一次。</b>数据是 2、4、9，模型只有一个常数，拟合值就是平均数 5。残差是 −3、−1、4，每个杠杆值是 1/3。</p>
+  <p class="step"><b>第 2 步：用捷径。</b>残差都除以 $1-\tfrac13=\tfrac23$，得到 −4.5、−1.5、6。</p>
+  <p class="step"><b>第 3 步：老老实实检查一个。</b>删掉 9，剩下 2 和 4，平均是 3。用 3 去预测 9，误差是 6，和捷径一致。</p>
+  <p class="step"><b>第 4 步：比较两种误差。</b>LOOCV 是 $(4.5^2+1.5^2+6^2)/3=19.5$，训练误差是 $(3^2+1^2+4^2)/3\approx8.67$，不到一半。这里三个杠杆值相等，所以 GCV 也正好是 19.5。</p>
+</div>
+
+<p><strong>1-SE 规则。</strong>用 CV 选模型时，曲线在最小值附近往往很平，几个模型的成绩几乎一样，谁排第一主要看运气。既然分不出高下，就选简单的。先找到 CV 误差最小的模型，用它的误差加上它自己的 1 个 SE，画一条线。误差不超过这条线的模型里，选<em>最简单</em>的那个（ESL §7.10）。预期误差可能大一点点，换来的是更稳定、更容易解释的模型。</p>
+
+<div class="viz" id="viz-cv">
+  <p class="viz-title"><span class="viz-no">图 5</span>用交叉验证选择多项式阶数</p>
+  <p class="viz-desc">这张图检查两件事：CV 能不能找到接近最好的模型，以及它的选择稳不稳。横轴是多项式阶数，越大模型越灵活；纵轴是误差，对数刻度。橙线是真实测试误差，用全部训练数据拟合后，按已知的真实函数算出来，现实中看不到。蓝线是 $K$ 折 CV 误差，竖线是 ± 1 SE。淡蓝细线是同一份数据换 3 种分法得到的 CV 曲线。蓝色圆圈是 CV 最小的阶数，绿色菱形是 1-SE 规则选的阶数，绿色虚线是「最小值 + 1 SE」。数据沿用 B01 的设定：$y=\sin(\pi x)+\varepsilon$，噪声标准差 $\sigma=0.35$，训练集有 $n$ 个点。</p>
+  <div class="controls" id="ctl-cv"></div>
+  <div class="sc-chart" id="ch-cv"></div>
+  <div id="ro-cv"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次点「5 折」「10 折」「LOOCV」，比较蓝线的形状，以及蓝线上那些竖线（误差棒）的长短。看完点回「10 折」。</li>
+      <li>多点几次「重新采样」，看读数里「CV 最小」选中的阶数稳不稳定，「1-SE 规则」选的呢？</li>
+      <li>勾选「固定种子」，旁边的数字框才能改。把数字改成 11，就回到默认数据。再把「训练样本 $n$」调到 200。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认数据下，折数换了，结论没有变。三种折数的蓝线在 0–4 阶很接近，最低点都在 3 阶，那里的误差棒也都约为 0.03。真实测试误差在 3–6 阶差不多一样低，所以 CV 选中的 3 阶确实接近最好。0–2 阶太简单，拟合不了正弦曲线的起伏，误差很大。</li>
+      <li>阶数再高，CV 误差和误差棒急剧变大，有的甚至冲出图外。真实测试误差也上升，但少得多，默认数据下最多约为最低点的 2 倍。原因是个别考题点落在边缘，那里没有训练点，高阶多项式在那里会甩得很远。每折少用 $1/K$ 的数据，这种情况更容易出现，所以 CV 比「真实测试误差」更悲观。</li>
+      <li>重新采样时，CV 最小的位置多半在 3–7 阶之间跳动，偶尔更高；1-SE 规则几乎总是选 3 阶。</li>
+      <li>5 折和 10 折时，淡蓝线和蓝线不重合，说明怎么分折本身也带来随机性。换几种分法各做一遍再平均，可以减轻这种影响，叫重复 K 折（repeated K-fold）。LOOCV 每次只留一个样本，只有一种分法，所以这几条线完全重合。</li>
+      <li>$n=200$ 时误差棒明显变窄，CV 曲线贴近真实测试误差。默认数据下 CV 最小是 5 阶，1-SE 规则选 3 阶，两者的真实测试误差是 0.127 和 0.128，选简单的几乎没有损失。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>泄漏（leakage）。</strong>CV 能给出可信的分数，前提是当考题的那一折在<em>整个</em>建模流程中都没有被看到，不只是「拟合参数时没用」。最容易漏题的是拟合之前的准备工作：</p>
+<ul>
+  <li>用到标签的步骤，必须在每一折<em>内部</em>只用训练部分重新做。标签就是要预测的 $y$。这类步骤包括：特征筛选；目标编码，也就是用某一类别的平均 $y$ 来代替类别名；过采样，也就是增加正例的份数，例如用 SMOTE 在相邻的正例之间合成新样本；还有超参数搜索。</li>
+  <li>不用标签的步骤，例如标准化、主成分分析（PCA）、缺失值填补，放在 CV 外面也会泄漏，因为它们用到了考题那一折的分布信息。只是影响通常较小。</li>
+</ul>
+<p>泄漏能有多严重？ESL §7.10.2 有一个经典的反例，图 6 用的是同样的思路。取 50 个样本、5000 个纯噪声特征，先在全部数据上挑出与标签最相关的 20 个特征，再做 CV，准确率可以达到 95% 以上。而这份数据里没有任何规律，真实准确率只有 50%。</p>
+<p>原因在第一步。5000 个特征里，总有一些碰巧和这 50 个标签对得上。挑它们的时候，看的是全部 50 个标签，当考题的样本也在内。所以挑出来的特征，天生就能「答对」那些考题。后面的 CV 切得再干净，也晚了。</p>
+
+<div class="viz" id="viz-leak">
+  <p class="viz-title"><span class="viz-no">图 6</span>泄漏：在 CV 外部筛选特征</p>
+  <p class="viz-desc">这张图比较同一份纯噪声数据的两种做法。上面一行「错误」：先在全部 50 个样本上筛选特征，再做 CV。下面一行「正确」：每一折只在训练部分里筛选。横轴是 5 折 CV 准确率，每个点是一次模拟，一共 30 次，竖线是真实准确率 0.5。数据有 $n=50$ 个样本，25 正 25 负，$p$ 个特征都是标准正态随机数，与标签<em>完全无关</em>。筛选时留下两类均值差异最大的 $k$ 个特征，差异用 $t$ 统计量的绝对值衡量。分类器是「最近质心」：算出两类各自的平均位置，新样本离谁近就归谁。</p>
+  <div class="controls" id="ctl-leak"></div>
+  <div class="sc-chart" id="ch-leak"></div>
+  <div id="ro-leak"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认的「噪声特征数」$p=5000$、「筛选个数」$k=20$，看读数里两种做法的平均准确率。</li>
+      <li>把 $p$ 降到 100，泄漏的影响变小了吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>错误的做法报出 90% 以上的准确率，正确的做法在 50% 附近。数据里根本没有信号，50% 才是实话。</li>
+      <li>$p$ 降到 100，错误做法的平均准确率从约 0.98 降到约 0.77，仍然虚高。可供挑选的特征越多，越容易挑到碰巧吻合的，泄漏造成的偏差就越大。这和 B01 讲的「从很多策略里挑最好的」是同一个机制。</li>
+      <li>金融里的同类错误是：先用全部历史挑出有效的因子，再拿同一段历史回测。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 回归指标与样本外 $R^2$</h3>
+<p>前面评价的都是「是或否」的预测。预测的是数值，例如明天的收益，就要换一套指标。常用的有三个：</p>
+<ul>
+  <li>MSE（均方误差）是误差平方的平均，开平方根得到 RMSE，单位就和预测的量一样。用它打分，最优的预测是条件均值（B01）。</li>
+  <li>MAE（平均绝对误差）是误差绝对值的平均。用它打分，最优的预测是条件中位数（B01）。它对极端值没有 MSE 那么敏感。</li>
+  <li>$R^2=1-\mathrm{SSE}/\mathrm{SST}$。SSE 是模型的平方误差之和，SST 是「一律预测为样本均值」的平方误差之和。所以 $R^2$ 说的是：比起只猜平均数，平方误差减少了百分之几。</li>
+</ul>
+<p>$R^2$ 有一个陷阱。最小二乘里每多放一个变量，<strong>样本内</strong> $R^2$ 只会上升，不会下降，哪怕放的是随机数，这就是 B01 说的乐观度。调整 $R^2$ 按变量个数扣一点分，只是粗略的修正。而预测收益时信号本来就很弱，样本内那一点 $R^2$ 可能全是假的。标准做法（Campbell &amp; Thompson 2008；Goyal &amp; Welch 2008）是<strong>样本外 $R^2$</strong>：每一期只用过去的数据做预测，再和一个同样只用过去数据的简单预测比较。这个简单预测就是历史均值。</p>
+<div class="derive">
+$$
+\begin{aligned}
+R^2_{\mathrm{OOS}} &= 1-\frac{\sum_{t}(r_{t+1}-\hat r_{t+1})^2}{\sum_t(r_{t+1}-\bar r_t)^2} && \hat r_{t+1}\text{ 是模型预测，}\bar r_t\text{ 是历史均值，都不用未来的数据} \\
+R^2_{\mathrm{OOS}}\gt0 &\ \Leftrightarrow\ \text{模型的样本外 MSE 低于历史均值} && \text{分子比分母小，比值就小于 1} \\
+\Delta\mathrm{CSSE}_\tau &= \sum_{t\le\tau}\big[(r_{t+1}-\bar r_t)^2-(r_{t+1}-\hat r_{t+1})^2\big] && \text{每期：历史均值的平方误差，减去模型的平方误差}
+\end{aligned}
+$$
+</div>
+<p>$r_{t+1}$ 是下一期的实际收益，预测它时只能用到第 $t$ 期为止的数据。每过一期，可用的历史就多一期，这叫扩展窗口。</p>
+<p>第三行的 $\Delta\mathrm{CSSE}_\tau$ 叫累计平方误差差，把每一期的输赢加起来，一直加到第 $\tau$ 期。画成曲线，往上走的时候说明模型比历史均值准，往下走说明更差。它能告诉你优势是一直都有，还是只来自某几天。$R^2_{\mathrm{OOS}}$ 只有一个数，看不出这一点。</p>
+<p>收益预测的 $R^2_{\mathrm{OOS}}$ 通常小得可怜。Python [8] 里，模型的 RMSE 是 1.9331%，用历史均值做预测的 RMSE 是 1.9379%，$1-(1.9331/1.9379)^2\approx0.49\%$，误差几乎没有减少。但小不等于没用。月度股票收益预测中，$R^2_{\mathrm{OOS}}=0.5\%$ 已经有经济意义。Campbell 和 Thompson 证明，按均值–方差原则配置仓位的投资者，利用这样的预测，能把夏普比率从 $\mathrm{SR}$ 提高到大约</p>
+$$\sqrt{\frac{\mathrm{SR}^2+R^2}{1-R^2}}$$
+<p>夏普比率是超额收益的平均除以标准差，这里的 $\mathrm{SR}$ 和 $R^2$ 要用同一个频率。算一次：年化夏普 0.4，换成月度是 $0.4/\sqrt{12}\approx0.115$，平方约 0.0133。加上 $R^2=0.005$，再除以 0.995、开方，得 0.136，换回年化约 0.47。这么小的 $R^2$ 为什么有用？因为和它相加的 $\mathrm{SR}^2$ 也只有 0.0133，加上 0.005 就大了三分之一以上。</p>
+<p>收益预测里还常报告方向准确率（hit rate），也就是涨跌方向猜对了百分之几。它的问题是忽略幅度。5 天里有 4 天各赚 0.1%，方向都猜对；第 5 天猜错，亏 2%。方向准确率 80%，合计却亏 1.6%。</p>
+
+<div class="viz" id="viz-oos">
+  <p class="viz-title"><span class="viz-no">图 7</span>收益预测的样本外评估：累计平方误差差</p>
+  <p class="viz-desc">这张图让你看到：一个真实但很弱的信号，样本外的优势有多小、多不稳。横轴是时间，纵轴是 $\Delta\mathrm{CSSE}$，都以历史均值为参照，上升表示比历史均值准。蓝线是回归预测，橙色虚线是零预测，也就是永远猜收益为 0。数据是 2000 期模拟收益 $r_t=0.002+\beta x_t+$ 厚尾噪声，波动约 2%，预测变量 $x_t\sim\N(0,1)$。这里的下标和上面的公式差一格：$x_t$ 在第 $t$ 期开始之前就已经知道，用它预测 $r_t$ 没有偷看未来。$\beta$ 越大，信号越强。噪声来自自由度为 $\nu$ 的 $t$ 分布 $t_\nu$，$\nu$ 越小，极端值越多。从第 250 期起，每期用扩展窗口的最小二乘预测 $r_t$。</p>
+  <div class="controls" id="ctl-oos"></div>
+  <div class="sc-chart" id="ch-oos"></div>
+  <div id="ro-oos"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「可预测性 $\beta$」调到 0，这时 $x_t$ 毫无用处。回归预测的 $R^2_{\mathrm{OOS}}$ 是正是负？多点几次「重新采样」看看。</li>
+      <li>勾选「固定种子」，把旁边的数字改成 17，回到默认数据，再把 $\beta$ 调回 0.0015。看蓝线是平稳上升，还是靠少数几次跳跃。</li>
+      <li>把「尾部自由度 $\nu$」调到 3，让极端值更多。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\beta=0$ 时，回归预测的 $R^2_{\mathrm{OOS}}$ 多半略为负。真实斜率是 0，估出来的斜率却不会正好是 0，拿它去预测只会添乱，这是 B01 说的方差。样本内 $R^2$ 却仍为正。</li>
+      <li>$\beta=0.0015$ 时有真信号，默认数据下 $R^2_{\mathrm{OOS}}$ 也只有 0.28%。蓝线走得很颠簸：按纵轴的刻度，全程一共升了约 21，而单独一期的最大跳跃就有 5.5。一两期的运气就能明显改变结论，尾巴越厚越严重。只看 $R^2_{\mathrm{OOS}}$ 这一个数，看不出这种脆弱。</li>
+      <li>零预测通常输给历史均值。这里的平均收益是 0.002，猜 0 等于每期都少算这一块。所以报告 $R^2_{\mathrm{OOS}}$ 时要写明和谁比，换一个基准，结论可能不同。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b02">
+  <summary>验证：指标公式、MCC = 相关系数、AUC = Mann–Whitney = $\Phi(d/\sqrt2)$、精确率的贝叶斯公式、最优代价阈值、Brier 分解、Platt 斜率、LOOCV 捷径、泄漏、习题数值</summary>
+  <p class="verify-intro muted">解析结果与页面内的模拟、数值优化对照（固定种子）；Python 参考值来自 <code>code/B02_model_evaluation.py</code>（numpy / scipy / scikit-learn）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<p>指标很多，容易混。区分它们最好的办法是问：把得分或数据改动一下，指标会不会跟着变？不变的地方，就是这个指标看不见的地方。</p>
+<div class="box prop" id="fx-5">
+  <div class="box-title">各指标对变换的不变性</div>
+  <ul style="margin:0">
+    <li>AUC、ROC、PR 曲线只依赖得分的<em>排序</em>：对严格递增的变换不变；对正类比例，ROC/AUC 不变、PR/AP 改变。</li>
+    <li>Brier 与对数损失依赖概率的<em>数值</em>：既奖励排序（分辨率），也奖励校准（可靠性）。它们是严格适当的：报告真实概率是唯一最优策略。</li>
+    <li>准确率、F1 依赖阈值：比较两个模型的 F1 时，应在各自最优阈值或相同召回率下比较。</li>
+  </ul>
+</div>
+<p>第三条的意思是：如果 A 用了适合自己的阈值，B 用的是随手定的 0.5，F1 的差距可能只反映了阈值，和模型好坏无关。</p>
+<div class="box prop" id="fx-6">
+  <div class="box-title">ROC 空间的几何</div>
+  <ul style="margin:0">
+    <li>对角线是随机猜测；ROC 曲线在对角线下方意味着把预测反转就能变好。</li>
+    <li>任意两个分类器的随机混合可以达到它们 ROC 点连线上的任何一点，所以有效前沿是 ROC 点的<strong>凸包</strong>。</li>
+    <li>在 ROC 空间中，等期望代价线的斜率为 $\frac{(1-\pi)c_{FP}}{\pi\,c_{FN}}$；最优工作点是凸包上与该斜率相切的点。</li>
+  </ul>
+</div>
+<p>第二条里的「随机混合」是说：每来一个样本就抛一次硬币，正面听 A 的，反面听 B 的。这样得到的 FPR 和 TPR 都是两者的平均，正好落在 A、B 连线的中点。改变硬币的正反概率，就能走到连线上的任何位置。所以如果一条 ROC 曲线中间有凹陷，把凹陷两端的阈值混合使用，会比凹陷处的阈值更好。把所有凹陷都用直线拉平，得到的上边界就是凸包，也就是能做到的最好结果。</p>
+<p>第三条的斜率可以这样得到。每个样本的平均代价由误报和漏报两部分组成：</p>
+$$(1-\pi)\,c_{FP}\cdot\mathrm{FPR}+\pi\,c_{FN}\,(1-\mathrm{TPR})$$
+<p>要让总代价不变，FPR 增加一点带来的代价 $(1-\pi)c_{FP}$，必须由 TPR 的增加省回来，而 TPR 每增加一单位省下 $\pi c_{FN}$。两者相除就是斜率。代价相同的点连成一条直线，越靠左上代价越低，所以把直线尽量往左上推，推到再往前就碰不到凸包为止。最后还碰得到的那个点，就是最优工作点。正例越少，或者误报越贵，斜率越陡，最优点越靠左下，也就是得分的阈值越严。</p>
+<p>3.3 说最优阈值 $p^*$ 不随正类比例变，这里又说正例越少阈值越严，两处并不矛盾，因为阈值画在不同的刻度上。3.3 画在概率 $p(x)$ 上：正例变少时，每个样本的概率已经跟着变低，阈值不用再动。这里画在得分上：两类各自的得分分布没有变，正例变少，只能靠移动阈值来反映。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>选指标前先想清楚预测要拿来做什么：只排个先后，要用概率的数值，还是要直接做决定。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐指标</th><th>不推荐</th><th>原因</th></tr></thead>
+<tbody>
+<tr><td>类别大致平衡、只关心排序</td><td>AUC</td><td>—</td><td>与阈值、比例无关，易比较</td></tr>
+<tr><td>极度不平衡（欺诈、违约、异常）</td><td>AP、固定召回率下的精确率</td><td>准确率、单独的 AUC</td><td>真正能用的只有 FPR 很小的一段</td></tr>
+<tr><td>需要概率（定价、预期损失、组合加权）</td><td>对数损失、Brier、校准曲线</td><td>AUC、F1</td><td>AUC 和 F1 不检查概率的数值准不准</td></tr>
+<tr><td>有明确的误分代价</td><td>期望代价 / 利润曲线</td><td>F1</td><td>F1 隐含一个任意的代价比，和你的业务无关</td></tr>
+<tr><td>收益预测</td><td>$R^2_{\mathrm{OOS}}$、$\Delta\mathrm{CSSE}$、基于预测的组合表现</td><td>样本内 $R^2$、只看方向准确率</td><td>样本内 $R^2$ 偏乐观，方向准确率忽略幅度</td></tr>
+<tr><td>小样本模型选择</td><td>重复 K 折 CV + 1-SE 规则</td><td>单次留出法</td><td>留出法方差大，结果看运气</td></tr>
+<tr><td>时间序列、面板数据</td><td>前推验证（walk-forward）、清洗 + 禁区（B18）</td><td>随机打乱的 K 折</td><td>前后的观测相关，打乱会造成泄漏</td></tr>
+</tbody></table></div>
+<p>最后一行有四个新词，这里先说大意，后三个 B18 会详细讲。</p>
+<p>面板数据是很多个对象、每个都有多期的数据，例如 500 只股票各 10 年的日收益。前推验证是永远用过去训练、用未来检验，一段一段往前推。</p>
+<p>清洗（purge）是从训练集里删掉标签时间和测试集重叠的样本。例如标签是未来 20 日的收益，紧挨在测试段前面的那些样本，标签就已经伸进了测试段。</p>
+<p>禁区（embargo）用在另一种切法里：测试段夹在中间，后面的数据也拿来训练。这时紧跟在测试段后面的一小段样本不能放进训练集，因为它们的特征（例如移动平均）还带着测试段的信息。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章的好几个工具，在别的章里有另一个名字：</p>
+<ul>
+  <li>混淆矩阵里的两种错误，就是 A08 的第一类、第二类错误。把阈值看成检验的临界值，FPR 就是第一类错误率，TPR 就是功效，所以 ROC 曲线画的是「允许多少误报，能换来多少功效」。</li>
+  <li>精确率的公式是 A01 的贝叶斯定理。</li>
+  <li>AUC 就是 Mann–Whitney 秩检验的统计量除以总对数。秩检验只看名次、不看数值，见 C10。</li>
+  <li>Platt 缩放是 A12 的逻辑回归，只有一个解释变量，就是原预测的对数几率。</li>
+  <li>LOOCV 捷径来自 A11 的杠杆值。</li>
+</ul>
+<p>后面的章节会反复用到交叉验证。B03 用它选择正则化强度。B07 的随机森林有一种免费的 CV：每棵树只用一部分样本训练，没用到的样本正好当考题，得到的误差叫袋外误差（out-of-bag, OOB）。B18 把交叉验证推广到时间序列，讲清洗、禁区，还有把时间切成很多段、轮流取几段当考题的组合清洗交叉验证。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B02 在全课中的位置</p>
+  <p class="viz-desc">左边和正上方的 B01 是本章用到的章节，右边是会用到本章的章节。鼠标停在节点上，可以看到两章之间的联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>把鼠标停在「A10」和「A12」上：它们各对应本章的哪个工具？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A10 的提示是自助法，它可以估计 AUC 有多不稳：从测试集里有放回地重抽很多次，看 AUC 怎样波动。</li><li>A12 的提示是 Platt 缩放，它就是一次逻辑回归。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码把前面的结论逐个验证一遍：先手写混淆矩阵指标、ROC/AUC、K 折 CV 与 LOOCV 捷径，再与 Python 机器学习库 scikit-learn 对照。其余几段依次是：类别不平衡下的 AUC 与 AP，代价敏感阈值，过度自信模型的 Platt 缩放与保序回归，Brier 分解，特征筛选泄漏，扩展窗口的样本外 $R^2$。完整脚本见 <a href="code/B02_model_evaluation.py"><code>code/B02_model_evaluation.py</code></a>。</p>
+<pre><code class="language-python" id="code-b02">"""B02 模型评估 —— 混淆矩阵与分类指标、ROC/AUC、PR/AP、类别不平衡、代价敏感阈值、校准（Brier 分解、Platt、保序回归）、
+交叉验证（K 折、LOOCV 捷径、1-SE 规则）、特征筛选泄漏、回归指标与样本外 R²。
+运行：python B02_model_evaluation.py   （Python 3.13+，numpy、scipy、scikit-learn）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from scipy import stats
+from sklearn import metrics
+from sklearn.calibration import calibration_curve
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
+from sklearn.neighbors import NearestCentroid
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures
+
+rng = np.random.default_rng(102)
+
+
+# ---------- 1. 混淆矩阵与指标：手写 vs sklearn ----------
+def binormal(n, prev, d):                                         # 负类得分 N(0,1)，正类得分 N(d,1)
+    y = (rng.random(n) &lt; prev).astype(int)
+    return y, rng.standard_normal(n) + d * y
+
+y, s = binormal(20_000, 0.1, 1.5)
+t = 1.0
+yhat = (s &gt; t).astype(int)
+TP = np.sum((yhat == 1) &amp; (y == 1)); FP = np.sum((yhat == 1) &amp; (y == 0))
+FN = np.sum((yhat == 0) &amp; (y == 1)); TN = np.sum((yhat == 0) &amp; (y == 0))
+prec, rec = TP / (TP + FP), TP / (TP + FN)
+f1 = 2 * prec * rec / (prec + rec)
+mcc = (TP * TN - FP * FN) / np.sqrt(float((TP + FP) * (TP + FN) * (TN + FP) * (TN + FN)))
+print(f"[1] 阈值 {t}：TP {TP}  FP {FP}  FN {FN}  TN {TN}   精确率 {prec:.4f}  召回率 {rec:.4f}  F1 {f1:.4f}  MCC {mcc:.4f}")
+print(f"    sklearn：精确率 {metrics.precision_score(y, yhat):.4f}  召回率 {metrics.recall_score(y, yhat):.4f}  "
+      f"F1 {metrics.f1_score(y, yhat):.4f}  MCC {metrics.matthews_corrcoef(y, yhat):.4f}   MCC = corr(y, ŷ) {np.corrcoef(y, yhat)[0, 1]:.4f}")
+
+# ---------- 2. ROC 与 AUC：梯形面积 = Mann–Whitney = 双正态理论 ----------
+def roc_by_hand(y, s):
+    o = np.argsort(-s)
+    ys = y[o]
+    tpr = np.r_[0, np.cumsum(ys) / ys.sum()]
+    fpr = np.r_[0, np.cumsum(1 - ys) / (1 - ys).sum()]
+    return fpr, tpr
+fpr, tpr = roc_by_hand(y, s)
+auc_trap = np.trapezoid(tpr, fpr)
+r = stats.rankdata(s)
+n1, n0 = y.sum(), (1 - y).sum()
+auc_mw = (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+print(f"[2] AUC：梯形 {auc_trap:.4f}   Mann–Whitney {auc_mw:.4f}   sklearn {metrics.roc_auc_score(y, s):.4f}   "
+      f"双正态理论 Φ(d/√2) = {stats.norm.cdf(1.5 / np.sqrt(2)):.4f}")
+
+# ---------- 3. 类别不平衡：ROC/AUC 不变，PR/AP 随患病率下降 ----------
+print("[3] 同一个得分模型（d = 1.5），不同正类比例：")
+for prev in [0.5, 0.1, 0.01]:
+    y3, s3 = binormal(200_000, prev, 1.5)
+    print(f"    正类比例 {prev:&lt;5}：AUC {metrics.roc_auc_score(y3, s3):.4f}   AP {metrics.average_precision_score(y3, s3):.4f}   "
+          f"（随机分类器的 AP ≈ {prev}）   阈值 1.0 处精确率 {metrics.precision_score(y3, s3 &gt; 1):.4f}")
+
+# ---------- 4. 代价敏感阈值：p* = c_FP / (c_FP + c_FN) ----------
+y4, s4 = binormal(400_000, 0.05, 1.5)
+post = lambda s: 1 / (1 + (1 - 0.05) / 0.05 * np.exp(-1.5 * s + 1.5**2 / 2))   # 真后验概率 P(Y=1|s)
+p = post(s4)
+cFP, cFN = 1.0, 20.0
+grid = np.linspace(0.005, 0.5, 400)
+cost = [np.mean(cFP * ((p &gt; g) &amp; (y4 == 0)) + cFN * ((p &lt;= g) &amp; (y4 == 1))) for g in grid]
+print(f"[4] c_FP = {cFP}, c_FN = {cFN}：经验最优概率阈值 {grid[np.argmin(cost)]:.4f}   理论 c_FP/(c_FP + c_FN) = {cFP / (cFP + cFN):.4f}   "
+      f"（用 0.5 阈值的成本 {np.interp(0.5, grid, cost):.4f}，最优 {min(cost):.4f}）")
+
+# ---------- 5. 校准：过度自信的模型，Brier 分解，Platt 与保序回归 ----------
+def make_cal(n, k):
+    z = 1.5 * rng.standard_normal(n)
+    yy = (rng.random(n) &lt; 1 / (1 + np.exp(-z))).astype(int)
+    return yy, 1 / (1 + np.exp(-k * z))                          # k &gt; 1：过度自信
+def ece(yy, q, nb=10):
+    b = np.minimum((q * nb).astype(int), nb - 1)
+    return sum(np.abs(yy[b == i].mean() - q[b == i].mean()) * np.mean(b == i) for i in range(nb) if np.any(b == i))
+y_cal, q_cal = make_cal(5000, 2.5)
+y_te, q_te = make_cal(50_000, 2.5)
+logit = lambda q: np.log(q / (1 - q))
+platt = LogisticRegression(C=1e6).fit(logit(q_cal)[:, None], y_cal)
+q_pl = platt.predict_proba(logit(q_te)[:, None])[:, 1]
+iso = IsotonicRegression(out_of_bounds="clip", y_min=1e-6, y_max=1 - 1e-6).fit(q_cal, y_cal)
+q_is = iso.predict(q_te)
+print(f"[5] 过度自信模型（k = 2.5）：Platt 斜率 {platt.coef_[0, 0]:.3f}（理论 1/k = 0.4）")
+for name, q in [("原始", q_te), ("Platt", q_pl), ("保序回归", q_is)]:
+    print(f"    {name:&lt;6} Brier {metrics.brier_score_loss(y_te, q):.4f}   log loss {metrics.log_loss(y_te, np.clip(q, 1e-6, 1 - 1e-6)):.4f}   ECE {ece(y_te, q):.4f}   AUC {metrics.roc_auc_score(y_te, q):.4f}")
+qd = np.round(q_te, 1)                                           # 离散化预测，使 Brier 分解精确成立
+ybar = y_te.mean()
+rel = sum(np.mean(qd == v) * (v - y_te[qd == v].mean()) ** 2 for v in np.unique(qd))
+res = sum(np.mean(qd == v) * (y_te[qd == v].mean() - ybar) ** 2 for v in np.unique(qd))
+print(f"    Brier 分解（预测取 0.1 的倍数）：Brier {np.mean((qd - y_te) ** 2):.5f} = 可靠性 {rel:.5f} − 分辨率 {res:.5f} + 不确定性 {ybar * (1 - ybar):.5f} = {rel - res + ybar * (1 - ybar):.5f}")
+
+# ---------- 6. 交叉验证：手写 K 折、LOOCV 捷径、1-SE 规则 ----------
+n = 60
+x = rng.uniform(-1, 1, n)
+yy = np.sin(np.pi * x) + 0.35 * rng.standard_normal(n)
+def kfold_mse(x, y, d, K, seed=0):
+    idx = np.random.default_rng(seed).permutation(len(x)); folds = np.array_split(idx, K); errs = []
+    for f in folds:
+        tr = np.setdiff1d(idx, f)
+        b = np.polyfit(x[tr], y[tr], d)
+        errs.append(np.mean((y[f] - np.polyval(b, x[f])) ** 2))
+    return np.mean(errs), np.std(errs, ddof=1) / np.sqrt(K)
+res6 = [kfold_mse(x, yy, d, 10) for d in range(11)]
+best = int(np.argmin([m for m, _ in res6]))
+one_se = min(d for d in range(11) if res6[d][0] &lt;= res6[best][0] + res6[best][1])
+print("[6] 10 折 CV（多项式回归，n = 60）：" + " ".join(f"d{d}:{m:.3f}" for d, (m, _) in enumerate(res6)) + f"   最小 d = {best}，1-SE 规则 d = {one_se}")
+sk = -cross_val_score(make_pipeline(PolynomialFeatures(3), LinearRegression()), x[:, None], yy, cv=KFold(10, shuffle=True, random_state=0),
+                      scoring="neg_mean_squared_error").mean()
+print(f"    3 阶：手写 10 折 {res6[3][0]:.4f}   sklearn {sk:.4f}（折的划分不同，数值接近即可）")
+X3 = np.vander(x, 4)
+H = X3 @ np.linalg.inv(X3.T @ X3) @ X3.T
+e = yy - H @ yy
+loo_short = np.mean((e / (1 - np.diag(H))) ** 2)
+loo_brute = np.mean([(yy[i] - np.polyval(np.polyfit(np.delete(x, i), np.delete(yy, i), 3), x[i])) ** 2 for i in range(n)])
+print(f"    LOOCV（3 阶）：捷径 mean((eᵢ/(1−hᵢᵢ))²) = {loo_short:.6f}   逐个删除重拟合 = {loo_brute:.6f}")
+
+# ---------- 7. 泄漏：先在全部数据上筛选特征，再做交叉验证 ----------
+n7, p7, k7 = 50, 5000, 20
+wrong, right = [], []
+for _ in range(50):
+    X = rng.standard_normal((n7, p7)); y7 = np.r_[np.zeros(25), np.ones(25)].astype(int)   # 特征与标签完全无关
+    cv = StratifiedKFold(5, shuffle=True, random_state=0)
+    top = SelectKBest(f_classif, k=k7).fit(X, y7).get_support()
+    wrong.append(cross_val_score(NearestCentroid(), X[:, top], y7, cv=cv).mean())
+    right.append(cross_val_score(make_pipeline(SelectKBest(f_classif, k=k7), NearestCentroid()), X, y7, cv=cv).mean())
+print(f"[7] 纯噪声（n = {n7}，p = {p7}，选 {k7} 个特征），50 次平均的 CV 准确率：在 CV 外筛选 {np.mean(wrong):.3f}   在 CV 内筛选 {np.mean(right):.3f}   真实 0.5")
+
+# ---------- 8. 回归指标与样本外 R²（相对历史均值） ----------
+T = 2000
+xs = rng.standard_normal(T)
+r8 = 0.002 + 0.0015 * xs + 0.02 * rng.standard_t(4, T) / np.sqrt(2)        # 弱可预测性 + 厚尾
+f_model, f_mean, f_zero = np.full(T, np.nan), np.full(T, np.nan), np.zeros(T)
+for t8 in range(250, T):                                         # 扩展窗口：只用 t 之前的数据
+    b = np.polyfit(xs[:t8], r8[:t8], 1)
+    f_model[t8] = np.polyval(b, xs[t8]); f_mean[t8] = r8[:t8].mean()
+m = slice(250, T)
+r2oos = lambda f: 1 - np.sum((r8[m] - f[m]) ** 2) / np.sum((r8[m] - f_mean[m]) ** 2)
+for name, f in [("回归预测", f_model), ("零预测", f_zero), ("历史均值", f_mean)]:
+    e8 = r8[m] - f[m]
+    print(f"[8] {name:&lt;4}：RMSE {np.sqrt(np.mean(e8**2)) * 100:.4f}%   MAE {np.mean(np.abs(e8)) * 100:.4f}%   R²_OOS {r2oos(f) * 100:+.2f}%   "
+          + (f"方向准确率 {np.mean(np.sign(f[m]) == np.sign(r8[m])):.3f}" if np.any(f[m] != 0) else "方向准确率 —（不给方向）"))
+print(f"    样本内 R²（全样本 OLS）{metrics.r2_score(r8, np.polyval(np.polyfit(xs, r8, 1), xs)) * 100:.2f}%")</code></pre>
+<div class="code-out" id="out-b02">[1] 阈值 1.0：TP 1388  FP 2914  FN 631  TN 15067   精确率 0.3226  召回率 0.6875  F1 0.4392  MCC 0.3852
+    sklearn：精确率 0.3226  召回率 0.6875  F1 0.4392  MCC 0.3852   MCC = corr(y, ŷ) 0.3852
+[2] AUC：梯形 0.8542   Mann–Whitney 0.8542   sklearn 0.8542   双正态理论 Φ(d/√2) = 0.8556
+[3] 同一个得分模型（d = 1.5），不同正类比例：
+    正类比例 0.5  ：AUC 0.8550   AP 0.8536   （随机分类器的 AP ≈ 0.5）   阈值 1.0 处精确率 0.8145
+    正类比例 0.1  ：AUC 0.8544   AP 0.4725   （随机分类器的 AP ≈ 0.1）   阈值 1.0 处精确率 0.3217
+    正类比例 0.01 ：AUC 0.8510   AP 0.1141   （随机分类器的 AP ≈ 0.01）   阈值 1.0 处精确率 0.0408
+[4] c_FP = 1.0, c_FN = 20.0：经验最优概率阈值 0.0484   理论 c_FP/(c_FP + c_FN) = 0.0476   （用 0.5 阈值的成本 0.8864，最优 0.4403）
+[5] 过度自信模型（k = 2.5）：Platt 斜率 0.390（理论 1/k = 0.4）
+    原始     Brier 0.1958   log loss 0.6630   ECE 0.1294   AUC 0.8137
+    Platt  Brier 0.1762   log loss 0.5262   ECE 0.0057   AUC 0.8137
+    保序回归   Brier 0.1767   log loss 0.5303   ECE 0.0137   AUC 0.8126
+    Brier 分解（预测取 0.1 的倍数）：Brier 0.19753 = 可靠性 0.01949 − 分辨率 0.07196 + 不确定性 0.25000 = 0.19753
+[6] 10 折 CV（多项式回归，n = 60）：d0:0.683 d1:0.370 d2:0.399 d3:0.143 d4:0.149 d5:0.146 d6:0.143 d7:0.149 d8:0.157 d9:0.156 d10:0.170   最小 d = 6，1-SE 规则 d = 3
+    3 阶：手写 10 折 0.1434   sklearn 0.1510（折的划分不同，数值接近即可）
+    LOOCV（3 阶）：捷径 mean((eᵢ/(1−hᵢᵢ))²) = 0.144560   逐个删除重拟合 = 0.144560
+[7] 纯噪声（n = 50，p = 5000，选 20 个特征），50 次平均的 CV 准确率：在 CV 外筛选 0.970   在 CV 内筛选 0.501   真实 0.5
+[8] 回归预测：RMSE 1.9331%   MAE 1.4199%   R²_OOS +0.49%   方向准确率 0.531
+[8] 零预测 ：RMSE 1.9416%   MAE 1.4261%   R²_OOS -0.39%   方向准确率 —（不给方向）
+[8] 历史均值：RMSE 1.9379%   MAE 1.4227%   R²_OOS +0.00%   方向准确率 0.527
+    样本内 R²（全样本 OLS）0.76%</div>
+<p>读输出：</p>
+<ul>
+  <li>[1]–[2] 手写的指标和 sklearn 完全一致。MCC 恰好等于 $y$ 与 $\hat y$ 的 Pearson 相关系数。AUC 用梯形面积、两两比较和 sklearn 三种算法，结果都是 0.8542，接近双正态理论值 0.856。</li>
+  <li>[3] 正类比例从 50% 降到 1%，AUC 几乎不变，0.855 对 0.851。AP 从 0.854 降到 0.114，阈值 1.0 处的精确率从 81% 降到 4%。模型没变，只是正例变少了。</li>
+  <li>[4] 漏报的代价是误报的 20 倍时，试出来的最优阈值是 0.048，与理论 $1/21=0.0476$ 一致。用 0.5 阈值，代价是最优的 2 倍。</li>
+  <li>[5] 过度自信的模型 ECE 是 0.129。Platt 估出的斜率 0.39，接近理论值 $1/k=0.4$。修正后 ECE 降到 0.006，对数损失从 0.663 降到 0.526，AUC 不变。Brier 的三份加起来与直接计算的结果精确相等。</li>
+  <li>[6] 10 折 CV 的最小值在 6 阶，但 3–7 阶几乎持平，都在 0.143 到 0.149 之间，1-SE 规则选 3 阶。LOOCV 捷径与逐个重拟合在 6 位小数上一致。</li>
+  <li>[7] 数据是纯噪声。在 CV 外筛选特征，报出 97% 的准确率；在 CV 内筛选，是 50%。</li>
+  <li>[8] 信号很弱时，$R^2_{\mathrm{OOS}}=0.49\%$，样本内 $R^2=0.76\%$，样本内的更好看。永远猜 0 的零预测，$R^2_{\mathrm{OOS}}$ 为负，不如历史均值。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>在不平衡数据上报告准确率或只报告 AUC。</strong>正例占 1% 时，全部报负例的准确率也有 99%；AUC 则看不出误报有多少。应报告正类比例和 AP，或者业务要求的召回率下的精确率。</li>
+  <li><strong>把阈值 0.5 当作默认。</strong>0.5 只在漏报和误报一样贵时才对。阈值由代价比决定，$p^*=c_{FP}/(c_{FP}+c_{FN})$，而且用之前要先确认概率已校准。</li>
+  <li><strong>用 AUC 评价概率模型。</strong>AUC 只看排序，对校准完全不敏感，把所有概率平方，AUC 也不变。需要用概率时，看对数损失、Brier 与校准曲线。</li>
+  <li><strong>在 CV 外部做特征筛选、过采样、目标编码或超参数搜索。</strong>这些步骤用到了标签，等于提前看了考题。整个流程（pipeline）必须在每一折内重做。超参数调优还需要嵌套 CV：内层的 CV 只用训练部分来挑超参数，外层的 CV 用没参与挑选的那一折来打分。直接把「挑出来的最好成绩」当作测试误差，会偏乐观。</li>
+  <li><strong>对时间序列随机打乱做 K 折。</strong>相邻的观测相关，打乱后，考题的前一天和后一天都在训练集里，信息就从邻居那里漏了过来。标签若跨越多期，例如未来 20 日的收益，相邻样本的标签大部分重叠，泄漏更严重。应按时间顺序验证，做法见 B18。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>两个欺诈模型：A 的 AUC 为 0.92，B 为 0.89。但在业务要求的「每天最多审核 200 笔」约束下，B 抓到的欺诈更多。这可能吗？为什么？</p>
+  <details><summary>查看答案</summary>
+    <p>可能。AUC 是整条 ROC 曲线的平均，而每天只审 200 笔，用到的只有得分最高的那一小部分，也就是 ROC 曲线上 FPR 极小的左下角。</p>
+    <p>两条 ROC 曲线可以交叉。B 把最可疑的少数交易排得更准，左下角更高；A 在中间区域排得更准，所以总面积更大。但中间那些交易根本轮不到审核，A 的优势用不上。</p>
+    <p>应当直接比较用得上的那一段。例如看前 200 笔中有多少是真的欺诈，这叫 precision@k；或者只算 FPR 很小的那一段面积，叫部分 AUC（partial AUC）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>测试集有 10 000 笔贷款，正例是「违约」。混淆矩阵是：抓到的违约 TP = 80，漏掉的违约 FN = 20，误报的好贷款 FP = 180，判对的好贷款 TN = 9720。计算准确率、精确率、召回率、FPR、F1、MCC。</p>
+  <details><summary>查看答案</summary>
+    <p>先数清楚分母：真违约 $80+20=100$ 笔，真正常 $180+9720=9900$ 笔，报违约 $80+180=260$ 笔，报正常 $20+9720=9740$ 笔。然后逐个代入：</p>
+    <ul>
+      <li>准确率 $9800/10000=0.98$，9800 是 $80+9720$。</li>
+      <li>精确率 $80/260\approx0.308$，召回率 $80/100=0.8$。</li>
+      <li>FPR $=180/9900\approx0.0182$。</li>
+      <li>F1 $=2\times0.308\times0.8/1.108\approx0.444$，1.108 是精确率加召回率。</li>
+      <li>MCC $=\frac{80\times9720-180\times20}{\sqrt{260\times100\times9900\times9740}}=\frac{774000}{1.583\times10^6}\approx0.489$。</li>
+    </ul>
+    <p>「全部预测为不违约」的准确率是 0.99，比这个模型还高，却一笔违约也抓不到。所以这里的准确率说明不了问题。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>测试集有 $n_+$ 个正例、$n_-$ 个负例，$s_i$ 是第 $i$ 个样本的得分，没有相同的得分。按梯形法计算经验 ROC 曲线下面积，得到样本 AUC。证明它等于 $\frac{1}{n_+n_-}\sum_{i:y_i=1}\sum_{j:y_j=0}\mathbb 1\{s_i\gt s_j\}$，也就是所有「正例–负例」配对中，正例得分更高的比例。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先看曲线怎么走，再把面积切成一条条竖着的矩形，最后看每个矩形的高度在数什么。3.2 的六笔贷款就是这个证明的一个例子。</p>
+    $$
+    \begin{aligned}
+    \text{经验 ROC} &:\ \text{按得分从高到低扫描，遇正例向上走 }1/n_+\text{，遇负例向右走 }1/n_- && \text{曲线是台阶，没有斜边，所以梯形就是矩形} \\
+    \text{面积} &= \sum_{j:y_j=0}\frac1{n_-}\cdot\mathrm{TPR}(\text{在 }j\text{ 之前}) && \text{每个负例贡献一个矩形：宽 }1/n_-\text{，高是当时的 TPR} \\
+    &= \sum_{j:y_j=0}\frac1{n_-}\cdot\frac{\#\{i:y_i=1,\ s_i\gt s_j\}}{n_+}=\frac{1}{n_+n_-}\sum_{i,j}\mathbb 1\{s_i\gt s_j\} && \text{排在 }j\text{ 前面的正例，就是得分比 }j\text{ 高的正例}
+    \end{aligned}
+    $$
+    <p>最后一行的 $\#\{\cdot\}$ 表示满足条件的个数，$\sum_{i,j}$ 是对所有正例 $i$ 和负例 $j$ 求和。这个和就是 Mann–Whitney 统计量 $U$，所以样本 AUC 等于 $U/(n_+n_-)$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>一个反洗钱模型能抓到 90% 的可疑交易，TPR = 0.9；正常交易有 5% 被误报，FPR = 0.05。可疑交易占 1%。被标记的交易中有多少真的可疑？若可疑交易占 10% 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>问的是精确率，用 3.1 的公式：抓对的，除以抓对的加误报的。$\pi$ 是可疑交易的比例。</p>
+    <p>$\pi=1\%$：$\frac{0.01\times0.9}{0.01\times0.9+0.99\times0.05}=\frac{0.009}{0.0585}\approx15.4\%$。</p>
+    <p>$\pi=10\%$：$\frac{0.09}{0.09+0.045}=66.7\%$，0.045 是 $0.9\times0.05$。</p>
+    <p>同一个模型，精确率相差 4 倍多。所以换一个市场或换一类客户使用时，至少要按那里的可疑比例重新算。这样算还假设 TPR 和 FPR 没有变；如果新客户的得分分布也不同，这两个数要重新测。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>3.3 假设分对了没有代价。现在设正确分类也有代价 $c_{TP},c_{TN}$，前者是报对一个正例的代价，后者是报对一个负例的代价。误报和漏报的代价仍是 $c_{FP}$、$c_{FN}$，且 $c_{FP}\gt c_{TN}$，$c_{FN}\gt c_{TP}$。$p$ 是样本为正例的概率，已经校准。推导最优概率阈值。</p>
+  <details><summary>查看答案</summary>
+    <p>思路和 3.3 一样：写出两种决策的平均代价，报正例更便宜时就报正例。</p>
+    $$
+    \begin{aligned}
+    \E[\text{代价}\mid\hat y=1] &= p\,c_{TP}+(1-p)c_{FP},\qquad \E[\text{代价}\mid\hat y=0]=p\,c_{FN}+(1-p)c_{TN} && \text{以概率 }p\text{ 是正例，以概率 }1-p\text{ 是负例} \\
+    \hat y=1 &\Leftrightarrow p(c_{FN}-c_{TP})\gt(1-p)(c_{FP}-c_{TN}) && \text{前者小于后者；含 }p\text{ 的移到左边} \\
+    p^* &= \frac{c_{FP}-c_{TN}}{(c_{FP}-c_{TN})+(c_{FN}-c_{TP})} && \text{两个差都是正数，解出 }p\text{ 的分界点}
+    \end{aligned}
+    $$
+    <p>只有代价的差值重要：$c_{FP}-c_{TN}$ 是在负例上判错比判对多付多少，$c_{FN}-c_{TP}$ 是在正例上判错比判对多付多少。令 $c_{TP}=c_{TN}=0$，就回到 3.3 的公式。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>双正态模型：负类得分 $\N(0,1)$，正类 $\N(d,1)$，两者独立。(a) $d=1$ 时 AUC 是多少？(b) 要使 AUC = 0.9，$d$ 需要多大？(c) $d=1$、阈值 $t=1$ 时的 TPR 与 FPR？</p>
+  <details><summary>查看答案</summary>
+    <p>前两问用 3.2 的 $\mathrm{AUC}=\Phi(d/\sqrt2)$，$\Phi$ 是标准正态的分布函数。第三问直接算两个正态分布超过 1 的概率。</p>
+    <p>(a) $\Phi(1/\sqrt2)=\Phi(0.707)\approx0.760$。</p>
+    <p>(b) 反过来解：$d=\sqrt2\,\Phi^{-1}(0.9)=1.414\times1.2816\approx1.812$。</p>
+    <p>(c) TPR $=1-\Phi(1-1)=0.5$，因为阈值正好在正类的中心，一半在右边。FPR $=1-\Phi(1)\approx0.159$。</p>
+    <p>两类的中心相距约 1.8 个标准差，AUC 才到 0.9。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>最小二乘回归里，$X$ 的第 $i$ 行是 $\bm x_i\T$，$H=X(X\T X)^{-1}X\T$ 是帽子矩阵。$\hat y_i$ 是用全部数据拟合的值，$\hat f^{-i}(x_i)$ 是删掉第 $i$ 个点后重新拟合、再对它做的预测。证明留一残差 $y_i-\hat f^{-i}(x_i)=\frac{y_i-\hat y_i}{1-H_{ii}}$。（提示：Sherman–Morrison 公式 $(A-\bm u\bm u\T)^{-1}=A^{-1}+\frac{A^{-1}\bm u\bm u\T A^{-1}}{1-\bm u\T A^{-1}\bm u}$。）</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先写出删掉一行后的最小二乘解，再用提示里的公式把新的逆矩阵用旧的表示，最后左乘 $\bm x_i\T$ 得到预测值。删掉第 $i$ 行，$X\T X=\sum_j\bm x_j\bm x_j\T$ 里少一项 $\bm x_i\bm x_i\T$，$X\T\bm y=\sum_j\bm x_jy_j$ 里少一项 $\bm x_iy_i$。</p>
+    $$
+    \begin{aligned}
+    \hat{\bm\beta}^{-i} &= (X\T X-\bm x_i\bm x_i\T)^{-1}(X\T\bm y-\bm x_iy_i) && \text{最小二乘公式，两处各减掉第 }i\text{ 项} \\
+    &= \Big[A^{-1}+\frac{A^{-1}\bm x_i\bm x_i\T A^{-1}}{1-H_{ii}}\Big](X\T\bm y-\bm x_iy_i) && A=X\T X,\ \bm u=\bm x_i,\ H_{ii}=\bm x_i\T A^{-1}\bm x_i \\
+    \bm x_i\T\hat{\bm\beta}^{-i} &= \hat y_i-H_{ii}y_i+\frac{H_{ii}(\hat y_i-H_{ii}y_i)}{1-H_{ii}}=\frac{\hat y_i-H_{ii}y_i}{1-H_{ii}} && \text{用到 }\bm x_i\T A^{-1}X\T\bm y=\hat y_i\text{，再通分} \\
+    y_i-\bm x_i\T\hat{\bm\beta}^{-i} &= \frac{y_i(1-H_{ii})-\hat y_i+H_{ii}y_i}{1-H_{ii}}=\frac{y_i-\hat y_i}{1-H_{ii}} && \text{分子里的 }H_{ii}y_i\text{ 正好抵消}
+    \end{aligned}
+    $$
+    <p>第三行的通分是这样来的：记 $c=\hat y_i-H_{ii}y_i$，那么 $c+\frac{H_{ii}c}{1-H_{ii}}=\frac{c}{1-H_{ii}}$。结论是，不用重新拟合，只要原来的残差和杠杆值，就能知道删掉这个点以后会预测错多少。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>用 5 年日数据预测未来 20 日收益的方向。$r_t$ 是第 $t$ 天的收益，标签 $y_t=\operatorname{sign}(r_{t+1}+\dots+r_{t+20})$，也就是未来 20 天合计是涨还是跌。做随机打乱的 10 折 CV，准确率 62%。为什么这个数字不可信？</p>
+  <details><summary>查看答案</summary>
+    <p>今天的标签看的是第 $t+1$ 到第 $t+20$ 天，明天的标签看的是第 $t+2$ 到第 $t+21$ 天，两者共享 19 天的收益，所以高度相关。</p>
+    <p>随机打乱后，考题里的每个样本，在训练折中几乎都有「孪生」邻居，也就是 $t-1$ 和 $t+1$ 这两天。模型只要记住邻近日期的标签，就能猜对考题，不需要真的会预测。这就是泄漏。特征若也变化缓慢，例如移动平均，模型更容易认出邻居，问题更严重。</p>
+    <p>应使用按时间顺序的前推验证，从训练集里清洗（purge）掉标签区间与验证集重叠的样本。如果测试段后面的数据也拿来训练，还要加禁区（embargo）。具体做法见 B18。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§4.4.2（混淆矩阵、ROC 与 AUC，以 Default 数据为例）；§5.1 交叉验证（验证集法、LOOCV 与捷径公式 (5.2)、K 折、偏差–方差权衡、分类问题的 CV）；§6.1.3 1-SE 规则。</li>
+  <li><strong>ESL</strong>（2nd ed.）§7.10 交叉验证（§7.10.2「正确与错误的做法」即本章图 6）；§7.11 自助法估计预测误差（.632 估计量）；§7.7 BIC 与 §7.5–7.6 有效参数个数；§9.2.5 中的 ROC 讨论。</li>
+  <li><strong>Murphy PML</strong>（2022）§5.1.3–5.1.4 ROC、PR 曲线与类别不平衡；§5.1.6 概率预测的评价；§5.4.3 交叉验证。校准与适当评分规则见 Murphy 的另一本书 <em>Probabilistic Machine Learning: Advanced Topics</em>（2023）§14.2.1–14.2.2。</li>
+  <li>补充：Fawcett (2006) <em>An introduction to ROC analysis</em>；Saito &amp; Rehmsmeier (2015) PR 曲线在不平衡数据上更有信息量；Niculescu-Mizil &amp; Caruana (2005) 各类模型的校准；Campbell &amp; Thompson (2008)、Goyal &amp; Welch (2008) 样本外收益预测。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = t => 1 / (1 + Math.exp(-t)), logit = q => Math.log(q / (1 - q));
+
+  /* ---------- 分类工具 ---------- */
+  function binormal(R, n, prev, d) { const y = new Array(n), s = new Array(n); for (let i = 0; i < n; i++) { y[i] = R.random() < prev ? 1 : 0; s[i] = R.normal() + d * y[i]; } return { y, s }; }
+  /* 按得分降序扫描：返回 ROC / PR 点、AUC（梯形）、AP */
+  function curves(y, s) { const o = M.range(0, y.length).sort((a, b) => s[b] - s[a]), P = y.reduce((a, b) => a + b, 0), N = y.length - P; let tp = 0, fp = 0, auc = 0, ap = 0, prevF = 0, prevT = 0; const fpr = [0], tpr = [0], rec = [], pre = []; for (let k = 0; k < o.length; k++) { const i = o[k]; if (y[i]) tp++; else fp++; if (k < o.length - 1 && s[o[k + 1]] === s[i]) continue; const T = tp / P, Fp = fp / N; auc += (Fp - prevF) * (T + prevT) / 2; ap += (T - prevT) * (tp / (tp + fp)); fpr.push(Fp); tpr.push(T); rec.push(T); pre.push(tp / (tp + fp)); prevF = Fp; prevT = T; } return { fpr, tpr, rec, pre, auc, ap, P, N }; }
+  function counts(y, s, t) { let TP = 0, FP = 0, FN = 0, TN = 0; for (let i = 0; i < y.length; i++) { const p = s[i] > t; if (p && y[i]) TP++; else if (p) FP++; else if (y[i]) FN++; else TN++; } return { TP, FP, FN, TN }; }
+  function metricsOf(c) { const prec = c.TP / (c.TP + c.FP || 1), rec = c.TP / (c.TP + c.FN || 1), fpr = c.FP / (c.FP + c.TN || 1), n = c.TP + c.FP + c.FN + c.TN, f1 = prec + rec > 0 ? 2 * prec * rec / (prec + rec) : 0, den = Math.sqrt((c.TP + c.FP) * (c.TP + c.FN) * (c.TN + c.FP) * (c.TN + c.FN)); return { prec, rec, fpr, acc: (c.TP + c.TN) / n, f1, mcc: den > 0 ? (c.TP * c.TN - c.FP * c.FN) / den : 0 }; }
+  function mannWhitney(y, s) { const o = M.range(0, y.length).sort((a, b) => s[a] - s[b]); let rs = 0, n1 = 0; o.forEach((i, r) => { if (y[i]) { rs += r + 1; n1++; } }); const n0 = y.length - n1; return (rs - n1 * (n1 + 1) / 2) / (n1 * n0); }
+
+  /* ====================== 图 1：阈值同步 ====================== */
+  (function () {
+    const s = { t: 1, d: 1.5, prev: 0.2, D: null, C: null }, n = 4000;
+    const ro = SC.readout('ro-thr');
+    let seeder, Z;
+    const mk = () => { s.D = { y: Z.u.map(u => (u < s.prev ? 1 : 0)), s: [] }; s.D.s = Z.z.map((z, i) => z + s.d * s.D.y[i]); s.C = curves(s.D.y, s.D.s); };
+    const draw = R => { Z = { u: Array.from({ length: n }, () => R.random()), z: Array.from({ length: n }, () => R.normal()) }; mk(); };
+    SC.slider('ctl-thr', { label: '阈值 $t$', min: -2, max: 4, step: 0.05, value: s.t, onInput: v => { s.t = v; up(); } });
+    SC.slider('ctl-thr', { label: '可分性 $d$', min: 0, max: 3, step: 0.1, value: s.d, onInput: v => { s.d = v; mk(); up(); } });
+    SC.slider('ctl-thr', { label: '正类比例 $\\pi$', min: 0.02, max: 0.5, step: 0.01, value: s.prev, onInput: v => { s.prev = v; mk(); up(); } });
+    seeder = SC.seedControl('ctl-thr', { seed: 2, fixed: false, onResample: R => { draw(R); up(); } });
+    draw(seeder.rng());
+    function up() { chH.update(); chCM.update(); chROC.update(); chPR.update(); }
+    const cur = () => { const c = counts(s.D.y, s.D.s, s.t); return { c, m: metricsOf(c) }; };
+    const chH = SC.chart('ch-thr-h', P => {
+      const neg = s.D.s.filter((_, i) => !s.D.y[i]), pos = s.D.s.filter((_, i) => s.D.y[i]), h0 = M.histogram(neg, -4, 7, 55), h1 = M.histogram(pos, -4, 7, 55), w0 = neg.length / n, w1 = pos.length / n, top = Math.max(...h0.density.map(v => v * w0), ...h1.density.map(v => v * w1)) * 1.08;
+      const { c, m } = cur();
+      ro.set(`阈值 $t=${s.t}$：TP $${c.TP}$，FP $${c.FP}$，FN $${c.FN}$，TN $${c.TN}$ &nbsp;·&nbsp; 召回率 / TPR $${F(m.rec, 3)}$，FPR $${F(m.fpr, 3)}$，精确率 $${F(m.prec, 3)}$，准确率 $${F(m.acc, 3)}$，F1 $${F(m.f1, 3)}$，MCC $${F(m.mcc, 3)}$ &nbsp;·&nbsp; AUC $${F(s.C.auc, 3)}$（理论 $\\Phi(d/\\sqrt2)=${F(M.normCdf(s.d / Math.SQRT2), 3)}$），AP $${F(s.C.ap, 3)}$`);
+      return { data: [
+        { type: 'bar', x: h0.centers, y: h0.density.map(v => v * w0), width: h0.width, marker: { color: SC.alpha(P.c[0], 0.55) }, name: '负类（未违约）', hovertemplate: '%{x:.2f}<extra>负类</extra>' },
+        { type: 'bar', x: h1.centers, y: h1.density.map(v => v * w1), width: h1.width, marker: { color: SC.alpha(P.c[3], 0.6) }, name: '正类（违约）', hovertemplate: '%{x:.2f}<extra>正类</extra>' },
+        { x: [s.t, s.t], y: [0, top], line: { color: P.c[1], width: 3 }, name: '阈值', hoverinfo: 'skip' },
+      ], layout: { barmode: 'overlay', bargap: 0, legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '模型得分 s' }, range: [-4, 7] }, yaxis: { title: { text: '密度 × 类别比例' } } } };
+    });
+    const chCM = SC.chart('ch-thr-cm', P => {
+      const { c } = cur(), rows = [[c.TP, c.FN], [c.FP, c.TN]], z = [[c.TP / (c.TP + c.FN || 1), c.FN / (c.TP + c.FN || 1)], [c.FP / (c.FP + c.TN || 1), c.TN / (c.FP + c.TN || 1)]], lab = [['TP', 'FN'], ['FP', 'TN']];
+      return { data: [{ type: 'heatmap', z, x: ['预测：违约', '预测：未违约'], y: ['真实：违约', '真实：未违约'], zmin: 0, zmax: 1, colorscale: [[0, SC.alpha(P.c[0], 0.04)], [1, SC.alpha(P.c[0], 0.6)]], showscale: false, xgap: 3, ygap: 3, text: rows.map((r, i) => r.map((v, j) => `${lab[i][j]} = ${v}<br>${(100 * z[i][j]).toFixed(1)}%`)), texttemplate: '%{text}', textfont: { color: P.ink, size: 15 }, hovertemplate: '%{y} / %{x}<br>%{text}<extra></extra>' }],
+        layout: { xaxis: { title: { text: '预测类别' }, side: 'bottom' }, yaxis: { title: { text: '真实类别' }, autorange: 'reversed' } } };
+    });
+    const chROC = SC.chart('ch-thr-roc', P => {
+      const { m } = cur(), tt = M.linspace(-6, 9, 300);
+      return { data: [
+        { x: [0, 1], y: [0, 1], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '随机', hoverinfo: 'skip' },
+        { x: tt.map(t => 1 - M.normCdf(t)), y: tt.map(t => 1 - M.normCdf(t - s.d)), line: { color: SC.alpha(P.c[0], 0.6), width: 2, dash: 'dash' }, name: '理论 ROC', hoverinfo: 'skip' },
+        { x: s.C.fpr, y: s.C.tpr, line: { color: P.c[0], width: 3 }, name: '样本 ROC', hovertemplate: 'FPR %{x:.3f}<br>TPR %{y:.3f}<extra></extra>' },
+        { x: [m.fpr], y: [m.rec], mode: 'markers', marker: { color: P.c[1], size: 14, line: { color: P.surface, width: 2 } }, name: '当前阈值', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '假正例率 FPR' }, range: [0, 1] }, yaxis: { title: { text: '真正例率 TPR（召回率）' }, range: [0, 1.02] } } };
+    });
+    const chPR = SC.chart('ch-thr-pr', P => {
+      const { m } = cur(), pi = s.D.y.reduce((a, b) => a + b, 0) / n;
+      return { data: [
+        { x: [0, 1], y: [pi, pi], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: `随机（= π = ${pi.toFixed(3)}）`, hoverinfo: 'skip' },
+        { x: s.C.rec, y: s.C.pre, line: { color: P.c[2], width: 3 }, name: '样本 PR', hovertemplate: '召回 %{x:.3f}<br>精确 %{y:.3f}<extra></extra>' },
+        { x: [m.rec], y: [m.prec], mode: 'markers', marker: { color: P.c[1], size: 14, line: { color: P.surface, width: 2 } }, name: '当前阈值', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '召回率' }, range: [0, 1] }, yaxis: { title: { text: '精确率' }, range: [0, 1.02] } } };
+    });
+  })();
+
+  /* ====================== 图 2：类别不平衡 ====================== */
+  (function () {
+    const s = { prev: 0.01, ref: null, cur: null }, n = 20000, d = 1.5;
+    const ro = SC.readout('ro-prev');
+    let seeder;
+    const gen = R => { const a = binormal(R, n, 0.5, d); s.ref = curves(a.y, a.s); const b = binormal(R, n, s.prev, d); s.cur = curves(b.y, b.s); s.pi = b.y.reduce((x, y) => x + y, 0) / n; };
+    SC.slider('ctl-prev', { label: '正类比例 $\\pi$', min: 0.005, max: 0.5, step: 0.005, value: s.prev, fmt: v => (100 * v).toFixed(1) + '%', onInput: v => { s.prev = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-prev', { seed: 3, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chR.update(); chP.update(); }
+    const thin = (xs, ys) => { const k = Math.max(1, Math.floor(xs.length / 600)); return { x: xs.filter((_, i) => i % k === 0 || i === xs.length - 1), y: ys.filter((_, i) => i % k === 0 || i === xs.length - 1) }; };
+    const chR = SC.chart('ch-prev-roc', P => {
+      let r50 = 0; s.cur.pre.forEach((p, i) => { if (p >= 0.5) r50 = Math.max(r50, s.cur.rec[i]); });
+      ro.set(`$\\pi=${F(100 * s.pi, 2)}\\%$（正例 ${s.cur.P} 个）：AUC $${F(s.cur.auc, 3)}$，AP $${F(s.cur.ap, 3)}$ &nbsp;·&nbsp; $\\pi=50\\%$ 参照：AUC $${F(s.ref.auc, 3)}$，AP $${F(s.ref.ap, 3)}$ &nbsp;·&nbsp; 精确率 ≥ 50% 时的最大召回率：$${F(r50, 3)}$`);
+      const a = thin(s.ref.fpr, s.ref.tpr), b = thin(s.cur.fpr, s.cur.tpr);
+      return { data: [
+        { x: [0, 1], y: [0, 1], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '随机', hoverinfo: 'skip' },
+        { x: a.x, y: a.y, line: { color: SC.alpha(P.c[0], 0.35), width: 6 }, name: 'π = 50%', hoverinfo: 'skip' },
+        { x: b.x, y: b.y, line: { color: P.c[0], width: 2.5 }, name: `π = ${(100 * s.prev).toFixed(1)}%`, hovertemplate: 'FPR %{x:.3f}<br>TPR %{y:.3f}<extra></extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '假正例率 FPR' }, range: [0, 1] }, yaxis: { title: { text: '真正例率 TPR' }, range: [0, 1.02] } } };
+    });
+    const chP = SC.chart('ch-prev-pr', P => {
+      const a = thin(s.ref.rec, s.ref.pre), b = thin(s.cur.rec, s.cur.pre);
+      return { data: [
+        { x: a.x, y: a.y, line: { color: SC.alpha(P.c[2], 0.35), width: 6 }, name: 'π = 50%', hoverinfo: 'skip' },
+        { x: b.x, y: b.y, line: { color: P.c[2], width: 2.5 }, name: `π = ${(100 * s.prev).toFixed(1)}%`, hovertemplate: '召回 %{x:.3f}<br>精确 %{y:.3f}<extra></extra>' },
+        { x: [0, 1], y: [s.pi, s.pi], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '随机（= π）', hoverinfo: 'skip' },
+        { x: [0, 1], y: [0.5, 0.5], line: { color: P.c[1], width: 1, dash: 'dash' }, name: '精确率 50%', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '召回率' }, range: [0, 1] }, yaxis: { title: { text: '精确率' }, range: [0, 1.02] } } };
+    });
+  })();
+
+  /* ====================== 图 3：代价敏感阈值 ====================== */
+  const postProb = (sc, prev, d) => 1 / (1 + (1 - prev) / prev * Math.exp(-d * sc + d * d / 2));
+  function costCurve(y, p, cFN, grid) { return grid.map(g => { let c = 0; for (let i = 0; i < y.length; i++) { if (p[i] > g && !y[i]) c += 1; else if (p[i] <= g && y[i]) c += cFN; } return c / y.length; }); }
+  (function () {
+    const s = { ratio: 20, prev: 0.05, D: null }, n = 20000, d = 1.5, grid = M.linspace(0.005, 0.95, 190);
+    const ro = SC.readout('ro-cost');
+    let seeder;
+    const gen = R => { const b = binormal(R, n, s.prev, d); s.D = { y: b.y, p: b.s.map(v => postProb(v, s.prev, d)) }; };
+    SC.slider('ctl-cost', { label: '代价比 $c_{FN}/c_{FP}$', min: 1, max: 50, step: 1, value: s.ratio, fmt: v => v.toFixed(0), onInput: v => { s.ratio = v; ch.update(); } });
+    SC.slider('ctl-cost', { label: '正类比例 $\\pi$', min: 0.01, max: 0.5, step: 0.01, value: s.prev, onInput: v => { s.prev = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-cost', { seed: 5, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-cost', P => {
+      const cc = costCurve(s.D.y, s.D.p, s.ratio, grid), k = cc.indexOf(Math.min(...cc)), ps = 1 / (1 + s.ratio), c05 = costCurve(s.D.y, s.D.p, s.ratio, [0.5])[0], cps = costCurve(s.D.y, s.D.p, s.ratio, [ps])[0], top = Math.max(...cc) * 1.08;
+      ro.set(`理论最优阈值 $p^*=1/(1+${s.ratio})=${F(ps, 4)}$，经验最优 $${F(grid[k], 3)}$ &nbsp;·&nbsp; 平均代价：$p^*$ 处 $${F(cps, 4)}$，阈值 0.5 处 $${F(c05, 4)}$（$${F(c05 / cps, 2)}$ 倍）&nbsp;·&nbsp; 全部判为负类的代价 $${F(s.ratio * s.prev, 3)}$`);
+      return { data: [
+        { x: grid, y: cc, line: { color: P.c[0], width: 3 }, name: '平均代价', hovertemplate: '阈值 %{x:.3f}<br>代价 %{y:.4f}<extra></extra>' },
+        { x: [ps, ps], y: [0, top], line: { color: P.c[2], width: 2.5, dash: 'dash' }, name: 'p* = c_FP/(c_FP + c_FN)', hoverinfo: 'skip' },
+        { x: [0.5, 0.5], y: [0, top], line: { color: P.ink2, width: 2, dash: 'dot' }, name: '阈值 0.5', hoverinfo: 'skip' },
+        { x: [grid[k]], y: [cc[k]], mode: 'markers', marker: { color: P.c[1], size: 13, line: { color: P.surface, width: 2 } }, name: '经验最优', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '概率阈值（对数）' }, type: 'log', tickvals: [0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 0.9] }, yaxis: { title: { text: '每个样本的平均代价（c_FP = 1）' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 4：校准 ====================== */
+  function makeCal(R, n, k) { const y = [], q = [], p = []; for (let i = 0; i < n; i++) { const z = 1.5 * R.normal(), pt = sig(z); p.push(pt); y.push(R.random() < pt ? 1 : 0); q.push(sig(k * z)); } return { y, q, p }; }
+  function plattFit(q, y) { const x = q.map(v => logit(Math.min(Math.max(v, 1e-12), 1 - 1e-12))); const ll = (a, b) => x.reduce((t, xi, i) => { const e = a + b * xi; return t + y[i] * e - (e > 0 ? e + Math.log1p(Math.exp(-e)) : Math.log1p(Math.exp(e))); }, 0); let a = 0, b = 0; for (let it = 0; it < 100; it++) { let g0 = 0, g1 = 0, h00 = 0, h01 = 0, h11 = 0; for (let i = 0; i < x.length; i++) { const m = sig(a + b * x[i]), w = m * (1 - m), r = y[i] - m; g0 += r; g1 += r * x[i]; h00 += w; h01 += w * x[i]; h11 += w * x[i] * x[i]; } const det = h00 * h11 - h01 * h01; let da = (h11 * g0 - h01 * g1) / det, db = (h00 * g1 - h01 * g0) / det; const l0 = ll(a, b); let st = 1; while (st > 1e-6 && !(ll(a + st * da, b + st * db) >= l0 - 1e-12)) st /= 2; /* 步长减半（A12） */ a += st * da; b += st * db; if (Math.abs(st * da) + Math.abs(st * db) < 1e-10) break; } return { a, b, f: q2 => sig(a + b * logit(Math.min(Math.max(q2, 1e-12), 1 - 1e-12))) }; }
+  function isoFit(q, y) { const o = M.range(0, q.length).sort((i, j) => q[i] - q[j]), blocks = []; o.forEach(i => { blocks.push({ s: y[i], w: 1, lo: q[i], hi: q[i] }); while (blocks.length > 1 && blocks[blocks.length - 2].s / blocks[blocks.length - 2].w >= blocks[blocks.length - 1].s / blocks[blocks.length - 1].w) { const b2 = blocks.pop(), b1 = blocks[blocks.length - 1]; b1.s += b2.s; b1.w += b2.w; b1.hi = b2.hi; } }); const xs = blocks.map(b => b.hi), vs = blocks.map(b => Math.min(Math.max(b.s / b.w, 1e-6), 1 - 1e-6)); return { blocks, f: q2 => { let lo = 0, hi = xs.length - 1; if (q2 >= xs[hi]) return vs[hi]; while (lo < hi) { const mid = (lo + hi) >> 1; if (xs[mid] >= q2) hi = mid; else lo = mid + 1; } return vs[lo]; } }; }
+  function calStats(y, q, nb = 10) { const bins = M.range(0, nb).map(() => ({ n: 0, q: 0, y: 0 })); let brier = 0, ll = 0; for (let i = 0; i < y.length; i++) { const b = Math.min(Math.floor(q[i] * nb), nb - 1); bins[b].n++; bins[b].q += q[i]; bins[b].y += y[i]; brier += (q[i] - y[i]) ** 2; const qq = Math.min(Math.max(q[i], 1e-6), 1 - 1e-6); ll -= y[i] * Math.log(qq) + (1 - y[i]) * Math.log(1 - qq); } let ece = 0; bins.forEach(b => { if (b.n) { b.q /= b.n; b.y /= b.n; ece += b.n / y.length * Math.abs(b.q - b.y); } }); return { bins, ece, brier: brier / y.length, ll: ll / y.length }; }
+  (function () {
+    const s = { k: 2.5, method: 'raw', cal: null, te: null };
+    const ro = SC.readout('ro-cal');
+    let seeder;
+    const gen = R => { s.cal = makeCal(R, 2000, s.k); s.te = makeCal(R, 20000, s.k); s.platt = plattFit(s.cal.q, s.cal.y); s.iso = isoFit(s.cal.q, s.cal.y); };
+    SC.slider('ctl-cal', { label: '自信程度 $k$', min: 0.3, max: 3, step: 0.1, value: s.k, onInput: v => { s.k = v; gen(seeder.rng()); up(); } });
+    SC.segmented('ctl-cal', { label: '方法', options: [{ value: 'raw', label: '原始' }, { value: 'platt', label: 'Platt 缩放' }, { value: 'iso', label: '保序回归' }], value: s.method, onChange: v => { s.method = v; up(); } });
+    seeder = SC.seedControl('ctl-cal', { seed: 8, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chR.update(); chH.update(); }
+    const qOut = () => (s.method === 'raw' ? s.te.q : s.te.q.map(s.method === 'platt' ? s.platt.f : s.iso.f));
+    const chR = SC.chart('ch-cal-r', P => {
+      const q = qOut(), st = calStats(s.te.y, q), raw = calStats(s.te.y, s.te.q), auc = curves(s.te.y, q).auc, bs = st.bins.filter(b => b.n > 0), mx = Math.max(...bs.map(b => b.n));
+      ro.set(`${{ raw: '原始', platt: 'Platt', iso: '保序回归' }[s.method]}：ECE $${F(st.ece, 4)}$，Brier $${F(st.brier, 4)}$，对数损失 $${F(st.ll, 4)}$，AUC $${F(auc, 4)}$ &nbsp;·&nbsp; ${s.method === 'raw' ? '' : `原始：ECE $${F(raw.ece, 4)}$，Brier $${F(raw.brier, 4)}$，对数损失 $${F(raw.ll, 4)}$ &nbsp;·&nbsp; `}Platt 拟合 $\\hat a=${F(s.platt.a, 3)}$，$\\hat b=${F(s.platt.b, 3)}$（理论 $1/k=${F(1 / s.k, 3)}$）`);
+      return { data: [
+        { x: [0, 1], y: [0, 1], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '完美校准', hoverinfo: 'skip' },
+        { x: bs.map(b => b.q), y: bs.map(b => b.y), mode: 'lines+markers', line: { color: P.c[0], width: 3 }, marker: { size: bs.map(b => 6 + 16 * Math.sqrt(b.n / mx)), color: P.c[0], line: { color: P.surface, width: 1.5 } }, name: '校准曲线', hovertemplate: '平均预测 %{x:.3f}<br>实际比例 %{y:.3f}<extra></extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '平均预测概率（每箱）' }, range: [0, 1] }, yaxis: { title: { text: '实际正例比例' }, range: [0, 1] } } };
+    });
+    const chH = SC.chart('ch-cal-h', P => {
+      const h = M.histogram(qOut(), 0, 1, 40);
+      return { data: [{ type: 'bar', x: h.centers, y: h.density, width: h.width, marker: { color: SC.alpha(P.c[2], 0.7) }, name: '预测分布', hovertemplate: '%{x:.3f}<extra></extra>', showlegend: false }],
+        layout: { bargap: 0.02, xaxis: { title: { text: '预测概率' }, range: [0, 1] }, yaxis: { title: { text: '密度' } } } };
+    });
+  })();
+
+  /* ====================== 图 5：交叉验证选阶数 ====================== */
+  const ftrue = x => Math.sin(Math.PI * x);
+  function legRow(x, d) { const r = [1]; if (d >= 1) r.push(x); for (let k = 2; k <= d; k++) r.push(((2 * k - 1) * x * r[k - 1] - (k - 1) * r[k - 2]) / k); return r; }
+  function lstsq(A, b) { const n = A.length, p = A[0].length, R = A.map(r => r.slice()), y = b.slice(); for (let k = 0; k < p; k++) { let nrm = 0; for (let i = k; i < n; i++) nrm += R[i][k] ** 2; nrm = Math.sqrt(nrm); if (nrm === 0) continue; const alpha = R[k][k] > 0 ? -nrm : nrm, v = new Array(n).fill(0); for (let i = k; i < n; i++) v[i] = R[i][k]; v[k] -= alpha; let vv = 0; for (let i = k; i < n; i++) vv += v[i] * v[i]; if (vv === 0) continue; for (let j = k; j < p; j++) { let t = 0; for (let i = k; i < n; i++) t += v[i] * R[i][j]; t *= 2 / vv; for (let i = k; i < n; i++) R[i][j] -= t * v[i]; } let t = 0; for (let i = k; i < n; i++) t += v[i] * y[i]; t *= 2 / vv; for (let i = k; i < n; i++) y[i] -= t * v[i]; } const x = new Array(p).fill(0); for (let i = p - 1; i >= 0; i--) { let t = y[i]; for (let j = i + 1; j < p; j++) t -= R[i][j] * x[j]; x[i] = t / R[i][i]; } return x; }
+  const fitPoly = (x, y, d) => lstsq(x.map(v => legRow(v, d)), y);
+  const predPoly = (b, x) => legRow(x, b.length - 1).reduce((t, v, k) => t + v * b[k], 0);
+  const MIDG = M.range(0, 200).map(i => -1 + (2 * i + 1) / 200);
+  function kfold(x, y, d, K, perm) { const n = x.length, errs = []; for (let k = 0; k < K; k++) { const te = perm.filter((_, i) => i % K === k), tr = perm.filter((_, i) => i % K !== k), b = fitPoly(tr.map(i => x[i]), tr.map(i => y[i]), d); errs.push(M.mean(te.map(i => (y[i] - predPoly(b, x[i])) ** 2))); } return { m: M.mean(errs), se: M.sd(errs) / Math.sqrt(K) }; }
+  function shuffle(R, n) { const a = M.range(0, n); for (let i = n - 1; i > 0; i--) { const j = Math.floor(R.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+  (function () {
+    const s = { n: 50, K: 10, D: null }, sg = 0.35, DM = 10;
+    const ro = SC.readout('ro-cv');
+    let seeder, Rk;
+    const gen = R => { Rk = R; const x = Array.from({ length: s.n }, () => 2 * R.random() - 1); s.D = { x, y: x.map(v => ftrue(v) + sg * R.normal()) }; s.perms = [0, 1, 2, 3].map(() => shuffle(R, s.n)); comp(); };
+    const comp = () => { const K = s.K === 'loo' ? s.n : s.K; s.cv = s.perms.map(pm => M.range(0, DM + 1).map(d => kfold(s.D.x, s.D.y, d, K, pm))); s.true = M.range(0, DM + 1).map(d => { const b = fitPoly(s.D.x, s.D.y, d); return M.mean(MIDG.map(x => (ftrue(x) - predPoly(b, x)) ** 2)) + sg * sg; }); };
+    SC.segmented('ctl-cv', { label: '折数 $K$', options: [{ value: 5, label: '5 折' }, { value: 10, label: '10 折' }, { value: 'loo', label: 'LOOCV' }], value: s.K, onChange: v => { s.K = v === 'loo' ? 'loo' : +v; comp(); ch.update(); } });
+    SC.slider('ctl-cv', { label: '训练样本 $n$', min: 30, max: 200, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-cv', { seed: 11, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-cv', P => {
+      const ds = M.range(0, DM + 1), c = s.cv[0], best = c.reduce((bi, v, i, a) => (v.m < a[bi].m ? i : bi), 0), oneSE = ds.find(d => c[d].m <= c[best].m + c[best].se), tb = s.true.indexOf(Math.min(...s.true)), data = [];
+      ro.set(`${s.K === 'loo' ? 'LOOCV' : s.K + ' 折'}，$n=${s.n}$：CV 最小 $d=${best}$（$${F(c[best].m, 4)}\\pm${F(c[best].se, 4)}$），1-SE 规则 $d=${oneSE}$ &nbsp;·&nbsp; 真实测试误差最小 $d=${tb}$（$${F(s.true[tb], 4)}$）；所选模型的真实测试误差：CV 最小 $${F(s.true[best], 4)}$，1-SE $${F(s.true[oneSE], 4)}$ &nbsp;·&nbsp; 其他 3 种划分的 CV 最小阶数：${s.cv.slice(1).map(cc => cc.reduce((bi, v, i, a) => (v.m < a[bi].m ? i : bi), 0)).join('、')}`);
+      s.cv.slice(1).forEach((cc, j) => data.push({ x: ds, y: cc.map(v => v.m), line: { color: SC.alpha(P.c[0], 0.3), width: 1.5 }, name: '其他折划分', showlegend: j === 0, hoverinfo: 'skip' }));
+      data.push({ x: ds, y: s.true, mode: 'lines+markers', line: { color: P.c[1], width: 3 }, marker: { size: 7 }, name: '真实测试误差', hovertemplate: 'd=%{x}<br>%{y:.4f}<extra>真实</extra>' });
+      data.push({ x: ds, y: c.map(v => v.m), mode: 'lines+markers', line: { color: P.c[0], width: 3 }, marker: { size: 7 }, error_y: { type: 'data', array: c.map(v => v.se), color: P.c[0], thickness: 1.5, width: 5 }, name: 'CV ± 1 SE', hovertemplate: 'd=%{x}<br>%{y:.4f}<extra>CV</extra>' });
+      data.push({ x: [best], y: [c[best].m], mode: 'markers', marker: { size: 20, color: 'rgba(0,0,0,0)', line: { color: P.c[0], width: 3 } }, name: 'CV 最小', hoverinfo: 'skip' });
+      data.push({ x: [oneSE], y: [c[oneSE].m], mode: 'markers', marker: { size: 15, symbol: 'diamond', color: P.c[2], line: { color: P.surface, width: 2 } }, name: '1-SE 规则', hoverinfo: 'skip' });
+      data.push({ x: [0, DM], y: [c[best].m + c[best].se, c[best].m + c[best].se], line: { color: P.c[2], width: 1.5, dash: 'dash' }, name: '最小值 + 1 SE', hoverinfo: 'skip' });
+      return { data, layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '多项式阶数 d' }, dtick: 1 }, yaxis: { title: { text: 'MSE（对数）' }, type: 'log', tickvals: [0.1, 0.12, 0.15, 0.2, 0.3, 0.5, 0.7, 1, 2], range: [Math.log10(0.09), Math.log10(1.2)] } } };
+    });
+  })();
+
+  /* ====================== 图 6：泄漏 ====================== */
+  function tstats(X, y, idx, p) { const out = new Array(p); let n1 = 0, n0 = 0; idx.forEach(i => (y[i] ? n1++ : n0++)); for (let j = 0; j < p; j++) { let s1 = 0, s0 = 0, q1 = 0, q0 = 0; idx.forEach(i => { const v = X[i][j]; if (y[i]) { s1 += v; q1 += v * v; } else { s0 += v; q0 += v * v; } }); const m1 = s1 / n1, m0 = s0 / n0, v = (q1 - n1 * m1 * m1 + q0 - n0 * m0 * m0) / (n1 + n0 - 2); out[j] = Math.abs(m1 - m0) / Math.sqrt(v * (1 / n1 + 1 / n0)); } return out; }
+  const topK = (t, k) => M.range(0, t.length).sort((a, b) => t[b] - t[a]).slice(0, k);
+  function centroidAcc(X, y, tr, te, feats) { const c1 = feats.map(() => 0), c0 = feats.map(() => 0); let n1 = 0, n0 = 0; tr.forEach(i => { if (y[i]) n1++; else n0++; feats.forEach((j, k) => { if (y[i]) c1[k] += X[i][j]; else c0[k] += X[i][j]; }); }); feats.forEach((_, k) => { c1[k] /= n1; c0[k] /= n0; }); let ok = 0; te.forEach(i => { let d1 = 0, d0 = 0; feats.forEach((j, k) => { d1 += (X[i][j] - c1[k]) ** 2; d0 += (X[i][j] - c0[k]) ** 2; }); if ((d1 < d0 ? 1 : 0) === y[i]) ok++; }); return ok / te.length; }
+  function leakSim(R, p, k, reps, n = 50) { const wrong = [], right = []; for (let r = 0; r < reps; r++) { const X = Array.from({ length: n }, () => Array.from({ length: p }, () => R.normal())), y = M.range(0, n).map(i => (i < n / 2 ? 1 : 0)), all = M.range(0, n), fW = topK(tstats(X, y, all, p), k), pos = shuffle(R, n / 2), neg = shuffle(R, n / 2).map(i => i + n / 2), folds = M.range(0, 5).map(f => [...pos.filter((_, i) => i % 5 === f), ...neg.filter((_, i) => i % 5 === f)]); let aw = 0, ar = 0; folds.forEach(te => { const tr = all.filter(i => !te.includes(i)); aw += centroidAcc(X, y, tr, te, fW) / 5; ar += centroidAcc(X, y, tr, te, topK(tstats(X, y, tr, p), k)) / 5; }); wrong.push(aw); right.push(ar); } return { wrong, right }; }
+  (function () {
+    const s = { p: 5000, k: 20, res: null };
+    const ro = SC.readout('ro-leak');
+    let seeder;
+    const gen = R => { s.res = leakSim(R, s.p, s.k, 30); };
+    SC.slider('ctl-leak', { label: '噪声特征数 $p$', min: 100, max: 5000, step: 100, value: s.p, fmt: v => v.toFixed(0), onInput: v => { s.p = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-leak', { label: '筛选个数 $k$', min: 2, max: 50, step: 1, value: s.k, fmt: v => v.toFixed(0), onInput: v => { s.k = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-leak', { seed: 13, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-leak', P => {
+      const jit = i => ((i * 0.6180339887) % 1 - 0.5) * 0.35;
+      ro.set(`$p=${s.p}$，$k=${s.k}$，30 次模拟的平均 5 折 CV 准确率：在 CV 外筛选（错误）$${F(M.mean(s.res.wrong), 3)}$，在 CV 内筛选（正确）$${F(M.mean(s.res.right), 3)}$ &nbsp;·&nbsp; 真实准确率 0.5`);
+      return { data: [
+        { x: s.res.wrong, y: s.res.wrong.map((_, i) => 1 + jit(i)), mode: 'markers', marker: { color: P.c[1], size: 10, opacity: 0.75 }, name: '在 CV 外筛选（错误）', hovertemplate: '%{x:.3f}<extra></extra>' },
+        { x: s.res.right, y: s.res.right.map((_, i) => 0 + jit(i)), mode: 'markers', marker: { color: P.c[0], size: 10, opacity: 0.75 }, name: '在 CV 内筛选（正确）', hovertemplate: '%{x:.3f}<extra></extra>' },
+        { x: [0.5, 0.5], y: [-0.5, 1.5], line: { color: P.ink2, width: 2, dash: 'dash' }, name: '真实准确率 0.5', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '5 折 CV 准确率' }, range: [0, 1.02] }, yaxis: { title: { text: '做法' }, tickvals: [0, 1], ticktext: ['正确', '错误'], range: [-0.6, 1.6] } } };
+    });
+  })();
+
+  /* ====================== 图 7：样本外 R² ====================== */
+  function oosSim(R, beta, nu, T = 2000, T0 = 250) { const x = [], r = []; for (let t = 0; t < T; t++) { const xt = R.normal(); x.push(xt); r.push(0.002 + beta * xt + 0.02 * R.studentT(nu) * Math.sqrt((nu - 2) / nu)); } let sx = 0, sy = 0, sxx = 0, sxy = 0, n = 0; const fm = [], fz = [], fh = [], rr = []; for (let t = 0; t < T; t++) { if (t >= T0) { const b = (sxy - sx * sy / n) / (sxx - sx * sx / n), a = sy / n - b * sx / n; fm.push(a + b * x[t]); fh.push(sy / n); fz.push(0); rr.push(r[t]); } sx += x[t]; sy += r[t]; sxx += x[t] * x[t]; sxy += x[t] * r[t]; n++; } const mx = M.mean(x), my = M.mean(r); let cxy = 0, cxx = 0; for (let t = 0; t < T; t++) { cxy += (x[t] - mx) * (r[t] - my); cxx += (x[t] - mx) ** 2; } const bb = cxy / cxx; let sse = 0, sst = 0; for (let t = 0; t < T; t++) { sse += (r[t] - my - bb * (x[t] - mx)) ** 2; sst += (r[t] - my) ** 2; } return { rr, fm, fz, fh, r2in: 1 - sse / sst }; }
+  (function () {
+    const s = { beta: 0.0015, nu: 4, res: null };
+    const ro = SC.readout('ro-oos');
+    let seeder;
+    const gen = R => { s.res = oosSim(R, s.beta, s.nu); };
+    SC.slider('ctl-oos', { label: '可预测性 $\\beta$', min: 0, max: 0.004, step: 0.0005, value: s.beta, fmt: v => v.toFixed(4), onInput: v => { s.beta = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-oos', { label: '尾部自由度 $\\nu$', min: 3, max: 30, step: 1, value: s.nu, fmt: v => v.toFixed(0), onInput: v => { s.nu = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-oos', { seed: 17, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-oos', P => {
+      const { rr, fm, fz, fh, r2in } = s.res, n = rr.length, cs = f => { let c = 0; return rr.map((r, i) => (c += (r - fh[i]) ** 2 - (r - f[i]) ** 2)); }, sse = f => rr.reduce((a, r, i) => a + (r - f[i]) ** 2, 0), r2 = f => 1 - sse(f) / sse(fh), hit = M.mean(rr.map((r, i) => (Math.sign(fm[i]) === Math.sign(r) ? 1 : 0))), rmse = f => Math.sqrt(sse(f) / n) * 100, mae = f => M.mean(rr.map((r, i) => Math.abs(r - f[i]))) * 100, t = M.range(250, 250 + n);
+      ro.set(`回归预测：$R^2_{\\mathrm{OOS}}=${F(100 * r2(fm), 2)}\\%$，RMSE $${F(rmse(fm), 4)}\\%$，MAE $${F(mae(fm), 4)}\\%$，方向准确率 $${F(hit, 3)}$ &nbsp;·&nbsp; 零预测：$R^2_{\\mathrm{OOS}}=${F(100 * r2(fz), 2)}\\%$ &nbsp;·&nbsp; 历史均值：RMSE $${F(rmse(fh), 4)}\\%$ &nbsp;·&nbsp; 全样本样本内 $R^2=${F(100 * r2in, 2)}\\%$`);
+      return { data: [
+        { x: t, y: cs(fm).map(v => v * 1e4), line: { color: P.c[0], width: 2.5 }, name: '回归预测 vs 历史均值', hovertemplate: 't=%{x}<br>%{y:.3f}<extra></extra>' },
+        { x: t, y: cs(fz).map(v => v * 1e4), line: { color: P.c[1], width: 2, dash: 'dash' }, name: '零预测 vs 历史均值', hovertemplate: 't=%{x}<br>%{y:.3f}<extra></extra>' },
+        { x: [250, 250 + n], y: [0, 0], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '与历史均值持平', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '时间 t（期）' } }, yaxis: { title: { text: 'ΔCSSE（×10⁻⁴，上升 = 优于历史均值）' } } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a01', label: 'A01 概率基础', x: 9, y: 12, chapter: 'A01', tip: '贝叶斯定理 → 精确率与基率' },
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 38, chapter: 'A08', tip: '两类错误 = FPR 与 FNR' },
+    { id: 'a10', label: 'A10 重抽样', x: 9, y: 64, chapter: 'A10', tip: '自助法：重抽测试集，看 AUC 有多不稳' },
+    { id: 'a12', label: 'A12 GLM', x: 9, y: 90, chapter: 'A12', tip: '逻辑回归 = Platt 缩放' },
+    { id: 'b01', label: 'B01 学习框架', x: 38, y: 20, chapter: 'B01', tip: '测试误差、乐观度、多重选择' },
+    { id: 'self', label: 'B02 模型评估', x: 38, y: 60, self: true, tip: '指标、校准、交叉验证、泄漏' },
+    { id: 'b03', label: 'B03 正则化', x: 70, y: 20, chapter: 'B03', tip: '用 CV 选 λ' },
+    { id: 'b07', label: 'B07 集成学习', x: 70, y: 50, chapter: 'B07', tip: '袋外误差（OOB）；提升树需要校准' },
+    { id: 'b18', label: 'B18 金融 ML', x: 70, y: 82, chapter: 'B18', tip: '前推验证、清洗与禁区' },
+  ], [
+    { from: 'a01', to: 'self' }, { from: 'a08', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'a12', to: 'self' }, { from: 'b01', to: 'self' },
+    { from: 'self', to: 'b03' }, { from: 'self', to: 'b07' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b02', () => {
+    const rows = [];
+    { const R = SC.rng(201), D = binormal(R, 20000, 0.1, 1.5), c = counts(D.y, D.s, 1), m = metricsOf(c), yh = D.s.map(v => (v > 1 ? 1 : 0));
+      rows.push({ name: 'MCC = $\\Corr(y,\\hat y)$', analytic: m.mcc, numeric: M.corr(D.y, yh), tol: 1e-10 });
+      rows.push({ name: 'F1 = 2TP / (2TP + FP + FN)', analytic: 2 * c.TP / (2 * c.TP + c.FP + c.FN), numeric: m.f1, tol: 1e-12 });
+      const C = curves(D.y, D.s);
+      rows.push({ name: 'AUC：梯形 = Mann–Whitney', analytic: mannWhitney(D.y, D.s), numeric: C.auc, tol: 1e-10 });
+      rows.push({ name: 'AUC ≈ $\\Phi(1.5/\\sqrt2)=0.856$', analytic: M.normCdf(1.5 / Math.SQRT2), numeric: C.auc, tol: 0.012 });
+      rows.push({ name: 'Python [2]：AUC 0.8542（同设定）', analytic: 0.8542, numeric: C.auc, tol: 0.012 });
+      const pi = D.y.reduce((a, b) => a + b, 0) / D.y.length, tpr = 1 - M.normCdf(1 - 1.5), fpr = 1 - M.normCdf(1);
+      rows.push({ name: '精确率 = $\\frac{\\pi\\,\\mathrm{TPR}}{\\pi\\,\\mathrm{TPR}+(1-\\pi)\\mathrm{FPR}}$（理论 vs 样本）', analytic: 0.1 * tpr / (0.1 * tpr + 0.9 * fpr), numeric: m.prec, tol: 0.015, note: `π̂ = ${pi.toFixed(4)}` }); }
+    { const R = SC.rng(202), D = binormal(R, 20000, 0.05, 0), C = curves(D.y, D.s); rows.push({ name: '随机得分：AP ≈ $\\pi=0.05$', analytic: 0.05, numeric: C.ap, tol: 0.01 }); rows.push({ name: '随机得分：AUC ≈ 0.5', analytic: 0.5, numeric: C.auc, tol: 0.02 }); }
+    { const R = SC.rng(203), a = binormal(R, 40000, 0.5, 1.5), b = binormal(R, 40000, 0.02, 1.5), ca = curves(a.y, a.s), cb = curves(b.y, b.s);
+      rows.push({ name: 'Python [3]：不平衡下 AUC 不变', analytic: ca.auc, numeric: cb.auc, tol: 0.015 });
+      rows.push({ name: '不平衡下 AP 大幅下降（AP(2%) &lt; 0.5 AP(50%)）', analytic: 1, numeric: cb.ap < 0.5 * ca.ap ? 1 : 0, tol: 0, note: `${ca.ap.toFixed(3)} → ${cb.ap.toFixed(3)}` }); }
+    { const R = SC.rng(204), D = binormal(R, 200000, 0.05, 1.5), p = D.s.map(v => postProb(v, 0.05, 1.5)), grid = M.linspace(0.01, 0.2, 191), cc = costCurve(D.y, p, 20, grid);
+      rows.push({ name: 'Python [4]：最优阈值 = 1/21 = 0.0476', analytic: 1 / 21, numeric: grid[cc.indexOf(Math.min(...cc))], tol: 0.008 });
+      let cal = 0, nb = 0; for (let i = 0; i < p.length; i++) if (p[i] > 0.2 && p[i] < 0.3) { cal += D.y[i]; nb++; } rows.push({ name: '后验概率公式是校准的：$p\\in(0.2,0.3)$ 的样本中正例比例 ≈ 0.25', analytic: 0.25, numeric: cal / nb, tol: 0.02 }); }
+    { const R = SC.rng(205), cal = makeCal(R, 5000, 2.5), te = makeCal(R, 50000, 2.5), pl = plattFit(cal.q, cal.y), iso = isoFit(cal.q, cal.y), raw = calStats(te.y, te.q), sp = calStats(te.y, te.q.map(pl.f)), si = calStats(te.y, te.q.map(iso.f));
+      rows.push({ name: 'Python [5]：Platt 斜率 ≈ 1/k = 0.4', analytic: 0.4, numeric: pl.b, tol: 0.03 });
+      rows.push({ name: 'Python [5]：原始 ECE ≈ 0.129', analytic: 0.1294, numeric: raw.ece, tol: 0.01 });
+      rows.push({ name: 'Python [5]：Platt 后 ECE ≈ 0.006', analytic: 0.0057, numeric: sp.ece, tol: 0.008 });
+      rows.push({ name: 'Python [5]：Platt 后对数损失 ≈ 0.526', analytic: 0.5262, numeric: sp.ll, tol: 0.01 });
+      rows.push({ name: '保序回归结果单调不减', analytic: 1, numeric: iso.blocks.every((b, i, a) => i === 0 || b.s / b.w >= a[i - 1].s / a[i - 1].w) ? 1 : 0, tol: 0 });
+      rows.push({ name: '保序回归后 ECE &lt; 0.03', analytic: 1, numeric: si.ece < 0.03 ? 1 : 0, tol: 0, note: si.ece.toFixed(4) });
+      rows.push({ name: '重新校准不改变排序：Platt 后 AUC 不变', analytic: curves(te.y, te.q).auc, numeric: curves(te.y, te.q.map(pl.f)).auc, tol: 1e-10 });
+      const qd = te.q.map(v => Math.round(v * 10) / 10), ybar = M.mean(te.y), vals = [...new Set(qd)]; let rel = 0, res = 0; vals.forEach(v => { const idx = qd.map((q, i) => (q === v ? i : -1)).filter(i => i >= 0), yb = M.mean(idx.map(i => te.y[i])), w = idx.length / qd.length; rel += w * (v - yb) ** 2; res += w * (yb - ybar) ** 2; });
+      rows.push({ name: 'Brier 分解：可靠性 − 分辨率 + 不确定性', analytic: M.mean(qd.map((q, i) => (q - te.y[i]) ** 2)), numeric: rel - res + ybar * (1 - ybar), tol: 1e-12 }); }
+    { const R = SC.rng(206), n = 40, x = Array.from({ length: n }, () => 2 * R.random() - 1), y = x.map(v => ftrue(v) + 0.35 * R.normal()), d = 3, A = x.map(v => legRow(v, d)), b = lstsq(A, y), e = y.map((v, i) => v - predPoly(b, x[i])), AtA = M.range(0, d + 1).map(i => M.range(0, d + 1).map(j => A.reduce((t, r) => t + r[i] * r[j], 0)));
+      const h = A.map(r => { const z = (function solveS(Mx, v) { const nn = Mx.length, a = Mx.map((rr, i) => [...rr, v[i]]); for (let c = 0; c < nn; c++) { let p = c; for (let r2 = c + 1; r2 < nn; r2++) if (Math.abs(a[r2][c]) > Math.abs(a[p][c])) p = r2; [a[c], a[p]] = [a[p], a[c]]; for (let r2 = c + 1; r2 < nn; r2++) { const f = a[r2][c] / a[c][c]; for (let j = c; j <= nn; j++) a[r2][j] -= f * a[c][j]; } } const xx = new Array(nn); for (let i = nn - 1; i >= 0; i--) { let t = a[i][nn]; for (let j = i + 1; j < nn; j++) t -= a[i][j] * xx[j]; xx[i] = t / a[i][i]; } return xx; })(AtA, r); return r.reduce((t, v, k) => t + v * z[k], 0); });
+      const short = M.mean(e.map((v, i) => (v / (1 - h[i])) ** 2)), brute = M.mean(M.range(0, n).map(i => { const xi = x.filter((_, j) => j !== i), yi = y.filter((_, j) => j !== i), bi = fitPoly(xi, yi, d); return (y[i] - predPoly(bi, x[i])) ** 2; }));
+      rows.push({ name: 'LOOCV 捷径 = 逐个删除重拟合', analytic: brute, numeric: short, tol: 1e-9 });
+      rows.push({ name: '平均杠杆 = $p/n$', analytic: (d + 1) / n, numeric: M.mean(h), tol: 1e-10 }); }
+    { const r = leakSim(SC.rng(207), 2000, 20, 12); rows.push({ name: 'Python [7]：CV 内筛选 ≈ 0.5', analytic: 0.5, numeric: M.mean(r.right), tol: 0.08 }); rows.push({ name: 'CV 外筛选 &gt; 0.8（泄漏）', analytic: 1, numeric: M.mean(r.wrong) > 0.8 ? 1 : 0, tol: 0, note: M.mean(r.wrong).toFixed(3) }); }
+    { const c = { TP: 80, FN: 20, FP: 180, TN: 9720 }, m = metricsOf(c);
+      rows.push({ name: '习题 2：精确率 0.308', analytic: 0.3077, numeric: m.prec, tol: 1e-4 });
+      rows.push({ name: '习题 2：F1 0.444', analytic: 0.4444, numeric: m.f1, tol: 1e-4 });
+      rows.push({ name: '习题 2：MCC 0.489', analytic: 0.4888, numeric: m.mcc, tol: 2e-4 });
+      rows.push({ name: '习题 2：FPR 0.0182', analytic: 0.01818, numeric: m.fpr, tol: 1e-5 }); }
+    rows.push({ name: '习题 4：精确率 15.4%', analytic: 0.1538, numeric: 0.009 / (0.009 + 0.99 * 0.05), tol: 1e-4 });
+    rows.push({ name: '习题 4：$\\pi=10\\%$ 时 66.7%', analytic: 2 / 3, numeric: 0.09 / (0.09 + 0.9 * 0.05), tol: 1e-9 });
+    rows.push({ name: '习题 6：$\\Phi(1/\\sqrt2)=0.760$', analytic: 0.7602, numeric: M.normCdf(1 / Math.SQRT2), tol: 1e-4 });
+    rows.push({ name: '习题 6：$d=\\sqrt2\\,\\Phi^{-1}(0.9)=1.812$', analytic: 1.812, numeric: Math.SQRT2 * M.normInv(0.9), tol: 1e-3 });
+    { const R = SC.rng(208), D = binormal(R, 60000, 0.5, 1), C = curves(D.y, D.s); rows.push({ name: '习题 6：$d=1$ 模拟 AUC ≈ 0.760', analytic: 0.7602, numeric: C.auc, tol: 0.008 }); }
+    { const r = oosSim(SC.rng(209), 0, 4), sse = f => r.rr.reduce((a, v, i) => a + (v - f[i]) ** 2, 0); rows.push({ name: '$R^2_{\\mathrm{OOS}}$ 恒等式：$1-\\mathrm{SSE}/\\mathrm{SSE}_{\\bar r}$ 与 RMSE 之比一致', analytic: 1 - sse(r.fm) / sse(r.fh), numeric: 1 - (Math.sqrt(sse(r.fm) / r.rr.length) / Math.sqrt(sse(r.fh) / r.rr.length)) ** 2, tol: 1e-12 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

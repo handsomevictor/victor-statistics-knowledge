@@ -1,0 +1,1035 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B15 Transformer · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  .ctl input[type=text] { font: inherit; font-size: 14px; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); width: 16em; font-family: var(--mono); }
+</style>
+</head>
+<body data-chapter="B15">
+<main>
+
+<h1>B15 Transformer：注意力机制、多头注意力、位置编码、LLM 基础</h1>
+<p class="subtitle">Transformer（Vaswani et al. 2017）是今天大语言模型（large language model，LLM）的骨架。以前的序列模型要么一步一步往后读（循环网络），要么用小窗口扫过去（卷积网络）。Transformer 两样都不用，只靠<strong id="gl-1">注意力</strong>（attention）在各个位置之间传递信息：每个位置都直接去看其他所有位置，谁和自己相关，就多取一点谁的信息。这样，任意两个位置之间只隔一步，而且所有位置可以同时计算，所以能用海量数据训练。本章先推导注意力的公式，解释多头、掩码和位置编码各解决什么问题；然后在浏览器里运行一个用 numpy 训练好的小 Transformer，看它在「看」哪里；最后讲大语言模型怎样训练、怎样生成文字、该做多大。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>主题</th><th>核心问题</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>缩放点积注意力</td><td>查询、键、值各是什么；怎样用 softmax 把打分变成加权平均；为什么要除以 $\sqrt{d_k}$</td><td>3.1–3.2</td></tr>
+<tr><td>自注意力与多头</td><td>一个位置怎样同时关注几种关系；怎样用因果掩码挡住未来</td><td>3.3</td></tr>
+<tr><td>位置编码</td><td>注意力本身不知道顺序，怎样把位置告诉它；正弦编码为什么能把相对位置变成旋转</td><td>3.4</td></tr>
+<tr><td>Transformer 块</td><td>注意力、前馈网络、残差、LayerNorm 怎样拼在一起；参数量和计算量怎么估</td><td>3.5</td></tr>
+<tr><td>一个能看懂的小 Transformer</td><td>用热力图看模型在「看」哪里，读出它学到的算法</td><td>3.6</td></tr>
+<tr><td>大语言模型基础</td><td>预测下一个 token、解码、缩放律、微调与对齐</td><td>3.7</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">点积，以及用矩阵乘法一次算完所有点积</div>
+  <p>两个向量的点积，是对应分量相乘再加起来：$(1,2)$ 和 $(3,1)$ 的点积是 $1\times3+2\times1=5$。它也等于「两个长度的乘积 × 夹角的余弦」。长度不变时，方向越一致，点积越大；互相垂直时是 0；方向相反时是负数。长度起放大的作用：方向大致相同的两个向量，越长点积越大。</p>
+  <p>把 $n$ 个向量排成矩阵 $Q$ 的行，$m$ 个向量排成矩阵 $K$ 的行，$QK\T$ 就是一张 $n\times m$ 的表，第 $i$ 行第 $j$ 列正好是 $\bm q_i$ 和 $\bm k_j$ 的点积。本章用点积给「相关程度」打分，这张表就是打分表。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">softmax 与交叉熵（<a href="B04-classification.html">B04</a>）</div>
+  <p>softmax 把一组任意的打分变成概率：先对每个打分取 $e$ 的幂，再除以总和。打分 $(2,1,0)$ 的幂是 $(7.39,2.72,1)$，总和 $11.11$，得到 $(0.665,0.245,0.090)$。</p>
+  <p>它有两个性质，本章都会用到。所有打分同时加一个常数，结果不变，所以只有打分的差别起作用。所有打分同时放大，差距被拉开，概率就更集中到最高的那个：$(4,2,0)$ 给出 $(0.867,0.117,0.016)$。</p>
+  <p>训练时用交叉熵作损失，也就是「正确答案的概率」取对数再加负号。给正确答案的概率是 0.665，损失是 $-\log0.665\approx0.41$；概率越接近 1，损失越接近 0。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">反向传播、雅可比与梯度消失（<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>训练要知道每个参数动一点点，损失 $\mathcal L$ 变多少，这就是梯度。反向传播从损失开始往回算：每经过一步运算，就把手上的梯度乘以这一步的导数。输入和输出都是向量时，导数是一张表，第 $i$ 行第 $j$ 列是「第 $j$ 个输入动一点，第 $i$ 个输出变多少」，叫雅可比矩阵。</p>
+  <p>只要中间某一步的导数接近 0，乘过去的梯度就接近 0，前面的参数几乎收不到信号，学不动。这叫梯度消失。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">残差连接（<a href="B13-cnn.html">B13</a>）与 LayerNorm（<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>残差连接把一层的输入直接加到输出上：$\bm x+F(\bm x)$。这一层只需要学「改动多少」。反向传播时，梯度也多了一条不经过 $F$ 的直路，不容易消失。</p>
+  <p>LayerNorm（层归一化）把一个向量减去自己各分量的均值，再除以标准差，让数值的尺度保持稳定。例如 $(2,4,6,8)$ 的均值是 5，标准差约 2.24，结果约为 $(-1.34,-0.45,0.45,1.34)$。实际使用时，后面还会再乘一个、加一个可以学习的参数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">循环网络与编码器–解码器（<a href="B14-sequence-models.html">B14</a>）</div>
+  <p>循环神经网络（recurrent neural network，RNN）从左到右读序列，每读一步更新一次「记忆」。第 1 个词的信息想传到第 50 个词，要经过 49 次更新，很容易丢失，梯度往回传也会消失。而且必须读完第 49 步才能算第 50 步，没法同时算。</p>
+  <p>翻译这类任务常用两个网络：编码器读完原文，解码器一个词一个词地写译文。注意力最早就是在这里提出的：解码器每写一个词，都回头看一遍原文的各个位置。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>token</td><td>token</td><td>模型读写的最小单位，大约是一个词或词的一部分</td></tr>
+<tr><td>大语言模型</td><td>large language model, LLM</td><td>用海量文本训练、能续写文字的大型 Transformer</td></tr>
+<tr><td>BERT / GPT</td><td>—</td><td>两类有代表性的预训练模型。BERT 能同时看左右两边，擅长理解；GPT 只看前面，擅长生成</td></tr>
+<tr><td>注意力</td><td>attention</td><td>每个位置去看其他位置，按相关程度取加权平均</td></tr>
+<tr><td>查询 / 键 / 值</td><td>query / key / value</td><td>查询是「我想找什么」；键是「我能怎样被找到」；值是「找到我之后，你能拿走什么」</td></tr>
+<tr><td>自注意力 / 交叉注意力</td><td>self- / cross-attention</td><td>自注意力是一个序列自己看自己；交叉注意力是一个序列去看另一个序列</td></tr>
+<tr><td>多头注意力</td><td>multi-head attention</td><td>同时做几份独立的注意力，每份叫一个头，可以各看各的关系</td></tr>
+<tr><td>因果掩码</td><td>causal mask</td><td>不许看后面的位置，只能看自己和前面的</td></tr>
+<tr><td>填充掩码</td><td>padding mask</td><td>几个句子长短不一，短的要用空位补齐。这个掩码让模型忽略补上去的空位</td></tr>
+<tr><td>one-hot</td><td>one-hot</td><td>只有一个分量是 1、其余全是 0 的向量。权重接近 one-hot，就是几乎只看一个位置</td></tr>
+<tr><td>饱和</td><td>saturation</td><td>softmax 的输出已经贴近 0 和 1，打分再变一点，输出也几乎不动，所以梯度接近 0</td></tr>
+<tr><td>熵</td><td>entropy</td><td>衡量一个分布有多分散：全押在一个选项上是 0，$n$ 个选项平均分是 $\ln n$，最大</td></tr>
+<tr><td>置换等变</td><td>permutation equivariance</td><td>把输入的顺序打乱，输出只是跟着同样地打乱，数值不变</td></tr>
+<tr><td>位置编码</td><td>positional encoding</td><td>给每个位置配一个向量，把「我在第几位」告诉模型</td></tr>
+<tr><td>旋转位置编码</td><td>rotary position embedding, RoPE</td><td>不加向量，而是把查询和键按各自的位置转一个角度</td></tr>
+<tr><td>前馈网络</td><td>feed-forward network, FFN</td><td>对每个位置单独做的小型全连接网络</td></tr>
+<tr><td>自回归</td><td>autoregressive</td><td>用前面已有的内容预测下一个，把它接上去，再预测再下一个</td></tr>
+<tr><td>词嵌入</td><td>word / token embedding</td><td>每个 token 对应的一个向量，是要学习的参数，也是模型的输入</td></tr>
+<tr><td>logit</td><td>logit</td><td>进入 softmax 之前的原始打分</td></tr>
+<tr><td>字节对编码</td><td>byte-pair encoding, BPE</td><td>从单个字符开始，反复把最常挨在一起的两块合成一块，得到词表</td></tr>
+<tr><td>困惑度</td><td>perplexity</td><td>平均每一步，模型相当于在多少个同样可能的选项里猜。越小越好</td></tr>
+<tr><td>温度</td><td>temperature</td><td>生成时先把 logit 除以它再做 softmax。温度低就保守，温度高就随机</td></tr>
+<tr><td>贪心解码 / top-k</td><td>greedy decoding / top-k</td><td>贪心：每一步都选概率最大的。top-k：只在概率最大的 $k$ 个里抽</td></tr>
+<tr><td>预训练 / 微调</td><td>pre-training / fine-tuning</td><td>先用海量文本练通用能力，再用少量专门的数据调整</td></tr>
+<tr><td>RLHF</td><td>reinforcement learning from human feedback</td><td>先从人的偏好里学一个打分器，再训练模型去拿高分</td></tr>
+<tr><td>DPO</td><td>direct preference optimization</td><td>跳过打分器，直接用成对的「更好 / 更差」回答训练模型</td></tr>
+<tr><td>FLOPs</td><td>floating-point operations</td><td>浮点运算的次数，用来衡量算力花了多少</td></tr>
+<tr><td>缩放律</td><td>scaling law</td><td>一条经验规律：模型、数据、算力变大时，损失按幂函数的形状下降，越降越慢</td></tr>
+<tr><td>前视偏差</td><td>look-ahead bias</td><td>回测里用到了当时还不可能知道的信息</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B12 反向传播与归一化；B13 残差连接</li>
+      <li>B14 序列模型与梯度消失（编码器–解码器）</li>
+      <li>B04 softmax 与交叉熵</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手算一个小例子的注意力输出，并推导 softmax 注意力的梯度</li>
+      <li>解释 $\sqrt{d_k}$ 缩放、多头、掩码与位置编码各自解决什么问题</li>
+      <li>估算 Transformer 的参数量与计算量</li>
+      <li>说出 LLM 的训练目标、解码温度与缩放律的意思，以及在金融中使用时要当心什么</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：可微分的字典查找</h2>
+<p>先看普通的字典查找。你给出一个查询（query），程序去找完全相同的键（key），返回那一项的值（value）。如果你查「比特币」，而表里只写着「BTC」，结果就是「没找到」。</p>
+<p>注意力把这件事变成「软」的。查询和每个键都比一比，得到一个相似度；相似度经过 softmax，变成加起来等于 1 的权重；最后返回所有值的加权平均。「BTC」和「比特币」很像，权重就大；「ETH」也沾一点边，分到一点权重。</p>
+<p>为什么要变软？因为要用梯度下降来训练。硬查找的结果是跳变的：查询动一点点，要么结果不变，要么突然换成另一项，求不出有用的导数。软查找里每一步都可以求导，所以「怎样查」本身也能学。模型要学三个矩阵：$W_Q$ 决定该问什么，$W_K$ 决定怎样被找到，$W_V$ 决定被找到时提供什么。</p>
+<p>看一个句子：「这只猫没有吃鱼，因为它不饿」。要理解「它」，得知道「它」指谁。训练得好的模型里，「它」发出的查询会和「猫」的键最相似，于是从「猫」那里取回信息。循环网络要让「猫」的信息一步步穿过中间所有的词，走得越远越模糊；注意力一步就到。</p>
+<p>代价是每个位置都要和所有位置比一遍。句子长度变成 2 倍，要比较的对数就变成 4 倍。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 缩放点积注意力</h3>
+<p>第 2 节说的「软查找」有三步：打分、变成权重、加权平均。现在把它写成公式。为了一次处理很多个查询，把它们排成矩阵：$Q$ 的每一行是一个查询 $\bm q_i$，$K$ 的每一行是一个键 $\bm k_j$，$V$ 的每一行是一个值 $\bm v_j$。$n$ 是查询的个数，$m$ 是键的个数，$d_k$ 是查询和键的维数，$d_v$ 是值的维数。键和值一一对应，所以 $K$ 和 $V$ 的行数相同。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">缩放点积注意力（scaled dot-product attention）</div>
+  <p>查询 $Q\in\R^{n\times d_k}$、键 $K\in\R^{m\times d_k}$、值 $V\in\R^{m\times d_v}$：</p>
+  $$\operatorname{Attn}(Q,K,V)=\operatorname{softmax}\!\Big(\frac{QK\T}{\sqrt{d_k}}\Big)V,\qquad A_{ij}=\frac{\exp(\bm q_i\T\bm k_j/\sqrt{d_k})}{\sum_{l}\exp(\bm q_i\T\bm k_l/\sqrt{d_k})} .$$
+  <p style="margin:0">输出的第 $i$ 行是 $\sum_jA_{ij}\bm v_j$，也就是各个值的凸组合：权重都不为负，加起来等于 1。</p>
+</div>
+<p>从里往外读。$QK\T$ 是打分表，第 $i$ 行第 $j$ 列是查询 $i$ 和键 $j$ 的点积。除以 $\sqrt{d_k}$ 是为了控制打分的大小，3.2 节解释。softmax 对每一行单独做，得到权重矩阵 $A$：$A_{ij}$ 就是第 $i$ 个查询分给第 $j$ 个位置的注意力。最后乘以 $V$，就是按这些权重取平均。</p>
+
+<div class="box example">
+  <div class="box-title">一个查询、三个键，手算一遍</div>
+  <p class="step"><b>题目：</b>「它」发出查询 $\bm q=(1,1,1,1)$。三个词的键分别是：猫 $(1,1,1,1)$，鱼 $(1,1,0,0)$，饿 $(1,-1,1,-1)$。它们的值分别是 $(10,0)$、$(0,10)$、$(5,5)$。这里 $d_k=4$，数字都是为了好算而编的。</p>
+  <p class="step"><b>第 1 步，打分：</b>点积依次是 $4,2,0$。「猫」的键和查询方向完全一致，分数最高；「饿」的键和查询垂直，分数是 0。</p>
+  <p class="step"><b>第 2 步，缩放：</b>除以 $\sqrt4=2$，得到 $2,1,0$。</p>
+  <p class="step"><b>第 3 步，softmax：</b>$(2,1,0)$ 变成权重 $(0.665,0.245,0.090)$，前置回顾里算过。</p>
+  <p class="step"><b>第 4 步，加权平均：</b>第一个分量是 $0.665\times10+0.245\times0+0.090\times5=7.10$，第二个分量是 $0.665\times0+0.245\times10+0.090\times5=2.90$。输出是 $(7.10,2.90)$：第一个分量明显更大，因为主要取自「猫」；第二个分量来自「鱼」和「饿」各混进来的一点。</p>
+</div>
+
+<p>$Q,K,V$ 从哪里来？设序列 $X$ 的每一行是一个词的向量。</p>
+<ul>
+  <li><strong id="gl-3">自注意力</strong>（self-attention）：三者都由同一个序列算出，$Q=XW_Q$，$K=XW_K$，$V=XW_V$。三个 $W$ 是要学习的矩阵。同一个词因此有三个身份：发问的、被找的、提供内容的。</li>
+  <li><strong id="gl-4">交叉注意力</strong>（cross-attention）：查询来自一个序列，键和值来自另一个。例如翻译时，查询来自正在写的译文，也就是解码器；键和值来自原文，也就是编码器。</li>
+</ul>
+
+<div class="viz" id="viz-qk">
+  <p class="viz-title"><span class="viz-no">图 1</span>注意力是一次软查找</p>
+  <p class="viz-desc">这张图让你亲手移动查询，看权重怎样重新分配。左图的箭头是查询 $\bm q$，点击图中任意位置可以移动它的终点。6 个圆点是键 $\bm k_j$，旁边的数字是它的值 $v_j$；圆点越大，分到的权重 $a_j$ 越大。右图用柱子画出同样的权重。权重按 $a_j\propto\exp(\tau\,\bm q\T\bm k_j)$ 计算，输出是 $\sum_ja_jv_j$。$\tau$ 是打分的放大倍数，扮演公式里 $1/\sqrt{d_k}$ 的角色，也相当于温度的倒数（3.7 节）。</p>
+  <div class="controls" id="ctl-qk"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-qk-p"></div>
+    <div class="sc-chart" id="ch-qk-b"></div>
+  </div>
+  <div id="ro-qk"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点击离原点最远的某个键附近，把查询指向它，看右图。</li>
+      <li>保持查询不动，把「缩放 $\tau$」拖到 0.1，再拖到最右边的 5。</li>
+      <li>点击原点附近，把查询变得很短。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>和查询方向一致、又比较长的键，权重最大。因为点积同时看方向和长度：两个键方向相同时，长的那个得分更高。</li>
+      <li>$\tau$ 小，或者查询很短时，6 个打分都接近 0，差别很小，权重接近平均分，输出接近所有值的平均。</li>
+      <li>$\tau$ 大时，打分的差距被放大，权重向得分最高的键集中。差距足够大时权重接近 one-hot，软查找就退化成硬查找，输出几乎等于一个键的值。如果有两个键得分本来就接近，它们仍会分走一部分。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 为什么除以 $\sqrt{d_k}$</h3>
+<p>点积是 $d_k$ 个乘积加起来的，维数越高，加的项越多，结果的波动就越大。打分的差距一大，softmax 就会几乎只选一个位置，梯度也随之消失。除以 $\sqrt{d_k}$ 就是为了抵消这个效果。</p>
+<p>思路是：先算点积的方差随 $d_k$ 怎样增长，再看除以多少能让它回到 1，最后看打分太大时梯度会怎样。式子里的 $(0,1)$ 指均值为 0、方差为 1，不要求是正态分布。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm q\T\bm k &= \sum_{l=1}^{d_k}q_lk_l,\quad q_l,k_l\overset{\text{iid}}{\sim}(0,1) && \text{假设：初始化时各分量近似独立、零均值、单位方差} \\
+\E[\bm q\T\bm k] &= 0,\quad \Var(\bm q\T\bm k)=\sum_l\E[q_l^2]\E[k_l^2]=d_k && \text{每一项的均值是 0、方差是 }1\times1=1\text{；共 }d_k\text{ 项} \\
+\frac{\bm q\T\bm k}{\sqrt{d_k}} &\sim(0,1) && \text{除以 }\sqrt{d_k}\text{，方差除以 }d_k\text{，回到 1} \\
+\frac{\partial a_i}{\partial s_j} &= a_i(\mathbb 1[i=j]-a_j) && \text{softmax 的雅可比，}\bm s\text{ 是打分，}\bm a\text{ 是权重}
+\end{aligned}
+$$
+</div>
+<p>第二行用了两件事。均值为 0 时，方差就是平方的平均，而 $q_l$ 与 $k_l$ 独立，所以 $\E[q_l^2k_l^2]=\E[q_l^2]\E[k_l^2]$。各项之间也独立，所以方差可以直接相加。</p>
+<p>最后一行说：第 $j$ 个打分动一点，第 $i$ 个权重变多少。$\mathbb 1[i=j]$ 在 $i=j$ 时是 1，否则是 0。习题 2 会推导它，这里先看数字。3.1 节的例子缩放后权重是 $(0.665,0.245,0.090)$，最大的权重对自己那个打分的导数是 $0.665\times(1-0.665)\approx0.22$。如果不缩放，打分是 $(4,2,0)$，权重变成 $(0.867,0.117,0.016)$，这个导数就降到约 0.12。权重越接近 one-hot，每个 $a_i$ 不是接近 0 就是接近 1，$a_i(\mathbb 1[i=j]-a_j)$ 的所有元素都趋于 0。</p>
+<p>维数高时，这个问题很严重。$d_k=512$ 时，不缩放的打分标准差是 $\sqrt{512}\approx22.6$。Python [2] 让一个查询对 16 个随机的键打分：不缩放时，最大的权重平均高达 0.94，梯度几乎传不过去；缩放后约 0.24，而且 $d_k$ 取 4、64、512 时都差不多。</p>
+
+<div class="viz" id="viz-scale">
+  <p class="viz-title"><span class="viz-no">图 2</span>softmax 的饱和：缩放与不缩放</p>
+  <p class="viz-desc">这张图比较：维数变大时，缩放和不缩放的注意力各有多集中。横轴是一个查询分给 16 个键的权重中最大的那个，越靠右越集中；纵轴是这样的查询占多大比例。一共有 1 000 个随机查询，各自对 16 个随机键打分，查询和键的分量都服从 $\N(0,1)$。读数里，「平均熵」越小说明权重越集中；「雅可比的平均 Frobenius 范数」是雅可比矩阵所有元素平方和的平方根，越小说明梯度越难通过。</p>
+  <div class="controls" id="ctl-scale"></div>
+  <div class="sc-chart" id="ch-scale"></div>
+  <div id="ro-scale"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>不勾选「除以 $\sqrt{d_k}$」，把 $d_k$ 从 4 拖到 1024。</li>
+      <li>勾选后再拖一遍。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不缩放时，$d_k$ 越大，直方图越往右挤，最大权重集中在 1 附近，熵趋于 0。雅可比范数也从约 0.3 降到约 0.05，梯度难以通过。原因是打分的标准差随 $\sqrt{d_k}$ 变大，softmax 饱和了。</li>
+      <li>缩放后，直方图几乎不动，三项指标基本不随 $d_k$ 变化。熵约 2.36，离上限 $\ln16=2.77$ 不远，说明权重分得比较散，还有调整的余地。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 自注意力、多头与掩码</h3>
+<p>一次注意力，每个位置只能得到一组权重。可是一个词往往要同时知道几件事：前一个词是什么，主语是谁，「它」指什么。只有一组权重，就只能在几种需要之间折中。办法是同时做几份注意力，每份用自己的 $W_Q,W_K,W_V$，叫一个「头」。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">多头注意力（multi-head attention）</div>
+  $$\operatorname{MHA}(X)=\big[\operatorname{head}_1,\dots,\operatorname{head}_h\big]W_O,\qquad \operatorname{head}_j=\operatorname{Attn}(XW_Q^{(j)},XW_K^{(j)},XW_V^{(j)}),\quad W^{(j)}_{\cdot}\in\R^{d\times d/h} .$$
+  <p style="margin:0">$h$ 是头的个数，$d$ 是每个位置的向量维数。每个头先把 $d$ 维向量投影到自己的 $d/h$ 维子空间，再独立计算注意力。方括号表示把 $h$ 个头的输出左右拼起来，拼完又是 $d$ 维；最后乘以 $W_O\in\R^{d\times d}$，把各头的结果混合。</p>
+</div>
+<p>头多了，参数并没有变多。每个头的 $W_Q^{(j)}$ 有 $d\times d/h$ 个数，$h$ 个头合起来是 $d^2$。$W_K$、$W_V$ 同样各 $d^2$，再加上 $W_O$ 的 $d^2$，总共 $4d^2$（不计偏置），和单头一样。多头只是把同样的维数切开来用。在一个头里，查询和键都是 $d/h$ 维，所以 3.1 节的 $d_k$ 就是 $d/h$，打分除以的是 $\sqrt{d/h}$。训练好的模型里，不同的头常常关注不同的关系，例如句法依存、指代、相邻的词。</p>
+
+<p><strong>掩码</strong>用来规定哪些位置不许看。做法是在 softmax 之前，把不许看的打分改成 $-\infty$。因为 $e^{-\infty}=0$，这些位置的权重就是 0，其余位置的权重仍然加起来等于 1。常用的有两种：</p>
+<ul>
+  <li><strong id="gl-5">因果掩码</strong>（causal mask）把所有 $j\gt i$ 的打分设为 $-\infty$，位置 $i$ 只能看到自己和前面的位置。GPT 这类模型靠预测下一个词来训练，如果能看到后面的词，就等于先看了答案。例如第 2 个词的三个打分是 $(2,1,0)$，挡住第 3 个之后只对 $(2,1)$ 做 softmax，权重是 $(0.731,0.269,0)$。</li>
+  <li><strong id="gl-6">填充掩码</strong>（padding mask）屏蔽补齐用的空位。一批句子长短不一，要补到同样长才能一起算，补上去的位置没有内容，不该分到注意力。</li>
+</ul>
+
+<p>自注意力还有一个容易忽略的性质：没有位置编码、也不加因果掩码时，它是<strong>置换等变</strong>的。把输入的顺序打乱，输出只是同样地打乱，每个词得到的向量不变，Python [1] 验证了这一点。原因是输出是对所有位置求加权和，而权重只看内容，不看谁在第几位。所以在这样的 Transformer 眼里，「狗咬人」与「人咬狗」只是同一组词。3.4 节来补上顺序。</p>
+
+<p>最后看怎样训练。反向传播和 B12 一样，一层层往回乘导数，新的东西只有 softmax 这一步。思路是：先由输出的梯度算出 $V$ 和 $A$ 的梯度，再穿过 softmax 得到打分 $S$ 的梯度，传给 $Q$ 和 $K$。最后一步到达真正要训练的三个 $W$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+O &= AV,\ A=\operatorname{softmax}(S),\ S=QK\T/\sqrt{d_k} && \text{前向：}O\text{ 是输出，softmax 按行做} \\
+\frac{\partial\mathcal L}{\partial V} &= A\T G,\qquad \frac{\partial\mathcal L}{\partial A}=GV\T && G=\partial\mathcal L/\partial O\text{，由后面的层传来} \\
+\frac{\partial\mathcal L}{\partial S_{ij}} &= A_{ij}\Big(\frac{\partial\mathcal L}{\partial A_{ij}}-\sum_lA_{il}\frac{\partial\mathcal L}{\partial A_{il}}\Big) && \text{每一行乘以 softmax 的雅可比 }\operatorname{diag}(\bm a)-\bm a\bm a\T \\
+\frac{\partial\mathcal L}{\partial Q} &= \frac{1}{\sqrt{d_k}}\frac{\partial\mathcal L}{\partial S}K,\qquad \frac{\partial\mathcal L}{\partial K}=\frac{1}{\sqrt{d_k}}\Big(\frac{\partial\mathcal L}{\partial S}\Big)\T Q && \text{再经 }W_Q,W_K,W_V\text{ 传回 }X
+\end{aligned}
+$$
+</div>
+<ul>
+  <li>第二行：输出的第 $i$ 行是 $\sum_jA_{ij}\bm v_j$，所以 $\bm v_j$ 动一点，第 $i$ 行输出按 $A_{ij}$ 的比例跟着动。把所有 $i$ 的影响加起来，正是 $A\T G$ 的第 $j$ 行。同理，$A_{ij}$ 动一点，第 $i$ 行输出往 $\bm v_j$ 的方向动，所以它的梯度是 $G$ 的第 $i$ 行和 $\bm v_j$ 的点积。</li>
+  <li>第三行：$\partial\mathcal L/\partial A_{ij}$ 是「多看位置 $j$ 一点，损失会增加多少」，也就是代价。括号里是位置 $j$ 的代价，减去按当前权重算的平均代价。差是负的，说明多看 $j$ 比多看别处划算，梯度下降就会提高它的打分；差是正的，就会降低。前面还乘着 $A_{ij}$，所以权重已经接近 0 的位置，即使该多看，也几乎得不到梯度。3.2 节说的饱和，就卡在这里。</li>
+  <li>第四行：$S_{ij}$ 是 $\bm q_i$ 与 $\bm k_j$ 的点积除以 $\sqrt{d_k}$，它对 $\bm q_i$ 的导数就是 $\bm k_j/\sqrt{d_k}$，对所有 $j$ 求和就得到矩阵形式。</li>
+  <li>最后一步，传到要训练的参数。$Q=XW_Q$，所以 $\partial\mathcal L/\partial W_Q=X\T\,\partial\mathcal L/\partial Q$，$W_K$、$W_V$ 同理。$X$ 同时用来算 $Q,K,V$，它的梯度是三条路加起来：$\frac{\partial\mathcal L}{\partial X}=\frac{\partial\mathcal L}{\partial Q}W_Q\T+\frac{\partial\mathcal L}{\partial K}W_K\T+\frac{\partial\mathcal L}{\partial V}W_V\T$。</li>
+</ul>
+<p>怎样确认公式没推错？把每个参数动一点点，看损失实际变多少，这叫有限差分。Python [4] 用它检查了 2 头注意力对 $X$ 和 $W_Q,W_K,W_V$ 的梯度，相对误差大多在 $2\times10^{-10}$ 左右，两边一致。</p>
+
+<h3>3.4 位置编码</h3>
+<p>注意力不知道词的顺序，就得有人告诉它。最直接的办法是给第 $p$ 个位置配一个固定的向量 $\mathrm{PE}(p)$，加到那个位置的词向量上。原始的 Transformer 用正弦和余弦来构造这个向量。向量的分量两个两个地配成一对，第 $i$ 对占第 $2i$ 和第 $2i+1$ 个分量，前一个填正弦，后一个填余弦：</p>
+$$\mathrm{PE}(p)_{2i}=\sin(\omega_ip),\qquad \mathrm{PE}(p)_{2i+1}=\cos(\omega_ip),\qquad \omega_i=10000^{-2i/d}.$$
+<p>注意，这里 $p$ 是第几个位置，$i$ 是第几对分量，从 0 数到 $d/2-1$；前面几节的 $i$ 指位置，不要混淆。$\omega_i$ 是第 $i$ 对的频率，$i$ 越大，频率越低。</p>
+<p>可以把每一对想成一根表针：位置每前进 1，它就转过角度 $\omega_i$。第一根转得最快，约 6 个位置就转一圈；后面的一根比一根慢，相邻两根的速度之比固定不变。它很像二进制计数：最低位每步都变，高位很久才变一次。把所有表针的读数放在一起，就能认出是第几个位置。</p>
+<p>为什么不直接用编号 $1,2,3,\dots$？编号会越来越大，而正弦和余弦始终在 $-1$ 和 1 之间。更重要的是下面这个性质：往后挪 $k$ 个位置，等于把每根表针各转一个固定的角度，和从哪里出发无关。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\begin{pmatrix}\sin\omega(p+k)\\\cos\omega(p+k)\end{pmatrix} &= \begin{pmatrix}\cos\omega k&\sin\omega k\\-\sin\omega k&\cos\omega k\end{pmatrix}\begin{pmatrix}\sin\omega p\\\cos\omega p\end{pmatrix} && \text{和角公式} \\
+\mathrm{PE}(p+k) &= M_k\,\mathrm{PE}(p),\quad M_k=\operatorname{blockdiag}\big(R(\omega_0k),\dots,R(\omega_{d/2-1}k)\big) && M_k\text{ 与 }p\text{ 无关} \\
+\mathrm{PE}(p)\T\mathrm{PE}(p+k) &= \sum_i\cos(\omega_ik) && \text{只依赖于距离 }k
+\end{aligned}
+$$
+</div>
+<p>第一行是 $\sin(a+b)=\sin a\cos b+\cos a\sin b$ 和 $\cos(a+b)=\cos a\cos b-\sin a\sin b$，取 $a=\omega p$、$b=\omega k$，写成矩阵的样子；中间那个 $2\times2$ 的旋转矩阵记作 $R(\omega k)$。第二行把 $d/2$ 对维度放在一起，各转各的角度：$\operatorname{blockdiag}$ 是把这些 $2\times2$ 的小矩阵沿对角线排开，其余位置填 0。第三行说两个位置的内积只看距离，习题 8 有证明，Python [3] 用数字核对过。</p>
+<p>用一根表针试一下。取 $\omega=\pi/2$，每前进一个位置转四分之一圈。位置 0、1、2、3 的编码 $(\sin,\cos)$ 依次是 $(0,1)$、$(1,0)$、$(0,-1)$、$(-1,0)$。相隔 1 的内积：位置 0 和 1 是 0，位置 1 和 2 也是 0。相隔 2 的内积：位置 0 和 2 是 $-1$，位置 1 和 3 也是 $-1$。从哪里出发都一样，只看隔了多远。</p>
+<p>这对注意力有什么用？它让模型能学会「往前看 $k$ 个位置」这种规则。下面的 $i$、$j$ 又回到前几节的用法，指位置。先只看位置编码那部分：位置 $i$ 的查询是 $W_Q\T\mathrm{PE}(i)$，位置 $j$ 的键是 $W_K\T\mathrm{PE}(j)$，两者的点积是 $\mathrm{PE}(i)\T W_QW_K\T\mathrm{PE}(j)$。如果训练让 $W_QW_K\T$ 起到和 $M_k$ 差不多的作用，点积就约等于 $\mathrm{PE}(i)\T M_k\mathrm{PE}(j)=\mathrm{PE}(i)\T\mathrm{PE}(j+k)$。两个位置编码的内积在位置相同时最大，所以 $j+k=i$ 时打分最高：位置 $i$ 最关注它前面第 $k$ 个位置。图 5 里「前一个词」那个头就是这样构造的。</p>
+<p>现代的大语言模型多用<strong id="gl-2">旋转位置编码</strong>（rotary position embedding，RoPE，Su et al. 2021）。它不往词向量上加东西，而是直接把查询和键按各自的位置旋转。把向量的每两维看成平面上的一根箭头：位置 $i$ 的查询转了 $i\omega$，位置 $j$ 的键转了 $j\omega$，两根箭头的夹角只改变了 $(i-j)\omega$。这里 $\omega$ 是这两维的转速，和正弦编码一样，每一对各有一个。旋转不改变长度，而点积由长度和夹角决定。所以在 $\bm q_i\T\bm k_j$ 里，位置只通过 $i-j$ 起作用。另一种办法是 ALiBi（attention with linear biases，带线性偏置的注意力）：在打分上减去一个和距离成比例的数，离得越远扣得越多。这样做便于处理比训练时更长的序列。</p>
+
+<div class="viz" id="viz-pe">
+  <p class="viz-title"><span class="viz-no">图 3</span>正弦位置编码</p>
+  <p class="viz-desc">这张图让你看到：两个位置的编码有多像，只取决于它们隔多远。左图每一行是一个位置的编码 $\mathrm{PE}(p)$，$p=0,\dots,63$；每一列是一个维度；颜色表示 $-1$ 到 1 之间的数值。右图第 $p$ 行第 $q$ 列是两个位置的内积 $\mathrm{PE}(p)\T\mathrm{PE}(q)$。两个小方框标出随机选的两对位置 $(p,p+k)$ 与 $(p',p'+k)$，它们隔得一样远。</p>
+  <div class="controls" id="ctl-pe"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pe-a" style="height:380px"></div>
+    <div class="sc-chart" id="ch-pe-b" style="height:380px"></div>
+  </div>
+  <div id="ro-pe"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>看左图：从上往下，比较最左边几列和最右边几列的颜色变化。</li>
+      <li>点几次「重新采样」，比较读数里两对位置的内积。</li>
+      <li>把「基数」从 10000 拖到 10，看右图离对角线较远的地方。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左边几列频率高，颜色变得快；右边几列频率低，64 个位置里几乎不变。</li>
+      <li>右图沿每条平行于对角线的线，颜色都一样，这种结构叫 Toeplitz 矩阵。所以两个方框里的内积总是相同。读数最后一项是 $M_k\mathrm{PE}(p)=\mathrm{PE}(p+k)$ 的误差，只有计算机舍入那么大。</li>
+      <li>内积在对角线上最大，离得越远总体上越小，但中间有起伏，不是一路下降。</li>
+      <li>基数很小时，所有频率都偏高，内积随距离上下振荡。$d=32$、基数 10 时，距离 10 的内积约 $-3.3$，距离 50 的反而有约 3.8。光看内积，已经分不清谁近谁远，这种现象叫混叠。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 Transformer 块</h3>
+<p>注意力只负责在位置之间搬运信息，搬来之后还要加工。所以一个 Transformer 块有两个子层：先做注意力，再让每个位置单独过一个小型全连接网络。每个子层都套上残差连接和 LayerNorm（简写 LN），让很深的网络也能训练。</p>
+<p>下面是「前置归一化」的写法，也就是先归一化再进子层，GPT-2 以后的模型大多这样做。前两行是计算过程，后两行数参数和计算量。一个块通常也叫一层，式子里的「每块」和「每层」是同一个意思：</p>
+<div class="derive">
+$$
+\begin{aligned}
+X' &= X+\operatorname{MHA}(\operatorname{LN}(X)) && \text{注意力子层：位置之间交换信息} \\
+X'' &= X'+\operatorname{FFN}(\operatorname{LN}(X')),\quad \operatorname{FFN}(\bm x)=W_2\,\phi(W_1\bm x+\bm b_1)+\bm b_2 && \text{前馈子层：各位置单独加工} \\
+\text{每块参数} &\approx \underbrace{4d^2}_{\text{注意力}}+\underbrace{8d^2}_{\text{FFN}}=12d^2 && \text{忽略偏置和 LayerNorm 的参数} \\
+\text{每层计算量} &\approx \underbrace{24nd^2}_{\text{线性层}}+\underbrace{4n^2d}_{\text{注意力矩阵}} && \text{处理 }n\text{ 个位置，一次前向}
+\end{aligned}
+$$
+</div>
+<p>前两行开头的 $X+$ 和 $X'+$ 就是残差连接（B13）。第二行的 FFN 是前馈网络，$\phi$ 是激活函数，例如 ReLU，或它的平滑版 GELU（B12）。它先用 $W_1$ 把 $d$ 维扩到隐藏层，通常是 $4d$ 维，再用 $W_2$ 压回 $d$ 维。</p>
+<p>为什么用 LayerNorm，不用 BatchNorm（批归一化，B12）？BatchNorm 的均值和标准差要从同一批样本里算，而一批句子长短不一，补上去的空位会混进来，算出的数不稳定。LayerNorm 只在每个位置自己的特征维上做标准化，和同一批里的其他样本无关。</p>
+<p><strong>参数量怎么来的。</strong>注意力的 $4d^2$ 在 3.3 节数过。FFN 的 $W_1$ 是 $d\times4d$，$W_2$ 是 $4d\times d$，合起来 $8d^2$。拿 GPT-2 small 来验证：它叠了 12 层，$d=768$，所以 $12\times12\times768^2\approx85\text{M}$，M 表示百万。词表有 50 257 个 token，每个配一个 768 维的向量，词嵌入又是 $38.6\text{M}$。GPT-2 不用正弦编码，而是给每个位置也配一个要学习的 768 维向量，叫位置嵌入。上下文最长 1 024 个位置，所以是 $1024\times768\approx0.8\text{M}$。加起来一共约 $124\text{M}$，和 Python [6] 的精确计数一致。</p>
+<p><strong>计算量怎么来的。</strong>矩阵乘法里，每个参数对每个位置要做一次乘法和一次加法，算 2 次运算。$12d^2$ 个参数、$n$ 个位置，就是 $24nd^2$。注意力矩阵另算：$QK\T$ 有 $n^2$ 个格子，每格是一次 $d$ 维点积，约 $2n^2d$ 次运算；$A$ 乘 $V$ 也是 $2n^2d$，合计 $4n^2d$。</p>
+<p>两项什么时候一样大？令 $24nd^2=4n^2d$，得 $n=6d$。所以 $n\gt6d$ 时，注意力的 $O(n^2)$ 项开始主导。GPT-2 small 的上下文最长 1 024，而 $6d=4\,608$，这时注意力矩阵的计算量只有线性层的约 22%。上下文长到几万，情况就反过来了。</p>
+<p>用同样的块，可以搭出三类模型：</p>
+<ul>
+  <li><strong>编码器</strong>，例如 BERT：不加因果掩码，每个位置能看到左右两边，适合分类、抽取这类理解任务。</li>
+  <li><strong>解码器</strong>，例如 GPT：加因果掩码，只看过去，适合生成。</li>
+  <li><strong>编码器–解码器</strong>，例如原始的 Transformer 和 T5：编码器读输入，解码器写输出，中间用交叉注意力相连，适合翻译这类从序列到序列的任务。</li>
+</ul>
+<p>和循环网络相比，Transformer 有两个好处：任意两个位置之间只隔一步；训练时所有位置可以同时算。代价是 $O(n^2)$ 的注意力矩阵。FlashAttention 等算法减少了内存的读写，但计算量仍随长度平方增长。</p>
+<h3>3.6 一个能看懂的小 Transformer</h3>
+<p>大模型里有成百上千个注意力头，很难说清每个头在做什么。换成一个简单的任务和一个很小的模型，就能把它学到的算法完整地读出来。</p>
+<p>任务是数数：对句子里的每个字符，输出它在整句中一共出现几次。例如 <code>hello</code> 的答案是 1、1、2、2、1。这个任务来自 Weiss et al. 2021，叫「直方图」任务。模型只有一层、<strong>一个注意力头</strong>，没有位置编码。每个句子前面加一个特殊的开头标记 BOS（beginning of sequence，序列开头）。注意力的输出和字符自己的向量拼在一起，交给一个小型全连接网络，由它给出次数。网络的答案只有 10 类：1 到 9 次，以及「10 次及以上」，后者一律记作 10。</p>
+<p>Python [5] 用 numpy 手写前向与反向传播来训练它。4 000 步之后，长度 16 的句子上，逐字符准确率是 0.999。它学到的算法可以分三步写出来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+s_{ij} &\approx \begin{cases}\beta, & x_j=x_i\text{ 或 }j=\text{BOS}\\ \text{很小}, & \text{其他}\end{cases} && \text{每个字符只给「和自己相同的字符」与 BOS 打高分} \\
+a_{i,\text{BOS}} &\approx \frac{w}{w+c_i} && c_i\text{ 是这个字符在整句中出现的次数，包括自己；}w=e^{\beta_{\text{BOS}}-\beta} \\
+\bm o_i &\approx a_{i,\text{BOS}}\bm v_{\text{BOS}}+(1-a_{i,\text{BOS}})\bm v_{x_i} && \text{BOS 占的比例随 }c_i\text{ 变大而变小，后面的网络由它读出次数}
+\end{aligned}
+$$
+</div>
+<p>第一行里，$x_i$ 是第 $i$ 个字符，$s_{ij}$ 是打分。BOS 的打分其实和相同字符的略有不同，单独记作 $\beta_{\text{BOS}}$。</p>
+<p>第二行是一次 softmax。分到注意力的有 $c_i$ 个相同字符，每个的幂是 $e^{\beta}$，还有一个 BOS，幂是 $e^{\beta_{\text{BOS}}}$。所以 BOS 的权重是 $e^{\beta_{\text{BOS}}}/(e^{\beta_{\text{BOS}}}+c_ie^{\beta})$，分子分母同除以 $e^{\beta}$，就是 $w/(w+c_i)$。如果 $w=1$，也就是两种打分一样高，那就是平分，BOS 得到 $1/(c_i+1)$。</p>
+<p>第三行是注意力的输出：BOS 的值向量 $\bm v_{\text{BOS}}$ 和这个字符自己的值向量 $\bm v_{x_i}$ 按比例混合。后面的全连接网络还同时拿到字符自己的向量，知道是在和哪个字符混合，所以能看出 BOS 占了多少，再换成次数。</p>
+<p>这就是它数数的办法：相同的字符越多，BOS 被分走的注意力越多，剩下的越少。用 $w=1.5$ 算一次：出现 1 次，BOS 的权重是 $1.5/2.5=0.6$；出现 3 次，是 $1.5/4.5\approx0.33$。真实的模型和这很接近。Python [5] 里，<code>hello world</code> 的 <code>l</code> 出现 3 次，它给 BOS 的权重是 0.319，给三个 <code>l</code> 各 0.214。剩下约 4% 漏给了别的字符，所以公式里写的是约等于。</p>
+<p>没有位置编码，正好适合这个任务，因为次数和顺序无关。但学到的算法有适用范围。训练时句子最长 20 个字符，到了长度 32 的句子，准确率就降到 0.94，而且错的几乎都是把次数报多了。主要原因就是上面说的「漏」：每个不相同的字符都会分走一点点注意力，句子越长，漏掉的加起来越多。BOS 的权重被压低，看上去就像次数更大。次数大时又更难分辨：按平分算，1 次和 2 次的 BOS 权重是 $1/2$ 和 $1/3$，差得很远；8 次和 9 次是 $1/9$ 和 $1/10$，几乎一样。图 4 在浏览器中运行同一组权重，「试试看」里的第三个句子会让你看到这种错误。</p>
+
+<div class="viz" id="viz-attn">
+  <p class="viz-title"><span class="viz-no">图 4</span>注意力热力图：输入你自己的句子</p>
+  <p class="viz-desc">这张图让你直接看到模型在「看」哪里。在「句子」框里输入小写英文字母与空格，最多 24 个字符，其他字符会被删去。左图是注意力权重矩阵：每一行是一个发出查询的字符，每一列是一个被看的位置，第一列是 BOS，颜色越深权重越大。右图的柱子是模型预测的出现次数，菱形是真实次数，10 次及以上都画成 10。模型权重来自 <code>code/B15_transformer.py</code>，网页里只做前向计算，不训练。</p>
+  <div class="controls" id="ctl-attn"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-attn-h" style="height:440px"></div>
+    <div class="sc-chart" id="ch-attn-c" style="height:440px"></div>
+  </div>
+  <div id="ro-attn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>输入 <code>hello world</code>，看字母 <code>l</code> 那三行的注意力落在哪些列上。</li>
+      <li>输入 <code>aaaa bbb cc d</code>，从上往下比较每行在 BOS 列上的权重。</li>
+      <li>输入 <code>aaaaaaaaaaaaaaaxyz q</code>（15 个 a），看右图的 <code>x</code>；再把 a 减少到 5 个。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>每一行的注意力都集中在和自己相同的那些列，以及 BOS 列。相同的字母互相关注，和它们在第几位无关。这正是上面第一行公式。</li>
+      <li>次数 $c$ 越大，BOS 列越浅。在第二个句子里，只出现一次的 <code>d</code> 约 0.56，出现 4 次的 <code>a</code> 约 0.29。它们都比平分的 $1/(c+1)$ 大，也就是比 0.5 和 0.2 大，因为模型给 BOS 的打分稍高。读数里有这项对照。</li>
+      <li>有 15 个 a 时，只出现一次的 <code>x</code> 被预测成 2，右图里它的柱子颜色不同。原因是每个 a 都从 <code>x</code> 的查询那里分走一点点注意力，一个只有约 1.4%，15 个加起来就有约 21%。<code>x</code> 给 BOS 的权重因此降到约 0.49，向出现 2 次的字符常见的约 0.40 靠近，后面的网络就读成了 2。a 只有 5 个时，这个权重约 0.56，全部预测正确。</li>
+      <li>15 个 a 的柱子停在 10，这不算错，因为 10 次及以上都记作 10。</li>
+      <li>所以模型学到的是近似的算法，不是真的在数数。遇到训练中少见的输入，它就会出错。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>上面的模型只有一个头。多个头各看各的，会是什么样子？下一张图用公式直接构造了三个头，不需要训练：</p>
+<ul>
+  <li><b>前一个词</b>，只看位置：$s_{ij}=\beta\,\mathrm{PE}(i)\T M_1\mathrm{PE}(j)/g$。3.4 节说过，$M_1\mathrm{PE}(j)$ 就是 $\mathrm{PE}(j+1)$。所以 $j+1=i$ 时内积最大，也就是第 $i$ 个词最关注第 $i-1$ 个。$g$ 是一个常数，让得分最高的位置比紧挨着它的位置正好高 $\beta$ 分，所以 $\beta$ 越大，注意力越集中。公式里的词从 0 开始编号，图上的标签从 1 开始。</li>
+  <li><b>相同的词</b>，只看内容：$s_{ij}=\beta\,\mathbb 1[w_i=w_j]$。两个词相同得 $\beta$ 分，不同得 0 分。</li>
+  <li><b>句首</b>：$s_{ij}=\beta\,\mathbb 1[j=0]$，永远看第一个词。真实的大模型里也常见这种头，叫「注意力汇」：没有什么特别要看的时候，就把注意力放到开头。</li>
+</ul>
+
+<div class="viz" id="viz-heads">
+  <p class="viz-title"><span class="viz-no">图 5</span>多头注意力：三个手工构造的头</p>
+  <p class="viz-desc">这张图展示：同一句话，不同的头可以关注完全不同的关系。三张热力图从左到右是「前一个词」「相同的词」「句首」三个头。每一行是发出查询的词，每一列是被看的词，颜色越深权重越大。可以输入自己的句子：有空格就按空格分词，没有空格就按字分。</p>
+  <div class="controls" id="ctl-heads"></div>
+  <div class="sc-chart" id="ch-heads" style="height:400px"></div>
+  <div id="ro-heads"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>输入 <code>the cat sat on the mat because the cat was tired</code>，比较三张图。</li>
+      <li>取消勾选「因果掩码」，再勾上，看三个头的上三角，也就是对角线右上方。</li>
+      <li>把「锐度 $\beta$」从 8 往 0 拖。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「前一个词」头是一条紧挨在主对角线下方的斜线。只用位置编码和一个固定的旋转 $M_1$，就实现了「看前一个位置」。</li>
+      <li>「相同的词」头把三个 <code>the</code> 连在一起，两个 <code>cat</code> 也连在一起，和它们相隔多远无关。只出现一次的词，和它相同的只有它自己，所以只看自己，落在对角线上。「句首」头的每一行都看第一列。</li>
+      <li>勾上因果掩码，上三角全部变成 0：每个词只能看自己和前面的词。这时「相同的词」头做的是「回头找这个词以前在哪些位置出现过」，自己和前面每一个相同的词平分注意力。大模型里有一种「归纳头」，先这样找到以前出现的位置，再去看当时后面跟的是什么，用来猜下一个词。</li>
+      <li>$\beta$ 越小，打分的差距越小，三个头都趋于均匀。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 大语言模型基础</h3>
+<p>大语言模型就是很多个带因果掩码的 Transformer 块叠在一起，再用大量文本训练。这一节讲四件事：怎么训练，怎么生成文字，怎么调整成好用的助手，以及该做多大。</p>
+<p><strong>分词。</strong>文本先被切成 token。常用的办法是 BPE（字节对编码）这类子词算法：常见词是一个 token，罕见词拆成几个。词表通常有 3 万到 25 万个 token。C13 会手算一遍 BPE。</p>
+<p><strong>预训练。</strong>目标只有一个：看着前面的 token，预测下一个。最后一个 Transformer 块给每个位置输出一个 $d$ 维向量。把它再乘一个 $d\times|V|$ 的矩阵，$|V|$ 是词表里 token 的个数，就得到每个 token 各一个原始打分，也就是 logit。对这些打分做 softmax，就是下一个 token 的概率。GPT-2 直接拿词嵌入那张表来当这个矩阵，所以 3.5 节数参数时没有另外算它。</p>
+<p>下面三行依次是：一段文本的概率怎么拆，损失怎么算，生成时怎么调整概率。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p_\theta(x_1,\dots,x_T) &= \prod_{t=1}^{T}p_\theta(x_t\mid x_{\lt t}) && x_{\lt t}\text{：第 }t\text{ 个之前的所有 token} \\
+\mathcal L(\theta) &= -\frac1T\sum_{t}\log p_\theta(x_t\mid x_{\lt t}),\qquad \text{困惑度}=e^{\mathcal L} && \text{交叉熵：}|V|\text{ 类分类问题} \\
+p_T(x) &\propto \exp(z_x/T) && T\text{ 是解码温度}
+\end{aligned}
+$$
+</div>
+<p>第一行是概率的链式法则：整段话的概率，等于「第一个 token 的概率」乘以「已知第一个时第二个的概率」，一直乘下去。因果掩码保证预测第 $t$ 个时，只用到它前面的 $x_{\lt t}$。</p>
+<p>第二行是交叉熵（B04）。每个位置都是一道分类题：从词表的 $|V|$ 个 token 里选出下一个。训练不需要人工标注，因为文本里的下一个 token 就是正确答案。困惑度把损失换成更好懂的数。假设模型给三个真实 token 的概率依次是 $1/2$、$1/4$、$1/8$，平均损失是 $(0.693+1.386+2.079)/3=1.386$，困惑度是 $e^{1.386}=4$。意思是：平均每一步，它相当于在 4 个同样可能的选项里猜。</p>
+<p>第三行用在生成的时候。注意这里的 $T$ 是温度，不是前两行的文本长度。$z_x$ 是 token $x$ 的 logit。先除以温度，再做 softmax。$T=1$ 就是模型原来的分布。温度低，打分的差距被放大，$T\to0$ 时总选最高的，也就是贪心解码。$T$ 大，差距被压小，结果更随机。Python [8] 有一个 7 个选项的例子：温度 0.1 时熵只有 0.040，几乎没有悬念；温度 10 时是 1.932，已经接近平均分的上限 $\ln7=1.946$。</p>
+
+<div class="viz" id="viz-decode">
+  <p class="viz-title"><span class="viz-no">图 6</span>自回归生成：温度与 top-k</p>
+  <p class="viz-desc">这张图让你看到：同一个模型，换一种抽法，写出来的字会很不一样。这里的模型不是 Transformer，而是一个简单的字符二元模型 $p(x_t\mid x_{t-1})$：只看前一个字符，数一数<b>本页正文</b>里它后面跟过哪些字符。为了不出现 0 概率，每种情况都多加 0.01 次。生成的办法和大模型完全相同：从条件分布里抽下一个字符，接上去，再抽下一个。读数里是从「注」开始生成的 60 个字符。图上是生成到最后一个字符时，下一个字符概率最高的 15 个候选，已经按温度和 top-k 调整过。</p>
+  <div class="controls" id="ctl-decode"></div>
+  <div class="sc-chart" id="ch-decode"></div>
+  <div id="ro-decode"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「温度 $T$」拖到最左边的 0.1，多点几次「重新采样」，看生成的文本变不变。</li>
+      <li>把温度拖到 2 左右，再看生成结果。</li>
+      <li>温度回到 1，把「top-k」从「全部」改成 3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>温度很低时，几乎每一步都选概率最高的字符，所以每次生成的文本大同小异，还容易陷入重复的循环。</li>
+      <li>温度高时，分布变平，读数里的熵变大，文本更随机，也更不通顺。</li>
+      <li>top-k 取 3，就只在当前概率最高的 3 个候选里抽，排在后面的接法再也不会出现。即使温度是 1，文本也变得保守。</li>
+      <li>不管怎么调，这些文本都是局部像中文、整体不知所云。因为模型只看前一个字符，更早的内容全忘了。记住很远的内容，正是 Transformer 要解决的问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>微调与对齐。</strong>预训练出来的模型只会续写，不一定会回答问题。通常还要两步。<strong>指令微调</strong>是监督学习，给它看很多「指令 + 示范回答」。<strong>基于偏好的对齐</strong>让模型偏向人更喜欢的回答，常用的办法有 RLHF（基于人类反馈的强化学习）和 DPO（直接偏好优化），C14 会推导。还有一种用法完全不更新参数：在提示里写几个例子，大模型就能照着做新任务，这叫上下文学习（in-context learning）。</p>
+
+<p><strong>缩放律。</strong>模型该做多大，要读多少数据？记参数量为 $N$，训练数据的 token 数为 $D$。训练要花的算力大约是 $C\approx6ND$ 次浮点运算：前向传播中每个参数对每个 token 约 2 次，反向传播约 4 次。Kaplan et al. 2020 和 Hoffmann et al. 2022 发现，测试损失随 $N$、$D$ 和 $C$ 按幂律下降。拿 $N$ 来说，意思是：$N$ 每变成原来的 10 倍，「模型不够大」造成的那部分损失就乘上同一个比例。用图 7 的公式算，这部分是 $406.4/N^{0.34}$，每次变成原来的 $10^{-0.34}\approx0.46$ 倍。比例不变，但剩下的越来越少，所以每次实际降下来的量也越来越小。</p>
+<p>算力固定时，$N$ 和 $D$ 此消彼长：模型大了，能读的数据就少。Hoffmann 等人训练的模型叫 Chinchilla，他们的结论是，算力增加时应该同时扩大 $N$ 与 $D$，经验法则是每个参数约配 20 个 token。按这个标准，此前的许多模型都是参数过多、数据不足。</p>
+
+<div class="viz" id="viz-scaling">
+  <p class="viz-title"><span class="viz-no">图 7</span>缩放律：给定算力，模型该多大？</p>
+  <p class="viz-desc">这张图回答：算力固定时，多大的模型损失最低，以及最优的大小随算力怎样变。它用的是 Chinchilla 论文拟合出来的公式 $L(N,D)=1.69+406.4/N^{0.34}+410.7/D^{0.28}$，并代入 $D=C/(6N)$。第一项 1.69 是再大的模型、再多的数据也降不下去的部分，后两项分别是模型不够大和数据不够多的代价。左图是固定算力 $C$ 时损失随参数量 $N$ 的变化，叫 IsoFLOP 曲线。圆点是 8 次模拟的「训练实验」，带有随机噪声；虚线是对它们拟合的抛物线，以 $\log N$ 为自变量。两条竖线分别标出理论上的最优 $N$ 和拟合出来的最优 $N$。右图是最优的 $N^*$ 与 $D^*$ 随 $C$ 的变化，两个轴都是对数坐标；菱形是几个公开模型的 $(C,N)$。</p>
+  <div class="controls" id="ctl-scaling"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sc-iso"></div>
+    <div class="sc-chart" id="ch-sc-opt"></div>
+  </div>
+  <div id="ro-scaling"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「算力 $C$」从 $10^{19}$ 拖到 $10^{25}$，看左图最低点怎样移动。</li>
+      <li>在右图里找到 GPT-3，比较它和同一算力下「最优 N*」那条线的高度。</li>
+      <li>多点几次「重新采样」，看读数里 $\hat N^*$ 的相对误差有多稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>每条 IsoFLOP 曲线都是 U 形。左边模型太小，学不了那么多；右边模型太大，算力都花在参数上，每个参数见过的 token 太少。算力变大，最低点往右下方移动。</li>
+      <li>右图中两条线都是直线，说明 $N^*$ 与 $D^*$ 都随 $C$ 按幂律增长。Python [7] 里，算力从 $10^{21}$ 加到 $10^{23}$，$N^*$ 变成约 8 倍，$D^*$ 变成约 12.5 倍，两者一起涨。</li>
+      <li>GPT-3 有 1 750 亿参数，只读了 3 000 亿 token，参数量约是同样算力下最优值的 7 倍。</li>
+      <li>读数里「每参数」的 token 数默认是 63，不是前面说的 20，而且随算力增大。这不是算错：图里的拟合公式只是论文三种估计方法中的一种，它给出的比例本来就比另外两种得到的约 20 高，C13 会细说。</li>
+      <li>损失的噪声只有 0.015，估计出的 $N^*$ 却常常不准：默认算力下，一般差 8% 左右，十次里约有一次超过 16%。算力越大越不稳定，$10^{25}$ 时十次里约有一次偏差三成以上。原因是 U 形曲线的底部很平：默认算力下，$N$ 偏离最优一倍，损失只增加约 0.01，比噪声还小。这是坏消息也是好消息：最优点很难精确定位，但选得差一点也没多大损失。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>在金融中怎么用。</strong>LLM 主要用来处理文本：从新闻与公告里抽取情绪和事件，分析财报电话会议，把文字变成可以放进模型的因子。有三件事要当心：</p>
+<ul>
+  <li><strong>前视偏差</strong>。模型读过截止日期之前的几乎所有公开文本，拿它去回测更早的时期，它已经「知道」后来发生了什么。</li>
+  <li><strong>随机性与幻觉</strong>。同一个问题，两次回答可能不同；它还会流畅地编出不存在的事实，这叫幻觉。</li>
+  <li><strong>评估</strong>。训练、调参、测试必须按时间严格隔开，B18 讲具体做法。</li>
+</ul>
+
+<details class="verify" id="verify-b15">
+  <summary>验证：注意力 = 逐元素公式、因果掩码、置换等变、√d 缩放下打分的方差、位置编码的旋转性质、网页中的计数 Transformer 与 Python 输出一致、Chinchilla 最优点、温度与熵、参数量</summary>
+  <p class="verify-intro muted">页面内的注意力、位置编码、计数 Transformer 的前向计算与解析结论及 Python 输出对照（固定种子）；Python 参考值来自 <code>code/B15_transformer.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>输出是值的凸组合。</strong>权重非负、每行和为 1。它也像一种「数据依赖的卷积」：卷积的权重训练完就固定了，注意力的权重由内容决定，随输入变化。</li>
+    <li><strong>顺序要另外告诉它。</strong>没有位置编码、也没有因果掩码时，自注意力置换等变，分不清顺序；加上位置编码后才能稳定地区分。</li>
+    <li><strong>路径短，但计算贵。</strong>信息从一个位置传到最远的另一个位置，要经过几步？RNN 要一个位置一个位置地传，为 $O(n)$。普通卷积每层只能传大约一个核的宽度 $k$，为 $O(n/k)$。膨胀卷积（B13）让核的元素隔开几格，间隔逐层加倍，所以只要 $O(\log n)$ 层。自注意力一步就到，为 $O(1)$。每层计算量，RNN 是 $O(nd^2)$，自注意力的注意力矩阵是 $O(n^2d)$。</li>
+    <li><strong>注意力可以看作核平滑。</strong>写成 $\hat f(\bm q)=\sum_j\frac{K(\bm q,\bm k_j)}{\sum_lK(\bm q,\bm k_l)}\bm v_j$，核取 $\exp(\bm q\T\bm k/\sqrt{d_k})$，形式就和 C10 的 Nadaraya–Watson 估计一样：都是按相似程度加权平均。区别是，C10 用距离衡量相似，这里用点积，所以键越长也可能得分越高。只有所有键一样长时，点积最大的键才一定是离查询最近的键。式中的 $K(\cdot,\cdot)$ 是核函数，不是键矩阵 $K$。</li>
+    <li><strong>缩放律。</strong>测试损失随 $N$、$D$、$C$ 幂律下降，最后停在降不下去的那一部分 $E$，也就是图 7 公式里的 1.69。给定算力，存在一个最优的模型大小。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>Transformer 的长处是能从大量数据里学到复杂的关系。所以先问两个问题：数据够不够多，或者有没有现成的预训练模型可用？序列有多长？</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>文本（新闻、公告、财报、研报）</td><td>用预训练语言模型。三种用法由轻到重：直接让 LLM 抽取；把文本变成嵌入向量，再接线性模型；微调</td><td>语料截止日期会带来前视偏差；还要考虑成本，以及结果能不能复现</td></tr>
+<tr><td>图像、语音、多模态</td><td>数据量大时，用 ViT（把图像切成小块当作词）或多模态 Transformer</td><td>数据少时，预训练好的 CNN（卷积神经网络，B13）更稳</td></tr>
+<tr><td>长时间序列预测</td><td>可以尝试 PatchTST 或时间序列基础模型（E12），但必须与线性模型、梯度提升树（GBDT）比较</td><td>多项研究发现，简单的线性模型常常不输给复杂的 Transformer</td></tr>
+<tr><td>小样本表格数据</td><td>GBDT（B07）</td><td>Transformer 要有大量数据或预训练，才显得出优势</td></tr>
+<tr><td>极长序列（数十万 token）</td><td>稀疏注意力或线性注意力（不算完整的打分表）、状态空间模型（像 RNN 那样只带着一个状态往前走）、检索增强（先找出相关片段再读）</td><td>标准注意力的内存与计算都是 $O(n^2)$，长度翻倍就变成 4 倍</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>来自序列模型。</strong>注意力起源于 B14 的编码器–解码器：解码器每一步都对编码器的全部隐藏状态做加权平均（Bahdanau et al. 2015）。Transformer 去掉了循环，只留下注意力。</li>
+  <li><strong>和核方法相通。</strong>softmax 注意力可以看作以 $\exp(\bm q\T\bm k)$ 为核的 Nadaraya–Watson 回归（C10）。B05 的支持向量机和 B10 的高斯过程也用核来度量两个点有多相似。区别是，它们的核事先选定，最多调几个参数；注意力通过 $W_Q$、$W_K$ 从数据里学「什么算相似」。</li>
+  <li><strong>借用了深度学习的基本零件。</strong>残差连接、LayerNorm 与初始化来自 B12、B13。训练通常用 B11 的 AdamW，并让学习率在开头慢慢升上去，叫预热。</li>
+  <li><strong>往后的用处。</strong>B16 讲扩散模型，如今它的去噪网络常用 Transformer，多模态生成也是。C13、C14 展开讲大语言模型的训练。</li>
+  <li><strong>两个提醒。</strong>B17 讲可解释性：把注意力画出来很直观，但注意力权重不等于「重要性」。B18 讲金融里的机器学习：用 LLM 给历史文本打分再回测，会有前视偏差。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B15 在全课中的位置</p>
+  <p class="viz-desc">箭头左边是本章用到的章节，右边是用到本章的章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B14」与「B10」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B14：注意力起源于编码器–解码器，并绕开了 RNN 的长路径。B10：softmax 注意力是一种核平滑。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码全部用 numpy 写成，不依赖 PyTorch 这类深度学习库，前向和反向传播的每一步都看得到。分四部分：</p>
+<ul>
+  <li>[1]–[3] 实现缩放点积注意力，验证 $\sqrt{d_k}$ 缩放的作用和正弦位置编码的旋转性质。</li>
+  <li>[4]–[5] 手写多头注意力的反向传播，用有限差分检查；再训练一个单层 Transformer 完成「数字符」任务，权重导出给图 4。</li>
+  <li>[6]–[7] 计算 GPT-2 的参数量与 Chinchilla 的最优点。</li>
+  <li>[8] 计算不同温度下采样分布的熵。</li>
+</ul>
+<p>完整脚本见 <a href="code/B15_transformer.py"><code>code/B15_transformer.py</code></a>。</p>
+<pre><code class="language-python" id="code-b15">"""B15 Transformer —— 缩放点积注意力（与逐元素循环对照）、√d 缩放、正弦位置编码的「相对位置 = 旋转」性质、
+多头注意力的前向 / 反向传播（有限差分检查）、numpy 手写训练一个单层 Transformer 完成「统计每个字符出现次数」任务
+（权重导出给网页的交互热力图）、GPT-2 的参数量、Chinchilla 缩放律、温度采样。
+运行：python B15_transformer.py   （Python 3.13+，numpy；环境中没有 PyTorch，见 QUESTIONS.md）
+数据均为模拟，非真实数据。
+"""
+import json, pathlib
+import numpy as np
+
+rng = np.random.default_rng(115)
+rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(a + b)
+
+def softmax(S, axis=-1):
+    S = S - S.max(axis, keepdims=True); E = np.exp(S); return E / E.sum(axis, keepdims=True)
+
+# ---------- 1. 缩放点积注意力 ----------
+def attention(Q, K, V, causal=False):
+    S = Q @ K.T / np.sqrt(Q.shape[1])
+    if causal:
+        S = S + np.triu(np.full(S.shape, -np.inf), 1)                                 # 因果掩码：位置 i 只能看 j ≤ i
+    A = softmax(S); return A @ V, A
+n, dk, dv = 6, 4, 3
+Q, K, V = rng.normal(size=(n, dk)), rng.normal(size=(n, dk)), rng.normal(size=(n, dv))
+O, A = attention(Q, K, V)
+O_loop = np.array([sum(np.exp(Q[i] @ K[j] / 2) * V[j] for j in range(n)) / sum(np.exp(Q[i] @ K[j] / 2) for j in range(n)) for i in range(n)])
+Oc, Ac = attention(Q, K, V, causal=True)
+print(f"[1] 注意力 = softmax(QKᵀ/√d)V：与逐元素循环的最大差 {np.abs(O - O_loop).max():.1e}；每行权重之和 {A.sum(1).min():.6f}–{A.sum(1).max():.6f}；"
+      f"因果掩码后上三角权重最大值 {np.triu(Ac, 1).max():.1e}，第 1 个位置的输出 = V₁（差 {np.abs(Oc[0] - V[0]).max():.1e}）")
+P = rng.permutation(n)
+print(f"    没有位置编码时注意力是置换等变的：f(PX) = P f(X)，最大差 {np.abs(attention(Q[P], K[P], V[P])[0] - O[P]).max():.1e}")
+
+# ---------- 2. 为什么要除以 √d ----------
+print("[2] q、k 各分量独立 N(0,1)：q·k 的方差 ≈ d；softmax（16 个键）的最大权重的平均值：不缩放 / 除以 √d")
+for d in [4, 64, 512]:
+    qs = rng.normal(size=(2000, d)); ks = rng.normal(size=(2000, 16, d)); s = np.einsum("nd,nkd-&gt;nk", qs, ks)
+    print(f"    d = {d:&lt;4}：Var(q·k) = {s.var():7.1f}   最大权重 {softmax(s).max(1).mean():.3f} / {softmax(s / np.sqrt(d)).max(1).mean():.3f}")
+
+# ---------- 3. 正弦位置编码：相对位置是一个旋转 ----------
+def sinusoid(T, d, base=10000.0):
+    pos = np.arange(T)[:, None]; i = np.arange(d // 2)[None, :]; ang = pos / base ** (2 * i / d)
+    PE = np.zeros((T, d)); PE[:, 0::2] = np.sin(ang); PE[:, 1::2] = np.cos(ang); return PE
+PE = sinusoid(100, 32); k = 7; w = 1 / 10000 ** (2 * np.arange(16) / 32)
+Mk = np.zeros((32, 32))
+for i, om in enumerate(w):                                                             # 每对 (sin, cos) 维做一个 2×2 旋转
+    c, s_ = np.cos(om * k), np.sin(om * k); Mk[2 * i:2 * i + 2, 2 * i:2 * i + 2] = [[c, s_], [-s_, c]]
+G = PE @ PE.T
+print(f"[3] 正弦位置编码：PE(p+{k}) = M_{k}·PE(p) 对所有 p 成立（最大差 {np.abs(PE[k:] - PE[:-k] @ Mk.T).max():.1e}，M_k 与 p 无关）；"
+      f"内积只依赖于距离：PE(10)·PE(17) = {G[10, 17]:.4f}，PE(50)·PE(57) = {G[50, 57]:.4f}")
+
+# ---------- 4. 多头注意力的前向与反向传播 ----------
+def mha_forward(X, Wq, Wk, Wv, Wo, h):
+    n, d = X.shape; dh = d // h; Q, K, V = X @ Wq, X @ Wk, X @ Wv; heads, cache = [], []
+    for j in range(h):
+        sl = slice(j * dh, (j + 1) * dh); S = Q[:, sl] @ K[:, sl].T / np.sqrt(dh); A = softmax(S)
+        heads.append(A @ V[:, sl]); cache.append(A)
+    Hc = np.concatenate(heads, 1); return Hc @ Wo, (X, Q, K, V, cache, Hc)
+def mha_backward(dY, Wq, Wk, Wv, Wo, h, cache):
+    X, Q, K, V, As, Hc = cache; n, d = X.shape; dh = d // h
+    dWo = Hc.T @ dY; dHc = dY @ Wo.T; dQ, dK, dV = np.zeros_like(Q), np.zeros_like(K), np.zeros_like(V)
+    for j in range(h):
+        sl = slice(j * dh, (j + 1) * dh); A = As[j]; dO = dHc[:, sl]
+        dV[:, sl] = A.T @ dO; dA = dO @ V[:, sl].T
+        dS = A * (dA - (dA * A).sum(1, keepdims=True))                                # softmax 的雅可比：diag(a) − aaᵀ
+        dQ[:, sl] = dS @ K[:, sl] / np.sqrt(dh); dK[:, sl] = dS.T @ Q[:, sl] / np.sqrt(dh)
+    dX = dQ @ Wq.T + dK @ Wk.T + dV @ Wv.T
+    return dX, X.T @ dQ, X.T @ dK, X.T @ dV, dWo
+d, h = 8, 2
+X = rng.normal(size=(5, d)); Ws = [rng.normal(0, 0.5, (d, d)) for _ in range(4)]; U = rng.normal(size=(5, d))
+Y, cache = mha_forward(X, *Ws, h); grads = mha_backward(U, *Ws, h, cache)
+def num_grad(Pm, f, eps=1e-6):
+    g = np.zeros_like(Pm)
+    for idx in np.ndindex(Pm.shape):
+        o = Pm[idx]; Pm[idx] = o + eps; lp = f(); Pm[idx] = o - eps; lm = f(); Pm[idx] = o; g[idx] = (lp - lm) / (2 * eps)
+    return g
+L = lambda: np.sum(mha_forward(X, *Ws, h)[0] * U)
+print(f"[4] 多头注意力（2 头）反向传播 vs 有限差分 相对误差：∂/∂X {rel(grads[0], num_grad(X, L)):.1e}，∂/∂W_Q {rel(grads[1], num_grad(Ws[0], L)):.1e}，"
+      f"∂/∂W_K {rel(grads[2], num_grad(Ws[1], L)):.1e}，∂/∂W_V {rel(grads[3], num_grad(Ws[2], L)):.1e}")
+
+# ---------- 5. 训练一个单层 Transformer：统计每个字符在句子中出现的次数 ----------
+ALPHA = "abcdefghijklmnopqrstuvwxyz "; BOS = len(ALPHA); VOC = len(ALPHA) + 1; C = 10    # 输出类别：次数 1, 2, …, 9, ≥10
+def batch(r, nb, length):
+    seqs = []
+    for _ in range(nb):
+        sub = r.choice(VOC - 1, r.integers(2, 9), replace=False)                         # 每句只用少数几个字符，制造重复
+        seqs.append(r.choice(sub, length))
+    S = np.array(seqs); cnt = np.array([[np.minimum((s == t).sum(), C) for t in s] for s in S]) - 1
+    return np.c_[np.full(nb, BOS), S], cnt
+dm, dk_, dhid = 32, 16, 64
+r = np.random.default_rng(0)
+Pm = {"E": r.normal(0, 1, (VOC, dm)), "Wq": r.normal(0, dm ** -0.5, (dm, dk_)), "Wk": r.normal(0, dm ** -0.5, (dm, dk_)), "Wv": r.normal(0, dm ** -0.5, (dm, dk_)),
+      "W1": r.normal(0, (dm + dk_) ** -0.5, (dm + dk_, dhid)), "b1": np.zeros(dhid), "W2": r.normal(0, dhid ** -0.5, (dhid, C)), "b2": np.zeros(C)}
+def model(tok, Pm, grad_y=None):
+    """单头注意力（无位置编码：计数与顺序无关）→ [x, 注意力输出] → MLP → 次数类别"""
+    X = Pm["E"][tok]; Q, K, V = X @ Pm["Wq"], X @ Pm["Wk"], X @ Pm["Wv"]
+    A = softmax(np.einsum("bid,bjd-&gt;bij", Q, K) / np.sqrt(dk_)); O = A @ V
+    F = np.concatenate([X, O], -1)[:, 1:]; Hh = np.maximum(F @ Pm["W1"] + Pm["b1"], 0); logit = Hh @ Pm["W2"] + Pm["b2"]
+    if grad_y is None:
+        return logit, A
+    nb, T = grad_y.shape; pr = softmax(logit); dl = pr.copy(); np.put_along_axis(dl, grad_y[..., None], np.take_along_axis(dl, grad_y[..., None], -1) - 1, -1); dl /= nb * T
+    g = {"W2": np.einsum("bth,btc-&gt;hc", Hh, dl), "b2": dl.sum((0, 1))}; dH = dl @ Pm["W2"].T * (Hh &gt; 0)
+    g["W1"] = np.einsum("btf,bth-&gt;fh", F, dH); g["b1"] = dH.sum((0, 1)); dF = dH @ Pm["W1"].T
+    dX = np.zeros_like(X); dO = np.zeros_like(O); dX[:, 1:] += dF[..., :dm]; dO[:, 1:] = dF[..., dm:]
+    dV = np.einsum("bij,bid-&gt;bjd", A, dO); dA = dO @ V.transpose(0, 2, 1); dS = A * (dA - (dA * A).sum(-1, keepdims=True)) / np.sqrt(dk_)
+    dQ = dS @ K; dK = dS.transpose(0, 2, 1) @ Q
+    for nm, dM, M_ in [("Wq", dQ, Q), ("Wk", dK, K), ("Wv", dV, V)]:
+        g[nm] = np.einsum("btd,bte-&gt;de", X, dM); dX += dM @ Pm[nm].T
+    g["E"] = np.zeros_like(Pm["E"]); np.add.at(g["E"], tok, dX)
+    return -np.mean(np.log(np.take_along_axis(pr, grad_y[..., None], -1))), g
+tok_c, y_c = batch(np.random.default_rng(1), 3, 6)
+lossf = lambda: model(tok_c, Pm, y_c)[0]; _, gc = model(tok_c, Pm, y_c)
+print(f"[5] 单层 Transformer 的手写反向传播 vs 有限差分：W_Q {rel(gc['Wq'], num_grad(Pm['Wq'], lossf)):.1e}，嵌入 E {rel(gc['E'], num_grad(Pm['E'], lossf)):.1e}")
+Mo = {k_: np.zeros_like(v_) for k_, v_ in Pm.items()}; Vo = {k_: np.zeros_like(v_) for k_, v_ in Pm.items()}
+for t in range(1, 4001):
+    tok, y = batch(r, 64, int(r.integers(4, 21)))
+    loss, g = model(tok, Pm, y); lr = 3e-3 if t &lt; 3000 else 1e-3
+    for k_ in Pm:
+        Mo[k_] = 0.9 * Mo[k_] + 0.1 * g[k_]; Vo[k_] = 0.999 * Vo[k_] + 0.001 * g[k_] ** 2
+        Pm[k_] -= lr * (Mo[k_] / (1 - 0.9 ** t)) / (np.sqrt(Vo[k_] / (1 - 0.999 ** t)) + 1e-8)
+    if t in (500, 4000):
+        tok, y = batch(np.random.default_rng(7), 500, 16); acc = np.mean(model(tok, Pm)[0].argmax(-1) == y)
+        print(f"    Adam 第 {t} 步：训练损失 {loss:.3f}，测试（长度 16 的 500 句）逐字符准确率 {acc:.3f}")
+for L_ in [8, 24, 32]:                                                                  # 训练时最长 20：考察长度外推
+    tok, y = batch(np.random.default_rng(8), 300, L_); print(f"    长度 {L_} 的句子：准确率 {np.mean(model(tok, Pm)[0].argmax(-1) == y):.3f}", end="")
+print()
+demo = "hello world"; tok = np.array([[BOS] + [ALPHA.index(ch) for ch in demo]]); logit, A = model(tok, Pm)
+print(f"    「{demo}」：预测次数 {''.join(str(min(c + 1, 9)) for c in logit[0].argmax(-1))}；'l' 对其他 'l' 与 BOS 的注意力 {A[0, 3, [3, 4, 10]].round(3)} / {A[0, 3, 0]:.3f}")
+out = pathlib.Path(__file__).with_name("B15_counter_weights.json"); Pr = {k_: np.round(v_, 5) for k_, v_ in Pm.items()}   # 网页用舍入后的权重，校验值也用它计算
+out.write_text(json.dumps({k_: v_.tolist() for k_, v_ in Pr.items()} | {"alphabet": ALPHA, "check": {"text": demo, "logit": np.round(model(tok, Pr)[0][0], 6).tolist()}}))
+print(f"    权重已写入 {out.name}（网页图 4 使用同一组权重）")
+
+# ---------- 6. 参数量：GPT-2 small ----------
+Lr, dmod, Vv, ctx = 12, 768, 50257, 1024
+total = Lr * (12 * dmod * dmod + 13 * dmod) + Vv * dmod + ctx * dmod + 2 * dmod
+print(f"[6] GPT-2 small（12 层，d=768，词表 50257，上下文 1024）：12·L·d² = {12 * Lr * dmod ** 2 / 1e6:.1f}M，词嵌入 {Vv * dmod / 1e6:.1f}M，位置嵌入 {ctx * dmod / 1e6:.2f}M，"
+      f"合计（含偏置与 LayerNorm）{total / 1e6:.1f}M")
+
+# ---------- 7. Chinchilla 缩放律：给定算力的最优模型大小 ----------
+E_, A_, B_, al, be = 1.69, 406.4, 410.7, 0.34, 0.28                                        # Hoffmann et al. (2022) 的参数化拟合
+Lfit = lambda N, D: E_ + A_ / N ** al + B_ / D ** be
+print("[7] Chinchilla：L(N, D) = E + A/N^α + B/D^β，算力 C ≈ 6ND。给定 C 时使 L 最小的 N 与 D：")
+for Cc in [1e21, 1e23, 1e25]:
+    Ns = np.logspace(7, 13, 4000); Ls = Lfit(Ns, Cc / (6 * Ns)); i = Ls.argmin()
+    print(f"    C = {Cc:.0e} FLOPs：N* = {Ns[i]:.2e} 参数，D* = {Cc / 6 / Ns[i]:.2e} token（每参数 {Cc / 6 / Ns[i] ** 2:.0f} 个 token），损失 {Ls[i]:.3f}")
+
+# ---------- 8. 温度与 top-k 采样 ----------
+logits = np.array([3.0, 2.5, 1.0, 0.5, 0.0, -1.0, -2.0])
+ent = lambda p: -(p * np.log(p + 1e-300)).sum()
+print("[8] 温度 T：p ∝ exp(logit/T)；熵（nats）：" + "，".join(f"T={T}: {ent(softmax(logits / T)):.3f}" for T in [0.1, 0.5, 1.0, 2.0, 10.0]) + f"（上限 ln7 = {np.log(7):.3f}）")</code></pre>
+<div class="code-out" id="out-b15">[1] 注意力 = softmax(QKᵀ/√d)V：与逐元素循环的最大差 2.2e-16；每行权重之和 1.000000–1.000000；因果掩码后上三角权重最大值 0.0e+00，第 1 个位置的输出 = V₁（差 0.0e+00）
+    没有位置编码时注意力是置换等变的：f(PX) = P f(X)，最大差 2.2e-16
+[2] q、k 各分量独立 N(0,1)：q·k 的方差 ≈ d；softmax（16 个键）的最大权重的平均值：不缩放 / 除以 √d
+    d = 4   ：Var(q·k) =     4.0   最大权重 0.425 / 0.235
+    d = 64  ：Var(q·k) =    63.4   最大权重 0.855 / 0.247
+    d = 512 ：Var(q·k) =   508.7   最大权重 0.940 / 0.243
+[3] 正弦位置编码：PE(p+7) = M_7·PE(p) 对所有 p 成立（最大差 5.4e-15，M_k 与 p 无关）；内积只依赖于距离：PE(10)·PE(17) = 11.4269，PE(50)·PE(57) = 11.4269
+[4] 多头注意力（2 头）反向传播 vs 有限差分 相对误差：∂/∂X 3.9e-10，∂/∂W_Q 1.9e-10，∂/∂W_K 2.0e-10，∂/∂W_V 2.4e-10
+[5] 单层 Transformer 的手写反向传播 vs 有限差分：W_Q 1.3e-08，嵌入 E 7.5e-09
+    Adam 第 500 步：训练损失 0.818，测试（长度 16 的 500 句）逐字符准确率 0.713
+    Adam 第 4000 步：训练损失 0.110，测试（长度 16 的 500 句）逐字符准确率 0.999
+    长度 8 的句子：准确率 1.000    长度 24 的句子：准确率 0.981    长度 32 的句子：准确率 0.937
+    「hello world」：预测次数 11332112131；'l' 对其他 'l' 与 BOS 的注意力 [0.214 0.214 0.214] / 0.319
+    权重已写入 B15_counter_weights.json（网页图 4 使用同一组权重）
+[6] GPT-2 small（12 层，d=768，词表 50257，上下文 1024）：12·L·d² = 84.9M，词嵌入 38.6M，位置嵌入 0.79M，合计（含偏置与 LayerNorm）124.4M
+[7] Chinchilla：L(N, D) = E + A/N^α + B/D^β，算力 C ≈ 6ND。给定 C 时使 L 最小的 N 与 D：
+    C = 1e+21 FLOPs：N* = 1.82e+09 参数，D* = 9.14e+10 token（每参数 50 个 token），损失 2.329
+    C = 1e+23 FLOPs：N* = 1.46e+10 参数，D* = 1.14e+12 token（每参数 78 个 token），损失 2.005
+    C = 1e+25 FLOPs：N* = 1.17e+11 参数，D* = 1.43e+13 token（每参数 122 个 token），损失 1.845
+[8] 温度 T：p ∝ exp(logit/T)；熵（nats）：T=0.1: 0.040，T=0.5: 0.687，T=1.0: 1.187，T=2.0: 1.658，T=10.0: 1.932（上限 ln7 = 1.946）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 矩阵形式和逐个元素循环算出的结果一致。因果掩码让上三角的权重都是 0，所以第 1 个位置只能看自己，输出就是它自己的值。没有位置编码时，注意力置换等变。</li>
+  <li>[2] 输出里的 d 就是 $d_k$。不缩放时，打分的方差约等于 $d_k$，$d_k$ 越大 softmax 越饱和；缩放后，最大权重与 $d_k$ 基本无关。</li>
+  <li>[3] 往后挪 7 个位置，等于乘同一个矩阵 $M_7$，不管从哪里出发。位置 10 和 17 的内积，与位置 50 和 57 的内积相同，因为都隔着 7。</li>
+  <li>[4]、[5] 手写的反向传播通过了梯度检查。单层单头的 Transformer 学会了计数。遇到比训练时更长的句子，它还能用，但越长错得越多：长度 24 时准确率 0.981，长度 32 时 0.937。</li>
+  <li>[6] GPT-2 small 约 1.24 亿参数，其中将近三分之一在词嵌入。</li>
+  <li>[7] 按这个拟合公式，最优的「每参数 token 数」随算力增大，从 50 个升到 122 个，比经验法则的约 20 个高，原因见图 7 的说明。</li>
+  <li>[8] 温度越高熵越大，趋于 $\ln|V|$，也就是所有选项平均分时的熵。这里只有 7 个选项，上限是 $\ln7=1.946$。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把注意力权重当作解释。</strong>热力图上颜色深，不代表这个位置对最后的输出最重要。权重还要乘以值向量，值向量有大有小；后面的层和残差连接也会改变它的贡献。有研究发现，差别很大的注意力分布可以给出几乎相同的预测（Jain &amp; Wallace 2019）。想知道哪个输入重要，应该直接改动或去掉它，看输出变多少，方法见 B17。</li>
+  <li><strong>以为 Transformer 天生理解顺序。</strong>没有位置编码、也没有因果掩码时，它只看到一堆词，不知道先后。自己实现时忘了加位置编码，程序不会报错，只是效果变差，所以要专门检查。</li>
+  <li><strong>忽视 $O(n^2)$。</strong>以为上下文长度翻倍，成本也只是翻倍。其实注意力矩阵的计算和内存都变成 4 倍。做长文本之前，先用 3.5 节的公式估一下。</li>
+  <li><strong>用 LLM 回测时忽略知识截止日期。</strong>让模型「预测」一件它训练数据里已经写过结果的事，考的是记忆，不是预测能力。测试期应该放在模型的知识截止日期之后。</li>
+  <li><strong>温度设为 0，就以为输出确定、正确。</strong>温度 0 是贪心解码，只是每步选最可能的 token。它不保证事实正确，还容易重复。连「确定」也不一定做到，因为不同硬件上的浮点误差可能改变结果。需要正确，就要另外核对事实；需要复现，就把输出存下来。</li>
+  <li><strong>小数据从头训练 Transformer。</strong>CNN 天生假设「相邻的东西有关系」，RNN 天生按顺序读，这类内置的假设叫归纳偏置。Transformer 的归纳偏置很弱，这些规律都得从数据里学，所以需要大量数据或预训练。数据少时，CNN、RNN 或树模型往往更好。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>一个查询 $\bm q=(1,0)$，三个键 $\bm k_1=(2,0),\bm k_2=(0,2),\bm k_3=(-2,0)$，对应的值是三个数 $v=(10,20,30)$，键的维数 $d_k=2$。计算缩放点积注意力的权重与输出。</p>
+  <details><summary>查看答案</summary>
+    <p>按 3.1 节的步骤走：点积、除以 $\sqrt{d_k}$、softmax、加权平均。</p>
+    <p>三个点积是 $2,0,-2$，除以 $\sqrt2$ 得到打分 $\bm q\T\bm k/\sqrt2=(1.414,0,-1.414)$。取幂得 $e^{s}=(4.113,1,0.243)$，和是 $5.356$。各自除以总和，权重是 $(0.768,0.187,0.045)$。</p>
+    <p>输出 $0.768\cdot10+0.187\cdot20+0.045\cdot30=12.77$。查询和第一个键方向相同，所以输出最靠近第一个值 10；另外两个值把它往上拉了一点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>设 $\bm a=\operatorname{softmax}(\bm s)$，$\bm s$ 是一组打分，$\bm a$ 是权重。(a) 推导雅可比 $\partial a_i/\partial s_j$，也就是第 $j$ 个打分动一点时第 $i$ 个权重的变化率。(b) 设后面的层传回来的梯度是 $\bm g=\partial\mathcal L/\partial\bm a$，证明 $\partial\mathcal L/\partial\bm s=\bm a\odot(\bm g-\bm a\T\bm g)$。$\odot$ 表示逐个分量相乘，$\bm g$ 减去的 $\bm a\T\bm g$ 是一个数，从每个分量里都减掉。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先对分式求导得到 (a)，再用链式法则得到 (b)。求导时注意两点：分子 $e^{s_i}$ 只在 $i=j$ 时含有 $s_j$；分母 $Z$ 总是含有 $s_j$，而且 $\partial Z/\partial s_j=e^{s_j}$。所以 $s_j$ 会影响每一个 $a_i$，第三行要把它们的影响逐个加起来。</p>
+    $$
+    \begin{aligned}
+    a_i &= e^{s_i}/Z,\quad Z=\textstyle\sum_le^{s_l} && \text{softmax 的定义} \\
+    \frac{\partial a_i}{\partial s_j} &= \frac{\mathbb 1[i=j]e^{s_i}}{Z}-\frac{e^{s_i}e^{s_j}}{Z^2}=a_i(\mathbb 1[i=j]-a_j) && \text{商的求导} \\
+    \frac{\partial\mathcal L}{\partial s_j} &= \sum_ig_ia_i(\mathbb 1[i=j]-a_j)=a_jg_j-a_j\textstyle\sum_ig_ia_i=a_j(g_j-\bm a\T\bm g) && \text{链式法则}
+    \end{aligned}
+    $$
+    <p>含义：一个位置的打分该升还是该降，要拿 $g_j$ 和按权重算的平均 $\bm a\T\bm g$ 比。$g_j$ 更小，说明多看位置 $j$ 比多看别处划算，梯度下降就会提高它的打分；$g_j$ 更大，就会降低。前面乘的 $a_j$ 说明，权重接近 0 的位置几乎学不到东西。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>设 $f$ 是一层自注意力，含 $W_Q,W_K,W_V$，没有位置编码，也没有掩码。输入 $X$ 的每一行是一个词。$P$ 是置换矩阵，$PX$ 就是把 $X$ 的各行换个顺序。证明 $f(PX)=Pf(X)$，也就是置换等变性。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把 $PX$ 代进注意力的每一步，看 $P$ 怎样一路传到最后。带撇的量是打乱之后的。</p>
+    $$
+    \begin{aligned}
+    Q' &= PXW_Q=PQ,\quad K'=PK,\quad V'=PV && \text{线性变换对每一行单独做，换行不影响} \\
+    S' &= Q'K'^{\top}/\sqrt{d_k}=PSP\T && (PK)\T=K\T P\T\text{；行和列同样被打乱} \\
+    \operatorname{softmax}(PSP\T) &= P\operatorname{softmax}(S)P\T && \text{每行还是那些数，只是换了位置} \\
+    f(PX) &= PAP\T PV=PAV=Pf(X) && P\T P=I\text{：打乱再还原，等于没动}
+    \end{aligned}
+    $$
+    <p>含义：打乱词序，每个词的输出向量不变，只是跟着换了行。所以这样的层无法区分顺序。加上因果掩码后，第二行到第三行就走不通了，因为掩码挡住的位置不会跟着一起打乱。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>一个 Transformer 有 24 层，每个位置的向量维数 $d=1024$，FFN 隐藏层是 $4d$ 维，词表 5 万，上下文最长 2 048，每个位置配一个学习得到的嵌入向量。估算参数量。用 3 000 亿 token 训练大约需要多少 FLOPs？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：参数分三块，即各层、词嵌入、位置嵌入，分别算再相加；算力用 $C\approx6ND$，$N$ 是参数量，$D$ 是训练的 token 数。</p>
+    <p>每层约 $12d^2=12.6$M（M 表示百万），24 层共 $302$M。词嵌入是 $5\times10^4\times1024=51.2$M。位置嵌入是 $2048\times1024$，约 $2.1$M。合计约 $3.55$ 亿。</p>
+    <p>算力 $C\approx6ND=6\times3.55\times10^8\times3\times10^{11}\approx6.4\times10^{20}$ FLOPs。平均每个参数对应约 845 个 token，远多于经验法则的 20 个，说明按这样的数据量，模型可以做得更大。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>模型给三个候选 token 的原始打分（logits）为 $(2,1,0)$。分别求温度 $T=1$ 与 $T=0.5$ 时的采样分布；$T\to0$ 与 $T\to\infty$ 时呢？</p>
+  <details><summary>查看答案</summary>
+    <p>先把打分除以 $T$，再做 softmax。</p>
+    <p>$T=1$：$e^{(2,1,0)}=(7.389,2.718,1)$，概率 $(0.665,0.245,0.090)$。</p>
+    <p>$T=0.5$：打分变成 $(4,2,0)$，$e^{(4,2,0)}=(54.6,7.39,1)$，概率 $(0.867,0.117,0.016)$。温度减半，相当于把打分的差距放大一倍，分布更集中。</p>
+    <p>$T\to0$ 时差距无限放大，分布趋于 one-hot，也就是贪心解码。$T\to\infty$ 时打分都被压到 0，分布趋于均匀 $(1/3,1/3,1/3)$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>多头注意力有 $h$ 个头，每个位置的向量是 $d$ 维。为什么让每个头只有 $d/h$ 维，而不是用 $h$ 个 $d$ 维的头？多头相比单头带来了什么？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>为什么切开。</strong>每个头 $d/h$ 维时，总参数量与计算量和单头相同，参数都是 $4d^2$，只是把表示空间切成几份。如果每个头都用 $d$ 维，参数和计算量就约变成 $h$ 倍。</p>
+    <p><strong>好处。</strong>单个 softmax 只能产生一种加权平均。如果一个位置需要同时从「前一个词」和「主语」两处取信息，单头只能折中，两份信息混在一起。多个头可以各自形成集中的分布，关注不同的关系（图 5），再由 $W_O$ 组合。</p>
+    <p><strong>代价。</strong>每个头的维数更小，单个头能表达的关系更简单。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>你想用 LLM 对 2015–2023 年的新闻打情绪分，构建交易信号并回测。列出至少三个可能让回测结果失真的问题以及对策。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：每个问题都可以这样问，站在当时，我真的能得到这个信息、做成这笔交易吗？</p>
+    <ol>
+      <li><strong>前视偏差。</strong>模型的预训练语料包含回测期之后的信息，甚至直接包含价格走势与事后评论。对策：用知识截止日期早于测试期的模型，或每个时期只用当时已有的模型版本；再比较截止日期前后的表现，如果之后明显变差，说明之前的好成绩有一部分来自记忆。</li>
+      <li><strong>新闻时间与可交易时间对不上。</strong>发布时间可能差一个时区，或者在收盘之后。对策：逐条核对发布时间与成交价的对应，避免用到发布前的价格。</li>
+      <li><strong>提示词与阈值的数据窥探。</strong>在同一个测试期上反复调提示词，等价于做了很多次检验再挑最好的（多重检验，A09）。对策：在单独的验证期里定好，测试期只用一次。</li>
+      <li><strong>幸存者偏差。</strong>只用现存公司的新闻，会漏掉已经退市的公司。对策：用当时的公司名单。</li>
+      <li><strong>模型输出的随机性与版本更替。</strong>对策：固定温度和版本并记录下来，重复跑几次，看结果稳不稳定。</li>
+      <li><strong>交易成本与容量。</strong>新闻信号换手高，资金一大就会推动价格。对策：回测里扣掉手续费、价差和冲击成本。</li>
+    </ol>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>正弦位置编码的第 $i$ 对分量是 $\sin(\omega_ip)$ 和 $\cos(\omega_ip)$，$p$ 是位置，$\omega_i$ 是第 $i$ 对的频率。证明两个位置的内积 $\mathrm{PE}(p)\T\mathrm{PE}(p+k)=\sum_i\cos(\omega_ik)$，因而只依赖于距离 $k$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把内积按 (sin, cos) 一对一对地拆开，每一对正好凑成一个余弦的差角公式。</p>
+    $$
+    \begin{aligned}
+    \mathrm{PE}(p)\T\mathrm{PE}(p+k) &= \sum_i\big[\sin(\omega_ip)\sin(\omega_i(p+k))+\cos(\omega_ip)\cos(\omega_i(p+k))\big] && \text{按 (sin, cos) 维对展开} \\
+    &= \sum_i\cos\big(\omega_i(p+k)-\omega_ip\big)=\sum_i\cos(\omega_ik) && \cos(a-b)=\cos a\cos b+\sin a\sin b
+    \end{aligned}
+    $$
+    <p>结果里没有 $p$，所以位置 10 和 17 的内积，与位置 50 和 57 的内积一样大。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§10.4 文档分类（词袋）与 §10.5 循环神经网络（§10.5.1 讲到词嵌入）。这一版没有讲注意力和 Transformer，只适合用来补背景。</li>
+  <li><strong>ESL</strong>（2nd ed.）成书早于 Transformer，没有相关内容；与之相联系的是 §6.1–6.3 的核平滑（Nadaraya–Watson 估计），即本章所说的「注意力 = 核平滑」。</li>
+  <li><strong>Murphy PML</strong>（2022）§15.4 注意力（注意力作为软字典查找、核回归、seq2seq 中的注意力）、§15.5 Transformer（自注意力、多头、位置编码）、§15.6 高效 Transformer、§15.7 语言模型（BERT、GPT、T5）；第 2 卷（<em>Advanced Topics</em>, 2023）中有关于大语言模型的更多内容。</li>
+  <li>补充：Vaswani et al. (2017) <em>Attention Is All You Need</em>；Bahdanau, Cho &amp; Bengio (2015)；Devlin et al. (2019) BERT；Radford et al. (2019) GPT-2；Brown et al. (2020) GPT-3；Kaplan et al. (2020)；Hoffmann et al. (2022) Chinchilla；Su et al. (2021) RoFormer；Weiss, Goldberg &amp; Yahav (2021) <em>Thinking Like Transformers</em>；Elhage et al. (2021) <em>A Mathematical Framework for Transformer Circuits</em>；Ouyang et al. (2022) InstructGPT；Lopez-Lira &amp; Tang (2023) 关于 ChatGPT 预测股票收益的研究。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const WTS = {"E":[[-0.53179,-0.37688,0.03187,0.05609,0.07092,0.66011,1.46553,0.89161,-0.50893,-0.5531,-1.05778,0.47794,-2.04591,-1.13452,-1.28863,-0.42255,0.14188,-0.92702,1.31024,0.68032,-0.67519,1.43204,-1.97381,2.1616,0.82831,0.20356,-0.60546,-0.3918,-0.21281,0.13447,-0.72461,0.75477],[-0.58365,0.05334,0.31675,0.38816,-0.40765,-0.44412,0.53075,1.13844,-1.22066,1.19326,1.2335,1.08474,0.41574,-0.26229,1.50765,1.61294,2.02649,1.02043,0.58182,-1.4081,-0.04074,0.73024,-1.52966,0.23602,0.30797,0.52998,-1.48447,-0.36696,-0.71252,-1.41497,1.5592,-0.47989],[0.25948,-0.31119,1.28595,1.30108,0.64682,-1.8666,-0.24403,-0.12339,0.97645,-0.41651,1.63424,-1.10955,-0.25522,0.84717,0.16893,2.09962,0.3514,-0.9636,-0.07253,-1.35154,-1.49928,0.72452,0.29927,1.42694,-0.79497,1.57217,-0.34931,1.70568,-0.50915,-0.86007,0.14052,1.34925],[0.22514,-0.36259,-1.67935,-1.59263,0.62101,1.12283,-0.27156,-1.09793,0.94744,-0.82365,-0.8719,0.81699,-1.90788,0.01532,-0.4332,0.10744,0.07686,-0.03652,0.78141,-1.22061,0.62879,0.82348,0.62291,1.93454,0.72756,0.32515,0.19588,-1.1551,0.09456,-1.11648,-1.33222,0.67306],[-0.96544,-1.1068,-1.19928,0.00577,0.35553,1.2042,0.03185,0.90363,1.42469,1.14493,-2.41195,1.54521,0.39884,0.42335,0.70629,-0.0517,0.55844,-0.43945,-1.71744,-0.27673,-0.90366,1.12135,-0.42513,0.11317,-0.55884,-0.59156,-0.08965,-1.31363,0.19741,-0.15631,-1.18916,-2.33323],[0.20651,-0.26294,-0.92269,-0.57275,1.89371,-0.08361,-0.27563,-1.61183,2.01593,1.43909,0.93339,0.17161,0.98027,-0.05638,0.96342,-0.03737,-1.29932,0.88112,-1.64095,-1.33451,-0.72045,0.25142,0.23954,0.25023,-0.5867,0.43029,-0.56055,1.89689,0.36305,-0.74647,-1.91177,-0.68055],[1.10397,0.41091,-0.74561,1.5362,-1.13831,-0.59237,-0.73155,0.67241,-0.62326,0.10594,-1.45512,1.1704,1.01408,-0.65852,0.09595,-1.1791,-0.10433,1.05776,0.30759,2.20447,-1.11012,0.47702,-0.27205,0.84475,-0.10065,-0.53973,-0.71871,3.02089,0.16995,-1.45125,-0.42193,0.80209],[-0.40523,1.18801,0.79883,-0.3352,-0.40778,-1.011,-0.8312,-1.52779,1.32164,1.26829,-1.32086,-0.96429,-1.4773,-0.85364,-2.90456,-0.99604,1.2698,-0.36419,0.96658,-0.50169,1.64287,0.25167,-0.58959,2.00898,-0.42073,-0.7706,-0.035,0.01823,0.7494,-0.96434,0.66184,0.98668],[-0.67933,0.25228,-1.32782,2.24624,-0.43848,-0.34266,-0.93786,-0.20228,0.03419,0.93517,-0.69724,-0.19701,-0.98919,-0.86818,2.72725,1.19276,-0.66529,-1.67075,-0.88411,-0.1958,-0.33307,-0.81387,-1.57124,1.50125,0.29016,-0.30125,-0.1113,-0.5159,-2.69119,0.12223,-0.79148,-0.61741],[-0.66109,0.48607,-1.20645,-1.41503,0.61948,0.65539,-0.92044,0.63827,-0.3828,0.37856,-1.21723,1.0962,1.22769,0.5471,0.60979,-3.56636,0.24762,-0.02825,0.04431,-0.62779,0.02675,0.31868,-0.31698,-0.32169,1.11807,-0.9327,0.97732,0.38862,-0.64317,-0.22918,-0.87792,0.66962],[0.27148,-0.45755,-0.55239,0.24187,0.97904,-0.41417,0.39803,-0.78036,0.09239,-0.32878,0.2872,-1.43733,0.618,-0.22094,0.49256,-0.40344,0.1866,-1.15915,1.23877,-1.73484,-0.61892,0.25478,1.38837,0.17533,-0.36893,-1.53121,-0.33889,-0.05336,1.50497,0.62658,-1.44835,2.20189],[-0.7964,-0.60558,0.93872,-0.13008,0.05997,0.42264,0.01066,0.82948,-1.20422,2.32523,0.78368,0.20236,-0.48106,-0.96534,0.41146,-0.46811,-0.50248,0.58533,0.6798,-0.72361,0.21796,1.46492,-1.29265,-0.24078,0.8182,0.77765,0.29246,1.63978,-0.76776,-1.81304,-0.70331,0.67579],[-0.70525,-0.51769,-0.97847,-0.60841,-0.95203,0.33004,0.77348,-0.39023,-0.34372,-0.70367,0.43724,0.11238,1.55153,-0.97075,0.33636,0.39857,0.19873,0.59436,-1.36177,2.12486,-1.53809,0.69352,-1.12228,1.28967,-0.22315,0.26896,0.17336,1.04499,-0.52145,-2.89361,-0.69328,0.07779],[-0.67376,0.75799,1.03319,-0.33124,-1.40898,1.28441,0.96924,-0.897,2.16674,-0.36265,-1.18192,-0.09616,1.50845,-0.93817,2.15199,-0.77374,0.86189,0.14149,-0.12241,1.04158,-1.46571,1.55661,-0.19254,-0.50733,0.46288,0.62417,0.67919,1.87365,0.86816,1.05524,-0.85161,0.11961],[0.58352,0.17807,0.31391,0.49957,0.90992,-0.01438,-0.33697,-0.61042,-0.72343,1.28722,0.00529,0.90182,-1.21095,-1.87385,-0.96229,1.26808,1.0379,0.06625,-0.86292,-0.07796,-0.34026,0.22253,-2.33697,-0.74339,-0.29007,1.41312,0.18911,1.42009,-0.48603,-0.59237,-3.69771,0.5558],[0.46588,1.71903,-1.11616,0.02459,-0.68683,-0.91593,-0.97944,-0.34136,1.47807,0.52149,-0.87959,0.43772,0.75455,-0.99746,0.97309,-1.84733,-0.19477,0.21973,-1.10728,0.07456,1.02021,0.53547,-2.18785,-0.31635,1.21475,0.20035,-0.00199,0.78959,0.91814,-0.69211,-0.11429,0.51881],[-0.64597,-0.11012,0.98341,-0.64571,1.48614,1.83839,-1.92079,-0.8181,0.53094,-0.14402,-0.76933,-0.08698,0.78061,-0.50776,1.87973,0.49044,0.66464,1.27234,0.86164,0.13775,-0.64647,1.7912,0.55199,-0.05495,-1.64143,0.27182,-1.23376,-1.64628,-0.28659,0.25182,1.16901,0.60166],[0.84506,-1.28208,-0.2801,-0.03542,0.27905,0.16543,0.70558,-0.75036,0.1999,0.64966,-1.42841,0.17425,-0.14326,-2.15474,0.94096,-0.50793,-0.9267,-0.5752,0.5916,1.11841,-0.71856,0.46142,1.33185,0.50695,1.1023,-0.36939,0.71881,0.21798,1.09275,-1.21984,-1.08394,1.63753],[-0.45219,-0.81609,0.08313,-0.64416,1.34314,-1.40544,-0.1562,0.23105,-0.04092,-0.73562,-1.14209,0.44279,-0.57481,0.6606,-1.46332,-0.63398,0.52168,-1.44658,0.86246,-0.23765,-1.05361,-1.35027,-1.57903,0.17541,-1.06403,-1.56888,-0.31399,2.31521,0.12495,0.51914,0.13316,1.02398],[-1.06777,-0.54719,0.26168,-0.04067,-0.12216,-0.70321,-0.2461,-0.69437,-2.24428,-1.2321,0.41439,1.51458,1.7281,0.04662,0.9186,0.77897,-0.68299,-1.72025,0.00397,-1.84568,-0.45021,0.62042,-1.34671,-0.09788,1.28451,0.43867,0.55089,1.16695,1.49702,-0.03407,1.11747,-0.02895],[-0.60479,0.24826,-0.98469,-0.59314,-0.56346,-1.98221,-0.35106,-1.13222,-0.04019,1.82459,-0.7047,-0.18505,1.4965,0.53438,1.03432,0.00667,0.94998,-1.01573,-0.32925,0.38351,-0.95346,0.8057,2.23075,-1.52118,-1.14951,0.66365,-0.27039,1.2764,-0.83412,0.21954,-0.10229,0.52112],[-0.01104,-0.97791,-1.40269,1.22211,0.54748,0.22286,-0.10222,0.25258,-1.08442,-0.60076,1.0802,0.52333,1.11857,-0.60372,1.84796,0.63589,0.64294,-0.14914,-0.4859,-2.14037,-1.39992,1.68417,1.02612,-0.18133,-0.7325,0.62764,-0.1941,-1.08118,1.33027,0.29192,-2.29528,0.04301],[-0.13671,0.57522,-0.45117,-0.81944,0.22741,0.56985,-0.53989,-0.50897,1.57058,-0.52785,-0.45382,-1.92957,1.0307,0.64784,0.72773,1.02217,0.82406,-0.38719,1.08645,-0.52322,0.72706,-0.35619,-1.77827,1.26196,1.61482,-1.08779,0.10098,-0.51656,-0.16244,-0.16293,-1.12402,0.43067],[-1.22257,-0.83716,-1.11796,-0.36375,-1.47751,1.1816,0.61524,-1.81251,-0.58367,-0.71142,-0.73921,-1.41045,0.71715,-0.27674,0.40957,0.23107,1.1147,-1.81428,1.71546,1.24816,0.58312,2.20643,0.1594,0.73626,-0.74615,1.02625,0.06659,-0.43462,1.96725,-0.27317,0.02729,-0.13457],[-0.73509,0.21687,0.85439,0.30389,-2.26589,0.82589,-0.54121,-1.45565,0.50565,0.63712,-1.11816,2.64371,-0.9557,-1.24617,-1.06694,1.2905,-0.06481,-0.39415,0.12216,-0.60522,-0.68086,-0.52391,0.65465,0.99693,-0.71512,-0.154,0.73696,-1.0131,-0.70137,-1.15475,-1.62651,0.27665],[-0.8228,0.27216,-0.29842,0.49268,-0.36712,-0.6756,-0.30536,-0.25139,-0.62415,0.74431,0.60531,0.50718,2.3118,-0.71654,0.5495,-0.28154,0.45725,-1.15076,1.43479,-0.03909,1.1091,-1.15094,-0.94137,-0.87693,-0.65894,-0.92923,-0.27969,-0.00268,-0.16754,-0.54099,0.03476,1.45962],[-0.86127,-0.0789,-0.08018,-0.12737,0.10738,0.17559,-1.05594,0.11875,-1.10074,0.5324,-0.06065,0.06995,-0.77572,0.92014,0.63289,1.04962,2.29449,-0.01406,1.18824,-0.09973,-0.12644,0.35285,0.35514,0.6004,-0.29038,-0.03656,0.58819,1.71017,-0.88035,-1.73975,-0.43972,0.14854],[0.30345,-0.27755,1.41094,1.01651,-0.06836,-0.676,-0.05766,-0.48877,-0.26988,-1.88572,-0.30994,-0.57399,-0.38121,-0.04927,0.69139,-0.69377,-0.53751,0.69553,-0.46204,0.4409,0.98629,0.50306,0.30444,-0.39857,0.73746,0.22778,-0.79826,-0.29436,-1.43572,-0.83892,-2.1065,-0.93063]],"Wq":[[0.24989,-0.17511,0.24805,-0.15337,-0.20763,0.20019,0.01543,-0.29777,0.2778,-0.22411,0.00641,0.24367,0.08514,0.14192,-0.09729,-0.30868],[-0.05952,0.12613,-0.138,-0.03119,-0.03361,0.08929,-0.14247,0.04397,-0.15729,-0.21401,-0.16462,-0.02561,0.08308,0.00248,-0.27231,0.10022],[0.08046,-0.18258,-0.00538,-0.28738,-0.01234,0.38025,0.09469,-0.09556,-0.05885,-0.30196,-0.10136,0.02713,0.3181,-0.18231,-0.02358,0.14371],[0.32436,-0.1582,-0.06491,-0.01835,-0.54458,0.02096,0.08038,0.0021,-0.20129,-0.02563,-0.18903,0.09129,-0.24484,-0.09762,-0.02015,0.13041],[-0.36835,-0.06573,-0.04049,-0.04352,-0.11923,-0.07486,-0.06093,-0.19431,-0.26939,-0.06831,-0.17607,-0.21793,-0.30573,0.00873,0.05004,-0.08852],[-0.10922,0.03518,0.12587,0.22679,0.03627,-0.31955,-0.4243,0.02245,0.20441,-0.24503,0.05095,-0.13191,0.12076,-0.15569,0.019,-0.36084],[-0.28656,-0.12068,-0.15863,0.35092,-0.17214,0.31187,-0.17315,0.0045,0.15797,0.07274,0.05376,0.13519,-0.09073,-0.14444,-0.28545,0.04926],[-0.16424,-0.03969,0.00497,-0.2089,-0.08417,-0.27909,-0.23281,0.15656,0.2434,0.14857,0.09213,0.21944,-0.20412,0.0706,-0.24498,-0.04528],[0.14378,0.2106,-0.19752,0.05515,0.25088,-0.25025,0.1261,-0.20319,-0.20168,0.08078,-0.00105,-0.23972,0.23126,0.17603,-0.20052,0.28816],[0.28073,-0.10846,-0.30525,0.14056,0.17733,-0.35478,0.22387,0.01908,0.32705,-0.05497,-0.01687,0.41858,-0.09604,0.02585,0.15887,0.28422],[-0.28773,-0.08133,0.10869,-0.63523,-0.22128,0.11097,-0.21664,-0.34522,0.30566,-0.22826,-0.06306,0.08445,0.23767,-0.29103,-0.1324,0.04018],[0.11834,-0.15172,-0.21657,-0.03915,-0.11036,-0.44756,0.38956,-0.05278,0.11217,-0.09458,-0.18632,0.07867,-0.37469,0.07773,0.20655,0.23761],[0.00694,0.26784,0.1463,0.31905,0.00952,0.18398,0.53718,0.28041,-0.07482,0.02576,0.2583,0.01647,0.17523,0.04179,0.25925,0.17769],[-0.07079,0.41852,0.0629,-0.08482,0.22553,-0.02052,-0.03618,0.22098,0.0287,-0.32989,0.01372,-0.06529,-0.23413,-0.00584,-0.17421,0.07738],[0.02552,0.215,-0.07435,0.30139,0.11448,0.17696,0.07629,-0.14481,0.11509,0.26518,-0.23287,-0.13257,0.04125,0.25462,0.14825,0.11524],[-0.00502,0.02783,0.01186,-0.05311,-0.05999,-0.01208,-0.16909,0.21015,-0.06254,-0.06206,-0.31501,-0.1256,0.15419,0.09612,0.05059,-0.03267],[-0.34645,-0.02209,0.05047,0.04887,-0.17078,-0.44925,0.24992,0.23637,-0.34518,0.05586,-0.18912,-0.20585,-0.04126,-0.02436,0.2025,0.08492],[0.14831,0.20619,0.27198,-0.35932,0.30073,-0.35107,-0.02373,-0.15291,0.02962,0.22669,0.20499,0.07683,0.14529,-0.10465,-0.20825,0.10335],[-0.21226,0.25842,-0.24454,0.19266,0.09801,-0.00954,0.34139,-0.15785,-0.11697,-0.33246,-0.15757,0.03164,-0.09213,0.01327,0.03285,-0.27397],[-0.02765,-0.06293,0.30896,-0.07419,-0.49545,-0.32992,-0.13447,0.33551,0.00789,-0.1833,0.10895,0.08087,0.1589,-0.15065,-0.31593,-0.12631],[0.01527,0.2488,-0.01943,-0.12486,-0.27218,-0.28601,-0.04449,-0.3159,0.09898,-0.13549,0.08024,0.31264,0.02706,0.1858,-0.20886,0.20728],[-0.12353,-0.57371,0.02298,0.37005,0.14065,-0.04507,0.11701,-0.34659,0.02881,-0.19382,-0.20486,-0.09551,0.07745,0.11784,0.17721,0.47234],[0.17974,-0.04585,0.39024,-0.10612,0.23911,0.03927,-0.25416,0.11345,0.15437,-0.35554,0.14467,-0.08779,-0.38265,-0.02584,-0.47571,-0.28274],[-0.23331,-0.28054,-0.14213,0.15321,0.21766,-0.11213,0.28826,0.12895,-0.50434,0.27759,0.1819,0.00906,0.06978,0.07775,-0.00674,0.00885],[-0.08405,-0.08893,-0.03411,-0.41456,0.04726,-0.0413,-0.05736,0.05982,0.19228,0.19221,0.47432,0.0705,0.08002,-0.13283,0.4566,-0.14064],[-0.02958,0.18687,0.36029,0.06178,0.02723,-0.30415,-0.06566,-0.12377,-0.11702,0.05941,-0.01737,0.32081,0.15721,0.12892,0.03804,0.00516],[0.05504,-0.12477,0.20768,-0.23461,0.1244,0.12415,0.03562,0.30921,0.35784,-0.02583,0.33939,0.13317,0.15232,-0.48313,0.03201,-0.13522],[-0.31861,-0.27284,0.25626,-0.11766,0.19525,0.09362,0.04318,0.02508,0.03456,-0.24632,0.30934,-0.22527,-0.12806,0.3381,0.15886,0.23734],[0.02318,-0.02181,-0.21667,0.06046,-0.00551,0.07092,-0.31536,0.03533,0.39415,0.15769,-0.13648,0.06077,-0.28283,0.32719,-0.31583,0.1402],[0.23277,0.42146,-0.02984,-0.25517,-0.18811,-0.00212,-0.24282,0.23788,0.16501,0.21127,0.13078,0.05382,0.16132,-0.17463,-0.19422,0.24806],[-0.27933,0.23,0.00069,-0.15984,-0.05864,-0.28896,-0.20133,0.29794,-0.08018,-0.03863,0.19042,0.52178,-0.22189,0.02073,-0.11999,0.15292],[0.27449,0.02252,-0.45128,0.4585,0.1157,-0.03178,0.2321,-0.22616,-0.12087,-0.2611,0.14135,-0.04422,0.00393,0.27771,0.15107,0.07137]],"Wk":[[0.2925,-0.17174,-0.01794,-0.15752,-0.13195,-0.049,0.11855,0.13916,-0.21494,-0.00833,0.03812,0.14909,0.06684,0.18905,-0.25218,0.09211],[0.36218,0.18427,0.30426,-0.21654,-0.19468,-0.18745,0.06434,-0.33029,-0.13717,0.2513,0.30639,0.10196,0.41728,-0.10794,-0.0234,0.30117],[0.09803,-0.02695,-0.30117,-0.0709,0.15843,-0.00691,0.24923,0.15022,0.00775,-0.43244,-0.00594,-0.18574,0.35805,0.08876,0.24814,0.18427],[0.14353,-0.4757,0.0234,0.08023,-0.45359,0.19887,0.37261,-0.18829,0.10722,-0.09986,-0.44543,-0.07071,0.05981,0.10384,0.09508,0.15771],[-0.08459,-0.02829,0.00083,-0.12486,-0.0183,0.01425,-0.2337,-0.3383,0.01361,0.04383,0.0398,-0.16959,-0.08259,0.19928,0.10322,-0.25919],[-0.11498,0.15144,0.24588,0.05293,0.07576,-0.20703,-0.17682,-0.27301,0.20637,-0.03986,-0.23122,-0.04906,0.39526,-0.39177,-0.29053,-0.141],[-0.24966,-0.37441,-0.08804,0.2489,-0.05569,0.15072,-0.23624,0.03869,0.19037,0.38401,0.12726,-0.05105,0.06426,-0.04868,-0.14591,-0.13653],[-0.15814,-0.00922,-0.00659,-0.2961,-0.46436,-0.15189,-0.11995,0.25139,0.01277,0.13131,0.24149,0.20956,-0.09017,-0.24381,0.25975,-0.18028],[0.17047,0.27077,-0.06825,-0.15304,0.18517,0.02527,-0.01796,-0.085,-0.01497,0.21162,-0.00479,-0.21179,0.29581,0.0565,-0.15755,0.1889],[0.28861,-0.03356,-0.078,-0.39641,0.15326,-0.25711,-0.14529,-0.06183,0.26951,-0.31182,0.08205,0.31255,0.0732,-0.07851,-0.27271,0.17621],[-0.36906,0.28858,0.09422,0.01134,0.0482,0.1512,0.03174,-0.38893,-0.04694,-0.0306,-0.12682,0.14722,0.17015,-0.09932,0.09461,0.0633],[0.34234,-0.17398,-0.13795,-0.2699,0.01597,-0.24259,0.25556,0.21798,0.29013,0.08078,-0.26511,0.11748,-0.41206,-0.20241,0.0699,-0.02119],[0.19715,0.19751,-0.12845,-0.13736,-0.25924,0.15395,0.26795,0.22521,0.22855,-0.08944,0.32815,0.01503,0.252,-0.02401,-0.07352,0.40959],[-0.26347,0.06869,-0.02647,-0.13242,0.55213,-0.09142,0.24527,0.23251,-0.19304,-0.34951,-0.23008,-0.32855,-0.10889,0.09389,0.03736,0.0159],[0.09813,0.21361,0.14107,0.16296,0.14645,0.05904,-0.20954,0.03541,0.23294,0.36652,-0.09325,-0.13175,0.06097,-0.12118,0.19878,-0.04934],[0.22192,0.01327,0.11043,-0.30535,-0.32512,0.05048,-0.08346,0.11341,-0.15232,-0.16094,-0.34516,-0.06163,0.24946,-0.14653,-0.0655,-0.09042],[-0.29427,0.08947,0.21222,-0.0907,-0.23217,-0.19083,0.16889,0.34948,0.00347,-0.1845,-0.38368,-0.26577,0.04741,-0.03427,-0.05724,-0.03464],[-0.28266,-0.28907,0.10378,-0.10434,0.28479,-0.39723,0.21938,-0.29021,0.02443,-0.05801,-0.07846,-0.23331,-0.08432,0.19886,-0.25733,-0.13555],[-0.06366,-0.02635,-0.24625,-0.06737,0.0184,-0.11735,0.11684,0.05767,0.01399,-0.07728,0.13173,0.19512,-0.29303,0.06916,-0.23618,-0.17774],[-0.05095,-0.11457,0.11195,0.44956,-0.39971,-0.15993,0.18573,0.21235,-0.33298,-0.16895,0.18034,0.10405,0.11966,0.09323,0.00689,-0.1875],[-0.03562,0.14057,-0.57824,0.24475,-0.00261,-0.2689,0.10269,-0.08195,0.05437,-0.0661,0.00326,0.09822,0.04343,-0.03844,0.1272,0.15018],[0.10547,-0.20797,0.09325,0.09781,0.22045,-0.1697,-0.11917,-0.1969,0.18001,0.10925,-0.07852,-0.13598,0.18516,0.18354,-0.06657,0.42813],[0.10572,-0.03762,0.25061,0.09526,0.59995,-0.00048,0.1578,-0.00833,0.1259,-0.29569,-0.07486,-0.03986,-0.36742,0.0477,0.08405,-0.29024],[-0.22928,-0.11818,-0.13139,-0.32191,0.09117,-0.1374,-0.10145,0.01733,-0.1198,0.07795,0.26271,0.09,0.10708,-0.18691,-0.33562,-0.37674],[-0.12165,-0.22865,-0.04657,-0.26606,0.24042,0.13186,0.20266,-0.15259,0.17235,-0.00825,0.32216,-0.06607,0.05704,0.18568,0.63511,-0.01303],[-0.13177,-0.37319,0.35342,-0.00698,-0.32053,0.07307,-0.06688,-0.16859,0.01852,0.02639,-0.0612,0.24899,0.21236,0.07169,0.09346,0.20644],[-0.05545,-0.19173,0.1942,-0.11128,0.00727,0.14045,-0.17531,0.15955,0.00735,0.00816,0.42902,-0.11189,0.37562,-0.11868,0.16167,-0.32606],[-0.26067,-0.15199,0.25033,-0.3085,0.1566,0.07802,-0.07212,0.09411,0.28019,-0.21214,0.26774,-0.09697,-0.09852,0.06361,-0.20051,0.23818],[-0.08978,-0.05629,0.15333,-0.076,-0.13059,0.08081,-0.1877,-0.07478,0.32665,-0.09477,0.02664,0.23807,-0.07763,-0.02787,-0.20781,-0.06251],[-0.02496,0.41432,-0.43946,0.21351,-0.31179,0.13329,-0.34432,0.18334,-0.13371,-0.07869,-0.06875,-0.08635,-0.19111,-0.00289,-0.48573,0.24436],[-0.2288,0.25679,-0.01109,-0.25254,0.06557,-0.06021,-0.26831,0.13985,-0.22425,0.03321,0.15254,0.34112,-0.12563,0.05131,-0.05247,0.00507],[0.20478,0.0183,-0.0412,-0.0722,-0.36893,0.3908,0.0934,-0.332,0.00936,-0.37782,-0.05607,-0.14238,0.18406,-0.28212,-0.26521,-0.4162]],"Wv":[[-0.25021,-0.06722,-0.04028,0.37033,0.62694,-0.4894,-0.03819,0.20507,-0.27605,0.44134,0.03662,0.45616,-0.3919,0.54726,0.30246,-0.31977],[-0.27601,-0.08025,-0.43553,-0.42337,-0.23521,-0.00743,-0.34618,-0.35494,-0.06306,0.04766,-0.0919,-0.26184,-0.31505,0.0188,0.44205,0.15843],[-0.51238,0.64782,0.77108,0.72291,0.40818,-0.17566,-0.03418,0.82148,-0.58053,-0.06993,0.86846,0.25747,-0.83289,0.50257,-0.53783,-0.75943],[-0.39827,0.3755,0.07791,0.56657,0.21213,-0.17126,-0.07145,0.33524,0.19008,0.0351,0.1309,0.03413,-0.19589,-0.01492,-0.28173,-0.18701],[0.14208,-0.1215,-0.43162,0.1182,0.29878,-0.2079,-0.13299,0.28633,0.48025,-0.1781,0.04646,0.07264,-0.02148,-0.55007,0.00272,0.42494],[0.2738,-0.35789,-0.4486,-0.6186,-0.48289,0.05959,-0.55931,-0.37532,-0.10808,-0.14415,0.05379,-0.06525,0.21643,0.1009,-0.37874,0.48807],[0.00932,-0.04934,0.16011,-0.13576,0.08469,-0.18949,0.27528,0.29091,-0.20906,0.27271,0.26392,0.46773,0.0361,0.22981,-0.17653,-0.23053],[0.35944,-0.53442,-0.00502,-0.12246,0.16851,0.03281,-0.93377,0.23708,-0.30048,0.08318,-0.13102,-0.07073,0.10519,0.01715,0.09188,0.17451],[0.44473,0.0426,-0.21806,-0.05211,-0.39008,0.08379,0.22476,-0.0787,0.17647,-0.07013,-0.36566,-0.02266,0.25817,0.07197,0.13322,0.05566],[0.12165,-0.67195,-0.80154,-0.8148,-0.70383,0.21075,-0.94293,-0.79943,0.69292,-0.82614,-0.72583,-0.79737,0.71565,-0.31671,0.1585,0.71991],[-0.21124,-0.23423,-0.06635,0.2703,0.18851,0.04697,-0.08583,0.25602,0.03179,0.04752,-0.18746,0.05607,-0.30934,0.32909,-0.06988,0.45567],[0.27652,-0.25066,-0.321,-0.57546,-0.12148,0.33533,-0.11204,-0.4427,0.47085,0.19413,-0.23434,-0.07024,0.25789,-0.51686,-0.49019,0.04334],[0.29455,-0.11408,-0.20428,0.2428,-0.38843,0.06698,-0.25903,-0.10848,0.48133,-0.39495,0.1385,-0.54604,-0.053,-0.54871,-0.04571,0.55274],[-0.16693,-0.22184,0.26788,0.06956,0.16822,-0.38345,-0.11717,0.11578,-0.10354,0.13955,0.53808,0.14615,-0.30786,0.10332,0.055,0.03734],[-0.09644,0.37943,0.13113,-0.07523,-0.12315,0.02124,-0.03714,-0.10105,0.46479,-0.22648,-0.04603,0.07917,-0.04276,-0.30436,0.07661,0.22129],[0.2647,-0.4837,-0.28003,0.22054,-0.35584,0.40266,-0.46988,0.13081,0.15239,-0.37176,0.02367,-0.14992,0.44995,-0.43682,0.06381,0.91105],[0.38777,-0.1505,-0.12745,-0.24916,-0.67857,0.24382,0.32941,-0.20151,0.06567,-0.48274,0.17384,-0.46097,0.10529,-0.56173,-0.04834,0.64581],[-0.40505,0.14086,0.25525,0.15899,0.41634,-0.0883,-0.24114,0.25639,-0.34471,-0.27222,0.17915,0.6025,-0.57852,0.23397,-0.6556,-0.06363],[0.7667,-0.11879,-0.45436,0.18747,-0.18329,0.61797,0.41877,-0.35649,0.02563,-0.15618,-0.04574,-0.42653,-0.04429,-0.2762,0.72368,0.18127],[-0.53871,0.05425,-0.30565,-0.05451,0.14151,-0.2653,0.08555,0.16247,-0.3459,0.44679,0.50275,0.29854,-0.32481,0.516,-0.24097,-0.51697],[-0.57143,0.57344,0.59943,0.90263,0.86709,-0.51616,0.28242,0.58795,-0.38449,0.29637,0.77036,0.39543,-0.58862,0.44724,0.24523,-0.85419],[-0.02233,0.26757,-0.15338,0.14635,-0.2835,0.49038,0.02498,-0.036,0.08329,-0.30871,0.03264,-0.24142,0.01467,-0.46154,-0.35772,0.2668],[-0.56234,0.02326,0.68035,0.32856,0.42726,-0.30775,-0.08541,0.22716,-0.21093,-0.16419,0.26121,0.01734,-0.5782,0.18432,-0.70202,-0.04634],[0.45164,0.01341,-0.65424,-0.46686,-0.44934,0.45241,0.10706,-0.63836,0.67455,0.02944,-0.43116,-0.16664,0.7248,-0.06245,0.41581,0.08351],[-0.19497,0.43367,0.11935,-0.09765,0.27298,0.02654,0.30375,-0.01324,0.04638,0.72534,-0.04625,0.14295,-0.16707,0.38071,0.02233,-0.62274],[-0.37971,-0.07559,0.07386,-0.08674,0.04548,0.3028,-0.55633,-0.04842,0.17334,0.08522,-0.13428,-0.13403,-0.06704,-0.09737,-0.34178,-0.0558],[-0.00402,-0.9022,-0.45224,0.12618,-0.41473,0.25432,-0.47158,-0.58183,0.23671,0.33124,-0.3374,0.11832,-0.03606,0.09041,-0.02839,0.09824],[0.21017,-0.04036,-0.20392,-0.15687,-0.35224,0.43955,-0.1596,-0.13141,0.62612,-0.09326,-0.43242,0.0714,0.11102,-0.42026,0.04874,-0.04932],[0.46759,-0.36995,-0.14155,-0.15137,-0.70911,0.01436,-0.08698,-0.81829,0.0546,-0.46167,-0.12598,-0.31613,0.40514,0.09237,0.57158,0.10958],[0.13921,0.17969,-0.41716,-0.11181,0.26348,-0.10743,-0.33106,0.04781,-0.14976,-0.1411,-0.10445,0.18135,0.08965,0.52684,0.51319,0.00092],[0.3279,-0.43413,-0.31222,-0.16969,-0.34889,0.04526,-0.62788,-0.23071,0.04017,-0.15858,-0.17172,-0.3061,0.08278,-0.12964,0.16499,0.08614],[0.55871,-0.57322,-0.81313,-0.15166,-0.52354,0.98203,0.196,-0.68448,0.39749,-0.48418,-0.62899,-0.83083,0.43595,-0.28101,0.93627,0.45484]],"W1":[[0.20304,-0.42403,-0.26427,0.44578,0.19201,-0.08569,-0.41375,-0.02309,0.0598,0.07921,0.02516,0.34189,-0.34281,-0.29459,0.63438,-0.13724,-0.2255,-0.22697,-0.49761,0.06326,-0.16177,-0.2933,0.08269,-0.14662,0.05422,-0.10104,-0.0379,0.17378,-0.20792,0.15012,-0.17222,-0.51366,-0.20517,-0.551,-0.24003,-0.37064,-0.12389,-0.04035,-0.05524,-0.24843,0.03158,-0.31134,0.20459,0.19641,0.04153,0.10682,0.18274,-0.14942,0.22134,-0.3412,0.1054,-0.27447,0.00366,-0.1055,-0.27343,-0.51442,0.01989,-0.08424,0.0144,-0.12953,-0.09043,-0.58505,0.23038,-0.45423],[-0.10758,0.2173,-0.12728,0.18143,-0.18954,-0.27303,-0.26864,-0.19019,0.04484,0.07644,0.04926,-0.05255,-0.14097,0.03464,-0.08067,-0.07327,0.19421,-0.10921,-0.16004,0.01468,-0.13025,-0.23386,0.14729,-0.22038,-0.18129,-0.10629,-0.24982,-0.0638,-0.07556,0.10924,-0.13408,-0.04338,-0.24326,0.09984,0.12727,-0.02672,-0.0024,-0.10777,-0.28173,-0.30886,-0.07782,-0.08735,-0.03303,0.16994,0.04645,-0.08901,0.02324,-0.10144,0.08581,-0.07378,0.00559,-0.02555,0.18785,-0.02091,-0.09651,-0.14977,-0.00726,-0.19266,-0.03303,-0.05598,0.01782,-0.23299,-0.11732,-0.22766],[0.47628,0.09806,-0.12019,0.49142,0.20233,-0.15564,-0.3019,0.04602,0.02935,0.06748,0.03769,0.42328,-0.15994,0.06284,0.23759,-0.34279,0.06016,0.04189,0.02016,0.04287,0.13524,-0.11038,0.03578,-0.09111,-0.52684,-0.17162,-0.24719,0.34318,0.33417,-0.00386,-0.2261,-0.5346,-0.14948,-0.23689,0.21818,-0.03194,0.20306,0.01648,0.07946,-0.33976,0.0078,-0.43305,0.2384,-0.16032,0.03909,-0.05848,-0.16342,0.02932,0.02339,0.09031,0.33308,0.05435,0.14934,0.00487,0.21803,-0.10153,-0.36482,-0.29927,-0.34027,0.39519,-0.25394,-0.13326,0.34698,-0.24192],[-0.14471,-0.30944,-0.06633,0.3775,0.06488,-0.09218,-0.35443,0.16775,0.06248,-0.01767,0.13722,0.01753,-0.04766,0.21914,-0.04768,-0.0083,-0.3001,-0.33443,0.07056,-0.10878,0.03068,0.00499,-0.19701,-0.10057,-0.08095,-0.23149,-0.04311,0.11617,0.12,0.09952,0.03833,-0.23639,-0.00866,-0.25133,-0.02831,0.1119,0.02325,0.06068,-0.16335,-0.35074,-0.07617,0.10252,-0.02613,0.207,-0.01304,-0.09677,0.03118,-0.103,0.06022,-0.22808,0.15991,-0.16063,-0.03736,0.06527,0.09323,-0.15768,0.11256,0.07919,-0.08742,-0.21872,-0.10764,-0.13829,-0.11126,0.01148],[0.07551,-0.32133,0.28411,-0.24703,-0.0112,-0.11111,0.06368,-0.07681,0.0134,-0.16254,0.00342,-0.08346,0.36048,0.01901,0.17031,0.45982,-0.07457,0.01052,0.06286,-0.06773,-0.28736,0.27739,-0.16102,0.07008,0.08839,0.00606,0.27781,0.10738,0.01848,-0.08445,0.10077,-0.22511,-0.03629,0.14292,-0.12531,-0.08296,0.03666,0.07494,-0.03399,0.08138,-0.25088,0.06997,-0.03715,0.08893,-0.21002,-0.23086,-0.27565,0.09263,-0.10027,0.02988,0.0455,0.04233,-0.14964,0.2551,0.03176,-0.18146,0.07146,0.06883,0.03315,-0.0342,-0.19471,0.091,-0.39307,0.15937],[-0.19502,0.48972,0.02197,-0.18321,0.05063,-0.16364,0.00901,0.03237,0.0314,-0.16764,0.0589,-0.14569,-0.10361,0.0692,-0.13149,0.09297,0.07759,0.035,-0.00924,0.00472,-0.0143,-0.07969,0.04711,-0.05511,-0.27807,0.12325,0.17804,0.04144,0.21566,0.06753,0.0216,0.10566,0.11271,0.07016,-0.10972,-0.31695,0.21584,0.12287,-0.12026,-0.00058,0.05779,0.21143,-0.0468,0.07393,0.04344,0.12428,0.24923,0.1103,-0.18169,0.02116,0.04346,-0.08266,0.02211,-0.12802,-0.10144,-0.04076,0.20978,-0.02988,0.16542,-0.09519,0.09415,-0.16419,-0.09937,-0.0726],[0.17167,0.27384,-0.07269,-0.07939,-0.16377,0.02762,0.02729,0.14139,-0.15958,0.17078,0.27826,0.14904,-0.14107,0.26114,-0.00771,-0.39495,0.16178,0.35372,-0.52945,0.08256,-0.12378,-0.35337,0.13756,-0.28755,-0.42262,-0.26235,0.02621,0.04799,0.13395,0.27223,-0.18326,-0.25906,-0.06324,-0.14147,0.04048,-0.38035,-0.02801,-0.30132,-0.12635,-0.08337,0.16137,-0.25635,0.22266,-0.19675,0.14866,0.13622,0.35233,0.08888,0.03652,0.01303,-0.08324,-0.17403,0.12014,-0.24674,-0.09478,0.04598,-0.23918,-0.35101,-0.12252,0.46419,0.07911,-0.23058,0.36509,-0.36583],[-0.01225,0.1059,-0.20722,-0.06494,-0.03181,0.28592,-0.19734,-0.07785,-0.16718,-0.17599,0.08374,-0.06573,0.12096,0.09555,0.22151,0.14439,-0.21954,-0.14394,-0.19574,0.0159,-0.02362,0.20989,0.05224,0.0762,-0.4076,-0.14326,-0.19904,0.24696,0.14705,0.09692,-0.31129,-0.42422,-0.04735,-0.11873,-0.01478,-0.02656,-0.13184,-0.06606,-0.16473,-0.03291,0.01354,-0.15653,0.15726,0.1447,0.09541,-0.14157,0.16429,0.09981,0.04732,0.06265,-0.02377,-0.27765,-0.03422,-0.19986,-0.43526,-0.18969,-0.24736,-0.0952,-0.11016,0.13708,0.14403,-0.14282,0.09738,-0.1976],[-0.15616,-0.00634,-0.04133,0.01026,-0.05042,-0.02989,0.15029,0.11297,-0.01283,0.16534,0.03446,-0.27899,0.15718,0.09154,0.07946,0.28032,-0.06522,0.10822,0.12519,0.01495,-0.08006,0.02201,0.05249,0.48172,0.11464,0.2051,0.27554,-0.15413,-0.08768,-0.00811,0.10445,0.31236,0.23386,0.11366,-0.08954,-0.16648,-0.23451,0.11579,0.11651,0.08113,0.18918,-0.23268,0.06195,0.17005,-0.05312,0.02766,0.36966,-0.11612,0.16719,0.00925,-0.26675,-0.22923,0.08208,-0.26208,-0.28699,-0.0332,-0.10803,0.1497,-0.05869,0.00616,0.22076,-0.12455,-0.22045,0.26795],[0.2225,0.15557,0.16363,0.11771,0.02544,0.0088,0.58418,0.07614,0.01781,-0.01712,-0.39518,-0.09276,0.16137,0.40098,0.19552,0.09031,-0.02641,0.15025,0.60356,0.3775,0.16389,0.19931,0.01813,-0.0589,0.31704,-0.32895,0.11645,-0.36101,0.06972,-0.15508,0.64264,-0.31038,0.27908,0.54455,-0.12091,0.06625,-0.00181,0.33823,0.05434,0.21504,-0.0151,0.35989,-0.07589,0.00328,-0.15659,0.17402,-0.09169,0.14892,0.07149,0.11236,-0.01404,-0.02594,-0.09837,0.20453,0.15647,-0.0675,0.25297,0.24763,0.098,-0.01216,-0.05253,0.31053,-0.35899,0.44127],[-0.0501,-0.4404,-0.3289,0.33001,0.33646,0.15214,-0.35193,0.12025,-0.04631,-0.19313,0.23198,0.29528,-0.09088,0.10679,0.15142,-0.09263,-0.33205,-0.37387,-0.09833,0.26809,-0.03104,0.08241,-0.44898,0.10913,-0.22721,-0.25459,-0.11777,0.5172,-0.30004,0.02031,-0.36077,-0.4404,-0.09691,-0.25613,-0.17557,-0.2088,-0.31268,0.03569,-0.32852,-0.09214,0.00837,-0.19477,-0.2797,-0.16963,0.23279,0.29222,-0.18346,0.119,0.10177,-0.08093,0.29039,0.34426,-0.21496,0.09811,0.19585,0.13149,-0.30092,-0.14408,-0.00283,-0.05426,-0.03502,0.1301,-0.08542,0.15556],[-0.11835,0.39445,0.30493,-0.00432,-0.3149,0.01581,0.38181,0.08417,0.05823,0.04462,0.01544,-0.20503,0.28695,0.34119,-0.31409,0.08926,0.2747,0.16703,0.75698,-0.11364,-0.12698,0.17519,0.13157,-0.09733,0.11319,0.21598,0.27577,-0.31706,-0.19028,-0.00063,0.30157,0.27724,0.19848,0.11193,-0.20206,-0.10945,0.18453,-0.04152,0.24493,0.28721,-0.17124,0.30532,0.14581,0.058,-0.13826,0.02253,-0.09856,0.21348,-0.05091,0.18642,-0.19263,-0.26222,0.03288,0.08494,0.00366,0.25467,0.40242,-0.02278,-0.21824,-0.09647,0.37488,0.35123,-0.0945,-0.28832],[-0.07549,0.05496,0.1981,-0.17507,-0.01088,-0.13252,0.10272,0.10365,-0.18796,0.54026,-0.07707,-0.35956,0.28581,0.16389,-0.16697,0.09437,0.27575,0.10261,0.54727,0.06278,0.15696,-0.0365,-0.10192,0.1381,0.44016,0.11095,-0.05778,0.06703,-0.10221,-0.23241,0.24746,0.52468,0.02359,0.18093,-0.05768,0.0713,0.16969,0.20691,-0.18943,0.14615,-0.03346,0.05211,-0.06105,0.17563,-0.03626,0.10062,-0.1616,0.08099,0.04738,0.09174,0.0019,0.6693,0.22663,-0.23088,0.24011,-0.05689,-0.12844,0.25242,0.23549,-0.23887,0.18937,-0.01862,-0.33553,0.3342],[-0.01849,0.02799,0.03587,0.18119,0.16723,0.1548,-0.18556,0.18096,0.19811,-0.06792,0.10523,0.30798,-0.04648,0.22242,0.17911,-0.10405,-0.34719,-0.08141,-0.13412,0.07688,0.14562,0.31797,-0.0562,0.07984,-0.25261,-0.13535,-0.11867,0.10909,-0.13215,-0.02366,-0.37848,-0.7148,-0.24433,-0.29962,0.03674,-0.05058,-0.02179,-0.47889,0.22006,-0.10515,-0.0786,-0.2612,0.22013,0.05612,0.20368,-0.09855,0.02238,0.08183,0.07994,-0.06815,0.24695,0.36395,-0.09017,-0.01896,-0.02228,0.01819,-0.40533,-0.17302,0.19236,0.35451,-0.01892,-0.17699,-0.09185,-0.05408],[-0.23316,-0.22009,0.04665,-0.06304,-0.1382,0.31527,0.24813,-0.05001,0.08141,-0.03246,-0.303,-0.08757,-0.00107,0.25041,-0.02006,-0.05424,-0.13272,-0.05616,0.5727,-0.02285,-0.18547,0.45289,0.03489,0.13706,0.59323,-0.06844,-0.09318,-0.15674,-0.18467,-0.14442,0.32934,0.23262,0.34027,0.03847,-0.19493,-0.16228,-0.19964,0.31956,0.00112,0.06932,-0.07907,0.22974,-0.14397,0.05002,-0.05341,0.07409,-0.05844,0.25309,0.02338,-0.15624,0.07303,0.06791,-0.28807,0.30017,0.09027,-0.1163,0.17006,0.34908,-0.00271,-0.11288,0.33259,0.14844,-0.39357,0.1917],[0.02597,-0.0812,0.47005,0.08805,0.09606,0.1342,-0.02512,-0.2893,0.05333,0.20514,0.08437,0.06843,0.3109,0.30419,-0.09732,-0.19447,-0.20171,-0.14361,-0.00094,-0.27627,0.18905,-0.39507,-0.2807,-0.12067,-0.1994,-0.00038,-0.32764,0.37965,-0.01099,0.20107,-0.23417,-0.16771,0.27556,-0.09147,-0.10488,-0.15192,0.10704,0.07638,0.11697,0.16019,0.04747,-0.02732,0.16886,0.01181,0.15991,0.15253,3e-05,0.19697,0.01873,-0.15197,0.22752,0.28919,0.15611,0.03486,0.11251,0.12387,-0.0995,-0.07405,0.23922,-0.20277,0.32921,-0.09276,-0.11186,0.16009],[-0.06481,0.19446,0.21457,-0.09891,-0.12338,0.06867,0.39708,0.16329,-0.08622,-0.16509,-0.16098,-0.41223,0.35996,0.1375,0.0093,0.00522,-0.13637,0.4625,0.43373,0.00336,0.23364,0.24065,0.00393,0.11223,0.14457,0.02958,-0.18401,0.06956,0.24253,-0.32817,0.09243,0.06219,0.11188,0.47211,0.01949,-0.03265,-0.06009,0.2624,0.10694,0.38419,-0.27281,-0.14692,-0.15122,-0.12988,-0.23497,0.18393,-0.05341,0.17688,-0.17108,0.26826,0.15401,0.39335,-0.06462,0.05193,0.27582,0.14616,0.15054,0.13165,0.2089,-0.14784,0.18236,0.37757,-0.15527,0.35952],[0.28639,-0.37854,-0.32777,0.10432,0.05166,-0.16674,-0.36388,0.17862,0.34205,-0.18111,-0.05996,-0.02118,-0.28423,-0.10768,-0.16066,-0.09375,-0.3827,-0.34913,-0.03864,0.23576,0.10333,0.00376,-0.06422,-0.18521,-0.43668,-0.07007,-0.18059,0.26178,-0.15041,0.46885,-0.19644,-0.28425,-0.00434,-0.55962,-0.02879,-0.2063,-0.23829,0.12406,-0.07316,-0.53308,0.10802,0.06306,-0.1142,-0.02948,0.09894,0.10613,0.02724,-0.00323,-0.19539,-0.3119,0.15336,-0.19506,0.11247,0.19727,-0.13922,-0.10652,0.00446,0.20102,-0.07617,-0.0731,-0.22586,-0.28158,0.16904,-0.24692],[0.03043,0.26308,0.42779,0.00134,-0.29585,0.05329,0.38624,0.0475,0.07547,0.14372,0.02083,-0.34183,-0.0561,0.0309,-0.13045,0.00207,0.32139,0.52406,-0.22025,-0.23527,-0.1828,-0.13054,0.13521,-0.13621,-0.0131,-0.20912,-0.09864,-0.0135,0.36713,-0.00076,0.24902,0.39015,-0.31791,0.49839,0.30671,0.16699,0.28699,0.01412,0.09682,0.13723,-0.25443,-0.45382,-0.28408,0.1105,0.23019,-0.0711,-0.02105,0.16687,0.17975,0.30399,0.21094,0.24826,0.05657,-0.26038,0.26533,-0.09121,-0.10426,-0.20257,0.06679,0.40343,0.0124,0.23999,-0.06568,0.10751],[0.29626,-0.09464,-0.18253,-0.37076,0.2881,0.01551,-0.52405,-0.00874,-0.1065,-0.15257,-0.03217,0.33124,-0.45725,-0.22055,-0.02015,-0.13373,0.08583,-0.26082,-0.00876,-0.04252,0.01594,-0.04683,0.08137,-0.12225,-0.36474,0.03268,-0.172,0.20656,-0.08907,0.16473,-0.21253,-0.1769,0.03351,-0.48229,0.07844,-0.15984,-0.04815,0.02427,-0.29019,-0.27528,0.17308,-0.35502,0.11134,0.19378,-0.20896,-0.10777,0.19176,0.10581,-0.17319,-0.19615,0.05075,-0.40827,0.03452,0.09667,-0.3543,0.02487,0.02412,-0.06278,0.0048,0.09643,-0.04666,-0.29978,0.17958,-0.09712],[0.14988,-0.08996,0.04712,-0.02347,0.1838,0.08684,-0.51259,0.04835,-0.03488,-0.16664,0.20041,0.40329,-0.08626,-0.08012,-0.19279,-0.2544,0.00253,-0.16271,-0.57625,-0.0657,0.22726,-0.03589,-0.15396,-0.17618,0.02557,-0.18573,-0.17032,0.38543,-0.29592,-0.05596,-0.01802,0.02512,0.05325,-0.3172,0.18197,-0.08432,-0.32297,0.08282,0.24908,-0.12989,-0.00318,-0.14775,0.25339,0.2868,-0.08219,0.02004,-0.03073,-0.22373,-0.2059,-0.0119,0.1224,0.04441,0.17192,0.03767,0.02618,-0.06437,-0.05012,-0.17076,0.01354,-0.33248,-0.10476,-0.32949,0.36656,-0.22313],[0.09997,0.22272,-0.00641,0.01804,-0.34345,0.22578,0.15917,0.02435,0.08548,-0.0304,-0.11349,-0.26068,0.10799,0.0514,-0.08636,0.2723,0.18902,0.03177,0.25379,0.16782,-0.09569,0.27158,0.06017,0.12996,0.11991,0.38918,-0.11053,-0.25555,0.05369,0.14487,0.43691,-0.03245,-0.07352,0.15566,-0.21262,0.17526,0.1413,0.25187,-0.18247,0.00469,-0.06922,0.17097,-0.0884,0.05201,-0.45984,-0.00718,0.30912,-0.18621,0.04219,-0.10968,-0.19124,0.04197,0.15363,0.2312,0.05849,0.09944,-0.04646,0.24247,-0.02449,0.01331,-0.06947,-0.05556,-0.2699,0.14117],[0.21983,-0.26722,0.18111,-0.01041,0.07274,-0.09163,-0.47623,-0.08401,0.10033,0.07961,0.34077,0.06363,-0.19787,0.17267,0.18308,-0.22688,-0.1012,-0.34894,-0.12403,-0.11325,0.28555,0.16863,0.19355,-0.15297,-0.08849,0.07485,0.07818,0.45658,-0.16125,-0.02477,0.00989,-0.32817,0.11829,-0.33514,0.09728,0.12989,0.07593,0.12553,-0.06781,-0.26295,0.15717,-0.0942,0.0119,0.27709,0.16632,-0.07138,-0.14774,0.07067,0.19171,0.05786,0.2928,-0.03847,0.13994,0.01929,0.07401,0.27504,-0.10771,-0.22022,-0.00617,0.29739,0.03148,-0.21031,0.1677,-0.35183],[-0.17875,0.24394,-0.1707,0.01285,-0.02378,-0.16278,0.22326,-0.13862,-0.05529,0.11097,-0.28323,-0.03287,0.14853,-0.1198,-0.25604,0.11445,-0.25785,0.14864,-0.14135,-0.08421,-0.05905,0.10716,-0.17121,0.05077,0.17619,-0.04593,0.15848,-0.30749,0.39301,0.03872,0.23846,0.38888,0.20135,0.08658,-0.21791,0.01475,0.02078,0.15244,-0.20618,0.35117,0.05912,0.04335,-0.20974,0.08115,-0.20425,0.14219,0.12248,-0.10146,-0.24356,0.03943,-0.46694,0.1093,-0.13595,0.17716,0.1152,-0.0051,0.03661,0.41193,-0.05165,-0.37441,0.06297,-0.06314,-0.04325,-0.02538],[0.0657,0.19422,-0.25382,0.04639,0.27725,-0.09146,-0.35586,-0.07828,-0.15663,-0.25946,0.06623,0.15344,-0.43723,0.15715,0.27249,-0.12808,-0.23923,-0.3394,-0.18682,0.04043,0.11249,-0.18595,0.17201,0.06201,0.21157,-0.1594,-0.04307,-0.08166,0.11146,0.23272,0.09279,0.16667,0.06139,-0.1507,0.02924,-0.00042,0.09086,-0.0887,0.04959,-0.13159,0.24897,0.12859,-0.06213,0.43833,-0.15408,0.03025,0.01221,-0.10691,0.08463,-0.149,-0.21275,-0.15279,0.23129,-0.05964,-0.18326,-0.04402,-0.02793,0.24777,0.08158,0.24072,-0.11412,0.01243,0.03897,-0.01099],[-0.23525,-0.20535,-0.3488,-0.29696,-0.23738,0.25456,-0.41863,-0.109,0.15604,-0.2046,-0.12832,-0.1061,-0.31793,0.19435,-0.07418,-0.09716,-0.03677,-0.41712,0.14122,0.14827,-0.10958,-0.07707,0.06434,0.00291,-0.15079,-0.24239,-0.01155,0.00699,-0.18528,0.05717,-0.22563,-0.33529,0.16061,-0.41323,-0.08183,0.04765,-0.2091,-0.13552,-0.24025,-0.40637,-0.03329,-0.12441,-0.26549,-0.11662,0.09756,0.222,-0.059,0.08034,-0.02373,-0.34225,0.19484,-0.19967,0.03125,0.05895,-0.09718,-0.25637,-0.07841,0.11989,0.10621,-0.09989,0.18585,-0.05577,-0.04934,-0.20856],[-0.29657,0.09999,0.13993,-0.06328,0.38003,0.01353,-0.1207,0.21411,0.0863,-0.14808,0.1485,-0.11804,-0.09897,0.04713,0.13471,-0.11299,-0.01219,-0.06185,0.16794,0.21218,0.35357,0.15043,0.15867,-0.05735,-0.01558,0.19572,0.15008,0.31432,0.03723,0.09546,0.13273,0.4823,0.37955,-0.50429,0.0779,0.08,0.23517,0.1198,0.01165,-0.02522,-0.05765,0.34995,0.11333,0.23095,0.14127,0.27376,0.06418,0.03645,0.0639,-0.01413,0.26749,-0.33643,-0.07881,0.22957,-0.11553,0.28734,0.50543,-0.26264,0.28381,0.0877,0.39896,-0.31054,0.31478,0.02492],[-0.48229,0.18875,-0.13952,-0.05743,-0.12228,0.01946,0.31135,-0.1657,-0.05118,0.1604,-0.12754,0.06135,0.21355,0.25482,0.33272,-0.05708,0.02338,-0.03313,0.39137,0.10764,-0.11653,-0.09687,0.26163,-0.10009,0.41617,0.29734,0.10846,-0.12852,0.13236,-0.14274,0.36687,0.34175,0.15305,0.33797,-0.08962,0.11054,0.25134,0.21487,0.09416,0.19262,-0.00959,0.1341,-0.06285,-0.01738,-0.22412,0.12697,-0.23648,-0.02969,-0.13102,0.04729,-0.21339,0.21577,0.09871,0.18496,0.13106,0.12133,0.14652,0.09274,-0.1584,-0.04902,-0.00407,0.33494,-0.2534,0.0084],[0.25695,0.20589,0.2269,0.03386,-0.21786,0.02817,0.21683,0.02187,0.07104,0.19198,0.0166,0.0126,-0.19498,0.05112,-0.17885,-0.20865,0.07713,0.1127,-0.11762,0.05548,0.39839,-0.32884,0.07064,-0.16752,-0.30626,0.32018,-0.13786,0.28831,0.15647,-0.06269,-0.00209,0.15418,-0.26142,0.13527,0.35498,0.21014,-0.07841,0.02219,0.00899,0.23648,-0.17257,-0.27621,-0.0548,-0.16426,0.22348,0.29549,-0.02781,0.08126,-0.18101,0.29004,0.24806,0.36102,-0.08685,-0.01947,0.10917,0.24101,-0.13578,-0.25538,-0.03061,0.02417,0.14015,-0.13567,0.09303,0.13082],[0.33185,-0.24987,-0.11924,-0.26021,0.27045,0.01881,-0.21632,-0.13098,-0.08243,-0.22349,0.22108,0.36857,-0.11271,-0.24559,0.02149,0.17318,-0.18735,-0.26261,-0.46529,-0.42882,0.16776,0.06494,0.27934,-0.56644,-0.70416,-0.22929,0.26399,0.38043,0.13587,0.16291,-0.52196,-0.43495,-0.55216,-0.28895,0.15762,-0.14161,-0.02056,-0.23195,-0.13468,-0.1606,0.30519,-0.32651,0.17465,-0.08636,-0.0384,0.23839,-0.00809,0.15206,0.1499,-0.11315,0.06997,-0.35934,0.20613,0.16237,0.03551,-0.13009,-0.40589,-0.14161,-0.07357,0.20328,-0.37871,-0.18387,0.27949,-0.24886],[0.40225,-0.00093,0.01185,0.1283,0.16174,-0.0057,0.01959,-0.02492,-0.07564,-0.19289,0.10717,0.02894,0.17227,-0.13793,-0.12969,-0.40567,0.06636,-0.12585,-0.30678,-0.16698,0.31731,-0.00618,-0.03161,-0.25914,-0.32518,-0.12492,-0.03834,0.27009,0.10544,-0.00841,0.0027,-0.40004,-0.12166,-0.01401,0.20061,-0.08596,-0.14182,-0.31064,0.02821,-0.12784,0.25959,-0.37026,0.07307,0.07006,0.23609,-0.06765,0.1744,0.12835,-0.09879,0.04547,0.33329,0.1527,-0.0667,0.13126,0.08876,-0.10829,-0.35345,-0.24081,-0.04957,-0.08959,-0.17077,0.10637,0.13901,-0.20845],[-0.32719,0.38292,0.1147,-0.06944,-0.13365,0.41422,0.37214,0.04047,-0.15078,-0.15066,-0.42931,0.01403,-0.17449,-0.05331,-0.03298,0.08366,0.48918,0.25587,0.44325,-0.16388,-0.29063,-0.04628,0.11653,0.00126,0.6566,0.24435,-0.08419,-0.19953,0.23997,-0.26851,0.06189,0.42726,0.09634,0.39939,-0.13277,0.30476,0.07275,0.38172,-0.06496,0.2671,-0.24318,0.05067,-0.13757,-0.14434,-0.37525,-0.37393,0.06721,-0.26882,0.15176,0.17771,-0.13829,0.34333,-0.1568,-0.06321,0.21179,-0.04069,0.40036,0.36126,0.0663,0.13338,0.16601,0.3602,-0.31353,-0.11303],[-0.04295,-0.46978,0.22138,-0.10047,-0.03064,-0.0868,-0.4126,-0.14768,-0.11137,-0.08506,-0.61275,-0.2015,-0.37915,-0.13174,0.05182,0.34724,-0.28731,-0.46449,0.01436,-0.18024,-0.34868,-0.1506,0.23925,0.93094,0.09002,0.48442,0.06906,-0.57625,-0.42214,0.18809,0.10454,0.75264,-0.15435,-0.31353,-0.36252,-0.13104,-0.34897,0.18708,-0.24838,-0.38945,0.13341,-0.13838,0.13292,0.20223,-0.47468,0.00278,-0.02583,-0.4408,0.10598,-0.69714,-0.28072,0.56508,0.15141,-0.14027,-0.38384,-0.34261,0.09816,0.70296,0.62021,-0.3779,-0.26964,-0.22556,-0.42479,0.79295],[0.0262,0.6782,-0.22798,0.11559,0.12554,0.28312,0.62886,-0.24098,-0.27355,-0.06054,0.0285,-0.11778,0.11239,0.29662,0.04944,0.0886,0.02577,0.73818,0.02741,-0.07904,0.17587,-0.06945,-0.1501,0.06045,0.26278,-0.1052,0.17829,-0.16971,0.27097,-0.34916,0.32754,0.21351,0.03533,0.65727,0.24237,0.29039,0.12712,0.00404,0.22091,0.57642,-0.05273,-0.03549,-0.05608,0.10854,-0.07243,-0.16051,-0.06229,0.06964,-0.16725,0.71954,0.04591,0.01283,-0.09963,-0.06135,0.25112,0.35334,-0.03559,-0.08241,0.0292,0.05098,0.39088,0.73741,0.1228,-0.02395],[0.1613,0.80212,0.23668,0.68128,0.14719,0.4277,1.10055,0.12575,0.13626,0.30315,0.3065,0.50844,0.60825,0.39226,0.11265,-0.2926,-0.05541,1.33844,0.1367,-0.13745,0.25702,0.13486,-0.37423,-0.68508,-0.17035,-0.26375,-0.09591,0.39582,0.70299,-0.9065,-0.22146,-0.43116,0.06674,1.17523,0.68404,0.37628,0.10116,-0.34282,0.14617,1.03658,0.1257,0.09303,0.03029,-0.55053,0.01461,0.15029,0.10409,0.78401,-0.12566,1.14676,0.52335,0.12824,-0.06714,-0.24936,0.83127,0.31369,-0.98364,-1.10041,-0.24512,-0.04037,0.38669,1.10164,0.66585,0.24909],[0.23846,0.52474,0.20847,-0.14502,0.25791,0.21429,0.3034,0.08425,-0.03868,0.06817,0.32333,0.32926,0.34253,0.25027,0.04117,-0.50408,0.2059,0.46832,-0.19855,-0.25707,0.39266,-0.13082,-0.36786,-0.61777,0.20406,-0.45983,-0.20803,-0.02404,0.1558,-0.47174,-0.10956,-0.12033,-0.22118,0.5444,0.35187,0.10191,0.25344,-0.13131,0.37421,0.24491,-0.00697,-0.27175,0.04313,-0.28415,-0.04415,-0.08531,0.2389,0.77804,0.11352,0.3745,0.29555,0.54046,0.03501,0.16304,0.16788,0.43216,-1.26687,-0.52507,0.27837,0.07986,0.3178,0.4189,0.33767,0.22002],[0.37055,0.58079,0.0266,0.27693,0.49885,0.45381,0.45329,-0.23015,0.09887,-0.04314,0.57231,0.39287,0.40977,0.5107,0.07337,0.5342,0.19993,0.64932,-0.53794,-0.18557,1.13079,0.12918,-0.06781,-0.33183,-0.05072,-0.18948,0.05368,0.68898,0.36225,-0.57383,-0.56135,-0.49856,-0.12993,0.59165,0.69161,0.20292,0.15859,-0.86204,0.41732,0.60396,0.37782,-0.30958,0.11441,0.0711,0.04377,-0.15976,0.29731,0.84726,-0.08306,0.58757,0.56822,-0.27231,0.32765,-0.03888,0.69153,0.71539,-0.16543,-0.88479,-0.961,0.16536,0.63419,0.45828,0.68106,-0.67777],[-0.38632,-0.42065,-0.03162,0.03054,-0.38986,-0.48276,0.02804,-0.00229,0.46569,-0.10203,-0.27164,-0.65839,-0.15,-0.29384,-0.14631,-0.51039,0.03198,-0.13845,0.78568,-0.01741,-0.06536,-0.08095,-0.08163,0.25149,0.7111,-0.02678,-0.12052,-0.61674,-0.09619,-0.08179,0.20159,0.80558,0.1781,-0.08123,-0.25174,-0.2856,-0.02361,0.83513,-0.21236,-0.04151,-0.11979,0.03588,0.02332,0.13755,-0.15065,0.33907,-0.04872,-0.39574,-0.45158,-0.10758,-0.6607,0.26154,-0.04624,0.22654,-0.37902,-0.25434,0.62876,0.72667,0.34553,-0.38377,-0.21681,-0.19877,-0.54473,0.14846],[-0.10888,0.55671,0.23797,0.09836,-0.15966,0.24264,0.46224,-0.43488,-0.16492,-0.11346,-0.10289,-0.23171,0.26877,0.50914,-0.23537,0.05895,0.10808,0.24253,-0.50539,-0.33359,0.16922,-0.78464,-0.03948,0.03797,0.47376,-0.04378,-0.14732,-0.25563,0.26279,0.08668,-0.0988,0.60541,-0.13506,0.49684,0.14582,0.12435,-0.0088,0.21136,-0.0877,0.1829,-0.15128,-0.16423,0.03991,0.09718,0.06472,-0.14967,-0.11417,0.2652,0.07212,0.23874,0.02963,0.33797,-0.12223,-0.30277,0.29878,-0.34814,0.10394,0.24463,-0.08515,-0.2329,0.11958,0.69353,-0.11349,0.06276],[0.2013,0.79995,-0.09104,0.25969,0.11378,0.48021,0.83185,0.34256,0.25858,-0.00387,0.65617,-0.01628,0.1696,0.38988,-0.01133,0.08503,0.20133,0.75609,0.14542,0.19164,0.7515,0.26304,-0.11718,0.01903,-0.1678,-0.33171,-0.01263,0.44506,0.06525,-0.55229,-0.54559,-0.83924,0.03447,0.57834,0.84674,0.33499,0.42207,-0.59984,0.33219,0.85625,-0.06665,-0.18278,0.0756,-0.46159,0.11874,0.01243,-0.01406,0.56639,0.12929,1.0453,0.66654,0.64806,0.0096,-0.14257,0.83978,0.70145,-0.66779,-1.11667,-0.06922,0.19187,0.25852,0.54787,0.74415,-0.15678],[0.06142,0.12174,-0.33709,-0.17684,-0.29142,-0.30885,-0.16621,-0.28007,-0.05331,-0.00202,-0.44591,-0.71103,0.02563,-0.25199,-0.15013,-0.09983,-0.24287,0.1313,0.56083,0.21109,-0.5404,0.26557,-0.67079,0.34186,1.29978,-0.67498,-0.18036,-0.5628,-0.00405,0.56925,0.29418,-0.27182,0.37511,-0.06953,-0.27041,-0.06281,-0.23779,0.59163,-0.21638,-0.27774,-0.02837,0.69627,-0.06323,-0.06218,-0.24403,0.00515,0.09598,-0.49871,-0.1952,-0.23637,-0.56908,-0.08176,-0.00985,0.50822,-0.49457,-0.4427,0.24029,0.70198,0.43257,0.07734,-0.19215,-0.31175,-0.06498,0.35577],[0.22314,-0.03749,-0.29518,0.12078,-0.1391,0.02185,0.27184,0.05421,-0.13585,0.20096,0.1714,0.26359,-0.07304,0.33425,-0.0643,0.41884,0.11009,0.19425,-0.20359,0.05489,0.29614,-0.23394,0.1934,0.3515,0.32837,0.35186,0.10187,0.45419,0.10506,-0.23496,-0.42206,0.86161,0.2217,0.31547,0.37074,0.13122,-0.0946,-0.5537,0.12716,-0.03886,-0.02352,0.23468,-0.13075,0.60753,0.16842,0.23228,-0.14512,0.47494,-0.04993,0.22217,0.49476,-0.41272,-0.12276,0.0129,0.42359,0.11785,0.68459,-0.37794,-0.32464,-0.09859,-0.04414,0.03009,0.15555,-0.45313],[-0.03263,0.22031,0.38274,0.40589,0.32432,0.34156,0.58143,0.1387,-0.10692,0.06126,0.5255,0.45875,0.60227,0.50216,0.34939,-0.24214,0.07128,0.64981,-0.02942,0.03043,0.24991,0.05756,-0.21546,-0.54804,-0.95633,0.10779,-0.11231,0.28552,0.39394,-0.59753,-0.15723,-0.00305,-0.36225,0.7035,0.19956,0.35096,0.13817,-0.41094,0.22653,0.6412,0.04408,-0.60641,0.02618,-0.4423,-0.07151,0.14539,-0.02642,0.51081,0.05306,0.78221,0.15712,0.29362,-0.06706,-0.14492,0.58453,0.5765,-0.96435,-0.88802,-0.07496,-0.13617,0.35467,0.57111,0.52954,0.22235],[0.40137,0.15049,-0.23914,0.08573,-0.04689,0.48712,0.27749,0.04053,-0.03806,0.05007,0.34595,0.26519,0.16765,0.09198,0.0611,0.32111,0.22346,0.37512,-0.21369,-0.01451,0.45771,-0.04454,0.34585,-0.25679,-0.35476,0.05663,0.15236,0.16134,0.47976,-0.71393,-0.61793,-0.04977,0.21856,0.44864,0.37307,0.27791,-0.03569,-0.76071,0.11688,0.18331,-0.29389,0.06131,-0.02836,0.06258,0.18595,0.05879,0.15574,0.47817,0.07796,0.62311,0.48927,-0.6591,0.04375,-0.21247,0.61105,0.45606,0.08047,-0.87049,-0.92846,0.05109,0.16583,0.50774,0.46058,-0.40852],[-0.07779,-0.40903,0.21087,-0.61671,-0.06658,-0.62598,-0.59948,-0.04862,0.02169,0.06609,-0.79193,-0.63846,-0.25079,-0.48309,-0.1793,0.53674,-0.27572,-0.58895,-0.09046,-0.3674,-0.62623,-0.11754,-0.18099,0.87538,0.24839,0.22628,-0.00035,-0.46361,-0.12366,0.24121,0.2342,0.24073,0.17338,-0.35104,-0.55185,-0.37721,-0.19105,0.44368,-0.43558,-0.68956,-0.21967,0.49855,-0.17883,0.36727,-0.27442,-0.11764,-0.23971,-0.80127,0.01564,-0.49591,-0.52322,-0.14492,0.04117,-0.02134,-0.88961,-0.56159,0.93115,1.01564,0.09408,-0.19811,-0.54766,-0.63256,-0.98137,0.32114],[0.09612,-0.24856,-0.28942,-0.16322,0.47356,0.16959,-0.01937,-0.37521,-0.10412,0.26143,0.3087,0.45312,0.1843,0.00946,0.12315,0.12099,-0.05206,-0.18452,-0.82746,-0.16823,0.15589,-0.3229,0.33368,-0.04206,-0.66493,0.43492,0.41067,0.62033,-0.31977,-0.40803,-0.52592,0.69608,-0.3151,-0.11431,0.33607,0.3358,-0.04825,-0.43789,0.11766,0.15675,-0.14965,-0.4294,0.02428,0.26017,-0.06112,0.16011,0.17691,0.48833,0.21591,0.03201,0.56529,-0.61011,0.13004,-0.17764,0.34129,0.35847,-0.24116,-0.50292,-0.50222,0.16201,0.11774,0.25219,0.35038,-0.59954],[-0.197,-0.25448,-0.2194,-0.11893,0.26159,-0.26722,-0.19785,-0.2049,-0.45374,0.1539,-0.08524,-0.27619,0.09633,-0.18074,-0.11961,0.3445,0.0336,-0.24059,-1.04196,-0.1012,-0.28878,-0.29339,0.40619,0.14412,0.37939,-0.17239,0.14443,-0.13916,-0.10941,0.2837,-0.08778,0.7663,-0.50863,-0.49503,-0.41358,-0.20855,0.12875,-0.14635,-0.14895,-0.25141,0.07469,-0.20836,-0.0248,0.59964,0.21866,-0.46185,0.00436,-0.21576,-0.09438,-0.16222,-0.26432,1.12996,0.02313,-0.0869,-0.27875,0.14248,0.20216,0.06902,0.38081,0.01543,-0.05299,-0.35138,-0.03484,0.00546],[0.18897,-0.21971,-0.03853,-0.58899,-0.20019,-0.415,-0.51657,0.17082,0.18237,-0.03713,-0.53962,-0.01421,-0.23153,-0.43349,-0.17762,0.22138,-0.12459,-0.69299,0.63498,-0.10544,-0.3716,0.43012,-0.65618,0.07746,-0.33293,-0.61926,-0.17722,-0.46303,-0.04568,0.49178,0.06078,-0.64701,-0.1189,-0.57448,-0.17444,-0.07703,-0.23521,0.27089,-0.19882,-0.79754,-0.18406,0.01307,0.00112,-0.27341,-0.13473,0.0984,0.14487,-0.60072,-0.00544,-0.60472,-0.58794,0.35141,0.07323,0.27081,-0.66141,-0.43683,-0.48261,0.61547,0.98122,-0.05589,-0.20989,-0.5231,-0.08616,0.72672]],"b1":[-0.26861,0.2462,0.16758,0.0361,-0.3996,0.0226,0.42999,-0.0719,-0.02224,0.01642,-0.17501,-0.39151,0.1176,0.10721,-0.12663,0.07713,0.09292,0.31401,0.44775,0.01163,-0.07352,0.0761,0.0949,0.12542,0.41996,0.05152,0.0468,-0.43043,0.17784,-0.02373,0.21881,0.50114,0.12041,0.46911,-0.14689,0.15333,0.09423,0.18003,-0.04447,0.30248,-0.1976,0.25518,-0.16565,0.00335,-0.20747,-0.06931,-0.05349,-0.00125,-0.11716,0.20097,-0.20676,0.2094,-0.11596,-0.00686,0.16259,0.00782,0.31678,0.24695,0.02193,-0.14895,0.11465,0.38107,-0.27504,0.21438],"W2":[[0.42592,-0.10745,-0.17007,0.06421,0.06683,-0.18799,-0.2531,-0.36433,-0.20294,-0.23842],[0.23233,0.27564,0.23437,0.28501,0.2246,0.1055,0.00422,-0.17141,-0.64083,-1.41446],[-0.51933,-0.06494,0.06805,0.10392,0.15905,0.2018,0.13852,0.20729,0.0986,-0.07364],[0.21143,0.25885,0.12341,-0.00253,-0.21872,-0.12528,-0.26104,-0.43484,-0.72935,-0.90366],[0.30754,-0.25787,-0.0635,-0.10377,0.10544,0.02761,-0.05896,-0.00557,-0.12788,-0.10935],[0.0545,0.19511,0.13003,0.07609,-0.03938,-0.55543,-0.52508,-0.10017,-0.34409,-0.12911],[-0.08137,0.05709,0.14656,0.26936,0.28176,0.13012,0.08417,-0.25388,-0.7213,-1.8648],[-0.4537,-0.28392,-0.13846,0.04247,0.11404,0.06955,0.09908,0.0379,0.11447,0.03857],[-0.51003,-0.18218,-0.07479,-0.0205,0.16751,0.13493,0.1957,0.03189,0.1458,0.07105],[-0.18862,0.06532,0.1358,0.20863,0.18758,0.17554,0.12218,0.02543,-0.02265,-0.03253],[0.34636,0.28235,0.06848,-0.65313,-0.38966,-0.21298,-0.11579,-0.06244,-0.33251,-0.09498],[0.49964,0.09784,-0.76818,-0.02591,-0.02111,-0.00923,-0.02042,0.04993,0.07768,-0.01467],[0.13469,0.21353,0.08869,0.05956,0.06611,-0.06641,-0.05534,-0.26251,-0.60379,-0.96433],[0.2984,0.12457,0.20582,0.2586,0.2778,0.01243,-0.68179,-1.18902,-0.43384,-0.26498],[0.1499,-0.00276,0.16488,0.06417,0.00246,-0.10979,0.01094,-0.1911,-0.14533,-0.21441],[-0.63048,-0.25351,-0.03433,0.05581,0.1074,0.1948,0.18059,0.13201,0.12261,-0.02785],[-0.19515,0.02536,0.14015,0.05258,0.12466,0.12051,0.08205,-0.06991,-0.18794,-0.45648],[0.14429,0.14002,0.27637,0.21378,0.19093,-0.06551,-0.38543,-1.1358,-2.2805,-1.40733],[-1.40621,-0.44632,-0.09357,0.08998,0.19376,0.32461,0.34305,0.37092,0.33391,0.2323],[-0.35131,-0.08124,0.00047,0.08024,0.21636,0.25622,0.14415,0.12846,0.08075,0.08365],[0.38786,0.2889,-0.11055,-0.65935,-1.67437,-0.26564,-0.26241,-0.38839,-0.20789,-0.32018],[-0.83821,-0.10245,0.0943,0.07805,0.15372,0.16191,0.13539,0.25421,0.14906,0.06968],[-0.67228,-0.23523,-0.05841,0.04308,0.07955,0.10141,0.15853,0.08834,0.10599,-0.1239],[-0.29336,-0.44476,-0.812,-0.27731,-0.1537,0.00277,0.23066,0.27328,0.36493,0.53173],[-1.46039,-0.40929,-0.20547,-0.01812,0.12812,0.23773,0.2879,0.36131,0.35198,0.21586],[-0.51714,-0.34544,-0.04562,0.13515,0.23323,0.25731,0.22323,0.17408,0.16762,0.11062],[-0.26276,-0.0041,0.05823,0.108,0.19404,0.21843,0.08756,0.08016,0.02341,-0.11178],[0.77169,0.14872,-1.07453,-0.23804,-0.30685,-0.06429,0.07231,-0.06676,-0.14918,-0.17464],[0.0353,0.32308,0.19676,0.10706,0.09161,0.04336,0.02361,-0.16367,-0.37776,-0.94939],[0.16292,0.19057,0.14858,0.072,-0.3125,-0.9985,-0.45518,-0.16779,0.01815,0.29719],[-0.15957,-0.7582,-0.34047,-0.09837,0.00923,0.07063,0.20283,0.20573,0.27812,0.27184],[-1.40422,-0.42329,-0.13123,0.08546,0.20806,0.28541,0.28142,0.32399,0.31462,0.19825],[-0.48243,-0.19684,0.07683,0.16161,0.28646,0.27596,0.2541,0.30111,0.31156,0.08021],[0.15604,0.09899,0.2557,0.28677,0.25696,0.21353,0.02378,-0.24236,-0.73411,-2.01166],[0.55245,0.2305,0.19464,-0.04898,-0.78087,-0.5101,-0.18794,-0.07562,-0.15843,-0.28518],[0.06279,-0.01456,0.1215,0.18471,0.10261,-0.21629,-0.29403,-0.49589,-0.55939,-0.49856],[-0.13452,0.14687,0.08711,-0.07794,0.07229,0.01872,-0.07814,-0.22513,-0.26383,-0.58302],[-0.21828,-0.61879,-0.65402,-0.17181,-0.18328,0.02035,0.16558,0.29273,0.33588,0.39653],[0.30967,0.16939,0.08737,0.09161,-0.05949,-0.656,-0.08177,-0.06534,-0.28604,0.09884],[0.10181,0.26748,0.24861,0.35177,0.19629,-0.03728,-0.51597,-1.66517,-1.41595,-0.25664],[0.00081,-0.12144,-0.01297,-0.08906,0.01866,-0.07622,0.03359,0.03829,0.28275,-0.31655],[-1.15474,-0.36247,-0.17797,0.00614,0.07398,0.19507,0.28685,0.26856,0.30993,0.36216],[-0.0331,0.03941,0.02376,0.1061,0.10194,-0.08842,-0.05087,-0.12922,-0.15376,-0.16884],[-0.40683,-0.59677,-0.25835,-0.08796,0.04353,0.13433,0.16171,0.17516,0.12383,0.19612],[0.26277,0.13151,0.10465,0.10423,0.10838,-0.03236,0.16135,-0.02589,-0.24475,0.15559],[-0.29405,-0.02742,0.06363,0.15501,0.11141,0.12517,0.14904,0.27726,0.13767,-0.03097],[0.06899,0.17811,0.17234,0.08293,0.0355,-0.07656,-0.10005,-0.04017,-0.0423,-0.09653],[0.45032,0.2376,0.27334,0.05191,-0.82073,-0.97222,-0.29683,-0.22282,-0.10341,-0.06783],[0.06865,0.09805,0.04415,0.16178,0.05274,0.21413,0.087,0.06503,0.06746,-0.10552],[0.06031,0.24091,0.2218,0.21257,0.14175,-0.24871,-1.66535,-1.29808,-0.45405,-0.20328],[0.52222,0.35821,-0.02658,-0.85971,-0.38578,-0.24831,-0.37268,-0.24178,-0.21121,-0.14267],[-1.11438,-0.29124,0.1177,0.2437,0.25464,0.28908,0.2751,0.31757,0.26684,0.15368],[-0.06403,0.15948,-0.08264,0.08175,-0.03859,-0.00307,-0.09103,-0.03405,-0.31203,0.05054],[-0.21635,-0.43756,-0.0077,0.06931,0.03266,0.03234,0.00144,0.11926,0.14617,0.35103],[0.15169,0.2441,0.15202,0.11949,-0.06083,-1.56851,-0.85352,-0.42332,-0.28851,-0.42015],[0.23467,0.02253,0.14511,-0.01364,-0.77013,-0.31173,-0.18915,-0.28625,-0.19022,-0.47172],[-0.11522,-1.35175,-0.53382,-0.20088,-0.07083,0.04447,0.10354,0.25629,0.28456,0.37472],[0.14442,-0.10288,-0.25676,-1.63023,-0.82088,-0.25551,0.06649,0.20584,0.39736,0.84847],[0.01591,-0.6156,-0.91723,-0.32623,-0.05494,0.06817,0.21088,0.22316,0.29718,0.34418],[0.19906,0.0161,-0.01283,0.02405,-0.02618,0.08361,0.03916,-0.09037,-0.20143,-0.34833],[0.18882,0.15734,0.15449,0.12172,0.17425,0.00954,-0.27363,-0.54862,-0.37876,-0.18897],[0.0878,0.21356,0.32216,0.26114,0.24889,0.13682,-0.20203,-0.88905,-1.90202,-0.87885],[0.56827,0.21707,-0.2861,-1.1165,-0.02676,-0.02328,-0.05828,-0.10027,-0.17401,0.02497],[-0.42998,-0.99658,-0.32928,-0.06817,0.09505,0.26096,0.26259,0.33321,0.39159,0.4512]],"b2":[-0.12451,-0.01096,0.07433,0.08449,0.10573,0.11296,0.0345,0.04691,0.02304,-0.16974],"alphabet":"abcdefghijklmnopqrstuvwxyz ","check":{"text":"hello world","logit":[[94.78605,82.516977,48.513355,6.97853,-41.128813,-94.005039,-140.262698,-218.559309,-282.378482,-289.802501],[100.222269,87.095801,52.264771,8.704904,-43.879143,-98.654793,-147.616853,-230.462721,-292.510618,-298.573746],[-6.045915,15.227864,22.822054,16.512751,2.653463,-18.59605,-39.661247,-71.625365,-98.044282,-107.227903],[-6.045915,15.227864,22.822054,16.512751,2.653463,-18.59605,-39.661247,-71.625365,-98.044282,-107.227903],[32.2366,40.86285,32.38492,12.79273,-12.685707,-45.07509,-73.594051,-120.460547,-156.821967,-163.179295],[99.644229,86.976795,52.377962,9.387582,-42.973012,-100.028698,-147.003184,-228.637566,-291.642636,-296.314145],[98.409365,84.644471,49.079144,7.23122,-43.297754,-98.032698,-143.747333,-222.957513,-284.806778,-288.426963],[32.2366,40.86285,32.38492,12.79273,-12.685707,-45.07509,-73.594051,-120.460547,-156.821967,-163.179295],[90.793436,79.914873,47.755258,7.866579,-39.431627,-91.674476,-137.140868,-213.822501,-271.650473,-277.286692],[-6.045915,15.227864,22.822054,16.512751,2.653463,-18.59605,-39.661247,-71.625365,-98.044282,-107.227903],[89.721949,79.689098,48.409259,8.307993,-38.46707,-90.996306,-135.655202,-211.328885,-270.244882,-273.132723]]}};
+  const softmax = s => { const m = Math.max(...s), e = s.map(v => Math.exp(v - m)), z = e.reduce((a, b) => a + b, 0); return e.map(v => v / z); };
+  const ent = p => -p.reduce((a, v) => a + (v > 0 ? v * Math.log(v) : 0), 0);
+  const ex = v => (v === 0 ? '0' : v.toExponential(1).replace(/e([+-]\d+)/, (m, e) => `\\times10^{${+e}}`));
+  function textInput(parent, opts) { const host = document.getElementById(parent), wrap = document.createElement('label'); wrap.className = 'ctl'; const l = document.createElement('span'); l.className = 'ctl-label'; l.textContent = opts.label; const inp = document.createElement('input'); inp.type = 'text'; inp.value = opts.value; inp.setAttribute('aria-label', opts.label); if (opts.width) inp.style.width = opts.width; inp.addEventListener('input', () => opts.onInput(inp.value)); wrap.append(l, inp); host.appendChild(wrap); return { el: inp, set: v => { inp.value = v; opts.onInput(v); } }; }
+  const heatCS = P => [[0, P.surface], [1, P.c[0]]];
+  const sinPE = (T, d, base) => M.range(0, T).map(p => M.range(0, d).map(c => { const i = Math.floor(c / 2), w = 1 / base ** (2 * i / d); return c % 2 === 0 ? Math.sin(w * p) : Math.cos(w * p); }));
+
+  /* ====================== 图 1：软查找 ====================== */
+  (function () {
+    const s = { q: [1.5, 0.5], tau: 1 };
+    const ro = SC.readout('ro-qk');
+    let seeder;
+    const gen = R => { s.K = M.range(0, 6).map(j => { const a = (2 * Math.PI * j) / 6 + 0.5 * R.random(), r = 0.8 + 1.4 * R.random(); return [r * Math.cos(a), r * Math.sin(a)]; }); s.v = M.range(0, 6).map(() => Math.round(10 + 90 * R.random())); };
+    SC.slider('ctl-qk', { label: '缩放 $\\tau$', min: -1, max: 0.7, step: 0.02, value: 0, fmt: v => (10 ** v).toFixed(2), onInput: v => { s.tau = 10 ** v; up(); } });
+    seeder = SC.seedControl('ctl-qk', { seed: 151, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    const comp = () => { const sc = s.K.map(k => s.tau * (s.q[0] * k[0] + s.q[1] * k[1])), a = softmax(sc); return { sc, a, out: a.reduce((t, w, j) => t + w * s.v[j], 0) }; };
+    function up() { chP.update(); chB.update(); }
+    const chP = SC.chart('ch-qk-p', P => { const c = comp(); ro.set(`权重 $\\bm a=(${c.a.map(v => v.toFixed(2)).join(',')})$ &nbsp;·&nbsp; 输出 $\\sum_ja_jv_j=${F(c.out, 2)}$（值的平均 $${F(M.mean(s.v), 1)}$） &nbsp;·&nbsp; 熵 $${F(ent(c.a), 3)}$（最大 $\\ln6=1.792$）`);
+      return { data: [{ x: s.K.map(k => k[0]), y: s.K.map(k => k[1]), mode: 'markers+text', text: s.v.map(String), textposition: 'top center', textfont: { color: P.ink }, marker: { size: c.a.map(w => 8 + 50 * w), color: SC.alpha(P.c[0], 0.75), line: { color: P.surface, width: 2 } }, name: '键', hovertemplate: '键 (%{x:.2f}, %{y:.2f})<extra></extra>' }],
+        layout: { showlegend: false, annotations: [{ x: s.q[0], y: s.q[1], ax: 0, ay: 0, xref: 'x', yref: 'y', axref: 'x', ayref: 'y', showarrow: true, arrowhead: 2, arrowwidth: 3, arrowcolor: P.c[1] }, { x: s.q[0], y: s.q[1], text: '查询 q', showarrow: false, yshift: 14, font: { color: P.c[1] } }], xaxis: { title: { text: '维度 1' }, range: [-2.6, 2.6], constrain: 'domain', zeroline: true }, yaxis: { title: { text: '维度 2' }, range: [-2.6, 2.6], scaleanchor: 'x', zeroline: true } } }; });
+    chP.el.on('plotly_click', ev => { const fl = chP.el._fullLayout, xa = fl.xaxis, ya = fl.yaxis, bb = chP.el.getBoundingClientRect(), e = ev.event; s.q = [xa.p2l(e.clientX - bb.left - xa._offset), ya.p2l(e.clientY - bb.top - ya._offset)]; up(); });
+    const chB = SC.chart('ch-qk-b', P => { const c = comp(); return { data: [{ type: 'bar', x: s.v.map((v, j) => `k${j + 1}（${v}）`), y: c.a, marker: { color: P.c[0] }, hovertemplate: '%{x}: %{y:.3f}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '键（值）' } }, yaxis: { title: { text: '注意力权重 a_j' }, range: [0, 1] } } }; });
+  })();
+
+  /* ====================== 图 2：√d 缩放 ====================== */
+  (function () {
+    const s = { ld: 2, scale: false }, NQ = 1000, NK = 16;
+    const ro = SC.readout('ro-scale');
+    let seeder;
+    const gen = R => { s.R = R; s.seed = Math.floor(R.random() * 1e9); comp(); };
+    const comp = () => { const d = Math.round(2 ** s.ld), R = SC.rng(s.seed + d), mx = [], en = [], jn = []; for (let q = 0; q < NQ; q++) { const qq = M.range(0, d).map(() => R.normal()), sc = M.range(0, NK).map(() => { let t = 0; for (let l = 0; l < d; l++) t += qq[l] * R.normal(); return s.scale ? t / Math.sqrt(d) : t; }), a = softmax(sc); mx.push(Math.max(...a)); en.push(ent(a)); let fr = 0; for (let i = 0; i < NK; i++) for (let j = 0; j < NK; j++) fr += (a[i] * ((i === j ? 1 : 0) - a[j])) ** 2; jn.push(Math.sqrt(fr)); } s.d = d; s.mx = mx; s.en = M.mean(en); s.jn = M.mean(jn); };
+    SC.slider('ctl-scale', { label: '$d_k$', min: 2, max: 10, step: 1, value: s.ld, fmt: v => String(2 ** v), onInput: v => { s.ld = v; comp(); ch.update(); } });
+    SC.checkbox('ctl-scale', { label: '除以 $\\sqrt{d_k}$', value: s.scale, onChange: v => { s.scale = v; comp(); ch.update(); } });
+    seeder = SC.seedControl('ctl-scale', { seed: 152, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-scale', P => { const h = M.histogram(s.mx, 0, 1, 40); ro.set(`$d_k=${s.d}$，${s.scale ? '已缩放' : '未缩放'} &nbsp;·&nbsp; 最大权重的平均 $${F(M.mean(s.mx), 3)}$ &nbsp;·&nbsp; 平均熵 $${F(s.en, 3)}$（上限 $\\ln16=2.773$） &nbsp;·&nbsp; softmax 雅可比的平均 Frobenius 范数 $${F(s.jn, 4)}$`);
+      return { data: [{ type: 'bar', x: h.centers, y: h.density.map(v => v * h.width), marker: { color: SC.alpha(s.scale ? P.c[0] : P.c[1], 0.8) }, hovertemplate: '最大权重≈%{x:.2f}: %{y:.3f}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '每个查询的最大注意力权重' }, range: [0, 1] }, yaxis: { title: { text: '比例' } } } }; });
+  })();
+
+  /* ====================== 图 3：位置编码 ====================== */
+  (function () {
+    const T = 64, s = { d: 32, lb: 4 };
+    const ro = SC.readout('ro-pe');
+    let seeder;
+    const gen = R => { s.k = 3 + Math.floor(R.random() * 10); s.p1 = Math.floor(R.random() * (T - s.k)); s.p2 = Math.floor(R.random() * (T - s.k)); };
+    SC.segmented('ctl-pe', { label: '维数 $d$', options: [16, 32, 64, 128].map(v => ({ value: String(v), label: String(v) })), value: '32', onChange: v => { s.d = +v; up(); } });
+    SC.slider('ctl-pe', { label: '基数', min: 1, max: 4, step: 0.5, value: s.lb, fmt: v => String(Math.round(10 ** v)), onInput: v => { s.lb = v; up(); } });
+    seeder = SC.seedControl('ctl-pe', { seed: 153, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chA.update(); chB.update(); }
+    const chA = SC.chart('ch-pe-a', P => { const PE = sinPE(T, s.d, 10 ** s.lb); return { data: [{ type: 'heatmap', z: PE, zmin: -1, zmax: 1, colorscale: [[0, P.c[1]], [0.5, P.surface], [1, P.c[0]]], showscale: false, hovertemplate: '位置 %{y}，维度 %{x}: %{z:.2f}<extra></extra>' }], layout: { xaxis: { title: { text: '维度' } }, yaxis: { title: { text: '位置 p' }, autorange: 'reversed' } } }; });
+    const chB = SC.chart('ch-pe-b', P => { const base = 10 ** s.lb, PE = sinPE(T, s.d, base), G = PE.map(a => PE.map(b => a.reduce((t, v, i) => t + v * b[i], 0))); let err = 0; const k = s.k; for (let p = 0; p + k < T; p++) for (let i = 0; i < s.d / 2; i++) { const w = 1 / base ** (2 * i / s.d), c = Math.cos(w * k), sn = Math.sin(w * k), a = PE[p][2 * i], b = PE[p][2 * i + 1]; err = Math.max(err, Math.abs(c * a + sn * b - PE[p + k][2 * i]), Math.abs(-sn * a + c * b - PE[p + k][2 * i + 1])); }
+      ro.set(`$k=${k}$：$\\mathrm{PE}(${s.p1})\\cdot\\mathrm{PE}(${s.p1 + k})=${F(G[s.p1][s.p1 + k], 4)}$，$\\mathrm{PE}(${s.p2})\\cdot\\mathrm{PE}(${s.p2 + k})=${F(G[s.p2][s.p2 + k], 4)}$（理论值 $\\sum_i\\cos\\omega_ik=${F(M.range(0, s.d / 2).reduce((t, i) => t + Math.cos(k / base ** (2 * i / s.d)), 0), 4)}$） &nbsp;·&nbsp; $\\max|M_k\\mathrm{PE}(p)-\\mathrm{PE}(p+k)|=${ex(err)}$`);
+      const box = (p, c) => ({ type: 'rect', x0: p + k - 0.5, x1: p + k + 0.5, y0: p - 0.5, y1: p + 0.5, line: { color: c, width: 2.5 } });
+      return { data: [{ type: 'heatmap', z: G, colorscale: [[0, P.c[1]], [0.5, P.surface], [1, P.c[0]]], zmid: 0, showscale: false, hovertemplate: 'PE(%{y})·PE(%{x}) = %{z:.2f}<extra></extra>' }], layout: { shapes: [box(s.p1, P.ink), box(s.p2, P.ink)], xaxis: { title: { text: '位置 q' }, constrain: 'domain' }, yaxis: { title: { text: '位置 p' }, autorange: 'reversed', scaleanchor: 'x' } } }; });
+  })();
+
+  /* ---------- 计数 Transformer 的前向计算 ---------- */
+  const ALPHA = WTS.alphabet, BOS = ALPHA.length, DK = WTS.Wq[0].length;
+  function counter(text) { const tok = [BOS, ...[...text].map(ch => ALPHA.indexOf(ch))], X = tok.map(t => WTS.E[t]), mm = (A, W) => A.map(r => W[0].map((_, j) => r.reduce((t, v, k) => t + v * W[k][j], 0)));
+    const Q = mm(X, WTS.Wq), K = mm(X, WTS.Wk), V = mm(X, WTS.Wv), A = Q.map(q => softmax(K.map(k => q.reduce((t, v, l) => t + v * k[l], 0) / Math.sqrt(DK)))), O = A.map(a => V[0].map((_, j) => a.reduce((t, w, l) => t + w * V[l][j], 0)));
+    const logits = X.slice(1).map((x, i) => { const f = [...x, ...O[i + 1]], h = WTS.b1.map((b, j) => Math.max(0, f.reduce((t, v, k) => t + v * WTS.W1[k][j], b))); return WTS.b2.map((b, c) => h.reduce((t, v, k) => t + v * WTS.W2[k][c], b)); });
+    return { tok, A, logits }; }
+
+  /* ====================== 图 4：注意力热力图（输入句子） ====================== */
+  (function () {
+    const PRESET = ['hello world', 'aaaa bbb cc d', 'the cat sat on the mat', 'banana bandana', 'mississippi river', 'statistics is fun', 'attention is all you need'];
+    const s = { text: 'hello world' };
+    const ro = SC.readout('ro-attn');
+    let seeder, box;
+    const clean = t => [...t.toLowerCase()].filter(ch => ALPHA.includes(ch)).join('').slice(0, 24);
+    box = textInput('ctl-attn', { label: '句子', value: s.text, width: '18em', onInput: v => { s.text = clean(v); up(); } });
+    seeder = SC.seedControl('ctl-attn', { seed: 154, fixed: false, onResample: R => { const pick = R.random() < 0.6 ? PRESET[Math.floor(R.random() * PRESET.length)] : M.range(0, 8 + Math.floor(R.random() * 10)).map(() => 'abcde '[Math.floor(R.random() * 6)]).join(''); box.el.value = pick; s.text = clean(pick); up(); } });
+    function up() { chH.update(); chC.update(); }
+    const lab = ch => (ch === ' ' ? '␣' : ch);
+    const chH = SC.chart('ch-attn-h', P => { if (!s.text.length) { ro.set('请输入至少一个字母'); return { data: [], layout: { xaxis: { visible: false }, yaxis: { visible: false } } }; }
+      const r = counter(s.text), chars = [...s.text], cols = ['BOS', ...chars.map((c, i) => `${lab(c)}·${i + 1}`)], rows = chars.map((c, i) => `${lab(c)}·${i + 1}`), Z = r.A.slice(1);
+      const truth = chars.map(c => chars.filter(x => x === c).length), bosW = Z.map(a => a[0]), pairs = chars.map((c, i) => [truth[i], bosW[i]]);
+      const uniq = [...new Set(truth)].sort((a, b) => a - b).slice(0, 4).map(c => { const ws = pairs.filter(p => p[0] === c).map(p => p[1]); return `次数 ${c}：BOS 权重 $${F(M.mean(ws), 2)}$（$1/(c+1)=${F(1 / (c + 1), 2)}$）`; });
+      const pred = r.logits.map(l => l.indexOf(Math.max(...l)) + 1), acc = pred.filter((p, i) => p === Math.min(truth[i], 10)).length;
+      ro.set(`${chars.length} 个字符，预测正确 ${acc} 个 &nbsp;·&nbsp; ${uniq.join('；')}`);
+      return { data: [{ type: 'heatmap', z: Z, x: cols, y: rows, zmin: 0, zmax: Math.max(...Z.flat()), colorscale: heatCS(P), showscale: false, xgap: 1, ygap: 1, hovertemplate: '查询 %{y} → 键 %{x}<br>权重 %{z:.3f}<extra></extra>' }],
+        layout: { margin: { l: 60, r: 10, t: 20, b: 60 }, xaxis: { title: { text: '键（被关注的位置）' }, tickangle: 0, type: 'category' }, yaxis: { title: { text: '查询' }, autorange: 'reversed', type: 'category' } } }; });
+    const chC = SC.chart('ch-attn-c', P => { if (!s.text.length) return { data: [], layout: {} }; const r = counter(s.text), chars = [...s.text], truth = chars.map(c => chars.filter(x => x === c).length), pr = r.logits.map(softmax), pred = pr.map(p => p.indexOf(Math.max(...p)) + 1), xs = chars.map((c, i) => `${lab(c)}·${i + 1}`);
+      return { data: [{ type: 'bar', x: xs, y: pred, marker: { color: pred.map((p, i) => (p === Math.min(truth[i], 10) ? P.c[0] : P.c[1])) }, name: '预测', customdata: pr.map(p => Math.max(...p)), hovertemplate: '%{x}: 预测 %{y}（概率 %{customdata:.2f}）<extra></extra>' }, { x: xs, y: truth.map(t => Math.min(t, 10)), mode: 'markers', marker: { symbol: 'diamond', size: 10, color: P.ink }, name: '真实次数', hovertemplate: '%{x}: 真实 %{y}<extra></extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.08 }, xaxis: { title: { text: '字符（位置）' }, type: 'category' }, yaxis: { title: { text: '出现次数（≥10 记为 10）' }, dtick: 1, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 5：三个手工头 ====================== */
+  (function () {
+    const PRESET = ['the cat sat on the mat because the cat was tired', 'a rose is a rose is a rose', '我 爱 你 你 爱 我', '市场 下跌 因为 利率 上升 市场 恐慌', 'to be or not to be'];
+    const s = { text: PRESET[0], causal: true, beta: 8 }, D = 64;
+    const ro = SC.readout('ro-heads');
+    let seeder, box;
+    const words = () => { const t = s.text.trim(); if (!t) return []; return (t.includes(' ') ? t.split(/\s+/) : [...t]).slice(0, 18); };
+    box = textInput('ctl-heads', { label: '句子', value: s.text, width: '22em', onInput: v => { s.text = v; ch.update(); } });
+    SC.checkbox('ctl-heads', { label: '因果掩码', value: s.causal, onChange: v => { s.causal = v; ch.update(); } });
+    SC.slider('ctl-heads', { label: '锐度 $\\beta$', min: 0, max: 12, step: 0.5, value: s.beta, onInput: v => { s.beta = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-heads', { seed: 155, fixed: false, onResample: R => { const rest = PRESET.filter(t => t !== s.text), pick = rest[Math.floor(R.random() * rest.length)]; box.el.value = pick; s.text = pick; ch.update(); } });
+    const ch = SC.chart('ch-heads', P => { const w = words(), n = w.length; if (!n) { ro.set('请输入句子'); return { data: [], layout: {} }; }
+      const PE = sinPE(n + 1, D, 100), rot = v => { const o = v.slice(); for (let i = 0; i < D / 2; i++) { const om = 1 / 100 ** (2 * i / D), c = Math.cos(om), sn = Math.sin(om); o[2 * i] = c * v[2 * i] + sn * v[2 * i + 1]; o[2 * i + 1] = -sn * v[2 * i] + c * v[2 * i + 1]; } return o; };
+      const dot = (a, b) => a.reduce((t, v, l) => t + v * b[l], 0), gap = dot(PE[0], PE[0]) - dot(PE[0], PE[1]), prevS = (i, j) => (s.beta * dot(PE[i], rot(PE[j]))) / gap;   // 除以相邻位置的内积差：相邻一步的打分差为 β
+      const heads = [['前一个词', prevS], ['相同的词', (i, j) => s.beta * (w[i] === w[j] ? 1 : 0)], ['句首', (i, j) => s.beta * (j === 0 ? 1 : 0)]];
+      const lbl = w.map((t, i) => `${t}·${i + 1}`), data = [], lay = { margin: { l: 70, r: 10, t: 30, b: 70 }, annotations: [] };
+      const mats = heads.map(([nm, f], h) => { const A = M.range(0, n).map(i => { const sc = M.range(0, n).map(j => (s.causal && j > i ? -Infinity : f(i, j))); return softmax(sc); }); const ax = h ? String(h + 1) : ''; data.push({ type: 'heatmap', z: A, x: lbl, y: lbl, xaxis: 'x' + ax, yaxis: 'y' + ax, zmin: 0, zmax: 1, colorscale: heatCS(P), showscale: false, xgap: 1, ygap: 1, hovertemplate: `${nm}<br>%{y} → %{x}: %{z:.2f}<extra></extra>` }); lay['xaxis' + ax] = { domain: [h / 3 + 0.02, h / 3 + 0.31], type: 'category', tickangle: -60, tickfont: { size: 9 } }; lay['yaxis' + ax] = { domain: [0, 0.92], type: 'category', autorange: 'reversed', showticklabels: h === 0, tickfont: { size: 9 } }; lay.annotations.push({ text: nm, x: h / 3 + 0.165, y: 1.02, xref: 'paper', yref: 'paper', showarrow: false, font: { color: P.ink } }); return A; });
+      const prevOk = n > 1 ? M.range(1, n).filter(i => mats[0][i].indexOf(Math.max(...mats[0][i])) === i - 1).length / (n - 1) : 1, rep = [...new Set(w.filter((t, i) => w.indexOf(t) !== i))];
+      ro.set(`${n} 个词 &nbsp;·&nbsp; 「前一个词」头：${(100 * prevOk).toFixed(0)}% 的行最大权重落在前一个位置 &nbsp;·&nbsp; 重复出现的词：${rep.length ? rep.join('、') : '无'} &nbsp;·&nbsp; ${s.causal ? '已加因果掩码（上三角为 0）' : '无掩码（双向）'}`);
+      return { data, layout: lay }; });
+  })();
+
+  /* ====================== 图 6：解码 ====================== */
+  (function () {
+    const s = { T: 1, k: 0 };
+    const ro = SC.readout('ro-decode');
+    const txt = [...document.querySelector('main').innerText.replace(/\s+/g, '')].filter(c => /[一-鿿，。、：；（）「」]/.test(c)), vocab = [...new Set(txt)], idx = Object.fromEntries(vocab.map((c, i) => [c, i])), V = vocab.length, cnt = new Map();
+    for (let i = 1; i < txt.length; i++) { const a = idx[txt[i - 1]], b = idx[txt[i]]; if (!cnt.has(a)) cnt.set(a, new Map()); const m = cnt.get(a); m.set(b, (m.get(b) || 0) + 1); }
+    const dist = a => { const m = cnt.get(a) || new Map(), tot = [...m.values()].reduce((x, y) => x + y, 0) + 0.01 * V; let p = M.range(0, V).map(b => ((m.get(b) || 0) + 0.01) / tot); let lg = p.map(v => Math.log(v) / s.T), q = softmax(lg); if (s.k > 0) { const keep = new Set(M.range(0, V).sort((x, y) => q[y] - q[x]).slice(0, s.k)); q = q.map((v, j) => (keep.has(j) ? v : 0)); const z = q.reduce((x, y) => x + y, 0); q = q.map(v => v / z); } return q; };
+    let seeder;
+    const sample = R => { let c = idx['注'] ?? 0; const out = [vocab[c]]; for (let t = 0; t < 60; t++) { const q = dist(c); let u = R.random(), j = 0; while (j < V - 1 && u > q[j]) { u -= q[j]; j++; } c = j; out.push(vocab[c]); } return out.join(''); };
+    SC.slider('ctl-decode', { label: '温度 $T$', min: -1, max: 0.5, step: 0.05, value: 0, fmt: v => (10 ** v).toFixed(2), onInput: v => { s.T = 10 ** v; s.gen = sample(SC.rng(s.seed)); ch.update(); } });
+    SC.segmented('ctl-decode', { label: 'top-k', options: [{ value: '0', label: '全部' }, { value: '10', label: '10' }, { value: '3', label: '3' }, { value: '1', label: '1（贪心）' }], value: '0', onChange: v => { s.k = +v; s.gen = sample(SC.rng(s.seed)); ch.update(); } });
+    seeder = SC.seedControl('ctl-decode', { seed: 156, fixed: false, onResample: R => { s.seed = Math.floor(R.random() * 1e9); s.gen = sample(SC.rng(s.seed)); ch.update(); } });
+    s.seed = Math.floor(seeder.rng().random() * 1e9); s.gen = sample(SC.rng(s.seed));
+    const ch = SC.chart('ch-decode', P => { const ctx = s.gen[s.gen.length - 1], q = dist(idx[ctx]), top = M.range(0, V).sort((a, b) => q[b] - q[a]).slice(0, 15);
+      let nll = 0; for (let i = 1; i < txt.length; i++) { const m = cnt.get(idx[txt[i - 1]]), tot = [...m.values()].reduce((x, y) => x + y, 0) + 0.01 * V; nll -= Math.log(((m.get(idx[txt[i]]) || 0) + 0.01) / tot); }
+      ro.set(`语料 ${txt.length} 个字符、${V} 种 &nbsp;·&nbsp; 二元模型在语料上的困惑度 $${F(Math.exp(nll / (txt.length - 1)), 1)}$ &nbsp;·&nbsp; 当前上下文「${ctx}」，调整后分布的熵 $${F(ent(q), 2)}$ nats &nbsp;·&nbsp; 生成：<b>${s.gen}</b>`);
+      return { data: [{ type: 'bar', x: top.map(j => vocab[j]), y: top.map(j => q[j]), marker: { color: P.c[0] }, hovertemplate: '「%{x}」: %{y:.3f}<extra></extra>' }], layout: { showlegend: false, title: { text: `上一个字符「${ctx}」之后的分布（前 15）`, font: { size: 13 } }, xaxis: { title: { text: '候选的下一个字符' }, type: 'category' }, yaxis: { title: { text: '概率' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 7：缩放律 ====================== */
+  (function () {
+    const E = 1.69, A = 406.4, B = 410.7, al = 0.34, be = 0.28, Lf = (N, D) => E + A / N ** al + B / D ** be, s = { lc: 22 };
+    const ro = SC.readout('ro-scaling');
+    const optN = C => { let best = 0, bl = 1e9; for (let ln = 6; ln <= 14; ln += 0.002) { const N = 10 ** ln, l = Lf(N, C / (6 * N)); if (l < bl) { bl = l; best = N; } } return { N: best, L: bl }; };
+    let seeder;
+    const gen = R => { s.noise = M.range(0, 8).map(() => 0.015 * R.normal()); };
+    SC.slider('ctl-scaling', { label: '算力 $C$（FLOPs）', min: 19, max: 25, step: 0.25, value: s.lc, fmt: v => `1e${v.toFixed(2)}`, onInput: v => { s.lc = v; up(); } });
+    seeder = SC.seedControl('ctl-scaling', { seed: 157, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chI.update(); chO.update(); }
+    const chI = SC.chart('ch-sc-iso', P => { const C = 10 ** s.lc, o = optN(C), lnO = Math.log10(o.N), lns = M.linspace(lnO - 2, lnO + 2, 200), pts = M.range(0, 8).map(i => lnO - 1.4 + 0.4 * i), ys = pts.map((ln, i) => Lf(10 ** ln, C / (6 * 10 ** ln)) + s.noise[i]);
+      const xm = M.mean(pts), X = pts.map(v => [1, v - xm, (v - xm) ** 2]), XtX = [0, 1, 2].map(a => [0, 1, 2].map(b => X.reduce((t, r) => t + r[a] * r[b], 0))), Xty = [0, 1, 2].map(a => X.reduce((t, r, i) => t + r[a] * ys[i], 0)), sol = (() => { const Mx = XtX.map((r, i) => [...r, Xty[i]]); for (let c = 0; c < 3; c++) { let pv = c; for (let r = c + 1; r < 3; r++) if (Math.abs(Mx[r][c]) > Math.abs(Mx[pv][c])) pv = r; [Mx[c], Mx[pv]] = [Mx[pv], Mx[c]]; for (let r = 0; r < 3; r++) if (r !== c) { const f = Mx[r][c] / Mx[c][c]; for (let k = c; k < 4; k++) Mx[r][k] -= f * Mx[c][k]; } } return Mx.map((r, i) => r[3] / r[i]); })();
+      s.fitN = sol[2] > 0 ? 10 ** (xm - sol[1] / (2 * sol[2])) : NaN;
+      ro.set(`$C=10^{${s.lc.toFixed(2)}}$：理论最优 $N^*=${ex(o.N)}$，$D^*=${ex(C / 6 / o.N)}$ token（每参数 $${F(C / 6 / o.N ** 2, 0)}$ 个），损失 $${F(o.L, 3)}$ &nbsp;·&nbsp; 由 8 个带噪声实验拟合的 $\\hat N^*=${ex(s.fitN)}$（相对误差 ${(100 * Math.abs(s.fitN / o.N - 1)).toFixed(0)}%）`);
+      return { data: [{ x: lns.map(v => 10 ** v), y: lns.map(ln => Lf(10 ** ln, C / (6 * 10 ** ln))), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'L(N, C/6N)', hoverinfo: 'skip' }, { x: pts.map(v => 10 ** v), y: ys, mode: 'markers', marker: { size: 9, color: P.c[1], line: { color: P.surface, width: 1.5 } }, name: '带噪声的实验', hovertemplate: 'N=%{x:.2e}<br>L=%{y:.3f}<extra></extra>' }, { x: lns.map(v => 10 ** v), y: lns.map(ln => sol[0] + sol[1] * (ln - xm) + sol[2] * (ln - xm) ** 2), mode: 'lines', line: { color: P.c[1], dash: 'dash', width: 1.5 }, name: '二次拟合', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: o.N, x1: o.N, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }, ...(isFinite(s.fitN) ? [{ type: 'line', x0: s.fitN, x1: s.fitN, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dot' } }] : [])], xaxis: { title: { text: '参数量 N' }, type: 'log', exponentformat: 'power' }, yaxis: { title: { text: '损失 L' } } } }; });
+    const chO = SC.chart('ch-sc-opt', P => { const lcs = M.linspace(19, 26, 29), on = lcs.map(l => optN(10 ** l).N), models = [{ n: 'GPT-3', N: 175e9, D: 300e9 }, { n: 'Gopher', N: 280e9, D: 300e9 }, { n: 'Chinchilla', N: 70e9, D: 1.4e12 }, { n: 'LLaMA-2 70B', N: 70e9, D: 2e12 }];
+      return { data: [{ x: lcs.map(l => 10 ** l), y: on, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '最优 N*', hoverinfo: 'skip' }, { x: lcs.map(l => 10 ** l), y: lcs.map((l, i) => 10 ** l / 6 / on[i]), mode: 'lines', line: { color: P.c[2], width: 2.5, dash: 'dash' }, name: '最优 D*（token）', hoverinfo: 'skip' }, { x: models.map(m => 6 * m.N * m.D), y: models.map(m => m.N), mode: 'markers+text', text: models.map(m => m.n), textposition: ['middle left', 'top center', 'bottom left', 'bottom right'], textfont: { color: P.ink, size: 11 }, marker: { symbol: 'diamond', size: 10, color: P.c[1] }, name: '公开模型（N）', hovertemplate: '%{text}<br>C=%{x:.1e}<br>N=%{y:.1e}<extra></extra>' }, { x: [10 ** s.lc], y: [optN(10 ** s.lc).N], mode: 'markers', marker: { size: 12, color: P.c[0], line: { color: P.ink, width: 1.5 } }, name: '当前 C', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '算力 C（FLOPs）' }, type: 'log', exponentformat: 'power' }, yaxis: { title: { text: 'N* 或 D*' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b14', label: 'B14 序列模型', x: 9, y: 15, chapter: 'B14', tip: '注意力起源于编码器–解码器；绕开 RNN 的长路径' },
+    { id: 'b10', label: 'B10 高斯过程', x: 9, y: 50, chapter: 'B10', tip: 'softmax 注意力 = 以 exp(qᵀk) 为核的核平滑' },
+    { id: 'b12', label: 'B12 神经网络', x: 9, y: 85, chapter: 'B12', tip: '残差、LayerNorm、反向传播' },
+    { id: 'self', label: 'B15 Transformer', x: 40, y: 50, self: true, tip: '注意力、多头、位置编码、LLM' },
+    { id: 'b16', label: 'B16 生成模型', x: 72, y: 15, chapter: 'B16', tip: '扩散模型与自回归生成都用 Transformer' },
+    { id: 'b17', label: 'B17 可解释性', x: 72, y: 50, chapter: 'B17', tip: '注意力权重 ≠ 特征重要性' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 72, y: 85, chapter: 'B18', tip: 'LLM 文本因子的前视偏差' },
+  ], [
+    { from: 'b14', to: 'self' }, { from: 'b10', to: 'self' }, { from: 'b12', to: 'self' },
+    { from: 'self', to: 'b16' }, { from: 'self', to: 'b17' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b15', () => {
+    const rows = [], R = SC.rng(1501), n = 5, d = 4, Q = M.range(0, n).map(() => M.range(0, d).map(() => R.normal())), K = M.range(0, n).map(() => M.range(0, d).map(() => R.normal())), V = M.range(0, n).map(() => [R.normal(), R.normal()]);
+    const attn = (Q, K, V, causal) => Q.map((q, i) => { const a = softmax(K.map((k, j) => (causal && j > i ? -Infinity : q.reduce((t, v, l) => t + v * k[l], 0) / Math.sqrt(d)))); return { a, o: V[0].map((_, c) => a.reduce((t, w, j) => t + w * V[j][c], 0)) }; });
+    const A = attn(Q, K, V, false); let err = 0; A.forEach((r, i) => { const w = K.map(k => Math.exp(Q[i].reduce((t, v, l) => t + v * k[l], 0) / 2)), z = w.reduce((a, b) => a + b, 0); r.o.forEach((v, c) => (err = Math.max(err, Math.abs(v - w.reduce((t, ww, j) => t + ww * V[j][c], 0) / z)))); });
+    rows.push({ name: 'Python [1]：softmax(QKᵀ/√d)V = 逐元素公式（最大差）', analytic: 0, numeric: err, tol: 1e-12 });
+    const Ac = attn(Q, K, V, true); rows.push({ name: '因果掩码：上三角权重之和', analytic: 0, numeric: Ac.reduce((t, r, i) => t + r.a.slice(i + 1).reduce((a, b) => a + b, 0), 0), tol: 0 });
+    { const P = [3, 0, 4, 1, 2], Ap = attn(P.map(i => Q[i]), P.map(i => K[i]), P.map(i => V[i]), false); let e2 = 0; P.forEach((pi, i) => Ap[i].o.forEach((v, c) => (e2 = Math.max(e2, Math.abs(v - A[pi].o[c]))))); rows.push({ name: '置换等变：$f(PX)=Pf(X)$（最大差）', analytic: 0, numeric: e2, tol: 1e-12 }); }
+    { const Rr = SC.rng(1502), dd = 64, sc = M.range(0, 20000).map(() => { let t = 0; for (let l = 0; l < dd; l++) t += Rr.normal() * Rr.normal(); return t; }); rows.push({ name: 'Python [2]：$\\Var(\\bm q\\T\\bm k)=d_k$（$d_k=64$，2 万个样本）', analytic: 64, numeric: M.variance(sc), tol: 2.5 }); }
+    { const PE = sinPE(100, 32, 10000), dot = (a, b) => a.reduce((t, v, i) => t + v * b[i], 0); rows.push({ name: 'Python [3]：$\\mathrm{PE}(10)\\cdot\\mathrm{PE}(17)=\\mathrm{PE}(50)\\cdot\\mathrm{PE}(57)=11.4269$', analytic: 11.4269, numeric: dot(PE[10], PE[17]), tol: 1e-4 }); rows.push({ name: '习题 8：$\\mathrm{PE}(p)\\cdot\\mathrm{PE}(p+k)=\\sum_i\\cos\\omega_ik$（$p=50,k=7$）', analytic: M.range(0, 16).reduce((t, i) => t + Math.cos(7 / 10000 ** (2 * i / 32)), 0), numeric: dot(PE[50], PE[57]), tol: 1e-10 }); }
+    { const r = counter(WTS.check.text); let e3 = 0; r.logits.forEach((l, i) => l.forEach((v, c) => (e3 = Math.max(e3, Math.abs(v - WTS.check.logit[i][c]))))); rows.push({ name: `Python [5]：网页中的计数 Transformer 与 Python 的 logits 一致（「${WTS.check.text}」，最大差）`, analytic: 0, numeric: e3, tol: 2e-3 });
+      const pred = r.logits.map(l => l.indexOf(Math.max(...l)) + 1).join(''); rows.push({ name: '「hello world」的预测次数 = 11332112131（1 = 一致）', analytic: 1, numeric: pred === '11332112131' ? 1 : 0, tol: 0, note: pred }); }
+    { const E = 1.69, Aa = 406.4, B = 410.7, Lf = (N, D) => E + Aa / N ** 0.34 + B / D ** 0.28; let best = 0, bl = 1e9; for (let ln = 7; ln <= 13; ln += 0.0005) { const N = 10 ** ln, l = Lf(N, 1e23 / (6 * N)); if (l < bl) { bl = l; best = N; } } rows.push({ name: 'Python [7]：$C=10^{23}$ 时 Chinchilla 拟合的最优 $N^*\\approx1.46\\times10^{10}$', analytic: 1.46e10, numeric: best, tol: 0.02e10 }); }
+    { const sm = (l, T) => softmax(l.map(v => v / T)); rows.push({ name: '习题 5：logits (2,1,0)，$T=1$ 时最大概率', analytic: 0.665, numeric: sm([2, 1, 0], 1)[0], tol: 1e-3 }); rows.push({ name: '习题 5：$T=0.5$ 时最大概率', analytic: 0.867, numeric: sm([2, 1, 0], 0.5)[0], tol: 1e-3 }); rows.push({ name: 'Python [8]：$T=1$ 时 7 个 logits 的熵', analytic: 1.187, numeric: ent(sm([3, 2.5, 1, 0.5, 0, -1, -2], 1)), tol: 1e-3 }); }
+    { const a = softmax([1.414213562, 0, -1.414213562]); rows.push({ name: '习题 1：输出 $\\sum a_jv_j$', analytic: 12.77, numeric: 10 * a[0] + 20 * a[1] + 30 * a[2], tol: 0.01 }); }
+    rows.push({ name: 'Python [6]：GPT-2 small 的 $12Ld^2$（百万）', analytic: 84.9, numeric: 12 * 12 * 768 ** 2 / 1e6, tol: 0.05 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

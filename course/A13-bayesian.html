@@ -1,0 +1,1121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A13 贝叶斯统计 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A13">
+<main><h1>A13 贝叶斯统计</h1>
+<p class="subtitle">频率学派把参数看作固定的未知常数，把数据看作随机的。贝叶斯学派用一个概率分布来描述「我们对参数有多不确定」，每来一批数据，就用贝叶斯定理更新这个分布。这一章讲四件事：看数据之前的判断怎样和数据结合（共轭先验）；怎样预测未来（后验预测）；没有现成公式时，怎样让计算机从更新后的分布里抽样（马尔可夫链蒙特卡洛，MCMC）；同时估计很多个相似的参数时，怎样让它们互相借用信息（层次模型与收缩）。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong></p>
+<ul>
+  <li>一个新策略 50 笔交易赢了 34 笔。它的真实胜率超过 50% 的可能性有多大？</li>
+  <li>一只基金 3 年的年化 α 是 6%。α 是扣掉市场影响之后的超额收益，而经验告诉我们，绝大多数基金没有 α。那么这 6% 该信多少？</li>
+  <li>同时估计 100 只基金的 α 时，怎样避免把运气最好的那只当成天才？</li>
+  <li>更新后的分布写不出公式时，怎样算它的均值和区间？</li>
+</ul>
+<p>两个学派用的是同一套概率规则，区别在于拿概率来描述什么。下表逐项对比：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th></th><th>频率学派（A07–A08）</th><th>贝叶斯学派</th></tr></thead>
+<tbody>
+<tr><td>参数 $\theta$</td><td>固定的未知常数</td><td>随机变量，用分布描述我们对它有多不确定</td></tr>
+<tr><td>推断的基础</td><td>设想重复抽样很多次，看估计量怎样波动</td><td>只看手上这批数据，算后验 $p(\theta\mid y)$，也就是看过数据 $y$ 之后 $\theta$ 的分布</td></tr>
+<tr><td>区间</td><td>置信区间：95% 说的是<em>程序</em>，重复很多次，约 95% 的区间套住真值</td><td>可信区间：$\theta$ 落在这个区间内的<em>概率</em>为 95%</td></tr>
+<tr><td>外部信息</td><td>通常不直接使用</td><td>写成先验，明确地放进计算</td></tr>
+<tr><td>计算</td><td>优化：找让似然最大的参数</td><td>积分：按后验求平均，常常要靠 MCMC</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">贝叶斯定理（<a href="A01-probability.html">A01</a>）</div>
+  <p>它把条件概率的方向反过来。已知「假设成立时，数据出现的概率」，求「看到数据后，假设成立的概率」：</p>
+  $$\P(H\mid D)=\frac{\P(D\mid H)\,\P(H)}{\P(D)}$$
+  <p>例子：A01 的崩盘预警。崩盘日占 2%，崩盘日里预警响的概率是 90%，平常日子误响的概率是 10%。预警响了，真的崩盘的概率是 $\frac{0.9\times0.02}{0.9\times0.02+0.1\times0.98}\approx15.5\%$。分母是把「响了」的两种来源加起来。本章做的是同一件事，只是把「崩盘 / 不崩盘」换成一个可以连续取值的参数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">似然、最大似然、最大后验（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>似然是把数据固定，看每个参数取值下，这批数据出现的可能性有多大。让似然最大的参数叫最大似然估计（maximum likelihood estimation, MLE）。先给似然乘上先验，再取最大，叫最大后验估计（maximum a posteriori, MAP）。</p>
+  <p>例子：50 笔赢 34 笔，胜率 $p$ 的似然正比于 $p^{34}(1-p)^{16}$，最高点在 $34/50=0.68$，这就是 MLE。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Beta 与 Gamma 分布（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>Beta$(a,b)$ 的取值在 0 到 1 之间，适合描述「一个概率大概是多少」。密度正比于 $x^{a-1}(1-x)^{b-1}$，均值是 $\frac{a}{a+b}$。$a+b$ 越大，分布越窄。Beta$(1,1)$ 是平的，就是均匀分布。</p>
+  <p>Gamma 的取值是正数，适合描述「平均每年发生几次」。A03 用形状 $k$ 和<strong>尺度</strong>来写它。本章改用形状 $\alpha$ 和<strong>速率</strong> $\beta$，速率就是尺度的倒数。这时密度正比于 $x^{\alpha-1}e^{-\beta x}$，均值是 $\alpha/\beta$，方差是 $\alpha/\beta^2$。例如 Gamma$(2,1)$ 的均值和方差都是 2。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">全期望与全方差公式（<a href="A01-probability.html">A01</a>）</div>
+  <p>$Y$ 的波动可以拆成两份。一份是知道 $Z$ 之后，$Y$ 还剩下的波动。另一份是 $Z$ 自己在变，带着 $Y$ 的平均水平一起变：</p>
+  $$\E[Y]=\E\big[\E[Y\mid Z]\big],\qquad \Var(Y)=\E\big[\Var(Y\mid Z)\big]+\Var\big(\E[Y\mid Z]\big)$$
+  <p>例子：平静的年份平均跳空 2 次，动荡的年份平均 4 次，各占一半，每年的次数都服从泊松分布。泊松的方差等于均值，所以第一份是 $(2+4)/2=3$。2 和 4 这两个平均数自己的方差是 1，这是第二份。总方差是 4。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">自相关与 AR(1)（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>一串数据里，隔 $k$ 步的两个值之间的相关系数叫自相关，记作 $\rho_k$。最简单的相关序列是一阶自回归，AR(1)：$x_t=\phi x_{t-1}+\text{噪声}$，也就是保留上一个值的 $\phi$ 倍，再加新的噪声。它的自相关是 $\rho_k=\phi^k$，隔得越远越小。例如 $\phi=0.5$ 时，依次是 0.5、0.25、0.125。</p>
+  <p>数据正相关时，样本均值的波动比独立时大。A06 给出的放大倍数是 $1+2\sum_{k\ge1}\rho_k$，指的是方差的倍数。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>先验</td><td>prior</td><td>看数据之前，对参数的判断，写成一个分布</td></tr>
+<tr><td>后验</td><td>posterior</td><td>看完数据之后，对参数的判断，也是一个分布</td></tr>
+<tr><td>边际似然</td><td>marginal likelihood, evidence</td><td>把参数按先验平均掉之后，这批数据出现的可能性，也叫证据</td></tr>
+<tr><td>可信区间</td><td>credible interval</td><td>后验分布里装着 95% 概率的一段范围</td></tr>
+<tr><td>HPD 区间</td><td>highest posterior density</td><td>最高后验密度区间：所有装着 95% 概率的范围里最短的那个</td></tr>
+<tr><td>共轭</td><td>conjugate</td><td>先验和后验属于同一种分布，更新时只要改几个参数</td></tr>
+<tr><td>精度</td><td>precision</td><td>方差的倒数。越大，说明知道得越准</td></tr>
+<tr><td>后验预测</td><td>posterior predictive</td><td>对未来数据的预测，把「参数还不确定」也算进去</td></tr>
+<tr><td>马尔可夫链</td><td>Markov chain</td><td>一步步变化的状态，下一步去哪里只取决于现在在哪里</td></tr>
+<tr><td>平稳分布</td><td>stationary distribution</td><td>如果现在的位置服从这个分布，走一步之后还服从它。满足一些条件时，链走得足够久，停在各处的时间比例就是它</td></tr>
+<tr><td>MCMC</td><td>Markov chain Monte Carlo</td><td>马尔可夫链蒙特卡洛：让一个点按规则随机走动，在每个位置停留的时间正比于后验概率，再用走过的点代替后验</td></tr>
+<tr><td>Metropolis–Hastings</td><td>MH</td><td>最基本的 MCMC：先随机提议一个新位置，再按概率决定去不去</td></tr>
+<tr><td>Gibbs 采样</td><td>Gibbs sampling</td><td>每次只更新一个（或一组）参数，其余的先固定不动</td></tr>
+<tr><td>迹图</td><td>trace plot</td><td>横轴是第几步，纵轴是参数取值的折线图，用来看链走得好不好</td></tr>
+<tr><td>烧入期</td><td>burn-in</td><td>链刚开始、还没走到高概率区的那一段，要丢掉</td></tr>
+<tr><td>$\hat R$</td><td>R-hat</td><td>比较几条链之间的差别和每条链自己的波动。接近 1，说明各条链走到了同一片地方</td></tr>
+<tr><td>有效样本量</td><td>effective sample size, ESS</td><td>$N$ 个互相关联的样本，抵得上多少个独立的样本</td></tr>
+<tr><td>MCSE</td><td>Monte Carlo standard error</td><td>蒙特卡洛标准误：因为抽样次数有限，算出的平均值会有多大误差</td></tr>
+<tr><td>层次模型</td><td>hierarchical model</td><td>假设一批参数来自同一个总体，总体的均值和离散程度也从数据里学</td></tr>
+<tr><td>部分汇总</td><td>partial pooling</td><td>每个参数的估计 = 自己的数据和总平均的加权平均</td></tr>
+<tr><td>收缩</td><td>shrinkage</td><td>把不太可靠的估计往一个共同的中心拉一拉。多一点偏差，换来小得多的方差</td></tr>
+<tr><td>经验贝叶斯</td><td>empirical Bayes, EB</td><td>先用数据估出先验的参数，再当作已知的代进去</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01 贝叶斯定理、条件概率；A03 Beta、Gamma、正态分布</li>
+      <li>A07 似然函数、MAP 估计；A06 大数定律</li>
+      <li>A12 逻辑回归（本章用它作 MCMC 的例子）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>推导常见共轭模型的后验与后验预测</li>
+      <li>解释先验强度和样本量怎样决定「收缩」多少</li>
+      <li>实现 Metropolis–Hastings 与 Gibbs 采样，并诊断收敛</li>
+      <li>用层次模型同时估计许多相关参数</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：先验 × 似然 = 后验</h2>
+<p>一个新策略只做了 10 笔交易，赢了 6 笔。它的胜率是 60% 吗？你不会马上相信。见过很多策略之后，你知道胜率大多在 50% 附近，10 笔又太少。你心里会给一个折中的数，比如 52%。</p>
+<p>贝叶斯方法把这个折中过程写成计算。<strong>先验</strong>是看数据之前的判断，<strong>后验</strong>是看完数据之后的判断。先验可以想成一堆虚拟的历史交易。例如用 Beta$(10,10)$ 作先验，相当于你已经看过 10 赢 10 输。新数据来了，就把真实的赢输次数加进去：再看到 6 赢 4 输，后验就是 Beta$(16,14)$，平均胜率 $16/30\approx0.53$。</p>
+<p>所以后验的均值是先验和数据的加权平均，谁的「笔数」多，谁的权重就大。数据少时，后验离先验近。数据多时，先验被冲淡，后验集中在数据所说的地方。</p>
+<p>这也说明了两件事。数据少、参数多的时候，先验能挡住离谱的估计，这是贝叶斯方法最有用的场合。同样是在这种时候，先验选错了，结果也会跟着错，所以先验要认真选。</p>
+
+<div class="viz" id="viz-beta">
+  <p class="viz-title"><span class="viz-no">图 1</span>Beta–二项更新：策略胜率</p>
+  <p class="viz-desc">这张图让你看到先验和数据怎样「拔河」。横轴是胜率 $p$，纵轴是密度，越高的地方可能性越大。虚线为先验 Beta$(a,b)$，点线为似然，实线与阴影为后验。似然本来不是分布，这里把曲线下的面积调成了 1，方便比较形状。上方两根横条是两种 95% 区间：橙色是可信区间，灰色是 Wilson 置信区间，也就是 A08 里估计比例用的那种。数据来自一个真实胜率 $p=0.6$ 的模拟策略，只使用前 $n$ 笔交易。</p>
+  <div class="controls" id="ctl-beta"></div>
+  <div class="sc-chart" id="ch-beta"></div>
+  <div id="ro-beta"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先验用默认的 Beta(1,1)，也就是均匀分布。后验（实线）和似然（点线）有什么关系？读数里，可信区间与 Wilson 区间差多少？</li>
+      <li>把 $a$、$b$ 都拉到 30，表示「我强烈相信胜率是 50%」。需要多少笔交易，后验均值才会超过 0.57？</li>
+      <li>把 $n$ 从 0 拉到 300，看后验怎样变窄，先验的影响怎样变小。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均匀先验下，后验和似然完全重合，因为先验处处一样高，乘上去不改变形状。可信区间与 Wilson 区间也非常接近，默认设置下是 $[0.461,0.724]$ 与 $[0.462,0.724]$。样本越大，两者越一致，第 4 节的 Bernstein–von Mises 定理会说明原因。</li>
+      <li>Beta(30,30) 像一个「锚」，相当于先看过 60 笔交易，一半赢一半输。$n$ 小时，后验几乎不动。默认种子下，大约要 190 笔，后验均值才稳定在 0.57 以上。到 300 笔时，后验均值是 0.592，还是比样本胜率 0.61 低一点。在这个模型里，后验均值永远在先验均值与 MLE 之间。</li>
+      <li>后验宽度大约按 $1/\sqrt{a+b+n}$ 缩小：虚拟笔数加真实笔数变成 4 倍，后验宽度大约减半。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 贝叶斯定理用于参数</h3>
+<p>第 2 节只讲了胜率这一个例子，也没说为什么可以「加上虚拟笔数」。要处理别的参数，需要一条通用的规则。这条规则就是贝叶斯定理，只是把「崩盘 / 不崩盘」换成了参数 $\theta$ 的各种取值，把「预警响了」换成了数据 $y$。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">后验分布</div>
+  <p style="margin:0">$$p(\theta\mid y)=\frac{p(y\mid\theta)\,p(\theta)}{p(y)},\qquad p(y)=\int p(y\mid\theta)p(\theta)\,d\theta.$$ $p(\theta)$ 为<strong>先验</strong>（prior），$p(y\mid\theta)$ 为<strong>似然</strong>，$p(\theta\mid y)$ 为<strong>后验</strong>（posterior），$p(y)$ 为<strong>边际似然</strong>或证据（evidence），与 $\theta$ 无关，所以常写作 $p(\theta\mid y)\propto p(y\mid\theta)p(\theta)$。</p>
+</div>
+<p>分子是「先验乘似然」：一个参数值要得到高的后验，既要事先看着合理，又要能解释数据。分母把所有可能的 $\theta$ 的分子加起来，作用是让后验的总概率等于 1。符号 $\propto$ 读作「正比于」，意思是两边只差一个不含 $\theta$ 的常数。</p>
+
+<div class="box example">
+  <div class="box-title">只有三个候选胜率，手算一遍</div>
+  <p class="step"><b>设定：</b>假设胜率 $\theta$ 只可能是 0.4、0.5、0.6。先验概率是 0.25、0.5、0.25。数据是 10 笔赢 7 笔。</p>
+  <p class="step"><b>第 1 步：算似然。</b>对每个候选算 $\theta^7(1-\theta)^3$，单位取万分之一，依次是 3.54、9.77、17.92。组合数 $\binom{10}{7}$ 对三个候选都一样，最后会约掉，所以不用写。</p>
+  <p class="step"><b>第 2 步：乘先验。</b>得到 0.88、4.88、4.48。</p>
+  <p class="step"><b>第 3 步：除以总和。</b>总和是 10.25，后验概率是 8.6%、47.7%、43.7%。</p>
+  <p class="step"><b>含义：</b>单看数据，0.6 最合适，它的似然是 0.5 的 1.83 倍。但先验里 0.5 的概率是 0.6 的 2 倍，两者相乘，0.5 仍然略微领先。0.6 的概率从 25% 升到了 43.7%。</p>
+</div>
+
+<p>$\theta$ 连续取值时，做法完全一样，只是第 3 步的求和变成积分。</p>
+<p>后验是一整个分布，报告时常常要压缩成一两个数。常用的有四种：</p>
+<ul>
+  <li><strong>后验均值</strong> $\E[\theta\mid y]$。如果猜错的代价是误差的平方，它是最好的点估计。</li>
+  <li><strong>后验中位数</strong>。如果代价是误差的绝对值，它最好。</li>
+  <li><strong id="gl-1">后验众数</strong>，也就是后验密度最高的地方，A07 里叫 MAP。</li>
+  <li><strong id="gl-2">可信区间</strong>（credible interval），一段装着 95% 后验概率的范围。常用两种取法。等尾区间取后验的 2.5% 与 97.5% 分位数，两头各留 2.5%。最高后验密度区间（highest posterior density, HPD）取最短的那个。后验左右对称、只有一个峰时，两者相同；后验偏斜时，HPD 会往密度高的一侧靠。</li>
+</ul>
+
+<h3>3.2 共轭先验</h3>
+<p>用贝叶斯定理时，麻烦在分母：它是一个积分，多数时候没有公式。有一类先验能绕开这个积分。若先验与后验属于同一分布族，就称该先验与似然<strong id="gl-3">共轭</strong>（conjugate）。既然知道后验是哪一种分布，就只需要算出它的参数，而算参数只是简单的加法。</p>
+<p>先看胜率。第 2 节用 $p$ 表示胜率，这里改用 $\pi$，免得和表示密度的 $p(\cdot)$ 混在一起。$n$ 笔里赢了 $k$ 笔，先验是 Beta$(a,b)$。思路是：先把似然和先验相乘，丢掉所有不含 $\pi$ 的常数；再看剩下的部分是哪种分布的样子；最后写出它的均值，拆成两份。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(\pi\mid k) &\propto \underbrace{\pi^k(1-\pi)^{n-k}}_{\text{二项似然}}\cdot\underbrace{\pi^{a-1}(1-\pi)^{b-1}}_{\text{Beta}(a,b)\text{ 先验}} && \text{似然乘先验，丢掉与 }\pi\text{ 无关的常数} \\
+&= \pi^{a+k-1}(1-\pi)^{b+n-k-1} && \text{底数相同，指数相加} \\
+\Rightarrow\ \pi\mid k &\sim \text{Beta}(a+k,\ b+n-k) && \text{这正是 Beta 密度去掉常数后的样子} \\
+\E[\pi\mid k] &= \frac{a+k}{a+b+n}=\underbrace{\frac{a+b}{a+b+n}}_{1-w}\cdot\frac{a}{a+b}+\underbrace{\frac{n}{a+b+n}}_{w}\cdot\frac{k}{n} && \text{把分子的 }a\text{ 和 }k\text{ 分开写}
+\end{aligned}
+$$
+</div>
+<p>第三行的理由值得多说一句。一个密度去掉不含参数的常数后，剩下的部分叫「核」。总概率必须是 1，所以核定了，常数也就定了，整个分布跟着定了。认出了核，就不用再去算分母的积分。</p>
+<p>最后一行说明，后验均值是先验均值 $\frac{a}{a+b}$ 与 MLE $\frac kn$ 的加权平均，数据的权重是 $w=\frac{n}{a+b+n}$。$a+b$ 和真实笔数 $n$ 站在同样的位置上，所以 $a+b$ 是先验的「等效样本量」。</p>
+<p>代入数字。先验 Beta$(10,10)$，数据 34/50，后验是 Beta$(44,26)$。先验的 20 笔加上真实的 50 笔，一共 70 笔，所以数据权重是 $50/70\approx0.714$。后验均值是 $44/70\approx0.629$，比样本胜率 0.68 低，被拉向了 0.5。</p>
+
+<p>再看均值。基金的 α、资产的平均收益都属于这一类。设数据 $y_i$ 服从正态分布，均值 $\theta$ 未知，方差 $\sigma^2$ 已知，先验是 $\theta\sim\N(m_0,\tau^2)$。$m_0$ 是先验认为最可能的值，$\tau$ 是先验的标准差：$\tau$ 越小，先验越坚定。</p>
+<p>思路是：取对数，把乘法变成加法；展开平方，把 $\theta^2$ 和 $\theta$ 的系数各自收集到一起；最后配方，认出正态分布。配方是指把前两步得到的式子写成一个平方：</p>
+$$-\tfrac12A\theta^2+B\theta=-\tfrac12A\Big(\theta-\frac BA\Big)^2+\text{常数}$$
+<p>右边正是正态分布的对数密度，均值是 $B/A$，方差是 $1/A$。下面第二行里，$\theta^2$ 前面的括号就是 $A$，$\theta$ 后面的括号就是 $B$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\log p(\theta\mid\bm y) &= -\frac{(\theta-m_0)^2}{2\tau^2}-\sum_i\frac{(y_i-\theta)^2}{2\sigma^2}+C && \text{对数先验 + 对数似然} \\
+&= -\frac12\Big(\frac{1}{\tau^2}+\frac{n}{\sigma^2}\Big)\theta^2+\theta\Big(\frac{m_0}{\tau^2}+\frac{n\bar y}{\sigma^2}\Big)+C' && \text{展开平方，}\textstyle\sum y_i=n\bar y\text{；不含 }\theta\text{ 的项并进 }C' \\
+\theta\mid\bm y &\sim \N(m_n,\tau_n^2),\quad \frac{1}{\tau_n^2}=\frac{1}{\tau^2}+\frac{n}{\sigma^2} && \text{方差是 }1/A\text{，所以 }A\text{ 就是方差的倒数} \\
+m_n &= \tau_n^2\Big(\frac{m_0}{\tau^2}+\frac{n\bar y}{\sigma^2}\Big)=(1-w)m_0+w\bar y,\quad w=\frac{\tau^2}{\tau^2+\sigma^2/n} && \text{均值是 }B/A
+\end{aligned}
+$$
+</div>
+<p>方差的倒数叫<strong id="gl-8">精度</strong>（precision），表示知道得有多准。第三行说的是：后验精度 = 先验精度 $\frac{1}{\tau^2}$ + 数据精度 $\frac{n}{\sigma^2}$。两份信息直接相加，所以在这个模型里，后验总比先验更准。</p>
+<p>最后一行说的是：后验均值按精度加权，谁更准，就更靠近谁。$w$ 是数据精度占总精度的比例 $\frac{n/\sigma^2}{1/\tau^2+n/\sigma^2}$，分子分母同乘 $\tau^2\sigma^2/n$，就得到上面的写法。其中 $\sigma^2/n$ 是样本均值的方差，也就是标准误（standard error, SE）的平方。标准误越大，数据的权重越小。</p>
+
+<div class="box example">
+  <div class="box-title">6% 的 α 该信多少，手算一遍</div>
+  <p class="step"><b>设定：</b>一只基金 3 年的样本 α 是 6%。它每年的收益里，市场解释不了的那部分波动是 15%。先验是 $\alpha\sim\N(0,(2\%)^2)$，也就是「多数基金的真实 α 在 ±2% 以内」。下面都以百分点为单位。</p>
+  <p class="step"><b>第 1 步：数据有多准。</b>每年算一个观测，$n=3$，所以 $\text{SE}^2=15^2/3=75$，SE 约 8.66。数据精度是 $1/75\approx0.0133$。</p>
+  <p class="step"><b>第 2 步：先验有多准。</b>先验精度是 $1/2^2=0.25$，将近数据精度的 19 倍。</p>
+  <p class="step"><b>第 3 步：相加，求权重。</b>总精度是 $0.2633$。数据权重 $w=0.0133/0.2633\approx0.0506$。</p>
+  <p class="step"><b>第 4 步：求后验。</b>后验均值是 $0.0506\times6\approx0.30$，后验标准差是 $1/\sqrt{0.2633}\approx1.95$。</p>
+  <p class="step"><b>含义：</b>看到 6% 的业绩后，对这只基金真实 α 的最好估计只有 0.3%。3 年的数据太吵，几乎没有改变原来的判断。Python [3] 给出同样的结果。</p>
+</div>
+
+<p>这样的「先验 + 似然」组合还有不少。下表列出常用的几种。最后一列「后验预测」是对未来数据的预测分布，3.3 会讲。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>似然</th><th>共轭先验</th><th>后验</th><th>后验预测</th></tr></thead>
+<tbody>
+<tr><td>二项 $(n,\pi)$</td><td>Beta$(a,b)$</td><td>Beta$(a+k,b+n-k)$</td><td>Beta-二项</td></tr>
+<tr><td>泊松 $(\lambda)$，$n$ 期共 $S$ 次</td><td>Gamma$(\alpha,\beta)$（速率）</td><td>Gamma$(\alpha+S,\beta+n)$</td><td>负二项</td></tr>
+<tr><td>正态 $(\theta,\sigma^2$ 已知$)$</td><td>$\N(m_0,\tau^2)$</td><td>$\N(m_n,\tau_n^2)$</td><td>$\N(m_n,\tau_n^2+\sigma^2)$</td></tr>
+<tr><td>正态 $(\mu,\sigma^2$ 都未知$)$</td><td>正态–逆伽马</td><td>正态–逆伽马</td><td>Student $t$</td></tr>
+<tr><td>多项</td><td>Dirichlet</td><td>Dirichlet</td><td>Dirichlet-多项</td></tr>
+</tbody></table></div>
+<p>泊松那一行也能按虚拟数据来读：Gamma$(\alpha,\beta)$ 相当于先看过 $\beta$ 期，一共发生了 $\alpha$ 次。这里的 $\alpha$ 是 Gamma 的形状参数，和基金的 α 无关。</p>
+<p>中间两列有两个新名字。逆伽马分布是「Gamma 随机变量的倒数」的分布，用来描述方差。正态–逆伽马是给均值和方差一起设的先验：方差服从逆伽马；给定方差后，均值服从正态。Dirichlet 分布是 Beta 的多类版本，用来描述加起来等于 1 的一组概率，例如涨、跌、横盘各占多少。</p>
+<p>最后一列的名字，说的都是「先从后验里抽一个参数，再用这个参数生成新数据」。Beta-二项：先从 Beta 后验里抽一个胜率，再用这个胜率去数未来若干笔里赢几笔。Dirichlet-多项是它的多类版本。负二项是先从 Gamma 后验里抽一个 $\lambda$，再按泊松抽次数。已知 $\sigma^2$ 的正态那一行，方差 $\tau_n^2+\sigma^2$ 是两份相加：均值还没估准的部分，加上数据本身的噪声。如果 $\sigma^2$ 也不知道，还要多算一份方差的不确定，预测分布就从正态变成尾部更厚的 Student $t$。</p>
+
+<div class="viz" id="viz-shrink">
+  <p class="viz-title"><span class="viz-no">图 2</span>正态–正态：基金 α 的收缩</p>
+  <p class="viz-desc">这张图让你看到，数据不准的时候，后验会被先验拉回去多少。横轴是年化 α，纵轴是密度。虚线为先验 $\alpha\sim\N(0,\tau^2)$，表示「大多数基金的真实 α 接近 0」。点线为似然，中心在样本年化 α，记作 $\hat\alpha$，宽度由标准误 $\text{SE}=15\%/\sqrt{\text{年数}}$ 决定。实线为后验。两条竖线标出 $\hat\alpha$ 和后验均值，它们之间的距离就是收缩的幅度。</p>
+  <div class="controls" id="ctl-shrink"></div>
+  <div class="sc-chart" id="ch-shrink"></div>
+  <div id="ro-shrink"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用默认设置：$\hat\alpha=6\%$，3 年，$\tau=2\%$。后验均值是多少？和上面手算的一样吗？</li>
+      <li>把「年数」往右拉。要多少年，数据权重 $w$ 才能超过 0.5？</li>
+      <li>年数调回 3，把 $\tau$ 调到 20%，相当于几乎没有先验信息。后验与似然是什么关系？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>后验几乎贴着先验，后验均值约 0.3%。原因是 3 年数据的 SE 约 8.7%，是先验标准差的 4 倍多，数据权重只有约 5%。</li>
+      <li>要到 57 年。$w=0.5$ 要求数据和先验一样准，也就是 $\text{SE}=\tau$。由 $15\%/\sqrt{T}=2\%$ 解出 $T\approx56$ 年。所以单靠业绩很难「证明」一个人有 α。A07 讲过的 Merton 结论说的也是这件事：收益均值估得准不准，只取决于数据跨越多少年，和一年里取样多密无关。</li>
+      <li>后验和似然靠得很近，后验均值回到约 5.1%。先验很宽时，它对各个取值几乎一视同仁，贝叶斯结论就回到频率学派的结论。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 后验预测</h3>
+<p>很多时候我们关心的不是参数，而是下一次会发生什么：明年会跳空几次？最省事的办法是先估一个参数值 $\hat\theta$，再把它当成真值去预测，这叫「代入法」。问题是 $\hat\theta$ 自己也可能估错，代入法假装没有这回事。</p>
+<p>贝叶斯的做法是：不只用一个参数值。每个可能的 $\theta$ 都做一次预测，再按 $\theta$ 的后验概率加权平均。记未来的观测为 $\tilde y$：</p>
+$$p(\tilde y\mid y)=\int p(\tilde y\mid\theta)\,p(\theta\mid y)\,d\theta.$$
+<p>这个分布叫后验预测。它通常比代入法的 $p(\tilde y\mid\hat\theta)$ 更宽，因为它同时包含两种不确定。用全方差公式（A01）可以把两种不确定分开，式中的期望和方差都按 $\theta$ 的后验来算：</p>
+$$\Var(\tilde y\mid y)=\E[\Var(\tilde y\mid\theta)]+\Var(\E[\tilde y\mid\theta])$$
+<p>第一项是数据本身的噪声：就算知道 $\theta$，明年的次数仍然是随机的。第二项是参数不确定带来的波动，这正是代入法漏掉的部分。</p>
+<p>把它用到 3.2 的两个模型上。第一行是胜率：下一笔赢不赢。后两行是次数：$\lambda$ 是每年平均发生几次，先验是 Gamma$(\alpha,\beta)$，看了 $n$ 年、共 $S$ 次，后验是 Gamma$(\alpha',\beta')$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(\tilde y=1\mid k) &= \int\pi\,p(\pi\mid k)\,d\pi=\E[\pi\mid k]=\frac{a+k}{a+b+n} && \text{给定 }\pi\text{，下一笔赢的概率就是 }\pi\text{，所以求平均即可} \\
+\E[\tilde y\mid y] &= \E[\lambda\mid y]=\frac{\alpha'}{\beta'} && \text{泊松的均值是 }\lambda\text{；}\alpha'=\alpha+S,\ \beta'=\beta+n \\
+\Var(\tilde y\mid y) &= \E[\lambda\mid y]+\Var(\lambda\mid y)=\frac{\alpha'}{\beta'}+\frac{\alpha'}{\beta'^2} && \text{全方差公式：泊松的方差也是 }\lambda\text{，再加参数的方差}
+\end{aligned}
+$$
+</div>
+<p>第一行取均匀先验 $a=b=1$ 时，得到 $\frac{k+1}{n+2}$，叫 Laplace 继承法则。连赢 3 笔，它预测下一笔赢的概率是 $4/5$，而不是 MLE 给出的 100%。</p>
+<p>后两行用 Python [4] 的数字算一次。先验 Gamma$(2,1)$，5 年共 15 次，后验是 Gamma$(17,6)$。预测均值是 $17/6\approx2.83$。预测方差是 $17/6+17/36\approx2.83+0.47=3.31$，多出来的 0.47 就是参数的不确定。代入法只算到 2.83。这个预测分布正好是负二项。A02 讲过同样的道理：泊松的强度自己也在变时，次数就服从负二项，方差大于均值。</p>
+
+<div class="viz" id="viz-pred">
+  <p class="viz-title"><span class="viz-no">图 3</span>后验预测 vs 代入估计：明年的跳空次数</p>
+  <p class="viz-desc">这张图比较两种预测的尾部：次数特别多的年份，谁给的概率更高？横轴是明年的跳空次数，纵轴是概率。蓝色柱为后验预测，服从负二项分布。橙色柱为代入法，也就是把 $\lambda$ 的后验均值当作真值的泊松分布。模拟数据里，每年次数 $\sim$ 泊松$(\lambda)$，真实 $\lambda=3$，先验是 Gamma$(2,1)$，一共观测了 $m$ 年。</p>
+  <div class="controls" id="ctl-pred"></div>
+  <div class="sc-chart" id="ch-pred"></div>
+  <div id="ro-pred"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$m=2$ 年：看横轴上 6 和更右边的柱子，再看读数里的 $\P(\tilde y\ge6)$。两种预测差多少？</li>
+      <li>把「观测年数 $m$」拉到 50：差距还明显吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>数据少时，后验预测的尾部更厚，中间更矮。默认设置下，它的方差是 4.4，均值只有 3.3；代入的泊松分布，方差和均值都是 3.3。「明年 ≥ 6 次」的概率，后验预测约 14.8%，代入法约 12.1%。代入法偏低，是因为 $\lambda$ 估高和估低的影响不对称。真实的 $\lambda$ 如果比 3.33 大 1，这个概率从约 12% 升到约 27%，多 15 个百分点。如果小 1，概率降到约 3%，只少 9 个百分点。两边一平均，就比 12% 高。</li>
+      <li>$m=50$ 时，两组柱子几乎一样高。$\lambda$ 已经估得很准，后验预测趋于泊松。所以在风险管理里，数据越少，越不能只代入一个估计值：那样会低估极端事件的频率。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 MCMC：从后验中抽样</h3>
+<p>共轭先验只覆盖少数几种模型。多数实际模型没有共轭先验，例如贝叶斯逻辑回归：用几个变量预测「违约 / 不违约」（A12），再给系数加上先验。这时后验的分母 $p(y)$ 是一个算不出的高维积分，公式走不通了。</p>
+<p>换一个思路：不求公式，只求样本。如果能从后验里抽出很多个点，那么点的平均就近似后验均值，点的 2.5% 和 97.5% 分位数就近似可信区间。问题变成：密度的分母都不知道，怎么从它里面抽样？</p>
+<p><strong id="gl-4">马尔可夫链蒙特卡洛</strong>（Markov chain Monte Carlo, MCMC）的办法是让一个点在参数空间里随机走动，每一步只看现在的位置，不看过去。这样一串点叫<strong>马尔可夫链</strong>。走动的规则经过设计，使这个点在每个地方停留的时间正比于那里的后验概率。山峰上多待，山谷里少待，走得够久，脚印的分布就是后验。</p>
+<p>用正式的话说：构造一条马尔可夫链，使其<strong>平稳分布</strong>恰好是后验 $\pi(\theta)\propto p(y\mid\theta)p(\theta)$。平稳分布的意思是：如果现在的位置服从 $\pi$，走一步之后仍然服从 $\pi$。链上相邻的点靠得近，所以这些样本是相关的，不独立。不过，样本平均仍然会收敛到后验期望，这是大数定律（A06）在马尔可夫链上的版本。本节里 $\pi$ 都指要抽样的目标分布，不再是 3.2 的胜率。</p>
+<p>剩下的问题是规则怎么定。最基本的一种如下：</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">Metropolis–Hastings 算法</div>
+  <ol style="margin:0">
+    <li>从当前状态 $\theta$ 出发，按提议分布 $q(\theta'\mid\theta)$ 抽一个候选 $\theta'$（例如 $\theta'=\theta+s\cdot\N(0,I)$）；</li>
+    <li>计算接受概率 $\alpha(\theta,\theta')=\min\Big\{1,\ \dfrac{\pi(\theta')\,q(\theta\mid\theta')}{\pi(\theta)\,q(\theta'\mid\theta)}\Big\}$（对称提议时 $q$ 相消）；</li>
+    <li>以概率 $\alpha$ 移动到 $\theta'$，否则<strong>留在原地</strong>（并再记录一次 $\theta$）。</li>
+  </ol>
+  <p style="margin:0.4em 0 0">只需要 $\pi$ 的<em>比值</em>，未知的归一化常数自动消去。</p>
+</div>
+<p>框里的 $\alpha$ 是接受概率，和前面的 $\alpha$ 都不是一回事。第 1 步的例子叫随机游走 MH：在当前位置上加一个随机的小位移，$s$ 是步长。往左和往右的机会一样大，这叫对称提议，这时两个 $q$ 相等，可以约掉。规则就只剩一句话：候选点更高，一定去；候选点更低，就按高度之比决定去不去。例如候选点的密度是现在的 30%，就有 30% 的概率去。提议不对称时，$q$ 的比值用来补偿：越容易被提议的方向，接受时打的折扣越大。</p>
+
+<div class="box example">
+  <div class="box-title">只有两个位置的链，手算一遍</div>
+  <p class="step"><b>设定：</b>只有 A、B 两个位置，目标是 B 的概率为 A 的 2 倍。我们只用到「1 比 2」，不用算出真正的概率 $\frac13$ 和 $\frac23$。每一步都提议去另一个位置。</p>
+  <p class="step"><b>第 1 步：接受概率。</b>在 A 时，比值是 $2/1$，超过 1，一定去 B。在 B 时，比值是 $1/2$，一半机会去 A，一半机会留在 B。</p>
+  <p class="step"><b>第 2 步：走几步看看。</b>从 A 出发，之后每一步在 A 的概率依次是 0、0.5、0.25、0.375、0.3125，来回摆动，越来越靠近 $\frac13$。</p>
+  <p class="step"><b>第 3 步：检查为什么停在这里。</b>假设已经到了目标分布。每一步从 A 流向 B 的概率是 $\frac13\times1=\frac13$，从 B 流向 A 的是 $\frac23\times\frac12=\frac13$。流进等于流出，所以分布不再变。</p>
+  <p class="step"><b>注意：</b>留在 B 的那一步也要记一次。如果只记移动，记录会变成 A、B、A、B，两边各占一半，结果就错了。</p>
+</div>
+
+<p>第 3 步的「两个方向的流量相等」有一个名字，叫细致平衡。它说明为什么 Metropolis–Hastings 是对的。把「从 $\theta$ 走到 $\theta'$ 的概率密度」记作 $K(\theta\to\theta')$，叫转移核。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">细致平衡 ⇒ 平稳分布</div>
+  <p style="margin:0">若转移核 $K$ 满足细致平衡 $\pi(\theta)K(\theta\to\theta')=\pi(\theta')K(\theta'\to\theta)$，则 $\pi$ 是 $K$ 的平稳分布。MH 满足细致平衡。</p>
+</div>
+<p>下面的推导分两段。前三行证明 MH 满足细致平衡：从 $\theta$ 走到 $\theta'$，要先提议、再接受，所以 $K$ 是两个概率的乘积；乘进去之后，式子对 $\theta$ 和 $\theta'$ 完全对称。最后一行证明细致平衡推出平稳：把所有出发点的流量加起来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\pi(\theta)K(\theta\to\theta') &= \pi(\theta)q(\theta'\mid\theta)\min\Big\{1,\frac{\pi(\theta')q(\theta\mid\theta')}{\pi(\theta)q(\theta'\mid\theta)}\Big\} && \theta'\ne\theta\text{ 时，}K\text{ = 提议 × 接受} \\
+&= \min\big\{\pi(\theta)q(\theta'\mid\theta),\ \pi(\theta')q(\theta\mid\theta')\big\} && \text{把外面的因子乘进 min 的两项} \\
+&= \pi(\theta')K(\theta'\to\theta) && \text{交换 }\theta,\theta'\text{，上一行不变} \\
+\int\pi(\theta)K(\theta\to\theta')\,d\theta &= \int\pi(\theta')K(\theta'\to\theta)\,d\theta=\pi(\theta') && \text{先用细致平衡，再用 }\textstyle\int K(\theta'\to\cdot)=1
+\end{aligned}
+$$
+</div>
+<p>最后一行用到 $\int K(\theta'\to\cdot)=1$：从 $\theta'$ 出发，要么去别处，要么被拒绝、留在原地，所有可能加起来的概率是 1。这一行的左边是「从 $\pi$ 出发走一步之后，落在 $\theta'$ 的密度」，右边是 $\pi(\theta')$，两者相等，$\pi$ 就是平稳分布。留在原地时，细致平衡不用另外检查，因为 $\theta'=\theta$，等式两边一样。</p>
+<p>要注意，平稳分布只说「到了那里就不会离开」，没有说多久才能到。从任意起点出发都会走到那里，还需要链能到达所有后验概率不为零的地方，而且不会按固定的周期来回转。满足这些条件的链叫遍历的。就算满足，也可能要走非常久，图 4 的双峰就是例子。</p>
+<p><strong>提议步长的权衡：</strong>步长太小，候选点和现在的高度差不多，几乎每步都接受，但链像蜗牛一样爬，相邻样本高度相关。步长太大，候选点常落在低概率区，几乎总被拒绝，链原地不动。所以接受率既不是越高越好，也不是越低越好。</p>
+<p>怎样算「最好」？标准是：走同样多的步，得到的样本能抵得上最多的独立样本。如果目标接近正态，理论算出的随机游走 MH 的最优接受率，在一维约为 44%，维数很高时约为 23%。这两个数只是参照，不用调得很准，接受率在 20% 到 50% 之间通常就可以。</p>
+
+<div class="viz" id="viz-mcmc">
+  <p class="viz-title"><span class="viz-no">图 4</span>MCMC 链在后验分布上的游走</p>
+  <p class="viz-desc">这张图让你看到步长和目标的形状怎样影响链的走动。左图的横轴和纵轴是两个参数 $\theta_1$、$\theta_2$。灰色等高线为目标分布，像地形图一样标出哪里高、哪里低，算法只用到高度之比。橙线为最近 60 步的轨迹，蓝点为全部样本。绿色圆圈表示最近一次被接受的候选，红色叉号表示被拒绝的候选。右图是 $\theta_1$ 随步数变化的折线，叫迹图（trace plot）。</p>
+  <div class="controls" id="ctl-mcmc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mcmc" style="height:420px"></div>
+    <div class="sc-chart" id="ch-mcmc-t" style="height:420px"></div>
+  </div>
+  <div id="ro-mcmc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>按「播放」，看链在「相关正态」上游走。再把提议步长 $s$ 依次调到 0.05、1 和 5。每次调完，链会从头开始，点 5 下「快进 1000 步」，再比较读数里的接受率和 ESS。</li>
+      <li>切换到「香蕉形」，步长 0.6，同样点 5 下快进。链能沿着弯曲的脊走到两端吗？</li>
+      <li>切换到「双峰」，步长 0.3，点 5 下快进。链会不会访问另一个峰？再把步长调到 3，也快进 5 下。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>步长 0.05：快进之后，接受率超过 90%，但轨迹是小碎步，迹图缓慢漂移。默认种子下，4000 多个样本的有效样本量（ESS）只有 10 左右，也就是只抵得上约 10 个独立样本，3.5 会讲怎么算。步长 5：接受率只有约 3%，迹图是一段段长长的「平台」，每个平台都是链在原地不动。步长在 1 左右时，接受率约 30%，迹图上下跳得最快，ESS 约 170，高得多。</li>
+      <li>香蕉形：快进几千步后能走到两端，但很慢。4000 多个样本的 ESS 也只有几十。原因是山脊又窄又弯，步子一大就掉下去，只能小步挪。哈密顿蒙特卡洛（HMC）等方法会利用坡度的信息，一次走得更远，就是为了应付这种形状，第 4 节会提到。</li>
+      <li>双峰：步长 0.3 时，链一直困在左下的峰里。样本均值约 $(-2,-2)$，而真值是 $(0,0)$。迹图看起来却「很稳定」，因为它只见过这一个峰。所以<strong>迹图平稳不等于收敛</strong>。步长 3 时，链偶尔能跳过中间的山谷，样本均值才接近真值。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>随机游走 MH 的麻烦是要调步长，而且有很多候选点会被拒绝。如果模型的结构比较好，可以不用提议和拒绝：先固定其他参数，单看一个参数的分布，常常正好是一个能直接抽样的常见分布。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">Gibbs 采样</div>
+  <p style="margin:0">把参数分块 $\theta=(\theta_1,\dots,\theta_d)$，轮流从<strong>完全条件分布</strong> $p(\theta_j\mid\theta_{-j},y)$ 中抽样。它是 MH 的特例：以完全条件分布为提议时，接受率恒为 1。</p>
+</div>
+<p>$\theta_{-j}$ 表示「除了第 $j$ 块以外的所有参数」。完全条件分布就是：其余参数都固定在当前值时，第 $j$ 块的后验。例如估计收益的均值 $\mu$ 和方差 $\sigma^2$，Gibbs 的做法是：固定 $\sigma^2$，从正态分布里抽一个 $\mu$；再固定 $\mu$，从逆伽马分布里抽一个 $\sigma^2$；如此反复。Python [6] 做的就是这件事。</p>
+<p>为什么接受率恒为 1？思路是把 MH 的比值写出来，再把联合分布拆成「条件 × 边际」，分子分母就全部约掉。下面 $\pi$ 是后验，为了简短省略了 $y$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\pi(\theta')q(\theta\mid\theta')}{\pi(\theta)q(\theta'\mid\theta)} &= \frac{\pi(\theta_j',\theta_{-j})\,\pi(\theta_j\mid\theta_{-j})}{\pi(\theta_j,\theta_{-j})\,\pi(\theta_j'\mid\theta_{-j})} && \text{只更新第 }j\text{ 块，提议就是 }q=\pi(\cdot\mid\theta_{-j}) \\
+&= \frac{\pi(\theta_j'\mid\theta_{-j})\pi(\theta_{-j})\,\pi(\theta_j\mid\theta_{-j})}{\pi(\theta_j\mid\theta_{-j})\pi(\theta_{-j})\,\pi(\theta_j'\mid\theta_{-j})}=1 && \text{代入 }\pi(\theta_j,\theta_{-j})=\pi(\theta_j\mid\theta_{-j})\pi(\theta_{-j})
+\end{aligned}
+$$
+</div>
+<p>Gibbs 不需要调步长，每一步都接受，但它不是没有代价。如果一次只更新一个参数，它就只能沿坐标轴方向移动。参数高度相关时，后验是一条斜着的窄带，沿坐标轴走一点就碰到边，只能一小级一小级地「爬楼梯」，走得很慢。</p>
+<p>慢多少可以算出来。取标准二维正态，两个坐标 $x$、$y$ 的相关系数是 $\rho$。知道 $y$ 时，$x$ 的均值是 $\rho y$，反过来也一样。先更新 $y$，再更新 $x$，一轮下来是：</p>
+$$y_{\text{新}}=\rho\,x_{\text{旧}}+\text{噪声},\qquad x_{\text{新}}=\rho\,y_{\text{新}}+\text{噪声}=\rho^2x_{\text{旧}}+\text{噪声}$$
+<p>每一轮 $x$ 只保留旧值的 $\rho^2$ 倍，再加一份新的噪声。A06 讲过这种序列，叫一阶自回归 AR(1)，这里的系数是 $\rho^2$，所以相隔 $k$ 轮的自相关是 $\rho^{2k}$。$\rho=0.9$ 时，隔 10 轮的自相关还有约 0.12。</p>
+
+<div class="viz" id="viz-gibbs">
+  <p class="viz-title"><span class="viz-no">图 5</span>Gibbs 采样：沿坐标轴爬楼梯</p>
+  <p class="viz-desc">这张图让你看到，参数越相关，Gibbs 的步子越小。左图是轨迹，每次只改变一个坐标，所以全是横线和竖线。右图是 $x$ 链的自相关，横轴是相隔几轮。柱子是另外跑一条 20000 轮的长链算出来的，所以播放左图时它不变。折线是理论值 $\rho^{2k}$。目标是标准二维正态，相关系数 $\rho$，两个完全条件分布是 $x\mid y\sim\N(\rho y,1-\rho^2)$ 和 $y\mid x\sim\N(\rho x,1-\rho^2)$。左图的链从左下角 $(-3,-3)$ 出发。</p>
+  <div class="controls" id="ctl-gibbs"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gibbs"></div>
+    <div class="sc-chart" id="ch-gibbs-a"></div>
+  </div>
+  <div id="ro-gibbs"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\rho$ 调到 0：每一步的大小如何？右图的柱子还剩几根？</li>
+      <li>把 $\rho$ 调到 0.99，点「重置」回到角落 $(-3,-3)$，再按「播放」，等大约半分钟。链走了多少轮，才第一次越过中点 $x=0$？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\rho=0$ 时，每一步都很大，常常从一侧直接跳到另一侧。除了 $k=0$，右图的柱子几乎都是 0。因为 $x$ 和 $y$ 无关，每次更新都是重新抽一个数。</li>
+      <li>$\rho\to1$ 时，条件分布越来越窄，楼梯的台阶也越来越小。$\rho=0.99$ 时，固定 $y$ 之后，$x$ 的标准差 $\sqrt{1-\rho^2}$ 只有约 0.14。默认种子下，大约走了 230 轮才第一次越过中点 $x=0$。</li>
+      <li>有效样本比例 $\text{ESS}/N=\frac{1-\rho^2}{1+\rho^2}$，意思是 $N$ 个相关样本里，有多大比例抵得上独立样本，3.5 会推导。$\rho=0.99$ 时只有约 1%：抽 10000 个，只抵 100 个。对策有两种：换一种参数写法，让新参数之间不相关；或者把高度相关的参数放在同一块里，一起更新。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 收敛诊断</h3>
+<p>MCMC 总会输出一串数字，不管链有没有走到该去的地方。所以用结果之前要回答两个问题：链走到后验的主要区域了吗？这些样本够不够多？</p>
+<p>先说够不够多。样本是相关的，相邻两个点几乎一样时，第二个点没带来多少新信息。$N$ 个样本的信息量相当于</p>
+$$\text{ESS}=\frac{N}{1+2\sum_{k\ge1}\rho_k}$$
+<p>个独立样本，叫有效样本量（effective sample size, ESS）。$\rho_k$ 是相隔 $k$ 步的自相关。分母就是 A06 长期方差里的那个放大倍数：相关性让样本均值的方差变成多少倍，有效样本就缩成多少分之一。</p>
+<p>用 AR(1) 算一次。自相关是 $\phi^k$，等比数列求和得 $\sum_{k\ge1}\phi^k=\frac{\phi}{1-\phi}$，代进分母是 $1+\frac{2\phi}{1-\phi}=\frac{1+\phi}{1-\phi}$，所以 $\text{ESS}/N=\frac{1-\phi}{1+\phi}$。$\phi=0.5$ 时，每 3 个样本抵 1 个。Gibbs 的例子里 $\phi=\rho^2$，代进去就是图 5 的公式。</p>
+<p>实践中要做四项检查：</p>
+<ul>
+  <li><strong>迹图</strong>：应该像没有趋势的「毛毛虫」，上下快速抖动，不缓慢漂移，也没有长长的平台。</li>
+  <li><strong>多条链 + $\hat R$</strong>：从分散的起点运行 $M$ 条链，看它们是不是走到了同一片地方。具体算法见下。</li>
+  <li><strong id="gl-5">烧入期</strong>（burn-in）：丢弃开头尚未到达高概率区的样本。起点是随手选的，开头那一段反映的是起点，不是后验。</li>
+  <li><strong>ESS</strong>：对每个关心的量，ESS 至少要有几百。估计 2.5% 这样的尾部分位数，需要的比估计均值更多。</li>
+</ul>
+<p>$\hat R$ 的想法是比较两种方差。$W$ 是链内方差：每条链自己的方差，取平均。$B$ 是链间方差：先算各条链均值的样本方差，也就是除以 $M-1$ 的那种，再乘以链长 $N$。乘 $N$ 只是定义时的习惯，下面的公式又把它除了回去，所以真正起作用的 $B/N$ 就是各条链均值的样本方差。</p>
+$$\hat R=\sqrt{\frac{\frac{N-1}{N}W+\frac1NB}{W}}$$
+<p>分子把两种波动合在一起，分母只有链内波动。各条链都在同一片地方时，它们的均值差不多，$B/N$ 很小，$\hat R$ 接近 1。如果一条链在 −1 附近，另一条在 1 附近，各自的方差都是 1，那么两个均值的样本方差是 $\frac{(-1)^2+1^2}{2-1}=2$，$\hat R\approx\sqrt{1+2}\approx1.73$。习惯上要求 $\hat R\lt1.01$。</p>
+<p>$\hat R$ 也会被骗。如果后验有两个峰，而所有的链都从同一个峰附近出发，每条链都不知道另一个峰存在，$\hat R$ 一样接近 1。所以起点一定要分散。</p>
+
+<div class="viz" id="viz-diag">
+  <p class="viz-title"><span class="viz-no">图 6</span>收敛诊断：四条链、$\hat R$ 与有效样本量</p>
+  <p class="viz-desc">这张图让你练习判断一次抽样能不能用。左图是四条链的迹图，每条 2000 步，从分散的起点出发，灰色区域是丢弃的前 500 步。右图是四条链的自相关，降得越快越好。抽样的目标是贝叶斯逻辑回归里斜率 $\beta_1$ 的后验，数据是 60 个观测。先验 $\beta\sim\N(0,2^2I)$ 的意思是：每个系数独立地服从正态分布，均值 0，标准差 2。算法是随机游走 MH。</p>
+  <div class="controls" id="ctl-diag"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-diag-t"></div>
+    <div class="sc-chart" id="ch-diag-a"></div>
+  </div>
+  <div id="ro-diag"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次尝试步长 0.03、0.6、1.5、6：比较读数里的接受率、$\hat R$ 和总 ESS。</li>
+      <li>步长 0.03 时，看左图：四条链在 2000 步内汇合了吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>步长 0.6：四条「毛毛虫」叠在一起。接受率约 35%，$\hat R\approx1.00$。每条链丢掉 500 步后剩 1500 步，四条共 6000 个样本，ESS 约 800，可以用。</li>
+      <li>步长 0.03：四条链从各自的起点慢慢漂过来，丢掉 500 步之后仍然没有汇合。$\hat R$ 约为 2，远大于 1，说明这时的结果主要由起点决定。</li>
+      <li>步长 6：接受率不到 1%，迹图呈阶梯状，ESS 只有约 50。$\hat R$ 约 1.04，看着只比 1 大一点，但已经超过 1.01 的标准，读数里也标着「未收敛」。</li>
+      <li>步长 1.5：$\hat R$ 约 1.002，是合格的，但 ESS 只有约 360，不到步长 0.6 时的一半。$\hat R$ 只回答各条链有没有走到一起，不回答样本够不够多，所以两个都要看。</li>
+      <li>右图里，自相关衰减越慢，ESS 越小，正是 $\text{ESS}=N/(1+2\sum\rho_k)$ 说的意思。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 层次模型与收缩</h3>
+<p>3.2 估一只基金时，先验「多数基金的 α 在 ±2% 以内」是我们自己定的。现在手上有 $J$ 只基金。它们既然是同一类东西，能不能让数据自己说出「一般的基金是什么水平、彼此差多少」，再用它当先验？</p>
+<p>同时估计 $J$ 个相关的参数（$J$ 只基金的 α、$J$ 个行业的违约率）时，有三种选择：</p>
+<ul>
+  <li><strong>各自估计</strong>（不汇总，no pooling）：每只基金只看自己的数据。噪声大，运气好的那只会被当成天才。</li>
+  <li><strong>假设全部相同</strong>（完全汇总，complete pooling）：所有基金共用一个平均值。很稳，但抹掉了真实的差别。</li>
+  <li><strong id="gl-6">层次模型</strong>（hierarchical model，部分汇总，partial pooling）：介于两者之间，把每只基金的估计向共同的平均拉一部分。</li>
+</ul>
+<p>层次模型分两层。第一层说，样本 α 等于真实 α 加噪声。第二层说，各只基金的真实 α 来自同一个正态总体，均值是 $\mu$，标准差是 $\tau$。这样一来，第二层就扮演了 3.2 里先验的角色，直接套用那里的公式，就得到第三行：</p>
+<div class="derive">
+$$
+\begin{aligned}
+y_j\mid\theta_j &\sim \N(\theta_j,\sigma_j^2) && \text{第 }j\text{ 只基金的样本 α，标准误 }\sigma_j\text{ 已知} \\
+\theta_j\mid\mu,\tau &\sim \N(\mu,\tau^2) && \text{真实 α 来自一个共同的总体} \\
+\theta_j\mid y_j,\mu,\tau &\sim \N\big(B_j\mu+(1-B_j)y_j,\ (1-B_j)\sigma_j^2\big),\quad B_j=\frac{\sigma_j^2}{\sigma_j^2+\tau^2} && \text{3.2 的正态–正态，先验均值 }\mu
+\end{aligned}
+$$
+</div>
+<p>$B_j$ 叫收缩因子，表示往总体均值 $\mu$ 拉多少：0 是完全不拉，1 是完全用 $\mu$ 代替。$1-B_j$ 就是 3.2 里的数据权重 $w$。自己的噪声越大（$\sigma_j$ 大），被拉得越多。总体里的差异越大（$\tau$ 大），说明基金之间真的不一样，就拉得越少。</p>
+<p>算两只基金。设 $\mu=1\%$、$\tau=5\%$，两只基金的样本 α 都是 11%。第一只的标准误是 5%，$B=\frac{25}{25+25}=0.5$，估计值变成 6%。第二只的标准误是 9%，$B=\frac{81}{81+25}\approx0.76$，估计值变成约 3.4%。业绩一样，测得不准的那只被打了更大的折扣。</p>
+<p>$\mu,\tau$ 本身也可以从数据中估计，有两种做法。先估出 $\mu$ 和 $\tau$ 的一个数值，再当作已知代进公式，称为<strong id="gl-7">经验贝叶斯</strong>（empirical Bayes）。给 $\mu,\tau$ 也加上先验，和所有的 $\theta_j$ 一起用 MCMC 抽样，则是完全贝叶斯。后者多算进了一层不确定：$\tau$ 自己也没有估准。</p>
+<p>收缩不只是贝叶斯学派的主张。James–Stein 定理（1961）表明：$J\ge3$ 个正态均值同时估计时，「各自估计」在总均方误差意义下<em>不可容许</em>。意思是，总存在一个收缩估计，不管真实的均值是多少，它的总均方误差都比「各自估计」小。注意说的是 $J$ 个误差加起来的总和，不保证每一个都估得更准。</p>
+
+<div class="viz" id="viz-hier">
+  <p class="viz-title"><span class="viz-no">图 7</span>层次模型：8 只基金的 α</p>
+  <p class="viz-desc">这张图比较三种估计，看谁离真值更近。每一行是一只基金，横轴是年化 α，按样本 α 从低到高排列。灰点为各自估计，横线是 ±1 SE。箭头从灰点指向部分汇总（经验贝叶斯）的估计。菱形为真值，竖着的虚线为加权总均值，也就是完全汇总的估计。8 只基金的真实 α 由 $\theta_j\sim\N(1\%,\tau^2)$ 产生，SE 为 5%–9%。读数里的 MSE 是均方误差（mean squared error），也就是估计值和真值之差的平方取平均，越小越好。为了好读，读数都乘了 $10^4$。前三个数是本次的，后三个数是 400 次模拟的平均。</p>
+  <div class="controls" id="ctl-hier"></div>
+  <div class="sc-chart" id="ch-hier"></div>
+  <div id="ro-hier"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\tau=2\%$：箭头有多长？看「400 次平均」的三个数，依次是各自、完全汇总、部分汇总，谁的 MSE 最小？</li>
+      <li>把 $\tau$ 调到 15%：收缩程度如何变化？完全汇总还好吗？</li>
+      <li>$\tau$ 调回 2%，多次点「重新采样」，留意最上面一行，也就是「样本 α 最高的那只」被收缩了多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\tau$ 小时，箭头很长，估计被强烈拉向总均值。部分汇总的平均 MSE 约为各自估计的 1/4。完全汇总此时还要更好一点，因为它假设所有基金相同，而这时基金之间确实差不多。</li>
+      <li>$\tau=15\%$ 时，箭头变短：数据显示基金之间差别很大，估出的 $\hat\tau$ 也大，收缩自动减弱。完全汇总的平均 MSE 涨到各自估计的 4 倍以上，部分汇总仍然略好于各自估计。我们事先不知道 $\tau$ 是大是小，部分汇总让数据来决定汇总多少。和各自估计比，它在图中的各种 $\tau$ 下平均误差都更小。和完全汇总比，它在 $\tau$ 很小时略差一点，换来的是 $\tau$ 大时不会错得离谱。</li>
+      <li>样本 α 排第一的基金，往往是「真实 α 偏高」和「运气好」凑在一起，平均来说会被高估。A09 把这叫赢家诅咒，收缩能纠正一部分。默认设置下，第一名几乎全靠运气：样本 α 是 17.4%，真值只有 1.3%。它的标准误是 9%，在 8 只里最大，所以被拉得最多，收缩后是 7.6%，也不再是第一名。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a13">
+  <summary>验证：共轭后验与网格积分、后验预测的矩、MH 与 Gibbs 的平稳性、ESS 公式、收缩公式与习题数值</summary>
+  <p class="verify-intro muted">解析后验与数值网格积分（先验 × 似然再归一化）对照；采样器在已知目标上检验矩；Python 参考值来自 <code>code/A13_bayesian.py</code>（numpy / scipy）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<p>图 1 里，均匀先验下的可信区间和置信区间几乎一样。这是巧合吗？下面的定理说不是：满足一些条件时，数据越多，后验就越接近一个以 MLE 为中心的正态分布，和用什么先验几乎无关。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">Bernstein–von Mises 定理</div>
+  <p style="margin:0">在正则条件下，只要先验在真值附近连续且为正，后验分布渐近于 $\N\big(\hat\theta_{\text{MLE}},\ \mathcal I_n(\hat\theta)^{-1}\big)$。因此大样本下可信区间与置信区间数值上一致，先验的影响以 $O(1/n)$ 消失。小样本、高维或参数在边界附近时，两者可以有实质差别。</p>
+</div>
+<p>$\mathcal I_n$ 是全部 $n$ 个观测的 Fisher 信息（A07），它衡量似然在最高点附近有多尖，它的倒数正好是 MLE 的近似方差。「先验在真值附近为正」是关键条件：如果先验一开始就断定真值不可能，再多数据也救不回来。</p>
+<p>「正则条件」是一组技术要求，大意是：模型本身是对的；参数的个数固定，不随样本增加；真值不在取值范围的边界上；似然足够光滑；不同的参数值能被数据区分开。</p>
+<p>「以 $O(1/n)$ 消失」可以用 3.2 的公式看出来。先验的权重是 $\frac{a+b}{a+b+n}$。$n$ 远大于 $a+b$ 时，它约等于 $\frac{a+b}{n}$，所以 $n$ 变成 2 倍，它大约减半。而后验宽度按 $1/\sqrt n$ 缩小，慢得多。所以数据多了以后，先验造成的偏移远小于后验本身的宽度。</p>
+<p>数据不够多时，先验有实在的作用，它相当于机器学习里的正则化，也就是给大系数加惩罚：</p>
+<div class="box prop" id="fx-6">
+  <div class="box-title">先验即正则化</div>
+  <ul style="margin:0">
+    <li>正态先验 $\bm\beta\sim\N(\bm0,\tau^2I)$ 的 MAP = 岭回归（罚参数 $\lambda=\sigma^2/\tau^2$）；拉普拉斯先验的 MAP = Lasso（B03）。</li>
+    <li>弱信息先验可以消除逻辑回归的完全分离（A12）：系数的估计总是有限的。</li>
+    <li>先验的影响等价于若干「虚拟观测」：Beta$(a,b)$ ≈ $a+b$ 次试验，正态先验 ≈ $\sigma^2/\tau^2$ 个观测。</li>
+  </ul>
+</div>
+<p>第一条是这样来的。线性回归的噪声是正态的，后验密度取负对数，再丢掉常数，得到 $\frac{1}{2\sigma^2}\|\bm y-X\bm\beta\|^2+\frac{1}{2\tau^2}\|\bm\beta\|^2$。前一项来自似然，后一项来自先验。两边乘以 $2\sigma^2$，就是残差平方和加上 $\frac{\sigma^2}{\tau^2}\|\bm\beta\|^2$，正是岭回归的目标。先验越坚定（$\tau$ 越小），惩罚越重。拉普拉斯分布在 0 处有一个尖峰，它的负对数是绝对值，所以对应 Lasso。</p>
+<p>第二条里的「完全分离」是指：某个变量或变量的组合把 0 和 1 完全分开，最大似然会让系数一直变大，停不下来。「弱信息先验」是比较宽、但不会无限宽的先验，例如标准差 2 的正态。它说「系数不太可能是几十」，这就足以让估计停在有限的地方。</p>
+<p>第三条可以用基金的例子验算。$\sigma=15\%$、$\tau=2\%$ 时，$\sigma^2/\tau^2=225/4=56.25$。先验相当于看过 56 年、平均 α 为 0 的数据，难怪 3 年的业绩撼动不了它。</p>
+<p>最后是 MCMC 能给什么、不能给什么：</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">MCMC 的性质</div>
+  <ul style="margin:0">
+    <li>遍历的马尔可夫链满足大数定律；如果链还混合得足够快、$g$ 的方差有限，也满足中心极限定理：$\bar g_N\approx\E_\pi[g]$，标准误为 $\sqrt{\Var_\pi(g)/\text{ESS}}$，叫蒙特卡洛标准误（MCSE）。</li>
+    <li>MCMC 不需要归一化常数，但不给出 $p(y)$。做模型比较时要另外算。可以用桥抽样估计 $p(y)$，也可以改用 WAIC 或 LOO 这类指标。</li>
+    <li>后验有多个峰，或者参数强相关时，随机游走 MH 与 Gibbs 都很吃力。各个参数的尺度差异很大时，随机游走 MH 还多一个麻烦：同一个步长，对这个参数太大，对那个参数又太小。逐个参数更新的 Gibbs 没有步长，不受这一条影响。现代软件（Stan、PyMC）改用哈密顿蒙特卡洛（Hamiltonian Monte Carlo, HMC）和它的自动版 NUTS（no-U-turn sampler）。</li>
+  </ul>
+</div>
+<p>第一条里，$g$ 是我们关心的量，例如某个系数本身，$\bar g_N$ 是它在 $N$ 个样本上的平均。「混合得快」是指链很快就忘掉自己从哪里来。用图 6 的默认设置算一次：$\beta_1$ 的后验标准差是 0.391，ESS 约 795，所以 MCSE 是 $0.391/\sqrt{795}\approx0.014$。这两个数含义不同。0.391 是我们对 $\beta_1$ 的真实不确定，多抽样不会让它变小；0.014 只是计算误差，多抽样就能压下去。</p>
+<p>第二条里，桥抽样是借助一个常数已知的分布，把未知的归一化常数换算出来。WAIC（widely applicable information criterion）和 LOO（leave-one-out cross-validation，留一交叉验证）都不算 $p(y)$，而是估计模型对新数据预测得多好。</p>
+<p>第三条里，HMC 把参数看成一个在山谷里滑动的小球。它利用梯度，也就是后验的坡度，一次走得很远，又不容易被拒绝。NUTS 自动决定小球每次滑多远：一旦开始往回走就停。HMC 能缓解强相关带来的困难，但对相距很远的多个峰仍然没有好办法。F08 会细讲。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>一句话的判断：数据少、参数多，或者需要完整的预测分布时，贝叶斯方法最值得用；数据很多、只要一个估计值时，它的优势很小。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>贝叶斯方法的优势</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>小样本，有可靠的外部信息</td><td>用先验把信息明确写进来，例如「大多数 α ≈ 0」</td><td>要说明先验从哪里来，并做敏感性分析：换几个合理的先验，看结论变不变</td></tr>
+<tr><td>大量相关参数（多资产、多基金、多行业）</td><td>层次模型自动收缩，缓解多重比较（A09）</td><td>要能接受「可交换」的假设：事先看不出哪个参数特殊，可以当作来自同一个总体</td></tr>
+<tr><td>需要完整的不确定性（预测分布、决策）</td><td>后验预测天然包含参数不确定性；能直接给出 $\P(\theta\gt0\mid y)$</td><td>要做决策，还得说清楚每种错误的代价，也就是损失函数</td></tr>
+<tr><td>复杂模型（随机波动率、状态空间、缺失数据）</td><td>看不见的量也当作参数，用 MCMC 一起抽样</td><td>计算昂贵；要认真诊断收敛</td></tr>
+<tr><td>大数据、简单模型、只要点估计</td><td>优势很小，因为先验的影响会消失（Bernstein–von Mises 定理）</td><td>MLE / 正则化更快</td></tr>
+<tr><td>需要监管认可的「客观」程序</td><td>没有特别的优势</td><td>先验的主观性可能引起争议。可以补一项检查：反复模拟数据，看可信区间实际套住真值的比例</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>先看前面学过的。A07 的 MAP 估计就是后验众数，只取后验的一个点。A09 的多重比较问题，在层次模型中由收缩自然处理：挑出来的第一名已经被拉回来了。A10 的 Bootstrap 分布，在无信息先验下与后验相近，所以有人叫它「穷人的后验」。</p>
+<p>再看后面会用到的。B03 的岭回归与 Lasso 是 MAP。B10 的高斯过程把「参数」换成整条函数曲线，先验和似然都是正态，所以后验有现成的公式。B16 的变分自编码器用变分推断来近似后验，也就是找一个简单的分布去贴近它。这是 MCMC 之外的另一条路：通常更快，但近似误差不会随计算时间消失。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>A13 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B03」与「B10」：先验在这两章分别扮演什么角色？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>在 B03，先验变成了罚项，因为那里只取后验最高的一点（MAP）。在 B10，先验是「函数长什么样」的分布，也就是高斯过程。因为仍然是正态配正态，后验照样能用公式算出来，这是把 3.2 的共轭推广到了无穷多个参数。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码依次做七件事：</p>
+<ul>
+  <li>[1][2] 胜率的 Beta–二项后验，以及对未来 10 笔的预测。</li>
+  <li>[3] 基金 α 的正态–正态收缩。</li>
+  <li>[4] 跳空次数的 Gamma–泊松模型，预测分布是负二项。</li>
+  <li>[5] 用 MH 抽样贝叶斯逻辑回归，再和网格积分对照。网格积分是把参数空间切成密密的小格子，直接逐格求和，只有两个参数时算得动，可以当标准答案。</li>
+  <li>[6] 用 Gibbs 抽样正态–逆伽马模型，这个模型有解析答案，$\mu$ 的后验是 $t$ 分布，可以对照。</li>
+  <li>[7] 8 只基金的层次模型。</li>
+</ul>
+<p>完整脚本见 <a href="code/A13_bayesian.py"><code>code/A13_bayesian.py</code></a>。</p>
+<pre><code class="language-python" id="code-a13">"""A13 贝叶斯统计 —— 共轭先验、后验预测、Metropolis–Hastings、Gibbs、层次模型与收缩。
+运行：python A13_bayesian.py   （Python 3.13+，numpy、scipy）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats, special
+
+rng = np.random.default_rng(13)
+
+# ---------- 1. Beta–二项：策略胜率 ----------
+a0, b0 = 10, 10                       # 先验：胜率集中在 0.5 附近（相当于看过 20 笔「虚拟交易」）
+k, n = 34, 50                         # 观测：50 笔交易赢 34 笔
+post = stats.beta(a0 + k, b0 + n - k)
+lo, hi = post.ppf([0.025, 0.975])
+w_lo, w_hi = stats.binomtest(k, n).proportion_ci(method="wilson")
+print(f"[1] 先验 Beta({a0},{b0})，数据 {k}/{n}：后验 Beta({a0 + k},{b0 + n - k})   后验均值 {post.mean():.4f}（MLE {k / n:.4f}）   "
+      f"95% 可信区间 [{lo:.4f}, {hi:.4f}]   Wilson 置信区间 [{w_lo:.4f}, {w_hi:.4f}]   P(p &gt; 0.5 | 数据) = {post.sf(0.5):.4f}")
+print(f"    后验均值 = 先验均值与 MLE 的加权平均：权重 n/(a+b+n) = {n / (a0 + b0 + n):.4f}   "
+      f"→ {(a0 + b0) / (a0 + b0 + n) * 0.5 + n / (a0 + b0 + n) * k / n:.4f}")
+
+# ---------- 2. 后验预测：下一笔交易、未来 10 笔交易 ----------
+p_next = (a0 + k) / (a0 + b0 + n)
+m = 10
+bb = stats.betabinom(m, a0 + k, b0 + n - k)
+binom_plug = stats.binom(m, k / n)
+sim = rng.binomial(m, post.rvs(200_000, random_state=rng))
+print(f"[2] P(下一笔赢) = (a+k)/(a+b+n) = {p_next:.4f}   未来 {m} 笔中赢的笔数：后验预测（Beta-二项）方差 {bb.var():.3f}，"
+      f"模拟 {sim.var():.3f}；代入 MLE 的二项方差 {binom_plug.var():.3f}（低估了参数不确定性）")
+
+# ---------- 3. 正态–正态：基金 α 的收缩 ----------
+sigma, years = 0.15, 3                # 年化残差波动 15%，3 年数据
+se = sigma / np.sqrt(years)           # 年化 α 的标准误 ≈ 8.7%
+alpha_hat = 0.06                      # 样本 α = 6%/年
+tau = 0.02                            # 先验：α ~ N(0, 2%²)（大多数基金 α 接近 0）
+w = tau**2 / (tau**2 + se**2)
+post_mean, post_sd = w * alpha_hat, np.sqrt(1 / (1 / tau**2 + 1 / se**2))
+print(f"[3] α̂ = {alpha_hat:.2%}（SE {se:.2%}）   先验 N(0, {tau:.0%}²)：数据权重 w = τ²/(τ²+SE²) = {w:.4f}   "
+      f"后验均值 {post_mean:.3%}，后验 sd {post_sd:.3%}   —— 3 年数据几乎无法撼动「α ≈ 0」的先验")
+
+# ---------- 4. 伽马–泊松：跳跃频率，后验预测为负二项 ----------
+ag, bg = 2.0, 1.0                     # 先验 Gamma(形状 2, 速率 1)：每年约 2 次跳跃
+jumps = np.array([3, 1, 4, 2, 5])     # 5 年观测
+a_post, b_post = ag + jumps.sum(), bg + len(jumps)
+pred = stats.nbinom(a_post, b_post / (b_post + 1))
+lam_s = rng.gamma(a_post, 1 / b_post, 200_000)
+sim = rng.poisson(lam_s)
+print(f"[4] 后验 Gamma({a_post:.0f}, {b_post:.0f})：λ 的后验均值 {a_post / b_post:.4f}   明年跳跃数的后验预测：负二项 均值 {pred.mean():.4f} 方差 {pred.var():.4f}"
+      f"（模拟 {sim.mean():.4f} / {sim.var():.4f}）   P(≥ 6 次) = {pred.sf(5):.4f}，代入泊松 {stats.poisson(a_post / b_post).sf(5):.4f}")
+
+# ---------- 5. Metropolis–Hastings：贝叶斯逻辑回归 ----------
+n = 60
+x = rng.standard_normal(n)
+y = (rng.random(n) &lt; special.expit(-0.5 + 1.5 * x)).astype(float)
+def log_post(b):                      # 先验 β ~ N(0, 2² I)
+    eta = b[0] + b[1] * x
+    return np.sum(y * eta - np.logaddexp(0, eta)) - 0.5 * np.sum(b**2) / 4.0
+def mh(scale, N=40_000, start=(0.0, 0.0)):
+    b = np.array(start); lp = log_post(b); out = np.empty((N, 2)); acc = 0
+    for i in range(N):
+        prop = b + scale * rng.standard_normal(2)
+        lpp = log_post(prop)
+        if np.log(rng.random()) &lt; lpp - lp:
+            b, lp = prop, lpp; acc += 1
+        out[i] = b
+    return out, acc / N
+def ess(z):
+    """有效样本量 N/τ，τ = −1 + 2 Σ_m (ρ_{2m} + ρ_{2m+1})，在成对和首次为负时截断（Geyer 初始正序列）。"""
+    z = z - z.mean(); N = len(z)
+    f = np.fft.rfft(z, 2 * N); acf = np.fft.irfft(f * np.conj(f))[:N]; acf /= acf[0]
+    tau = -1.0
+    for m in range(0, N // 2 - 1):
+        pair = acf[2 * m] + acf[2 * m + 1]
+        if pair &lt; 0:
+            break
+        tau += 2 * pair
+    return N / tau
+for scale in [0.05, 0.6, 5.0]:
+    ch, acc = mh(scale)
+    burn = ch[5000:]
+    print(f"[5] MH 提议步长 {scale:&lt;4}：接受率 {acc:.3f}   β₁ 后验均值 {burn[:, 1].mean():.4f}   后验 sd {burn[:, 1].std():.4f}   ESS(β₁) ≈ {ess(burn[:, 1]):.0f} / {len(burn)}")
+# 网格积分作为金标准
+g0, g1 = np.linspace(-3, 2, 401), np.linspace(-1, 5, 481)
+G = np.array([[log_post(np.array([u, v])) for u in g0] for v in g1])
+P = np.exp(G - G.max()); P /= P.sum()
+m1 = np.sum(P.sum(axis=1) * g1)
+print(f"    网格积分：β₁ 后验均值 {m1:.4f}，后验 sd {np.sqrt(np.sum(P.sum(axis=1) * (g1 - m1) ** 2)):.4f}")
+
+# ---------- 6. Gibbs：正态均值与方差（正态–逆伽马共轭，可与解析的 t 边际比较） ----------
+data = 0.0005 + 0.012 * rng.standard_normal(40)                     # 40 个日收益
+mu0, k0, a_, b_ = 0.0, 1.0, 2.0, 2e-4                                # μ | σ² ~ N(μ0, σ²/κ0)，σ² ~ IG(a, b)
+nn, xb, S = len(data), data.mean(), np.sum((data - data.mean()) ** 2)
+kn, mun = k0 + nn, (k0 * mu0 + nn * xb) / (k0 + nn)
+an, bn = a_ + nn / 2, b_ + 0.5 * S + k0 * nn * (xb - mu0) ** 2 / (2 * (k0 + nn))
+mu_t = stats.t(df=2 * an, loc=mun, scale=np.sqrt(bn / (an * kn)))   # μ 的解析边际后验
+mu, s2, draws = 0.0, 1e-4, []
+for it in range(30_000):
+    # μ | σ², y ~ N((κ0 μ0 + n ȳ)/(κ0 + n), σ²/(κ0 + n))
+    mu = rng.normal(mun, np.sqrt(s2 / kn))
+    # σ² | μ, y ~ IG(a + (n+1)/2, b + ½[Σ(y−μ)² + κ0 (μ−μ0)²])
+    s2 = 1 / rng.gamma(a_ + (nn + 1) / 2, 1 / (b_ + 0.5 * (np.sum((data - mu) ** 2) + k0 * (mu - mu0) ** 2)))
+    draws.append((mu, s2))
+d = np.array(draws[2000:])
+print(f"[6] Gibbs：μ 后验均值 {d[:, 0].mean() * 1e4:.3f} bp（解析 {mu_t.mean() * 1e4:.3f}）   sd {d[:, 0].std() * 1e4:.3f} bp（解析 {mu_t.std() * 1e4:.3f}）   "
+      f"P(μ &gt; 0) = {np.mean(d[:, 0] &gt; 0):.4f}（解析 {mu_t.sf(0):.4f}）")
+
+# ---------- 7. 层次模型：8 只基金的 α，部分汇总（经验贝叶斯） ----------
+J, reps = 8, 4000
+se_j = np.array([0.05, 0.06, 0.07, 0.08, 0.06, 0.09, 0.05, 0.07])
+for tau_true in [0.0, 0.02, 0.06, 0.15]:
+    mse = {"不汇总": 0.0, "完全汇总": 0.0, "部分汇总(EB)": 0.0}
+    for _ in range(reps):
+        th = 0.01 + tau_true * rng.standard_normal(J)
+        yj = th + se_j * rng.standard_normal(J)
+        wj = 1 / se_j**2
+        mu_hat = np.sum(wj * yj) / wj.sum()
+        Q = np.sum(wj * (yj - mu_hat) ** 2)                         # 矩估计 τ²（DerSimonian–Laird）
+        tau2 = max(0.0, (Q - (J - 1)) / (wj.sum() - np.sum(wj**2) / wj.sum()))
+        B = se_j**2 / (se_j**2 + tau2)                              # 收缩因子
+        est = {"不汇总": yj, "完全汇总": np.full(J, mu_hat), "部分汇总(EB)": B * mu_hat + (1 - B) * yj}
+        for kk, e in est.items():
+            mse[kk] += np.mean((e - th) ** 2) / reps
+    print(f"[7] 8 只基金 α（SE 5%–9%），真实 τ = {tau_true:.0%}：平均 MSE ×10⁴  " + "   ".join(f"{kk} {v * 1e4:6.2f}" for kk, v in mse.items()))</code></pre>
+<div class="code-out" id="out-a13">[1] 先验 Beta(10,10)，数据 34/50：后验 Beta(44,26)   后验均值 0.6286（MLE 0.6800）   95% 可信区间 [0.5131, 0.7371]   Wilson 置信区间 [0.5419, 0.7924]   P(p &gt; 0.5 | 数据) = 0.9853
+    后验均值 = 先验均值与 MLE 的加权平均：权重 n/(a+b+n) = 0.7143   → 0.6286
+[2] P(下一笔赢) = (a+k)/(a+b+n) = 0.6286   未来 10 笔中赢的笔数：后验预测（Beta-二项）方差 2.631，模拟 2.621；代入 MLE 的二项方差 2.176（低估了参数不确定性）
+[3] α̂ = 6.00%（SE 8.66%）   先验 N(0, 2%²)：数据权重 w = τ²/(τ²+SE²) = 0.0506   后验均值 0.304%，后验 sd 1.949%   —— 3 年数据几乎无法撼动「α ≈ 0」的先验
+[4] 后验 Gamma(17, 6)：λ 的后验均值 2.8333   明年跳跃数的后验预测：负二项 均值 2.8333 方差 3.3056（模拟 2.8351 / 3.2865）   P(≥ 6 次) = 0.0829，代入泊松 0.0681
+[5] MH 提议步长 0.05：接受率 0.926   β₁ 后验均值 1.1747   后验 sd 0.3498   ESS(β₁) ≈ 157 / 35000
+[5] MH 提议步长 0.6 ：接受率 0.325   β₁ 后验均值 1.1589   后验 sd 0.3545   ESS(β₁) ≈ 4293 / 35000
+[5] MH 提议步长 5.0 ：接受率 0.009   β₁ 后验均值 1.1187   后验 sd 0.3405   ESS(β₁) ≈ 156 / 35000
+    网格积分：β₁ 后验均值 1.1632，后验 sd 0.3592
+[6] Gibbs：μ 后验均值 -10.002 bp（解析 -9.992）   sd 18.351 bp（解析 18.279）   P(μ &gt; 0) = 0.2881（解析 0.2893）
+[7] 8 只基金 α（SE 5%–9%），真实 τ = 0%：平均 MSE ×10⁴  不汇总  46.08   完全汇总   5.00   部分汇总(EB)   7.98
+[7] 8 只基金 α（SE 5%–9%），真实 τ = 2%：平均 MSE ×10⁴  不汇总  45.71   完全汇总   8.26   部分汇总(EB)  10.93
+[7] 8 只基金 α（SE 5%–9%），真实 τ = 6%：平均 MSE ×10⁴  不汇总  44.80   完全汇总  36.86   部分汇总(EB)  25.39
+[7] 8 只基金 α（SE 5%–9%），真实 τ = 15%：平均 MSE ×10⁴  不汇总  45.01   完全汇总 206.04   部分汇总(EB)  40.28</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 样本胜率是 0.68。加上先验 Beta(10,10) 之后，后验均值是 0.63，被拉向了 0.5。$\P(p\gt0.5\mid\text{数据})=0.985$，意思是「看过数据之后，胜率超过 50% 的概率是 98.5%」。这正是第 1 节问的问题。频率学派的 $p$ 值不能直接回答它：$p$ 值是假设胜率等于 50% 时，数据这么极端或者更极端的概率。</li>
+  <li>[2][4] 后验预测的方差是 2.63 和 3.31，都大于代入法的 2.18 和 2.83。方差算小了，极端情形的概率也会跟着算小：「明年 ≥ 6 次跳空」的概率，后验预测是 8.3%，代入泊松只给 6.8%。</li>
+  <li>[5] 网格积分给出的 $\beta_1$ 后验均值是 1.163。步长 0.6 得到 1.159，最接近；步长 0.05 和 5 分别是 1.175 和 1.119，偏得多一些。三个结果的可靠程度差得很多。步长 0.6 的接受率是 33%，35000 个样本相当于约 4300 个独立样本。步长 0.05 与 5 都只相当于约 160 个，相差近 30 倍。这里的 60 个观测是另外生成的，和图 6 不是同一批，所以后验均值和图 6 的 1.53 不同。</li>
+  <li>[6] Gibbs 算出的 $\mu$ 的均值和标准差，与解析的 Student $t$ 答案相差不到 0.1 个基点。基点（bp）是万分之一。</li>
+  <li>[7] 真实 $\tau$ 从 0 到 15%，部分汇总的 MSE 始终低于各自估计。完全汇总在 $\tau$ 小时略优，但 $\tau=15\%$ 时，它的 MSE 是各自估计的 4.6 倍。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「均匀先验 = 无信息」。</strong>均匀只是对某一种写法均匀。让胜率 $p$ 在 0 到 1 上均匀，再换成对数几率 $\log\frac{p}{1-p}$ 来看，就不均匀了。对数几率落在 0 到 1 之间的概率约 23%，落在 3 到 4 之间的只有约 3%。先验总带有信息，而且依赖参数怎么写。Jeffreys 先验按 Fisher 信息的平方根来定密度，好处是换一种参数写法，结论不变，但它也不一定是好的选择。正确的做法是说清楚先验代表什么判断，再换几个先验看结论稳不稳。</li>
+  <li><strong>用数据选先验再用同一数据算后验。</strong>这叫「双重使用数据」：同一份信息算了两次，区间会过窄。经验贝叶斯就是这样做的。$J$ 较大时，$\mu,\tau$ 估得准，影响不大，可以接受。$J$ 小时，应该把 $\tau$ 的不确定性也计入，用完全贝叶斯。</li>
+  <li><strong>迹图看起来平稳就认为收敛。</strong>后验有多个峰时，链可能长期困在一个峰里，迹图照样平稳，图 4 的「双峰」就是这样。应该从分散的起点跑多条链，再看 $\hat R$。</li>
+  <li><strong>报告「抽了 10 万个样本」却不报告 ESS。</strong>样本高度相关时，10 万个可能只相当于几百个。Python [5] 里，35000 个样本最少的一次只抵 156 个。应该同时报告 ESS 和 MCSE。</li>
+  <li><strong>把可信区间当作置信区间的同义词</strong>，或者反过来。95% 可信区间说的是「给定这批数据和这个先验，参数在里面的概率」。先验错了的时候，反复抽样，它套住真值的比例不一定是 95%。例如真实胜率是 0.7，却用了 Beta(30,30) 这样坚信 50% 的先验，50 笔交易算出的 95% 可信区间，只有约 22% 的时候套得住真值。报告时要写明是哪一种区间；用可信区间，还要写明先验。</li>
+  <li><strong>不正常先验导致不正常后验。</strong>不正常（improper）先验是指总概率加起来是无穷大的「先验」，例如在整条数轴上处处一样高。有时它能得到正常的后验，有时不能。例如层次模型中 $p(\tau)\propto1/\tau$ 会使后验不可积：$\tau$ 接近 0 时，数据的似然并不会降到 0，而 $1/\tau$ 冲向无穷。这时后验根本不存在，MCMC 却照样输出看似合理的数字。没有把握时，就用正常的先验，例如给 $\tau$ 一个较宽的半正态分布，也就是只取正半边的正态。</li>
+</ol>
+
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>设 β 是某只股票对大盘的敏感度，是一个未知参数。分别用一句话解释「β 的 95% 置信区间为 [0.8, 1.4]」与「β 的 95% 可信区间为 [0.8, 1.4]」。哪一种说法允许你说「β 有 95% 的概率在 0.8 与 1.4 之间」？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>置信区间：</strong>95% 说的是构造区间的<em>程序</em>。重复抽样很多次，每次都这样算一个区间，约 95% 的区间套住真值。对 [0.8, 1.4] 这一个具体的区间，真值要么在里面，要么不在，没有概率可言。</p>
+    <p><strong>可信区间：</strong>给定这批数据和先验，$\P(0.8\le\beta\le1.4\mid y)=0.95$。</p>
+    <p>只有可信区间允许你说那句话。代价是要先选一个先验，先验不同，区间也会不同。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>某策略的胜率未知，先验是 Beta(2,2)。10 笔交易赢了 7 笔。求胜率的后验分布、后验均值、后验众数（MAP），以及下一笔交易赢的后验预测概率。提示：Beta$(a,b)$ 的众数是 $\frac{a-1}{a+b-2}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把真实的 7 赢 3 输加到先验的 2 赢 2 输上。</p>
+    <p>后验是 Beta(9,5)。均值是 $9/14\approx0.643$，众数是 $(9-1)/(9+5-2)=8/12\approx0.667$。下一笔赢的概率等于后验均值 $=0.643$，因为给定胜率后，下一笔赢的概率就是胜率本身，再按后验求平均。</p>
+    <p>MLE 是 0.7。均值和众数都比它低，因为先验把估计拉向了 0.5。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>$y_1,\dots,y_n$ 是过去 $n$ 年每年的跳空次数。设 $y_1,\dots,y_n\iid$ 泊松$(\lambda)$，先验 $\lambda\sim$ Gamma$(\alpha,\beta)$，密度 $\propto\lambda^{\alpha-1}e^{-\beta\lambda}$。推导 $\lambda$ 的后验，并用全方差公式求下一年次数 $\tilde y$ 的预测均值与方差。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：似然乘先验，合并 $\lambda$ 的幂次和指数，认出 Gamma 分布；再把「给定 $\lambda$ 的均值和方差」按后验求平均。</p>
+    $$
+    \begin{aligned}
+    p(\lambda\mid\bm y) &\propto \prod_i\lambda^{y_i}e^{-\lambda}\cdot\lambda^{\alpha-1}e^{-\beta\lambda}=\lambda^{\alpha+S-1}e^{-(\beta+n)\lambda} && \text{丢掉不含 }\lambda\text{ 的 }1/y_i!\text{；}S=\textstyle\sum y_i \\
+    \lambda\mid\bm y &\sim \text{Gamma}(\alpha+S,\ \beta+n)=:\text{Gamma}(\alpha',\beta') && \text{和 Gamma 密度的形状对照} \\
+    \E[\tilde y\mid\bm y] &= \E[\E(\tilde y\mid\lambda)]=\E[\lambda\mid\bm y]=\alpha'/\beta' && \text{全期望公式；泊松的均值是 }\lambda \\
+    \Var(\tilde y\mid\bm y) &= \E[\lambda]+\Var(\lambda)=\frac{\alpha'}{\beta'}+\frac{\alpha'}{\beta'^2}=\frac{\alpha'}{\beta'}\Big(1+\frac{1}{\beta'}\Big) && \text{全方差公式；泊松的方差也是 }\lambda
+    \end{aligned}
+    $$
+    <p>这正是负二项分布（形状 $\alpha'$，成功概率 $\beta'/(\beta'+1)$）的均值与方差。方差比均值大 $\alpha'/\beta'^2$，多出来的部分来自 $\lambda$ 没有估准；年数 $n$ 越多，$\beta'$ 越大，这一部分越小。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>一只基金的收益里，大盘解释不了的那部分每年波动 15%。样本 α = 6%，先验 $\alpha\sim\N(0,(2\%)^2)$。用 $T$ 年数据时，样本 α 的标准误是 $15\%/\sqrt T$。(a) 3 年数据时，数据权重 $w$ 与后验均值各是多少？(b) 需要多少年数据，后验均值才会达到样本 α 的一半？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先验均值是 0，所以后验均值就是 $w$ 乘样本 α，而 $w$ 等于先验方差除以「先验方差 + 标准误的平方」。</p>
+    <p>(a) $\text{SE}=15\%/\sqrt3=8.66\%$，$w=\frac{0.02^2}{0.02^2+0.0866^2}=\frac{0.0004}{0.0004+0.0075}\approx0.0506$，后验均值 $\approx0.30\%$。</p>
+    <p>(b) 后验均值是样本 α 的一半，就是 $w=0.5$，也就是数据和先验一样准，$\text{SE}=\tau$。由 $15\%/\sqrt T=2\%$ 解出 $T=56.25$ 年。</p>
+    <p>含义：3 年的业绩几乎不改变「多数基金没有 α」的判断，要半个多世纪的数据才能和这个先验平起平坐。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>Metropolis 算法用的是对称提议：从 $\theta$ 提议 $\theta'$ 和反过来一样容易，$q(\theta'\mid\theta)=q(\theta\mid\theta')$。目标密度是 $\pi$，接受概率是 $\min\{1,\pi(\theta')/\pi(\theta)\}$。证明它满足细致平衡，也就是从 $\theta$ 流向 $\theta'$ 的概率等于反方向的；并说明为什么目标密度只需知道到一个常数因子为止。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把 $\theta\to\theta'$ 的流量写成「所在位置的密度 × 提议 × 接受」，乘进 min 之后，它对 $\theta$ 和 $\theta'$ 是对称的，因为 min 与两项的顺序无关。最后再把 $\pi(\theta')$ 从 min 里提出来，就是反方向的流量。</p>
+    $$
+    \begin{aligned}
+    \pi(\theta)q(\theta'\mid\theta)\min\Big\{1,\frac{\pi(\theta')}{\pi(\theta)}\Big\} &= q(\theta'\mid\theta)\min\{\pi(\theta),\pi(\theta')\} && \text{把 }\pi(\theta)\text{ 乘进 min 的两项} \\
+    &= q(\theta\mid\theta')\min\{\pi(\theta'),\pi(\theta)\}=\pi(\theta')q(\theta\mid\theta')\min\Big\{1,\frac{\pi(\theta)}{\pi(\theta')}\Big\} && q\text{ 对称，提出 }\pi(\theta')
+    \end{aligned}
+    $$
+    <p>算法只用到比值 $\pi(\theta')/\pi(\theta)$。若 $\pi=c\cdot\tilde\pi$，常数 $c$ 在分子分母里各出现一次，约掉了。对后验来说，$c$ 就是 $1/p(y)$，所以那个算不出的积分根本用不到。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>目标是二维标准正态，两个坐标的相关系数是 $\rho$。用 Gibbs 轮流更新 $x$ 和 $y$，得到 10000 个样本。3.4 说过，$x$ 链是系数为 $\rho^2$ 的 AR(1)。$\rho=0.95$ 时，$x$ 坐标的有效样本量约是多少？若改为 $\rho=0.5$ 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$x$ 链为 AR(1)，系数 $\phi=\rho^2$，3.5 算过 $\text{ESS}/N=\frac{1-\phi}{1+\phi}$，代入即可。</p>
+    <p>$\rho=0.95$：$\phi=0.9025$，比例 $0.0975/1.9025\approx0.0513$，ESS ≈ 513。</p>
+    <p>$\rho=0.5$：$\phi=0.25$，比例 $0.75/1.25=0.6$，ESS ≈ 6000。</p>
+    <p>含义：同样抽 10000 次，参数高度相关时，信息量只有弱相关时的十二分之一左右。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>有 $J$ 只基金，第 $j$ 只的真实 α 是 $\theta_j$，样本 α 是 $y_j$。层次模型是 $y_j\mid\theta_j\sim\N(\theta_j,\sigma^2)$，$\theta_j\sim\N(\mu,\tau^2)$，各只基金互相独立，标准误 $\sigma$ 都相同且已知。先把 $\mu,\tau$ 当作给定的数，证明 $y_j$ 的边际分布，也就是把 $\theta_j$ 平均掉之后的分布，为 $\N(\mu,\sigma^2+\tau^2)$。再据此给出 $\tau^2$ 的一个矩估计：让样本方差等于理论方差，反解出 $\tau^2$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$y_j$ 的波动有两个独立的来源，基金之间的差异和测量噪声，方差相加；而 $y_j$ 的总方差可以用样本方差来估计，减去已知的噪声，剩下的就是 $\tau^2$。</p>
+    $$
+    \begin{aligned}
+    y_j &= \theta_j+\varepsilon_j=\mu+(\theta_j-\mu)+\varepsilon_j && \varepsilon_j\sim\N(0,\sigma^2)\text{ 与 }\theta_j\text{ 独立} \\
+    y_j &\sim \N(\mu,\ \tau^2+\sigma^2) && \text{独立正态相加仍是正态，方差相加} \\
+    \E\Big[\tfrac{1}{J-1}\textstyle\sum_j(y_j-\bar y)^2\Big] &= \sigma^2+\tau^2\ \Rightarrow\ \hat\tau^2=\max\Big\{0,\ \tfrac{1}{J-1}\textstyle\sum(y_j-\bar y)^2-\sigma^2\Big\} && \text{样本方差无偏；方差不能为负}
+    \end{aligned}
+    $$
+    <p>代入 $B=\sigma^2/(\sigma^2+\hat\tau^2)$，再用样本均值 $\bar y$ 代替 $\mu$，就得到经验贝叶斯收缩。它与 James–Stein 估计本质相同，只是常数略有差别。</p>
+    <p>含义：样本 α 的分散程度如果没有超过噪声该有的水平，就得到 $\hat\tau^2=0$。这说明看不出基金之间有真实差别，所有估计完全收缩到平均值。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§6.2.2 末尾「Bayesian Interpretation for Ridge Regression and the Lasso」：正态 / 拉普拉斯先验与罚项的对应（图 6.11）。</li>
+  <li><strong>ESL</strong>（2nd ed.）§8.3 Bayesian Methods（贝叶斯与 Bootstrap 的关系）；§8.4 Bootstrap 与贝叶斯推断；§8.6 MCMC for Sampling from the Posterior（Gibbs 采样与混合模型）。</li>
+  <li><strong>Murphy PML</strong>（2022）§4.6 Bayesian statistics：共轭先验（beta-二项、Dirichlet-多项、高斯）、后验预测、可信区间、经验贝叶斯与层次先验。想系统学 MCMC，看它的续作 <em>Probabilistic Machine Learning: Advanced Topics</em>（2023）第 12 章（MH、Gibbs）与第 11 章（蒙特卡洛基础）。</li>
+  <li>补充：Gelman et al., <em>Bayesian Data Analysis</em>（3rd ed.）第 2 章（单参数模型）、第 5 章（层次模型，八校例子）、第 11 章（MCMC 基础与 $\hat R$）；Efron &amp; Morris (1975) 关于 James–Stein 估计的棒球击球率例子。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = t => 1 / (1 + Math.exp(-t));
+  const betaQ = (p, a, b) => M.quantile_(x => M.betaCdf(x, a, b), p, 0, 1);
+  const wilson = (k, n, z = 1.959964) => { if (n === 0) return [0, 1]; const ph = k / n, d = 1 + z * z / n, c = (ph + z * z / (2 * n)) / d, h = z * Math.sqrt(ph * (1 - ph) / n + z * z / (4 * n * n)) / d; return [c - h, c + h]; };
+  const nbPmf = (y, a, b) => Math.exp(M.lgamma(y + a) - M.lgamma(a) - M.lgamma(y + 1) + a * Math.log(b / (b + 1)) - y * Math.log(b + 1));
+  function acf(x, K) { const n = x.length, m = M.mean(x), v = x.reduce((s, t) => s + (t - m) ** 2, 0); return M.range(0, K + 1).map(k => { let s = 0; for (let i = 0; i + k < n; i++) s += (x[i] - m) * (x[i + k] - m); return s / v; }); }
+  function essOf(x) { const r = acf(x, Math.min(x.length - 2, 1000)); let tau = -1; for (let m = 0; 2 * m + 1 < r.length; m++) { const pr = r[2 * m] + r[2 * m + 1]; if (pr < 0) break; tau += 2 * pr; } return x.length / Math.max(tau, 1e-9); }
+
+  /* ====================== 图 1：Beta–二项 ====================== */
+  (function () {
+    const s = { a: 1, b: 1, n: 50, seq: [] };
+    const ro = SC.readout('ro-beta');
+    let seeder;
+    const gen = R => { s.seq = Array.from({ length: 300 }, () => (R.random() < 0.6 ? 1 : 0)); };
+    SC.slider('ctl-beta', { label: '先验 $a$', min: 0.5, max: 40, step: 0.5, value: s.a, onInput: v => { s.a = v; ch.update(); } });
+    SC.slider('ctl-beta', { label: '先验 $b$', min: 0.5, max: 40, step: 0.5, value: s.b, onInput: v => { s.b = v; ch.update(); } });
+    SC.slider('ctl-beta', { label: '交易笔数 $n$', min: 0, max: 300, step: 1, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-beta', { seed: 2, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-beta', P => {
+      const k = s.seq.slice(0, s.n).reduce((a, b) => a + b, 0), n = s.n, A = s.a + k, B = s.b + n - k, xs = M.linspace(0.001, 0.999, 400);
+      const post = xs.map(x => M.betaPdf(x, A, B)), prior = xs.map(x => M.betaPdf(x, s.a, s.b)), lik = xs.map(x => M.betaPdf(x, k + 1, n - k + 1));
+      const top = Math.min(Math.max(...post, ...prior.filter(Number.isFinite), ...lik) * 1.12, 40);
+      const ci = [betaQ(0.025, A, B), betaQ(0.975, A, B)], wi = wilson(k, n);
+      ro.set(`数据 $${k}/${n}$ &nbsp;·&nbsp; 后验 Beta$(${F(A, 1)},${F(B, 1)})$，均值 $${F(A / (A + B), 4)}$${n ? `（MLE $${F(k / n, 4)}$，数据权重 $w=${F(n / (s.a + s.b + n), 3)}$）` : ''} &nbsp;·&nbsp; 95% 可信区间 $[${F(ci[0], 3)},${F(ci[1], 3)}]$，Wilson $[${F(wi[0], 3)},${F(wi[1], 3)}]$ &nbsp;·&nbsp; $\\P(p>0.5\\mid\\text{数据})=${F(1 - M.betaCdf(0.5, A, B), 4)}$`);
+      return { data: [
+        { x: xs, y: prior, line: { color: P.ink2, width: 2, dash: 'dash' }, name: `先验 Beta(${s.a}, ${s.b})`, hoverinfo: 'skip' },
+        { x: xs, y: lik, line: { color: P.c[3], width: 2, dash: 'dot' }, name: '似然（归一化）', hoverinfo: 'skip' },
+        { x: xs, y: post, line: { color: P.c[0], width: 3 }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[0], 0.15), name: '后验', hovertemplate: 'p=%{x:.3f}<br>密度 %{y:.2f}<extra></extra>' },
+        { x: ci, y: [top * 0.93, top * 0.93], mode: 'lines+markers', line: { color: P.c[1], width: 4 }, marker: { symbol: 'line-ns-open', size: 12 }, name: '95% 可信区间', hoverinfo: 'skip' },
+        { x: wi, y: [top * 0.85, top * 0.85], mode: 'lines+markers', line: { color: P.ink2, width: 4 }, marker: { symbol: 'line-ns-open', size: 12 }, name: 'Wilson 95% 置信区间', hoverinfo: 'skip' },
+        { x: [0.6, 0.6], y: [0, top], line: { color: P.c[2], width: 1.5, dash: 'dot' }, name: '真实 p = 0.6', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: '胜率 p' }, range: [0, 1] }, yaxis: { title: { text: '密度' }, range: [0, top] } } };
+    });
+  })();
+
+  /* ====================== 图 2：正态–正态收缩 ====================== */
+  (function () {
+    const s = { ah: 6, yrs: 3, tau: 2 };
+    const ro = SC.readout('ro-shrink');
+    SC.slider('ctl-shrink', { label: '样本 $\\hat\\alpha$（%）', min: -10, max: 15, step: 0.5, value: s.ah, onInput: v => { s.ah = v; ch.update(); } });
+    SC.slider('ctl-shrink', { label: '年数', min: 1, max: 80, step: 1, value: s.yrs, fmt: v => v.toFixed(0), onInput: v => { s.yrs = v; ch.update(); } });
+    SC.slider('ctl-shrink', { label: '先验 $\\tau$（%）', min: 0.5, max: 20, step: 0.5, value: s.tau, onInput: v => { s.tau = v; ch.update(); } });
+    const ch = SC.chart('ch-shrink', P => {
+      const se = 15 / Math.sqrt(s.yrs), w = s.tau ** 2 / (s.tau ** 2 + se ** 2), m = w * s.ah, sd = Math.sqrt(1 / (1 / s.tau ** 2 + 1 / se ** 2)), xs = M.linspace(-20, 25, 500);
+      ro.set(`$\\text{SE}=15\\%/\\sqrt{${s.yrs}}=${F(se, 2)}\\%$ &nbsp;·&nbsp; 数据权重 $w=\\tau^2/(\\tau^2+\\text{SE}^2)=${F(w, 4)}$ &nbsp;·&nbsp; 后验 $\\N(${F(m, 3)}\\%,\\ ${F(sd, 3)}\\%^2)$ &nbsp;·&nbsp; $\\P(\\alpha>0\\mid\\text{数据})=${F(1 - M.normCdf(-m / sd), 3)}$ &nbsp;·&nbsp; 使 $w=0.5$ 所需年数 $(15/\\tau)^2=${F((15 / s.tau) ** 2, 1)}$`);
+      const pr = xs.map(x => M.normPdf(x, 0, s.tau)), li = xs.map(x => M.normPdf(x, s.ah, se)), po = xs.map(x => M.normPdf(x, m, sd)), top = Math.max(...pr, ...li, ...po) * 1.08;
+      return { data: [
+        { x: xs, y: pr, line: { color: P.ink2, width: 2, dash: 'dash' }, name: '先验 N(0, τ²)', hoverinfo: 'skip' },
+        { x: xs, y: li, line: { color: P.c[3], width: 2, dash: 'dot' }, name: '似然 N(α̂, SE²)', hoverinfo: 'skip' },
+        { x: xs, y: po, line: { color: P.c[0], width: 3 }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[0], 0.15), name: '后验', hovertemplate: 'α=%{x:.2f}%<br>密度 %{y:.3f}<extra></extra>' },
+        { x: [s.ah, s.ah], y: [0, top], line: { color: P.c[3], width: 1.5 }, name: 'α̂', hoverinfo: 'skip' },
+        { x: [m, m], y: [0, top], line: { color: P.c[1], width: 2.5 }, name: '后验均值', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '年化 α（%）' }, range: [-20, 25] }, yaxis: { title: { text: '密度' }, range: [0, top] } } };
+    });
+  })();
+
+  /* ====================== 图 3：后验预测 ====================== */
+  (function () {
+    const s = { m: 2, a0: 2, b0: 1, obs: [] };
+    const ro = SC.readout('ro-pred');
+    let seeder;
+    const gen = R => { s.obs = Array.from({ length: 100 }, () => R.poisson(3)); };
+    SC.slider('ctl-pred', { label: '观测年数 $m$', min: 0, max: 100, step: 1, value: s.m, fmt: v => v.toFixed(0), onInput: v => { s.m = v; ch.update(); } });
+    SC.slider('ctl-pred', { label: '先验形状 $\\alpha$', min: 0.5, max: 20, step: 0.5, value: s.a0, onInput: v => { s.a0 = v; ch.update(); } });
+    SC.slider('ctl-pred', { label: '先验速率 $\\beta$', min: 0.2, max: 10, step: 0.1, value: s.b0, onInput: v => { s.b0 = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-pred', { seed: 5, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-pred', P => {
+      const S = s.obs.slice(0, s.m).reduce((a, b) => a + b, 0), A = s.a0 + S, B = s.b0 + s.m, lam = A / B, K = M.range(0, Math.max(14, Math.ceil(lam + 6 * Math.sqrt(lam * (1 + 1 / B))) + 1));
+      const pp = K.map(k => nbPmf(k, A, B)), pl = K.map(k => M.poisPmf(k, lam));
+      const tailNB = 1 - pp.slice(0, 6).reduce((a, b) => a + b, 0), tailP = 1 - pl.slice(0, 6).reduce((a, b) => a + b, 0);
+      ro.set(`${s.m} 年共 ${S} 次 &nbsp;·&nbsp; 后验 Gamma$(${F(A, 1)},${F(B, 1)})$，$\\E[\\lambda]=${F(lam, 3)}$ &nbsp;·&nbsp; 后验预测：均值 $${F(lam, 3)}$，方差 $${F(lam * (1 + 1 / B), 3)}$；代入泊松方差 $${F(lam, 3)}$ &nbsp;·&nbsp; $\\P(\\tilde y\\ge6)$：后验预测 $${F(tailNB, 4)}$，代入 $${F(tailP, 4)}$`);
+      return { data: [
+        { type: 'bar', x: K.map(k => k - 0.2), y: pp, width: 0.38, marker: { color: P.c[0] }, name: '后验预测（负二项）', hovertemplate: 'y=%{customdata}<br>%{y:.4f}<extra></extra>', customdata: K },
+        { type: 'bar', x: K.map(k => k + 0.2), y: pl, width: 0.38, marker: { color: P.c[1] }, name: '代入 λ̂ 的泊松', hovertemplate: 'y=%{customdata}<br>%{y:.4f}<extra></extra>', customdata: K },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '明年跳空次数' }, dtick: 1 }, yaxis: { title: { text: '概率' } } } };
+    });
+  })();
+
+  /* ====================== 图 4：MH 动画 ====================== */
+  const TARGETS = {
+    corr: { label: '相关正态', lp: (x, y) => -0.5 * (x * x - 1.8 * x * y + y * y) / 0.19, xr: [-4, 4], yr: [-4, 4], mean: [0, 0], start: [-3, 3] },
+    banana: { label: '香蕉形', lp: (x, y) => -x * x / 4.5 - (y - 0.5 * x * x + 1) ** 2 / 0.72, xr: [-5, 5], yr: [-2.5, 7], mean: [0, 0.125], start: [0, 4] },
+    bimodal: { label: '双峰', lp: (x, y) => { const a = -((x + 2) ** 2 + (y + 2) ** 2) / 0.72, b = -((x - 2) ** 2 + (y - 2) ** 2) / 0.72, m = Math.max(a, b); return m + Math.log(Math.exp(a - m) + Math.exp(b - m)); }, xr: [-4.5, 4.5], yr: [-4.5, 4.5], mean: [0, 0], start: [-2, -2] },
+  };
+  (function () {
+    const s = { tg: 'corr', sc: 0.6, ch: [], cur: null, lp: 0, acc: 0, last: null, lastAcc: true, R: null };
+    const ro = SC.readout('ro-mcmc');
+    let seeder;
+    function reset(R) { if (R) s.R = R; const T = TARGETS[s.tg]; s.cur = T.start.slice(); s.lp = T.lp(...s.cur); s.ch = [s.cur.slice()]; s.acc = 0; s.last = null; }
+    function iter(k) { const T = TARGETS[s.tg]; for (let i = 0; i < k; i++) { const pr = [s.cur[0] + s.sc * s.R.normal(), s.cur[1] + s.sc * s.R.normal()], lpp = T.lp(...pr); s.last = pr; s.lastAcc = Math.log(s.R.random()) < lpp - s.lp; if (s.lastAcc) { s.cur = pr; s.lp = lpp; s.acc++; } s.ch.push(s.cur.slice()); } }
+    SC.segmented('ctl-mcmc', { label: '目标', options: Object.entries(TARGETS).map(([k, d]) => ({ value: k, label: d.label })), value: s.tg, onChange: v => { s.tg = v; grid = null; reset(seeder.rng()); iter(300); up(); } });
+    SC.slider('ctl-mcmc', { label: '提议步长 $s$', min: 0.05, max: 5, step: 0.05, value: s.sc, onInput: v => { s.sc = v; reset(seeder.rng()); iter(300); up(); } });
+    SC.animator('ctl-mcmc', { interval: 60, step: () => { if (s.ch.length > 6000) return false; iter(1); up(); return true; }, reset: () => { reset(seeder.rng()); up(); } });
+    SC.button('ctl-mcmc', { label: '快进 1000 步', onClick: () => { iter(1000); up(); } });
+    seeder = SC.seedControl('ctl-mcmc', { seed: 3, fixed: false, onResample: R => { reset(R); iter(300); up(); } });
+    reset(seeder.rng()); iter(300);
+    let grid = null;
+    function up() { chM.update(); chT.update(); }
+    const chM = SC.chart('ch-mcmc', P => {
+      const T = TARGETS[s.tg];
+      if (!grid) { const gx = M.linspace(T.xr[0], T.xr[1], 90), gy = M.linspace(T.yr[0], T.yr[1], 90); grid = { gx, gy, z: gy.map(y => gx.map(x => Math.exp(T.lp(x, y)))) }; }
+      const N = s.ch.length, tail = s.ch.slice(Math.max(0, N - 60)), burn = s.ch.slice(Math.floor(N * 0.2));
+      const mx = M.mean(burn.map(p => p[0])), my = M.mean(burn.map(p => p[1]));
+      ro.set(`迭代 ${N - 1} 次 &nbsp;·&nbsp; 接受率 $${F(s.acc / Math.max(N - 1, 1), 3)}$ &nbsp;·&nbsp; 样本均值（去掉前 20%）$(${F(mx, 2)},\\ ${F(my, 2)})$，真值 $(${T.mean[0]},\\ ${T.mean[1]})$ &nbsp;·&nbsp; 第一个坐标的 ESS $\\approx${F(essOf(burn.map(p => p[0])), 0)}$ / ${burn.length}`);
+      const data = [
+        { type: 'contour', x: grid.gx, y: grid.gy, z: grid.z, contours: { coloring: 'lines' }, ncontours: 10, line: { width: 1 }, colorscale: [[0, P.ink2], [1, P.ink2]], showscale: false, hoverinfo: 'skip', name: '目标密度' },
+        { x: s.ch.map(p => p[0]), y: s.ch.map(p => p[1]), mode: 'markers', marker: { color: SC.alpha(P.c[0], 0.3), size: 4 }, name: '样本', hoverinfo: 'skip' },
+        { x: tail.map(p => p[0]), y: tail.map(p => p[1]), mode: 'lines', line: { color: P.c[1], width: 1.8 }, name: '最近 60 步', hoverinfo: 'skip' },
+        { x: [s.cur[0]], y: [s.cur[1]], mode: 'markers', marker: { color: P.c[1], size: 11, line: { color: P.surface, width: 2 } }, name: '当前', hoverinfo: 'skip' },
+      ];
+      if (s.last) data.push({ x: [s.last[0]], y: [s.last[1]], mode: 'markers', marker: s.lastAcc ? { color: 'rgba(0,0,0,0)', size: 15, line: { color: P.c[2], width: 2.5 } } : { color: P.c[4] || '#d33', size: 12, symbol: 'x-thin', line: { color: P.c[4] || '#d33', width: 3 } }, name: s.lastAcc ? '候选：接受' : '候选：拒绝', hoverinfo: 'skip' });
+      return { data, layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'θ₁' }, range: T.xr }, yaxis: { title: { text: 'θ₂' }, range: T.yr } } };
+    });
+    const chT = SC.chart('ch-mcmc-t', P => {
+      const N = s.ch.length, idx = M.range(0, N);
+      return { data: [{ x: idx, y: s.ch.map(p => p[0]), line: { color: P.c[0], width: 1.2 }, name: 'θ₁', hovertemplate: '第 %{x} 步<br>θ₁ = %{y:.3f}<extra></extra>' }],
+        layout: { showlegend: false, xaxis: { title: { text: '迭代' } }, yaxis: { title: { text: 'θ₁' }, range: TARGETS[s.tg].xr } } };
+    });
+  })();
+
+  /* ====================== 图 5：Gibbs ====================== */
+  function gibbsChain(R, rho, N, start = [-3, -3]) { const sd = Math.sqrt(1 - rho * rho); let x = start[0], y = start[1]; const pts = [[x, y]], xs = []; for (let i = 0; i < N; i++) { x = rho * y + sd * R.normal(); pts.push([x, y]); y = rho * x + sd * R.normal(); pts.push([x, y]); xs.push(x); } return { pts, xs }; }
+  (function () {
+    const s = { rho: 0.9, k: 30, long: null, R: null };
+    const ro = SC.readout('ro-gibbs');
+    let seeder;
+    const gen = R => { s.R = R; s.path = gibbsChain(R, s.rho, 400); s.long = gibbsChain(R, s.rho, 20000, [0, 0]).xs; };
+    SC.slider('ctl-gibbs', { label: '$\\rho$', min: 0, max: 0.99, step: 0.01, value: s.rho, onInput: v => { s.rho = v; gen(seeder.rng()); s.k = 30; up(); } });
+    SC.animator('ctl-gibbs', { interval: 120, step: () => { if (s.k >= 400) return false; s.k++; chG.update(); return true; }, reset: () => { s.k = 0; chG.update(); } });
+    seeder = SC.seedControl('ctl-gibbs', { seed: 6, fixed: false, onResample: R => { gen(R); s.k = 30; up(); } });
+    gen(seeder.rng());
+    function up() { chG.update(); chA.update(); }
+    const chG = SC.chart('ch-gibbs', P => {
+      const pts = s.path.pts.slice(0, 2 * s.k + 1), th = M.linspace(0, 2 * Math.PI, 120), rr = [1, 2, 3].map(c => c), ell = rr.map(c => { const l1 = 1 + s.rho, l2 = 1 - s.rho; return { x: th.map(t => c * (Math.sqrt(l1) * Math.cos(t) - Math.sqrt(l2) * Math.sin(t)) / Math.SQRT2), y: th.map(t => c * (Math.sqrt(l1) * Math.cos(t) + Math.sqrt(l2) * Math.sin(t)) / Math.SQRT2) }; });
+      return { data: [
+        ...ell.map((e, i) => ({ x: e.x, y: e.y, line: { color: P.ink2, width: 1 }, name: '1/2/3 sd 等高线', showlegend: i === 0, hoverinfo: 'skip' })),
+        { x: pts.map(p => p[0]), y: pts.map(p => p[1]), mode: 'lines', line: { color: P.c[1], width: 1.6 }, name: 'Gibbs 轨迹', hoverinfo: 'skip' },
+        { x: pts.filter((_, i) => i % 2 === 0).map(p => p[0]), y: pts.filter((_, i) => i % 2 === 0).map(p => p[1]), mode: 'markers', marker: { color: P.c[0], size: 5 }, name: '样本', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'x' }, range: [-4, 4] }, yaxis: { title: { text: 'y' }, range: [-4, 4] } } };
+    });
+    const chA = SC.chart('ch-gibbs-a', P => {
+      const K = 40, r = acf(s.long, K), th = M.range(0, K + 1).map(k => s.rho ** (2 * k)), phi = s.rho * s.rho;
+      ro.set(`$\\rho=${s.rho}$：条件标准差 $\\sqrt{1-\\rho^2}=${F(Math.sqrt(1 - phi), 3)}$ &nbsp;·&nbsp; 20000 步 $x$ 链：ESS/N 理论 $\\frac{1-\\rho^2}{1+\\rho^2}=${F((1 - phi) / (1 + phi), 4)}$，估计 $${F(essOf(s.long) / s.long.length, 4)}$`);
+      return { data: [
+        { type: 'bar', x: M.range(0, K + 1), y: r, marker: { color: SC.alpha(P.c[0], 0.7) }, name: '样本自相关', hovertemplate: 'lag %{x}<br>%{y:.3f}<extra></extra>' },
+        { x: M.range(0, K + 1), y: th, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 5 }, name: '理论 ρ^{2k}', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: '自相关' }, range: [-0.1, 1.05] } } };
+    });
+  })();
+
+  /* ====================== 图 6：诊断（贝叶斯逻辑回归） ====================== */
+  const LR = (function () { const R = SC.rng(60), n = 60, x = Array.from({ length: n }, () => R.normal()), y = x.map(v => (R.random() < sig(-0.5 + 1.5 * v) ? 1 : 0)); return { x, y, lp: (b0, b1) => { let s = -(b0 * b0 + b1 * b1) / 8; for (let i = 0; i < n; i++) { const e = b0 + b1 * x[i]; s += y[i] * e - (e > 0 ? e + Math.log1p(Math.exp(-e)) : Math.log1p(Math.exp(e))); } return s; } }; })();
+  function mhLR(R, sc, N, start) { let b = start.slice(), lp = LR.lp(...b), acc = 0; const out = []; for (let i = 0; i < N; i++) { const pr = [b[0] + sc * R.normal(), b[1] + sc * R.normal()], l2 = LR.lp(...pr); if (Math.log(R.random()) < l2 - lp) { b = pr; lp = l2; acc++; } out.push(b[1]); } return { b1: out, acc: acc / N }; }
+  function rhat(chains) { const m = chains.length, n = chains[0].length, means = chains.map(c => M.mean(c)), W = M.mean(chains.map(c => M.variance(c))), B = n * M.variance(means); return Math.sqrt(((n - 1) / n * W + B / n) / W); }
+  (function () {
+    const STARTS = [[-3, -2], [2, 5], [-2, 4.5], [1.5, -1.5]], N = 2000, burn = 500;
+    const s = { sc: 0.6, res: null };
+    const ro = SC.readout('ro-diag');
+    let seeder;
+    const gen = R => { s.res = STARTS.map(st => mhLR(R, s.sc, N, st)); };
+    SC.slider('ctl-diag', { label: '提议步长', min: 0.03, max: 6, step: 0.03, value: s.sc, onInput: v => { s.sc = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-diag', { seed: 7, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chT.update(); chA.update(); }
+    const chT = SC.chart('ch-diag-t', P => {
+      const kept = s.res.map(r => r.b1.slice(burn)), rh = rhat(kept), ess = kept.reduce((a, c) => a + essOf(c), 0), all = [].concat(...kept);
+      ro.set(`接受率 $${F(M.mean(s.res.map(r => r.acc)), 3)}$ &nbsp;·&nbsp; $\\hat R=${F(rh, 3)}$${rh > 1.01 ? '（&gt; 1.01：未收敛）' : '（良好）'} &nbsp;·&nbsp; 总 ESS $\\approx${F(ess, 0)}$ / ${4 * (N - burn)} &nbsp;·&nbsp; $\\beta_1$ 后验均值 $${F(M.mean(all), 3)}$（MCSE $${F(M.sd(all) / Math.sqrt(Math.max(ess, 1)), 3)}$），后验 sd $${F(M.sd(all), 3)}$`);
+      return { data: s.res.map((r, i) => ({ x: M.range(0, N), y: r.b1, line: { color: P.c[i], width: 1.1 }, name: `链 ${i + 1}`, hovertemplate: '第 %{x} 步<br>β₁ = %{y:.3f}<extra></extra>' })),
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'rect', x0: 0, x1: burn, y0: -2, y1: 6, fillcolor: SC.alpha(P.ink2, 0.12), line: { width: 0 }, layer: 'below' }], xaxis: { title: { text: '迭代' } }, yaxis: { title: { text: 'β₁' }, range: [-2, 6] } } };
+    });
+    const chA = SC.chart('ch-diag-a', P => {
+      const K = 60, ks = M.range(0, K + 1);
+      return { data: s.res.map((r, i) => ({ x: ks, y: acf(r.b1.slice(burn), K), line: { color: P.c[i], width: 2 }, name: `链 ${i + 1}`, hovertemplate: 'lag %{x}<br>%{y:.3f}<extra></extra>' })),
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: '自相关' }, range: [-0.2, 1.05] } } };
+    });
+  })();
+
+  /* ====================== 图 7：层次模型 ====================== */
+  const SEJ = [0.05, 0.06, 0.07, 0.08, 0.06, 0.09, 0.05, 0.07];
+  function ebFit(y) { const w = SEJ.map(v => 1 / (v * v)), sw = w.reduce((a, b) => a + b, 0), mu = y.reduce((a, v, i) => a + w[i] * v, 0) / sw, Q = y.reduce((a, v, i) => a + w[i] * (v - mu) ** 2, 0), t2 = Math.max(0, (Q - (y.length - 1)) / (sw - w.reduce((a, v) => a + v * v, 0) / sw)), B = SEJ.map(v => v * v / (v * v + t2)); return { mu, t2, B, est: y.map((v, i) => B[i] * mu + (1 - B[i]) * v) }; }
+  function hierSim(R, tau, reps) { const acc = [0, 0, 0]; for (let r = 0; r < reps; r++) { const th = SEJ.map(() => 0.01 + tau * R.normal()), y = th.map((t, i) => t + SEJ[i] * R.normal()), f = ebFit(y); [y, y.map(() => f.mu), f.est].forEach((e, k) => { acc[k] += e.reduce((a, v, i) => a + (v - th[i]) ** 2, 0) / 8 / reps; }); } return acc; }
+  (function () {
+    const s = { tau: 0.02, th: [], y: [], sim: null };
+    const ro = SC.readout('ro-hier');
+    let seeder;
+    const gen = R => { s.th = SEJ.map(() => 0.01 + s.tau * R.normal()); s.y = s.th.map((t, i) => t + SEJ[i] * R.normal()); s.sim = hierSim(R, s.tau, 400); };
+    SC.slider('ctl-hier', { label: '真实 $\\tau$（%）', min: 0, max: 20, step: 0.5, value: 2, onInput: v => { s.tau = v / 100; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-hier', { seed: 11, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-hier', P => {
+      const f = ebFit(s.y), J = 8, pc = v => v * 100, ord = M.range(0, J).sort((a, b) => s.y[a] - s.y[b]), pos = M.range(0, J);
+      const mseOne = e => e.reduce((a, v, i) => a + (v - s.th[i]) ** 2, 0) / J * 1e4;
+      ro.set(`$\\hat\\mu=${F(pc(f.mu), 2)}\\%$，$\\hat\\tau=${F(pc(Math.sqrt(f.t2)), 2)}\\%$，收缩因子 $B_j\\in[${F(Math.min(...f.B), 2)},${F(Math.max(...f.B), 2)}]$ &nbsp;·&nbsp; 本次 MSE×10⁴：各自 $${F(mseOne(s.y), 1)}$，完全汇总 $${F(mseOne(s.y.map(() => f.mu)), 1)}$，部分汇总 $${F(mseOne(f.est), 1)}$ &nbsp;·&nbsp; 400 次平均：$${s.sim.map(v => F(v * 1e4, 1)).join('$，$')}$`);
+      const ann = ord.map((j, r) => ({ x: pc(f.est[j]), y: r, ax: pc(s.y[j]), ay: r, xref: 'x', yref: 'y', axref: 'x', ayref: 'y', showarrow: true, arrowhead: 2, arrowsize: 1.2, arrowwidth: 2, arrowcolor: P.c[1] }));
+      return { data: [
+        { x: ord.map(j => pc(s.y[j])), y: pos, mode: 'markers', marker: { color: P.ink2, size: 9 }, error_x: { type: 'data', array: ord.map(j => pc(SEJ[j])), color: SC.alpha(P.ink2, 0.6), thickness: 1.5, width: 4 }, name: '各自估计 ±1 SE', hovertemplate: '样本 α %{x:.2f}%<extra></extra>' },
+        { x: ord.map(j => pc(f.est[j])), y: pos, mode: 'markers', marker: { color: P.c[1], size: 10 }, name: '部分汇总（EB）', hovertemplate: '收缩后 %{x:.2f}%<extra></extra>' },
+        { x: ord.map(j => pc(s.th[j])), y: pos.map(p => p + 0.22), mode: 'markers', marker: { color: P.c[2], size: 10, symbol: 'diamond', line: { color: P.surface, width: 1.5 } }, name: '真实 α', hovertemplate: '真实 %{x:.2f}%<extra></extra>' },
+        { x: [pc(f.mu), pc(f.mu)], y: [-0.6, J - 0.4], line: { color: P.c[0], width: 2, dash: 'dash' }, name: '加权总均值 μ̂', hoverinfo: 'skip' },
+      ], layout: { annotations: ann, legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '年化 α（%）' }, zeroline: true }, yaxis: { title: { text: '基金（按样本 α 排序）', standoff: 14 }, automargin: true, tickvals: pos, ticktext: ord.map(j => `基金 ${j + 1}`), range: [-0.7, J - 0.3] } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a01', label: 'A01 概率', x: 9, y: 18, chapter: 'A01', tip: '贝叶斯定理' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 50, chapter: 'A07', tip: 'MAP = 后验众数；先验强度与风险' },
+    { id: 'a09', label: 'A09 多重检验', x: 9, y: 82, chapter: 'A09', tip: '赢家诅咒 → 层次收缩' },
+    { id: 'self', label: 'A13 贝叶斯', x: 38, y: 50, self: true, tip: '共轭、后验预测、MCMC、层次模型' },
+    { id: 'a12', label: 'A12 GLM', x: 38, y: 12, chapter: 'A12', tip: '贝叶斯逻辑回归（本章 MCMC 例子）' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 66, y: 14, chapter: 'A15', tip: '随机波动率 / 状态空间模型常用 MCMC' },
+    { id: 'b03', label: 'B03 正则化', x: 66, y: 38, chapter: 'B03', tip: '岭 = 正态先验 MAP，Lasso = 拉普拉斯先验 MAP' },
+    { id: 'b10', label: 'B10 高斯过程', x: 66, y: 62, chapter: 'B10', tip: '函数空间上的共轭贝叶斯回归' },
+    { id: 'b16', label: 'B16 生成模型', x: 66, y: 86, chapter: 'B16', tip: '变分推断：用优化近似后验' },
+    { id: 'z', label: 'B11 优化', x: 92, y: 50, chapter: 'B11', tip: 'HMC 用梯度；变分推断即优化' },
+  ], [
+    { from: 'a01', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'a09', to: 'self' }, { from: 'a12', to: 'self' },
+    { from: 'self', to: 'a15' }, { from: 'self', to: 'b03' }, { from: 'self', to: 'b10' }, { from: 'self', to: 'b16' }, { from: 'b16', to: 'z' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a13', () => {
+    const rows = [];
+    // 共轭：Beta–二项（网格积分）
+    const a = 10, b = 10, k = 34, n = 50, xs = M.linspace(1e-6, 1 - 1e-6, 20001), dx = xs[1] - xs[0];
+    const un = xs.map(x => M.binomPmf(k, n, x) * M.betaPdf(x, a, b)), Z = un.reduce((s, v) => s + v, 0) * dx;
+    const gm = un.reduce((s, v, i) => s + v * xs[i], 0) * dx / Z;
+    rows.push({ name: 'Beta–二项：网格后验均值 = $(a+k)/(a+b+n)$', analytic: (a + k) / (a + b + n), numeric: gm, tol: 1e-6 });
+    rows.push({ name: '网格后验密度 = Beta(44,26) 密度（$p=0.6$ 处）', analytic: M.betaPdf(0.6, 44, 26), numeric: M.binomPmf(k, n, 0.6) * M.betaPdf(0.6, a, b) / Z, tol: 1e-4 });
+    rows.push({ name: 'Python [1]：95% 可信区间下限 0.5131', analytic: 0.5131, numeric: betaQ(0.025, 44, 26), tol: 5e-5 });
+    rows.push({ name: 'Python [1]：上限 0.7371', analytic: 0.7371, numeric: betaQ(0.975, 44, 26), tol: 5e-5 });
+    rows.push({ name: 'Python [1]：$\\P(p>0.5)=0.9853$', analytic: 0.9853, numeric: 1 - M.betaCdf(0.5, 44, 26), tol: 5e-5 });
+    rows.push({ name: 'Python [1]：Wilson 区间下限 0.5419', analytic: 0.5419, numeric: wilson(34, 50)[0], tol: 5e-5 });
+    // 正态–正态（网格）
+    const m0 = 0, tau = 0.02, se = 0.15 / Math.sqrt(3), ah = 0.06, ts = M.linspace(-0.2, 0.2, 40001), dt = ts[1] - ts[0], u = ts.map(t => M.normPdf(t, m0, tau) * M.normPdf(ah, t, se)), Zu = u.reduce((s, v) => s + v, 0) * dt, mm = u.reduce((s, v, i) => s + v * ts[i], 0) * dt / Zu, vv = u.reduce((s, v, i) => s + v * (ts[i] - mm) ** 2, 0) * dt / Zu;
+    const w = tau ** 2 / (tau ** 2 + se ** 2);
+    rows.push({ name: '正态–正态：网格后验均值 = $w\\hat\\alpha$', analytic: w * ah, numeric: mm, tol: 1e-8 });
+    rows.push({ name: '正态–正态：网格后验方差 = $(1/\\tau^2+1/\\text{SE}^2)^{-1}$', analytic: 1 / (1 / tau ** 2 + 1 / se ** 2), numeric: vv, tol: 1e-9 });
+    rows.push({ name: 'Python [3] / 习题 4：$w=0.0506$', analytic: 0.0506, numeric: w, tol: 5e-5 });
+    rows.push({ name: '习题 4：后验均值 0.30%', analytic: 0.00304, numeric: w * ah, tol: 5e-5 });
+    rows.push({ name: '习题 4：$(15/2)^2=56.25$ 年', analytic: 56.25, numeric: (0.15 / 0.02) ** 2, tol: 1e-9 });
+    // 后验预测
+    const A = 17, B = 6, K = M.range(0, 200), pp = K.map(y => nbPmf(y, A, B)), pm = pp.reduce((s, v, i) => s + v * i, 0), pv = pp.reduce((s, v, i) => s + v * (i - pm) ** 2, 0);
+    rows.push({ name: '负二项 pmf 求和 = 1', analytic: 1, numeric: pp.reduce((s, v) => s + v, 0), tol: 1e-10 });
+    rows.push({ name: '习题 3：预测方差 = $\\alpha\'/\\beta\'(1+1/\\beta\')$（Python [4] 3.3056）', analytic: 17 / 6 * (1 + 1 / 6), numeric: pv, tol: 1e-8 });
+    rows.push({ name: 'Python [4]：$\\P(\\tilde y\\ge6)=0.0829$', analytic: 0.0829, numeric: 1 - pp.slice(0, 6).reduce((s, v) => s + v, 0), tol: 5e-5 });
+    rows.push({ name: 'Python [4]：代入泊松 0.0681', analytic: 0.0681, numeric: 1 - M.range(0, 6).reduce((s, y) => s + M.poisPmf(y, 17 / 6), 0), tol: 5e-5 });
+    rows.push({ name: 'Python [2]：Beta-二项预测方差 2.631', analytic: 2.631, numeric: (() => { const al = 44, be = 26, m = 10; return m * al * be * (al + be + m) / ((al + be) ** 2 * (al + be + 1)); })(), tol: 5e-4 });
+    // MH 平稳性：1D 标准正态
+    { const R = SC.rng(41); let x = 0, lp = 0, s1 = 0, s2 = 0; const N = 200000; for (let i = 0; i < N; i++) { const p = x + 2.4 * R.normal(), l = -p * p / 2; if (Math.log(R.random()) < l - lp) { x = p; lp = l; } s1 += x; s2 += x * x; }
+      rows.push({ name: 'MH 于 N(0,1)：样本均值 ≈ 0', analytic: 0, numeric: s1 / N, tol: 0.03 });
+      rows.push({ name: 'MH 于 N(0,1)：样本二阶矩 ≈ 1', analytic: 1, numeric: s2 / N, tol: 0.03 }); }
+    // MH 双峰目标的均值（大步长）
+    { const R = SC.rng(42), T = TARGETS.bimodal; let c = [-2, -2], lp = T.lp(...c), sx = 0; const N = 200000; for (let i = 0; i < N; i++) { const p = [c[0] + 3 * R.normal(), c[1] + 3 * R.normal()], l = T.lp(...p); if (Math.log(R.random()) < l - lp) { c = p; lp = l; } sx += c[0]; }
+      rows.push({ name: '图 4 双峰：步长 3 时样本均值 ≈ 0', analytic: 0, numeric: sx / N, tol: 0.1 }); }
+    // 香蕉形均值
+    rows.push({ name: '图 4 香蕉形：$\\E[\\theta_2]=0.5\\cdot1.5^2-1=0.125$', analytic: 0.125, numeric: 0.5 * 2.25 - 1, tol: 1e-12 });
+    // Gibbs：ACF 与 ESS
+    { const g = gibbsChain(SC.rng(43), 0.9, 100000, [0, 0]).xs, r = acf(g, 3);
+      rows.push({ name: 'Gibbs $\\rho=0.9$：lag-1 自相关 = $\\rho^2$', analytic: 0.81, numeric: r[1], tol: 0.01 });
+      rows.push({ name: 'Gibbs：$x$ 的方差 = 1', analytic: 1, numeric: M.variance(g), tol: 0.05 });
+      rows.push({ name: 'Gibbs：ESS/N = $(1-\\rho^2)/(1+\\rho^2)$', analytic: 0.19 / 1.81, numeric: essOf(g) / g.length, tol: 0.015 }); }
+    rows.push({ name: '习题 6：$\\rho=0.95$，ESS ≈ 513', analytic: 513, numeric: 10000 * (1 - 0.9025) / 1.9025, tol: 1 });
+    rows.push({ name: '习题 6：$\\rho=0.5$，ESS = 6000', analytic: 6000, numeric: 10000 * 0.75 / 1.25, tol: 1e-9 });
+    // 贝叶斯逻辑回归：MH vs 网格
+    { const g0 = M.linspace(-3, 2, 201), g1 = M.linspace(-1, 5, 241); let Zg = 0, m1 = 0; const L = g1.map(v => g0.map(u0 => LR.lp(u0, v))), mx = Math.max(...L.map(r => Math.max(...r))); L.forEach((r, j) => r.forEach(l => { const e = Math.exp(l - mx); Zg += e; m1 += e * g1[j]; })); m1 /= Zg;
+      const ch = mhLR(SC.rng(44), 0.6, 60000, [0, 0]).b1.slice(5000), es = essOf(ch);
+      rows.push({ name: '图 6：MH 的 $\\beta_1$ 后验均值 ≈ 网格积分', analytic: m1, numeric: M.mean(ch), tol: 4 * M.sd(ch) / Math.sqrt(es) }); }
+    // 层次模型收缩公式
+    { const sj = 0.07, t2 = 0.02 ** 2, mu = 0.01, y = 0.08, Bj = sj * sj / (sj * sj + t2), tsg = M.linspace(-0.3, 0.3, 60001), d = tsg[1] - tsg[0], uu = tsg.map(t => M.normPdf(t, mu, 0.02) * M.normPdf(y, t, sj)), Zh = uu.reduce((s, v) => s + v, 0) * d;
+      rows.push({ name: '收缩公式：后验均值 = $B_j\\mu+(1-B_j)y_j$（网格）', analytic: Bj * mu + (1 - Bj) * y, numeric: uu.reduce((s, v, i) => s + v * tsg[i], 0) * d / Zh, tol: 1e-8 }); }
+    const hs = hierSim(SC.rng(45), 0.02, 3000), hs15 = hierSim(SC.rng(46), 0.15, 3000);
+    rows.push({ name: 'Python [7] $\\tau=2\\%$：各自估计 MSE×10⁴ ≈ 45.7', analytic: 45.71, numeric: hs[0] * 1e4, tol: 2 });
+    rows.push({ name: 'Python [7] $\\tau=2\\%$：部分汇总 ≈ 10.9', analytic: 10.93, numeric: hs[2] * 1e4, tol: 1 });
+    rows.push({ name: 'Python [7] $\\tau=15\\%$：完全汇总 ≈ 206', analytic: 206.04, numeric: hs15[1] * 1e4, tol: 10 });
+    rows.push({ name: 'Python [7] $\\tau=15\\%$：部分汇总 ≈ 40.3（≤ 各自估计）', analytic: 40.28, numeric: hs15[2] * 1e4, tol: 2.5 });
+    // 习题 2
+    rows.push({ name: '习题 2：后验均值 $9/14$', analytic: 0.643, numeric: 9 / 14, tol: 5e-4 });
+    rows.push({ name: '习题 2：MAP $8/12$（网格最大化）', analytic: 8 / 12, numeric: (() => { let bx = 0, bv = -Infinity; for (let x = 0.001; x < 1; x += 0.0001) { const v = M.betaPdf(x, 9, 5); if (v > bv) { bv = v; bx = x; } } return bx; })(), tol: 2e-4 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

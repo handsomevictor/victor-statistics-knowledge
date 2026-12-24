@@ -1,0 +1,1446 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E08 做市与信息博弈 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="E08">
+<main>
+
+<h1>E08 做市与信息博弈：价差从哪里来，库存怎样管</h1>
+<p class="subtitle">做市商同时挂出买单和卖单，低买高卖，赚中间的差价。这门生意有两个麻烦。第一，来成交的人可能比他知道得多：他刚卖出去，价格就涨了。这叫逆向选择。第二，就算对手什么都不知道，成交也会让他手里攒下一批货，价格一动就有盈亏。这叫库存风险。本章用三个经典模型回答两个问题：价差该留多宽，手里有货时报价该怎么挪。Glosten–Milgrom 模型用贝叶斯更新算出买卖价；Kyle 模型说明知情的大户怎样藏单，一笔单子会把价格推动多少；Avellaneda–Stoikov 模型算出有库存时的最优报价。后半章讲怎样识别「有毒」的订单流，别人知道你必须卖时会怎样，大家挤在同一个交易里又会怎样，最后落到中心化交易所的永续合约做市和链上的资金池。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>做市的钱从哪来、亏在哪里？</td><td>把盈亏（P&amp;L）拆成三项；看成交之后价格怎么走（markout）</td><td>3.1</td></tr>
+<tr><td>对手可能知情时，买卖价各报多少？</td><td>Glosten–Milgrom 模型：贝叶斯更新、零利润条件</td><td>3.2</td></tr>
+<tr><td>大户怎样藏单？价格冲击 λ 由什么决定？</td><td>Kyle 模型：线性均衡、正态条件期望、回归</td><td>3.3</td></tr>
+<tr><td>有库存时报价怎样偏斜？资金费率怎样进入报价？</td><td>Avellaneda–Stoikov 模型：HJB 方程（连续时间的最优决策）、CARA 效用、泊松成交</td><td>3.4–3.5</td></tr>
+<tr><td>怎样实时识别「有毒」的订单流？</td><td>PIN、VPIN 两个指标，以及围绕它们的争议</td><td>3.6</td></tr>
+<tr><td>别人知道你必须卖时会怎样？大家做同一个交易时呢？</td><td>掠夺性交易、每个人各自选头寸的纳什均衡、均值场不动点</td><td>3.7–3.8</td></tr>
+<tr><td>中心化交易所的做市和链上资金池有何异同？</td><td>以上模型的加密版本</td><td>3.9</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+<div class="box recap">
+  <div class="box-title">订单簿、价差与 Kyle λ 的回归估计（<a href="D06-microstructure.html">D06</a> 3.1、3.2、3.8）</div>
+  <p>订单簿上最低的卖价叫 ask，记作 $a$；最高的买价叫 bid，记作 $b$。两者的差 $s=a-b$ 是价差，正中间的 $m=(a+b)/2$ 是中间价。</p>
+  <p>成交价会在买价和卖价之间来回跳。Roll 模型把它写成 $p_t=m_t+\frac s2q_t$。其中 $q_t=\pm1$ 是主动方向：有人主动买，成交价在上方半个价差处；有人主动卖，在下方半个价差处。跳上去的往往会跳回来，所以相邻两次价格变动负相关，协方差是 $-s^2/4$。</p>
+  <p>D06 还讲过：净买入越多，价格被推得越高，推动的比例叫 Kyle 的 λ。那里只给出了结论 $\lambda=\sqrt{\Sigma_0}/(2\sigma_u)$，并用「价格变动对净主动买量回归」来估计 λ。本章 3.3 推导这个结论，并解释为什么回归系数就是 λ。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">贝叶斯定理与贝叶斯博弈（<a href="A01-probability.html">A01</a> 3.3、<a href="E02-game-theory-2.html">E02</a> 3.1）</div>
+  <p>看到证据 $B$ 之后，该把 $H$ 的概率改成多少？贝叶斯定理给出答案：</p>
+  $$\P(H\mid B)=\dfrac{\P(B\mid H)\P(H)}{\P(B\mid H)\P(H)+\P(B\mid L)\P(L)}$$
+  <p>分母是看到 $B$ 的全部可能性，由「真相是 $H$」和「真相是 $L$」两种情形相加；分子是其中属于 $H$ 的那一份。3.2 中，$H$、$L$ 是资产价值高或低，$B$ 是「有人来买」。</p>
+  <p>贝叶斯博弈处理「别人的底细我不知道」的局面。每个参与者有一个只有自己知道的<strong>类型</strong>，策略是「类型 → 动作」的函数。贝叶斯纳什均衡要求：不管是哪个类型，它的动作都是对别人策略的最优反应。3.2 中交易者的类型是「知情 / 不知情」，3.3 中知情者的类型是他看到的价值 $v$。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">正态条件期望 = 线性回归（<a href="A16-multivariate.html">A16</a> 3.1、<a href="A11-linear-regression.html">A11</a> 3.1）</div>
+  <p>两个量 $(X,Y)$ 联合正态，已经看到 $Y=y$，那么 $X$ 平均是多少，还剩多少不确定？</p>
+  $$\E[X\mid Y=y]=\mu_X+\dfrac{\Cov(X,Y)}{\Var(Y)}(y-\mu_Y),\qquad \Var(X\mid Y)=\Var(X)-\dfrac{\Cov(X,Y)^2}{\Var(Y)}$$
+  <p>第一个式子是一条直线：$y$ 比它的平均高多少，乘上系数 $\Cov/\Var$，就是对 $X$ 的预测该上调多少。这个系数正是 $X$ 对 $Y$ 做最小二乘回归的斜率（指总体的斜率，不是某个样本估出来的）。第二个式子是剩下的方差，它与 $y$ 无关：看到的 $y$ 是大是小，不确定性都减少同样多。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">Itô 引理、泊松事件与 HJB（<a href="D03-stochastic-calculus.html">D03</a> 3.6、<a href="A02-discrete-distributions.html">A02</a> 3.2；E07）</div>
+  <p><strong>Itô 引理</strong>是随机过程的链式法则。价格按 $dS=\sigma\,dW$ 随机走动时，它的函数 $f(t,S)$ 的变化是 $df(t,S)=(f_t+\tfrac12\sigma^2f_{SS})\,dt+f_S\,dS$。下标表示求偏导。比普通链式法则多出来的 $\tfrac12\sigma^2f_{SS}$ 来自价格的随机抖动。</p>
+  <p><strong>泊松事件</strong>描述一个个随机到来的订单。强度为 $\lambda$，意思是平均每单位时间来 $\lambda$ 次。在很短的 $dt$ 内，来一次的概率是 $\lambda\,dt$；来两次以上的概率是 $o(dt)$，小到可以忽略。</p>
+  <p><strong>HJB 方程</strong>（Hamilton–Jacobi–Bellman）是连续时间里做最优决策的方程。记 $u$ 为「从现在起一直按最优做法，平均能得到的效用」。既然已经按最优做，$u$ 平均来说就不该再升，也不该降；做法不是最优的，它平均会降。写成式子是「$\max_{\text{控制}}\E[du]=0$」。E07 从离散的动态规划取极限得到它，3.4 节按这个思路写出做市商的方程。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">资金费率、自动做市商（AMM）与 LVR（<a href="D02-crypto-trading-math.html">D02</a> 3.3、3.5；<a href="E05-crypto-mechanisms.html">E05</a> 3.8）</div>
+  <p>永续合约没有到期日，靠多空双方定期付钱来贴住现货价。资金费 = 持仓名义价值 × 资金费率 $f$，<strong>$f\gt0$ 时多头付给空头</strong>。</p>
+  <p>自动做市商（automated market maker，AMM）是按公式报价的链上资金池。池里有 $x$ 个 ETH 和 $y$ 个 USDC，恒定乘积池的边际价格是 $P=y/x$，手续费率 $f$ 从付进来的币里扣。这里的 $f$ 和资金费率用了同一个字母，看上下文区分。</p>
+  <p>往池里存币、赚手续费的人叫流动性提供者（liquidity provider，LP）。池子自己不会看外面的行情，总按旧价成交，被套利者赚走的那部分叫 LVR（loss-versus-rebalancing）。和「同样调仓、但都按市价成交」的组合相比，池子每单位时间损失 $\text{LVR}=\frac{\sigma^2}{8}V$，$V$ 是池子的市值。有手续费时，套利者净拿走的只是其中一部分，其余以手续费的形式回到 LP。出块快、费率低时，净拿走的比例约等于 $P_{\text{trade}}$，也就是一个区块里发生套利的概率。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">永久与临时冲击（<a href="D06-microstructure.html">D06</a> 3.8–3.9）</div>
+  <p>大单卖出时，价格受到两种影响。一种留下来：市场从你的卖出里读到了信息，价格永久下移。另一种会恢复：你暂时吃掉了挂单，成交价差一点，之后新挂单补上。Almgren–Chriss 模型中，以速率 $n$ 卖出，永久下移 $\lambda n$，成交价再额外差 $\eta n$。</p>
+  <p>3.7 节在离散版本里使用这两个参数。注意记号：本章的永久冲击 $\lambda$ 对应 D06 的 $\gamma$，而 D06 的 $\lambda$ 是风险厌恶。本章成交均价里还有一个 $\lambda/2$，它来自离散化的约定：价格在一期内逐渐下移，平均只承受一半。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>逆向选择</td><td>adverse selection</td><td>愿意和你成交的，往往是比你知道得多的人，所以成交之后价格容易往不利于你的方向走</td></tr>
+<tr><td>库存风险</td><td>inventory risk</td><td>成交会让你攒下一批净头寸，价格一动就有盈亏</td></tr>
+<tr><td>加价 / markout</td><td>markout</td><td>成交后过 $\tau$ 时间，用那时的中间价重新估这笔成交：站在做市商的角度，赚了还是亏了多少</td></tr>
+<tr><td>知情交易者</td><td>informed trader</td><td>对资产价值知道得比市场多的交易者</td></tr>
+<tr><td>噪声交易者</td><td>noise / liquidity trader</td><td>交易的原因与资产价值无关，例如对冲、调仓、换汇</td></tr>
+<tr><td>零利润条件</td><td>zero-profit condition</td><td>做市商互相竞争，把报价压到每笔交易的期望利润正好是 0</td></tr>
+<tr><td>价格冲击系数</td><td>Kyle's lambda</td><td>净买入每多 1 单位，价格被推高多少。倒数 $1/\lambda$ 是市场深度：推动价格 1 个单位要买多少</td></tr>
+<tr><td>保留价</td><td>reservation (indifference) price</td><td>按这个价格多买或少买一单位，做市商觉得一样好。比它便宜才愿意买，比它贵才愿意卖</td></tr>
+<tr><td>库存偏斜</td><td>inventory skew</td><td>按手里的库存，把买价和卖价一起往上或往下挪，引导库存回到目标</td></tr>
+<tr><td>CARA 效用</td><td>constant absolute risk aversion</td><td>一种表示「怕风险」的办法：$U(w)=-e^{-\gamma w}$，同样一笔盈亏风险，不管有多少钱，要求的补偿都一样。$\gamma\gt0$ 越大越怕风险</td></tr>
+<tr><td>订单流毒性</td><td>flow toxicity</td><td>订单流里有多大比例来自知情者，也就是会让做市商亏钱的那部分</td></tr>
+<tr><td>成交量同步的 PIN</td><td>VPIN</td><td>每成交固定的量就数一次买卖差多少，用它近似知情交易的概率（PIN）</td></tr>
+<tr><td>掠夺性交易</td><td>predatory trading</td><td>知道别人必须卖，就抢先跟着卖，等价格被压低后再买回来</td></tr>
+<tr><td>均值场博弈</td><td>mean-field game (MFG)</td><td>参与者很多、每个人都很小的博弈：每个人只对「大家的总体情况」做最优反应，而总体又正好由这些反应合成</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01 贝叶斯定理；A16 正态条件分布；A11 回归</li>
+      <li>D03 Itô 引理；E07 HJB 方程（没学过也能读，本章自带所需步骤）</li>
+      <li>D06 订单簿与冲击；D02 资金费率与 AMM；E05 LVR</li>
+      <li>E01–E02 纳什均衡与贝叶斯博弈</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>把做市的盈亏拆成价差、逆向选择、库存三项，用 markout 衡量订单流有多毒</li>
+      <li>推导 Glosten–Milgrom 的买卖价、Kyle 的 λ 与 β、Avellaneda–Stoikov 的保留价与价差</li>
+      <li>把资金费率结算放进永续做市的报价</li>
+      <li>说清 VPIN 的思路和它为什么会误报，掠夺与拥挤是怎样发生的，均值场的不动点是什么意思</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一个 ETH 永续做市商的一分钟</h2>
+<p>你在一家中心化交易所的 ETH 永续合约上做市，买价（bid）挂 2999.0，卖价（ask）挂 3001.0，中间价是 3000。一分钟里成交了 40 笔。大多数对手是换仓的散户和做对冲的人，每笔让你赚到约 1 USDT，也就是半个价差。</p>
+<p>但有几笔来自套利机器人。它们比你先看到另一家交易所的价格变动，买走你的卖单之后，价格立刻涨了 3 USDT。你以 3001 卖出，市价变成 3003，这一笔不赚反亏。</p>
+<p>同时，你手里多出了 5 个 ETH。价格每跌 1 USDT，你就亏 5 USDT。</p>
+<p>于是有三个问题：</p>
+<ol>
+  <li>2 USDT 的价差，够不够补偿被机器人「挑走」的损失？这取决于订单里有多少来自知情的人（3.1–3.2）。</li>
+  <li>有大户知道消息、想大量买入时，你能从订单流里看出多少，又该把价格调多少？反过来，他会怎样控制下单量来躲开你？（3.3）</li>
+  <li>手里有 5 个 ETH 时，你应该把买价和卖价一起往下挪，让卖出更容易、买入更难。该挪多少？（3.4）</li>
+</ol>
+<p>最朴素的做法是「价差固定，围着中间价对称报价」。它在两头都会出错。知情的人多时，价差太窄，不够赔。库存大时，报价不挪，盈亏就由手里那批货的涨跌决定，而不是由你辛苦赚的价差决定。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 做市商的两类风险：P&amp;L 的三项分解</h3>
+<p>做市商一天下来赚了或亏了一笔钱。光看总数，看不出是价差定得对，还是手里的货碰巧涨了。这一节把盈亏（profit and loss，P&amp;L）拆成三项，每一项对应一个来源，之后才知道该改哪里。</p>
+<p>先搭一个最简单的模型，时间一步一步走：</p>
+<ul>
+  <li><strong>价格。</strong>有效价格 $S_t$ 是随机游走，每步增量 $\Delta S_{t+1}\sim\N(0,\sigma^2)$。下面取 $\sigma=1$，也就是所有价格都以「一步的标准差」为单位。</li>
+  <li><strong>报价。</strong>做市商在 $S_t\pm h$ 两边报价，$h\gt0$ 是半价差。</li>
+  <li><strong>对手。</strong>每步来一个交易者。他以概率 $\alpha\in[0,1]$ 是知情者，知道未来 $H$ 步的变动 $S_{t+H}-S_t$。$H\ge1$ 叫信息视界，也就是他能看到多远。只有变动大到够付半价差，即 $|S_{t+H}-S_t|\gt h$，他才朝有利的方向成交，否则这一步没有成交。以概率 $1-\alpha$ 来的是噪声交易者，买和卖各占 1/2。</li>
+  <li><strong>记账。</strong>$d_t\in\{+1,-1,0\}$ 是做市商这一步的方向：$+1$ 是买入，$-1$ 是卖出，0 是没成交。成交后的库存是 $q_t=q_{t-1}+d_t$。</li>
+</ul>
+<p>推导的思路是：先按每一步记账，再把手里的库存 $q_t$ 分成「最近 $H$ 步新成交的」和「更早就有的」。新成交的那部分会碰上知情者预先知道的价格变动，单独拿出来，就是逆向选择。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Pi_T &= \sum_t h\,|d_t|+\sum_t q_t\,\Delta S_{t+1} && \text{每笔成交赚 }h\text{；库存 }q_t\text{ 承受下一步涨跌} \\
+&= \underbrace{\sum_t h|d_t|}_{\text{价差收入}}+\underbrace{\sum_t d_t\,(S_{t+H}-S_t)}_{\text{逆向选择（}H\text{ 步 markout）}}+\underbrace{\sum_t q_{t-H}\,\Delta S_{t+1}}_{\text{库存重估}} && \text{代入 }q_t=q_{t-H}+\textstyle\sum_{j=t-H+1}^{t}d_j\text{，按成交重新归类} \\
+\E[\text{库存项}] &= 0 && q_{t-H}\text{ 只用到 }S_t\text{ 为止的价格，与 }\Delta S_{t+1}\text{ 独立}
+\end{aligned}
+$$
+</div>
+<p>第二行是怎么来的？看第 $j$ 步成交的那一单位 $d_j$。在接下来的 $H$ 步里，它都算「新成交的」，所以它先后乘上 $H$ 个价格增量：$\Delta S_{j+1},\dots,\Delta S_{j+H}$。这些增量加起来正好是 $S_{j+H}-S_j$。对每一笔成交都这样归类，就得到中间那一项。这一步在数学上叫交换求和次序，样本末尾有几笔成交还没走满 $H$ 步，这里略去。</p>
+<p>第三行为什么要切在 $H$ 步？知情者最多知道 $H$ 步以内的变动。$H$ 步之前成交的库存，当时的对手再厉害，也看不到 $S_t$ 之后的事。所以那部分库存碰上的下一步涨跌是纯运气，平均为 0。</p>
+<p>拿三笔成交算一遍。设 $h=1$、$H=1$，价格先后是 100、98、99、102。前两步别人卖给你，你在 99 和 97 买入；第三步别人向你买，你在 100 卖出。</p>
+<ul>
+  <li>价差收入：3 笔，每笔 1，共 3。</li>
+  <li>逆向选择：买入后跌 2，亏 2；买入后涨 1，赚 1；卖出后涨 3，亏 3。合计 −4。</li>
+  <li>库存重估：每一步开始前手里的货是 0、1、2，乘上涨跌 −2、+1、+3，合计 7。</li>
+</ul>
+<p>三项相加是 6。直接算现金也一样：付出 99 和 97，收回 100，手里剩 1 单位值 102，净赚 6。这一次最后是赚的，靠的却是手里的货碰巧涨了；价差收入不够赔逆向选择。</p>
+<p>把前两项取平均，就得到长期每步能赚多少，也就能反过来问价差至少要多宽。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">做市 P&amp;L 分解与盈亏平衡价差</div>
+  <p>P&amp;L = 价差收入 + 逆向选择 + 库存重估。前两项决定期望，库存项期望为 0 但方差随库存增长。在上面的模型中，记 $c=h/(\sigma\sqrt H)$，每步期望 P&amp;L 为</p>
+  $$\E[\Delta\Pi]=(1-\alpha)\,h-\alpha\,\E\big[(|S_{t+H}-S_t|-h)^+\big]=(1-\alpha)\,h-2\alpha\sigma\sqrt H\,\big[\phi(c)-c\,(1-\Phi(c))\big].$$
+  <p style="margin:0">$(\cdot)^+$ 表示负数当 0 算，$\phi$ 和 $\Phi$ 是标准正态的密度函数和分布函数。噪声单每步贡献 $h$；知情单只在变动超过 $h$ 时成交，每次亏掉超出的部分。使期望正好为 0 的半价差叫盈亏平衡半价差 $h^*$，它随 $\alpha$ 与 $\sqrt H$ 增大。</p>
+</div>
+<p>第二个等号用了一个正态分布的公式：$Z\sim\N(0,1)$ 时，$\E[(|Z|-c)^+]=2[\phi(c)-c(1-\Phi(c))]$，也就是 $|Z|$ 超出门槛 $c$ 的部分平均有多少。这里的 $c$ 是半价差除以「$H$ 步价格变动的标准差」$\sigma\sqrt H$。</p>
+<p>代入默认参数看一遍：$h=0.5\sigma$、$\alpha=0.2$、$H=1$。八成的噪声单每步带来 $0.8\times0.5=0.4$。知情者出现时平均拿走 0.396，乘上两成是 0.079。相减得到每步 $+0.3209$。Python [1] 模拟 40 万步，价差收入 0.4617、逆向选择 −0.1392，合计 $+0.3226$，和理论很接近。价差收入比 0.4 多，是因为知情单成交时你也收了半价差，这部分在公式里已经和他拿走的抵掉了。</p>
+<p>如果知情者看得更远，$H=5$，每步期望就降到 $+0.1343$，盈亏平衡半价差从 $0.16\sigma$ 升到 $0.36\sigma$。对手的信息越超前，价差就得越宽。</p>
+<p><strong>怎样在真实数据里看出毒性？</strong>你不知道谁是知情者，但可以看每笔成交之后价格怎么走。成交后过 $\tau$ 步，这笔成交按新价格算值 $h+d_t(S_{t+\tau}-S_t)$，这个数叫 <strong>markout</strong>，是业界最常用的毒性指标。上面的「逆向选择」那一项，就是 $\tau=H$ 时的 markout 去掉半价差 $h$。对手是噪声交易者时，价格之后往哪边走与成交无关，平均的 markout 一直停在 $h$。对手知情时，markout 在信息视界内一路往下掉。</p>
+
+<div class="viz" id="viz-pnl">
+  <p class="viz-title"><span class="viz-no">图 1</span>逆向选择对 P&amp;L 的拖累：三项分解与 markout</p>
+  <p class="viz-desc">这张图让你分清：哪一项决定平均赚多少，哪一项决定波动有多大。左图横轴是步数，四条线是累计的价差收入、逆向选择、库存重估和总 P&amp;L，单位 $\sigma$。右图横轴是成交后过了几步，纵轴是平均 markout（含半价差），知情单和噪声单分开画。一共模拟 3000 步。</p>
+  <div class="controls" id="ctl-pnl"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pnl-c"></div>
+    <div class="sc-chart" id="ch-pnl-m"></div>
+  </div>
+  <div id="ro-pnl"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持半价差 $h=0.5$、信息视界 $H=1$，把知情比例 $\alpha$ 从 0 拉到 0.6，看左图「价差收入」和「逆向选择」两条线，以及读数里的每步合计。</li>
+      <li>把 $\alpha$ 调回 0.2，再把信息视界 $H$ 调到 5、10，看右图「知情单」那条线。多点几次「重新采样」，看左图「库存重估」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>价差收入稳定上升，逆向选择稳定下降，都近似直线。两者之和的每步均值与读数里的理论值相差在 ±0.06 以内：$\alpha=0.2$ 时实测 0.26–0.36，理论 0.321。$\alpha=0.6$ 时合计转负，3000 步累计约 −20 到 −200。知情者太多，0.5 的半价差就不够赔了。</li>
+      <li>库存重估没有固定方向，摆动却大得多。它的最高点和最低点多半相差 1000 到 7000，偶尔更大；而另两项的累计和在 $\alpha=0.2$ 时只有 1000 左右。所以大多数时候，库存项的摆动都比它们大，总 P&amp;L 即使在 $\alpha=0.6$ 时也可能是正的。期望由前两项决定，风险由库存决定；只看一段时间的总盈亏，很容易把运气当成本事。</li>
+      <li>右图「噪声单」停在 $h$ 附近，实测 0.43–0.67，离 0.5 不超过 0.2。「知情单」在 $\tau=0$ 时也是 $h$，之后近似直线下降，到 $\tau=H$ 为止。过了信息视界，知情者也不知道后面的事，曲线就只剩随机波动。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) 为什么库存项的期望为 0，却仍然是做市商最大的风险来源？(b) $\alpha=0$ 时盈亏平衡半价差是多少？这说明什么？</p>
+  <p><strong>答</strong>：(a) 库存项是 $\sum q_{t-H}\Delta S_{t+1}$。$q_{t-H}$ 与 $\Delta S_{t+1}$ 独立，涨跌各半，所以期望是 0。但是每一步都带来 $\sigma^2q^2$ 的方差，加起来是 $\sigma^2\sum q^2$（再对库存取平均），随库存的平方增长：库存大一倍，方差就变成四倍。(b) $h^*=0$。没有知情者时，任何正的价差平均都赚钱，价差只需要补偿库存风险与成本。3.4 节的 Avellaneda–Stoikov 模型就从这里出发。</p>
+</details>
+
+<h3>3.2 Glosten–Milgrom：报价就是条件期望</h3>
+<p>3.1 的价差 $h$ 是我们随手定的。竞争的市场里，价差应该是多少？Glosten 和 Milgrom（1985，下面简称 GM）的回答是：报卖价之前先想一想，「如果真有人来买，这件事说明了什么？」来买的人里混着知情者，所以有人买，本身就是好消息，卖价要先把这个好消息算进去。</p>
+<p><strong>设定。</strong>资产价值只有两种可能，$V\in\{V_L,V_H\}$。做市商一开始认为它是 $V_H$ 的概率是 $\mu=\P(V=V_H)\in(0,1)$，这是先验。交易者一个个到来，每次交易 1 单位。来的人以概率 $\alpha$ 是知情者：$V=V_H$ 就买，$V=V_L$ 就卖。以概率 $1-\alpha$ 是噪声交易者，买卖各 1/2。</p>
+<p>做市商不怕风险，而且互相竞争。谁的报价还有利润，别人就会报得更好一点把生意抢走，直到<strong>零利润</strong>。所以卖价 ask 正好等于「已知下一笔是买单」时资产的平均价值，买价 bid 同理。</p>
+<p>先用人数感受一下。设先验各半，100 个交易者里有 20 个知情。如果价值是 $V_H$，来买的有 20 个知情者加 40 个噪声交易者，共 60 人；如果是 $V_L$，只有 40 个噪声交易者来买。所以看到一笔买单，$V_H$ 的概率就从 50% 升到 $60/(60+40)=60\%$。下面把它写成一般的公式：先算两种情形下有人买的概率，再用贝叶斯定理更新，最后取平均价值。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(\text{买}\mid V_H) &= \alpha+\tfrac{1-\alpha}{2}=\tfrac{1+\alpha}{2},\qquad \P(\text{买}\mid V_L)=\tfrac{1-\alpha}{2} && \text{知情者只在 }V_H\text{ 时买} \\
+\mu^+ := \P(V_H\mid\text{买}) &= \frac{\mu(1+\alpha)}{\mu(1+\alpha)+(1-\mu)(1-\alpha)} && \text{贝叶斯定理，分子分母的 }\tfrac12\text{ 约掉} \\
+\mu^- := \P(V_H\mid\text{卖}) &= \frac{\mu(1-\alpha)}{\mu(1-\alpha)+(1-\mu)(1+\alpha)} && \text{同样的算法，}V_H\text{ 时卖的概率是 }\tfrac{1-\alpha}2 \\
+a &= \E[V\mid\text{买}]=V_L+\mu^+(V_H-V_L),\quad b=V_L+\mu^-(V_H-V_L) && \text{零利润：报价 = 条件期望} \\
+a-b &\overset{\mu=1/2}{=} (V_H-V_L)\Big(\tfrac{1+\alpha}{2}-\tfrac{1-\alpha}{2}\Big)=\alpha\,(V_H-V_L) && \mu=\tfrac12\text{ 时，}\mu^+=\tfrac{1+\alpha}2\text{，}\mu^-=\tfrac{1-\alpha}2
+\end{aligned}
+$$
+</div>
+<div class="box thm" id="fx-2">
+  <div class="box-title">Glosten–Milgrom 报价</div>
+  <p>$a=\E[V\mid\text{买}]$，$b=\E[V\mid\text{卖}]$，$b\le\E[V]\le a$。$\mu=1/2$ 时价差 $=\alpha(V_H-V_L)$：与知情比例和信息价值成正比。成交后做市商把信念更新为 $\mu^\pm$；$\mu_n$ 是鞅（$\E[\mu_{n+1}\mid\mu_n]=\mu_n$），并以概率 1 收敛到真值，价差随之收窄。</p>
+  <p style="margin:0">价差不是「做市商的利润」：零利润意味着从噪声交易者身上赚的恰好等于输给知情者的，<strong>价差是噪声交易者为知情者支付的成本</strong>。</p>
+</div>
+<p>框里的 $\mu_n$ 是第 $n$ 笔交易之后做市商认为价值是 $V_H$ 的概率。「鞅」就是公平赌局：站在做市商现在的位置看，下一笔交易会让他的看法变高或变低，平均起来不变。如果平均会变高，他现在就该先调高。「收敛到真值」是说，交易足够多以后，$\mu_n$ 会走到 1（真相是 $V_H$）或 0（真相是 $V_L$）。到那时知情者知道的东西做市商也知道了，价差就没有必要了。</p>
+
+<div class="box example">
+  <div class="box-title">手算 1：ETH 在一则消息前后</div>
+  <p>某项目方可能宣布利好。宣布了，ETH 值 $V_H=3100$；没宣布，值 $V_L=2900$。先验 $\mu=0.5$，订单流中 20% 是提前得到消息的知情者。</p>
+  <p class="step"><b>第 1 步</b>算报价。有人买之后，$\mu^+=0.5\times1.2/(0.6+0.4)=0.6$，卖价 $a=2900+0.6\times200=3020$。有人卖之后，$\mu^-=0.4$，买价 $b=2980$。价差 $40=0.2\times200$。</p>
+  <p class="step"><b>第 2 步</b>核对零利润。以买单为例，知情者来买时，价值一定是 3100，做市商每笔亏 $3100-3020=80$。噪声交易者来买，与价值无关，资产平均值 3000，每笔平均赚 $a-\E[V]=20$。知情者少但每笔亏得多，噪声交易者多但每笔赚得少，正好抵掉：$0.2\times80=0.8\times20=16$。</p>
+  <p class="step"><b>第 3 步</b>第一笔真的是买单，信念变成 $\mu=0.6$，重新报价。$\mu^+=0.72/(0.72+0.32)=0.6923$，$a=3038.46$；$\mu^-=0.48/(0.48+0.48)=0.5$，$b=3000$。两个价格都上移了，价差从 40 收窄到 38.46。</p>
+  <p class="step"><b>第 4 步</b>和图、代码对照。图 2 默认参数（$\alpha=0.2$、$\mu=0.5$）的读数是 3020 / 2980；把 $\mu$ 拉到 0.6，读数是 3038.46 / 3000.00。Python [2] 模拟 100 万笔，买单发生时资产的平均价值是 $\E[V\mid\text{买}]=3019.77$，和卖价 3020 对得上。</p>
+</div>
+
+<div class="viz" id="viz-gm">
+  <p class="viz-title"><span class="viz-no">图 2</span>GM 价差随知情比例与先验</p>
+  <p class="viz-desc">看价差由什么决定：知情者有多少，以及做市商自己有多不确定。取 $V_L=2900$、$V_H=3100$。左图横轴是知情比例 $\alpha$，三条线是 ask、bid 与 $\E[V]$，竖线是当前的 $\alpha$。右图横轴是先验 $\mu$，纵轴是价差，圆点是当前位置。</p>
+  <div class="controls" id="ctl-gm"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gm-a"></div>
+    <div class="sc-chart" id="ch-gm-m"></div>
+  </div>
+  <div id="ro-gm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用默认参数对照手算 1，再把先验 $\mu$ 调到 0.6，看读数里的 ask 和 bid。</li>
+      <li>知情比例 $\alpha$ 分别取 0.05、0.5、0.9，看左图 ask 和 bid 张开多大；再把 $\mu$ 调到 0.1 与 0.9，看右图圆点的位置。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\mu=0.5$ 时价差恰为 $200\alpha$，ask 与 bid 围着 $\E[V]$ 对称张开。知情者越多，一笔成交透露的信息越多，两个报价就离得越远。</li>
+      <li>右图的价差在 $\mu=0.5$ 处最大，向两端收窄。做市商本来就很确定时，知情者知道的东西没有多少新意，能从他那里赚走的也少。</li>
+      <li>读数的最后两个数始终相等：一个是做市商平均输给知情者的，乘上 $\alpha$；另一个是从噪声单平均赚到的，乘上 $1-\alpha$。这就是零利润。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-gmseq">
+  <p class="viz-title"><span class="viz-no">图 3</span>序贯交易：价格向真值收敛</p>
+  <p class="viz-desc">看做市商怎样只靠买单和卖单，一笔一笔猜出真值。$V$ 按先验 0.5 随机抽出，画成虚线，之后 150 笔交易按 GM 模型生成。左图是一条路径上的 ask、bid 与 $\E[V\mid\text{历史}]$，横轴是交易笔数。右图是 500 条路径的平均价差，纵轴是对数刻度。</p>
+  <div class="controls" id="ctl-gmseq"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gmseq-p"></div>
+    <div class="sc-chart" id="ch-gmseq-s"></div>
+  </div>
+  <div id="ro-gmseq"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持知情比例 $\alpha=0.2$，多点几次「重新采样」，看左图的价格过多少笔才靠近虚线。</li>
+      <li>把 $\alpha$ 调到 0.05 与 0.5，比较右图下降的快慢和读数里的中位数。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>价格上下跳动，像锯齿，但总体向真值靠近。噪声单会暂时把它推错方向，因为做市商分不清哪一笔是噪声；只是知情单始终朝同一边，时间长了占上风。</li>
+      <li>$\alpha$ 越大，一开始的价差越宽，之后收窄也越快，因为每一笔成交透露的信息更多。读数里的「首次低于初值 10%」，是指价差缩到只剩初始值的十分之一，例如从 40 缩到 4 以下。所需笔数的中位数是：$\alpha=0.2$ 时约 40 笔，$\alpha=0.5$ 时约 7 笔，$\alpha=0.05$ 时 150 笔内达不到。Python [2] 对 $\alpha=0.1,0.2,0.4$ 也算过，依次是 145、40、9 笔。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>与加密市场的联系。</strong>上新币、重大公告前后、链上出现大额转账时，价差会自动变宽。GM 的解释是：做市商认为这时来成交的人更可能知情，也就是对 $\alpha$ 的估计上升了。</p>
+<p>还可能更糟。价差太宽，噪声交易者就不来了；剩下的多是知情者，价差只好更宽，人又走掉一批。$\alpha$ 极高时，可能找不到任何一个能让做市商不亏的报价，市场就「关闭」了。这是 GM 原文的结论之一，对应小币种在消息前流动性突然消失的现象。图 2 里看不到关闭，因为本节的简化模型假设噪声交易者不管价差多宽都照样买卖；要允许他们嫌贵离开，市场才会关闭。</p>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) $\alpha=0.5$、$\mu=0.5$、$V_H-V_L=100$ 时价差多少？(b) 为什么 $\mu_n$ 是鞅？(c) 如果做市商之间不竞争（垄断），价差会怎样？</p>
+  <p><strong>答</strong>：(a) $0.5\times100=50$。(b) 下一步的信念有两种可能，按各自的概率取平均：$\E[\mu_{n+1}]=\P(\text{买})\mu^++\P(\text{卖})\mu^-=\P(V_H,\text{买})+\P(V_H,\text{卖})=\mu$。第二个等号用的是「买的概率 × 买了之后是 $V_H$ 的概率 = 两件事同时发生的概率」。(c) 垄断者会把价差设得比零利润更宽，从中多赚一笔。能拦住他的是噪声交易者：价差太宽，他们就减少交易，加宽到某一点就不再划算。</p>
+</details>
+<h3>3.3 Kyle 模型：知情者怎样藏在噪声里</h3>
+<p>GM 中的知情者每次只能交易 1 单位，没有选择。现实里的大户可以决定买多少，而且会左右为难：买得多，赚得多，但是动静也大，价格会被自己推上去。Kyle（1985）让知情者自己<strong>选择交易量</strong>，来看他怎样权衡「多赚」与「暴露」，做市商又怎样应对。</p>
+<p><strong>单期设定。</strong></p>
+<ul>
+  <li><strong>价值。</strong>$v\sim\N(p_0,\Sigma_0)$。$p_0$ 是大家一开始认为的价格，$\Sigma_0\gt0$ 是先验方差，标准差记作 $\sigma_v=\sqrt{\Sigma_0}$，表示价值有多不确定。</li>
+  <li><strong>知情者。</strong>看到 $v$，提交市价单，买 $x$ 单位，负数表示卖。</li>
+  <li><strong>噪声交易者。</strong>一共提交 $u\sim\N(0,\sigma_u^2)$，与 $v$ 独立。</li>
+  <li><strong>做市商。</strong>只看到合在一起的净订单流 $y=x+u$，分不清哪些来自知情者。竞争使他把价格定在 $p=\E[v\mid y]$。</li>
+</ul>
+<p>双方的做法互相依赖：知情者下多少单，取决于价格会被推多少；价格推多少，取决于做市商认为订单里有多少信息。解法是先猜双方的规则都是直线：$x=\beta(v-p_0)$、$p=p_0+\lambda y$，$\beta,\lambda\gt0$。$\beta$ 是知情者有多激进，$\lambda$ 是净买入每多 1 单位，价格上调多少。然后先给定 λ 求知情者的最优 β，再给定 β 求做市商的 λ，最后让两个式子同时成立。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\max_x\ \E[(v-p)\,x\mid v] &= \max_x\ x\,(v-p_0-\lambda x) && \E[u]=0\text{，知情者把 }\lambda\text{ 当作给定} \\
+x^* &= \frac{v-p_0}{2\lambda}\ \Rightarrow\ \beta=\frac1{2\lambda} && \text{对 }x\text{ 求导等于 0；二阶导 }-2\lambda\lt0\text{，是最大值} \\
+p-p_0 &= \frac{\Cov(v,y)}{\Var(y)}\,y && (v,y)\text{ 联合正态，用前置回顾的条件期望公式} \\
+\lambda &= \frac{\beta\Sigma_0}{\beta^2\Sigma_0+\sigma_u^2} && \Cov(v,y)=\beta\Sigma_0,\ \Var(y)=\beta^2\Sigma_0+\sigma_u^2 \\
+\lambda &= \frac{\Sigma_0/(2\lambda)}{\Sigma_0/(4\lambda^2)+\sigma_u^2}\ \Rightarrow\ 4\lambda^2\sigma_u^2=\Sigma_0 && \text{代入 }\beta=1/(2\lambda)\text{，两边乘分母：}\tfrac{\Sigma_0}{4\lambda}+\lambda\sigma_u^2=\tfrac{\Sigma_0}{2\lambda} \\
+\lambda &= \frac{\sigma_v}{2\sigma_u},\qquad \beta=\frac{\sigma_u}{\sigma_v} && \text{开方取正根，再代回 }\beta=1/(2\lambda)
+\end{aligned}
+$$
+</div>
+<p>第四行用到的协方差和方差来自 $y=\beta(v-p_0)+u$。$u$ 与 $v$ 独立，所以 $y$ 和 $v$ 的协方差只来自前一半，是 $\beta\Sigma_0$；$y$ 的方差是两部分各自的方差相加。</p>
+<p>第二行的 $\frac12$ 有直观的来历。设 $\lambda=0.3$，知情者知道价值比现价高 30。买 50 单位，自己把价格推高 15，每单位还剩 15，平均赚 $50\times15=750$。买 100 单位，价格被推高 30，每单位一分不剩，赚 0。买 30 单位，每单位剩 21，只赚 630。最好的做法是让自己的单子只推掉一半的利润空间。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">Kyle 单期均衡</div>
+  <p>$\lambda=\dfrac{\sigma_v}{2\sigma_u}$，$\beta=\dfrac{\sigma_u}{\sigma_v}$。性质：(i) 知情单的规模 $\Var(x)=\beta^2\Sigma_0=\sigma_u^2$，与噪声单一样大——知情者把自己伪装成「再来一份噪声」；(ii) $\Var(v\mid p)=\Sigma_0-\lambda^2\Var(y)=\Sigma_0/2$：价格吸收了一半信息；(iii) 知情者期望利润 $\E[x(v-p)]=\beta\Sigma_0/2=\sigma_v\sigma_u/2$，恰等于噪声交易者的期望损失，做市商期望利润 0。</p>
+  <p style="margin:0"><strong>λ 的统计含义</strong>：$\lambda=\Cov(v,y)/\Var(y)$ 就是「价值对订单流的总体回归斜率」，且 $R^2=\lambda^2\Var(y)/\Sigma_0=1/2$。D06 中「价格变动对净主动买量回归」，估计的是同一个斜率。</p>
+</div>
+<p>斜率相同，$R^2$ 却不同，因为两种回归左边的变量不一样。框里左边是价值与原价之差 $v-p_0$，订单流只说出了价值的一半信息，所以 $R^2=\frac12$。D06 左边是价格变动 $p-p_0$，而模型里 $p-p_0=\lambda y$ 精确成立，所以 $R^2=1$。真实数据里，价格还受别的消息影响，$R^2$ 不会正好是这两个数。</p>
+<p>性质 (ii) 这样算：订单流的方差是知情单和噪声单各一份，$\Var(y)=2\sigma_u^2$，所以 $\lambda^2\Var(y)=\frac{\Sigma_0}{4\sigma_u^2}\cdot2\sigma_u^2=\frac{\Sigma_0}2$。做市商看完订单流，对价值的不确定（用方差量）只消掉了一半。</p>
+<p>噪声越多，也就是 $\sigma_u$ 越大，λ 越小，市场越深：同样一笔单子推不动多少价格。知情者于是交易得更多，也赚得更多。<strong>噪声交易为信息交易提供掩护。</strong></p>
+<p><strong>多期与连续时间。</strong>这里只讲结论。能交易很多次时，知情者会把大单拆开，一点一点地买。在连续时间版本中，λ 从头到尾是常数；价格对应的条件方差，也就是还没被价格反映的信息，随时间<em>线性</em>下降，到期末正好为 0；总订单流没有自相关。</p>
+<p>所以 Kyle 解释了大户为什么要拆单。但是在这个模型里，做市商看到前面是买单，并不能猜出下一笔是买还是卖。这和 D06 讲的实际数据不同：真实市场里，买单后面常常跟着买单，而且这种相关衰减得极慢，叫方向的长记忆。长记忆通常也用拆单来解释，但拆法不同。Kyle 的知情者把单子藏进噪声，让别人猜不到方向；现实中，有些母单特别大，要按同一个方向执行很久，成交方向就一直延续下去（Lillo–Mike–Farmer，见 D06 3.3）。</p>
+
+<div class="box example">
+  <div class="box-title">手算 2：一笔「知道解锁消息」的大单</div>
+  <p>ETH 在一小时视界上的价值不确定性 $\sigma_v=60$ USDT（约为价格的 2%），这段时间噪声净订单流的标准差 $\sigma_u=100$ ETH。</p>
+  <p class="step"><b>第 1 步</b>$\lambda=60/200=0.3$ USDT/ETH：净买入每多 1 个 ETH，价格上调 0.3 USDT。市场深度 $1/\lambda=3.33$ ETH/USDT。$\beta=100/60=1.667$ ETH/USDT。</p>
+  <p class="step"><b>第 2 步</b>知情者看到 $v-p_0=30$，也就是现价低估了 30，于是买 $x=1.667\times30=50$ ETH。恰好噪声交易者净卖出 20，$u=-20$，净订单流 $y=30$，价格上调 $p-p_0=0.3\times30=9$。</p>
+  <p class="step"><b>第 3 步</b>这次利润 $50\times(30-9)=1050$ USDT。各种情形平均下来，期望利润是 $\sigma_v\sigma_u/2=3000$。这次较少，主要是因为 30 的低估只有半个标准差。成交后价值的不确定性从 60 降到 $\sqrt{3600/2}=42.4$。</p>
+  <p class="step"><b>第 4 步</b>图 4 默认参数的读数复现这些数。Python [3] 模拟 20 万次，用价值对净订单流回归，斜率 0.2992、$R^2=0.5000$，知情者平均利润 2987.6，都和理论一致。</p>
+</div>
+
+<div class="viz" id="viz-kyle">
+  <p class="viz-title"><span class="viz-no">图 4</span>Kyle λ 与噪声交易量；λ 是回归系数</p>
+  <p class="viz-desc">左图看噪声交易怎样同时影响市场深度和知情者的利润：横轴是噪声规模 $\sigma_u$，实线是 $\lambda$，虚线是知情者期望利润（右轴），圆点为当前参数。右图看怎样从数据里估出 λ：每个点 $(y,\ v-p_0)$ 是一次独立重复，横轴是净订单流，纵轴是价值比原价高多少，共 500 个点；实线是最小二乘（OLS）拟合线，虚线的斜率是理论 $\lambda$。</p>
+  <div class="controls" id="ctl-kyle"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-kyle-l"></div>
+    <div class="sc-chart" id="ch-kyle-s"></div>
+  </div>
+  <div id="ro-kyle"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用默认参数对照手算 2；多点几次「重新采样」，看读数里的 $\hat\lambda$ 与 $R^2$ 变多少。</li>
+      <li>把噪声规模 $\sigma_u$ 从 100 拉到 400，看左图圆点和右图拟合线；再把价值不确定性 $\sigma_v$ 调到 120。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\hat\lambda$ 在理论 λ 附近波动，$R^2$ 在 0.5 附近。试了十余次，$\hat\lambda$ 在 0.27–0.33，$R^2$ 在 0.44–0.59。这是抽样误差：500 个点时，$R^2$ 的标准误约 0.03。</li>
+      <li>$\sigma_u$ 增大时，λ 按 $1/\sigma_u$ 下降，知情者的利润直线上升。右图的点横向散得更开，拟合线却变平：订单流大多是噪声，同样的净买入不再说明什么。$\sigma_v$ 翻倍，λ 与利润都翻倍，因为知情者知道的东西更值钱了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 若知情者偏离到 $x=2\beta(v-p_0)$（做市商仍按 λ 定价），期望利润变成多少？(b) 为什么 Kyle 均衡中 $R^2$ 与参数无关？</p>
+  <p><strong>答</strong>：(a) $\E[x(v-p_0-\lambda x)]=2\beta\Sigma_0-4\lambda\beta^2\Sigma_0=2\beta\Sigma_0-2\beta\Sigma_0=0$，中间用了 $\lambda\beta=\frac12$。利润从 $\beta\Sigma_0/2$ 降到 0：下单多一倍，自己就把利润空间全部推光了。(b) 不管参数是多少，均衡中知情单的方差恰好等于噪声单的方差。订单流一半是信号，一半是噪声，所以回归总是解释一半。</p>
+</details>
+
+<h3>3.4 Avellaneda–Stoikov：库存怎样进入报价</h3>
+<p>GM 与 Kyle 关注的是信息，假设做市商不怕风险，手里攒多少货都无所谓。Avellaneda 和 Stoikov（2008，下面简称 AS）反过来：没有知情者，但做市商<strong>厌恶风险</strong>。报价贴近中间价，成交多，每笔赚得少；报价离得远，每笔赚得多，成交少。同时他还得让库存不要堆得太高。</p>
+<p><strong>设定。</strong></p>
+<ul>
+  <li><strong>价格。</strong>中间价 $dS_t=\sigma\,dW_t$，没有方向，只有随机波动。$\sigma$ 以 USDT/$\sqrt{\text{分钟}}$ 计，也就是一分钟价格变动的标准差。</li>
+  <li><strong>报价。</strong>bid 是 $p^b=S-\delta^b$，ask 是 $p^a=S+\delta^a$，$\delta$ 是报价到中间价的距离，通常是正数。求最优时并不强制 $\delta\ge0$，所以库存很大时会算出负的 $\delta$，也就是报价越过了中间价，图 5 会看到。</li>
+  <li><strong>成交。</strong>市价卖单按泊松强度 $\lambda(\delta^b)=Ae^{-k\delta^b}$ 打到 bid，ask 一侧同理。$A\gt0$ 是报价贴着中间价时每分钟成交几次。$k\gt0$ 表示对手对价格有多挑剔：$k$ 越大，报价挪远一点，成交就掉得越快。这里的 λ 是成交的快慢，和上一节 Kyle 的 λ 无关。</li>
+  <li><strong>目标。</strong>现金记为 $X_t$，库存 $q_t\in\mathbb Z$。做市商最大化期末财富的 CARA 效用 $\E[-e^{-\gamma(X_T+q_TS_T)}]$，$\gamma\gt0$ 越大越怕风险。</li>
+</ul>
+<p>推导的思路分两步。第一步，假装已经知道「手里有 $q$ 个币，在做市商心里值多少钱」，把这个值记作 $\theta$，算出报价该在此基础上加多少。第二步，再把 $\theta$ 求出来。</p>
+<p><strong>第一步：HJB 方程。</strong>记 $u(t,x,s,q)$ 为最优值函数：时刻 $t$、现金 $x$、价格 $s$、库存 $q$ 时，之后一直按最优做法，平均能得到的效用。前置回顾说过，沿最优做法 $u$ 平均不变，即 $\max\E[du]=0$。在很短的 $dt$ 内，$u$ 会因为三件事改变：</p>
+<ul>
+  <li>价格随机走动，贡献 $(u_t+\frac12\sigma^2u_{ss})dt$，来自 Itô 引理。</li>
+  <li>以概率 $\lambda(\delta^b)dt$，bid 成交：付出现金 $p^b$，库存加 1，状态跳到 $(x-p^b,q+1)$。</li>
+  <li>以概率 $\lambda(\delta^a)dt$，ask 成交：收到现金 $p^a$，库存减 1，状态跳到 $(x+p^a,q-1)$。</li>
+</ul>
+<p>把三件事的平均影响加起来，等于 0：</p>
+$$0 = u_t+\tfrac12\sigma^2u_{ss}+\max_{\delta^b}\lambda(\delta^b)\big[u(x-p^b,q+1)-u\big]+\max_{\delta^a}\lambda(\delta^a)\big[u(x+p^a,q-1)-u\big]$$
+<p>两个方括号是成交一次让效用变化多少，前面乘上成交的快慢。期末的条件是 $u(T)=-e^{-\gamma(x+qs)}$，也就是剩下的货按市价折成现金，再算效用。接着猜一个解的形状，把它化简。ask 一侧和 bid 一侧对称，下面只写 bid。</p>
+<div class="derive">
+$$
+\begin{aligned}
+u &= -e^{-\gamma x}\,e^{-\gamma\theta(t,s,q)} && \text{猜测：现金 }x\text{ 与库存价值 }\theta\text{ 可分开} \\
+r^b &:= \theta(q+1)-\theta(q),\quad r^a:=\theta(q)-\theta(q-1) && \text{保留买 / 卖价：}u(x-r^b,q+1)=u(x,q) \\
+u(x-p^b,q+1)-u &= (-u)\big(1-e^{-\gamma(r^b-p^b)}\big) && \text{代入猜测，}u\lt0 \\
+\max_{\delta^b} e^{-k\delta^b}\big(1-e^{-\gamma(r^b-p^b)}\big) &\iff \max_{d}\ e^{-kd}\big(1-e^{-\gamma d}\big),\ d:=r^b-p^b && \delta^b=s-r^b+d\text{，}e^{-k(s-r^b)}\text{ 与 }d\text{ 无关} \\
+-k(1-e^{-\gamma d})+\gamma e^{-\gamma d}=0 &\Rightarrow d^*=\frac1\gamma\ln\Big(1+\frac\gamma k\Big) && \text{对 }d\text{ 求导，约去 }e^{-kd}
+\end{aligned}
+$$
+</div>
+<p>第三行这样来：成交后现金少了 $p^b$，效用乘上 $e^{\gamma p^b}$；库存多了 1，$\theta$ 增加 $r^b$，效用再乘上 $e^{-\gamma r^b}$。所以 $u(x-p^b,q+1)=u\,e^{-\gamma(r^b-p^b)}$。减去 $u$，再把负号提出来，就是第三行。前面的 $-u$ 是正数，又与报价无关，求最大值时可以不管它。</p>
+<p>最后一行的 $d^*$ 这样解：等式两边乘 $e^{\gamma d}$，得 $k(e^{\gamma d}-1)=\gamma$，所以 $e^{\gamma d}=1+\frac\gamma k$，取对数再除以 $\gamma$ 就是 $d^*$。</p>
+<p>再说这些量的意思。$\theta$ 叫<strong>确定性等价</strong>：手里的 $q$ 个币价格会变，如果有人用一笔确定的钱来换，给到 $\theta$ 时你正好觉得换不换都行。$r^b$ 是<strong>保留买价</strong>，也就是多一个币，在你心里多值多少。按 $r^b$ 买，不赚不亏；报得比它低 $d$，成交了就赚到 $d$。</p>
+<p>倒数第二行是在选 $d$，要权衡两头。$e^{-kd}$ 是成交的机会，$d$ 越大越小；$1-e^{-\gamma d}$ 是成交后多出来的满意度，$d$ 越大越大。最好的 $d^*$ 不依赖库存，也不依赖价格。所以第一步的结论是：最优 bid 比保留买价低 $d^*$，最优 ask 比保留卖价高 $d^*$。</p>
+<p><strong>第二步：求 $\theta$。</strong>精确的 $\theta$ 要把以后可能的成交也算进去，很难解。AS 的近似是：算库存值多少时，把以后的成交对 $\theta$ 的影响略去，相当于假设库存从现在起「冻结」不动，拿到期末。原文用的是对 $q$ 的展开，得到同样的结果。这样 HJB 方程里只剩前两项。</p>
+<div class="derive">
+$$
+\begin{aligned}
+u_t &= -\gamma\theta_t u,\quad u_s=-\gamma\theta_s u,\quad u_{ss}=(\gamma^2\theta_s^2-\gamma\theta_{ss})u && \text{对 }u=-e^{-\gamma x}e^{-\gamma\theta}\text{ 求导} \\
+u_t+\tfrac12\sigma^2u_{ss}=0 &\Rightarrow \theta_t+\tfrac12\sigma^2\theta_{ss}-\tfrac12\gamma\sigma^2\theta_s^2=0,\quad \theta(T)=qs && \text{除以 }-\gamma u\text{；期末库存按市价 }qs\text{ 计} \\
+\theta(t,s,q) &= qs-\tfrac12\gamma\sigma^2q^2(T-t) && \text{验证：}\theta_t=\tfrac12\gamma\sigma^2q^2,\ \theta_{ss}=0,\ \theta_s=q \\
+r^b &= s-\tfrac{2q+1}{2}\gamma\sigma^2(T-t),\quad r^a=s-\tfrac{2q-1}{2}\gamma\sigma^2(T-t) && \text{代入 }r^b,r^a\text{ 的定义，用 }(q\pm1)^2-q^2=\pm2q+1
+\end{aligned}
+$$
+</div>
+<p>第三行的 $\theta$ 可以直接读懂。库存冻结到期末，价值的平均是 $qs$，方差是 $q^2\sigma^2(T-t)$。CARA 效用配正态分布时，确定性等价正好是「平均 − $\frac12\gamma$ × 方差」。后一项就是风险的扣分，它随库存的平方增长。</p>
+<p>用下面手算 3 的参数看一眼，$\gamma=0.1$，货要拿一分钟，每个币的价格方差 $\sigma^2=6.25$。手里 1 个 ETH，扣分 0.3125 USDT；2 个 ETH，扣分 1.25。从 1 个加到 2 个，要多扣 0.9375，所以第 2 个 ETH 至少要比市价便宜 0.9375 你才愿意买。这就是 $q=1$ 时的保留买价 $r^b$。手里的货越多，再多买一个就越要便宜。</p>
+<p>把两步合起来，bid 是 $r^b-d^*$，ask 是 $r^a+d^*$，整理成「中心 ± 半价差」的形式：</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">Avellaneda–Stoikov 近似解</div>
+  <p>记 $\tau=T-t$。保留价（两侧中点）与最优报价：</p>
+  $$r=s-q\,\gamma\sigma^2\tau,\qquad p^{a,b}=r\pm\Big[\tfrac12\gamma\sigma^2\tau+\tfrac1\gamma\ln\big(1+\tfrac\gamma k\big)\Big],\qquad p^a-p^b=\gamma\sigma^2\tau+\tfrac2\gamma\ln\big(1+\tfrac\gamma k\big).$$
+  <p style="margin:0">库存只平移报价中心，不改变价差。每多一单位库存，中心下移 $\gamma\sigma^2\tau$：越怕风险、波动越大、要拿的时间越长，挪得越多。价差 = 风险项 $\gamma\sigma^2\tau$ + 竞争项 $\tfrac2\gamma\ln(1+\tfrac\gamma k)$。$\gamma\to0$ 时竞争项 $\to2/k$，即风险中性垄断者对指数需求的最优加价。</p>
+</div>
+<p>「竞争项」与库存、波动率、剩余时间都无关，主要由 $k$ 决定，也就是成交对距离有多敏感。对手很挑剔时 $k$ 大，这一项就小，你只能报得贴近中间价。$\gamma$ 也有一点影响：越怕风险，越不愿意为了多赚一点而错过成交，这一项就略小。$k=1.5$ 时，$\gamma$ 从 0.01 加到 1，它从 1.33 降到 1.02。框里最后一句的「垄断者」指模型里只有你一个做市商，周围的竞争都压缩在 $k$ 这一个数里。</p>
+
+<p><strong>资金费率</strong>（加密特有）。永续多头在每个结算时刻付出 $q\,S\,f$，这是 $f\gt0$ 的情形。如果视界 $(t,T]$ 内有一次结算，发生在时刻 $t_f$，期末财富就多一项 $-q_{t_f}Sf$。同样用「库存冻结」近似，手里 $q$ 个币的价值要再扣掉这笔钱：$\theta=qs-qsf-\frac12\gamma\sigma^2q^2\tau$。</p>
+<p>这里要求 $s$ 是<strong>不含资金费预期</strong>的公允价，例如指数价，或者对冲用的参考价。永续自己的中间价往往已经把临近的资金费算进去了，直接用它，就会重复扣一次。</p>
+<div class="box prop" id="fx-5">
+  <div class="box-title">含资金费结算的保留价</div>
+  <p>$r=s-s\,f\,\mathbb 1\{\text{视界内结算}\}-q\gamma\sigma^2\tau$。$\mathbb 1\{\cdot\}$ 在括号里的条件成立时是 1，否则是 0。正资金费率把整组报价下移 $sf$，使做市商偏向持有空头，因为结算时空头收钱。保留价正好等于中间价的库存叫「目标库存」，为 $q^*=-sf/(\gamma\sigma^2\tau)$。</p>
+  <p style="margin:0">也可以把费率摊成连续漂移，每分钟 $sf/480$ USDT，因为 8 小时是 480 分钟。这个数太小，对分钟级视界几乎没有影响。所以在 1 分钟的风险视界下，资金费只在<strong>结算前</strong>重要。</p>
+</div>
+
+<p>视界拉长，漂移会不会变得重要？漂移带来的平移确实会累加。按手算 3 的参数，每分钟是 $0.9/480=0.001875$ USDT，1 小时约 0.11 USDT，满 8 小时正好是一次结算的 0.9 USDT（推导见习题 5）。但是库存偏斜 $\gamma\sigma^2\tau$ 也按同样的比例变大。两者相除，漂移对应的目标库存始终是 $-0.001875/0.625=-0.003$ ETH，几乎等于 0，和视界多长无关。只有像 3.9 那样把价格风险对冲掉，这一项才值得考虑。</p>
+
+<div class="box example">
+  <div class="box-title">手算 3：ETH 永续上的 AS 报价</div>
+  <p>$s=3000$，$\sigma=2.5$ USDT/$\sqrt{\text{分钟}}$。一年有 525 600 分钟，换算成年化波动率是 $2.5\sqrt{525\,600}/3000\approx60\%$。其余参数：$\tau=1$ 分钟，$\gamma=0.1$，$k=1.5$。</p>
+  <p>参数的出处：$A=140$、$k=1.5$、$\gamma=0.1$、$T=1$、$dt=0.005$ 沿用 Avellaneda &amp; Stoikov（2008）的数值实验（原文 $s=100$、$\sigma=2$），本章只把价格与波动率换成 ETH 的量级。</p>
+  <p class="step"><b>第 1 步</b>算库存偏斜。$\gamma\sigma^2\tau=0.1\times6.25=0.625$。持有 $q=1$ ETH，报价中心从 3000 下移到 $r=3000-0.625=2999.375$。</p>
+  <p class="step"><b>第 2 步</b>算半价差。竞争项的一半是 $\frac1\gamma\ln(1+\gamma/k)=10\ln(1.0667)=0.6454$，风险项的一半是 0.3125，合计 $0.3125+0.6454=0.9579$。</p>
+  <p class="step"><b>第 3 步</b>bid $=2998.417$，ask $=3000.333$，价差 1.916 USDT，约 6.4 bp（1 bp 是万分之一）。与 $q=0$ 相比，整组下移 0.625。效果有多大？按 $Ae^{-k\delta}$ 算，没有库存时两侧每分钟各成交约 33 次；有 1 个 ETH 时，ask 升到约 85 次，bid 降到约 13 次。卖出容易多了，库存很快就会降回去。</p>
+  <p class="step"><b>第 4 步</b>加上资金费。费率 +0.03%/8h，一分钟内结算：再下移 $3000\times0.0003=0.9$。目标库存 $q^*=-0.9/0.625=-1.44$ ETH，也就是结算前宁愿持有 1.44 个 ETH 的空头，好去收这笔钱。</p>
+  <p class="step"><b>第 5 步</b>对照。图 5 默认参数的读数给出 $q=1$ 时的 bid / ask；勾选「视界内结算资金费」后，读数下移 0.9。Python [4] 打印同样的数。</p>
+  <p style="margin:0">6.4 bp 现实吗？模型里只有一个做市商，成交机会随报价距离按指数下降，算出来的价差偏宽。它更像小币种的价差，或者离盘口较远的挂单。主流 ETH 永续的最优买价和最优卖价之间，通常只隔约一个最小价位，也就是交易所允许的最小报价单位，远小于 1 bp。这是同行竞争、返佣和抢排队位置压出来的，见 3.9。</p>
+</div>
+
+<div class="viz" id="viz-asq">
+  <p class="viz-title"><span class="viz-no">图 5</span>AS 报价随库存（含资金费率）</p>
+  <p class="viz-desc">看库存怎样把整组报价往上或往下推。横轴是库存 $q$（ETH），纵轴是报价比中间价高多少（USDT），0 处的灰色虚线就是中间价。三条线是 ask、保留价 $r$ 和 bid。取 $s=3000$、$k=1.5$。</p>
+  <div class="controls" id="ctl-asq"></div>
+  <div class="sc-chart" id="ch-asq" style="height:340px"></div>
+  <div id="ro-asq"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用默认参数对照手算 3；再勾选「视界内结算资金费」，资金费率保持 +0.03%，看三条线一起移动多少。</li>
+      <li>把风险厌恶 $\gamma$ 调到 0.01 与 1，看线的斜率和上下间距；再把剩余视界 $\tau$ 调到 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>三条线平行，斜率都是 $-\gamma\sigma^2\tau$，上下间距不随 $q$ 变：库存只挪位置，不改价差。默认参数下，$q\ge2$ 时 ask 已经低于中间价。每多 1 个 ETH，报价中心下移 0.625；$q=2$ 时一共下移 1.25，超过了半价差 0.958，连 ask 也掉到中间价下面。货太多时，模型宁可降价也要尽快卖掉。</li>
+      <li>$\gamma=0.01$ 时直线几乎是平的，价差接近 $2/k=1.33$，因为不怎么怕风险，就不急着处理库存。$\gamma=1$ 时线很陡，每多 1 个 ETH 就要挪 6.25；间距也从 1.92 拉宽到 7.27，因为价差里的风险项同样是 $\gamma\sigma^2\tau$。$\tau=0$ 时期末已到，手里的货马上按市价结算，不再有风险，所以库存不再影响报价。</li>
+      <li>勾选结算后，正资金费率使整组报价下移 $sf$，保留价线与中间价的交点移到负库存一侧，那个位置就是目标库存 $q^*$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么库存只平移报价、不改变价差？(b) 加密市场 24/7 没有收盘，$T$ 怎么理解？</p>
+  <p><strong>答</strong>：(a) 在近似解中，$\theta$ 对 $q$ 是二次的，所以保留买价和保留卖价都随 $q$ 直线下移，速度相同。两者之差 $r^a-r^b=\gamma\sigma^2\tau$ 与 $q$ 无关，$q$ 只改变它们共同的位置。(b) 把 $\tau$ 当作「风险视界」：预计要多长时间才能把库存处理掉。更正式的做法见 Guéant–Lehalle–Fernandez-Tapia（2013）：在有限期限、带库存上限的设定下，问题化为线性常微分方程组；$T\to\infty$ 时报价趋于平稳，并有不依赖 $T$ 的近似闭式解。</p>
+</details>
+
+<h3>3.5 模拟：库存、P&amp;L 与风险厌恶</h3>
+<p>按库存偏斜报价，到底值不值？这一节用模拟来比较两种做法。「AS」按上一节的公式随库存挪报价。「对称」用同样宽的价差，但始终以中间价为中心，不管手里有多少货。</p>
+<p>模拟沿用 AS 原文的方式：步长 $dt=0.005$ 分钟（0.3 秒），$A=140$/分钟，每步以概率 $\min(1,Ae^{-k\delta}dt)$ 分别判定两侧是否成交，然后价格走一步。</p>
+<p>结论是：<strong>偏斜用少量期望收益换来了一半以上的风险下降</strong>。Python [4] 在 $\gamma=0.1$ 时各跑 1000 条路径。AS 的 P&amp;L 平均 62.71 USDT，对称策略 67.00，少赚约 6%。标准差却从 15.75 降到 6.87。原因在库存：期末 $|q|$ 的平均，也就是手里多出或欠着多少个币，从 6.50 降到 2.07。</p>
+<p>$\gamma$ 该取多大？从 0.01 加到 1，AS 的平均 P&amp;L 从 69.2 降到 21.3，标准差从 9.3 降到 4.1。风险降了一半多，收益却降了近七成。原因是 $\gamma$ 大时，价差公式里的风险项 $\gamma\sigma^2\tau$ 把价差撑宽，成交变少。所以 $\gamma$ 不必取大：很小的偏斜就能拦住库存越积越多，再往上加，主要是在放弃收入。图 7 会看到这一点。</p>
+
+<div class="viz" id="viz-aspath">
+  <p class="viz-title"><span class="viz-no">图 6</span>一条做市路径：报价、成交与库存</p>
+  <p class="viz-desc">跟着一条路径看，报价怎样把库存拉回来。横轴是时间，共 1 分钟、200 步。左图是中间价、bid 与 ask，▲ 表示 bid 被成交（你买入），▼ 表示 ask 被成交（你卖出）。右图实线是库存，虚线是按市价计的 P&amp;L（右轴）。</p>
+  <div class="controls" id="ctl-aspath"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-aspath-p"></div>
+    <div class="sc-chart" id="ch-aspath-q"></div>
+  </div>
+  <div id="ro-aspath"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>不重新采样，只在「AS 库存偏斜」与「对称」之间切换，这样随机数相同，比较右图的库存。</li>
+      <li>停在「AS 库存偏斜」，把风险厌恶 $\gamma$ 调到 0.5，看左图 ask 与 bid 的间距和右图的库存；再多点几次「重新采样」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>AS 的库存在 0 附近来回。一旦偏离，两个报价一起平移，多出来的货很快被卖掉，缺的很快被买回。对称策略的库存像随机游走一样越漂越远，因为没有任何力量把它拉回来。$\gamma=0.1$ 时试了十余个种子，库存最大绝对值 AS 为 2–5，对称为 3–26，过半的种子不低于 6。</li>
+      <li>$\gamma=0.5$ 时，期初价差从 1.92 拉宽到 4.28，每多 1 个 ETH 报价就挪 3.125。所以成交变少，库存也被拉得离 0 更近，最大绝对值多半只有 1–4。</li>
+      <li>临近期末时，AS 的价差收窄到竞争项 $\frac2\gamma\ln(1+\gamma/k)$，偏斜也变小。剩余时间 $\tau\to0$，持有库存的风险没有了，只剩赚价差这一个考虑。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-asdist">
+  <p class="viz-title"><span class="viz-no">图 7</span>做市 P&amp;L 分布与风险厌恶</p>
+  <p class="viz-desc">比较两种策略的收益和风险。左图是当前 $\gamma$ 下 1000 条路径的期末 P&amp;L 直方图，横轴是 P&amp;L，纵轴是路径数；两种策略共用随机数。右图横轴是 P&amp;L 的标准差，纵轴是均值，越靠左上越好；8 个 $\gamma$ 值各跑 300 条路径，实线是 AS，虚线是对称，大圆点是当前 $\gamma$。</p>
+  <div class="controls" id="ctl-asdist"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-asdist-h"></div>
+    <div class="sc-chart" id="ch-asdist-f"></div>
+  </div>
+  <div id="ro-asdist"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\gamma=0.1$，对照正文里 Python [4] 的数；多点几次「重新采样」，看左图两个直方图的宽窄。</li>
+      <li>把 $\gamma$ 调到 0.01 与 1，看右图两个大圆点往哪边移动。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\gamma=0.1$ 时，AS 的直方图明显更窄，均值略低。试了 3 次，AS 均值 62.4–63.0、标准差 6.4–6.7，对称均值 66.8–67.9、标准差 14.9–16.1。对称策略更宽，是因为库存会积压：碰巧往有利方向走就大赚，往不利方向走就大亏。</li>
+      <li>右图两条曲线都随 $\gamma$ 增大向左下移动，因为价差变宽、成交变少，收益和风险一起下降。</li>
+      <li>$\gamma=0.01$ 时两者均值几乎相同，约 68–69，但 AS 的标准差只有对称策略的约 60%（约 9–10 对 16–17）。这就是前面说的 $\gamma$ 不必取大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>实务中的库存偏斜。</strong>真实做市系统通常用「线性偏斜 + 硬上限」。报价中心 = 微价格 − 偏斜系数 × 库存，微价格是 D06 讲的、按两边挂单量加权的中间价。库存超过上限，就撤掉会继续加仓的那一侧报价，或者到另一个市场，直接按别人的挂单价成交来对冲。后一种做法叫吃单，要付的手续费叫 taker 费，通常比挂单的费用高。</p>
+<p>AS 告诉我们偏斜系数该怎么定：它应与波动率平方、风险视界、风险厌恶成正比。波动率翻倍，偏斜就该变成 4 倍。AS 模型没有逆向选择；把 3.1 的知情流加进来，最优价差还要再加一项与毒性成正比的保护。</p>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>为什么对称策略的期望 P&amp;L 反而略高？</p>
+  <p><strong>答</strong>：AS 在有库存时，把一侧报价挪近中间价，另一侧挪远。近的一侧容易成交，但每笔赚得少；远的一侧每笔赚得多，却很少成交。所以平均每笔赚的半价差变小：用 Python [4] 的 P&amp;L 除以成交笔数，AS 约 0.68 USDT，对称约 0.79。对称策略每笔都赚满半价差，但承担了随机游走库存的风险，在 CARA 目标下这不划算。</p>
+</details>
+<h3>3.6 毒性订单流：PIN 与 VPIN</h3>
+<p>3.1–3.2 的公式都要用到知情比例 $\alpha$，可是现实里没有人会告诉你他是不是知情者。能看到的只有买单和卖单。一个办法是看<strong>买卖差得有多大</strong>：噪声交易者有买有卖，大致抵消；知情者都朝同一边，会让买卖明显失衡。</p>
+<p>Easley 等（1996）的 PIN 模型（probability of informed trading，知情交易概率）把这个想法写成公式。每个交易日以概率 $\alpha_d$ 发生信息事件。没有事件时，买单和卖单各按泊松强度 $\varepsilon$ 到达；有事件时，知情单再以强度 $\mu$ 加到其中一侧。这里的 $\mu$ 是知情单来得多快，不是 3.2 的先验概率。平均每天的知情单有 $\alpha_d\mu$ 笔，噪声单有 $2\varepsilon$ 笔，所以一笔单子来自知情者的概率是</p>
+$$\text{PIN}=\dfrac{\alpha_d\mu}{\alpha_d\mu+2\varepsilon}$$
+<p>参数用最大似然估计：选让实际买卖笔数出现的可能性最大的那组值。</p>
+<p>PIN 按天估计，对高频交易来说太慢。Easley、López de Prado 与 O'Hara（2012）提出了一个不用做最大似然估计的版本，桶的大小和窗口长度仍要自己定，叫 VPIN（volume-synchronized PIN，按成交量同步的 PIN）：</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">VPIN</div>
+  <p>把成交按<strong>成交量</strong>（而非时间）切成一个个桶，每桶容量为 $V_B$。第 $\tau$ 桶内主动买量 $V^B_\tau$，主动卖量 $V^S_\tau=V_B-V^B_\tau$。最近 $n$ 桶的不平衡取平均：</p>
+  $$\text{VPIN}=\dfrac1n\sum_{\tau=1}^n\dfrac{|V^B_\tau-V^S_\tau|}{V_B}$$
+  <p>原文不逐笔判断买卖方向，而用<strong>批量成交量分类</strong>（bulk volume classification，BVC）：一根 K 线的买量比例取 $\Phi(\Delta P/\hat\sigma_{\Delta P})$，也就是这段时间价格涨得越多，就认为买的占比越高。</p>
+  <p style="margin:0">为什么近似 PIN：$\E|V^B-V^S|\approx\alpha_d\mu$（知情单造成的不平衡），而桶内总量 $\approx\alpha_d\mu+2\varepsilon$。纯噪声时 $V^B\sim\text{Bin}(V_B,\frac12)$，$\E|2V^B-V_B|/V_B\approx\sqrt{2/(\pi V_B)}$，不为 0。</p>
+</div>
+<p>框里有两个记号长得很像。下标 $B$ 的 $V_B$ 是桶（bucket）的容量，是固定的数；上标 $B$ 的 $V^B$ 是买量（buy），每桶不同。</p>
+<p>框里最后一句说的是基线：就算没有知情者，买卖也不会刚好各占一半。每桶 1000 单位，像抛 1000 次硬币，正反面的个数平均会差 25 个左右，所以不平衡平均约 0.025。用真实的买卖方向计算时，要明显高于这个数，才说明买卖真的失衡。用 BVC 计算时，平静期的数本来就高得多，下面的模拟里约 0.1，不能拿 0.025 当门槛。</p>
+<p><strong>争议。</strong>VPIN 出名，是因为据称它「预测」了 2010 年的美股闪崩。Andersen 与 Bondarenko（2014）等人指出，这种预测能力依赖于怎样分类买卖、怎样选参数。（原作者的回应见 Easley、López de Prado &amp; O'Hara 2014。）</p>
+<p>问题主要出在 BVC。它不看实际的买卖，只看 $|\Delta P|/\hat\sigma$。例如价格涨了 1.5 个标准差，$\Phi(1.5)=0.93$，这根 K 线 93% 的量就会被算成买量，不管实际上是谁在买。所以<em>任何</em>使价格大幅变动的事件，包括没有知情交易的纯波动，都会推高它。VPIN 因此与波动率、成交量机械相关，也就是单从算法上就会一起动，不需要有真正的信息。</p>
+<p>Python [5] 模拟了三段时期：平静期、有知情买单的时期、只有波动变大而没有知情者的时期。用真实方向计算，桶不平衡只在知情期升高，从 0.027 升到 0.267，纯波动期仍是 0.027。改用 BVC，平静期 0.084，知情期 0.803，纯波动期也升到了 0.239，这就是误报。</p>
+<p>单次模拟可能是碰巧，所以又重复了 200 次。平均来看，BVC 从平静期的 0.104 升到纯波动期的 0.165，94% 的重复中都升高，升高倍数的中位数是 1.54；真实方向保持 0.025。每次误报多少，差别很大。</p>
+<p>加密货币的中心化交易所（CEX）通常在逐笔数据里直接给出主动方，不必用 BVC。但 VPIN 仍只是不平衡的度量，「不平衡 = 知情」需要额外假设。</p>
+
+<div class="viz" id="viz-vpin">
+  <p class="viz-title"><span class="viz-no">图 8</span>VPIN：知情期与纯波动期</p>
+  <p class="viz-desc">看 VPIN 什么时候真的抓到了知情交易，什么时候是误报。横轴是 K 线序号，纵轴是 VPIN，也就是最近 $n$ 桶不平衡的平均；实线用真实方向计算，虚线用 BVC。共 600 根 K 线，非知情买卖各 ~ Poisson(50)。第 200–300 根（橙色带）另有知情买单 ~ Poisson($\mu$)；第 400–500 根（灰色带）没有知情交易，只有价格噪声放大 3 倍。价格变动 $\Delta P=0.05(B-S)+$ 噪声，$B$、$S$ 是买量和卖量。</p>
+  <div class="controls" id="ctl-vpin"></div>
+  <div class="sc-chart" id="ch-vpin" style="height:340px"></div>
+  <div id="ro-vpin"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认参数下多点几次「重新采样」，比较实线和虚线在灰色带里的高低。</li>
+      <li>把知情强度 $\mu$ 调到 0，看橙色带；再把桶容量 $V_B$ 调到 200 与 3000，看图下读数里真实方向的平静期均值有多高。$V_B=3000$ 时，攒够 10 桶要很久，所以线要到横轴中段才出现。</li>
+      <li>恢复默认，把窗口 $n$ 从 10 调到 5，再调到 30，看线爬升和回落的快慢。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>两条线都在橙色带中明显升高，知情交易确实造成了失衡。但线不是一进橙色带就跳上去，而是慢慢爬升，到带的后段才最高；出了带，又要过约 100 根 K 线才落回去。所以第 300–400 根的白色区域里线仍然偏高，并不是那里有知情交易。原因是 VPIN 取最近 10 桶的平均，平静期 10 桶约等于 100 根 K 线，新桶和旧桶混在一起。灰色带前后也有同样的滞后。</li>
+      <li>窗口 $n$ 调小，线的反应更快，但也更抖；调大则更平滑、更迟钝。而且要先攒够 $n$ 桶才有值，$n=30$ 时线到橙色带后段才出现。</li>
+      <li>要看每段时期本身有多失衡，看图下读数里的「桶不平衡均值」，它不受窗口影响。知情期真实方向实测 0.26–0.30，理论 $\mu/(2\varepsilon+\mu)=0.286$，就是知情单占总量的比例。</li>
+      <li>灰色带里没有知情者，真实方向的桶不平衡均值不升高（0.013–0.036），BVC 的却多数时候高于平静期，因为 BVC 把大涨大跌都当成单边买卖。这种误报不稳定：灰色带与平静期之比实测 0.7–3.2，每 10 次中 8–9 次升高。</li>
+      <li>$\mu=0$ 时橙色带不再有信号。$V_B$ 越小，基线 $\sqrt{2/(\pi V_B)}$ 越高，$V_B=200$ 时约 0.05：桶里单子少，碰巧偏向一边就更常见。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>为什么按成交量而不是按时间分桶？</p>
+  <p><strong>答</strong>：信息事件常伴随成交量爆发。按量分桶，活跃的时候桶切得更细，平静的时候把很长一段时间合成一桶。而且每个桶的成交量一样，纯噪声造成的不平衡 $\sqrt{2/(\pi V_B)}$ 也就一样，不同时段的数才能直接比较。</p>
+</details>
+
+<h3>3.7 掠夺性交易</h3>
+<p>前面的知情者知道的是资产值多少钱。还有一种信息也很值钱：知道<strong>谁必须交易</strong>。保证金追缴、强平、基金赎回，都会逼某个人在短时间内卖出一大笔。Brunnermeier 与 Pedersen（2005）指出，当市场知道有人<strong>必须</strong>卖出时，其他人的最优策略是先跟着卖，等价格被压低后再买回。</p>
+<p>用一个离散的简化模型来算：</p>
+<ul>
+  <li>被迫卖方要卖 $X$，在 $T$ 期内每期卖 $X/T$。</li>
+  <li>某一期的净卖量是 $n$，价格就永久下移 $\lambda n$；这一期的成交均价比期初价差 $(\lambda/2+\eta)n$。$\lambda$ 是永久冲击，$\eta$ 是临时冲击。</li>
+  <li>有 $N$ 个掠夺者，在第 1 期各卖 $z_i$，合计 $Z$，在第 $T+1$ 期全部买回。</li>
+</ul>
+<p>思路是：先写出掠夺者卖出和买回的均价，两者相减得到每单位利润，再求每个人该卖多少。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p_1 &= P_0-(\tfrac\lambda2+\eta)(\tfrac XT+Z) && \text{第 1 期与被迫卖方一起卖出的均价} \\
+p_{T+1} &= P_0-\lambda(X+Z)+(\tfrac\lambda2+\eta)Z && \text{第 }T\text{ 期末价格，再加上买回的冲击} \\
+\pi_i &= z_i\,(p_1-p_{T+1})=z_i\,(A-2\eta Z),\quad A:=\lambda X\big(1-\tfrac1{2T}\big)-\eta\tfrac XT && \text{含 }Z\text{ 的项：}\lambda Z-2(\tfrac\lambda2+\eta)Z=-2\eta Z \\
+z_i^* &= \frac{A}{2\eta(N+1)},\quad Z=\frac{NA}{2\eta(N+1)} && \text{求导：}A-2\eta Z-2\eta z_i=0\text{，}Z=Nz_i
+\end{aligned}
+$$
+</div>
+<p>$A$ 是<strong>抢先卖出的第一个单位能赚多少</strong>。拿 $X=1000$ ETH、$T=5$、$\lambda=0.1$、$\eta=0.2$ 来看。卖方卖完后，价格会永久下移 $\lambda X=100$。掠夺者在第 1 期和他一起卖，那一期卖方卖 200，成交均价低了 $0.25\times200=50$。先在低 50 的地方卖，再在低 100 的地方买回，每单位赚 $A=50$。自己卖得越多，来回两趟的临时冲击就越大，每单位利润少 $2\eta Z$。</p>
+<p>所以只要 $A\gt0$，掠夺就有利可图。什么时候 $A\gt0$？把它改写成 $A=\frac XT\big[\lambda(T-\frac12)-\eta\big]$，条件就是 $\lambda(T-\frac12)\gt\eta$。永久冲击 $\lambda$ 越大、期数 $T$ 越多，越容易满足；临时冲击 $\eta$ 越大，越难满足。这里 $\lambda=0.1$、$\eta=0.2$，要求 $T\gt2.5$，也就是至少分 3 期卖。注意 $A$ 随 $T$ <em>增大</em>。Python [6] 中，$T=2$ 时 $A=-25$，$T=3,5,10$ 时依次是 16.7、50、75。卖方如果很快卖完，掠夺者没有机会排在他前面，还要分担第 1 期的临时冲击。</p>
+<p>被迫卖方因此多付 $\frac XT[(\frac\lambda2+\eta)Z+(T-1)\lambda Z]$。第一项是第 1 期大家一起挤造成的；第二项是之后 $T-1$ 期，每期都在被掠夺者压低的价格上卖。价格会先<strong>超调</strong>，也就是跌得比没有掠夺时更低，等掠夺者买回时再反弹。</p>
+<p>再看掠夺者人数的影响，还是上面那组参数。1 个掠夺者先卖 62.5 ETH，获利 1562.5 USDT，卖方多付 8125。掠夺者增加到 50 个，合计先卖 122.5 ETH，合计利润只剩 120.1，卖方却多付 15 931。<strong>在这个简化模型里</strong>，掠夺者越多，他们之间的竞争就把利润耗散掉，而卖方的损失更大。中间的差额被提供流动性的对手方拿走了。这一比较是本模型的结果，不取自原文；原文的动态模型里，还有掠夺者事后提供流动性等更细的结论。</p>
+<p>加密市场里，链上清算阈值、交易所公开的强平价格分布、大户的链上地址，都让「谁必须卖」高度透明。这是「猎杀止损 / 强平」现象的机制解释。</p>
+
+<div class="viz" id="viz-pred">
+  <p class="viz-title"><span class="viz-no">图 9</span>掠夺性交易：价格超调与卖方损失</p>
+  <p class="viz-desc">左图看掠夺怎样把价格压过头：横轴是期数，纵轴是期末价格的变动 $P_t-P_0$，两条线分别是没有掠夺和有 $N$ 个掠夺者。右图看谁赚谁亏：横轴是掠夺者数 $N$，两条线是卖方多付的成本与掠夺者合计利润。取 $X=1000$ ETH，$\lambda=0.1$。</p>
+  <div class="controls" id="ctl-pred"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pred-p"></div>
+    <div class="sc-chart" id="ch-pred-n"></div>
+  </div>
+  <div id="ro-pred"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>其他参数不动，把掠夺者数 $N$ 从 1 调到 20，看左图的最低点和右图两条线。</li>
+      <li>把 $N$ 调回 1，将临时冲击 $\eta$ 调到 0.5；再把 $\eta$ 调回 0.2，将卖出期数 $T$ 调到 2，然后调到 10。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>有掠夺时，价格在第 1 期跌得更深，第 $T+1$ 期掠夺者买回，价格反弹到和没有掠夺时一样。$N=1$ 时，图上的最低点是 −106.25；掠夺者买回后停在 −100，也就是比起点低 100。$N$ 越大，卖方成本越高，掠夺者合计利润越低，因为他们抢着卖，把自己的利润空间挤没了。</li>
+      <li>$\eta=0.5$ 时 $A=-10\le0$，来回两趟的成本高过收益，掠夺消失，两条路径重合。$T=2$ 时 $A=-25$，掠夺也消失。</li>
+      <li>$T=10$ 时 $A=75$，单个掠夺者利润升到 3515.6。卖得越慢、越可预测，越容易被掠夺。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>被迫卖方有什么办法降低被掠夺的损失？</p>
+  <p><strong>答</strong>：第一，隐藏需求。私下做大宗交易，或者分散到多个场所，让别人不知道 $X$ 与 $T$。第二，卖得更快。在本模型里，$T$ 小会让 $A$ 变小甚至为负，但自身的临时冲击成本会上升，需要权衡。在 Almgren–Chriss 框架里，这相当于把「被预测」的成本加进目标函数。</p>
+</details>
+
+<h3>3.8 拥挤交易与均值场博弈</h3>
+<p>3.7 是别人盯着一个人。这一节是很多人看到同一个机会，都去做同一个交易。这时每个人赚多少，取决于大家的<em>总</em>头寸。</p>
+<p>设 $N$ 个套利者看到同一信号，第 $i$ 个人的头寸是 $x_i$，总头寸 $X=\sum_jx_j$。没人做时，每单位头寸的预期收益是 $\alpha$（以 bp 计；注意这里的 $\alpha$ 是信号强度，不是知情比例）。大家挤进来，收益被压低 $\kappa X$，$\kappa$ 是拥挤冲击。每个人还要承担风险成本 $\frac12\gamma\sigma^2x_i^2$，头寸越大涨得越快。</p>
+<p>要找的是纳什均衡：给定别人的头寸，谁也不想改自己的头寸。</p>
+<div class="derive">
+$$
+\begin{aligned}
+J_i &= x_i(\alpha-\kappa X)-\tfrac12\gamma\sigma^2x_i^2 && \text{参与者 }i\text{ 的目标：收益减风险成本} \\
+\partial J_i/\partial x_i &= \alpha-\kappa X-\kappa x_i-\gamma\sigma^2x_i=0 && X\text{ 里也有 }x_i\text{，所以多出 }-\kappa x_i\text{ 这一项} \\
+x^* &= \frac{\alpha}{\kappa(N+1)+\gamma\sigma^2},\quad X^*=Nx^*\xrightarrow{N\to\infty}\frac\alpha\kappa && \text{人人相同，代入 }X=Nx^*\text{；人多时信号被完全套走} \\
+J^* &= x^{*2}\big(\kappa+\tfrac12\gamma\sigma^2\big)\ \propto\ 1/N^2 && \text{由上一行 }\alpha-\kappa X=(\kappa+\gamma\sigma^2)x^*\text{ 代回；}N\text{ 大时成立}
+\end{aligned}
+$$
+</div>
+<p>第二行的 $-\kappa x_i$ 是「自己推动价格」的代价：我再加一单位头寸，会把自己原有的 $x_i$ 单位的收益也一起压低。最后一行说，人数很多时，人数翻倍，每人的利润就只剩约四分之一。头寸少了一半，每单位赚的也少了一半。</p>
+<p><strong>均值场的思想。</strong>$N$ 很大时，一个人对 $X$ 的影响 $\kappa x_i$ 可以忽略，就像一个散户不会觉得自己能推动大盘。问题于是简化成两步：</p>
+<ol>
+  <li>把总体头寸当作给定的数 $m$，每个人各自最大化 $x(\alpha-\kappa m)-\frac12\gamma\sigma^2x^2$。求导等于 0，得 $x(m)=(\alpha-\kappa m)/(\gamma\sigma^2)$。和上面纳什均衡的条件相比，少了 $-\kappa x_i$ 那一项，因为这里没人觉得自己能推动总体。</li>
+  <li>要求前后一致：大家这样做，加起来必须正好是 $m$。由 $m=N\,x(m)$ 解出 $m=N\alpha/(\gamma\sigma^2+\kappa N)$。</li>
+</ol>
+<p>这样的 $m$ 叫不动点：把它当作预期，大家照此行动，结果又得到它自己。这就是均值场博弈的两步——「对分布做最优反应」+「分布由最优反应生成」。</p>
+<p>在动态问题里，第一步是一个 HJB 方程（E07），从终点往回算每个人的最优做法；第二步是一个前向方程，从起点往后算总体分布怎样演化。两个方程互相需要对方的结果，要一起解。这个框架由 Lasry–Lions 和 Huang–Malhamé–Caines 分别提出；Cardaliaguet &amp; Lehalle（2018）用它研究大量交易者同时执行时的拥挤。</p>
+<p>挤在一起，真正的危险在有人被迫离场的时候。</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">拥挤的代价</div>
+  <p>若比例 $\varphi$ 的参与者被迫平仓，价格冲击 $\kappa\varphi X^*$ 作用于留下者的头寸。留下者的损失与期望利润之比为</p>
+  $$\dfrac{\kappa\varphi X^*x^*}{J^*}=\dfrac{\varphi\kappa N}{\kappa+\frac12\gamma\sigma^2}$$
+  <p style="margin:0">这个比值随 $N$ <strong>线性增长</strong>。在这个简化静态模型里，每人的平仓损失 $\kappa\varphi X^*x^*$ 本身在 $N$ 大时按 $1/N$ 下降，但期望利润按 $1/N^2$ 下降得更快。所以拥挤使尾部损失相对于期望收益按 $N$ 放大。</p>
+</div>
+<p>用 Python [7] 的参数看一遍：$\alpha=20$、$\kappa=1$、$\gamma\sigma^2=4$，三成的人被迫平仓。$N=10$ 时，每人头寸 $x^*=1.333$，总头寸 13.33，均值场给出 14.29，已经比较接近。每人期望利润 5.33，留下者的损失也正好是 5.33：一次平仓潮就赔掉全部预期利润。$N=100$ 时，损失是期望利润的 10 倍。</p>
+
+<div class="viz" id="viz-crowd">
+  <p class="viz-title"><span class="viz-no">图 10</span>拥挤交易：纳什均衡、均值场与平仓风险</p>
+  <p class="viz-desc">两张图的横轴都是参与者数 $N$（对数刻度）。左图看人多了信号还剩多少：实线是纳什均衡的总头寸，虚线是均值场不动点，水平虚线是上限 $\alpha/\kappa$。右图看风险和收益怎样失衡：两条线是每人期望利润，以及比例 $\varphi$ 被迫平仓时留下者的损失，纵轴也是对数刻度。取 $\alpha=20$。</p>
+  <div class="controls" id="ctl-crowd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-crowd-x"></div>
+    <div class="sc-chart" id="ch-crowd-j"></div>
+  </div>
+  <div id="ro-crowd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖动参与者数 $N$，看左图「纳什总头寸」和「均值场」什么时候几乎重合。</li>
+      <li>增大风险成本 $\gamma\sigma^2$，看右图两条线的交叉点往哪边移；再增大被迫平仓比例 $\varphi$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N$ 小时，均值场的总头寸比纳什略高，因为它忽略了「自己会推动价格」，每个人都做得偏大。$N$ 增大后两条线重合，并逼近 $\alpha/\kappa$，信号几乎被套光。</li>
+      <li>右图利润线按 $1/N^2$ 陡降。平仓损失线在 $N\approx1$–5 时先上升，因为总头寸还在快速变大；$N$ 大时按 $1/N$ 下降，比利润慢得多。所以两条线必然交叉，默认参数下从 $N=11$ 起损失超过利润，读数会给出这个数。</li>
+      <li>$\gamma\sigma^2=16$ 时交叉推迟到 $N=31$：大家更怕风险，每人头寸更小，没那么挤。$\varphi$ 越大，交叉来得越早。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>均值场近似在 $N=1$ 时错在哪里？</p>
+  <p><strong>答</strong>：它忽略了 $\kappa x_i$ 这一项，也就是自己对价格的冲击。$N=1$ 时，市场上只有这一个人，价格全是他推动的，均值场却假设他不知道这一点，于是算出的头寸过大：4.00 对 3.33。</p>
+</details>
+
+<h3>3.9 加密场景：CEX 做市、永续与 AMM</h3>
+<p>这一节用前面的模型来看三种真实的做市场所。</p>
+<p><strong>中心化交易所（centralized exchange，CEX）做市。</strong>多数加密交易所把手续费分成两档：挂单等人来成交的 maker，和主动吃单的 taker。部分交易所不但不收做市商的 maker 费，还返钱给他，叫返佣；具体费率随交易所与等级而定，此处不举数。返佣相当于在 3.1 的价差收入上加一项，每笔多收一点，盈亏平衡的 $h^*$ 就可以更小。</p>
+<p>这也是主流币种的盘口常常只有一个最小价位宽的原因。价差已经压到不能再小，大家比的就不再是价格，而是<strong>排队位置与速度</strong>（D06 的队列赛跑）。逆向选择主要来自跨交易所的价格领先—滞后：别的场所先动，这里报价更新慢的人就被挑走。</p>
+<p><strong>永续做市。</strong>做市商常在现货或另一交易所对冲库存：手里多了 1 个 ETH 永续，就卖出 1 个 ETH 现货。对冲之后，币价涨跌互相抵消，剩下的价格风险主要来自基差的变动，基差就是永续价格减去现货价格的差。所以 3.4 的风险项中，$\sigma^2$ 要换成基差变动的方差 $\sigma_b^2$，它小得多，偏斜也就大幅变小。资金费率则成为对冲组合的持仓成本或收益，这就是 D02 的基差交易。对冲本身要付吃单费与价差，这里不计。</p>
+<div class="box example">
+  <div class="box-title">手算 4：对冲后的永续做市</div>
+  <p>沿用手算 3 的参数，但库存立即在现货上对冲，剩下的风险是基差变动。设 $\sigma_b=0.25$ USDT/$\sqrt{\text{分钟}}$，取未对冲波动的十分之一，属假设。资金费率 +0.03%/8h，一分钟内结算。</p>
+  <p class="step"><b>第 1 步</b>每单位库存偏斜 $\gamma\sigma_b^2\tau=0.1\times0.0625=0.00625$ USDT，是未对冲时 0.625 的 1/100。波动率降到十分之一，方差就降到百分之一。</p>
+  <p class="step"><b>第 2 步</b>价差 $=0.00625+1.2908=1.297$ USDT。风险项几乎消失，价差几乎全由竞争项 $\frac2\gamma\ln(1+\gamma/k)$ 决定。这时决定价差的是同行竞争与毒性，而不是库存风险。</p>
+  <p class="step"><b>第 3 步</b>资金费偏移 $sf=0.9$ 不受对冲影响，因为现货不付资金费。目标库存 $q^*=-0.9/0.00625=-144$ ETH。对冲后，多拿库存几乎没有风险，资金费却照收，所以做市商会在结算前倾向持有大量空头永续，同时用现货多头对冲。这就是 D02 的资金费率套利。实际头寸由风险限额截断。</p>
+  <p class="step"><b>第 4 步</b>在图 5 中把 $\sigma$ 调到 0.25、勾选「视界内结算资金费」，读数给出价差 1.297、$q^*=-144$。Python [4] 打印同样的数。模型价差约 4.3 bp，主流币种的最优买卖价之间实际只隔约一个最小价位。说明按 $k=1.5$ 算出的竞争项（约 1.29 USDT）对这类市场太大了。可能的原因有三个：那里的对手对价格更挑剔，真实的 $k$ 大得多；做市商有返佣，价差窄也能赚；为了排在队伍前面，大家愿意报得更紧。</p>
+</div>
+<p><strong>AMM 是被动做市商。</strong>把恒定乘积池写成报价的样子：手续费率为 $f$、池子的价格为 $P$ 时，ask $\approx P/(1-f)$、bid $\approx P(1-f)$，相对价差约 $2f$。例如 $P=3000$、$f=0.3\%$，就是在约 3009 卖、2991 买。它和 CEX 做市商最大的不同是：它<strong>从不根据外部信息更新</strong>报价，只在被交易时移动。</p>
+<p>对照 GM，套利者就是「知情交易者」，而且以概率 1 知道方向。CEX 价格一动，池子的报价就过时了，等着被套利者挑走。流动性提供者（LP）的逆向选择成本，正是 E05 推导的 LVR，每单位时间 $\frac{\sigma^2}{8}V$。手续费是他的价差收入。从钱包和聚合器来的普通用户就是噪声交易者，套利者拿走的部分由他们支付。</p>
+<p>不过套利者自己也要付手续费，所以 LP 真正输给他们的不是整个 LVR，而是扣掉这笔手续费之后的净额，出块快、费率低时约为 $\text{LVR}\times P_{\text{trade}}$。用本章的语言说，这就是知情流的 markout 损失。如果 LP 把币价本身的涨跌对冲掉，那么平均来说，他的净收益为正，当且仅当噪声流的手续费 > 知情流的 markout 损失。E05 图 11 画的就是这个权衡。动态费率、拍卖式套利权等新设计，都可以看作让被动做市商「部分地更新报价」或「向知情者收费」。</p>
+
+<details class="quiz"><summary>自测 3.9</summary>
+  <p>为什么说 AMM 的 LP 比 CEX 做市商面对更「毒」的订单流？</p>
+  <p><strong>答</strong>：CEX 做市商在毫秒级更新报价，只在延迟的那一小段时间里会被挑走。AMM 在两次交易之间完全不更新，外部价格移动多少，套利者就能拿走多少，只需扣掉手续费。按 3.1 的语言，它的信息视界 $H$ 相当于「直到下一次被套利」，比毫秒长得多。</p>
+</details>
+
+<details class="verify" id="verify-e08">
+  <summary>验证：P&amp;L 分解、GM 贝叶斯报价与零利润、Kyle 均衡与回归、AS 一阶条件与 θ 方程、资金费率偏移、VPIN 基线、掠夺与拥挤均衡</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（固定种子）；Python 参考值来自 <code>code/E08_market_making.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-8">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>做市 P&amp;L</strong> = 价差收入 + 逆向选择 + 库存重估。前两项决定期望，库存决定方差。markout 是毒性的直接度量。</li>
+    <li><strong>Glosten–Milgrom</strong>：报价 = 条件期望，$\mu=\frac12$ 时价差 $=\alpha(V_H-V_L)$。做市商的信念是鞅，并收敛到真值。价差是噪声交易者付给知情者的成本。</li>
+    <li><strong>Kyle</strong>：$\lambda=\sigma_v/(2\sigma_u)$，$\beta=\sigma_u/\sigma_v$。价格吸收一半信息。λ 是价值对订单流的回归系数，$R^2=\frac12$。噪声越多，λ 越小，知情者的利润越大。</li>
+    <li><strong>Avellaneda–Stoikov</strong>：保留价 $r=s-q\gamma\sigma^2\tau$，价差 $\gamma\sigma^2\tau+\frac2\gamma\ln(1+\frac\gamma k)$。库存平移报价，不改价差。偏斜以少量期望收益换取大幅风险下降。</li>
+    <li><strong>资金费</strong>：结算前保留价下移 $sf$，目标库存 $-sf/(\gamma\sigma^2\tau)$。</li>
+    <li><strong>VPIN</strong> 度量的是按量分桶的买卖不平衡。用价格变动反推买卖方向（BVC）时，会把纯波动误判为毒性。</li>
+    <li><strong>掠夺</strong>：$A\gt0$ 时抢先卖出有利可图，价格超调。卖得越慢、越可预测，越易被掠夺。</li>
+    <li><strong>拥挤</strong>：$N$ 大时，每人利润 $\propto1/N^2$，平仓损失与期望利润之比 $\propto N$。均值场 = 对总体最优反应 + 一致性不动点。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>模型</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>P&amp;L 分解 / markout</td><td>评估任何做市或执行策略</td><td>有可靠的参考中间价</td><td>参考价本身滞后；看成交后多久选错了</td><td>同时看几个时间长度的 markout；用多家交易所合成的参考价（E09）</td></tr>
+<tr><td>Glosten–Milgrom</td><td>理解价差里有多少来自信息、事件前后价差为什么变</td><td>每次交易 1 单位、价值只有两种可能、做市商竞争</td><td>交易规模本身携带信息；做市商有库存约束</td><td>考虑交易规模的 Easley–O'Hara 模型、PIN</td></tr>
+<tr><td>Kyle</td><td>理解和估计冲击系数、大单拆分</td><td>正态、线性、单个知情者</td><td>多个知情者竞争；冲击非线性（平方根律）</td><td>多知情者的 Kyle 模型、经验冲击模型（D06）</td></tr>
+<tr><td>Avellaneda–Stoikov</td><td>定库存偏斜的量级、看风险厌恶的作用</td><td>无逆向选择、成交强度随距离指数下降、有限期限</td><td>$q$ 大时报价穿过中间价；24/7 市场没有天然的 $T$</td><td>Guéant–Lehalle–Fernandez-Tapia 模型（库存上限、$T\to\infty$ 的平稳报价）；加入毒性</td></tr>
+<tr><td>VPIN</td><td>实时监控买卖不平衡</td><td>不平衡来自知情交易</td><td>用 BVC 时波动会造成误报；与成交量机械相关</td><td>逐笔方向 + markout；订单流不平衡（OFI）</td></tr>
+<tr><td>掠夺 / 拥挤模型</td><td>压力情景、仓位上限</td><td>线性冲击、需求已知</td><td>多期策略互动、对手不确定</td><td>模拟许多互相影响的交易者（主体模拟）；均值场博弈的数值解</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>Glosten–Milgrom</strong> 直接用了 A01 的贝叶斯定理和 E02 的贝叶斯博弈。做市商的信念越来越接近真值，和 A13 里数据越多、后验越集中在真值附近是同一个道理。</li>
+  <li><strong>Kyle</strong> 的定价规则是 A16 的正态条件期望，λ 的估计就是 A11 的回归，对应 D06 3.8 的实证。</li>
+  <li><strong>Avellaneda–Stoikov</strong> 是 E07 随机控制的一个例子：写出 HJB 方程，再利用指数效用把现金分离出去。它的风险项与 D06 的 Almgren–Chriss、E07 的 Merton 问题同源，都在「期望 − 风险厌恶 × 方差」之间权衡。</li>
+  <li><strong>AMM 的 LVR</strong>（E05）是被动做市商的逆向选择成本。</li>
+  <li><strong>VPIN</strong> 依赖 D06 的成交方向推断和 E09 的数据质量。</li>
+  <li><strong>掠夺与拥挤</strong>连到 E06 的清算级联与 E11 的仓位管理。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 11</span>E08 在全课中的位置</p>
+  <p class="viz-desc">箭头指向 E08 的，是本章用到的章节；箭头从 E08 出去的，也就是最右一列的 E06、E09、E11，是从本章接着往下讲的章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「D06」与「E07」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>D06 提供订单簿与 Kyle λ 的回归估计。E07 提供 HJB 方程，Avellaneda–Stoikov 的推导从它出发。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本按正文的顺序分成 7 段，每段先算公式，再用模拟或数值优化核对：</p>
+<ul>
+  <li>[1] P&amp;L 三项分解与盈亏平衡价差。</li>
+  <li>[2] Glosten–Milgrom 的报价、零利润核对、价格一笔笔收敛的速度。</li>
+  <li>[3] Kyle 均衡、回归斜率与 $R^2$，再用一批 β 逐个试，找出最优的那个。</li>
+  <li>[4] Avellaneda–Stoikov（AS）报价、一阶条件的数值解、AS 与对称策略的模拟比较、资金费率偏移。</li>
+  <li>[5] VPIN：真实方向与批量分类（BVC）的比较。</li>
+  <li>[6][7] 掠夺与拥挤的均衡。</li>
+</ul>
+<p>只用 numpy / scipy，运行约 5 秒。完整脚本见 <a href="code/E08_market_making.py"><code>code/E08_market_making.py</code></a>。</p>
+<pre><code class="language-python" id="code-e08">"""E08 做市与信息博弈：做市 P&amp;L 分解（价差 / 逆向选择 / 库存）、Glosten–Milgrom、Kyle、
+Avellaneda–Stoikov（含资金费率）、VPIN、掠夺性交易、拥挤交易与均值场。
+
+只用 numpy / scipy。所有数据为模拟，参数只取量级（如 ETH 年化波动率约 60%）。
+"""
+import numpy as np
+from scipy import stats, optimize
+
+np.set_printoptions(precision=4, suppress=True)
+Phi, phi = stats.norm.cdf, stats.norm.pdf
+
+# ---------------------------------------------------------------
+print("[1] 做市 P&amp;L = 价差收入 + 逆向选择（H 步加价）+ 库存重估；知情者知道未来 H 步的价格变动，只在 |变动| &gt; h 时成交")
+def pnl_per_step(h, a, H=1, s=1.0):
+    sh = s * np.sqrt(H); c = h / sh
+    return (1 - a) * h - a * 2 * sh * (phi(c) - c * (1 - Phi(c)))     # (1−α)h − α·E[(|S_{t+H}−S_t|−h)⁺]
+def sim_mm(h, a, H, n, rng):
+    dS = rng.standard_normal(n + 2 * H); S = np.r_[0, np.cumsum(dS)]
+    fut = S[H:H + n] - S[:n]                                   # S_{t+H} − S_t
+    inf = rng.random(n) &lt; a
+    side_u = np.where(rng.random(n) &lt; 0.5, 1, -1)              # 做市商方向：+1 = 买入（对手卖）
+    side = np.where(inf, np.where(np.abs(fut) &gt; h, -np.sign(fut), 0), side_u)
+    q = np.cumsum(side)
+    total = h * np.sum(side != 0) + np.sum(q * dS[:n])          # 第 t 步成交后持有 q_t，承受 ΔS_{t+1}
+    adv = np.sum(side * fut)
+    mk = [np.mean((h + side * (S[t:t + n] - S[:n]))[(side != 0) &amp; inf]) for t in range(0, 2 * H + 1)]
+    return h * np.sum(side != 0) / n, adv / n, (total - h * np.sum(side != 0) - adv) / n, mk
+rng = np.random.default_rng(8)
+for a, H in [(0.2, 1), (0.5, 1), (0.2, 5)]:
+    sp, ad, inv, mk = sim_mm(0.5, a, H, 400_000, rng)
+    print(f"    h = 0.5σ，α = {a}，H = {H}：理论每步 {pnl_per_step(0.5, a, H):+.4f}；模拟 价差 {sp:.4f} + 逆向选择 {ad:+.4f} = {sp + ad:+.4f}；库存项 {inv:+.4f}（期望 0，方差大）")
+print(f"    H = 5 时知情成交的 markout（含半价差）τ = 0…5：{np.round(mk[:6], 3)}")
+for a in [0.2, 0.5]:
+    print(f"    α = {a}：盈亏平衡半价差 h* = {optimize.brentq(lambda h: pnl_per_step(h, a), 1e-6, 10):.4f}σ（H = 1），{optimize.brentq(lambda h: pnl_per_step(h, a, 5), 1e-6, 30):.4f}σ（H = 5）")
+
+# ---------------------------------------------------------------
+print("\n[2] Glosten–Milgrom：V ∈ {2900, 3100}，先验 μ = P(V = 3100)，知情比例 α")
+VL, VH = 2900.0, 3100.0
+def gm_quotes(mu, a):
+    pb = mu * (1 + a) / (mu * (1 + a) + (1 - mu) * (1 - a))   # P(H | 买)
+    ps = mu * (1 - a) / (mu * (1 - a) + (1 - mu) * (1 + a))   # P(H | 卖)
+    return VL + (VH - VL) * pb, VL + (VH - VL) * ps, pb, ps
+ask, bid, pb, ps = gm_quotes(0.5, 0.2)
+print(f"    μ = 0.5，α = 0.2：ask = {ask:.2f}，bid = {bid:.2f}，价差 {ask - bid:.2f}（= α·ΔV = {0.2 * 200:.0f}）")
+ask2, bid2, _, _ = gm_quotes(pb, 0.2)
+print(f"    第一笔是买单后 μ = {pb:.4f}：ask = {ask2:.2f}，bid = {bid2:.2f}，价差 {ask2 - bid2:.2f}")
+# 蒙特卡洛核对 ask = E[V | 买]
+rng = np.random.default_rng(21)
+n = 1_000_000; V = np.where(rng.random(n) &lt; 0.5, VH, VL); inf = rng.random(n) &lt; 0.2
+buy = np.where(inf, V == VH, rng.random(n) &lt; 0.5)
+print(f"    蒙特卡洛：E[V | 买] = {V[buy].mean():.2f}，E[V | 卖] = {V[~buy].mean():.2f}；做市商每笔对知情者 {np.mean(np.where(buy, ask - V, V - bid)[inf]):+.2f}、对非知情者 {np.mean(np.where(buy, ask - V, V - bid)[~inf]):+.2f}，总体 {np.mean(np.where(buy, ask - V, V - bid)):+.3f}")
+def gm_path(a, n_tr, rng, mu0=0.5):
+    V = VH if rng.random() &lt; mu0 else VL; mu = mu0; out = []
+    for _ in range(n_tr):
+        ak, bd, pb, ps = gm_quotes(mu, a); out.append(ak - bd)
+        b = (V == VH) if rng.random() &lt; a else (rng.random() &lt; 0.5)
+        mu = pb if b else ps
+    return np.array(out)
+rng = np.random.default_rng(22)
+for a in [0.1, 0.2, 0.4]:
+    S = np.array([gm_path(a, 400, rng) for _ in range(2000)])
+    first = [np.argmax(s &lt; 0.1 * s[0]) if np.any(s &lt; 0.1 * s[0]) else 400 for s in S]
+    print(f"    α = {a}：平均价差 第 1 笔 {S[:, 0].mean():.1f}、第 20 笔 {S[:, 19].mean():.1f}、第 50 笔 {S[:, 49].mean():.1f}；价差首次 &lt; 初始 10% 的中位交易笔数 {np.median(first):.0f}")
+
+# ---------------------------------------------------------------
+print("\n[3] Kyle 单期模型：v ~ N(p0, Σ0)，噪声 u ~ N(0, σu²)，x = β(v − p0)，p = p0 + λy")
+sv, su = 60.0, 100.0
+lam, beta = sv / (2 * su), su / sv
+print(f"    σv = {sv:.0f}，σu = {su:.0f}：λ = σv/(2σu) = {lam:.4f}，β = σu/σv = {beta:.4f}，深度 1/λ = {1 / lam:.2f}")
+x = beta * 30; y = x - 20; p = lam * y
+print(f"    算例 v − p0 = 30，u = −20：x = {x:.2f}，y = {y:.2f}，p − p0 = {p:.2f}，知情者利润 {x * (30 - p):.1f}；期望利润 σvσu/2 = {sv * su / 2:.0f}")
+rng = np.random.default_rng(3)
+n = 200_000; v = sv * rng.standard_normal(n); u = su * rng.standard_normal(n); yy = beta * v + u
+slope = np.polyfit(yy, v, 1)[0]; r2 = np.corrcoef(yy, v)[0, 1] ** 2
+pp = lam * yy
+print(f"    蒙特卡洛 n = {n}：v 对 y 回归的斜率 {slope:.4f}（λ = {lam}），R² = {r2:.4f}（理论 1/2），Var(v | p)/Σ0 = {np.var(v - pp) / sv ** 2:.4f}（理论 1/2）")
+print(f"    知情者平均利润 {np.mean(beta * v * (v - pp)):.1f}，噪声交易者平均损失 {np.mean(u * (pp - v)):.1f}，做市商平均利润 {np.mean(yy * (pp - v)):+.2f}")
+bs = np.linspace(0.2, 4, 400); prof = [np.mean(b * v * (v - lam * (b * v + u))) for b in bs]
+print(f"    给定 λ，知情者把 β 换成 β′ 的平均利润在 β′ = {bs[np.argmax(prof)]:.3f} 处最大（理论 1/(2λ) = {1 / (2 * lam):.3f}）")
+
+# ---------------------------------------------------------------
+print("\n[4] Avellaneda–Stoikov：ETH 永续 S0 = 3000，σ = 2.5 USDT/√分钟（年化约 60%），T = 1 分钟，A = 140/分钟，k = 1.5/USDT")
+S0, SIG, T, A, K, DT = 3000.0, 2.5, 1.0, 140.0, 1.5, 0.005
+def as_quotes(s, q, tau, g, k=K, sig=SIG, carry=0.0):
+    r = s - carry - q * g * sig ** 2 * tau
+    half = 0.5 * g * sig ** 2 * tau + np.log(1 + g / k) / g
+    return r, r - half, r + half
+r, b, a = as_quotes(S0, 1, 1.0, 0.1)
+print(f"    算例 q = 1，τ = 1，γ = 0.1：保留价 r = {r:.4f}，bid = {b:.4f}，ask = {a:.4f}，价差 {a - b:.4f}（= γσ²τ + (2/γ)ln(1+γ/k)）")
+d_num = optimize.minimize_scalar(lambda d: -np.exp(-K * d) * (1 - np.exp(-0.1 * d)), bounds=(0, 10), method="bounded").x
+print(f"    一阶条件：max_d e^(−kd)(1 − e^(−γd)) 的数值解 d = {d_num:.5f}，闭式 (1/γ)ln(1+γ/k) = {np.log(1 + 0.1 / K) / 0.1:.5f}；γ→0 时价差 → 2/k = {2 / K:.4f}")
+def as_sim(g, n_path, rng, sym=False):
+    n = int(T / DT); res = np.empty((n_path, 3))
+    for i in range(n_path):
+        s, q, cash, nf = S0, 0, 0.0, 0
+        for t in range(n):
+            tau = T - t * DT
+            r, b, a = as_quotes(s, q, tau, g)
+            if sym:
+                half = (a - b) / 2; b, a = s - half, s + half
+            if rng.random() &lt; min(1, A * np.exp(-K * (s - b)) * DT): q += 1; cash -= b; nf += 1
+            if rng.random() &lt; min(1, A * np.exp(-K * (a - s)) * DT): q -= 1; cash += a; nf += 1
+            s += SIG * np.sqrt(DT) * rng.standard_normal()
+        res[i] = cash + q * s, q, nf
+    return res
+for g in [0.1]:
+    for sym in [False, True]:
+        R = as_sim(g, 1000, np.random.default_rng(40), sym=sym)
+        print(f"    γ = {g}，{'对称（同价差、以中间价为中心）' if sym else 'AS 库存策略'}：1000 条路径 P&amp;L 均值 {R[:, 0].mean():.2f}、标准差 {R[:, 0].std():.2f} USDT，期末 |q| 均值 {np.abs(R[:, 1]).mean():.2f}，成交笔数 {R[:, 2].mean():.1f}")
+print("    P&amp;L 均值 / 标准差 随 γ（各 400 条路径，AS 库存策略）：")
+for g in [0.01, 0.05, 0.1, 0.3, 1.0]:
+    R = as_sim(g, 400, np.random.default_rng(41))
+    print(f"      γ = {g:&lt;5}：均值 {R[:, 0].mean():6.2f}，标准差 {R[:, 0].std():5.2f}，期末 |q| {np.abs(R[:, 1]).mean():.2f}")
+f8 = 0.0003
+print(f"    资金费率 +0.03%/8h 在期内结算：多头每 ETH 付 S·f = {S0 * f8:.2f} USDT，保留价下移 {S0 * f8:.2f}；等价于目标库存 q* = −S·f/(γσ²τ) = {-S0 * f8 / (0.1 * SIG ** 2):.2f} ETH")
+r, b, a_ = as_quotes(S0, 0, 1.0, 0.1, sig=0.25)
+print(f"    手算 4（现货对冲后基差 σ_b = 0.25）：偏斜 γσ_b²τ = {0.1 * 0.25 ** 2:.5f}/ETH，价差 {a_ - b:.4f} USDT（{(a_ - b) / S0 * 1e4:.1f} bp），目标库存 q* = {-S0 * f8 / (0.1 * 0.25 ** 2):.0f} ETH")
+print(f"    若把同样的费率摊成每分钟的漂移：S·f/480 = {S0 * f8 / 480:.5f} USDT/分钟，对 1 分钟视界的报价几乎没有影响")
+
+# ---------------------------------------------------------------
+print("\n[5] VPIN：每根 K 线非知情买卖 ~ Poisson(50)；第 200–300 根有知情买单 Poisson(μ)；第 400–500 根只有噪声波动 ×3")
+def vpin_sim(rng, mu=40, eps=50, VB=1000, nwin=10, lamp=0.05, sn=0.5):
+    nb = 600
+    B = rng.poisson(eps, nb) + np.where((np.arange(nb) &gt;= 200) &amp; (np.arange(nb) &lt; 300), rng.poisson(mu, nb), 0)
+    Sx = rng.poisson(eps, nb)
+    sd = np.where((np.arange(nb) &gt;= 400) &amp; (np.arange(nb) &lt; 500), 3 * sn, sn)
+    dP = lamp * (B - Sx) + sd * rng.standard_normal(nb)
+    Vol = B + Sx
+    bvc = Vol * Phi(dP / dP.std())
+    out = {}
+    for name, buy in [("真实方向", B.astype(float)), ("BVC", bvc)]:
+        # 按成交量分桶：把每根 K 线的量按比例切到容量为 VB 的桶里
+        cumV = np.cumsum(Vol); cumB = np.cumsum(buy); edges = np.arange(VB, cumV[-1], VB)
+        Bk = np.interp(edges, cumV, cumB); bb = np.diff(np.r_[0, Bk])
+        imb = np.abs(2 * bb - VB) / VB
+        bar_of = np.searchsorted(cumV, edges)
+        vp = np.convolve(imb, np.ones(nwin) / nwin, mode="full")[:len(imb)]
+        vp[:nwin - 1] = np.nan
+        out[name] = (bar_of, vp, imb)
+    return out
+rng = np.random.default_rng(5)
+o = vpin_sim(rng)
+for name, (bar, vp, imb) in o.items():
+    seg = lambda lo, hi: np.nanmean(imb[(bar &gt;= lo) &amp; (bar &lt; hi)])
+    print(f"    {name}：桶不平衡均值 平静期 {seg(100, 200):.3f}，知情期 {seg(200, 300):.3f}，纯波动期 {seg(400, 500):.3f}")
+print(f"    理论：真实方向、无知情 E|2B−V|/V ≈ √(2/(π·VB)) = {np.sqrt(2 / (np.pi * 1000)):.3f}；知情期 μ/(2ε+μ) = {40 / 140:.3f}")
+rep = []
+for sd in range(200):
+    o = vpin_sim(np.random.default_rng(1000 + sd))
+    rep.append([np.mean(o[nm][2][(o[nm][0] &gt;= lo) &amp; (o[nm][0] &lt; hi)]) for nm in ["BVC", "真实方向"] for lo, hi in [(100, 200), (400, 500)]])
+rep = np.array(rep); ratio = rep[:, 1] / rep[:, 0]
+print(f"    200 次重复：BVC 平静期 {rep[:, 0].mean():.3f} → 纯波动期 {rep[:, 1].mean():.3f}，比值中位数 {np.median(ratio):.2f}（5%–95%：{np.percentile(ratio, 5):.2f}–{np.percentile(ratio, 95):.2f}，{np.mean(ratio &gt; 1):.0%} 的重复中升高）；真实方向 {rep[:, 2].mean():.3f} → {rep[:, 3].mean():.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 掠夺性交易：被迫卖出 X = 1000 ETH，分 T = 5 期；永久冲击 λ = 0.1、临时冲击 η = 0.2（USDT/ETH）")
+Xd, Tn, lp, eta = 1000.0, 5, 0.1, 0.2
+Aq = lp * Xd * (1 - 1 / (2 * Tn)) - eta * Xd / Tn
+for N in [1, 2, 5, 50]:
+    z = Aq / (2 * eta * (N + 1)); Z = N * z
+    prof = z * (Aq - 2 * eta * Z)
+    extra = Xd / Tn * ((lp / 2 + eta) * Z + (Tn - 1) * lp * Z)
+    print(f"    掠夺者 N = {N:&gt;2}：每人先卖 z* = {z:.2f}，合计 {Z:.1f}；每人利润 {prof:.1f}，合计 {N * prof:.1f}；被迫卖方多付 {extra:.1f} USDT")
+print("    卖出期数 T 的影响（N = 1）：" + "，".join(f"T = {T}: A = {lp * Xd * (1 - 1 / (2 * T)) - eta * Xd / T:.1f}" for T in [2, 3, 5, 10]))
+zz = optimize.minimize_scalar(lambda z: -z * (Aq - 2 * eta * z), bounds=(0, 1000), method="bounded").x
+print(f"    N = 1 的数值最优 z = {zz:.3f}（闭式 A/(4η) = {Aq / (4 * eta):.3f}）")
+
+# ---------------------------------------------------------------
+print("\n[7] 拥挤交易：N 个套利者看到同一信号 α = 20，收益 x_i(α − κX) − ½γσ²x_i²，κ = 1，γσ² = 4")
+al, ka, gs = 20.0, 1.0, 4.0
+for N in [1, 2, 10, 100]:
+    xs = al / (ka * (N + 1) + gs); X = N * xs
+    m = N * al / (gs + ka * N)                      # 均值场：忽略自身冲击的不动点
+    print(f"    N = {N:&gt;3}：x* = {xs:.3f}，总头寸 {X:.2f}（均值场 {m:.2f}，上限 α/κ = {al / ka:.0f}），剩余 α {al - ka * X:.2f}，每人利润 {xs ** 2 * (ka + gs / 2):.3f}，30% 被迫平仓时留下者损失/期望利润 = {0.3 * ka * N / (ka + gs / 2):.2f}")
+x = np.ones(10)
+for it in range(200):
+    for i in range(10):
+        x[i] = (al - ka * (x.sum() - x[i])) / (2 * ka + gs)      # 逐个最优反应（Gauss–Seidel）
+print(f"    N = 10 的最优反应迭代收敛到 x = {x[0]:.4f}（闭式 {al / (11 * ka + gs):.4f}）")</code></pre>
+<div class="code-out" id="out-e08">[1] 做市 P&amp;L = 价差收入 + 逆向选择（H 步加价）+ 库存重估；知情者知道未来 H 步的价格变动，只在 |变动| &gt; h 时成交
+    h = 0.5σ，α = 0.2，H = 1：理论每步 +0.3209；模拟 价差 0.4617 + 逆向选择 -0.1392 = +0.3226；库存项 -0.0308（期望 0，方差大）
+    h = 0.5σ，α = 0.5，H = 1：理论每步 +0.0522；模拟 价差 0.4046 + 逆向选择 -0.3551 = +0.0495；库存项 -0.0841（期望 0，方差大）
+    h = 0.5σ，α = 0.2，H = 5：理论每步 +0.1343；模拟 价差 0.4822 + 逆向选择 -0.3495 = +0.1327；库存项 -0.4991（期望 0，方差大）
+    H = 5 时知情成交的 markout（含半价差）τ = 0…5：[ 0.5    0.076 -0.337 -0.763 -1.183 -1.607]
+    α = 0.2：盈亏平衡半价差 h* = 0.1617σ（H = 1），0.3615σ（H = 5）
+    α = 0.5：盈亏平衡半价差 h* = 0.4363σ（H = 1），0.9757σ（H = 5）
+
+[2] Glosten–Milgrom：V ∈ {2900, 3100}，先验 μ = P(V = 3100)，知情比例 α
+    μ = 0.5，α = 0.2：ask = 3020.00，bid = 2980.00，价差 40.00（= α·ΔV = 40）
+    第一笔是买单后 μ = 0.6000：ask = 3038.46，bid = 3000.00，价差 38.46
+    蒙特卡洛：E[V | 买] = 3019.77，E[V | 卖] = 2979.88；做市商每笔对知情者 -80.00、对非知情者 +19.99，总体 +0.054
+    α = 0.1：平均价差 第 1 笔 20.0、第 20 笔 16.8、第 50 笔 13.0；价差首次 &lt; 初始 10% 的中位交易笔数 145
+    α = 0.2：平均价差 第 1 笔 40.0、第 20 笔 21.2、第 50 笔 9.4；价差首次 &lt; 初始 10% 的中位交易笔数 40
+    α = 0.4：平均价差 第 1 笔 80.0、第 20 笔 8.0、第 50 笔 0.6；价差首次 &lt; 初始 10% 的中位交易笔数 9
+
+[3] Kyle 单期模型：v ~ N(p0, Σ0)，噪声 u ~ N(0, σu²)，x = β(v − p0)，p = p0 + λy
+    σv = 60，σu = 100：λ = σv/(2σu) = 0.3000，β = σu/σv = 1.6667，深度 1/λ = 3.33
+    算例 v − p0 = 30，u = −20：x = 50.00，y = 30.00，p − p0 = 9.00，知情者利润 1050.0；期望利润 σvσu/2 = 3000
+    蒙特卡洛 n = 200000：v 对 y 回归的斜率 0.2992（λ = 0.3），R² = 0.5000（理论 1/2），Var(v | p)/Σ0 = 0.4992（理论 1/2）
+    知情者平均利润 2987.6，噪声交易者平均损失 3003.0，做市商平均利润 +15.40
+    给定 λ，知情者把 β 换成 β′ 的平均利润在 β′ = 1.667 处最大（理论 1/(2λ) = 1.667）
+
+[4] Avellaneda–Stoikov：ETH 永续 S0 = 3000，σ = 2.5 USDT/√分钟（年化约 60%），T = 1 分钟，A = 140/分钟，k = 1.5/USDT
+    算例 q = 1，τ = 1，γ = 0.1：保留价 r = 2999.3750，bid = 2998.4171，ask = 3000.3329，价差 1.9158（= γσ²τ + (2/γ)ln(1+γ/k)）
+    一阶条件：max_d e^(−kd)(1 − e^(−γd)) 的数值解 d = 0.64539，闭式 (1/γ)ln(1+γ/k) = 0.64539；γ→0 时价差 → 2/k = 1.3333
+    γ = 0.1，AS 库存策略：1000 条路径 P&amp;L 均值 62.71、标准差 6.87 USDT，期末 |q| 均值 2.07，成交笔数 92.8
+    γ = 0.1，对称（同价差、以中间价为中心）：1000 条路径 P&amp;L 均值 67.00、标准差 15.75 USDT，期末 |q| 均值 6.50，成交笔数 84.9
+    P&amp;L 均值 / 标准差 随 γ（各 400 条路径，AS 库存策略）：
+      γ = 0.01 ：均值  69.18，标准差  9.28，期末 |q| 4.01
+      γ = 0.05 ：均值  66.47，标准差  7.63，期末 |q| 2.77
+      γ = 0.1  ：均值  63.02，标准差  7.04，期末 |q| 2.26
+      γ = 0.3  ：均值  50.26，标准差  6.59，期末 |q| 1.61
+      γ = 1.0  ：均值  21.33，标准差  4.05，期末 |q| 1.18
+    资金费率 +0.03%/8h 在期内结算：多头每 ETH 付 S·f = 0.90 USDT，保留价下移 0.90；等价于目标库存 q* = −S·f/(γσ²τ) = -1.44 ETH
+    手算 4（现货对冲后基差 σ_b = 0.25）：偏斜 γσ_b²τ = 0.00625/ETH，价差 1.2970 USDT（4.3 bp），目标库存 q* = -144 ETH
+    若把同样的费率摊成每分钟的漂移：S·f/480 = 0.00187 USDT/分钟，对 1 分钟视界的报价几乎没有影响
+
+[5] VPIN：每根 K 线非知情买卖 ~ Poisson(50)；第 200–300 根有知情买单 Poisson(μ)；第 400–500 根只有噪声波动 ×3
+    真实方向：桶不平衡均值 平静期 0.027，知情期 0.267，纯波动期 0.027
+    BVC：桶不平衡均值 平静期 0.084，知情期 0.803，纯波动期 0.239
+    理论：真实方向、无知情 E|2B−V|/V ≈ √(2/(π·VB)) = 0.025；知情期 μ/(2ε+μ) = 0.286
+    200 次重复：BVC 平静期 0.104 → 纯波动期 0.165，比值中位数 1.54（5%–95%：0.97–3.06，94% 的重复中升高）；真实方向 0.025 → 0.025
+
+[6] 掠夺性交易：被迫卖出 X = 1000 ETH，分 T = 5 期；永久冲击 λ = 0.1、临时冲击 η = 0.2（USDT/ETH）
+    掠夺者 N =  1：每人先卖 z* = 62.50，合计 62.5；每人利润 1562.5，合计 1562.5；被迫卖方多付 8125.0 USDT
+    掠夺者 N =  2：每人先卖 z* = 41.67，合计 83.3；每人利润 694.4，合计 1388.9；被迫卖方多付 10833.3 USDT
+    掠夺者 N =  5：每人先卖 z* = 20.83，合计 104.2；每人利润 173.6，合计 868.1；被迫卖方多付 13541.7 USDT
+    掠夺者 N = 50：每人先卖 z* = 2.45，合计 122.5；每人利润 2.4，合计 120.1；被迫卖方多付 15931.4 USDT
+    卖出期数 T 的影响（N = 1）：T = 2: A = -25.0，T = 3: A = 16.7，T = 5: A = 50.0，T = 10: A = 75.0
+    N = 1 的数值最优 z = 62.500（闭式 A/(4η) = 62.500）
+
+[7] 拥挤交易：N 个套利者看到同一信号 α = 20，收益 x_i(α − κX) − ½γσ²x_i²，κ = 1，γσ² = 4
+    N =   1：x* = 3.333，总头寸 3.33（均值场 4.00，上限 α/κ = 20），剩余 α 16.67，每人利润 33.333，30% 被迫平仓时留下者损失/期望利润 = 0.10
+    N =   2：x* = 2.857，总头寸 5.71（均值场 6.67，上限 α/κ = 20），剩余 α 14.29，每人利润 24.490，30% 被迫平仓时留下者损失/期望利润 = 0.20
+    N =  10：x* = 1.333，总头寸 13.33（均值场 14.29，上限 α/κ = 20），剩余 α 6.67，每人利润 5.333，30% 被迫平仓时留下者损失/期望利润 = 1.00
+    N = 100：x* = 0.190，总头寸 19.05（均值场 19.23，上限 α/κ = 20），剩余 α 0.95，每人利润 0.109，30% 被迫平仓时留下者损失/期望利润 = 10.00
+    N = 10 的最优反应迭代收敛到 x = 1.3333（闭式 1.3333）</div>
+<p>读输出时看这几处：</p>
+<ul>
+  <li>[1] 价差收入 + 逆向选择与理论一致；库存项期望是 0，但每次模拟都会偏离 0 不少。</li>
+  <li>[2] 对知情者每笔亏 80，对噪声单每笔赚约 20，按两成和八成加权后相抵。</li>
+  <li>[3] 回归斜率 ≈ λ，$R^2\approx\frac12$，知情者的最优反应在 $1/(2\lambda)$。</li>
+  <li>[4] AS 的标准差不到对称策略的一半。</li>
+  <li>[5] BVC 在纯波动期误报，真实方向不会。</li>
+  <li>[6][7] 数值最优与公式给出的解一致。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「价差就是做市商的利润」。</strong>价差是名义收入，竞争下它主要用来补偿知情者造成的损失；在 Glosten–Milgrom 模型里，两者正好抵消，利润是 0。评估做市要看 markout，不要看名义价差。</li>
+  <li><strong>用成交后瞬间的价格评估成交质量。</strong>刚成交时，每一笔看起来都赚了半个价差。逆向选择是在信息视界内慢慢显现的，只看 $\tau=0$，会把有毒的订单流当作有利可图。应该看成交后几个不同时刻的 markout。</li>
+  <li><strong>以为库存多了就该把价差调宽。</strong>在 Avellaneda–Stoikov 模型中，库存只平移报价的中心。需要调宽价差的，是波动率上升、风险视界拉长或毒性上升。</li>
+  <li><strong>把 VPIN 当作知情交易的直接测量。</strong>它量的是买卖不平衡，不平衡不一定来自知情者；用 BVC 计算时，纯粹的价格波动也会让它报警。能拿到逐笔的主动方向，就用真实方向，并和 markout 一起看。</li>
+  <li><strong>把回归估出的 λ 当作常数。</strong>Kyle 的 λ 取决于信息与噪声的比例，消息前后、不同时段差异很大，要分时段重新估计。还要注意，大单的冲击是凹的：单子大到 4 倍，冲击约为 2 倍（D06 平方根律），不能拿 λ 直接乘上去。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>Glosten–Milgrom 模型：资产价值是 $V_L=95$ 或 $V_H=105$，做市商认为是 $V_H$ 的概率 $\mu=0.3$，知情比例 $\alpha=0.25$。求 ask、bid 与价差，并验证做市商对知情与噪声交易者的期望盈亏相抵。</p>
+  <details><summary>查看答案</summary>
+    <p>先用贝叶斯定理算「看到买单」和「看到卖单」之后的概率，再换算成报价。</p>
+    <p>看到买单：$\mu^+=0.3\times1.25/(0.375+0.7\times0.75)=0.375/0.9=0.4167$，$a=99.17$。看到卖单：$\mu^-=0.3\times0.75/(0.225+0.7\times1.25)=0.225/1.1=0.2045$，$b=97.05$。价差 2.12，小于 $\mu=\frac12$ 时的 2.5，因为做市商已经比较确定价值偏低。</p>
+    <p>再核对盈亏。对知情者：$V_H$ 时他来买，亏 $105-99.17=5.83$；$V_L$ 时他来卖，亏 $97.05-95=2.05$。平均每笔亏 $0.3\times5.83+0.7\times2.05=3.18$，乘 $\alpha$ 得 0.795。对噪声交易者：资产平均值 $\E[V]=98$，买卖各半，平均每笔赚 $\frac12(a-98)+\frac12(98-b)=\frac12\times2.12=1.06$，乘 $1-\alpha$ 得 0.795。两边相等，做市商的期望利润是 0。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>Kyle 单期模型中，知情者下单 $x=\beta(v-p_0)$，做市商按 $p=p_0+\lambda y$ 定价，$y=x+u$ 是净订单流。现在假设噪声交易者的单量 $u$ 与价值相关，相关系数是 $\rho$：$u=\rho\,(v-p_0)\sigma_u/\sigma_v+\sqrt{1-\rho^2}\,\epsilon$（$\epsilon\sim\N(0,\sigma_u^2)$，与 $v$ 独立）。写出 λ 满足的方程，说明 $\rho\gt0$ 时 λ 怎样变化。</p>
+  <details><summary>查看答案</summary>
+    <p>思路和 3.3 一样：先写出做市商的 λ，再写出知情者的 β，两式联立。区别是 $u$ 里也含有 $v$ 的信息。</p>
+    <p>把 $x$ 和 $u$ 中含 $v-p_0$ 的部分合并：$y=(\beta+\rho\sigma_u/\sigma_v)(v-p_0)+\sqrt{1-\rho^2}\epsilon$，记 $b=\beta+\rho\sigma_u/\sigma_v$。做市商的 λ 仍是 $\Cov(v,y)/\Var(y)$，即 $\lambda=b\Sigma_0/(b^2\Sigma_0+(1-\rho^2)\sigma_u^2)$。</p>
+    <p>知情者看到 $v$ 后，能猜到噪声单平均会往哪边走：$\E[u\mid v]=\rho\frac{\sigma_u}{\sigma_v}(v-p_0)$。他最大化 $x(v-p_0-\lambda x-\lambda\E[u\mid v])$，一阶条件给 $\beta=(1-\lambda\rho\sigma_u/\sigma_v)/(2\lambda)$。</p>
+    <p>两式联立。把 $\beta$ 代入 $b$，得 $b=\dfrac{1+c}{2\lambda}$，其中 $c=\lambda\rho\sigma_u/\sigma_v$。再代入 λ 的式子，两边乘分母，再乘 $4\lambda$：</p>
+    $$(1+c)^2\Sigma_0+4\lambda^2(1-\rho^2)\sigma_u^2=2(1+c)\Sigma_0$$
+    <p>把含 $\Sigma_0$ 的项移到右边，右边合成 $(1+c)(1-c)\Sigma_0=\Sigma_0-\lambda^2\rho^2\sigma_u^2$。整理后就是 λ 满足的方程：</p>
+    $$\lambda^2\sigma_u^2(4-3\rho^2)=\Sigma_0\quad\Rightarrow\quad\lambda=\frac{\sigma_v}{\sigma_u\sqrt{4-3\rho^2}}$$
+    <p>$\rho=0$ 时回到原来的 $\sigma_v/(2\sigma_u)$。$\rho$ 从 0 往上加，分母变小，λ 变大。代入 $\sigma_v=60$、$\sigma_u=100$，$\rho=0,0.3,0.6$ 对应 $\lambda=0.300,0.311,0.351$，$\beta=1.67,1.36,0.92$。道理是：噪声流本身带信息，订单流更有信息量，做市商就把价格调得更多。知情者反而交易得更少，因为价格已被噪声单中的信息推动，留给他的利润空间变小了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>Kyle 模型：价值的标准差 $\sigma_v=40$，噪声净订单流的标准差 $\sigma_u=200$。求价格冲击系数 λ、知情者的激进程度 β 和他的期望利润。若有人用 500 个样本，把价值与原价之差 $v-p_0$ 对净订单流 $y$ 做回归来估计 λ，$R^2$ 约是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>直接代入 3.3 的均衡公式。$\lambda=40/400=0.1$，$\beta=5$，利润 $40\times200/2=4000$。$R^2\approx0.5$，与参数无关，因为均衡中订单流总是一半信号、一半噪声。如果左边换成价格变动 $p-p_0$，模型里它精确等于 $\lambda y$，$R^2$ 就是 1。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>Avellaneda–Stoikov 模型：BTC 中间价 $s=60\,000$，波动率 $\sigma=40$ USDT/$\sqrt{\text{分钟}}$，剩余视界 $\tau=0.5$ 分钟，风险厌恶 $\gamma=0.002$，成交对距离的敏感度 $k=0.05$。求库存 $q=0$ 与 $q=-0.5$ BTC 时的 bid / ask，并估算 $\sigma$ 对应的年化波动率。</p>
+  <details><summary>查看答案</summary>
+    <p>先算风险项和竞争项，得到半价差；再按库存平移中心。</p>
+    <p>风险项 $\gamma\sigma^2\tau=0.002\times1600\times0.5=1.6$。竞争项的一半是 $\frac1\gamma\ln(1+\gamma/k)=500\ln1.04=19.61$。半价差 $0.8+19.61=20.41$。</p>
+    <p>$q=0$ 时，bid / ask 是 $59\,979.59$ / $60\,020.41$。$q=-0.5$ 时，$r=60\,000.8$，报价整体上移 0.8，得到 $59\,980.39$ / $60\,021.21$。手里是空头，所以把两个价格都抬高一点，更容易买回来。</p>
+    <p>年化波动率 $40\sqrt{525\,600}/60\,000\approx48\%$，其中 525 600 是一年的分钟数。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>3.4 假设中间价没有方向。现在让它有漂移，$dS=m\,dt+\sigma\,dW$，$m$ 是平均每分钟涨多少。用同样的「库存冻结」近似，求库存价值 $\theta$ 与保留价 $r$，并说明资金费率怎样对应到 $m$。</p>
+  <details><summary>查看答案</summary>
+    <p>有漂移时，Itô 引理多出一项 $m\,u_s\,dt$。照 3.4 的办法除以 $-\gamma u$，$\theta$ 的方程变为 $\theta_t+m\theta_s+\frac12\sigma^2\theta_{ss}-\frac12\gamma\sigma^2\theta_s^2=0$。</p>
+    <p>解是 $\theta=qs+qm\tau-\frac12\gamma\sigma^2q^2\tau$。中间多出的 $qm\tau$ 就是 $q$ 个币在剩余时间里平均会涨的钱。保留价取两侧中点，$r=s+m\tau-q\gamma\sigma^2\tau$：预期会涨，就把报价整体抬高 $m\tau$。</p>
+    <p>资金费率 $f\gt0$ 时，持有多头每个结算期要付出 $sf$，相当于价格在往下漂。摊成连续时间，$m=-sf/\Delta$，$\Delta$ 为结算间隔。$\tau=\Delta$ 时，$m\tau=-sf$，与 3.4 的结算版本一致。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>一家做市商发现自己在某币种上的 5 秒 markout 平均为 −2 bp，而平均半价差为 1.5 bp。给出至少三种可能的原因与对应的改进。</p>
+  <details><summary>查看答案</summary>
+    <p>本章的 markout 已经包含半价差。赚了 1.5 bp 还剩 −2 bp，说明成交后 5 秒内，价格平均往不利方向走了 3.5 bp。可能的原因：</p>
+    <ol>
+      <li>报价更新慢于其他场所，被跨所套利挑走。改进：降低延迟，用更快的参考价。</li>
+      <li>毒性集中在某些时段，例如公告、开盘、清算潮。改进：按时段或事件调宽价差，或者撤单。</li>
+      <li>某些对手（例如用 API 交易的用户）持续有毒。改进：若交易所允许，按对手分层报价。</li>
+      <li>参考中间价本身有偏差。改进：用微价格或跨所加权的参考价（E09）。</li>
+    </ol>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>3.7 的掠夺模型：被迫卖出总量 $X=2000$，分 $T=4$ 期，永久冲击 $\lambda=0.05$，临时冲击 $\eta=0.1$。求抢先卖出第一单位的利润 $A$、单个掠夺者的 $z^*$ 与利润、卖方多付的成本。</p>
+  <details><summary>查看答案</summary>
+    <p>按 3.7 的公式依次代入，$N=1$，每期卖 $X/T=500$。</p>
+    <p>$A=0.05\times2000\times(1-\frac18)-0.1\times500=87.5-50=37.5$，大于 0，掠夺有利可图。由 $z^*=A/(4\eta)$ 得 $z^*=37.5/0.4=93.75$。利润 $z^*(A-2\eta z^*)$，即 $93.75\times(37.5-18.75)=1757.8$。</p>
+    <p>卖方多付 $500\times[(0.025+0.1)\times93.75+3\times0.05\times93.75]=500\times25.78=12\,891$。这是掠夺者利润的 7 倍多：掠夺者自己没赚多少，却让卖方损失很大。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>Glosten–Milgrom 模型中，$\mu_n$ 是第 $n$ 笔交易后做市商认为价值为 $V_H$ 的概率。证明 $\mu_n$ 是鞅，并用鞅收敛定理说明价差最终趋于 0（在真值下）。为什么价差不会在有限步内变成 0？</p>
+  <details><summary>查看答案</summary>
+    <p>鞅的证明见自测 3.2(b)。</p>
+    <p>鞅收敛定理说，始终有界的鞅几乎必然会稳定下来，趋于某个极限。$\mu_n\in[0,1]$ 有界，所以收敛到某个 $\mu_\infty$。</p>
+    <p>接着说明极限只能是 0 或 1。假设停在中间，$\mu_\infty\in(0,1)$。但是 $V_H$ 与 $V_L$ 两种情形下，每步有人买的概率始终相差 $\alpha$。交易越来越多，买单的比例会清楚地偏向其中一边，似然比会无限累积（趋于无穷大或 0），$\mu_n$ 就会被推向 1 或 0，矛盾。所以 $\mu_\infty\in\{0,1\}$，而且等于真值：真相是 $V_H$ 就为 1，是 $V_L$ 就为 0。两边的条件期望都趋于同一个数，价差 $\to0$。</p>
+    <p>有限步内，只看到了有限笔交易，似然比是有限的正数，所以 $\mu_n\in(0,1)$，做市商还没有完全确定。只要不确定，一笔买单和一笔卖单透露的信息就不同，价差严格为正。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li>Glosten, L. R. &amp; Milgrom, P. R. (1985) Bid, Ask and Transaction Prices in a Specialist Market with Heterogeneously Informed Traders，<em>Journal of Financial Economics</em>。</li>
+  <li>Kyle, A. S. (1985) Continuous Auctions and Insider Trading，<em>Econometrica</em>：单期、多期与连续时间版本。</li>
+  <li>Ho, T. &amp; Stoll, H. R. (1981) Optimal Dealer Pricing under Transactions and Return Uncertainty，<em>Journal of Financial Economics</em>：库存模型的先驱。</li>
+  <li>Avellaneda, M. &amp; Stoikov, S. (2008) High-Frequency Trading in a Limit Order Book，<em>Quantitative Finance</em>。</li>
+  <li>Guéant, O., Lehalle, C.-A. &amp; Fernandez-Tapia, J. (2013) Dealing with the Inventory Risk: A Solution to the Market Making Problem，<em>Mathematics and Financial Economics</em>。</li>
+  <li>Cartea, Á., Jaimungal, S. &amp; Penalva, J. (2015) <em>Algorithmic and High-Frequency Trading</em>（Cambridge University Press）：做市、执行与随机控制的教材。Guéant, O. (2016) <em>The Financial Mathematics of Market Liquidity</em>。</li>
+  <li>O'Hara, M. (1995) <em>Market Microstructure Theory</em>；Foucault, T., Pagano, M. &amp; Röell, A. (2013) <em>Market Liquidity: Theory, Evidence, and Policy</em>。</li>
+  <li>Easley, D., Kiefer, N. M., O'Hara, M. &amp; Paperman, J. B. (1996) Liquidity, Information, and Infrequently Traded Stocks，<em>Journal of Finance</em>（PIN）；Easley, D., López de Prado, M. &amp; O'Hara, M. (2012) Flow Toxicity and Liquidity in a High-Frequency World，<em>Review of Financial Studies</em>（VPIN）；Andersen, T. G. &amp; Bondarenko, O. (2014) VPIN and the Flash Crash，<em>Journal of Financial Markets</em>；Easley, D., López de Prado, M. &amp; O'Hara, M. (2014) VPIN and the Flash Crash: A Rejoinder，<em>Journal of Financial Markets</em>。</li>
+  <li>Brunnermeier, M. K. &amp; Pedersen, L. H. (2005) Predatory Trading，<em>Journal of Finance</em>。</li>
+  <li>Lasry, J.-M. &amp; Lions, P.-L. (2007) Mean Field Games，<em>Japanese Journal of Mathematics</em>；Cardaliaguet, P. &amp; Lehalle, C.-A. (2018) Mean Field Game of Controls and an Application to Trade Crowding，<em>Mathematics and Financial Economics</em>。</li>
+  <li>Milionis, J., Moallemi, C. C., Roughgarden, T. &amp; Zhang, A. L. (2022) Automated Market Making and Loss-Versus-Rebalancing，arXiv：AMM 的逆向选择成本。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const Phi = x => M.normCdf(x, 0, 1), phi = x => M.normPdf(x, 0, 1);
+  const bisect = (g, lo, hi) => { for (let i = 0; i < 100; i++) { const m = (lo + hi) / 2; if (g(lo) * g(m) <= 0) hi = m; else lo = m; } return (lo + hi) / 2; };
+  const hline = (y, P, dash) => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color: P.ink2, dash: dash || 'dot', width: 1 } });
+  const vline = (x, P, dash) => ({ type: 'line', yref: 'paper', y0: 0, y1: 1, x0: x, x1: x, line: { color: P.ink2, dash: dash || 'dot', width: 1 } });
+
+  /* ---------- 3.1 P&L 分解 ---------- */
+  const pnlTh = (h, a, H) => { const sh = Math.sqrt(H), c = h / sh; return (1 - a) * h - a * 2 * sh * (phi(c) - c * (1 - Phi(c))); };
+  function mmSim(R, a, h, H, n) {
+    const S = [0]; for (let i = 0; i < n + 2 * H; i++) S.push(S[i] + R.normal());
+    let q = 0, cs = 0, ca = 0, ct = 0; const xs = [], ys = [[], [], [], []];
+    const mkI = new Array(2 * H + 1).fill(0), mkU = new Array(2 * H + 1).fill(0); let nI = 0, nU = 0;
+    for (let t = 0; t < n; t++) {
+      const fut = S[t + H] - S[t], inf = R.random() < a, u = R.random();
+      const d = inf ? (Math.abs(fut) > h ? -Math.sign(fut) : 0) : (u < 0.5 ? 1 : -1);
+      q += d;
+      if (d !== 0) { cs += h; ca += d * fut; const mk = inf ? mkI : mkU; for (let k = 0; k <= 2 * H; k++) mk[k] += h + d * (S[t + k] - S[t]); if (inf) nI++; else nU++; }
+      ct += (d !== 0 ? h : 0) + q * (S[t + 1] - S[t]);
+      if (t % 10 === 9) { xs.push(t + 1); ys[0].push(cs); ys[1].push(ca); ys[2].push(ct - cs - ca); ys[3].push(ct); }
+    }
+    return { xs, ys, cs: cs / n, ca: ca / n, inv: (ct - cs - ca) / n, mkI: mkI.map(v => v / Math.max(nI, 1)), mkU: mkU.map(v => v / Math.max(nU, 1)) };
+  }
+  (function () {
+    const s = { a: 0.2, h: 0.5, H: 1 }, ro = SC.readout('ro-pnl'); let R0, D;
+    SC.slider('ctl-pnl', { label: '知情比例 $\\alpha$', min: 0, max: 0.9, step: 0.05, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-pnl', { label: '半价差 $h$（σ）', min: 0.05, max: 2, step: 0.05, value: s.h, fmt: v => v.toFixed(2), onInput: v => { s.h = v; up(); } });
+    SC.slider('ctl-pnl', { label: '信息视界 $H$', min: 1, max: 10, step: 1, value: s.H, onInput: v => { s.H = v; up(); } });
+    const seeder = SC.seedControl('ctl-pnl', { seed: 801, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { D = mmSim(SC.rng(R0), s.a, s.h, s.H, 3000); }
+    function up() { comp(); chC.update(); chM.update(); }
+    comp();
+    const names = ['价差收入', '逆向选择', '库存重估', '总 P&L'];
+    const chC = SC.chart('ch-pnl-c', P => {
+      const hs = bisect(h => pnlTh(h, s.a, s.H), 1e-6, 20);
+      ro.set(`每步：价差 $${F(D.cs, 3)}$ + 逆向选择 $${F(D.ca, 3)}$ = $${F(D.cs + D.ca, 3)}$（理论 $${F(pnlTh(s.h, s.a, s.H), 4)}$） &nbsp;·&nbsp; 库存项 $${F(D.inv, 3)}$（期望 0） &nbsp;·&nbsp; 盈亏平衡半价差 $h^*=${s.a > 0 ? F(hs, 4) : '0'}\\sigma$`);
+      return { data: D.ys.map((y, i) => ({ x: D.xs, y, mode: 'lines', name: names[i], line: { color: [P.c[0], P.c[1], P.c[2], P.ink][i], width: i === 3 ? 2.5 : 1.8 } })),
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '步数' } }, yaxis: { title: { text: '累计（σ）' } } } };
+    });
+    const chM = SC.chart('ch-pnl-m', P => { const ts = M.range(0, 2 * s.H + 1);
+      return { data: [{ x: ts, y: D.mkI, mode: 'lines+markers', name: '知情单', line: { color: P.c[1], width: 2 } }, { x: ts, y: D.mkU, mode: 'lines+markers', name: '噪声单', line: { color: P.c[0], width: 2 } }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [hline(0, P), vline(s.H, P)], xaxis: { title: { text: '成交后步数 τ' } }, yaxis: { title: { text: '平均 markout（σ，含 h）' } } } }; });
+  })();
+
+  /* ---------- 3.2 GM ---------- */
+  const VL = 2900, VH = 3100;
+  function gmQ(mu, a) { const pb = mu * (1 + a) / (mu * (1 + a) + (1 - mu) * (1 - a)), ps = mu * (1 - a) / (mu * (1 - a) + (1 - mu) * (1 + a)); return { ask: VL + (VH - VL) * pb, bid: VL + (VH - VL) * ps, pb, ps }; }
+  function gmPnl(mu, a) { // 每笔对知情者 / 噪声单的期望盈亏
+    const q = gmQ(mu, a), EV = VL + mu * (VH - VL);
+    const inf = mu * (q.ask - VH) + (1 - mu) * (VL - q.bid), un = 0.5 * (q.ask - EV) + 0.5 * (EV - q.bid);
+    return { inf, un };
+  }
+  (function () {
+    const s = { a: 0.2, mu: 0.5 }, ro = SC.readout('ro-gm');
+    SC.slider('ctl-gm', { label: '知情比例 $\\alpha$', min: 0.01, max: 0.95, step: 0.01, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-gm', { label: '先验 $\\mu=P(V_H)$', min: 0.02, max: 0.98, step: 0.01, value: s.mu, fmt: v => v.toFixed(2), onInput: v => { s.mu = v; up(); } });
+    function up() { chA.update(); chM.update(); }
+    const chA = SC.chart('ch-gm-a', P => { const as = M.linspace(0, 0.99, 100), q = gmQ(s.mu, s.a), pl = gmPnl(s.mu, s.a);
+      ro.set(`ask $=${F(q.ask, 2)}$，bid $=${F(q.bid, 2)}$，价差 $${F(q.ask - q.bid, 2)}$（$200\\alpha=${F(200 * s.a, 2)}$） &nbsp;·&nbsp; 每笔：对知情者 $${F(pl.inf, 2)}$，对噪声单 $+${F(pl.un, 2)}$ &nbsp;·&nbsp; $\\alpha\\times${F(-pl.inf, 2)}=${F(-s.a * pl.inf, 3)}$，$(1-\\alpha)\\times${F(pl.un, 2)}=${F((1 - s.a) * pl.un, 3)}$`);
+      return { data: [{ x: as, y: as.map(a => gmQ(s.mu, a).ask), mode: 'lines', name: 'ask', line: { color: P.c[1], width: 2.5 } }, { x: as, y: as.map(a => gmQ(s.mu, a).bid), mode: 'lines', name: 'bid', line: { color: P.c[0], width: 2.5 } }, { x: [0, 0.99], y: [VL + s.mu * 200, VL + s.mu * 200], mode: 'lines', name: 'E[V]', line: { color: P.ink2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [vline(s.a, P)], xaxis: { title: { text: '知情比例 α' } }, yaxis: { title: { text: '报价（USDT）' }, range: [2895, 3105] } } }; });
+    const chM = SC.chart('ch-gm-m', P => { const ms = M.linspace(0.01, 0.99, 99), sp = m => { const q = gmQ(m, s.a); return q.ask - q.bid; };
+      return { data: [{ x: ms, y: ms.map(sp), mode: 'lines', name: '价差', line: { color: P.c[2], width: 2.5 } }, { x: [s.mu], y: [sp(s.mu)], mode: 'markers', marker: { size: 11, color: P.c[1] }, name: '当前' }],
+        layout: { showlegend: false, xaxis: { title: { text: '先验 μ = P(V = 3100)' } }, yaxis: { title: { text: '价差（USDT）' }, rangemode: 'tozero' } } }; });
+  })();
+
+  function gmPath(R, a, n) { const V = R.random() < 0.5 ? VH : VL; let mu = 0.5; const ask = [], bid = [], ev = [], sp = [];
+    for (let i = 0; i < n; i++) { const q = gmQ(mu, a); ask.push(q.ask); bid.push(q.bid); ev.push(VL + 200 * mu); sp.push(q.ask - q.bid);
+      const b = R.random() < a ? V === VH : R.random() < 0.5; mu = b ? q.pb : q.ps; }
+    return { V, ask, bid, ev, sp }; }
+  (function () {
+    const s = { a: 0.2 }, ro = SC.readout('ro-gmseq'), N = 150; let R0, D;
+    SC.slider('ctl-gmseq', { label: '知情比例 $\\alpha$', min: 0.02, max: 0.6, step: 0.01, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    const seeder = SC.seedControl('ctl-gmseq', { seed: 802, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); const one = gmPath(R, s.a, N); const avg = new Array(N).fill(0), firsts = [];
+      for (let j = 0; j < 500; j++) { const p = gmPath(R, s.a, N); p.sp.forEach((v, i) => (avg[i] += v / 500)); const k = p.sp.findIndex(v => v < 0.1 * p.sp[0]); firsts.push(k < 0 ? N : k); }
+      D = { one, avg, med: M.quantile(firsts, 0.5) }; }
+    function up() { comp(); chP.update(); chS.update(); }
+    comp();
+    const x = M.range(1, N + 1);
+    const chP = SC.chart('ch-gmseq-p', P => { const k = D.one.sp.findIndex(v => v < 0.1 * D.one.sp[0]);
+      ro.set(`本路径真值 $V=${D.one.V}$；价差首次低于初值 10% 在第 ${k < 0 ? '>' + N : k + 1} 笔 &nbsp;·&nbsp; 500 条路径的中位数 ${D.med >= N ? '>' + N : Math.round(D.med) + 1} 笔 &nbsp;·&nbsp; 平均价差：第 1 笔 $${F(D.avg[0], 1)}$、第 20 笔 $${F(D.avg[19], 1)}$、第 50 笔 $${F(D.avg[49], 1)}$`);
+      return { data: [{ x, y: D.one.ask, mode: 'lines', name: 'ask', line: { color: P.c[1], width: 1.5 } }, { x, y: D.one.bid, mode: 'lines', name: 'bid', line: { color: P.c[0], width: 1.5 } }, { x, y: D.one.ev, mode: 'lines', name: 'E[V | 历史]', line: { color: P.ink, width: 2 } }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [hline(D.one.V, P, 'dash')], xaxis: { title: { text: '交易笔数' } }, yaxis: { title: { text: 'USDT' }, range: [2890, 3110] } } }; });
+    const chS = SC.chart('ch-gmseq-s', P => ({ data: [{ x, y: D.avg.map(v => Math.max(v, 1e-3)), mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: '平均价差' }],
+      layout: { showlegend: false, xaxis: { title: { text: '交易笔数' } }, yaxis: { title: { text: '平均价差（USDT，对数）' }, type: 'log' } } }));
+  })();
+
+  /* ---------- 3.3 Kyle ---------- */
+  (function () {
+    const s = { sv: 60, su: 100 }, ro = SC.readout('ro-kyle'); let R0, D;
+    SC.slider('ctl-kyle', { label: '价值不确定性 $\\sigma_v$', min: 20, max: 150, step: 5, value: s.sv, onInput: v => { s.sv = v; up(); } });
+    SC.slider('ctl-kyle', { label: '噪声规模 $\\sigma_u$', min: 20, max: 400, step: 10, value: s.su, onInput: v => { s.su = v; up(); } });
+    const seeder = SC.seedControl('ctl-kyle', { seed: 803, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), b = s.su / s.sv, ys = [], vs = [];
+      for (let i = 0; i < 500; i++) { const v = s.sv * R.normal(), u = s.su * R.normal(); vs.push(v); ys.push(b * v + u); }
+      const my = M.mean(ys), mv = M.mean(vs); let sxy = 0, sxx = 0; ys.forEach((y, i) => { sxy += (y - my) * (vs[i] - mv); sxx += (y - my) ** 2; });
+      D = { ys, vs, slope: sxy / sxx, icpt: mv - sxy / sxx * my, r2: M.corr(ys, vs) ** 2 }; }
+    function up() { comp(); chL.update(); chS.update(); }
+    comp();
+    const chL = SC.chart('ch-kyle-l', P => { const us = M.linspace(20, 400, 80), lam = s.sv / (2 * s.su), b = s.su / s.sv, x = b * 30, p = lam * (x - 20);
+      ro.set(`$\\lambda=${F(lam, 4)}$，$\\hat\\lambda=${F(D.slope, 4)}$，$R^2=${F(D.r2, 3)}$（理论 0.5） &nbsp;·&nbsp; $\\beta=${F(b, 4)}$，深度 $1/\\lambda=${F(1 / lam, 2)}$ &nbsp;·&nbsp; 期望利润 $\\sigma_v\\sigma_u/2=${F(s.sv * s.su / 2, 0)}$ &nbsp;·&nbsp; 算例（$v-p_0=30,u=-20$）：$x=${F(x, 2)}$，$p-p_0=${F(p, 2)}$，利润 $${F(x * (30 - p), 1)}$`);
+      return { data: [{ x: us, y: us.map(u => s.sv / (2 * u)), mode: 'lines', name: 'λ', line: { color: P.c[0], width: 2.5 } }, { x: us, y: us.map(u => s.sv * u / 2), mode: 'lines', yaxis: 'y2', name: '知情者期望利润', line: { color: P.c[1], width: 2, dash: 'dash' } }, { x: [s.su], y: [lam], mode: 'markers', marker: { size: 11, color: P.c[0] }, name: '当前', showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '噪声规模 σu（ETH）' } }, yaxis: { title: { text: 'λ（USDT / ETH）' }, rangemode: 'tozero' }, yaxis2: { title: { text: '期望利润（USDT）' }, overlaying: 'y', side: 'right', showgrid: false, rangemode: 'tozero' }, margin: { r: 60 } } }; });
+    const chS = SC.chart('ch-kyle-s', P => { const lam = s.sv / (2 * s.su), ext = Math.max(...D.ys.map(Math.abs)), xx = [-ext, ext];
+      return { data: [{ x: D.ys, y: D.vs, mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.5) }, name: '模拟' }, { x: xx, y: xx.map(x => D.icpt + D.slope * x), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'OLS' }, { x: xx, y: xx.map(x => lam * x), mode: 'lines', line: { color: P.ink, dash: 'dash', width: 2 }, name: '理论 λy' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '净订单流 y（ETH）' } }, yaxis: { title: { text: 'v − p0（USDT）' } } } }; });
+  })();
+
+  /* ---------- 3.4–3.5 AS ---------- */
+  const S0 = 3000, K = 1.5, A = 140, DT = 0.005, NS = 200;
+  const asQ = (s, q, tau, g, sig, carry) => { const r = s - (carry || 0) - q * g * sig * sig * tau, h = 0.5 * g * sig * sig * tau + Math.log(1 + g / K) / g; return { r, b: r - h, a: r + h }; };
+  (function () {
+    const s = { g: 0.1, sig: 2.5, tau: 1, f: 0.03, on: false }, ro = SC.readout('ro-asq');
+    SC.slider('ctl-asq', { label: '风险厌恶 $\\gamma$', min: 0.01, max: 1, step: 0.01, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; ch.update(); } });
+    SC.slider('ctl-asq', { label: '$\\sigma$（USDT/√分钟）', min: 0.1, max: 5, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; ch.update(); } });
+    SC.slider('ctl-asq', { label: '剩余视界 $\\tau$（分钟）', min: 0, max: 2, step: 0.05, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; ch.update(); } });
+    SC.slider('ctl-asq', { label: '资金费率（%/8h）', min: -0.1, max: 0.1, step: 0.01, value: s.f, fmt: v => v.toFixed(2), onInput: v => { s.f = v; ch.update(); } });
+    SC.checkbox('ctl-asq', { label: '视界内结算资金费', value: s.on, onChange: v => { s.on = v; ch.update(); } });
+    const ch = SC.chart('ch-asq', P => { const qs = M.linspace(-6, 6, 49), carry = s.on ? S0 * s.f / 100 : 0, Q = q => asQ(S0, q, s.tau, s.g, s.sig, carry), q1 = Q(1), k = s.g * s.sig * s.sig * s.tau;
+      ro.set(`$q=1$：$r=${F(q1.r, 4)}$，bid $=${F(q1.b, 4)}$，ask $=${F(q1.a, 4)}$，价差 $${F(q1.a - q1.b, 4)}$ &nbsp;·&nbsp; 每单位库存偏斜 $\\gamma\\sigma^2\\tau=${F(k, 4)}$ &nbsp;·&nbsp; 资金费 ${s.f.toFixed(2)}% 若在视界内结算：偏移 $sf=${F(S0 * s.f / 100, 3)}$` + (k > 0 ? `，目标库存 $q^*=${F(-S0 * s.f / 100 / k, 2)}$` : '') + (s.on ? '（已计入）' : '（未计入）'));
+      return { data: [{ x: qs, y: qs.map(q => Q(q).a - S0), mode: 'lines', name: 'ask − s', line: { color: P.c[1], width: 2.5 } }, { x: qs, y: qs.map(q => Q(q).r - S0), mode: 'lines', name: 'r − s', line: { color: P.ink, width: 2, dash: 'dash' } }, { x: qs, y: qs.map(q => Q(q).b - S0), mode: 'lines', name: 'bid − s', line: { color: P.c[0], width: 2.5 } }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [hline(0, P, 'dash'), vline(0, P)], xaxis: { title: { text: '库存 q（ETH）' } }, yaxis: { title: { text: '相对中间价（USDT）' } } } }; });
+  })();
+
+  function asSim(R, g, sym, rec) {
+    let s = S0, q = 0, cash = 0, nf = 0; const out = rec ? { t: [], s: [], b: [], a: [], q: [], w: [], fb: [], fa: [] } : null;
+    for (let i = 0; i < NS; i++) {
+      const tau = 1 - i * DT; let { b, a } = asQ(s, q, tau, g, 2.5, 0);
+      if (sym) { const h = (a - b) / 2; b = s - h; a = s + h; }
+      if (rec) { out.t.push(i * DT); out.s.push(s); out.b.push(b); out.a.push(a); }
+      if (R.random() < Math.min(1, A * Math.exp(-K * (s - b)) * DT)) { q++; cash -= b; nf++; if (rec) out.fb.push([i * DT, b]); }
+      if (R.random() < Math.min(1, A * Math.exp(-K * (a - s)) * DT)) { q--; cash += a; nf++; if (rec) out.fa.push([i * DT, a]); }
+      s += 2.5 * Math.sqrt(DT) * R.normal();
+      if (rec) { out.q.push(q); out.w.push(cash + q * s); }
+    }
+    return { pnl: cash + q * s, q, nf, rec: out };
+  }
+  (function () {
+    const s = { g: 0.1, sym: 'as' }, ro = SC.readout('ro-aspath'); let R0, D;
+    SC.segmented('ctl-aspath', { label: '策略', options: [{ value: 'as', label: 'AS 库存偏斜' }, { value: 'sym', label: '对称' }], value: s.sym, onChange: v => { s.sym = v; up(); } });
+    SC.slider('ctl-aspath', { label: '风险厌恶 $\\gamma$', min: 0.01, max: 1, step: 0.01, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; up(); } });
+    const seeder = SC.seedControl('ctl-aspath', { seed: 804, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { D = asSim(SC.rng(R0), s.g, s.sym === 'sym', true); }
+    function up() { comp(); chP.update(); chQ.update(); }
+    comp();
+    const chP = SC.chart('ch-aspath-p', P => { const r = D.rec;
+      ro.set(`期末 P&amp;L $${F(D.pnl, 2)}$ USDT，期末库存 $${D.q}$，成交 ${D.nf} 笔，库存最大绝对值 $${Math.max(...r.q.map(Math.abs))}$ &nbsp;·&nbsp; 期初价差 $${F(r.a[0] - r.b[0], 3)}$，期末价差 $${F(r.a[NS - 1] - r.b[NS - 1], 3)}$`);
+      return { data: [{ x: r.t, y: r.s, mode: 'lines', name: '中间价', line: { color: P.ink, width: 1.5 } }, { x: r.t, y: r.a, mode: 'lines', name: 'ask', line: { color: P.c[1], width: 1 } }, { x: r.t, y: r.b, mode: 'lines', name: 'bid', line: { color: P.c[0], width: 1 } },
+        { x: r.fb.map(p => p[0]), y: r.fb.map(p => p[1]), mode: 'markers', marker: { symbol: 'triangle-up', size: 7, color: P.c[0] }, name: '买入成交' }, { x: r.fa.map(p => p[0]), y: r.fa.map(p => p[1]), mode: 'markers', marker: { symbol: 'triangle-down', size: 7, color: P.c[1] }, name: '卖出成交' }],
+        layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '时间（分钟）' } }, yaxis: { title: { text: 'USDT' } } } }; });
+    const chQ = SC.chart('ch-aspath-q', P => ({ data: [{ x: D.rec.t, y: D.rec.q, mode: 'lines', line: { color: P.c[2], width: 2, shape: 'hv' }, name: '库存' }, { x: D.rec.t, y: D.rec.w, mode: 'lines', yaxis: 'y2', line: { color: P.c[1], width: 1.5, dash: 'dot' }, name: 'P&L' }],
+      layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [hline(0, P)], xaxis: { title: { text: '时间（分钟）' } }, yaxis: { title: { text: '库存（ETH）' } }, yaxis2: { title: { text: 'P&L（USDT）' }, overlaying: 'y', side: 'right', showgrid: false }, margin: { r: 60 } } }));
+  })();
+
+  const GS = [0.01, 0.03, 0.05, 0.1, 0.2, 0.3, 0.5, 1];
+  (function () {
+    const s = { g: 0.1 }, ro = SC.readout('ro-asdist'); let R0, D, Fr;
+    SC.slider('ctl-asdist', { label: '风险厌恶 $\\gamma$', min: 0.01, max: 1, step: 0.01, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; comp(); chH.update(); chF.update(); } });
+    const seeder = SC.seedControl('ctl-asdist', { seed: 805, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); compF(); comp(); chH.update(); chF.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const run = (seed, g, sym, n) => { const R = SC.rng(seed), out = []; for (let i = 0; i < n; i++) out.push(asSim(R, g, sym, false)); return out; };
+    function comp() { const a = run(R0, s.g, false, 1000), b = run(R0, s.g, true, 1000); D = { a: a.map(o => o.pnl), b: b.map(o => o.pnl), qa: M.mean(a.map(o => Math.abs(o.q))), qb: M.mean(b.map(o => Math.abs(o.q))) }; }
+    function compF() { Fr = GS.map(g => { const a = run(R0 + 7, g, false, 300).map(o => o.pnl), b = run(R0 + 7, g, true, 300).map(o => o.pnl); return { g, ma: M.mean(a), sa: M.sd(a), mb: M.mean(b), sb: M.sd(b) }; }); }
+    compF(); comp();
+    const chH = SC.chart('ch-asdist-h', P => {
+      ro.set(`$\\gamma=${s.g.toFixed(2)}$：AS 均值 $${F(M.mean(D.a), 2)}$、标准差 $${F(M.sd(D.a), 2)}$、期末 $|q|$ 均值 $${F(D.qa, 2)}$ &nbsp;·&nbsp; 对称 均值 $${F(M.mean(D.b), 2)}$、标准差 $${F(M.sd(D.b), 2)}$、期末 $|q|$ 均值 $${F(D.qb, 2)}$`);
+      return { data: [{ type: 'histogram', x: D.b, nbinsx: 50, marker: { color: SC.alpha(P.c[0], 0.55) }, name: '对称' }, { type: 'histogram', x: D.a, nbinsx: 50, marker: { color: SC.alpha(P.c[1], 0.6) }, name: 'AS' }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '期末 P&L（USDT）' } }, yaxis: { title: { text: '路径数' } } } }; });
+    const chF = SC.chart('ch-asdist-f', P => ({ data: [{ x: Fr.map(o => o.sa), y: Fr.map(o => o.ma), text: Fr.map(o => 'γ=' + o.g), mode: 'lines+markers', name: 'AS', line: { color: P.c[1], width: 2 } }, { x: Fr.map(o => o.sb), y: Fr.map(o => o.mb), text: Fr.map(o => 'γ=' + o.g), mode: 'lines+markers', name: '对称', line: { color: P.c[0], width: 2, dash: 'dash' } },
+      { x: [M.sd(D.a), M.sd(D.b)], y: [M.mean(D.a), M.mean(D.b)], mode: 'markers', marker: { size: 13, color: [P.c[1], P.c[0]], line: { width: 2, color: P.ink } }, name: '当前 γ', showlegend: false }],
+      layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'P&L 标准差（USDT）' }, rangemode: 'tozero' }, yaxis: { title: { text: 'P&L 均值（USDT）' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ---------- 3.6 VPIN ---------- */
+  function vpinSim(R, mu, VB, nwin) {
+    const nb = 600, B = [], Sx = [], dP = [];
+    for (let i = 0; i < nb; i++) { const b = R.poisson(50) + (i >= 200 && i < 300 && mu > 0 ? R.poisson(mu) : 0), sl = R.poisson(50); B.push(b); Sx.push(sl); dP.push(0.05 * (b - sl) + (i >= 400 && i < 500 ? 1.5 : 0.5) * R.normal()); }
+    const sd = M.sd(dP), Vol = B.map((b, i) => b + Sx[i]);
+    const res = {};
+    [['true', B], ['bvc', Vol.map((v, i) => v * Phi(dP[i] / sd))]].forEach(([nm, buy]) => {
+      const cumV = M.cumsum(Vol), cumB = M.cumsum(buy), imb = [], bar = []; let j = 0, prevB = 0;
+      for (let e = VB; e < cumV[nb - 1]; e += VB) { while (cumV[j] < e) j++; const v0 = j ? cumV[j - 1] : 0, b0 = j ? cumB[j - 1] : 0, Be = b0 + (cumB[j] - b0) * (e - v0) / (cumV[j] - v0); imb.push(Math.abs(2 * (Be - prevB) - VB) / VB); bar.push(j); prevB = Be; }
+      const vp = imb.map((_, k) => (k + 1 < nwin ? null : M.mean(imb.slice(k + 1 - nwin, k + 1))));
+      const seg = (lo, hi) => M.mean(imb.filter((_, k) => bar[k] >= lo && bar[k] < hi));
+      res[nm] = { bar, vp, calm: seg(100, 200), inf: seg(200, 300), vol: seg(400, 500) };
+    });
+    return res;
+  }
+  (function () {
+    const s = { mu: 40, VB: 1000, n: 10 }, ro = SC.readout('ro-vpin'); let R0, D;
+    SC.slider('ctl-vpin', { label: '知情强度 $\\mu$', min: 0, max: 100, step: 5, value: s.mu, onInput: v => { s.mu = v; up(); } });
+    SC.slider('ctl-vpin', { label: '桶容量 $V_B$', min: 200, max: 3000, step: 100, value: s.VB, onInput: v => { s.VB = v; up(); } });
+    SC.slider('ctl-vpin', { label: '窗口 $n$（桶）', min: 5, max: 50, step: 1, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-vpin', { seed: 806, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { D = vpinSim(SC.rng(R0), s.mu, s.VB, s.n); }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-vpin', P => { const t = D.true, b = D.bvc;
+      ro.set(`桶不平衡均值（平静 / 知情 / 纯波动）：真实方向 $${F(t.calm, 3)}$ / $${F(t.inf, 3)}$ / $${F(t.vol, 3)}$；BVC $${F(b.calm, 3)}$ / $${F(b.inf, 3)}$ / $${F(b.vol, 3)}$ &nbsp;·&nbsp; 理论：基线 $\\sqrt{2/(\\pi V_B)}=${F(Math.sqrt(2 / (Math.PI * s.VB)), 3)}$，知情期 $\\mu/(2\\varepsilon+\\mu)=${F(s.mu / (100 + s.mu), 3)}$`);
+      return { data: [{ x: t.bar, y: t.vp, mode: 'lines', name: 'VPIN（真实方向）', line: { color: P.c[0], width: 2.5 } }, { x: b.bar, y: b.vp, mode: 'lines', name: 'VPIN（BVC）', line: { color: P.c[1], width: 2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'rect', x0: 200, x1: 300, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.c[1], 0.12), line: { width: 0 } }, { type: 'rect', x0: 400, x1: 500, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.ink2, 0.15), line: { width: 0 } }],
+          xaxis: { title: { text: 'K 线序号（桶结束位置）' }, range: [0, 600] }, yaxis: { title: { text: 'VPIN' }, range: [0, 1] } } }; });
+  })();
+
+  /* ---------- 3.7 掠夺 ---------- */
+  const predA = (X, T, lam, eta) => lam * X * (1 - 1 / (2 * T)) - eta * X / T;
+  function pred(N, X, T, lam, eta) { const A_ = predA(X, T, lam, eta), z = N > 0 && A_ > 0 ? A_ / (2 * eta * (N + 1)) : 0, Z = N * z;
+    return { A: A_, z, Z, prof: z * (A_ - 2 * eta * Z), extra: X / T * ((lam / 2 + eta) * Z + (T - 1) * lam * Z) }; }
+  (function () {
+    const s = { N: 1, eta: 0.2, T: 5 }, X = 1000, lam = 0.1, ro = SC.readout('ro-pred');
+    SC.slider('ctl-pred', { label: '掠夺者数 $N$', min: 0, max: 20, step: 1, value: s.N, onInput: v => { s.N = v; up(); } });
+    SC.slider('ctl-pred', { label: '临时冲击 $\\eta$', min: 0.05, max: 0.6, step: 0.01, value: s.eta, fmt: v => v.toFixed(2), onInput: v => { s.eta = v; up(); } });
+    SC.slider('ctl-pred', { label: '卖出期数 $T$', min: 2, max: 10, step: 1, value: s.T, onInput: v => { s.T = v; up(); } });
+    function up() { chP.update(); chN.update(); }
+    const path = Z => { const p = [0]; for (let t = 1; t <= s.T; t++) p.push(-lam * (X * t / s.T + Z)); p.push(-lam * X); return p; };
+    const chP = SC.chart('ch-pred-p', P => { const r = pred(s.N, X, s.T, lam, s.eta), ts = M.range(0, s.T + 2);
+      ro.set(`$A=${F(r.A, 2)}$` + (r.A > 0 ? `：每人先卖 $z^*=${F(r.z, 2)}$，合计 $${F(r.Z, 1)}$ ETH；每人利润 $${F(r.prof, 1)}$，合计 $${F(s.N * r.prof, 1)}$；卖方多付 $${F(r.extra, 1)}$ USDT` : '：$A\\le0$，掠夺无利可图'));
+      return { data: [{ x: ts, y: path(0), mode: 'lines+markers', name: '无掠夺', line: { color: P.c[0], width: 2 } }, { x: ts, y: path(r.Z), mode: 'lines+markers', name: `N = ${s.N}`, line: { color: P.c[1], width: 2.5 } }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '期 t（T+1 期掠夺者买回）' }, dtick: 1 }, yaxis: { title: { text: '期末价格 Pt − P0（USDT）' } } } }; });
+    const chN = SC.chart('ch-pred-n', P => { const Ns = M.range(0, 21), rs = Ns.map(n => pred(n, X, s.T, lam, s.eta));
+      return { data: [{ x: Ns, y: rs.map(r => r.extra), mode: 'lines+markers', name: '卖方多付', line: { color: P.c[1], width: 2.5 } }, { x: Ns, y: rs.map((r, i) => r.prof * Ns[i]), mode: 'lines+markers', name: '掠夺者合计利润', line: { color: P.c[0], width: 2.5 } }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [vline(s.N, P)], xaxis: { title: { text: '掠夺者数 N' } }, yaxis: { title: { text: 'USDT' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ---------- 3.8 拥挤 ---------- */
+  const crowd = (N, al, ka, gs, ph) => { const x = al / (ka * (N + 1) + gs), X = N * x, J = x * x * (ka + gs / 2); return { x, X, J, m: N * al / (gs + ka * N), loss: x * ka * ph * X }; };
+  (function () {
+    const s = { N: 10, ka: 1, gs: 4, ph: 0.3 }, al = 20, ro = SC.readout('ro-crowd');
+    SC.slider('ctl-crowd', { label: '参与者数 $N$', min: 1, max: 200, step: 1, value: s.N, onInput: v => { s.N = v; up(); } });
+    SC.slider('ctl-crowd', { label: '拥挤冲击 $\\kappa$', min: 0.2, max: 3, step: 0.1, value: s.ka, fmt: v => v.toFixed(1), onInput: v => { s.ka = v; up(); } });
+    SC.slider('ctl-crowd', { label: '风险成本 $\\gamma\\sigma^2$', min: 0.5, max: 20, step: 0.5, value: s.gs, fmt: v => v.toFixed(1), onInput: v => { s.gs = v; up(); } });
+    SC.slider('ctl-crowd', { label: '被迫平仓比例 $\\varphi$', min: 0.05, max: 0.9, step: 0.05, value: s.ph, fmt: v => v.toFixed(2), onInput: v => { s.ph = v; up(); } });
+    function up() { chX.update(); chJ.update(); }
+    const Ns = M.range(1, 201);
+    const chX = SC.chart('ch-crowd-x', P => { const c = crowd(s.N, al, s.ka, s.gs, s.ph), cross = Ns.find(n => { const o = crowd(n, al, s.ka, s.gs, s.ph); return o.loss > o.J; });
+      ro.set(`$N=${s.N}$：$x^*=${F(c.x, 3)}$，总头寸 $${F(c.X, 2)}$（均值场 $${F(c.m, 2)}$，上限 $${F(al / s.ka, 1)}$），剩余信号 $${F(al - s.ka * c.X, 2)}$ &nbsp;·&nbsp; 每人利润 $${F(c.J, 3)}$，平仓损失 $${F(c.loss, 3)}$，比值 $${F(c.loss / c.J, 2)}$ &nbsp;·&nbsp; 损失超过期望利润始于 $N=${cross || '>200'}$`);
+      return { data: [{ x: Ns, y: Ns.map(n => crowd(n, al, s.ka, s.gs, s.ph).X), mode: 'lines', name: '纳什总头寸', line: { color: P.c[0], width: 2.5 } }, { x: Ns, y: Ns.map(n => crowd(n, al, s.ka, s.gs, s.ph).m), mode: 'lines', name: '均值场', line: { color: P.c[1], width: 2, dash: 'dash' } }, { x: [s.N], y: [c.X], mode: 'markers', marker: { size: 10, color: P.c[0] }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [hline(al / s.ka, P, 'dash')], xaxis: { title: { text: '参与者数 N' }, type: 'log' }, yaxis: { title: { text: '总头寸 X' }, rangemode: 'tozero' } } }; });
+    const chJ = SC.chart('ch-crowd-j', P => ({ data: [{ x: Ns, y: Ns.map(n => crowd(n, al, s.ka, s.gs, s.ph).J), mode: 'lines', name: '每人期望利润', line: { color: P.c[0], width: 2.5 } }, { x: Ns, y: Ns.map(n => crowd(n, al, s.ka, s.gs, s.ph).loss), mode: 'lines', name: '平仓时留下者损失', line: { color: P.c[1], width: 2.5 } }],
+      layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [vline(s.N, P)], xaxis: { title: { text: '参与者数 N' }, type: 'log' }, yaxis: { title: { text: '每人（对数）' }, type: 'log' } } }));
+  })();
+
+  /* ---------- 图 11：关系图 ---------- */
+  SC.relmap('rel-map', [
+    { id: 'a01', label: 'A01 贝叶斯定理', x: 10, y: 12, chapter: 'A01', tip: 'GM 的报价就是贝叶斯后验期望' },
+    { id: 'a16', label: 'A16 多元正态', x: 10, y: 38, chapter: 'A16', tip: '正态条件期望 = 回归：Kyle 定价规则' },
+    { id: 'd03', label: 'D03 随机微积分', x: 10, y: 64, chapter: 'D03', tip: 'Itô 引理：AS 的扩散项' },
+    { id: 'd02', label: 'D02 交易机制', x: 10, y: 90, chapter: 'D02', tip: '资金费率方向、AMM' },
+    { id: 'e02', label: 'E02 贝叶斯博弈', x: 36, y: 12, chapter: 'E02', tip: '类型与贝叶斯纳什均衡：GM 与 Kyle' },
+    { id: 'd06', label: 'D06 微观结构', x: 36, y: 90, chapter: 'D06', tip: '订单簿、Kyle λ 的回归估计、Almgren–Chriss' },
+    { id: 'self', label: 'E08 做市', x: 52, y: 50, self: true, tip: 'GM、Kyle、AS、VPIN、掠夺、拥挤' },
+    { id: 'e07', label: 'E07 随机控制', x: 68, y: 12, chapter: 'E07', tip: 'HJB：AS 的推导框架' },
+    { id: 'e05', label: 'E05 区块链机制', x: 68, y: 90, chapter: 'E05', tip: 'LVR：AMM 的逆向选择成本' },
+    { id: 'e06', label: 'E06 DeFi 借贷', x: 90, y: 30, chapter: 'E06', tip: '清算级联：被迫卖出与掠夺' },
+    { id: 'e09', label: 'E09 参考价格', x: 90, y: 56, chapter: 'E09', tip: 'markout 需要可靠的参考中间价' },
+    { id: 'e11', label: 'E11 仓位管理', x: 90, y: 82, chapter: 'E11', tip: '拥挤与风险预算' },
+  ], [
+    { from: 'a01', to: 'self' }, { from: 'a16', to: 'self' }, { from: 'd03', to: 'self' }, { from: 'd02', to: 'self' }, { from: 'e02', to: 'self' }, { from: 'd06', to: 'self' }, { from: 'e07', to: 'self' }, { from: 'e05', to: 'self' },
+    { from: 'self', to: 'e06' }, { from: 'self', to: 'e09' }, { from: 'self', to: 'e11' },
+  ], { height: 340 });
+
+  /* ---------- 验证 ---------- */
+  SC.verify('verify-e08', () => {
+    const rows = [];
+    { const d = mmSim(SC.rng(8080), 0.2, 0.5, 1, 200000); rows.push({ name: 'P&amp;L：价差 + 逆向选择 vs $(1-\\alpha)h-2\\alpha[\\phi(c)-c(1-\\Phi(c))]$（$\\alpha=0.2,h=0.5,H=1$，20 万步）', analytic: pnlTh(0.5, 0.2, 1), numeric: d.cs + d.ca, tol: 0.01 }); }
+    { const d = mmSim(SC.rng(8081), 0.2, 0.5, 5, 200000); rows.push({ name: 'P&amp;L：$H=5$ 时同上（理论 0.1343）', analytic: pnlTh(0.5, 0.2, 5), numeric: d.cs + d.ca, tol: 0.012 }); }
+    rows.push({ name: '盈亏平衡 $h^*$（$\\alpha=0.5,H=1$）= 0.4363（Python [1]）', analytic: 0.4363, numeric: bisect(h => pnlTh(h, 0.5, 1), 1e-6, 20), tol: 1e-4 });
+    rows.push({ name: '盈亏平衡 $h^*$（$\\alpha=0.2,H=5$）= 0.3615', analytic: 0.3615, numeric: bisect(h => pnlTh(h, 0.2, 5), 1e-6, 20), tol: 1e-4 });
+    { const R = SC.rng(8082); let s = 0, n = 0; for (let i = 0; i < 200000; i++) { const z = R.normal(); s += Math.max(Math.abs(z) - 0.7, 0); n++; }
+      rows.push({ name: '正态部分期望 $\\E(|Z|-c)^+=2[\\phi(c)-c(1-\\Phi(c))]$，$c=0.7$（MC）', analytic: 2 * (phi(0.7) - 0.7 * (1 - Phi(0.7))), numeric: s / n, tol: 0.004 }); }
+    { const q = gmQ(0.5, 0.2); rows.push({ name: 'GM 算例：ask = 3020、bid = 2980', analytic: 3020 + 2980, numeric: q.ask + q.bid, tol: 1e-9 }); }
+    { const q = gmQ(0.6, 0.2); rows.push({ name: 'GM 算例：一笔买单后 ask = 3038.46', analytic: 3038.4615, numeric: q.ask, tol: 1e-3 }); }
+    rows.push({ name: 'GM：$\\mu=\\frac12$ 时价差 $=\\alpha\\Delta V$（$\\alpha=0.37$）', analytic: 0.37 * 200, numeric: gmQ(0.5, 0.37).ask - gmQ(0.5, 0.37).bid, tol: 1e-9 });
+    { const mu = 0.3, a = 0.25, pl = gmPnl(mu, a); rows.push({ name: 'GM 零利润：$\\alpha\\cdot$知情亏损 = $(1-\\alpha)\\cdot$噪声盈利（$\\mu=0.3,\\alpha=0.25$）', analytic: (1 - a) * pl.un, numeric: -a * pl.inf, tol: 1e-9 }); }
+    { const mu = 0.3, a = 0.25, q = gmQ(mu, a), pB = mu * (1 + a) / 2 + (1 - mu) * (1 - a) / 2; rows.push({ name: 'GM 信念是鞅：$\\P(\\text{买})\\mu^++\\P(\\text{卖})\\mu^-=\\mu$', analytic: mu, numeric: pB * q.pb + (1 - pB) * q.ps, tol: 1e-12 }); }
+    { const R = SC.rng(8083); let sb = 0, nb = 0; for (let i = 0; i < 200000; i++) { const V = R.random() < 0.5 ? VH : VL, buy = R.random() < 0.2 ? V === VH : R.random() < 0.5; if (buy) { sb += V; nb++; } }
+      rows.push({ name: 'GM：$\\E[V\\mid\\text{买}]$ 的蒙特卡洛 = ask', analytic: 3020, numeric: sb / nb, tol: 1.5 }); }
+    { const sv = 60, su = 100, lam = sv / (2 * su), b = su / sv; rows.push({ name: 'Kyle 不动点：$\\beta\\Sigma_0/(\\beta^2\\Sigma_0+\\sigma_u^2)=\\lambda$', analytic: lam, numeric: b * sv * sv / (b * b * sv * sv + su * su), tol: 1e-12 }); }
+    { const lam = 0.3, sv = 60; let best = 0, bb = 0; for (let b = 0.01; b < 5; b += 0.001) { const pr = b * sv * sv - lam * b * b * sv * sv; if (pr > best) { best = pr; bb = b; } }
+      rows.push({ name: 'Kyle 最优反应：$\\arg\\max_\\beta\\E[x(v-p)]=1/(2\\lambda)$（网格）', analytic: 1 / (2 * lam), numeric: bb, tol: 2e-3 }); }
+    { const R = SC.rng(8084), n = 200000, ys = [], vs = [], b = 100 / 60; let prof = 0; for (let i = 0; i < n; i++) { const v = 60 * R.normal(), u = 100 * R.normal(), y = b * v + u; ys.push(y); vs.push(v); prof += b * v * (v - 0.3 * y); }
+      const my = M.mean(ys), mv = M.mean(vs); let sxy = 0, sxx = 0; for (let i = 0; i < n; i++) { sxy += (ys[i] - my) * (vs[i] - mv); sxx += (ys[i] - my) ** 2; }
+      rows.push({ name: 'Kyle：$v$ 对 $y$ 回归的斜率 = λ = 0.3（20 万次 MC）', analytic: 0.3, numeric: sxy / sxx, tol: 0.004 });
+      rows.push({ name: 'Kyle：$R^2=1/2$（MC）', analytic: 0.5, numeric: M.corr(ys, vs) ** 2, tol: 0.0065 });
+      rows.push({ name: 'Kyle：知情者期望利润 $\\sigma_v\\sigma_u/2=3000$（MC）', analytic: 3000, numeric: prof / n, tol: 50 }); }
+    rows.push({ name: 'Kyle 算例：$p-p_0=9$，利润 1050', analytic: 9 + 1050, numeric: 0.3 * 30 + 50 * (30 - 9), tol: 1e-9 });
+    { const g = 0.1; let best = -1, bd = 0; for (let d = 0; d < 5; d += 1e-5) { const v = Math.exp(-K * d) * (1 - Math.exp(-g * d)); if (v > best) { best = v; bd = d; } }
+      rows.push({ name: 'AS 一阶条件：$\\arg\\max_d e^{-kd}(1-e^{-\\gamma d})=\\frac1\\gamma\\ln(1+\\gamma/k)$', analytic: Math.log(1 + g / K) / g, numeric: bd, tol: 2e-5 }); }
+    { const g = 0.1, sig = 2.5, T = 1, th = (t, s, q) => q * s - 0.5 * g * sig * sig * q * q * (T - t), t = 0.4, s = 3000, q = 3, e = 1e-3;
+      const tt = (th(t + e, s, q) - th(t - e, s, q)) / (2 * e), ss = (th(t, s + e, q) - 2 * th(t, s, q) + th(t, s - e, q)) / (e * e), s1 = (th(t, s + e, q) - th(t, s - e, q)) / (2 * e);
+      rows.push({ name: 'AS：$\\theta=qs-\\frac12\\gamma\\sigma^2q^2\\tau$ 满足 $\\theta_t+\\frac12\\sigma^2\\theta_{ss}-\\frac12\\gamma\\sigma^2\\theta_s^2=0$（差分）', analytic: 0, numeric: tt + 0.5 * sig * sig * ss - 0.5 * g * sig * sig * s1 * s1, tol: 1e-3 }); }
+    { const q = asQ(3000, 1, 1, 0.1, 2.5, 0); rows.push({ name: 'AS 算例：$q=1$ 时 ask = 3000.3329', analytic: 3000.3329, numeric: q.a, tol: 1e-4 }); rows.push({ name: 'AS 算例：bid = 2998.4171', analytic: 2998.4171, numeric: q.b, tol: 1e-4 }); }
+    { const q = asQ(3000, 0, 1, 1e-6, 2.5, 0); rows.push({ name: 'AS：$\\gamma\\to0$ 时价差 $\\to2/k$', analytic: 2 / K, numeric: q.a - q.b, tol: 1e-5 }); }
+    { const q = asQ(3000, 0, 1, 0.1, 0.25, 0); rows.push({ name: '手算 4：对冲后 $\\sigma_b=0.25$ 时价差 1.2970，$q^*=-0.9/0.00625=-144$', analytic: 1.29703 - 144, numeric: (q.a - q.b) + (-0.9 / (0.1 * 0.0625)), tol: 1e-4 }); }
+    { const q0 = asQ(3000, 1, 1, 0.1, 2.5, 0), q1 = asQ(3000, 1, 1, 0.1, 2.5, 3000 * 0.0003); rows.push({ name: '资金费 +0.03% 结算：保留价下移 $sf=0.9$', analytic: 0.9, numeric: q0.r - q1.r, tol: 1e-9 }); }
+    { const R = SC.rng(8085), out = []; for (let i = 0; i < 1000; i++) out.push(asSim(R, 0.1, false, false));
+      rows.push({ name: 'AS 模拟：$\\gamma=0.1$ 的 P&amp;L 均值 ≈ Python [4] 的 62.71（1000 条路径）', analytic: 62.71, numeric: M.mean(out.map(o => o.pnl)), tol: 1.2 });
+      rows.push({ name: 'AS 模拟：期末库存均值 ≈ 0（对称性）', analytic: 0, numeric: M.mean(out.map(o => o.q)), tol: 0.3 }); }
+    { const R = SC.rng(8086), VB = 1000; let s = 0; const n = 4000; for (let i = 0; i < n; i++) { let b = 0; for (let j = 0; j < VB; j++) b += R.random() < 0.5 ? 1 : 0; s += Math.abs(2 * b - VB) / VB; }
+      rows.push({ name: 'VPIN 基线：$\\E|2V^B-V_B|/V_B\\approx\\sqrt{2/(\\pi V_B)}$（$V_B=1000$）', analytic: Math.sqrt(2 / (Math.PI * VB)), numeric: s / n, tol: 0.0015 }); }
+    { const d = vpinSim(SC.rng(8087), 40, 1000, 10); rows.push({ name: 'VPIN 知情期（真实方向）≈ $\\mu/(2\\varepsilon+\\mu)=0.286$', analytic: 40 / 140, numeric: d.true.inf, tol: 0.03 }); }
+    { const X = 1000, T = 5, lam = 0.1, eta = 0.2, A_ = predA(X, T, lam, eta); let best = -1, bz = 0; for (let z = 0; z < 200; z += 0.01) { const v = z * (A_ - 2 * eta * z); if (v > best) { best = v; bz = z; } }
+      rows.push({ name: '掠夺：数值最优 $z$ = $A/(4\\eta)=62.5$', analytic: 62.5, numeric: bz, tol: 0.01 });
+      const N = 3, z = pred(N, X, T, lam, eta).z; let bz2 = 0, b2 = -1e9; for (let zi = 0; zi < 100; zi += 0.005) { const v = zi * (A_ - 2 * eta * (zi + (N - 1) * z)); if (v > b2) { b2 = v; bz2 = zi; } }
+      rows.push({ name: '掠夺 $N=3$：对手取 $z^*$ 时自己的最优反应也是 $z^*$', analytic: z, numeric: bz2, tol: 0.005 });
+      rows.push({ name: '掠夺 $N=1$：卖方多付 8125', analytic: 8125, numeric: pred(1, X, T, lam, eta).extra, tol: 1e-6 }); }
+    { const al = 20, ka = 1, gs = 4, N = 10, x = new Array(N).fill(1); for (let it = 0; it < 300; it++) for (let i = 0; i < N; i++) x[i] = (al - ka * (M.sum(x) - x[i])) / (2 * ka + gs);
+      rows.push({ name: '拥挤：最优反应迭代收敛到 $x^*=\\alpha/(\\kappa(N+1)+\\gamma\\sigma^2)$', analytic: crowd(N, al, ka, gs, 0.3).x, numeric: x[0], tol: 1e-8 });
+      let m = 0; for (let it = 0; it < 2000; it++) m = 0.5 * m + 0.5 * N * (al - ka * m) / gs;
+      rows.push({ name: '均值场不动点 $m=N(\\alpha-\\kappa m)/(\\gamma\\sigma^2)$ 的迭代', analytic: crowd(N, al, ka, gs, 0.3).m, numeric: m, tol: 1e-8 });
+      const c = crowd(N, al, ka, gs, 0.3); rows.push({ name: '平仓损失 / 期望利润 $=\\varphi\\kappa N/(\\kappa+\\frac12\\gamma\\sigma^2)=1$', analytic: 0.3 * ka * N / (ka + gs / 2), numeric: c.loss / c.J, tol: 1e-12 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

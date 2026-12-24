@@ -1,0 +1,1067 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B09 降维 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B09">
+<main>
+
+<h1>B09 降维：PCA、核 PCA、t-SNE、UMAP（以及它们会如何误导人）</h1>
+<p class="subtitle">一份数据有 50 个变量，没法直接画出来看，变量之间还大量重复。降维（dimensionality reduction）就是把 $p$ 个变量换成少数几个新的数，同时尽量少丢信息。换完之后可以用来压缩、去噪、当下游模型的输入，或者画成二维图来「看」数据。本章讲两类方法。主成分分析（principal component analysis，PCA）是线性方法，它保留全局的方差结构，结果可解释、可复现。非线性方法（核 PCA、t-SNE、UMAP）能处理弯曲的结构，其中 t-SNE 和 UMAP 能把「谁和谁是邻居」画得很清楚。但在 t-SNE 和 UMAP 的图上，簇的大小、簇之间的距离，甚至簇是否存在，都可能是算法造成的。本章推导这些方法，并专门用一节说明：这类图上，什么能信，什么不能信。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>把高维数据压到几维，通常要舍弃一些东西。五种方法的区别，主要在于各自选择保留什么。「能否映射新样本」问的是：方法学好之后，来了一个新的点，能不能直接算出它的低维坐标，而不用从头再来。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>保留什么</th><th>能否映射新样本</th><th>主要超参数</th><th>典型用途</th></tr></thead>
+<tbody>
+<tr><td>PCA（主成分分析）</td><td>全局方差，也就是点与点的欧氏距离（只用线性变换）</td><td>能，乘一个投影矩阵</td><td>维数 $k$；是否标准化</td><td>压缩、去噪、因子提取、回归前处理</td></tr>
+<tr><td>经典 MDS（多维标度）</td><td>两两之间的距离。用欧氏距离时，与 PCA 等价</td><td>需额外公式</td><td>$k$</td><td>只有距离矩阵时，如股票之间的相关距离</td></tr>
+<tr><td>核 PCA</td><td>特征空间中的方差：先把数据变换到更高维，再做 PCA</td><td>能，用核函数算</td><td>核、带宽 $\gamma$</td><td>非线性结构、特征构造</td></tr>
+<tr><td>t-SNE</td><td>局部近邻关系：谁和谁是邻居</td><td>不能，需重跑</td><td>困惑度、迭代次数、随机种子</td><td>可视化</td></tr>
+<tr><td>UMAP</td><td>局部近邻图，全局结构通常略好于从随机位置出发的 t-SNE</td><td>近似（<code>transform</code>，或参数化版本）</td><td><code>n_neighbors</code>、<code>min_dist</code></td><td>可视化；也有人在聚类之前先用它，但得到的簇要回原空间验证（第 6 节）</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">主成分分析：找方差最大的方向（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>两只资产的收益画成散点图，常常是一片斜着的椭圆。沿椭圆的长轴，点散得最开，这就是第一主成分方向。与它垂直的方向里，再找散得最开的，就是第二主成分方向。</p>
+  <p>A16 证明了：这些方向是协方差矩阵 $S$ 的<strong>特征向量</strong>，也就是满足 $S\bm v=\lambda\bm v$ 的方向。数据沿 $\bm v$ 的方差，正好等于<strong>特征值</strong> $\lambda$。把一个点投影到 $\bm v$ 上得到的数 $\bm v\T\bm x$，叫这个点的<strong>得分</strong>；$\bm v$ 里的各个分量叫<strong>载荷</strong>，说明每个变量占多大的权重。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">投影：离得最近的那个点</div>
+  <p>设 $\bm v$ 是长度为 1 的向量。点 $\bm x$ 在 $\bm v$ 方向上的投影是 $(\bm v\T\bm x)\bm v$：先算出沿 $\bm v$ 走了多远，再沿 $\bm v$ 走那么远。例如 $\bm x=(2,1)$，$\bm v=(1,1)/\sqrt2$，走了 $3/\sqrt2$，落在 $(1.5,1.5)$。它是 45° 线上离 $(2,1)$ 最近的点。</p>
+  <p>投影之后，原来的向量、投影、剩余部分构成一个直角三角形，所以<strong>长度平方可以相加</strong>：$5=4.5+0.5$。</p>
+  <p>投影到 $k$ 个互相垂直的单位方向上，做法一样。把这些方向排成矩阵 $V_k$ 的 $k$ 列，投影就是 $V_kV_k\T\bm x$。数据矩阵 $X$ 的每行是一个样本，对所有行一起投影，写成 $XV_kV_k\T$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">奇异值分解（<a href="A16-multivariate.html">A16</a>）与 Frobenius 范数</div>
+  <p><strong id="gl-4">奇异值分解</strong>（singular value decomposition，SVD）把任何矩阵写成 $X=UDV\T$。$U$ 和 $V$ 的各列都是互相垂直的单位向量，$D$ 是对角矩阵，对角线上是从大到小的<strong>奇异值</strong> $d_1\ge d_2\ge\dots\ge0$。如果 $X$ 已经中心化，$V$ 的各列就是主成分方向，特征值是 $\lambda_j=d_j^2/(n-1)$。</p>
+  <p><strong>Frobenius 范数</strong>用来衡量一个矩阵有多大。本章只用它的平方 $\|X\|_F^2$：把每个格子平方，再加起来。例如 $X=\begin{pmatrix}2&1\\1&2\end{pmatrix}$ 时，$\|X\|_F^2=4+1+1+4=10$。它也等于 $\operatorname{tr}(X\T X)$。$\operatorname{tr}$ 是<strong>迹</strong>，也就是对角线上的数之和。迹有个好用的性质：$\operatorname{tr}(AB)=\operatorname{tr}(BA)$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">核函数：直接给出高维空间里的内积（<a href="B05-svm-kernels.html">B05</a>）</div>
+  <p>直线分不开的数据，变换到更高维以后可能就分得开。设变换是 $\phi$，变换后的空间叫<strong>特征空间</strong>。很多算法只需要两个点的内积 $\langle\phi(\bm x),\phi(\bm z)\rangle$，而不需要 $\phi(\bm x)$ 本身。<strong>核函数</strong> $k(\bm x,\bm z)$ 直接算出这个内积，省掉了变换。</p>
+  <p>本章用 RBF 核 $k(\bm x,\bm z)=e^{-\gamma\|\bm x-\bm z\|^2}$。它可以看成相似度：两点重合时是 1，离得越远越接近 0。$\gamma$ 决定多远算远。取 $\gamma=2$，相距 0.6 时是 0.49，相距 2 时只有 0.0003。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">熵（<a href="B06-decision-trees.html">B06</a>）与 KL 散度</div>
+  <p><strong>熵</strong> $H=-\sum_jp_j\log_2p_j$ 衡量一个分布有多难猜，单位是比特。在 $k$ 个选项里等概率地挑一个，熵是 $\log_2k$；只有一个选项时，熵是 0。</p>
+  <p><strong id="gl-5">KL 散度</strong>（Kullback–Leibler divergence）衡量用分布 $Q$ 代替真实分布 $P$ 有多不合适：$\mathrm{KL}(P\|Q)=\sum_jp_j\log\frac{p_j}{q_j}$，这里用自然对数。它不会小于 0，两个分布相同时才等于 0。它<strong>不对称</strong>：设 $P=(0.5,0.5)$，$Q=(0.9,0.1)$，$\mathrm{KL}(P\|Q)=0.511$，反过来 $\mathrm{KL}(Q\|P)=0.368$。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>内在维度</td><td>intrinsic dimension</td><td>真正需要几个数，才能说清一个样本。常常远少于变量个数</td></tr>
+<tr><td>嵌入</td><td>embedding</td><td>降维得到的低维坐标，也指得到坐标的过程</td></tr>
+<tr><td>流形</td><td>manifold</td><td>弯曲的线或面。局部看是平的，整体可以卷起来，例如一张卷着的纸</td></tr>
+<tr><td>测地距离</td><td>geodesic distance</td><td>沿着曲面走的最短路程。蚂蚁只能在纸上爬，不能穿过空气</td></tr>
+<tr><td>重构误差</td><td>reconstruction error</td><td>用压缩后的几个数还原数据，和原来差多少</td></tr>
+<tr><td>低秩近似</td><td>low-rank approximation</td><td>用少数几个方向就能拼出来的矩阵，去代替原矩阵。秩 $\le k$，意思是所有的行只用到 $k$ 个方向</td></tr>
+<tr><td>碎石图</td><td>scree plot</td><td>把特征值从大到小画出来的图</td></tr>
+<tr><td>平行分析</td><td>parallel analysis</td><td>把数据打乱成纯噪声，看噪声能有多大的特征值；只留比它大的成分</td></tr>
+<tr><td>多维标度（MDS）</td><td>multidimensional scaling</td><td>只知道两两之间的距离，反推出一组坐标</td></tr>
+<tr><td>RBF 核</td><td>radial basis function</td><td>径向基函数核，也叫高斯核。用距离算相似度，越近越接近 1</td></tr>
+<tr><td>t-SNE</td><td>t-distributed stochastic neighbor embedding</td><td>t 分布随机邻域嵌入。让每个点在二维图上的邻居，尽量和原空间里的邻居一样</td></tr>
+<tr><td>困惑度</td><td>perplexity</td><td>t-SNE 的参数，大致是每个点看几个邻居。没有固定的最优值，要多试几个</td></tr>
+<tr><td>早期夸大</td><td>early exaggeration</td><td>t-SNE 开头一段时间，把邻居之间的吸引力人为放大，让簇先成形</td></tr>
+<tr><td>UMAP</td><td>uniform manifold approximation and projection</td><td>均匀流形近似与投影。思路和 t-SNE 相近，只处理近邻图，速度更快</td></tr>
+<tr><td>可信度</td><td>trustworthiness</td><td>图上看到的邻居，在原空间里是不是真的邻居。1 表示全是真的</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A16 的 PCA（最大方差推导、判断噪声特征值范围的 Marchenko–Pastur 界）、特征分解与 SVD</li>
+      <li>B05 的核技巧；B08 的聚类；B06 的熵</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>从重构误差的角度理解 PCA，并用平行分析选择维数</li>
+      <li>推导核 PCA 与经典 MDS，说明它们与 PCA 的关系</li>
+      <li>推导 t-SNE 的目标与梯度，理解困惑度的含义</li>
+      <li>识别 t-SNE / UMAP 图中不可信的信息</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：高维数据其实「住在」低维空间里</h2>
+<p>美国国债的收益率曲线有 10 多个期限，从几个月到 30 年。每天就有 10 多个数在变，但这些变化几乎完全由三种形状拼成。第一种是<strong>水平</strong>：所有期限一起升或一起降。第二种是<strong>斜率</strong>：短期和长期往相反方向走。第三种是<strong>曲率</strong>：中间期限凸起来或凹下去。只用前三个主成分，常常就能解释 95% 以上的方差（Litterman &amp; Scheinkman 1991）。</p>
+<p>图像也是这样。一张 $64\times64$ 的人脸图像有 4096 个像素。随便填 4096 个数，得到的几乎总是一片雪花点，不会是人脸。所有人脸只占这个空间里很小的一块。</p>
+<p>这就是降维的出发点：真正需要几个数才能说清一个样本？这个数叫数据的<strong id="gl-1">内在维度</strong>（intrinsic dimension），它常常远小于变量个数。</p>
+<p>用什么方法，要看这块低维区域是什么形状。如果它是一张平面，哪怕是倾斜的，PCA 就能找到。如果它是弯曲的，PCA 就不够用了。经典的例子是<strong>瑞士卷</strong>：把一张纸卷起来，纸本身是二维的，卷却占了三维。PCA 只会从某个方向把卷「拍扁」。不管从哪个方向拍，总有一些在纸上相距很远的点会叠在一起。这时需要非线性方法。</p>
+<p>t-SNE 和 UMAP 的做法是只保留「谁和谁是邻居」。只要邻居还挨在一起，卷就可以被剪开、摊平。代价是：离得远的点之间到底有多远，它们不保证画对。这就是它们会误导人的根源。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 PCA 的三种等价视角</h3>
+<p>A16 找的是方差最大的方向。但做压缩的人关心另一个问题：只留 $k$ 个数，还原出来的数据和原来差多少？这一节说明，两个问题的答案是同一组方向，而且用一次 SVD 就能算出来。</p>
+<p>先说记号。$X\in\R^{n\times p}$ 是数据矩阵，$n$ 行是样本，$p$ 列是变量，每列已经减去均值（中心化）。样本协方差矩阵是</p>
+$$S=X\T X/(n-1)=\sum_j\lambda_j\bm v_j\bm v_j\T$$
+<p>右边是它的特征分解：$\bm v_j$ 是第 $j$ 个主成分方向，$\lambda_j$ 是数据沿这个方向的方差，从大到小排列。先用四个点算一遍，后面的定理就是把它推广到任意维。</p>
+
+<div class="box example">
+  <div class="box-title">四个点的 PCA，从两个数压缩到一个数</div>
+  <p class="step"><b>第 1 步</b>数据是 $(2,1)$、$(1,2)$、$(-1,-2)$、$(-2,-1)$，两列的均值都是 0。两列各自的平方和都是 10，乘积之和是 $2+2+2+2=8$，再除以 $n-1=3$，得 $S=\frac13\begin{pmatrix}10&8\\8&10\end{pmatrix}$。</p>
+  <p class="step"><b>第 2 步</b>找方向。$S$ 乘 $(1,1)$ 得 $(6,6)$，所以 $\lambda_1=6$，$\bm v_1=(1,1)/\sqrt2$。$S$ 乘 $(1,-1)$ 得 $(\frac23,-\frac23)$，所以 $\lambda_2=\frac23$，$\bm v_2=(1,-1)/\sqrt2$。第一主成分解释的方差比例是 $6/(6+\frac23)=90\%$。</p>
+  <p class="step"><b>第 3 步</b>压缩。只留第一主成分，每个点变成一个数 $\bm v_1\T\bm x$：前两个点都是 $3/\sqrt2\approx2.12$，后两个点都是 $-2.12$。</p>
+  <p class="step"><b>第 4 步</b>还原。用这个数乘回 $\bm v_1$，前两个点都变成 $(1.5,1.5)$，后两个点都变成 $(-1.5,-1.5)$。每个点的两个坐标各差 0.5，误差平方和是 $0.5^2+0.5^2=0.5$，四个点共 2。</p>
+  <p class="step"><b>第 5 步</b>对账。被丢掉的特征值乘 $n-1$，是 $\frac23\times3=2$，正好等于误差。原数据的总平方和是 $4\times5=20$，误差占 10%，正好是没有解释到的那 10% 方差。</p>
+</div>
+
+<p>第 5 步不是巧合。下面的定理把它写成一般的形式。定理里 $\hat X_k$ 是还原出来的数据，$U_k$、$D_k$、$V_k$ 是 SVD 里只留前 $k$ 个的部分，所以叫「截断」SVD。</p>
+<div class="box thm" id="fx-1">
+  <div class="box-title">PCA = 最大方差 = 最小重构误差 = 截断 SVD</div>
+  <p style="margin:0">设 $X=UDV\T$ 为奇异值分解，$V_k$ 为 $V$ 的前 $k$ 列。(1) $V_k$ 张成的子空间上投影方差之和最大；(2) 在所有秩 $\le k$ 的矩阵中，$\hat X_k=XV_kV_k\T=U_kD_kV_k\T$ 使 $\|X-\hat X\|_F^2$ 最小（Eckart–Young 定理）；(3) 最小重构误差等于被丢弃的特征值之和乘 $n-1$。</p>
+</div>
+<p>推导的思路是：先用勾股定理把误差写成「总平方和减去投影的平方和」，再把两部分都换成特征值，最后说明主成分得分怎样直接从 SVD 读出来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\|X-XV_kV_k\T\|_F^2 &= \operatorname{tr}\big(X\T X\big)-\operatorname{tr}\big(V_k\T X\T XV_k\big) && V_kV_k\T\text{ 是正交投影：}\|X\|_F^2=\|XP\|_F^2+\|X(I-P)\|_F^2 \\
+&= (n-1)\Big(\sum_{j=1}^p\lambda_j-\sum_{j=1}^k\lambda_j\Big)=(n-1)\sum_{j\gt k}\lambda_j && V_k\T SV_k=\operatorname{diag}(\lambda_1,\dots,\lambda_k) \\
+\text{主成分得分 }Z_k &= XV_k=U_kD_k,\qquad \lambda_j=\frac{d_j^2}{n-1} && \text{实际计算用 SVD，不显式构造 }S
+\end{aligned}
+$$
+</div>
+<p>三行分别说明一下：</p>
+<ul>
+  <li>第一行，$P=V_kV_k\T$ 是投影矩阵。对每个样本，原长度的平方等于投影的平方加上剩余的平方，所有样本加起来就是右栏的式子。投影的平方和是 $\operatorname{tr}(PX\T XP)$。用 $\operatorname{tr}(AB)=\operatorname{tr}(BA)$ 把末尾的 $V_k\T$ 挪到最前面，再用 $V_k\T V_k=I$，就得到 $\operatorname{tr}(V_k\T X\T XV_k)$。</li>
+  <li>第二行，$X\T X=(n-1)S$，而一个对称矩阵的迹等于它的特征值之和，所以第一项是 $(n-1)$ 乘全部特征值之和。第二项只剩前 $k$ 个特征值。</li>
+  <li>第三行，把 $X=UDV\T$ 代进 $XV_k$。$V$ 的各列互相垂直，所以只留下 $U_kD_k$。</li>
+</ul>
+<p>还差一步：为什么换别的方向不会更好？任取 $k$ 个互相垂直的单位方向，第一行同样成立：误差等于总平方和减去投影的平方和。总平方和是固定的，所以<strong>误差最小就是投影方差最大</strong>。</p>
+<p>把这 $k$ 个方向记作 $\bm w_1,\dots,\bm w_k$。代入 $S=\sum_j\lambda_j\bm v_j\bm v_j\T$，沿 $\bm w_l$ 的方差是 $\bm w_l\T S\bm w_l=\sum_j(\bm w_l\T\bm v_j)^2\lambda_j$。$k$ 个方向加起来，就是</p>
+$$\sum_jc_j\lambda_j,\qquad c_j=\sum_{l=1}^k(\bm w_l\T\bm v_j)^2$$
+<p>$c_j$ 是把 $\bm v_j$ 投影到这 $k$ 个方向上之后的长度平方。$\bm v_j$ 的长度是 1，投影不会变长，所以 $c_j$ 在 0 和 1 之间。再看总和。全部 $p$ 个 $\bm v_j$ 互相垂直，正好是一组坐标轴，所以 $\bm w_l$ 沿它们的分量平方和 $\sum_j(\bm w_l\T\bm v_j)^2$ 就是 $\bm w_l$ 的长度平方，也就是 1。一共有 $k$ 个 $\bm w_l$，所以 $c_j$ 的总和是 $k$。</p>
+<p>于是问题变成：总共 $k$ 份，每个特征值最多分 1 份，怎样分才能让和最大？全给最大的 $k$ 个特征值，也就是选 $V_k$。拿上面的四个点试一下：如果改选横轴 $(1,0)$，$c_1=c_2=\frac12$，方差是 $\frac12\times6+\frac12\times\frac23=\frac{10}3$，比沿 $\bm v_1$ 的 6 小。</p>
+<p>至于任意秩 $\le k$ 的矩阵，它的每一行都落在某个 $k$ 维子空间里，而子空间定下来以后，投影就是最近的点，所以不会比上面更好。换一个角度的完整证明见 G07 的 3.1。</p>
+<p>这一串算下来，结论是：方差最大的 $k$ 个方向，也是还原误差最小的 $k$ 个方向。所以「保留 90% 方差」与「重构误差为总平方和的 10%」是同一句话。</p>
+<p>用 PCA 之前要先想清楚<strong>单位</strong>。成交额以元计，收益率以比例计，成交额的方差会大出很多个数量级，第一主成分就几乎只是成交额。单位不同时，应先标准化，也就是每列再除以自己的标准差，等于对相关矩阵做 PCA。如果单位相同，而且数值的大小本身有意义，例如各期限收益率的变化都以基点计，就不必标准化。</p>
+
+<div class="viz" id="viz-img">
+  <p class="viz-title"><span class="viz-no">图 1</span>PCA 作为压缩：用 $k$ 个主成分重构图像</p>
+  <p class="viz-desc">这张图让你看到，留下多少个主成分，图像才能还原得像样。数据是 300 张 $10\times10$ 的模拟图像，把每个像素当作一个变量，所以 $p=100$。每张图是一个圆形的「光斑」加一点噪声。光斑只由三个随机数决定：横坐标、纵坐标、宽度，所以不算噪声的话，内在维度只有 3。左图：横轴是主成分序号，柱子是每个成分解释的方差比例，线是累计值，深色的柱子是被保留的。右图：一张原图，和它用前 $k$ 个主成分还原的样子。</p>
+  <div class="controls" id="ctl-img"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-img-s"></div>
+    <div class="sc-chart" id="ch-img-r"></div>
+  </div>
+  <div id="ro-img"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「主成分个数 $k$」从 1 拖到 30，看右边的重构图像从什么时候开始「像」原图。</li>
+      <li>停在 $k=5$，多点几次「换一张」，看不同位置的光斑还原得怎样。</li>
+      <li>在读数里比较两个数：重构误差占总平方和的比例，和 $1-$ 累计解释方差。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>两个数在每个 $k$ 上都完全相等。这就是定理的第 (3) 条：没解释到的方差，就是还原不出来的部分。</li>
+      <li>内在维度只有 3，PCA 却需要 9 个左右的成分才能解释 90% 的方差。原因是 PCA 只会把几张固定的「底图」按比例相加。光斑从左边移到右边，不是底图变亮或变暗，而是换了一批像素发光。位置对像素的影响是<em>非线性</em>的，要拼很多张底图才能凑出来。真实的手写数字需要 21 个（Python [1]）。这正是需要非线性降维的原因。</li>
+      <li>$k$ 较小时，重构只是一团模糊的影子。平均来说，靠边的光斑误差更大。原因是靠边的位置离「平均图像」更远，要纠正的更多。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-yc">
+  <p class="viz-title"><span class="viz-no">图 2</span>收益率曲线的水平、斜率与曲率</p>
+  <p class="viz-desc">这张图让你检验：数据里真有三个因子时，PCA 能不能把它们找回来。模拟的是 10 个期限的收益率每天变化多少，单位是基点（0.01%）。每天的变化由水平、斜率、曲率三个因子拼成，再加独立噪声；三种形状取自常用的收益率曲线公式 Nelson–Siegel。左图：横轴是期限，纵轴是载荷，也就是每个期限在这个主成分里的权重。实线是 PCA 找到的，虚线是真实的形状，已经调整成互相垂直，才能和主成分比较。右图：每个主成分解释的方差比例，纵轴是对数刻度。读数里的 $|\cos|$ 衡量找到的方向和真实方向有多一致：1 是完全重合，0 是互相垂直。</p>
+  <div class="controls" id="ctl-yc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-yc-l"></div>
+    <div class="sc-chart" id="ch-yc-v"></div>
+  </div>
+  <div id="ro-yc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $n=500$ 天。看左图三条实线，各是什么形状？和虚线重合吗？</li>
+      <li>把「天数 $n$」降到 30，多点几次「🎲 重新采样」，看哪一条实线最不稳定。</li>
+      <li>把天数调回 500，再把「噪声（基点）」拉到 4。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>PC1 几乎是水平线：所有期限同向移动。PC2 从一头单调地走到另一头：短端与长端反向。PC3 中间凸起。三条实线都贴着虚线，说明 PCA 找回了真实的形状。Python [2] 用 1000 天数据，三个 $|\cos|$ 都在 0.99 以上。</li>
+      <li>只有 30 天时，PC1 和 PC2 仍然很准，PC3 却跳来跳去：$|\cos|$ 有时在 0.9 以上，有时不到 0.5，也就是方向偏了 60° 以上。曲率因子的方差本来就小，和噪声的方差差得不多，数据又少，PCA 就分不清哪个是曲率、哪个是噪声。</li>
+      <li>噪声拉到 4 时也是这样：PC1、PC2 还在，PC3 几乎认不出来。所以能不能估准一个主成分，要看它的方差比旁边的特征值高出多少。A16 说过，因子太弱，它的特征值会埋在噪声的范围里。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 保留几个主成分？</h3>
+<p>PCA 会给出 $p$ 个主成分，但没有告诉你留几个。留少了丢信息，留多了把噪声也留下来。常用的办法有五种：</p>
+<ul>
+  <li><strong>累计解释方差</strong>到某个阈值，例如 80% 或 90%。简单，但阈值是人定的，没有依据说 90% 比 85% 好。</li>
+  <li><strong id="gl-2">碎石图</strong>（scree plot）：把特征值从大到小画出来，找突然变平的「肘部」。直观，但不同的人会指不同的地方。</li>
+  <li><strong>Kaiser 准则</strong>：对相关矩阵做 PCA，只留特征值 $\gt1$ 的成分。理由是标准化之后每个变量的方差都是 1，一个成分如果连 1 都不到，还不如一个原始变量。问题在下面说。</li>
+  <li><strong id="gl-6">平行分析</strong>（parallel analysis，Horn 1965）：造一份「纯噪声」数据，看噪声自己能产生多大的特征值，只留比它大的。</li>
+  <li><strong>交叉验证</strong>：如果降维是为了下游预测，例如用主成分做回归（主成分回归），就直接试不同的 $k$，选预测误差最小的（B02）。</li>
+</ul>
+<p><strong>Kaiser 准则错在哪里？</strong>如果所有变量互不相关，真实的相关矩阵是单位阵，特征值全是 1。但样本是有限的，算出来的特征值会散在 1 的两侧，总有一部分大于 1，哪怕数据里什么都没有。它们能散多远，A16 讲过一个界：变量数 $p$ 和样本量 $n$ 都很大时，纯噪声的最大特征值约为</p>
+$$(1+\sqrt{p/n})^2$$
+<p>这叫 Marchenko–Pastur 上界。$p=30$、$n=300$ 时它是 1.73；$n$ 只有 60 时是 2.91，都比 1 高出不少。所以以 1 为门槛，常常选得太多。</p>
+<p>多收集一些样本，能不能解决？要看数据里有没有因子。如果一个因子都没有，样本再多也没用：噪声特征值会离 1 更近，但仍有将近一半在 1 的上方。如果有因子，因子占走了一部分方差，噪声特征值的中心就低于 1。这时样本越多，噪声特征值散得越窄，越过 1 的就越少。</p>
+<p><strong>平行分析怎样造出纯噪声？</strong>把每一列各自独立地打乱顺序。每个变量自己的分布没有变，但同一行里的各个数已经不属于同一个样本，变量之间的相关就被破坏掉了。对打乱后的数据算特征值，重复很多次，第 $j$ 个特征值就有了一批「纯噪声时的数值」，取它们的 95% 分位数当门槛。从第 1 个成分开始往下比，超过门槛就保留，第一次没超过就停。</p>
+
+<div class="viz" id="viz-pa">
+  <p class="viz-title"><span class="viz-no">图 3</span>平行分析 vs Kaiser 准则</p>
+  <p class="viz-desc">这张图让两种准则在已知答案的数据上比一比。数据有 $p=30$ 个变量，由 $r$ 个公共因子加独立噪声生成，所以正确答案就是 $r$。横轴是特征值的序号，只画前 15 个；纵轴是相关矩阵的特征值，对数刻度。蓝线是数据的特征值，实心点是平行分析保留的。橙色虚线是把各列打乱 30 次之后，特征值的 95% 分位数。灰色横线是 Kaiser 的门槛 1。</p>
+  <div class="controls" id="ctl-pa"></div>
+  <div class="sc-chart" id="ch-pa"></div>
+  <div id="ro-pa"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置是「真实因子数 $r$」为 2、「样本量 $n$」为 300。读数里两种准则各选几个？再把 $r$ 调到 0，也就是纯噪声。</li>
+      <li>把 $r$ 调回 2，把 $n$ 降到 60，看橙色虚线怎样移动。</li>
+      <li>把 $n$ 调回 300，把「因子强度」从 0.6 一路降到 0.1，看蓝线的前两个点。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认设置下平行分析正好选 2 个，Kaiser 选了 6 个。$r=0$ 时更明显：没有任何因子，Kaiser 仍选出 14 个左右，将近 30 个的一半，因为噪声特征值本来就散在 1 的两侧。</li>
+      <li>$n$ 越小，噪声特征值散得越开，橙线的左端就越高。平行分析的门槛会自动跟着样本量调整，Kaiser 的不会。</li>
+      <li>因子强度降到 0.1 时，前两个点落到橙线附近，和噪声混在一起，平行分析也找不到它们了。信号弱到这种程度，单看特征值的大小已经分不出来。</li>
+      <li>平行分析也不是总对。把 $r$ 调到 8，它常常只选出 7 个：强因子占走了大部分方差，最弱的那个反而低于打乱后的门槛。</li>
+    </ul></div>
+  </div>
+</div>
+<p>Python [3] 里还有一个容易误解的地方：真实因子数是 2 时 Kaiser 选了 7 个，是 6 时却正好选对。这不说明因子多了 Kaiser 就可靠。相关矩阵的特征值加起来总是 $p=30$，强因子越多，占走的越多，留给噪声的就越少，噪声特征值恰好都被压到了 1 以下。</p>
+
+<h3>3.3 核 PCA 与经典 MDS</h3>
+<p>PCA 只会找直的方向。两圈同心圆，内圈是一类，外圈是另一类，不管投影到哪条直线上，内圈都会落在外圈的中间。能不能先把数据变换到更高维的特征空间，再做 PCA？可以，而且不用真的算出高维坐标。这一节的关键是：<strong>PCA 其实只需要样本两两之间的内积</strong>。</p>
+<p>为什么？$XX\T$ 是一张 $n\times n$ 的表，第 $i$ 行第 $j$ 列是第 $i$、$j$ 两个样本的内积。代入 $X=UDV\T$，得 $XX\T=UD^2U\T$。所以对 $XX\T$ 做特征分解，特征向量是 $\bm u_j$，特征值是 $d_j^2$。3.1 说过，主成分得分是 $U_kD_k$，也就是 $\bm u_j$ 乘 $d_j$。整个过程没有用到 $X$ 本身。</p>
+<p>于是把内积换成核 $k(\bm x_i,\bm x_j)=\langle\phi(\bm x_i),\phi(\bm x_j)\rangle$，就等于在特征空间里做 PCA。下面的推导分四步：先中心化，再做特征分解，然后算训练点的得分，最后算新样本的得分。$K$ 是核矩阵，$K_{ij}=k(\bm x_i,\bm x_j)$；$\bm1$ 是全为 1 的向量；$\phi_i$ 是 $\phi(\bm x_i)$ 的简写，$\bar\phi$ 是它们的平均。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\tilde K &= HKH,\qquad H=I-\tfrac1n\bm1\bm1\T && \text{在特征空间中中心化：}\tilde K_{ij}=\langle\phi_i-\bar\phi,\phi_j-\bar\phi\rangle \\
+\tilde K\bm a_j &= \mu_j\bm a_j,\quad \|\bm a_j\|=1 && n\times n\text{ 特征分解（而不是 }p\times p\text{）} \\
+z_{ij} &= \sqrt{\mu_j}\,a_{ij} && \text{训练点在第 }j\text{ 个核主成分上的得分（对应 }U_kD_k\text{）} \\
+z_j(\bm x) &= \frac1{\sqrt{\mu_j}}\sum_i a_{ij}\,\tilde k(\bm x_i,\bm x) && \text{新样本：用中心化后的核向量投影}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第一行</strong>。PCA 要求数据先减均值，可是我们没有 $\phi_i$，减不了。好在 $H$ 的作用就是减均值：$H$ 乘一个向量，等于每个数减去平均数。左右各乘一次 $H$，得到的正好是减过均值之后的内积。</li>
+  <li><strong>第二行</strong>。$\mu_j$ 对应 PCA 里的 $d_j^2$，$\bm a_j$ 对应 $\bm u_j$。</li>
+  <li><strong>第三行</strong>。得分等于特征向量乘特征值的平方根，和 $U_kD_k$ 是同一回事。</li>
+  <li><strong>第四行</strong>。特征空间里的第 $j$ 个主方向，是各训练点的加权和 $\sum_ia_{ij}(\phi_i-\bar\phi)$。它的长度平方是 $\bm a_j\T\tilde K\bm a_j=\mu_j$，所以要除以 $\sqrt{\mu_j}$ 变成单位长度。新样本和这个方向作内积，就是第四行。$\tilde k(\bm x_i,\bm x)$ 是中心化后的核值，这样算：从 $k(\bm x_i,\bm x)$ 出发，先减去新样本 $\bm x$ 和所有训练点的核值的平均。再减去 $\bm x_i$ 和所有训练点的核值的平均。最后加回整张 $K$ 的平均。</li>
+</ul>
+<p><strong id="gl-7">经典 MDS</strong>（classical multidimensional scaling，经典多维标度，也叫 Torgerson MDS）处理另一种情形：连坐标都没有，只有两两之间的距离。例如只知道几座城市之间的距离，要把地图画出来。它的想法是先把距离换回内积，再照上面的办法做特征分解。</p>
+<p>距离和内积的关系是 $\|\bm x_i-\bm x_j\|^2=\|\bm x_i\|^2+\|\bm x_j\|^2-2\bm x_i\T\bm x_j$。我们只想留下最后一项。前两项一个只跟行 $i$ 有关，一个只跟列 $j$ 有关，所以办法是：每个格子减去所在行的平均，再减去所在列的平均。这样全表的平均被减了两次，要加回一次。做完以后前两项都消掉了，只剩中心化后的内积乘 $-2$。</p>
+<p>这个操作正好就是左右各乘一次 $H$。把两两距离的平方排成一张表，记作 $D^{(2)}$，第 $i$ 行第 $j$ 列是 $\|\bm x_i-\bm x_j\|^2$，令</p>
+$$B=-\tfrac12HD^{(2)}H$$
+<p>这里的 $D$ 指距离，和 SVD 里装奇异值的对角矩阵 $D$ 不是一回事。$D^{(2)}$ 是每个格子各自平方，不是矩阵相乘。如果距离是欧氏的，就有 $B=\tilde X\tilde X\T$，其中 $\tilde X$ 是中心化后的数据。取 $B$ 的前 $k$ 个特征向量，各乘 $\sqrt{\text{特征值}}$，就得到坐标。</p>
+<p>用两个相距 2 的点试一下。$D^{(2)}=\begin{pmatrix}0&4\\4&0\end{pmatrix}$，每行、每列和全表的平均都是 2。对角线上的格子变成 $0-2-2+2=-2$，另外两格变成 $4-2-2+2=2$。再乘 $-\frac12$，得 $B=\begin{pmatrix}1&-1\\-1&1\end{pmatrix}$。它的非零特征值是 2，特征向量是 $(1,-1)/\sqrt2$，乘上 $\sqrt2$ 得坐标 $1$ 和 $-1$，相距正好是 2。</p>
+<p>用欧氏距离时，经典 MDS 与 PCA 的得分完全相同，最多差一个正负号（Python [5]：差 $2\times10^{-13}$，是舍入误差）。它的价值在于可以用别的距离，例如股票之间的相关距离 $\sqrt{2(1-\rho)}$：相关系数是 1 时距离为 0，相关越低越远。</p>
+<p><strong>Isomap</strong> 再往前走一步。它先把每个点和最近的几个邻居连起来，成为一张近邻图，再用图上的最短路径当距离。最短路径只能沿着数据走，近似于沿曲面走的<strong>测地距离</strong>。对这个距离做 MDS，就能把瑞士卷那样的流形展开。前提是近邻图没有连错，也就是没有把卷的相邻两层直接连起来。</p>
+
+<div class="viz" id="viz-kp">
+  <p class="viz-title"><span class="viz-no">图 4</span>核 PCA：RBF 核把同心圆「拉开」</p>
+  <p class="viz-desc">这张图让你看到，换一个核，套在一起的两圈怎样被分开。左图是原始数据，$n=160$ 个点；颜色是真实类别，只用来看，核 PCA 并不知道。右图是同一批点投影到所选的两个核主成分上，KPC1 指第 1 个核主成分，依此类推。核用 $k(\bm x,\bm x')=\exp(-\gamma\|\bm x-\bm x'\|^2)$。读数里的「分类准确率」是这样算的：只看一个成分，选一个最好的分界点切一刀，能分对多少。</p>
+  <div class="controls" id="ctl-kp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-kp-x"></div>
+    <div class="sc-chart" id="ch-kp-z"></div>
+  </div>
+  <div id="ro-kp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认是「同心圆」，「内圆半径」0.3，$\gamma=2$。先点「线性 PCA」，再点「KPC1 vs KPC2」。哪个成分把两圈分开？</li>
+      <li>把「内圆半径」改为 0.45，点「KPC1 vs KPC3」，再看读数里各成分的准确率。</li>
+      <li>把内圆半径调回 0.3，点「KPC1 vs KPC2」，把「$\gamma$（对数）」拖到最左（0.05），再拖到接近最右（50 左右）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>线性 PCA 只是把坐标转了个角度，两圈依然套在一起。核 PCA 的 KPC1 把两圈分到左右两边，读数里它的准确率是 100%。原因是：内圈的点彼此都很近，相似度普遍高，在特征空间里聚成一团；外圈的点只和旁边的点相似。</li>
+      <li>内圆半径 0.45 时，分开两圈的变成了 KPC3，准确率约 98%，KPC1 只有 58%。核 PCA 按特征空间里的方差从大到小排成分。两圈靠近以后，内圈和外圈的差别变小，区分内外的那个方向方差也变小，就排到了第 3。排在前两位的是绕圈的角度，形状像 $\cos\theta,\sin\theta$（Python [4] 也是这样）。核 PCA 是无监督的，它不知道类别，也就不保证排在前面的成分对分类有用。</li>
+      <li>$\gamma=0.05$ 时，任意两点的核值都在 0.8 到 1 之间，近似有 $e^{-\gamma d^2}\approx1-\gamma d^2$，也就是只剩距离 $d$ 的平方在起作用。只看距离平方，就和经典 MDS 一样，等价于 PCA。所以 KPC1 和 KPC2 与普通 PCA 几乎一样，两圈又套在了一起。$\gamma=50$ 时，每个点只和紧挨着它的点相似。内圈的点密，彼此相似的多，排在前面的成分就全用来描述内圈，把内圈的大多数点拉成几条向外伸的细臂。外圈的点稀，在这些成分上的得分都接近 0，全挤在原点附近。原来两个圆圈的形状已经看不出来了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 t-SNE</h3>
+<p>PCA 和 MDS 想保留所有的距离。压到二维时做不到，结果往往是远处的点照顾到了，近处的点却混在一起。如果目的只是画图、看分组，换一个目标更合适：不管距离画得准不准，只要求原来的邻居在图上还是邻居。</p>
+<p>t-SNE（t-distributed stochastic neighbor embedding，van der Maaten &amp; Hinton 2008）就是这样做的。它给每一对点算一个「互为邻居的概率」，高维里算一套 $P$，二维图上算一套 $Q$，然后移动图上的点，让 $Q$ 尽量接近 $P$。</p>
+<p>下面五行依次是：高维里谁是谁的邻居；把它变成对称的；二维里谁是谁的邻居；两套概率差多少；每个点该往哪边移。$\bm x_i$ 是原数据，$\bm y_i$ 是图上的坐标。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p_{j\mid i} &= \frac{\exp(-\|\bm x_i-\bm x_j\|^2/2\sigma_i^2)}{\sum_{k\ne i}\exp(-\|\bm x_i-\bm x_k\|^2/2\sigma_i^2)} && \sigma_i\text{ 逐点选择，使困惑度 }2^{H(P_i)}=\text{Perp} \\
+p_{ij} &= \frac{p_{j\mid i}+p_{i\mid j}}{2n} && \text{对称化，}\textstyle\sum_{i\ne j}p_{ij}=1 \\
+q_{ij} &= \frac{(1+\|\bm y_i-\bm y_j\|^2)^{-1}}{\sum_{k\ne l}(1+\|\bm y_k-\bm y_l\|^2)^{-1}} && \text{低维中用自由度 1 的 }t\text{ 分布（柯西）核} \\
+C &= \mathrm{KL}(P\|Q)=\sum_{i\ne j}p_{ij}\log\frac{p_{ij}}{q_{ij}} && \text{对 }\bm y\text{ 做梯度下降} \\
+\frac{\partial C}{\partial\bm y_i} &= 4\sum_j(p_{ij}-q_{ij})\,(\bm y_i-\bm y_j)\,(1+\|\bm y_i-\bm y_j\|^2)^{-1} && p\gt q\text{：吸引；}p\lt q\text{：排斥（习题 2）}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第一行</strong>。站在点 $i$ 上，随机挑一个邻居，越近的点越容易被挑中，$p_{j\mid i}$ 就是挑中 $j$ 的概率。分母让所有概率加起来等于 1。$\sigma_i$ 决定看多远：越大，远处的点也越有机会。</li>
+  <li><strong>第二行</strong>。$i$ 眼里的 $j$ 和 $j$ 眼里的 $i$ 可能不一样，所以取平均。除以 $2n$ 是因为每个点的概率加起来是 1，$n$ 个点、两个方向一共是 $2n$。</li>
+  <li><strong>第三行</strong>。二维图上也算同样的概率，只是换了一条随距离下降更慢的曲线，原因后面讲。这里没有 $\sigma$，所有点共用一把尺子。</li>
+  <li><strong>第四行</strong>。用 KL 散度衡量两套概率差多少，这就是要最小化的目标。</li>
+  <li><strong>第五行</strong>。把每一对点想成连着一根弹簧，式子里的三个因子各管一件事。$\bm y_i-\bm y_j$ 管方向，它从 $\bm y_j$ 指向 $\bm y_i$。$p_{ij}-q_{ij}$ 管是拉还是推：如果 $p_{ij}\gt q_{ij}$，说明它们原本比图上更亲近，梯度指向远离 $\bm y_j$ 的一边，而梯度下降往反方向走，所以 $\bm y_i$ 被拉向 $\bm y_j$；如果 $p_{ij}\lt q_{ij}$，就被推开。最后的 $(1+\|\bm y_i-\bm y_j\|^2)^{-1}$ 让图上已经离得很远的点作用变弱。前面的 4 是求导时出来的常数，见习题 2。</li>
+</ul>
+
+<p>$\sigma_i$ 不用自己定，只要给出<strong id="gl-3">困惑度</strong>（perplexity）。它的定义是 $\text{Perp}=2^{H(P_i)}$。$P_i$ 是点 $i$ 挑邻居的那一组概率 $p_{j\mid i}$，$H(P_i)$ 是这组概率的熵，单位是比特；这里的 $H$ 不是 3.3 的中心化矩阵。困惑度可以理解为「有效邻居数」：概率均匀分布在 $k$ 个邻居上时，熵是 $\log_2k$，困惑度恰为 $k$（习题 5）。$\sigma_i$ 越大，概率分得越散，困惑度就越高，所以程序对每个点用二分法，就能找到刚好达到要求的 $\sigma_i$。</p>
+
+<div class="box example">
+  <div class="box-title">三个邻居的概率和困惑度，手算一遍</div>
+  <p class="step"><b>第 1 步</b>点 $i$ 有三个邻居，距离是 1、2、3。先取 $\sigma_i=1$。三个分子是 $e^{-1/2}=0.607$、$e^{-4/2}=0.135$、$e^{-9/2}=0.011$，加起来是 0.753。</p>
+  <p class="step"><b>第 2 步</b>各除以 0.753，得概率 0.81、0.18、0.01。几乎只看最近的那个。</p>
+  <p class="step"><b>第 3 步</b>熵是 0.786 比特，困惑度是 $2^{0.786}=1.72$：名义上有三个邻居，实际上不到两个。</p>
+  <p class="step"><b>第 4 步</b>把 $\sigma_i$ 加大到 2，概率变成 0.49、0.33、0.18，困惑度升到 2.79。如果要求困惑度是 2，二分法会在两者之间找到 $\sigma_i\approx1.16$。</p>
+  <p class="step"><b>第 5 步</b>另一个点 $j$ 住在稀疏的地方，三个邻居的距离是 10、20、30。同样的困惑度下，它的 $\sigma_j$ 也正好是 10 倍，算出来的三个概率和点 $i$ <strong>完全一样</strong>。</p>
+</div>
+
+<p>第 5 步很重要。稠密的地方用小的 $\sigma$，稀疏的地方用大的 $\sigma$，结果在 $P$ 里已经看不出谁密谁疏。<strong>原空间中的密度差异，在这一步就被抹平了。</strong>3.5 节的第一个陷阱就是从这里来的。</p>
+<p>另外几个设计的原因：</p>
+<ul>
+  <li><strong>低维里为什么用重尾的 $t$ 分布？</strong>二维空间太挤，放不下高维里的邻居关系。例如平面上最多有 3 个点能两两等距，10 维空间里可以有 11 个。高维中有很多点处在「不远不近」的位置，到了二维只能互相挤在一起，这叫拥挤问题（crowding problem）。解决的办法是让这些点在图上离得更远一些。同样是 0.01 的相似度，高斯曲线 $e^{-d^2}$ 对应的距离是 2.1，$t$ 分布的 $1/(1+d^2)$ 对应的是 9.9。0.5 的相似度则分别是 0.83 和 1，几乎没变。所以近的还近，不远不近的被推开，簇与簇之间就出现清楚的空隙。</li>
+  <li><strong>为什么重视局部、不在乎全局？</strong>因为 KL 散度不对称。近邻被拉远，例如 $p=0.1$ 而 $q=0.01$，目标里这一项是 $0.1\ln10=0.23$，罚得很重。远处的点被放近，例如 $p=0.01$ 而 $q=0.1$，这一项是 $-0.02$，自己不但不罚，还略微减小。它的代价是间接的：所有 $q$ 加起来必须是 1，这一对占多了，别的对就少了。</li>
+  <li><strong>优化技巧</strong>。前 250 步把 $P$ 乘 12，叫早期夸大（early exaggeration）。吸引力变大，簇先紧缩成团，再慢慢展开。更新时还用了动量，也就是每一步带上之前几步的惯性（B11），并让每个坐标的步长自动调整。大样本时用 Barnes–Hut 近似：把远处的一群点当成一个点来算排斥力，复杂度从 $O(n^2)$ 降到 $O(n\log n)$。</li>
+</ul>
+
+<div class="viz" id="viz-ts">
+  <p class="viz-title"><span class="viz-no">图 5</span>t-SNE 的优化过程</p>
+  <p class="viz-desc">这张图让你看着 t-SNE 一步一步把点摆好。数据是 20 维空间中的 6 个高斯簇，每簇 40 个点，簇中心随机。颜色是真实的簇，t-SNE 并不知道。左图：图上的坐标随迭代怎样变化。右图：横轴是迭代步数，纵轴是 KL 散度，越低说明两套邻居概率越接近。灰色区域是早期夸大阶段。</p>
+  <div class="controls" id="ctl-ts"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ts-y" style="height:420px"></div>
+    <div class="sc-chart" id="ch-ts-k" style="height:420px"></div>
+  </div>
+  <div id="ro-ts"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「▶ 播放」，比较前 250 步（早期夸大）和之后有什么不同。</li>
+      <li>取消勾选「早期夸大（×12，前 250 步）」，再播放一次。</li>
+      <li>重新勾选，把「困惑度」设为 2，播放；再设为 80，播放。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>早期夸大阶段，各簇迅速收缩成紧密的小团并彼此分开。过了 250 步，簇内部稍微展开，簇与簇之间拉得更远。右图的 KL 是按没有放大的 $P$ 算的，而这时优化的是放大后的目标，所以 KL 停在较高的位置。250 步时夸大取消，动量同时从 0.5 改为 0.8，曲线冒出一个小尖峰，随后很快降到更低的水平。</li>
+      <li>不用早期夸大，最后的图和 KL 几乎一样。原因是这份数据只有 6 个簇，又分得很开，怎么走都能走到。簇多而且彼此靠近时，早期夸大的作用才明显：它先让每个簇整体找到位置，防止一个簇被拆成几块，卡在一个不好的局部最优里。</li>
+      <li>困惑度 2：每个点只看一两个邻居，每个簇碎成许多小团。困惑度 80：同簇的邻居只有 39 个，不够 80，每个点只好把别的簇也算作邻居。所以和簇的大小相比，簇之间的空隙变窄了。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 t-SNE 图会如何误导人</h3>
+<p>t-SNE 图很好看，也很容易看错。Wattenberg, Viégas &amp; Johnson（2016）的文章《How to Use t-SNE Effectively》总结了几条经验。下面前三条，本章都用模拟复现了：图 6 三条都有，Python [7] 有前两条。第 4 条是看图时的做法，文章也建议多试几个困惑度、多看几张图。</p>
+<ol>
+  <li><strong>簇的大小没有意义。</strong>3.4 的算例说过，$\sigma_i$ 随局部密度调整，密度差异在 $P$ 里就被抹平了。所以紧的簇和散的簇在图上差不多大。Python [7] 里，一个簇的散布是另一个的 10.2 倍，t-SNE 图上是 1.00 倍。</li>
+  <li><strong>簇之间的距离不一定有意义。</strong>Python [7] 造了三个簇，每簇 100 个点，A、B 两簇相距 10，A、C 相距 60。困惑度 30 时，t-SNE 画出的两个距离几乎相等（1 : 0.98）。原因是：只要不是邻居，$p_{ij}$ 都约等于 0，相距 10 和相距 60 没有区别。困惑度增大到 100，超过了同簇的 99 个邻居，每个点被迫去看别的簇，远近才恢复了一部分（1 : 2.95），但仍不是真实的 1 : 6.1。</li>
+  <li><strong>随机噪声也会出现「簇」。</strong>困惑度很小时，纯高斯噪声会被画成许多小团。</li>
+  <li><strong>一次运行不够。</strong>结果依赖随机种子和困惑度。应该换几个困惑度、几个种子各画一张，只相信在所有图中都稳定的结构。</li>
+</ol>
+
+<div class="viz" id="viz-trap">
+  <p class="viz-title"><span class="viz-no">图 6</span>t-SNE 的三个陷阱</p>
+  <p class="viz-desc">这张图把同一份数据画两遍，让你看到 t-SNE 改掉了什么。左图是原始数据（10 维）的前两个主成分，大小和距离基本是真实的。右图是 t-SNE 跑 600 步的结果。「大小」有两个簇，每簇 100 个点，标准差是 1 和 10。「距离」有三个簇，每簇 80 个点，A 到 B 相距 10，A 到 C 相距 60。「纯噪声」是 240 个没有任何分组的点。改变数据或困惑度后，图会自动重新计算。</p>
+  <div class="controls" id="ctl-trap"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-trap-p"></div>
+    <div class="sc-chart" id="ch-trap-t"></div>
+  </div>
+  <div id="ro-trap"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「大小（σ = 1 vs 10）」，比较左右两图里两个簇的大小，再看读数里的「散布之比」。</li>
+      <li>选「距离（10 vs 60）」，把「困惑度」从 5 拖到 100，看读数里的距离比在哪里突然变化。</li>
+      <li>选「纯噪声」，把困惑度设为 3，再设为 50。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>大小：左图里 B 的散布约是 A 的 10 倍，右图里两簇差不多大。每个点都用自己的 $\sigma_i$ 当尺子，密的地方尺子短，散的地方尺子长，量出来就一样了。</li>
+      <li>距离：真实的比例是 1 : 6，困惑度不太大时，图上接近 1 : 1。默认数据下，困惑度 70 时还接近 1 : 1，到 80 拉开到约 1 : 2.7，到 100 约 1 : 3，仍然只有真实比例的一半。这里每簇只有 80 个点，困惑度接近这个数，每个点才不得不把别的簇算作邻居。</li>
+      <li>纯噪声：困惑度 3 时，点聚成许多两三个点的小团，中间留出空洞，看起来像有细碎的结构。困惑度 50 时是一个大致均匀的圆盘。只有后者如实反映了「没有结构」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 UMAP</h3>
+<p>精确的 t-SNE 要处理每一对点，数据一多就很慢。它的目标也很少直接惩罚「远处的点被放近」。UMAP（uniform manifold approximation and projection，McInnes, Healy &amp; Melville 2018）沿用同样的思路，也是高维算一套、二维算一套、再让两套接近，但改了这两点。</p>
+<p>下面四行依次是：点 $i$ 对邻居 $j$ 的权重；合并两个方向的权重；二维图上的相似度；目标函数。$d_{ij}$ 是原空间的距离，$\mathrm{kNN}(i)$ 是离 $i$ 最近的 $k$ 个点，$k$ 就是参数 <code>n_neighbors</code>。</p>
+<div class="derive">
+$$
+\begin{aligned}
+w_{j\mid i} &= \exp\!\Big(-\frac{\max(0,d_{ij}-\rho_i)}{\sigma_i}\Big),\ j\in\mathrm{kNN}(i) && \rho_i=\text{到最近邻的距离；}\textstyle\sum_jw_{j\mid i}=\log_2k\text{ 定 }\sigma_i \\
+w_{ij} &= w_{j\mid i}+w_{i\mid j}-w_{j\mid i}w_{i\mid j} && \text{模糊集合的并（概率的「或」）} \\
+v_{ij} &= \big(1+a\|\bm y_i-\bm y_j\|^{2b}\big)^{-1} && a,b\text{ 由 min\_dist 拟合；}\text{min\_dist}=0.1\Rightarrow a\approx1.58,\,b\approx0.90 \\
+C &= \sum_{i,j}\Big[w_{ij}\log\frac{w_{ij}}{v_{ij}}+(1-w_{ij})\log\frac{1-w_{ij}}{1-v_{ij}}\Big] && \text{二元交叉熵：远处的点被放近也要受罚}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第一行</strong>。最近的邻居权重总是 1，更远的按指数衰减，不在 $k$ 近邻里的是 0。例如 $k=3$，三个邻居的距离是 1、2、3，那么 $\rho_i=1$。$\sigma_i$ 怎么定？UMAP 规定这 $k$ 个权重加起来必须等于 $\log_2k$。这是作者选定的规则，作用和 t-SNE 的困惑度一样：让每个点分到的「邻居总量」相同。这里 $\log_23\approx1.585$，解得 $\sigma_i\approx1.13$，三个权重是 1、0.41、0.17。既然每个点的 $\sigma_i$ 各定各的，密度差异同样会被抹平。</li>
+  <li><strong>第二行</strong>。把权重看成「有一条边」的概率，只要有一个方向认为有边，就算有边。例如两个方向是 0.4 和 0.5，合起来是 $0.4+0.5-0.2=0.7$。</li>
+  <li><strong>第三行</strong>。和 t-SNE 一样是慢慢下降的曲线，$a=b=1$ 时就是 t-SNE 用的那条。参数 <code>min_dist</code> 规定图上相邻的点最近可以挨多近，$a$ 和 $b$ 由它决定。</li>
+  <li><strong>第四行</strong>。每一对点当作一道「有边还是没边」的题。前一项管该近的：$w$ 大而 $v$ 小就罚。后一项管该远的：$w=0$ 却画得很近，例如 $v=0.9$，罚 $\ln\frac1{1-0.9}=2.3$。同样的情形，t-SNE 里 $p\approx0$，这一项几乎是 0。</li>
+</ul>
+<p>与 t-SNE 的主要差别有三个：</p>
+<ul>
+  <li><strong>不做归一化。</strong>t-SNE 的 $q_{ij}$ 要除以所有点对的总和。随便动一个点，分母就变，所以每一步都要顾及全部点对。UMAP 的 $v_{ij}$ 只看这两个点自己的距离，所以每条边可以单独更新。</li>
+  <li><strong>更快。</strong>靠的就是上面这一点。优化用随机梯度下降加负采样：每次抽一条边，把两端拉近，再随机抽几个点推开，不必计算所有点对。而且只用 $k$ 近邻图，绝大部分点对的权重是 0，不用存。</li>
+  <li><strong>全局结构通常比 t-SNE 保留得好一些。</strong>主要原因是起点更好：t-SNE 的经典做法从随机位置出发，UMAP 用<strong>谱嵌入</strong>初始化，也就是先用近邻图的特征向量摆一个大致正确的布局。Kobak &amp; Linderman（2021）发现，两种方法用同样的初始化时，全局结构保留得差不多。所以用 t-SNE 时，也应该从 PCA 的结果出发，而不是从随机位置出发。上面说的排斥项 $(1-w)\log\frac1{1-v}$ 对「远点被放近」也有惩罚，但不能指望光靠它保住全局结构。</li>
+</ul>
+<p>但 UMAP 同样会抹平密度、扭曲簇间距离，3.5 的提醒对它也适用。Chari &amp; Pachter（2023）对单细胞数据中的这些扭曲有系统的批评。</p>
+<p>本章的 Python 与网页实现都是简化版：$a,b$ 固定，按权重抽边，每次负采样 5 个。环境里没有安装 <code>umap-learn</code>，说明见 QUESTIONS.md。</p>
+
+<div class="viz" id="viz-cmp">
+  <p class="viz-title"><span class="viz-no">图 7</span>四种方法在同一数据上的比较</p>
+  <p class="viz-desc">这张图把同一份数据交给四种方法，看各自保住了什么。上方的三维图是降维<strong>之前</strong>的数据，可以拖动旋转、滚轮缩放。瑞士卷就是原始的三个坐标，颜色是点在卷上的位置，从里到外逐渐变化。三簇原本是 10 维，这里画的是它的前 3 个主成分，颜色是簇标签。下方四个面板是降维的结果，标题里有两个指标。<strong id="gl-8">可信度</strong>（trustworthiness）管局部：图上每个点最近的 10 个邻居，在原空间里是不是真的邻居，1 为完美。<strong>测地相关</strong>管全局：图上的距离，和沿流形走的测地距离，排出来的远近次序有多一致，用 Spearman 秩相关计算。测地距离用 10 近邻图上的最短路径近似。</p>
+  <div class="controls" id="ctl-cmp"></div>
+  <div class="sc-chart" id="ch-cmp-3d" style="height:400px"></div>
+  <div class="sc-chart" id="ch-cmp" style="height:330px"></div>
+  <div id="ro-cmp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>旋转上方的三维瑞士卷。顺着「y（高度）」轴看过去，它是一条螺线；从侧面看，各层叠在一起。再看下方 PCA 的面板，它更接近哪一种？</li>
+      <li>瑞士卷：哪种方法让颜色连续变化？哪种把卷撕开了？多点几次「🎲 重新采样」。</li>
+      <li>点「三簇（10 维，距离 10 与 60）」：哪些方法保留了「两近一远」？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>瑞士卷的局部：默认数据下，PCA 差不多是顺着高度轴看过去的螺线，高度方向几乎丢光，高度相差很远的点被压到一起，所以可信度较低。核 PCA 把不同的层混在一起，颜色混杂。t-SNE 和 UMAP 的可信度都接近 1，但常把卷撕成几段。</li>
+      <li>瑞士卷的全局：读数里 PCA 的测地相关常常最高，但这不说明它展开了卷。这里只有 350 个点，近邻图会把相邻两层直接连起来，最短路径就抄了近路，算出来的「测地距离」并不准。Python [8] 用 600 个点，抄近路的情况少得多，PCA 只有 0.52，t-SNE 是 0.73，UMAP 最高，0.85。那里的 UMAP 用谱嵌入初始化，本页的用 PCA 初始化，结果也会不同。全局指标随样本量、种子和实现变化很大，不要凭一次结果给方法排名。</li>
+      <li>三簇：PCA 正确地显示「两近一远」。这里的 t-SNE 从随机位置出发，三个簇画得差不多等距，远近完全看不出来。简化 UMAP 从 PCA 的布局出发，所以次序还在：B 在中间，A 和 C 在两头。但比例不对：图上 A–C 只有 A–B 的 2 倍左右，真实的是 6 倍。这份数据的近邻图不连通，测地相关只能在簇内的点对上计算，参考意义有限。</li>
+      <li>在这两份数据上，没有一种方法能同时把局部与全局都保留得最好。选方法之前，要先想清楚更在乎哪一样。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b09">
+  <summary>验证：Eckart–Young 重构误差、特征向量正交、线性核 PCA = PCA、经典 MDS = PCA、困惑度校准、t-SNE 梯度（有限差分）、UMAP 的 σ 校准、可信度、习题数值</summary>
+  <p class="verify-intro muted">页面内手写的 PCA（Jacobi 特征分解）、核 PCA、MDS、t-SNE、UMAP 与解析公式及数值差分对照（固定种子）；Python 参考值来自 <code>code/B09_dimred.py</code>（与 scikit-learn 逐项对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-2">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>PCA 结果确定，新样本可以直接投影。</strong>它是线性映射，还能近似地还原回去。但主成分的符号是任意的：$\bm v$ 与 $-\bm v$ 是同一个方向，软件给哪一个都对。比较不同时期的载荷时，要先对齐符号。</li>
+    <li><strong>PCA 对离群点敏感。</strong>它看的是方差，一个极端值平方之后影响很大，能把主成分方向拉过去。可以先缩尾（winsorize），也就是把超过某个分位数的值压到那个分位数。也可以用稳健 PCA：把数据拆成「有规律的部分」和「少数异常的格子」两份，只对前一份找主成分方向。G07 的 3.6 会讲，那里叫鲁棒 PCA。</li>
+    <li><strong>核 PCA 不适合大数据。</strong>它要存 $n\times n$ 的核矩阵，完整的特征分解是 $O(n^3)$，样本翻倍，时间约变成 8 倍。结果还依赖核与带宽，怎么选常常要看下游任务的效果。</li>
+    <li><strong>t-SNE / UMAP 是可视化工具。</strong>嵌入坐标没有单位，坐标轴没有含义，簇大小与簇间距离不可比较。不能在嵌入坐标上直接做统计推断，例如对两个簇的坐标做 t 检验。</li>
+    <li><strong>新样本是个麻烦。</strong>t-SNE 没有给出从 $\bm x$ 到 $\bm y$ 的公式，加入新样本需要重跑，原来的点也会换位置。UMAP 有近似的 <code>transform</code>，但同样不稳定。</li>
+  </ul>
+</div>
+<p>最后回答一个问题：想把所有距离都保住，到底需要多少维？下面的引理给出一个够用的数。它的办法出人意料地简单：不看数据，随机选方向投影就行。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">Johnson–Lindenstrauss 引理</div>
+  <p style="margin:0">对任意 $n$ 个点和 $0\lt\varepsilon\lt1$，只要 $k\ge C\varepsilon^{-2}\log n$（$C$ 是一个常数），一个随机高斯投影 $\R^p\to\R^k$ 以高概率使所有两两距离的相对误差都在 $\varepsilon$ 以内，与 $p$ 无关。</p>
+</div>
+<p>也就是说，够用的维数只看样本数 $n$ 和允许的误差 $\varepsilon$，不看原来有多少个变量。$n$ 的影响很小，因为取了对数；$\varepsilon$ 的影响很大，允许的误差减半，维数要变成 4 倍。</p>
+<p>但这个数并不小。$n=1000$、$\varepsilon=0.1$ 时，$k$ 要好几千；用 scikit-learn 采用的常数算，约 5900。引理只说这么多维够用，没有说少了一定不行：数据如果本来就躺在一张平面上，二维就够了。不过对一般的高维数据，不能指望二维图保住所有距离，看图时要默认有一部分距离是错的。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>先问目的是什么。结果要交给模型继续算，或者要解释，用 PCA。只是想看一眼数据，才轮到 t-SNE 和 UMAP。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>目的</th><th>推荐</th><th>避免</th></tr></thead>
+<tbody>
+<tr><td>压缩 / 去噪，下游接回归或分类</td><td>PCA（$k$ 用交叉验证或平行分析选）</td><td>把 t-SNE / UMAP 坐标当特征</td></tr>
+<tr><td>提取可解释的因子（收益率曲线、行业因子）</td><td>PCA、因子分析（A16）</td><td>非线性方法：坐标说不清由哪些变量组成</td></tr>
+<tr><td>看高维数据里有没有分组、离群点</td><td>先用 PCA 看前几维；再用 t-SNE / UMAP，试多个困惑度（或 <code>n_neighbors</code>）和种子</td><td>只看一张 t-SNE 图下结论</td></tr>
+<tr><td>只有距离或相似度矩阵</td><td>经典 MDS、Isomap</td><td>需要原始特征的方法</td></tr>
+<tr><td>大规模数据（$n\gt10^5$）可视化</td><td>UMAP、用 Barnes–Hut 或快速傅里叶变换（FFT）加速的 t-SNE</td><td>精确 t-SNE、核 PCA：都要处理每一对点</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>往前看。</strong>PCA 的推导与随机矩阵结论来自 A16，核 PCA 用的是 B05 的核技巧。t-SNE 的 KL 散度与 UMAP 的交叉熵，都是从 B06 讲的熵发展出来的，用来比较两个分布。</li>
+  <li><strong>B03 的岭回归。</strong>主成分回归是先做 PCA，再用前几个主成分当自变量。数据在有些方向上散不开，方差很小，叫「窄方向」，这些方向上的系数最难估准。主成分回归和岭回归都在压低窄方向的作用。岭回归把第 $j$ 个主成分方向上的拟合乘以 $d_j^2/(d_j^2+\lambda)$。$d_j$ 是第 $j$ 个奇异值，方向越窄它越小；这里的 $\lambda$ 是惩罚强度，不是特征值。所以方向越窄，这个比值越接近 0，打的折越狠。主成分回归只有两档：留下的乘 1，丢掉的乘 0。偏最小二乘（partial least squares，PLS）也是先造几个新变量再回归，但挑方向时会看它和 $y$ 的关系，PCA 不看。</li>
+  <li><strong>B08 的聚类。</strong>先降维再聚类是常见流程。但在 t-SNE 坐标上用 DBSCAN（按点的疏密来分簇），得到的「簇」可能是画图造成的，需要回到原空间验证。</li>
+  <li><strong>B12 与 B16 的神经网络。</strong>自编码器是一个先压缩、再还原的网络，可以看成非线性的 PCA。如果网络是线性的、用平方损失，它学到的恰好是主成分子空间。B16 的变分自编码器（variational autoencoder，VAE）在此之上加了概率模型。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B09 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B03」与「B12」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B03：岭回归是对主成分方向的连续收缩，方向越窄，收缩得越多。B12：线性自编码器学到的子空间就是 PCA 的主子空间。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本把本章的方法都手写了一遍，能对照的就和 scikit-learn 对照。内容依次是：用 SVD 写 PCA 并验证 Eckart–Young；收益率曲线的因子恢复；平行分析；核 PCA；经典 MDS；t-SNE，包括找 $\sigma_i$ 的二分搜索；t-SNE 的误导；简化的 UMAP，以及各方法在瑞士卷上的局部与全局指标。完整脚本见 <a href="code/B09_dimred.py"><code>code/B09_dimred.py</code></a>（运行约 40 秒）。</p>
+<pre><code class="language-python" id="code-b09">"""B09 降维 —— PCA（SVD 手写 vs scikit-learn，重构误差 = 被丢弃的特征值之和）、收益率曲线的水平/斜率/曲率、
+平行分析选维数、核 PCA（手写 vs scikit-learn）、经典 MDS = PCA、t-SNE（手写 vs scikit-learn）、t-SNE 的误导、
+简化版 UMAP（手写；环境中未安装 umap-learn）与各方法的局部 / 全局结构保持度。
+运行：python B09_dimred.py   （Python 3.13+，numpy、scipy、scikit-learn）
+数据：scikit-learn 自带的手写数字（load_digits，1797 张 8×8 图像）与模拟数据。
+"""
+import numpy as np
+from scipy.optimize import curve_fit
+from scipy.sparse.csgraph import shortest_path
+from scipy.spatial.distance import pdist, squareform
+from scipy.stats import spearmanr
+from sklearn.datasets import load_digits, make_circles, make_swiss_roll
+from sklearn.decomposition import PCA, KernelPCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.manifold import TSNE, trustworthiness
+from sklearn.manifold._t_sne import _joint_probabilities
+
+rng = np.random.default_rng(109)
+
+# ---------- 1. PCA = 中心化数据的 SVD ----------
+X, digit = load_digits(return_X_y=True)
+Xc = X - X.mean(0)
+U, d, Vt = np.linalg.svd(Xc, full_matrices=False)
+lam = d ** 2 / (len(X) - 1)
+sk = PCA().fit(X)
+k = 10
+Xk = (U[:, :k] * d[:k]) @ Vt[:k]
+print(f"[1] 手写数字 1797×64：特征值与 sklearn 最大差 {np.abs(lam - sk.explained_variance_).max():.1e}   "
+      f"前 2/10/20 个主成分解释方差 {lam[:2].sum() / lam.sum():.3f} / {lam[:10].sum() / lam.sum():.3f} / {lam[:20].sum() / lam.sum():.3f}")
+print(f"    k=10 重构误差平方和 {((Xc - Xk) ** 2).sum():.1f} = (n-1)×被丢弃特征值之和 {(len(X) - 1) * lam[k:].sum():.1f}   "
+      f"解释 90% 方差需要 {np.searchsorted(np.cumsum(lam) / lam.sum(), 0.9) + 1} 个主成分")
+
+# ---------- 2. 收益率曲线：水平、斜率、曲率 ----------
+mat = np.array([0.25, 0.5, 1, 2, 3, 5, 7, 10, 20, 30])
+load_true = np.c_[np.ones(10), -np.exp(-mat / 3), (mat / 3) * np.exp(-mat / 3)]   # Nelson–Siegel 形状
+F = rng.normal(size=(1000, 3)) * [8, 4, 2]                                         # 每日变化（基点）
+dY = F @ load_true.T + rng.normal(size=(1000, 10)) * 0.8
+p = PCA(3).fit(dY)
+cosines = [abs(np.dot(p.components_[i], v) / np.linalg.norm(v)) for i, v in enumerate(np.linalg.qr(load_true)[0].T)]
+print(f"[2] 收益率曲线 10 个期限：前 3 个主成分解释 {p.explained_variance_ratio_.round(3)}（合计 {p.explained_variance_ratio_.sum():.3f}）   "
+      f"与正交化的真实因子载荷的 |cos| {np.round(cosines, 3)}")
+
+# ---------- 3. 平行分析：特征值是否超过打乱后数据的特征值 ----------
+def parallel(Z, B=50, q=95):
+    ev = np.linalg.eigvalsh(np.corrcoef(Z.T))[::-1]
+    perm = np.array([np.linalg.eigvalsh(np.corrcoef(np.column_stack([rng.permutation(c) for c in Z.T]).T))[::-1] for _ in range(B)])
+    return int(np.sum(np.cumprod(ev &gt; np.percentile(perm, q, axis=0))))
+for r in [2, 4, 6]:
+    Z = rng.normal(size=(300, r)) @ rng.normal(size=(r, 30)) * 0.6 + rng.normal(size=(300, 30))
+    ev = np.linalg.eigvalsh(np.corrcoef(Z.T))[::-1]
+    print(f"[3] 真实因子数 {r}：平行分析选 {parallel(Z)}   Kaiser 准则（特征值 &gt; 1）选 {np.sum(ev &gt; 1)}")
+
+# ---------- 4. 核 PCA ----------
+Xr, yr = make_circles(400, factor=0.3, noise=0.05, random_state=0)
+g = 2.0
+K = np.exp(-g * squareform(pdist(Xr, "sqeuclidean")))
+n = len(Xr); H = np.eye(n) - 1 / n
+Kc = H @ K @ H                                                         # 特征空间中心化
+w, V = np.linalg.eigh(Kc); w, V = w[::-1], V[:, ::-1]
+Z_hand = V[:, :2] * np.sqrt(w[:2])                                     # 训练点的投影 = √λ · 特征向量
+kp = KernelPCA(2, kernel="rbf", gamma=g).fit(Xr)
+Z_sk = kp.transform(Xr)
+acc = lambda Z: LogisticRegression().fit(Z[:, :1], yr).score(Z[:, :1], yr)
+print(f"[4] 核 PCA（RBF，γ={g}）：特征值与 sklearn 最大差 {np.abs(w[:2] - kp.eigenvalues_).max():.1e}   "
+      f"投影最大差（允许符号翻转）{max(min(np.abs(Z_hand[:, j] - s * Z_sk[:, j]).max() for s in (1, -1)) for j in range(2)):.1e}   "
+      f"只用第 1 个成分做逻辑回归的准确率：线性 PCA {acc(PCA(2).fit_transform(Xr)):.3f}  核 PCA {acc(Z_hand):.3f}")
+Xr4, yr4 = make_circles(400, factor=0.4, noise=0.06, random_state=0)
+Z4 = KernelPCA(4, kernel="rbf", gamma=g).fit_transform(Xr4)
+print("    内圆半径 0.4 时，逐个核主成分单独分类的准确率：" + "  ".join(f"KPC{j + 1} {LogisticRegression().fit(Z4[:, j:j + 1], yr4).score(Z4[:, j:j + 1], yr4):.2f}" for j in range(4))
+      + "   （分开两圈的方向不一定是第 1 个成分）")
+
+# ---------- 5. 经典 MDS = PCA ----------
+D2 = squareform(pdist(Xc[:300], "sqeuclidean"))
+B = -0.5 * (np.eye(300) - 1 / 300) @ D2 @ (np.eye(300) - 1 / 300)
+wb, Vb = np.linalg.eigh(B); Ymds = Vb[:, ::-1][:, :2] * np.sqrt(wb[::-1][:2])
+Ypca = PCA(2).fit_transform(Xc[:300])
+print(f"[5] 经典 MDS（双中心化距离矩阵的特征分解）与 PCA 得分最大差（允许符号翻转）"
+      f"{max(min(np.abs(Ymds[:, j] - s * Ypca[:, j]).max() for s in (1, -1)) for j in range(2)):.1e}")
+
+
+# ---------- 6. t-SNE ----------
+def cond_P(D2, perp, tol=1e-5):
+    n = len(D2); P = np.zeros((n, n)); target = np.log(perp)
+    for i in range(n):
+        lo, hi, beta = 0.0, np.inf, 1.0; d = np.delete(D2[i], i)
+        for _ in range(100):
+            e = np.exp(-(d - d.min()) * beta); s = e.sum(); pr = e / s
+            H_ = -np.sum(pr * np.log(np.maximum(pr, 1e-300)))          # 熵（自然对数）
+            if abs(H_ - target) &lt; tol:
+                break
+            if H_ &gt; target:
+                lo = beta; beta = beta * 2 if hi == np.inf else (beta + hi) / 2
+            else:
+                hi = beta; beta = (beta + lo) / 2
+        P[i, np.arange(n) != i] = pr
+    return P
+
+def tsne(X, perp=30, iters=1000, seed=0):
+    n = len(X); P = cond_P(squareform(pdist(X, "sqeuclidean")), perp); P = (P + P.T) / (2 * n); P = np.maximum(P, 1e-12)
+    r = np.random.default_rng(seed); Y = r.normal(size=(n, 2)) * 1e-4
+    vel = np.zeros_like(Y); gains = np.ones_like(Y); lr = max(n / 12 / 4, 50)
+    for t in range(iters):
+        ex = 12.0 if t &lt; 250 else 1.0; mom = 0.5 if t &lt; 250 else 0.8
+        num = 1 / (1 + squareform(pdist(Y, "sqeuclidean"))); np.fill_diagonal(num, 0); Q = np.maximum(num / num.sum(), 1e-12)
+        G = 4 * (((ex * P - Q) * num)[:, :, None] * (Y[:, None] - Y[None])).sum(1)
+        gains = np.where(np.sign(G) != np.sign(vel), gains + 0.2, gains * 0.8).clip(0.01)
+        vel = mom * vel - lr * gains * G; Y = Y + vel
+    return Y, np.sum(P * np.log(P / Q))
+
+Xs = X[:500]
+Dsq = squareform(pdist(Xs, "sqeuclidean"))
+P_hand = cond_P(Dsq, 30); P_hand = (P_hand + P_hand.T) / (2 * 500)
+P_sk = squareform(_joint_probabilities(Dsq.astype(np.float32), 30, 0))
+Yh, kl_h = tsne(Xs, 30)
+ts = TSNE(2, perplexity=30, method="exact", init="random", random_state=0).fit(Xs)
+print(f"[6] t-SNE（数字前 500 张，困惑度 30）：联合概率 P 与 sklearn 最大差 {np.abs(P_hand - P_sk).max():.1e}   "
+      f"KL(P‖Q)：手写 {kl_h:.3f}  sklearn(exact) {ts.kl_divergence_:.3f}   "
+      f"可信度（10 近邻）：手写 {trustworthiness(Xs, Yh, n_neighbors=10):.3f}  sklearn {trustworthiness(Xs, ts.embedding_, n_neighbors=10):.3f}  PCA {trustworthiness(Xs, PCA(2).fit_transform(Xs), n_neighbors=10):.3f}")
+
+# ---------- 7. t-SNE 会误导：簇的大小与簇间距离 ----------
+A = rng.normal(size=(150, 10)); Bb = rng.normal(size=(150, 10)) * 10 + 60
+Y, _ = tsne(np.r_[A, Bb], 30, 750)
+spread = lambda Z: np.sqrt(((Z - Z.mean(0)) ** 2).sum(1).mean())
+print(f"[7] 两簇标准差 1 vs 10：原空间散布比 {spread(Bb) / spread(A):.1f}，t-SNE 中散布比 {spread(Y[150:]) / spread(Y[:150]):.2f}")
+C3 = np.r_[rng.normal(size=(100, 10)), rng.normal(size=(100, 10)) + np.r_[10, np.zeros(9)], rng.normal(size=(100, 10)) + np.r_[60, np.zeros(9)]]
+cen = lambda Z: [Z[i * 100:(i + 1) * 100].mean(0) for i in range(3)]
+for perp in [5, 30, 100]:
+    Y, _ = tsne(C3, perp, 750); c = cen(Y); c0 = cen(C3)
+    print(f"    三簇中心距离 A–B : A–C 原空间 1 : {np.linalg.norm(c0[2] - c0[0]) / np.linalg.norm(c0[1] - c0[0]):.1f}，"
+          f"t-SNE（困惑度 {perp:&gt;3}）1 : {np.linalg.norm(c[2] - c[0]) / np.linalg.norm(c[1] - c[0]):.2f}")
+
+
+# ---------- 8. 简化版 UMAP（手写）与各方法的比较 ----------
+def umap(X, k=15, min_dist=0.1, epochs=300, neg=5, seed=0):
+    r = np.random.default_rng(seed); n = len(X); D = squareform(pdist(X))
+    nn = np.argsort(D, 1)[:, 1:k + 1]; dn = np.take_along_axis(D, nn, 1); rho = dn[:, 0]
+    W = np.zeros((n, n))
+    for i in range(n):                                                 # σ_i：使 Σ exp(-(d-ρ)/σ) = log2 k
+        lo, hi = 1e-6, 1e3
+        for _ in range(64):
+            s = (lo + hi) / 2
+            if np.exp(-(dn[i] - rho[i]) / s).sum() &gt; np.log2(k):
+                hi = s
+            else:
+                lo = s
+        W[i, nn[i]] = np.exp(-(dn[i] - rho[i]) / s)
+    W = W + W.T - W * W.T                                               # 模糊并集
+    xs = np.linspace(0, 3, 300)
+    (a, b), _ = curve_fit(lambda x, a, b: 1 / (1 + a * x ** (2 * b)), xs, np.where(xs &lt; min_dist, 1, np.exp(-(xs - min_dist))))
+    Lap = np.eye(n) - W / np.sqrt(np.outer(W.sum(1), W.sum(1)))         # 谱初始化：归一化拉普拉斯的小特征向量
+    Y = np.linalg.eigh(Lap)[1][:, 1:3]; Y = 10 * Y / np.abs(Y).max()
+    I, J = np.nonzero(np.triu(W)); w = W[I, J]
+    for ep in range(epochs):
+        alpha = 1 - ep / epochs
+        for e in np.nonzero(r.random(len(w)) &lt; w)[0]:                   # 按权重抽边
+            i, j = I[e], J[e]; d2 = ((Y[i] - Y[j]) ** 2).sum()
+            g = -2 * a * b * d2 ** (b - 1) / (1 + a * d2 ** b) if d2 &gt; 0 else 0
+            step = np.clip(g * (Y[i] - Y[j]), -4, 4) * alpha; Y[i] += step; Y[j] -= step
+            for kk in r.integers(0, n, neg):
+                d2 = ((Y[i] - Y[kk]) ** 2).sum()
+                g = 2 * b / ((0.001 + d2) * (1 + a * d2 ** b))
+                Y[i] += np.clip(g * (Y[i] - Y[kk]), -4, 4) * alpha
+    return Y, a, b
+
+Xw, tw = make_swiss_roll(600, noise=0.3, random_state=0)
+Yu, a, b = umap(Xw)
+emb = {"PCA": PCA(2).fit_transform(Xw), "核 PCA": KernelPCA(2, kernel="rbf", gamma=0.01).fit_transform(Xw),
+       "t-SNE": TSNE(2, perplexity=30, random_state=0).fit_transform(Xw), "UMAP（手写）": Yu}
+dw = pdist(Xw)
+Dw = squareform(dw); Gk = np.where(Dw &lt;= np.sort(Dw, 1)[:, [10]], Dw, 0); geo = squareform(shortest_path(np.maximum(Gk, Gk.T), directed=False), checks=False)
+print(f"[8] 瑞士卷 600 点（min_dist=0.1 拟合得 a={a:.3f}, b={b:.3f}）：")
+for name, Y in emb.items():
+    print(f"    {name:&lt;9} 可信度(10 近邻) {trustworthiness(Xw, Y, n_neighbors=10):.3f}   "
+          f"嵌入距离与原空间欧氏距离的 Spearman ρ {spearmanr(dw, pdist(Y))[0]:.3f}   与流形上测地距离的 Spearman ρ {spearmanr(geo, pdist(Y))[0]:.3f}")</code></pre>
+<div class="code-out" id="out-b09">[1] 手写数字 1797×64：特征值与 sklearn 最大差 2.6e-13   前 2/10/20 个主成分解释方差 0.285 / 0.738 / 0.894
+    k=10 重构误差平方和 565183.4 = (n-1)×被丢弃特征值之和 565183.4   解释 90% 方差需要 21 个主成分
+[2] 收益率曲线 10 个期限：前 3 个主成分解释 [0.962 0.029 0.002]（合计 0.993）   与正交化的真实因子载荷的 |cos| [1.    0.999 0.992]
+[3] 真实因子数 2：平行分析选 2   Kaiser 准则（特征值 &gt; 1）选 7
+[3] 真实因子数 4：平行分析选 4   Kaiser 准则（特征值 &gt; 1）选 5
+[3] 真实因子数 6：平行分析选 6   Kaiser 准则（特征值 &gt; 1）选 6
+[4] 核 PCA（RBF，γ=2.0）：特征值与 sklearn 最大差 1.4e-14   投影最大差（允许符号翻转）6.2e-15   只用第 1 个成分做逻辑回归的准确率：线性 PCA 0.495  核 PCA 1.000
+    内圆半径 0.4 时，逐个核主成分单独分类的准确率：KPC1 0.51  KPC2 0.49  KPC3 1.00  KPC4 0.50   （分开两圈的方向不一定是第 1 个成分）
+[5] 经典 MDS（双中心化距离矩阵的特征分解）与 PCA 得分最大差（允许符号翻转）2.2e-13
+[6] t-SNE（数字前 500 张，困惑度 30）：联合概率 P 与 sklearn 最大差 7.6e-19   KL(P‖Q)：手写 0.339  sklearn(exact) 0.338   可信度（10 近邻）：手写 0.992  sklearn 0.992  PCA 0.857
+[7] 两簇标准差 1 vs 10：原空间散布比 10.2，t-SNE 中散布比 1.00
+    三簇中心距离 A–B : A–C 原空间 1 : 6.1，t-SNE（困惑度   5）1 : 1.00
+    三簇中心距离 A–B : A–C 原空间 1 : 6.1，t-SNE（困惑度  30）1 : 0.98
+    三簇中心距离 A–B : A–C 原空间 1 : 6.1，t-SNE（困惑度 100）1 : 2.95
+[8] 瑞士卷 600 点（min_dist=0.1 拟合得 a=1.577, b=0.895）：
+    PCA       可信度(10 近邻) 0.894   嵌入距离与原空间欧氏距离的 Spearman ρ 0.823   与流形上测地距离的 Spearman ρ 0.524
+    核 PCA     可信度(10 近邻) 0.846   嵌入距离与原空间欧氏距离的 Spearman ρ 0.647   与流形上测地距离的 Spearman ρ 0.395
+    t-SNE     可信度(10 近邻) 0.999   嵌入距离与原空间欧氏距离的 Spearman ρ 0.618   与流形上测地距离的 Spearman ρ 0.726
+    UMAP（手写）  可信度(10 近邻) 0.997   嵌入距离与原空间欧氏距离的 Spearman ρ 0.309   与流形上测地距离的 Spearman ρ 0.848</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 手写 PCA 的特征值与 scikit-learn 一致。$k=10$ 时，重构误差平方和恰等于 $(n-1)\sum_{j\gt10}\lambda_j$，验证了 3.1 的定理。64 个像素，解释 90% 方差需要 21 个主成分。</li>
+  <li>[2] 前 3 个主成分解释 99% 以上的方差，载荷方向与真实因子几乎重合。</li>
+  <li>[3] 平行分析三次都选对。Kaiser 准则在因子少时选得太多：真实 2 个，它选了 7 个。</li>
+  <li>[4] 手写核 PCA 与 scikit-learn 一致到 $10^{-14}$ 量级。内圆半径 0.3 时，KPC1 单独就能完美分类；半径 0.4 时，分开两圈的是 KPC3，KPC1 只有 0.51，和瞎猜一样。</li>
+  <li>[5] 经典 MDS 与 PCA 得分相同，只差舍入误差。</li>
+  <li>[6] 手写 t-SNE 的联合概率 $P$ 与 scikit-learn 完全一致，最终的 KL 与可信度也相当。可信度上，t-SNE 是 0.992，PCA 是 0.857：同样压到二维，t-SNE 把邻居保留得更好。</li>
+  <li>[7] t-SNE 把 10 倍的大小差异抹成 1 倍；困惑度 5 和 30 时，把 1 : 6 的距离画成约 1 : 1。</li>
+  <li>[8] 局部指标上，t-SNE 与 UMAP 都接近 1。全局指标有两个。和测地距离比，这一次 UMAP 最好，0.848。和欧氏距离比，PCA 最好，0.823；它和测地距离的相关只有 0.524。这符合 PCA 的目标：它保留的是直线距离，不是沿曲面的距离。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>不看单位就做 PCA。</strong>变量单位不同时，数值大的变量会独占第一主成分，看到的只是单位，所以要先标准化。反过来，单位相同时盲目标准化也有问题：一个几乎不动、只剩噪声的变量，会被放大到和别的变量一样重要。先问数值的大小本身有没有意义，再决定。</li>
+  <li><strong>用全样本做 PCA，再在回测中使用主成分。</strong>2020 年的主成分方向，如果是用到 2024 年的数据算出来的，就偷看了未来。应该在每个训练窗口内重新估计，再用到后面的数据上（B18）。</li>
+  <li><strong>认为方差小的主成分不重要。</strong>PCA 挑方向时根本没看过 $y$。对预测 $y$ 有用的方向，可能恰好方差很小，用主成分回归就把它丢了。如果目的是预测，可以用挑方向时会看 $y$ 的偏最小二乘，或者保留全部变量、直接用正则化，再用交叉验证比较。</li>
+  <li><strong>从 t-SNE / UMAP 图读出簇的大小、簇间距离、簇的数量。</strong>这三样都可能是算法造成的，见 3.5。应该换几个超参数和种子重画，再回到原空间验证。</li>
+  <li><strong>把 t-SNE 坐标喂给下游模型。</strong>坐标换个种子就变，又没有公式映射新样本。要给测试样本算坐标，只能把它们和训练样本放在一起重跑，训练时就用到了测试数据，造成信息泄漏。下游模型的输入用 PCA。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>5 个变量的协方差矩阵特征值为 $5,3,1,0.5,0.5$。(a) 前两个主成分解释多少方差？(b) 用前两个主成分重构，每个样本的平均重构误差平方和（除以 $n-1$）是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：特征值就是沿各主成分方向的方差，留下的除以总和是解释比例，丢掉的加起来是误差。</p>
+    <p>(a) $(5+3)/10=80\%$。</p>
+    <p>(b) 重构误差平方和是 $(n-1)$ 乘被丢弃的特征值之和，除以 $n-1$ 就是 $1+0.5+0.5=2$。它占总方差 10 的 20%，正好和 (a) 的 80% 互补。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>t-SNE 的目标是 $C=\sum_{i\ne j}p_{ij}\log\frac{p_{ij}}{q_{ij}}$。$p_{ij}$ 是高维里的邻居概率，固定不变，满足 $p_{ij}=p_{ji}$，总和为 1。$q_{ij}=(1+\|\bm y_i-\bm y_j\|^2)^{-1}/Z$ 是低维里的邻居概率，$Z$ 是所有点对的分子之和。推导梯度 $\partial C/\partial\bm y_i=4\sum_j(p_{ij}-q_{ij})(\bm y_i-\bm y_j)(1+\|\bm y_i-\bm y_j\|^2)^{-1}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$C$ 只通过两两距离的平方 $d_{kl}^2=\|\bm y_k-\bm y_l\|^2$ 依赖坐标。把 $q_{kl}$ 的分子记作 $w_{kl}=(1+d_{kl}^2)^{-1}$，它和 3.6 里 UMAP 的权重 $w_{ij}$ 无关。先把 $C$ 写成 $w_{kl}$ 和 $Z$ 的式子，再对 $d_{kl}^2$ 求导，最后用链式法则换成对 $\bm y_i$ 求导。</p>
+    $$
+    \begin{aligned}
+    C &= \textstyle\sum_{k\ne l}p_{kl}\log p_{kl}-\sum_{k\ne l}p_{kl}\log w_{kl}+\log Z,\quad w_{kl}=(1+d_{kl}^2)^{-1},\ Z=\sum_{k\ne l}w_{kl} && \textstyle\sum p_{kl}=1 \\
+    \frac{\partial w_{kl}}{\partial d_{kl}^2} &= -w_{kl}^2,\qquad \frac{\partial\log Z}{\partial d_{kl}^2}=-\frac{w_{kl}^2}{Z}=-q_{kl}w_{kl} && q_{kl}=w_{kl}/Z \\
+    \frac{\partial C}{\partial d_{kl}^2} &= p_{kl}w_{kl}-q_{kl}w_{kl}=(p_{kl}-q_{kl})w_{kl} && -p\,\partial\log w=p\,w \\
+    \frac{\partial C}{\partial\bm y_i} &= \sum_j 2\cdot(p_{ij}-q_{ij})w_{ij}\cdot 2(\bm y_i-\bm y_j) && d_{ij}^2\text{ 在和中出现两次（}ij\text{ 与 }ji\text{）；}\partial d_{ij}^2/\partial\bm y_i=2(\bm y_i-\bm y_j)
+    \end{aligned}
+    $$
+    <p>第一行用了 $\log q_{kl}=\log w_{kl}-\log Z$。$\log Z$ 前面本来要乘 $\sum p_{kl}$，而它等于 1。第一项 $\sum p\log p$ 与坐标无关，求导时消失。第三行用了 $\partial\log w/\partial d^2=-w^2/w=-w$。</p>
+    <p>最后一行的两个 2 相乘得 4，就是要证的式子。它的含义是：每一对点之间有一根弹簧，$p$ 和 $q$ 的差决定是拉还是推，$w_{ij}$ 让已经离得很远的点作用变弱。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>核 PCA 对中心化后的核矩阵 $\tilde K=HKH$ 做特征分解，$H=I-\frac1n\bm1\bm1\T$；第 $j$ 个特征值是 $\mu_j$，单位特征向量是 $\bm a_j$，训练点得分是 $z_{ij}=\sqrt{\mu_j}\,a_{ij}$。证明：用线性核 $k(\bm x,\bm x')=\bm x\T\bm x'$ 时，这个得分等于 PCA 的主成分得分（至多相差符号）。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：线性核的核矩阵就是内积矩阵 $XX\T$，对它代入 SVD，看特征向量和特征值各是什么。</p>
+    $$
+    \begin{aligned}
+    \tilde K &= HXX\T H=\tilde X\tilde X\T && \tilde X=HX\text{ 为中心化数据} \\
+    \tilde X &= UDV\T\ \Rightarrow\ \tilde K=UD^2U\T && \text{特征向量 }\bm a_j=\bm u_j,\ \mu_j=d_j^2 \\
+    z_{ij} &= \sqrt{\mu_j}\,a_{ij}=d_ju_{ij}=(UD)_{ij}=(\tilde XV)_{ij} && \text{即 PCA 得分 }\tilde X\bm v_j
+    \end{aligned}
+    $$
+    <p>第二行用了 $V\T V=I$，中间的 $V\T V$ 消掉了。特征向量乘以 $-1$ 仍是特征向量，所以得分只能确定到符号。结论是：核 PCA 是 PCA 的推广，核取线性时就退回普通 PCA。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 4</div>
+  <p>你对 300 只股票的日收益率做 PCA。(a) 第 1 个主成分的载荷通常长什么样，代表什么？(b) 应该用协方差矩阵还是相关矩阵？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 所有载荷同号、大小相近，等于把所有股票大致平均一下，代表「市场因子」。它常解释 20%–40% 的方差，危机时更高，因为那时大家一起跌。随后的主成分常对应行业或风格，例如价值股对成长股，但符号和顺序在不同时期会变。</p>
+    <p>(b) 看你关心什么。如果关心的是「谁和谁一起动」，用相关矩阵，等价于先把每只股票的收益标准化；否则高波动的股票会主导前几个主成分。如果要构建真实的风险组合（以金额计），用协方差矩阵，它才对应真正的方差。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>一个概率分布的困惑度是 $2^{H}$，其中 $H=-\sum_jp_j\log_2p_j$ 是熵。(a) 证明：如果 $p_{\cdot\mid i}$ 均匀分布在 $k$ 个邻居上，困惑度等于 $k$。(b) 计算 $p=(0.5,0.25,0.25)$ 的困惑度。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先算熵，再取 2 的幂。</p>
+    <p>(a) 每个邻居的概率都是 $\frac1k$，所以 $H=-\sum_{j=1}^k\frac1k\log_2\frac1k=\log_2k$，$2^H=k$。</p>
+    <p>(b) $H=0.5\cdot1+2\cdot0.25\cdot2=1.5$ 比特，困惑度 $2^{1.5}\approx2.83$。名义上有 3 个邻居，但其中一个占了一半的概率，所以「有效邻居」比 3 个少一点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>一份报告展示了交易日的 t-SNE 图，每个点是一天，由 50 个市场特征算出。图中有一个小而紧的簇，离其他点很远，报告称之为「罕见的、与众不同的市场状态」。你会提出哪些质疑？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：「小而紧」和「离得远」都是从图上读出来的，先问这些能不能信，再问原始数据怎么说。</p>
+    <ol>
+      <li>「小而紧」不可信。t-SNE 中簇的大小与紧密程度，不反映原空间的离散程度。</li>
+      <li>「离得远」不可信。簇与其他点的距离，不反映原空间的距离。</li>
+      <li>这个簇稳定吗？需要在多个困惑度与随机种子下检查它是否都存在。</li>
+      <li>回到原空间：这些交易日的特征是否确实不同？可以做两样本检验，或者看马氏距离，也就是考虑了变量之间相关性的距离（A16）。还要看它们在时间上是否集中。可能只是同一事件的连续几天，相邻的日子本来就相似，自然聚在一起。</li>
+      <li>特征是否标准化？某个尺度很大的特征可能主导了距离。</li>
+    </ol>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>三个点在直线上，坐标为 $0,1,3$。假设只给你距离矩阵，用经典 MDS 恢复一维坐标，并求 $B$ 的非零特征值。$B=-\frac12HD^{(2)}H$，其中 $D^{(2)}$ 是距离的平方，$H=I-\frac1n\bm1\bm1\T$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：距离是欧氏的，所以 $B$ 就是中心化坐标的内积矩阵，不必真的把两个 $H$ 乘出来。</p>
+    <p>坐标的平均是 $4/3$，中心化坐标为 $\tilde x=(-4/3,-1/3,5/3)$，$B=\tilde x\tilde x\T$。这样的矩阵只有一个非零特征值，等于 $\|\tilde x\|^2=(16+1+25)/9=42/9\approx4.667$，特征向量为 $\tilde x/\|\tilde x\|$。</p>
+    <p>按「特征向量乘特征值的平方根」恢复，坐标 $=\sqrt{42/9}\cdot\tilde x/\|\tilde x\|=\tilde x$（至多差符号）。相邻两点的距离是 1 和 2，和原来一样，但中心移到了 0。整体平移、旋转或翻转都不改变距离，所以 MDS 只能恢复到平移、旋转和反射为止。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>为什么 t-SNE 在低维中用 $t$ 分布，而在高维中用高斯分布？如果两边都用高斯分布，会发生什么？t-SNE 的前身就是这样做的，叫对称 SNE（symmetric stochastic neighbor embedding，对称的随机邻域嵌入）。</p>
+  <details><summary>查看答案</summary>
+    <p>先看高维里发生了什么。体积随半径的 $p$ 次方增长，所以一个点周围「中等距离」的点非常多。二维的面积只随半径的平方增长，放不下这么多点。如果要求这些点在二维中仍处于中等距离，它们会被挤在一起，簇与簇之间没有空隙，这就是拥挤问题。</p>
+    <p>$t$ 分布的尾巴更重，同样的相似度对应更大的低维距离。于是中等距离的点被推远，簇之间留出空白。</p>
+    <p>两边都用高斯时，就没有这个「推远」的作用，嵌入的点倾向于挤成一团，簇的边界模糊。这正是对称 SNE 的问题。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§12.2 主成分分析（§12.2.1 什么是主成分、§12.2.2 另一种解释：最近的低维子空间、§12.2.3 解释方差比例、§12.2.4 其他问题：标准化、唯一性、选择个数）；§6.3.1 主成分回归。</li>
+  <li><strong>ESL</strong>（2nd ed.）§14.5 主成分、曲线与曲面（§14.5.1 主成分，§14.5.4 核主成分）；§14.8 多维标度；§14.9 非线性降维与局部 MDS（Isomap、LLE）；§3.5 主成分回归与偏最小二乘。</li>
+  <li><strong>Murphy PML</strong>（2022）第 20 章降维：§20.1 PCA（含 SVD、选择维数）、§20.4 流形学习（MDS、Isomap、核 PCA、t-SNE、UMAP 等）。</li>
+  <li>补充：van der Maaten &amp; Hinton (2008) t-SNE；McInnes, Healy &amp; Melville (2018) UMAP；Wattenberg, Viégas &amp; Johnson (2016) <em>How to Use t-SNE Effectively</em>（Distill）；Kobak &amp; Linderman (2021) 初始化对 t-SNE 与 UMAP 全局结构的影响；Horn (1965) 平行分析；Litterman &amp; Scheinkman (1991) 收益率曲线的共同因子。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ---------- 线性代数工具 ---------- */
+  function jacobiEig(Ain) { const n = Ain.length, A = Ain.map(r => Float64Array.from(r)), V = M.range(0, n).map(i => { const r = new Float64Array(n); r[i] = 1; return r; }); for (let sweep = 0; sweep < 60; sweep++) { let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] ** 2; if (off < 1e-22) break; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) { if (Math.abs(A[p][q]) < 1e-300) continue; const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c; for (let k = 0; k < n; k++) { const akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; } for (let k = 0; k < n; k++) { const apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; } for (let k = 0; k < n; k++) { const vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; } } } const ord = M.range(0, n).sort((a, b) => A[b][b] - A[a][a]); return { values: ord.map(i => A[i][i]), vectors: ord.map(i => V.map(r => r[i])) }; }
+  const colMeans = X => X[0].map((_, j) => M.mean(X.map(r => r[j])));
+  const center = X => { const m = colMeans(X); return X.map(r => r.map((v, j) => v - m[j])); };
+  const cov = Xc => { const n = Xc.length, p = Xc[0].length, S = M.range(0, p).map(() => new Array(p).fill(0)); Xc.forEach(r => { for (let a = 0; a < p; a++) { const ra = r[a]; for (let b = a; b < p; b++) S[a][b] += ra * r[b]; } }); for (let a = 0; a < p; a++) for (let b = a; b < p; b++) { S[a][b] /= n - 1; S[b][a] = S[a][b]; } return S; };
+  const corrM = X => { const Xc = center(X), sd = Xc[0].map((_, j) => Math.sqrt(Xc.reduce((t, r) => t + r[j] ** 2, 0) / (X.length - 1))); return cov(Xc.map(r => r.map((v, j) => v / sd[j]))); };
+  const dot = (a, b) => a.reduce((t, v, i) => t + v * b[i], 0);
+  function pca(X, k) { const Xc = center(X), e = jacobiEig(cov(Xc)), V = e.vectors.slice(0, k); return { Z: Xc.map(r => V.map(v => dot(r, v))), values: e.values, V, mean: colMeans(X) }; }
+  const sq = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += (a[i] - b[i]) ** 2; return s; };
+  const D2 = X => X.map(a => X.map(b => sq(a, b)));
+  const gauss = (R, mu, sd) => mu.map(m => m + sd * R.normal());
+  /* ---------- t-SNE ---------- */
+  function condP(Dm, perp) { const n = Dm.length, P = M.range(0, n).map(() => new Float64Array(n)), target = Math.log(perp), betas = []; for (let i = 0; i < n; i++) { let lo = 0, hi = Infinity, beta = 1, dmin = Infinity; for (let j = 0; j < n; j++) if (j !== i && Dm[i][j] < dmin) dmin = Dm[i][j]; for (let it = 0; it < 100; it++) { let s = 0, h = 0; for (let j = 0; j < n; j++) if (j !== i) { const e = Math.exp(-(Dm[i][j] - dmin) * beta); P[i][j] = e; s += e; } for (let j = 0; j < n; j++) if (j !== i) { P[i][j] /= s; if (P[i][j] > 1e-300) h -= P[i][j] * Math.log(P[i][j]); } if (Math.abs(h - target) < 1e-5) break; if (h > target) { lo = beta; beta = hi === Infinity ? beta * 2 : (beta + hi) / 2; } else { hi = beta; beta = (beta + lo) / 2; } } betas.push(beta); } return { P, betas }; }
+  function tsneInit(X, perp, R, opt = {}) { const n = X.length, Pc = condP(D2(X), perp).P, P = new Float64Array(n * n); for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) P[i * n + j] = Math.max((Pc[i][j] + Pc[j][i]) / (2 * n), 1e-12); for (let i = 0; i < n; i++) P[i * n + i] = 0; const Y = new Float64Array(2 * n); for (let i = 0; i < 2 * n; i++) Y[i] = 1e-4 * R.normal(); return { n, P, Y, vel: new Float64Array(2 * n), gains: new Float64Array(2 * n).fill(1), t: 0, lr: Math.max(n / 48, 50), exag: opt.exag !== false, kl: [] }; }
+  function tsneStep(s, recordKL) { const { n, P, Y } = s, ex = s.exag && s.t < 250 ? 12 : 1, mom = s.t < 250 ? 0.5 : 0.8, W = new Float64Array(n * n); let Z = 0; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const w = 1 / (1 + (Y[2 * i] - Y[2 * j]) ** 2 + (Y[2 * i + 1] - Y[2 * j + 1]) ** 2); W[i * n + j] = W[j * n + i] = w; Z += 2 * w; } const G = new Float64Array(2 * n); let kl = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { if (i === j) continue; const w = W[i * n + j], q = Math.max(w / Z, 1e-12), p = P[i * n + j], f = 4 * (ex * p - q) * w; G[2 * i] += f * (Y[2 * i] - Y[2 * j]); G[2 * i + 1] += f * (Y[2 * i + 1] - Y[2 * j + 1]); if (recordKL) kl += p * Math.log(p / q); } for (let k = 0; k < 2 * n; k++) { s.gains[k] = Math.sign(G[k]) !== Math.sign(s.vel[k]) ? s.gains[k] + 0.2 : Math.max(s.gains[k] * 0.8, 0.01); s.vel[k] = mom * s.vel[k] - s.lr * s.gains[k] * G[k]; Y[k] += s.vel[k]; } s.t++; if (recordKL) s.kl.push({ t: s.t, kl }); return G; }
+  const tsneRun = (X, perp, R, iters) => { const s = tsneInit(X, perp, R); for (let t = 0; t < iters; t++) tsneStep(s, false); return M.range(0, s.n).map(i => [s.Y[2 * i], s.Y[2 * i + 1]]); };
+  /* ---------- 简化 UMAP ---------- */
+  function umapRun(X, R, k = 15, epochs = 200) { const n = X.length, Dm = X.map(a => X.map(b => Math.sqrt(sq(a, b)))), W = M.range(0, n).map(() => new Float64Array(n)), sig = []; for (let i = 0; i < n; i++) { const nn = M.range(0, n).filter(j => j !== i).sort((a, b) => Dm[i][a] - Dm[i][b]).slice(0, k), rho = Dm[i][nn[0]]; let lo = 1e-6, hi = 1e3, s = 1; for (let it = 0; it < 64; it++) { s = (lo + hi) / 2; const t = nn.reduce((u, j) => u + Math.exp(-(Dm[i][j] - rho) / s), 0); if (t > Math.log2(k)) hi = s; else lo = s; } sig.push(nn.reduce((u, j) => u + Math.exp(-(Dm[i][j] - rho) / s), 0)); nn.forEach(j => (W[i][j] = Math.exp(-(Dm[i][j] - rho) / s))); } const E = []; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const w = W[i][j] + W[j][i] - W[i][j] * W[j][i]; if (w > 0) E.push([i, j, w]); } const a = 1.577, b = 0.895, Z0 = pca(X, 2).Z, mx = Math.max(...Z0.flat().map(Math.abs)), Y = Z0.map(r => r.map(v => 10 * v / mx)); const clip = v => Math.max(-4, Math.min(4, v));
+    for (let ep = 0; ep < epochs; ep++) { const al = 1 - ep / epochs; for (const [i, j, w] of E) { if (R.random() > w) continue; let d2 = (Y[i][0] - Y[j][0]) ** 2 + (Y[i][1] - Y[j][1]) ** 2; if (d2 > 0) { const g = -2 * a * b * d2 ** (b - 1) / (1 + a * d2 ** b); for (let c = 0; c < 2; c++) { const st = clip(g * (Y[i][c] - Y[j][c])) * al; Y[i][c] += st; Y[j][c] -= st; } } for (let m = 0; m < 5; m++) { const kk = Math.floor(R.random() * n); if (kk === i) continue; d2 = (Y[i][0] - Y[kk][0]) ** 2 + (Y[i][1] - Y[kk][1]) ** 2; const g = 2 * b / ((0.001 + d2) * (1 + a * d2 ** b)); for (let c = 0; c < 2; c++) Y[i][c] += clip(g * (Y[i][c] - Y[kk][c])) * al; } } }
+    return { Y, sig, k }; }
+  /* ---------- 评价指标 ---------- */
+  function trust(X, Y, k = 10) { const n = X.length, DX = D2(X), DY = D2(Y); let s = 0; for (let i = 0; i < n; i++) { const ordX = M.range(0, n).filter(j => j !== i).sort((a, b) => DX[i][a] - DX[i][b]), rank = new Array(n); ordX.forEach((j, r) => (rank[j] = r + 1)); const nnY = M.range(0, n).filter(j => j !== i).sort((a, b) => DY[i][a] - DY[i][b]).slice(0, k); nnY.forEach(j => { if (rank[j] > k) s += rank[j] - k; }); } return 1 - 2 / (n * k * (2 * n - 3 * k - 1)) * s; }
+  const rankArr = v => { const o = M.range(0, v.length).sort((a, b) => v[a] - v[b]), r = new Array(v.length); o.forEach((i, k) => (r[i] = k)); return r; };
+  const spearman = (a, b) => M.corr(rankArr(a), rankArr(b));
+  function geodesic(X, k = 10) { const n = X.length, Dm = X.map(a => X.map(b => Math.sqrt(sq(a, b)))), adj = M.range(0, n).map(() => []); for (let i = 0; i < n; i++) M.range(0, n).filter(j => j !== i).sort((a, b) => Dm[i][a] - Dm[i][b]).slice(0, k).forEach(j => { adj[i].push(j); adj[j].push(i); }); return M.range(0, n).map(src => { const d = new Float64Array(n).fill(Infinity), done = new Uint8Array(n); d[src] = 0; for (let it = 0; it < n; it++) { let u = -1; for (let i = 0; i < n; i++) if (!done[i] && (u < 0 || d[i] < d[u])) u = i; if (d[u] === Infinity) break; done[u] = 1; for (const v of adj[u]) { const nd = d[u] + Dm[u][v]; if (nd < d[v]) d[v] = nd; } } return d; }); }
+  const pairs = (Dm, idx) => { const out = []; for (let a = 0; a < idx.length; a++) for (let b = a + 1; b < idx.length; b++) out.push(Dm[idx[a]][idx[b]]); return out; };
+
+  /* ====================== 图 1：图像压缩 ====================== */
+  (function () {
+    const s = { k: 5, which: 0 }, G = 10;
+    const ro = SC.readout('ro-img');
+    let seeder;
+    const gen = R => { s.R = R; s.X = M.range(0, 300).map(() => { const cx = 1.5 + 6 * R.random(), cy = 1.5 + 6 * R.random(), w = 0.9 + 0.9 * R.random(), img = []; for (let y = 0; y < G; y++) for (let x = 0; x < G; x++) img.push(Math.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * w * w)) + 0.04 * R.normal()); return img; }); s.mean = colMeans(s.X); s.e = jacobiEig(cov(center(s.X))); s.tot = s.e.values.reduce((a, b) => a + b, 0); };
+    SC.slider('ctl-img', { label: '主成分个数 $k$', min: 1, max: 40, step: 1, value: s.k, fmt: v => v.toFixed(0), onInput: v => { s.k = v; up(); } });
+    SC.button('ctl-img', { label: '换一张', onClick: () => { s.which = (s.which + 37) % 300; chR.update(); } });
+    seeder = SC.seedControl('ctl-img', { seed: 91, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chS.update(); chR.update(); }
+    const chS = SC.chart('ch-img-s', P => { const ev = s.e.values.slice(0, 40), cum = []; ev.reduce((a, v, i) => (cum[i] = a + v), 0); const k90 = s.e.values.findIndex((_, i) => s.e.values.slice(0, i + 1).reduce((a, b) => a + b, 0) / s.tot >= 0.9) + 1; s.k90 = k90; return { data: [
+      { type: 'bar', x: M.range(1, 41), y: ev.map(v => v / s.tot), marker: { color: ev.map((_, i) => (i < s.k ? P.c[0] : SC.alpha(P.c[0], 0.3))) }, name: '单个成分的方差比例', hovertemplate: 'PC%{x}: %{y:.3f}<extra></extra>' },
+      { x: M.range(1, 41), y: cum.map(v => v / s.tot), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '累计解释方差', hovertemplate: '前 %{x} 个：%{y:.3f}<extra></extra>' },
+      { x: [0.5, 40.5], y: [0.9, 0.9], mode: 'lines', line: { color: P.ink2, width: 1, dash: 'dot' }, name: '90%', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '主成分序号' } }, yaxis: { title: { text: '解释方差比例' }, range: [0, 1.02] } } }; });
+    const chR = SC.chart('ch-img-r', P => {
+      const x = s.X[s.which], xc = x.map((v, j) => v - s.mean[j]), V = s.e.vectors.slice(0, s.k), rec = s.mean.map((m, j) => m + V.reduce((t, v) => t + dot(xc, v) * v[j], 0)), err = sq(x, rec), all = s.X.reduce((t, r) => { const rc = r.map((v, j) => v - s.mean[j]); return t + V.reduce((u, v) => u - dot(rc, v) ** 2, rc.reduce((a, b) => a + b * b, 0)); }, 0) / (s.X.length - 1), cumk = s.e.values.slice(0, s.k).reduce((a, b) => a + b, 0) / s.tot;
+      ro.set(`$k=${s.k}$：累计解释方差 $${F(cumk, 4)}$；全部 300 张的重构误差 / 总平方和 $=${F(all / s.tot, 4)}$，等于 $1-${F(cumk, 4)}$ &nbsp;·&nbsp; 这一张的重构误差平方和 $${F(err, 3)}$ &nbsp;·&nbsp; 解释 90% 方差需要 ${s.k90} 个主成分（内在维度为 3）`);
+      const img = v => M.range(0, G).map(y => v.slice(y * G, (y + 1) * G)), zr = [Math.min(...x, ...rec), Math.max(...x, ...rec)];
+      return { data: [
+        { type: 'heatmap', z: img(x), xaxis: 'x', yaxis: 'y', colorscale: 'Greys', reversescale: true, zmin: zr[0], zmax: zr[1], showscale: false, hovertemplate: '%{z:.2f}<extra>原图</extra>' },
+        { type: 'heatmap', z: img(rec), xaxis: 'x2', yaxis: 'y2', colorscale: 'Greys', reversescale: true, zmin: zr[0], zmax: zr[1], showscale: false, hovertemplate: '%{z:.2f}<extra>重构</extra>' },
+      ], layout: { grid: { rows: 1, columns: 2, pattern: 'independent' }, annotations: [['原图', 'x domain'], [`前 ${s.k} 个主成分重构`, 'x2 domain']].map(([t, xr]) => ({ text: t, xref: xr, yref: 'paper', x: 0.5, y: 1.08, showarrow: false, font: { size: 12, color: P.ink } })),
+        xaxis: { showticklabels: false, title: { text: '像素列' }, constrain: 'domain' }, yaxis: { showticklabels: false, title: { text: '像素行' }, scaleanchor: 'x', autorange: 'reversed' }, xaxis2: { showticklabels: false, title: { text: '像素列' }, constrain: 'domain' }, yaxis2: { showticklabels: false, scaleanchor: 'x2', autorange: 'reversed' } } };
+    });
+  })();
+
+  /* ====================== 图 2：收益率曲线 ====================== */
+  (function () {
+    const MAT = [0.25, 0.5, 1, 2, 3, 5, 7, 10, 20, 30], s = { n: 500, noise: 0.8 };
+    const L = [MAT.map(() => 1), MAT.map(m => -Math.exp(-m / 3)), MAT.map(m => (m / 3) * Math.exp(-m / 3))];
+    const Q = []; L.forEach(v => { let u = v.slice(); Q.forEach(q => { const c = dot(u, q); u = u.map((x, i) => x - c * q[i]); }); const nr = Math.sqrt(dot(u, u)); Q.push(u.map(x => x / nr)); });
+    const ro = SC.readout('ro-yc');
+    let seeder;
+    const gen = R => { s.R = R; s.E = M.range(0, 1000).map(() => [8 * R.normal(), 4 * R.normal(), 2 * R.normal(), ...MAT.map(() => R.normal())]); comp(); };
+    const comp = () => { const X = s.E.slice(0, s.n).map(e => MAT.map((_, j) => e[0] * L[0][j] + e[1] * L[1][j] + e[2] * L[2][j] + s.noise * e[3 + j])); const e = jacobiEig(cov(center(X))); s.vals = e.values; s.V = e.vectors.slice(0, 3).map((v, k) => (dot(v, Q[k]) < 0 ? v.map(x => -x) : v)); s.cos = s.V.map((v, k) => Math.abs(dot(v, Q[k]))); };
+    SC.slider('ctl-yc', { label: '天数 $n$', min: 30, max: 1000, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; comp(); up(); } });
+    SC.slider('ctl-yc', { label: '噪声（基点）', min: 0.2, max: 4, step: 0.1, value: s.noise, onInput: v => { s.noise = v; comp(); up(); } });
+    seeder = SC.seedControl('ctl-yc', { seed: 92, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chL.update(); chV.update(); }
+    const NM = ['PC1 水平', 'PC2 斜率', 'PC3 曲率'];
+    const chL = SC.chart('ch-yc-l', P => { const tot = s.vals.reduce((a, b) => a + b, 0); ro.set(`$n=${s.n}$：前三个主成分解释 ${s.vals.slice(0, 3).map(v => (100 * v / tot).toFixed(1) + '%').join(' / ')}（合计 ${(100 * s.vals.slice(0, 3).reduce((a, b) => a + b, 0) / tot).toFixed(1)}%）&nbsp;·&nbsp; 与真实载荷的 $|\\cos|$：${s.cos.map(v => v.toFixed(3)).join(' / ')}`); return { data: [
+      ...s.V.map((v, k) => ({ x: MAT, y: v, mode: 'lines+markers', line: { color: P.c[k], width: 2.5 }, marker: { size: 7 }, name: NM[k], hovertemplate: '%{x} 年：%{y:.3f}<extra>' + NM[k] + '</extra>' })),
+      ...Q.map((v, k) => ({ x: MAT, y: v, mode: 'lines', line: { color: P.c[k], width: 1.5, dash: 'dash' }, name: '真实（正交化）', showlegend: k === 0, hoverinfo: 'skip' })),
+    ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '期限（年，对数轴）' }, type: 'log' }, yaxis: { title: { text: '载荷' }, zeroline: true, zerolinecolor: P.axis } } }; });
+    const chV = SC.chart('ch-yc-v', P => { const tot = s.vals.reduce((a, b) => a + b, 0); return { data: [{ type: 'bar', x: M.range(1, 11).map(i => 'PC' + i), y: s.vals.map(v => v / tot), marker: { color: s.vals.map((_, i) => (i < 3 ? P.c[i] : P.ink2)) }, text: s.vals.map(v => (100 * v / tot).toFixed(1) + '%'), textposition: 'outside', textfont: { color: P.ink }, name: '解释方差', hovertemplate: '%{x}: %{y:.4f}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '主成分' } }, yaxis: { title: { text: '解释方差比例（对数）' }, type: 'log', range: [-4, 0.2] } } }; });
+  })();
+
+  /* ====================== 图 3：平行分析 ====================== */
+  (function () {
+    const s = { r: 2, n: 300, str: 0.6 }, p = 30;
+    const ro = SC.readout('ro-pa');
+    let seeder;
+    const eigVals = A => jacobiEig(A).values;
+    const gen = R => { s.R = R; s.Lmat = M.range(0, 8).map(() => M.range(0, p).map(() => R.normal())); s.Fz = M.range(0, 1000).map(() => M.range(0, 8).map(() => R.normal())); s.Ez = M.range(0, 1000).map(() => M.range(0, p).map(() => R.normal())); comp(); };
+    const comp = () => { const R = s.R, X = M.range(0, s.n).map(i => M.range(0, p).map(j => { let v = s.Ez[i][j]; for (let k = 0; k < s.r; k++) v += s.str * s.Fz[i][k] * s.Lmat[k][j]; return v; })); s.ev = eigVals(corrM(X)); const perm = M.range(0, 30).map(() => { const cols = M.range(0, p).map(j => { const c = X.map(r => r[j]); for (let i = c.length - 1; i > 0; i--) { const k = Math.floor(R.random() * (i + 1)); [c[i], c[k]] = [c[k], c[i]]; } return c; }); return eigVals(corrM(X.map((_, i) => cols.map(c => c[i])))); }); s.q95 = M.range(0, p).map(j => M.quantile(perm.map(e => e[j]), 0.95)); let k = 0; while (k < p && s.ev[k] > s.q95[k]) k++; s.pa = k; s.kaiser = s.ev.filter(v => v > 1).length; };
+    SC.slider('ctl-pa', { label: '真实因子数 $r$', min: 0, max: 8, step: 1, value: s.r, fmt: v => v.toFixed(0), onInput: v => { s.r = v; comp(); ch.update(); } });
+    SC.slider('ctl-pa', { label: '样本量 $n$', min: 40, max: 1000, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; comp(); ch.update(); } });
+    SC.slider('ctl-pa', { label: '因子强度', min: 0.1, max: 1.5, step: 0.05, value: s.str, onInput: v => { s.str = v; comp(); ch.update(); } });
+    seeder = SC.seedControl('ctl-pa', { seed: 93, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-pa', P => { const K = 15, mp = (1 + Math.sqrt(p / s.n)) ** 2; ro.set(`真实 $r=${s.r}$ &nbsp;·&nbsp; 平行分析选 <b>${s.pa}</b> &nbsp;·&nbsp; Kaiser（$\\lambda\\gt1$）选 <b>${s.kaiser}</b> &nbsp;·&nbsp; 纯噪声的 Marchenko–Pastur 上界 $(1+\\sqrt{p/n})^2=${F(mp, 2)}$`); return { data: [
+      { x: M.range(1, K + 1), y: s.ev.slice(0, K), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 8, color: s.ev.slice(0, K).map((v, i) => (i < s.pa ? P.c[0] : P.surface)), line: { color: P.c[0], width: 2 } }, name: '数据的特征值（实心 = 平行分析保留）', hovertemplate: 'λ%{x} = %{y:.3f}<extra></extra>' },
+      { x: M.range(1, K + 1), y: s.q95.slice(0, K), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: '打乱后特征值的 95% 分位数', hovertemplate: '%{y:.3f}<extra>打乱</extra>' },
+      { x: [1, K], y: [1, 1], mode: 'lines', line: { color: P.ink2, width: 1.5 }, name: 'Kaiser：λ = 1', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '特征值序号' }, dtick: 1 }, yaxis: { title: { text: '相关矩阵的特征值（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 4：核 PCA ====================== */
+  (function () {
+    const s = { fac: 0.3, gamma: 2, comp: '12', data: 'circles' };
+    const ro = SC.readout('ro-kp');
+    let seeder;
+    const gen = R => { s.R = R; s.base = M.range(0, 160).map(i => ({ t: 2 * Math.PI * R.random(), e: [R.normal(), R.normal()], u: R.random(), c: i % 2 })); build(); };
+    const build = () => { s.X = s.base.map(b => (s.data === 'circles' ? [(b.c ? s.fac : 1) * Math.cos(b.t) + 0.05 * b.e[0], (b.c ? s.fac : 1) * Math.sin(b.t) + 0.05 * b.e[1]] : (b.c ? [1 - Math.cos(b.u * Math.PI) + 0.08 * b.e[0], 0.5 - Math.sin(b.u * Math.PI) + 0.08 * b.e[1]] : [Math.cos(b.u * Math.PI) + 0.08 * b.e[0], Math.sin(b.u * Math.PI) + 0.08 * b.e[1]]))); s.y = s.base.map(b => b.c); fit(); };
+    const fit = () => { const n = s.X.length, K = s.X.map(a => s.X.map(b => Math.exp(-s.gamma * sq(a, b)))), rm = K.map(r => M.mean(r)), am = M.mean(rm), Kc = K.map((r, i) => r.map((v, j) => v - rm[i] - rm[j] + am)), e = jacobiEig(Kc); s.mu = e.values.slice(0, 4); s.Z = M.range(0, n).map(i => M.range(0, 4).map(k => Math.sqrt(Math.max(s.mu[k], 0)) * e.vectors[k][i])); s.acc = M.range(0, 4).map(k => { const z = s.Z.map(r => r[k]), ord = M.range(0, n).sort((a, b) => z[a] - z[b]); let best = 0; for (let c = 0; c <= n; c++) { let ok = 0; ord.forEach((i, r) => { ok += (r < c ? 0 : 1) === s.y[i] ? 1 : 0; }); best = Math.max(best, ok, n - ok); } return best / n; }); s.lin = pca(s.X, 2).Z; };
+    SC.segmented('ctl-kp', { label: '数据', options: [{ value: 'circles', label: '同心圆' }, { value: 'moons', label: '双月' }], value: s.data, onChange: v => { s.data = v; build(); up(); } });
+    SC.slider('ctl-kp', { label: '内圆半径', min: 0.2, max: 0.7, step: 0.05, value: s.fac, onInput: v => { s.fac = v; build(); up(); } });
+    SC.slider('ctl-kp', { label: '$\\gamma$（对数）', min: -3, max: 4, step: 0.1, value: Math.log(s.gamma), fmt: v => Math.exp(v).toFixed(2), onInput: v => { s.gamma = Math.exp(v); fit(); up(); } });
+    SC.segmented('ctl-kp', { label: '右图', options: [{ value: '12', label: 'KPC1 vs KPC2' }, { value: '13', label: 'KPC1 vs KPC3' }, { value: 'lin', label: '线性 PCA' }], value: s.comp, onChange: v => { s.comp = v; chZ.update(); } });
+    seeder = SC.seedControl('ctl-kp', { seed: 94, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chX.update(); chZ.update(); }
+    const chX = SC.chart('ch-kp-x', P => { ro.set(`$\\gamma=${F(s.gamma, 2)}$ &nbsp;·&nbsp; 单个核主成分上最好的阈值分类准确率：${s.acc.map((a, k) => `KPC${k + 1} ${(100 * a).toFixed(0)}%`).join('，')} &nbsp;·&nbsp; 前 4 个核特征值 ${s.mu.map(v => v.toFixed(2)).join(' / ')}`); return { data: [0, 1].map(c => ({ x: s.X.filter((_, i) => s.y[i] === c).map(v => v[0]), y: s.X.filter((_, i) => s.y[i] === c).map(v => v[1]), mode: 'markers', marker: { color: P.c[c], size: 7, line: { color: P.surface, width: 1 } }, name: c ? '类 1' : '类 0', hoverinfo: 'skip' })), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x₁' }, constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } }; });
+    const chZ = SC.chart('ch-kp-z', P => { const Z = s.comp === 'lin' ? s.lin : s.Z.map(r => [r[0], s.comp === '12' ? r[1] : r[2]]), lab = s.comp === 'lin' ? ['PC1', 'PC2'] : ['KPC1', s.comp === '12' ? 'KPC2' : 'KPC3']; return { data: [0, 1].map(c => ({ x: Z.filter((_, i) => s.y[i] === c).map(v => v[0]), y: Z.filter((_, i) => s.y[i] === c).map(v => v[1]), mode: 'markers', marker: { color: P.c[c], size: 7, line: { color: P.surface, width: 1 } }, name: c ? '类 1' : '类 0', hoverinfo: 'skip' })), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: lab[0] } }, yaxis: { title: { text: lab[1] } } } }; });
+  })();
+
+  /* ====================== 图 5：t-SNE 动画 ====================== */
+  (function () {
+    const s = { perp: 30, exag: true }, ITER = 700;
+    const ro = SC.readout('ro-ts');
+    let seeder;
+    const gen = R => { s.R = R; const cen = M.range(0, 6).map(() => M.range(0, 20).map(() => 4 * R.normal())); s.X = []; s.y = []; for (let i = 0; i < 240; i++) { const k = i % 6; s.X.push(gauss(R, cen[k], 1)); s.y.push(k); } reset(); };
+    const reset = () => { s.st = tsneInit(s.X, s.perp, s.R, { exag: s.exag }); tsneStep(s.st, true); };
+    SC.slider('ctl-ts', { label: '困惑度', min: 2, max: 100, step: 1, value: s.perp, fmt: v => v.toFixed(0), onInput: v => { s.perp = v; reset(); up(); } });
+    SC.checkbox('ctl-ts', { label: '早期夸大（×12，前 250 步）', value: s.exag, onChange: v => { s.exag = v; reset(); up(); } });
+    SC.animator('ctl-ts', { interval: 30, step: () => { if (s.st.t >= ITER) return false; for (let k = 0; k < 10; k++) tsneStep(s.st, k === 9); up(); return s.st.t < ITER; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-ts', { seed: 95, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chY.update(); chK.update(); }
+    const chY = SC.chart('ch-ts-y', P => { const Y = s.st.Y, n = s.st.n, last = s.st.kl[s.st.kl.length - 1]; ro.set(`第 ${s.st.t} / ${ITER} 步${s.exag && s.st.t <= 250 ? '（早期夸大中）' : ''} &nbsp;·&nbsp; KL$(P\\|Q)=${F(last.kl, 3)}$ &nbsp;·&nbsp; 困惑度 ${s.perp}（每个点约有 ${s.perp} 个「有效邻居」；每簇 40 个点）`); return { data: M.range(0, 6).map(k => ({ x: M.range(0, n).filter(i => s.y[i] === k).map(i => Y[2 * i]), y: M.range(0, n).filter(i => s.y[i] === k).map(i => Y[2 * i + 1]), mode: 'markers', marker: { color: P.c[k], size: 6, line: { color: P.surface, width: 0.6 } }, name: '簇 ' + (k + 1), hoverinfo: 'skip' })), layout: { showlegend: false, xaxis: { title: { text: 't-SNE 1（无单位）' } }, yaxis: { title: { text: 't-SNE 2' }, scaleanchor: 'x' } } }; });
+    const chK = SC.chart('ch-ts-k', P => ({ data: [{ x: s.st.kl.map(v => v.t), y: s.st.kl.map(v => v.kl), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'KL', hovertemplate: '第 %{x} 步<br>KL = %{y:.3f}<extra></extra>' }], layout: { showlegend: false, shapes: s.exag ? [{ type: 'rect', xref: 'x', yref: 'paper', x0: 0, x1: 250, y0: 0, y1: 1, fillcolor: SC.alpha(P.ink2, 0.12), line: { width: 0 } }] : [], xaxis: { title: { text: '迭代步数' }, range: [0, ITER] }, yaxis: { title: { text: 'KL(P‖Q)（按真实 P 计算）' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 6：t-SNE 陷阱 ====================== */
+  (function () {
+    const s = { trap: 'size', perp: 30 };
+    const ro = SC.readout('ro-trap');
+    let seeder;
+    const z10 = () => new Array(10).fill(0);
+    const gen = R => { s.R = R; s.Zn = M.range(0, 300).map(() => M.range(0, 10).map(() => R.normal())); build(); };
+    const build = () => { const Z = s.Zn; if (s.trap === 'size') { s.X = Z.slice(0, 200).map((z, i) => (i < 100 ? z : z.map((v, j) => 10 * v + (j === 0 ? 60 : 0)))); s.y = M.range(0, 200).map(i => (i < 100 ? 0 : 1)); } else if (s.trap === 'dist') { s.X = Z.slice(0, 240).map((z, i) => z.map((v, j) => v + (j === 0 ? [0, 10, 60][Math.floor(i / 80)] : 0))); s.y = M.range(0, 240).map(i => Math.floor(i / 80)); } else { s.X = Z.slice(0, 240); s.y = M.range(0, 240).map(() => 0); } s.P2 = pca(s.X, 2).Z; run(); };
+    const run = () => { s.Y = tsneRun(s.X, s.perp, SC.rng(951), 600); };
+    const spread = (Y, I) => { const m = Y[0].map((_, j) => M.mean(I.map(i => Y[i][j]))); return Math.sqrt(M.mean(I.map(i => sq(Y[i], m)))); };
+    const cen = (Y, k) => { const I = M.range(0, Y.length).filter(i => s.y[i] === k); return Y[0].map((_, j) => M.mean(I.map(i => Y[i][j]))); };
+    SC.segmented('ctl-trap', { label: '陷阱', options: [{ value: 'size', label: '大小（σ = 1 vs 10）' }, { value: 'dist', label: '距离（10 vs 60）' }, { value: 'noise', label: '纯噪声' }], value: s.trap, onChange: v => { s.trap = v; build(); up(); } });
+    SC.slider('ctl-trap', { label: '困惑度', min: 2, max: 100, step: 1, value: s.perp, fmt: v => v.toFixed(0), onInput: v => { s.perp = v; run(); up(); } });
+    seeder = SC.seedControl('ctl-trap', { seed: 96, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chP.update(); chT.update(); }
+    const scat = (P, Y, ttl) => ({ data: [...new Set(s.y)].map(k => ({ x: Y.filter((_, i) => s.y[i] === k).map(v => v[0]), y: Y.filter((_, i) => s.y[i] === k).map(v => v[1]), mode: 'markers', marker: { color: s.trap === 'noise' ? P.ink2 : P.c[k], size: 6, opacity: 0.85 }, name: s.trap === 'noise' ? '噪声' : ['A', 'B', 'C'][k], hoverinfo: 'skip' })), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: ttl + ' 1' } }, yaxis: { title: { text: ttl + ' 2' }, scaleanchor: 'x' } } });
+    const chP = SC.chart('ch-trap-p', P => scat(P, s.P2, '原始数据 PC'));
+    const chT = SC.chart('ch-trap-t', P => {
+      const I = k => M.range(0, s.X.length).filter(i => s.y[i] === k);
+      if (s.trap === 'size') ro.set(`散布之比（B / A）：原空间 $${F(spread(s.X, I(1)) / spread(s.X, I(0)), 2)}$，t-SNE 中 $${F(spread(s.Y, I(1)) / spread(s.Y, I(0)), 2)}$`);
+      else if (s.trap === 'dist') { const c = [0, 1, 2].map(k => cen(s.Y, k)), c0 = [0, 1, 2].map(k => cen(s.X, k)), r0 = Math.sqrt(sq(c0[2], c0[0]) / sq(c0[1], c0[0])), r1 = Math.sqrt(sq(c[2], c[0]) / sq(c[1], c[0])); ro.set(`簇中心距离 A–B : A–C &nbsp;原空间 1 : $${F(r0, 2)}$，t-SNE（困惑度 ${s.perp}）1 : $${F(r1, 2)}$`); }
+      else ro.set(`纯 10 维高斯噪声，没有任何簇结构；困惑度 ${s.perp}。可信度（10 近邻）$${F(trust(s.X, s.Y, 10), 3)}$`);
+      return scat(P, s.Y, 't-SNE');
+    });
+  })();
+
+  /* ====================== 图 7：方法比较 ====================== */
+  (function () {
+    const s = { data: 'roll' };
+    const ro = SC.readout('ro-cmp');
+    let seeder;
+    const gen = R => { s.R = R; if (s.data === 'roll') { s.X = []; s.c = []; for (let i = 0; i < 350; i++) { const t = 1.5 * Math.PI * (1 + 2 * R.random()), h = 21 * R.random(); s.X.push([t * Math.cos(t) + 0.3 * R.normal(), h + 0.3 * R.normal(), t * Math.sin(t) + 0.3 * R.normal()]); s.c.push(t); } } else { s.X = []; s.c = []; for (let i = 0; i < 300; i++) { const k = Math.floor(i / 100); s.X.push(M.range(0, 10).map(j => R.normal() + (j === 0 ? [0, 10, 60][k] : 0))); s.c.push(k); } } const geo = geodesic(s.X, 10), idx = M.range(0, s.X.length).filter(i => i % 2 === 0), gp = pairs(geo, idx), finite = gp.map(v => isFinite(v));
+      const kp = (() => { const K = s.X.map(a => s.X.map(b => Math.exp(-(s.data === 'roll' ? 0.01 : 0.005) * sq(a, b)))), rm = K.map(r => M.mean(r)), am = M.mean(rm), e = jacobiEig(K.map((r, i) => r.map((v, j) => v - rm[i] - rm[j] + am))); return M.range(0, s.X.length).map(i => [0, 1].map(k => Math.sqrt(Math.max(e.values[k], 0)) * e.vectors[k][i])); })();
+      s.res = [['PCA', pca(s.X, 2).Z], ['核 PCA', kp], ['t-SNE', tsneRun(s.X, 30, SC.rng(971), 700)], ['UMAP（简化）', umapRun(s.X, SC.rng(972)).Y]].map(([n, Y]) => { const ed = pairs(Y.map(a => Y.map(b => Math.sqrt(sq(a, b)))), idx); return { n, Y, tw: trust(s.X, Y, 10), sp: spearman(gp.filter((_, i) => finite[i]), ed.filter((_, i) => finite[i])) }; }); };
+    SC.segmented('ctl-cmp', { label: '数据', options: [{ value: 'roll', label: '瑞士卷（3 维）' }, { value: 'clus', label: '三簇（10 维，距离 10 与 60）' }], value: s.data, onChange: v => { s.data = v; gen(s.R); ch3.update(); ch.update(); } });
+    seeder = SC.seedControl('ctl-cmp', { seed: 97, fixed: false, onResample: R => { gen(R); ch3.update(); ch.update(); } });
+    gen(seeder.rng());
+    const ch3 = SC.chart('ch-cmp-3d', P => {
+      const roll = s.data === 'roll', Z = roll ? s.X : pca(s.X, 3).Z;
+      const ax = t => ({ title: { text: t }, color: P.ink2, gridcolor: P.grid, zerolinecolor: P.axis, backgroundcolor: P.surface, showbackground: true, showticklabels: false });
+      const tr = roll ? [{ type: 'scatter3d', mode: 'markers', x: Z.map(v => v[0]), y: Z.map(v => v[1]), z: Z.map(v => v[2]), marker: { size: 3, color: s.c, colorscale: 'Viridis', opacity: 0.9 }, name: '瑞士卷', hovertemplate: '沿卷坐标 t = %{marker.color:.2f}<extra></extra>' }]
+        : [0, 1, 2].map(k => ({ type: 'scatter3d', mode: 'markers', x: Z.filter((_, i) => s.c[i] === k).map(v => v[0]), y: Z.filter((_, i) => s.c[i] === k).map(v => v[1]), z: Z.filter((_, i) => s.c[i] === k).map(v => v[2]), marker: { size: 3, color: P.c[k] }, name: '簇 ' + 'ABC'[k], hoverinfo: 'name' }));
+      return { data: tr, layout: { uirevision: s.data, margin: { l: 0, r: 0, t: 30, b: 0 }, showlegend: !roll, legend: { orientation: 'h', y: 1.06 },
+        title: { text: roll ? '降维之前：三维瑞士卷（颜色 = 沿卷坐标 t）' : '降维之前：10 维三簇的前 3 个主成分', font: { size: 13, color: P.ink }, y: 0.98 },
+        scene: { aspectmode: roll ? 'data' : 'cube', xaxis: ax(roll ? 'x' : 'PC1'), yaxis: ax(roll ? 'y（高度）' : 'PC2'), zaxis: ax(roll ? 'z' : 'PC3'), camera: { eye: { x: 0.2, y: -1.9, z: 0.9 } } } } };
+    });
+    const ch = SC.chart('ch-cmp', P => {
+      ro.set(s.res.map(r => `${r.n}：可信度 $${F(r.tw, 3)}$，测地相关 $${F(r.sp, 3)}$`).join(' &nbsp;·&nbsp; '));
+      const ax = i => (i ? String(i + 1) : ''), roll = s.data === 'roll';
+      return { data: s.res.map((r, i) => ({ x: r.Y.map(v => v[0]), y: r.Y.map(v => v[1]), xaxis: 'x' + ax(i), yaxis: 'y' + ax(i), mode: 'markers', marker: roll ? { color: s.c, colorscale: 'Viridis', size: 4.5 } : { color: s.c.map(k => P.c[k]), size: 4.5 }, name: r.n, hoverinfo: 'skip' })),
+        layout: { showlegend: false, grid: { rows: 1, columns: 4, pattern: 'independent' }, margin: { t: 44, l: 30, r: 10, b: 30 },
+          annotations: s.res.map((r, i) => ({ text: `${r.n}<br>可信度 ${r.tw.toFixed(3)} · 测地相关 ${r.sp.toFixed(2)}`, xref: `x${ax(i)} domain`, yref: 'paper', x: 0.5, y: 1.14, showarrow: false, font: { size: 11, color: P.ink } })),
+          ...Object.fromEntries(M.range(0, 4).flatMap(i => [[`xaxis${ax(i)}`, { showticklabels: false, zeroline: false }], [`yaxis${ax(i)}`, { showticklabels: false, zeroline: false }]])) } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 15, chapter: 'A16', tip: 'PCA 的最大方差推导、随机矩阵' },
+    { id: 'b02', label: 'B03 正则化', x: 9, y: 50, chapter: 'B03', tip: '岭回归 = 对主成分方向的连续收缩' },
+    { id: 'b05', label: 'B05 SVM 与核方法', x: 9, y: 85, chapter: 'B05', tip: '核技巧 → 核 PCA' },
+    { id: 'self', label: 'B09 降维', x: 38, y: 50, self: true, tip: 'PCA、核 PCA、MDS、t-SNE、UMAP' },
+    { id: 'b08', label: 'B08 聚类', x: 68, y: 15, chapter: 'B08', tip: '降维后聚类；t-SNE 上的「簇」需验证' },
+    { id: 'b12', label: 'B12 神经网络', x: 68, y: 50, chapter: 'B12', tip: '线性自编码器 = PCA 子空间' },
+    { id: 'b16', label: 'B16 生成模型', x: 68, y: 85, chapter: 'B16', tip: 'VAE：概率版的非线性降维' },
+  ], [
+    { from: 'a16', to: 'self' }, { from: 'b02', to: 'self' }, { from: 'b05', to: 'self' },
+    { from: 'self', to: 'b08' }, { from: 'self', to: 'b12' }, { from: 'self', to: 'b16' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b09', () => {
+    const rows = [], R = SC.rng(901), X = M.range(0, 80).map(() => { const f = [R.normal(), R.normal()]; return M.range(0, 6).map(j => f[0] * (j + 1) / 3 + f[1] * (j % 2 ? 1 : -1) + 0.3 * R.normal()); }), Xc = center(X), e = jacobiEig(cov(Xc)), n = X.length;
+    { const k = 2, V = e.vectors.slice(0, k), err = Xc.reduce((t, r) => t + r.reduce((u, v, j) => u + (v - V.reduce((w, vec) => w + dot(r, vec) * vec[j], 0)) ** 2, 0), 0);
+      rows.push({ name: 'Eckart–Young：重构误差 $=(n-1)\\sum_{j\\gt k}\\lambda_j$', analytic: (n - 1) * e.values.slice(k).reduce((a, b) => a + b, 0), numeric: err, tol: 1e-8 });
+      rows.push({ name: '特征向量正交：$\\max|\\bm v_i\\T\\bm v_j-\\delta_{ij}|$', analytic: 0, numeric: Math.max(...e.vectors.flatMap((a, i) => e.vectors.map((b, j) => Math.abs(dot(a, b) - (i === j ? 1 : 0))))), tol: 1e-10 });
+      rows.push({ name: '特征值之和 = 总方差（迹）', analytic: cov(Xc).reduce((t, r, i) => t + r[i], 0), numeric: e.values.reduce((a, b) => a + b, 0), tol: 1e-10 }); }
+    { const K = Xc.map(a => Xc.map(b => dot(a, b))), ek = jacobiEig(K), z = M.range(0, n).map(i => Math.sqrt(ek.values[0]) * ek.vectors[0][i]), zp = Xc.map(r => dot(r, e.vectors[0])), sgn = Math.sign(dot(z, zp));
+      rows.push({ name: '习题 3：线性核 PCA 得分 = PCA 得分（第 1 维）', analytic: 0, numeric: Math.max(...z.map((v, i) => Math.abs(sgn * v - zp[i]))), tol: 1e-7 }); }
+    { const Dm = D2(Xc), rm = Dm.map(r => M.mean(r)), am = M.mean(rm), B = Dm.map((r, i) => r.map((v, j) => -0.5 * (v - rm[i] - rm[j] + am))), eb = jacobiEig(B), z = M.range(0, n).map(i => Math.sqrt(eb.values[0]) * eb.vectors[0][i]), zp = Xc.map(r => dot(r, e.vectors[0])), sgn = Math.sign(dot(z, zp));
+      rows.push({ name: 'Python [5]：经典 MDS 坐标 = PCA 得分（第 1 维）', analytic: 0, numeric: Math.max(...z.map((v, i) => Math.abs(sgn * v - zp[i]))), tol: 1e-7 }); }
+    { const xs = [[0], [1], [3]], Dm = D2(xs), rm = Dm.map(r => M.mean(r)), am = M.mean(rm), B = Dm.map((r, i) => r.map((v, j) => -0.5 * (v - rm[i] - rm[j] + am))); rows.push({ name: '习题 7：$B$ 的非零特征值 $=42/9$', analytic: 42 / 9, numeric: jacobiEig(B).values[0], tol: 1e-10 }); }
+    { const cp = condP(D2(X), 15), H = cp.P.map((r, i) => -r.reduce((t, p, j) => t + (j !== i && p > 0 ? p * Math.log(p) : 0), 0)); rows.push({ name: 't-SNE：每个点的困惑度 $e^{H}$ = 15（最大偏差）', analytic: 0, numeric: Math.max(...H.map(h => Math.abs(Math.exp(h) - 15))), tol: 1e-3 }); }
+    { const Xs = X.slice(0, 25), st = tsneInit(Xs, 5, SC.rng(902)); for (let i = 0; i < 2 * st.n; i++) st.Y[i] = SC.rng(903 + i).normal(); st.exag = false; st.t = 300; const Y0 = Float64Array.from(st.Y), klAt = Y => { let Z = 0; const m = st.n; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) if (i !== j) Z += 1 / (1 + (Y[2 * i] - Y[2 * j]) ** 2 + (Y[2 * i + 1] - Y[2 * j + 1]) ** 2); let kl = 0; for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) if (i !== j) { const p = st.P[i * m + j], q = 1 / (1 + (Y[2 * i] - Y[2 * j]) ** 2 + (Y[2 * i + 1] - Y[2 * j + 1]) ** 2) / Z; kl += p * Math.log(p / Math.max(q, 1e-12)); } return kl; };
+      let psum = 0; for (let i = 0; i < st.P.length; i++) psum += st.P[i]; rows.push({ name: 't-SNE：联合概率 $\\sum_{i\\ne j}p_{ij}=1$', analytic: 1, numeric: psum, tol: 1e-6 });
+      const G = tsneStep(st, false), h = 1e-6, Yp = Float64Array.from(Y0), Ym = Float64Array.from(Y0); Yp[4] += h; Ym[4] -= h; rows.push({ name: '习题 2：t-SNE 解析梯度 = 有限差分（坐标 $y_{3,1}$）', analytic: (klAt(Yp) - klAt(Ym)) / (2 * h), numeric: G[4], tol: 1e-6 }); }
+    { const u = umapRun(X.slice(0, 60), SC.rng(904), 10, 1); rows.push({ name: 'UMAP：$\\sum_jw_{j\\mid i}=\\log_2k$（$k=10$，最大偏差）', analytic: 0, numeric: Math.max(...u.sig.map(v => Math.abs(v - Math.log2(10)))), tol: 1e-6 }); }
+    { const xs = [1, 1.5, 2, 3].map(d => 1 / (1 + 1.577 * d ** (2 * 0.895))), tg = [1, 1.5, 2, 3].map(d => Math.exp(-(d - 0.1))); rows.push({ name: 'UMAP：$a=1.577,b=0.895$ 时曲线与目标 $e^{-(d-0.1)}$ 的最大差', analytic: 0, numeric: Math.max(...xs.map((v, i) => Math.abs(v - tg[i]))), tol: 0.05 }); }
+    rows.push({ name: '可信度：恒等嵌入 = 1', analytic: 1, numeric: trust(X.slice(0, 40), X.slice(0, 40), 5), tol: 1e-12 });
+    rows.push({ name: '习题 1：前两个主成分解释 80%', analytic: 0.8, numeric: (5 + 3) / 10, tol: 1e-12 });
+    rows.push({ name: '习题 5：$p=(0.5,0.25,0.25)$ 的困惑度 $2^{1.5}$', analytic: 2 ** 1.5, numeric: 2 ** -[0.5, 0.25, 0.25].reduce((t, p) => t + p * Math.log2(p), 0), tol: 1e-12 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

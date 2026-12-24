@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F03 高维推断 I：选择后推断与去偏 Lasso · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="F03">
+<main>
+
+<h1>F03 高维推断 I：选择后推断与去偏 Lasso</h1>
+<p class="subtitle">你有 200 个候选因子、两年的周度数据。先用 Lasso 或逐步回归挑出几个「最好的」，再把它们放进 OLS，报告 $t$ 统计量和 95% 置信区间。这是量化研究里最常见的流程之一，也是最常见的统计错误之一。同一份数据先拿来挑、再拿来检验，$t$ 统计量就不再服从 $t$ 分布。号称 95% 的区间，实际套住真值的比例可以掉到接近 0。本章讲三类修复办法。第一类是样本分割：把数据切成两半，一半用来挑，一半用来检验。第二类是条件推断：承认「它是挑出来的」，在这个前提下重新算概率，工具是多面体引理和截断正态。第三类是去偏 Lasso：不做挑选，直接修掉 Lasso 每个系数的偏差。最后讲一个相近的问题：控制变量有几百个时，怎样估准一个处理效应。办法叫后双重选择。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>先选变量再做 OLS 的 $t$ 检验错在哪里？错多少？</td><td>选择事件、条件分布、覆盖率模拟</td><td>3.1</td></tr>
+<tr><td>最简单的有效办法是什么？代价多大？</td><td>样本分割、多次分割与 p 值聚合</td><td>3.2</td></tr>
+<tr><td>能不能用全部数据、只「扣掉」选择用掉的信息？</td><td>多面体引理、截断正态枢轴量、选择性区间</td><td>3.3–3.4</td></tr>
+<tr><td>$p\gt n$ 时怎样给单个系数一个置信区间？</td><td>去偏 Lasso、节点回归、精度矩阵</td><td>3.5</td></tr>
+<tr><td>几百个控制变量中，处理效应怎样估才不偏？</td><td>后双重选择、Neyman 正交、与双重机器学习（DML）的关系</td><td>3.6</td></tr>
+<tr><td>几百个候选特征里，哪些真的有用？</td><td>加密截面例子：三种做法对比</td><td>3.7</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">OLS 的 $t$ 检验与置信区间（<a href="A11-linear-regression.html">A11</a>、<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>估出一个回归系数之后，还要说清楚它有多准。OLS（普通最小二乘）在下面的模型里能精确回答这个问题：$\bm y=X\bm\beta+\bm\varepsilon$，$\bm\varepsilon\sim\N(\bm 0,\sigma^2I_n)$，$X$ 为 $n\times p$ 的固定矩阵且列满秩。一行是一个观测，一列是一个变量。这时估计值服从正态分布，中心就是真值：</p>
+  $$\hat{\bm\beta}=(X\T X)^{-1}X\T\bm y\sim\N\big(\bm\beta,\sigma^2(X\T X)^{-1}\big)$$
+  <p>$\sigma^2$ 不知道，就用残差来估：$\hat\sigma^2=\|\bm y-X\hat{\bm\beta}\|^2/(n-p)$。这样得到 $t$ 统计量，也就是「估计值离真值有几个标准误」：$t_j=(\hat\beta_j-\beta_j)/\widehat{\text{se}}_j\sim t_{n-p}$。它的分布不含任何未知参数，这样的量叫枢轴量。反过来解，就得到 95% 区间 $\hat\beta_j\pm t_{0.975,n-p}\widehat{\text{se}}_j$。</p>
+  <p>这里有一个平时不会说出口的前提：<strong>模型（用哪些列）是在看数据之前定下的</strong>。本章的全部内容，都是在处理这个前提被打破之后的问题。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">多重检验：Bonferroni 与 BH（<a href="A09-multiple-testing.html">A09</a>）</div>
+  <p>一次检验有 5% 的误报概率，同时做很多次，误报就会越积越多。A09 讲过两种校正办法。</p>
+  <p><strong>Bonferroni</strong>：检验 $m$ 个原假设时，把每个检验的水平降为 $\alpha/m$。它依据的是 $\P(\cup_jA_j)\le\sum_j\P(A_j)$：至少出一次错的概率，不会超过各次出错概率之和。所以族错误率（至少误报一个的概率，FWER）$\le\alpha$。</p>
+  <p><strong>BH</strong>（Benjamini–Hochberg）：把 p 值从小到大排好，$p_{(1)}\le\cdots\le p_{(m)}$，拒绝前 $k$ 个，$k=\max\{i:p_{(i)}\le iq/m\}$。在检验独立或正相关时，它控制错误发现率（宣布的发现里平均有多大比例是误报，FDR）$\le q$。</p>
+  <p>A09 还讲了「回测选择偏差」与「赢家诅咒」：从很多策略里挑出最好的，它的样本内成绩平均来说会高估真实水平。本章把这个现象放进回归模型里，并给出精确的修正。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Lasso、软阈值与 KKT 条件（<a href="B03-regularization.html">B03</a>）</div>
+  <p>Lasso 在最小二乘上加一项惩罚：系数的绝对值之和乘以 $\lambda$。结果是一部分系数正好变成 0，等于顺便选了变量：</p>
+  $$\hat{\bm\beta}=\argmin_{\bm\beta}\frac1{2n}\|\bm y-X\bm\beta\|^2+\lambda\|\bm\beta\|_1$$
+  <p>各列互不相关、长度也统一时（正交设计，$X\T X/n=I$），每个系数可以单独算：$\hat\beta_j=\operatorname{sign}(z_j)(|z_j|-\lambda)_+$，$z_j=\bm x_j\T\bm y/n$。这叫软阈值：大小不到 $\lambda$ 的直接变 0，超过的也要<strong>向 0 缩掉 $\lambda$</strong>。例如 $\lambda=0.3$ 时，0.8 变成 0.5，0.25 变成 0。</p>
+  <p>一般情形没有现成公式，但最优解必须满足 KKT 条件，它管的是每个变量和残差的「相关」。本章说一个变量和残差（或和 $\bm y$）的「相关」，指的都是内积，例如 $\frac1n\bm x_j\T(\bm y-X\hat{\bm\beta})$，不是 −1 到 1 之间的相关系数。规矩有两条：入选的变量，相关的大小正好等于 $\lambda$，正负号和系数一致；没入选的，相关的大小不超过 $\lambda$。</p>
+  <ul>
+    <li>$\hat\beta_j\ne0$ 时：$\frac1n\bm x_j\T(\bm y-X\hat{\bm\beta})=\lambda\,\operatorname{sign}(\hat\beta_j)$；</li>
+    <li>$\hat\beta_j=0$ 时：$\big|\frac1n\bm x_j\T(\bm y-X\hat{\bm\beta})\big|\le\lambda$。</li>
+  </ul>
+  <p>B03 已经指出「Lasso 选出变量，再报告 OLS 的 p 值」是错的。本章回答「那应该怎么做」。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">多元正态：线性变换与独立性（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>本章的证明反复用到多元正态的两条性质。第一条：做线性变换后还是正态。若 $\bm y\sim\N(\bm\mu,\Sigma)$，则 $A\bm y+\bm c\sim\N(A\bm\mu+\bm c,A\Sigma A\T)$。第二条：对联合正态的向量，不相关就是独立。$\bm u=A\bm y$ 与 $\bm w=B\bm y$ 独立，当且仅当 $\Cov(\bm u,\bm w)=A\Sigma B\T=0$。3.3 节会用第二条把 $\bm y$ 拆成两块：「我们关心的方向 $\bm\eta\T\bm y$」，和「与它不相关的剩余部分」。这两块互相独立。</p>
+  <p>A16 还讲过 <strong>Schur 补</strong>。它回答的是：知道 $\bm X_2$ 之后，$\bm X_1$ 还剩多少不确定？答案是原来的方差，减去被 $\bm X_2$ 解释掉的部分：</p>
+  $$\Var(\bm X_1\mid\bm X_2)=\Sigma_{11}-\Sigma_{12}\Sigma_{22}^{-1}\Sigma_{21}$$
+  <p>这个量与 $\bm x_2$ 具体取什么值无关，也就是「$\bm X_1$ 对 $\bm X_2$ 做总体回归后的残差协方差」。3.5 节会用它推出分块求逆公式：记 $\Theta=\Sigma^{-1}$，则 $\Theta_{11}=(\Sigma_{11}-\Sigma_{12}\Sigma_{22}^{-1}\Sigma_{21})^{-1}$、$\Theta_{12}=-\Theta_{11}\Sigma_{12}\Sigma_{22}^{-1}$。现在不用记，到时候会一步步推。它的用处是：协方差矩阵的逆，每一行都可以用一次回归算出来。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">遗漏变量偏差与双重机器学习（<a href="C01-causal-inference-1.html">C01</a>、<a href="A11-linear-regression.html">A11</a>、<a href="C02-causal-inference-2.html">C02</a>）</div>
+  <p>这三件事都和「估一个处理效应，同时控制其他变量」有关，3.6 节会用到。</p>
+  <p><strong>遗漏变量偏差</strong>（C01 3.6）：真实模型是 $y=\alpha d+\bm x\T\bm\beta+\varepsilon$，你却只把 $y$ 对 $d$ 回归，系数会趋向 $\alpha+\Cov(d,\bm x\T\bm\beta)/\Var(d)$，而不是 $\alpha$。漏掉的变量如果既和处理 $d$ 有关、又影响结果 $y$，多出来的那一项就不是 0。</p>
+  <p><strong>Frisch–Waugh–Lovell 定理</strong>（A11）：多元回归里 $d$ 的系数可以分两步得到。先把 $y$ 和 $d$ 各自对其他变量回归，留下残差；再把两份残差做一次简单回归。</p>
+  <p><strong>双重机器学习</strong>（C02，double machine learning，DML）：把上面那两个「对其他变量的回归」换成灵活的机器学习模型，并做交叉拟合，也就是用一部分数据学模型、在另一部分数据上算残差，再轮换。3.6 的后双重选择是它在 Lasso 上的前身。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>选择后推断</td><td>post-selection inference</td><td>先用数据挑出模型，再用数据给挑中的系数做检验或区间。这类方法要把「挑过」这件事算进去</td></tr>
+<tr><td>选择事件</td><td>selection event</td><td>所有会让算法恰好选出这个模型的数据，合在一起的集合</td></tr>
+<tr><td>选择性推断</td><td>selective inference</td><td>只在「它被选中了」的那些情形里算概率，使错误率对被选中的假设仍然正确</td></tr>
+<tr><td>样本分割</td><td>sample splitting</td><td>一部分数据用于选模型，另一部分独立的数据用于推断</td></tr>
+<tr><td>多面体引理</td><td>polyhedral lemma</td><td>选择事件能写成一组线性不等式 $\{A\bm y\le\bm b\}$ 时，我们关心的估计值 $\bm\eta\T\bm y$ 的条件分布，就是两头或一头被切掉的正态分布</td></tr>
+<tr><td>截断正态枢轴量</td><td>truncated Gaussian pivot</td><td>把估计值代进它自己的截断正态分布函数：$F^{[V^-,V^+]}_{\bm\eta\T\bm\mu,\,\sigma^2\|\bm\eta\|^2}(\bm\eta\T\bm y)$。在被选中的条件下，它服从 $U(0,1)$，可以用来算 p 值和区间</td></tr>
+<tr><td>去偏 Lasso</td><td>debiased / desparsified Lasso</td><td>给 Lasso 加一步修正，把被缩掉的部分补回来，使单个系数近似正态</td></tr>
+<tr><td>节点回归</td><td>nodewise regression</td><td>让每个变量轮流当因变量，对其余变量做一次 Lasso，拼出精度矩阵 $\Sigma^{-1}$ 的近似</td></tr>
+<tr><td>精度矩阵</td><td>precision matrix</td><td>协方差矩阵的逆 $\Theta=\Sigma^{-1}$。第 $j$ 行记录的是：给定其余变量后，变量 $j$ 和它们各自还有多少直接联系</td></tr>
+<tr><td>后双重选择</td><td>post-double-selection</td><td>做两次 Lasso，一次找能预测结果的变量，一次找能预测处理的变量；合在一起当控制变量，再做 OLS</td></tr>
+<tr><td>Neyman 正交</td><td>Neyman orthogonality</td><td>一种对小误差不敏感的设计。扰动参数（不关心、但不估就算不出目标的量）估偏一点，传到答案里的只有「误差乘误差」那么大</td></tr>
+<tr><td>筛选性质</td><td>screening property</td><td>选出的集合没有漏掉任何真信号：$S\subseteq\hat S$，$S$ 是真信号的集合，$\hat S$ 是选出的集合</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A08 / A11：枢轴量、$t$ 检验、OLS 的抽样分布</li>
+      <li>A09：Bonferroni、BH、赢家诅咒</li>
+      <li>B03：Lasso、软阈值、KKT 条件</li>
+      <li>A16：多元正态的线性变换与独立性</li>
+      <li>C02：双稳健估计（AIPW）与双重机器学习的思想</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>用模拟量化「先选后测」的覆盖率损失，向同事解释它为什么错</li>
+      <li>设计样本分割与多次分割，并估算功效代价</li>
+      <li>推导多面体引理，手算截断正态 p 值与选择性区间</li>
+      <li>实现去偏 Lasso（节点回归），说清它需要的稀疏度条件</li>
+      <li>用后双重选择在几百个控制变量下估计处理效应</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：从 200 个因子里挑出来的「显著」</h2>
+<p>设想你在预测 BTC 下周的收益。候选信号有 200 个：各交易所的资金费率、未平仓量变化、链上活跃地址、交易所净流入、稳定币发行、社交媒体提及量……数据源很多，历史却很短：两年的周度数据只有约 100 个观测。你的流程是：算出每个信号与下周收益的相关系数，挑出最强的那个，做一元 OLS，报告 $t$ 统计量。</p>
+<p>假设这 200 个信号其实全是噪声。挑出来的那个，$|t|$ 平均会有多大？Python [1] 模拟了几种情形。只有 1 个候选时，平均 $|t|=0.78$，这是纯噪声的正常水平（标准正态 $|Z|$ 的均值约 0.80）。候选增加到 10 个，变成 1.88；50 个，2.52；200 个，2.98。而 $|t|$ 过了 1.96 左右就会被叫作「显著」。</p>
+<p>为什么候选一多就会这样？要让最强的那个也不越线，就得所有候选都不越线。每个不越线的概率是 0.95，10 个独立的候选都不越线，概率大约只有 $0.95^{10}\approx0.60$，模拟结果是 0.617。到了 200 个候选，<strong>几乎每一次</strong>实验都能报告一个 $p\lt0.05$ 的「发现」，它的 95% 置信区间套住真值 0 的比例只有 0.1%。</p>
+<p>OLS 的公式没有错，错在它回答的不是你问的问题。OLS 的 $t$ 分布描述的是「事先随便指定一个变量」时的 $t$ 统计量。你报告的却是「200 个里最大的那个」，最大值平均来说比随便一个要大，服从的不是同一个分布。</p>
+<p>这就是 A09 的多重检验问题，只是藏在了一个看起来只做了一次检验的回归里。修复的思路有三种，本章逐一展开：</p>
+<ol>
+  <li><strong>样本分割</strong>：前 50 周用来挑信号，后 50 周用来检验。后一半数据没有参与挑选，只要它和前一半独立，检验就有效。代价是挑选和检验各只用了一半的数据。</li>
+  <li><strong>条件推断</strong>：既然「这个信号被选中」是已知的，就只在这种情形里算概率。被选中，说明它的 $|t|$ 比其他 199 个都大。所以它的分布不再是完整的正态：假如它是正的，低于某个门槛的部分就被切掉了，这叫截断正态。用截断正态算 p 值，挑选和检验都能用上全部数据，只「扣掉」挑选已经用掉的信息。</li>
+  <li><strong>去偏</strong>：不挑，而是用 Lasso 对全部 200 个系数同时估计。Lasso 会把系数往 0 压，这叫收缩偏差。把这份偏差补回来，每个系数就近似服从正态分布。然后像 A09 那样，对 200 个 p 值做多重检验校正。</li>
+</ol>
+<p>与传统股票市场相比，加密数据让这个问题更突出。候选特征更多，动辄几百个。同一个指标在多家交易所各有一份，彼此高度相关，Lasso 在它们之间挑谁带有很大的偶然性。有效历史更短。市场状态的切换也更频繁，「挑选期」和「检验期」的规律可能已经不同。传统市场也有同样的问题，叫「因子动物园」：几百个已发表的因子里，很多经不起多重检验校正。Harvey、Liu、Zhu 2016 年的 <em>…and the Cross-Section of Expected Returns</em> 讨论的就是这件事。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 问题：选择让枢轴量失效</h3>
+<p>先把上一节的问题写成公式，看清楚 95% 是在哪一步丢掉的。</p>
+<p>数据是 $\bm y\in\R^n$。选择程序可以是 Lasso、逐步回归，也可以是「挑相关最大的」。不管哪一种，都是喂进数据、吐出一个模型，所以写成 $\hat M=\hat M(\bm y)$。$\hat M\subseteq\{1,\dots,p\}$ 是选中的变量集合，它随数据变，所以是随机的。</p>
+<p>选中之后，我们要推断的是系数 $\beta_{j\cdot\hat M}$，读作「在只含 $\hat M$ 中变量的回归里，变量 $j$ 的总体系数」。下标里的 $\hat M$ 不能省，因为同一个变量放在不同的模型里，系数的含义不同。只用资金费率预测收益，和同时用资金费率、未平仓量预测收益，资金费率的系数一般是两个不同的数。对一个固定的模型 $M$，它的定义是</p>
+$$\beta_{j\cdot M}=\big[(X_M\T X_M)^{-1}X_M\T\bm\mu\big]_j,\qquad \bm\mu=\E[\bm y]$$
+<p>$X_M$ 是只取 $M$ 中那几列的设计矩阵。这就是 OLS 公式，只是把带噪声的 $\bm y$ 换成了它的平均 $\bm\mu$。所以可以理解为「没有噪声时，用这几个变量做 OLS 会得到的系数」。它不要求模型 $M$ 是对的。</p>
+<p>下面比较两种情形的覆盖率。思路是：先写出固定模型的情形，再按「选中了哪个模型」分情况讨论，最后看哪一步不能照搬。CI 是置信区间。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{固定模型 }M\text{：}\quad \P\big(\beta_{j\cdot M}\in\text{CI}_j\big)=0.95 && \text{A11 的结论，前提是 }M\text{ 与数据无关} \\
+&\text{数据选出的模型：}\quad \P\big(\beta_{j\cdot\hat M}\in\text{CI}_j\big)=\sum_M\P(\hat M=M)\,\P\big(\beta_{j\cdot M}\in\text{CI}_j\mid\hat M=M\big) && \text{全概率公式：按选中的模型分情况，再加权平均} \\
+&\P\big(\beta_{j\cdot M}\in\text{CI}_j\mid\hat M=M\big)\ne\P\big(\beta_{j\cdot M}\in\text{CI}_j\big) && \text{CI 和事件 }\{\hat M=M\}\text{ 用的是同一个 }\bm y\text{，一般不独立}
+\end{aligned}
+$$
+</div>
+<p>问题出在最后一行。「被选中」本身就透露了关于 $\bm y$ 的信息：一个变量被选中，通常是因为它的 $|\hat\beta_j|$ 在这份数据里碰巧比较大。只看被选中的情形，估计值就偏向远离 0 的一边，95% 不再成立。</p>
+<p>第一行还有一个细节。0.95 在 $M$ 没有漏掉变量时才精确成立。漏了的话，漏掉的部分会混进残差，$\hat\sigma$ 偏大，区间偏宽，覆盖率会高于 0.95。所以漏变量只会让固定模型的区间更保守，覆盖率不足是挑选造成的。</p>
+<p>那么，修复之后要达到什么标准？有两种，强度不同：</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">两种选择后的覆盖率</div>
+  <p><strong>条件覆盖（选择性覆盖）</strong>：对每个可能的模型 $M$ 及其中的变量 $j$，$\P\big(\beta_{j\cdot M}\in\text{CI}_j\mid\hat M=M\big)\ge1-\alpha$。意思是：只看「选中了 $M$」的那些实验，区间也有 95% 套住真值。每种情形都达标，平均起来自然也达标，这叫边际覆盖（对 $M$ 取平均）。反过来不行：平均是 95%，可能是选中某些模型时有 99%，选中另一些时只有 80%。条件覆盖不允许这种情况，所以更严格。3.3–3.4 的多面体方法给出的就是这种保证。</p>
+  <p><strong>同时覆盖</strong>：对所有可能被选中的 $(j,M)$，区间同时套住各自的真值，与选择程序无关。这是 Berk 等 2013 年提出的 PoSI（post-selection inference，这里专指这一种同时区间）。它最稳健，无论分析员怎样挑模型都有效，但区间也最宽。</p>
+</div>
+<p>朴素做法两者都达不到。图 1 用最简单的选择程序来看：选与 $y$ 相关最强的 $k$ 个变量，再看覆盖率怎样随候选数量下降。</p>
+
+<div class="viz" id="viz-pso">
+  <p class="viz-title"><span class="viz-no">图 1</span>先选后测：OLS 区间的覆盖率随候选数崩溃</p>
+  <p class="viz-desc">这张图让你看到：候选越多，挑出来的 $t$ 统计量越不像 $t$ 分布。左图是被选中变量的 $t$ 统计量直方图（400 次实验），虚线是「未经选择」时该有的参考密度 $t_{n-k}$，两条竖的点线是 ±1.96。右图是 95% 区间的覆盖率随候选数 $p$ 的变化（每个 $p$ 200 次实验），虚线是应有的 0.95。模拟设置：$n=100$，$p$ 个候选特征与 $y$ 全部独立，真实系数全为 0。每次实验选出 $|\bm x_j\T\bm y|$ 最大的 $k$ 个，对它们做 OLS（不含截距），检查 95% $t$ 区间是否覆盖 0。</p>
+  <div class="controls" id="ctl-pso"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pso-h"></div>
+    <div class="sc-chart" id="ch-pso-c"></div>
+  </div>
+  <div id="ro-pso"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「候选数 $p$」拖到 1，此时 $p=1$，等于没有挑选。再拖到 10、50、200，看左图的直方图。</li>
+      <li>把「选出个数 $k$」从 1 调到 5，看右图的曲线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p=1$ 时直方图和虚线重合，覆盖率在 0.95 附近。$p$ 增大后，直方图分成左右两个峰，中间 $|t|\lt1.96$ 的区域被掏空。原因是：候选多了，总有一个的 $|t|$ 很大，而你每次报告的正是它。</li>
+      <li>右图的覆盖率随 $p$ 下降，$p=200$、$k=1$ 时接近 0（Python [1]：0.001）。$k$ 越大，下降得越慢，因为第 5 名的 $|t|$ 没有第 1 名那么极端。但 $p$ 大时，覆盖率仍远低于 0.95。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) 「我只报告了一个 p 值，没有做多重检验」——这句话在先选后测的场景下为什么不成立？(b) 若选择程序与 $\bm y$ 无关（例如按变量名的字母顺序挑），朴素 OLS 区间还有效吗？</p>
+  <p><strong>答</strong>：(a) 挑选时已经看过全部 $p$ 个统计量，报告的是其中最大的那个。这等于做了 $p$ 次检验，只报告最显著的一次。(b) 有效。这时 $\hat M$ 与 $\bm y$ 独立，「被选中」不透露关于 $\bm y$ 的任何信息，条件分布等于无条件分布。所以问题不在于选择，而在于用<strong>同一份</strong> $\bm y$ 来选择和检验。</p>
+</details>
+<h3>3.2 样本分割与多次分割</h3>
+<p>毛病出在挑选和检验用了同一份数据。最直接的修复就是不让它们共用：把 $n$ 个观测随机分成两份，$D_1$（大小 $n_1=fn$）用来挑，$D_2$（大小 $n_2=(1-f)n$）用来检验。$f$ 是分给挑选的比例。在 $D_1$ 上可以用任意方法选出 $\hat M$，在 $D_2$ 上对 $\hat M$ 做普通的 OLS 推断。</p>
+<p>为什么这样就有效？思路是：模型只由 $D_1$ 决定，$D_1$ 又和 $D_2$ 独立，所以对 $D_2$ 来说，这个模型就像事先定好的。式中 $\perp\!\!\!\perp$ 表示「独立」，$\bm y_{D_1}$、$\bm y_{D_2}$ 是两份数据各自的 $\bm y$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\hat M=\hat M(\bm y_{D_1}),\qquad \bm y_{D_1}\perp\!\!\!\perp\bm y_{D_2} && \text{模型只看过 }D_1\text{；观测独立（i.i.d. 或固定设计下误差独立）} \\
+\Rightarrow\ &\text{给定 }\hat M=M\text{ 时 }\bm y_{D_2}\text{ 的分布不变} && \text{两者独立，知道一个不改变另一个的分布} \\
+\Rightarrow\ &\P\big(\beta_{j\cdot M}\in\text{CI}_j(\bm y_{D_2})\mid\hat M=M\big)=0.95 && \text{对 }D_2\text{ 而言 }M\text{ 是「事先给定」的，OLS 的结论照用} \\
+&\text{若要检验多个入选变量：用 }\alpha/|\hat M|\text{ 的 Bonferroni} && |\hat M|\text{ 是入选个数；这样控制 }\hat M\text{ 内的族错误率}
+\end{aligned}
+$$
+</div>
+<p>这一串说明，样本分割满足 3.1 的条件覆盖，而且对任何挑选方法都成立。它只依赖一个条件：<strong>两部分数据独立</strong>。时间序列不会自动满足这一点。收益率的波动会聚集，资金费率会持续，所以相邻时段是相关的。实践中应该按时间切块，前一段用来选，后一段用来推断，中间留一段空隔不用。B18 讲交叉验证时有两个类似的办法。清洗（purge）：训练样本的标签时间段如果和测试段重叠，就删掉。禁区（embargo）：紧跟在测试段之后的一小段，也不拿来训练。即使留了空隔，还要接受一个风险：挑选期与检验期的规律可能不同。</p>
+<p>还要分清检验的是哪个系数。$D_2$ 上的 OLS 检验的是子模型系数 $\beta_{j\cdot\hat M}=0$。如果你真正关心的是全模型系数 $\beta_j=0$，要让两者一致，就需要<strong>筛选性质</strong> $S\subseteq\hat M$：选出的集合没有漏掉任何真信号，$S$ 是真实非零系数的集合。假如漏掉了一个真信号，与它相关的某个入选变量就会替它「顶名」。这个变量自己没有作用，子模型系数却不为 0。</p>
+<p><strong>功效代价。</strong>分割是有效的，但检验时用的数据少了，真有效应也更容易漏掉。先算一种最简单的情形：要检验的变量是预先指定的，效应为每个观测 $\delta$ 个标准差。全样本的 $z$ 统计量平均约为 $\delta\sqrt n$，只用 $n_2$ 个观测则为 $\delta\sqrt{n_2}$。功效是「真有效应时能查出来」的概率。双侧 5% 检验在 $|z|\gt1.96$ 时拒绝，所以功效由两侧相加：</p>
+$$\text{功效}(n)=\Phi\big(\delta\sqrt n-1.96\big)+\Phi\big(-\delta\sqrt n-1.96\big).$$
+<p>$\Phi$ 是标准正态的分布函数。第一项是 $z$ 超过 $1.96$ 的概率，第二项是 $z$ 低于 $-1.96$ 的概率。效应为正时，第二项几乎是 0。$\delta\sqrt n$ 越大，功效越接近 1。</p>
+
+<div class="box example">
+  <div class="box-title">手算：一半数据的功效损失</div>
+  <p>效应 $\delta=0.3$（每个观测 0.3 个标准差），$n=200$，$f=0.5$。</p>
+  <p class="step"><b>第 1 步</b>全样本：$z=0.3\sqrt{200}=4.243$，功效 $\Phi(4.243-1.96)=\Phi(2.283)=0.9888$（另一侧 $\Phi(-6.2)$ 可忽略）。</p>
+  <p class="step"><b>第 2 步</b>一半样本：$z=0.3\sqrt{100}=3.000$，功效 $\Phi(1.040)=0.8508$。漏掉真效应的概率从约 1% 升到约 15%。</p>
+  <p class="step"><b>第 3 步</b>要让检验那一半也达到 0.9888，需要 $\delta\sqrt{n_2}=4.243$，也就是 $n_2=200$。加上挑选用的那一半，总样本量要翻倍。这还没算完。图 2 中，分割曲线比「预先指定·推断部分」还要低，原因有两个：挑选也只用了一半数据，真信号可能根本没被挑进来；挑出的 3 个还要再做一次 Bonferroni 校正。</p>
+  <p class="step"><b>第 4 步</b>在图 2 中设 $n=200$、$f=0.5$，读数中 $\delta=0.3$ 的两个功效即为 0.9888 与 0.8508；Python [3] 输出相同。</p>
+</div>
+
+<div class="viz" id="viz-split">
+  <p class="viz-title"><span class="viz-no">图 2</span>样本分割的功效代价</p>
+  <p class="viz-desc">这张图比较几种有效做法各能查出多小的效应。横轴是效应大小 $\delta$，纵轴是功效，曲线越高越好。「样本分割」：前 $fn$ 个观测选出 $|z|$ 最大的 3 个，后 $(1-f)n$ 个观测对它们做 Bonferroni（$\alpha/3$）检验，真信号既被选中又被拒绝才算成功（每个 $\delta$ 2000 次模拟）。「全样本 Bonferroni」：不挑，用全部数据直接检验 $p$ 个，门槛按 $p$ 校正。两条「预先指定」是对照：假设你事先就知道该检验哪一个，分别用全样本和只用推断那部分样本。这三条都由公式算出。模拟设置：$p$ 个相互独立的候选变量，只有 1 个有真实效应 $\delta$（每个观测的标准差单位）。</p>
+  <div class="controls" id="ctl-split"></div>
+  <div class="sc-chart" id="ch-split" style="height:360px"></div>
+  <div id="ro-split"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $n=200$、$f=0.5$、$p=50$：比较四条曲线在 $\delta=0.3$ 处的高度。</li>
+      <li>把「选择比例 $f$」从 0.2 拖到 0.8，看「样本分割」那条曲线先升后降。</li>
+      <li>把「候选数 $p$」从 10 调到 200。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「预先指定·全样本」最高，它是不需要挑选时的上限。「样本分割」最低，连「全样本 Bonferroni」也比它高。原因是：对 $p$ 个全部做 Bonferroni 也是一种有效的选择后推断，它只提高门槛，不丢数据。所以在本设定（候选相互独立、只有 1 个信号）下，直接校正比分割划算，把 $p$ 拖到 200 也是这样。分割的长处在别处：挑选方法太复杂，没法把所有候选列出来逐个检验时，它仍然有效。</li>
+      <li>$f$ 太小，挑选阶段常漏掉真信号；$f$ 太大，推断阶段样本不足。默认参数下，中间的 $f$（约 0.35–0.5）功效最高。最好的 $f$ 会随设置变。例如 $n=50$、$p=10$ 时，候选少，挑选没那么吃数据，$f=0.2$–$0.4$ 的平均功效差不多（约 0.18–0.19），$f=0.5$ 以上才明显下降，这时应该把更多数据留给推断。</li>
+      <li>$p$ 增大时，Bonferroni 的门槛 $z_{1-0.025/p}$ 变高，真信号也更难挤进前 3 名，所以两种有效方法的功效都下降。读数末尾还给出「朴素」做法的假阳性率：全样本选出最大的，再用 1.96 检验，$\delta=0$ 时的错误率是 $1-0.95^p$。$p=50$ 时已经是 0.923。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>p 值抽签与多次分割。</strong>样本分割还有一个让人不安的性质：结论取决于这一次怎么切。换一个随机种子，同一个变量的 p 值可能从 0.001 变成 0.4，甚至因为没被选中而没有 p 值。所以叫「p 值抽签」。</p>
+<p>Meinshausen、Meier、Bühlmann（2009）的办法是切 $B$ 次，再把结果合成一个。第 $b$ 次分割给变量 $j$ 一个调整后的 p 值：</p>
+$$\tilde p_j^{(b)}=\min\big(1,|\hat M^{(b)}|\,p_j^{(b)}\big)$$
+<p>也就是原来的 p 值乘以这次的入选个数（Bonferroni 校正），最多到 1。这次没被选中（$j\notin\hat M^{(b)}$）就记为 1。</p>
+<p>怎样把 $B$ 个 $\tilde p$ 合成一个？不能直接取最小值，那又是一次「挑最好的」。直接取平均值也没有保证。可行的办法是取分位数，再放大。用中位数时规则最简单：<strong>中位数乘以 2</strong>。一般地，选一个比例 $\gamma$，取 $\gamma$ 分位数，再除以 $\gamma$。（这里的 $\gamma$ 是分位数的比例，3.5 和 3.6 里的 $\bm\gamma$ 是回归系数，两者无关。）</p>
+<p>合成之前，先说清楚检验的是什么。每次分割选出的模型可能不同，子模型系数也跟着不同，没法合在一起。能合在一起检验的，只有全模型的系数：原假设是 $\beta_j=0$。这要用到前面说的筛选性质：每次选出的集合都没有漏掉真信号。这样，原假设成立时，$x_j$ 在每个选中它的子模型里系数也是 0，单次的 $\tilde p_j^{(b)}$ 才有效。</p>
+<p>为什么除以 $\gamma$ 就有效？下面在这个前提下，证明原假设成立时，误报概率不超过 $\alpha$。思路是：先把「合成后的 p 值显著」翻译成「至少有 $\gamma$ 比例的分割各自很显著」，再用 Markov 不等式给这件事的概率封顶。Markov 不等式说：一个非负的量，达到或超过 $\gamma$ 的概率，不会大于它的平均除以 $\gamma$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+Q_j(\gamma) &= \min\Big\{1,\ q_\gamma\big(\{\tilde p_j^{(b)}/\gamma\}_{b=1}^B\big)\Big\},\quad \gamma\in(0,1) && \text{定义；}q_\gamma\text{ 为经验 }\gamma\text{ 分位数} \\
+\{Q_j(\gamma)\le\alpha\} &= \Big\{\tfrac1B\textstyle\sum_b\ind\{\tilde p_j^{(b)}\le\alpha\gamma\}\ge\gamma\Big\} && \text{分位数}\le\alpha\gamma\ \Leftrightarrow\ \text{至少 }\gamma\text{ 比例的 }\tilde p\le\alpha\gamma \\
+\P\big(Q_j(\gamma)\le\alpha\big) &\le \frac1\gamma\,\E\Big[\tfrac1B\textstyle\sum_b\ind\{\tilde p_j^{(b)}\le\alpha\gamma\}\Big] && \text{Markov：}\P(W\ge\gamma)\le\E W/\gamma\text{，}W\text{ 是上一行的那个比例} \\
+&= \frac1\gamma\,\P\big(\tilde p_j^{(1)}\le\alpha\gamma\big)\le\frac{\alpha\gamma}{\gamma}=\alpha && \text{各次分割同分布；单次 }\tilde p\text{ 有效（原假设下 }\P(\tilde p\le u)\le u\text{）}
+\end{aligned}
+$$
+</div>
+<p>拿 $\gamma=0.5$、$\alpha=0.05$ 走一遍。$Q_j=\min(1,2\times\text{中位数})$ 不超过 0.05，等于说至少一半的分割给出 $\tilde p\le0.025$。原假设下，单次分割出现 $\tilde p\le0.025$ 的概率最多 0.025，所以这样的分割平均最多占 2.5%。平均最多 2.5% 的一个比例，要冲到 50%，概率不会超过 $0.025/0.5=0.05$。</p>
+<p>推导没有假设 $B$ 次分割互相独立。它们用的是同一份数据，其实高度相关。Markov 不等式只用到平均值，所以什么样的相关都不影响结论。</p>
+<p>$\gamma$ 应该事先定好。如果想让数据来选，可以在 $[\gamma_{\min},1]$ 上取 $Q_j(\gamma)$ 的最小值，但要再乘以惩罚因子 $1-\log\gamma_{\min}$，补偿「又挑了一次」。至于一次检验很多变量时的族错误率，$\tilde p$ 里乘的 $|\hat M|$ 已经是 Bonferroni 校正，不用再校正一遍。</p>
+
+<div class="box example">
+  <div class="box-title">手算：5 次分割的 p 值聚合</div>
+  <p>某个变量在 5 次分割中调整后的 p 值为 0.01, 0.30, 0.04, 0.02, 0.60。</p>
+  <p class="step"><b>第 1 步</b>排序 0.01, 0.02, 0.04, 0.30, 0.60，中位数 0.04。$\gamma=0.5$：$Q=\min(1,2\times0.04)=0.08$，在 5% 水平不显著，尽管 5 次中有 3 次 $\lt0.05$。乘以 2 正是「不靠某几次好运气」的代价。</p>
+  <p class="step"><b>第 2 步</b>$\gamma=0.2$：$\tilde p/0.2=(0.05,1.5,0.2,0.1,3)$，排序后 0.05, 0.1, 0.2, 1.5, 3，经验 0.2 分位数是 5 个里的第 1 个，也就是 0.05，$Q(0.2)=0.05$。</p>
+  <p class="step"><b>第 3 步</b>$\gamma=0.2$ 看起来更好，但不能事后挑它。若在 $\gamma\in[0.2,1]$ 上自适应取最小，要乘 $1-\log0.2=2.61$，得 $\min(0.05,0.08,\dots)\times2.61=0.13$。自适应的代价不小，实践中常直接固定 $\gamma=0.5$。Python [3] 给出同样的 0.08 与 0.050。</p>
+</div>
+
+<div class="viz" id="viz-msplit">
+  <p class="viz-title"><span class="viz-no">图 3</span>p 值抽签与多次分割的聚合</p>
+  <p class="viz-desc">这张图让你看到单次分割有多不稳定，以及聚合之后怎样稳定下来。左图：5 个变量在 $B$ 次分割中的 $\tilde p$，每个点是一次分割，没被选中记为 1，菱形是聚合后的 p 值，虚线是 0.05。右图：聚合 p 值 $Q(\gamma)$ 随 $\gamma$ 的变化。模拟设置：一份数据，$n=100$，$p=100$（相邻变量相关 $\rho=0.3$），真实非零系数在 0、30、60 号变量上（各 0.5）；1 号紧挨着 0 号、80 号远离所有信号，两者都是零系数。每次分割，一半数据上 Lasso（$\lambda=\sqrt{2\log p/n_1}$）选变量，另一半上 OLS，得到调整后的 p 值 $\tilde p=\min(1,|\hat M|p)$（最后这个 $p$ 是原始 p 值，不是变量个数）。</p>
+  <div class="controls" id="ctl-msplit"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-msplit-s"></div>
+    <div class="sc-chart" id="ch-msplit-q"></div>
+  </div>
+  <div id="ro-msplit"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认的 $B=50$，看左图。每一列的 50 个点来自同一份数据，只是切法不同。比较同一列里最高和最低的点。</li>
+      <li>把「分割次数 $B$」从 1 慢慢拖到 100，数据不变，看菱形怎样稳定下来。</li>
+      <li>把 $B$ 调回 50，拖动「$\gamma$」。右图的竖点线跟着移动，左图的菱形就是竖点线处的 $Q(\gamma)$。看每条曲线在哪个 $\gamma$ 跳到 1。</li>
+      <li>点几次「重新采样」，这回数据和切法都换了，看菱形的位置变多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>同一个信号变量，在不同分割中的 $\tilde p$ 可以相差几个数量级，还有不少分割根本没选中它（$\tilde p=1$）。所以 $B=1$ 时，「是否显著」很大程度上取决于切法。</li>
+      <li>聚合之后，切法的影响基本消掉了，但数据本身的影响还在。这里的信号偏弱，每次推断只用 50 个观测。我们试过 4 份不同的数据，信号变量的 $Q(0.5)$ 从 $10^{-5}$ 到 1 都出现过，主要看它在多大比例的分割中被选中。两个零系数变量只是偶尔被选中：默认设置下，读数里的比例是 1 号 0、80 号 0.22。比例远不到一半，所以默认的 $\gamma=0.5$ 下，它们的 $Q$ 都是 1。</li>
+      <li>右图的 $Q(\gamma)$ 大致随 $\gamma$ 增大而增大。一旦 $\gamma$ 超过该变量被选中的比例，$Q(\gamma)$ 一定已经是 1。有时会跳得早一点，因为有些分割虽然选中了它，调整后的 $\tilde p$ 也封顶在 1。原因在推导的第二行：要显著，至少要有 $\gamma$ 比例的分割满足 $\tilde p\le\alpha\gamma$，而没选中它的那些分割全是 $\tilde p=1$，凑不够数。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) 为什么多次分割的聚合不能直接取 $B$ 个 p 值的平均或最小值？(b) 用 2023 年的数据选因子、2024 年的数据检验，这种分割满足有效性条件吗？</p>
+  <p><strong>答</strong>：(a) 取最小值相当于又做了一次「挑最好的」，原假设下它会比正常的 p 值小得多。平均值的分布取决于各次分割之间怎么相关，而这个相关我们不知道，所以直接拿平均值当 p 值没有保证。分位数乘以 $1/\gamma$ 靠的是 Markov 不等式，对任意相关都成立。(b) 如果两年的数据近似独立，就满足。但市场状态若变了，「子模型系数」本身也会变。这时检验的是 2024 年的系数，而不是一个跨期稳定的参数。</p>
+</details>
+
+<h3>3.3 条件推断：多面体引理与截断正态</h3>
+<p>样本分割有效，但浪费数据。能不能用全部数据挑选，再用全部数据推断，只是在推断时承认「挑选已经发生」？只要选择事件足够简单，就可以。</p>
+<p>先看最小的例子。两个策略的平均收益估计是 $y_1$ 和 $y_2$，你选了较大的那个，也就是 1 号。对 1 号来说，「被选中」就是 $y_1\ge y_2$。假设 $y_2=0.5$，那么在「1 号被选中」的世界里，$y_1$ 不可能低于 0.5。它的分布是正态分布切掉 0.5 以下的部分，再重新归一。观测到 $y_1=1.2$ 算不算大，应该和这个被切过的分布比，而不是和完整的正态比。</p>
+<p>要把这个想法用到 Lasso 上，需要知道 Lasso 的「被选中」长什么样。Lee、Sun、Sun、Taylor（2016）注意到，许多常用程序的选择事件都能写成一组关于 $\bm y$ 的线性不等式 $\{\bm y:A\bm y\le\bm b\}$，例如固定 $\lambda$ 的 Lasso、前向逐步回归、挑最大值。Lasso 和前向逐步回归要连同系数的符号一起算作「选择结果」。一条线性不等式切掉半个空间，许多条一起围出的区域叫<strong>多面体</strong>。矩阵 $A$ 和向量 $\bm b$ 只由选择结果、$X$ 和事先定好的设置（对 Lasso 就是 $\lambda$）决定，不依赖 $\bm y$ 的其他细节。</p>
+<p>下面的引理把两个策略的例子推广到一般情形。先认识几个记号：</p>
+<ul>
+  <li>$\bm\eta$ 用来指定你关心哪个数。$\bm\eta\T\bm y$ 是 $\bm y$ 各分量的加权和，某个 OLS 系数、某个策略的均值都能这样写。</li>
+  <li>$\bm c$ 是一个方向。$\bm y$ 沿 $\bm c$ 移动时，$\bm\eta\T\bm y$ 在变，其余信息不变。</li>
+  <li>$\bm z$ 就是那份「其余信息」：$\bm y$ 去掉 $\bm\eta\T\bm y$ 对应的部分之后剩下的。上面例子里它就是 $y_2$。</li>
+  <li>$V^-$ 和 $V^+$ 是截断点：在 $\bm z$ 固定时，$\bm\eta\T\bm y$ 最低和最高能到哪里，仍然选出同一个模型。上面例子里 $V^-=0.5$，$V^+=\infty$。</li>
+</ul>
+<div class="box thm" id="fx-2">
+  <div class="box-title">多面体引理（Lee et al. 2016）</div>
+  <p><strong>条件</strong>：$\bm y\sim\N(\bm\mu,\Sigma)$，$\Sigma$ <em>已知</em>；$\bm\mu\in\R^n$ 任意（不要求线性模型正确）；$\bm\eta\in\R^n$ 只依赖于选择结果，$\bm\eta\ne\bm0$。记 $\bm c=\Sigma\bm\eta/(\bm\eta\T\Sigma\bm\eta)$，$\bm z=(I-\bm c\bm\eta\T)\bm y$。则</p>
+  $$\{A\bm y\le\bm b\}=\{V^-(\bm z)\le\bm\eta\T\bm y\le V^+(\bm z),\ V^0(\bm z)\ge0\},$$
+  $$V^-=\max_{k:(A\bm c)_k\lt0}\frac{b_k-(A\bm z)_k}{(A\bm c)_k},\qquad V^+=\min_{k:(A\bm c)_k\gt0}\frac{b_k-(A\bm z)_k}{(A\bm c)_k},\qquad V^0=\min_{k:(A\bm c)_k=0}\big(b_k-(A\bm z)_k\big),$$
+  <p>且 $\bm z$ 与 $\bm\eta\T\bm y$ 独立。因此</p>
+  $$F^{[V^-,V^+]}_{\bm\eta\T\bm\mu,\ \bm\eta\T\Sigma\bm\eta}\big(\bm\eta\T\bm y\big)\ \Big|\ \{A\bm y\le\bm b\}\ \sim\ U(0,1),$$
+  <p>其中 $F^{[a,b]}_{m,v}$ 是 $\N(m,v)$ 截断在 $[a,b]$ 上的分布函数。</p>
+</div>
+<p>引理说了两件事。第一，「选出了这个模型」等价于「$\bm\eta\T\bm y$ 落在 $V^-$ 和 $V^+$ 之间」，外加一个只涉及 $\bm z$ 的条件 $V^0\ge0$。第二，把 $\bm\eta\T\bm y$ 代进它自己的截断正态分布函数，结果在 0 到 1 之间均匀分布。均匀分布里没有未知参数，所以它是枢轴量，可以拿来算 p 值和区间。</p>
+<p>证明分三步：先把 $\bm y$ 拆成互相独立的两块；再把每条不等式都改写成对 $t=\bm\eta\T\bm y$ 的上界或下界；最后在 $\bm z$ 固定时算 $t$ 的分布。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm y &= \bm c\,(\bm\eta\T\bm y)+\bm z && \text{把 }\bm z=\bm y-\bm c\bm\eta\T\bm y\text{ 移项，恒等式} \\
+\Cov(\bm z,\bm\eta\T\bm y) &= (I-\bm c\bm\eta\T)\Sigma\bm\eta=\Sigma\bm\eta-\bm c\,(\bm\eta\T\Sigma\bm\eta)=\bm0 && \Cov(A\bm y,B\bm y)=A\Sigma B\T\text{；再代入 }\bm c\text{ 的定义，正好抵消} \\
+\Rightarrow\ \bm z &\perp\!\!\!\perp\bm\eta\T\bm y && \text{联合正态 + 不相关 = 独立（A16）} \\
+A\bm y\le\bm b\ &\Leftrightarrow\ (A\bm c)_k\,t\le b_k-(A\bm z)_k\ \ \forall k,\quad t:=\bm\eta\T\bm y && \text{代入第一行，含 }t\text{ 的留左边，其余移到右边} \\
+&\Leftrightarrow\ t\ge\tfrac{b_k-(A\bm z)_k}{(A\bm c)_k}\ ((A\bm c)_k\lt0),\ \ t\le\tfrac{b_k-(A\bm z)_k}{(A\bm c)_k}\ ((A\bm c)_k\gt0),\ \ 0\le b_k-(A\bm z)_k\ ((A\bm c)_k=0) && \text{两边除以 }(A\bm c)_k\text{；除以负数时不等号反向} \\
+&\Leftrightarrow\ V^-(\bm z)\le t\le V^+(\bm z),\ V^0(\bm z)\ge0 && \text{要同时满足，取所有下界的最大、上界的最小} \\
+t\mid\{A\bm y\le\bm b,\ \bm z\} &\sim \N(\bm\eta\T\bm\mu,\bm\eta\T\Sigma\bm\eta)\text{ 截断在 }[V^-(\bm z),V^+(\bm z)] && t\perp\!\!\!\perp\bm z\text{：给定 }\bm z\text{ 后 }t\text{ 的分布不变，只剩截断} \\
+F(t)\mid\{A\bm y\le\bm b,\ \bm z\} &\sim U(0,1) && \text{概率积分变换（A03）：连续变量代进自己的分布函数，得到均匀分布} \\
+F(t)\mid\{A\bm y\le\bm b\} &\sim U(0,1) && \text{对每个 }\bm z\text{ 都是 }U(0,1)\text{，再对 }\bm z\text{ 平均仍是 }U(0,1)
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，一个 $n$ 维空间里的多面体，变成了一维数轴上的一段区间。之后只要会算截断正态就行。</p>
+<p>代价也在这里。我们除了「被选中」，还额外把 $\bm z$ 固定住了，这比必要的条件多。好处是分布能算出来，坏处是损失一点功效。Fithian、Sun、Taylor（2014）讨论了这种额外条件的最优性。另外，$[V^-,V^+]$ 本身由数据决定，每次都不同。</p>
+<p><strong>从枢轴量到 p 值与区间。</strong>记真值 $\theta=\bm\eta\T\bm\mu$，方差 $v=\bm\eta\T\Sigma\bm\eta$。截断正态的分布函数，就是「落在 $a$ 到 $t$ 之间的概率」除以「落在 $a$ 到 $b$ 之间的概率」：</p>
+$$F^{[a,b]}_{\theta,v}(t)=\frac{\Phi\big((t-\theta)/\sqrt v\big)-\Phi\big((a-\theta)/\sqrt v\big)}{\Phi\big((b-\theta)/\sqrt v\big)-\Phi\big((a-\theta)/\sqrt v\big)}$$
+<p>它对 $\theta$ 单调递减：$\theta$ 越大，整个分布越往右，落在固定的 $t$ 左边的概率越小。有了单调性，就能反过来问「哪些 $\theta$ 和观测不矛盾」：</p>
+<ul>
+  <li>原假设 $\theta=0$ 的单侧 p 值为 $1-F_{0,v}(t)$，也就是截断分布里比观测值更大的那部分面积。</li>
+  <li>95% 选择性区间 $[\theta_L,\theta_U]$ 由 $F_{\theta_L,v}(t)=0.975$、$F_{\theta_U,v}(t)=0.025$ 解出。这是一维求根，用二分法就行。</li>
+</ul>
+<p>数值上有一个坑。截断区间在尾部很远时，分子和分母都是两个极小的数相减，直接算会丢掉有效数字。应该用生存函数 $1-\Phi$，在对数尺度上计算。本章的代码都这样做。</p>
+
+<div class="box example">
+  <div class="box-title">手算：两个策略中挑较好的那个</div>
+  <p>两个策略的平均收益，以各自的标准误为单位（相互独立，$\Sigma=I$）：$y_1=1.2$，$y_2=0.5$。选择规则「选均值较大的」选中了 1 号。问 1 号的真实均值 $\mu_1$ 是否大于 0。</p>
+  <p class="step"><b>第 1 步</b>选择事件 $\{y_1\ge y_2\}$ 改写成 $-y_1+y_2\le0$，也就是 $A\bm y\le\bm b$：$A=(-1,\ 1)$，$b=0$。目标 $\bm\eta=(1,0)\T$，$\bm\eta\T\bm y=y_1$，$\bm c=\bm\eta$，$\bm z=(0,\ y_2)\T$。</p>
+  <p class="step"><b>第 2 步</b>$A\bm c=-1\lt0$，只有下界：$V^-=\frac{b-A\bm z}{A\bm c}=\frac{0-y_2}{-1}=y_2=0.5$，$V^+=\infty$。这和直觉一致：「被选中」等于「比对手大」，所以条件分布在对手的值处被截断。</p>
+  <p class="step"><b>第 3 步</b>$\mu_1=0$ 下的枢轴量：$F_0(1.2)=\frac{\Phi(1.2)-\Phi(0.5)}{1-\Phi(0.5)}=\frac{0.8849-0.6915}{0.3085}=0.6270$。选择性单侧 p 值 $=1-0.6270=0.373$；朴素单侧 p 值 $1-\Phi(1.2)=0.115$。考虑到它是挑出来的，1.2 就更不算稀奇了。</p>
+  <p class="step"><b>第 4 步</b>反解得 95% 选择性区间 $[-4.236,\ 3.084]$，朴素区间 $[-0.760,\ 3.160]$。上端几乎不变，下端大幅向左延伸。原因是观测值离截断点只有 0.7。真实均值很低的策略几乎赢不了，可是一旦赢了，成绩就落在 0.5 上方。均值低到 $-4.236$ 时，在赢了的那些情形里，仍有 2.5% 的成绩超过 1.2。均值再低，这个比例就不到 2.5%，才能排除。所以左端停在这里。</p>
+  <p class="step"><b>第 5 步</b>在图 4 中设观测值 1.2、下界 0.5、上界 ∞（默认值），读数即为这些数；Python [2] 给出相同结果。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">手算：前向逐步回归的第一步</div>
+  <p>前向逐步回归每次加进一个最有用的变量。这里只看第一步。正交标准化设计（$X\T X=I$），三个变量的 $z_j=\bm x_j\T\bm y$ 为 $(2.1,\ -1.4,\ 0.3)$，$\sigma=1$。（注意 $z_j$ 是变量 $j$ 和 $\bm y$ 的相关程度，和引理里的 $\bm z$ 是两样东西。）第一步选 $|z_j|$ 最大者及其符号：选中 1 号，符号为正。</p>
+  <p class="step"><b>第 1 步</b>选择事件：$z_1\ge|z_2|$ 且 $z_1\ge|z_3|$，去掉绝对值就是 $\{z_1\ge z_k,\ z_1\ge-z_k,\ k=2,3\}$，一共 4 个线性不等式。</p>
+  <p class="step"><b>第 2 步</b>目标 $\bm\eta=\bm x_1$，$\bm\eta\T\bm y=z_1$。由于设计正交，沿 $\bm x_1$ 方向移动 $\bm y$ 不会改变 $z_2,z_3$，它们属于固定住的「其余信息」$\bm z$。每个不等式给出 $z_1$ 的一个下界 $\pm z_k$，取最大：$V^-=\max(|z_2|,|z_3|)=1.4$，$V^+=\infty$。</p>
+  <p class="step"><b>第 3 步</b>$\theta=0$ 下：$1-F_0(2.1)=\frac{1-\Phi(2.1)}{1-\Phi(1.4)}=\frac{0.01786}{0.08076}=0.221$。朴素单侧 p 值 0.018，「显著」；选择性 p 值 0.221，不显著。</p>
+  <p class="step"><b>第 4 步</b>图 4 中把观测值设为 2.1、下界 1.4，读数给出同样的 0.221。</p>
+</div>
+
+<div class="viz" id="viz-tn">
+  <p class="viz-title"><span class="viz-no">图 4</span>截断正态枢轴量与选择性区间</p>
+  <p class="viz-desc">这张图把上面的手算画出来，你可以自己移动观测值和截断点。$\bm\eta\T\bm y$ 已标准化为方差 1。左图是原假设 $\theta=0$ 下的两条密度：实线截断在 $[V^-,V^+]$ 上，虚线是未截断的 $\N(0,1)$。竖线是观测值，它右侧的阴影面积就是选择性单侧 p 值。右图横轴是假设的真值 $\theta$，纵轴是枢轴量 $F_\theta(t_{\text{obs}})$。曲线与 0.975、0.025 两条水平线的交点，就是选择性区间的两端；灰色带为朴素区间 $t_{\text{obs}}\pm1.96$。端点离观测值超过 60 个标准误时，读数记作 ∞。</p>
+  <div class="controls" id="ctl-tn"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tn-d"></div>
+    <div class="sc-chart" id="ch-tn-p"></div>
+  </div>
+  <div id="ro-tn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认值复现第一个算例。把「观测值」改为 2.1、「下界」改为 1.4，复现第二个。</li>
+      <li>固定下界 0.5，把观测值从 0.6 拖到 4，看右图中选择性区间的左端怎样移动。</li>
+      <li>把下界拖到 −3（几乎不截断）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>观测值刚刚越过截断点时，选择性区间的左端跑到很远的负数，p 值接近 1。这种情形是「险胜」：一个很差的策略，只要赢了，也多半是险胜，所以很负的 $\theta$ 都排除不掉。反过来，真正好的策略通常会赢很多，险胜反而说明 $\theta$ 不大，所以区间的右端也比朴素区间低。例如下界 0.5、观测值 0.6 时，区间约为 $[-36.3,\ 1.65]$，朴素区间的右端是 2.56。</li>
+      <li>观测值远离截断点后，选择性区间与朴素区间迅速靠拢。观测值 4、下界 0.5 时，两者几乎重合。信号这么强，挑不挑它都会被看到，选择没有扭曲它。</li>
+      <li>下界拖到 −3 时，被切掉的面积很小，选择性结果与朴素结果几乎重合。下界趋于 $-\infty$ 时截断消失，两者完全相同。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>把手算推广到 $K$ 个策略：选中均值最大的 $i^*$，它只要赢过第二名就能当选，所以截断下界就是第二大的值 $V^-=\max_{k\ne i^*}y_k$。这是 A09「赢家诅咒」的精确修正：A09 用收缩来减轻它，这里给出了有严格覆盖保证的区间。图 5 用模拟检查两种区间的覆盖率。</p>
+
+<div class="viz" id="viz-win">
+  <p class="viz-title"><span class="viz-no">图 5</span>赢家的区间：朴素 vs 选择性</p>
+  <p class="viz-desc">这张图检查：对「冠军」给区间，两种办法各有多大比例套住真值。左图是选中者的估计误差 $y_{i^*}-\mu_{i^*}$ 的直方图，虚线是没有挑选时该有的 $\N(0,1)$。右图是两种区间的覆盖率，虚线是 0.95。模拟设置：$K$ 个策略的均值估计 $y_k\sim\N(\mu_k,1)$ 相互独立；1 号的真实均值为 $\Delta$，其余为 0。每次实验选出 $y$ 最大者，对它的真实均值 $\mu_{i^*}$ 给出朴素区间 $y_{i^*}\pm1.96$ 与选择性区间（截断下界 = 第二大的 $y$）。2000 次实验。</p>
+  <div class="controls" id="ctl-win"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-win-h"></div>
+    <div class="sc-chart" id="ch-win-c"></div>
+  </div>
+  <div id="ro-win"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持「1 号的真实优势 $\Delta$」为 0（$\Delta=0$），把「策略数 $K$」从 2 拖到 100。</li>
+      <li>设 $K=10$，把 $\Delta$ 从 0 拖到 4。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\Delta=0$ 时所有策略都没有优势，选中者的估计误差却整体偏右，这就是赢家诅咒。$K$ 越大，偏得越多：平均误差在 $K=2$ 时约 0.57，$K=10$ 约 1.54，$K=100$ 约 2.5。</li>
+      <li>朴素覆盖率随之下降：$K=2$ 约 0.95，$K=10$ 约 0.77，$K=100$ 约 0.08。它可以直接算出来。真实均值都是 0，所以朴素区间套住真值，就是冠军的 $|y|\le1.96$。冠军是最大的那个，几乎不会低于 −1.96，只需要看它不超过 1.96。这等于全部 $K$ 个都不超过 1.96，每个的概率是 0.975，所以 $K=10$ 时约为 $0.975^{10}=0.776$。第 2 节用的是 0.95，因为那里挑 $|t|$ 最大的，正负两边都会越线；这里只有一边。</li>
+      <li>选择性区间的覆盖率始终在 0.94–0.96（蒙特卡洛误差约 ±0.01）。代价是宽：宽度中位数多在 6–15，偶尔低到 5 左右，朴素区间只有 3.92。读数里还有 3%–15% 的「一端无界」，指端点远到超出了搜索范围。</li>
+      <li>$K=10$、$\Delta$ 增大时，1 号越来越常以大比分胜出，挑选对结果的扭曲越来越小。朴素覆盖率在 $\Delta=3$ 约 0.92，$\Delta=4$ 约 0.94。选择性区间仍在 0.95 附近，宽度中位数从 $\Delta=0$ 的约 8.5–11 降到 $\Delta=4$ 的约 4.1，和朴素区间差不多了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 多面体引理需要 $\sigma$ 已知。实践中用估计值代入会怎样？(b) 为什么选择性区间有时宽得离谱，读数甚至显示「一端无界」？(c) 截断区间 $[V^-,V^+]$ 依赖数据，为什么枢轴量仍是精确的 $U(0,1)$？</p>
+  <p><strong>答</strong>：(a) 用 $\hat\sigma$ 代入后只是近似有效，$n$ 大时影响小。$p\lt n$ 时可以用全模型的残差估计 $\sigma$。在正态误差下，全模型残差与 $X\T\bm y$ 独立，而固定 $\lambda$ 的 Lasso 只通过 $X\T\bm y$ 用到 $\bm y$，所以这个 $\hat\sigma$ 不受挑选影响。(b) 观测值紧贴截断点时，很负的 $\theta$ 也排除不掉。$\theta$ 越负，越过截断点的那一小截就越贴着截断点。所以「只超出一点点」和很负的 $\theta$ 完全相容。例如截断点 0.5、观测值 0.51，区间左端在 −368 左右。严格说它仍是一个有限的数，只是代码的搜索范围是 60 个标准误，超出就记作无界。(c) $V^\pm$ 只依赖 $\bm z$，而 $\bm z$ 与 $\bm\eta\T\bm y$ 独立；对每个固定的 $\bm z$ 枢轴量都是 $U(0,1)$。</p>
+</details>
+<h3>3.4 Lasso 的选择事件是多面体</h3>
+<p>要对 Lasso 用上一节的引理，得先把「Lasso 选中了这几个变量」写成 $A\bm y\le\bm b$。材料是 KKT 条件：入选的变量，和残差的相关大小正好等于 $\lambda$；没入选的，不超过 $\lambda$。</p>
+<p>先统一写法。Lee 等人的 Lasso 取 $\frac12\|\bm y-X\bm\beta\|^2+\lambda\|\bm\beta\|_1$，没有除以 $n$，所以和 B03 的 $\frac1{2n}$ 写法相比，$\lambda$ 放大了 $n$ 倍，「相关」也就是不除以 $n$ 的内积。本节用 Lee 等人的写法。设 Lasso 选出集合 $M$、符号 $\bm s\in\{\pm1\}^{|M|}$（每个入选系数是正还是负），$X_M$ 为对应的列，$X_{-M}$ 为其余列。</p>
+<p>思路是：先由入选变量的 KKT 等式解出系数；再写出两个要求。一是解出来的系数，符号确实是 $\bm s$。二是没入选的变量，确实没有越过 $\lambda$。两个要求都是 $\bm y$ 的线性不等式。</p>
+<div class="derive">
+$$
+\begin{aligned}
+X_M\T(\bm y-X_M\hat{\bm\beta}_M) &= \lambda\bm s && \text{入选变量的 KKT（等式）} \\
+\hat{\bm\beta}_M &= (X_M\T X_M)^{-1}(X_M\T\bm y-\lambda\bm s) && \text{解出（要求 }X_M\text{ 列满秩）；它是 }\bm y\text{ 的线性函数} \\
+\operatorname{sign}(\hat{\bm\beta}_M)=\bm s\ &\Leftrightarrow\ -\operatorname{diag}(\bm s)(X_M\T X_M)^{-1}X_M\T\bm y\ \lt\ -\lambda\operatorname{diag}(\bm s)(X_M\T X_M)^{-1}\bm s && \text{同号就是 }s_i\hat\beta_i\gt0\text{；代入上一行，再两边乘 }-1 \\
+\big\|X_{-M}\T(\bm y-X_M\hat{\bm\beta}_M)\big\|_\infty\le\lambda\ &\Leftrightarrow\ \pm\tfrac1\lambda X_{-M}\T(I-P_M)\bm y\ \le\ \bm1\mp X_{-M}\T(X_M\T)^{+}\bm s && \text{未入选的 KKT；}P_M=X_M(X_M\T X_M)^{-1}X_M\T
+\end{aligned}
+$$
+</div>
+<p>最后一行中间省了一步。把第二行的 $\hat{\bm\beta}_M$ 代进残差，得到</p>
+$$\bm y-X_M\hat{\bm\beta}_M=(I-P_M)\bm y+\lambda(X_M\T)^{+}\bm s$$
+<p>其中 $(X_M\T)^{+}=X_M(X_M\T X_M)^{-1}$，$P_M$ 是投影到 $X_M$ 各列的矩阵。左乘 $X_{-M}\T$，要求每个分量在 $-\lambda$ 和 $\lambda$ 之间，除以 $\lambda$ 再移项，就是最后一行。$\pm$ 表示上界和下界各一组。</p>
+<p>符号那一组，加上未入选变量的上界、下界两组，三组线性不等式叠在一起就是 $A\bm y\le\bm b$。$A$、$\bm b$ 只依赖于 $(M,\bm s)$、$X$ 和 $\lambda$，满足引理的要求。</p>
+<p>推断目标通常取子模型的 OLS 系数：$\bm\eta=\big[(X_M\T X_M)^{-1}X_M\T\big]\T\bm e_j$。$\bm e_j$ 是第 $j$ 个分量为 1、其余为 0 的向量，作用是把第 $j$ 行挑出来。于是 $\bm\eta\T\bm y$ 是在 $M$ 上做 OLS 得到的第 $j$ 个系数，它要估的真值是 $\bm\eta\T\bm\mu=\beta_{j\cdot M}$。</p>
+<p>有几个条件容易忽略：</p>
+<ol>
+  <li>$\lambda$ 必须事先固定。用交叉验证在同一份数据上选 $\lambda$，选择事件就不再是这个多面体。</li>
+  <li>推断目标是子模型系数 $\beta_{j\cdot M}$，不是全模型的 $\beta_j$。</li>
+  <li>上面不仅固定了选中哪些变量，还固定了符号 $\bm s$。条件多了，区间就更宽。可以对所有符号取并集（多个多面体的并）来改善。</li>
+  <li>$\sigma$ 要已知，或者能可靠地估计。</li>
+</ol>
+<p>效果如何？Python [4] 取 $n=50$、$p=10$、$\sigma$ 已知，做了 1500 次实验，共得到 3890 个（实验 × 入选变量）。选择性区间的覆盖率是 0.952，达标；朴素区间只有 0.866。代价是宽度：选择性区间宽度的中位数是 1.00，约为朴素区间（0.56）的 1.8 倍。还有 5.4% 的区间，一端超出了代码的搜索范围，记作无界。用全部数据挑选，又要求严格的条件覆盖，就要付这个代价。</p>
+
+<div class="viz" id="viz-poly">
+  <p class="viz-title"><span class="viz-no">图 6</span>Lasso 的选择事件：$\bm y$ 平面上的多面体</p>
+  <p class="viz-desc">多面体在高维里画不出来，这里取最小的例子，$n=2$、$p=2$，这样 $\bm y$ 就是平面上的一个点。每个颜色区域是一个「选中集合 + 符号」：$\bm y$ 落在这块里，Lasso 就给出这个结果。例如 {1+} 是只选中变量 1、系数为正，{1+,2−} 是两个都选中、一正一负，∅ 是一个都没选中。每块都是多边形，也就是二维的多面体。黑点是观测 $\bm y$。虚线是经过 $\bm y$、沿 $\bm c$ 方向的直线 $\bm z+\bm c\,t$，粗线段是它留在同一区域内的部分，也就是 $t=\bm\eta\T\bm y$ 的截断区间 $[V^-,V^+]$（$\bm\eta$ 对应第一个入选变量的子模型 OLS 系数）。设置：$\bm x_1=(1,0)$、$\bm x_2=(\rho,\sqrt{1-\rho^2})$（单位长度、相关 $\rho$），Lasso 目标 $\frac12\|\bm y-X\bm\beta\|^2+\lambda\|\bm\beta\|_1$。</p>
+  <div class="controls" id="ctl-poly"></div>
+  <div class="sc-chart" id="ch-poly" style="height:440px"></div>
+  <div id="ro-poly"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>移动 $y_1$、$y_2$，观察粗线段的端点是否落在区域边界上。</li>
+      <li>增大 $\lambda$，看中间的「∅」区域。</li>
+      <li>（读完 3.5 节再回来做）把「相关 $\rho$」调到 0.6、「$\lambda$」调到 0.2、「$y_1$」调到 0.9、「$y_2$」调到 0.2。读数里的 Lasso 和去偏两组数，就是 3.5 节手算第 2–4 步的结果。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>平面被分成最多 9 块，每块都是由直线围成的凸区域。中间的「∅」是 $|\bm x_1\T\bm y|\le\lambda$、$|\bm x_2\T\bm y|\le\lambda$ 围成的平行四边形，$\rho=0$ 时是正方形。$\lambda$ 越大它越大，因为惩罚越重，越难有变量入选。</li>
+      <li>粗线段的端点落在区域边界上，再往外走，Lasso 就会选出别的模型。读数中的 $V^-$、$V^+$ 就是端点处的 $t$ 值。有的区域朝一个方向没有尽头，例如 {1+}：往右一直走，选出的都是它。这时读数里 $V^+$ 是 ∞，粗线段一直伸到图外。$\bm y$ 在这条线上越靠近边界，选中得越勉强，选择性区间通常也越宽。</li>
+      <li>$\rho$ 增大时区域变得狭长倾斜，只选一个变量的区域在某些方向上被压窄。所以 $\bm y$ 只要稍微动一下，就可能换到另一个区域。两个变量高度相关时，Lasso 选谁很不稳定。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么 Lasso 的选择事件依赖于 $\lambda$ 是否固定？(b) 多面体方法中的 $\beta_{j\cdot M}$ 与「真实模型的 $\beta_j$」在什么条件下相等？</p>
+  <p><strong>答</strong>：(a) $\lambda$ 固定时，选择事件只由 KKT 条件决定，是线性不等式。交叉验证选出的 $\hat\lambda(\bm y)$ 自己就依赖 $\bm y$，选择事件里还要加上「交叉验证恰好选中这个 $\lambda$」的条件，不再是上面的多面体。(b) 当真实模型是线性的，而且 $M$ 包含所有真实非零变量（$S\subseteq M$）时，$\beta_{j\cdot M}=\beta_j$。这就是 3.2 的筛选性质。</p>
+</details>
+
+<h3>3.5 去偏 Lasso</h3>
+<p>前两种方法都是「先选再推」，只能对被选中的变量说话。如果你想要的是全部 $p$ 个系数，每个都给一个区间，而且 $p\gt n$，OLS 算不出来，怎么办？去偏 Lasso 走的是另一条路：不挑，直接给每个系数构造一个近似正态的估计。</p>
+<p>Lasso 本身不能直接用，它有两个毛病。第一，入选的系数被往 0 缩，偏差约为 $\lambda$。第二，未入选的系数恰好是 0，所以估计值的分布在 0 处堆着一大块概率，不像正态。去偏 Lasso（Zhang &amp; Zhang 2014；van de Geer、Bühlmann、Ritov、Dezeure 2014；Javanmard &amp; Montanari 2014）用一步修正，把两个毛病一起解决。</p>
+<p><strong>怎么修？</strong>先看各列互不相关的情形。软阈值把 $z_j$ 缩成 $\hat\beta_j$，被缩掉的部分并没有消失，它留在残差里：$\bm x_j$ 与残差的相关正好等于 $z_j-\hat\beta_j$。所以把「$\bm x_j$ 与残差的相关」加回去就行。各列相关时，一个变量与残差的相关里混进了别的变量的份额，要先用协方差矩阵的逆把它们分开，再加回去。$p\gt n$ 时这个逆不存在，只能用一个近似。误差就从这里来。</p>
+<p>现在写成公式。记 $\hat\Sigma=X\T X/n$（$p\times p$，$p\gt n$ 时奇异，也就是没有逆），$\hat{\bm\beta}$ 为 Lasso 解（回到 B03 的 $\frac1{2n}$ 写法），$\hat\Theta$ 为 $\Theta=\Sigma^{-1}$ 的某个近似。下面的推导要回答：修正之后的 $\hat{\bm b}$ 离真值 $\bm\beta$ 多远？思路是：先用 KKT 条件写出残差的相关，再定义修正，最后把误差拆成「正态的一项」和「剩余的一项」，并给剩余项一个上界。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\tfrac1nX\T(\bm y-X\hat{\bm\beta}) &= \lambda\hat{\bm\kappa},\quad \|\hat{\bm\kappa}\|_\infty\le1 && \text{KKT：各变量与残差的相关都不超过 }\lambda\text{（}\hat{\bm\kappa}\text{ 是 }\|\cdot\|_1\text{ 在 }\hat{\bm\beta}\text{ 处的次梯度）} \\
+\hat\Sigma(\hat{\bm\beta}-\bm\beta) &= \tfrac1nX\T\bm\varepsilon-\lambda\hat{\bm\kappa} && \bm y=X\bm\beta+\bm\varepsilon\text{ 代入并整理} \\
+\hat{\bm b} &:= \hat{\bm\beta}+\hat\Theta\,\tfrac1nX\T(\bm y-X\hat{\bm\beta}) && \text{去偏估计：加上「与残差的相关」乘以近似逆} \\
+\hat{\bm b}-\bm\beta &= (\hat{\bm\beta}-\bm\beta)+\hat\Theta\big[\tfrac1nX\T\bm\varepsilon-\hat\Sigma(\hat{\bm\beta}-\bm\beta)\big] && \tfrac1nX\T(\bm y-X\hat{\bm\beta})=\tfrac1nX\T\bm\varepsilon-\hat\Sigma(\hat{\bm\beta}-\bm\beta) \\
+&= \hat\Theta\,\tfrac1nX\T\bm\varepsilon\ -\ (\hat\Theta\hat\Sigma-I)(\hat{\bm\beta}-\bm\beta) && \text{把两个含 }(\hat{\bm\beta}-\bm\beta)\text{ 的项合并} \\
+\sqrt n(\hat{\bm b}-\bm\beta) &= \underbrace{\hat\Theta X\T\bm\varepsilon/\sqrt n}_{\bm W}\ +\ \underbrace{\big(-\sqrt n(\hat\Theta\hat\Sigma-I)(\hat{\bm\beta}-\bm\beta)\big)}_{\bm\Delta} && \text{乘以 }\sqrt n\text{，让第一项的大小不随 }n\text{ 变} \\
+\bm W\mid X &\sim \N\big(\bm0,\ \sigma^2\hat\Theta\hat\Sigma\hat\Theta\T\big) && \bm\varepsilon\sim\N(\bm0,\sigma^2I)\text{；}\hat\Theta\text{ 只由 }X\text{ 算出，所以这是正态的线性变换} \\
+\|\bm\Delta\|_\infty &\le \sqrt n\,\max_{j,k}\big|(\hat\Theta\hat\Sigma-I)_{jk}\big|\cdot\|\hat{\bm\beta}-\bm\beta\|_1 && \text{Hölder：}|\bm a\T\bm v|\le\|\bm a\|_\infty\|\bm v\|_1\text{，对每一行用一次}
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，去偏估计的误差分成两块。$\bm W$ 是精确的正态，可以用来做区间。$\bm\Delta$ 是我们不想要的剩余，它有两个因子：$\hat\Theta\hat\Sigma-I$ 是「近似逆离真正的逆差多少」，$\hat{\bm\beta}-\bm\beta$ 是「Lasso 自己错了多少」。前面还乘着一个 $\sqrt n$。好在两个误差是相乘的，都趋于 0 时，乘积就有机会小到把 $\sqrt n$ 压住。</p>
+<p>它们各有多大？$O_P(\cdot)$ 表示「大小不超过这个量级」。$\hat\Theta$ 若来自下面的节点回归，$\max|(\hat\Theta\hat\Sigma-I)_{jk}|$ 是 $O_P(\sqrt{\log p/n})$ 量级。Lasso 的误差是 $\|\hat{\bm\beta}-\bm\beta\|_1=O_P(s\sqrt{\log p/n})$，这里 $s$ 为真实非零系数个数，不是上一节的符号向量 $\bm s$。后一个结论需要「相容性条件」，大意是设计矩阵的各列不能太像，否则 Lasso 分不清谁是谁。相乘：</p>
+$$\|\bm\Delta\|_\infty=O_P\Big(\sqrt n\cdot\sqrt{\tfrac{\log p}n}\cdot s\sqrt{\tfrac{\log p}n}\Big)=O_P\Big(\frac{s\log p}{\sqrt n}\Big).$$
+<p>要让 $\bm\Delta$ 可以忽略，就需要 $s\log p/\sqrt n\to0$：真实模型要相当稀疏。比较一下，Lasso 的预测一致性（样本越多，预测误差越接近 0）只需要 $s\log p/n\to0$，分母是 $n$ 而不是 $\sqrt n$。所以推断要求的稀疏度比预测高得多。代个数：$n=100$、$p=200$、$s=3$ 时，$s\log p/n\approx0.16$，已经不大；$s\log p/\sqrt n\approx1.6$，还谈不上小。</p>
+
+<p><strong>节点回归：怎样得到 $\hat\Theta$。</strong>$p\gt n$ 时 $\hat\Sigma$ 不可逆，不能直接求逆。绕开的办法是：精度矩阵 $\Theta=\Sigma^{-1}$ 的第 $j$ 行，和「$x_j$ 对其余变量的总体回归」一一对应。所以求逆可以换成做 $p$ 次回归，而回归在高维时可以用 Lasso。</p>
+<p>下面的推导分三段。前两行定义这个回归和它的残差方差 $\tau_j^2$。中间几行从 $\Sigma\Theta=I$ 出发，把 $\Theta$ 的第 $j$ 行用回归系数 $\bm\gamma_j$ 和 $\tau_j^2$ 写出来。最后几行把总体回归换成 Lasso，并检查近似得有多好。下标 $-j$ 表示「除 $j$ 以外的」。中间这一段就是一般分块求逆公式 $\Theta_{11}=(\Sigma_{11}-\Sigma_{12}\Sigma_{22}^{-1}\Sigma_{21})^{-1}$、$\Theta_{12}=-\Theta_{11}\Sigma_{12}\Sigma_{22}^{-1}$ 在第一块只含变量 $j$ 时的特例：</p>
+<div class="derive">
+$$
+\begin{aligned}
+x_j &= \bm x_{-j}\T\bm\gamma_j+e_j,\quad \bm\gamma_j=\Sigma_{-j,-j}^{-1}\Sigma_{-j,j} && \text{总体回归：用其余变量预测 }x_j \\
+\tau_j^2 &= \Var(e_j)=\Sigma_{jj}-\Sigma_{j,-j}\Sigma_{-j,-j}^{-1}\Sigma_{-j,j} && \text{残差方差，即 Schur 补} \\
+1 &= \Sigma_{jj}\Theta_{jj}+\Sigma_{j,-j}\Theta_{-j,j} && \Sigma\Theta=I\text{ 的第 }j\text{ 列，先看第 }j\text{ 行} \\
+\bm0 &= \Sigma_{-j,j}\Theta_{jj}+\Sigma_{-j,-j}\Theta_{-j,j} && \text{同一列的其余各行} \\
+\Theta_{-j,j} &= -\Sigma_{-j,-j}^{-1}\Sigma_{-j,j}\,\Theta_{jj}=-\bm\gamma_j\,\Theta_{jj} && \text{由上一行解出，再代入 }\bm\gamma_j\text{ 的定义} \\
+1 &= \big(\Sigma_{jj}-\Sigma_{j,-j}\Sigma_{-j,-j}^{-1}\Sigma_{-j,j}\big)\Theta_{jj}=\tau_j^2\,\Theta_{jj} && \text{代入第三行；括号里正是 Schur 补（A16）} \\
+\Theta_{jj} &= 1/\tau_j^2 && \text{两边除以 }\tau_j^2 \\
+\Theta_{j,-j} &= \Theta_{-j,j}\T=-\bm\gamma_j\T/\tau_j^2 && \Theta\text{ 对称，第 }j\text{ 行就是第 }j\text{ 列的转置} \\
+\hat{\bm\gamma}_j &= \argmin_{\bm\gamma}\tfrac1{2n}\|\bm x_j-X_{-j}\bm\gamma\|^2+\lambda_j\|\bm\gamma\|_1 && \text{用 Lasso 估计这个回归，}\lambda_j\text{ 是它自己的惩罚} \\
+\hat\tau_j^2 &= \tfrac1n\bm x_j\T(\bm x_j-X_{-j}\hat{\bm\gamma}_j),\qquad \hat\Theta_j=\big(\ldots,-\hat{\bm\gamma}_j\T,\ldots\big)/\hat\tau_j^2,\ \ \hat\Theta_{jj}=1/\hat\tau_j^2 && \text{代入总体公式，第 }j\text{ 个位置为 }1/\hat\tau_j^2\text{；}\hat\tau_j^2\text{ 为什么这样取，看下一行} \\
+(\hat\Theta\hat\Sigma)_{jj} &= \tfrac1{n\hat\tau_j^2}\bm x_j\T(\bm x_j-X_{-j}\hat{\bm\gamma}_j)=1 && \hat\tau_j^2\text{ 的定义恰好让对角元为 1} \\
+\big|(\hat\Theta\hat\Sigma)_{jk}\big| &= \tfrac1{\hat\tau_j^2}\big|\tfrac1n\bm x_k\T(\bm x_j-X_{-j}\hat{\bm\gamma}_j)\big|\le\lambda_j/\hat\tau_j^2,\ k\ne j && \text{节点 Lasso 的 KKT：其余变量与残差的相关不超过 }\lambda_j
+\end{aligned}
+$$
+</div>
+<p>最后两行说明 $\hat\Theta\hat\Sigma$ 的对角线正好是 1，其余位置都很小，所以它接近单位阵，$\hat\Theta$ 确实是个不错的近似逆。这就是前面需要的 $\max|(\hat\Theta\hat\Sigma-I)_{jk}|=O(\lambda_j)=O(\sqrt{\log p/n})$。</p>
+<p>这里 $\hat\tau_j^2$ 的取法有点特别。记节点回归的残差为 $\hat{\bm e}_j=\bm x_j-X_{-j}\hat{\bm\gamma}_j$。$\tau_j^2$ 是残差方差，照理可以用残差平方的平均 $\|\hat{\bm e}_j\|^2/n$ 来估，上面用的却是 $\bm x_j\T\hat{\bm e}_j/n$。在总体回归里，$\E[x_je_j]=\Var(e_j)$，两种写法相等。换成 Lasso 之后就不再相等，只有 $\bm x_j\T\hat{\bm e}_j/n$ 能让对角线正好是 1。</p>
+<p>真正计算时不用把整个矩阵 $\hat\Theta$ 拼出来。用上面的残差 $\hat{\bm e}_j$，有 $X\hat\Theta_j\T=(\bm x_j-X_{-j}\hat{\bm\gamma}_j)/\hat\tau_j^2=\hat{\bm e}_j/\hat\tau_j^2$。代进去偏公式，单个系数的估计和标准误是</p>
+$$\hat b_j=\hat\beta_j+\frac{\hat{\bm e}_j\T(\bm y-X\hat{\bm\beta})}{n\hat\tau_j^2},\qquad \widehat{\text{se}}(\hat b_j)=\hat\sigma\,\frac{\|\hat{\bm e}_j\|}{n\hat\tau_j^2}.$$
+<p>左式的意思是：先把 $x_j$ 中能被其他变量解释的部分去掉，得到它「独有」的部分 $\hat{\bm e}_j$；再看这部分与 Lasso 残差还有多少相关，用它来修正 $\hat\beta_j$。这正是 Frisch–Waugh–Lovell 的思路，只是两个「对其他变量的回归」都换成了 Lasso。右式来自噪声项 $\hat{\bm e}_j\T\bm\varepsilon/(n\hat\tau_j^2)$ 的标准差。$x_j$ 越能被其他变量替代，$\hat\tau_j^2$ 越小，标准误越大。$\hat\sigma^2$ 可以用 $\|\bm y-X\hat{\bm\beta}\|^2/(n-|\hat S|)$，$|\hat S|$ 是 Lasso 选中的个数（Reid、Tibshirani、Friedman 2016 研究过这类估计）。</p>
+<p>把条件说全，就是下面的定理。它说：在稀疏等条件下，样本足够大时，$\bm\Delta$ 可以忽略，每个系数都能像 OLS 那样做区间。</p>
+
+<div class="box thm" id="fx-3">
+  <div class="box-title">去偏 Lasso 的渐近正态（van de Geer et al. 2014，节点回归版本）</div>
+  <p><strong>条件</strong>：(i) $X$ 的行独立同分布于 $\N(\bm0,\Sigma)$（或次高斯），$\Sigma$ 的最小特征值有正下界、对角元有上界；(ii) $\bm\varepsilon\sim\N(\bm0,\sigma^2I)$ 与 $X$ 独立；(iii) 稀疏度 $s=o\big(\sqrt n/\log p\big)$；(iv) $\Theta$ 的行稀疏 $\max_js_j=o(n/\log p)$，$s_j$ 为第 $j$ 行非零元个数；(v) $\lambda\asymp\lambda_j\asymp\sqrt{\log p/n}$，$\hat\sigma$ 相合。</p>
+  <p><strong>结论</strong>：对每个 $j$，$\displaystyle\frac{\sqrt n(\hat b_j-\beta_j)}{\hat\sigma\sqrt{(\hat\Theta\hat\Sigma\hat\Theta\T)_{jj}}}\ \xrightarrow{d}\ \N(0,1)$，且对 $j$ 一致成立。由此 $\hat b_j\pm1.96\,\widehat{\text{se}}_j$ 是渐近 95% 区间，$p$ 个 p 值可再用 Bonferroni 或 BH 校正。</p>
+</div>
+<p>条件里的记号：$s=o(\sqrt n/\log p)$ 就是上面的 $s\log p/\sqrt n\to0$。「次高斯」指尾巴不比正态厚。条件 (iv) 说每个变量只和少数几个变量有直接联系，这样节点回归才估得准。$\asymp$ 表示量级相同。「$\hat\sigma$ 相合」指样本越来越多时，$\hat\sigma$ 越来越接近真实的 $\sigma$。「对 $j$ 一致成立」是另一个意思：近似的好坏不取决于你看的是哪个系数，样本够大时，所有 $j$ 的近似同时都好。</p>
+<p>与多面体方法比较，两者回答的问题不同。去偏 Lasso 的目标是全模型的 $\beta_j$，不是子模型系数，它需要线性模型正确，还需要稀疏。多面体方法不需要模型正确，但只对被选中的变量给结论，而且只在 $\sigma$ 已知时精确。</p>
+
+<div class="box example">
+  <div class="box-title">手算：去偏的一步修正</div>
+  <p class="step"><b>第 1 步</b>正交设计 $\hat\Sigma=I$，$\bm z=X\T\bm y/n=(0.8,\ 0.25,\ -0.1)$，$\lambda=0.3$。Lasso = 软阈值：$\hat{\bm\beta}=(0.5,\ 0,\ 0)$。此时 $\hat\Theta=I$，$\hat{\bm b}=\hat{\bm\beta}+(\bm z-\hat{\bm\beta})=\bm z=(0.8,\ 0.25,\ -0.1)$。去偏正好把收缩撤销：0.5 回到 0.8，两个 0 也恢复成一般的数。</p>
+  <p class="step"><b>第 2 步</b>相关设计：$\hat\Sigma=\begin{pmatrix}1&0.6\\0.6&1\end{pmatrix}$，$\bm c=X\T\bm y/n=(0.9,\ 0.7)$（这个 $\bm c$ 是各变量与 $\bm y$ 的相关，不是 3.3 的方向），$\lambda=0.2$。猜两个变量都入选且为正，KKT：$\hat\Sigma\hat{\bm\beta}=\bm c-0.2\cdot\bm1=(0.7,\ 0.5)$。$\hat\Sigma^{-1}=\frac1{0.64}\begin{pmatrix}1&-0.6\\-0.6&1\end{pmatrix}$，其中 $0.64=1-0.6^2$。两边左乘 $\hat\Sigma^{-1}$，要用到 $0.6\times0.5=0.3$ 和 $0.6\times0.7=0.42$：$\hat{\bm\beta}=\big(\frac{0.7-0.3}{0.64},\frac{0.5-0.42}{0.64}\big)=(0.625,\ 0.125)$，两个都为正，猜测成立。</p>
+  <p class="step"><b>第 3 步</b>节点回归（这里 $\lambda_j=0$）：$x_1$ 对 $x_2$ 回归，$\gamma=0.6$，$\tau^2=1-0.36=0.64$，$\hat\Theta$ 第一行 $=(1,\ -0.6)/0.64=(1.5625,\ -0.9375)$，正是 $\hat\Sigma^{-1}$ 的第一行。</p>
+  <p class="step"><b>第 4 步</b>修正：$\bm c-\hat\Sigma\hat{\bm\beta}=(0.2,\ 0.2)$（两个系数都为正，KKT 保证等于 $\lambda\bm s=0.2\times(1,1)$），$\hat{\bm b}=\hat{\bm\beta}+\hat\Sigma^{-1}(0.2,0.2)\T=(0.625+0.125,\ 0.125+0.125)=(0.75,\ 0.25)$，与 OLS $\hat\Sigma^{-1}\bm c$ 完全一致。</p>
+  <p class="step"><b>第 5 步</b>结论：$\hat\Theta$ 是精确逆时，去偏 Lasso 就是 OLS。$p\gt n$ 时没有精确逆，OLS 也不存在。但用节点 Lasso 给出的近似逆做同样的修正，$\hat{\bm b}$ 的表现仍然像低维时的 OLS：以真值为中心，近似正态。代价是多出一项误差，就是上面的 $\bm\Delta$。图 6 中 $\rho=0.6$、$\lambda=0.2$、$\bm y=(0.9,0.2)$ 时 $X\T\bm y=(0.9,0.7)$，读数给出同样的 $(0.625,0.125)$ 与 $(0.75,0.25)$；Python [5] 也输出这些数。</p>
+</div>
+
+<div class="viz" id="viz-deb">
+  <p class="viz-title"><span class="viz-no">图 7</span>Lasso 的收缩偏差与一步修正</p>
+  <p class="viz-desc">这张图对比修正前后：Lasso 的估计压在真值和 0 之间，去偏之后回到真值附近。横轴是变量编号（只画前 60 个），纵轴是系数。灰色 × 为真值，蓝点为 Lasso（$\lambda=c\sqrt{2\log p/n}$），橙色为去偏估计及 95% 区间（节点回归 $\lambda_j=\tfrac12\sqrt{2\log p/n}$）。模拟设置：$n=100$，$p=200$，变量 $j$ 和 $k$ 的相关为 $\rho^{|j-k|}$；6 个非零系数在 0、10、…、50 号变量上，大小 $A$；$\sigma=1$。</p>
+  <div class="controls" id="ctl-deb"></div>
+  <div class="sc-chart" id="ch-deb" style="height:380px"></div>
+  <div id="ro-deb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「$\lambda$ 倍数 $c$」从 0.5 拖到 2，看蓝点和橙色区间各怎么变。</li>
+      <li>把「相关 $\rho$」从 0 拖到 0.8。</li>
+      <li>多次重新采样，留意哪些零系数的区间没有覆盖 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>信号位置上的蓝点比真值更靠近 0，$c$ 越大缩得越多；零系数的蓝点大多恰好是 0。橙点在真值附近上下波动，中心基本不随 $c$ 变化，而且每个系数都有区间。</li>
+      <li>橙色区间随 $c$ 变宽，$c=0.5\to2$ 时平均宽度约 0.45→0.85。原因是 $c$ 大时 Lasso 欠拟合，残差里留着没拟合的信号，$\hat\sigma$ 被撑大（约 1.0→2.0），而区间宽度与 $\hat\sigma$ 成正比。</li>
+      <li>$\rho$ 增大时区间也变宽。变量之间越像，$x_j$ 的「独有部分」越少，$\hat\tau_j^2$ 越小，标准误越大。</li>
+      <li>读数中 60 个区间的覆盖比例一般在 0.9–1.0 之间，没套住的个数大致符合每个区间 5% 的错误率。偶尔它们集中在信号旁边的变量上，图 8 会解释。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-z">
+  <p class="viz-title"><span class="viz-no">图 8</span>去偏 Lasso 的 $z$ 统计量：稀疏度条件何时失效</p>
+  <p class="viz-desc">这张图检查：真信号变多时，「近似正态」还成不成立。每次重新生成数据，计算 $z_j=(\hat b_j-\beta_j)/\widehat{\text{se}}_j$，也就是去偏估计离真值几个标准误，共 100 次。如果理论成立，直方图应该贴着虚线 $\N(0,1)$。左图是信号变量 0 号的 $z$。右图是一个零系数变量的 $z$，可以选紧挨着 0 号的 1 号，或远离所有信号的 199 号。设置与 Python [5] 相同：$n=100$，$p=200$，$\rho=0.5$，$s$ 个大小为 1 的非零系数放在 0、7、14、… 号。</p>
+  <div class="controls" id="ctl-z"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-z-s"></div>
+    <div class="sc-chart" id="ch-z-n"></div>
+  </div>
+  <div id="ro-z"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「稀疏度 $s$」设为 3（$s=3$），多次重新采样。</li>
+      <li>把 $s$ 拖到 25，看左图往哪边移。</li>
+      <li>在零系数变量中切换「1 号」与「199 号」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$s$ 小时，0 号的直方图以 0 为中心，宽度接近 $\N(0,1)$，覆盖率在 0.9–1.0（100 次实验的蒙特卡洛误差约 ±0.02）。</li>
+      <li>$s=25$ 时，0 号的 $z$ 整体左移，也就是估计值系统性偏低。Python [5] 给出均值 −0.72、覆盖率 0.855；图中多次重抽，均值约 −0.6 到 −1.0，覆盖率 0.76–0.86。原因是：信号越多，Lasso 的总误差 $\|\hat{\bm\beta}-\bm\beta\|_1$ 越大，$\bm\Delta$ 不再可忽略，收缩偏差没有修干净。</li>
+      <li>远处 199 号的 $z$ 均值接近 0，标准差常低于 1（图中约 0.7–1.0，Python [5] 为 0.72–0.88），覆盖率常高于 0.95。原因是 $\hat\sigma$ 里混进了 Lasso 没拟合掉的信号，被估大了，区间就偏宽、偏保守。</li>
+      <li>1 号的真实系数是 0，$z$ 的均值却偏正（Python [5]：+0.38 到 +0.61；图中 +0.3 到 +0.9）。它与 0 号相关 0.5。Lasso 把 0 号估低了，没被解释的那部分有一点「漏」到 1 号的修正里。这是有限样本下 $\bm\Delta$ 的另一种表现，也是图 7 里邻居变量更容易出错的原因。$s$ 越大，这个均值反而越小，但这不表示偏差变小了：$z$ 是偏差除以标准误，$s$ 大时 $\hat\sigma$ 被估大，除数变大，$z$ 就小了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 去偏估计 $\hat b_j$ 是稀疏的吗？(b) $n=500$、$p=2000$ 时，$s\log p/\sqrt n$ 约为多少才算「小」？$s=10$ 呢？(c) 为什么节点回归的 $\hat\tau_j^2$ 要取 $\bm x_j\T\hat{\bm e}_j/n$ 而不是 $\|\hat{\bm e}_j\|^2/n$？</p>
+  <p><strong>答</strong>：(a) 不是。修正项一般在每个坐标上都不为 0，所以它也叫「去稀疏化」Lasso。(b) 理论没有给出具体的界限：条件只说趋于 0，前面的常数未知。$\log2000=7.6$，$\sqrt{500}=22.4$，$s=10$ 时 $s\log p/\sqrt n=3.4$，并不小。实践中要像图 8 那样，用模拟检查覆盖率。(c) 前者让 $(\hat\Theta\hat\Sigma)_{jj}=1$ 精确成立，于是 $\bm\Delta$ 的第 $j$ 个分量里不含 $(\hat\beta_j-\beta_j)$ 本身，也就是变量 $j$ 自己的收缩偏差被完全消掉，只剩其他变量漏过来的部分。</p>
+</details>
+<h3>3.6 后双重选择：在大量控制变量中估计处理效应</h3>
+<p>很多时候我们只关心一个系数。例如，交易所给一部分做市商返还手续费，想知道这对做市商的报价深度有什么影响。处理 $d$ 是返还比例（连续的数），结果 $y$ 是报价深度，要估的影响是 $\alpha$。困难在于返还不是随机发放的，它取决于做市商的历史成交、资金规模、交易对类型等上百个特征 $\bm x$，而这些特征同时也影响报价深度。这样的特征叫混杂变量，不控制它们，就会把它们的作用算到返还头上。写成两个方程：</p>
+<div class="derive">
+$$
+\begin{aligned}
+y &= \alpha d+\bm x\T\bm\beta+\varepsilon,\qquad \E[\varepsilon\mid d,\bm x]=0 && \text{结果方程：什么影响报价深度} \\
+d &= \bm x\T\bm\gamma+v,\qquad \E[v\mid\bm x]=0 && \text{处理方程：返还如何分配}
+\end{aligned}
+$$
+</div>
+<p>$\beta_k$ 是特征 $k$ 对结果的直接影响，$\gamma_k$ 是它对处理的影响。两个都不为 0，它才是混杂变量。$v$ 是返还比例中与特征无关的那部分，估计 $\alpha$ 靠的就是它。</p>
+<p>特征有几百个，全放进 OLS 不行，得挑。最自然的做法是<strong>单次选择</strong>：对 $y$ 关于 $(d,\bm x)$ 做 Lasso（$d$ 不罚，保证它留下），保留入选的控制变量，再做 OLS。</p>
+<p>问题出在哪里？设想某个混杂变量 $x_k$ 强烈影响 $d$（$\gamma_k$ 大），但对 $y$ 的直接影响 $\beta_k$ 温和。$d$ 已经在模型里，而 $d$ 又带着 $x_k$ 的大部分信息，再加入 $x_k$ 对预测 $y$ 帮助很小，Lasso 就把它丢掉了。丢掉它会带来多大的偏差？第一行还是第 1 节的遗漏变量偏差公式，只是分母从 $\Var(d)$ 换成了 $\Var(d\mid\bm x_{\text{入选}})$：入选的变量已经控制住了，只剩 $d$ 中它们解释不了的部分在起作用。为了简单，设被漏掉的变量和入选的变量无关，这样分子不用改。第二行把处理方程代进去：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\alpha &\to \alpha+\frac{\Cov(d,\bm x_O\T\bm\beta_O)}{\Var(d\mid\bm x_{\text{入选}})} && \text{遗漏变量偏差（C01），}O\text{ 为被遗漏的变量} \\
+&= \alpha+\frac{\bm\gamma_O\T\Sigma_{OO}\bm\beta_O}{\bm\gamma_O\T\Sigma_{OO}\bm\gamma_O+\sigma_v^2} && d=\bm x\T\bm\gamma+v\text{ 代入；设入选变量与 }O\text{ 无关，}\sigma_v^2=\Var(v)
+\end{aligned}
+$$
+</div>
+<p>偏差的分子是 $\gamma\times\beta$ 的形式。Lasso 丢变量的标准大致是「$|\beta_k|$ 小」，它不会顾及 $\gamma_k$ 大、丢掉后会害了 $\hat\alpha$。而只要 $\gamma_k$ 不小，这个偏差就和 $\beta_k$ 是同一个量级。</p>
+<p>和标准误比一比，就知道这有多严重。Lasso 会忽略的 $\beta_k$，大小在 $\sqrt{\log p/n}$ 量级，而 $\hat\alpha$ 的标准误是 $1/\sqrt n$ 量级，前者更大。例如 $n=200$、$p=300$ 时，Lasso 的门槛 $\lambda=\sqrt{2\log p/n}\approx0.24$，而 $1/\sqrt n\approx0.07$。偏差很容易超过标准误，区间就会系统性地错过真值。</p>
+
+<div class="box example">
+  <div class="box-title">手算：遗漏 5 个混杂的偏差</div>
+  <p>前 5 个控制变量两两相关 $0.3^{|j-k|}$，每个 $\gamma_k=0.8$、$\beta_k=0.25$，$\sigma_v=1$，真实 $\alpha=0.5$。</p>
+  <p class="step"><b>第 1 步</b>系数都相同，可以提出来，只需把 $5\times5$ 相关矩阵的所有元素加起来：$\bm1\T\Sigma_{OO}\bm1=5+2(4\times0.3+3\times0.09+2\times0.027+1\times0.0081)=5+2\times1.5321=8.064$。对角线是 5 个 1，相隔一位的有 4 对，相隔两位的有 3 对，依次类推，每对算两次。</p>
+  <p class="step"><b>第 2 步</b>分子 $\bm\gamma\T\Sigma\bm\beta=0.8\times0.25\times8.064=1.613$；分母 $\bm\gamma\T\Sigma\bm\gamma+1=0.64\times8.064+1=6.161$。</p>
+  <p class="step"><b>第 3 步</b>偏差 $=1.613/6.161=0.262$：完全遗漏时 $\hat\alpha\to0.762$，而真值是 0.5，高估了一半以上。Python [6] 中单次选择的均值 0.764，说明 Lasso 几乎把这 5 个全丢了；图 9 的读数在默认参数下给出同样的理论偏差 0.262。</p>
+</div>
+
+<p><strong>后双重选择</strong>（Belloni、Chernozhukov、Hansen 2014）的办法是多选一次，专门去找「影响处理」的变量：</p>
+<ol>
+  <li>Lasso：$y$ 对 $\bm x$（不含 $d$），选出 $\hat S_1$，也就是能预测结果的变量；</li>
+  <li>Lasso：$d$ 对 $\bm x$，选出 $\hat S_2$，也就是能预测处理的变量；</li>
+  <li>OLS：$y$ 对 $d$ 与 $\bm x_{\hat S_1\cup\hat S_2}$，取 $d$ 的系数和 OLS 标准误。误差异方差时应换成异方差稳健标准误。本章模拟的误差同方差，代码与图 9 用经典 OLS 标准误。</li>
+</ol>
+<p>为什么多选一次就有用？一个变量要被漏掉，必须同时逃过两次 Lasso。$\gamma_k$ 大的变量，会在第 2 步被选上。第 1 步不放 $d$，所以 $x_k$ 在那里的系数是 $\alpha\gamma_k+\beta_k$，把经过 $d$ 的间接影响也算进来了。上面的例子里它是 $0.5\times0.8+0.25=0.65$，比 0.25 明显得多。逃过两次的变量，$\gamma_k$ 与 $(\alpha\gamma_k+\beta_k)$ 都小，所以 $\beta_k$ 也小，偏差是两个小量之积。</p>
+<p>这背后的一般原理叫 <strong>Neyman 正交</strong>：把估计 $\alpha$ 的方程设计成对 $\bm\beta$、$\bm\gamma$ 的小误差不敏感。$\bm\beta$、$\bm\gamma$ 是扰动参数，我们不关心它们，但不估就算不出 $\alpha$。下面的 $\psi$ 是「$y$ 去掉 $d$ 和 $\bm x$ 的作用后的残差」乘以「$d$ 去掉 $\bm x$ 的作用后的残差」，在真值处平均为 0，解这个方程就得到 $\alpha$。带下标 0 的是真值。这里的 $\bm\eta$ 是扰动参数的合称，和 3.3 节的方向 $\bm\eta$ 无关。要检查的是：把 $\bm\beta$ 或 $\bm\gamma$ 稍微挪一点，$\psi$ 的平均会不会跟着动。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\psi(\alpha;\bm\eta) &= \big(y-d\alpha-\bm x\T\bm\beta\big)\big(d-\bm x\T\bm\gamma\big),\quad\bm\eta=(\bm\beta,\bm\gamma) && \text{部分剔除的估计方程，}\E\psi(\alpha_0;\bm\eta_0)=0 \\
+\partial_{\bm\beta}\E\psi &= -\E\big[\bm x\,(d-\bm x\T\bm\gamma_0)\big]=-\E[\bm x\,v]=\bm0 && \text{对 }\bm\beta\text{ 求导；}\E[v\mid\bm x]=0\text{，所以 }v\text{ 与 }\bm x\text{ 不相关} \\
+\partial_{\bm\gamma}\E\psi &= -\E\big[\bm x\,(y-d\alpha_0-\bm x\T\bm\beta_0)\big]=-\E[\bm x\,\varepsilon]=\bm0 && \text{对 }\bm\gamma\text{ 求导；}\E[\varepsilon\mid d,\bm x]=0\text{，同理} \\
+\E\psi(\alpha_0;\hat{\bm\eta}) &= O\big(\|\hat{\bm\beta}-\bm\beta_0\|\cdot\|\hat{\bm\gamma}-\bm\gamma_0\|\big) && \text{一阶项为 0，只剩两个误差的乘积}
+\end{aligned}
+$$
+</div>
+<p>用一个控制变量算一次。设 $\Var(x)=1$，$\gamma=0.8$，$\hat\beta$ 和 $\hat\gamma$ 各估偏了 0.1。$\psi$ 的平均只偏离 0 约 $0.1\times0.1=0.01$。</p>
+<p>单次选择相当于用 $(y-d\alpha-\bm x\T\bm\beta)d$ 作估计方程，第二个因子没有减掉 $\bm x$ 的作用。这时 $\hat\beta$ 偏 0.1，平均就偏离 $0.1\times0.8=0.08$，是前者的 8 倍。</p>
+<p>再换算成 $\hat\alpha$ 的偏差：用方程的偏离，除以方程对 $\alpha$ 的斜率大小。设 $\Var(v)=1$。前一个方程的斜率约为 $\E[dv]=1$，$\hat\alpha$ 只偏约 0.01。单次选择的斜率是 $\E[d^2]=0.8^2+1=1.64$，$\hat\alpha$ 偏 $0.08/1.64\approx0.05$。写成导数，$\E[(y-d\alpha-\bm x\T\bm\beta)d]$ 对 $\bm\beta$ 的导数是 $-\E[\bm xd]\ne\bm0$，所以 $\hat{\bm\beta}$ 的一阶误差直接进入 $\hat\alpha$。</p>
+<p>再看高维时够不够用。两个扰动参数的误差各自是 $\sqrt{s\log p/n}$ 量级时，乘积是 $s\log p/n$。只要 $s\log p/\sqrt n\to0$，它就比标准误的量级 $1/\sqrt n$ 小，$\hat\alpha$ 的 $\sqrt n$ 渐近正态不受影响。三位作者（下面简称 BCH）把同一个条件写成平方的形式：$s^2\log^2(p\vee n)/n\to0$，$p\vee n$ 表示 $p$ 和 $n$ 中较大的一个。$p\gt n$ 时，它就是 $s\log p/\sqrt n\to0$ 两边平方。C02 介绍的 DML 是同一思想：把两个 Lasso 换成任意机器学习模型，再用交叉拟合去掉过拟合偏差。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">后双重选择的有效性（Belloni–Chernozhukov–Hansen 2014）</div>
+  <p><strong>条件</strong>：(i) 两个方程都是近似稀疏的：存在 $s$ 个变量使近似误差为 $O(\sqrt{s/n})$；(ii) $s^2\log^2(p\vee n)/n\to0$；(iii) 稀疏特征值条件（$\bm x$ 的任意 $s\log n$ 个变量的 Gram 矩阵特征值有界且远离 0）；(iv) 误差有足够的矩，允许异方差，Lasso 使用相应的惩罚载荷；(v) $\E[\varepsilon\mid d,\bm x]=0$——没有未观测的混杂，这是因果解释的前提，统计方法无法检验。</p>
+  <p><strong>结论</strong>：$\sqrt n(\hat\alpha-\alpha)/\hat\sigma_\alpha\xrightarrow{d}\N(0,1)$，并且对一大类数据生成过程一致成立（不依赖于 Lasso 是否「选对」）。</p>
+</div>
+<p>几个词的意思。「近似稀疏」：不要求其余系数恰好是 0，只要少数几个变量就能解释得差不多。(iii) 里的 Gram 矩阵就是 $X\T X/n$ 中那几列对应的一块，这个条件要求随便取一小组变量，它们之间都不能几乎重合。「惩罚载荷」：异方差时，给每个系数单独调整惩罚的轻重。「一致成立」：对这一类里的每一种数据，近似同时都好，不会因为某个系数的大小恰好卡在 Lasso 的门槛附近就失效。</p>
+
+<div class="viz" id="viz-pds">
+  <p class="viz-title"><span class="viz-no">图 9</span>单次选择 vs 后双重选择</p>
+  <p class="viz-desc">这张图比较三种估计的分布：横轴是处理效应的估计值 $\hat\alpha$，竖直虚线是真值 0.5，直方图越贴近虚线越好。「单次选择」和「后双重选择」如上所述。「神谕」（oracle）假装事先知道谁是混杂，恰好只控制前 5 个。现实中做不到，这里拿它当理想情形来对照：越接近它越好。模拟设置：100 次实验，$p=300$ 个控制变量（相邻相关 0.3），只有前 5 个是混杂，$d=\gamma\sum_{k\le5}x_k+v$，$y=0.5d+\beta\sum_{k\le5}x_k+\varepsilon$（默认 $\gamma=0.8$、$\beta=0.25$，与 Python [6] 相同），$\lambda=\sqrt{2\log p/n}$。</p>
+  <div class="controls" id="ctl-pds"></div>
+  <div class="sc-chart" id="ch-pds" style="height:360px"></div>
+  <div id="ro-pds"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $\gamma=0.8$、$\beta=0.25$：比较三个直方图的位置与宽度。</li>
+      <li>把「处理方程系数 $\gamma$」拖到 0：处理不再受混杂影响。</li>
+      <li>恢复 $\gamma=0.8$，把「结果方程系数 $\beta$」拖到 0.6；再把「样本量 $n$」从 200 拖到 400。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认参数下，「单次选择」集中在 0.76 附近，又窄又偏，覆盖率接近 0。偏离的量，和完全遗漏 5 个混杂的理论偏差 0.262 几乎一样。「后双重选择」与「神谕」都以 0.5 为中心，覆盖率在 0.95 附近。所以多做一次 Lasso，就几乎达到了「事先知道答案」的效果。</li>
+      <li>$\gamma=0$ 时没有混杂，漏掉变量也不会偏。三者都近似无偏（均值 0.46–0.51），标准差都在 0.07–0.08，覆盖率 0.90–0.97。</li>
+      <li>$\beta$ 增大到 0.6，单次选择的偏差反而更大，均值约 1.07。按理说 $\beta$ 大了，混杂变量更该被选进来。但 $d$ 先进入模型，替它们解释了 $y$，Lasso 仍然把它们大多丢掉，而偏差与 $\beta$ 成正比（完全遗漏的理论偏差是 0.628）。</li>
+      <li>接着把 $n$ 增大到 400，单次选择的偏差缩小，但仍很大：均值 0.92–0.94，覆盖率 0.01–0.02。样本多了，Lasso 有时能选进一部分混杂变量，估计就在「漏选」与「选进」之间摇摆，标准差升到 0.12–0.13。</li>
+      <li>如果 $\beta$ 保持 0.25 而 $n=400$，单次选择的标准差缩到 0.02–0.03，均值仍约 0.76，覆盖率仍为 0。混杂变量还是被漏掉了，样本变多只是让估计更稳定地停在错的地方。</li>
+      <li>后双重选择在这些组合下均值都在 0.47–0.50，覆盖率 0.87–0.97。每次只做 100 次实验，覆盖率的蒙特卡洛误差约 ±0.02–0.03。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 后双重选择中能否省掉第 1 步（只对 $d$ 选变量）？(b) 「$d$ 在 Lasso 中不罚」为什么不足以避免遗漏变量偏差？</p>
+  <p><strong>答</strong>：(a) 不能。第一，有的变量强烈影响 $y$，和 $d$ 只是弱相关，漏掉它会让 $\hat\alpha$ 的方差变大。第二，$\gamma_k$ 小但不为零、$\beta_k$ 大时，乘积 $\gamma_k\beta_k$ 也不可忽略，会有偏差。两步都做，偏差才是「两个小量之积」。(b) 不罚 $d$ 只保证 $d$ 留在模型里。$d$ 留下后，会吸收混杂变量的作用，使这些变量显得没用，更容易被 Lasso 丢掉。偏差恰恰由此产生。</p>
+</details>
+
+<h3>3.7 加密例子：几百个候选特征里哪些真的有用</h3>
+<p>把前面的方法放到一个完整的例子里比一比。设想一个截面研究，也就是在同一时点比较不同的代币：$n=250$ 个代币，结果是未来 30 天的收益（标准化）。候选特征 $p=300$ 个，包括链上活跃度、持币集中度、交易所净流入、资金费率、各交易所的成交量份额……同一类指标在多家交易所有高度相关的副本，模拟中让相邻特征相关 0.6。</p>
+<p>真实模型里只有 5 个特征有效：5、40、41、120、260 号。其中 40 与 41 彼此相关，作用方向却相反。信号 $R^2\approx0.2$，也就是特征能解释收益波动的约 20%。这是为了演示而设的假设量级。真实的截面收益预测通常弱得多，信号越弱，所有方法能确认的东西越少。</p>
+<p>可以有三种做法：</p>
+<ol>
+  <li>朴素：Lasso 选变量，再看 OLS 的 p 值；</li>
+  <li>去偏 Lasso 对全部 300 个系数给出区间与 p 值，再做 Bonferroni 或 BH 校正；</li>
+  <li>样本分割（本节不展开，见 3.2）。</li>
+</ol>
+<p>Python [7] 做了一次模拟，先看朴素做法。Lasso 选中 5、120、260 号，OLS 认为三者都显著。这一次碰巧都是真信号，但不能指望总是这样：图 10 的多次重抽中，约三分之一的数据集上，朴素做法会出现 1–2 个假发现。Lasso 还漏掉了 40 与 41。这两个特征正相关，系数一正一负，作用会互相抵消。单独看 40 号，它与收益的关系只剩 $0.25-0.6\times0.25=0.10$，低于 Lasso 的门槛 $\lambda=0.214$，所以 Lasso 很难选中它们。</p>
+<p>再看去偏 Lasso。300 个区间覆盖真值的比例是 0.953，符合 95% 的承诺。BH（$q=0.05$）发现了 5、40、41、260，把 Lasso 漏掉的两个找了回来。Bonferroni 更严，只发现 40。效应最小的 120 号，在两种校正下都没被确认。</p>
+
+<div class="viz" id="viz-crypto">
+  <p class="viz-title"><span class="viz-no">图 10</span>300 个候选特征：朴素选后 OLS vs 去偏 Lasso</p>
+  <p class="viz-desc">这张图把两种做法的区间并排放在一起，看谁会漏报、谁会误报。横轴是系数，纵轴列出三类特征：真信号、Lasso 入选的特征、去偏 $|z|$ 最大的若干特征，真实系数为 0 的标了「(零)」。灰色 × 为真值；蓝色为朴素「Lasso 选后 OLS」的 95% 区间（只有入选特征才有）；橙色为去偏 Lasso 的 95% 区间。特征名后面的 ● 表示 BH（$q=0.05$）发现。模拟设置与上文相同：$p=300$，相邻特征相关 0.6，真实信号在 5、40、41、120、260 号。这里用的随机数据和 Python [7] 不是同一份，所以选中的特征会不同。</p>
+  <div class="controls" id="ctl-crypto"></div>
+  <div class="sc-chart" id="ch-crypto" style="height:460px"></div>
+  <div id="ro-crypto"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>多次重新采样，看读数，记下朴素做法的「假发现」和「BH 发现」里的假发现各出现几次。</li>
+      <li>把「代币数 $n$」从 150 切到 400，看橙色区间的宽度。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>40、41 这一对几乎从不入选，所以没有蓝色区间，朴素做法对它们说不出任何话。</li>
+      <li>重抽 30 次，有 9 次朴素 OLS 报告了 1–2 个假发现（$p\lt0.05$ 的零系数特征）。有的紧挨真信号（如 6、121、262），因为和信号相关而被选进；有的离信号很远（如 113、224、270），只是噪声恰好与 $y$ 相关。</li>
+      <li>橙色区间较宽，但 300 个特征都有，读数中的覆盖比例在 0.93–0.96。</li>
+      <li>BH 每次发现 0–5 个，多数时候全部是真信号。30 次中有 4 次含 1–2 个假发现，例如 270 号连 Bonferroni 也判为显著。这不矛盾：$q=0.05$ 控制的是平均比例，单次仍可能出错。有时 BH 一个也没发现，这说明在这个信号强度下，有效的推断比朴素做法保守得多。</li>
+      <li>$n$ 从 150 增加到 400，去偏区间的平均宽度从约 0.40 降到 0.27，约按 $1/\sqrt n$ 缩小。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 去偏 Lasso 给出了 300 个 p 值，为什么还要做多重检验校正？(b) 同一指标在 5 家交易所各有一份、两两相关 0.95，对去偏 Lasso 有什么影响？</p>
+  <p><strong>答</strong>：(a) 去偏解决的是「单个系数的分布对不对」。同时看 300 个 p 值仍是 300 次检验，按 5% 的误报率，不校正就会有约 15 个假阳性。(b) 每个副本几乎能被其他副本完全解释，它「独有」的部分很少，$\hat\tau_j^2$ 很小，区间非常宽，单个副本几乎无法确认。应先合并成一个指标（取平均或第一主成分）再做推断，或改为检验「这一组是否整体有效」。</p>
+</details>
+
+<details class="verify" id="verify-f03">
+  <summary>验证：截断正态与选择性区间的算例、赢家诅咒的解析覆盖率、分割功效与 p 值聚合、Lasso 多面体与 KKT、去偏算例、节点回归与精度矩阵、遗漏变量偏差</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照；Python 参考值来自 <code>code/F03_high_dim_inference_1.py</code>。蒙特卡洛项使用固定种子。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-5">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>用同一份数据选模型和做推断，$t$ 统计量就不再服从 $t$ 分布。候选越多、选出的越少，覆盖率损失越大。</li>
+    <li>样本分割在两半独立时有效，任何选择方法都可以用；代价是挑选与推断各只用一部分数据。结论还会随切法变，所以可以切很多次，用「分位数 / $\gamma$」合成一个 p 值。各次分割之间怎么相关都不影响有效性，因为依据的是 Markov 不等式。</li>
+    <li>多面体引理：选择事件能写成 $\{A\bm y\le\bm b\}$、数据正态、$\Sigma$ 已知时，在「被选中」和 $\bm z$（其余方向上的数据）固定的条件下，估计值 $\bm\eta\T\bm y$ 服从截断正态，枢轴量精确服从 $U(0,1)$。截断点就是「刚好仍被选中」的边界。</li>
+    <li>选择性区间在观测值接近截断点时极宽，代码里会显示为无界；远离截断点时，与朴素区间几乎重合。它的目标是子模型系数，而且 $\lambda$ 必须事先固定。</li>
+    <li>去偏 Lasso 把留在残差里的信号加回来：$\hat{\bm b}=\hat{\bm\beta}+\hat\Theta X\T(\bm y-X\hat{\bm\beta})/n$。剩余误差是 $O_P(s\log p/\sqrt n)$，要它可以忽略，需 $s=o(\sqrt n/\log p)$，也就是真信号足够少。近似逆 $\hat\Theta$ 由节点回归提供，它保证 $(\hat\Theta\hat\Sigma)_{jj}=1$。</li>
+    <li>后双重选择：对结果和处理各做一次 Lasso、取并集，再做 OLS。一个变量要逃过两次才会漏掉，所以偏差是两个小量之积。这就是 Neyman 正交，与 DML 是同一原理。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>样本分割 / 多次分割</td><td>任何选择方法（包括人工挑选、复杂的机器学习模型）；数据量充足</td><td>两部分独立；想检验全模型系数，还需要筛选性质，也就是没有漏掉真信号</td><td>时间序列不留空隔；挑选期和检验期的市场状态不同；样本小，挑选和推断都弱</td><td>全样本 Bonferroni、条件推断</td></tr>
+<tr><td>多面体 / 截断正态</td><td>Lasso（固定 $\lambda$）、前向逐步、挑最大值等可写成线性约束的选择</td><td>正态误差、$\sigma$ 已知或可靠估计</td><td>用交叉验证选 $\lambda$；观测值贴近边界，区间宽到没有用；收益厚尾，不服从正态</td><td>随机化选择（先给数据加点噪声再选，不容易贴着边界）、样本分割</td></tr>
+<tr><td>去偏 Lasso</td><td>$p\gt n$，关心每个系数，需要 p 值做多重检验</td><td>线性模型正确；真信号够少，$s=o(\sqrt n/\log p)$；$\Theta$ 行稀疏，也就是每个变量只和少数变量直接相关</td><td>真实模型稠密，有很多小效应；变量高度相关，区间极宽，信号旁边的变量还会有偏</td><td>多次分割、knockoffs（F04，给每个特征造一个「假替身」作对照）、分组检验</td></tr>
+<tr><td>后双重选择</td><td>只关心一个处理效应，控制变量很多</td><td>两个方程近似稀疏；无未观测混杂</td><td>混杂是稠密的或非线性；存在未观测混杂</td><td>DML（C02，用灵活模型 + 交叉拟合）、工具变量</td></tr>
+<tr><td>朴素「选后 OLS」</td><td>选择与 $\bm y$ 无关，例如事先登记好的假设</td><td>模型事先确定</td><td>任何数据驱动的选择</td><td>以上任一方法</td></tr>
+<tr><td>PoSI（同时覆盖）</td><td>选择过程无法描述（分析员反复尝试）</td><td>$p$ 不太大，因为要对所有子模型取最大</td><td>$p$ 大时，代替 1.96 的那个倍数很大，区间很宽</td><td>样本分割</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>往前看。</strong>本章是 A09 多重检验在「模型选择」场景下的延伸。A09 的回测选择偏差与赢家诅咒，在图 5 里得到了精确的条件修正；样本分割和去偏 Lasso 得到的多个 p 值，又要回到 A09，用 Bonferroni 或 BH 校正。B03 的 Lasso 与 KKT 条件用了两次：一次写出选择事件，一次作为去偏的出发点。A11 的 Frisch–Waugh–Lovell 定理是去偏 Lasso 与后双重选择共同的骨架，两者都在用「对其他变量回归之后的残差」。A16 的多元正态独立性，是多面体引理证明中最关键的概率工具。</p>
+<p><strong>往旁边看。</strong>后双重选择与 C02 的双重机器学习都依据 Neyman 正交，F10 会从影响函数与半参数效率的角度统一讲它。B18 的时序交叉验证，连同它的清洗（purge）和禁区（embargo），说明了样本分割在金融时间序列上要怎样切。</p>
+<p><strong>往后看。</strong>下一章 F04 讨论另一条路：不给单个系数做区间，而是直接控制「发现」中的错误比例。工具是 model-X knockoffs（给每个特征造一个「假替身」，看真的是否胜过假的）与 e 值（一种可以累积的证据度量）。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 11</span>F03 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的章节，右边是相关和后续的章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A09」「B03」与「C02」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A09：选择偏差与多重检验；B03：Lasso 与 KKT 条件；C02：DML 与后双重选择同属 Neyman 正交。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>下面的脚本把前面的结论逐条用数字验证一遍，方括号里的编号和输出对应：[1] 先选后测的覆盖率；[2] 截断正态枢轴量与选择性区间（对数尺度计算，Brent 法求根）；[3] 样本分割的功效与多次分割的聚合；[4] Lasso 多面体的构造与选择性区间的覆盖率；[5] 去偏 Lasso 与节点回归；[6] 单次选择、后双重选择与交叉拟合的 DML；[7] 300 个候选特征的加密截面例子。Lasso 用 scikit-learn，其余手写。注意 scikit-learn 的目标是 $\frac1{2n}\|\cdot\|^2+\alpha\|\cdot\|_1$，它的 $\alpha$ 就是 3.5、3.6 节的 $\lambda$，与 3.4 节 Lee 等人的写法差 $n$ 倍。完整脚本见 <a href="code/F03_high_dim_inference_1.py"><code>code/F03_high_dim_inference_1.py</code></a>，单线程约 20 秒。</p>
+<pre><code class="language-python" id="code-f03">"""F03 高维推断 I：选择后推断与去偏 Lasso。
+
+[1] 先选变量再做 OLS 的 t 检验：覆盖率随候选数下降
+[2] 选最大均值：手算截断正态枢轴量，选择性区间 vs 朴素区间的覆盖率
+[3] 样本分割：功效代价的解析式与模拟；多次分割 p 值的聚合
+[4] Lasso 的多面体引理（Lee et al. 2016）：选择性区间的覆盖率
+[5] 去偏 Lasso：一步修正、节点回归、z 统计量与覆盖率随稀疏度
+[6] 后双重选择（Belloni–Chernozhukov–Hansen）vs 单次选择 vs 交叉拟合的部分剔除
+[7] 加密例子：300 个候选特征中找出真正有用的，并给置信区间
+
+只用 numpy / scipy / scikit-learn。所有数据都是模拟的。
+"""
+import warnings
+import numpy as np
+from scipy import stats, optimize
+from scipy.special import log_ndtr
+from sklearn.linear_model import Lasso, LinearRegression
+
+warnings.filterwarnings("ignore")
+np.set_printoptions(precision=4, suppress=True)
+rng = np.random.default_rng(3)
+
+
+def toeplitz_X(n, p, rho, rng):
+    """列之间相关 Corr(x_j, x_k) = rho^|j-k|（AR(1) 递推生成），每列方差 1。"""
+    Z = rng.standard_normal((n, p))
+    X = np.empty_like(Z); X[:, 0] = Z[:, 0]
+    for j in range(1, p):
+        X[:, j] = rho * X[:, j - 1] + np.sqrt(1 - rho ** 2) * Z[:, j]
+    return X
+
+
+def ols(X, y):
+    """带截距之外的普通最小二乘：返回系数、标准误、残差自由度。"""
+    n, k = X.shape
+    G = np.linalg.inv(X.T @ X); b = G @ X.T @ y
+    r = y - X @ b; s2 = r @ r / (n - k)
+    return b, np.sqrt(s2 * np.diag(G)), n - k
+
+
+def tn_cdf(x, mu, sd, a, b):
+    """截断正态 N(mu, sd^2) 截在 [a, b] 上的分布函数，在对数尺度计算以免尾部下溢。"""
+    x, a, b = (x - mu) / sd, (a - mu) / sd, (b - mu) / sd
+    if a + b &gt; 0:                                 # 截断区间在右尾：用生存函数 Q(t) = Φ(-t)
+        la, lx, lb = log_ndtr(-a), log_ndtr(-x), log_ndtr(-b)
+        return -np.expm1(lx - la) / -np.expm1(lb - la)
+    la, lx, lb = log_ndtr(a), log_ndtr(x), log_ndtr(b)
+    return -np.expm1(la - lx) * np.exp(lx - lb) / -np.expm1(la - lb)
+
+
+def selective_ci(y, sd, a, b, alpha=0.05):
+    """反解枢轴量 F_mu(y) = 1-α/2 与 α/2，得到条件（选择性）置信区间。F 对 mu 单调递减。"""
+    f = lambda mu, q: tn_cdf(y, mu, sd, a, b) - q
+    lo_b, hi_b = y - 60 * sd, y + 60 * sd                 # 截断很紧时区间可以非常宽；超出搜索范围记为 ±∞
+    root = lambda q: (optimize.brentq(f, lo_b, hi_b, args=(q,)) if f(lo_b, q) * f(hi_b, q) &lt; 0
+                      else (-np.inf if f(lo_b, q) &lt; 0 else np.inf))
+    return root(1 - alpha / 2), root(alpha / 2)
+
+
+# ---------------------------------------------------------------
+print("[1] 先选后测：n = 100，所有候选特征都是纯噪声（真实系数全为 0）")
+n, R = 100, 2000
+for p in [1, 10, 50, 200]:
+    cover = 0; tmax = []; pv_small = 0
+    for r in range(R):
+        X = rng.standard_normal((n, p)); y = rng.standard_normal(n)
+        j = np.argmax(np.abs(X.T @ y))           # 选与 y 相关最强的那个特征
+        b, se, df = ols(X[:, [j]], y)
+        t = b[0] / se[0]; tmax.append(abs(t))
+        q = stats.t.ppf(0.975, df)
+        cover += abs(b[0] - 0) &lt;= q * se[0]       # 真值是 0
+        pv_small += 2 * stats.t.sf(abs(t), df) &lt; 0.05
+    print(f"    候选 p = {p:&gt;3}：所选特征的 |t| 平均 {np.mean(tmax):.2f}，95% 区间覆盖率 {cover / R:.3f}，"
+          f"「p &lt; 0.05」的比例 {pv_small / R:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 选最大均值：手算截断正态枢轴量")
+y1, y2 = 1.2, 0.5                                 # 两个策略的均值（以标准误为单位）
+a = y2                                             # 选择事件 {y1 ≥ y2} 给出的截断下界 V- = y2
+F0 = tn_cdf(y1, 0.0, 1.0, a, np.inf)
+print(f"    y = ({y1}, {y2})，选中策略 1；截断区间 [{a}, ∞)")
+print(f"    Φ(1.2) = {stats.norm.cdf(1.2):.4f}，Φ(0.5) = {stats.norm.cdf(0.5):.4f}")
+print(f"    枢轴量 F_0(1.2) = (Φ(1.2) − Φ(0.5)) / (1 − Φ(0.5)) = {F0:.4f}；选择性单侧 p = {1 - F0:.4f}，朴素单侧 p = {stats.norm.sf(1.2):.4f}")
+print(f"    对照 scipy.stats.truncnorm：F_0(1.2) = {stats.truncnorm.cdf(y1, a, np.inf):.6f}，手写对数尺度版本 {F0:.6f}")
+lo, hi = selective_ci(y1, 1.0, a, np.inf)
+print(f"    选择性 95% 区间 [{lo:.3f}, {hi:.3f}]，朴素区间 [{y1 - 1.96:.3f}, {y1 + 1.96:.3f}]")
+for K in [2, 10, 50]:
+    Rk = 4000; cn = cs = 0; ws = []
+    for r in range(Rk):
+        mu = np.zeros(K); y = mu + rng.standard_normal(K)
+        i = np.argmax(y); lb = np.max(np.delete(y, i))
+        cn += abs(y[i] - mu[i]) &lt;= 1.96
+        lo, hi = selective_ci(y[i], 1.0, lb, np.inf)
+        cs += lo &lt;= mu[i] &lt;= hi; ws.append(hi - lo)
+    print(f"    K = {K:&gt;2} 个策略、真均值全为 0：朴素区间覆盖率 {cn / Rk:.3f}，选择性区间覆盖率 {cs / Rk:.3f}（宽度中位数 {np.sort(ws)[len(ws) // 2]:.2f}，朴素 3.92）")
+
+# ---------------------------------------------------------------
+print("\n[3] 样本分割的功效代价")
+d, n = 0.3, 200
+z_full, z_half = d * np.sqrt(n), d * np.sqrt(n / 2)
+pw = lambda z: stats.norm.cdf(z - 1.96) + stats.norm.cdf(-z - 1.96)
+print(f"    效应 δ = {d}σ，n = {n}：全样本 z = {z_full:.3f}，功效 {pw(z_full):.4f}；一半样本 z = {z_half:.3f}，功效 {pw(z_half):.4f}")
+# 有 p 个候选、只有 1 个真信号：分割（前半选 top-3、后半 Bonferroni 检验）vs 全样本 Bonferroni（检验全部 p 个）
+p, k, Rs = 50, 3, 20000
+for d in [0.15, 0.25, 0.35]:
+    zA = rng.standard_normal((Rs, p)); zA[:, 0] += d * np.sqrt(n / 2)    # 前半样本的 z 统计量
+    zB = rng.standard_normal((Rs, p)); zB[:, 0] += d * np.sqrt(n / 2)    # 后半样本的 z 统计量
+    top = np.argsort(-np.abs(zA), axis=1)[:, :k]
+    sel = (top == 0).any(1)
+    rej_split = sel &amp; (np.abs(zB[:, 0]) &gt; stats.norm.ppf(1 - 0.025 / k))
+    zF = (zA + zB) / np.sqrt(2)                                         # 全样本 z
+    rej_bonf = np.abs(zF[:, 0]) &gt; stats.norm.ppf(1 - 0.025 / p)
+    print(f"    δ = {d:.2f}：分割（选 top-{k} 再检验）功效 {rej_split.mean():.3f}，全样本 Bonferroni（{p} 个）功效 {rej_bonf.mean():.3f}，"
+          f"预先指定的单个检验 {pw(d * np.sqrt(n)):.3f}")
+pv = np.array([0.01, 0.30, 0.04, 0.02, 0.60])
+print(f"    多次分割的 p 值 {pv}：中位数 {np.median(pv):.2f}，聚合 p = min(1, 2·中位数) = {min(1, 2 * np.median(pv)):.2f}")
+for g in [0.2, 0.5]:
+    print(f"      Meinshausen 分位数聚合 γ = {g}：Q_γ(p/γ) = {min(1, np.quantile(pv / g, g, method='inverted_cdf')):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[4] Lasso 的多面体引理：固定 λ 下的选择性区间（σ 已知）")
+def lasso_fit(X, y, lam_lee):
+    """Lee et al. 的尺度 ½‖y − Xβ‖² + λ‖β‖₁ ⇔ sklearn 的 alpha = λ / n。"""
+    m = Lasso(alpha=lam_lee / len(y), fit_intercept=False, tol=1e-12, max_iter=200000).fit(X, y)
+    return m.coef_
+
+def lasso_polyhedron(X, M, s, lam):
+    """选择事件 {Ŝ = M, 符号 = s} 写成 A y ≤ b（Lee et al. 2016 引理 4.1–4.2）。"""
+    XM, Xm = X[:, M], np.delete(X, M, axis=1)
+    G = np.linalg.inv(XM.T @ XM); XMp = G @ XM.T                     # X_M 的伪逆
+    P = XM @ XMp
+    A0 = np.vstack([Xm.T @ (np.eye(len(X)) - P), -Xm.T @ (np.eye(len(X)) - P)]) / lam
+    w = Xm.T @ XMp.T @ s
+    b0 = np.r_[1 - w, 1 + w]
+    A1 = -np.diag(s) @ XMp; b1 = -lam * np.diag(s) @ G @ s
+    return np.vstack([A0, A1]), np.r_[b0, b1], XMp
+
+def trunc_limits(A, b, y, eta, sigma):
+    c = sigma ** 2 * eta / (sigma ** 2 * eta @ eta)
+    z = y - c * (eta @ y)
+    Ac, resid = A @ c, b - A @ z
+    neg, pos = Ac &lt; -1e-10, Ac &gt; 1e-10                  # |Ac| ≈ 0 的约束与 η'y 无关
+    lo = np.max(resid[neg] / Ac[neg]) if np.any(neg) else -np.inf
+    hi = np.min(resid[pos] / Ac[pos]) if np.any(pos) else np.inf
+    return lo, hi
+
+n, p, sigma, lam = 50, 10, 1.0, 12.0
+beta = np.zeros(p); beta[:2] = [0.6, -0.4]
+X = toeplitz_X(n, p, 0.3, np.random.default_rng(40)); X /= np.linalg.norm(X, axis=0) / np.sqrt(n)
+mu_true = X @ beta
+cov_sel = cov_naive = tot = 0; width_sel = []; sd_list = []; ex_done = False
+for r in range(1500):
+    y = mu_true + sigma * rng.standard_normal(n)
+    bh = lasso_fit(X, y, lam); M = np.flatnonzero(np.abs(bh) &gt; 1e-10)
+    if len(M) == 0: continue
+    s = np.sign(bh[M]); A, b, XMp = lasso_polyhedron(X, M, s, lam)
+    assert np.all(A @ y &lt;= b + 1e-6)                                   # y 确实在多面体里
+    for k_, j in enumerate(M):
+        eta = XMp[k_]; target = eta @ mu_true                          # 子模型中的总体系数
+        lo_t, hi_t = trunc_limits(A, b, y, eta, sigma)
+        sd = sigma * np.linalg.norm(eta)
+        lo, hi = selective_ci(eta @ y, sd, lo_t, hi_t)
+        cov_sel += lo &lt;= target &lt;= hi; width_sel.append(hi - lo)
+        cov_naive += abs(eta @ y - target) &lt;= 1.96 * sd; tot += 1; sd_list.append(sd)
+        if not ex_done:
+            print(f"    第一次实验：选中 {[int(m_) for m_ in M]}，符号 {s.astype(int).tolist()}；变量 {j} 的 OLS 系数 η'y = {eta @ y:.3f}，截断 [{lo_t:.3f}, {hi_t:.3f}]，"
+                  f"选择性区间 [{lo:.3f}, {hi:.3f}]，朴素 [{eta @ y - 1.96 * sd:.3f}, {eta @ y + 1.96 * sd:.3f}]")
+            ex_done = True
+print(f"    {tot} 个（实验 × 入选变量）：选择性区间覆盖率 {cov_sel / tot:.3f}，朴素区间 {cov_naive / tot:.3f}；"
+      f"选择性区间宽度中位数 {np.sort(width_sel)[len(width_sel) // 2]:.2f}（朴素区间宽度中位数 {2 * 1.96 * np.median(sd_list):.2f}），{np.mean(np.isinf(width_sel)):.1%} 的区间有一端无界")
+
+# ---------------------------------------------------------------
+print("\n[5] 去偏 Lasso（van de Geer et al. 2014 的节点回归版本）")
+# 手算：正交设计下去偏 = 回到 z
+z = np.array([0.8, 0.25, -0.1]); lam_ = 0.3
+bl = np.sign(z) * np.maximum(np.abs(z) - lam_, 0)
+print(f"    正交设计：z = X'y/n = {z}，λ = {lam_} → Lasso {bl}，去偏 b̂ = β̂ + (z − β̂) = {bl + (z - bl)}")
+S = np.array([[1, 0.6], [0.6, 1]]); c = np.array([0.9, 0.7]); lam_ = 0.2
+bb = np.linalg.solve(S, c - lam_)                                   # 两个都入选且为正时的 KKT 解
+# 对照：Lasso 只依赖 X'X/n 与 X'y/n，造一个 n = 2 的等价数据集（X'X/n = Σ̂，X'y/n = c）交给 sklearn 求解
+L = np.linalg.cholesky(S); Xs = np.sqrt(2) * L.T; ys = np.linalg.solve(Xs.T, 2 * c)
+b_sk = Lasso(alpha=lam_, fit_intercept=False, tol=1e-14, max_iter=100000).fit(Xs, ys).coef_
+print(f"    sklearn 在等价数据上的 Lasso 解 {b_sk}，KKT 猜解 {bb}")
+Theta = np.linalg.inv(S)
+deb = bb + Theta @ (c - S @ bb)
+print(f"    相关设计 Σ̂ = [[1, .6], [.6, 1]]，X'y/n = {c}，λ = {lam_}：Lasso β̂ = {bb}，Θ = Σ̂⁻¹ 的第一行 {Theta[0]}")
+print(f"    去偏 b̂ = β̂ + Θ(X'y/n − Σ̂β̂) = {deb}，OLS Σ̂⁻¹X'y/n = {np.linalg.solve(S, c)}")
+print(f"    节点回归：x1 对 x2 回归，γ = 0.6，τ² = 1 − 0.36 = {1 - 0.36:.2f}，Θ 第一行 = (1, −γ)/τ² = {np.array([1, -0.6]) / 0.64}")
+
+def nodewise_row(X, j, lam_node):
+    n = len(X); Xmj = np.delete(X, j, axis=1)
+    g = Lasso(alpha=lam_node, fit_intercept=False, tol=1e-8, max_iter=20000).fit(Xmj, X[:, j]).coef_
+    resid = X[:, j] - Xmj @ g
+    tau2 = X[:, j] @ resid / n                                       # τ̂² = x_j'(x_j − X_{−j}γ̂)/n
+    row = np.insert(-g, j, 1.0) / tau2
+    return row
+
+def debiased(X, y, lam, lam_node, js):
+    n, p = X.shape
+    bh = Lasso(alpha=lam, fit_intercept=False, tol=1e-8, max_iter=20000).fit(X, y).coef_
+    r = y - X @ bh
+    sig = np.sqrt(r @ r / max(n - np.sum(bh != 0), 1))
+    Sig = X.T @ X / n; out = []
+    for j in js:
+        th = nodewise_row(X, j, lam_node)
+        b = bh[j] + th @ X.T @ r / n
+        se = sig * np.sqrt(th @ Sig @ th / n)
+        out.append((bh[j], b, se))
+    return out, sig
+
+n, p, rho = 100, 200, 0.5
+lam = np.sqrt(2 * np.log(p) / n); lam_node = lam / 2
+print(f"    n = {n}，p = {p}，Toeplitz ρ = {rho}，λ = √(2 log p / n) = {lam:.3f}，节点回归 λ_j = λ/2；每种稀疏度 200 次重复")
+for s0 in [3, 10, 25]:
+    beta = np.zeros(p); beta[np.arange(s0) * 7 % p] = 1.0              # 非零系数放在 0, 7, 14, …（每个 1.0）
+    zz = {0: [], 1: [], 199: []}; lass = []                             # 0 号：信号；1 号：紧挨信号的零系数；199 号：远离所有信号的零系数
+    for r in range(200):
+        X = toeplitz_X(n, p, rho, rng); y = X @ beta + rng.standard_normal(n)
+        out, sig = debiased(X, y, lam, lam_node, list(zz))
+        for (j, lst), (bl_, b_, se_) in zip(zz.items(), out):
+            lst.append((b_ - beta[j]) / se_)
+        lass.append(out[0][0])
+    msg = "；".join(f"{nm} z 均值 {np.mean(zz[j]):+.2f}、标准差 {np.std(zz[j]):.2f}、覆盖率 {np.mean(np.abs(zz[j]) &lt;= 1.96):.3f}"
+                   for j, nm in [(0, "信号 0 号"), (1, "邻居 1 号"), (199, "远处 199 号")])
+    print(f"    s = {s0:&gt;2}（s·log p/√n = {s0 * np.log(p) / np.sqrt(n):.1f}）：0 号的 Lasso 估计平均 {np.mean(lass):.3f}（真值 1）")
+    print(f"        {msg}")
+
+# ---------------------------------------------------------------
+print("\n[6] 处理效应：单次选择 vs 后双重选择 vs 交叉拟合部分剔除（DML）")
+def lasso_sel(X, v, lam):
+    return np.flatnonzero(Lasso(alpha=lam, fit_intercept=False, tol=1e-8, max_iter=20000).fit(X, v).coef_ != 0)
+
+n, p, alpha_true = 200, 300, 0.5                                        # p &gt; n：「把所有控制变量都放进去」的 OLS 不可行
+gam = np.zeros(p); gam[:5] = 0.8                                        # 前 5 个控制变量强烈影响处理 d
+bet = np.zeros(p); bet[:5] = 0.25                                       # 同样的变量温和地影响结果 y
+est = {k_: [] for k_ in ["单次选择", "后双重选择", "DML 交叉拟合", "神谕（只控制前 5 个）"]}
+cov = {k_: 0 for k_ in est}
+lam = np.sqrt(2 * np.log(p) / n)
+for r in range(300):
+    X = toeplitz_X(n, p, 0.3, rng)
+    d = X @ gam + rng.standard_normal(n)
+    y = alpha_true * d + X @ bet + rng.standard_normal(n)
+    # 单次选择：Lasso 回归 y ~ (d, X)，d 不罚（把 d 放大 100 倍，罚项相当于缩小 100 倍），再对 d + 入选变量做 OLS
+    Sy = lasso_sel(np.c_[d * 100, X], y, lam); Sy = Sy[Sy &gt; 0] - 1
+    res = {"单次选择": ols(np.c_[d, X[:, Sy]], y)}
+    S1 = lasso_sel(X, y, lam); S2 = lasso_sel(X, d, lam); U = np.union1d(S1, S2)
+    res["后双重选择"] = ols(np.c_[d, X[:, U]], y)
+    res["神谕（只控制前 5 个）"] = ols(np.c_[d, X[:, :5]], y)
+    folds = np.arange(n) % 2; ry = np.empty(n); rd = np.empty(n)
+    for f in (0, 1):
+        tr, te = folds != f, folds == f
+        for v, out_ in ((y, ry), (d, rd)):              # 后 Lasso：在训练折上选变量再 OLS 重拟合，减小收缩偏差
+            Sv = lasso_sel(X[tr], v[tr], lam)
+            bv = ols(X[tr][:, Sv], v[tr])[0] if len(Sv) else np.zeros(0)
+            out_[te] = v[te] - X[te][:, Sv] @ bv
+    a_dml = rd @ ry / (rd @ rd); e = ry - a_dml * rd
+    res["DML 交叉拟合"] = (np.array([a_dml]), np.array([np.sqrt(np.sum(rd ** 2 * e ** 2)) / (rd @ rd)]), n)
+    for k_, (b_, se_, _) in res.items():
+        est[k_].append(b_[0]); cov[k_] += abs(b_[0] - alpha_true) &lt;= 1.96 * se_[0]
+for k_, v in est.items():
+    v = np.array(v)
+    print(f"    {k_:&lt;12}：均值 {v.mean():.3f}（真值 {alpha_true}），偏差 {v.mean() - alpha_true:+.3f}，标准差 {v.std():.3f}，95% 区间覆盖率 {cov[k_] / 300:.3f}")
+S5 = 0.3 ** np.abs(np.subtract.outer(np.arange(5), np.arange(5)))
+cdb, vd = gam[:5] @ S5 @ bet[:5], gam[:5] @ S5 @ gam[:5] + 1
+print(f"    若 5 个混杂全部遗漏：偏差 = γ'Σβ / (γ'Σγ + 1) = {cdb:.3f} / {vd:.3f} = {cdb / vd:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[7] 加密例子：n = 250 个代币截面，p = 300 个候选特征，真正有用的只有 5 个")
+n, p = 250, 300
+X = toeplitz_X(n, p, 0.6, np.random.default_rng(77)); X = (X - X.mean(0)) / X.std(0)
+beta = np.zeros(p); true_idx = np.array([5, 40, 41, 120, 260]); beta[true_idx] = [0.35, 0.25, -0.25, 0.2, -0.3]
+y = X @ beta + rng.standard_normal(n); y -= y.mean()
+print(f"    信号 R² ≈ {np.var(X @ beta) / np.var(y):.3f}（假设的量级）")
+lam = np.sqrt(2 * np.log(p) / n); lam_node = lam / 2
+bh = Lasso(alpha=lam, fit_intercept=False).fit(X, y).coef_
+sel = np.flatnonzero(bh); print(f"    Lasso（λ = √(2 log p / n) = {lam:.3f}）选中 {len(sel)} 个：{sel}")
+b_o, se_o, df_o = ols(X[:, sel], y)
+print(f"    手写 OLS 系数与 sklearn LinearRegression 的最大差 {np.max(np.abs(b_o - LinearRegression(fit_intercept=False).fit(X[:, sel], y).coef_)):.1e}")
+pv_naive = 2 * stats.t.sf(np.abs(b_o / se_o), df_o)
+fd_naive = np.sum((pv_naive &lt; 0.05) &amp; ~np.isin(sel, true_idx))
+print(f"    朴素「选后 OLS」：p &lt; 0.05 的有 {np.sum(pv_naive &lt; 0.05)} 个，其中假发现 {fd_naive} 个")
+out, sig = debiased(X, y, lam, lam_node, range(p))
+b = np.array([o[1] for o in out]); se = np.array([o[2] for o in out])
+zz = b / se; pvals = 2 * stats.norm.sf(np.abs(zz))
+cover = np.mean(np.abs(b - beta) &lt;= 1.96 * se)
+bonf = np.flatnonzero(pvals &lt; 0.05 / p)
+order = np.argsort(pvals); bh_k = np.max(np.r_[0, np.flatnonzero(pvals[order] &lt;= 0.05 * np.arange(1, p + 1) / p) + 1])
+bhsel = np.sort(order[:bh_k])
+print(f"    σ̂ = {sig:.3f}；去偏 Lasso 的 300 个 95% 区间覆盖真值的比例 {cover:.3f}")
+print(f"    Bonferroni（0.05/300）发现：{bonf}；BH（q = 0.05）发现：{bhsel}；真信号 {true_idx}")
+for j in true_idx:
+    print(f"      特征 {j:&gt;3}：真值 {beta[j]:+.2f}，Lasso {bh[j]:+.3f}，去偏 {b[j]:+.3f} ± {1.96 * se[j]:.3f}，p = {pvals[j]:.2e}")</code></pre>
+<div class="code-out" id="out-f03">[1] 先选后测：n = 100，所有候选特征都是纯噪声（真实系数全为 0）
+    候选 p =   1：所选特征的 |t| 平均 0.78，95% 区间覆盖率 0.954，「p &lt; 0.05」的比例 0.046
+    候选 p =  10：所选特征的 |t| 平均 1.88，95% 区间覆盖率 0.617，「p &lt; 0.05」的比例 0.384
+    候选 p =  50：所选特征的 |t| 平均 2.52，95% 区间覆盖率 0.099，「p &lt; 0.05」的比例 0.901
+    候选 p = 200：所选特征的 |t| 平均 2.98，95% 区间覆盖率 0.001，「p &lt; 0.05」的比例 1.000
+
+[2] 选最大均值：手算截断正态枢轴量
+    y = (1.2, 0.5)，选中策略 1；截断区间 [0.5, ∞)
+    Φ(1.2) = 0.8849，Φ(0.5) = 0.6915
+    枢轴量 F_0(1.2) = (Φ(1.2) − Φ(0.5)) / (1 − Φ(0.5)) = 0.6270；选择性单侧 p = 0.3730，朴素单侧 p = 0.1151
+    对照 scipy.stats.truncnorm：F_0(1.2) = 0.627048，手写对数尺度版本 0.627048
+    选择性 95% 区间 [-4.236, 3.084]，朴素区间 [-0.760, 3.160]
+    K =  2 个策略、真均值全为 0：朴素区间覆盖率 0.948，选择性区间覆盖率 0.948（宽度中位数 5.90，朴素 3.92）
+    K = 10 个策略、真均值全为 0：朴素区间覆盖率 0.789，选择性区间覆盖率 0.956（宽度中位数 10.73，朴素 3.92）
+    K = 50 个策略、真均值全为 0：朴素区间覆盖率 0.297，选择性区间覆盖率 0.951（宽度中位数 15.07，朴素 3.92）
+
+[3] 样本分割的功效代价
+    效应 δ = 0.3σ，n = 200：全样本 z = 4.243，功效 0.9888；一半样本 z = 3.000，功效 0.8508
+    δ = 0.15：分割（选 top-3 再检验）功效 0.060，全样本 Bonferroni（50 个）功效 0.118，预先指定的单个检验 0.564
+    δ = 0.25：分割（选 top-3 再检验）功效 0.383，全样本 Bonferroni（50 个）功效 0.595，预先指定的单个检验 0.942
+    δ = 0.35：分割（选 top-3 再检验）功效 0.811，全样本 Bonferroni（50 个）功效 0.950，预先指定的单个检验 0.999
+    多次分割的 p 值 [0.01 0.3  0.04 0.02 0.6 ]：中位数 0.04，聚合 p = min(1, 2·中位数) = 0.08
+      Meinshausen 分位数聚合 γ = 0.2：Q_γ(p/γ) = 0.050
+      Meinshausen 分位数聚合 γ = 0.5：Q_γ(p/γ) = 0.080
+
+[4] Lasso 的多面体引理：固定 λ 下的选择性区间（σ 已知）
+    第一次实验：选中 [0]，符号 [1]；变量 0 的 OLS 系数 η'y = 0.603，截断 [0.240, inf]，选择性区间 [0.303, 0.881]，朴素 [0.326, 0.881]
+    3890 个（实验 × 入选变量）：选择性区间覆盖率 0.952，朴素区间 0.866；选择性区间宽度中位数 1.00（朴素区间宽度中位数 0.56），5.4% 的区间有一端无界
+
+[5] 去偏 Lasso（van de Geer et al. 2014 的节点回归版本）
+    正交设计：z = X'y/n = [ 0.8   0.25 -0.1 ]，λ = 0.3 → Lasso [ 0.5  0.  -0. ]，去偏 b̂ = β̂ + (z − β̂) = [ 0.8   0.25 -0.1 ]
+    sklearn 在等价数据上的 Lasso 解 [0.625 0.125]，KKT 猜解 [0.625 0.125]
+    相关设计 Σ̂ = [[1, .6], [.6, 1]]，X'y/n = [0.9 0.7]，λ = 0.2：Lasso β̂ = [0.625 0.125]，Θ = Σ̂⁻¹ 的第一行 [ 1.5625 -0.9375]
+    去偏 b̂ = β̂ + Θ(X'y/n − Σ̂β̂) = [0.75 0.25]，OLS Σ̂⁻¹X'y/n = [0.75 0.25]
+    节点回归：x1 对 x2 回归，γ = 0.6，τ² = 1 − 0.36 = 0.64，Θ 第一行 = (1, −γ)/τ² = [ 1.5625 -0.9375]
+    n = 100，p = 200，Toeplitz ρ = 0.5，λ = √(2 log p / n) = 0.326，节点回归 λ_j = λ/2；每种稀疏度 200 次重复
+    s =  3（s·log p/√n = 1.6）：0 号的 Lasso 估计平均 0.665（真值 1）
+        信号 0 号 z 均值 -0.07、标准差 0.94、覆盖率 0.965；邻居 1 号 z 均值 +0.61、标准差 0.92、覆盖率 0.920；远处 199 号 z 均值 +0.01、标准差 0.88、覆盖率 0.985
+    s = 10（s·log p/√n = 5.3）：0 号的 Lasso 估计平均 0.605（真值 1）
+        信号 0 号 z 均值 -0.31、标准差 0.99、覆盖率 0.940；邻居 1 号 z 均值 +0.53、标准差 0.86、覆盖率 0.940；远处 199 号 z 均值 +0.03、标准差 0.87、覆盖率 0.985
+    s = 25（s·log p/√n = 13.2）：0 号的 Lasso 估计平均 0.470（真值 1）
+        信号 0 号 z 均值 -0.72、标准差 1.10、覆盖率 0.855；邻居 1 号 z 均值 +0.38、标准差 0.83、覆盖率 0.965；远处 199 号 z 均值 +0.00、标准差 0.72、覆盖率 0.990
+
+[6] 处理效应：单次选择 vs 后双重选择 vs 交叉拟合部分剔除（DML）
+    单次选择        ：均值 0.764（真值 0.5），偏差 +0.264，标准差 0.032，95% 区间覆盖率 0.000
+    后双重选择       ：均值 0.486（真值 0.5），偏差 -0.014，标准差 0.074，95% 区间覆盖率 0.940
+    DML 交叉拟合    ：均值 0.455（真值 0.5），偏差 -0.045，标准差 0.099，95% 区间覆盖率 0.833
+    神谕（只控制前 5 个）：均值 0.502（真值 0.5），偏差 +0.002，标准差 0.075，95% 区间覆盖率 0.943
+    若 5 个混杂全部遗漏：偏差 = γ'Σβ / (γ'Σγ + 1) = 1.613 / 6.161 = 0.262
+
+[7] 加密例子：n = 250 个代币截面，p = 300 个候选特征，真正有用的只有 5 个
+    信号 R² ≈ 0.193（假设的量级）
+    Lasso（λ = √(2 log p / n) = 0.214）选中 3 个：[  5 120 260]
+    手写 OLS 系数与 sklearn LinearRegression 的最大差 5.6e-17
+    朴素「选后 OLS」：p &lt; 0.05 的有 3 个，其中假发现 0 个
+    σ̂ = 1.127；去偏 Lasso 的 300 个 95% 区间覆盖真值的比例 0.953
+    Bonferroni（0.05/300）发现：[40]；BH（q = 0.05）发现：[  5  40  41 260]；真信号 [  5  40  41 120 260]
+      特征   5：真值 +0.35，Lasso +0.134，去偏 +0.304 ± 0.170，p = 4.71e-04
+      特征  40：真值 +0.25，Lasso +0.000，去偏 +0.342 ± 0.176，p = 1.42e-04
+      特征  41：真值 -0.25，Lasso -0.000，去偏 -0.313 ± 0.170，p = 3.12e-04
+      特征 120：真值 +0.20，Lasso +0.076，去偏 +0.228 ± 0.165，p = 6.67e-03
+      特征 260：真值 -0.30，Lasso -0.123，去偏 -0.310 ± 0.163，p = 1.94e-04</div>
+<p>读输出：</p>
+<ul id="read-out">
+  <li>[1] 候选越多，挑出来的越「显著」，区间越不可信。候选数从 1 增加到 200，所选特征的平均 $|t|$ 从 0.78 升到 2.98，覆盖率从 0.954 降到 0.001。</li>
+  <li>[2] 两个策略的算例与 3.3 的手算一致。从 $K$ 个策略里选最大者，朴素区间的覆盖率随 $K$ 下降，$K=50$ 时只有 0.297；选择性区间一直在 0.95 附近。代价是宽度：$K=2$、10、50 时，中位数依次为 5.90、10.73、15.07，朴素区间是 3.92。</li>
+  <li>[3] 只用一半样本检验，功效从 0.989 降到 0.851。有 50 个候选时，分割法的功效低于全样本 Bonferroni。p 值聚合给出 0.08 与 0.050，与手算一致。</li>
+  <li>[4] Lasso 选中的变量，选择性区间覆盖率 0.952，达标；朴素区间 0.866，不达标。</li>
+  <li>[5] 先重现 3.5 的算例。然后看信号变量 0 号的覆盖率：$s=3,10$ 时接近 0.95，$s=25$ 时降到 0.855，说明信号太多时去偏不再可靠。</li>
+  <li>[6] 单次选择偏差 +0.264、覆盖率 0；后双重选择偏差 −0.014、覆盖率 0.940。DML 的偏差是 −0.045，覆盖率 0.833，不如后双重选择。原因有两个。第一，交叉拟合把 200 个观测分成两折，每次只用 100 个样本去学 300 个变量，扰动参数估得不够准。第二，脚本在每一折里仍沿用按 $n=200$ 算的 $\lambda$，对 100 个样本来说偏小，会多选进一些噪声变量。所以这不说明 DML 本身更差：按折内的样本量重算 $\lambda$，或者多分几折，差距会明显缩小。</li>
+  <li>[7] 去偏 Lasso 的 300 个 95% 区间里，套住真值的比例是 0.953。BH 发现 4 个真信号，Lasso 漏掉的 40、41 被找回。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「我用了 Lasso，所以 p 值是对的」。</strong>Lasso 只是选择方法，它不会让后面的检验变得有效。选完后在同一份数据上算的 OLS p 值，和逐步回归之后的 p 值一样无效（图 1、图 10）。应该分割样本、做条件推断，或者改用去偏估计。</li>
+  <li><strong>用交叉验证选 $\lambda$，再套多面体公式。</strong>多面体引理要求 $\lambda$ 事先固定。让数据来定 $\lambda$，选择事件就变了，算出的截断区间不对。可以先分出一部分数据专门选 $\lambda$，或使用专门处理交叉验证的扩展方法。</li>
+  <li><strong>把子模型系数当作「真实效应」。</strong>选择性区间覆盖的是 $\beta_{j\cdot M}$，它只在选出的模型里有意义。如果漏选了相关的真信号，它可能与全模型的 $\beta_j$ 相差很大。报告时要写明是哪个模型里的系数。</li>
+  <li><strong>时间序列上随机打乱再分割。</strong>相邻观测相关时，随机分出的两半互相穿插，并不独立，「推断那一半」已经带着挑选时的信息。应该按时间切块，中间留空隔。</li>
+  <li><strong>认为去偏 Lasso 在任何 $p\gt n$ 下都可用。</strong>它要求 $s\log p/\sqrt n$ 小。模型稠密，也就是有很多小效应时，$z$ 统计量有偏（图 8），区间覆盖率不足。麻烦的是这个条件无法从数据中检验，只能用模拟看看：信号再多一些，结论会不会垮。</li>
+  <li><strong>后双重选择后把控制变量的系数也解释成因果效应。</strong>方法只保证处理系数 $\alpha$ 的推断。控制变量只是为了估准 $\alpha$ 而挑进来的，它们的系数有选择偏差，也没有因果含义，不要解读。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>某研究员试了 30 种特征组合，最后报告的模型中有 3 个变量 $p\lt0.01$。他说：「我最终只用了一个模型，所以不存在多重检验。」反驳他，并给出两种补救办法。</p>
+  <details><summary>查看答案</summary>
+    <p>他看过 30 个模型的结果，报告的是其中最「好看」的那个。只看「这个模型被选中」的情形，p 值的分布已经变了，不能再按原来的标准解读（3.1）。</p>
+    <p>补救：(1) 若还有没用过的数据，例如之后的时间段，就在新数据上重估同一个模型。(2) 若选择过程能写成明确的规则，用条件推断。若写不出来，例如是人工反复尝试，就用 PoSI 式的同时区间，或者在报告中说明结论只是探索性的。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>三个策略的标准化均值为 $(1.8,\ 1.5,\ -0.2)$（独立、方差 1），选出最大者。求它的截断区间、真实均值 $\mu=0$ 下的选择性单侧 p 值，以及朴素单侧 p 值。</p>
+  <details><summary>查看答案</summary>
+    <p>它只要赢过第二名就会被选中，所以截断下界 $V^-=1.5$（第二大），$V^+=\infty$。选择性 p 值是「已经超过 1.5 的前提下，再超过 1.8 的概率」：$1-F_0(1.8)=\frac{1-\Phi(1.8)}{1-\Phi(1.5)}=\frac{0.03593}{0.06681}=0.538$。朴素单侧 p 值是 0.036。</p>
+    <p>朴素做法会说「显著」，选择性 p 值却很大。前两名的表现接近，「谁是第一」几乎是运气，只凭「第一名」这件事说明不了它真有优势。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>效应 $\delta=0.2$ 个标准差，你需要 80% 的功效（双侧 5%）。预先指定假设时需要多少观测？若一半数据用于挑选、一半用于推断，推断部分需要多少，总共需要多少？</p>
+  <details><summary>查看答案</summary>
+    <p>$z$ 统计量的平均是 $\delta\sqrt n$，拒绝的门槛是 1.96。要有 80% 的机会越过门槛，平均值要比门槛再高 0.84，因为 $\Phi(0.84)\approx0.80$。所以需要 $\delta\sqrt n=1.96+0.84=2.80$，$n=(2.80/0.2)^2=196$。</p>
+    <p>分割时，推断部分自己就要达到这个数，$n_2=196$，总共 392，至少翻倍。这还没算挑选阶段漏掉真信号的风险。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>设 $X\sim\N(\mu,1)$ 截断在 $[a,\infty)$，也就是只保留超过 $a$ 的部分。$\phi$ 和 $\Phi$ 是标准正态的密度函数和分布函数。证明 $\E[X]=\mu+\frac{\phi(a-\mu)}{1-\Phi(a-\mu)}$。据此解释为什么「被选中」的估计系统性地高估真值。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先减去 $\mu$，变成标准正态截断在 $[u,\infty)$，$u=a-\mu$；再直接算平均。分母 $1-\Phi(u)$ 是保留下来的概率，用来重新归一。分子的积分用到 $\phi'(z)=-z\phi(z)$，所以 $z\phi(z)$ 的原函数是 $-\phi(z)$：</p>
+    $$\E[X-\mu]=\frac{\int_u^\infty z\phi(z)\,dz}{1-\Phi(u)}=\frac{[-\phi(z)]_u^\infty}{1-\Phi(u)}=\frac{\phi(u)}{1-\Phi(u)}\gt0$$
+    <p>最后这个比值叫逆 Mills 比，它恒为正。所以只看「超过门槛」的情形，估计值的平均一定高于真值，这就是赢家诅咒。门槛相对真值越高（$u$ 越大），高出越多，$u$ 很大时逆 Mills 比约为 $u$。例：$\mu=0$、$a=0.5$ 时，平均高出 $\phi(0.5)/(1-\Phi(0.5))=1.141$ 个标准误。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>正交设计 $X\T X=nI$ 下，证明去偏 Lasso $\hat{\bm b}=\hat{\bm\beta}+\hat\Theta X\T(\bm y-X\hat{\bm\beta})/n$ 等于 OLS，并求 $\hat b_j$ 的方差。为什么这时去偏 Lasso 不需要任何稀疏性条件？</p>
+  <details><summary>查看答案</summary>
+    <p>思路是把 $\hat\Sigma=X\T X/n=I$ 代进定义。逆矩阵也是 $I$，取 $\hat\Theta=I$。因为 $X\T X\hat{\bm\beta}/n=\hat{\bm\beta}$，Lasso 的部分正好抵消：$\hat{\bm b}=\hat{\bm\beta}+X\T\bm y/n-\hat{\bm\beta}=X\T\bm y/n=\hat{\bm\beta}^{\text{OLS}}$。方差就是 OLS 的方差 $\sigma^2(X\T X)^{-1}$ 的对角元：$\Var(\hat b_j)=\sigma^2/n$。</p>
+    <p>误差项 $\bm\Delta=-\sqrt n(\hat\Theta\hat\Sigma-I)(\hat{\bm\beta}-\bm\beta)=0$，因为第一个因子是 0。不管 Lasso 错多少，都不会传过来，所以不需要稀疏。</p>
+    <p>正交设计要求 $p\le n$。$p\gt n$ 时 $\hat\Theta\hat\Sigma=I$ 不可能成立，第一个因子不是 0，就要靠稀疏性让第二个因子足够小。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>设两个变量的协方差矩阵是 $\Sigma=\begin{pmatrix}1&\rho\\\rho&1\end{pmatrix}$，$\Theta=\Sigma^{-1}$。用「$x_1$ 对 $x_2$ 回归」求 $\Theta$ 的第一行，并验证与直接求逆一致。$\rho\to1$ 时去偏估计的标准误怎样变化？</p>
+  <details><summary>查看答案</summary>
+    <p>回归系数 $\gamma=\rho$，残差方差 $\tau^2=1-\rho^2$。按 3.5 的公式，对角元是 $1/\tau^2$，其余是 $-\gamma/\tau^2$，所以第一行 $=(1,-\rho)/(1-\rho^2)$。直接求逆 $\Sigma^{-1}=\frac1{1-\rho^2}\begin{pmatrix}1&-\rho\\-\rho&1\end{pmatrix}$，一致。</p>
+    <p>标准误 $\propto\sqrt{\Theta_{11}}=1/\sqrt{1-\rho^2}\to\infty$。两个变量几乎相同时，数据里没有信息能分清各自的贡献，区间就会宽到没有用。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>结果方程 $y=\alpha d+\beta x+\varepsilon$，处理方程 $d=\gamma x+v$，$x$ 是唯一的混杂变量，却被漏掉了。$\gamma=1$、$\beta=0.1$、$\Var(x)=1$、$\Var(\varepsilon)=1$、$v$ 的标准差 $\sigma_v=1$，$n=10000$。$\hat\alpha$ 的偏差是多少？$\hat\alpha$ 的标准误大约多大？朴素 95% 区间能覆盖真值吗？</p>
+  <details><summary>查看答案</summary>
+    <p>先算偏差，用遗漏变量公式：偏差 $=\gamma\beta\Var(x)/(\gamma^2\Var(x)+\sigma_v^2)=0.1/2=0.05$。</p>
+    <p>再算标准误，用「残差方差除以 $n\Var(d)$，再开根号」。$\Var(d)=2$，由 $\gamma^2\Var(x)=1$ 和 $\sigma_v^2=1$ 相加得到。残差里除了 $\varepsilon$，还有 $\beta x$ 中 $d$ 解释不了的那部分。知道 $d$ 之后 $x$ 的方差还剩一半，所以残差方差是 $1+0.01\times0.5=1.005$，当作 1 就行。标准误约 $\sqrt{1/(n\cdot2)}=0.0071$。</p>
+    <p>偏差是标准误的 7 倍，区间几乎从不覆盖真值。</p>
+    <p>$n=10000$ 时，Lasso 未必会丢掉 $\beta=0.1$ 的变量。但如果 $n=200$，而 $x$ 是 $p=300$ 个候选控制变量中的一个，门槛 $\lambda=\sqrt{2\log p/n}\approx0.24$，比 0.1 大得多，很可能丢掉它。那时标准误约 0.05，偏差仍与标准误同量级，区间的覆盖率也达不到 95%。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>比较多面体方法与去偏 Lasso：(a) 推断目标各是什么？(b) 哪个需要线性模型正确？(c) 哪个对没被选中的变量也能给出区间？(d) 你要在报告中给出「300 个特征中哪些有效」的结论，选哪个？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 多面体：子模型系数 $\beta_{j\cdot\hat M}$，只在选出的模型里有意义。去偏：全模型系数 $\beta_j$。(b) 去偏需要，还需要稀疏。多面体对平均值 $\bm\mu$ 的形状不做假设。(c) 去偏。多面体只对入选的变量说话。(d) 去偏 Lasso + BH / Bonferroni 更合适，因为问的是全模型意义下的「有效」，而且要对 300 个都下结论。若怀疑稀疏性不成立，再用多次分割或 F04 的 knockoffs 交叉检验。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Hastie, Tibshirani &amp; Wainwright (2015)</strong> <em>Statistical Learning with Sparsity: The Lasso and Generalizations</em>，第 6 章「Statistical Inference」：选择后推断、协方差检验、去偏 Lasso 的教科书式介绍，与本章最贴近。</li>
+  <li><strong>ESL</strong>（2nd ed.）§3.4 讲 Lasso 与收缩，§18 讲 $p\gg n$ 问题与多重检验，但没有选择后推断。<strong>ISLR</strong>（2nd ed.）第 13 章「Multiple Testing」可作为 A09 的复习。<strong>Murphy PML</strong> 不涉及本章主题。</li>
+  <li>Lee, Sun, Sun &amp; Taylor (2016) Exact post-selection inference, with application to the lasso，<em>Annals of Statistics</em>：多面体引理。Fithian, Sun &amp; Taylor (2014) Optimal inference after model selection（arXiv）：条件推断的最优性理论。</li>
+  <li>Berk, Brown, Buja, Zhang &amp; Zhao (2013) Valid post-selection inference，<em>Annals of Statistics</em>：PoSI 同时区间。Leeb &amp; Pötscher (2005) Model selection and inference: facts and fiction，<em>Econometric Theory</em>：为什么选择后的估计量分布无法一致估计。</li>
+  <li>Wasserman &amp; Roeder (2009) High-dimensional variable selection，<em>Annals of Statistics</em>；Meinshausen, Meier &amp; Bühlmann (2009) P-values for high-dimensional regression，<em>JASA</em>：样本分割与多次分割。</li>
+  <li>Zhang &amp; Zhang (2014) Confidence intervals for low dimensional parameters in high dimensional linear models，<em>JRSS-B</em>；van de Geer, Bühlmann, Ritov &amp; Dezeure (2014) On asymptotically optimal confidence regions and tests for high-dimensional models，<em>Annals of Statistics</em>；Javanmard &amp; Montanari (2014) Confidence intervals and hypothesis testing for high-dimensional regression，<em>JMLR</em>。</li>
+  <li>Belloni, Chernozhukov &amp; Hansen (2014) Inference on treatment effects after selection among high-dimensional controls，<em>Review of Economic Studies</em>；Chernozhukov et al. (2018) Double/debiased machine learning for treatment and structural parameters，<em>Econometrics Journal</em>。</li>
+  <li>Bühlmann &amp; van de Geer (2011) <em>Statistics for High-Dimensional Data</em>；Wainwright (2019) <em>High-Dimensional Statistics</em>：Lasso 误差界与相容性条件的系统理论。</li>
+  <li>Harvey, Liu &amp; Zhu (2016) …and the Cross-Section of Expected Returns，<em>Review of Financial Studies</em>：因子动物园与多重检验门槛。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ---------- 通用工具 ---------- */
+  const debounce = (fn, ms = 80) => { let t; return () => { clearTimeout(t); t = setTimeout(fn, ms); }; };
+  const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+  const soft = (z, l) => (z > l ? z - l : z < -l ? z + l : 0);
+  const fx = (x, d = 3) => (Number.isFinite(x) ? F(x, d) : (x > 0 ? '\\infty' : '-\\infty'));
+  const pv = x => (x < 1e-4 ? x.toExponential(1).replace(/e([+-]?)(\d+)/, (_, s, d) => `\\times10^{${s === '-' ? '-' : ''}${d}}`) : F(x, 4));
+  /* log P(Z > t)：尾部用 erfc 的连分式，避免下溢 */
+  function logQ(t) {
+    if (t === Infinity) return -Infinity; if (t === -Infinity) return 0;
+    if (t < 0) return Math.log1p(-Math.exp(logQ(-t)));
+    const x = t / Math.SQRT2;
+    if (x < 2.5) return Math.log(0.5 * (1 - M.erf(x)));
+    let b = x * x + 0.5, f = b, C = b, D = 0; const tiny = 1e-300;
+    for (let i = 1; i < 300; i++) { const an = -i * (i - 0.5); b += 2; D = b + an * D; if (Math.abs(D) < tiny) D = tiny; D = 1 / D; C = b + an / C; if (Math.abs(C) < tiny) C = tiny; const dl = C * D; f *= dl; if (Math.abs(dl - 1) < 1e-15) break; }
+    return -x * x + Math.log(x / (Math.sqrt(Math.PI) * f)) - Math.LN2;
+  }
+  /* 截断正态 N(mu, sd²) 截在 [a, b] 上的分布函数（对数尺度） */
+  function tnCdf(x, mu, sd, a, b) {
+    x = (x - mu) / sd; a = (a - mu) / sd; b = (b - mu) / sd;
+    if (x <= a) return 0; if (x >= b) return 1;
+    if (a + b > 0) { const la = logQ(a), lx = logQ(x), lb = logQ(b); return -Math.expm1(lx - la) / -Math.expm1(lb - la); }
+    if (a === -Infinity && b === Infinity) return Math.exp(logQ(-x));
+    const la = logQ(-a), lx = logQ(-x), lb = logQ(-b);
+    return -Math.expm1(la - lx) * Math.exp(lx - lb) / -Math.expm1(la - lb);
+  }
+  /* 反解枢轴量得到选择性区间；F 对 mu 单调递减 */
+  function selCI(y, sd, a, b, alpha = 0.05) {
+    const lo0 = y - 60 * sd, hi0 = y + 60 * sd, f = mu => tnCdf(y, mu, sd, a, b);
+    const root = q => { if (f(lo0) < q) return -Infinity; if (f(hi0) > q) return Infinity; let lo = lo0, hi = hi0;
+      for (let i = 0; i < 70; i++) { const m = (lo + hi) / 2; if (f(m) > q) lo = m; else hi = m; } return (lo + hi) / 2; };
+    return [root(1 - alpha / 2), root(alpha / 2)];
+  }
+  /* 列相关 rho^|j-k| 的设计矩阵（按列存储） */
+  function genX(R, n, p, rho) { const s = Math.sqrt(1 - rho * rho), X = []; let prev = null;
+    for (let j = 0; j < p; j++) { const c = new Float64Array(n); for (let i = 0; i < n; i++) c[i] = prev ? rho * prev[i] + s * R.normal() : R.normal(); X.push(c); prev = c; } return X; }
+  /* Lasso 坐标下降（活跃集策略）：(1/2n)||y − Xb||² + lam Σ pen_j |b_j| */
+  function lasso(X, y, lam, o = {}) {
+    const p = X.length, n = y.length, b = new Float64Array(p), r = Float64Array.from(y), v = X.map(c => dot(c, c) / n), pen = o.pen, tol = o.tol || 1e-7;
+    const upd = j => { const c = X[j]; let g = 0; for (let i = 0; i < n; i++) g += c[i] * r[i]; g = g / n + v[j] * b[j];
+      const nb = soft(g, lam * (pen ? pen[j] : 1)) / v[j], dl = nb - b[j];
+      if (dl !== 0) { for (let i = 0; i < n; i++) r[i] -= dl * c[i]; b[j] = nb; } return Math.abs(dl) * Math.sqrt(v[j]); };
+    for (let outer = 0; outer < 300; outer++) {
+      let md = 0; for (let j = 0; j < p; j++) md = Math.max(md, upd(j)); if (md < tol) break;
+      const act = []; for (let j = 0; j < p; j++) if (b[j] !== 0) act.push(j);
+      for (let it = 0; it < 3000; it++) { let m2 = 0; for (const j of act) m2 = Math.max(m2, upd(j)); if (m2 < tol) break; }
+    }
+    return { b, r };
+  }
+  function inv(A) { const n = A.length, a = A.map((r, i) => r.concat(M.range(0, n).map(k => (k === i ? 1 : 0))));
+    for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]];
+      const d = a[c][c]; for (let k = 0; k < 2 * n; k++) a[c][k] /= d;
+      for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c]; if (f) for (let k = 0; k < 2 * n; k++) a[r][k] -= f * a[c][k]; } }
+    return a.map(r => r.slice(n)); }
+  /* OLS（不含截距）：返回系数、标准误、自由度 */
+  function ols(cols, y) { const k = cols.length, n = y.length, G = cols.map(a => cols.map(b => dot(a, b))), Gi = inv(G), xy = cols.map(c => dot(c, y)), b = Gi.map(r => dot(r, xy));
+    const r = Float64Array.from(y); cols.forEach((c, q) => { for (let i = 0; i < n; i++) r[i] -= b[q] * c[i]; });
+    const s2 = dot(r, r) / (n - k); return { b, se: Gi.map((row, q) => Math.sqrt(s2 * row[q])), df: n - k }; }
+  /* 节点回归：x_j 对其余列做 Lasso，返回残差 e_j 与 τ̂² = x_j'e_j / n */
+  function nodeRow(X, j, lamN) { const n = X[0].length, fit = lasso(X.filter((_, k) => k !== j), X[j], lamN); return { e: fit.r, tau2: dot(X[j], fit.r) / n, g: fit.b }; }
+  /* 去偏：b_j = β̂_j + e_j'(y − Xβ̂)/(nτ̂²)，se = σ̂‖e_j‖/(nτ̂²) */
+  function debiasOne(fit, nr, j, sig) { const n = fit.r.length; return { b: fit.b[j] + dot(nr.e, fit.r) / (n * nr.tau2), se: sig * Math.sqrt(dot(nr.e, nr.e)) / (n * nr.tau2) }; }
+  const sigHat = fit => { let k = 0; fit.b.forEach(v => { if (v !== 0) k++; }); return Math.sqrt(dot(fit.r, fit.r) / Math.max(fit.r.length - k, 1)); };
+  const histTrace = (xs, lo, hi, nb, color, name) => { const h = M.histogram(xs, lo, hi, nb); return { type: 'bar', x: h.centers, y: h.density, width: h.width, marker: { color: SC.alpha(color, 0.55), line: { color, width: 1 } }, name }; };
+  const pw = (z, c) => M.normCdf(z - c) + M.normCdf(-z - c);
+  /* 分位数聚合（经验 γ 分位数取 inverted_cdf，与 numpy 一致） */
+  const aggQ = (ps, g) => { const s = ps.map(v => v / g).sort((a, b) => a - b); return Math.min(1, s[Math.max(0, Math.ceil(g * s.length) - 1)]); };
+  /* Lee et al. 的 Lasso 多面体：目标 ½‖y − Xβ‖² + λ‖β‖₁，cols 为列 */
+  function lassoPoly(cols, Ms, s, lam) {
+    const XM = Ms.map(j => cols[j]), oth = cols.map((_, j) => j).filter(j => !Ms.includes(j)), G = inv(XM.map(a => XM.map(b => dot(a, b))));
+    const n = cols[0].length, XMp = G.map(g => { const r = new Float64Array(n); g.forEach((gv, q) => { for (let i = 0; i < n; i++) r[i] += gv * XM[q][i]; }); return r; });
+    const Gs = G.map(g => dot(g, s)), A = [], bb = [];
+    oth.forEach(k => { const xk = cols[k], cr = XM.map(xm => dot(xk, xm)), row = Float64Array.from(xk); cr.forEach((c, q) => { for (let i = 0; i < n; i++) row[i] -= c * XMp[q][i]; });
+      const w = dot(cr, Gs); A.push(row.map(v => v / lam)); bb.push(1 - w); A.push(row.map(v => -v / lam)); bb.push(1 + w); });
+    Ms.forEach((_, q) => { A.push(XMp[q].map(v => -s[q] * v)); bb.push(-lam * s[q] * Gs[q]); });
+    return { A, b: bb, XMp };
+  }
+  function truncLim(A, b, y, eta) { const ee = dot(eta, eta), c = eta.map(v => v / ee), t = dot(eta, y), z = y.map((v, i) => v - c[i] * t); let lo = -Infinity, hi = Infinity;
+    A.forEach((row, k) => { const ac = dot(row, c), res = b[k] - dot(row, z); if (ac < -1e-10) lo = Math.max(lo, res / ac); else if (ac > 1e-10) hi = Math.min(hi, res / ac); });
+    return { lo, hi, c, z, t }; }
+  const newSeed = R => Math.floor(R.random() * 1e9);
+
+  /* ====================== 图 1：先选后测 ====================== */
+  (function () {
+    const s = { p: 50, k: 1 }, n = 100, ro = SC.readout('ro-pso'), ps = [1, 2, 5, 10, 20, 50, 100, 200];
+    let R0, L, C;
+    const sim = (R, p, k, reps) => { const ts = []; let cov = 0; const kk = Math.min(k, p), q = M.tInv(0.975, n - kk);
+      for (let r = 0; r < reps; r++) { const X = []; for (let j = 0; j < p; j++) { const c = new Float64Array(n); for (let i = 0; i < n; i++) c[i] = R.normal(); X.push(c); }
+        const y = new Float64Array(n); for (let i = 0; i < n; i++) y[i] = R.normal();
+        const sel = X.map((c, j) => [Math.abs(dot(c, y)), j]).sort((a, b) => b[0] - a[0]).slice(0, kk).map(v => v[1]), o = ols(sel.map(j => X[j]), y);
+        o.b.forEach((b, i) => { const t = b / o.se[i]; ts.push(t); if (Math.abs(t) <= q) cov++; }); }
+      return { ts, cov: cov / ts.length, mabs: M.mean(ts.map(Math.abs)) }; };
+    const compL = () => { L = sim(SC.rng(R0), s.p, s.k, 400); };
+    const compC = () => { C = ps.map((p, i) => sim(SC.rng(R0 + 17 * (i + 1)), p, s.k, 200).cov); };
+    const upL = debounce(() => { compL(); chH.update(); chC.update(); }), upAll = debounce(() => { compL(); compC(); chH.update(); chC.update(); });
+    SC.slider('ctl-pso', { label: '候选数 $p$', min: 1, max: 200, step: 1, value: s.p, onInput: v => { s.p = v; upL(); } });
+    SC.slider('ctl-pso', { label: '选出个数 $k$', min: 1, max: 5, step: 1, value: s.k, onInput: v => { s.k = v; upAll(); } });
+    const seeder = SC.seedControl('ctl-pso', { seed: 301, fixed: false, onResample: R => { R0 = newSeed(R); compL(); compC(); chH.update(); chC.update(); } });
+    R0 = newSeed(seeder.rng()); compL(); compC();
+    const chH = SC.chart('ch-pso-h', P => { const kk = Math.min(s.k, s.p), xs = M.linspace(-5, 5, 200);
+      ro.set(`$p=${s.p}$，$k=${kk}$：所选变量的平均 $|t|=${F(L.mabs, 2)}$ &nbsp;·&nbsp; 95% 区间覆盖率 $${F(L.cov, 3)}$（「$p\\lt0.05$」的比例 $${F(1 - L.cov, 3)}$） &nbsp;·&nbsp; 名义值 0.95`);
+      return { data: [histTrace(L.ts, -5, 5, 40, P.c[0], '选中变量的 t'), { x: xs, y: xs.map(x => M.tPdf(x, n - kk)), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: `参考 t(${n - kk})` }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [-1.96, 1.96].map(x => ({ type: 'line', x0: x, x1: x, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dot' } })), xaxis: { title: { text: 't 统计量' } }, yaxis: { title: { text: '密度' } } } }; });
+    const chC = SC.chart('ch-pso-c', P => ({ data: [{ x: ps, y: C, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 8 }, name: '覆盖率' }, { x: [s.p], y: [L.cov], mode: 'markers', marker: { size: 13, color: P.c[0], symbol: 'diamond' }, name: '当前 p（400 次）' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '候选数 p（对数）' }, type: 'log' }, yaxis: { title: { text: '95% 区间的覆盖率' }, range: [0, 1.02] } } }));
+  })();
+
+  /* ====================== 图 2：样本分割的功效 ====================== */
+  (function () {
+    const s = { f: 0.5, p: 50, n: 200 }, ro = SC.readout('ro-split'), ds = M.linspace(0, 0.5, 11);
+    let R0, SP;
+    function comp() { const zc = M.normInv(1 - 0.025 / 3); SP = ds.map((d, i) => { const R = SC.rng(R0 + i); let rej = 0; const mA = d * Math.sqrt(s.f * s.n), mB = d * Math.sqrt((1 - s.f) * s.n);
+      for (let r = 0; r < 2000; r++) { const a0 = Math.abs(mA + R.normal()); let cnt = 0; for (let k = 1; k < s.p; k++) if (Math.abs(R.normal()) > a0) cnt++;
+        if (cnt < 3 && Math.abs(mB + R.normal()) > zc) rej++; }
+      return rej / 2000; }); }
+    const up = debounce(() => { comp(); ch.update(); });
+    SC.slider('ctl-split', { label: '总样本 $n$', min: 50, max: 400, step: 10, value: s.n, onInput: v => { s.n = v; up(); } });
+    SC.slider('ctl-split', { label: '选择比例 $f$', min: 0.2, max: 0.8, step: 0.05, value: s.f, fmt: v => v.toFixed(2), onInput: v => { s.f = v; up(); } });
+    SC.slider('ctl-split', { label: '候选数 $p$', min: 10, max: 200, step: 10, value: s.p, onInput: v => { s.p = v; up(); } });
+    const seeder = SC.seedControl('ctl-split', { seed: 302, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const ch = SC.chart('ch-split', P => { const zb = M.normInv(1 - 0.025 / s.p), pf = d => pw(d * Math.sqrt(s.n), 1.96), ph = d => pw(d * Math.sqrt((1 - s.f) * s.n), 1.96), pb = d => pw(d * Math.sqrt(s.n), zb), dd = M.linspace(0, 0.5, 101);
+      ro.set(`$\\delta=0.3$：预先指定·全样本 $${F(pf(0.3), 4)}$ &nbsp;·&nbsp; 预先指定·只用推断部分（$${Math.round((1 - s.f) * s.n)}$ 个）$${F(ph(0.3), 4)}$ &nbsp;·&nbsp; 全样本 Bonferroni（$p=${s.p}$）$${F(pb(0.3), 3)}$ &nbsp;·&nbsp; 分割（模拟）$${F(SP[6], 3)}$ &nbsp;·&nbsp; 朴素「选最大再用 1.96」在 $\\delta=0$ 时的假阳性率 $1-0.95^{${s.p}}=${F(1 - Math.pow(0.95, s.p), 3)}$`);
+      return { data: [{ x: dd, y: dd.map(pf), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '预先指定·全样本' }, { x: dd, y: dd.map(ph), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dot' }, name: '预先指定·推断部分' },
+        { x: dd, y: dd.map(pb), mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: '全样本 Bonferroni' }, { x: ds, y: SP, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 7 }, name: '样本分割（选 top-3）' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '效应 δ（每个观测的标准差单位）' } }, yaxis: { title: { text: '功效' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 3：多次分割 ====================== */
+  (function () {
+    const s = { B: 50, g: 0.5 }, n = 100, p = 100, vars = [0, 30, 60, 1, 80], names = ['0 号（信号）', '30 号（信号）', '60 号（信号）', '1 号（零·邻居）', '80 号（零）'], ro = SC.readout('ro-msplit'), gs = M.linspace(0.05, 1, 20), gmin = 0.05;
+    let R0, PV;
+    function comp() { const R = SC.rng(R0), X = genX(R, n, p, 0.3), y = new Float64Array(n); for (let i = 0; i < n; i++) y[i] = 0.5 * (X[0][i] + X[30][i] + X[60][i]) + R.normal();
+      const lam = Math.sqrt(2 * Math.log(p) / (n / 2)), Rs = SC.rng(R0 + 1);
+      PV = M.range(0, 100).map(() => { const idx = Rs.shuffle(M.range(0, n)), A = idx.slice(0, n / 2), Bi = idx.slice(n / 2), sub = (v, I) => Float64Array.from(I, i => v[i]);
+        const fit = lasso(X.map(c => sub(c, A)), sub(y, A), lam), S = M.range(0, p).filter(j => fit.b[j] !== 0), out = vars.map(() => 1); out.sel = vars.map(v => (S.includes(v) ? 1 : 0));
+        if (S.length > 0 && S.length < n / 2 - 2) { const o = ols(S.map(j => sub(X[j], Bi)), sub(y, Bi));
+          vars.forEach((v, q) => { const k = S.indexOf(v); if (k >= 0) out[q] = Math.min(1, S.length * 2 * (1 - M.tCdf(Math.abs(o.b[k] / o.se[k]), o.df))); }); }
+        return out; }); }
+    const up = () => { chS.update(); chQ.update(); };
+    SC.slider('ctl-msplit', { label: '分割次数 $B$', min: 1, max: 100, step: 1, value: s.B, onInput: v => { s.B = v; up(); } });
+    SC.slider('ctl-msplit', { label: '$\\gamma$', min: 0.05, max: 1, step: 0.05, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; up(); } });
+    const seeder = SC.seedControl('ctl-msplit', { seed: 303, fixed: false, onResample: R => { R0 = newSeed(R); comp(); up(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const col = q => PV.slice(0, s.B).map(r => Math.max(r[q], 1e-12));
+    const chS = SC.chart('ch-msplit-s', P => { const Jit = SC.rng(7), tr = vars.map((_, q) => ({ x: col(q).map(() => q + (Jit.random() - 0.5) * 0.5), y: col(q), mode: 'markers', marker: { size: 6, color: SC.alpha(P.c[q < 3 ? 0 : 7], 0.55) }, showlegend: false, hovertemplate: '%{y:.2e}<extra></extra>' }));
+      const Q = vars.map((_, q) => aggQ(col(q), s.g)), Qa = vars.map((_, q) => Math.min(1, (1 - Math.log(gmin)) * Math.min(...gs.map(g => aggQ(col(q), g)))));
+      tr.push({ x: vars.map((_, q) => q), y: Q.map(v => Math.max(v, 1e-12)), mode: 'markers', marker: { size: 14, symbol: 'diamond', color: P.c[1], line: { color: P.ink, width: 1 } }, name: `聚合 Q(γ=${s.g.toFixed(2)})` });
+      const sel1 = vars.map((_, q) => PV[0][q]);
+      ro.set(`第 1 次分割的 $\\tilde p$：` + names.map((nm, q) => `${nm} $${pv(sel1[q])}$`).join('，') + ` &nbsp;·&nbsp; 聚合 $Q(${s.g.toFixed(2)})$：` + Q.map(v => `$${pv(v)}$`).join('，') + ` &nbsp;·&nbsp; 自适应（$\\gamma_{\\min}=0.05$，乘 $1-\\log0.05=4.0$）：` + Qa.map(v => `$${pv(v)}$`).join('，') + ` &nbsp;·&nbsp; 各变量被选中的比例：` + vars.map((_, q) => F(M.mean(PV.slice(0, s.B).map(r => r.sel[q])), 2)).join('，'));
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], xaxis: { tickvals: [0, 1, 2, 3, 4], ticktext: names, range: [-0.6, 4.6] }, yaxis: { title: { text: '调整后 p 值（对数）' }, type: 'log', range: [-12.2, 0.3] } } }; });
+    const chQ = SC.chart('ch-msplit-q', P => ({ data: vars.map((_, q) => ({ x: gs, y: gs.map(g => Math.max(aggQ(col(q), g), 1e-12)), mode: 'lines+markers', marker: { size: 5 }, line: { color: q < 3 ? P.c[q] : [P.c[4], P.c[7]][q - 3], width: 2, dash: q < 3 ? 'solid' : 'dot' }, name: names[q] })),
+      layout: { legend: { orientation: 'h', y: 1.18, font: { size: 11 } }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: s.g, x1: s.g, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dot' } }], xaxis: { title: { text: 'γ' } }, yaxis: { title: { text: 'Q(γ)（对数）' }, type: 'log', range: [-12.2, 0.3] } } }));
+  })();
+
+  /* ====================== 图 4：截断正态枢轴量 ====================== */
+  (function () {
+    const s = { x: 1.2, a: 0.5, b: 6 }, ro = SC.readout('ro-tn');
+    const eff = () => { const b = s.b >= 6 ? Infinity : Math.max(s.b, s.a + 0.05), x = Math.min(Math.max(s.x, s.a + 1e-6), b === Infinity ? Infinity : b - 1e-6); return { a: s.a, b, x }; };
+    const up = () => { chD.update(); chP.update(); };
+    SC.slider('ctl-tn', { label: '观测值 $t_{\\text{obs}}$', min: -1, max: 4, step: 0.05, value: s.x, fmt: v => v.toFixed(2), onInput: v => { s.x = v; up(); } });
+    SC.slider('ctl-tn', { label: '下界 $V^-$', min: -3, max: 3, step: 0.05, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-tn', { label: '上界 $V^+$', min: 0, max: 6, step: 0.1, value: s.b, fmt: v => (v >= 6 ? '∞' : v.toFixed(1)), onInput: v => { s.b = v; up(); } });
+    const chD = SC.chart('ch-tn-d', P => { const { a, b, x } = eff(), mass = a + b > 0 ? Math.exp(logQ(a)) - Math.exp(logQ(b)) : Math.exp(logQ(-b)) - Math.exp(logQ(-a)), ts = M.linspace(-4, 5, 400), dens = t => (t >= a && t <= b ? M.normPdf(t) / mass : 0), tr = ts.filter(t => t >= x);
+      const F0 = tnCdf(x, 0, 1, a, b), [lo, hi] = selCI(x, 1, a, b);
+      ro.set((s.x !== x ? '（观测值已被限制在截断区间内）' : '') + `截断区间 $[${fx(a, 2)},\\ ${fx(b, 2)}]$，$t_{\\text{obs}}=${F(x, 2)}$ &nbsp;·&nbsp; 枢轴量 $F_0(t_{\\text{obs}})=${F(F0, 4)}$，选择性单侧 p 值 $${F(1 - F0, 4)}$，朴素单侧 p 值 $${pv(Math.exp(logQ(x)))}$ &nbsp;·&nbsp; 选择性 95% 区间 $[${fx(lo)},\\ ${fx(hi)}]$，朴素 $[${F(x - 1.96, 3)},\\ ${F(x + 1.96, 3)}]$`);
+      return { data: [{ x: tr, y: tr.map(dens), mode: 'lines', fill: 'tozeroy', fillcolor: SC.alpha(P.c[1], 0.3), line: { width: 0 }, name: '选择性 p 值（面积）', hoverinfo: 'skip' }, { x: ts, y: ts.map(t => M.normPdf(t)), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: 'N(0,1)' }, { x: ts, y: ts.map(dens), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '截断正态（θ=0）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: x, x1: x, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], width: 2 } }], xaxis: { title: { text: 't = ηᵀy（标准化）' } }, yaxis: { title: { text: '密度' } } } }; });
+    const chP = SC.chart('ch-tn-p', P => { const { a, b, x } = eff(), ms = M.linspace(x - 8, x + 3, 300), [lo, hi] = selCI(x, 1, a, b), sh = [0.025, 0.975].map(y => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color: P.ink2, dash: 'dash' } }));
+      sh.push({ type: 'rect', x0: x - 1.96, x1: x + 1.96, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.ink2, 0.15), line: { width: 0 } });
+      [lo, hi].forEach(v => { if (Number.isFinite(v)) sh.push({ type: 'line', x0: v, x1: v, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], width: 2 } }); });
+      return { data: [{ x: ms, y: ms.map(m => tnCdf(x, m, 1, a, b)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'F_θ(t_obs)' }, { x: ms, y: ms.map(m => M.normCdf(x - m)), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dot' }, name: '无截断 Φ(t_obs − θ)' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: sh, xaxis: { title: { text: '假设的 θ' } }, yaxis: { title: { text: '枢轴量 F_θ(t_obs)' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 5：赢家的区间 ====================== */
+  (function () {
+    const s = { K: 10, D: 0 }, ro = SC.readout('ro-win'); let R0, W;
+    function comp() { const R = SC.rng(R0), err = []; let cn = 0, cs = 0, best = 0; const wd = [];
+      for (let r = 0; r < 2000; r++) { const mu = M.range(0, s.K).map(k => (k === 0 ? s.D : 0)), y = mu.map(m => m + R.normal()); let i = 0; for (let k = 1; k < s.K; k++) if (y[k] > y[i]) i = k;
+        let sec = -Infinity; for (let k = 0; k < s.K; k++) if (k !== i) sec = Math.max(sec, y[k]);
+        err.push(y[i] - mu[i]); if (Math.abs(y[i] - mu[i]) <= 1.96) cn++; if (i === 0) best++;
+        const [lo, hi] = selCI(y[i], 1, sec, Infinity); if (lo <= mu[i] && mu[i] <= hi) cs++; wd.push(hi - lo); }
+      W = { err, cn: cn / 2000, cs: cs / 2000, wmed: M.quantile(wd, 0.5), best: best / 2000, winf: M.mean(wd.map(v => (Number.isFinite(v) ? 0 : 1))) }; }
+    const up = debounce(() => { comp(); chH.update(); chC.update(); });
+    SC.slider('ctl-win', { label: '策略数 $K$', min: 2, max: 100, step: 1, value: s.K, onInput: v => { s.K = v; up(); } });
+    SC.slider('ctl-win', { label: '1 号的真实优势 $\\Delta$', min: 0, max: 4, step: 0.1, value: s.D, fmt: v => v.toFixed(1), onInput: v => { s.D = v; up(); } });
+    const seeder = SC.seedControl('ctl-win', { seed: 305, fixed: false, onResample: R => { R0 = newSeed(R); comp(); chH.update(); chC.update(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const chH = SC.chart('ch-win-h', P => { const xs = M.linspace(-3, 5, 200);
+      ro.set(`$K=${s.K}$，$\\Delta=${s.D.toFixed(1)}$ &nbsp;·&nbsp; 选中者的平均估计误差 $${F(M.mean(W.err), 3)}$ &nbsp;·&nbsp; 朴素覆盖率 $${F(W.cn, 3)}$，选择性覆盖率 $${F(W.cs, 3)}$ &nbsp;·&nbsp; 选择性区间宽度中位数 $${fx(W.wmed, 2)}$（朴素 3.92），$${F(W.winf, 3)}$ 的区间一端无界 &nbsp;·&nbsp; 选中真正最好者（1 号）的比例 $${F(W.best, 3)}$` + (s.D === 0 ? ` &nbsp;·&nbsp; 朴素覆盖率解析值 $0.975^{${s.K}}=${F(Math.pow(M.normCdf(1.96), s.K) - Math.pow(M.normCdf(-1.96), s.K), 4)}$` : ''));
+      return { data: [histTrace(W.err, -3, 5, 40, P.c[0], '选中者的 y − μ'), { x: xs, y: xs.map(x => M.normPdf(x)), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: 'N(0,1)' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '估计误差 y − μ（标准误单位）' } }, yaxis: { title: { text: '密度' } } } }; });
+    const chC = SC.chart('ch-win-c', P => ({ data: [{ type: 'bar', x: ['朴素 y ± 1.96', '选择性（截断正态）'], y: [W.cn, W.cs], marker: { color: [P.c[0], P.c[1]] }, text: [W.cn, W.cs].map(v => v.toFixed(3)), textposition: 'outside' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '覆盖率' }, range: [0, 1.1] } } }));
+  })();
+
+  /* ====================== 图 6：Lasso 多面体（n = p = 2） ====================== */
+  const lasso2 = (y, rho, lam) => { const x1 = [1, 0], x2 = [rho, Math.sqrt(1 - rho * rho)]; let b1 = 0, b2 = 0;
+    for (let it = 0; it < 500; it++) { const o1 = b1, o2 = b2; b1 = soft(x1[0] * (y[0] - x2[0] * b2) + x1[1] * (y[1] - x2[1] * b2), lam); b2 = soft(x2[0] * (y[0] - x1[0] * b1) + x2[1] * (y[1] - x1[1] * b1), lam); if (Math.abs(b1 - o1) + Math.abs(b2 - o2) < 1e-14) break; }
+    return [b1, b2]; };
+  const sg = v => (Math.abs(v) < 1e-12 ? 0 : Math.sign(v)), code2 = b => (sg(b[0]) + 1) * 3 + (sg(b[1]) + 1);
+  const codeName = c => { const s1 = Math.floor(c / 3) - 1, s2 = (c % 3) - 1, parts = []; if (s1) parts.push('1' + (s1 > 0 ? '+' : '−')); if (s2) parts.push('2' + (s2 > 0 ? '+' : '−')); return parts.length ? '{' + parts.join(',') + '}' : '∅'; };
+  function polyInfo(y, rho, lam) { const cols = [Float64Array.from([1, 0]), Float64Array.from([rho, Math.sqrt(1 - rho * rho)])], b = lasso2(y, rho, lam), Ms = [0, 1].filter(j => sg(b[j]) !== 0);
+    if (!Ms.length) return { b, Ms }; const s = Ms.map(j => sg(b[j])), P = lassoPoly(cols, Ms, s, lam), eta = P.XMp[0], T = truncLim(P.A, P.b, Float64Array.from(y), eta);
+    return { b, Ms, s, P, eta, T, viol: Math.max(...P.A.map((r, k) => dot(r, y) - P.b[k])) }; }
+  (function () {
+    const s = { lam: 0.5, rho: 0.3, y1: 1.2, y2: 0.4 }, ro = SC.readout('ro-poly'), g = M.linspace(-3, 3, 121);
+    const up = () => ch.update();
+    SC.slider('ctl-poly', { label: '$\\lambda$', min: 0.05, max: 1.5, step: 0.05, value: s.lam, fmt: v => v.toFixed(2), onInput: v => { s.lam = v; up(); } });
+    SC.slider('ctl-poly', { label: '相关 $\\rho$', min: 0, max: 0.9, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-poly', { label: '$y_1$', min: -3, max: 3, step: 0.05, value: s.y1, fmt: v => v.toFixed(2), onInput: v => { s.y1 = v; up(); } });
+    SC.slider('ctl-poly', { label: '$y_2$', min: -3, max: 3, step: 0.05, value: s.y2, fmt: v => v.toFixed(2), onInput: v => { s.y2 = v; up(); } });
+    const ch = SC.chart('ch-poly', P => { const z = g.map(v2 => g.map(v1 => code2(lasso2([v1, v2], s.rho, s.lam)))), cen = {};
+      z.forEach((row, i) => row.forEach((c, j) => { (cen[c] = cen[c] || [0, 0, 0]); cen[c][0] += g[j]; cen[c][1] += g[i]; cen[c][2]++; }));
+      const cl = [P.c[0], P.c[1], P.c[2], P.c[3], P.surface2, P.c[4], P.c[5], P.c[6], P.c[7]], cs = []; cl.forEach((c, k) => { const a = SC.alpha(c, k === 4 ? 1 : 0.35); cs.push([k / 9, a], [(k + 1) / 9, a]); });
+      const ann = Object.entries(cen).filter(([, v]) => v[2] > 40).map(([c, v]) => ({ x: v[0] / v[2], y: v[1] / v[2], text: codeName(+c), showarrow: false, font: { size: 13, color: P.ink } }));
+      const y = [s.y1, s.y2], I = polyInfo(y, s.rho, s.lam), data = [{ type: 'heatmap', x: g, y: g, z, zmin: -0.5, zmax: 8.5, colorscale: cs, showscale: false, hoverinfo: 'skip' }];
+      const xt = [Math.sqrt(1 - s.rho * s.rho), -s.rho];
+      if (I.Ms.length) { const { lo, hi, c, z: zz, t } = I.T, L = 12, seg = (a, b) => ({ x: [zz[0] + c[0] * a, zz[0] + c[0] * b], y: [zz[1] + c[1] * a, zz[1] + c[1] * b] });
+        const full = seg(t - L, t + L), part = seg(Math.max(lo, t - L), Math.min(hi, t + L)), sd = Math.sqrt(dot(I.eta, I.eta)), [cl0, ch0] = selCI(t, sd, lo, hi);
+        data.push({ x: full.x, y: full.y, mode: 'lines', line: { color: P.ink, dash: 'dash', width: 1 }, hoverinfo: 'skip', showlegend: false }, { x: part.x, y: part.y, mode: 'lines', line: { color: P.ink, width: 4 }, hoverinfo: 'skip', showlegend: false });
+        const Xm = [[1, s.rho], [s.rho, 1]], xy = [y[0], s.rho * y[0] + Math.sqrt(1 - s.rho * s.rho) * y[1]], ols2 = inv(Xm).map(r => dot(r, xy));
+        ro.set(`选中 $${codeName(code2(I.b)).replace('∅', '\\varnothing')}$ &nbsp;·&nbsp; Lasso $\\hat{\\bm\\beta}=(${F(I.b[0], 3)},\\ ${F(I.b[1], 3)})$，去偏（$\\hat\\Theta=\\hat\\Sigma^{-1}$）$=(${F(ols2[0], 3)},\\ ${F(ols2[1], 3)})$，$X\\T\\bm y=(${F(xy[0], 3)},\\ ${F(xy[1], 3)})$ &nbsp;·&nbsp; 目标：变量 ${I.Ms[0] + 1} 的子模型 OLS 系数 $\\bm\\eta\\T\\bm y=${F(t, 3)}$，截断 $[V^-,V^+]=[${fx(lo)},\\ ${fx(hi)}]$ &nbsp;·&nbsp; 选择性 95% 区间（$\\sigma=1$）$[${fx(cl0)},\\ ${fx(ch0)}]$，朴素 $${F(t, 3)}\\pm${F(1.96 * sd, 3)}$`);
+      } else ro.set(`$|\\bm x_1\\T\\bm y|\\le\\lambda$ 且 $|\\bm x_2\\T\\bm y|\\le\\lambda$：没有变量入选（∅ 区域），没有可推断的目标。`);
+      data.push({ x: [s.y1], y: [s.y2], mode: 'markers', marker: { size: 12, color: P.ink, line: { color: P.surface, width: 2 } }, name: 'y', hovertemplate: 'y=(%{x:.2f}, %{y:.2f})<extra></extra>', showlegend: false });
+      return { data, layout: { annotations: ann, xaxis: { title: { text: 'y₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'y₂' }, range: [-3, 3], scaleanchor: 'x' } } }; });
+  })();
+
+  /* ====================== 图 7：收缩偏差与一步修正 ====================== */
+  (function () {
+    const s = { c: 1, rho: 0.5, A: 1 }, n = 100, p = 200, J = 60, sig0 = [0, 10, 20, 30, 40, 50], ro = SC.readout('ro-deb'), lam0 = Math.sqrt(2 * Math.log(p) / n);
+    let R0, D = null, key = '';
+    function prep() { const k = R0 + '|' + s.rho; if (k === key) return; key = k; const R = SC.rng(R0), X = genX(R, n, p, s.rho), eps = Float64Array.from({ length: n }, () => R.normal());
+      D = { X, eps, rows: M.range(0, J).map(j => nodeRow(X, j, lam0 / 2)) }; }
+    let E;
+    function comp() { prep(); const y = Float64Array.from(D.eps); sig0.forEach(j => { for (let i = 0; i < n; i++) y[i] += s.A * D.X[j][i]; });
+      const fit = lasso(D.X, y, s.c * lam0), sg2 = sigHat(fit), db = M.range(0, J).map(j => debiasOne(fit, D.rows[j], j, sg2)), tru = M.range(0, J).map(j => (sig0.includes(j) ? s.A : 0));
+      E = { fit, db, tru, sg2 }; }
+    const up = debounce(() => { comp(); ch.update(); });
+    SC.slider('ctl-deb', { label: '$\\lambda$ 倍数 $c$', min: 0.5, max: 2, step: 0.1, value: s.c, fmt: v => v.toFixed(1), onInput: v => { s.c = v; up(); } });
+    SC.slider('ctl-deb', { label: '相关 $\\rho$', min: 0, max: 0.8, step: 0.1, value: s.rho, fmt: v => v.toFixed(1), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-deb', { label: '信号大小 $A$', min: 0.3, max: 2, step: 0.1, value: s.A, fmt: v => v.toFixed(1), onInput: v => { s.A = v; up(); } });
+    const seeder = SC.seedControl('ctl-deb', { seed: 307, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const ch = SC.chart('ch-deb', P => { const xs = M.range(0, J), { fit, db, tru } = E, cov = M.mean(xs.map(j => (Math.abs(db[j].b - tru[j]) <= 1.96 * db[j].se ? 1 : 0))), nz = Array.from(fit.b).filter(v => v !== 0).length;
+      ro.set(`Lasso 非零个数 $${nz}$ / 200 &nbsp;·&nbsp; 6 个信号的平均：Lasso $${F(M.mean(sig0.map(j => fit.b[j])), 3)}$，去偏 $${F(M.mean(sig0.map(j => db[j].b)), 3)}$（真值 $${s.A.toFixed(1)}$） &nbsp;·&nbsp; 前 60 个去偏区间覆盖真值的比例 $${F(cov, 3)}$，平均宽度 $${F(M.mean(xs.map(j => 3.92 * db[j].se)), 3)}$ &nbsp;·&nbsp; $\\hat\\sigma=${F(E.sg2, 3)}$`);
+      return { data: [{ x: xs, y: tru, mode: 'markers', marker: { size: 7, symbol: 'x-thin', line: { width: 2, color: P.ink2 }, color: P.ink2 }, name: '真值' },
+        { x: xs, y: xs.map(j => db[j].b), mode: 'markers', marker: { size: 6, color: P.c[1] }, error_y: { type: 'data', array: xs.map(j => 1.96 * db[j].se), color: SC.alpha(P.c[1], 0.6), thickness: 1.2, width: 2 }, name: '去偏 ± 1.96 se' },
+        { x: xs, y: xs.map(j => fit.b[j]), mode: 'markers', marker: { size: 7, color: P.c[0], line: { color: P.surface, width: 1 } }, name: 'Lasso' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '变量编号（前 60 个）' } }, yaxis: { title: { text: '系数' } } } }; });
+  })();
+
+  /* ====================== 图 8：去偏 z 统计量 ====================== */
+  (function () {
+    const s = { s: 3, nul: 199 }, n = 100, p = 200, ro = SC.readout('ro-z'), lam = Math.sqrt(2 * Math.log(p) / n), JS = [0, 1, 199];
+    let R0, Z;
+    function comp() { const R = SC.rng(R0); Z = { 0: [], 1: [], 199: [] };
+      for (let r = 0; r < 100; r++) { const X = genX(R, n, p, 0.5), y = Float64Array.from({ length: n }, () => R.normal()), beta = new Float64Array(p);
+        for (let k = 0; k < s.s; k++) beta[(k * 7) % p] = 1; for (let j = 0; j < p; j++) if (beta[j]) for (let i = 0; i < n; i++) y[i] += X[j][i];
+        const fit = lasso(X, y, lam), sg2 = sigHat(fit);
+        JS.forEach(j => { const d = debiasOne(fit, nodeRow(X, j, lam / 2), j, sg2); Z[j].push((d.b - beta[j]) / d.se); }); } }
+    const up = debounce(() => { comp(); chS.update(); chN.update(); });
+    SC.slider('ctl-z', { label: '稀疏度 $s$', min: 1, max: 28, step: 1, value: s.s, onInput: v => { s.s = v; up(); } });
+    SC.segmented('ctl-z', { label: '零系数变量', options: [{ value: 1, label: '1 号（紧挨信号）' }, { value: 199, label: '199 号（远处）' }], value: s.nul, onChange: v => { s.nul = +v; chN.update(); } });
+    const seeder = SC.seedControl('ctl-z', { seed: 308, fixed: false, onResample: R => { R0 = newSeed(R); comp(); chS.update(); chN.update(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const st = a => ({ m: M.mean(a), sd: M.sd(a, 0), c: M.mean(a.map(v => (Math.abs(v) <= 1.96 ? 1 : 0))) }), xs = M.linspace(-5, 5, 200);
+    const draw = (j, P, col, nm) => ({ data: [histTrace(Z[j], -5, 5, 30, col, nm), { x: xs, y: xs.map(x => M.normPdf(x)), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: 'N(0,1)' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'z = (去偏估计 − 真值)/se' } }, yaxis: { title: { text: '密度' }, range: [0, 0.75] } } });
+    const chS = SC.chart('ch-z-s', P => { const a = st(Z[0]), b = st(Z[1]), c = st(Z[199]);
+      ro.set(`$s=${s.s}$，$s\\log p/\\sqrt n=${F(s.s * Math.log(p) / Math.sqrt(n), 1)}$ &nbsp;·&nbsp; 信号 0 号：均值 $${F(a.m, 2)}$，标准差 $${F(a.sd, 2)}$，覆盖率 $${F(a.c, 2)}$ &nbsp;·&nbsp; 邻居 1 号：$${F(b.m, 2)}$ / $${F(b.sd, 2)}$ / $${F(b.c, 2)}$ &nbsp;·&nbsp; 远处 199 号：$${F(c.m, 2)}$ / $${F(c.sd, 2)}$ / $${F(c.c, 2)}$（100 次实验）`);
+      return draw(0, P, P.c[1], '信号 0 号'); });
+    const chN = SC.chart('ch-z-n', P => draw(s.nul, P, P.c[0], s.nul === 1 ? '零系数 1 号' : '零系数 199 号'));
+  })();
+
+  /* ====================== 图 9：后双重选择 ====================== */
+  const S5SUM = 5 + 2 * (4 * 0.3 + 3 * 0.09 + 2 * 0.027 + 0.0081);
+  (function () {
+    const s = { g: 0.8, b: 0.25, n: 200 }, p = 300, ro = SC.readout('ro-pds'); let R0, E;
+    function comp() { const R = SC.rng(R0), n = s.n, lam = Math.sqrt(2 * Math.log(p) / n), pen = new Float64Array(p + 1).fill(1); pen[0] = 0.01;
+      E = { single: [], pds: [], orc: [] }; const cv = { single: 0, pds: 0, orc: 0 };
+      for (let r = 0; r < 100; r++) { const X = genX(R, n, p, 0.3), d = new Float64Array(n), y = new Float64Array(n);
+        for (let i = 0; i < n; i++) { let c5 = 0; for (let k = 0; k < 5; k++) c5 += X[k][i]; d[i] = s.g * c5 + R.normal(); y[i] = 0.5 * d[i] + s.b * c5 + R.normal(); }
+        const f1 = lasso([d].concat(X), y, lam, { pen }), Sy = M.range(0, p).filter(j => f1.b[j + 1] !== 0);
+        const sy = lasso(X, y, lam), sd = lasso(X, d, lam), U = M.range(0, p).filter(j => sy.b[j] !== 0 || sd.b[j] !== 0);
+        const res = { single: ols([d].concat(Sy.map(j => X[j])), y), pds: ols([d].concat(U.map(j => X[j])), y), orc: ols([d].concat(X.slice(0, 5)), y) };
+        Object.entries(res).forEach(([k, o]) => { E[k].push(o.b[0]); if (Math.abs(o.b[0] - 0.5) <= 1.96 * o.se[0]) cv[k]++; }); }
+      E.cv = cv; }
+    const up = debounce(() => { comp(); ch.update(); });
+    SC.slider('ctl-pds', { label: '处理方程系数 $\\gamma$', min: 0, max: 1.5, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; up(); } });
+    SC.slider('ctl-pds', { label: '结果方程系数 $\\beta$', min: 0, max: 0.6, step: 0.05, value: s.b, fmt: v => v.toFixed(2), onInput: v => { s.b = v; up(); } });
+    SC.slider('ctl-pds', { label: '样本量 $n$', min: 100, max: 400, step: 50, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-pds', { seed: 309, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const ch = SC.chart('ch-pds', P => { const nm = { single: '单次选择', pds: '后双重选择', orc: '神谕' }, ob = s.g * s.b * S5SUM / (s.g * s.g * S5SUM + 1);
+      ro.set(Object.keys(nm).map(k => `${nm[k]}：均值 $${F(M.mean(E[k]), 3)}$，标准差 $${F(M.sd(E[k]), 3)}$，覆盖率 $${F(E.cv[k] / 100, 2)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 完全遗漏 5 个混杂的理论偏差 $\\gamma\\beta\\,\\bm1\\T\\Sigma\\bm1/(\\gamma^2\\bm1\\T\\Sigma\\bm1+1)=${F(ob, 3)}$`);
+      return { data: ['single', 'pds', 'orc'].map((k, i) => Object.assign(histTrace(E[k], 0, 1.2, 48, [P.c[0], P.c[1], P.c[2]][i], nm[k]), {})), layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', x0: 0.5, x1: 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash', width: 2 } }], xaxis: { title: { text: '处理效应估计 α̂（真值 0.5）' } }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 10：加密截面 ====================== */
+  (function () {
+    const s = { n: 250 }, p = 300, TRUE = [5, 40, 41, 120, 260], BV = [0.35, 0.25, -0.25, 0.2, -0.3], ro = SC.readout('ro-crypto'); let R0, E;
+    function comp() { const R = SC.rng(R0), n = s.n, X = genX(R, n, p, 0.6).map(c => { const m = M.mean(Array.from(c)), sd = Math.sqrt(dot(c, c) / n - m * m); return c.map(v => (v - m) / sd); });
+      const beta = new Float64Array(p); TRUE.forEach((j, k) => { beta[j] = BV[k]; });
+      const y = Float64Array.from({ length: n }, () => R.normal()); for (const j of TRUE) for (let i = 0; i < n; i++) y[i] += beta[j] * X[j][i];
+      const my = M.mean(Array.from(y)); for (let i = 0; i < n; i++) y[i] -= my;
+      const lam = Math.sqrt(2 * Math.log(p) / n), fit = lasso(X, y, lam), sg2 = sigHat(fit), sel = M.range(0, p).filter(j => fit.b[j] !== 0);
+      const db = M.range(0, p).map(j => debiasOne(fit, nodeRow(X, j, lam / 2), j, sg2)), z = db.map(d => d.b / d.se), pvals = z.map(v => 2 * Math.exp(logQ(Math.abs(v))));
+      const ord = M.range(0, p).sort((a, b) => pvals[a] - pvals[b]); let k = 0; ord.forEach((j, i) => { if (pvals[j] <= 0.05 * (i + 1) / p) k = i + 1; });
+      const bh = new Set(ord.slice(0, k)), bonf = M.range(0, p).filter(j => pvals[j] < 0.05 / p);
+      let naive = null; if (sel.length) { const o = ols(sel.map(j => X[j]), y), q = M.tInv(0.975, o.df); naive = {}; sel.forEach((j, i) => { naive[j] = { b: o.b[i], h: q * o.se[i], p: 2 * (1 - M.tCdf(Math.abs(o.b[i] / o.se[i]), o.df)) }; }); }
+      E = { beta, fit, sel, db, z, pvals, bh, bonf, naive, cov: M.mean(M.range(0, p).map(j => (Math.abs(db[j].b - beta[j]) <= 1.96 * db[j].se ? 1 : 0))) }; }
+    SC.segmented('ctl-crypto', { label: '代币数 $n$', options: [{ value: 150, label: '150' }, { value: 250, label: '250' }, { value: 400, label: '400' }], value: s.n, onChange: v => { s.n = +v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-crypto', { seed: 310, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng()); comp();
+    const ch = SC.chart('ch-crypto', P => { const { beta, fit, sel, db, z, bh, bonf, naive } = E, top = M.range(0, p).sort((a, b) => Math.abs(z[b]) - Math.abs(z[a])).slice(0, 6);
+      const rows = [...new Set(TRUE.concat(sel, top))].sort((a, b) => b - a), lab = j => `特征 ${j}${bh.has(j) ? ' ●' : ''}${TRUE.includes(j) ? '' : ' (零)'}`;
+      const nsig = naive ? sel.filter(j => naive[j].p < 0.05) : [], nfalse = nsig.filter(j => !TRUE.includes(j)), bhT = [...bh].filter(j => TRUE.includes(j)).length;
+      ro.set(`Lasso 选中 ${sel.length} 个：${sel.join('、') || '无'} &nbsp;·&nbsp; 朴素选后 OLS $p\\lt0.05$：${nsig.length} 个（假发现 ${nfalse.length} 个${nfalse.length ? '：' + nfalse.join('、') : ''}） &nbsp;·&nbsp; 去偏 Lasso：300 个区间覆盖真值的比例 $${F(E.cov, 3)}$；BH 发现 ${bh.size} 个（真 ${bhT}、假 ${bh.size - bhT}）；Bonferroni 发现 ${bonf.length} 个（${bonf.join('、') || '无'}）`);
+      const tr = [{ x: rows.map(j => db[j].b), y: rows.map(lab), mode: 'markers', marker: { size: 8, color: P.c[1] }, error_x: { type: 'data', array: rows.map(j => 1.96 * db[j].se), color: P.c[1], thickness: 2 }, name: '去偏 Lasso 95% 区间' }];
+      const ns = rows.filter(j => naive && naive[j]); if (ns.length) tr.push({ x: ns.map(j => naive[j].b), y: ns.map(lab), mode: 'markers', marker: { size: 8, color: P.c[0], symbol: 'square' }, error_x: { type: 'data', array: ns.map(j => naive[j].h), color: P.c[0], thickness: 2 }, name: '朴素选后 OLS 95% 区间' });
+      tr.push({ x: rows.map(j => beta[j]), y: rows.map(lab), mode: 'markers', marker: { size: 11, symbol: 'x', color: P.ink2 }, name: '真值' });
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.06 }, margin: { l: 130 }, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '系数（标准化特征）' } }, yaxis: { type: 'category', automargin: true } } }; });
+  })();
+
+  /* ====================== 图 11：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 10, chapter: 'A08', tip: '枢轴量、置信区间与检验的对偶' },
+    { id: 'a09', label: 'A09 多重检验', x: 9, y: 34, chapter: 'A09', tip: '选择偏差、赢家诅咒、Bonferroni 与 BH' },
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 58, chapter: 'A11', tip: 'OLS 抽样分布与 FWL 定理' },
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 82, chapter: 'A16', tip: '多元正态的独立性：多面体引理的核心' },
+    { id: 'b03', label: 'B03 正则化', x: 30, y: 90, chapter: 'B03', tip: 'Lasso、软阈值、KKT 条件' },
+    { id: 'self', label: 'F03 选择后推断', x: 48, y: 46, self: true, tip: '样本分割、截断正态、去偏 Lasso、后双重选择' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 84, y: 12, chapter: 'C02', tip: 'DML 与后双重选择同属 Neyman 正交' },
+    { id: 'b18', label: 'B18 金融 ML', x: 84, y: 36, chapter: 'B18', tip: '时序分割与空隔：样本分割在金融数据上的做法' },
+    { id: 'f04', label: 'F04 高维推断 II', x: 84, y: 62, chapter: 'F04', tip: 'knockoffs 与 e 值：直接控制发现的错误率' },
+    { id: 'f10', label: 'F10 影响函数', x: 84, y: 88, chapter: 'F10', tip: 'Neyman 正交与效率界的统一视角' },
+  ], [
+    { from: 'a08', to: 'self' }, { from: 'a09', to: 'self' }, { from: 'a11', to: 'self' }, { from: 'a16', to: 'self' }, { from: 'b03', to: 'self' },
+    { from: 'c02', to: 'self' }, { from: 'self', to: 'b18' }, { from: 'self', to: 'f04' }, { from: 'self', to: 'f10' },
+  ], { height: 400 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-f03', () => {
+    const rows = [], R = SC.rng(30301), Q = t => Math.exp(logQ(t));
+    const F0 = tnCdf(1.2, 0, 1, 0.5, Infinity);
+    rows.push({ name: '算例 1：$F_0(1.2)=\\frac{\\Phi(1.2)-\\Phi(0.5)}{1-\\Phi(0.5)}=0.6270$', analytic: (M.normCdf(1.2) - M.normCdf(0.5)) / (1 - M.normCdf(0.5)), numeric: F0, tol: 1e-10 });
+    rows.push({ name: '算例 1：选择性单侧 p 值 0.373', analytic: 0.373, numeric: 1 - F0, tol: 5e-4 });
+    const ci = selCI(1.2, 1, 0.5, Infinity);
+    rows.push({ name: '算例 1：选择性区间下端 $-4.236$（Python brentq）', analytic: -4.236, numeric: ci[0], tol: 2e-3 });
+    rows.push({ name: '算例 1：选择性区间上端 $3.084$（Python brentq）', analytic: 3.084, numeric: ci[1], tol: 2e-3 });
+    rows.push({ name: '算例 2（前向一步）：$Q(2.1)/Q(1.4)=0.2212$', analytic: 0.22121, numeric: 1 - tnCdf(2.1, 0, 1, 1.4, Infinity), tol: 1e-4 });
+    rows.push({ name: '习题 2：$Q(1.8)/Q(1.5)=0.538$', analytic: 0.538, numeric: Q(1.8) / Q(1.5), tol: 1e-3 });
+    rows.push({ name: '对数尺度尾部：$\\log Q(10)$ 与渐近式 $-50-\\log(10\\sqrt{2\\pi})+\\log(1-10^{-2}+3\\cdot10^{-4})$', analytic: -50 - Math.log(10 * Math.sqrt(2 * Math.PI)) + Math.log(1 - 0.01 + 3e-4 - 15e-6), numeric: logQ(10), tol: 1e-5 });
+    { const acc = []; while (acc.length < 20000) { const x = R.normal(); if (x > 0.5) acc.push(x); }
+      rows.push({ name: '习题 4：截断正态均值 $\\phi(0.5)/Q(0.5)=1.1411$ vs 拒绝采样（2 万个）', analytic: M.normPdf(0.5) / Q(0.5), numeric: M.mean(acc), tol: 0.015 });
+      rows.push({ name: '截断正态 CDF：$F(1.2)$ vs 拒绝采样的经验比例', analytic: F0, numeric: M.mean(acc.map(v => (v <= 1.2 ? 1 : 0))), tol: 0.01 }); }
+    { let cn = 0, cs = 0, small = 0; const K = 10, Rr = 3000;
+      for (let r = 0; r < Rr; r++) { const y = M.range(0, K).map(() => R.normal()); let i = 0; for (let k = 1; k < K; k++) if (y[k] > y[i]) i = k; let sec = -Infinity; y.forEach((v, k) => { if (k !== i) sec = Math.max(sec, v); });
+        if (Math.abs(y[i]) <= 1.96) cn++; const piv = tnCdf(y[i], 0, 1, sec, Infinity); if (piv <= 0.1) small++; const [lo, hi] = selCI(y[i], 1, sec, Infinity); if (lo <= 0 && 0 <= hi) cs++; }
+      rows.push({ name: '$K=10$ 朴素覆盖率解析值 $\\Phi(1.96)^{10}-\\Phi(-1.96)^{10}=0.7763$ vs 模拟', analytic: Math.pow(M.normCdf(1.96), 10) - Math.pow(M.normCdf(-1.96), 10), numeric: cn / Rr, tol: 0.025 });
+      rows.push({ name: '多面体引理：条件枢轴量 $\\P(F\\le0.1)=0.1$（$K=10$ 选最大者）', analytic: 0.1, numeric: small / Rr, tol: 0.017 });
+      rows.push({ name: '选择性区间覆盖率 = 0.95（$K=10$）', analytic: 0.95, numeric: cs / Rr, tol: 0.013 }); }
+    { let a = 0, b = 0; for (let r = 0; r < 20000; r++) { if (Math.abs(0.3 * Math.sqrt(200) + R.normal()) > 1.96) a++; if (Math.abs(3 + R.normal()) > 1.96) b++; }
+      rows.push({ name: '算例 3：全样本功效 $\\Phi(4.243-1.96)=0.9888$ vs 模拟', analytic: pw(0.3 * Math.sqrt(200), 1.96), numeric: a / 20000, tol: 0.004 });
+      rows.push({ name: '算例 3：一半样本功效 0.8508 vs 模拟', analytic: 0.8508, numeric: b / 20000, tol: 0.008 }); }
+    rows.push({ name: '习题 3：$n=196$ 时功效 $\\approx0.80$', analytic: 0.80, numeric: pw(0.2 * Math.sqrt(196), 1.96), tol: 0.002 });
+    const ps5 = [0.01, 0.30, 0.04, 0.02, 0.60];
+    rows.push({ name: 'p 值聚合：$\\min(1,2\\times\\text{中位数})=0.08$', analytic: 0.08, numeric: aggQ(ps5, 0.5), tol: 1e-12 });
+    rows.push({ name: 'p 值聚合：$Q(0.2)=0.05$', analytic: 0.05, numeric: aggQ(ps5, 0.2), tol: 1e-12 });
+    { const Rr = 300, n = 60, p = 30, B = 10; let fwer = 0; const Rn = SC.rng(30302);
+      for (let r = 0; r < Rr; r++) { const X = genX(Rn, n, p, 0.3), y = Float64Array.from({ length: n }, () => Rn.normal()), P = M.range(0, B).map(() => { const idx = Rn.shuffle(M.range(0, n)), A = idx.slice(0, n / 2), Bi = idx.slice(n / 2), sub = (v, I) => Float64Array.from(I, i => v[i]);
+          const f = lasso(X.map(c => sub(c, A)), sub(y, A), 0.5 * Math.sqrt(2 * Math.log(p) / (n / 2))), S = M.range(0, p).filter(k => f.b[k] !== 0), out = new Array(p).fill(1);
+          if (S.length && S.length < n / 2 - 2) { const o = ols(S.map(k => sub(X[k], Bi)), sub(y, Bi)); S.forEach((k, q) => { out[k] = Math.min(1, S.length * 2 * (1 - M.tCdf(Math.abs(o.b[q] / o.se[q]), o.df))); }); }
+          return out; });
+        if (M.range(0, p).some(k => aggQ(P.map(row => row[k]), 0.5) <= 0.05)) fwer++; }
+      rows.push({ name: '多次分割聚合（$B=10$，$\gamma=0.5$）在全局原假设下的族错误率：不等式 $\le0.05$', analytic: 0.05, numeric: fwer / Rr, tol: 0.05, note: `300 次纯噪声数据（$n=60$、$p=30$）；数值列是实测错误率。这是上界：实测值在 0 到 0.05（加蒙特卡洛误差）之间即为有效，聚合通常明显保守` }); }
+    { const n = 20, p = 5, X = genX(R, n, p, 0.4), y = Float64Array.from({ length: n }, (_, i) => 0.8 * X[0][i] - 0.5 * X[2][i] + R.normal()), lamL = 4;
+      const fit = lasso(X, y, lamL / n, { tol: 1e-13 }), Ms = M.range(0, p).filter(j => Math.abs(fit.b[j]) > 1e-10), sgn = Ms.map(j => Math.sign(fit.b[j]));
+      const Pp = lassoPoly(X, Ms, sgn, lamL), viol = Math.max(...Pp.A.map((r, k) => dot(r, y) - Pp.b[k]));
+      rows.push({ name: `Lasso 多面体：$\\bm y$ 满足 $A\\bm y\\le\\bm b$（入选 {${Ms.join(',')}}，最大 $A\\bm y-\\bm b\\le0$）`, analytic: 0, numeric: Math.max(0, viol), tol: 1e-6 });
+      const g = X.map(c => dot(c, fit.r) / n), act = Ms.map(j => Math.abs(g[j] - (lamL / n) * Math.sign(fit.b[j]))), ina = M.range(0, p).filter(j => !Ms.includes(j)).map(j => Math.abs(g[j]));
+      rows.push({ name: 'KKT（入选）：$\\max|\\bm x_j\\T\\bm r/n-\\lambda s_j|=0$', analytic: 0, numeric: Math.max(0, ...act), tol: 1e-7 });
+      rows.push({ name: 'KKT（未入选）：$\\max|\\bm x_j\\T\\bm r/n|\\le\\lambda$', analytic: lamL / n, numeric: Math.max(lamL / n, ...ina), tol: 1e-8 }); }
+    { const I = polyInfo([1.2, 0.4], 0.3, 0.5), c0 = code2(I.b), { c, z } = I.T; let lo = Infinity, hi = -Infinity;
+      for (let t = -6; t <= 6; t += 0.0005) { if (code2(lasso2([z[0] + c[0] * t, z[1] + c[1] * t], 0.3, 0.5)) === c0) { lo = Math.min(lo, t); hi = Math.max(hi, t); } }
+      rows.push({ name: '图 6 默认：$V^-$ 公式 vs 沿直线逐点求解 Lasso', analytic: I.T.lo, numeric: lo, tol: 2e-3 });
+      rows.push({ name: '图 6 默认：$V^+$ 公式 vs 沿直线逐点求解（无界时取扫描上限 6）', analytic: Math.min(I.T.hi, 6), numeric: hi, tol: 2e-3 }); }
+    { const X = [[1, 1, 1, 1], [1, -1, 1, -1], [1, 1, -1, -1]].map(a => Float64Array.from(a)), zz = [0.8, 0.25, -0.1], y = Float64Array.from([0, 1, 2, 3].map(i => zz[0] * X[0][i] + zz[1] * X[1][i] + zz[2] * X[2][i])), f = lasso(X, y, 0.3, { tol: 1e-14 });
+      rows.push({ name: '算例 4 第 1 步：正交设计 Lasso = 软阈值 $\\hat\\beta_1=0.5$', analytic: 0.5, numeric: f.b[0], tol: 1e-9 });
+      rows.push({ name: '算例 4 第 1 步：去偏 $=\\bm z$，$\\hat b_1=\\hat\\beta_1+\\bm x_1\\T\\bm r/n=0.8$', analytic: 0.8, numeric: f.b[0] + dot(X[0], f.r) / 4, tol: 1e-9 }); }
+    { const b = lasso2([0.9, 0.2], 0.6, 0.2);
+      rows.push({ name: '算例 4 第 2 步：$\\hat\\beta_1=0.625$（$\\rho=0.6$，$\\lambda=0.2$）', analytic: 0.625, numeric: b[0], tol: 1e-9 });
+      rows.push({ name: '算例 4 第 2 步：$\\hat\\beta_2=0.125$', analytic: 0.125, numeric: b[1], tol: 1e-9 });
+      const S = [[1, 0.6], [0.6, 1]], Th = inv(S), cc = [0.9, 0.7], rr = cc.map((v, i) => v - dot(S[i], b)), db = b.map((v, i) => v + dot(Th[i], rr));
+      rows.push({ name: '算例 4 第 4 步：去偏 $\\hat b_1=0.75$ = OLS', analytic: 0.75, numeric: db[0], tol: 1e-9 });
+      rows.push({ name: '算例 4 第 3 步：$\\Theta_{11}=1/(1-0.36)=1.5625$', analytic: 1.5625, numeric: Th[0][0], tol: 1e-12 }); }
+    { const n = 60, X = genX(R, n, 4, 0.5), Sg = X.map(a => X.map(b => dot(a, b) / n)), Ti = inv(Sg), o = ols(X.slice(1), X[0]), e = Float64Array.from(X[0]); X.slice(1).forEach((c, q) => { for (let i = 0; i < n; i++) e[i] -= o.b[q] * c[i]; });
+      const tau2 = dot(X[0], e) / n, row = [1].concat(o.b.map(v => -v)).map(v => v / tau2);
+      rows.push({ name: '节点回归（$\\lambda_j=0$）= $\\hat\\Sigma^{-1}$ 的第一行（最大误差）', analytic: 0, numeric: Math.max(...row.map((v, k) => Math.abs(v - Ti[0][k]))), tol: 1e-9 }); }
+    { const n = 100, p = 200, X = genX(R, n, p, 0.5), lamN = Math.sqrt(2 * Math.log(p) / n) / 2, nr = nodeRow(X, 5, lamN), offd = M.range(0, p).filter(k => k !== 5).map(k => Math.abs(dot(X[k], nr.e) / (n * nr.tau2)));
+      rows.push({ name: '节点 Lasso 的 KKT：$\\max_{k\\ne j}|(\\hat\\Theta\\hat\\Sigma)_{jk}|\\le\\lambda_j/\\hat\\tau_j^2$', analytic: lamN / nr.tau2, numeric: Math.max(lamN / nr.tau2, ...offd), tol: 1e-6 });
+      rows.push({ name: '$(\\hat\\Theta\\hat\\Sigma)_{jj}=\\bm x_j\\T\\hat{\\bm e}_j/(n\\hat\\tau_j^2)=1$', analytic: 1, numeric: dot(X[5], nr.e) / (n * nr.tau2), tol: 1e-12 }); }
+    { const n = 40000, X = genX(R, n, 5, 0.3), d = new Float64Array(n), y = new Float64Array(n); for (let i = 0; i < n; i++) { let c5 = 0; for (let k = 0; k < 5; k++) c5 += X[k][i]; d[i] = 0.8 * c5 + R.normal(); y[i] = 0.5 * d[i] + 0.25 * c5 + R.normal(); }
+      const md = M.mean(Array.from(d)), my = M.mean(Array.from(y)); let sxy = 0, sxx = 0; for (let i = 0; i < n; i++) { sxy += (d[i] - md) * (y[i] - my); sxx += (d[i] - md) ** 2; }
+      rows.push({ name: '算例 5：完全遗漏的偏差 $1.613/6.161=0.262$ vs 大样本回归（$n=4\\times10^4$）', analytic: 0.8 * 0.25 * S5SUM / (0.64 * S5SUM + 1), numeric: sxy / sxx - 0.5, tol: 0.01 }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

@@ -1,0 +1,951 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B18 金融中的 ML · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B18">
+<main>
+
+<h1>B18 金融中的 ML：时序交叉验证、数据泄漏、非平稳性、过拟合回测</h1>
+<p class="subtitle">一个策略在历史数据上赚得很漂亮，真正去交易却不赚钱，这在金融机器学习里很常见。原因常常不在模型，而在评估方法。金融数据里规律很弱，噪声很大；前后的样本彼此相关；规律会随时间改变；同一段历史还可以反复尝试。在这样的数据上照搬教科书的流程（随机打乱、K 折交叉验证、把参数调到最优），给出的成绩常常过于乐观。本章讲怎样得到可信的成绩。除了第 3.3 节和少数特意加入真实信号的对照，演示用的都是<strong>纯噪声</strong>数据，真实的夏普比率是 0。所以在纯噪声上看到的「盈利」，要么是运气，要么是方法出了错。你会看到：随机 K 折怎样把预测分数从 0 抬到 0.45，偷看一天数据怎样造出 20 的夏普比率，从几百组参数里挑出的「最佳策略」为什么不值得相信。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表是本章的四个问题。每一行从左到右是：出了什么问题，你会看到什么症状，怎么办。对策里的名字现在不认识没有关系，本节后面的术语表和第 3 节会逐个解释。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>症状</th><th>对策</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>前后的样本相关，答案的时间段互相重叠</td><td>随机 K 折的交叉验证分数虚高</td><td>前推验证；清洗（purge）+ 禁区（embargo）K 折</td><td>3.1</td></tr>
+<tr><td>数据泄漏：用到了当时还不知道的信息</td><td>回测好得不真实</td><td>只用当时已经能拿到的数据；所有预处理只用过去</td><td>3.2</td></tr>
+<tr><td>非平稳性：规律会变</td><td>回测好、实盘失效</td><td>滚动重训；用对抗验证监测数据有没有变</td><td>3.3</td></tr>
+<tr><td>回测过拟合：试得太多，挑出来的是运气</td><td>样本内最佳的策略，样本外平庸</td><td>记录试验次数；Deflated Sharpe；PBO</td><td>3.4</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">夏普比率，以及它有多不准（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>夏普比率（Sharpe ratio）是平均超额收益除以收益的标准差：每承担一份波动，换来多少收益。用日收益算出来的，乘以 $\sqrt{252}\approx15.9$ 就是年化值，252 是一年的交易日数。本章把无风险利率当作 0。</p>
+  <p>例子：日均收益 0.05%，日波动 1%，日夏普是 0.05，年化约 0.79。</p>
+  <p>回测算出的夏普只是估计值。日收益互相独立、夏普不太大时，它的标准误约为 $1/\sqrt{\text{年数}}$。回测 4 年，标准误约 0.5：一个毫无优势的策略，碰巧得到 0.5 或 −0.5 都很平常。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">两个和的协方差，等于逐对相加（<a href="A01-probability.html">A01</a>）</div>
+  <p>协方差看两个量是不是同高同低。两个量各是几项之和时，把两边的每一项两两配对，协方差全部加起来就行。</p>
+  <p>例子：$r_1,r_2,r_3$ 是互相独立的日收益，方差都是 $\sigma^2$。$r_1+r_2$ 和 $r_2+r_3$ 有四个配对，只有「$r_2$ 配 $r_2$」不是 0，所以协方差是 $\sigma^2$。两个和的方差都是 $2\sigma^2$，相关系数是 $1/2$：共用一半的天数，相关就是一半。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">K 折交叉验证，和它的前提（<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>把数据分成 K 份，每次留一份当考题，用其余 K−1 份训练，轮流做 K 次。5 折、1000 个样本时，每次用 800 个学、考 200 个。</p>
+  <p>它能给出可信的分数，前提是考题和训练数据互相独立。如果考题的答案在训练集里几乎能原样找到，考出来的就是记忆力，不是预测能力。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">从很多个没用的策略里挑最好的（<a href="A09-multiple-testing.html">A09</a>）</div>
+  <p>$\Phi$ 是标准正态的分布函数，$\Phi^{-1}$ 反过来，由概率查数值。例如 $\Phi^{-1}(0.99)=2.33$：标准正态有 99% 的可能低于 2.33。</p>
+  <p>单个标准正态平均是 0。独立地抽 100 个，只留最大的那个，它平均约为 2.5。所以就算 100 个策略全都没用，挑出来的冠军也会很好看。3.4 节用它来定「起跑线」。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>特征 / 标签</td><td>feature / label</td><td>特征是模型的输入，例如过去 60 天的涨幅；标签是要预测的答案，例如未来 20 天的收益</td></tr>
+<tr><td>回测</td><td>backtest</td><td>把策略放到历史数据上，假装当时就在交易，看它会赚多少</td></tr>
+<tr><td>样本内 / 样本外</td><td>in-sample / out-of-sample</td><td>样本内是拿来估参数、挑策略的数据；样本外是挑选时没见过的数据</td></tr>
+<tr><td>信息系数 IC</td><td>information coefficient</td><td>预测值和实际收益的相关系数，0 表示没有预测能力</td></tr>
+<tr><td>动量</td><td>momentum</td><td>过去一段时间的累计涨幅，例如 60 日动量就是过去 60 天的总收益</td></tr>
+<tr><td>均值回归</td><td>mean reversion</td><td>认为价格偏离平均水平后会回来，所以高了就卖、低了就买</td></tr>
+<tr><td>前推验证</td><td>walk-forward validation</td><td>永远用过去训练、用未来检验，一段一段往前推。训练数据越积越长的叫扩展窗口，长度固定、跟着往前移的叫滚动窗口</td></tr>
+<tr><td>清洗</td><td>purging</td><td>从训练集里删掉那些答案的时间段和考题重叠的样本</td></tr>
+<tr><td>禁区</td><td>embargo</td><td>在测试段之后再空出一段，不用来训练</td></tr>
+<tr><td>CPCV</td><td>combinatorial purged cross-validation</td><td>组合清洗交叉验证：每次拿好几段当考题，把各种组合都做一遍</td></tr>
+<tr><td>数据泄漏 / 前视偏差</td><td>data leakage / look-ahead bias</td><td>用到了做决定那一刻还不知道的信息</td></tr>
+<tr><td>幸存者偏差</td><td>survivorship bias</td><td>只看今天还活着的股票或币，忘了那些已经退市、归零的</td></tr>
+<tr><td>非平稳</td><td>non-stationary</td><td>数据的统计规律随时间变。市场在一段时间里保持的一种状态，例如低波动，叫一个体制（regime）</td></tr>
+<tr><td>协变量漂移 / 概念漂移</td><td>covariate shift / concept drift</td><td>前者是输入的分布变了；后者是输入和答案之间的关系变了</td></tr>
+<tr><td>对抗验证</td><td>adversarial validation</td><td>训练一个分类器，看它能不能分清「训练期」和「测试期」的样本。分得清，说明数据变了</td></tr>
+<tr><td>AUC</td><td>area under the ROC curve</td><td>随机挑一个正例和一个负例，正例得分更高的概率。0.5 等于瞎猜</td></tr>
+<tr><td>回测过拟合</td><td>backtest overfitting</td><td>在同一段历史上试了太多次，挑出来的「最好」其实是最走运的</td></tr>
+<tr><td>DSR</td><td>Deflated Sharpe Ratio</td><td>按「一共试了多少次」打过折的夏普检验</td></tr>
+<tr><td>PBO</td><td>probability of backtest overfitting</td><td>回测过拟合概率：样本内的冠军，到样本外排不进上半区（排名不高于中位数）的概率</td></tr>
+<tr><td>CSCV</td><td>combinatorially symmetric cross-validation</td><td>组合对称交叉验证：把历史切成几段，一半当样本内、一半当样本外，各种分法都试一遍。用来算 PBO</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B02 交叉验证与泄漏；A09 多重检验与 Deflated Sharpe 的起点</li>
+      <li>A14、A15 时间序列与 GARCH（波动率随时间变化的模型）；A10 Bootstrap</li>
+      <li>B07 随机森林 / 梯度提升；B17 特征重要性</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>标签互相重叠时，为金融数据设计正确的验证方案</li>
+      <li>逐项检查一个回测里可能的泄漏</li>
+      <li>看出规律变了，并知道怎样应对；用对抗验证量出数据变了多少</li>
+      <li>用 Deflated Sharpe Ratio 与 PBO 判断一个回测结果能信几分</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：在噪声里找到的「规律」</h2>
+<p>设想你在比特币的日线数据上训练一个模型，预测未来 20 天的收益，每天算一个样本。8 月 1 日的答案，是 8 月 2 日到 21 日的总收益。8 月 2 日的答案，是 8 月 3 日到 22 日的总收益。这两个答案共用了 19 天，几乎是同一个数。模型看到的输入也几乎没变：过去 60 天的涨幅，今天算和明天算差不了多少。</p>
+<p>现在把所有日子打乱，随机抽五分之一当考题，其余拿去训练。8 月 1 日被抽成考题时，它前后的几天大多在训练集里，输入差不多，答案也差不多。模型只要找到这个「邻居」，把邻居的答案抄过来，就能「预测」得很准。这不是规律，而是记忆。实盘里抄不到：今天做预测时，明天的样本还不存在，昨天那个样本的 20 天也还没有走完。</p>
+<p>金融里真实的规律通常很弱。预测得准不准，常用信息系数来量，它是预测值和实际收益的相关系数。预测一天的收益，信息系数有 0.02–0.05 就已经很有价值了。这能赚多少？如果每天只交易一个资产，仓位和预测值成正比，年化夏普比率大约是信息系数乘以 $\sqrt{252}$，也就是 0.3–0.8。能同时交易很多个互不相关的资产时，才能更高。</p>
+<p>噪声的波动比这大得多。拿一条纯随机游走的价格，试几百组均线参数，总有几组在回测里看起来不错。所以金融机器学习的核心问题不是「模型够不够复杂」，而是<strong>「我的评估方式是否诚实」</strong>。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 时序交叉验证</h3>
+<p>第 2 节的问题出在考题的邻居被放进了训练集。所以划分数据时要满足两点：按时间切成一整段一整段，不打乱；考题附近、答案的时间段和考题重叠的样本，不能拿来训练。下面是三个具体的办法。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">前推验证、清洗与禁区（López de Prado 2018）</div>
+  <ul style="margin:0">
+    <li><strong>前推验证</strong>（walk-forward）：按时间顺序，用 $[t_0,t)$（扩展窗口）或 $[t-W,t)$（滚动窗口）的数据训练，在 $[t,t+\Delta)$ 上测试，然后向前推进。它模拟了实盘中「只知道过去」的处境。</li>
+    <li>样本 $i$ 的标签 $y_i$ 由时间区间 $[t_i,t_i+h]$ 内的信息决定，例如未来 $h$ 日收益。<strong>清洗</strong>（purging）：从训练集中删去标签区间与测试集标签区间<em>重叠</em>的样本。</li>
+    <li><strong>禁区</strong>（embargo）：再删去紧跟在测试段之后的若干样本，因为特征的序列相关（如移动平均）会让测试段之后的样本携带测试段的信息。</li>
+  </ul>
+</div>
+<p>框里的符号：$t_0$ 是历史的起点，$t$ 是现在，$W$ 是滚动窗口的长度，$\Delta$ 是每次测试多长一段，$h$ 是标签要往后看几天。扩展窗口从起点一直用到现在，训练数据越积越多；滚动窗口只用最近的 $W$ 天。</p>
+<p>清洗管的是答案重叠，禁区管的是特征重叠。测试段刚结束时，后面几天的样本如果用「过去 60 天的涨幅」作特征，这 60 天里就包含了测试段的行情，也就包含了考题的答案。所以要空出一段再开始用。</p>
+<p>前推验证也需要清洗。标签要看未来 $h$ 天，所以从第 $t$ 天开始测试时，最靠近 $t$ 的 $h$ 个样本，答案还没有完全揭晓，要从训练集里去掉。它不需要禁区，因为测试段之后的数据本来就不用。</p>
+
+<h4>重叠有多严重：20 天的标签，2000 个样本只抵 100 个</h4>
+<p>先算清楚邻居之间到底有多像。思路是：把标签写成 $h$ 天收益之和，数两个标签共用了几天，再换算成相关系数和有效样本量。式子里 $r_t$ 是第 $t$ 天的收益，$\iid(0,\sigma^2)$ 表示各天互相独立、均值 0、方差 $\sigma^2$；$(\cdot)^+$ 表示负数一律当作 0。</p>
+<div class="derive">
+$$
+\begin{aligned}
+y_t &= \textstyle\sum_{s=1}^hr_{t+s},\quad r_t\iid(0,\sigma^2) && \text{用未来 }h\text{ 日收益作标签} \\
+\Cov(y_t,y_{t+k}) &= (h-|k|)^+\sigma^2,\quad \Corr(y_t,y_{t+k})=\big(1-|k|/h\big)^+ && \text{隔 }k\text{ 天的两个标签共用 }h-|k|\text{ 天} \\
+\text{有效样本量} &\approx T/h && T\text{ 个重叠样本大致只相当于 }T/h\text{ 个独立观测}
+\end{aligned}
+$$
+</div>
+<p>第二行用的是前置回顾里的「逐对相加」：只有同一天的收益配在一起，协方差才不是 0，共用几天就有几个 $\sigma^2$。再除以每个标签自己的方差 $h\sigma^2$，得到相关系数。$h=20$ 时，相邻两天的标签相关系数是 0.95，隔 10 天还有 0.5，隔满 20 天才降到 0。</p>
+<p>第三行是说，样本虽多，大部分在重复。$T=2000$ 天、$h=20$ 时，只相当于约 100 个独立样本。这个数决定了成绩有多不准。特征也变化很慢时，例如过去 60 天的涨幅，信息系数的标准误大约是 $1/\sqrt{100}=0.1$，而不是 $1/\sqrt{2000}\approx0.02$。本章用的动量特征都属于这种情况。习题 1 会推导 $T/h$ 是怎么来的。</p>
+
+<h4>清洗的规则</h4>
+<p>设测试段从 $t_a$ 开始，到 $t_b$ 结束。最后一道考题的答案要等到 $t_b+h$ 才揭晓，所以整个测试段的答案占用了 $[t_a,t_b+h]$ 这段时间。一个样本能不能留在训练集里，就看它自己的答案区间和这段时间有没有交集：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{清洗规则：}i\in\text{训练} &\iff [t_i,t_i+h]\cap[t_a,t_b+h]=\varnothing && t_i+h\lt t_a\text{ 或 }t_i\gt t_b+h
+\end{aligned}
+$$
+</div>
+<p>$\varnothing$ 表示没有交集。没有交集只有两种可能：样本的答案在测试段开始之前就揭晓了，或者样本在测试段的答案全部揭晓之后才开始。禁区只加在后一种情形上，因为只有测试段之后的样本，特征才会回头看到测试段：加上禁区后，$t_i\gt t_b+h$ 变成 $t_i\gt t_b+h+\text{禁区}$。</p>
+
+<div class="box example">
+  <div class="box-title">12 天的数据，哪些能用来训练</div>
+  <p class="step"><b>第 1 步：写出测试段占用的时间。</b>共 12 个样本，每天一个。标签看未来 $h=2$ 天，测试第 5、6 天，禁区 1 天。测试段的答案占用第 5 天到第 $6+2=8$ 天。</p>
+  <p class="step"><b>第 2 步：看测试段之前。</b>要求 $i+2\lt5$，所以第 1、2 天可以用。第 3、4 天要清洗掉：它们的区间是 3–5 和 4–6，碰到了 5–8。</p>
+  <p class="step"><b>第 3 步：看测试段之后。</b>要求 $i\gt8+1=9$，所以第 10、11、12 天可以用。第 7、8 天落在 5–8 里，被清洗；第 9 天是禁区。</p>
+  <p class="step"><b>结果。</b>训练集是第 1、2、10、11、12 天，共 5 个。不处理的话是 10 个。损失一半，是因为数据太少；数据长得多时，损失的比例很小。</p>
+  <p class="step">这条规则偏保守。第 3 天的答案只用到第 4、5 天的收益，考题的答案用的是第 6–8 天的收益，其实没有共用。第 8 天也一样，它的答案用的是第 9、10 天的收益。规则把「端点碰上」也算作重叠，前后各多删一个，图个保险。</p>
+</div>
+
+<p>把清洗和禁区用到每一折上，就是清洗 K 折（purged K-fold）。它保留了 K 折「每个样本都被测试一次」的优点，测试段之后的数据也能用来训练，不像前推验证那样只能用前面的。代价是它不再完全模拟实盘，因为训练时用到了测试段之后的数据。</p>
+<p><strong id="gl-1">组合清洗交叉验证</strong>（combinatorial purged cross-validation，CPCV）再进一步。前推验证只走出一条回测路径，一条路径好不好，运气占很大成分。CPCV 把时间分成 $N$ 段，每次拿 $k$ 段当考题，把所有 $\binom Nk$ 种组合都做一遍。再把各段的测试结果拼起来，就得到许多条回测路径，而不是一条。有了很多条，就能估计策略表现的分布。</p>
+<p>例如 $N=6$、$k=2$，共有 15 种组合。某一段当考题时，另一道考题可以是其余 5 段里的任何一段，所以每一段都被考了 5 次，有 5 份成绩。一条完整的路径需要 6 段各出一份，正好拼成 5 条。</p>
+<p>随机打乱到底会错多少？Python [1] 的标签是纯噪声的未来 20 日收益，真实的信息系数是 0。随机森林在随机打乱的 5 折下却得到 0.48，换 6 条独立的路径，平均也有 0.45。按时间分块或清洗后，只有 0.01–0.02。这里不清洗的分块也接近 0，是因为重叠只发生在每段的两头，每头约 20 个样本，而一折有 400 个。标签更长、折更短时，两头占的比例变大，清洗就更要紧。</p>
+
+<div class="viz" id="viz-wf">
+  <p class="viz-title"><span class="viz-no">图 1</span>前推验证与清洗 K 折示意</p>
+  <p class="viz-desc">这张图让你看清每种方案用了哪些数据来训练、哪些来测试。横轴是交易日，共 1 000 天。最上面是一条模拟的价格路径，只用来标出时间。下面每一行是一次训练和测试：蓝色为训练，橙色为测试，灰色为被清洗掉的样本，绿色为禁区。</p>
+  <div class="controls" id="ctl-wf"></div>
+  <div class="sc-chart" id="ch-wf" style="height:460px"></div>
+  <div id="ro-wf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次选「扩展窗口」「滚动窗口」「清洗 K 折」「随机 K 折」，看蓝色和橙色的位置关系。</li>
+      <li>选「清洗 K 折」，把「标签长度 $h$」从 0 拉到 60，看灰色变宽了多少，读数里去掉的比例怎么变。</li>
+      <li>选「随机 K 折」，点「重新采样」，看读数最后一项。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>扩展窗口的蓝色一行比一行长，滚动窗口的蓝色长度固定。两者的蓝色都只在橙色左边，因为它们只许用过去。蓝色和橙色之间有一小段灰色，宽度就是 $h$：这些样本的答案要到测试开始以后才揭晓，所以也不能用来训练。</li>
+      <li>清洗 K 折的橙色两侧都有灰色。左侧的样本，答案延伸进了测试段；右侧的样本，开始时测试段的答案还没揭晓。右侧灰色之后还有一段绿色的禁区。$h$ 越大，损失的训练样本越多：禁区为 10 天时，$h=0$ 只去掉 1%，$h=60$ 去掉 13%。</li>
+      <li>随机 K 折的蓝色和橙色混在一起。约 97% 的测试样本，前一天或后一天就在训练集里。标签重叠时，这就是泄漏。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-cvleak">
+  <p class="viz-title"><span class="viz-no">图 2</span>随机 K 折在重叠标签上的泄漏</p>
+  <p class="viz-desc">这张图用同一份纯噪声数据，比较四种验证方案给出的成绩。真实的 IC 是 0，哪种方案总是离 0 很远，哪种就有问题。左图每根柱子是一种方案估计的 IC。右图截取 300 天，灰线是标签，也就是未来 $h$ 日收益；另外两条线是随机 5 折和清洗 5 折给出的预测，都换算到了同一尺度，只看走势。数据共 800 天，特征是过去 60 日和 20 日动量。模型是 $k$ 近邻回归（$k=10$）：找特征最像的 10 天，把它们的标签取平均当作预测。</p>
+  <div class="controls" id="ctl-cvleak"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cl-b"></div>
+    <div class="sc-chart" id="ch-cl-t"></div>
+  </div>
+  <div id="ro-cvleak"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $h=20$，比较左图四根柱子；再看右图，哪条预测线跟着灰线走。</li>
+      <li>把 $h$ 调到 1，标签不再重叠，看「随机 5 折」那根柱子。</li>
+      <li>把 $h$ 调回 20，点几次「重新采样」，看哪几根柱子的正负会变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$h=20$ 时，随机 5 折的 IC 多在 0.2–0.5 之间。右图里它的预测紧跟着标签的走势，因为它找到的「最像的 10 天」多半就是前后几天，抄的是邻居的答案。</li>
+      <li>另外三种方案在 0 附近，大多落在 ±0.2 之内，偶尔更远。这个晃动是正常的：800 个重叠样本只相当于约 40 个独立样本，标准误约 0.16。</li>
+      <li>$h=1$ 时随机 5 折的 IC 也回到 0 附近。可见问题不在随机划分本身，要两个条件凑齐才会泄漏：<em>标签重叠</em>，邻居的答案才值得抄；<em>特征持续</em>，也就是相邻几天的特征差不多，模型才找得到邻居。</li>
+      <li>每次重新采样，随机 5 折的 IC 都为正，多数时候明显偏高；其他三种时正时负。总往一个方向错，是方法的偏差；忽正忽负，只是噪声。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 数据泄漏</h3>
+<p>随机 K 折只是泄漏的一种。更一般地说，回测是在假装「回到当时做决定」。只要有一个数是当时还不知道的，成绩就不算数。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">时间点一致性（point-in-time）</div>
+  <p style="margin:0">在时间 $t$ 做决策时使用的每一个数，都必须是在 $t$ 时刻<em>已经可以获得</em>的版本。违反这一点的任何信息流动都叫前视偏差（look-ahead bias）或泄漏。</p>
+</div>
+<p>注意「版本」两个字。同一个数，当时公布的和现在查到的可能不一样。常见的泄漏来源有五类：</p>
+<ol>
+  <li><strong>时间对齐错误。</strong>用当天收盘价算出信号，又按当天收盘价成交，可是收盘价出来时市场已经关了。财报按「报告期」对齐也是错的：第一季度的财报通常要到四月以后才发布，三月底还没有人看得到，应该按「发布日」对齐。不同时区的市场用同一个日期，也会错开几个小时。</li>
+  <li><strong>全样本预处理。</strong>用整段数据的均值、标准差、分位数来做标准化或定阈值；用全样本挑选特征，做主成分分析（PCA），拟合填补缺失值的模型。这些步骤看起来只是准备工作，却已经用到了未来。</li>
+  <li><strong>幸存者偏差。</strong>只用今天还存在的股票、币种或基金来构建历史样本，退市、破产、归零的资产被悄悄删掉了。</li>
+  <li><strong>数据修订。</strong>国内生产总值（GDP）、就业这类宏观数据会被多次修订。回测里应该用当时首次发布的数值，不是今天数据库里的最终值。</li>
+  <li><strong>人的泄漏。</strong>研究者「知道」2020 年 3 月发生了什么，设计特征时不自觉地用上了。让大语言模型（LLM）给新闻打分也一样：它的训练语料里可能已经包含回测期之后的事，B15 讲过这一点。</li>
+</ol>
+<p>泄漏能造出多大的假收益？下面算三种情形。$w_t$ 是第 $t$ 天的仓位，1 是做多，−1 是做空；$w_tr_t$ 是当天的盈亏；$\operatorname{sign}$ 取正负号；$\operatorname{sd}$ 是标准差。第一行假设日收益服从均值 0 的正态分布。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{前视一天：}\ w_t=\operatorname{sign}(r_t) &\Rightarrow w_tr_t=|r_t|\gt0 && \text{每天都赚，年化夏普约 21} \\
+\text{正确：}\ w_t=\operatorname{sign}(r_{t-1}) &\Rightarrow \E[w_tr_t]=\E[w_t]\E[r_t]=0 && r\text{ 独立同分布、均值为 0 时没有任何收益} \\
+\text{幸存者：}\ \E[R\mid\text{未退市}] &\gt \E[R] && \text{以「价格从未跌破阈值」为条件，等于删去了左尾}
+\end{aligned}
+$$
+</div>
+<p>第一行：如果能用今天的涨跌决定今天的仓位，涨的日子做多，跌的日子做空，每天都赚。连续三天涨 1%、跌 2%、涨 1%，共赚 4%。年化夏普是每天盈亏 $|r_t|$ 的均值除以标准差，再乘 $\sqrt{252}$：</p>
+$$\sqrt{252}\,\frac{\E|r|}{\operatorname{sd}|r|}=\sqrt{252}\,\frac{\sqrt{2/\pi}}{\sqrt{1-2/\pi}}\approx21$$
+<p>习题 2 会推导 $\sqrt{2/\pi}$ 是怎么来的。波动率在分子分母里约掉了，所以日收益服从正态时，不管波动大小都是 21 左右。真实收益的尾巴更厚，会低一些，但仍然高得离谱。</p>
+<p>第二行：改成用昨天的涨跌决定今天的仓位。昨天和今天互相独立，乘积的期望可以拆成期望的乘积，而 $\E[r_t]=0$，所以平均不赚不赔。差别只在一天的对齐。</p>
+<p>第三行：$R$ 是一只股票在整段时间里的收益。竖线后面的「未退市」是条件。跌得最惨的股票被删掉，剩下的平均值自然偏高。</p>
+
+<div class="viz" id="viz-leak">
+  <p class="viz-title"><span class="viz-no">图 3</span>泄漏前后的回测对比</p>
+  <p class="viz-desc">这张图把同一个策略的「泄漏」和「正确」两种做法放在一起比。所有数据都是 6 年的纯噪声日收益，真实夏普为 0。左图是一条路径上的累计收益，横轴是交易日，纵轴是对数收益。右图换 20 条独立的噪声路径，每个点是一条路径的年化夏普，左边一组是泄漏的做法，右边一组是正确的做法。可以选三种泄漏：</p>
+  <ul class="viz-desc">
+    <li><b>前视一天</b>：用当天的收益决定当天的仓位，对比用昨天的。</li>
+    <li><b>全样本特征筛选</b>：从 100 个没用的特征里，挑出和次日收益最相关的 5 个。用全部 6 年来挑，对比只用前 3 年挑。两种做法都用前 3 年拟合线性模型，在后 3 年回测。</li>
+    <li><b>全样本标准化</b>：均值回归策略，价格高于平均就做空，低于平均就做多。用整段历史的平均，对比只用到当天为止的平均。</li>
+  </ul>
+  <div class="controls" id="ctl-leak"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lk-e"></div>
+    <div class="sc-chart" id="ch-lk-d"></div>
+  </div>
+  <div id="ro-leak"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次点「前视一天」「全样本特征筛选」「全样本标准化」，比较左图的两条累计收益曲线。</li>
+      <li>每种泄漏都点几次「重新采样」，看右图两组点的位置，以及读数里 20 条路径的平均夏普。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「前视一天」的曲线几乎是一条直线，夏普约 20。错到这个程度反而一眼就能看出来。真正危险的是后两种「温和」的泄漏，成绩好得刚好能让人相信。</li>
+      <li>「全样本特征筛选」在后 3 年仍有明显为正的夏普，20 条路径平均约 1.5。拟合模型时确实没用后 3 年的数据，但挑特征时已经看过了：挑中的特征，恰好在后 3 年也和收益碰巧同向。正确做法的夏普大致以 0 为中心。回测只有 3 年，标准误约 $1/\sqrt3\approx0.58$，单条路径偶尔会超过 1。默认画出的这条路径，正确做法就碰巧有 1.25，所以要看右图的 20 条路径，不能只看左图。</li>
+      <li>「全样本标准化」的泄漏更隐蔽。整段历史的平均里包含了未来的价格，今天的价格低于它，说明其他日子总体更高，其中就有还没发生的日子，照着做多自然占便宜。单条路径上两种做法可能都为正，也可能都为负，看不出来；右图里泄漏那组整体偏高，平均约 0.4–0.5。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-surv">
+  <p class="viz-title"><span class="viz-no">图 4</span>幸存者偏差</p>
+  <p class="viz-desc">这张图让你看到：只要删掉死掉的股票，一组不赚钱的资产就会显得赚钱。模拟 100 只股票，每天的期望对数收益为 0，日波动 2%，共 5 年；累计跌幅超过阈值就退市。左图是所有股票的对数价格，横轴是交易日，淡灰色的线是退市的股票，画到退市那天为止。右图比较两个等权组合的累计收益：一个只买活到最后的股票，另一个买全体股票，退市的也持有到退市那天。</p>
+  <div class="controls" id="ctl-surv"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sv-p"></div>
+    <div class="sc-chart" id="ch-sv-i"></div>
+  </div>
+  <div id="ro-surv"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「退市阈值」从 −30% 拉到 −90%，看左图淡灰色的线少了多少，右图两条线的差距怎么变。</li>
+      <li>停在 −60%，点几次「重新采样」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>阈值 −60% 时，每次大约有 20 只退市。「只用幸存者」的线几乎每次都往上走，年化多出百分之几；「全体」的线在 0 附近。股票本身没有变，变的只是谁被算进来。</li>
+      <li>阈值越靠近 0，退市越容易，偏差越大。−30% 时约六成退市，幸存者的年化收益约 10%。−90% 时几乎没有股票退市，两条线重合，偏差也就没有了。加密货币里归零的币种很多，这个问题尤其严重。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 非平稳性</h3>
+<p>前两节的错误都出在做法上，改对了就没有了。还有一种失效改不掉：回测的每一步都对，规律自己变了。波动率会聚集，剧烈的日子扎堆出现（A15）；市场会在平静和动荡两种体制之间切换（C05）；一个因子被更多人知道、被套利之后，效果会衰减；监管和市场结构也会改变。</p>
+<p>对机器学习来说，这就是训练数据和测试数据的分布不一样。要分清两种情形。一种是协变量漂移：输入变了，例如训练时日波动是 1%，现在是 3%。另一种是概念漂移：输入和答案的关系变了，例如过去「涨了接着涨」，现在「涨了就回落」。第二种更麻烦，因为只看输入看不出来。常用的应对方法有三个：</p>
+<ul>
+  <li><strong>滚动窗口重训</strong>：只用最近 $W$ 期的数据。$W$ 小，跟得上变化，但数据少，估计值晃得厉害，这是方差大。$W$ 大，估计稳定，但里面混着过时的数据，规律一变就跟不上，这是偏差大。选 $W$ 就是在两者之间找平衡，也就是 B01 讲的偏差–方差权衡。也可以不设硬边界，用指数加权给近期样本更大的权重。</li>
+  <li><strong>平稳化特征</strong>：把特征换成统计规律比较稳定的量，例如用收益而不用价格，用收益除以滚动波动率。用收益代替价格有一个代价：价格处在历史高位还是低位，这个记忆也丢了。López de Prado 的分数阶差分是一种折中。A14 讲过，差分就是用今天减昨天，再往前的历史一概不看。分数阶差分是用今天减去过去很多天的加权和，越久远的日子权重越小。力度由 0 到 1 之间的一个数 $d$ 来调：$d=1$ 就是普通差分，$d=0$ 就是原来的价格。例如 $d=0.4$ 时，昨天的权重是 0.4，前天是 0.12，大前天是 0.064。做法是选一个刚好能让序列平稳的 $d$，不多减，这样留下的记忆最多。</li>
+  <li><strong id="gl-2">对抗验证</strong>（adversarial validation）：把训练期的样本标成 0，测试期的样本标成 1，训练一个分类器去区分它们。AUC 接近 0.5，说明分类器分不开，两段时间的分布相似。AUC 明显高于 0.5，说明存在漂移，分类器的特征重要性（B17）会指出哪个特征漂移最大。</li>
+</ul>
+<p>Python [3] 试了对抗验证。后半段的波动率升到原来的 2.5 倍，AUC 是 0.73；把同一时期的数据随机分成两半，AUC 是 0.50。</p>
+<p>为什么分类器能量出分布的差别？B16 讲的生成对抗网络（GAN）里，判别器分辨真假样本，用的是同一个思想。假设两边样本一样多，分类器说某个样本有 80% 的可能来自测试期，意思就是：这样的样本在测试期出现的可能性，是训练期的 $0.8/0.2=4$ 倍。两段时间的分布完全一样时，这个倍数处处是 1，分类器只能报 50%，AUC 也就是 0.5。</p>
+<p>对抗验证通常只看特征，不看标签，所以只能发现协变量漂移。图 5 的情形是关系反转、特征的分布没变，它就发现不了。这种漂移要靠跟踪策略最近的 IC 或收益来发现。</p>
+
+<div class="viz" id="viz-drift">
+  <p class="viz-title"><span class="viz-no">图 5</span>体制变化：一次训练 vs 滚动重训</p>
+  <p class="viz-desc">这张图比较规律反转之后，三种训练方式谁能跟上。数据按 $y_t=\beta_tx_t+\varepsilon_t$ 生成：$x_t$ 是信号，$y_t$ 是收益，$\beta_t$ 是信号的真实作用。一开始 $\beta=0.15$，噪声标准差是 1，每天的 IC 约 0.15，在金融中已经算很强的信号。勾选「信号反转」时，从第 1 500 天起 $\beta_t$ 变为 $-0.15$。三种策略的仓位都是 $\hat\beta x_t$，区别只在 $\hat\beta$ 怎么估：只用前 500 天训练一次；用最近 $W$ 天滚动重训；用到当天为止的全部数据，也就是扩展窗口。左图是系数估计，点线是真实的 $\beta$；右图是累计收益。横轴都是交易日。</p>
+  <div class="controls" id="ctl-drift"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dr-b"></div>
+    <div class="sc-chart" id="ch-dr-p"></div>
+  </div>
+  <div id="ro-drift"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>去掉「信号反转」的勾，比较三条累计收益曲线，再看左图谁的系数晃得最厉害。</li>
+      <li>重新勾上「信号反转」，把「滚动窗口 $W$」从 1 000 调到 250，再调到 50，看读数里滚动窗口的夏普。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>没有反转时，三种做法的夏普相差不大，滚动窗口略低一点。规律没变，旧数据就仍然有用；扩展窗口用得最多，系数最稳，滚动窗口把旧数据扔了，系数在真值附近晃得更厉害。</li>
+      <li>有反转时，只训练一次和扩展窗口在后半段持续亏损。扩展窗口的估计是新旧数据的平均，新规律的数据要积累到和旧规律一样多，系数才会过零，那差不多是第 3 000 天了。</li>
+      <li>滚动窗口大约 $W/2$ 天后系数过零，因为这时窗口里新旧数据各占一半；满 $W$ 天后，窗口里才全是新数据。</li>
+      <li>$W=1\,000$ 时后半段的夏普明显低于 $W=250$，因为适应太慢。$W$ 降到 50，系数的噪声又变大，夏普不再提高，多半还会下降。窗口不是越短越好。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.4 回测过拟合</h3>
+<p>还有一种错误，发生在回测之外。每一次回测都做得很规矩，只是做了 $N$ 次：换参数、换特征、换模型、换样本期，最后报告最好的那一个。A09 讲过，从很多个里挑最好的，光靠运气就会很高。这里要回答两个问题：手上的冠军有没有超出运气（DSR），这套「挑冠军」的做法本身靠不靠得住（PBO）。</p>
+
+<h4>先定起跑线：N 个没用的策略里，最好的能有多高</h4>
+<p>即使所有策略的真实夏普都为 0，最大样本夏普的期望也随 $N$ 增长。下面第一行说单个策略的回测夏普会怎样晃动，第二行算 $N$ 个里最大的平均有多高，第三行把这个高度当作起跑线，给冠军打分。戴帽子的 $\widehat{SR}$ 是回测算出来的夏普。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\widehat{SR}_n &\approx \N\big(0,\ 1/Y\big)\ (\text{年化}) && Y\text{ 年的日数据，真实夏普为 0，近似独立的 }N\text{ 个策略} \\
+\E\Big[\max_n\widehat{SR}_n\Big] &\approx \frac{1}{\sqrt Y}\Big[(1-\gamma)\Phi^{-1}\big(1-\tfrac1N\big)+\gamma\,\Phi^{-1}\big(1-\tfrac{1}{Ne}\big)\Big] && \gamma\approx0.5772\text{（欧拉常数）；}N=100,Y=5\text{ 时约 }1.1 \\
+\mathrm{DSR} &= \Phi\!\left(\frac{(\widehat{SR}-SR_0)\sqrt{T-1}}{\sqrt{1-\hat\gamma_3\widehat{SR}+\frac{\hat\gamma_4-1}{4}\widehat{SR}^2}}\right) && SR_0\text{：起跑线，下面解释；全部用日频}
+\end{aligned}
+$$
+</div>
+<p><strong>第一行</strong>就是前置回顾里的「标准误约为 $1/\sqrt{\text{年数}}$」，方差是它的平方 $1/Y$。</p>
+<p><strong>第二行</strong>由两部分相乘。方括号里是 $N$ 个标准正态的最大值平均有多大。$\Phi^{-1}(1-\frac1N)$ 是这样一条线：$N$ 个数里，平均只有一个会超过它。最大的那个平均比这条线再高一点，所以要和一个更高的分位数 $\Phi^{-1}(1-\frac1{Ne})$ 做加权平均，$e\approx2.718$。权重 $1-\gamma$ 和 $\gamma$ 来自研究最大值的极值理论，A09 的 3.4 节用过同一个公式。方括号前面的 $1/\sqrt Y$ 把它换算成夏普。</p>
+<p>算一次。$N=100$ 时，$0.4228\times2.326+0.5772\times2.680\approx2.53$；$Y=5$，再除以 $\sqrt5\approx2.236$，得到 1.13。也就是说，100 个完全没用的策略回测 5 年，冠军的年化夏普平均有 1.1 左右。$N$ 越大，这个数越高；历史越长，这个数越低。</p>
+<p><strong>第三行</strong>叫 Deflated Sharpe Ratio（DSR），意思是按试验次数打过折的夏普检验。分子是冠军超过起跑线多少，乘以 $\sqrt{T-1}$ 再除以分母，就换算成「超过了几个标准误」。$T$ 是回测的天数。最后用 $\Phi$ 变成一个 0 到 1 之间的数。读法是：假如真实夏普只有 $SR_0$ 那么高，回测成绩低于现在这个数的概率有多大。大于 0.95 才算显著，说明这样的成绩很难只用运气解释。</p>
+<p>分母里的 $\hat\gamma_3$ 是冠军日收益的偏度，$\hat\gamma_4$ 是峰度。它们和上一行的欧拉常数 $\gamma$ 没有关系，只是碰巧用了同一个字母。夏普为正时，收益左偏或厚尾会让分母变大，同样的超出部分就只值更少的标准误。正态收益的偏度是 0、峰度是 3，而日频夏普只有百分之几，所以分母几乎就是 1。</p>
+<p>起跑线 $SR_0$ 有一处容易弄错：它不是直接取第二行的结果。第二行的 $1/\sqrt Y$，说的是这 $N$ 个回测夏普会散得多开，只在各个策略互相独立、都没有优势时成立。实际做 DSR 时，直接量出这 $N$ 个回测夏普的标准差，用它代替 $1/\sqrt Y$，方括号里的部分不变。</p>
+<p>如果很多策略长得很像，它们的夏普会挤在一起，标准差就小，起跑线也低一些。这很合理：试 100 个几乎一样的策略，碰运气的机会远没有 100 次。下面的算例就是这种情况。最后注意单位：冠军和起跑线都要用日频的数，也就是年化值除以 $\sqrt{252}$。</p>
+
+<div class="box example">
+  <div class="box-title">把 Python [4] 的 DSR 手算一遍</div>
+  <p class="step"><b>第 1 步：摆出数字。</b>在一条纯噪声价格上试了 428 组均线参数，用约 4.5 年来挑，共 $T=1135$ 天。冠军的年化夏普是 0.83，起跑线是 0.76。</p>
+  <p class="step"><b>第 2 步：换成日频。</b>都除以 $\sqrt{252}\approx15.87$。冠军是 0.0523，起跑线是 0.0479，差 0.0044。</p>
+  <p class="step"><b>第 3 步：换成几个标准误。</b>分母约为 1，$\sqrt{1134}\approx33.7$，所以是 $0.0044\times33.7\approx0.148$ 个标准误。</p>
+  <p class="step"><b>第 4 步：查正态分布。</b>$\Phi(0.148)\approx0.56$，离 0.95 很远，不显著。</p>
+  <p class="step"><b>对照：如果不打折。</b>把起跑线当成 0，就是 $0.0523\times33.7\approx1.76$ 个标准误，$\Phi(1.76)\approx0.96$，刚好过线。DSR 只看「是不是偏高」这一侧，所以门槛比双侧检验低一些。同一个回测，承认试了 428 次和假装只试了 1 次，结论相反。</p>
+</div>
+<p>起跑线为什么是 0.76？如果 428 个策略互相独立，按第二行的公式应该是 $3.01/\sqrt{4.5}\approx1.42$。但它们都是在同一条价格上的均线策略，仓位大同小异，夏普的标准差只有约 0.252，而不是 $1/\sqrt{4.5}\approx0.47$。所以起跑线是 $3.01\times0.252\approx0.76$。</p>
+
+<h4>再问一遍：样本内的冠军，到样本外还行吗</h4>
+<p>DSR 靠公式打折，要知道 $N$，还要做近似。另一个办法不靠公式，直接在数据上演练：拿一半历史选冠军，看它在另一半历史里排第几；换很多种分法，数一数冠军「掉到下半区」的比例。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">回测过拟合概率（PBO；Bailey, Borwein, López de Prado &amp; Zhu 2017）</div>
+  <p style="margin:0">把 $T\times N$ 的策略收益矩阵按时间分成 $S$ 段，对每一种「取 $S/2$ 段作样本内、其余作样本外」的划分（组合对称交叉验证，CSCV），找出样本内夏普最高的策略，记下它在样本外的相对排名 $\omega\in(0,1)$ 与 logit $\lambda=\log\frac{\omega}{1-\omega}$。$\mathrm{PBO}=\Pr(\lambda\le0)$：样本内最佳的策略在样本外不高于中位数的概率。纯噪声时 PBO 平均约 0.5；有一个策略明显比别人好时，PBO 接近 0。</p>
+</div>
+<p>收益矩阵每行是一天，每列是一个策略。相对排名 $\omega$ 是名次除以 $N+1$，从最差的 1 数起，所以最差接近 0，最好接近 1，正中间是 0.5。$\lambda$ 只是把 $\omega$ 换了个尺度：排名在正中间时是 0，在上半区为正，在下半区为负。所以 $\lambda\le0$ 就是「冠军没能排进上半区」。</p>
+
+<div class="box example">
+  <div class="box-title">3 个策略、4 段历史，把 PBO 数出来</div>
+  <p class="step"><b>第 1 步：列出收益矩阵。</b>为了能手算，每段只写一个总收益，并假设各策略的波动相同，这样比平均收益就等于比夏普。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>策略</th><th>第 1 段</th><th>第 2 段</th><th>第 3 段</th><th>第 4 段</th></tr></thead>
+  <tbody>
+  <tr><td>A</td><td>4</td><td>0</td><td>−3</td><td>−2</td></tr>
+  <tr><td>B</td><td>2</td><td>1</td><td>2</td><td>1</td></tr>
+  <tr><td>C</td><td>−3</td><td>−3</td><td>2</td><td>2</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 2 步：做一种划分。</b>用第 1、2 段选冠军，平均收益 A 是 2，B 是 1.5，C 是 −3，A 夺冠。到第 3、4 段，A 是 −2.5，B 是 1.5，C 是 2，A 垫底。名次是 1，$\omega=1/4$，$\lambda=\log\frac{0.25}{0.75}\approx-1.10$。</p>
+  <p class="step"><b>第 3 步：把六种划分都做完。</b>4 段里选 2 段，共 6 种。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>样本内用哪两段</th><th>样本内冠军</th><th>冠军在样本外的名次（3 最好）</th><th>$\omega$</th><th>$\lambda$</th></tr></thead>
+  <tbody>
+  <tr><td>1、2</td><td>A</td><td>1</td><td>0.25</td><td>−1.10</td></tr>
+  <tr><td>1、3</td><td>B</td><td>3</td><td>0.75</td><td>1.10</td></tr>
+  <tr><td>1、4</td><td>B</td><td>3</td><td>0.75</td><td>1.10</td></tr>
+  <tr><td>2、3</td><td>B</td><td>3</td><td>0.75</td><td>1.10</td></tr>
+  <tr><td>2、4</td><td>B</td><td>3</td><td>0.75</td><td>1.10</td></tr>
+  <tr><td>3、4</td><td>C</td><td>1</td><td>0.25</td><td>−1.10</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 4 步：数一数。</b>6 种里有 2 种 $\lambda\le0$，$\mathrm{PBO}=2/6\approx0.33$。稳定赚钱的 B 当选时，样本外都是三个里最好的，也就是名次 3；靠一阵好运的 A 和 C 当选时，样本外都是最差的，也就是名次 1。</p>
+</div>
+
+<p>回到 Python [4] 的 428 组均线参数。均线策略的规则是：短期平均价高于长期平均价就做多，否则做空，参数就是两条均线各取几天。样本内冠军的夏普是 0.83，按只检验一次来算，双侧 $p$ 值为 0.08，看上去差一点就显著。打折之后，DSR 只有 0.56；CSCV 给出 PBO = 0.51，和抛硬币差不多。如果这些策略里真有一个明显比别人好，也就是有真实的超额收益（alpha），PBO 会降低。降多少，要看它好多少、历史有多长，图 6 可以自己试。</p>
+
+<div class="viz" id="viz-overfit">
+  <p class="viz-title"><span class="viz-no">图 6</span>试验次数与回测过拟合</p>
+  <p class="viz-desc">这张图让你看到：试的策略越多，冠军的历史成绩越好看，却和未来没有关系。模拟 $N$ 个真实夏普为 0 的策略，各自独立，样本内 $Y$ 年、样本外 $Y$ 年。左图每个点是一个策略，横轴是样本内夏普，纵轴是样本外夏普，菱形是样本内的冠军，竖虚线是公式算出的 $\E[\max]$。右图把样本内切成 $S=8$ 段，做 CSCV 的 70 种划分，横轴是 λ，纵轴是出现的次数；虚线左边的柱子占多大比例，PBO 就大约是多少。勾选「加入一个真实策略」时，第一个策略的真实年化夏普为 1，左图用星形标出。</p>
+  <div class="controls" id="ctl-overfit"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-of-s"></div>
+    <div class="sc-chart" id="ch-of-h"></div>
+  </div>
+  <div id="ro-overfit"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「策略数 $N$」拉到 1，再增大到 1 000，看读数里样本内最佳夏普和它的样本外夏普。$N=1$ 时没有别的策略可比，排不出名次，所以右图是空的，PBO 显示「—」。</li>
+      <li>$N=10$，勾选「加入一个真实策略」，多点几次「重新采样」，看真实策略排第几；再把 $N$ 增大到 200。</li>
+      <li>保持勾选，$N=200$，把「样本长度 $Y$」从 3 年调到 10 年。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>样本内最佳夏普随 $N$ 增长，和读数里公式 $\E[\max]$ 给的数接近：$N=1\,000$、$Y=3$ 时约 1.9。它的样本外夏普却是忽正忽负，平均为 0。左图是一团以原点为中心的云，横坐标高的点，纵坐标并不更高。</li>
+      <li>全是噪声时，PBO 平均约 0.5，单次多在 0.2–0.8 之间。历史只有一段，切出来的 70 种划分彼此很像，所以这个数自己也晃得厉害，不要只看一次的结果下结论。</li>
+      <li>读数里的排名按平常的数法，第 1 名是夏普最高的，和上面算 $\omega$ 时从最差数起相反。$N=10$ 时，真实策略排第 1 的情况只有一半多一点，PBO 平均降到 0.4 以下，单次从接近 0 到 0.8 都有。它不总能胜出，是因为 3 年回测的标准误约 0.58，真实夏普 1 也可能算成 0.4。$N=200$ 时，它前面常常有几个到几十个「幸运者」，PBO 回到接近 0.5。</li>
+      <li>$Y=10$ 时，真实策略又有六成左右能排第 1。但 CSCV 每次只用一半，也就是 5 年的数据来选，它常常还是被压过，PBO 平均和 $N=10$、$Y=3$ 时差不多，仍不到 0.4。试的次数越多，要认出一个真正有用的策略，需要的历史就越长。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b18">
+  <summary>验证：重叠标签的自相关、前视一天的夏普、期望最大夏普、DSR、清洗规则、习题数值</summary>
+  <p class="verify-intro muted">页面内的解析公式与蒙特卡罗结果对照（固定种子）；Python 参考值来自 <code>code/B18_finance_ml.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-4">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>交叉验证要求考题和训练数据互相独立。</strong>标签重叠、特征又持续时，随机 K 折违反这一前提。要按时间划分，并清洗掉答案重叠的样本。</li>
+    <li><strong>任何用到「未来」的预处理都是泄漏</strong>，包括标准化、特征筛选、超参数选择。对策是把整个流程放进前推循环：每往前走一步，这些准备工作都只用当时的数据重做一遍。B02 讲的「整个流程在每一折内重做」是同一个道理。</li>
+    <li><strong>越「温和」的泄漏越难发现。</strong>真实信号本来就弱，泄漏造成的虚假收益很容易超过它，又不至于高得离谱。</li>
+    <li><strong>规律会变时，最近的数据更有代表性，但更少。</strong>窗口取多长，是偏差和方差的权衡。对抗验证的 AUC 可以量出训练期和测试期的特征差了多少，但看不出特征和标签之间的关系有没有变。</li>
+    <li><strong>夏普比率必须和试验次数一起看。</strong>DSR 按试验次数打折；PBO 估计「样本内的冠军，到样本外排不进上半区」的概率。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>先看标签有没有重叠，再看数据是一个资产还是很多个，最后看你已经试过多少次。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>验证方案</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>单资产、单步预测、标签不重叠</td><td>前推验证（扩展或滚动）</td><td>超参数也要在前推循环内选</td></tr>
+<tr><td>多日标签（未来 $h$ 日收益、三重障碍标签）</td><td>清洗 + 禁区 K 折；CPCV</td><td>禁区长度至少覆盖特征的记忆长度：特征用到过去 60 天，禁区就留 60 天</td></tr>
+<tr><td>横截面选股（面板数据）</td><td>按日期分组划分，同一日期的所有股票在同一折</td><td>不同股票同一天的收益相关，不能按股票随机分</td></tr>
+<tr><td>高频、加密市场</td><td>前推验证 + 较短的滚动窗口</td><td>体制变化快；交易成本与滑点占比大</td></tr>
+<tr><td>策略研究的最终评估</td><td>一段从未碰过的留出期；或实盘模拟交易</td><td>只能用一次；用过就不再是样本外</td></tr>
+<tr><td>大量参数 / 策略搜索之后</td><td>DSR、PBO、White 的 Reality Check / Hansen 的 SPA 检验（A09、A10）</td><td>如实记录全部试验，包括失败的</td></tr>
+</tbody></table></div>
+<p>表里有几个词要解释。</p>
+<ul>
+  <li><strong>三重障碍标签</strong>：从买入那天起设三条线，止盈价、止损价和最长持有天数，看价格先碰到哪一条，用它作标签。每个样本的答案要等多少天不一定，所以也会互相重叠。</li>
+  <li><strong>横截面选股</strong>：同一天比较很多只股票，预测谁涨得更多。这种「很多只股票 × 很多天」的数据叫面板数据。同一天的股票受同一个市场影响，如果一部分在训练集、一部分在测试集，当天的行情就漏过去了。</li>
+  <li><strong>Reality Check 和优越预测能力检验（superior predictive ability，SPA）</strong>：用重抽样得出「$N$ 个策略里最好的那个，光靠运气能有多好」。它们自动考虑了策略之间的相关，不需要假设各个策略互相独立。</li>
+</ul>
+<p>Python [1] 的禁区只取了 20 天，比 60 日动量的记忆短，按表里的标准是不够的。这一次看不出影响：IC 是 0.007，离 0 很近，就算漏洞抬高了一点，也远小于 0.1 的标准误。换一份数据不一定这么幸运，自己做研究时应该留足。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>B02 模型评估。</strong>本章是它在金融数据上的具体化。防止泄漏、嵌套交叉验证、留出集的原则都不变，只是样本不再独立，划分时必须遵守时间顺序。</li>
+  <li><strong>A09 多重检验。</strong>回测过拟合就是多重检验在策略研究里的样子。DSR 和 Bonferroni 校正的思路相同：Bonferroni 把每次检验的显著性门槛除以检验次数，DSR 把起跑线随试验次数抬高，都是试得越多，要求越严。PBO 和错误发现率（FDR）关心的事相近，都在问「挑出来的东西有多靠不住」。FDR 看的是一批发现，PBO 只看冠军一个，办法是拿历史数据反复演练。</li>
+  <li><strong>A10 重抽样。</strong>回测收益前后相关时，可以用块 Bootstrap，也就是一次抽连续的一段，来给夏普比率构造置信区间。</li>
+  <li><strong>A14、A15 时间序列。</strong>判断序列平不平稳，用 A14 的检验；波动率怎样随时间变，用 A15 的 GARCH 来描述。</li>
+  <li><strong>B17 可解释性。</strong>这些工具在这里用来查泄漏。泄漏的特征往往重要性异常地高，看到某个特征好得出奇，先查它是哪一刻才知道的。</li>
+  <li><strong>B16 生成模型。</strong>可以生成更多的合成路径，用来压力测试策略。但生成的数据来自同一段历史，不能凭空增加信息。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 7</span>B18 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的基础。右边是和本章互相配合的内容：B16、B17 前面已经讲过，Z1 在后面。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B02」与「A09」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B02：交叉验证与泄漏的一般原则；A09：回测过拟合就是多重检验。本章的 3.1、3.2 节来自前者，3.4 节来自后者。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码把前面的结论在 Python 里重做一遍，分四部分：</p>
+<ul>
+  <li>[1] 纯噪声上，用随机 K 折、分块 K 折、清洗 + 禁区 K 折、前推验证四种方案给随机森林打分，看谁报出虚假的 IC。前两种用 sklearn 的 <code>KFold</code>；前推验证用 <code>TimeSeriesSplit</code>，再去掉最后 $h$ 个训练样本；清洗 K 折是自己写的。</li>
+  <li>[2] 四种回测泄漏：前视一天、全样本特征筛选、全样本标准化、幸存者偏差。</li>
+  <li>[3] 信号反转后，只训练一次、滚动窗口、扩展窗口的 IC。再另外生成一份后半段波动率升到原来 2.5 倍的数据，用对抗验证检查前后两段的分布是否相同。</li>
+  <li>[4] 在一条纯噪声价格上试几百组均线参数，算样本内 / 样本外夏普、CSCV 回测过拟合概率与 Deflated Sharpe Ratio。</li>
+</ul>
+<p>完整脚本见 <a href="code/B18_finance_ml.py"><code>code/B18_finance_ml.py</code></a>。</p>
+<pre><code class="language-python" id="code-b18">"""B18 金融中的机器学习 —— 重叠标签下随机 K 折的泄漏 vs 前推验证 / 清洗 + 禁区 K 折、
+四种常见的回测泄漏（前视、全样本特征筛选、全样本标准化、幸存者偏差）、非平稳性（滚动重训、对抗验证）、
+回测过拟合（参数网格的样本内 vs 样本外、CSCV 回测过拟合概率 PBO、Deflated Sharpe Ratio）。
+运行：python B18_finance_ml.py   （Python 3.13+，numpy、scipy、scikit-learn）
+数据均为模拟，非真实数据。
+"""
+from itertools import combinations
+import numpy as np
+from scipy import stats
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingClassifier
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.model_selection import KFold, TimeSeriesSplit, cross_val_predict
+from sklearn.metrics import roc_auc_score
+
+rng = np.random.default_rng(118)
+sharpe = lambda r: np.sqrt(252) * r.mean() / r.std()
+ic = lambda a, b: np.corrcoef(a, b)[0, 1]                                         # 信息系数：预测与实际的相关系数
+
+# ---------- 1. 重叠标签：随机 K 折为什么会泄漏 ----------
+T, h = 2000, 20
+r = 0.01 * rng.normal(size=T + h)                                                 # 日收益：纯噪声，没有任何可预测性
+fwd = np.array([r[t + 1:t + 1 + h].sum() for t in range(T)])                       # 标签：未来 h 日累计收益（相邻样本共享 h−1 天）
+csum = np.r_[0, np.cumsum(r)]
+X = np.c_[[csum[t + 1] - csum[max(t + 1 - 60, 0)] for t in range(T)],               # 特征：过去 60 日、20 日动量与 20 日波动率（都很持续）
+          [csum[t + 1] - csum[max(t + 1 - 20, 0)] for t in range(T)],
+          [r[max(t - 19, 0):t + 1].std() for t in range(T)]]
+rf = lambda: RandomForestRegressor(200, min_samples_leaf=5, random_state=0, n_jobs=-1)
+def purged_kfold(T, k, h, emb):
+    """按时间分成 k 段；训练集去掉标签区间 [t, t+h] 与测试段标签区间 [a, b+h] 重叠的样本（清洗），再去掉其后 emb 个样本（禁区）"""
+    for te in np.array_split(np.arange(T), k):
+        a, b = te[0], te[-1]; tr = np.arange(T)
+        yield tr[((tr + h &lt; a) | (tr &gt; b + h + emb))], te
+def cv_ic(splits):
+    pred = np.full(T, np.nan)
+    for tr, te in splits:
+        pred[te] = rf().fit(X[tr], fwd[tr]).predict(X[te])
+    ok = ~np.isnan(pred); return ic(pred[ok], fwd[ok])
+shuf = cv_ic(KFold(5, shuffle=True, random_state=0).split(X))
+blk = cv_ic(KFold(5, shuffle=False).split(X))
+pur = cv_ic(purged_kfold(T, 5, h, 20))
+wf = cv_ic(((tr[:-h] if len(tr) &gt; h else tr), te) for tr, te in TimeSeriesSplit(5).split(X))
+print(f"[1] 纯噪声收益、标签为未来 {h} 日收益（真实 IC = 0）。随机森林的交叉验证 IC：")
+print(f"    随机打乱 5 折 {shuf:.3f}；按时间分块 5 折（不清洗）{blk:.3f}；清洗 + 禁区 5 折 {pur:.3f}；前推验证（扩展窗口，去掉最后 h 个训练样本）{wf:.3f}")
+res = []
+for s_ in range(6):                                                               # 换几个随机种子，看随机 K 折的偏差是否稳定
+    rr = np.random.default_rng(100 + s_); r_ = 0.01 * rr.normal(size=T + h); f_ = np.array([r_[t + 1:t + 1 + h].sum() for t in range(T)]); c_ = np.r_[0, np.cumsum(r_)]
+    X_ = np.c_[[c_[t + 1] - c_[max(t + 1 - 60, 0)] for t in range(T)], [c_[t + 1] - c_[max(t + 1 - 20, 0)] for t in range(T)], [r_[max(t - 19, 0):t + 1].std() for t in range(T)]]
+    p1 = cross_val_predict(rf(), X_, f_, cv=KFold(5, shuffle=True, random_state=0)); res.append(ic(p1, f_))
+print(f"    6 条独立的噪声路径上，随机打乱 5 折的 IC：{' '.join(f'{v:.2f}' for v in res)}（均值 {np.mean(res):.2f}）")
+
+# ---------- 2. 四种回测泄漏 ----------
+print("[2] 回测泄漏（所有数据都是纯噪声，真实夏普 = 0）：")
+T2 = 2520; r2 = 0.01 * rng.normal(size=T2)
+sig_look = np.sign(r2)                                                            # (a) 前视：用当天收益决定当天仓位
+sig_ok = np.r_[0, np.sign(r2[:-1])]                                               #     正确：用昨天的信息决定今天的仓位
+print(f"    (a) 前视一天：泄漏 {sharpe(sig_look * r2):.1f}，正确滞后 {sharpe(sig_ok * r2):.2f}")
+F = rng.normal(size=(T2, 200))                                                    # (b) 200 个无用特征，用全样本挑出与次日收益相关最高的 5 个
+y_next = np.r_[r2[1:], 0]
+half = T2 // 2
+def backtest_sel(sel_rows, fit_rows, test_rows):
+    cors = np.array([ic(F[sel_rows, j], y_next[sel_rows]) for j in range(200)]); top = np.argsort(-np.abs(cors))[:5]
+    m = LinearRegression().fit(F[fit_rows][:, top], y_next[fit_rows]); pos = np.sign(m.predict(F[test_rows][:, top]))
+    return sharpe(pos * y_next[test_rows])
+tr_rows, te_rows = np.arange(half), np.arange(half, T2 - 1)
+print(f"    (b) 特征筛选：用全样本筛选、前半段拟合、后半段回测 {backtest_sel(np.arange(T2 - 1), tr_rows, te_rows):.2f}；"
+      f"只用前半段筛选与拟合 {backtest_sel(tr_rows, tr_rows, te_rows):.2f}")
+z = rng.normal(size=T2).cumsum() * 0.01; px = 100 * np.exp(z)                     # (c) 全样本标准化：用整段的均值 / 标准差把价格变成 z 分数，做均值回归
+zf = (px - px.mean()) / px.std(); pos_c = -np.sign(zf[:-1]); rr2 = np.diff(np.log(px))
+mu_e = np.array([px[:t + 1].mean() for t in range(T2)]); sd_e = np.array([px[:t + 1].std() + 1e-9 for t in range(T2)])
+pos_e = -np.sign((px - mu_e) / sd_e)[:-1]
+print(f"    (c) 均值回归信号：全样本均值标准化 {sharpe(pos_c * rr2):.2f}，只用过去数据（扩展窗口）标准化 {sharpe(pos_e[60:] * rr2[60:]):.2f}")
+n_s = 500; ret = 0.0 + 0.02 * rng.normal(size=(T2, n_s)); path = np.cumsum(ret, 0)  # (d) 幸存者偏差：500 只零漂移股票，跌去 60% 即退市
+dead = (path &lt; np.log(0.4)).any(0)
+print(f"    (d) {dead.sum()} / {n_s} 只股票退市；只用幸存者的等权组合年化收益 {252 * ret[:, ~dead].mean():.3f}，全体（含退市前）{252 * ret.mean():.3f}"
+      f"（幸存者的夏普 {sharpe(ret[:, ~dead].mean(1)):.2f}）")
+
+# ---------- 3. 非平稳性 ----------
+T3 = 3000; x3 = rng.normal(size=T3); beta = np.where(np.arange(T3) &lt; 1500, 0.15, -0.15)  # 第 1 500 天起，信号的方向反转
+y3 = beta * x3 + rng.normal(size=T3)
+static = Ridge(1.0).fit(x3[:1000, None], y3[:1000]); test = np.arange(1000, T3)
+p_static = static.predict(x3[test, None])
+def rolling(W):
+    return np.array([Ridge(1.0).fit(x3[t - W:t, None], y3[t - W:t]).coef_[0] * x3[t] for t in test])
+print(f"[3] 信号在第 1 500 天反转：测试期（1 000–3 000）后半段的 IC：只训练一次 {ic(p_static[500:], y3[1500:]):.3f}，"
+      f"滚动 250 天重训 {ic(rolling(250)[500:], y3[1500:]):.3f}，扩展窗口 {ic(np.array([Ridge(1.0).fit(x3[:t, None], y3[:t]).coef_[0] * x3[t] for t in test])[500:], y3[1500:]):.3f}")
+def adv_auc(A, B):                                                                # 对抗验证：分类器能否区分「训练期」与「测试期」的特征
+    Xa = np.r_[A, B]; ya = np.r_[np.zeros(len(A)), np.ones(len(B))]
+    p = cross_val_predict(GradientBoostingClassifier(random_state=0), Xa, ya, cv=KFold(5, shuffle=True, random_state=0), method="predict_proba")[:, 1]
+    return roc_auc_score(ya, p)
+vol = np.where(np.arange(T3) &lt; 1500, 0.01, 0.025); feats = np.c_[rng.normal(size=T3) * vol, rng.normal(size=T3)]   # 波动率在后半段上升
+print(f"    对抗验证 AUC：同一时期内随机分两半 {adv_auc(feats[:750], feats[750:1500]):.3f}；前后两个时期 {adv_auc(feats[:1500], feats[1500:]):.3f}（0.5 = 分不开 = 分布相同）")
+
+# ---------- 4. 回测过拟合 ----------
+T4 = 2520; r4 = 0.01 * rng.normal(size=T4); p4 = np.cumsum(r4)
+grid = [(f, s) for f in range(2, 60, 3) for s in range(10, 250, 10) if s &gt; f]      # 均线交叉的参数网格
+def ma(x, w):
+    c = np.r_[0, np.cumsum(x)]; out = np.full(len(x), np.nan); out[w - 1:] = (c[w:] - c[:-w]) / w; return out
+R = np.array([np.r_[0, np.sign(ma(p4, f) - ma(p4, s))[:-1]] * r4 for f, s in grid]).T   # 每列一个策略的日收益（昨天的信号）
+R = np.nan_to_num(R)[250:]; isr, oos = R[: len(R) // 2], R[len(R) // 2:]
+sr_is, sr_oos = np.array([sharpe(c) for c in isr.T]), np.array([sharpe(c) for c in oos.T]); best = sr_is.argmax()
+print(f"[4] {len(grid)} 个均线交叉策略（纯噪声价格）：样本内最佳夏普 {sr_is[best]:.2f}（参数 {grid[best]}），它的样本外夏普 {sr_oos[best]:.2f}；"
+      f"样本内与样本外夏普的相关系数 {ic(sr_is, sr_oos):.2f}")
+def pbo(M, S=12):
+    """组合对称交叉验证（CSCV；Bailey et al. 2017）：把时间分成 S 段，每次取一半作样本内、另一半作样本外，
+    看样本内最佳的策略在样本外排名是否低于中位数"""
+    blocks = np.array_split(np.arange(len(M)), S); lam = []
+    for J in combinations(range(S), S // 2):
+        ins = np.concatenate([blocks[j] for j in J]); out = np.concatenate([blocks[j] for j in range(S) if j not in J])
+        b = np.argmax(M[ins].mean(0) / M[ins].std(0)); so = M[out].mean(0) / M[out].std(0)
+        w = (stats.rankdata(so)[b]) / (M.shape[1] + 1); lam.append(np.log(w / (1 - w)))
+    return np.mean(np.array(lam) &lt;= 0)
+print(f"    CSCV 回测过拟合概率 PBO（S = 12，924 种划分）：纯噪声策略 {pbo(R):.2f}", end="")
+r_sig = r4 + 0.0004 * np.r_[0, np.nan_to_num(np.sign(ma(p4, 20) - ma(p4, 100)))[:-1]]  # 均线开头的空值按 0（空仓）处理；给 (20, 100) 这一个策略加入真实的 alpha
+p_sig = np.cumsum(r_sig)
+R2 = np.nan_to_num(np.array([np.r_[0, np.sign(ma(p_sig, f) - ma(p_sig, s))[:-1]] * r_sig for f, s in grid]).T)[250:]
+print(f"；其中一个参数有真实 alpha 时 {pbo(R2):.2f}")
+def dsr(ret_best, srs, Tn):
+    """Deflated Sharpe Ratio（Bailey &amp; López de Prado 2014）：以 N 次试验中最大夏普的期望为基准，并修正偏度与峰度"""
+    sr = ret_best.mean() / ret_best.std(); g3 = stats.skew(ret_best); g4 = stats.kurtosis(ret_best, fisher=False)
+    N = len(srs); v = np.var(srs / np.sqrt(252)); em = 0.5772156649
+    sr0 = np.sqrt(v) * ((1 - em) * stats.norm.ppf(1 - 1 / N) + em * stats.norm.ppf(1 - 1 / (N * np.e)))
+    return stats.norm.cdf((sr - sr0) * np.sqrt(Tn - 1) / np.sqrt(1 - g3 * sr + (g4 - 1) / 4 * sr**2)), sr0 * np.sqrt(252)
+d, sr0 = dsr(isr[:, best], sr_is, len(isr))
+print(f"    样本内最佳策略：未折减时 t 检验 p 值 {2 * stats.norm.sf(sr_is[best] * np.sqrt(len(isr) / 252)):.3f}；"
+      f"{len(grid)} 次试验下期望的最大夏普 {sr0:.2f}，Deflated Sharpe Ratio = {d:.2f}（&lt; 0.95：不显著）")</code></pre>
+<div class="code-out" id="out-b18">[1] 纯噪声收益、标签为未来 20 日收益（真实 IC = 0）。随机森林的交叉验证 IC：
+    随机打乱 5 折 0.483；按时间分块 5 折（不清洗）0.020；清洗 + 禁区 5 折 0.007；前推验证（扩展窗口，去掉最后 h 个训练样本）-0.103
+    6 条独立的噪声路径上，随机打乱 5 折的 IC：0.46 0.47 0.51 0.39 0.37 0.47（均值 0.45）
+[2] 回测泄漏（所有数据都是纯噪声，真实夏普 = 0）：
+    (a) 前视一天：泄漏 20.6，正确滞后 0.50
+    (b) 特征筛选：用全样本筛选、前半段拟合、后半段回测 0.65；只用前半段筛选与拟合 -0.32
+    (c) 均值回归信号：全样本均值标准化 0.48，只用过去数据（扩展窗口）标准化 -0.18
+    (d) 162 / 500 只股票退市；只用幸存者的等权组合年化收益 0.049，全体（含退市前）0.004（幸存者的夏普 2.85）
+[3] 信号在第 1 500 天反转：测试期（1 000–3 000）后半段的 IC：只训练一次 -0.166，滚动 250 天重训 0.142，扩展窗口 -0.123
+    对抗验证 AUC：同一时期内随机分两半 0.505；前后两个时期 0.727（0.5 = 分不开 = 分布相同）
+[4] 428 个均线交叉策略（纯噪声价格）：样本内最佳夏普 0.83（参数 (5, 130)），它的样本外夏普 0.59；样本内与样本外夏普的相关系数 0.35
+    CSCV 回测过拟合概率 PBO（S = 12，924 种划分）：纯噪声策略 0.51；其中一个参数有真实 alpha 时 0.24
+    样本内最佳策略：未折减时 t 检验 p 值 0.079；428 次试验下期望的最大夏普 0.76，Deflated Sharpe Ratio = 0.56（&lt; 0.95：不显著）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 随机打乱的 K 折，在纯噪声上给出约 0.45 的 IC。按时间划分的三种方案都接近 0。前推验证的 −0.103 看着不小，其实在正常范围内：$T/h=100$ 个有效样本，IC 的标准误约 0.1。</li>
+  <li>[2] 四种泄漏都在纯噪声上制造了正收益，修正后夏普回到 0 附近。10 年日数据算出的夏普，标准误约 0.32，单条路径上晃到 ±0.5 是正常的。(b) 只用后 5 年回测，标准误更大，约 0.45。所以只看一条路径，(b) 泄漏后的 0.65 和 (c) 泄漏后的 0.48 都说明不了什么；要像图 3 那样换很多条路径，才看得出它们整体偏高。(d) 里幸存者的夏普高达 2.85，是因为几百只股票取平均后波动很小，每年多出的 5% 就显得又稳又多。</li>
+  <li>[3] 信号反转后，只有滚动窗口的 IC 恢复为正。另外两种仍为负，因为它们的系数还停在旧的方向上。对抗验证用的是另一份数据：两个时期之间的 AUC 是 0.73，同一时期内约 0.5。它查出的是波动率变了，不是信号反转。</li>
+  <li>[4] 样本内最佳的均线策略并不显著，DSR 只有 0.56。它的样本外夏普 0.59 看起来不错，但样本外也只有约 4.5 年，标准误约 0.47，离 0 不远。PBO 在纯噪声时约为 0.5。输出里最后还做了一个对照：按 (20, 100) 这组均线的信号改动价格，信号做多的日子每天多涨 0.04%，做空的日子多跌 0.04%，让这个策略真的能赚钱，PBO 就降到 0.24。参数和它相近的策略，信号也相近，会一起变好，所以选出来的冠军更有可能真的有用。但 0.24 不是 0：仍有约四分之一的划分，冠军到样本外排不进上半区。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用 <code>train_test_split(shuffle=True)</code> 划分时间序列。</strong>打乱之后，考题的前一天和后一天都可能在训练集里，标签重叠时等于把答案给了模型。这是最常见、后果最严重的错误。应该按时间切，并做清洗。</li>
+  <li><strong>只清洗、不设禁区，或者反过来。</strong>两者堵的是不同的漏洞。清洗处理标签重叠；禁区处理特征的序列相关，也就是测试段之后的特征回头看到了测试段。两样都要做。</li>
+  <li><strong>在前推循环外选超参数。</strong>先在全样本上网格搜索出最优参数，再做前推回测，看起来每一步都只用了过去。其实参数是看过全部历史才选出来的，等于把选择偏差带进了每一个窗口。应该在每个窗口内，只用当时的训练数据重新选。</li>
+  <li><strong>忽略交易成本、滑点与容量。</strong>每天换手的策略，每笔只赚一点点，扣掉成本后常常从盈利变为亏损。小市值、低流动性的资产，回测里能按收盘价买到，实际下单会把价格推走，资金稍大就做不进去。回测要扣成本，并估计能容纳多少资金。</li>
+  <li><strong>只报告最终的策略。</strong>不报告试验次数的夏普比率无法解读：1.2 是试 1 次得到的，还是试 1000 次得到的，含义完全不同。保留研究日志，记录每一个尝试过的版本。</li>
+  <li><strong>反复使用「留出期」。</strong>每看一次留出期的结果再回去修改，就是在用它挑模型，留出期就变成了验证集，不再是样本外。留出期只在最后用一次。</li>
+  <li><strong>以为准确率高就能赚钱。</strong>涨跌方向猜对 55%，不等于盈利。如果猜对时平均赚 1%，猜错时平均亏 1.3%，每次平均是 $0.55\times1\%-0.45\times1.3\%=-0.035\%$，还没算成本就已经在亏。评估应基于扣除成本后的策略收益，而不仅是分类指标。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 1</div>
+  <p>日收益 $r_t\iid(0,\sigma^2)$，也就是各天互相独立、均值 0、方差 $\sigma^2$。标签是未来 $h$ 天的总收益，$y_t=\sum_{s=1}^hr_{t+s}$。证明 $\Corr(y_t,y_{t+k})=(1-|k|/h)^+$，其中 $(\cdot)^+$ 表示负数当作 0。再求 $T$ 个重叠样本的样本均值 $\bar y$ 的方差（$T\gg h$）。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先把两个标签的协方差拆成一对一对的日收益，数有几对是同一天；再把所有标签两两之间的协方差加起来，得到均值的方差。</p>
+    $$
+    \begin{aligned}
+    \Cov(y_t,y_{t+k}) &= \textstyle\sum_{s=1}^h\sum_{u=1}^h\Cov(r_{t+s},r_{t+k+u})=\sigma^2\cdot\#\{(s,u):s=k+u\}=\sigma^2(h-|k|)^+ && \text{只有相同日期的收益相关} \\
+    \Corr &= (h-|k|)^+/h && \Var(y_t)=h\sigma^2 \\
+    \Var(\bar y) &= \frac1{T^2}\sum_{t,t'}\Cov(y_t,y_{t'})\approx\frac{h\sigma^2}{T}\sum_{k=-(h-1)}^{h-1}\Big(1-\frac{|k|}h\Big)=\frac{h\sigma^2}{T}\cdot h && \text{三角形之和为 }h
+    \end{aligned}
+    $$
+    <p>第一行里 $\#\{\cdot\}$ 表示个数。$y_t$ 覆盖第 $t+1$ 到 $t+h$ 天，$y_{t+k}$ 晚 $k$ 天开始，两者共用 $h-|k|$ 天；$|k|\ge h$ 时一天也不共用。</p>
+    <p>第三行的约等号是这样来的：固定一个 $t$，它和前后各 $h-1$ 个标签相关，这一圈协方差的和是 $h\sigma^2\sum_k(1-|k|/h)$。一共有 $T$ 个 $t$，乘以 $T$ 再除以 $T^2$，剩下 $1/T$。最开头和最末尾的几个样本邻居不全，$T\gg h$ 时可以忽略。最后的和可以拿 $h=3$ 验证：$\frac13+\frac23+1+\frac23+\frac13=3$。</p>
+    <p>所以 $\Var(\bar y)=h^2\sigma^2/T=\Var(y_t)\cdot h/T$。如果样本互相独立，均值的方差应该是 $\Var(y_t)$ 除以样本数。两相对照，$T$ 个重叠样本相当于只有 $T/h$ 个独立样本。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>日收益 $r_t\iid\N(0,\sigma^2)$。策略在第 $t$ 天持仓 $\operatorname{sign}(r_t)$，也就是偷看了当天的涨跌（前视一天）。求策略日收益 $|r_t|$ 的均值与标准差，以及年化夏普（252 天）。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先求均值，再用「方差 = 平方的均值 − 均值的平方」求标准差，相除后乘 $\sqrt{252}$。</p>
+    <p>均值：标准正态的绝对值平均是 $2\int_0^\infty z\varphi(z)\,\d z=2\varphi(0)=\sqrt{2/\pi}$，$\varphi$ 是标准正态的密度。所以 $\E|r|=\sigma\sqrt{2/\pi}=0.798\sigma$。</p>
+    <p>标准差：$|r|^2=r^2$，而 $\E r^2=\sigma^2$，所以方差是 $\sigma^2-\frac2\pi\sigma^2$，$\operatorname{sd}|r|=\sigma\sqrt{1-2/\pi}=0.603\sigma$。</p>
+    <p>日夏普是 $0.798/0.603=1.32$，$\sigma$ 约掉了，和波动率大小无关。年化 $1.32\sqrt{252}=21.0$，与 Python [2] 的 20.6 一致。真实的策略很少有年化夏普到 5 的，看到两位数，先怀疑时间没有对齐。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>你测试了 $N=50$ 个互相独立、真实夏普为 0 的策略，每个有 $Y=4$ 年的日数据。用 3.4 节的公式 $\E[\max]\approx\frac{1}{\sqrt Y}\big[(1-\gamma)\Phi^{-1}(1-\frac1N)+\gamma\,\Phi^{-1}(1-\frac1{Ne})\big]$，$\gamma\approx0.5772$，估计样本内最佳年化夏普的期望。若某策略的回测夏普为 1.2，你会怎么看？</p>
+  <details><summary>查看答案</summary>
+    <p>先查两个分位数：$\Phi^{-1}(1-1/50)=2.054$，$\Phi^{-1}(1-1/(50e))=\Phi^{-1}(0.99264)=2.439$。再代入：</p>
+    $$\E[\max]\approx\frac1{\sqrt4}[(1-0.5772)\times2.054+0.5772\times2.439]=\frac12(0.868+1.408)=1.14$$
+    <p>1.2 只略高于纯噪声下的期望最大值。换一种算法：单个没用的策略回测超过 1.2 的概率约 0.8%，但 50 个里至少有一个超过 1.2 的概率约 34%。所以它几乎没有提供证据，说明这个策略有真实的 alpha。要判断真假，需要更长的样本，或者独立的样本外检验。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>1 000 个日样本，编号 0–999。标签为未来 10 日收益，分成 5 个连续的折（每折 200 个），禁区 5 天。测试第 3 折（样本 400–599）时，训练集包含哪些样本？共多少个？</p>
+  <details><summary>查看答案</summary>
+    <p>思路和 3.1 节的 12 天算例一样，测试段之前和之后分开看。训练样本 $i$ 须满足 $i+h\lt a$ 或 $i\gt b+h+\text{禁区}$，其中 $a=400,b=599,h=10$，禁区 5 天。</p>
+    <p>测试段之前：$i+10\lt400$，也就是 $i\le389$，共 390 个。390–399 的答案区间碰到了测试段，被清洗。</p>
+    <p>测试段之后：$i\gt599+10+5=614$，也就是 $615$–$999$，共 385 个。600–609 开始时，测试段的答案还没全部揭晓，它们落在测试段的标签区间 $[400,609]$ 内，被清洗；610–614 为禁区。</p>
+    <p>训练集共 $390+385=775$ 个，比不清洗时的 800 个少 25 个。只损失约 3% 的数据，就堵住了两种泄漏。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 5</div>
+  <p>同事的选股模型在 2010–2023 年的前推回测中年化夏普为 2.5。列出你会逐项检查的泄漏与过拟合来源（至少六项）。</p>
+  <details><summary>查看答案</summary>
+    <p>可以按「数据 → 流程 → 成交 → 挑选」的顺序查。</p>
+    <p><strong>数据</strong>：(1) 股票池是否时间点一致，也就是包含已退市的股票，指数成分用当时的名单。(2) 财务数据是否按发布日而非报告期对齐，用的是不是修订后的数据。</p>
+    <p><strong>流程</strong>：(3) 标准化、去极值、行业中性化（减去同行业的平均）、缺失值填补，是否只用了当时的横截面或过去的数据。(4) 特征与超参数是否在前推循环内选择。(5) 标签重叠时是否清洗。</p>
+    <p><strong>成交</strong>：(6) 信号计算与成交价格的时间关系，用收盘价算出的信号能不能在收盘价成交。(7) 交易成本、滑点、做空限制与容量。</p>
+    <p><strong>挑选</strong>：(8) 尝试过多少版本，DSR 和 PBO 如何。(9) 夏普是否集中在少数时期或少数股票上，换一段子样本还稳不稳。(10) 与已知因子的相关性，是否只是在重复动量、价值等已知的收益来源。</p>
+    <p>夏普 2.5 是在 14 年里做到的，标准误只有约 0.27，单用运气解释不了。所以要先从泄漏查起。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>对抗验证用一个分类器区分训练期和测试期的样本，结果 AUC = 0.85，分类器最重要的特征是「过去 20 日波动率」。这说明什么？你会如何调整模型？</p>
+  <details><summary>查看答案</summary>
+    <p>AUC 0.85 远高于 0.5，说明两个时期很容易分清，而且主要靠波动率来分。也就是两段时间的波动率水平明显不同，例如测试期处于高波动体制。模型在训练期很少见过，甚至从未见过这样的波动率，预测可能失真。</p>
+    <p>可以这样调整：</p>
+    <ul>
+      <li>用波动率标准化的特征，也就是收益除以滚动波动率，代替原始水平。</li>
+      <li>训练数据里包含多种波动率体制。</li>
+      <li>按体制分开建模，或者把体制作为一个变量放进模型。</li>
+      <li>缩短滚动窗口，或加大近期样本的权重。</li>
+      <li>评估时按体制分别报告表现，看模型是不是只在某一种行情里有效。</li>
+    </ul>
+    <p>改完后再做一次对抗验证，看 AUC 是否下降。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>一只股票的对数价格从 0 出发，是没有漂移的随机游走，累计跌幅达到 $c$，也就是跌破 $\log(1-c)$，即退市。说明为什么「只看幸存者」时样本平均收益为正，并用反射原理估计：日波动 $\sigma$，$T$ 天后，一只股票在期间内曾触及 $-a$（$a\gt0$）的概率。</p>
+  <details><summary>查看答案</summary>
+    <p>先说为什么为正。全体股票的平均收益是 0。以「从未触及下边界」为条件，等于删去了所有向下走得深的路径。被删的路径在触及边界之后平均停在边界附近，是负的；从平均为 0 的一群里拿走一批平均为负的，剩下的平均就为正。</p>
+    <p>再算概率。把随机游走近似成布朗运动 $W$，到 $T$ 时的方差是 $\sigma^2T$。反射原理的想法是：路径碰到 $-a$ 之后，接着往上走和往下走的机会相等。所以「碰到过」的路径，恰好有一半最后停在 $-a$ 下方；而最后停在 $-a$ 下方的，途中一定碰到过。于是「碰到过」的概率是「终点在下方」的两倍（D03 有完整推导）：</p>
+    $$\Pr(\min_{t\le T}W_t\le-a)=2\Pr(W_T\le-a)=2\Phi\big(-a/(\sigma\sqrt T)\big)$$
+    <p>代入数字：$\sigma=2\%$，$T=1260$（5 年），跌幅 60% 对应 $a=-\log0.4=0.916$。$\sigma\sqrt T=0.71$，概率是 $2\Phi(-1.29)=0.197$，约五分之一的股票会退市，和图 4 的默认设置对得上。</p>
+    <p>Python [2] 用的是 10 年数据，公式给出 $2\Phi(-0.916/(0.02\sqrt{2520}))=2\Phi(-0.912)=0.36$，实际退市 162/500 = 0.32，与它相近。真实的随机游走本来就略低于公式，因为一天只看一次价格，两天之间碰到又弹回去的不算；剩下的差距是 500 只股票的抽样误差。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§5.1 交叉验证、§6.5.1（实验部分提醒：挑选变量也只能用训练数据）、§10.5.2 时间序列预测中按时间划分训练与测试。</li>
+  <li><strong>ESL</strong>（2nd ed.）§7.10.2「交叉验证的错误与正确做法」（预筛选特征造成的泄漏，含数值例子）、§7.10–7.11 交叉验证与 Bootstrap 的偏差。</li>
+  <li><strong>Murphy PML</strong>（2022）§4.5.5 与 §5.4.3 交叉验证与模型选择。第 2 卷（<em>Advanced Topics</em>, 2023）§19.2 分布漂移（协变量漂移、标签漂移、概念漂移）、§19.3–19.5 怎样检测和应对漂移；第 29 章时间序列。</li>
+  <li>补充：López de Prado (2018) <em>Advances in Financial Machine Learning</em>（第 3–4 章标签与样本权重，第 7 章清洗 K 折，第 11–14 章回测、CPCV、回测统计量）；Bailey &amp; López de Prado (2014) The Deflated Sharpe Ratio；Bailey, Borwein, López de Prado &amp; Zhu (2017) The Probability of Backtest Overfitting；Harvey, Liu &amp; Zhu (2016) …and the Cross-Section of Expected Returns；White (2000) A Reality Check for Data Snooping；Hansen (2005) SPA 检验；Gu, Kelly &amp; Xiu (2020) Empirical Asset Pricing via Machine Learning；Arnott, Harvey &amp; Markowitz (2019) A Backtesting Protocol in the Era of Machine Learning。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sharpe = r => (Math.sqrt(252) * M.mean(r)) / M.sd(r);
+  const corr = (a, b) => { const ma = M.mean(a), mb = M.mean(b); let s = 0, sa = 0, sb = 0; a.forEach((v, i) => { s += (v - ma) * (b[i] - mb); sa += (v - ma) ** 2; sb += (b[i] - mb) ** 2; }); return s / Math.sqrt(sa * sb); };
+  const cum = r => { const o = []; let c = 0; r.forEach(v => o.push((c += v))); return o; };
+  const sign = v => (v > 0 ? 1 : v < 0 ? -1 : 0);
+  const shuffle = (R, a) => { const b = a.slice(); for (let i = b.length - 1; i > 0; i--) { const k = Math.floor(R.random() * (i + 1)); [b[i], b[k]] = [b[k], b[i]]; } return b; };
+  const ninv = p => { /* 标准正态分位数（Acklam 近似） */ const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239], b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572], c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783], d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416], pl = 0.02425; let q, r; if (p < pl) { q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); } if (p > 1 - pl) return -ninv(1 - p); q = p - 0.5; r = q * q; return ((((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q) / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1); };
+  const EG = 0.5772156649, emax = N => (N <= 1 ? 0 : (1 - EG) * ninv(1 - 1 / N) + EG * ninv(1 - 1 / (N * Math.E)));
+
+  /* ====================== 图 1：前推验证示意 ====================== */
+  (function () {
+    const T = 1000, s = { scheme: 'purged', k: 5, h: 20, emb: 10 };
+    const ro = SC.readout('ro-wf');
+    let px, perm;
+    SC.segmented('ctl-wf', { label: '方案', options: [{ value: 'expand', label: '扩展窗口' }, { value: 'roll', label: '滚动窗口' }, { value: 'purged', label: '清洗 K 折' }, { value: 'random', label: '随机 K 折' }], value: s.scheme, onChange: v => { s.scheme = v; ch.update(); } });
+    SC.slider('ctl-wf', { label: '折数', min: 3, max: 8, step: 1, value: s.k, onInput: v => { s.k = v; ch.update(); } });
+    SC.slider('ctl-wf', { label: '标签长度 $h$（天）', min: 0, max: 60, step: 1, value: s.h, onInput: v => { s.h = v; ch.update(); } });
+    SC.slider('ctl-wf', { label: '禁区（天）', min: 0, max: 60, step: 1, value: s.emb, onInput: v => { s.emb = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-wf', { seed: 181, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    function gen(R) { let p = 0; px = M.range(0, T).map(() => (p += 0.02 * R.normal())); perm = shuffle(R, M.range(0, T)); }
+    gen(seeder.rng());
+    function folds() { const k = s.k, out = [];
+      if (s.scheme === 'expand' || s.scheme === 'roll') { const seg = Math.floor(T / (k + 1)); for (let f = 1; f <= k; f++) { const a = f * seg, b = Math.min(T - 1, (f + 1) * seg - 1), lab = new Array(T).fill(0); for (let i = 0; i < a; i++) if (s.scheme === 'expand' || i >= a - seg) lab[i] = i + s.h >= a ? 2 : 1; for (let i = a; i <= b; i++) lab[i] = 3; out.push(lab); } }
+      else if (s.scheme === 'purged') { const sz = Math.ceil(T / k); for (let f = 0; f < k; f++) { const a = f * sz, b = Math.min(T, (f + 1) * sz) - 1, lab = new Array(T).fill(1); for (let i = 0; i < T; i++) { if (i >= a && i <= b) lab[i] = 3; else if (i < a && i + s.h >= a) lab[i] = 2; else if (i > b && i <= b + s.h) lab[i] = 2; else if (i > b + s.h && i <= b + s.h + s.emb) lab[i] = 4; } out.push(lab); } }
+      else { const sz = Math.ceil(T / k); for (let f = 0; f < k; f++) { const lab = new Array(T).fill(1); perm.slice(f * sz, (f + 1) * sz).forEach(i => (lab[i] = 3)); out.push(lab); } }
+      return out; }
+    const ch = SC.chart('ch-wf', P => { const fl = folds(), col = { 1: P.c[0], 2: P.ink2, 3: P.c[1], 4: P.c[2] }, shapes = [];
+      fl.forEach((lab, r) => { let i = 0; while (i < T) { let j = i; while (j + 1 < T && lab[j + 1] === lab[i]) j++; if (lab[i]) shapes.push({ type: 'rect', xref: 'x', yref: 'y', x0: i - 0.5, x1: j + 0.5, y0: r - 0.38, y1: r + 0.38, fillcolor: SC.alpha(col[lab[i]], lab[i] === 2 ? 0.45 : 0.85), line: { width: 0 } }); i = j + 1; } });
+      const ntr = fl.map(l => l.filter(v => v === 1).length), npg = fl.map(l => l.filter(v => v === 2 || v === 4).length), nte = fl.map(l => l.filter(v => v === 3).length);
+      let adj = 0; if (s.scheme === 'random') fl.forEach(l => { for (let i = 1; i < T - 1; i++) if (l[i] === 3 && (l[i - 1] === 1 || l[i + 1] === 1)) adj++; });
+      ro.set(`平均每折：训练 ${Math.round(M.mean(ntr))} 个、测试 ${Math.round(M.mean(nte))} 个${npg.some(v => v) ? `、被清洗或禁区去掉 ${Math.round(M.mean(npg))} 个（占非测试样本的 ${(100 * M.mean(npg) / (T - M.mean(nte))).toFixed(1)}%）` : ''}${s.scheme === 'random' ? ` &nbsp;·&nbsp; ${(100 * adj / fl.reduce((t, l) => t + l.filter(v => v === 3).length, 0)).toFixed(0)}% 的测试样本前后一天就是训练样本` : ''}`);
+      const legend = [['训练', 1], ['被清洗', 2], ['测试', 3], ['禁区', 4]].map(([n, c]) => ({ x: [null], y: [null], mode: 'markers', marker: { symbol: 'square', size: 12, color: col[c] }, name: n, yaxis: 'y', hoverinfo: 'skip' }));
+      return { data: [{ x: M.range(0, T), y: px, mode: 'lines', line: { color: P.ink2, width: 1.5 }, name: '价格（对数）', yaxis: 'y2', hovertemplate: '第 %{x} 天<extra></extra>' }, ...legend],
+        layout: { shapes, legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '交易日' }, range: [-5, T + 5] }, yaxis: { domain: [0, 0.66], title: { text: '划分' }, tickvals: fl.map((_, r) => r), ticktext: fl.map((_, r) => `第 ${r + 1} 次`), autorange: 'reversed', range: [fl.length - 0.5, -0.5], zeroline: false, showgrid: false }, yaxis2: { domain: [0.74, 1], title: { text: '价格' }, zeroline: false } } }; });
+  })();
+
+  /* ====================== 图 2：随机 K 折的泄漏 ====================== */
+  (function () {
+    const T = 800, K = 10, s = { h: 20 };
+    const ro = SC.readout('ro-cvleak');
+    let D, seed;
+    function build(R) { const r = M.range(0, T + 60 + 60).map(() => 0.01 * R.normal()); D = { r }; }
+    function compute() { const r = D.r, off = 60, c = [0]; r.forEach(v => c.push(c[c.length - 1] + v)); const h = s.h;
+      const X = M.range(0, T).map(t => [c[off + t + 1] - c[off + t + 1 - 60], c[off + t + 1] - c[off + t + 1 - 20]]), y = M.range(0, T).map(t => c[off + t + 1 + h] - c[off + t + 1]);
+      const mu = [0, 1].map(j => M.mean(X.map(x => x[j]))), sd = [0, 1].map(j => M.sd(X.map(x => x[j]))), Z = X.map(x => x.map((v, j) => (v - mu[j]) / sd[j]));
+      const knn = (tr, te) => { const out = {}; te.forEach(i => { const d = tr.map(j => [(Z[i][0] - Z[j][0]) ** 2 + (Z[i][1] - Z[j][1]) ** 2, j]).sort((a, b) => a[0] - b[0]).slice(0, K); out[i] = M.mean(d.map(q => y[q[1]])); }); return out; };
+      const run = splits => { const p = new Array(T).fill(NaN); splits.forEach(([tr, te]) => { const o = knn(tr, te); te.forEach(i => (p[i] = o[i])); }); const ok = M.range(0, T).filter(i => isFinite(p[i])); return { ic: corr(ok.map(i => p[i]), ok.map(i => y[i])), p }; };
+      const R = SC.rng(seed), perm = shuffle(R, M.range(0, T)), sz = T / 5, all = M.range(0, T);
+      const rnd = M.range(0, 5).map(f => { const te = perm.slice(f * sz, (f + 1) * sz), S = new Set(te); return [all.filter(i => !S.has(i)), te]; });
+      const blk = M.range(0, 5).map(f => [all.filter(i => i < f * sz || i >= (f + 1) * sz), M.range(f * sz, (f + 1) * sz)]);
+      const pur = M.range(0, 5).map(f => { const a = f * sz, b = (f + 1) * sz - 1; return [all.filter(i => i + h < a || i > b + h + 10), M.range(a, b + 1)]; });
+      const wf = M.range(1, 5).map(f => [M.range(0, Math.max(0, f * sz - h)), M.range(f * sz, (f + 1) * sz)]);
+      D.res = [run(rnd), run(blk), run(pur), run(wf)]; D.y = y; }
+    SC.slider('ctl-cvleak', { label: '标签长度 $h$（天）', min: 1, max: 40, step: 1, value: s.h, onInput: v => { s.h = v; compute(); up(); } });
+    const seeder = SC.seedControl('ctl-cvleak', { seed: 182, fixed: false, onResample: R => { build(R); seed = Math.floor(R.random() * 1e9); compute(); up(); } });
+    (R => { build(R); seed = Math.floor(R.random() * 1e9); })(seeder.rng()); compute();
+    function up() { chB.update(); chT.update(); }
+    const NM = ['随机 5 折', '分块 5 折', '清洗 + 禁区', '前推验证'];
+    const chB = SC.chart('ch-cl-b', P => { const v = D.res.map(r => r.ic);
+      ro.set(`$h=${s.h}$ &nbsp;·&nbsp; 估计的 IC：${NM.map((n, i) => `${n} $${F(v[i], 3)}$`).join('，')}（真实 IC = 0；$T/h\\approx${Math.round(T / s.h)}$ 个有效样本，标准误约 $${F(1 / Math.sqrt(T / s.h), 2)}$）`);
+      return { data: [{ type: 'bar', x: NM, y: v, marker: { color: [P.c[1], P.c[0], P.c[0], P.c[0]] }, hovertemplate: '%{x}: IC = %{y:.3f}<extra></extra>' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink } }], xaxis: { title: { text: '验证方案' } }, yaxis: { title: { text: '样本外 IC（预测与标签的相关）' }, range: [-0.3, 0.8] } } }; });
+    const chT = SC.chart('ch-cl-t', P => { const t0 = 250, ts = M.range(t0, t0 + 300), z = a => { const v = ts.map(i => a[i]).filter(isFinite), m = M.mean(v), sd = M.sd(v); return ts.map(i => (a[i] - m) / sd); };
+      return { data: [{ x: ts, y: z(D.y), mode: 'lines', line: { color: P.ink2, width: 2.5 }, name: '标签（未来 h 日收益）' }, { x: ts, y: z(D.res[0].p), mode: 'lines', line: { color: P.c[1], width: 1.8 }, name: '随机 5 折的预测' }, { x: ts, y: z(D.res[2].p), mode: 'lines', line: { color: P.c[0], width: 1.8, dash: 'dot' }, name: '清洗 5 折的预测' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '标准化后的数值' } } } }; });
+  })();
+
+  /* ====================== 图 3：泄漏前后的回测 ====================== */
+  (function () {
+    const T = 1512, NF = 100, s = { kind: 'select' };
+    const ro = SC.readout('ro-leak');
+    let seed;
+    function bt(R, kind) { const r = M.range(0, T).map(() => 0.01 * R.normal());
+      if (kind === 'look') { return { leak: r.map(v => sign(v) * v), ok: r.map((v, t) => (t ? sign(r[t - 1]) : 0) * v), start: 0 }; }
+      if (kind === 'select') { const Fm = M.range(0, T).map(() => M.range(0, NF).map(() => R.normal())), yn = r.slice(1).concat([0]), half = T / 2;
+        const pick = rows => { const cs = M.range(0, NF).map(j => Math.abs(corr(rows.map(t => Fm[t][j]), rows.map(t => yn[t])))); return M.range(0, NF).sort((a, b) => cs[b] - cs[a]).slice(0, 5); };
+        const fit = (cols, rows) => { const X = rows.map(t => [1, ...cols.map(j => Fm[t][j])]), p = cols.length + 1, A = M.range(0, p).map(a => M.range(0, p).map(b => X.reduce((s2, x) => s2 + x[a] * x[b], 0))), bb = M.range(0, p).map(a => X.reduce((s2, x, i) => s2 + x[a] * yn[rows[i]], 0)), Mx = A.map((row, i) => [...row, bb[i]]); for (let c = 0; c < p; c++) { let pv = c; for (let q = c + 1; q < p; q++) if (Math.abs(Mx[q][c]) > Math.abs(Mx[pv][c])) pv = q; [Mx[c], Mx[pv]] = [Mx[pv], Mx[c]]; for (let q = 0; q < p; q++) if (q !== c) { const f = Mx[q][c] / Mx[c][c]; for (let k = c; k <= p; k++) Mx[q][k] -= f * Mx[c][k]; } } return Mx.map((row, i) => row[p] / row[i]); };
+        const run = selRows => { const cols = pick(selRows), trn = M.range(0, half), w = fit(cols, trn); return M.range(half, T - 1).map(t => sign(w[0] + cols.reduce((s2, j, k) => s2 + w[k + 1] * Fm[t][j], 0)) * yn[t]); };
+        return { leak: run(M.range(0, T - 1)), ok: run(M.range(0, half)), start: half }; }
+      const lp = cum(r), mu = M.mean(lp), sd = M.sd(lp); let s1 = 0, s2 = 0; const okp = [], lk = [];
+      for (let t = 0; t < T - 1; t++) { s1 += lp[t]; s2 += lp[t] ** 2; const m = s1 / (t + 1), v = Math.sqrt(Math.max(s2 / (t + 1) - m * m, 1e-12)); lk.push(-sign((lp[t] - mu) / sd) * r[t + 1]); okp.push(t < 60 ? 0 : -sign((lp[t] - m) / v) * r[t + 1]); }
+      return { leak: lk.slice(60), ok: okp.slice(60), start: 61 }; }
+    SC.segmented('ctl-leak', { label: '泄漏类型', options: [{ value: 'look', label: '前视一天' }, { value: 'select', label: '全样本特征筛选' }, { value: 'norm', label: '全样本标准化' }], value: s.kind, onChange: v => { s.kind = v; compute(); up(); } });
+    const seeder = SC.seedControl('ctl-leak', { seed: 183, fixed: false, onResample: R => { seed = Math.floor(R.random() * 1e9); compute(); up(); } });
+    seed = Math.floor(seeder.rng().random() * 1e9);
+    let D;
+    function compute() { const one = bt(SC.rng(seed), s.kind), many = M.range(0, 20).map(k => bt(SC.rng(seed + 1 + k), s.kind)); D = { one, sl: many.map(b => sharpe(b.leak)), so: many.map(b => sharpe(b.ok)) }; }
+    compute();
+    function up() { chE.update(); chD.update(); }
+    const NM = { look: ['前视：用当天收益', '正确：用昨天收益'], select: ['用全样本筛选特征', '只用前半段筛选'], norm: ['全样本均值标准化', '只用过去数据标准化'] };
+    const chE = SC.chart('ch-lk-e', P => { const n = NM[s.kind], xs = M.range(0, D.one.leak.length).map(i => i + D.one.start);
+      ro.set(`这条路径：${n[0]} 夏普 $${F(sharpe(D.one.leak), 2)}$，${n[1]} 夏普 $${F(sharpe(D.one.ok), 2)}$ &nbsp;·&nbsp; 20 条路径的平均夏普：泄漏 $${F(M.mean(D.sl), 2)}$，正确 $${F(M.mean(D.so), 2)}$（标准误约 $${F(M.sd(D.so) / Math.sqrt(20), 2)}$）`);
+      return { data: [{ x: xs, y: cum(D.one.leak), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: n[0] }, { x: xs, y: cum(D.one.ok), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: n[1] }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '累计对数收益' } } } }; });
+    const chD = SC.chart('ch-lk-d', P => { const n = NM[s.kind]; return { data: [{ type: 'box', y: D.sl, name: '泄漏', marker: { color: P.c[1] }, boxpoints: 'all', jitter: 0.4, pointpos: 0, hovertemplate: '夏普 %{y:.2f}<extra></extra>' }, { type: 'box', y: D.so, name: '正确', marker: { color: P.c[0] }, boxpoints: 'all', jitter: 0.4, pointpos: 0, hovertemplate: '夏普 %{y:.2f}<extra></extra>' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink, dash: 'dot' } }], xaxis: { title: { text: `20 条噪声路径：${n[0]} vs ${n[1]}` } }, yaxis: { title: { text: '年化夏普比率' } } } }; });
+  })();
+
+  /* ====================== 图 4：幸存者偏差 ====================== */
+  (function () {
+    const N = 100, T = 1260, s = { c: 0.6 };
+    const ro = SC.readout('ro-surv');
+    let RET;
+    SC.slider('ctl-surv', { label: '退市阈值（累计跌幅）', min: 0.3, max: 0.9, step: 0.05, value: s.c, fmt: v => `−${Math.round(v * 100)}%`, onInput: v => { s.c = v; up(); } });
+    const seeder = SC.seedControl('ctl-surv', { seed: 184, fixed: false, onResample: R => { RET = M.range(0, N).map(() => M.range(0, T).map(() => 0.02 * R.normal())); up(); } });
+    RET = (R => M.range(0, N).map(() => M.range(0, T).map(() => 0.02 * R.normal())))(seeder.rng());
+    function up() { chP.update(); chI.update(); }
+    const paths = () => { const lim = Math.log(1 - s.c); return RET.map(r => { const p = []; let c = 0, d = -1; for (let t = 0; t < T; t++) { c += r[t]; p.push(c); if (c < lim) { d = t; break; } } return { p, dead: d >= 0 }; }); };
+    const chP = SC.chart('ch-sv-p', P => { const ps = paths();
+      return { data: [...ps.filter(q => q.dead).map((q, i) => ({ x: M.range(0, q.p.length), y: q.p, mode: 'lines', line: { color: SC.alpha(P.ink2, 0.3), width: 1 }, showlegend: i === 0, name: '退市', legendgroup: 'd', hoverinfo: 'skip' })), ...ps.filter(q => !q.dead).map((q, i) => ({ x: M.range(0, T), y: q.p, mode: 'lines', line: { color: SC.alpha(P.c[0], 0.45), width: 1 }, showlegend: i === 0, name: '幸存', legendgroup: 's', hoverinfo: 'skip' }))],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: Math.log(1 - s.c), y1: Math.log(1 - s.c), line: { color: P.c[1], dash: 'dash' } }], xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '对数价格' } } } }; });
+    const chI = SC.chart('ch-sv-i', P => { const ps = paths(), alive = ps.map(q => !q.dead), all = M.range(0, T).map(t => { const v = ps.filter(q => q.p.length > t).map((q, i) => q.p[t] - (t ? q.p[t - 1] : 0)); return v.length ? M.mean(v) : 0; }), surv = M.range(0, T).map(t => M.mean(RET.filter((_, i) => alive[i]).map(r => r[t])));
+      const nd = alive.filter(a => !a).length;
+      ro.set(`${nd} / ${N} 只退市 &nbsp;·&nbsp; 年化收益：只用幸存者 $${F(252 * M.mean(surv), 3)}$，全体（退市前都持有）$${F(252 * M.mean(all), 3)}$ &nbsp;·&nbsp; 幸存者组合的夏普 $${F(sharpe(surv), 2)}$（真实为 0）`);
+      return { data: [{ x: M.range(0, T), y: cum(surv), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '只用幸存者' }, { x: M.range(0, T), y: cum(all), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '全体（含退市股）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '等权组合累计对数收益' } } } }; });
+  })();
+
+  /* ====================== 图 5：体制变化 ====================== */
+  (function () {
+    const T = 3000, s = { W: 250, flip: true };
+    const ro = SC.readout('ro-drift');
+    let X, E;
+    SC.checkbox('ctl-drift', { label: '信号反转（第 1 500 天起）', value: s.flip, onChange: v => { s.flip = v; up(); } });
+    SC.slider('ctl-drift', { label: '滚动窗口 $W$（天）', min: 50, max: 1000, step: 25, value: s.W, onInput: v => { s.W = v; up(); } });
+    const seeder = SC.seedControl('ctl-drift', { seed: 185, fixed: false, onResample: R => { X = M.range(0, T).map(() => R.normal()); E = M.range(0, T).map(() => R.normal()); up(); } });
+    (R => { X = M.range(0, T).map(() => R.normal()); E = M.range(0, T).map(() => R.normal()); })(seeder.rng());
+    function up() { chB.update(); chP.update(); }
+    let C;
+    const compute = () => { const beta = M.range(0, T).map(t => (s.flip && t >= 1500 ? -0.15 : 0.15)), y = X.map((x, t) => beta[t] * x + E[t]), cxy = [0], cxx = [0]; for (let t = 0; t < T; t++) { cxy.push(cxy[t] + X[t] * y[t]); cxx.push(cxx[t] + X[t] * X[t]); }
+      const b0 = cxy[500] / cxx[500], ts = M.range(500, T), roll = ts.map(t => { const a = Math.max(0, t - s.W); return (cxy[t] - cxy[a]) / (cxx[t] - cxx[a]); }), exp = ts.map(t => cxy[t] / cxx[t]);
+      const pnl = b => ts.map((t, i) => (Array.isArray(b) ? b[i] : b) * X[t] * y[t]); C = { beta, ts, b0, roll, exp, p: [pnl(b0), pnl(roll), pnl(exp)], y }; };
+    const NM = ['只训练一次（前 500 天）', '滚动窗口', '扩展窗口'];
+    const chB = SC.chart('ch-dr-b', P => { compute(); const last = C.ts.map((t, i) => i).filter(i => C.ts[i] >= 1500), sr = C.p.map(p => sharpe(last.map(i => p[i])));
+      ro.set(`后半段（第 1 500 天起）的夏普：${NM.map((n, i) => `${n} $${F(sr[i], 2)}$`).join('，')} &nbsp;·&nbsp; 滚动估计在后半段的标准差 $${F(M.sd(last.map(i => C.roll[i])), 3)}$`);
+      return { data: [{ x: M.range(0, T), y: C.beta, mode: 'lines', line: { color: P.ink, width: 2, dash: 'dot' }, name: '真实 β' }, { x: C.ts, y: C.ts.map(() => C.b0), mode: 'lines', line: { color: P.c[3], width: 2 }, name: NM[0] }, { x: C.ts, y: C.roll, mode: 'lines', line: { color: P.c[0], width: 2 }, name: `滚动 ${s.W} 天` }, { x: C.ts, y: C.exp, mode: 'lines', line: { color: P.c[1], width: 2 }, name: NM[2] }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '系数估计 β̂' }, range: [-0.5, 0.5] } } }; });
+    const chP = SC.chart('ch-dr-p', P => ({ data: C.p.map((p, k) => ({ x: C.ts, y: cum(p), mode: 'lines', line: { color: [P.c[3], P.c[0], P.c[1]][k], width: 2 }, name: NM[k] })),
+      layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: 1500, x1: 1500, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '交易日' } }, yaxis: { title: { text: '累计收益（仓位 β̂·x）' } } } }));
+  })();
+
+  /* ====================== 图 6：回测过拟合 ====================== */
+  (function () {
+    const s = { lN: 2, Y: 3, real: false }, S = 8;
+    const ro = SC.readout('ro-overfit');
+    let seed, D;
+    function compute() { const R = SC.rng(seed), N = Math.round(10 ** s.lN), T = 252 * s.Y, mu = 1 / Math.sqrt(252) * 0.01, sig = 0.01;
+      const blocks = M.range(0, S).map(() => ({ s: new Float64Array(N), q: new Float64Array(N) })), oos = { s: new Float64Array(N), q: new Float64Array(N) };
+      for (let n = 0; n < N; n++) { const m = s.real && n === 0 ? mu : 0; for (let t = 0; t < T; t++) { const v = m + sig * R.normal(), b = blocks[Math.floor((t * S) / T)]; b.s[n] += v; b.q[n] += v * v; } for (let t = 0; t < T; t++) { const v = m + sig * R.normal(); oos.s[n] += v; oos.q[n] += v * v; } }
+      const sr = (sum, sq, n) => { const m = sum / n, v = sq / n - m * m; return (Math.sqrt(252) * m) / Math.sqrt(v); };
+      const tb = T / S, isr = M.range(0, N).map(n => sr(blocks.reduce((t, b) => t + b.s[n], 0), blocks.reduce((t, b) => t + b.q[n], 0), T)), osr = M.range(0, N).map(n => sr(oos.s[n], oos.q[n], T));
+      const lam = []; const combos = []; (function rec(st, cur) { if (cur.length === S / 2) { combos.push(cur.slice()); return; } for (let j = st; j < S; j++) { cur.push(j); rec(j + 1, cur); cur.pop(); } })(0, []);
+      if (N > 1) combos.forEach(J => { const inS = new Set(J); let best = 0, bv = -Infinity; const so = []; for (let n = 0; n < N; n++) { let a = 0, aq = 0, b = 0, bq = 0; for (let j = 0; j < S; j++) { if (inS.has(j)) { a += blocks[j].s[n]; aq += blocks[j].q[n]; } else { b += blocks[j].s[n]; bq += blocks[j].q[n]; } } const v = sr(a, aq, tb * S / 2); if (v > bv) { bv = v; best = n; } so.push(sr(b, bq, tb * S / 2)); } const rank = so.filter(v => v < so[best]).length + 1, w = rank / (N + 1); lam.push(Math.log(w / (1 - w))); });
+      const best = isr.indexOf(Math.max(...isr)); D = { N, isr, osr, best, lam, pbo: lam.length ? lam.filter(l => l <= 0).length / lam.length : NaN }; }
+    SC.slider('ctl-overfit', { label: '策略数 $N$', min: 0, max: 3, step: 0.1, value: s.lN, fmt: v => String(Math.round(10 ** v)), onInput: v => { s.lN = v; compute(); up(); } });
+    SC.slider('ctl-overfit', { label: '样本长度 $Y$（年）', min: 1, max: 10, step: 1, value: s.Y, onInput: v => { s.Y = v; compute(); up(); } });
+    SC.checkbox('ctl-overfit', { label: '加入一个真实策略（夏普 1）', value: s.real, onChange: v => { s.real = v; compute(); up(); } });
+    const seeder = SC.seedControl('ctl-overfit', { seed: 186, fixed: false, onResample: R => { seed = Math.floor(R.random() * 1e9); compute(); up(); } });
+    seed = Math.floor(seeder.rng().random() * 1e9); compute();
+    function up() { chS.update(); chH.update(); }
+    const chS = SC.chart('ch-of-s', P => { const b = D.best, em = emax(D.N) / Math.sqrt(s.Y);
+      ro.set(`$N=${D.N}$，$Y=${s.Y}$ 年 &nbsp;·&nbsp; 样本内最佳夏普 $${F(D.isr[b], 2)}$（公式 $\\E[\\max]\\approx${F(em, 2)}$），它的样本外夏普 $${F(D.osr[b], 2)}$${s.real ? `；真实策略的样本内排名 ${D.isr.filter(v => v > D.isr[0]).length + 1} / ${D.N}` : ''} &nbsp;·&nbsp; PBO $=${isFinite(D.pbo) ? F(D.pbo, 2) : '—'}$`);
+      return { data: [{ x: D.isr, y: D.osr, mode: 'markers', marker: { size: 6, color: SC.alpha(P.c[0], 0.55) }, name: '噪声策略', hovertemplate: '样本内 %{x:.2f}<br>样本外 %{y:.2f}<extra></extra>' }, ...(s.real ? [{ x: [D.isr[0]], y: [D.osr[0]], mode: 'markers', marker: { size: 14, symbol: 'star', color: P.c[2], line: { color: P.ink, width: 1 } }, name: '真实策略', hovertemplate: '真实策略<br>样本内 %{x:.2f}<br>样本外 %{y:.2f}<extra></extra>' }] : []), { x: [D.isr[b]], y: [D.osr[b]], mode: 'markers', marker: { size: 14, symbol: 'diamond-open', color: P.c[1], line: { width: 3 } }, name: '样本内最佳', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: em, x1: em, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dot' } }], xaxis: { title: { text: '样本内夏普' }, zeroline: true }, yaxis: { title: { text: '样本外夏普' }, zeroline: true } } }; });
+    const chH = SC.chart('ch-of-h', P => ({ data: D.lam.length ? [{ type: 'histogram', x: D.lam, xbins: { start: -5, end: 5, size: 0.4 }, marker: { color: SC.alpha(P.c[0], 0.75) }, hovertemplate: 'λ≈%{x:.1f}: %{y}<extra></extra>' }] : [],
+      layout: { showlegend: false, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dash' } }], xaxis: { title: { text: 'λ = logit(样本内最佳的样本外相对排名)' }, range: [-5, 5] }, yaxis: { title: { text: '划分数（共 70）' } } } }));
+  })();
+
+  /* ====================== 图 7：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b02', label: 'B02 模型评估', x: 9, y: 15, chapter: 'B02', tip: '交叉验证、泄漏、Pipeline' },
+    { id: 'a09', label: 'A09 多重检验', x: 9, y: 50, chapter: 'A09', tip: '回测过拟合 = 多重检验；Deflated Sharpe' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 9, y: 85, chapter: 'A15', tip: '波动率聚集：用 GARCH 描述波动率怎样随时间变' },
+    { id: 'self', label: 'B18 金融中的 ML', x: 40, y: 50, self: true, tip: '时序 CV、泄漏、非平稳、回测过拟合' },
+    { id: 'b17', label: 'B17 可解释性', x: 72, y: 15, chapter: 'B17', tip: '异常重要的特征常常是泄漏' },
+    { id: 'b16', label: 'B16 生成模型', x: 72, y: 50, chapter: 'B16', tip: '对抗验证与 GAN 判别器同源；合成路径做压力测试' },
+    { id: 'z1', label: 'Z1 模型选择', x: 72, y: 85, chapter: 'Z1', tip: '按数据类型与验证需求选择模型' },
+  ], [
+    { from: 'b02', to: 'self' }, { from: 'a09', to: 'self' }, { from: 'a15', to: 'self' },
+    { from: 'self', to: 'b17' }, { from: 'self', to: 'b16' }, { from: 'self', to: 'z1' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b18', () => {
+    const rows = [], R = SC.rng(1801);
+    { const h = 10, T = 20000, r = M.range(0, T + h).map(() => R.normal()), c = [0]; r.forEach(v => c.push(c[c.length - 1] + v)); const y = M.range(0, T).map(t => c[t + 1 + h] - c[t + 1]); rows.push({ name: '习题 1：$h=10$ 时 $\\Corr(y_t,y_{t+3})=0.7$', analytic: 0.7, numeric: corr(y.slice(0, T - 3), y.slice(3)), tol: 0.03 }); rows.push({ name: '习题 1：$\\Corr(y_t,y_{t+12})=0$', analytic: 0, numeric: corr(y.slice(0, T - 12), y.slice(12)), tol: 0.03 }); }
+    { const r = M.range(0, 200000).map(() => R.normal()); rows.push({ name: '习题 2：前视一天的年化夏普 $\\sqrt{252}\\sqrt{2/\\pi}/\\sqrt{1-2/\\pi}$', analytic: Math.sqrt(252) * Math.sqrt(2 / Math.PI) / Math.sqrt(1 - 2 / Math.PI), numeric: sharpe(r.map(Math.abs)), tol: 0.15 }); rows.push({ name: '习题 2：数值约 21.0', analytic: 21.0, numeric: Math.sqrt(252) * Math.sqrt(2 / Math.PI) / Math.sqrt(1 - 2 / Math.PI), tol: 0.05 }); }
+    rows.push({ name: '习题 3：$N=50,Y=4$ 时 $\\E[\\max\\widehat{SR}]\\approx1.14$', analytic: 1.14, numeric: emax(50) / 2, tol: 0.01 });
+    { const N = 100, Y = 5, T = 252 * Y, reps = 300, mx = M.range(0, reps).map(() => Math.max(...M.range(0, N).map(() => { let s = 0, q = 0; for (let t = 0; t < T; t++) { const v = R.normal(); s += v; q += v * v; } const m = s / T; return (Math.sqrt(252) * m) / Math.sqrt(q / T - m * m); }))); rows.push({ name: '§3.4：$N=100,Y=5$ 时最大夏普的期望（公式 vs 300 次模拟）', analytic: emax(100) / Math.sqrt(5), numeric: M.mean(mx), tol: 0.06 }); }
+    rows.push({ name: '标准正态分位数 $\\Phi^{-1}(0.975)$（页面中的近似函数）', analytic: 1.959964, numeric: ninv(0.975), tol: 1e-6 });
+    { const a = 400, b = 599, h = 10, emb = 5, tr = M.range(0, 1000).filter(i => i + h < a || i > b + h + emb); rows.push({ name: '习题 4：清洗 + 禁区后训练样本数（严格约定）', analytic: 775, numeric: tr.length, tol: 0 }); }
+    { const sig = 0.02, T = 1260, a = -Math.log(0.4), p = 2 * (0.5 * (1 + erf(-a / (sig * Math.sqrt(T)) / Math.SQRT2))); rows.push({ name: '习题 7：反射原理，5 年内触及 −60% 的概率', analytic: 0.197, numeric: p, tol: 0.002 }); }
+    return rows;
+  });
+  function erf(x) { const t = 1 / (1 + 0.3275911 * Math.abs(x)), y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x); return x >= 0 ? y : -y; }
+});
+</script>
+</body>
+</html>

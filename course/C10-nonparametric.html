@@ -1,0 +1,1890 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C10 非参数统计 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C10">
+<main><h1>C10 非参数统计：不押注分布形状的检验、密度与回归</h1>
+<p class="subtitle">$t$ 检验、正态 VaR、线性回归都先假设了一类分布或一种函数形式，再估计其中的几个参数。加密资产的收益厚尾、偏斜，还时不时出现一根「插针」，这些假设经常不成立。非参数方法换一种思路。做检验时，只看每个数排第几名（<em>秩</em>），或者只看不超过某个值的样本占多大比例（<em>经验分布</em>）。原假设成立时，这些统计量的分布与数据本身是什么分布无关。做估计时，用<em>局部平均</em>，让数据自己决定曲线的形状。代价也很明确：数据真是正态时，检验的功效略低；估计比参数模型收敛得慢；曲线画成什么样，很大程度上取决于一个要自己选的参数——带宽。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>方法</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>不假设分布，怎样估计整个分布函数？误差有多大？</td><td>经验分布函数、Glivenko–Cantelli、DKW 置信带</td><td>3.1</td></tr>
+<tr><td>数据是否来自某个指定分布？两组数据的分布是否相同？</td><td>单样本 / 两样本 Kolmogorov–Smirnov 检验、Lilliefors 修正</td><td>3.2–3.3</td></tr>
+<tr><td>配对数据、两组、多组比较，不想假设正态</td><td>符号检验、Wilcoxon 符号秩、Mann–Whitney、Kruskal–Wallis</td><td>3.4–3.5、3.7</td></tr>
+<tr><td>秩检验损失多少功效？厚尾时为什么反而更强？</td><td>渐近相对效率（ARE）</td><td>3.6</td></tr>
+<tr><td>不假设分布族，怎样画出平滑的密度？带宽怎么选？</td><td>核密度估计、偏差–方差、AMISE、Silverman、LSCV</td><td>3.8–3.9</td></tr>
+<tr><td>不假设函数形式，怎样拟合 $\E[Y\mid X=x]$（知道 $X=x$ 时 $Y$ 平均是多少）？</td><td>Nadaraya–Watson、局部线性、LOESS、留一交叉验证</td><td>3.10–3.11</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">分布函数、分位数与概率积分变换（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>分布函数 $F(x)=\P(X\le x)$ 回答「不超过 $x$ 的概率是多少」。它单调不减、右连续，取值在 $[0,1]$。分位数函数反过来，由概率查数值：$F^{-1}(p)=\inf\{x:F(x)\ge p\}$，也就是让 $F$ 达到 $p$ 的最小的那个 $x$。</p>
+  <p>A03 的逆变换采样说：若 $U\sim U(0,1)$，则 $F^{-1}(U)\sim F$。反过来，若 $F$ <em>连续</em>，把 $X$ 代进它自己的分布函数，得到的就是 0 到 1 之间的均匀分布：</p>
+  $$U=F(X)\sim U(0,1),\qquad\text{因为 }\P(F(X)\le u)=\P(X\le F^{-1}(u))=F(F^{-1}(u))=u.$$
+  <p>这叫<strong>概率积分变换</strong>（probability integral transform，PIT）。例如，模型说明天的收益服从均值 0、标准差 2% 的正态分布，结果跌了 3.29%。代进去得到 $\Phi(-3.29/2)\approx0.05$，意思是：按这个模型，今天属于最差的 5% 的日子。如果模型是对的，这样的数每天算一个，应该均匀地散布在 0 到 1 之间。</p>
+  <p>不管原来是什么连续分布，经过自己的 $F$ 变换之后都变成均匀分布，原来的形状就看不出来了。3.2 节的检验「与分布无关」，根源就在这里。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">经验分布与置换检验（<a href="A10-resampling.html">A10</a>）</div>
+  <p>经验分布把手上的样本当作总体，在每个观测点放 $1/n$ 的概率。它的分布函数是「样本中不超过 $x$ 的比例」：$\hat F_n(x)=\frac1n\sum_{i=1}^n\ind\{X_i\le x\}$。$\ind\{\cdot\}$ 在括号里的条件成立时等于 1，否则等于 0。Bootstrap 就是从经验分布里重抽样。</p>
+  <p>置换检验用来比较两组数据。若原假设下两组<em>可交换</em>，也就是把组标签打乱不改变联合分布，那么标签的每一种分法都等可能。把所有分法下的统计量都算出来，就得到它的精确零分布，也就是原假设成立时统计量的分布。$p$ 值是其中至少和实际一样极端的比例。</p>
+  <p>本章的秩检验，就是把原始数值换成名次之后再做置换检验。没有并列时，名次总是 $1,\dots,N$ 这几个数，与数据是什么无关，所以零分布可以一次算好、制成表。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">假设检验、$p$ 值、功效与 $t$ 检验（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>检验有两个概率要记住。<strong>水平</strong> $\alpha$ 是原假设成立时误报的概率上限，常取 5%。<strong>功效</strong>是备择假设成立时能查出来的概率，越高越好。$p$ 值 $=\P_{H_0}(T\ge t_{\text{obs}})$，是假设原假设成立时，统计量至少像现在这样大的概率。统计量连续时，原假设下 $p\sim U(0,1)$，所以 $p&lt;0.05$ 恰好有 5% 的机会发生。</p>
+  <p>比较两组均值，常用 Welch $t$ 统计量，也就是均值之差除以它的标准误：</p>
+  $$t=\frac{\bar Y-\bar X}{\sqrt{s_X^2/n_1+s_Y^2/n_2}},$$
+  <p>$\bar X,\bar Y$ 是两组的均值，$s_X^2,s_Y^2$ 是样本方差，$n_1,n_2$ 是样本量。它能和 $t$ 分布比较，依据是样本均值近似正态。均值与方差都对极端值敏感：一个点就能把 $\bar X$ 和 $s_X$ 同时拉大。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">中心极限定理与厚尾（<a href="A06-limit-theorems.html">A06</a>、<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>中心极限定理（CLT）说：把很多个独立同分布的数据取平均，不管单个数据是什么分布，样本均值都近似正态。前提是方差有限：$\Var(X)=\sigma^2&lt;\infty$ 时 $\sqrt n(\bar X-\mu)/\sigma\to\N(0,1)$。尾巴越厚，这个近似需要的样本越多；$\sigma^2=\infty$ 时 CLT 失效（A06 3.5）。</p>
+  <p>描述厚尾常用 A03 的 $t_\nu$ 分布，自由度 $\nu$ 越小，尾巴越厚。它的密度在远处按 $|x|^{-(\nu+1)}$ 衰减，所以只有阶数 $&lt;\nu$ 的矩存在：$t_1$ 即柯西分布，没有均值；$t_2$ 有均值但方差无穷；$\nu&gt;2$ 时方差为 $\nu/(\nu-2)$。加密资产日收益的尾部常用 $\nu\approx3$–$5$ 描述。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">偏差–方差分解与泰勒展开（<a href="B01-learning-framework.html">B01</a>）</div>
+  <p>一个估计不准，原因有两种：平均下来就偏了，或者每次结果晃得厉害。均方误差正好拆成这两份，偏差的平方加方差：$\E(\hat\theta-\theta)^2=\big(\E\hat\theta-\theta\big)^2+\Var(\hat\theta)$。</p>
+  <p>本章的核方法估计一个点时，只用它附近的数据取平均，带宽 $h$ 决定「附近」有多宽。$h$ 大，参加平均的点多，方差小，但把远处不同的值也平均进来，偏差大。$h$ 小则相反。</p>
+  <p>推导偏差时要用二阶泰勒展开，用 $x$ 处的高度、坡度和弯曲程度去近似旁边一点的高度：$g(x+\delta)=g(x)+\delta g'(x)+\tfrac12\delta^2g''(x)+o(\delta^2)$。最后一项 $o(\delta^2)$ 比 $\delta^2$ 小得多，$\delta$ 小时可以忽略。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">加权最小二乘、杠杆值与留一残差（<a href="A11-linear-regression.html">A11</a>、<a href="C02-causal-inference-2.html">C02</a>、<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>普通最小二乘对每个点一视同仁。想让某些点说话更有分量，就给每个观测一个权重 $w_i\ge0$，最小化 $\sum_iw_i(y_i-\bm z_i\T\bm\beta)^2$。$\bm z_i$ 是第 $i$ 个观测的解释变量，排成矩阵的行就是 $Z$。解是</p>
+  $$\hat{\bm\beta}=(Z\T WZ)^{-1}Z\T W\bm y,\qquad W=\operatorname{diag}(w_1,\dots,w_n).$$
+  <p>最简单的情形是只拟合一个常数，这时解就是加权平均：$y$ 为 1 和 3，权重为 3 和 1，得到 $(3\times1+1\times3)/4=1.5$。C02 的断点回归已经用过「只给门槛 $c$ 附近的点权重」的直线拟合。</p>
+  <p>A11 的帽子矩阵 $H$ 把观测值变成拟合值：$\hat{\bm y}=H\bm y$。对角元 $h_{ii}$ 叫杠杆值，表示第 $i$ 个点对它自己的拟合值有多大影响。留一交叉验证（leave-one-out cross-validation，LOOCV）要逐个删掉一个点、重新拟合、再预测它。有一条捷径：删除第 $i$ 个点后的预测误差等于 $e_i/(1-h_{ii})$，$e_i$ 是原来的残差。例如残差 0.2、杠杆值 0.5，留一误差就是 0.4。所以 B02 的 LOOCV 不必真的重拟合 $n$ 次。3.11 节会把这条捷径推广到局部回归。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">AUC 的概率解释（<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>AUC 衡量一个分类器把正、负样本排开的能力。B02 证明了它的含义：随机取一个正样本得分 $S^+$、一个负样本得分 $S^-$，正样本得分更高的概率就是 AUC，即 $\text{AUC}=\P(S^+&gt;S^-)$。用样本来算，就是把每个正样本和每个负样本配对，数出正样本赢了多少对，记作 $U$，再除以总对数：$U/(n_+n_-)$。$U$ 正是 Mann–Whitney 统计量。3.5 节从检验的角度讲它，并推导它的零分布。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>非参数方法</td><td>nonparametric method</td><td>不假设数据来自「几个参数就能写完」的分布族，或者允许模型的复杂程度随样本量增长</td></tr>
+<tr><td>与分布无关</td><td>distribution-free</td><td>原假设成立时，统计量的分布不依赖于数据的（连续）分布 $F$，所以临界值可以一次算好、到处使用</td></tr>
+<tr><td>经验分布函数</td><td>empirical CDF (ECDF)</td><td>$\hat F_n(x)$：样本中 $\le x$ 的比例，画出来是一级一级的台阶</td></tr>
+<tr><td>同时置信带</td><td>simultaneous confidence band</td><td>围着估计曲线的一条带子，保证<em>整条</em>真实曲线都在里面的概率至少是 95%，而不只是某一个点</td></tr>
+<tr><td>DKW 不等式</td><td>Dvoretzky–Kiefer–Wolfowitz inequality</td><td>$\P(\sup_x|\hat F_n-F|&gt;\varepsilon)\le2e^{-2n\varepsilon^2}$，不需要知道真分布是什么，就能给整条 $F$ 画出有保证的置信带</td></tr>
+<tr><td>KS 统计量</td><td>Kolmogorov–Smirnov statistic</td><td>两条分布函数曲线之间，竖直方向差得最远的地方差多少</td></tr>
+<tr><td>Lilliefors 检验</td><td>Lilliefors test</td><td>均值和标准差由同一份样本估计时的 KS 正态性检验，临界值要重新模拟</td></tr>
+<tr><td>概率积分变换</td><td>probability integral transform (PIT)</td><td>$U=F(X)$：把观测代进分布函数。$F$ 正确且连续时 $U\sim U(0,1)$，所以能用来检验预测分布</td></tr>
+<tr><td>秩</td><td>rank</td><td>把所有观测从小到大排，它排第几名；并列时取平均名次</td></tr>
+<tr><td>符号检验</td><td>sign test</td><td>只数差值里有几个正、几个负，零分布为 $\text{Bin}(n,\tfrac12)$，和抛硬币一样</td></tr>
+<tr><td>Wilcoxon 符号秩检验</td><td>Wilcoxon signed-rank test</td><td>把配对差值按绝对值排名，再把正差值的名次加起来，得到 $W^+$</td></tr>
+<tr><td>Mann–Whitney 检验</td><td>Mann–Whitney $U$ / Wilcoxon rank-sum test</td><td>两组独立样本合起来排名，看其中一组的名次之和。等价于数「$a&gt;b$ 的配对有几个」，这个数就是 $U$</td></tr>
+<tr><td>Hodges–Lehmann 估计</td><td>Hodges–Lehmann estimator</td><td>两组之间所有两两差值的中位数，用来估计一组比另一组整体高多少，与秩检验配套</td></tr>
+<tr><td>Kruskal–Wallis 检验</td><td>Kruskal–Wallis test</td><td>把单因素方差分析里的数值换成名次，比较 $k$ 组；统计量 $H\approx\chi^2_{k-1}$</td></tr>
+<tr><td>渐近相对效率</td><td>asymptotic relative efficiency (ARE)</td><td>大样本下，两种检验要达到相同功效，所需样本量之比</td></tr>
+<tr><td>核密度估计</td><td>kernel density estimation (KDE)</td><td>在每个观测点放一个小「鼓包」$K_h$，再平均，得到平滑的直方图</td></tr>
+<tr><td>带宽</td><td>bandwidth</td><td>$h&gt;0$，鼓包有多宽，也就是用附近多大范围的数据。太窄全是毛刺，太宽细节都糊掉</td></tr>
+<tr><td>积分均方误差 / 渐近积分均方误差</td><td>MISE / AMISE</td><td>MISE 是整条曲线的平均平方误差 $\E\int(\hat f-f)^2$；AMISE 只保留其中最大的两项，用来求最优带宽</td></tr>
+<tr><td>最小二乘交叉验证</td><td>least-squares cross-validation (LSCV)</td><td>选带宽的一种办法：留一个点、用其余的点估计它，以此近似积分平方误差，再选误差最小的 $h$</td></tr>
+<tr><td>Nadaraya–Watson 估计</td><td>Nadaraya–Watson estimator (NW)</td><td>对附近的 $y_i$ 做加权平均，越近权重越大；相当于在局部拟合一个常数</td></tr>
+<tr><td>局部线性回归 / LOESS</td><td>local linear regression (LL) / LOESS</td><td>在每个 $x$ 附近做一次加权直线拟合，取这条直线在 $x$ 处的值。LOESS 是它最常用的实现</td></tr>
+<tr><td>平滑矩阵、有效自由度</td><td>smoother matrix, effective df</td><td>把观测值变成拟合值的矩阵：$\hat{\bm y}=L\bm y$。它的对角线之和 $\operatorname{tr}L$ 衡量拟合用掉了相当于几个参数</td></tr>
+<tr><td>留一交叉验证 / 广义交叉验证</td><td>leave-one-out / generalized cross-validation (LOOCV / GCV)</td><td>LOOCV 每次删掉一个点，用其余的点预测它，再把误差平均。GCV 是它的简化版，把各点的杠杆值换成平均值</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A03：分布函数、分位数、$t$ 分布与柯西分布</li>
+      <li>A06：中心极限定理及其在厚尾下的失效</li>
+      <li>A08：$p$ 值、功效、$t$ 检验；A10：经验分布、置换检验</li>
+      <li>B01：偏差–方差；A11 / B02：加权最小二乘、杠杆值、LOOCV</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>给经验分布画同时置信带，做单样本 / 两样本 KS 检验，知道参数估计后为什么要改临界值</li>
+      <li>手算符号秩、Mann–Whitney、Kruskal–Wallis 的统计量与精确 $p$ 值，说清它们检验的到底是什么</li>
+      <li>用 ARE 判断什么时候秩检验比 $t$ 检验更好</li>
+      <li>推导 KDE 的偏差、方差与最优带宽，用 Silverman 规则和交叉验证选带宽</li>
+      <li>解释 Nadaraya–Watson 的边界偏差、局部线性怎样修正它，用 LOOCV / GCV 选平滑参数</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一根插针能推翻一个 $t$ 检验</h2>
+<p>你在比较两家交易所的执行质量。各取 15 笔同样大小的市价单，记录滑点，单位是基点（bp，万分之一）。B 家的滑点看起来普遍更大，$t$ 检验也显著，$p$ 只有千分之几。这时，A 家的数据里混进了一笔在闪崩时成交的单子，滑点 40 个基点。</p>
+<p>重新做 $t$ 检验。15 笔里有一笔是 40，A 的均值就被抬高了约 $40/15\approx2.7$ 个基点，反而超过了 B。A 的标准差也涨了十倍多，均值差的标准误跟着变大。结果 $p$ 值跳到 0.3 以上，结论没了。其余 29 笔单子没有任何变化，一个点就推翻了整个检验。</p>
+<p>朴素的补救是「删掉离群值」。可是删哪些、超过多少才删，本身就是一个可以被操纵的选择：多试几种删法，总能挑出想要的结果。这就是 A09 讲的 p-hacking。</p>
+<p>更好的做法是换一个不怕极端值的统计量。把 30 个数合在一起排名次，那笔 40 bp 的单子只是「第 30 名」。它是 40 bp 还是 4 000 bp，名次都一样。名次在统计里叫<strong>秩</strong>，基于秩的检验因此天然稳健。</p>
+<p>秩还有第二个好处。如果两家的滑点分布其实相同，那么 A 家拿到哪 15 个名次纯属随机，相当于从 $\{1,\dots,30\}$ 里随便抽 15 个数。这件事的概率只用数数就能算出来，与滑点本身服从什么分布毫无关系。这就是「与分布无关」的含义：不需要先假设数据是正态的，$p$ 值也是对的。</p>
+<p>同样的思路贯穿本章，只是问题换了：</p>
+<ul>
+  <li>想知道收益的分布长什么样。不先假设正态，而是直接看样本：每个数值以下的样本占多大比例。再把每个观测点抹开成一个小鼓包，加起来就得到平滑的密度曲线。</li>
+  <li>想知道成交量与次日波动的关系。不先假设是直线，而是在每个 $x$ 附近，用邻近的点做局部平均。</li>
+</ul>
+<p>代价是什么？秩丢掉了「差多少」的信息，局部平均只用到附近的点，两者都没有把数据用足。本章会精确地算出损失了多少，也会看到什么时候用秩反而更划算。</p>
+
+<div class="viz" id="viz-out">
+  <p class="viz-title"><span class="viz-no">图 1</span>一个离群点对 $t$ 检验与秩检验的影响</p>
+  <p class="viz-desc">这张图让你看到：只改动一个数据点，两种检验的 $p$ 值各会怎样变。左图是两组滑点（bp），红点是被改动的那一笔，它的值就是滑块 $v$。右图的横轴是 $v$ 从 $-40$ 到 $40$，纵轴是双侧 $p$ 值（对数刻度），两条线分别是 Welch $t$ 检验和 Mann–Whitney 秩检验（3.5 节），竖线是当前的 $v$。数据是模拟的：每组 15 个点，B 组均值高 1.2 bp，噪声为 $\N(0,1)$。点的左右位置只是随机错开，没有含义。</p>
+  <div class="controls" id="ctl-out"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-out-d"></div>
+    <div class="sc-chart" id="ch-out-p"></div>
+  </div>
+  <div id="ro-out"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $v$ 从 0 拖到 40，相当于一笔闪崩成交。看读数里的两个 $p$ 值，以及 A 组的均值和标准差。</li>
+      <li>再把 $v$ 拖到 $-40$，相当于一笔「负滑点」，成交价比下单时看到的好得多。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$v$ 增大时，$t$ 检验的 $p$ 值迅速上升到 0.3 以上，因为一个点同时抬高了 A 的均值和标准差。Mann–Whitney 的 $p$ 值起初也会变一点，但 $v$ 超过两组全部数据之后就<em>完全不再变化</em>：从那以后，$v$ 永远是第 30 名。</li>
+      <li>$v$ 往负方向走时，A 的均值离 B 更远了，按理差别应该更显著，$t$ 检验的 $p$ 值却还是变大。原因是标准差膨胀得更厉害，盖过了均值差的扩大。秩检验的 $p$ 值同样在 $v$ 低于所有数据后固定下来。</li>
+      <li>两边合起来说明：一个点可以把均值和标准差带到任意远，$t$ 检验只好跟着跑；而一个点再极端，也只能从第 1 名移到第 30 名，对秩和的影响有上限。「掺进一点点某个数值，结果会变多少」，<a href="D09-robust-quantile.html">D09</a> 会专门研究，把它叫作影响函数。秩检验的影响函数有上限，$t$ 检验的没有。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+<p>记号约定：$X_1,\dots,X_n$ 独立同分布于未知的分布函数 $F$，$n$ 为样本量。需要「与分布无关」的结论时假设 $F$ 连续，这样几乎不可能出现两个相等的数，名次不会并列。$\ind\{\cdot\}$ 是示性函数：括号里的条件成立为 1，否则为 0。两样本时 $n_1,n_2$ 为两组的样本量，$N=n_1+n_2$。</p>
+
+<h3>3.1 经验分布函数：整条分布的估计</h3>
+<p>先从最基本的问题开始：不假设收益服从什么分布，怎样估计「收益不超过 $x$ 的概率」？最直接的办法是数一数，样本里有多大比例不超过 $x$。对每个 $x$ 都数一遍，就得到一条曲线。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">经验分布函数</div>
+  $$\hat F_n(x)=\frac1n\sum_{i=1}^n\ind\{X_i\le x\},\qquad x\in\R.$$
+  <p>把样本从小到大排好，第 $i$ 个记作 $X_{(i)}$，叫第 $i$ 个顺序统计量。$\hat F_n$ 是在每个 $X_{(i)}$ 处跳 $1/n$ 的阶梯函数，取值 $0,\tfrac1n,\dots,1$。</p>
+</div>
+<p>例如 4 天的收益（%）是 $-1,\ 0,\ 0.5,\ 2$。不超过 1 的有 3 个，所以 $\hat F_4(1)=3/4$。</p>
+<p>它准不准？先固定一个点 $x$。每个观测要么不超过 $x$，要么超过，$\ind\{X_i\le x\}$ 就像抛一枚正面概率为 $F(x)$ 的硬币（伯努利变量）。所以个数 $n\hat F_n(x)\sim\text{Bin}(n,F(x))$，均值和方差马上能写出来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\hat F_n(x) &= \frac1n\sum_{i=1}^n\P(X_i\le x)=F(x) && \text{期望可以逐项相加；每一项的期望都是 }F(x) \\
+\Var\hat F_n(x) &= \frac1{n^2}\sum_{i=1}^n\Var\big(\ind\{X_i\le x\}\big) && \text{观测相互独立，所以方差可以相加} \\
+&= \frac{F(x)\,(1-F(x))}{n} && \text{伯努利变量的方差是 }p(1-p)\text{，这里 }p=F(x) \\
+\frac{\sqrt n\big(\hat F_n(x)-F(x)\big)}{\sqrt{F(x)(1-F(x))}} &\to\N(0,1) && \text{中心极限定理（A06）：样本均值近似正态}
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，结论是：$\hat F_n(x)$ 平均等于真值，误差按 $1/\sqrt n$ 缩小。例如真实有 5% 的日子收益低于某条线，在 100 天的样本里，你看到的比例的标准差是 $\sqrt{0.05\times0.95/100}\approx2.2\%$。</p>
+<p>逐点的结论还不够。每个点各有 95% 的把握，不等于整条曲线有 95% 的把握：点很多，总有某一处偏得比较远。我们想同时对<em>所有</em> $x$ 说话，例如「整条分布函数都在这条带子里」。下面两条经典定理回答这个问题。$\sup_x$ 可以读作「在所有 $x$ 里取最大值」，所以 $\sup_x|\hat F_n(x)-F(x)|$ 是两条曲线差得最远的地方差多少。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">Glivenko–Cantelli 定理与 DKW 不等式</div>
+  <p><strong>Glivenko–Cantelli</strong>：$D_n=\sup_x|\hat F_n(x)-F(x)|\to0$ 几乎必然（对任意 $F$，不必连续）。</p>
+  <p><strong>DKW</strong>（Dvoretzky, Kiefer &amp; Wolfowitz 1956；Massart 1990 给出最优常数 2）：对任意 $\varepsilon&gt;0$ 与任意 $n$，</p>
+  $$\P\Big(\sup_x|\hat F_n(x)-F(x)|&gt;\varepsilon\Big)\le2e^{-2n\varepsilon^2}.$$
+  <p>令右边等于 $\alpha$，解出 $\varepsilon_n=\sqrt{\ln(2/\alpha)/(2n)}$，则 $\big[\hat F_n(x)-\varepsilon_n,\ \hat F_n(x)+\varepsilon_n\big]$（截断到 $[0,1]$）是整条 $F$ 的置信水平至少 $1-\alpha$ 的<strong>同时置信带</strong>。</p>
+</div>
+<p>第一条定理说：样本越来越多，整条曲线都会贴近真实分布，没有哪个角落例外。第二条说出贴近得有多快：最大误差超过 $\varepsilon$ 的概率，随样本量指数下降。</p>
+<p>用起来很简单，把 $\hat F_n$ 上下各平移 $\varepsilon_n$ 就是置信带。例如用一年 365 天的收益，95% 带的半宽是 $\sqrt{\ln40/730}\approx0.071$。如果样本里有 10% 的日子跌幅超过 3%，我们就有 95% 的把握说，真实比例在 2.9% 到 17.1% 之间。这 95% 是对所有跌幅一起说的：换成跌幅 1%、5% 或别的数，用同一条带子读出的区间也同时成立。前提是每天的收益独立同分布。</p>
+<p>带子的半宽 $\varepsilon_n\propto1/\sqrt n$，和参数估计一样快，而且完全不需要假设 $F$ 的形状。95% 带的半宽在 $n=50$ 时是 0.192，$n=200$ 时是 0.096，样本多 4 倍，宽度减半；$n=1000$ 时是 0.043（Python [1]）。</p>
+<p>这条带子会不会太保守？几乎不会。$\sqrt n\varepsilon_n=\sqrt{\ln40/2}=1.3581$，和 3.2 节 Kolmogorov 分布的 95% 分位数 1.3581 完全对得上，而那个分布正是大样本下 $\sqrt nD_n$ 的精确极限。两个数相同不是巧合：DKW 的右边 $2e^{-2n\varepsilon^2}$ 就是那个极限分布的级数里的第一项，后面的项在这里小到可以忽略。Python [1] 的模拟也证实了这一点：名义 95% 的带子，实际覆盖率在 0.951 到 0.960 之间。</p>
+
+<div class="viz" id="viz-ecdf">
+  <p class="viz-title"><span class="viz-no">图 2</span>经验分布函数与 DKW 同时置信带</p>
+  <p class="viz-desc">这张图让你看到：不管真实分布是什么，带子都能以约 95% 的概率罩住整条真实曲线。横轴是数值，纵轴是累积概率。蓝色阶梯为 $\hat F_n$，阴影为 95% DKW 带，灰色虚线为真实 $F$，红色竖线标出两者相差最大的位置。数据是从所选分布抽取的 $n$ 个点。读数中的「覆盖率」是重复 400 次时，真实 $F$ 整条落在带内的比例。</p>
+  <div class="controls" id="ctl-ecdf"></div>
+  <div class="sc-chart" id="ch-ecdf" style="height:340px"></div>
+  <div id="ro-ecdf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把样本量 $n$ 从 20 增加到 2 000，观察阴影的宽度和红色竖线的长度。</li>
+      <li>切换到 $t_3$ 与指数分布，读覆盖率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>带子按 $1/\sqrt n$ 变窄，$n$ 增大 4 倍，宽度减半。最大偏差 $D_n$ 也按同样的速度缩小，所以两者的比例不变：$\sqrt n\,D_n$ 大多落在 0.5–1.4 之间，不随 $n$ 系统地变化。这正是 Kolmogorov 分布的中间 90%，它的 5%–95% 分位为 0.52–1.36。</li>
+      <li>三种分布、各种 $n$ 下，覆盖率都在 0.95 附近。只重复 400 次，读数本身会有约 ±0.02 的波动。DKW 带的推导没有用到 $F$ 的形状，所以厚尾的 $t_3$ 也不例外。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 单样本 Kolmogorov–Smirnov 检验</h3>
+<p>风控里有一个常见问题：你的模型每天给出明日收益的预测分布 $\hat F_t$，这个模型准不准？注意记号：$\hat F_t$ 是模型在第 $t$ 天给出的分布函数，不是 3.1 节的经验分布函数 $\hat F_n$。逐日比较做不到，因为每天的分布不同，而每个分布只有一个观测 $r_t$。</p>
+<p>前置回顾里的概率积分变换（PIT）给了一条出路：把每天的实际收益代进当天的预测分布，得到 $u_t=\hat F_t(r_t)$。如果模型正确，这些 PIT 值应该独立同分布于 $U(0,1)$。不同日子的数就此换算到了同一把尺子上，问题变成：一组数是否来自 $U(0,1)$？</p>
+<p>朴素做法是画直方图看「平不平」，但分箱方式会改变结论，也说不清多不平才算显著。Kolmogorov–Smirnov（KS）检验直接比较两条分布函数：样本的 $\hat F_n$ 与假设的 $F_0$，看它们差得最远的地方差多少。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">KS 统计量</div>
+  $$D_n=\sup_x\big|\hat F_n(x)-F_0(x)\big|=\max(D_n^+,D_n^-),\quad D_n^+=\max_{1\le i\le n}\Big(\frac in-U_{(i)}\Big),\quad D_n^-=\max_{1\le i\le n}\Big(U_{(i)}-\frac{i-1}n\Big),$$
+  <p>其中 $U_{(i)}=F_0(X_{(i)})$。原假设 $H_0:F=F_0$（$F_0$ 完全指定、连续），$D_n$ 大时拒绝。</p>
+</div>
+<p>$D_n^+$ 是样本曲线最多高出假设曲线多少，$D_n^-$ 是最多低多少。「在所有 $x$ 里取最大」听起来要检查无穷多个点，其实只需检查 $2n$ 个数，因为 $\hat F_n$ 是台阶：</p>
+<ul>
+  <li>在两个相邻观测之间，也就是 $[X_{(i)},X_{(i+1)})$ 上，$\hat F_n$ 恒为 $i/n$，而 $F_0$ 在上升。所以 $\hat F_n-F_0$ 在台阶的左端最大，等于 $i/n-U_{(i)}$。</li>
+  <li>反过来，$F_0-\hat F_n$ 在台阶的右端最大，也就是下一次跳跃之前的一瞬间。跳到第 $i$ 个观测之前，台阶高度还是 $(i-1)/n$，差值是 $U_{(i)}-(i-1)/n$。</li>
+</ul>
+<p>有了 $D_n$，还要知道多大才算大。下面的定理说，临界值对任何连续的 $F_0$ 都一样，而且大样本下有现成的公式。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">KS 统计量与分布无关；Kolmogorov 极限分布</div>
+  <p>若 $F_0$ 连续且 $H_0$ 成立，$D_n$ 的分布与 $F_0$ 无关；并且</p>
+  $$\P\big(\sqrt n\,D_n\le x\big)\to K(x)=1-2\sum_{k=1}^\infty(-1)^{k-1}e^{-2k^2x^2},\qquad x&gt;0.$$
+  <p>$K$ 的 90%、95%、99% 分位数为 1.224、1.358、1.628。</p>
+</div>
+<p>样本较大时，用法是：算出 $\sqrt nD_n$，超过 1.358 就在 5% 水平下拒绝。例如 $n=100$ 时，$D_n$ 的临界值约为 0.136。样本很小时要查精确临界值，它比这个近似值略低。</p>
+<p>为什么与 $F_0$ 无关？思路是：先用 $F_0$ 把数据变成均匀分布的数，再说明变换前后经验分布函数的高度没变，最后发现 $D_n$ 的式子里已经没有 $F_0$ 了。</p>
+<div class="derive">
+$$
+\begin{aligned}
+U_i&=F_0(X_i)\iid U(0,1) && \text{概率积分变换；需要 }F_0\text{ 连续} \\
+\ind\{X_i\le x\}&=\ind\{U_i\le F_0(x)\}\ \ \text{几乎必然} && F_0\text{ 单调，先后次序不变} \\
+\hat F_n(x)&=G_n\big(F_0(x)\big),\quad G_n(t)=\tfrac1n\textstyle\sum_i\ind\{U_i\le t\} && \text{上一行对 }i\text{ 取平均} \\
+D_n=\sup_x|G_n(F_0(x))-F_0(x)| &= \sup_{t\in(0,1)}|G_n(t)-t| && t=F_0(x)\text{ 取遍 }(0,1)\text{（连续性）}
+\end{aligned}
+$$
+</div>
+<p>第二行写「几乎必然」，是因为 $F_0$ 可能有一段是水平的，在那里大小关系会对不上，但数据落进去的概率是 0。第三行的 $G_n$ 是均匀样本的经验分布函数。最后一行只依赖均匀样本，$F_0$ 已经消失。所以不管检验的是正态、$t$ 还是别的连续分布，$D_n$ 的零分布都一样，临界值可以一次算好制表。</p>
+<p>极限分布 $K$ 是怎么来的？把差值放大 $\sqrt n$ 倍，$\sqrt n(G_n(t)-t)$ 就成了一条随机起伏的曲线。它在 $t=0$ 和 $t=1$ 两端必然是 0，因为两条分布函数都从 0 开始、到 1 结束。$n$ 增大时，这条曲线趋近一个有名字的随机过程，叫布朗桥，可以想成两头被钉在 0 的随机游走。$K$ 就是布朗桥最大绝对值的分布。</p>
+
+<div class="box example">
+  <div class="box-title">5 天的 PIT 值</div>
+  <p class="step"><b>第 1 步</b>风险模型连续 5 天的 PIT 值排序后为 $U_{(i)}=0.12,\ 0.31,\ 0.38,\ 0.77,\ 0.91$。</p>
+  <p class="step"><b>第 2 步</b>样本曲线最多高出多少：$i/n-U_{(i)}=0.08,\ 0.09,\ 0.22,\ 0.03,\ 0.09$，所以 $D^+=0.22$。它出现在第 3 个点，那里 $\hat F_5$ 已跳到 0.6，而 $F_0=0.38$。</p>
+  <p class="step"><b>第 3 步</b>最多低多少：$U_{(i)}-(i-1)/n=0.12,\ 0.11,\ -0.02,\ 0.17,\ 0.11$，所以 $D^-=0.17$。两者取大，$D_5=0.22$。</p>
+  <p class="step"><b>第 4 步</b>$n=5$ 时 5% 临界值为 0.563，精确 $p=0.924$（Python [2]，<code>scipy.stats.kstest</code> 给出同样的数）。远远没有达到，不拒绝。但这不能说明模型好：只有 5 个点时，最大偏离要超过一半才会被拒绝，几乎什么都检测不出。在图 3 中选「算例：5 个 PIT 值」可以复现 $D=0.22$。</p>
+</div>
+
+<p><strong>参数是估计出来的怎么办？</strong>最常见的误用是这样的：想检验 BTC 日收益「是否正态」，先算样本均值 $\bar x$ 与标准差 $s$，再对 $\N(\bar x,s^2)$ 做 KS 检验。</p>
+<p>问题在于，这时 $F_0$ 不再是事先指定的，而是照着同一份数据量身定做的正态分布。照着样本选出来的曲线，离样本当然更近。所以即使原假设成立，$D_n$ 也系统性地偏小，零分布整体左移。还用原来的临界值，就等于把门槛定得太高：数据真是正态时，几乎永远不会拒绝；数据不是正态时，也常常查不出来。</p>
+<p>补救办法是重新算临界值。Lilliefors（1967）用模拟重新制了表。现代做法是参数 bootstrap：从 $\N(\bar x,s^2)$ 反复抽样，每次都重新估计参数、再算 $D_n$，把得到的值记作 $D_n^*$，用它们的 95% 分位数作临界值。下表是 Python [2] 的结果，$n=250$，表中的数字是拒绝原假设「数据是正态」的比例：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>错用 KS 临界值（0.0852）</th><th>Lilliefors 临界值（0.0571）</th></tr></thead>
+<tbody>
+<tr><td>真实为正态（第一类错误，名义 5%）</td><td>0.0004</td><td>0.05（定出来的）</td></tr>
+<tr><td>真实为 $t_3$（功效）</td><td>0.690</td><td>0.978</td></tr>
+<tr><td>真实为 $t_5$（功效）</td><td>0.094</td><td>0.611</td></tr>
+<tr><td>真实为 $t_{10}$（功效）</td><td>0.004</td><td>0.177</td></tr>
+</tbody></table></div>
+<p>第一行右边的 0.05 不是测出来的：Lilliefors 临界值就取在模拟零分布的 95% 分位数上，误报率自然是 5%。左边是错用临界值的结果，本来该有 5% 的误报率只剩 0.04%。误报少听起来是好事，代价却在第三行：数据真的是中等厚尾（$t_5$）时，错用临界值只有 9% 的机会查出来，改对之后有 61%。前一种做法多半会让你得出「收益服从正态」的错误印象。Lilliefors 临界值约为 $0.886/\sqrt n$，比 $1.358/\sqrt n$ 小得多。</p>
+
+<div class="viz" id="viz-ks1">
+  <p class="viz-title"><span class="viz-no">图 3</span>单样本 KS：最大距离与它的零分布</p>
+  <p class="viz-desc">这张图让你看到两件事：$D_n$ 在哪里取到，以及「参数由数据估计」会把零分布推到哪里。左图是样本的 $\hat F_n$（蓝）与假设的 $F_0$（灰），红色线段是差得最远的位置。原假设是标准正态 $\N(0,1)$；勾选「估计参数」后改为 $\N(\bar x,s^2)$。右图的横轴是 $\sqrt n D_n$，直方图是原假设成立时的模拟分布（2 000 次），橙线为 Kolmogorov 极限密度 $K'(x)$，红色竖线为当前样本的 $\sqrt n D_n$。红线越靠右，证据越强。</p>
+  <div class="controls" id="ctl-ks1"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ks1-e"></div>
+    <div class="sc-chart" id="ch-ks1-n"></div>
+  </div>
+  <div id="ro-ks1"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>数据选「$t_3$（标准化）」，$n=250$。先不勾选「估计参数」，看直方图和橙线是否重合。</li>
+      <li>勾选「估计参数」，看直方图往哪边移，并比较读数里的两个 $p$ 值。</li>
+      <li>选「算例：5 个 PIT 值」，读 $D$。这时检验的是「这 5 个数来自 $U(0,1)$」，所以左图的 $F_0$ 换成一条从 0 升到 1 的斜直线，右图换成 $n=5$ 的零分布。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不勾选时，直方图与橙色曲线吻合。$n$ 小时直方图略偏左，因为有限样本下 $\sqrt nD_n$ 比极限略小。</li>
+      <li>勾选后，直方图明显左移，中心从约 0.87 移到约 0.6：正态曲线是照着数据选的，距离自然变小。橙线没有跟着动，所以读数中的 Kolmogorov $p$ 值远大于模拟（Lilliefors）$p$ 值。$t_3$ 数据的 Lilliefors $p$ 值通常远小于 0.05，能正确地拒绝正态。</li>
+      <li>算例的 $D=0.22$，出现在第 3 个点，和手算一致。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) $n=400$ 时 95% DKW 带的半宽是多少？(b) 为什么 KS 检验要求 $F_0$ 连续？(c) 用样本均值和标准差做 KS 正态性检验，得到 $p=0.4$，能说明数据是正态的吗？</p>
+  <p><strong>答</strong>：(a) $\sqrt{\ln40/800}=0.0679$。(b) 推导中用到 $U=F_0(X)\sim U(0,1)$，这只对连续的 $F_0$ 成立。$F_0$ 有跳跃时，$D_n$ 倾向于更小，标准临界值就偏高，检验变得保守。(c) 不能。第一，参数是估计出来的，这个 $p$ 值严重偏大，应使用 Lilliefors 临界值。第二，「不拒绝」本来就不等于「接受」。何况 KS 对尾部的偏离尤其不敏感：在很远的两端，两条分布函数都贴着 0 或 1，竖直方向差不了多少。</p>
+</details>
+
+<h3>3.3 两样本 KS 检验：分布是否相同？</h3>
+<p>BTC 在两个时期的日收益分布是否相同？$t$ 检验只比较均值，Mann–Whitney 检验（3.5 节）主要看「一组是不是普遍比另一组大」。如果两个时期均值相同、只是波动率不同，这两种检验基本看不出差别。两样本 KS 比较的是整条分布，看两条经验分布函数差得最远的地方差多少：</p>
+$$D_{n_1,n_2}=\sup_x\big|\hat F_{n_1}(x)-\hat G_{n_2}(x)\big|,\qquad \sqrt{\frac{n_1n_2}{n_1+n_2}}\,D_{n_1,n_2}\ \xrightarrow{H_0}\ K.$$
+<p>$\hat F_{n_1}$ 和 $\hat G_{n_2}$ 是两组各自的经验分布函数，$K$ 还是 3.2 节的 Kolmogorov 分布。前面的缩放因子 $\sqrt{n_1n_2/(n_1+n_2)}$ 起到单样本里 $\sqrt n$ 的作用，可以看作「有效样本量」的平方根，两组都为 $n$ 时等于 $\sqrt{n/2}$。例如每组 100 个点，因子是 $\sqrt{50}\approx7.07$，所以 $D$ 要超过 $1.358/7.07\approx0.19$ 才显著。</p>
+<p>它也是与分布无关的。把两组合起来从小到大排，每遇到一个第一组的点，第一条曲线跳一级；遇到第二组的点，第二条曲线跳一级。所以 $D$ 只看两组标签的先后次序，不看具体数值，本质上是一个秩统计量。原假设 $F=G$ 下，标签的每种排法等可能。</p>
+<p>三种检验各擅长什么？Python [3] 每组取 100 个点，重复 1 000 次，表中是拒绝原假设的比例：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>Welch $t$</th><th>Mann–Whitney</th><th>两样本 KS</th></tr></thead>
+<tbody>
+<tr><td>均值平移 0.4（正态）</td><td>0.812</td><td>0.773</td><td>0.634</td></tr>
+<tr><td>波动率 1 → 1.6，均值相同</td><td>0.052</td><td>0.052</td><td>0.336</td></tr>
+<tr><td>原假设成立</td><td>0.053</td><td>0.054</td><td>0.046</td></tr>
+</tbody></table></div>
+<p>KS 是「什么都能检测一点」的综合检验。只有均值平移时，它不如专门的检验；只有波动率变化时，另外两种的拒绝率和误报率几乎一样，都在 5% 上下，等于没有检测能力，只有 KS 查得出来。</p>
+<p>KS 的弱点在尾部。在很远的左端和右端，两条曲线都贴着 0 或 1，竖直方向的差距再怎么样也很小，被中间部分的差距盖住了。要检测尾部，可以用 Anderson–Darling 检验，它也比较两条分布函数，但给尾部的差距加了更大的权重；或者用 C06 的极值方法。</p>
+
+<div class="viz" id="viz-ks2">
+  <p class="viz-title"><span class="viz-no">图 4</span>两样本 KS 与 $t$ / Mann–Whitney 的功效对比</p>
+  <p class="viz-desc">这张图让你看到：分布的差别是「平移」还是「变宽」，决定了哪种检验有用。左图是一份样本的两条经验分布函数，红色线段是 KS 距离。右图是重复 300 次时，三种检验在 5% 水平下的拒绝率，虚线是 0.05。第一组服从 $\N(0,1)$，第二组服从 $\N(\delta,\ s^2)$，每组 $n$ 个点。</p>
+  <div class="controls" id="ctl-ks2"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ks2-e"></div>
+    <div class="sc-chart" id="ch-ks2-p"></div>
+  </div>
+  <div id="ro-ks2"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>均值平移 $\delta$ 设为 0，把波动率比 $s$ 从 1 拖到 2，看右图三根柱子。</li>
+      <li>调回 $s=1$，把 $\delta$ 拖到 0.4。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>只改变波动率时，$t$ 与 Mann–Whitney 的柱子停在 0.05 附近，KS 的柱子随 $s$ 升高。看左图就明白原因：第二组更分散，它的曲线在左边更高、在右边更低，两条曲线在中间交叉，最大距离出现在两侧。$t$ 检验只比较均值，而均值没变，所以看不见。Mann–Whitney 看的是「随机各抽一个，谁更大」；两组都关于 0 对称，谁更大的机会仍是一半对一半，所以也看不见。</li>
+      <li>只平移时，三种检验都有功效，$t$ 最强、KS 最弱。这时差别集中在位置上，专门看位置的检验更占便宜。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 配对数据：符号检验与 Wilcoxon 符号秩检验</h3>
+<p>你想知道一个策略是否系统性地跑赢基准。把 $n$ 天里每天的策略收益减去同一天的基准收益，得到差值 $d_1,\dots,d_n$。因为每个差值来自同一天的一对数，这叫配对数据。</p>
+<p>配对 $t$ 检验要求 $d_i$ 近似正态。最简单的替代办法是数一数多少天跑赢，这就是符号检验，但它只用正负号，赢 0.1% 和赢 5% 被当成一样。符号秩检验在两者之间：不用具体数值，但用上「这一天的差距排第几大」。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">符号检验与 Wilcoxon 符号秩检验</div>
+  <p><strong>符号检验</strong>：$H_0$：$d_i$ 的中位数为 0（$\P(d_i&gt;0)=\tfrac12$）。统计量 $B=\#\{i:d_i&gt;0\}\sim\text{Bin}(n,\tfrac12)$。</p>
+  <p><strong>符号秩检验</strong>：$H_0$：$d_i$ 关于 0 对称分布。把 $|d_1|,\dots,|d_n|$ 从小到大排秩 $R_i\in\{1,\dots,n\}$，</p>
+  $$W^+=\sum_{i:\,d_i&gt;0}R_i,\qquad W^-=\sum_{i:\,d_i&lt;0}R_i,\qquad W^++W^-=\frac{n(n+1)}2.$$
+</div>
+<p>$\#\{\cdot\}$ 表示「满足条件的个数」。$W^+$ 是跑赢的那些天的名次之和，$W^-$ 是跑输的那些天的名次之和，两者加起来总是 $1+2+\cdots+n$。策略真的好，跑赢的日子多，而且差距大的日子也多是跑赢，$W^+$ 就会偏大。</p>
+<p>多大算偏大？关键在「对称」这个假设。如果差值关于 0 对称，那么 $+2$ 和 $-2$ 出现的机会一样，知道 $|d_i|$ 有多大，对猜 $d_i$ 的正负毫无帮助。所以每个名次是正是负，都相当于独立地抛一枚硬币：正面就把这个名次计入 $W^+$，反面就不计入。均值、方差和精确分布都从这枚硬币来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+W^+ &= \sum_{k=1}^n k\,I_k,\quad I_k\iid\text{Bernoulli}(\tfrac12) && I_k=\ind\{\text{名次为 }k\text{ 的差值是正的}\}\text{；对称保证正负与大小无关} \\
+\E W^+ &= \sum_{k=1}^nk\cdot\tfrac12=\frac{n(n+1)}4 && \text{每个名次有一半机会计入；}\textstyle\sum_{k=1}^nk=\frac{n(n+1)}2 \\
+\Var W^+ &= \sum_{k=1}^nk^2\cdot\tfrac14=\frac{n(n+1)(2n+1)}{24} && \text{硬币相互独立，}\Var(kI_k)=k^2\cdot\tfrac14\text{；}\textstyle\sum k^2=\frac{n(n+1)(2n+1)}6 \\
+\P(W^+=w) &= \frac{\#\{S\subseteq\{1,\dots,n\}:\sum_{k\in S}k=w\}}{2^n} && 2^n\text{ 种正负组合等可能，数出名次之和为 }w\text{ 的有几种}
+\end{aligned}
+$$
+</div>
+<p>实际计算时，$n$ 不大就直接数。计数可以递推：用 $c_n(w)$ 表示从 $1,\dots,n$ 里挑数、和为 $w$ 的挑法有几种，那么 $c_n(w)=c_{n-1}(w)+c_{n-1}(w-n)$，两项分别对应「没挑 $n$」和「挑了 $n$」。</p>
+<p>$n$ 大时用正态近似，看 $W^+$ 离它的均值有几个标准差：$z=(W^+-\E W^+)/\sqrt{\Var W^+}$。$W^+$ 只取整数，而正态是连续的，所以常把 $W^+$ 往均值方向挪 0.5 再算，这叫连续性校正。</p>
+
+<div class="box example">
+  <div class="box-title">6 天的超额收益</div>
+  <p class="step"><b>第 1 步</b>策略减基准的日收益（%）：$0.8,\ -0.3,\ 1.5,\ 0.4,\ -0.6,\ 2.1$。</p>
+  <p class="step"><b>第 2 步</b>不看正负，按绝对值排秩：$|d|=0.3\to1$，$0.4\to2$，$0.6\to3$，$0.8\to4$，$1.5\to5$，$2.1\to6$。按原来的顺序，正差值 0.8、1.5、0.4、2.1 的秩为 4、5、2、6，$W^+=17$。负差值 $-0.3$、$-0.6$ 的秩为 1、3，$W^-=4$。核对：$17+4=21=6\times7/2$。</p>
+  <p class="step"><b>第 3 步</b>求精确 $p$，也就是 $W^+$ 至少有 17 的概率。两者之和是 21，所以 $W^+\ge17\iff W^-\le4$，数小的那边更省事。$\{1,\dots,6\}$ 中和 $\le4$ 的子集有 $\varnothing,\{1\},\{2\},\{3\},\{4\},\{1,2\},\{1,3\}$，共 7 个。正负组合一共 $2^6=64$ 种，单侧 $p=7/64=0.109$，双侧 $p=0.219$。</p>
+  <p class="step"><b>第 4 步</b>和其他办法比较。正态近似：$\E W^+=10.5$，$\Var W^+=22.75$，$z=(17-10.5)/4.77=1.363$。符号检验：4 正 2 负，$\P(B\ge4)=22/64=0.344$，双侧 0.688。配对 $t$ 检验双侧 $p=0.185$（Python [4]）。几种检验都不显著。在图 5 中把 $n$ 设为 6、观测值设为 17 可以复现 7/64。</p>
+</div>
+<p>在这份数据上，三个双侧 $p$ 值的次序恰好和各自用了多少信息一致。符号检验只看正负，$p$ 值最大；符号秩检验还用上了「大的差值是正还是负」，小了很多；$t$ 检验用了全部数值，最小。但这不是规律。有离群值时次序可能反过来：第 2 节里，$t$ 检验的 $p$ 值就比秩检验大得多。</p>
+<p>小样本的秩检验还有一个固有限制：$p$ 值只能取有限的几个值。$n=6$ 时，最极端的结果是 6 天全赢或全输，双侧 $p$ 值也有 $2/64=0.031$。所以只有 6 天的数据时，符号秩检验无论如何都达不到 1% 的显著性。</p>
+
+<div class="viz" id="viz-sr">
+  <p class="viz-title"><span class="viz-no">图 5</span>$W^+$ 的精确零分布与正态近似</p>
+  <p class="viz-desc">这张图让你看到：$p$ 值就是零分布尾部那几根柱子的总高度，以及正态近似什么时候够用。横轴是 $W^+$ 的可能取值，纵轴是概率。柱子是精确零分布，由 $2^n$ 种符号组合计数得到；曲线为正态近似 $\N\big(\tfrac{n(n+1)}4,\tfrac{n(n+1)(2n+1)}{24}\big)$。橙色柱子是 $W^+\ge w_{\text{obs}}$ 的区域，$w_{\text{obs}}$ 是实际观测到的值，这些柱子的总高度即单侧 $p$ 值。</p>
+  <div class="controls" id="ctl-sr"></div>
+  <div class="sc-chart" id="ch-sr" style="height:320px"></div>
+  <div id="ro-sr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$n=6$，「观测到的 $W^+$」设为 17，读精确 $p$，再看两个近似值。</li>
+      <li>把 $n$ 增加到 30，把「观测到的 $W^+$」拖到 320 左右，再比较一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$n=6$、$w=17$ 时，精确单侧 $p=7/64=0.109$。正态近似不加校正时偏小（0.086），因为它从 17 开始算面积，漏掉了 17 这根柱子的左半边。加 0.5 的连续性校正后为 0.104，接近精确值。</li>
+      <li>$n$ 增大后分布迅速接近钟形，因为 $W^+$ 是很多个独立的小项之和，中心极限定理起作用。$n=30$ 时，带连续性校正的近似 $p$ 与精确 $p$ 在右尾只差千分之几，用哪个都行。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3–3.4</summary>
+  <p>(a) 两组收益的均值、中位数都相同，只是一组的波动大得多。哪种检验能发现差别？(b) 符号秩检验的原假设比符号检验多了什么假设？若差值分布右偏但中位数为 0，符号秩检验会怎样？(c) $n=10$ 时 $W^+$ 的均值和方差是多少？</p>
+  <p><strong>答</strong>：(a) 两样本 KS，或其他比较整条分布的检验。$t$ 与 Mann–Whitney 对只改变波动大小的差别几乎没有功效。(b) 多了对称性。右偏时，大的差值多为正，大的名次就多半归到正的一边，所以即使中位数为 0，$W^+$ 也偏大，检验会以超过 $\alpha$ 的概率拒绝。它拒绝的是「对称于 0」，而不只是「中位数为 0」。(c) $\E W^+=27.5$，$\Var W^+=10\cdot11\cdot21/24=96.25$。</p>
+</details>
+
+<h3>3.5 两独立样本：Mann–Whitney（Wilcoxon 秩和）检验</h3>
+<p>回到第 2 节的问题：两家交易所各有一批滑点，单子互不对应，不能配对相减。哪家的滑点普遍更大？把两组合在一起排名，如果两家没有差别，名次应该均匀混在一起；如果 A 家普遍更小，A 的名次就会集中在前面，名次之和偏小。</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">Mann–Whitney 统计量</div>
+  <p>两组 $A=\{a_1,\dots,a_{n_1}\}\iid F$，$B=\{b_1,\dots,b_{n_2}\}\iid G$。合并后排秩，$W_A$ 为 $A$ 组的秩和。</p>
+  $$U_A=\#\{(i,j):a_i&gt;b_j\}=W_A-\frac{n_1(n_1+1)}2,\qquad U_A+U_B=n_1n_2.$$
+  <p>$H_0:F=G$。$U_A/(n_1n_2)$ 估计 $\P(A&gt;B)$；B02 的 AUC 正是这个量。</p>
+</div>
+<p>$U_A$ 有一个直观的含义：让 A 的每个数和 B 的每个数各比一次，一共 $n_1n_2$ 场，$U_A$ 是 A 赢了几场。除以总场数，就是「随机挑一个 A 和一个 B，A 更大的概率」的估计。没有差别时，这个数应该在 1/2 附近。</p>
+<p>下面的推导回答两个问题。前两行说明为什么名次之和 $W_A$ 与赢的场数 $U_A$ 只差一个常数。后面几行求 $W_A$ 在原假设下的均值和方差，思路是：先看单个名次，再看两个名次之间的关系，最后加起来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{第 }i\text{ 小的 }a_{(i)}\text{ 的合并秩} &= i+\#\{j:b_j&lt;a_{(i)}\} && \text{前面有 }i-1\text{ 个 }a\text{ 和若干个 }b\text{，再加它自己} \\
+W_A=\sum_{i=1}^{n_1}\Big(i+\#\{j:b_j&lt;a_{(i)}\}\Big) &= \frac{n_1(n_1+1)}2+U_A && \text{对 }i\text{ 求和；后一项合起来就是 }U_A \\
+H_0\text{ 下 }A\text{ 的秩集合} &\sim\text{均匀分布于 }\{1,\dots,N\}\text{ 的 }\tbinom N{n_1}\text{ 个子集} && F=G\text{ 时标签可以随便换（A10）} \\
+\E R_i=\frac{N+1}2,\quad \Var R_i &= \frac{N^2-1}{12} && \text{单个秩 }R_i\text{ 等可能地取 }1,\dots,N \\
+\Cov(R_i,R_j) &= -\frac{N+1}{12}\ (i\ne j) && \text{全部秩之和是常数，见下面的说明} \\
+\Var W_A &= n_1\frac{N^2-1}{12}-n_1(n_1-1)\frac{N+1}{12}=\frac{n_1n_2(N+1)}{12} && \text{方差之和，加上两两的协方差} \\
+\E U_A=\frac{n_1n_2}2,\quad \Var U_A &= \frac{n_1n_2(N+1)}{12} && U_A\text{ 与 }W_A\text{ 只差常数，方差相同}
+\end{aligned}
+$$
+</div>
+<p>其中三步要补充说明。</p>
+<ul>
+  <li><strong>单个秩的方差从哪里来。</strong>$R_i$ 等可能地取 $1,\dots,N$，所以 $\E R_i^2=\frac1N\sum_{k=1}^Nk^2=\frac{(N+1)(2N+1)}6$。减去均值的平方 $\frac{(N+1)^2}4$，通分后就是 $\frac{(N+1)(N-1)}{12}=\frac{N^2-1}{12}$。</li>
+  <li><strong>协方差从哪里来。</strong>全部 $N$ 个名次加起来总是 $1+\cdots+N$，是个常数，方差为 0。把这个方差展开，就是 $\Var\big(\sum_{k=1}^NR_k\big)=N\Var R+N(N-1)\Cov=0$，解出来协方差是负的。道理也直观：名次不能重复，一个数占了高名次，别的数就少一个高名次可拿。</li>
+  <li><strong>$\Var W_A$ 怎样化简。</strong>$n_1$ 个名次相加，有 $n_1$ 个方差和 $n_1(n_1-1)$ 个协方差。因为 $N^2-1=(N-1)(N+1)$，可以提出公因子 $\tfrac{n_1(N+1)}{12}$，括号里剩下 $(N-1)-(n_1-1)=n_2$。</li>
+</ul>
+<p>这一串算下来，结论是：原假设下 $U_A$ 平均等于总场数的一半，方差只取决于两组的样本量。样本大时，用 $z=(U_A-n_1n_2/2)/\sqrt{\Var U_A}$ 和标准正态比较。样本小时用精确分布，也就是数出 $\binom N{n_1}$ 个子集里秩和有多小或多大，同样可以递推。</p>
+<p>数据里有相等的数时，它们取平均名次。并列让名次之间的差距变小，所以方差要减掉一点，变为 $\frac{n_1n_2}{12}\Big[(N+1)-\frac{\sum_g(t_g^3-t_g)}{N(N-1)}\Big]$，$t_g$ 是第 $g$ 组并列值的个数。没有并列时每个 $t_g=1$，这一项为 0，回到原来的公式。</p>
+
+<div class="box example">
+  <div class="box-title">两家交易所的滑点</div>
+  <p class="step"><b>第 1 步</b>A 家 4 笔：1.8、3.1、0.9、2.6 bp；B 家 5 笔：2.9、4.2、3.5、6.0、2.2 bp。合并排序：0.9(A) 1.8(A) 2.2(B) 2.6(A) 2.9(B) 3.1(A) 3.5(B) 4.2(B) 6.0(B)。</p>
+  <p class="step"><b>第 2 步</b>A 的秩为 1、2、4、6，$W_A=13$，$U_A=13-4\times5/2=3$。直接数场数来核对：A 赢的只有 $2.6&gt;2.2$、$3.1&gt;2.2$、$3.1&gt;2.9$，共 3 场。总共 20 场，$U_B=20-3=17$，所以 $\widehat{\P}(B&gt;A)=17/20=0.85$：按这 9 笔估计，随机各抽一笔，B 的滑点更大的可能性约 85%。样本这么少，这个估计本身很不准。</p>
+  <p class="step"><b>第 3 步</b>求精确 $p$：如果两家没有差别，A 的秩和小到 13 或更小的机会有多大？在 $\binom94=126$ 个 4 元子集中，秩和 $\le13$ 的有：和 10 的 $\{1,2,3,4\}$；和 11 的 $\{1,2,3,5\}$；和 12 的 $\{1,2,3,6\},\{1,2,4,5\}$；和 13 的 $\{1,2,3,7\},\{1,2,4,6\},\{1,3,4,5\}$，共 7 个。单侧 $p=7/126=0.056$，双侧 $0.111$，在 5% 水平下不显著。</p>
+  <p class="step"><b>第 4 步</b>用软件核对（Python [5]）：<code>scipy.stats.mannwhitneyu(method="exact")</code> 给出 $U=3$、$p=0.1111$；Welch $t$ 检验 $p=0.080$。图 6 中选「算例」可以复现。</p>
+  <p class="step"><b>第 5 步</b>B 比 A 高多少？与秩检验配套的估计叫 Hodges–Lehmann 估计：把 20 个差值 $b_j-a_i$ 都算出来，取中位数，得 1.45 bp。两组均值之差是 1.66 bp，它被 6.0 那一笔拉高了一些。</p>
+</div>
+
+<div class="box warn">
+  <div class="box-title">Mann–Whitney 不是「中位数检验」</div>
+  <p>它常被说成比较两个中位数，但这需要额外的条件。最常用的条件是<strong>位置平移模型</strong>：两组形状完全相同、只差一个平移，写成式子是 $G(x)=F(x-\theta)$。这时检验才等价于「中位数之差为 0」。</p>
+  <p>一般情况下，$U$ 估计的是 $\P(A&gt;B)$，检验在 $\P(A&gt;B)\ne\tfrac12$ 的方向上有功效。所以两头都可能出错。两组中位数相同但形状不同，例如一组右偏，$\P(A&gt;B)$ 可以明显偏离 1/2，检验会拒绝。反过来，两组方差不同而 $\P(A&gt;B)=\tfrac12$ 时，$F\ne G$，但检验几乎没有功效，3.3 节的表已经演示过。</p>
+</div>
+
+<div class="viz" id="viz-mw">
+  <p class="viz-title"><span class="viz-no">图 6</span>Mann–Whitney：秩、$U$ 与精确零分布</p>
+  <p class="viz-desc">这张图让你看到：数据怎样变成名次，名次之和又怎样变成 $p$ 值。左图是合并样本在数轴上的位置，数字为秩，A 组蓝、B 组橙。右图的横轴是 A 组的秩和 $W_A$，柱子是 $H_0$ 下的精确分布，由所有 $\binom N{n_1}$ 个秩集合计数得到，曲线为正态近似。红色柱子是至少和观测一样极端的一侧：$W_A\le w_{\text{obs}}$ 或 $W_A\ge w_{\text{obs}}$，取概率较小的那边。双侧 $p$ 值是红色总高度的 2 倍。</p>
+  <div class="controls" id="ctl-mw"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mw-d"></div>
+    <div class="sc-chart" id="ch-mw-n"></div>
+  </div>
+  <div id="ro-mw"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例（4 vs 5）」，核对 $W_A=13$、$U_A=3$、双侧 $p=0.111$。</li>
+      <li>选「随机」，把每组样本量调到 12，平移 $\delta$ 从 0 拖到 1.5，看红色区域往哪边走。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例：红色柱子对应秩和 10 到 13，共 7 个秩集合，和手工数的一样，双侧精确 $p=0.111$。</li>
+      <li>$\delta$ 增大时，B 整体变大，蓝点（A）的秩集中到左边，$W_A$ 移向零分布的左尾，$\widehat{\P}(A&gt;B)$ 下降。零分布本身的形状始终不变，因为它只取决于 $n_1,n_2$，与数据无关。</li>
+      <li>$\delta=0$ 时两组来自同一个分布，$p$ 值也可能碰巧很小。多点几次「重新采样」，大约每 20 次会遇到一次 $p&lt;0.05$，这就是第一类错误。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 效率：秩检验损失多少？厚尾时为什么反而更强？</h3>
+<p>用秩代替原始数值，丢掉了「差多少」的信息。损失有多大？最实在的说法是换算成样本量：$t$ 检验用 100 个点能达到的功效，秩检验要用多少个点？</p>
+<p>这个比值会随平移的大小、样本量而变，不好比。Pitman 的办法是看大样本的极限。但平移固定时，样本一多，两种检验的功效都会到 100%，分不出高下。所以他让真实的平移也跟着缩小，$\theta_N=c/\sqrt N$，始终停在「勉强能查出来」的地方。在这种情形下，两个检验达到相同功效所需样本量之比的极限，就叫<strong>渐近相对效率</strong>（asymptotic relative efficiency，ARE）。对位置平移模型 $G(x)=F(x-\theta)$，它有一个简洁的公式：</p>
+<div class="box thm" id="fx-7">
+  <div class="box-title">Mann–Whitney 相对 $t$ 检验的 ARE（Hodges &amp; Lehmann 1956）</div>
+  $$\text{ARE}(\text{MW},t)=12\,\sigma^2\Big(\int f(x)^2\,\d x\Big)^2,$$
+  <p>$f$ 为 $F$ 的密度，$\sigma^2$ 为其方差。正态时 $=3/\pi\approx0.955$；对<em>所有</em>方差有限的连续分布 $\ge108/125=0.864$；没有上界，$\sigma^2=\infty$ 时 ARE 为无穷大。连均值都不存在时（如柯西分布），$t$ 检验甚至不相合：样本再多，功效也不会趋于 1。</p>
+</div>
+<p>怎么读：ARE 等于 $t$ 检验需要的样本量除以 Mann–Whitney（MW）需要的样本量。大于 1，说明 MW 更省样本。式子里有两股力量。$\sigma^2$ 受极端值影响很大，尾巴越厚它越大。$\int f^2$ 衡量密度有多集中，数据大多挤在中间时它就大。厚尾分布往往是「大多数点挤在中间，少数点在很远处」，两项的乘积就大。</p>
+<p>公式从哪里来？思路是给每个检验算一个「信噪比」：真实平移 $\theta$ 每增加一点，统计量的均值移动多少（信号），再和统计量自己的波动（噪声）相比。写成式子是 $\big(\mu_T'(0)\big)^2/\sigma_T^2(0)$，叫检验统计量 $T$ 的「效能」（efficacy）：分子是均值对 $\theta$ 的斜率的平方，分母是原假设下的方差。</p>
+<p>为什么比较效能，就能比较样本量？样本较大、平移很小时，功效只取决于 $\theta^2$ 乘以效能，乘积越大越容易查出来。而效能和样本量成正比：两组样本都加倍，均值的斜率不变，方差减半，效能就翻倍。所以，如果在同样的 $n_1,n_2$ 下，MW 的效能是 $t$ 检验的 1.9 倍，$t$ 检验就要用 1.9 倍的样本才能追平。效能之比就是 ARE。下面在同样的 $n_1,n_2$ 下，先算 $t$ 检验的效能，再算 MW 的，最后相除。</p>
+<div class="derive">
+$$
+\begin{aligned}
+t\text{ 检验：}\ \mu(\theta)=\E(\bar B-\bar A)=\theta, &\quad \sigma^2(0)=\sigma^2\Big(\tfrac1{n_1}+\tfrac1{n_2}\Big) && \text{均值之差，斜率为 1} \\
+\text{MW：}\ p(\theta)=\P(B&gt;A)&=\int\P(X'+\theta&gt;x)f(x)\,\d x=\int F(x+\theta)f(x)\,\d x && B=X'+\theta\text{，见下面的说明} \\
+p'(0)&=\int f(x)\,f(x)\,\d x=\int f^2 && \text{对 }\theta\text{ 求导，}F'=f \\
+\Var\Big(\frac{U_B}{n_1n_2}\Big)\Big|_{H_0}&=\frac{N+1}{12n_1n_2}\approx\frac1{12}\Big(\frac1{n_1}+\frac1{n_2}\Big) && \text{3.5 节；}\tfrac{N}{n_1n_2}=\tfrac1{n_1}+\tfrac1{n_2} \\
+\text{ARE}=\frac{(\int f^2)^2\big/\tfrac1{12}(\frac1{n_1}+\frac1{n_2})}{1\big/\sigma^2(\frac1{n_1}+\frac1{n_2})}&=12\sigma^2\Big(\int f^2\Big)^2 && \text{两个效能相除，样本量因子约掉} \\
+\text{正态：}\int\varphi^2=\frac1{2\sqrt\pi}\ \Rightarrow\ \text{ARE}&=12\cdot\frac1{4\pi}=\frac3\pi && \varphi^2=\tfrac1{2\sqrt\pi}\times\N(0,\tfrac12)\text{ 的密度}
+\end{aligned}
+$$
+</div>
+<p>第二行算的是「B 大于 A 的概率」随平移怎样变。$X'$ 是没有平移时的 B，与 A 独立同分布，所以 $B=X'+\theta$。第一个积分先固定 $A=x$，再问 $X'+\theta$ 有多大机会超过它。第二个积分反过来，先固定 $X'=x$，再问 A 有多大机会比 $x+\theta$ 小，答案正是 $F(x+\theta)$，这样就能直接求导。最后一行里正态的 $\sigma^2=1$，而一个密度的积分是 1，所以 $\int\varphi^2$ 就等于前面那个系数 $\tfrac1{2\sqrt\pi}$。</p>
+<p>代入具体的分布，看看秩检验到底亏不亏（Python [7] 用数值积分算出）。先认识表里的几个名字。logistic 分布和正态很像，尾巴稍厚；Laplace 分布中间尖，尾巴更厚。「5% 污染的正态」是说：95% 的数据来自 $\N(0,1)$，另外 5% 来自标准差为 3 的正态，用来模拟偶尔出现的异常值。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>噪声分布</th><th>ARE</th><th>谁更省样本</th></tr></thead>
+<tbody>
+<tr><td>正态</td><td>0.955</td><td>$t$ 检验，但 MW 只多用约 5% 的样本</td></tr>
+<tr><td>均匀分布</td><td>1.000</td><td>一样</td></tr>
+<tr><td>logistic</td><td>1.097</td><td>MW</td></tr>
+<tr><td>Laplace</td><td>1.500</td><td>MW</td></tr>
+<tr><td>$t_{30}$ / $t_{10}$ / $t_5$</td><td>0.981 / 1.054 / 1.241</td><td>尾巴越厚，MW 越占优</td></tr>
+<tr><td>$t_4$ / $t_3$</td><td>1.401 / 1.900</td><td>MW</td></tr>
+<tr><td>5% 污染的正态 $0.95\,\N(0,1)+0.05\,\N(0,3^2)$</td><td>1.196</td><td>MW</td></tr>
+</tbody></table></div>
+<p>加密资产的日收益大致像 $t_3$ 到 $t_5$。ARE = 1.9 的意思是：在 $t_3$ 噪声下，MW 用 100 个点能查出来的差别，$t$ 检验要用约 190 个点。反过来，最坏的情况 ARE 是 0.864，只损失 13.6%。最多亏一点，却可能赚很多，所以秩检验被称为「几乎免费的保险」。</p>
+<p>这些是大样本的理论值。样本有限时还成立吗？Python [6] 做了模拟：每组 30 个点，平移 0.6，噪声为标准 $t_\nu$，2 000 次。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$\nu$</th><th>1（柯西）</th><th>2</th><th>3</th><th>5</th><th>10</th><th>$\infty$（正态）</th></tr></thead>
+<tbody>
+<tr><td>Welch $t$ 功效</td><td>0.048</td><td>0.188</td><td>0.327</td><td>0.430</td><td>0.550</td><td>0.629</td></tr>
+<tr><td>Mann–Whitney 功效</td><td>0.228</td><td>0.355</td><td>0.428</td><td>0.494</td><td>0.560</td><td>0.596</td></tr>
+<tr><td>$t$ 的第一类错误</td><td>0.023</td><td>0.037</td><td>0.046</td><td>0.042</td><td>0.058</td><td>0.052</td></tr>
+<tr><td>MW 的第一类错误</td><td>0.058</td><td>0.045</td><td>0.045</td><td>0.049</td><td>0.054</td><td>0.053</td></tr>
+</tbody></table></div>
+<p>结论和理论一致。正态下 $t$ 检验略强，0.629 对 0.596；$\nu\le5$ 时 MW 明显更强。最极端的是柯西噪声：真的平移了 0.6，$t$ 检验 100 次里也只查出约 5 次，和误报率的名义水平差不多，等于没有检测能力。原因是极端值把标准差撑得很大，$t$ 统计量被压小了。再看最后一行，MW 的第一类错误在所有 $\nu$ 下都在 0.05 附近，因为它的零分布与噪声分布无关。</p>
+
+<div class="viz" id="viz-pow">
+  <p class="viz-title"><span class="viz-no">图 7</span>厚尾噪声下的功效曲线：$t$ 检验 vs Mann–Whitney</p>
+  <p class="viz-desc">这张图让你看到：噪声的尾巴越厚，秩检验的优势越大。横轴是第二组的平移 $\delta$，纵轴是 5% 水平下的拒绝率。$\delta=0$ 处是第一类错误，应该在 0.05 附近；$\delta&gt;0$ 处是功效，越高越好。两组各 $n$ 个点，噪声为标准 $t_\nu$，对 $\delta=0,0.2,\dots,1.4$ 各模拟 400 次。</p>
+  <div class="controls" id="ctl-pow"></div>
+  <div class="sc-chart" id="ch-pow" style="height:330px"></div>
+  <div id="ro-pow"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次选 $\nu=\infty,\ 5,\ 3,\ 2,\ 1$，看两条曲线之间的距离。</li>
+      <li>在 $\nu=1$ 下把每组样本量从 30 加到 100，看哪条曲线抬高了。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>正态下两条曲线几乎重合，$t$ 略高。$\nu$ 越小，MW 的曲线越明显地高于 $t$，因为极端值撑大了 $t$ 检验的标准误，却不影响名次。</li>
+      <li>$\nu=1$ 时，$t$ 检验的功效曲线几乎是平的，增加样本量也几乎无济于事。柯西分布的样本均值不会随 $n$ 变得更准：样本越多，遇到的极端值也越大，两者正好抵消。MW 的功效则随 $n$ 正常增长。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-are">
+  <p class="viz-title"><span class="viz-no">图 8</span>渐近相对效率：$t_\nu$ 与污染正态</p>
+  <p class="viz-desc">这张图让你看到：ARE 在什么噪声下会超过 1，也就是秩检验更省样本。两图的纵轴都是 $\text{ARE}(\text{MW},t)$，红点是滑块当前的位置。左图的横轴是 $t_\nu$ 的自由度，只画 $\nu&gt;2$，因为方差有限时 ARE 才是一个有限的数；虚线为正态极限 $3/\pi$ 与下界 $0.864$。右图的横轴是污染比例 $\varepsilon$：数据大部分来自 $\N(0,1)$，有 $\varepsilon$ 的比例来自宽得多的 $\N(0,\tau^2)$，写作 $(1-\varepsilon)\N(0,1)+\varepsilon\N(0,\tau^2)$。全部由数值积分 $12\sigma^2(\int f^2)^2$ 算出。</p>
+  <div class="controls" id="ctl-are"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-are-t"></div>
+    <div class="sc-chart" id="ch-are-c"></div>
+  </div>
+  <div id="ro-are"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\nu$ 从 30 拖到 2.5。</li>
+      <li>把污染尺度 $\tau$ 从 3 调到 10，看读数里 $\varepsilon=1\%$ 时的 ARE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\nu$ 很大时 ARE 趋于 0.955，因为这时 $t_\nu$ 已经和正态没有差别。$\nu=3$ 时约 1.90；$\nu\to2$ 时趋于无穷，因为公式里的 $\sigma^2\to\infty$。</li>
+      <li>$\tau=10$ 时只要 1% 的污染，ARE 就明显超过 1，约 1.84。100 个点里混进一个很离谱的，就足以让方差翻倍，$t$ 检验因此吃亏，秩检验几乎不受影响。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 多组比较：Kruskal–Wallis 检验</h3>
+<p>三家交易所的成交确认延迟是否不同？比较多组均值的标准做法是单因素方差分析（ANOVA），它的 $F$ 检验看「组与组之间的差别」比「组内的波动」大多少，但同样依赖正态与等方差。Kruskal–Wallis（KW）检验沿用同一个想法，只是先把所有 $N$ 个观测合并排秩，再比较各组的平均秩：</p>
+<div class="box def" id="fx-8">
+  <div class="box-title">Kruskal–Wallis 统计量</div>
+  $$H=\frac{12}{N(N+1)}\sum_{j=1}^kn_j\Big(\bar R_j-\frac{N+1}2\Big)^2=\frac{12}{N(N+1)}\sum_{j=1}^k\frac{R_j^2}{n_j}-3(N+1),$$
+  <p>$R_j$ 为第 $j$ 组的秩和，$\bar R_j=R_j/n_j$。$H_0$：$k$ 组同分布。大样本下 $H\approx\chi^2_{k-1}$；$k=2$ 时 $H=z^2$，$z$ 为 Mann–Whitney 的标准化统计量。</p>
+</div>
+<p>怎么读：$\frac{N+1}2$ 是所有名次的平均。如果各组没有差别，每组的平均秩 $\bar R_j$ 都应该离它不远，$H$ 就小。某一组的名次普遍靠前或靠后，偏离的平方就大，$H$ 也大。第二个等号后面的写法只是展开整理，手算更方便。</p>
+<p>前面的系数 $\frac{12}{N(N+1)}$ 起什么作用？它把偏离换算成标准单位，使 $H$ 近似服从卡方分布。思路是：先求每组平均秩的均值和方差，把偏离标准化，再把各组加起来。推导里的 $W_j$ 就是第 $j$ 组的秩和 $R_j$，这里沿用 3.5 节 $W_A$ 的写法。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\bar R_j &= \frac{N+1}2 && H_0\text{ 下每个秩的期望都是它} \\
+\Var\bar R_j &= \frac1{n_j^2}\Var W_j=\frac{(N-n_j)(N+1)}{12\,n_j} && \text{3.5 节的 }\Var W_A\text{，}n_1\to n_j,\ n_2\to N-n_j \\
+\frac{(\bar R_j-\frac{N+1}2)^2}{\Var\bar R_j} &= \frac{12n_j(\bar R_j-\frac{N+1}2)^2}{(N+1)(N-n_j)} && \text{偏离几个标准差，再平方（近似 }\chi^2_1\text{）} \\
+H=\sum_j\frac{N-n_j}{N}\cdot\frac{(\bar R_j-\frac{N+1}2)^2}{\Var\bar R_j} &&& \text{加权求和，权重 }\tfrac{N-n_j}N \\
+H &\xrightarrow{H_0}\chi^2_{k-1} && k\text{ 个偏离，1 个约束}
+\end{aligned}
+$$
+</div>
+<p>为什么要乘权重 $\tfrac{N-n_j}N$，自由度又为什么是 $k-1$？因为各组的偏离不独立。全部秩的总和是固定的，所以 $\sum_jn_j(\bar R_j-\frac{N+1}2)=0$：知道了 $k-1$ 组的偏离，最后一组就定了。自由度因此少 1。权重也和它对得上：每个标准化偏离的平方，平均值都是 1，所以 $H$ 的平均值就是权重之和 $\sum_j\frac{N-n_j}N=k-\frac{\sum_jn_j}N=k-1$，这正是 $\chi^2_{k-1}$ 的均值。</p>
+
+<div class="box example">
+  <div class="box-title">三家交易所的确认延迟</div>
+  <p class="step"><b>第 1 步</b>延迟（秒）：甲 1.1、2.3、1.7；乙 2.0、3.4、2.8；丙 4.1、2.6、5.0。合并排秩（$N=9$）：甲 1、4、2；乙 3、7、6；丙 8、5、9。</p>
+  <p class="step"><b>第 2 步</b>平均秩 $\bar R=7/3,\ 16/3,\ 22/3$，总平均 $(N+1)/2=5$。偏离是 $-8/3,\ 1/3,\ 7/3$，平方和 $(64+1+49)/9=114/9$。</p>
+  <p class="step"><b>第 3 步</b>$H=\frac{12}{9\times10}\times3\times\frac{114}9=5.067$，中间的 3 是每组的样本量。$k-1=2$，用 $\chi^2_2$ 近似。自由度恰好是 2 时，卡方分布超过 $H$ 的概率有一个简单的式子 $e^{-H/2}$，所以 $p=e^{-H/2}=0.079$，在 5% 水平下不显著。其他自由度没有这么简单，要查表或用软件。</p>
+  <p class="step"><b>第 4 步</b>近似可靠吗？把 9 个名次随机重排 20 000 次，$H$ 至少有 5.067 的比例是 $p=0.085$（Python [8]），和 0.079 接近。但这只是在这个 $p$ 值附近碰巧接近。习题 3 用同样的每组 3 个点，$H$ 更大，近似值就和精确值差了 7 倍多。样本这么小时，应该用精确分布或置换分布。在图 9 中选「算例」可复现 $H=5.067$。</p>
+</div>
+<p>厚尾下，KW 对方差分析的优势和两组时一样。Python [8] 比较了 4 组、每组 20 个点、噪声 $t_2$、第 4 组平移 0.8 的情形。两者的误报率都接近名义水平，ANOVA 0.041、KW 0.044；但 ANOVA 只有 0.192 的机会查出差别，KW 有 0.400，是它的两倍。</p>
+<p>KW 拒绝之后，只知道「至少有一组不同」，不知道是哪一组。要找出来，可以两两做 Mann–Whitney，并用 A09 的多重检验校正控制误报；也可以用专门为 KW 配套的 Dunn 检验。</p>
+
+<div class="viz" id="viz-kw">
+  <p class="viz-title"><span class="viz-no">图 9</span>Kruskal–Wallis vs 方差分析</p>
+  <p class="viz-desc">这张图让你看到：多组比较时，噪声一旦厚尾，方差分析的功效就掉得很快。左图是一份数据，一共 4 组，每组 $n$ 个点，第 4 组平移 $\delta$；$n\le10$ 时点旁边的数字为合并秩。右图是重复 400 次时，两种检验在 5% 水平下的拒绝率：$\delta=0$ 时为第一类错误，$\delta&gt;0$ 时为功效，虚线是 0.05。</p>
+  <div class="controls" id="ctl-kw"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-kw-d"></div>
+    <div class="sc-chart" id="ch-kw-p"></div>
+  </div>
+  <div id="ro-kw"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>噪声选「正态」，$\delta=0.8$；再换成 $t_2$ 和柯西，看右图两根柱子。</li>
+      <li>把 $\delta$ 拖到 0，比较三种噪声下的第一类错误。</li>
+      <li>选「算例」，核对 $H=5.067$。这时右图换成 $H$ 的零分布：直方图由随机重排名次得到，曲线是 $\chi^2_2$ 近似，红色竖线是 5.067，竖线右边的面积就是 $p$ 值。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>正态下 ANOVA 略强。$t_2$ 与柯西下 KW 的功效明显更高；柯西时 ANOVA 几乎没有功效，因为极端值把组内波动撑得很大，组间的差别被淹没了。</li>
+      <li>$\delta=0$ 时，KW 的拒绝率始终在 0.05 附近。ANOVA 在柯西噪声下偏保守，拒绝率低于 0.05：它不是更谨慎，而是无论有没有差别都很少拒绝。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5–3.7</summary>
+  <p>(a) $n_1=n_2=10$，$H_0$ 下 $U$ 的均值和标准差？(b) 某模型的 AUC 是 0.62，测试集正负样本各 200 个。AUC 显著大于 0.5 吗？(c) ARE = 0.955 是什么意思？</p>
+  <p><strong>答</strong>：(a) $\E U=50$，$\Var U=10\cdot10\cdot21/12=175$，标准差 13.2。(b) AUC 就是 $U$ 除以总对数，所以把它换回 $U$ 来检验。$U=0.62\times40000=24800$，$\E U=20000$，$\sqrt{\Var U}=\sqrt{40000\times401/12}=1156$，$z=4.15$，$p\approx3\times10^{-5}$，显著。(c) 正态数据上，Mann–Whitney 需要约 $1/0.955\approx1.05$ 倍的样本才能达到 $t$ 检验的功效，只多 5%。</p>
+</details>
+
+<h3>3.8 核密度估计</h3>
+<p>前面都在做检验。现在换一个问题：想看 BTC 日收益的分布长什么样，也就是估计密度曲线。直方图是最朴素的密度估计，但它有两个问题。第一，结果依赖箱子的起点和宽度，同样的数据换个起点，峰的位置就变了。第二，它是阶梯状的，在箱子边界处突然跳变。</p>
+<p>核密度估计（kernel density estimation，KDE）的办法是：不问每个观测落在哪个箱子，而是在每个观测上放一个平滑的小鼓包，再把所有鼓包叠起来取平均。观测密集的地方，鼓包互相叠加，曲线就高；观测稀少的地方，曲线就低。</p>
+<div class="box def" id="fx-9">
+  <div class="box-title">核密度估计（Rosenblatt 1956；Parzen 1962）</div>
+  $$\hat f_h(x)=\frac1n\sum_{i=1}^nK_h(x-X_i)=\frac1{nh}\sum_{i=1}^nK\Big(\frac{x-X_i}h\Big),\qquad K_h(u)=\frac1hK\Big(\frac uh\Big).$$
+  <p>核 $K$ 是一个对称的概率密度：$\int K=1$，$\int uK(u)\d u=0$，$\mu_2(K)=\int u^2K(u)\d u&lt;\infty$；记 $R(g)=\int g^2$。带宽 $h&gt;0$ 是唯一要选的参数。常用核：高斯 $\varphi(u)$；Epanechnikov $\tfrac34(1-u^2)_+$；均匀 $\tfrac12\ind\{|u|\le1\}$。</p>
+</div>
+<p>逐个看这些符号。核 $K$ 决定鼓包的形状，带宽 $h$ 决定鼓包有多宽。前面除以 $h$，是为了让每个鼓包的面积保持为 1：变宽的同时要变矮。$(\cdot)_+$ 表示负数当作 0，所以 Epanechnikov 核是一个倒扣的抛物线，超出范围就没有了。两个记号后面会反复用到：$\mu_2(K)$ 是核自己的方差，$R(g)$ 是一个函数的平方的积分。</p>
+<p>$\hat f_h$ 本身也是一个密度：非负，积分为 1。另一种理解是：从 $n$ 个观测里随机抽一个，再加上一点大小由 $h$ 决定的噪声，得到的数就服从 $\hat f_h$。数学上，这叫经验分布 $\hat F_n$ 与 $K_h$ 做卷积。</p>
+
+<div class="box example">
+  <div class="box-title">4 个收益点的 KDE</div>
+  <p class="step"><b>第 1 步</b>4 天的收益（%）：$-1,\ 0,\ 0.5,\ 2$。用高斯核、$h=1$，求 $0$ 处的密度 $\hat f(0)$。</p>
+  <p class="step"><b>第 2 步</b>先算每个观测离 0 有几个带宽：$(0-X_i)/h=1,\ 0,\ -0.5,\ -2$。对应的鼓包高度 $\varphi$ 为 0.2420、0.3989、0.3521、0.0540，离得越远贡献越小。加起来是 1.0470。</p>
+  <p class="step"><b>第 3 步</b>除以 $nh$：$\hat f(0)=1.0470/(4\times1)=0.2617$。</p>
+  <p class="step"><b>第 4 步</b>把带宽减半，$h=0.5$。距离变为 2、0、$-1$、$-4$，$\varphi$ 值为 0.0540、0.3989、0.2420、0.0001，$\hat f(0)=0.6950/(4\times0.5)=0.3475$。带宽小了，鼓包变得又窄又高，正好落在 0 处的那个观测就更突出。</p>
+  <p class="step"><b>第 5 步</b>用软件核对（Python [9]）：<code>scipy.stats.gaussian_kde</code> 与 <code>sklearn.neighbors.KernelDensity</code> 在 $h=1$ 时都得到 0.2617。要小心 scipy 的 <code>bw_method</code> 不是 $h$ 本身，而是 $h$ 除以样本标准差。图 10 中选「算例：4 个点」可以复现。</p>
+</div>
+
+<p><strong>偏差与方差。</strong>$\hat f_h(x)$ 离真实密度有多远？固定一个点 $x$，分别求它的偏差和方差。思路是：先写出期望，它是真实密度在 $x$ 附近的加权平均；再换元，把 $h$ 从核里挪到 $f$ 里；然后用泰勒展开，看这个加权平均和 $f(x)$ 差多少。方差用同样的换元。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\hat f_h(x) &= \E K_h(x-X)=\int\frac1hK\Big(\frac{x-y}h\Big)f(y)\,\d y && n\text{ 项同分布，取其中一项} \\
+&= \int K(u)\,f(x-hu)\,\d u && u=(x-y)/h,\ \d y=-h\,\d u\text{；上下限对调抵消负号} \\
+&= \int K(u)\Big[f(x)-hu\,f'(x)+\tfrac12h^2u^2f''(x)+o(h^2)\Big]\d u && \text{对 }f\text{ 在 }x\text{ 处做二阶泰勒展开} \\
+&= f(x)+\tfrac12h^2\mu_2(K)\,f''(x)+o(h^2) && \textstyle\int K=1\text{，}\int uK=0\text{ 使一阶项消失，}\int u^2K=\mu_2 \\
+\Var\hat f_h(x) &= \frac1n\Big[\E K_h(x-X)^2-\big(\E K_h(x-X)\big)^2\Big] && n\text{ 个独立同分布的量取平均，方差除以 }n \\
+\E K_h(x-X)^2 &= \frac1h\int K(u)^2f(x-hu)\,\d u=\frac{f(x)R(K)}h+O(1) && \text{同样换元；}K_h^2\text{ 带 }1/h^2\text{，抵掉一个 }h \\
+\Var\hat f_h(x) &= \frac{f(x)R(K)}{nh}+O\Big(\frac1n\Big) && (\E K_h)^2=O(1)\text{，除以 }n\text{ 后为 }O(1/n)
+\end{aligned}
+$$
+</div>
+<p>$O(1)$ 表示 $h$ 变小时不会跟着变大的项，和带 $1/h$ 的主项相比可以忽略。这一串算下来，得到两个结论。</p>
+<p><strong>偏差 $\approx\tfrac12h^2\mu_2f''(x)$。</strong>它由曲线的弯曲程度 $f''$ 决定。峰顶往下弯，$f''&lt;0$，估计偏低；谷底往上弯，$f''&gt;0$，估计偏高。也就是说，核把峰抹平、把谷填高，因为它把旁边的高度也平均进来了。例如对标准正态密度用 $h=0.5$ 的高斯核，峰顶的真实高度是 0.399，估计值平均只有 0.357。</p>
+<p><strong>方差 $\approx f(x)R(K)/(nh)$。</strong>分母 $nh$ 说明了原因：估计 $x$ 处的密度，真正用上的是宽度约为 $h$ 的邻域里的点，点数和 $nh$ 成正比。带宽越窄，用到的点越少，估计就晃得越厉害。</p>
+<p>偏差要求 $h$ 小，方差要求 $h$ 大，必须折中。</p>
+
+<div class="viz" id="viz-kde">
+  <p class="viz-title"><span class="viz-no">图 10</span>带宽对核密度估计的影响</p>
+  <p class="viz-desc">这张图让你看到：带宽太窄、太宽时，曲线各会变成什么样。横轴是日收益（%），纵轴是密度。灰色虚线为真实密度，灰色柱为直方图，粗线是 KDE，底部的短竖线是观测。「模拟收益」是 $n$ 个 $2\times t_3$ 的日收益。读数中的 ISE 是积分平方误差 $\int(\hat f-f)^2$，表示估计曲线与真实曲线总共差多少，越小越好。勾选「显示每个鼓包」时画出每个 $K_h(x-X_i)/n$，只在 $n\le60$ 时有效。三种核都标准化为方差 1（Epanechnikov 支撑 $[-\sqrt5,\sqrt5]$，均匀核支撑 $[-\sqrt3,\sqrt3]$），所以同一个 $h$ 的平滑程度可比。</p>
+  <div class="controls" id="ctl-kde"></div>
+  <div class="sc-chart" id="ch-kde" style="height:360px"></div>
+  <div id="ro-kde"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「带宽规则」选「手动」，把 $h$ 从 0.05 拖到 3，看曲线的形状和 ISE。</li>
+      <li>依次选 Silverman、正态参考、LSCV，比较 ISE。这三种选带宽的规则在 3.9 节讲。</li>
+      <li>切换三种核，保持 $h$ 不变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$h$ 很小时，曲线在每个数据点处长出尖刺，这是方差太大：换一批样本，尖刺就换位置。$h$ 很大时，峰被压低、尾部被抬高，这是偏差太大。ISE 在中间某处最小。</li>
+      <li>正态参考规则给出的 $h$ 最大。它是 $1.06s\,n^{-1/5}$，与标准差 $s$ 成正比，而厚尾数据的 $s$ 会被少数极端收益抬高，$h$ 就跟着变大。碰上特别极端的一次收益，$s$ 甚至能翻倍。Silverman 规则改用 $\min(s,\text{IQR}/1.34)$，$h$ 稳定得多。IQR 是四分位距，即 75% 分位数减 25% 分位数，不受极端值影响。</li>
+      <li>多点几次「重新采样」比较 ISE：多数样本中 Silverman 更小，但个别样本里正态参考反而更好。LSCV 的 $h$ 在不同样本间波动较大。</li>
+      <li>换核几乎不改变曲线：核的形状远没有带宽重要。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.9 带宽选择：AMISE、Silverman 规则与交叉验证</h3>
+<p>3.8 节说明了带宽要折中，但没说折中点在哪里。要求最优带宽，先得有一个总分来衡量整条曲线的好坏。把每个点的均方误差沿整条实线加起来，就是积分均方误差（mean integrated squared error）：MISE $=\E\int(\hat f_h-f)^2$。</p>
+<p>思路是：先把 MISE 拆成偏差平方和方差，代入 3.8 节的近似式，只保留最大的两项，得到渐近积分均方误差（asymptotic MISE，AMISE）；再对 $h$ 求导，令导数为 0，解出最优带宽。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{MISE}(h) &= \int\Big[\text{Bias}^2\big(\hat f_h(x)\big)+\Var\big(\hat f_h(x)\big)\Big]\d x && \text{逐点：均方误差 = 偏差}^2+\text{方差（Fubini）} \\
+\text{AMISE}(h) &= \frac{h^4\mu_2^2}4R(f'')+\frac{R(K)}{nh} && \text{代入 3.8 节的主项；}\textstyle\int f=1 \\
+\frac{\d}{\d h}\text{AMISE} &= h^3\mu_2^2R(f'')-\frac{R(K)}{nh^2}=0 && \text{对 }h\text{ 求导，令其为 0} \\
+h_{\text{AMISE}} &= \bigg[\frac{R(K)}{\mu_2^2\,R(f'')\,n}\bigg]^{1/5}\propto n^{-1/5} && \text{两边乘 }h^2\text{，解出 }h^5\text{，再开五次方} \\
+\text{AMISE}(h_{\text{AMISE}}) &= \frac54\,\mu_2^{2/5}R(K)^{4/5}R(f'')^{1/5}\,n^{-4/5} && \text{代回去；两项之比恰为 }1:4
+\end{aligned}
+$$
+</div>
+<p>第一行交换了期望和积分的次序，Fubini 定理保证可以这样做。最后一行的 $1:4$ 是偏差项比方差项，来自第三行「导数为 0」的等式。两边乘以 $h/4$，得到 $\frac{h^4\mu_2^2}4R(f'')=\frac14\cdot\frac{R(K)}{nh}$。左边正是偏差项，右边是方差项的四分之一。AMISE 的第一项随 $h$ 按四次方增大，第二项随 $h$ 减小而增大，最低点在中间。这里的 $R(f'')$ 是真实曲线弯曲程度的总量：曲线越曲折，最优带宽越窄。由此得到两个重要结论。</p>
+<p><strong>第一，收敛比参数估计慢。</strong>最优 MISE $\propto n^{-4/5}$，而参数估计是 $n^{-1}$。样本量增加 10 倍，参数估计的平方误差缩小到十分之一，KDE 只缩小 $10^{0.8}=6.3$ 倍。这是大样本的极限值；Python [10] 用标准正态算出的实际值是 5.25、5.70 倍，还在往 6.3 靠近。</p>
+<p>维数越高，慢得越厉害。在 $d$ 维中速率变为 $n^{-4/(4+d)}$，$d=10$ 时为 $n^{-2/7}$，样本多 10 倍，误差只缩小约 1.9 倍。原因是维数一高，空间变得极大，任何一个点附近都没有几个观测。这就是「维数灾难」。</p>
+<p><strong>第二，最优带宽依赖未知的 $f$。</strong>$h_{\text{AMISE}}$ 里有 $R(f'')$，而 $f$ 正是我们要估计的东西。实际中要绕开这个循环，下面介绍两条路：一条是先假设一个大致的形状，另一条是用数据自己打分。</p>
+<p>先看第一条路。假设真实密度是正态，$R(f'')$ 就能算出来，只差一个标准差要估计：</p>
+<div class="box prop" id="fx-10">
+  <div class="box-title">正态参考规则与 Silverman 规则</div>
+  <p>假设 $f=\N(\mu,\sigma^2)$ 来计算 $R(f'')$，高斯核 $R(K)=\frac1{2\sqrt\pi}$，$\mu_2=1$：</p>
+  $$R(f'')=\frac3{8\sqrt\pi\,\sigma^5}\ \Rightarrow\ h=\Big(\frac{4}{3}\Big)^{1/5}\sigma\,n^{-1/5}\approx1.06\,\sigma\,n^{-1/5}.$$
+  <p>Silverman（1986）的稳健版本：$h=0.9\min\big(s,\ \text{IQR}/1.34\big)\,n^{-1/5}$。IQR/1.34 是正态下标准差的稳健估计，取较小者防止厚尾或双峰时 $s$ 过大；0.9 比 1.06 小，为多峰留余地。</p>
+</div>
+<p>框里的 IQR 是四分位距，也就是 75% 分位数减 25% 分位数。对正态分布，它约是标准差的 1.35 倍，Silverman 取的是 1.34。所以除以 1.34 就得到标准差的估计，而且不受极端值影响。</p>
+<p>框里 $R(f'')$ 的式子是这样来的：先对正态密度求两次导，再平方，利用「正态密度的平方还是正态的形状」把积分变成求矩。$\varphi_\sigma$ 表示 $\N(0,\sigma^2)$ 的密度。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\varphi_\sigma''(x) &= \varphi_\sigma(x)\,\frac{x^2-\sigma^2}{\sigma^4} && \text{对 }\varphi_\sigma\text{ 求两次导} \\
+R(\varphi_\sigma'') &= \frac1{\sigma^8}\int\varphi_\sigma(x)^2(x^2-\sigma^2)^2\d x && \text{平方后积分，}R(g)=\textstyle\int g^2 \\
+\varphi_\sigma(x)^2 &= \frac1{2\sqrt\pi\,\sigma}\,\varphi_{\sigma/\sqrt2}(x) && \text{平方后仍是高斯，方差减半} \\
+\int\varphi_{\sigma/\sqrt2}(x)(x^2-\sigma^2)^2\d x &= \E X^4-2\sigma^2\E X^2+\sigma^4=\tfrac34\sigma^4-\sigma^4+\sigma^4=\tfrac34\sigma^4 && X\sim\N(0,\sigma^2/2)\text{：}\E X^2=\tfrac{\sigma^2}2,\ \E X^4=3\cdot\tfrac{\sigma^4}4 \\
+R(\varphi_\sigma'') &= \frac1{\sigma^8}\cdot\frac1{2\sqrt\pi\sigma}\cdot\frac34\sigma^4=\frac3{8\sqrt\pi\sigma^5} && \text{把上面三行合起来} \\
+h^5 &= \frac{1/(2\sqrt\pi)}{n\cdot3/(8\sqrt\pi\sigma^5)}=\frac{4\sigma^5}{3n} && \text{代入 }h_{\text{AMISE}}\text{ 的公式}
+\end{aligned}
+$$
+</div>
+<p>第二条路是<strong>最小二乘交叉验证（LSCV）</strong>，不做分布假设，让数据自己给每个 $h$ 打分。目标是让积分平方误差（integrated squared error，ISE）最小，ISE 就是手上这一份样本的 $\int(\hat f_h-f)^2$。它含有未知的 $f$，但展开之后，会发现需要的部分都能从数据估出来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{ISE}(h) &= \int\hat f_h^2-2\int\hat f_hf+\int f^2 && \text{展开平方；第三项与 }h\text{ 无关} \\
+\int\hat f_hf &= \E_X\big[\hat f_h(X)\mid\text{数据}\big]\approx\frac1n\sum_{i=1}^n\hat f_{h,-i}(X_i) && X\text{ 是新观测；用留一估计代替} \\
+\text{LSCV}(h) &= \int\hat f_h^2-\frac2n\sum_{i=1}^n\hat f_{h,-i}(X_i) && \textstyle\int f^2\text{ 不影响哪个 }h\text{ 最好，丢掉} \\
+\int\hat f_h^2 &= \frac1{n^2h}\sum_{i,j}\varphi_{\sqrt2}\Big(\frac{X_i-X_j}h\Big) && \text{用高斯核时，两个 }K_h\text{ 的卷积是 }\N(0,2h^2)\text{ 的密度}
+\end{aligned}
+$$
+</div>
+<p>第二行的 $\int\hat f_hf$，是 $\hat f_h$ 在一个新观测 $X$ 处的平均高度。没有新观测，就让手上的点轮流来当：$\hat f_{h,-i}$ 是去掉第 $i$ 个点后的估计。为什么要去掉它？如果不去掉，每个点都会在自己身上放一个鼓包，$h$ 越小这个鼓包越高，估出来的误差就越小，最后总是选出 $h\to0$。留一相当于拿没参加估计的点当考题，避免自己给自己打分。</p>
+<p>三种规则谁更好？先看一份 500 个 $2\times t_3$ 收益的样本（Python [9]）。在所有候选带宽里，真正让误差最小的是 $h=0.652$。正态参考给出 $h=0.894$，偏大；Silverman 给出 $h=0.575$；LSCV 给出 $h=0.749$。对应的 ISE 分别是 0.00044、0.00025、0.00028。</p>
+<p>一份样本说明不了太多，Python [9] 又重复了 200 份。正态参考的 $h$ 多在 0.92 到 1.19 之间，ISE 的中位数是 0.00143。Silverman 的 $h$ 稳定在 0.55 到 0.63，ISE 的中位数是 0.00082，在 86% 的样本中优于正态参考。</p>
+<p>LSCV 平均来说对准了目标，但方差大，不同样本选出的 $h$ 相差很大。它还特别怕重复值。价格有最小变动单位，常会出现完全相同的收益。去掉其中一个，另一个还留在原处，于是 $h$ 越小，留一估计在那里就越高，LSCV 会误以为极小的 $h$ 最好。</p>
+<p><strong>精确 MISE。</strong>上面的最优带宽来自近似式，它本身准不准，正态参考规则又会错多少？有一种情形可以精确计算：$f$ 是几个正态分布的混合，核也是高斯（Marron &amp; Wand 1992）。设 $f=\sum_lw_l\N(\mu_l,\sigma_l^2)$，$w_l$ 是第 $l$ 个成分的权重。记 $\Omega_a[l,l']=\varphi_{\sqrt{ah^2+\sigma_l^2+\sigma_{l'}^2}}(\mu_l-\mu_{l'})$，它是一个矩阵，每一格对应一对成分，$a$ 取 0、1、2。则</p>
+$$\text{MISE}(h)=\frac1{2\sqrt\pi\,nh}+\bm w\T\Big[\big(1-\tfrac1n\big)\Omega_2-2\Omega_1+\Omega_0\Big]\bm w.$$
+<p>不必记住它，知道来历就行：两个正态密度相乘再积分，结果还是一个正态密度在某点的值。期望估计 $\E\hat f_h=f*K_h$（$*$ 表示卷积）相当于给每个成分的方差加上 $h^2$，也是正态混合。所以展开 MISE 后出现的 $\int(f*K_h)^2$、$\int(f*K_h)f$、$\int f^2$ 都能写出来，依次对应 $\Omega_2$、$\Omega_1$、$\Omega_0$。</p>
+<p>有了精确值，就可以检验正态参考规则（Python [10]）。最后一列是用它的带宽时，误差是最优误差的多少倍：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>真实密度</th><th>$n$</th><th>最优 $h^*$</th><th>AMISE 的 $h$</th><th>正态参考 $h$</th><th>正态参考的 MISE / 最优</th></tr></thead>
+<tbody>
+<tr><td>标准正态</td><td>1000</td><td>0.272</td><td>0.266</td><td>0.266</td><td>1.00</td></tr>
+<tr><td>双峰 $\tfrac12\N(-1.5,0.5^2)+\tfrac12\N(1.5,0.5^2)$</td><td>1000</td><td>0.158</td><td>0.153</td><td>0.421</td><td>7.08</td></tr>
+<tr><td>尖峰厚尾 $\tfrac23\N(0,1)+\tfrac13\N(0,0.1^2)$</td><td>1000</td><td>0.044</td><td>0.041</td><td>0.218</td><td>13.73</td></tr>
+</tbody></table></div>
+<p>先看中间两列：AMISE 的带宽和真正的最优值很接近，近似式本身没问题。出问题的是「假设 $f$ 是正态」。数据真是正态时，正态参考规则几乎完美。但对双峰与尖峰厚尾的密度，它选出的带宽是最优值的 2.7–5 倍，误差是最优的 7–14 倍。双峰的峰被压低、峰谷被填高，带宽再大就会抹成单峰；尖峰则被压平。收益率分布恰恰常常是「尖峰厚尾」的，所以这条规则要慎用。</p>
+
+<div class="viz" id="viz-mise">
+  <p class="viz-title"><span class="viz-no">图 11</span>精确 MISE：偏差与方差的权衡</p>
+  <p class="viz-desc">这张图让你看到：最优带宽在哪里，几种规则离它多远。左图的横轴是带宽 $h$，纵轴是误差，都用对数刻度。精确 MISE（黑）= 积分方差（蓝）+ 积分偏差平方（橙）。竖线标出最优 $h^*$、AMISE 的 $h$、正态参考 $h$ 与 Silverman $h$；后两个用总体的标准差与 IQR 算，不含抽样误差。右图是真实密度，以及用最优带宽和正态参考带宽时，估计曲线的平均样子 $\E\hat f_h=f*K_h$。它与真实密度的差距就是偏差。</p>
+  <div class="controls" id="ctl-mise"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mise-c"></div>
+    <div class="sc-chart" id="ch-mise-f"></div>
+  </div>
+  <div id="ro-mise"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>三种密度各看一次，读「正态参考」那一项的 MISE 是最优的多少倍，再看右图的形状。</li>
+      <li>把 $\log_{10}n$ 从 2 拖到 4，也就是 $n$ 从 100 到 10 000，看 $h^*$ 怎样移动。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>在对数坐标里，积分方差几乎是一条斜率为 $-1$ 的直线，因为它 $\propto1/(nh)$；偏差平方在小 $h$ 时按 $h^4$ 上升。一条降、一条升，MISE 的最低点就在两者交叉附近。</li>
+      <li>双峰与尖峰厚尾时，正态参考 $h$ 远在 $h^*$ 右侧。右图中，它的平均曲线把双峰的峰明显压低、峰谷填高，或者把尖峰压平。Silverman 规则好一些，但仍偏大。</li>
+      <li>$n$ 增大 10 倍，$h^*$ 约缩小为 $10^{-1/5}=0.63$ 倍，所有竖线一起左移。数据多了，窄一点的邻域里也有足够的点，就可以少一点平滑。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8–3.9</summary>
+  <p>(a) 样本量从 1 000 增加到 32 000，最优带宽变为原来的多少？(b) 为什么 KDE 会低估峰的高度？(c) 用 KDE 估计 99% VaR 有什么问题？</p>
+  <p><strong>答</strong>：(a) 最优带宽 $\propto n^{-1/5}$，样本多了 32 倍，$32^{-1/5}=1/2$，变为一半。(b) 偏差 $\approx\tfrac12h^2\mu_2f''(x)$，峰顶 $f''&lt;0$，偏差为负。(c) 99% VaR 是最差的 1% 那条线，要靠尾部的密度来算，而那里数据极少，相对误差很大。估计值的标准差约为 $\sqrt{fR(K)/(nh)}$，除以 $f$ 得到 $\sqrt{R(K)/(nhf)}$，$f$ 越小，这个比值越大。高斯核的尾巴又比厚尾收益衰减得快，样本最极端的观测之外，估计的密度几乎为 0。尾部风险要用 C06 的极值方法，例如给超过门槛的部分拟合 GPD（广义帕累托分布）。</p>
+</details>
+
+<h3>3.10 局部回归：Nadaraya–Watson 与局部线性</h3>
+<p>研究订单簿不平衡 $x$（归一化到 $[0,1]$）与下一分钟收益 $y$ 的关系，也就是知道 $x$ 之后 $y$ 平均是多少：$m(x)=\E[Y\mid X=x]$。线性回归强行规定它是一条直线。多项式回归灵活一些，但所有点共用一套系数，远处的几个点就能牵动整条曲线，在边界处还容易乱摆。</p>
+<p>非参数回归换一个思路，和核密度估计一样：要估计 $x$ 处的 $m(x)$，只用 $x$ 附近的点，越近的点权重越大。拿到这些点之后怎么用，有两种做法。一种是直接加权平均，另一种是在局部拟合一条直线。</p>
+<div class="box def" id="fx-11">
+  <div class="box-title">Nadaraya–Watson 估计与局部线性回归</div>
+  <p><strong>Nadaraya–Watson</strong>（局部常数）：</p>
+  $$\hat m_{\text{NW}}(x)=\frac{\sum_iK_h(x-x_i)\,y_i}{\sum_iK_h(x-x_i)}=\argmin_a\sum_iK_h(x-x_i)(y_i-a)^2.$$
+  <p><strong>局部线性</strong>：在每个 $x$ 处解加权最小二乘</p>
+  $$(\hat a,\hat b)=\argmin_{a,b}\sum_iK_h(x-x_i)\big(y_i-a-b(x_i-x)\big)^2,\qquad\hat m_{\text{LL}}(x)=\hat a.$$
+  <p>两者都可写成 $\hat m(x)=\sum_il_i(x)\,y_i$，权重 $l_i(x)$ 只依赖于 $x$ 与 $x_1,\dots,x_n$——是 $y$ 的线性平滑器。</p>
+</div>
+<p>$K_h(x-x_i)$ 就是第 $i$ 个点的权重，离 $x$ 越远越小。$\argmin_a$ 表示让后面的式子最小的那个 $a$。NW（Nadaraya–Watson）的第二个等号说的是：加权平均，就是在局部拟合一条水平线的结果。局部线性（local linear，LL）则允许这条线倾斜。注意，每换一个 $x$，就要重新加权、重新拟合一次，最后只取这条线在 $x$ 处的高度。</p>
+<p>框里最后一句的「线性平滑器」也要说明。它不是说拟合出来的是直线，而是说：每个拟合值都是 $y_i$ 的加权和，权重与 $y$ 无关。3.11 节的捷径公式就靠这一点。</p>
+<p>两种估计差在哪里？局部线性就是前置回顾里的加权最小二乘，设计矩阵的第 $i$ 行为 $(1,\ x_i-x)$。横坐标减去了 $x$，所以截距 $\hat a$ 就是 $x$ 处的拟合值。下面把它的解写出来，和 NW 对比：</p>
+<div class="derive">
+$$
+\begin{aligned}
+w_i &= K_h(x-x_i),\quad \bar x_w=\frac{\sum w_ix_i}{\sum w_i},\quad \bar y_w=\frac{\sum w_iy_i}{\sum w_i} && \text{邻域内的加权均值；}\bar y_w\text{ 就是 NW 估计} \\
+\hat b &= \frac{\sum w_i(x_i-\bar x_w)(y_i-\bar y_w)}{\sum w_i(x_i-\bar x_w)^2} && \text{和普通回归的斜率一样，只是每项乘了权重} \\
+\hat a+\hat b(\bar x_w-x) &= \bar y_w && \text{加权回归线经过加权均值点} \\
+\hat m_{\text{LL}}(x)=\hat a &= \bar y_w-\hat b\,(\bar x_w-x)=\hat m_{\text{NW}}(x)-\hat b\,(\bar x_w-x) && \text{移项；}\bar y_w\text{ 就是 NW}
+\end{aligned}
+$$
+</div>
+<p>最后一行是关键：局部线性等于 NW 减去一个修正。NW 用的那些点，平均位置在 $\bar x_w$，所以它实际估计的更接近 $m(\bar x_w)$，而不是 $m(x)$。邻居左右对称时，$\bar x_w\approx x$，没有问题。邻居偏在一边时，$\bar x_w\ne x$，局部线性就沿着局部斜率，把结果从 $\bar x_w$ 拉回到 $x$。</p>
+<p>这个修正在边界处最重要。在最左端 $x=0$，所有邻居都在右边，$\bar x_w&gt;0$，只要曲线在那里有坡度，NW 就会偏。</p>
+
+<div class="box example">
+  <div class="box-title">边界点 $x=0$ 的两种估计</div>
+  <p class="step"><b>第 1 步</b>4 个点 $(x,y)=(0,1.0),(1,1.4),(2,2.6),(3,2.9)$，求 $x=0$ 处的估计。用 Epanechnikov 型权重 $w_i=(1-(x_i/h)^2)_+$，$h=2.5$，得 $w=1,\ 0.84,\ 0.36,\ 0$。核前面的常数因子分子分母会约掉，所以省略。</p>
+  <p class="step"><b>第 2 步</b>NW 是加权平均：$\hat m(0)=\frac{1\times1.0+0.84\times1.4+0.36\times2.6}{2.2}=\frac{3.112}{2.2}=1.4145$。它比 $x=0$ 处的观测 1.0 高很多，因为右边 $x=1$、$x=2$ 两个点都更高，也被平均进来了。$x=3$ 的权重是 0，没有参加。</p>
+  <p class="step"><b>第 3 步</b>局部线性做修正。邻居的平均位置是 $\bar x_w=(0+0.84+0.72)/2.2=0.7091$，不是 0。$\bar y_w=1.4145$，局部斜率 $\hat b=0.7167$。沿斜率退回 0.7091 的距离：$\hat m(0)=1.4145-0.7167\times0.7091=0.9063$。</p>
+  <p class="step"><b>第 4 步</b>Python [11] 用矩阵形式 $(Z\T WZ)^{-1}Z\T W\bm y$ 得到同样的截距 0.9063。作为参照，全部 4 点等权的普通最小二乘截距为 0.94。在图 12 中选「算例」可以复现前两个数。</p>
+</div>
+
+<p><strong>边界偏差有多大？</strong>设 $x_i$ 在 $[0,1]$ 上均匀分布，看左端点 $x=0$。思路是：点很多时，NW 的加权求和可以换成积分；然后换元，把 $h$ 挪到 $m$ 里；再对 $m$ 做一阶泰勒展开。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\hat m_{\text{NW}}(0) &\approx \frac{\int_0^1K_h(t)\,m(t)\,\d t}{\int_0^1K_h(t)\,\d t} && n\text{ 大时，分子分母各自换成期望；数据只在 0 的右边} \\
+&= \frac{\int_0^{1/h}K(u)\,m(hu)\,\d u}{\int_0^{1/h}K(u)\,\d u} && \text{换元 }t=hu \\
+&\approx m(0)+h\,m'(0)\,\frac{\int_0^\infty uK(u)\,\d u}{\int_0^\infty K(u)\,\d u} && m(hu)\approx m(0)+hu\,m'(0)\text{；}h\text{ 小时，上限 }1/h\text{ 视为 }\infty \\
+&= m(0)+h\,m'(0)\sqrt{2/\pi} && \text{高斯核：}\textstyle\int_0^\infty u\varphi=\varphi(0)=\frac1{\sqrt{2\pi}},\ \int_0^\infty\varphi=\frac12
+\end{aligned}
+$$
+</div>
+<p>所以边界上 NW 的偏差约为 $0.8\,h\,m'(0)$，与 $h$ 成正比，记作 $O(h)$。内部点则好得多：左右邻居对称，左边拉低的和右边抬高的互相抵消，偏差只剩 $O(h^2)$。$h$ 是一个小数，例如 0.05，那么 $h^2=0.0025$，两者差了 20 倍。</p>
+<p>局部线性在边界处也能做到 $O(h^2)$。原因是它的权重满足 $\sum_il_i(x)=1$ 与 $\sum_il_i(x)(x_i-x)=0$，习题 8 会证明。这两条合起来的意思是：如果 $m$ 本身是直线，局部线性估计平均起来正好等于它，没有偏差。所以偏差只来自 $m$ 的弯曲，也就是二阶项。这是 Fan（1992）推荐局部线性的主要理由。</p>
+<p>代价是边界处的方差更大，因为它要多估一个斜率，而边界处的点又都在一边。Python [11] 用模拟核对了这些结论：$m(x)=\sin(2\pi x)+2x$，$m'(0)=2\pi+2$，$n=200$，噪声标准差 0.4，500 次。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$h$</th><th>NW 在 $x=0$ 的偏差</th><th>理论 $h\,m'(0)\sqrt{2/\pi}$</th><th>LL 在 $x=0$ 的偏差</th><th>标准差 NW / LL</th><th>$x=0.5$ 处偏差 NW / LL</th></tr></thead>
+<tbody>
+<tr><td>0.03</td><td>+0.204</td><td>0.198</td><td>−0.002</td><td>0.134 / 0.243</td><td>+0.002 / +0.001</td></tr>
+<tr><td>0.06</td><td>+0.390</td><td>0.397</td><td>+0.017</td><td>0.099 / 0.162</td><td>−0.001 / −0.000</td></tr>
+<tr><td>0.10</td><td>+0.608</td><td>0.661</td><td>+0.085</td><td>0.085 / 0.118</td><td>−0.002 / −0.003</td></tr>
+</tbody></table></div>
+<p>看 $h=0.06$ 那一行。NW 在边界偏了 0.390，与理论值 0.397 吻合；局部线性只偏 0.017。局部线性的标准差确实更大，0.162 对 0.099，但和省下的偏差相比很划算。最后一列是内部点 $x=0.5$，两种方法的偏差都几乎为零，因为这里 $m''(0.5)=0$，连二阶项也没有了。</p>
+<p>别的章里也用到过这两种估计。B15 说「注意力就是核平滑」，指的正是 NW：输出是各个值的加权平均，越相关权重越大。C02 的断点回归在门槛两侧用局部线性，正是因为门槛对两侧的数据来说都是边界。</p>
+<p><strong>LOESS</strong>（Cleveland 1979）是实践中最常用的局部回归，在局部线性的基础上做了几处改进：</p>
+<ul>
+  <li>用三次立方核 $(1-|u|^3)^3_+$，太远的点权重正好为 0。</li>
+  <li>带宽不固定，而是取「刚好包含最近 $\lfloor sn\rfloor$ 个点」的宽度，$s$ 叫跨度（span），是要用的数据比例。数据稀疏处，带宽自动放宽。</li>
+  <li>可以把局部直线换成局部二次曲线。</li>
+  <li>可以再做几轮稳健化迭代：每轮用 bisquare 权重给残差大的点降低分量，压低离群点的影响。</li>
+</ul>
+
+<div class="viz" id="viz-loc">
+  <p class="viz-title"><span class="viz-no">图 12</span>Nadaraya–Watson vs 局部线性：边界偏差</p>
+  <p class="viz-desc">这张图让你看到：在数据的边缘，NW 会系统性地偏，局部线性的偏差小得多。左图是一份数据与两种拟合，灰色虚线是真实的 $m(x)=\sin(2\pi x)+2x$。底部的灰色曲线是在 $x_0$ 处的核权重（右轴），表示哪些点在起作用；绿色线段是局部线性在 $x_0$ 处拟合的直线。右图把 $[0,0.3]$ 这一段放大，画的是重复 100 次的平均拟合，它与真实 $m$ 之差就是偏差。模拟设置：$x\sim U(0,1)$，$n=200$，噪声标准差 0.4，高斯核。</p>
+  <div class="controls" id="ctl-loc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-loc-f"></div>
+    <div class="sc-chart" id="ch-loc-b"></div>
+  </div>
+  <div id="ro-loc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$x_0$ 默认是 0，也就是最左端。先看这时的核权重和绿色线段，再把 $x_0$ 拖到 0.5，比较核权重的形状。</li>
+      <li>把 $x_0$ 拖回 0，把带宽 $h$ 从 0.02 拖到 0.15，看右图和读数里的偏差。</li>
+      <li>选「算例（4 点）」，核对读数里 $x_0=0$ 处的 1.4145 与 0.9063。这时右图换成柱状图，画的是两种方法分给 4 个点的权重 $l_i(x_0)$，每个权重乘以 $y_i$ 再加起来，就是拟合值。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$x_0=0.5$ 时，核权重左右对称，两边都有邻居；$x_0=0$ 时只剩右半边。右图中 NW 的平均曲线在 $x=0$ 附近明显高于真实 $m$，因为 $m$ 在这里往上走，右边的邻居都更高。$h=0.06$ 时大约高 0.4，与公式 $0.8\,h\,m'(0)$ 一致。局部线性的平均曲线这时几乎贴着真实 $m$。</li>
+      <li>$h$ 增大时，NW 的边界偏差近似线性地增大。$h$ 较大时它略低于 $0.8\,h\,m'(0)$，因为 $m$ 在稍远处开始往下弯，一阶近似不够用了。局部线性也因为这个弯曲开始偏：$h=0.15$ 时约偏 0.2，但仍不到 NW（约 0.8）的三分之一。</li>
+      <li>在内部，两种方法都在峰谷处出现 $O(h^2)$ 的偏差，峰被削平。这一点局部线性帮不上忙，只能靠减小 $h$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.11 平滑矩阵、有效自由度与留一交叉验证</h3>
+<p>局部回归也要选带宽。选得太窄会过拟合，太宽会把规律抹掉。A11 的线性回归有两样现成的工具：用参数个数衡量复杂度，用杠杆值快速算出留一误差。局部回归没有「参数个数」，但这两样工具都能搬过来，因为拟合值仍是 $y$ 的加权和。</p>
+<p>把 $n$ 个拟合值写成向量：$\hat{\bm y}=L\bm y$，$L_{ij}=l_j(x_i)$ 是第 $j$ 个点对第 $i$ 个拟合值的权重。$L$ 叫平滑矩阵，它扮演 A11 帽子矩阵的角色。对角元 $L_{ii}$ 是第 $i$ 个点对自己的拟合值有多大影响，也就是杠杆值。</p>
+<ul>
+  <li><strong>有效自由度</strong> $\text{df}=\operatorname{tr}L=\sum_iL_{ii}$，也就是把所有杠杆值加起来。线性回归中 $\operatorname{tr}H=p$，正好是参数个数，所以这里的 df 可以读作「相当于用了几个参数」。$h$ 越小，每个点越只听自己的，$L_{ii}$ 越大，df 也越大。Python [12]：$h=0.3$ 时 df = 2.7，接近一条直线的 2；$h=0.05$ 时 9.1；$h=0.01$ 时 40.6。</li>
+  <li><strong>留一交叉验证（LOOCV）的捷径</strong>：$\text{CV}(h)=\frac1n\sum_i\big(\frac{y_i-\hat y_i}{1-L_{ii}}\big)^2$。只拟合一次，把每个残差除以 $1-L_{ii}$，就得到「删掉这个点再预测它」的误差。</li>
+  <li><strong>广义交叉验证（GCV）</strong>把每个 $L_{ii}$ 换成平均值 $\text{df}/n$，算起来更省事：$\text{GCV}(h)=\frac{\frac1n\sum(y_i-\hat y_i)^2}{(1-\text{df}/n)^2}$。</li>
+</ul>
+<p>LOOCV 和 GCV 都在做同一件事：给训练误差加价。一个点对自己的影响越大，曲线就越贴着它走，它的残差也就被压得越小，分母 $1-L_{ii}$ 把这部分补回来。</p>
+<p>为什么捷径对局部线性<em>精确</em>成立？在 $x_i$ 处的局部拟合是一次加权最小二乘，设计行 $\bm z_j=(1,x_j-x_i)$，权重 $w_j$。删除第 $i$ 个点后，在 $x_i$ 处重新拟合，其他点的权重不变。所以这就是 A11 里「从回归中删掉一个点」的问题。思路是：先认出 $L_{ii}$ 就是这次回归的杠杆值，再用 Sherman–Morrison 公式写出删点之后的逆矩阵，最后把删点后的预测值化简。</p>
+<p>记 $A=Z\T WZ$，$h_{ii}=w_i\bm z_i\T A^{-1}\bm z_i$。$h_{ii}$ 是杠杆值，带两个下标，不要和带宽 $h$ 混淆。Sherman–Morrison 公式的用处是：矩阵只减去一项 $w_i\bm z_i\bm z_i\T$ 时，新的逆可以由旧的逆直接改出来，不必重算。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat y_i &= \bm z_i\T A^{-1}Z\T W\bm y,\quad \bm z_i=(1,0)\T && \text{横坐标减去了 }x_i\text{，所以拟合值就是截距} \\
+L_{ii} &= \bm z_i\T A^{-1}\bm z_i\,w_i=h_{ii} && \text{上式中 }y_i\text{ 的系数，也就是第 }i\text{ 点的杠杆值} \\
+A_{-i}^{-1} &= (A-w_i\bm z_i\bm z_i\T)^{-1}=A^{-1}+\frac{w_iA^{-1}\bm z_i\bm z_i\T A^{-1}}{1-h_{ii}} && \text{Sherman–Morrison 公式；}A_{-i}\text{ 是删掉第 }i\text{ 点后的 }A \\
+\bm z_i\T A_{-i}^{-1} &= \bm z_i\T A^{-1}\Big(1+\frac{h_{ii}}{1-h_{ii}}\Big)=\frac{\bm z_i\T A^{-1}}{1-h_{ii}} && \text{左乘 }\bm z_i\T\text{，并代入 }w_i\bm z_i\T A^{-1}\bm z_i=h_{ii} \\
+\hat y_{-i} &= \bm z_i\T A_{-i}^{-1}\big(Z\T W\bm y-w_i\bm z_iy_i\big)=\frac{\hat y_i-h_{ii}y_i}{1-h_{ii}} && \text{右端也要去掉第 }i\text{ 点的那一项，再用上一行} \\
+y_i-\hat y_{-i} &= \frac{y_i(1-h_{ii})-\hat y_i+h_{ii}y_i}{1-h_{ii}}=\frac{y_i-\hat y_i}{1-L_{ii}} && \text{通分，}h_{ii}y_i\text{ 抵消}
+\end{aligned}
+$$
+</div>
+<p>结论是：删掉第 $i$ 个点后的预测误差，等于原来的残差除以 $1-L_{ii}$，没有用到任何近似。Python [12] 核对过：$h=0.05$ 时，捷径和「逐点删除、重新拟合 200 次」的结果一样，都是 0.13475。</p>
+<p>用它来选带宽，结果如下。最后一行只有在模拟里才算得出来，它是估计曲线与真实 $m$ 的均方根误差（RMSE）：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$h$</th><th>0.01</th><th>0.02</th><th>0.03</th><th>0.05</th><th>0.08</th><th>0.12</th><th>0.2</th><th>0.3</th></tr></thead>
+<tbody>
+<tr><td>df</td><td>40.6</td><td>20.8</td><td>14.3</td><td>9.1</td><td>6.2</td><td>4.6</td><td>3.4</td><td>2.7</td></tr>
+<tr><td>训练 MSE</td><td>0.087</td><td>0.110</td><td>0.117</td><td>0.123</td><td>0.132</td><td>0.152</td><td>0.212</td><td>0.290</td></tr>
+<tr><td>LOOCV</td><td>0.146</td><td>0.140</td><td>0.137</td><td><b>0.135</b></td><td>0.141</td><td>0.159</td><td>0.219</td><td>0.300</td></tr>
+<tr><td>与真实 $m$ 的 RMSE</td><td>0.385</td><td>0.175</td><td>0.124</td><td>0.097</td><td><b>0.084</b></td><td>0.123</td><td>0.269</td><td>0.412</td></tr>
+</tbody></table></div>
+<p>训练 MSE 随 $h$ 减小一路下降，靠它选带宽，只会选到最窄的那个，也就是过拟合。LOOCV 呈 U 形，在 $h=0.05$ 最小；真实误差在 $h=0.08$ 最小。交叉验证选出的带宽量级正确，但并不精确：它本身有抽样波动，也常会选得略小。</p>
+
+<div class="viz" id="viz-cv">
+  <p class="viz-title"><span class="viz-no">图 13</span>用 LOOCV / GCV 选择局部线性的带宽</p>
+  <p class="viz-desc">这张图让你看到：训练误差为什么不能用来选带宽，交叉验证又能选得多准。左图的横轴是带宽 $h$（对数刻度），纵轴是均方误差，四条线是训练 MSE、LOOCV、GCV 与「到真实 $m$ 的均方误差 + $\sigma^2$」，圆点为 LOOCV 的最小值。真实误差要加上 $\sigma^2$，是因为交叉验证预测的是带噪声的 $y$，噪声那一份永远去不掉，加上之后才能放在一起比。右图是当前 $h$（橙）与 LOOCV 选出的 $h$（蓝）的拟合。数据的生成方式与图 12 相同。</p>
+  <div class="controls" id="ctl-cv"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cv-c"></div>
+    <div class="sc-chart" id="ch-cv-f"></div>
+  </div>
+  <div id="ro-cv"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>滑块调的是 $\log_{10}h$。拖到 $-2$（$h=0.01$）和 $-0.5$（$h\approx0.32$），看右图的拟合与读数中的 df。</li>
+      <li>多次「重新采样」，看 LOOCV 选出的 $h$ 怎样变化；再把噪声 $\sigma$ 加大到 1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>训练 MSE 随 $h$ 减小一路下降，因为曲线越来越贴着每个点走，连噪声也学进去了。LOOCV 与 GCV 呈 U 形且几乎重合，最低点通常在真实误差曲线最低点的附近。但 U 形底部很平，选出的 $h$ 可能偏离一倍左右，好在这时误差也差不了多少。</li>
+      <li>LOOCV 选出的 $h$ 在不同样本间有明显波动。噪声增大时，真实误差最小的 $h$ 变大、df 变小，因为要平均更多的点才压得住噪声。LOOCV 多数时候跟着变大，但个别样本里会停在过小的 $h$。这就是用交叉验证选带宽的风险：它自己也有方差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.10–3.11</summary>
+  <p>(a) 为什么 NW 在内部点的偏差是 $O(h^2)$、在边界是 $O(h)$？(b) 某局部回归的 df = 12，$n=300$。GCV 的分母是多少？(c) 用训练 MSE 选带宽会选出什么？</p>
+  <p><strong>答</strong>：(a) 内部点的邻居对称分布在两侧，$\int uK(u)\,\d u=0$ 使一阶项抵消。边界处只有一侧，$\int_0^\infty uK&gt;0$，一阶项留下。补充一点：如果 $x$ 的分布不均匀，密度为 $f$，内部的邻居也不完全对称，NW 会多出一个 $h^2m'f'/f$ 项，局部线性没有。(b) $(1-12/300)^2=0.9216$。(c) $h\to0$。每个点只用自己拟合，训练误差为 0，df $=n$，这是完全的过拟合。</p>
+</details>
+
+<details class="verify" id="verify-c10">
+  <summary>验证：ECDF 方差与 DKW 常数、KS 算例与 Kolmogorov 分位数、符号秩与 Mann–Whitney 的精确分布及矩、Kruskal–Wallis 算例、ARE 积分、KDE 算例、正态参考带宽、精确 MISE 与模拟、NW 边界常数、局部线性算例、LOOCV 捷径</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C10_nonparametric.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-12">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>经验分布</strong>：整条曲线以 $1/\sqrt n$ 的速度靠近 $F$。DKW 带 $\hat F_n\pm\sqrt{\ln(2/\alpha)/(2n)}$ 对任意 $F$、任意 $n$ 都是有效的同时置信带。</li>
+    <li><strong>与分布无关</strong>：KS 统计量与秩统计量在原假设下的分布，和数据服从哪种连续分布无关。原因是概率积分变换与可交换性。参数由数据估计时这个性质消失，要重新模拟临界值。</li>
+    <li><strong>各检验回答的问题不同</strong>，而且都不是「均值」。符号检验看中位数，符号秩检验看是否以 0 为对称中心，Mann–Whitney 看 $\P(A&gt;B)=\tfrac12$ 是否成立，KS 看整条分布。</li>
+    <li><strong>秩检验的效率</strong>：Mann–Whitney 相对 $t$ 检验的 ARE $=12\sigma^2(\int f^2)^2$。正态时 0.955，最坏 0.864，厚尾时可以远大于 1。</li>
+    <li><strong>核密度估计</strong>：偏差 $\approx\tfrac12h^2\mu_2f''$，方差 $\approx fR(K)/(nh)$。最优 $h\propto n^{-1/5}$，最优 MISE $\propto n^{-4/5}$，$d$ 维为 $n^{-4/(4+d)}$。带宽远比核的形状重要。</li>
+    <li><strong>选带宽</strong>：正态参考规则对多峰、尖峰厚尾的密度严重过平滑；Silverman 规则稍好；LSCV 平均来说没有偏，但不同样本间波动大。</li>
+    <li><strong>局部回归</strong>：Nadaraya–Watson 在边界有 $O(h)$ 偏差，局部线性在各处都是 $O(h^2)$。两者都是线性平滑器，有效自由度 df $=\operatorname{tr}L$，LOOCV 有精确的捷径公式。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>ECDF + DKW 带</td><td>描述整个分布、分位数的同时不确定性</td><td>独立同分布</td><td>前后几天有关联（如波动聚集）时，带子偏窄</td><td>块 bootstrap（A10）：整段整段地重抽，保留前后的关联</td></tr>
+<tr><td>单样本 KS</td><td>检验事先完全指定的分布，如 PIT 检验</td><td>独立、$F_0$ 连续且事先指定</td><td>参数从数据估计，临界值就不对了；对尾部不敏感</td><td>Lilliefors；给尾部加权的 Anderson–Darling；专门检验正态性的 Shapiro–Wilk</td></tr>
+<tr><td>两样本 KS</td><td>比较两段时期 / 两个市场的整体分布</td><td>两组各自独立同分布</td><td>只关心平移时功效低于专门检验</td><td>Mann–Whitney；两样本 Anderson–Darling</td></tr>
+<tr><td>符号 / 符号秩检验</td><td>配对数据，厚尾或有离群值</td><td>差值独立；符号秩还要求对称</td><td>差值偏斜时符号秩不再只检验中位数</td><td>符号检验、配对 bootstrap</td></tr>
+<tr><td>Mann–Whitney</td><td>两组比较：厚尾、有离群值，或者数据只分高低、没有确切数值（如信用评级）</td><td>组内独立同分布，组间独立</td><td>把结果解读成中位数之差，而两组的方差或形状不同；大量并列</td><td>Brunner–Munzel（允许两组方差不同的秩检验）、置换检验（A10）</td></tr>
+<tr><td>Kruskal–Wallis</td><td>多组比较，非正态</td><td>和 Mann–Whitney 相同</td><td>只说「有差别」，不说哪两组</td><td>两两 MW + 多重检验校正（A09）</td></tr>
+<tr><td>KDE</td><td>看一维或低维密度的形状、作图、平滑的 bootstrap</td><td>独立同分布；密度足够光滑</td><td>高维（维数灾难）；数据有边界，如成交量不能为负；极端尾部</td><td>高维用高斯混合（B08）；有边界先取对数；尾部用 GPD（C06）</td></tr>
+<tr><td>局部线性 / LOESS</td><td>一两个自变量的非线性关系、探索性分析</td><td>$m$ 光滑；误差独立</td><td>高维；外推到没有数据的地方；曲线有的地方平、有的地方陡，一个带宽不够用</td><td>样条（分段多项式）、GAM（各变量的平滑曲线相加）、树模型（B06/B07）、高斯过程（B10）</td></tr>
+<tr><td>$t$ 检验 / 参数模型</td><td>数据近似正态或样本很大且尾部不太厚</td><td>有限方差</td><td>柯西型厚尾、离群值</td><td>本章的秩方法</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章的三个工具，在别的章里反复出现。</p>
+<ul>
+  <li><strong>秩。</strong>秩检验是 A10 置换检验的特例：把原始值换成秩之后，置换分布不再依赖数据，可以预先制表。B02 的 AUC 就是 Mann–Whitney 统计量除以总配对数。C07 的共形预测和秩检验用的是同一个事实：数据可交换时，新观测排第几名是均匀分布的。A16 讲 Copula 时用到的 Kendall $\tau$，也只看先后次序，是一种秩相关。</li>
+  <li><strong>经验分布。</strong>它是 A10 bootstrap 的抽样对象；如果改从 KDE 里抽，就叫「平滑 bootstrap」。C08 处理的是删失数据，也就是有些观测只知道「到这时还没发生」。那里的 Kaplan–Meier 估计是删失情形下的经验分布，对数秩检验是删失情形下的秩检验。</li>
+  <li><strong>核与局部平均。</strong>B15 的 softmax 注意力就是 Nadaraya–Watson 回归，C02 的断点回归用局部线性。B05 的核技巧与 B10 的高斯过程里，核的作用是度量两个点有多相似，和这里「越近权重越大」是相通的。B08 的高斯混合是另一种灵活的密度估计。C06 的极值理论则接手 KDE 无能为力的极端尾部。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>C10 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的基础，右边和下方是用到本章工具的地方。悬停节点查看联系，点击可以跳到那一章。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A10」「B02」「B15」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A10：秩检验就是对秩做置换检验。B02：AUC 就是 Mann–Whitney 统计量除以配对数。B15：注意力就是 Nadaraya–Watson 核平滑。名字不同，算的是同一个东西。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本按正文的顺序，把每一节的数字算一遍。[1]–[3] 是 DKW 带的覆盖率、KS 算例与 Lilliefors 临界值、两样本 KS 与 $t$、Mann–Whitney 的功效。[4]–[8] 是秩检验：符号秩与 Mann–Whitney 的精确分布用枚举得到，并和 scipy 对照；然后是厚尾噪声下的功效、ARE 的数值积分、Kruskal–Wallis 算例与置换 $p$ 值。[9][10] 是 KDE：算例与 scipy / sklearn 对照、Silverman 与 LSCV 带宽、高斯混合的精确 MISE。[11][12] 是局部回归：NW 与局部线性的边界偏差、平滑矩阵、有效自由度与 LOOCV 捷径。完整脚本见 <a href="code/C10_nonparametric.py"><code>code/C10_nonparametric.py</code></a>。</p>
+<pre><code class="language-python" id="code-c10">"""C10 非参数统计：经验分布与 DKW 带、KS 检验（单样本、Lilliefors、两样本）、符号检验与 Wilcoxon 符号秩检验、
+Mann–Whitney、厚尾下的功效与渐近相对效率、Kruskal–Wallis、核密度估计与带宽（Silverman、LSCV、精确 MISE）、
+Nadaraya–Watson 与局部线性回归、留一交叉验证。
+
+只用 numpy / scipy / sklearn。运行：python C10_nonparametric.py
+"""
+import itertools
+import numpy as np
+from scipy import stats, integrate, optimize
+from sklearn.neighbors import KernelDensity
+
+rng = np.random.default_rng(10)
+np.set_printoptions(precision=4, suppress=True)
+
+
+def ks_stat(x, cdf):
+    """单样本 KS 统计量 D = max(D⁺, D⁻)，按排序后的 F(x_(i)) 计算。"""
+    u = np.sort(cdf(x)); n = len(u); i = np.arange(1, n + 1)
+    return max(np.max(i / n - u), np.max(u - (i - 1) / n))
+
+
+def ranks(x):
+    """平均秩（并列取平均），与 scipy.stats.rankdata 相同。"""
+    return stats.rankdata(x)
+
+
+# ---------------------------------------------------------------
+print("[1] 经验分布函数：Glivenko–Cantelli 与 DKW 置信带（真实分布 N(0,1)，2000 次重复）")
+for n in [50, 200, 1000, 5000]:
+    Ds = []
+    for _ in range(2000):
+        u = np.sort(stats.norm.cdf(rng.standard_normal(n)))
+        i = np.arange(1, n + 1)
+        Ds.append(max(np.max(i / n - u), np.max(u - (i - 1) / n)))
+    Ds = np.array(Ds); eps = np.sqrt(np.log(2 / 0.05) / (2 * n))
+    print(f"    n={n:&gt;5}：E[sup|F_n−F|] = {Ds.mean():.4f}，√n·E[D] = {np.sqrt(n) * Ds.mean():.3f}"
+          f"（极限 √(π/2)·ln2 = {np.sqrt(np.pi / 2) * np.log(2):.3f}）；DKW 95% 带半宽 ε = {eps:.4f}，同时覆盖率 {np.mean(Ds &lt;= eps):.3f}")
+print(f"    DKW 的 √n·ε = √(ln40 / 2) = {np.sqrt(np.log(40) / 2):.4f}；Kolmogorov 分布 95% 分位 = {stats.kstwobign.ppf(0.95):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 单样本 KS：风险模型的 PIT 值 u_t = F̂_t(r_t) 应服从 U(0,1)")
+u = np.array([0.12, 0.31, 0.38, 0.77, 0.91]); n = len(u); i = np.arange(1, n + 1)
+Dp, Dm = i / n - u, u - (i - 1) / n
+print(f"    i/n − u_(i) = {Dp}，D⁺ = {Dp.max():.2f}；u_(i) − (i−1)/n = {Dm}，D⁻ = {Dm.max():.2f}；D = {max(Dp.max(), Dm.max()):.2f}")
+r = stats.kstest(u, "uniform", method="exact")
+print(f"    scipy.stats.kstest：D = {r.statistic:.2f}，精确 p = {r.pvalue:.3f}；n = 5 时 5% 临界值 = {stats.kstwo.ppf(0.95, 5):.3f}")
+print("    Lilliefors 问题：用样本均值、标准差代入正态后再做 KS（n = 250，真实为正态，5000 次）")
+Dnull = []
+for _ in range(5000):
+    x = rng.standard_normal(250)
+    Dnull.append(ks_stat(x, stats.norm(x.mean(), x.std(ddof=1)).cdf))
+Dnull = np.array(Dnull); c_lil = np.quantile(Dnull, 0.95); c_ks = stats.kstwo.ppf(0.95, 250)
+print(f"    名义 5% 的 KS 临界值 {c_ks:.4f}，实际拒绝率 {np.mean(Dnull &gt; c_ks):.4f}；蒙特卡洛（Lilliefors）临界值 {c_lil:.4f}（≈ 0.886/√n = {0.886 / np.sqrt(250):.4f}）")
+pw_ks, pw_lil = [], []
+for nu in [3, 5, 10]:
+    D = []
+    for _ in range(2000):
+        x = rng.standard_t(nu, 250)
+        D.append(ks_stat(x, stats.norm(x.mean(), x.std(ddof=1)).cdf))
+    D = np.array(D)
+    print(f"    t_{nu:&lt;2} 收益（n=250，一年日数据）：错用 KS 临界值的功效 {np.mean(D &gt; c_ks):.3f}，Lilliefors 临界值的功效 {np.mean(D &gt; c_lil):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[3] 两样本 KS vs t 检验 vs Mann–Whitney（每组 100，α = 0.05，1000 次）")
+scen = {"均值平移 0.4": (0.4, 1.0), "波动率 1 → 1.6（均值相同）": (0.0, 1.6), "原假设成立": (0.0, 1.0)}
+for name, (d, s) in scen.items():
+    rej = np.zeros(3)
+    for _ in range(1000):
+        a = rng.standard_normal(100); b = d + s * rng.standard_normal(100)
+        rej += [stats.ttest_ind(a, b, equal_var=False).pvalue &lt; 0.05,
+                stats.mannwhitneyu(a, b).pvalue &lt; 0.05,
+                stats.ks_2samp(a, b).pvalue &lt; 0.05]
+    rej /= 1000
+    print(f"    {name:&lt;18}：Welch t {rej[0]:.3f}，Mann–Whitney {rej[1]:.3f}，KS {rej[2]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 配对：符号检验与 Wilcoxon 符号秩检验（策略相对基准的 6 天超额收益，%）")
+d = np.array([0.8, -0.3, 1.5, 0.4, -0.6, 2.1]); n = len(d)
+R = ranks(np.abs(d)); Wp = R[d &gt; 0].sum(); Wm = R[d &lt; 0].sum()
+print(f"    |d| 的秩 = {R}；W⁺ = {Wp:.0f}，W⁻ = {Wm:.0f}，W⁺ + W⁻ = n(n+1)/2 = {n * (n + 1) // 2}")
+cnt = sum(1 for signs in itertools.product([0, 1], repeat=n) if np.dot(signs, np.arange(1, n + 1)) &gt;= Wp)
+print(f"    精确分布：2^{n} = {2 ** n} 种符号组合中 W⁺ ≥ {Wp:.0f} 的有 {cnt} 种，单侧 p = {cnt}/64 = {cnt / 64:.4f}，双侧 p = {2 * cnt / 64:.4f}")
+print(f"    scipy.stats.wilcoxon（精确）：双侧 p = {stats.wilcoxon(d, method='exact').pvalue:.4f}")
+print(f"    E[W⁺] = n(n+1)/4 = {n * (n + 1) / 4}，Var[W⁺] = n(n+1)(2n+1)/24 = {n * (n + 1) * (2 * n + 1) / 24:.2f}，"
+      f"正态近似 z = {(Wp - n * (n + 1) / 4) / np.sqrt(n * (n + 1) * (2 * n + 1) / 24):.3f}")
+k_pos = int(np.sum(d &gt; 0))
+print(f"    符号检验：{k_pos} 个正，P(B ≥ {k_pos}) = {stats.binom.sf(k_pos - 1, n, 0.5):.4f}，双侧 p = {stats.binomtest(k_pos, n, 0.5).pvalue:.4f}；"
+      f"单样本 t 检验 p = {stats.ttest_1samp(d, 0).pvalue:.4f}")
+
+# ---------------------------------------------------------------
+print("\n[5] Mann–Whitney：两家交易所的滑点（bp）")
+A = np.array([1.8, 3.1, 0.9, 2.6]); B = np.array([2.9, 4.2, 3.5, 6.0, 2.2]); n1, n2 = len(A), len(B)
+Rall = ranks(np.r_[A, B]); W = Rall[:n1].sum(); U_A = W - n1 * (n1 + 1) / 2; U_B = n1 * n2 - U_A
+print(f"    合并后的秩：A {Rall[:n1]}，B {Rall[n1:]}；W_A = {W:.0f}，U_A = W_A − n1(n1+1)/2 = {U_A:.0f}，U_B = {U_B:.0f}")
+print(f"    直接数对：#{{(a,b): a &gt; b}} = {sum(a &gt; b for a in A for b in B)}（= U_A）；AUC = P(B &gt; A) 的估计 = U_B/(n1·n2) = {U_B / (n1 * n2):.2f}")
+sums = [sum(c) for c in itertools.combinations(range(1, n1 + n2 + 1), n1)]
+le = sum(s &lt;= W for s in sums)
+print(f"    精确分布：C(9,4) = {len(sums)} 种秩集合中秩和 ≤ {W:.0f} 的有 {le} 种，单侧 p = {le / len(sums):.4f}，双侧 p = {2 * le / len(sums):.4f}")
+print(f"    scipy.stats.mannwhitneyu（精确）：U = {stats.mannwhitneyu(A, B, method='exact').statistic:.0f}，双侧 p = {stats.mannwhitneyu(A, B, method='exact').pvalue:.4f}；"
+      f"Welch t 检验 p = {stats.ttest_ind(A, B, equal_var=False).pvalue:.4f}")
+diffs = np.subtract.outer(B, A).ravel()
+print(f"    Hodges–Lehmann 平移估计 = median(b − a) = {np.median(diffs):.2f} bp（均值差 {B.mean() - A.mean():.2f}）")
+print(f"    E[U] = n1·n2/2 = {n1 * n2 / 2}，Var[U] = n1·n2·(n1+n2+1)/12 = {n1 * n2 * (n1 + n2 + 1) / 12:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 厚尾数据上的功效：Welch t vs Mann–Whitney（每组 30，平移 δ = 0.6，噪声为标准 t_ν，2000 次）")
+for nu in [1, 2, 3, 5, 10, np.inf]:
+    rej = np.zeros(4)
+    for _ in range(2000):
+        e = rng.standard_t(nu, 60) if np.isfinite(nu) else rng.standard_normal(60)
+        a, b = e[:30], e[30:] + 0.6
+        e0 = rng.standard_t(nu, 60) if np.isfinite(nu) else rng.standard_normal(60)
+        rej += [stats.ttest_ind(a, b, equal_var=False).pvalue &lt; 0.05, stats.mannwhitneyu(a, b).pvalue &lt; 0.05,
+                stats.ttest_ind(e0[:30], e0[30:], equal_var=False).pvalue &lt; 0.05, stats.mannwhitneyu(e0[:30], e0[30:]).pvalue &lt; 0.05]
+    rej /= 2000
+    lab = "∞(正态)" if not np.isfinite(nu) else str(int(nu))
+    print(f"    ν = {lab:&lt;7}：功效 t {rej[0]:.3f}，MW {rej[1]:.3f}；第一类错误 t {rej[2]:.3f}，MW {rej[3]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[7] 渐近相对效率 ARE(MW, t) = 12 σ² (∫f²)²")
+def are(pdf, var, lo=-np.inf, hi=np.inf):
+    I = integrate.quad(lambda x: pdf(x) ** 2, lo, hi, limit=200)[0]
+    return 12 * var * I ** 2
+print(f"    正态 {are(stats.norm.pdf, 1):.4f}（3/π = {3 / np.pi:.4f}）；均匀 {are(stats.uniform(-0.5, 1).pdf, 1 / 12, -0.5, 0.5):.4f}；"
+      f"logistic {are(stats.logistic.pdf, np.pi ** 2 / 3):.4f}（π²/9 = {np.pi ** 2 / 9:.4f}）；Laplace {are(stats.laplace.pdf, 2):.4f}")
+for nu in [3, 4, 5, 10, 30]:
+    print(f"    t_{nu:&lt;2}：{are(stats.t(nu).pdf, nu / (nu - 2)):.4f}")
+for eps in [0.01, 0.05, 0.1]:
+    pdf = lambda x, e=eps: (1 - e) * stats.norm.pdf(x) + e * stats.norm.pdf(x, 0, 3)
+    print(f"    污染正态 (1−ε)N(0,1) + εN(0,3²)，ε = {eps}：{are(pdf, (1 - eps) + 9 * eps):.4f}")
+par = lambda x: np.where(np.abs(x) &lt;= np.sqrt(5), 3 / (4 * np.sqrt(5)) * (1 - x ** 2 / 5), 0.0)
+print(f"    下界：抛物线密度（Hodges–Lehmann 1956）{are(par, 1, -np.sqrt(5), np.sqrt(5)):.4f}（108/125 = {108 / 125:.4f}）")
+print("    t_3 下的样本量换算：t 检验要达到 MW 的功效，大约需要 1.9 倍样本")
+
+# ---------------------------------------------------------------
+print("\n[8] Kruskal–Wallis：三家交易所的成交确认延迟（秒），每家 3 笔")
+g = [np.array([1.1, 2.3, 1.7]), np.array([2.0, 3.4, 2.8]), np.array([4.1, 2.6, 5.0])]
+allx = np.concatenate(g); N = len(allx); Rg = ranks(allx); idx = np.cumsum([0] + [len(v) for v in g])
+Rs = [Rg[idx[j]:idx[j + 1]] for j in range(3)]
+H = 12 / (N * (N + 1)) * sum(len(r) * (r.mean() - (N + 1) / 2) ** 2 for r in Rs)
+print(f"    各组秩 {[[int(v) for v in r] for r in Rs]}，组平均秩 {[round(float(r.mean()), 3) for r in Rs]}，总平均 (N+1)/2 = {(N + 1) / 2}")
+print(f"    H = 12/(N(N+1)) Σ n_j (R̄_j − (N+1)/2)² = {H:.4f}；scipy.stats.kruskal H = {stats.kruskal(*g).statistic:.4f}，χ²₂ 近似 p = {stats.kruskal(*g).pvalue:.4f}")
+perm = []
+for _ in range(20000):
+    rr = rng.permutation(np.arange(1, N + 1))
+    perm.append(12 / (N * (N + 1)) * sum(3 * (rr[3 * j:3 * j + 3].mean() - 5) ** 2 for j in range(3)))
+print(f"    置换分布（20000 次）的 p = P(H* ≥ H) = {np.mean(np.array(perm) &gt;= H - 1e-12):.4f}（小样本下 χ² 近似不准）")
+print("    k = 4 组、每组 20、噪声 t_2：第一类错误与功效（组均值 0, 0, 0, 0.8），2000 次")
+rej = np.zeros(4)
+for _ in range(2000):
+    e = rng.standard_t(2, (4, 20)); e1 = e + np.array([0, 0, 0, 0.8])[:, None]
+    e0 = rng.standard_t(2, (4, 20))
+    rej += [stats.f_oneway(*e0).pvalue &lt; 0.05, stats.kruskal(*e0).pvalue &lt; 0.05, stats.f_oneway(*e1).pvalue &lt; 0.05, stats.kruskal(*e1).pvalue &lt; 0.05]
+rej /= 2000
+print(f"    第一类错误：ANOVA F {rej[0]:.3f}，KW {rej[1]:.3f}；功效：ANOVA F {rej[2]:.3f}，KW {rej[3]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[9] 核密度估计：手算、scipy、sklearn 对照；Silverman 与 LSCV 带宽")
+x4 = np.array([-1.0, 0.0, 0.5, 2.0])
+for h in [1.0, 0.5]:
+    v = stats.norm.pdf((0 - x4) / h)
+    print(f"    h = {h}：φ((0 − x_i)/h) = {v}，f̂(0) = Σ/(n h) = {v.sum() / (4 * h):.4f}")
+kde_s = stats.gaussian_kde(x4, bw_method=1.0 / x4.std(ddof=1))   # scipy 的带宽 = bw_method × 样本标准差
+kde_k = KernelDensity(kernel="gaussian", bandwidth=1.0).fit(x4[:, None])
+print(f"    scipy gaussian_kde(bw_method = h/s) 在 0 处 = {kde_s(0.0)[0]:.4f}；sklearn KernelDensity(bandwidth=1) = {np.exp(kde_k.score_samples([[0.0]]))[0]:.4f}")
+x = rng.standard_t(3, 500) * 2.0      # 厚尾的「日收益（%）」
+sd, iqr = x.std(ddof=1), np.subtract(*np.percentile(x, [75, 25]))
+h_silv = 0.9 * min(sd, iqr / 1.34) * len(x) ** (-0.2); h_scott = 1.06 * sd * len(x) ** (-0.2)
+def lscv(h, x):
+    d = np.subtract.outer(x, x) / h; n = len(x)
+    term1 = stats.norm.pdf(d, scale=np.sqrt(2)).sum() / (n ** 2 * h)
+    K = stats.norm.pdf(d); np.fill_diagonal(K, 0)
+    return term1 - 2 * K.sum() / (n * (n - 1) * h)
+hs = np.exp(np.linspace(np.log(0.05), np.log(3), 60)); cv = [lscv(h, x) for h in hs]
+h_cv = hs[int(np.argmin(cv))]
+grid = np.linspace(-15, 15, 3001); true = stats.t(3, scale=2).pdf(grid)
+ise = lambda h: integrate.trapezoid((stats.gaussian_kde(x, bw_method=h / sd)(grid) - true) ** 2, grid)
+print(f"    t_3×2 样本 n = 500：s = {sd:.3f}，IQR/1.34 = {iqr / 1.34:.3f}")
+print(f"    带宽：正态参考 1.06·s·n^(-1/5) = {h_scott:.3f}，Silverman 0.9·min(s, IQR/1.34)·n^(-1/5) = {h_silv:.3f}，LSCV = {h_cv:.3f}")
+print(f"    对应 ISE：{ise(h_scott):.5f}，{ise(h_silv):.5f}，{ise(h_cv):.5f}；网格上最优 h = {hs[int(np.argmin([ise(h) for h in hs]))]:.3f}")
+r_nr, r_sv, h_nr_l, h_sv_l = [], [], [], []; rng9 = np.random.default_rng(99)   # 独立的随机流，不影响后续小节
+gg = np.linspace(-20, 20, 801); tt = stats.t(3, scale=2).pdf(gg)
+for _ in range(200):
+    xx = 2 * rng9.standard_t(3, 500); s_ = xx.std(ddof=1); q_ = np.subtract(*np.percentile(xx, [75, 25]))
+    for h_, lst, hl in [(1.06 * s_ * 500 ** -0.2, r_nr, h_nr_l), (0.9 * min(s_, q_ / 1.34) * 500 ** -0.2, r_sv, h_sv_l)]:
+        f_ = stats.norm.pdf((gg[:, None] - xx[None, :]) / h_).sum(1) / (500 * h_)
+        lst.append(integrate.trapezoid((f_ - tt) ** 2, gg)); hl.append(h_)
+print(f"    重复 200 个样本：正态参考 h 的 10%–90% 分位 [{np.percentile(h_nr_l, 10):.3f}, {np.percentile(h_nr_l, 90):.3f}]，ISE 中位数 {np.median(r_nr):.5f}；"
+      f"Silverman h [{np.percentile(h_sv_l, 10):.3f}, {np.percentile(h_sv_l, 90):.3f}]，ISE 中位数 {np.median(r_sv):.5f}；Silverman 更好的比例 {np.mean(np.array(r_sv) &lt; np.array(r_nr)):.2f}")
+
+# ---------------------------------------------------------------
+print("\n[10] 高斯混合 + 高斯核的精确 MISE（Marron &amp; Wand 1992）")
+def mise_exact(h, n, w, mu, sg):
+    w, mu, sg = map(np.asarray, (w, mu, sg))
+    def Om(a):
+        s = np.sqrt(a * h ** 2 + sg[:, None] ** 2 + sg[None, :] ** 2)
+        return stats.norm.pdf(mu[:, None] - mu[None, :], scale=s)
+    return 1 / (2 * np.sqrt(np.pi) * n * h) + w @ ((1 - 1 / n) * Om(2) - 2 * Om(1) + Om(0)) @ w
+def r_f2(w, mu, sg):     # R(f'') = ∫ f''(x)² dx，对高斯混合的闭式
+    w, mu, sg = map(np.asarray, (w, mu, sg)); s = np.sqrt(sg[:, None] ** 2 + sg[None, :] ** 2); z = mu[:, None] - mu[None, :]
+    return w @ (stats.norm.pdf(z, scale=s) * (z ** 4 - 6 * z ** 2 * s ** 2 + 3 * s ** 4) / s ** 8) @ w
+dens = {"标准正态": ([1], [0], [1]), "双峰 ½N(−1.5,½²)+½N(1.5,½²)": ([.5, .5], [-1.5, 1.5], [.5, .5]),
+        "尖峰厚尾 ⅔N(0,1)+⅓N(0,0.1²)": ([2 / 3, 1 / 3], [0, 0], [1, .1])}
+for name, (w, mu, sg) in dens.items():
+    wv, mv, sv = map(np.asarray, (w, mu, sg)); var = np.sum(wv * (sv ** 2 + mv ** 2)) - np.sum(wv * mv) ** 2
+    for n in [100, 1000]:
+        res = optimize.minimize_scalar(lambda lh: mise_exact(np.exp(lh), n, w, mu, sg), bounds=(-6, 2), method="bounded")
+        h_opt = np.exp(res.x); h_am = (1 / (2 * np.sqrt(np.pi)) / (r_f2(w, mu, sg) * n)) ** 0.2; h_nr = 1.06 * np.sqrt(var) * n ** (-0.2)
+        print(f"    {name:&lt;26} n={n:&gt;4}：h* = {h_opt:.4f}（MISE {res.fun:.5f}），AMISE 的 h = {h_am:.4f}，"
+              f"正态参考 h = {h_nr:.4f}（MISE {mise_exact(h_nr, n, w, mu, sg):.5f}，是最优的 {mise_exact(h_nr, n, w, mu, sg) / res.fun:.2f} 倍）")
+w, mu, sg = [1], [0], [1]
+ms = [optimize.minimize_scalar(lambda lh: mise_exact(np.exp(lh), n, w, mu, sg), bounds=(-6, 2), method="bounded").fun for n in [100, 1000, 10000]]
+print(f"    标准正态：最优 MISE 每 10 倍样本缩小 {ms[0] / ms[1]:.2f}、{ms[1] / ms[2]:.2f} 倍（10^0.8 = {10 ** 0.8:.2f}，参数估计为 10 倍）")
+ise_mc = []
+for _ in range(400):
+    xs = rng.standard_normal(200)
+    f_hat = stats.gaussian_kde(xs, bw_method=0.4 / xs.std(ddof=1))(np.linspace(-6, 6, 1201))
+    ise_mc.append(integrate.trapezoid((f_hat - stats.norm.pdf(np.linspace(-6, 6, 1201))) ** 2, np.linspace(-6, 6, 1201)))
+print(f"    核对：N(0,1)、n = 200、h = 0.4，蒙特卡洛平均 ISE = {np.mean(ise_mc):.5f}，精确 MISE = {mise_exact(0.4, 200, w, mu, sg):.5f}")
+
+# ---------------------------------------------------------------
+print("\n[11] Nadaraya–Watson vs 局部线性（Epanechnikov 核手算 + 边界偏差模拟）")
+xh = np.array([0., 1., 2., 3.]); yh = np.array([1.0, 1.4, 2.6, 2.9]); h = 2.5
+wts = np.maximum(0, 1 - ((xh - 0) / h) ** 2)
+nw0 = np.sum(wts * yh) / wts.sum()
+xb = np.sum(wts * xh) / wts.sum(); b1 = np.sum(wts * (xh - xb) * (yh - nw0)) / np.sum(wts * (xh - xb) ** 2); ll0 = nw0 - b1 * xb
+print(f"    x0 = 0，h = 2.5：权重 (1 − u²)₊ = {wts}；NW = Σw y / Σw = {nw0:.4f}")
+print(f"    局部线性：加权均值 x̄_w = {xb:.4f}，斜率 b = {b1:.4f}，截距 = ȳ_w − b·x̄_w = {ll0:.4f}")
+Xd = np.c_[np.ones(4), xh - 0]; beta = np.linalg.solve(Xd.T @ (wts[:, None] * Xd), Xd.T @ (wts * yh))
+print(f"    矩阵形式 (XᵀWX)⁻¹XᵀWy = {beta}（截距相同）；全部 4 点的 OLS 截距 = {np.polyfit(xh, yh, 1)[1]:.4f}")
+m = lambda x: np.sin(2 * np.pi * x) + 2 * x
+def smooth(x0, x, y, h, deg):
+    w = stats.norm.pdf((x - x0) / h)
+    if deg == 0: return np.sum(w * y) / np.sum(w)
+    X = np.c_[np.ones_like(x), x - x0]; return np.linalg.solve(X.T @ (w[:, None] * X), X.T @ (w * y))[0]
+for hh in [0.03, 0.06, 0.1]:
+    est = {"nw0": [], "ll0": [], "nw5": [], "ll5": []}
+    for _ in range(500):
+        x = rng.uniform(0, 1, 200); y = m(x) + 0.4 * rng.standard_normal(200)
+        est["nw0"].append(smooth(0, x, y, hh, 0)); est["ll0"].append(smooth(0, x, y, hh, 1))
+        est["nw5"].append(smooth(0.5, x, y, hh, 0)); est["ll5"].append(smooth(0.5, x, y, hh, 1))
+    b = {k: np.mean(v) - m(0 if k.endswith("0") else 0.5) for k, v in est.items()}
+    sdv = {k: np.std(v) for k, v in est.items()}
+    print(f"    h = {hh:&lt;4}：x=0 处偏差 NW {b['nw0']:+.3f}（理论 ≈ h·m'(0)·√(2/π) = {hh * (2 * np.pi + 2) * np.sqrt(2 / np.pi):.3f}），LL {b['ll0']:+.3f}；"
+          f"标准差 NW {sdv['nw0']:.3f}，LL {sdv['ll0']:.3f} | x=0.5 处偏差 NW {b['nw5']:+.3f}，LL {b['ll5']:+.3f}")
+
+# ---------------------------------------------------------------
+print("\n[12] 局部线性的平滑矩阵、有效自由度与留一交叉验证（n = 200）")
+x = np.sort(rng.uniform(0, 1, 200)); y = m(x) + 0.4 * rng.standard_normal(200)
+def Lmat(x, h):
+    L = np.zeros((len(x), len(x)))
+    for i, x0 in enumerate(x):
+        w = stats.norm.pdf((x - x0) / h); X = np.c_[np.ones_like(x), x - x0]
+        L[i] = np.linalg.solve(X.T @ (w[:, None] * X), (X * w[:, None]).T)[0]
+    return L
+L = Lmat(x, 0.05); yhat = L @ y
+loo_short = np.mean(((y - yhat) / (1 - np.diag(L))) ** 2)
+loo_brute = np.mean([(y[i] - smooth(x[i], np.delete(x, i), np.delete(y, i), 0.05, 1)) ** 2 for i in range(200)])
+print(f"    h = 0.05：tr(L) = {np.trace(L):.2f}（有效自由度），行和 = {L.sum(1).min():.6f}…{L.sum(1).max():.6f}")
+print(f"    LOOCV 捷径 mean[((y−ŷ)/(1−L_ii))²] = {loo_short:.5f}；逐点删除重拟合 = {loo_brute:.5f}")
+for hh in [0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.2, 0.3]:
+    L = Lmat(x, hh); r_ = y - L @ y; df = np.trace(L)
+    cvv = np.mean((r_ / (1 - np.diag(L))) ** 2); gcv = np.mean(r_ ** 2) / (1 - df / 200) ** 2
+    xs = np.linspace(0, 1, 201); fit = np.array([smooth(x0, x, y, hh, 1) for x0 in xs])
+    print(f"    h = {hh:&lt;5}：df = {df:6.2f}，训练 MSE = {np.mean(r_ ** 2):.4f}，LOOCV = {cvv:.4f}，GCV = {gcv:.4f}，与真实 m 的 RMSE = {np.sqrt(np.mean((fit - m(xs)) ** 2)):.4f}")
+print(f"    本样本的真实噪声均方 mean[(y − m(x))²] = {np.mean((y - m(x)) ** 2):.4f}（总体 σ² = 0.16）：LOOCV ≈ 噪声 + 拟合误差")</code></pre>
+<div class="code-out" id="out-c10">[1] 经验分布函数：Glivenko–Cantelli 与 DKW 置信带（真实分布 N(0,1)，2000 次重复）
+    n=   50：E[sup|F_n−F|] = 0.1188，√n·E[D] = 0.840（极限 √(π/2)·ln2 = 0.869）；DKW 95% 带半宽 ε = 0.1921，同时覆盖率 0.951
+    n=  200：E[sup|F_n−F|] = 0.0605，√n·E[D] = 0.856（极限 √(π/2)·ln2 = 0.869）；DKW 95% 带半宽 ε = 0.0960，同时覆盖率 0.959
+    n= 1000：E[sup|F_n−F|] = 0.0273，√n·E[D] = 0.864（极限 √(π/2)·ln2 = 0.869）；DKW 95% 带半宽 ε = 0.0429，同时覆盖率 0.960
+    n= 5000：E[sup|F_n−F|] = 0.0121，√n·E[D] = 0.858（极限 √(π/2)·ln2 = 0.869）；DKW 95% 带半宽 ε = 0.0192，同时覆盖率 0.958
+    DKW 的 √n·ε = √(ln40 / 2) = 1.3581；Kolmogorov 分布 95% 分位 = 1.3581
+
+[2] 单样本 KS：风险模型的 PIT 值 u_t = F̂_t(r_t) 应服从 U(0,1)
+    i/n − u_(i) = [0.08 0.09 0.22 0.03 0.09]，D⁺ = 0.22；u_(i) − (i−1)/n = [ 0.12  0.11 -0.02  0.17  0.11]，D⁻ = 0.17；D = 0.22
+    scipy.stats.kstest：D = 0.22，精确 p = 0.924；n = 5 时 5% 临界值 = 0.563
+    Lilliefors 问题：用样本均值、标准差代入正态后再做 KS（n = 250，真实为正态，5000 次）
+    名义 5% 的 KS 临界值 0.0852，实际拒绝率 0.0004；蒙特卡洛（Lilliefors）临界值 0.0571（≈ 0.886/√n = 0.0560）
+    t_3  收益（n=250，一年日数据）：错用 KS 临界值的功效 0.690，Lilliefors 临界值的功效 0.978
+    t_5  收益（n=250，一年日数据）：错用 KS 临界值的功效 0.094，Lilliefors 临界值的功效 0.611
+    t_10 收益（n=250，一年日数据）：错用 KS 临界值的功效 0.004，Lilliefors 临界值的功效 0.177
+
+[3] 两样本 KS vs t 检验 vs Mann–Whitney（每组 100，α = 0.05，1000 次）
+    均值平移 0.4          ：Welch t 0.812，Mann–Whitney 0.773，KS 0.634
+    波动率 1 → 1.6（均值相同） ：Welch t 0.052，Mann–Whitney 0.052，KS 0.336
+    原假设成立             ：Welch t 0.053，Mann–Whitney 0.054，KS 0.046
+
+[4] 配对：符号检验与 Wilcoxon 符号秩检验（策略相对基准的 6 天超额收益，%）
+    |d| 的秩 = [4. 1. 5. 2. 3. 6.]；W⁺ = 17，W⁻ = 4，W⁺ + W⁻ = n(n+1)/2 = 21
+    精确分布：2^6 = 64 种符号组合中 W⁺ ≥ 17 的有 7 种，单侧 p = 7/64 = 0.1094，双侧 p = 0.2188
+    scipy.stats.wilcoxon（精确）：双侧 p = 0.2188
+    E[W⁺] = n(n+1)/4 = 10.5，Var[W⁺] = n(n+1)(2n+1)/24 = 22.75，正态近似 z = 1.363
+    符号检验：4 个正，P(B ≥ 4) = 0.3438，双侧 p = 0.6875；单样本 t 检验 p = 0.1852
+
+[5] Mann–Whitney：两家交易所的滑点（bp）
+    合并后的秩：A [2. 6. 1. 4.]，B [5. 8. 7. 9. 3.]；W_A = 13，U_A = W_A − n1(n1+1)/2 = 3，U_B = 17
+    直接数对：#{(a,b): a &gt; b} = 3（= U_A）；AUC = P(B &gt; A) 的估计 = U_B/(n1·n2) = 0.85
+    精确分布：C(9,4) = 126 种秩集合中秩和 ≤ 13 的有 7 种，单侧 p = 0.0556，双侧 p = 0.1111
+    scipy.stats.mannwhitneyu（精确）：U = 3，双侧 p = 0.1111；Welch t 检验 p = 0.0802
+    Hodges–Lehmann 平移估计 = median(b − a) = 1.45 bp（均值差 1.66）
+    E[U] = n1·n2/2 = 10.0，Var[U] = n1·n2·(n1+n2+1)/12 = 16.667
+
+[6] 厚尾数据上的功效：Welch t vs Mann–Whitney（每组 30，平移 δ = 0.6，噪声为标准 t_ν，2000 次）
+    ν = 1      ：功效 t 0.048，MW 0.228；第一类错误 t 0.023，MW 0.058
+    ν = 2      ：功效 t 0.188，MW 0.355；第一类错误 t 0.037，MW 0.045
+    ν = 3      ：功效 t 0.327，MW 0.428；第一类错误 t 0.046，MW 0.045
+    ν = 5      ：功效 t 0.430，MW 0.494；第一类错误 t 0.042，MW 0.049
+    ν = 10     ：功效 t 0.550，MW 0.560；第一类错误 t 0.058，MW 0.054
+    ν = ∞(正态)  ：功效 t 0.629，MW 0.596；第一类错误 t 0.052，MW 0.053
+
+[7] 渐近相对效率 ARE(MW, t) = 12 σ² (∫f²)²
+    正态 0.9549（3/π = 0.9549）；均匀 1.0000；logistic 1.0966（π²/9 = 1.0966）；Laplace 1.5000
+    t_3 ：1.8998
+    t_4 ：1.4009
+    t_5 ：1.2412
+    t_10：1.0536
+    t_30：0.9814
+    污染正态 (1−ε)N(0,1) + εN(0,3²)，ε = 0.01：1.0087
+    污染正态 (1−ε)N(0,1) + εN(0,3²)，ε = 0.05：1.1960
+    污染正态 (1−ε)N(0,1) + εN(0,3²)，ε = 0.1：1.3733
+    下界：抛物线密度（Hodges–Lehmann 1956）0.8640（108/125 = 0.8640）
+    t_3 下的样本量换算：t 检验要达到 MW 的功效，大约需要 1.9 倍样本
+
+[8] Kruskal–Wallis：三家交易所的成交确认延迟（秒），每家 3 笔
+    各组秩 [[1, 4, 2], [3, 7, 6], [8, 5, 9]]，组平均秩 [2.333, 5.333, 7.333]，总平均 (N+1)/2 = 5.0
+    H = 12/(N(N+1)) Σ n_j (R̄_j − (N+1)/2)² = 5.0667；scipy.stats.kruskal H = 5.0667，χ²₂ 近似 p = 0.0794
+    置换分布（20000 次）的 p = P(H* ≥ H) = 0.0853（小样本下 χ² 近似不准）
+    k = 4 组、每组 20、噪声 t_2：第一类错误与功效（组均值 0, 0, 0, 0.8），2000 次
+    第一类错误：ANOVA F 0.041，KW 0.044；功效：ANOVA F 0.192，KW 0.400
+
+[9] 核密度估计：手算、scipy、sklearn 对照；Silverman 与 LSCV 带宽
+    h = 1.0：φ((0 − x_i)/h) = [0.242  0.3989 0.3521 0.054 ]，f̂(0) = Σ/(n h) = 0.2617
+    h = 0.5：φ((0 − x_i)/h) = [0.054  0.3989 0.242  0.0001]，f̂(0) = Σ/(n h) = 0.3475
+    scipy gaussian_kde(bw_method = h/s) 在 0 处 = 0.2617；sklearn KernelDensity(bandwidth=1) = 0.2617
+    t_3×2 样本 n = 500：s = 2.924，IQR/1.34 = 2.214
+    带宽：正态参考 1.06·s·n^(-1/5) = 0.894，Silverman 0.9·min(s, IQR/1.34)·n^(-1/5) = 0.575，LSCV = 0.749
+    对应 ISE：0.00044，0.00025，0.00028；网格上最优 h = 0.652
+    重复 200 个样本：正态参考 h 的 10%–90% 分位 [0.918, 1.194]，ISE 中位数 0.00143；Silverman h [0.550, 0.628]，ISE 中位数 0.00082；Silverman 更好的比例 0.86
+
+[10] 高斯混合 + 高斯核的精确 MISE（Marron &amp; Wand 1992）
+    标准正态                       n= 100：h* = 0.4455（MISE 0.00541），AMISE 的 h = 0.4217，正态参考 h = 0.4220（MISE 0.00545，是最优的 1.01 倍）
+    标准正态                       n=1000：h* = 0.2723（MISE 0.00103），AMISE 的 h = 0.2661，正态参考 h = 0.2663（MISE 0.00103，是最优的 1.00 倍）
+    双峰 ½N(−1.5,½²)+½N(1.5,½²)  n= 100：h* = 0.2616（MISE 0.01124），AMISE 的 h = 0.2418，正态参考 h = 0.6672（MISE 0.04656，是最优的 4.14 倍）
+    双峰 ½N(−1.5,½²)+½N(1.5,½²)  n=1000：h* = 0.1575（MISE 0.00199），AMISE 的 h = 0.1525，正态参考 h = 0.4210（MISE 0.01408，是最优的 7.08 倍）
+    尖峰厚尾 ⅔N(0,1)+⅓N(0,0.1²)    n= 100：h* = 0.0784（MISE 0.04236），AMISE 的 h = 0.0654，正态参考 h = 0.3454（MISE 0.16930，是最优的 4.00 倍）
+    尖峰厚尾 ⅔N(0,1)+⅓N(0,0.1²)    n=1000：h* = 0.0441（MISE 0.00758），AMISE 的 h = 0.0413，正态参考 h = 0.2179（MISE 0.10411，是最优的 13.73 倍）
+    标准正态：最优 MISE 每 10 倍样本缩小 5.25、5.70 倍（10^0.8 = 6.31，参数估计为 10 倍）
+    核对：N(0,1)、n = 200、h = 0.4，蒙特卡洛平均 ISE = 0.00330，精确 MISE = 0.00334
+
+[11] Nadaraya–Watson vs 局部线性（Epanechnikov 核手算 + 边界偏差模拟）
+    x0 = 0，h = 2.5：权重 (1 − u²)₊ = [1.   0.84 0.36 0.  ]；NW = Σw y / Σw = 1.4145
+    局部线性：加权均值 x̄_w = 0.7091，斜率 b = 0.7167，截距 = ȳ_w − b·x̄_w = 0.9063
+    矩阵形式 (XᵀWX)⁻¹XᵀWy = [0.9063 0.7167]（截距相同）；全部 4 点的 OLS 截距 = 0.9400
+    h = 0.03：x=0 处偏差 NW +0.204（理论 ≈ h·m'(0)·√(2/π) = 0.198），LL -0.002；标准差 NW 0.134，LL 0.243 | x=0.5 处偏差 NW +0.002，LL +0.001
+    h = 0.06：x=0 处偏差 NW +0.390（理论 ≈ h·m'(0)·√(2/π) = 0.397），LL +0.017；标准差 NW 0.099，LL 0.162 | x=0.5 处偏差 NW -0.001，LL -0.000
+    h = 0.1 ：x=0 处偏差 NW +0.608（理论 ≈ h·m'(0)·√(2/π) = 0.661），LL +0.085；标准差 NW 0.085，LL 0.118 | x=0.5 处偏差 NW -0.002，LL -0.003
+
+[12] 局部线性的平滑矩阵、有效自由度与留一交叉验证（n = 200）
+    h = 0.05：tr(L) = 9.11（有效自由度），行和 = 1.000000…1.000000
+    LOOCV 捷径 mean[((y−ŷ)/(1−L_ii))²] = 0.13475；逐点删除重拟合 = 0.13475
+    h = 0.01 ：df =  40.62，训练 MSE = 0.0871，LOOCV = 0.1463，GCV = 0.1371，与真实 m 的 RMSE = 0.3847
+    h = 0.02 ：df =  20.84，训练 MSE = 0.1096，LOOCV = 0.1398，GCV = 0.1365，与真实 m 的 RMSE = 0.1752
+    h = 0.03 ：df =  14.32，训练 MSE = 0.1169，LOOCV = 0.1367，GCV = 0.1356，与真实 m 的 RMSE = 0.1242
+    h = 0.05 ：df =   9.11，训练 MSE = 0.1229，LOOCV = 0.1347，GCV = 0.1350，与真实 m 的 RMSE = 0.0973
+    h = 0.08 ：df =   6.21，训练 MSE = 0.1324，LOOCV = 0.1405，GCV = 0.1411，与真实 m 的 RMSE = 0.0836
+    h = 0.12 ：df =   4.63，训练 MSE = 0.1524，LOOCV = 0.1592，GCV = 0.1597，与真实 m 的 RMSE = 0.1233
+    h = 0.2  ：df =   3.35，训练 MSE = 0.2116，LOOCV = 0.2194，GCV = 0.2189，与真实 m 的 RMSE = 0.2687
+    h = 0.3  ：df =   2.68，训练 MSE = 0.2901，LOOCV = 0.3002，GCV = 0.2981，与真实 m 的 RMSE = 0.4116
+    本样本的真实噪声均方 mean[(y − m(x))²] = 0.1414（总体 σ² = 0.16）：LOOCV ≈ 噪声 + 拟合误差</div>
+<p>读输出时，重点看这些：</p>
+<ul>
+  <li>[1] $\sqrt n\,\E D_n$ 稳定在 0.84–0.86，不随 $n$ 变化，接近理论极限 0.869。DKW 95% 带的实际覆盖率是 0.951–0.960，和名义水平相符。</li>
+  <li>[2] 算例 $D=0.22$、$p=0.924$。参数由数据估计后仍用 KS 临界值，实际误报率只有 0.0004，对 $t_5$ 这样的中等厚尾也只有 0.094 的机会查出来。正确的 Lilliefors 临界值约为 $0.886/\sqrt n$。</li>
+  <li>[3] 只改变波动率时，只有 KS 查得出来（0.336），另外两种停在 0.05 附近。</li>
+  <li>[4][5] 枚举得到的精确 $p$ 值与 scipy 完全一致。</li>
+  <li>[6][7] 两种办法说的是同一件事：厚尾下 Mann–Whitney 的模拟功效更高，理论上的 ARE 也大于 1，$t_3$ 下是 1.90。</li>
+  <li>[8] KW 算例 $H=5.067$。$t_2$ 噪声下，KW 的功效约为 ANOVA 的两倍。</li>
+  <li>[9] KDE 手算与两个库一致。200 个厚尾样本中，Silverman 规则有 86% 的情况优于正态参考。</li>
+  <li>[10] 对双峰、尖峰厚尾的密度，$n=1000$ 时正态参考带宽的 MISE 是最优的 7–14 倍。最后一行核对公式：蒙特卡洛模拟的平均误差 0.00330，与精确 MISE 0.00334 吻合。</li>
+  <li>[11][12] NW 的边界偏差与 $h\,m'(0)\sqrt{2/\pi}$ 吻合。LOOCV 捷径与逐点重拟合完全相同。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>以为「非参数」就是「没有假设」。</strong>不假设分布形状，不等于什么都不假设。所有这些检验都要求观测独立，或至少可交换；符号秩检验还要求对称；把 Mann–Whitney 解释为中位数之差，需要位置平移模型。金融数据最容易出问题的是独立性：波动会聚集，大波动的日子连成一片。这时用 KS 比较两段时期的收益，或者用秩检验比较两段时期的波动率、成交量，都会过度拒绝。做法是整段整段地打乱或重抽，用块置换或块 bootstrap。</li>
+  <li><strong>把 Mann–Whitney 当成中位数检验。</strong>它检验的是 $\P(A&gt;B)=\tfrac12$。两组中位数相同、形状不同时，它可能拒绝；方差不同而 $\P(A&gt;B)=\tfrac12$ 时，它看不出差别。报告结果时，直接报 $\P(A&gt;B)$ 的估计值 $U_A/(n_1n_2)$ 最不容易误导。</li>
+  <li><strong>用估计出的参数做 KS 检验，却照用原来的临界值。</strong>曲线是照着数据选的，距离自然偏小。结果是误报率远低于名义的 5%，中等厚尾也很难查出来：3.2 节的 $t_5$ 例子里，功效从 61% 掉到 9%。临界值必须重新模拟，用 Lilliefors 表或参数 bootstrap。另外，KS 不拒绝也不等于「是正态」。</li>
+  <li><strong>用默认带宽画收益分布。</strong>很多软件默认的规则都假设数据接近正态，例如 scipy 的 <code>gaussian_kde</code> 默认用 Scott 规则 $s\,n^{-1/5}$。对尖峰厚尾的收益，它会压平峰、抬高肩部。应该多试几个带宽，再和交叉验证选出的比一比。Silverman 规则比默认规则好一些，但峰特别尖或有多个峰时仍然偏宽（图 11），不能只靠它。</li>
+  <li><strong>用 KDE 估计极端分位数，或在边界处估计。</strong>KDE 在样本最大值之外几乎没有概率，拿它算极端风险会严重低估，应改用 C06 的方法。成交量、波动率这类不能为负的变量，核会把一部分概率漏到负半轴，应先取对数，或用边界修正。</li>
+  <li><strong>用局部回归外推，或在高维中使用。</strong>局部方法全靠附近的点。数据稀疏处点太少，方差会急剧变大；维数 $d$ 稍高，邻域里几乎没有点了。外推要靠有依据的参数模型，高维要换成树模型这类方法。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>A 组的观测是 $\{1,4,5\}$，B 组是 $\{2,6,7,8\}$。求 A 组的秩和 $W_A$、A 大于 B 的配对数 $U_A$，以及 Mann–Whitney 的精确单侧 $p$ 值 $\P(W_A\le w_{\text{obs}})$，其中 $w_{\text{obs}}$ 是算出来的 $W_A$。</p>
+  <details><summary>查看答案</summary>
+    <p>先排名次。合并排序是 1(A) 2(B) 4(A) 5(A) 6(B) 7(B) 8(B)，A 的秩为 1、3、4，所以 $W_A=8$，$U_A=8-6=2$。直接数配对来核对：只有 $4&gt;2$ 和 $5&gt;2$，确实是 2 对。</p>
+    <p>再数子集。从 7 个名次里挑 3 个，共 $\binom73=35$ 种，秩和 $\le8$ 的有 $\{1,2,3\},\{1,2,4\},\{1,2,5\},\{1,3,4\}$。单侧 $p=4/35=0.114$：即使两组没有差别，也有约 11% 的机会看到这么小的秩和，不显著。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>噪声服从 Laplace 分布，密度 $f(x)=\tfrac12e^{-|x|}$，中间尖、尾巴比正态厚。用公式 $\text{ARE}=12\sigma^2(\int f^2)^2$（$\sigma^2$ 是方差），证明 Mann–Whitney 相对 $t$ 检验的渐近相对效率 $\text{ARE}(\text{MW},t)=1.5$。</p>
+  <details><summary>查看答案</summary>
+    <p>只要算出方差和 $\int f^2$。密度关于 0 对称，所以两个积分都可以只算右半边再乘 2。</p>
+    <p>方差：$\sigma^2=\int x^2\tfrac12e^{-|x|}\d x=\int_0^\infty x^2e^{-x}\d x=2$。</p>
+    <p>密度的平方：$\int f^2=2\int_0^\infty\tfrac14e^{-2x}\d x=\tfrac12\cdot\tfrac12=\tfrac14$。</p>
+    <p>代入：$\text{ARE}=12\times2\times(1/4)^2=1.5$。在这种噪声下，$t$ 检验要用 1.5 倍的样本才能赶上 Mann–Whitney。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>三组各 3 个观测，秩恰好为 $\{1,2,3\}$、$\{4,5,6\}$、$\{7,8,9\}$。Kruskal–Wallis 统计量是 $H=\frac{12}{N(N+1)}\sum_jn_j\big(\bar R_j-\frac{N+1}2\big)^2$，$N$ 是总观测数，$n_j$ 和 $\bar R_j$ 是第 $j$ 组的样本量和平均秩。求 $H$、它的精确 $p$ 值与 $\chi^2_2$ 近似 $p$ 值。</p>
+  <details><summary>查看答案</summary>
+    <p>先算 $H$。三组的平均秩是 $\bar R=2,5,8$，总平均是 5，偏离 $-3,0,3$，平方和是 18，所以 $H=\frac{12}{90}\times3\times18=7.2$。三组完全分开，没有比这更极端的结果，7.2 就是 $H$ 的最大值。</p>
+    <p>再算精确 $p$。把 9 个秩分给有标签的三组，共 $9!/(3!)^3=1680$ 种分法。达到 $H=7.2$ 的，是把 $\{1,2,3\},\{4,5,6\},\{7,8,9\}$ 三块分给三组，有 $3!=6$ 种。精确 $p=6/1680=0.0036$。</p>
+    <p>自由度为 2 时，卡方分布超过 $H$ 的概率是 $e^{-H/2}$，所以 $\chi^2_2$ 近似给出 $p=e^{-3.6}=0.027$，是精确值的 7 倍多。样本这么小时，近似不可靠，尤其在极端的尾部。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>你想用经验分布函数给出 BTC 日收益分布函数的 95% 同时置信带。带子的半宽是 $\sqrt{\ln40/(2n)}$，$n$ 是天数，要求它不超过 0.02。假设每天的收益独立同分布，需要多少天的数据？为什么实际上需要更多？</p>
+  <details><summary>查看答案</summary>
+    <p>两边平方，解出 $n$：$\sqrt{\ln40/(2n)}\le0.02\Rightarrow n\ge\ln40/(2\times0.0004)=4611.1$。所以至少要 4 612 天。加密市场全年交易，约合 12.6 年。</p>
+    <p>实际需要更多，有两个原因。第一，日收益有波动聚集，相邻的日子不独立，4 612 天抵不上 4 612 个独立观测。第二，十几年间分布本身也在变，「所有日子来自同一个 $F$」很难成立，这个问题靠加长历史反而更严重。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>核密度估计的渐近积分均方误差是 $\text{AMISE}(h)=\tfrac14h^4\mu_2^2R(f'')+R(K)/(nh)$，前一项来自偏差，后一项来自方差，在 $h^*$ 处最小。若把带宽取为最优值 $h^*$ 的 2 倍，AMISE 变为最优值的多少倍？取一半呢？</p>
+  <details><summary>查看答案</summary>
+    <p>思路是把两项都用它们在 $h^*$ 处的值来表示。记 $h=c\,h^*$，在 $h^*$ 处，偏差项是 $B=\tfrac14h^{*4}\mu_2^2R(f'')$，方差项是 $V=R(K)/(nh^*)$。3.9 节求导得到的条件就是 $V=4B$，所以最小值 AMISE$^*=5B$。</p>
+    <p>带宽变为 $c$ 倍时，偏差项变为 $c^4$ 倍，方差项变为 $1/c$ 倍：AMISE $=c^4B+V/c=B(c^4+4/c)$。和最小值相比，比值是 $(c^4+4/c)/5$。</p>
+    <p>$c=2$ 时是 $(16+2)/5=3.6$ 倍；$c=1/2$ 时是 $(1/16+8)/5=1.61$ 倍。同样错一倍，取大比取小的代价高得多，因为偏差项按四次方增长。拿不准时，宁可略窄。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>两组交易延迟，A 组 $\N(0,1)$，B 组 $\N(0,3^2)$。Mann–Whitney 的拒绝率大约是多少？若 B 组改为指数分布 $\text{Exp}(1)$ 减去 $\ln2$（中位数为 0），又会怎样？</p>
+  <details><summary>查看答案</summary>
+    <p>关键是看 $\P(B&gt;A)$ 是不是 $\tfrac12$，因为 Mann–Whitney 只对它敏感。</p>
+    <p>第一种情况：A、B 独立，都关于 0 对称，所以 $B-A$ 也关于 0 对称，$\P(B&gt;A)=\tfrac12$。检验的拒绝率接近名义水平 $\alpha$。方差不等会让实际水平稍偏离 $\alpha$，但没有实质的功效。</p>
+    <p>第二种情况：中位数都是 0，但 B 右偏，$B-A$ 不对称，$\P(B&gt;A)\ne\tfrac12$，数值积分约为 0.56。样本量足够时检验会拒绝。它拒绝的不是「中位数相等」，而是「随机各抽一个，谁大谁小机会均等」。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>用 LOESS（局部加权回归）拟合买卖价差随成交量的变化，成交量在横轴。在右端，也就是成交量极大的地方，拟合曲线向上翘起。可能的原因是什么？怎样处理？</p>
+  <details><summary>查看答案</summary>
+    <p>原因：右端既是边界，数据又稀疏，翘起很可能不是真实规律。LOESS 在局部拟合直线或二次曲线，边界处只有一侧有点，斜率由少数几个点决定，一两个离群点就能把末端带起来，也就是方差大。如果改用局部常数，会换成另一个毛病：边界偏差把估计拉向邻域内部的水平。</p>
+    <p>处理办法有四个。对成交量取对数，让点在横轴上分布得更均匀。用最近邻跨度，让带宽在稀疏处自动变宽。开启稳健化迭代，降低离群点的权重。最后，画出逐点置信带，在数据稀疏处截断显示，不对那一段下结论。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>局部线性估计可以写成 $\hat m(x)=\sum_il_i(x)y_i$，$l_i(x)$ 是第 $i$ 个点的权重。证明权重满足 $\sum_il_i(x)=1$ 与 $\sum_il_i(x)(x_i-x)=0$，并由此说明：若真实的回归函数 $m$ 是直线，局部线性估计在任何 $x$ 都无偏，包括边界。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先把权重写成矩阵形式，再乘上设计矩阵 $Z$，逆矩阵就会消掉。</p>
+    <p>局部线性是加权最小二乘的截距，$W$ 是权重排成的对角矩阵。令 $\bm e_1=(1,0)\T$，用来取出第一个系数：$\hat m(x)=\bm e_1\T(Z\T WZ)^{-1}Z\T W\bm y$，所以 $\bm l(x)\T=\bm e_1\T(Z\T WZ)^{-1}Z\T W$。</p>
+    <p>右边乘 $Z$：$\bm l\T Z=\bm e_1\T(Z\T WZ)^{-1}Z\T WZ=\bm e_1\T=(1,0)$。$Z$ 的第一列是全 1，第二列是 $x_i-x$，逐列对照就得到 $\sum l_i=1$，$\sum l_i(x_i-x)=0$。</p>
+    <p>若 $m$ 是直线，以 $x$ 为基准写成 $m(t)=\alpha+\beta t=m(x)+\beta(t-x)$，则 $\E\hat m(x)=\sum l_im(x_i)=m(x)\sum l_i+\beta\sum l_i(x_i-x)=m(x)$，无偏。推导没有用到 $x$ 在内部还是边界。NW 只满足第一条，所以只能精确还原常数，碰到斜线在边界就会偏。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ESL</strong>（2nd ed.）第 6 章「Kernel Smoothing Methods」：§6.1 一维核平滑与局部线性（边界偏差的图示）、§6.6 核密度估计与分类；§5.4–5.5 平滑矩阵与有效自由度。</li>
+  <li><strong>ISLR</strong>（2nd ed.）§7.6 局部回归、§7.7 GAM；ISLR 不涉及秩检验与 KS 检验。</li>
+  <li><strong>Murphy PML</strong> 第 1 卷 <em>An Introduction</em>（2022）§16.3「Kernel density estimation」（含 Nadaraya–Watson 与局部线性回归）。</li>
+  <li>Wasserman (2006) <em>All of Nonparametric Statistics</em>：第 2 章经验分布与 DKW，第 4–6 章核密度与局部回归；简洁而完整，是本章最好的配套读物。</li>
+  <li>Hollander, Wolfe &amp; Chicken (2013) <em>Nonparametric Statistical Methods</em>（3rd ed.）：秩检验的标准参考，含精确分布表与 Hodges–Lehmann 估计。</li>
+  <li>Lehmann (1975/2006) <em>Nonparametrics: Statistical Methods Based on Ranks</em>：ARE 与秩检验理论的经典。</li>
+  <li>Silverman (1986) <em>Density Estimation for Statistics and Data Analysis</em>；Marron &amp; Wand (1992) Exact Mean Integrated Squared Error，<em>Annals of Statistics</em>。</li>
+  <li>Fan (1992) Design-adaptive Nonparametric Regression，<em>JASA</em>；Cleveland (1979) Robust Locally Weighted Regression and Smoothing Scatterplots，<em>JASA</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const fp = p => (p === 0 ? '0' : p < 1e-3 ? p.toExponential(1).replace(/e([-+]\d+)/, (m, e) => '\\times10^{' + (+e) + '}') : F(p, 3));
+  const SQ2PI = Math.sqrt(2 * Math.PI);
+  const phi = (x, s = 1) => Math.exp(-0.5 * (x / s) ** 2) / (s * SQ2PI);
+  const sortN = a => a.slice().sort((p, q) => p - q);
+  /* 平均秩（并列取平均） */
+  function rankAvg(x) { const o = x.map((v, i) => i).sort((a, b) => x[a] - x[b]), r = new Array(x.length); let i = 0;
+    while (i < o.length) { let j = i; while (j + 1 < o.length && x[o[j + 1]] === x[o[i]]) j++; const avg = (i + j) / 2 + 1; for (let k = i; k <= j; k++) r[o[k]] = avg; i = j + 1; } return r; }
+  function tieSum(x) { const s = sortN(x); let t = 0, i = 0; while (i < s.length) { let j = i; while (j + 1 < s.length && s[j + 1] === s[i]) j++; const c = j - i + 1; t += c * c * c - c; i = j + 1; } return t; }
+  /* Welch t 检验双侧 p */
+  function welchP(a, b) { const n1 = a.length, n2 = b.length, v1 = M.variance(a) / n1, v2 = M.variance(b) / n2, t = (M.mean(b) - M.mean(a)) / Math.sqrt(v1 + v2), df = (v1 + v2) ** 2 / (v1 * v1 / (n1 - 1) + v2 * v2 / (n2 - 1)); return 2 * (1 - M.tCdf(Math.abs(t), df)); }
+  /* Mann–Whitney 正态近似（并列修正 + 连续性校正），返回 W_A、U_A、双侧 p */
+  function mw(a, b) { const n1 = a.length, n2 = b.length, N = n1 + n2, all = a.concat(b), r = rankAvg(all); let W = 0; for (let i = 0; i < n1; i++) W += r[i];
+    const U = W - n1 * (n1 + 1) / 2, mu = n1 * n2 / 2, v = n1 * n2 / 12 * ((N + 1) - tieSum(all) / (N * (N - 1))), z = (Math.abs(U - mu) - 0.5) / Math.sqrt(v);
+    return { W, U, p: Math.min(1, 2 * (1 - M.normCdf(Math.max(0, z)))) }; }
+  /* W_A 的精确零分布：n1 元子集秩和的计数（DP） */
+  function rankSumDist(n1, n2) { const N = n1 + n2, maxS = N * (N + 1) / 2; let c = M.range(0, n1 + 1).map(() => new Float64Array(maxS + 1)); c[0][0] = 1;
+    for (let r = 1; r <= N; r++) for (let k = Math.min(r, n1); k >= 1; k--) { const ck = c[k], cp = c[k - 1]; for (let s = maxS; s >= r; s--) ck[s] += cp[s - r]; }
+    const tot = c[n1].reduce((s, v) => s + v, 0); return { cnt: Array.from(c[n1]), tot, lo: n1 * (n1 + 1) / 2, hi: n1 * (2 * N - n1 + 1) / 2 }; }
+  /* W⁺ 的精确零分布 */
+  function signRankDist(n) { const maxS = n * (n + 1) / 2, c = new Float64Array(maxS + 1); c[0] = 1; for (let k = 1; k <= n; k++) for (let s = maxS; s >= k; s--) c[s] += c[s - k]; return Array.from(c); }
+  /* Kolmogorov 分布 */
+  function kolmCdf(x) { if (x <= 0) return 0; if (x < 1) { let s = 0; for (let k = 1; k <= 20; k++) s += Math.exp(-((2 * k - 1) ** 2) * Math.PI * Math.PI / (8 * x * x)); return SQ2PI / x * s; } let s = 0; for (let k = 1; k <= 100; k++) s += (k % 2 ? 1 : -1) * Math.exp(-2 * k * k * x * x); return 1 - 2 * s; }
+  const kolmPdf = x => (kolmCdf(x + 1e-4) - kolmCdf(x - 1e-4)) / 2e-4;
+  function kolmInv(p) { let lo = 0.2, hi = 3; for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (kolmCdf(m) < p) lo = m; else hi = m; } return (lo + hi) / 2; }
+  /* 单样本 KS：D 及其位置 */
+  function ks1(xs, cdf) { const s = sortN(xs), n = s.length; let D = 0, at = 0, lo = 0, hi = 0; s.forEach((x, i) => { const u = cdf(x), dp = (i + 1) / n - u, dm = u - i / n; if (dp > D) { D = dp; at = x; lo = u; hi = (i + 1) / n; } if (dm > D) { D = dm; at = x; lo = i / n; hi = u; } }); return { D, at, lo, hi }; }
+  /* 两样本 KS */
+  function ks2(a, b) { const A = sortN(a), B = sortN(b), n1 = A.length, n2 = B.length; let i = 0, j = 0, D = 0, at = 0, fa = 0, fb = 0;
+    while (i < n1 && j < n2) { const x = Math.min(A[i], B[j]); while (i < n1 && A[i] <= x) i++; while (j < n2 && B[j] <= x) j++; const d = Math.abs(i / n1 - j / n2); if (d > D) { D = d; at = x; fa = i / n1; fb = j / n2; } }
+    const en = Math.sqrt(n1 * n2 / (n1 + n2)); return { D, at, fa, fb, p: n1 === n2 ? ks2ExactEq(D, n1) : Math.min(1, Math.max(0, 1 - kolmCdf((en + 0.12 + 0.11 / en) * D))) }; }
+  /* 两组等长时两样本 KS 的精确 p 值（Gnedenko–Korolyuk）：P(D ≥ k/n) = 2Σ(−1)^{j+1} C(2n, n−jk)/C(2n, n) */
+  const lC = (n, k) => M.lgamma(n + 1) - M.lgamma(k + 1) - M.lgamma(n - k + 1);
+  function ks2ExactEq(D, n) { const k = Math.round(D * n); if (k <= 0) return 1; let s = 0; for (let j = 1; j * k <= n; j++) s += (j % 2 ? 1 : -1) * Math.exp(lC(2 * n, n - j * k) - lC(2 * n, n)); return Math.min(1, Math.max(0, 2 * s)); }
+  const ksP1 = (D, n) => Math.min(1, Math.max(0, 1 - kolmCdf((Math.sqrt(n) + 0.12 + 0.11 / Math.sqrt(n)) * D)));
+  const ecdfXY = (xs, lo, hi) => { const s = sortN(xs), n = s.length, X = [lo], Y = [0]; s.forEach((x, i) => { X.push(x, x); Y.push(i / n, (i + 1) / n); }); X.push(hi); Y.push(1); return { X, Y }; };
+  const jit = (R, k) => M.range(0, k).map(() => (R.random() - 0.5) * 0.35);
+
+  /* ====================== 图 1：离群点 ====================== */
+  (function () {
+    const s = { v: 0 }, n = 15, ro = SC.readout('ro-out');
+    let A0, B, JA, JB, D15 = rankSumDist(15, 15);
+    const exactP = W => { let lo = 0, hi = 0; for (let w = D15.lo; w <= D15.hi; w++) { if (w <= W) lo += D15.cnt[w]; if (w >= W) hi += D15.cnt[w]; } return Math.min(1, 2 * Math.min(lo, hi) / D15.tot); };
+    function gen(R) { A0 = M.range(0, n).map(() => R.normal()); B = M.range(0, n).map(() => 1.2 + R.normal()); JA = jit(R, n); JB = jit(R, n); }
+    SC.slider('ctl-out', { label: '被替换观测的值 $v$（bp）', min: -40, max: 40, step: 0.5, value: s.v, fmt: v => v.toFixed(1), onInput: v => { s.v = v; chD.update(); chP.update(); } });
+    const seeder = SC.seedControl('ctl-out', { seed: 101, fixed: false, onResample: R => { gen(R); chD.update(); chP.update(); } });
+    gen(seeder.rng());
+    const pvals = v => { const A = A0.slice(); A[0] = v; const r = mw(A, B); return { t: welchP(A, B), m: exactP(r.W), A, W: r.W }; };
+    const chD = SC.chart('ch-out-d', P => { const r = pvals(s.v);
+      ro.set(`A 组均值 $${F(M.mean(r.A), 2)}$、标准差 $${F(M.sd(r.A), 2)}$；B 组均值 $${F(M.mean(B), 2)}$ &nbsp;·&nbsp; Welch $t$ 检验 $p=${fp(r.t)}$ &nbsp;·&nbsp; Mann–Whitney（精确）$W_A=${r.W}$，$p=${fp(r.m)}$ &nbsp;·&nbsp; 中位数：A $${F(M.quantile(r.A, 0.5), 2)}$，B $${F(M.quantile(B, 0.5), 2)}$`);
+      return { data: [{ x: JA.slice(1).map(j => j), y: r.A.slice(1), mode: 'markers', marker: { size: 8, color: P.c[0] }, name: 'A 组' }, { x: JB.map(j => 1 + j), y: B, mode: 'markers', marker: { size: 8, color: P.c[1] }, name: 'B 组' }, { x: [JA[0]], y: [s.v], mode: 'markers', marker: { size: 12, color: '#d62728', symbol: 'diamond' }, name: '被替换的观测' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { tickvals: [0, 1], ticktext: ['A', 'B'], range: [-0.6, 1.6], title: { text: '交易所' } }, yaxis: { title: { text: '滑点（bp）' } } } }; });
+    const vs = M.linspace(-40, 40, 161);
+    const chP = SC.chart('ch-out-p', P => { const pv = vs.map(pvals);
+      return { data: [{ x: vs, y: pv.map(r => r.t), mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: 'Welch t' }, { x: vs, y: pv.map(r => r.m), mode: 'lines', line: { color: P.c[0], width: 2.5, shape: 'hv' }, name: 'Mann–Whitney' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.v, x1: s.v, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash', width: 1 } }], xaxis: { title: { text: '被替换观测的值 v（bp）' } }, yaxis: { title: { text: '双侧 p 值' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 2：ECDF 与 DKW ====================== */
+  const DIST = { norm: { cdf: x => M.normCdf(x), draw: R => R.normal(), lo: -4, hi: 4 }, t3: { cdf: x => M.tCdf(x, 3), draw: R => R.studentT(3), lo: -6, hi: 6 }, exp: { cdf: x => (x < 0 ? 0 : 1 - Math.exp(-x)), draw: R => -Math.log(1 - R.random()), lo: 0, hi: 6 } };
+  (function () {
+    const s = { n: 100, d: 'norm' }, ro = SC.readout('ro-ecdf');
+    let R0;
+    SC.slider('ctl-ecdf', { label: '样本量 $n$', min: 10, max: 2000, step: 10, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    SC.segmented('ctl-ecdf', { label: '真实分布', options: [{ value: 'norm', label: '正态' }, { value: 't3', label: '$t_3$' }, { value: 'exp', label: '指数' }], value: s.d, onChange: v => { s.d = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-ecdf', { seed: 102, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-ecdf', P => { const R = SC.rng(R0), d = DIST[s.d], n = s.n, xs = M.range(0, n).map(() => d.draw(R)), k = ks1(xs, d.cdf), eps = Math.sqrt(Math.log(40) / (2 * n));
+      let cov = 0; for (let r = 0; r < 400; r++) { const z = M.range(0, n).map(() => d.draw(R)); if (ks1(z, d.cdf).D <= eps) cov++; }
+      const e = ecdfXY(xs.filter(x => x > d.lo && x < d.hi), d.lo, d.hi), g = M.linspace(d.lo, d.hi, 300);
+      ro.set(`$D_n=\\sup_x|\\hat F_n-F|=${F(k.D, 4)}$，$\\sqrt n\\,D_n=${F(Math.sqrt(n) * k.D, 3)}$ &nbsp;·&nbsp; 95% DKW 半宽 $\\varepsilon_n=${F(eps, 4)}$ &nbsp;·&nbsp; 本样本${k.D <= eps ? '在带内' : '<b>越出</b>带外'} &nbsp;·&nbsp; 400 次重复的同时覆盖率 $${F(cov / 400, 3)}$`);
+      return { data: [{ x: e.X.concat(e.X.slice().reverse()), y: e.Y.map(v => Math.min(1, v + eps)).concat(e.Y.map(v => Math.max(0, v - eps)).reverse()), fill: 'toself', fillcolor: SC.alpha(P.c[0], 0.15), line: { width: 0 }, name: 'DKW 95% 带', hoverinfo: 'skip' }, { x: e.X, y: e.Y, mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'ECDF' }, { x: g, y: g.map(d.cdf), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实 F' }, { x: [k.at, k.at], y: [k.lo, k.hi], mode: 'lines', line: { color: '#d62728', width: 4 }, name: '最大偏差' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x' }, range: [d.lo, d.hi] }, yaxis: { title: { text: '累积概率' }, range: [-0.02, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 3：单样本 KS ====================== */
+  (function () {
+    const s = { d: 't3', n: 250, est: false }, ro = SC.readout('ro-ks1'), PIT = [0.12, 0.31, 0.38, 0.77, 0.91], cache = {};
+    let R0;
+    SC.segmented('ctl-ks1', { label: '数据', options: [{ value: 'norm', label: '正态' }, { value: 't3', label: '$t_3$（标准化）' }, { value: 'shift', label: '正态，均值 0.3' }, { value: 'ex', label: '算例：5 个 PIT 值' }], value: s.d, onChange: v => { s.d = v; up(); } });
+    SC.slider('ctl-ks1', { label: '$n$', min: 10, max: 500, step: 10, value: s.n, onInput: v => { s.n = v; up(); } });
+    SC.checkbox('ctl-ks1', { label: '估计参数（Lilliefors）', value: s.est, onChange: v => { s.est = v; up(); } });
+    const seeder = SC.seedControl('ctl-ks1', { seed: 103, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function nullDist(n, est, unif) { const key = n + '_' + est + '_' + unif; if (cache[key]) return cache[key]; const R = SC.rng(9001 + n);
+      const out = M.range(0, 2000).map(() => { if (unif) { const z = M.range(0, n).map(() => R.random()); return Math.sqrt(n) * ks1(z, u => u).D; } const z = M.range(0, n).map(() => R.normal()); const m = est ? M.mean(z) : 0, sd = est ? M.sd(z) : 1; return Math.sqrt(n) * ks1(z, x => M.normCdf(x, m, sd)).D; });
+      return (cache[key] = out); }
+    let O;
+    function comp() { const ex = s.d === 'ex', R = SC.rng(R0), n = ex ? 5 : s.n, est = s.est && !ex;
+      const xs = ex ? PIT : M.range(0, n).map(() => (s.d === 'norm' ? R.normal() : s.d === 'shift' ? 0.3 + R.normal() : R.studentT(3) / Math.sqrt(3)));
+      const m = est ? M.mean(xs) : 0, sd = est ? M.sd(xs) : 1, cdf = ex ? (u => Math.min(1, Math.max(0, u))) : (x => M.normCdf(x, m, sd)), k = ks1(xs, cdf), nd = nullDist(n, est, ex), sn = Math.sqrt(n) * k.D;
+      O = { ex, n, xs, cdf, k, nd, sn, est, pK: ksP1(k.D, n), pS: nd.filter(v => v >= sn - 1e-12).length / nd.length, m, sd }; }
+    function up() { comp(); chE.update(); chN.update(); }
+    comp();
+    const chE = SC.chart('ch-ks1-e', P => { const lo = O.ex ? 0 : -4, hi = O.ex ? 1 : 4, e = ecdfXY(O.xs, lo, hi), g = M.linspace(lo, hi, 300);
+      return { data: [{ x: e.X, y: e.Y, mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'ECDF' }, { x: g, y: g.map(O.cdf), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: O.ex ? 'F₀ = U(0,1)' : (O.est ? 'F₀ = N(x̄, s²)' : 'F₀ = N(0,1)') }, { x: [O.k.at, O.k.at], y: [O.k.lo, O.k.hi], mode: 'lines', line: { color: '#d62728', width: 4 }, name: 'D' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: O.ex ? 'PIT 值 u' : 'x' }, range: [lo, hi] }, yaxis: { title: { text: '累积概率' }, range: [-0.02, 1.02] } } }; });
+    const chN = SC.chart('ch-ks1-n', P => { const g = M.linspace(0.2, 2.4, 200);
+      ro.set(`$D=${F(O.k.D, 4)}$（位于 $x=${F(O.k.at, 3)}$），$\\sqrt n D=${F(O.sn, 3)}$ &nbsp;·&nbsp; Kolmogorov 近似 $p=${fp(O.pK)}$ &nbsp;·&nbsp; 模拟零分布${O.est ? '（每次重新估计 $\\mu,\\sigma$，即 Lilliefors）' : ''}的 $p=${fp(O.pS)}$ &nbsp;·&nbsp; 零分布均值 $${F(M.mean(O.nd), 3)}$、95% 分位 $${F(M.quantile(O.nd, 0.95), 3)}$（Kolmogorov：0.869、1.358）`);
+      return { data: [{ type: 'histogram', x: O.nd, histnorm: 'probability density', nbinsx: 45, marker: { color: SC.alpha(P.c[0], 0.5) }, name: '模拟零分布' }, { x: g, y: g.map(kolmPdf), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'Kolmogorov K′(x)' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: O.sn, x1: O.sn, yref: 'paper', y0: 0, y1: 1, line: { color: '#d62728', width: 2 } }], xaxis: { title: { text: '√n · D' }, range: [0, Math.max(2.6, O.sn + 0.2)] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 4：两样本 KS ====================== */
+  (function () {
+    const s = { d: 0, sc: 1.6, n: 100 }, ro = SC.readout('ro-ks2');
+    let R0;
+    SC.slider('ctl-ks2', { label: '均值平移 $\\delta$', min: 0, max: 1, step: 0.05, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; up(); } });
+    SC.slider('ctl-ks2', { label: '波动率比 $s$', min: 1, max: 2.5, step: 0.05, value: s.sc, fmt: v => v.toFixed(2), onInput: v => { s.sc = v; up(); } });
+    SC.slider('ctl-ks2', { label: '每组 $n$', min: 20, max: 300, step: 10, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-ks2', { seed: 104, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let O;
+    function comp() { const R = SC.rng(R0), g = () => ({ a: M.range(0, s.n).map(() => R.normal()), b: M.range(0, s.n).map(() => s.d + s.sc * R.normal()) }), first = g(), rej = [0, 0, 0];
+      for (let r = 0; r < 300; r++) { const { a, b } = r === 0 ? first : g(); if (welchP(a, b) < 0.05) rej[0]++; if (mw(a, b).p < 0.05) rej[1]++; if (ks2(a, b).p < 0.05) rej[2]++; }
+      O = { ...first, k: ks2(first.a, first.b), rej: rej.map(v => v / 300) }; }
+    function up() { comp(); chE.update(); chP.update(); }
+    comp();
+    const chE = SC.chart('ch-ks2-e', P => { const lo = -5, hi = 5, ea = ecdfXY(O.a, lo, hi), eb = ecdfXY(O.b, lo, hi);
+      ro.set(`本样本：$D=${F(O.k.D, 3)}$，KS $p=${fp(O.k.p)}$；Welch $t$ $p=${fp(welchP(O.a, O.b))}$；Mann–Whitney $p=${fp(mw(O.a, O.b).p)}$ &nbsp;·&nbsp; 300 次的拒绝率：$t$ $${F(O.rej[0], 3)}$，MW $${F(O.rej[1], 3)}$，KS $${F(O.rej[2], 3)}$`);
+      return { data: [{ x: ea.X, y: ea.Y, mode: 'lines', line: { color: P.c[0], width: 2 }, name: '第一组 N(0,1)' }, { x: eb.X, y: eb.Y, mode: 'lines', line: { color: P.c[1], width: 2 }, name: '第二组' }, { x: [O.k.at, O.k.at], y: [O.k.fa, O.k.fb], mode: 'lines', line: { color: '#d62728', width: 4 }, name: 'D' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '收益（标准化）' }, range: [lo, hi] }, yaxis: { title: { text: '经验分布函数' }, range: [-0.02, 1.02] } } }; });
+    const chP = SC.chart('ch-ks2-p', P => ({ data: [{ type: 'bar', x: ['Welch t', 'Mann–Whitney', '两样本 KS'], y: O.rej, marker: { color: [P.c[2], P.c[0], P.c[1]] }, text: O.rej.map(v => v.toFixed(3)), textposition: 'outside' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '拒绝率（α = 0.05）' }, range: [0, 1.1] } } }));
+  })();
+
+  /* ====================== 图 5：符号秩零分布 ====================== */
+  (function () {
+    const s = { n: 6, w: 17 }, ro = SC.readout('ro-sr');
+    SC.slider('ctl-sr', { label: '$n$', min: 4, max: 30, step: 1, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    SC.slider('ctl-sr', { label: '观测到的 $W^+$', min: 0, max: 465, step: 1, value: s.w, onInput: v => { s.w = v; ch.update(); } });
+    const ch = SC.chart('ch-sr', P => { const n = s.n, mx = n * (n + 1) / 2, w = Math.min(s.w, mx), c = signRankDist(n), tot = 2 ** n, pr = c.map(v => v / tot), mu = n * (n + 1) / 4, sd = Math.sqrt(n * (n + 1) * (2 * n + 1) / 24);
+      const pEx = pr.slice(w).reduce((a, b) => a + b, 0), pN = 1 - M.normCdf((w - mu) / sd), pC = 1 - M.normCdf((w - 0.5 - mu) / sd), xs = M.range(0, mx + 1), g = M.linspace(0, mx, 300);
+      ro.set(`$n=${n}$，$W^+_{\\text{obs}}=${w}$${s.w > mx ? `（已截断到最大值 ${mx}）` : ''} &nbsp;·&nbsp; $\\E W^+=${F(mu, 2)}$，$\\sqrt{\\Var W^+}=${F(sd, 3)}$ &nbsp;·&nbsp; 精确单侧 $p=\\P(W^+\\ge${w})=${Math.round(pEx * tot)}/${tot}=${fp(pEx)}$ &nbsp;·&nbsp; 正态近似 $${fp(pN)}$，加连续性校正 $${fp(pC)}$`);
+      return { data: [{ type: 'bar', x: xs, y: pr, marker: { color: xs.map(x => (x >= w ? P.c[1] : SC.alpha(P.c[0], 0.6))) }, hovertemplate: 'W⁺=%{x}: %{y:.4f}<extra></extra>', name: '精确' }, { x: g, y: g.map(x => phi(x - mu, sd)), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '正态近似' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, bargap: 0.05, xaxis: { title: { text: 'W⁺' } }, yaxis: { title: { text: '概率' } } } }; });
+  })();
+
+  /* ====================== 图 6：Mann–Whitney ====================== */
+  (function () {
+    const s = { m: 'ex', n: 8, d: 0.8 }, ro = SC.readout('ro-mw'), EA = [1.8, 3.1, 0.9, 2.6], EB = [2.9, 4.2, 3.5, 6.0, 2.2];
+    let R0;
+    const seg = SC.segmented('ctl-mw', { label: '数据', options: [{ value: 'ex', label: '算例（4 vs 5）' }, { value: 'rnd', label: '随机' }], value: s.m, onChange: v => { s.m = v; up(); } });
+    SC.slider('ctl-mw', { label: '每组样本量（随机）', min: 3, max: 20, step: 1, value: s.n, onInput: v => { s.n = v; toRnd(); up(); } });
+    SC.slider('ctl-mw', { label: '平移 $\\delta$（随机）', min: 0, max: 2, step: 0.1, value: s.d, fmt: v => v.toFixed(1), onInput: v => { s.d = v; toRnd(); up(); } });
+    const seeder = SC.seedControl('ctl-mw', { seed: 106, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); toRnd(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let O;
+    const toRnd = () => { if (s.m === 'ex') { s.m = 'rnd'; seg.set('rnd', false); } };
+    function comp() { let A, B; if (s.m === 'ex') { A = EA; B = EB; } else { const R = SC.rng(R0); A = M.range(0, s.n).map(() => R.normal()); B = M.range(0, s.n).map(() => s.d + R.normal()); }
+      const n1 = A.length, n2 = B.length, r = rankAvg(A.concat(B)), W = M.sum(r.slice(0, n1)), U = W - n1 * (n1 + 1) / 2, D = rankSumDist(n1, n2);
+      let lo = 0, hi = 0; for (let w = D.lo; w <= D.hi; w++) { if (w <= W + 1e-9) lo += D.cnt[w]; if (w >= W - 1e-9) hi += D.cnt[w]; }
+      O = { A, B, r, W, U, D, n1, n2, lower: lo <= hi, cl: lo, ch: hi, p: Math.min(1, 2 * Math.min(lo, hi) / D.tot), pn: mw(A, B).p }; }
+    function up() { comp(); chD.update(); chN.update(); }
+    comp();
+    const chD = SC.chart('ch-mw-d', P => { const n1 = O.n1, show = O.n1 + O.n2 <= 24;
+      return { data: [{ x: O.A, y: O.A.map(() => 0), mode: show ? 'markers+text' : 'markers', text: O.r.slice(0, n1).map(v => String(v)), textposition: 'top center', marker: { size: 11, color: P.c[0] }, name: 'A' }, { x: O.B, y: O.B.map(() => 1), mode: show ? 'markers+text' : 'markers', text: O.r.slice(n1).map(v => String(v)), textposition: 'top center', marker: { size: 11, color: P.c[1] }, name: 'B' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: s.m === 'ex' ? '滑点（bp）' : '数值' } }, yaxis: { tickvals: [0, 1], ticktext: ['A', 'B'], range: [-0.5, 1.7] } } }; });
+    const chN = SC.chart('ch-mw-n', P => { const D = O.D, xs = M.range(D.lo, D.hi + 1), pr = xs.map(w => D.cnt[w] / D.tot), mu = O.n1 * (O.n1 + O.n2 + 1) / 2, sd = Math.sqrt(O.n1 * O.n2 * (O.n1 + O.n2 + 1) / 12), g = M.linspace(D.lo, D.hi, 300);
+      ro.set(`$W_A=${F(O.W, 1)}$，$U_A=W_A-\\frac{n_1(n_1+1)}2=${F(O.U, 1)}$，$\\widehat{\\P}(A>B)=U_A/(n_1n_2)=${F(O.U / (O.n1 * O.n2), 3)}$ &nbsp;·&nbsp; 精确分布：$\\tbinom{${O.n1 + O.n2}}{${O.n1}}=${D.tot}$ 个秩集合，${O.lower ? `$W_A\\le${F(O.W, 1)}$ 的有 ${O.cl}` : `$W_A\\ge${F(O.W, 1)}$ 的有 ${O.ch}`} 个，双侧 $p=${fp(O.p)}$ &nbsp;·&nbsp; 正态近似 $p=${fp(O.pn)}$`);
+      return { data: [{ type: 'bar', x: xs, y: pr, marker: { color: xs.map(w => ((O.lower ? w <= O.W + 1e-9 : w >= O.W - 1e-9) ? '#d62728' : SC.alpha(P.c[0], 0.6))) }, hovertemplate: 'W=%{x}: %{y:.4f}<extra></extra>', name: '精确' }, { x: g, y: g.map(x => phi(x - mu, sd)), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '正态近似' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0.05, xaxis: { title: { text: 'A 组秩和 W_A' } }, yaxis: { title: { text: '概率' } } } }; });
+  })();
+
+  /* ====================== 图 7：功效曲线 ====================== */
+  (function () {
+    const s = { nu: '3', n: 30 }, ro = SC.readout('ro-pow'), ds = M.linspace(0, 1.4, 8);
+    let R0;
+    SC.segmented('ctl-pow', { label: '噪声 $t_\\nu$', options: ['1', '2', '3', '5', '10', 'inf'].map(v => ({ value: v, label: v === 'inf' ? '∞（正态）' : v })), value: s.nu, onChange: v => { s.nu = v; ch.update(); } });
+    SC.slider('ctl-pow', { label: '每组样本量', min: 10, max: 100, step: 5, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-pow', { seed: 107, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-pow', P => { const R = SC.rng(R0), nu = s.nu === 'inf' ? Infinity : +s.nu, e = () => (Number.isFinite(nu) ? R.studentT(nu) : R.normal()), n = s.n;
+      const res = ds.map(d => { let t = 0, m = 0; for (let r = 0; r < 400; r++) { const a = M.range(0, n).map(e), b = M.range(0, n).map(() => d + e()); if (welchP(a, b) < 0.05) t++; if (mw(a, b).p < 0.05) m++; } return [t / 400, m / 400]; });
+      const i6 = 3;
+      ro.set(`$\\nu=${Number.isFinite(nu) ? nu : '\\infty'}$，每组 $${n}$ &nbsp;·&nbsp; $\\delta=0$（第一类错误）：$t$ $${F(res[0][0], 3)}$，MW $${F(res[0][1], 3)}$ &nbsp;·&nbsp; $\\delta=${F(ds[i6], 1)}$ 的功效：$t$ $${F(res[i6][0], 3)}$，MW $${F(res[i6][1], 3)}$ &nbsp;·&nbsp; $\\delta=1.4$：$t$ $${F(res[7][0], 3)}$，MW $${F(res[7][1], 3)}$`);
+      return { data: [{ x: ds, y: res.map(r => r[0]), mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, name: 'Welch t' }, { x: ds, y: res.map(r => r[1]), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: 'Mann–Whitney' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '平移 δ' } }, yaxis: { title: { text: '拒绝率（α = 0.05）' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 8：ARE ====================== */
+  const areT = nu => { const I = M.integrate(x => M.tPdf(x, nu) ** 2, -400, 400, 1e-11); return 12 * nu / (nu - 2) * I * I; };
+  const areMix = (e, tau) => { const I = (1 - e) ** 2 * phi(0, Math.SQRT2) + 2 * e * (1 - e) * phi(0, Math.sqrt(1 + tau * tau)) + e * e * phi(0, Math.SQRT2 * tau); return 12 * ((1 - e) + e * tau * tau) * I * I; };
+  (function () {
+    const s = { nu: 5, e: 0.05, tau: 3 }, ro = SC.readout('ro-are'), nus = M.linspace(2.1, 30, 140), curT = nus.map(areT);
+    SC.slider('ctl-are', { label: '$\\nu$', min: 2.2, max: 30, step: 0.1, value: s.nu, fmt: v => v.toFixed(1), onInput: v => { s.nu = v; chT.update(); } });
+    SC.slider('ctl-are', { label: '污染比例 $\\varepsilon$', min: 0, max: 0.3, step: 0.01, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; chC.update(); } });
+    SC.slider('ctl-are', { label: '污染尺度 $\\tau$', min: 1, max: 10, step: 0.5, value: s.tau, fmt: v => v.toFixed(1), onInput: v => { s.tau = v; chC.update(); } });
+    const upRo = () => ro.set(`$t_{${F(s.nu, 1)}}$：$\\text{ARE}=${F(areT(s.nu), 3)}$ &nbsp;·&nbsp; 污染正态 $\\varepsilon=${F(s.e, 2)}$、$\\tau=${F(s.tau, 1)}$：$\\text{ARE}=${F(areMix(s.e, s.tau), 3)}$（$\\varepsilon=0.01$ 时 $${F(areMix(0.01, s.tau), 3)}$） &nbsp;·&nbsp; 正态 $3/\\pi=${F(3 / Math.PI, 4)}$`);
+    const lines = P => [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 3 / Math.PI, y1: 3 / Math.PI, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.864, y1: 0.864, line: { color: P.ink2, dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink2, width: 1 } }];
+    const chT = SC.chart('ch-are-t', P => { upRo();
+      return { data: [{ x: nus, y: curT, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 't_ν' }, { x: [s.nu], y: [areT(s.nu)], mode: 'markers', marker: { size: 11, color: '#d62728' }, name: '当前 ν' }],
+        layout: { showlegend: false, shapes: lines(P), annotations: [{ x: 28, y: 3 / Math.PI, text: '3/π', showarrow: false, yshift: -10 }, { x: 28, y: 0.864, text: '下界 0.864', showarrow: false, yshift: -10 }], xaxis: { title: { text: '自由度 ν' } }, yaxis: { title: { text: 'ARE(MW, t)' }, range: [0.8, 3.5] } } }; });
+    const chC = SC.chart('ch-are-c', P => { const es = M.linspace(0, 0.3, 100); upRo();
+      return { data: [{ x: es, y: es.map(e => areMix(e, s.tau)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '污染正态' }, { x: [s.e], y: [areMix(s.e, s.tau)], mode: 'markers', marker: { size: 11, color: '#d62728' }, name: '当前 ε' }],
+        layout: { showlegend: false, shapes: lines(P), xaxis: { title: { text: '污染比例 ε' } }, yaxis: { title: { text: 'ARE(MW, t)' }, range: [0.8, Math.max(2, 1.1 * Math.max(...es.map(e => areMix(e, s.tau))))] } } }; });
+  })();
+
+  /* ====================== 图 9：Kruskal–Wallis ====================== */
+  function kwH(groups) { const all = [].concat(...groups), N = all.length, r = rankAvg(all); let off = 0, H = 0; const rk = groups.map(g => { const rr = r.slice(off, off + g.length); off += g.length; return rr; });
+    rk.forEach(rr => { H += rr.length * (M.mean(rr) - (N + 1) / 2) ** 2; }); H *= 12 / (N * (N + 1)); const ts = tieSum(all); if (ts > 0) H /= 1 - ts / (N ** 3 - N); return { H, rk, p: 1 - M.chi2Cdf(H, groups.length - 1) }; }
+  function anovaP(groups) { const all = [].concat(...groups), N = all.length, k = groups.length, gm = M.mean(all); let ssb = 0, ssw = 0; groups.forEach(g => { const m = M.mean(g); ssb += g.length * (m - gm) ** 2; g.forEach(v => { ssw += (v - m) ** 2; }); }); const Fv = (ssb / (k - 1)) / (ssw / (N - k)); return 1 - M.fCdf(Fv, k - 1, N - k); }
+  const KWEX = [[1.1, 2.3, 1.7], [2.0, 3.4, 2.8], [4.1, 2.6, 5.0]];
+  (function () {
+    const s = { m: 't2', n: 20, d: 0.8 }, ro = SC.readout('ro-kw');
+    let R0;
+    SC.segmented('ctl-kw', { label: '噪声', options: [{ value: 'ex', label: '算例' }, { value: 'norm', label: '正态' }, { value: 't2', label: '$t_2$' }, { value: 'cau', label: '柯西' }], value: s.m, onChange: v => { s.m = v; up(); } });
+    SC.slider('ctl-kw', { label: '每组 $n$', min: 5, max: 40, step: 1, value: s.n, onInput: v => { s.n = v; up(); } });
+    SC.slider('ctl-kw', { label: '第 4 组平移 $\\delta$', min: 0, max: 2, step: 0.1, value: s.d, fmt: v => v.toFixed(1), onInput: v => { s.d = v; up(); } });
+    const seeder = SC.seedControl('ctl-kw', { seed: 109, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let O;
+    function comp() { const R = SC.rng(R0); if (s.m === 'ex') { const k = kwH(KWEX), perm = M.range(0, 5000).map(() => { const p = R.shuffle(M.range(1, 10)); return kwH([p.slice(0, 3), p.slice(3, 6), p.slice(6)]).H; }); O = { ex: true, G: KWEX, k, perm, pp: perm.filter(h => h >= k.H - 1e-9).length / 5000 }; return; }
+      const e = () => (s.m === 'norm' ? R.normal() : s.m === 't2' ? R.studentT(2) : R.cauchy()), gen = () => [0, 0, 0, s.d].map(d => M.range(0, s.n).map(() => d + e())), G = gen(); let rk = 0, ra = 0;
+      for (let r = 0; r < 400; r++) { const g = r === 0 ? G : gen(); if (kwH(g).p < 0.05) rk++; if (anovaP(g) < 0.05) ra++; }
+      O = { ex: false, G, k: kwH(G), pa: anovaP(G), rk: rk / 400, ra: ra / 400 }; }
+    function up() { comp(); chD.update(); chP.update(); }
+    comp();
+    const chD = SC.chart('ch-kw-d', P => { const show = O.G[0].length <= 10, J = SC.rng(5);
+      const yr = O.ex ? null : (() => { const all = [].concat(...O.G); return [M.quantile(all, 0.05) - 1, M.quantile(all, 0.95) + 1]; })();
+      return { data: O.G.map((g, j) => ({ x: g.map(() => j + (J.random() - 0.5) * 0.4), y: g, mode: show ? 'markers+text' : 'markers', text: O.k.rk[j].map(v => String(v)), textposition: 'middle right', marker: { size: 8, color: P.c[j] }, name: O.ex ? ['甲', '乙', '丙'][j] : '组 ' + (j + 1) })),
+        layout: { showlegend: false, xaxis: { tickvals: O.G.map((_, j) => j), ticktext: O.G.map((_, j) => (O.ex ? ['甲', '乙', '丙'][j] : '组 ' + (j + 1))), title: { text: O.ex ? '交易所' : '组' } }, yaxis: { title: { text: O.ex ? '确认延迟（秒）' : '数值（只显示 5%–95% 分位附近）' }, range: yr } } }; });
+    const chP = SC.chart('ch-kw-p', P => { if (O.ex) { const g = M.linspace(0.01, 8, 200);
+        ro.set(`算例：平均秩 ${O.k.rk.map(r => F(M.mean(r), 3)).join('、')}，$H=${F(O.k.H, 4)}$ &nbsp;·&nbsp; $\\chi^2_2$ 近似 $p=${fp(O.k.p)}$ &nbsp;·&nbsp; 置换分布（5 000 次）$p=${fp(O.pp)}$`);
+        return { data: [{ type: 'histogram', x: O.perm, histnorm: 'probability density', xbins: { start: 0, end: 7.4, size: 0.2 }, marker: { color: SC.alpha(P.c[0], 0.55) }, name: '置换分布' }, { x: g, y: g.map(h => 0.5 * Math.exp(-h / 2)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'χ²₂ 密度' }],
+          layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: O.k.H, x1: O.k.H, yref: 'paper', y0: 0, y1: 1, line: { color: '#d62728', width: 2 } }], xaxis: { title: { text: 'H' } }, yaxis: { title: { text: '密度' } } } }; }
+      ro.set(`本数据：$H=${F(O.k.H, 3)}$，KW $p=${fp(O.k.p)}$；ANOVA $F$ 检验 $p=${fp(O.pa)}$ &nbsp;·&nbsp; 400 次的拒绝率：KW $${F(O.rk, 3)}$，ANOVA $${F(O.ra, 3)}$`);
+      return { data: [{ type: 'bar', x: ['ANOVA F', 'Kruskal–Wallis'], y: [O.ra, O.rk], marker: { color: [P.c[2], P.c[0]] }, text: [O.ra, O.rk].map(v => v.toFixed(3)), textposition: 'outside' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: s.d === 0 ? '拒绝率（第一类错误）' : '拒绝率（功效）' }, range: [0, 1.1] } } }; });
+  })();
+
+  /* ====================== 图 10：KDE ====================== */
+  const KER = { gau: u => phi(u), epa: u => (Math.abs(u) < Math.sqrt(5) ? 0.75 / Math.sqrt(5) * (1 - u * u / 5) : 0), box: u => (Math.abs(u) < Math.sqrt(3) ? 0.5 / Math.sqrt(3) : 0) };
+  const kdeAt = (xs, h, K) => x => { let s = 0; for (const v of xs) s += K((x - v) / h); return s / (xs.length * h); };
+  function lscvH(xs) { const n = xs.length, hs = M.linspace(Math.log(0.05), Math.log(3), 40).map(Math.exp); let best = hs[0], bv = Infinity;
+    const d = []; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) d.push((xs[i] - xs[j]) ** 2);
+    hs.forEach(h => { let a = 0, b = 0; const h2 = h * h; for (const q of d) { a += Math.exp(-q / (4 * h2)); b += Math.exp(-q / (2 * h2)); } const t1 = (n + 2 * a) / (n * n * h * 2 * Math.sqrt(Math.PI)), t2 = 2 * (2 * b) / (n * (n - 1) * h * SQ2PI), v = t1 - t2; if (v < bv) { bv = v; best = h; } }); return best; }
+  const silv = xs => 0.9 * Math.min(M.sd(xs), (M.quantile(xs, 0.75) - M.quantile(xs, 0.25)) / 1.34) * xs.length ** -0.2;
+  const nref = xs => 1.06 * M.sd(xs) * xs.length ** -0.2;
+  (function () {
+    const s = { m: 'sim', n: 200, k: 'gau', rule: 'man', h: 0.5, bumps: false }, ro = SC.readout('ro-kde'), EX = [-1, 0, 0.5, 2], ftrue = x => M.tPdf(x / 2, 3) / 2;
+    let R0, xs, hL;
+    SC.segmented('ctl-kde', { label: '数据', options: [{ value: 'sim', label: '模拟收益（2×t₃）' }, { value: 'ex', label: '算例：4 个点' }], value: s.m, onChange: v => { s.m = v; gen(); ch.update(); } });
+    SC.slider('ctl-kde', { label: '$n$（模拟）', min: 20, max: 1000, step: 10, value: s.n, onInput: v => { s.n = v; gen(); ch.update(); } });
+    SC.segmented('ctl-kde', { label: '核', options: [{ value: 'gau', label: '高斯' }, { value: 'epa', label: 'Epanechnikov' }, { value: 'box', label: '均匀' }], value: s.k, onChange: v => { s.k = v; ch.update(); } });
+    SC.segmented('ctl-kde', { label: '带宽规则', options: [{ value: 'man', label: '手动' }, { value: 'silv', label: 'Silverman' }, { value: 'nref', label: '正态参考' }, { value: 'lscv', label: 'LSCV' }], value: s.rule, onChange: v => { s.rule = v; ch.update(); } });
+    SC.slider('ctl-kde', { label: '$h$（手动）', min: 0.05, max: 3, step: 0.01, value: s.h, fmt: v => v.toFixed(2), onInput: v => { s.h = v; if (s.rule === 'man') ch.update(); } });
+    SC.checkbox('ctl-kde', { label: '显示每个鼓包', value: s.bumps, onChange: v => { s.bumps = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-kde', { seed: 110, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); gen(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function gen() { if (s.m === 'ex') { xs = EX; hL = lscvH(xs); return; } const R = SC.rng(R0); xs = M.range(0, s.n).map(() => 2 * R.studentT(3)); hL = lscvH(xs); }
+    gen();
+    const ch = SC.chart('ch-kde', P => { const ex = s.m === 'ex', K = KER[s.k], rules = { man: s.h, silv: silv(xs), nref: nref(xs), lscv: hL }, h = rules[s.rule], f = kdeAt(xs, h, K), lo = ex ? -4 : -12, hi = ex ? 5 : 12, g = M.linspace(lo, hi, 400), fy = g.map(f);
+      let ise = null; if (!ex) { const gg = M.linspace(-20, 20, 801), dx = 40 / 800; ise = gg.reduce((a, x) => a + (f(x) - ftrue(x)) ** 2, 0) * dx; }
+      const data = [];
+      if (!ex) { const hb = M.histogram(xs, lo, hi, 48); data.push({ type: 'bar', x: hb.centers, y: hb.density, width: hb.width, marker: { color: SC.alpha(P.ink2, 0.18) }, name: '直方图', hoverinfo: 'skip' }); data.push({ x: g, y: g.map(ftrue), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实密度' }); }
+      if (s.bumps && xs.length <= 60) xs.forEach((v, i) => data.push({ x: g, y: g.map(x => K((x - v) / h) / (xs.length * h)), mode: 'lines', line: { color: SC.alpha(P.c[1], 0.6), width: 1 }, showlegend: i === 0, name: '每个鼓包 K_h/n', hoverinfo: 'skip' }));
+      data.push({ x: g, y: fy, mode: 'lines', line: { color: P.c[0], width: 2.8 }, name: 'KDE' });
+      data.push({ x: xs.slice(0, 300), y: xs.slice(0, 300).map(() => 0), mode: 'markers', marker: { symbol: 'line-ns-open', size: 10, color: P.ink2 }, name: '观测', hoverinfo: 'skip' });
+      ro.set(`当前 $h=${F(h, 3)}$ &nbsp;·&nbsp; Silverman $${F(rules.silv, 3)}$，正态参考 $1.06s\\,n^{-1/5}=${F(rules.nref, 3)}$，LSCV $${F(hL, 3)}$ &nbsp;·&nbsp; ${ex ? `$\\hat f(0)=${F(f(0), 4)}$` : `$\\text{ISE}=\\int(\\hat f-f)^2=${F(ise, 5)}$ &nbsp;·&nbsp; 峰值 $\\hat f(0)=${F(f(0), 3)}$（真实 $${F(ftrue(0), 3)}$）`}`);
+      return { data, layout: { legend: { orientation: 'h', y: 1.1 }, barmode: 'overlay', xaxis: { title: { text: ex ? '收益（%）' : '日收益（%）' }, range: [lo, hi] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 11：精确 MISE ====================== */
+  const MIX = { norm: { w: [1], mu: [0], sg: [1], lo: -4, hi: 4 }, bi: { w: [0.5, 0.5], mu: [-1.5, 1.5], sg: [0.5, 0.5], lo: -3.5, hi: 3.5 }, kurt: { w: [2 / 3, 1 / 3], mu: [0, 0], sg: [1, 0.1], lo: -3, hi: 3 } };
+  const quadW = (D, fn) => { let s = 0; D.w.forEach((a, l) => D.w.forEach((b, m) => { s += a * b * fn(l, m); })); return s; };
+  const omega = (D, a, h) => quadW(D, (l, m) => phi(D.mu[l] - D.mu[m], Math.sqrt(a * h * h + D.sg[l] ** 2 + D.sg[m] ** 2)));
+  function miseParts(D, h, n) { const o2 = omega(D, 2, h), o1 = omega(D, 1, h), o0 = omega(D, 0, h); const iv = 1 / (2 * Math.sqrt(Math.PI) * n * h) - o2 / n, isb = o2 - 2 * o1 + o0; return { iv, isb, mise: iv + isb }; }
+  const rf2 = D => quadW(D, (l, m) => { const s = Math.sqrt(D.sg[l] ** 2 + D.sg[m] ** 2), z = D.mu[l] - D.mu[m]; return phi(z, s) * (z ** 4 - 6 * z * z * s * s + 3 * s ** 4) / s ** 8; });
+  const mixPdf = (D, x, ex = 0) => D.w.reduce((a, w, l) => a + w * phi(x - D.mu[l], Math.sqrt(D.sg[l] ** 2 + ex)), 0);
+  const mixCdf = (D, x) => D.w.reduce((a, w, l) => a + w * M.normCdf(x, D.mu[l], D.sg[l]), 0);
+  const mixQ = (D, p) => { let lo = -20, hi = 20; for (let i = 0; i < 80; i++) { const m = (lo + hi) / 2; if (mixCdf(D, m) < p) lo = m; else hi = m; } return (lo + hi) / 2; };
+  function hStar(D, n) { let lo = Math.log(1e-3), hi = Math.log(5); for (let i = 0; i < 100; i++) { const a = lo + (hi - lo) * 0.382, b = lo + (hi - lo) * 0.618; if (miseParts(D, Math.exp(a), n).mise < miseParts(D, Math.exp(b), n).mise) hi = b; else lo = a; } return Math.exp((lo + hi) / 2); }
+  (function () {
+    const s = { d: 'bi', lg: 3 }, ro = SC.readout('ro-mise');
+    SC.segmented('ctl-mise', { label: '真实密度', options: [{ value: 'norm', label: '标准正态' }, { value: 'bi', label: '双峰' }, { value: 'kurt', label: '尖峰厚尾' }], value: s.d, onChange: v => { s.d = v; up(); } });
+    SC.slider('ctl-mise', { label: '$\\log_{10}n$', min: 2, max: 4, step: 0.1, value: s.lg, fmt: v => `${v.toFixed(1)}（n = ${Math.round(10 ** v)}）`, onInput: v => { s.lg = v; up(); } });
+    let O;
+    function comp() { const D = MIX[s.d], n = Math.round(10 ** s.lg), mean = M.sum(D.w.map((w, l) => w * D.mu[l])), sd = Math.sqrt(M.sum(D.w.map((w, l) => w * (D.sg[l] ** 2 + D.mu[l] ** 2))) - mean * mean), iqr = mixQ(D, 0.75) - mixQ(D, 0.25);
+      const hs = hStar(D, n), ham = (1 / (2 * Math.sqrt(Math.PI)) / (rf2(D) * n)) ** 0.2, hnr = 1.06 * sd * n ** -0.2, hsv = 0.9 * Math.min(sd, iqr / 1.34) * n ** -0.2;
+      O = { D, n, hs, ham, hnr, hsv, m: h => miseParts(D, h, n).mise }; }
+    function up() { comp(); chC.update(); chF.update(); }
+    comp();
+    const chC = SC.chart('ch-mise-c', P => { const hg = M.linspace(Math.log10(0.003), Math.log10(3), 200).map(v => 10 ** v), pr = hg.map(h => miseParts(O.D, h, O.n)), vl = [[O.hs, P.ink, 'h*'], [O.ham, P.c[3], 'AMISE'], [O.hnr, '#d62728', '正态参考'], [O.hsv, P.c[2], 'Silverman']];
+      ro.set(`$n=${O.n}$ &nbsp;·&nbsp; 最优 $h^*=${F(O.hs, 4)}$（MISE $${F(O.m(O.hs), 5)}$），AMISE 的 $h=${F(O.ham, 4)}$ &nbsp;·&nbsp; 正态参考 $h=${F(O.hnr, 4)}$：MISE 是最优的 $${F(O.m(O.hnr) / O.m(O.hs), 2)}$ 倍 &nbsp;·&nbsp; Silverman $h=${F(O.hsv, 4)}$：$${F(O.m(O.hsv) / O.m(O.hs), 2)}$ 倍`);
+      return { data: [{ x: hg, y: pr.map(p => p.mise), mode: 'lines', line: { color: P.ink, width: 3 }, name: 'MISE' }, { x: hg, y: pr.map(p => p.iv), mode: 'lines', line: { color: P.c[0], width: 2 }, name: '积分方差' }, { x: hg, y: pr.map(p => p.isb), mode: 'lines', line: { color: P.c[1], width: 2 }, name: '积分偏差²' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: vl.map(([h, c]) => ({ type: 'line', x0: h, x1: h, yref: 'paper', y0: 0, y1: 1, line: { color: c, dash: 'dot', width: 1.5 } })), annotations: vl.map(([h, c, t], i) => ({ x: Math.log10(h), y: 0.98 - 0.08 * i, yref: 'paper', text: t, showarrow: false, font: { color: c, size: 11 }, xanchor: 'left' })), xaxis: { title: { text: '带宽 h（对数）' }, type: 'log' }, yaxis: { title: { text: '积分误差（对数）' }, type: 'log', range: [-5, 0] } } }; });
+    const chF = SC.chart('ch-mise-f', P => { const g = M.linspace(O.D.lo, O.D.hi, 300);
+      return { data: [{ x: g, y: g.map(x => mixPdf(O.D, x)), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: '真实 f' }, { x: g, y: g.map(x => mixPdf(O.D, x, O.hs ** 2)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'E f̂（h*）' }, { x: g, y: g.map(x => mixPdf(O.D, x, O.hnr ** 2)), mode: 'lines', line: { color: '#d62728', width: 2.5 }, name: 'E f̂（正态参考）' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 12：NW vs 局部线性 ====================== */
+  const mfun = x => Math.sin(2 * Math.PI * x) + 2 * x;
+  /* 在 x0 处的权重 l_i（NW 与局部线性） */
+  function locW(x0, xs, wf) { const w = xs.map(x => wf(x - x0)), S0 = M.sum(w), S1 = M.sum(w.map((v, i) => v * (xs[i] - x0))), S2 = M.sum(w.map((v, i) => v * (xs[i] - x0) ** 2)), den = S0 * S2 - S1 * S1;
+    return { nw: w.map(v => v / S0), ll: w.map((v, i) => v * (S2 - S1 * (xs[i] - x0)) / den) }; }
+  const dot = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0);
+  function genXY(R, n, sg) { const x = M.range(0, n).map(() => R.random()); return { x, y: x.map(v => mfun(v) + sg * R.normal()) }; }
+  (function () {
+    const s = { m: 'sim', h: 0.06, x0: 0 }, ro = SC.readout('ro-loc'), EX = { x: [0, 1, 2, 3], y: [1.0, 1.4, 2.6, 2.9] };
+    let R0, D, MC;
+    SC.segmented('ctl-loc', { label: '数据', options: [{ value: 'sim', label: '模拟' }, { value: 'ex', label: '算例（4 点）' }], value: s.m, onChange: v => { s.m = v; up(true); } });
+    SC.slider('ctl-loc', { label: '带宽 $h$（模拟）', min: 0.01, max: 0.15, step: 0.005, value: s.h, fmt: v => v.toFixed(3), onInput: v => { s.h = v; up(true); } });
+    SC.slider('ctl-loc', { label: '$x_0$（相对位置）', min: 0, max: 1, step: 0.01, value: s.x0, fmt: v => v.toFixed(2), onInput: v => { s.x0 = v; up(false); } });
+    const seeder = SC.seedControl('ctl-loc', { seed: 112, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(true); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp(mc) { if (s.m === 'ex') { D = EX; MC = null; return; } const R = SC.rng(R0); D = genXY(R, 200, 0.4); if (!mc && MC) return; const wf = u => Math.exp(-0.5 * (u / s.h) ** 2), g = M.linspace(0, 0.3, 31), acc = g.map(() => [0, 0]);
+      let b0n = 0, b0l = 0; for (let r = 0; r < 100; r++) { const d = r === 0 ? D : genXY(R, 200, 0.4); g.forEach((x0, i) => { const L = locW(x0, d.x, wf); acc[i][0] += dot(L.nw, d.y); acc[i][1] += dot(L.ll, d.y); }); }
+      MC = { g, nw: acc.map(a => a[0] / 100), ll: acc.map(a => a[1] / 100) }; }
+    function up(mc) { comp(mc); chF.update(); chB.update(); }
+    comp(true);
+    const wfOf = () => (s.m === 'ex' ? (u => Math.max(0, 1 - (u / 2.5) ** 2)) : (u => Math.exp(-0.5 * (u / s.h) ** 2)));
+    const chF = SC.chart('ch-loc-f', P => { const ex = s.m === 'ex', wf = wfOf(), x0 = ex ? 3 * s.x0 : s.x0, g = ex ? M.linspace(0, 3, 121) : M.linspace(0, 1, 161), fits = g.map(x => { const L = locW(x, D.x, wf); return [dot(L.nw, D.y), dot(L.ll, D.y)]; });
+      const L0 = locW(x0, D.x, wf), nw0 = dot(L0.nw, D.y), ll0 = dot(L0.ll, D.y), w = D.x.map(x => wf(x - x0)), xb = dot(L0.nw, D.x), yb = nw0, bslope = M.sum(w.map((v, i) => v * (D.x[i] - xb) * (D.y[i] - yb))) / M.sum(w.map((v, i) => v * (D.x[i] - xb) ** 2));
+      const half = ex ? 1 : 2.5 * s.h, segx = [x0 - half, x0 + half];
+      ro.set(`$x_0=${F(x0, 3)}$：NW $\\hat m(x_0)=${F(nw0, 4)}$，局部线性 $\\hat m(x_0)=${F(ll0, 4)}$${ex ? '（算例固定 $h=2.5$，权重 $(1-u^2)_+$）' : `，真实 $m(x_0)=${F(mfun(x0), 4)}$`} &nbsp;·&nbsp; 加权均值 $\\bar x_w=${F(xb, 4)}$，局部斜率 $\\hat b=${F(bslope, 4)}$${ex ? '' : ` &nbsp;·&nbsp; 100 次平均的 $x=0$ 处偏差：NW $${F(MC.nw[0] - mfun(0), 3)}$，LL $${F(MC.ll[0] - mfun(0), 3)}$（理论 NW $\\approx h\\,m'(0)\\sqrt{2/\\pi}=${F(s.h * (2 * Math.PI + 2) * Math.sqrt(2 / Math.PI), 3)}$）`}`);
+      const data = [{ x: D.x, y: D.y, mode: 'markers', marker: { size: ex ? 11 : 4, color: SC.alpha(P.ink2, ex ? 0.9 : 0.45) }, name: '数据', hoverinfo: 'skip' }];
+      if (!ex) data.push({ x: g, y: g.map(mfun), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实 m' });
+      data.push({ x: g, y: fits.map(f => f[0]), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'NW' }, { x: g, y: fits.map(f => f[1]), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '局部线性' }, { x: segx, y: segx.map(x => ll0 + bslope * (x - x0)), mode: 'lines', line: { color: P.c[2], width: 3 }, name: 'x₀ 处的局部直线' }, { x: [x0], y: [ll0], mode: 'markers', marker: { size: 11, color: P.c[2] }, showlegend: false }, { x: g, y: g.map(x => wf(x - x0)), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.5), width: 1.5 }, fill: 'tozeroy', fillcolor: SC.alpha(P.ink2, 0.08), yaxis: 'y2', name: '核权重', hoverinfo: 'skip' });
+      return { data, layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: ex ? 'x' : '订单簿不平衡 x' }, range: ex ? [-0.15, 3.15] : [-0.02, 1.02] }, yaxis: { title: { text: 'y' }, range: ex ? [0, 3.5] : [-1.5, 3.8] }, yaxis2: { overlaying: 'y', side: 'right', range: [0, 3.5], showgrid: false, showticklabels: false } } }; });
+    const chB = SC.chart('ch-loc-b', P => { if (s.m === 'ex') { const L = locW(3 * s.x0, D.x, wfOf()), lab = D.x.map(x => `x=${x}`);
+        return { data: [{ type: 'bar', x: lab, y: L.nw, name: 'NW 权重 lᵢ', marker: { color: P.c[1] }, text: L.nw.map(v => v.toFixed(3)), textposition: 'outside' }, { type: 'bar', x: lab, y: L.ll, name: '局部线性权重 lᵢ', marker: { color: P.c[0] }, text: L.ll.map(v => v.toFixed(3)), textposition: 'outside' }], layout: { barmode: 'group', legend: { orientation: 'h', y: 1.15 }, yaxis: { title: { text: '等价权重 lᵢ(x₀)' } } } }; }
+      return { data: [{ x: MC.g, y: MC.g.map(mfun), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: '真实 m' }, { x: MC.g, y: MC.nw, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'NW 平均' }, { x: MC.g, y: MC.ll, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '局部线性平均' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'x（边界附近）' } }, yaxis: { title: { text: '100 次的平均拟合' } } } }; });
+  })();
+
+  /* ====================== 图 13：LOOCV / GCV ====================== */
+  function llDiag(xs, ys, h) { const n = xs.length, yh = new Array(n), Lii = new Array(n); for (let i = 0; i < n; i++) { let S0 = 0, S1 = 0, S2 = 0, T0 = 0, T1 = 0; const x0 = xs[i]; for (let j = 0; j < n; j++) { const d = xs[j] - x0, w = Math.exp(-0.5 * (d / h) ** 2); S0 += w; S1 += w * d; S2 += w * d * d; T0 += w * ys[j]; T1 += w * d * ys[j]; } const den = S0 * S2 - S1 * S1; yh[i] = (S2 * T0 - S1 * T1) / den; Lii[i] = S2 / den; } return { yh, Lii }; }
+  function llFit(xs, ys, h, x0) { let S0 = 0, S1 = 0, S2 = 0, T0 = 0, T1 = 0; for (let j = 0; j < xs.length; j++) { const d = xs[j] - x0, w = Math.exp(-0.5 * (d / h) ** 2); S0 += w; S1 += w * d; S2 += w * d * d; T0 += w * ys[j]; T1 += w * d * ys[j]; } return (S2 * T0 - S1 * T1) / (S0 * S2 - S1 * S1); }
+  (function () {
+    const s = { lh: -1.3, sg: 0.4 }, ro = SC.readout('ro-cv'), hs = M.linspace(-2, -0.5, 26).map(v => 10 ** v);
+    let R0, D, C;
+    SC.slider('ctl-cv', { label: '$\\log_{10}h$', min: -2, max: -0.5, step: 0.05, value: s.lh, fmt: v => `${v.toFixed(2)}（h = ${(10 ** v).toFixed(3)}）`, onInput: v => { s.lh = v; chC.update(); chF.update(); } });
+    SC.slider('ctl-cv', { label: '噪声 $\\sigma$', min: 0.1, max: 1, step: 0.05, value: s.sg, fmt: v => v.toFixed(2), onInput: v => { s.sg = v; comp(); chC.update(); chF.update(); } });
+    const seeder = SC.seedControl('ctl-cv', { seed: 113, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); chC.update(); chF.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const stat = (h) => { const n = D.x.length, r = llDiag(D.x, D.y, h), res = D.y.map((y, i) => y - r.yh[i]), df = M.sum(r.Lii); return { df, tr: M.mean(res.map(v => v * v)), cv: M.mean(res.map((v, i) => (v / (1 - r.Lii[i])) ** 2)), gcv: M.mean(res.map(v => v * v)) / (1 - df / n) ** 2, tru: M.mean(r.yh.map((v, i) => (v - mfun(D.x[i])) ** 2)) + s.sg * s.sg }; };
+    function comp() { const R = SC.rng(R0); D = genXY(R, 200, s.sg); C = hs.map(stat); }
+    comp();
+    const best = () => { let b = 0; C.forEach((c, i) => { if (c.cv < C[b].cv) b = i; }); return b; };
+    const chC = SC.chart('ch-cv-c', P => { const b = best(), h = 10 ** s.lh, cur = stat(h);
+      ro.set(`当前 $h=${F(h, 3)}$：$\\text{df}=\\operatorname{tr}L=${F(cur.df, 2)}$，训练 MSE $${F(cur.tr, 4)}$，LOOCV $${F(cur.cv, 4)}$，GCV $${F(cur.gcv, 4)}$ &nbsp;·&nbsp; LOOCV 选出 $h=${F(hs[b], 3)}$（df $${F(C[b].df, 1)}$） &nbsp;·&nbsp; 真实误差最小的 $h=${F(hs[C.reduce((a, c, i) => (c.tru < C[a].tru ? i : a), 0)], 3)}$`);
+      return { data: [{ x: hs, y: C.map(c => c.tr), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '训练 MSE' }, { x: hs, y: C.map(c => c.cv), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'LOOCV' }, { x: hs, y: C.map(c => c.gcv), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: 'GCV' }, { x: hs, y: C.map(c => c.tru), mode: 'lines', line: { color: P.c[2], width: 2 }, name: '真实误差 + σ²' }, { x: [hs[b]], y: [C[b].cv], mode: 'markers', marker: { size: 11, color: P.c[0] }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: h, x1: h, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[3], dash: 'dot' } }], xaxis: { title: { text: '带宽 h（对数）' }, type: 'log' }, yaxis: { title: { text: '均方误差' }, range: [0, Math.min(3 * s.sg * s.sg + 0.1, Math.max(...C.map(c => c.cv)) * 1.05)] } } }; });
+    const chF = SC.chart('ch-cv-f', P => { const g = M.linspace(0, 1, 161), h = 10 ** s.lh, hb = hs[best()];
+      return { data: [{ x: D.x, y: D.y, mode: 'markers', marker: { size: 4, color: SC.alpha(P.ink2, 0.45) }, name: '数据', hoverinfo: 'skip' }, { x: g, y: g.map(mfun), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实 m' }, { x: g, y: g.map(x => llFit(D.x, D.y, h, x)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: `当前 h=${h.toFixed(3)}` }, { x: g, y: g.map(x => llFit(D.x, D.y, hb, x)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: `LOOCV h=${hb.toFixed(3)}` }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'y' } } } }; });
+  })();
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a10', label: 'A10 重抽样', x: 9, y: 10, chapter: 'A10', tip: '置换检验：秩检验是对秩做置换检验；经验分布是 bootstrap 的抽样对象' },
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 37, chapter: 'A08', tip: 't 检验、p 值、功效：秩检验的比较对象' },
+    { id: 'a06', label: 'A06 极限定理', x: 9, y: 64, chapter: 'A06', tip: '厚尾时 CLT 失效 → t 检验失效、秩检验不受影响' },
+    { id: 'b02', label: 'B02 模型评估', x: 9, y: 90, chapter: 'B02', tip: 'AUC = Mann–Whitney U / (n₊n₋)；LOOCV' },
+    { id: 'self', label: 'C10 非参数统计', x: 45, y: 50, self: true, tip: 'ECDF、KS、秩检验、KDE、局部回归' },
+    { id: 'c07', label: 'C07 共形预测', x: 81, y: 10, chapter: 'C07', tip: '同一个事实：可交换时新观测的秩均匀分布' },
+    { id: 'b15', label: 'B15 Transformer', x: 81, y: 33, chapter: 'B15', tip: 'softmax 注意力 = Nadaraya–Watson 核平滑' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 81, y: 56, chapter: 'C02', tip: '断点回归：门槛两侧的局部线性（边界问题）' },
+    { id: 'c06', label: 'C06 极值理论', x: 81, y: 79, chapter: 'C06', tip: 'KDE 管不了的极端尾部交给 GPD' },
+    { id: 'c08', label: 'C08 生存分析', x: 45, y: 92, chapter: 'C08', tip: 'Kaplan–Meier = 有删失的经验分布；对数秩检验' },
+  ], [
+    { from: 'a10', to: 'self' }, { from: 'a08', to: 'self' }, { from: 'a06', to: 'self' }, { from: 'b02', to: 'self' },
+    { from: 'self', to: 'c07' }, { from: 'b15', to: 'self' }, { from: 'self', to: 'c02' }, { from: 'self', to: 'c06' }, { from: 'self', to: 'c08' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c10', () => {
+    const rows = [], R = SC.rng(1001);
+    { const B = 20000, v = M.range(0, B).map(() => M.range(0, 20).filter(() => R.normal() <= 0).length / 20); rows.push({ name: 'ECDF：$\\Var\\hat F_{20}(0)=F(1-F)/n=0.0125$（20 000 次）', analytic: 0.0125, numeric: M.variance(v), tol: 6e-4 }); }
+    rows.push({ name: 'DKW：$\\sqrt{\\ln40/2}$ = Kolmogorov 95% 分位 1.3581', analytic: Math.sqrt(Math.log(40) / 2), numeric: kolmInv(0.95), tol: 1e-3 });
+    rows.push({ name: 'Kolmogorov 分布 99% 分位 = 1.628', analytic: 1.628, numeric: kolmInv(0.99), tol: 1e-3 });
+    rows.push({ name: '两样本 KS 精确 $p$（$n_1=n_2=100$，$D=0.19$）= scipy 的 0.05390', analytic: 0.05390207893129876, numeric: ks2ExactEq(0.19, 100), tol: 1e-6 });
+    rows.push({ name: 'KS 算例：$D_5=0.22$', analytic: 0.22, numeric: ks1([0.12, 0.31, 0.38, 0.77, 0.91], u => u).D, tol: 1e-12 });
+    { const B = 20000; let s = 0; for (let b = 0; b < B; b++) s += Math.sqrt(100) * ks1(M.range(0, 100).map(() => R.normal()), x => M.normCdf(x)).D; rows.push({ name: '$\\E[\\sqrt nD_n]\\approx\\sqrt{\\pi/2}\\ln2=0.869$（$n=100$，有限样本略小，Python [1] 0.856）', analytic: Math.sqrt(Math.PI / 2) * Math.log(2), numeric: s / B, tol: 0.03 }); }
+    { const c = signRankDist(6); rows.push({ name: '符号秩算例：$\\P(W^+\\ge17)=7/64$', analytic: 7 / 64, numeric: c.slice(17).reduce((a, b) => a + b, 0) / 64, tol: 1e-12 });
+      const pr = c.map(v => v / 64), mu = pr.reduce((a, p, w) => a + p * w, 0); rows.push({ name: '$n=6$：$\\E W^+=n(n+1)/4=10.5$（枚举）', analytic: 10.5, numeric: mu, tol: 1e-12 }); rows.push({ name: '$n=6$：$\\Var W^+=n(n+1)(2n+1)/24=22.75$（枚举）', analytic: 22.75, numeric: pr.reduce((a, p, w) => a + p * (w - mu) ** 2, 0), tol: 1e-10 }); }
+    { const A = [1.8, 3.1, 0.9, 2.6], B = [2.9, 4.2, 3.5, 6.0, 2.2], r = rankAvg(A.concat(B)), W = M.sum(r.slice(0, 4)), D = rankSumDist(4, 5); let lo = 0; for (let w = D.lo; w <= W; w++) lo += D.cnt[w];
+      rows.push({ name: 'MW 算例：$U_A=W_A-10=3$', analytic: 3, numeric: W - 10, tol: 1e-12 }); rows.push({ name: 'MW 算例：$U_A$ = #$\\{a_i>b_j\\}$', analytic: 3, numeric: A.reduce((s, a) => s + B.filter(b => a > b).length, 0), tol: 0 });
+      rows.push({ name: 'MW 算例：双侧精确 $p=2\\times7/126=0.1111$', analytic: 14 / 126, numeric: 2 * lo / D.tot, tol: 1e-12 });
+      const pr = M.range(D.lo, D.hi + 1).map(w => D.cnt[w] / D.tot), xs = M.range(D.lo, D.hi + 1), mu = M.sum(pr.map((p, i) => p * xs[i])); rows.push({ name: '$\\Var U=n_1n_2(N+1)/12=16.667$（$4,5$ 枚举）', analytic: 20 * 10 / 12, numeric: M.sum(pr.map((p, i) => p * (xs[i] - mu) ** 2)), tol: 1e-9 });
+      rows.push({ name: 'Hodges–Lehmann：差值中位数 1.45', analytic: 1.45, numeric: M.quantile([].concat(...B.map(b => A.map(a => b - a))), 0.5), tol: 1e-9 }); }
+    { const D = rankSumDist(3, 4); rows.push({ name: '习题 1：$\\P(W_A\\le8)=4/35$', analytic: 4 / 35, numeric: (D.cnt[6] + D.cnt[7] + D.cnt[8]) / D.tot, tol: 1e-12 }); }
+    rows.push({ name: 'KW 算例：$H=5.0667$', analytic: 5.0667, numeric: kwH(KWEX).H, tol: 1e-4 });
+    { let cnt = 0, tot = 0; const idx = M.range(1, 10), comb = (arr, k) => (k === 0 ? [[]] : arr.flatMap((v, i) => comb(arr.slice(i + 1), k - 1).map(c => [v, ...c])));
+      comb(idx, 3).forEach(g1 => { const rest = idx.filter(v => !g1.includes(v)); comb(rest, 3).forEach(g2 => { const g3 = rest.filter(v => !g2.includes(v)); tot++; if (kwH([g1, g2, g3]).H >= 7.2 - 1e-9) cnt++; }); });
+      rows.push({ name: '习题 3：精确 $p=6/1680$（枚举全部分组）', analytic: 6 / 1680, numeric: cnt / tot, tol: 1e-12 }); }
+    rows.push({ name: 'ARE 正态：$12(\\int\\varphi^2)^2=3/\\pi$', analytic: 3 / Math.PI, numeric: 12 * M.integrate(x => phi(x) ** 2, -12, 12) ** 2, tol: 1e-8 });
+    rows.push({ name: 'ARE $t_3$ = 1.8998（Python [7]）', analytic: 1.8998, numeric: areT(3), tol: 2e-3 });
+    rows.push({ name: 'ARE $t_5$ = 1.2412（Python [7]）', analytic: 1.2412, numeric: areT(5), tol: 1e-3 });
+    rows.push({ name: '习题 2：Laplace 的 ARE = 1.5', analytic: 1.5, numeric: 12 * 2 * M.integrate(x => (0.5 * Math.exp(-Math.abs(x))) ** 2, -40, 40) ** 2, tol: 1e-6 });
+    rows.push({ name: '污染正态 $\\varepsilon=0.05,\\tau=3$：ARE = 1.1960（闭式 vs 积分）', analytic: areMix(0.05, 3), numeric: 12 * (0.95 + 0.45) * M.integrate(x => (0.95 * phi(x) + 0.05 * phi(x, 3)) ** 2, -40, 40) ** 2, tol: 1e-6 });
+    rows.push({ name: '抛物线密度的 ARE = 108/125', analytic: 108 / 125, numeric: 12 * M.integrate(x => (0.75 / Math.sqrt(5) * (1 - x * x / 5)) ** 2, -Math.sqrt(5), Math.sqrt(5)) ** 2, tol: 1e-8 });
+    rows.push({ name: 'KDE 算例：$h=1$，$\\hat f(0)=0.2617$', analytic: 0.2617, numeric: kdeAt([-1, 0, 0.5, 2], 1, phi)(0), tol: 1e-4 });
+    rows.push({ name: 'KDE 算例：$h=0.5$，$\\hat f(0)=0.3475$', analytic: 0.3475, numeric: kdeAt([-1, 0, 0.5, 2], 0.5, phi)(0), tol: 1e-4 });
+    { const Rf = M.integrate(x => (phi(x) * (x * x - 1)) ** 2, -12, 12); rows.push({ name: '$R(\\varphi\'\')=3/(8\\sqrt\\pi)$（数值积分）', analytic: 3 / (8 * Math.sqrt(Math.PI)), numeric: Rf, tol: 1e-9 }); rows.push({ name: '正态参考常数 $(4/3)^{1/5}=1.0592$', analytic: (4 / 3) ** 0.2, numeric: ((1 / (2 * Math.sqrt(Math.PI))) / Rf) ** 0.2, tol: 1e-8 }); }
+    { const D = MIX.norm; rows.push({ name: 'AMISE 的 $h$ 与 $R(f\'\')$ 闭式一致（$n=1000$，0.2661）', analytic: 0.2661, numeric: (1 / (2 * Math.sqrt(Math.PI)) / (rf2(D) * 1000)) ** 0.2, tol: 1e-4 }); rows.push({ name: 'Python [10]：标准正态 $n=1000$ 的 $h^*=0.2723$', analytic: 0.2723, numeric: hStar(D, 1000), tol: 5e-4 }); rows.push({ name: 'Python [10]：双峰 $n=1000$ 的 $h^*=0.1575$', analytic: 0.1575, numeric: hStar(MIX.bi, 1000), tol: 5e-4 }); rows.push({ name: 'Python [10]：尖峰厚尾 $n=1000$ 正态参考 / 最优 = 13.73', analytic: 13.73, numeric: miseParts(MIX.kurt, 1.06 * Math.sqrt(2 / 3 + 0.01 / 3) * 1000 ** -0.2, 1000).mise / miseParts(MIX.kurt, hStar(MIX.kurt, 1000), 1000).mise, tol: 0.02 }); }
+    { const g = M.linspace(-6, 6, 601), dx = 12 / 600; let s = 0; const B = 300; for (let b = 0; b < B; b++) { const xs = M.range(0, 200).map(() => R.normal()), f = kdeAt(xs, 0.4, phi); s += g.reduce((a, x) => a + (f(x) - phi(x)) ** 2, 0) * dx; }
+      rows.push({ name: '精确 MISE（$n=200,h=0.4$）= 0.00334 vs 蒙特卡洛平均 ISE（300 次）', analytic: miseParts(MIX.norm, 0.4, 200).mise, numeric: s / B, tol: 3e-4 }); }
+    { const D = MIX.norm; rows.push({ name: '最优处积分方差 : 偏差² → 4 : 1（AMISE 结论，精确 MISE 在 $n=10^{12}$）', analytic: 4, numeric: (() => { const h = hStar(D, 1e12), p = miseParts(D, h, 1e12); return p.iv / p.isb; })(), tol: 0.05 }); }
+    rows.push({ name: '习题 5：$h=2h^*$ 时 AMISE 比值 $(16+2)/5=3.6$', analytic: 3.6, numeric: (() => { const a = 0.3, b = 2, am = h => a * h ** 4 + b / h, hs = (b / (4 * a)) ** 0.2; return am(2 * hs) / am(hs); })(), tol: 1e-12 });
+    rows.push({ name: 'NW 边界常数 $\\int_0^\\infty u\\varphi/\\int_0^\\infty\\varphi=\\sqrt{2/\\pi}$', analytic: Math.sqrt(2 / Math.PI), numeric: M.integrate(u => u * phi(u), 0, 12) / M.integrate(u => phi(u), 0, 12), tol: 1e-9 });
+    { const L = locW(0, [0, 1, 2, 3], u => Math.max(0, 1 - (u / 2.5) ** 2)), y = [1.0, 1.4, 2.6, 2.9]; rows.push({ name: '局部回归算例：NW $\\hat m(0)=1.4145$', analytic: 1.4145, numeric: dot(L.nw, y), tol: 1e-4 }); rows.push({ name: '局部回归算例：局部线性 $\\hat m(0)=0.9063$', analytic: 0.9063, numeric: dot(L.ll, y), tol: 1e-4 });
+      rows.push({ name: '习题 8：$\\sum l_i=1$ 且 $\\sum l_i(x_i-x)=0$（记为两者偏差之和）', analytic: 0, numeric: Math.abs(M.sum(L.ll) - 1) + Math.abs(dot(L.ll, [0, 1, 2, 3])), tol: 1e-12 }); }
+    { const d = genXY(R, 60, 0.4), h = 0.08, r = llDiag(d.x, d.y, h); const sc = M.mean(d.y.map((y, i) => ((y - r.yh[i]) / (1 - r.Lii[i])) ** 2)), br = M.mean(d.x.map((x, i) => { const xs = d.x.filter((_, j) => j !== i), ys = d.y.filter((_, j) => j !== i); return (d.y[i] - llFit(xs, ys, h, x)) ** 2; }));
+      rows.push({ name: 'LOOCV 捷径 = 逐点删除重拟合（$n=60$）', analytic: br, numeric: sc, tol: 1e-10 }); }
+    rows.push({ name: '习题 4：$n\\ge\\ln40/(2\\times0.02^2)=4611.1$，取 4612', analytic: 4612, numeric: Math.ceil(Math.log(40) / (2 * 0.0004)), tol: 0 });
+    rows.push({ name: '自测 3.5–3.7 (b)：AUC 0.62 的 $z=4.15$', analytic: 4.15, numeric: (0.12 * 40000) / Math.sqrt(40000 * 401 / 12), tol: 5e-3 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

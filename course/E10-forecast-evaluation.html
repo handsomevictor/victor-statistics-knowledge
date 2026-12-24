@@ -1,0 +1,1609 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E10 预测评估、打分规则与预测组合 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="E10">
+<main>
+
+<h1>E10 预测评估、打分规则与预测组合：怎样诚实地判断谁预测得更好</h1>
+<p class="subtitle">三个团队都说自己的 BTC 波动率模型最好。一个用 GARCH，一个用 EWMA，一个用基于已实现方差的 HAR。怎么判断谁说得对？麻烦在于：真实波动率永远观测不到，只能拿带噪声的替代品去比。损失函数选得不对，越准的模型反而输。成绩差一点点，可能只是运气。把三个预测平均一下，又常常比每一个都好。本章回答四个问题：用什么损失或打分规则；预测的概率和实际发生的频率对不对得上；两个模型的差距是真的还是运气；怎样把几个预测合成一个。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>真实波动率看不到，用 $r_t^2$ 或已实现方差（RV）代替，会不会选错模型？</td><td>条件无偏代理、Patton 稳健损失、QLIKE</td><td>3.1</td></tr>
+<tr><td>预测的是整个分布，用什么分数评价才不会鼓励「说假话」？</td><td>恰当打分规则、对数得分、CRPS 及其正态闭式</td><td>3.2</td></tr>
+<tr><td>VaR 这种分位数预测怎么评价？突破率对就够了吗？</td><td>pinball 损失、区间得分、Kupiec / Christoffersen 回顾</td><td>3.3</td></tr>
+<tr><td>预测分布「对不对」？</td><td>PIT 直方图、校准与锐度</td><td>3.4</td></tr>
+<tr><td>A 比 B 的平均损失低，是真的更好还是运气？</td><td>Diebold–Mariano 检验、HLN 小样本修正、Giacomini–White 检验</td><td>3.5</td></tr>
+<tr><td>七个模型一起比，哪些可以排除？</td><td>模型置信集（MCS）</td><td>3.6</td></tr>
+<tr><td>能不能把预测平均起来？权重该怎么定？</td><td>最优组合权重、组合之谜、收缩</td><td>3.7</td></tr>
+<tr><td>样本外评估还会在哪里出错？</td><td>数据窥探、前视、代理与预测的时间对齐</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">损失函数决定最优点预测；pinball 损失（<a href="D09-robust-quantile.html">D09</a>）</div>
+  <p>只许你报一个数 $c$ 来预测随机的 $Y$，报哪个数最好？要看用什么损失来罚你。拿三个数 1、2、9 试一下：</p>
+  <ul>
+    <li>平方损失 $(Y-c)^2$：报均值 4，平方和是 38；报中位数 2，平方和是 50。均值赢。</li>
+    <li>绝对损失 $|Y-c|$：报 4，绝对误差之和是 10；报 2，是 8。中位数赢。</li>
+  </ul>
+  <p>一般的结论也是这样：使 $\E L(Y,c)$ 最小的常数 $c$，平方损失给出均值，绝对损失给出中位数。</p>
+  <p>想让人报 $\tau$ 分位数，也有对应的损失，叫检查函数，又叫 pinball 损失：$\rho_\tau(u)=u(\tau-\ind\{u\lt0\})$。这里 $u=Y-q$，是实际值减去报的分位数 $q$；$\ind\{u\lt0\}$ 是指示函数，$u\lt0$ 时取 1，否则取 0。取 $\tau=0.05$ 来看：实际值高出 $q$ 一个单位，罚 0.05；低于 $q$ 一个单位，罚 0.95。两边罚得不一样重，最划算的 $q$ 就不在中间，而是在 5% 分位数上。用导数可以确认：$\frac{d}{dq}\E\rho_\tau(Y-q)=F(q)-\tau$，令它为 0，得到 $F(q)=\tau$，正是 $\tau$ 分位数的定义。</p>
+  <p>均值、中位数、分位数都是「从一个分布里读出来的一个数」，统计里叫<strong>泛函</strong>。<strong>所以「用哪个损失评价」等于「要求预测哪一个泛函」</strong>，这是本章的出发点。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">GARCH、EWMA 与已实现方差（<a href="A15-time-series-2.html">A15</a>、<a href="D06-microstructure.html">D06</a>）</div>
+  <p>开头三个团队的模型，都是用过去的数据算「明天的方差」，只是算法不同。下面 $r_t$ 是第 $t$ 天的收益，单位是 %；$\sigma_t^2$ 是站在前一天收盘时，对第 $t$ 天方差的预测。</p>
+  <p><strong>GARCH(1,1)</strong>：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$。三份相加：保底的常数、昨天的涨跌、昨天的方差预测。$\alpha+\beta$ 叫持续性，越接近 1，高波动消退得越慢。时间长了，方差会回到长期水平 $\omega/(1-\alpha-\beta)$。</p>
+  <p><strong>EWMA</strong>（指数加权平均）：$\sigma_t^2=\lambda\sigma_{t-1}^2+(1-\lambda)r_{t-1}^2$，日频数据常取 $\lambda=0.94$。它是 GARCH 在 $\omega=0$、$\alpha+\beta=1$ 时的特例，没有长期水平可以回去。</p>
+  <p>算一次。昨天的方差预测是 10，结果跌了 6%，$r_{t-1}^2=36$。GARCH 取 $\omega=0.2$、$\alpha=0.08$、$\beta=0.9$，今天的预测是 $0.2+2.88+9=12.08$；EWMA 是 $0.94\times10+0.06\times36=11.56$。</p>
+  <p><strong>已实现方差</strong>（realized variance，RV）：$\text{RV}_t=\sum_{j=1}^mr_{t,j}^2$。做法是把一天切成 $m$ 段，把每段收益的平方加起来。它估计的是当天的积分方差，也就是这一天里每一刻的方差累加起来的总量。为什么不直接用全天收益的平方？假设一天的四段收益是 $+1,-2,+1,+1$。全天收益是 1，平方也是 1，看起来风平浪静；RV 是 $1+4+1+1=7$，才反映出盘中的波动。$m$ 越大，RV 的噪声越小，前提是可以忽略微观结构噪声，也就是买卖价来回跳动带来的假波动。</p>
+  <p><strong>HAR</strong>（heterogeneous autoregressive）：拿过去一天、一周、一个月的平均 RV 当三个解释变量，做线性回归，预测明天的 RV。加密市场天天交易，所以本章的一周取 7 天，一个月取 30 天。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Brier 分数、对数损失与可靠性图（<a href="B02-model-evaluation.html">B02</a>）；概率积分变换（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>你说「明天上涨的概率是 $q$」，结果只有涨（$y=1$）或没涨（$y=0$）。怎么给这个概率打分？B02 给了两种办法，都是越小越好：Brier 分数 $(q-y)^2$，对数损失 $-[y\log q+(1-y)\log(1-q)]$。它们的共同优点是，平均得分只在 $q$ 等于真实概率时最小。例如真实概率是 0.7：老实报 0.7，Brier 的平均是 0.21；夸张地报 0.9，平均是 0.25。</p>
+  <p>可靠性图则检查「说七成的事，是不是真有七成发生」：把预测按大小分箱，画每一箱的平均预测和实际频率。</p>
+  <p>概率积分变换说的是另一件事。把一个连续的随机变量 $X$ 代进它自己的分布函数 $F$，得到的数均匀地落在 0 到 1 之间，写作 $F(X)\sim\operatorname{U}(0,1)$。</p>
+  <p>本章把 Brier 分数和对数损失从「一个事件的概率」推广到「整个分布」（3.2），再用概率积分变换来检查预测的分布对不对（3.4）。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Newey–West 长期方差（<a href="D07-asset-pricing.html">D07</a>）</div>
+  <p>$T$ 天的数据取平均，平均值有多准？数据互不相关时，方差是 $\gamma_0/T$，$\gamma_0$ 是单日的方差。但相邻几天往往相关。正相关时，今天的数据和昨天的差不多，新信息没那么多，平均值就没有公式说的那么准。所以要把相关也算进去：</p>
+  <p>平稳序列 $g_t$ 的均值 $\bar g$ 满足 $T\Var(\bar g)\to S=\gamma_0+2\sum_{\ell\ge1}\gamma_\ell$，其中 $\gamma_\ell$ 是相隔 $\ell$ 天的协方差。$S$ 叫<strong>长期方差</strong>。Newey–West 用数据估计它：</p>
+  $$\hat S_L=\hat\gamma_0+2\sum_{\ell=1}^L\big(1-\tfrac{\ell}{L+1}\big)\hat\gamma_\ell$$
+  <p>$L$ 叫带宽，意思是往前算几天的相关。括号里的权重叫 Bartlett 权重，隔得越远打的折扣越大，它还保证算出来的方差不会是负数。带宽常用经验公式 $L=\lfloor4(T/100)^{2/9}\rfloor$，$\lfloor\cdot\rfloor$ 是向下取整；$T=2000$ 时 $L=7$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">VaR 回测（<a href="C06-extreme-value.html">C06</a>）与样本外陷阱（<a href="B18-finance-ml.html">B18</a>、<a href="A09-multiple-testing.html">A09</a>）</div>
+  <p>在险价值（VaR）划一条线：正常日子里，亏损不该超过它。检查 VaR 准不准，最直接的办法是数一数，实际上有多少天越过了这条线。越线叫<strong>突破</strong>。</p>
+  <p><strong>符号约定。</strong>C06 看的是损失：$L_t\gt\text{VaR}_t$ 算突破，置信水平记为 $p$，应有的突破率是 $\pi_0=1-p$。本章看的是<em>收益</em>：VaR 是收益的 $\tau$ 分位数，是个负数，突破指示写成 $I_t=\ind\{r_t\lt\text{VaR}_t\}$，突破那天取 1，否则取 0。$\tau=1-p$，两种写法等价。</p>
+  <p><strong>Kupiec 检验</strong>问：突破的比例对不对？原假设是 $H_0:\P(I_t=1)=\tau$。设 $n$ 天里突破了 $x$ 次，实际比例是 $\hat\pi=x/n$。检验用下面的似然比；原假设成立、天数足够多时，它近似服从自由度为 1 的卡方分布：</p>
+  $$-2\log\frac{(1-\tau)^{n-x}\tau^x}{(1-\hat\pi)^{n-x}\hat\pi^x}\sim\chi^2_1$$
+  <p>分子是「突破率真的是 $\tau$」时出现这批数据的可能性，分母是「突破率就是 $\hat\pi$」时的可能性。两者差得越多，统计量越大，越说明 $\tau$ 不对。</p>
+  <p><strong>Christoffersen 检验</strong>问：突破是不是成串出现？它把突破看成一阶马尔可夫链，比较「昨天突破了，今天又突破」和「昨天没突破，今天突破」两种概率是否相等。</p>
+  <p>另外两章的结论也会用到。B18 讲了怎样按时间顺序训练和检验（前推验证），以及数据泄漏和回测过拟合。A09 说明，从 $K$ 个纯噪声的策略里挑成绩最好的那个，$K$ 越大，挑出来的成绩看上去就越好。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>代理变量</td><td>proxy</td><td>目标本身看不到时，拿来代替它的观测量。例如用 $r_t^2$ 或 RV 代替 $\sigma_t^2$</td></tr>
+<tr><td>稳健损失</td><td>robust loss (Patton)</td><td>换成带噪声、但平均不偏的代理来算，模型的排名也不会变的损失</td></tr>
+<tr><td>QLIKE</td><td>quasi-likelihood loss</td><td>评价方差预测的损失：$P/h-\log(P/h)-1$，$P$ 是代理，$h$ 是预测。从正态的对数似然推出来，低估波动罚得比高估重</td></tr>
+<tr><td>打分规则</td><td>scoring rule</td><td>给「预测分布 $F$、实现值 $y$」打分的函数 $S(F,y)$；本章取越小越好</td></tr>
+<tr><td>（严格）恰当</td><td>(strictly) proper</td><td>说实话最划算：报出真实分布时，平均得分最好。「严格」是说只有报真实分布才能拿到这个最好成绩</td></tr>
+<tr><td>CRPS</td><td>continuous ranked probability score</td><td>连续排序概率得分，给整个预测分布打分：$\int(F(z)-\ind\{y\le z\})^2dz$。单位和 $y$ 相同，预测只有一个点时就是绝对误差</td></tr>
+<tr><td>pinball 损失</td><td>pinball / quantile loss</td><td>评价分位数预测的损失，报高和报低罚得不一样重</td></tr>
+<tr><td>PIT</td><td>probability integral transform</td><td>概率积分变换：$u_t=F_t(y_t)$，也就是实现值在预测分布里排在百分之几的位置。预测正确时，各天的 $u_t$ 互相独立，都服从 $\operatorname{U}(0,1)$</td></tr>
+<tr><td>校准 / 锐度</td><td>calibration / sharpness</td><td>校准：预测的概率和实际频率一致。锐度：预测分布有多窄</td></tr>
+<tr><td>DM 检验</td><td>Diebold–Mariano test</td><td>检验两个预测的损失之差，平均来说是不是 0</td></tr>
+<tr><td>HAC 方差</td><td>heteroskedasticity and autocorrelation consistent</td><td>允许噪声大小不一、前后几天相关的方差估计，Newey–West 是最常用的一种</td></tr>
+<tr><td>GW 检验</td><td>Giacomini–White test</td><td>比较的是两种<em>预测方法</em>，估计窗口多长也算方法的一部分；还能问「能不能事先看出哪天谁更好」</td></tr>
+<tr><td>模型置信集</td><td>model confidence set (MCS)</td><td>逐个淘汰明显差的模型，留下一组「分不出高下」的；最好的那个以给定的概率在这组里面</td></tr>
+<tr><td>预测组合之谜</td><td>forecast combination puzzle</td><td>简单平均常常胜过「估计出来的最优权重」</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A15 / D06：GARCH、EWMA、已实现方差</li>
+      <li>D09：pinball 损失；B02：Brier、校准</li>
+      <li>D07：Newey–West；C06：Kupiec、Christoffersen</li>
+      <li>B18、A09：前推验证、多重检验</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>为波动率、分位数与分布预测选择正确的损失 / 打分规则</li>
+      <li>手算 CRPS、pinball 损失与 DM 统计量</li>
+      <li>用 PIT 直方图诊断分布预测的偏差、过窄与过宽</li>
+      <li>做 DM 检验与模型置信集，并知道它们回答的是什么问题</li>
+      <li>推导最优组合权重，判断何时简单平均更好</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：裁判看不到真值</h2>
+<p>你要为期权做市挑一个 BTC 日波动率模型。三个候选模型每天收盘后都给出明天的方差预测 $h_t$。最自然的评价办法是拿预测和实际比。但明天真实的方差 $\sigma_t^2$ 永远看不到，能看到的只有明天的涨跌。</p>
+<p>只能找替代品：明天收益的平方 $r_t^2$，或者用 24 个小时收益算出的已实现方差 RV。$r_t^2$ 的噪声极大。就算你完全知道 $\sigma_t^2$，涨跌又服从正态分布，比值 $r_t^2/\sigma_t^2$ 也会乱跳。它服从自由度为 1 的卡方分布 $\chi^2_1$，平均是 1，中位数却只有 0.455。也就是说，有一半的日子，$r_t^2$ 还不到真实方差的一半；靠少数大涨大跌的日子，平均才拉回到 1。</p>
+<p>裁判手里只有这样一把晃动的尺子，下面三种做法看着合理，都会判错：</p>
+<ul>
+  <li><strong>用平均绝对误差 $|r_t^2-h_t|$ 来比。</strong>绝对误差奖励的是猜中位数的人。$r_t^2$ 的中位数远低于平均，于是把真值打个四五折的预测反而赢。</li>
+  <li><strong>谁的平均损失低，就宣布谁赢。</strong>2000 天里平均损失只差 0.02，可能只是几次暴跌日的运气。</li>
+  <li><strong>把二十个参数组合都试一遍，报告样本外最好的那个。</strong>试得多了，总有一个碰巧成绩好，这又回到了 B18 的回测过拟合。</li>
+</ul>
+<p>本章每一节都对应一个这样的陷阱。</p>
+<p>加密交易里要评价的预测，远不止波动率。期权做市要预测整个收益分布，因为隐含波动率曲面的背后就是它。做永续合约要预测下一期资金费率，它的正负决定多空谁付钱。清算引擎和风控要预测尾部的分位数。做市与执行要预测成交量和价差。要预测的东西不同，评价的工具也就不同。下表把它们对应起来，工具的名字先不用记，后面会逐个讲。「目标泛函」就是要求你报出分布的哪个特征。记号 $\mathcal F_{t-1}$ 表示到前一天收盘为止知道的全部信息。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>预测对象</th><th>例子</th><th>目标泛函</th><th>恰当的评价</th></tr></thead>
+<tbody>
+<tr><td>方差 / 波动率</td><td>明天 BTC 的 RV</td><td>条件均值 $\E[r_t^2\mid\mathcal F_{t-1}]$</td><td>均方误差 MSE、专门为方差设计的 QLIKE（3.1）</td></tr>
+<tr><td>整个分布</td><td>明天 ETH 收益的密度</td><td>条件分布</td><td>对数得分、CRPS、PIT（3.2、3.4）</td></tr>
+<tr><td>分位数 / 区间</td><td>99% VaR、预测区间</td><td>$\tau$ 分位数</td><td>pinball、区间得分（3.3）</td></tr>
+<tr><td>事件概率</td><td>下一期资金费率为正</td><td>条件概率</td><td>Brier、对数损失、可靠性图（B02）</td></tr>
+</tbody></table></div>
+<p>和传统市场相比，加密市场 7×24 交易，没有收盘集合竞价，日内数据充足，RV 容易算。但它的极端涨跌更多，跳跃也更多。比较平均损失时，结果更容易被少数几个极端日子左右。所以选对损失函数、做好统计检验，在这里更加重要。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 点预测、损失函数与有噪声的代理</h3>
+<p>第 2 节说，真实方差看不到，只能拿带噪声的替代品去评价预测。这一节要回答：在什么损失下，用替代品算出来的排名，和用真值算出来的一样？</p>
+<p>先把记号说清楚。$\mathcal F_{t-1}$ 是第 $t-1$ 天收盘时知道的全部信息。要预测的目标是第 $t$ 天的条件方差 $\sigma_t^2=\E[r_t^2\mid\mathcal F_{t-1}]$。预测 $h_t\gt0$ 只能用 $\mathcal F_{t-1}$ 里的信息算出来，这叫「$\mathcal F_{t-1}$ 可测」。替代品 $P_t$ 叫代理，例如 $r_t^2$ 或 $\text{RV}_t$。如果代理平均下来正好等于目标，也就是 $\E[P_t\mid\mathcal F_{t-1}]=\sigma_t^2$，就说它是<strong>条件无偏</strong>的。它每天都可能偏高或偏低，但没有系统性的偏差。</p>
+<p>损失 $L(P,h)\ge0$ 衡量预测 $h$ 离代理 $P$ 有多远。$\E L$ 叫期望损失，也就是损失的平均值。它和风险管理里的 ES（expected shortfall，亏损超过 VaR 时平均亏多少）中文名字一样，但不是一回事。本章说「期望损失」都是指平均值，说到后者时一律写 ES。</p>
+<p>先看一个小例子。真实方差是 4，代理等可能地取 1、1、10，平均正好是 4，所以是无偏的。两个人来预测，一个报对了，$h=4$；一个报得太低，$h=1$。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>损失</th><th>报 4（正确）</th><th>报 1（太低）</th><th>谁赢</th></tr></thead>
+<tbody>
+<tr><td>平方误差的平均</td><td>$(9+9+36)/3=18$</td><td>$(0+0+81)/3=27$</td><td>报 4 的</td></tr>
+<tr><td>绝对误差的平均</td><td>$(3+3+6)/3=4$</td><td>$(0+0+9)/3=3$</td><td>报 1 的</td></tr>
+</tbody></table></div>
+<p>同一份代理，平方误差选对了人，绝对误差选错了人。再看平方误差的那两个数：$27-18=9$，正好等于没有噪声时的差距 $(4-1)^2$。噪声让两个人的损失都涨了 18，差距没有变。这就是下面要的性质。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">稳健损失（Patton 2011）</div>
+  <p>任取两个预测 $h^A,h^B$。如果对所有条件无偏的代理 $P$，都有</p>
+  $$\E L(\sigma^2,h^A)\le\E L(\sigma^2,h^B)\iff\E L(P,h^A)\le\E L(P,h^B),$$
+  <p>就称 $L$ 对代理噪声稳健。也就是说，用真值排名和用代理排名，结果总是一样。</p>
+  <p>Patton（2011，命题 1）证明：在一定正则条件下，$L$ 稳健<strong>当且仅当</strong> $\partial^2L/\partial P^2$ 不依赖 $h$。下面的推导给出充分性。两个最常用的稳健损失是均方误差（mean squared error，MSE）和 QLIKE：
+  $$\text{MSE}:\ L(P,h)=(P-h)^2,\qquad\text{QLIKE}:\ L(P,h)=\frac Ph-\log\frac Ph-1.$$</p>
+</div>
+<p>为什么看的是对 $P$ 的二阶导数 $L_{PP}=\partial^2L/\partial P^2$？思路是：先把 $L(P,h)$ 在真值 $\sigma^2$ 处展开，分成三项；再取平均，看哪一项还和 $h$ 有关；最后把 MSE 和 QLIKE 代进去验证。</p>
+<div class="derive">
+$$
+\begin{aligned}
+L(P,h) &= L(\sigma^2,h)+L_P(\sigma^2,h)(P-\sigma^2)+\int_{\sigma^2}^{P}(P-s)\,L_{PP}(s)\,ds && \text{对 }P\text{ 泰勒展开} \\
+\E[L(P,h)\mid\mathcal F_{t-1}] &= L(\sigma^2,h)+0+\underbrace{\E\Big[\textstyle\int_{\sigma^2}^{P}(P-s)L_{PP}(s)ds\,\Big|\,\mathcal F_{t-1}\Big]}_{\text{若 }L_{PP}\text{ 不含 }h\text{，此项与 }h\text{ 无关}} && \text{代理无偏} \\
+\text{MSE：}\ \E(P-h)^2 &= \E(P-\sigma^2)^2+(\sigma^2-h)^2 && L_{PP}=2 \\
+\text{QLIKE：}\ \E\Big[\frac Ph-\log\frac Ph-1\Big] &= \underbrace{\frac{\sigma^2}h-\log\frac{\sigma^2}h-1}_{\ge0,\ h=\sigma^2\text{ 时为 }0}+\big(\log\sigma^2-\E\log P\big) && L_{PP}=1/P^2
+\end{aligned}
+$$
+</div>
+<p>第一行是带积分余项的泰勒展开，把 $L(P,h)$ 拆成三项：在 $\sigma^2$ 处的值，沿切线的变化，以及曲线偏离切线的部分，也就是那个积分。$L_{PP}(s)$ 是 $L_{PP}(s,h)$ 的简写。以 MSE 为例，$L_{PP}=2$，积分算出来正好是 $(P-\sigma^2)^2$，里面没有 $h$。</p>
+<p>第二行取平均。中间那一项变成 0，因为代理无偏，$\E[P-\sigma^2\mid\mathcal F_{t-1}]=0$，而它前面的系数 $L_P(\sigma^2,h)$ 昨天就已知，可以提到平均的外面。最后一项里只有 $L_{PP}$ 可能带着 $h$；如果 $L_{PP}$ 不含 $h$，这一项对每个模型都一样。MSE 的 $L_{PP}$ 是 2，QLIKE 的是 $1/P^2$，都不含 $h$。</p>
+<p>后两行说的是同一件事：用代理算出的期望损失 = 用真值算出的损失 + 一个和预测无关的常数。每个模型都加同一个常数，排名不变。小例子里的 18 就是 MSE 的那个常数 $\E(P-\sigma^2)^2$。</p>
+<p>反过来，下面三种损失看着也合理，但二阶导数里都含有 $h$，所以不稳健。例如绝对误差 $|P-h|$ 在 $P=h$ 处有个折角，二阶导数全集中在那里，$h$ 一变，折角就跟着移动。它们把预测引向了别的目标：</p>
+<ul>
+  <li><strong>MAE</strong>（平均绝对误差）$|P-h|$：$h$ 等于 $P$ 的条件<em>中位数</em>时，期望最小。</li>
+  <li><strong>对数 MSE</strong> $(\log P-\log h)^2$：$\log h=\E\log P$ 时最小。</li>
+  <li><strong>标准差 MSE</strong> $(\sqrt P-\sqrt h)^2$：$\sqrt h=\E\sqrt P$ 时最小。</li>
+</ul>
+<p>偏了多少？设 $P=\sigma^2X$，$X\sim\chi^2_m/m$，这正是 $m$ 个条件正态的日内收益算出来的 RV。三个最优点分别是 $\sigma^2$ 乘以 $\text{median}(X)$、$e^{\E\log X}$、$(\E\sqrt X)^2$。只用一个日收益时 $m=1$，$P$ 就是 $r_t^2$，这三个倍数是 0.455、0.281、0.637，都远小于 1。用这些损失选模型，容易选中严重低估波动的那个。</p>
+<p><strong>QLIKE 从哪里来。</strong>它的样子有点怪，其实就是正态分布的负对数似然换了个写法。若 $r_t\mid\mathcal F_{t-1}\sim\N(0,h_t)$，负对数似然是 $\frac12\log2\pi+\frac12\log h_t+\frac{r_t^2}{2h_t}$。分两步改写：</p>
+<ol>
+  <li>去掉常数并乘 2，得到 $\frac{r_t^2}{h_t}+\log h_t$。</li>
+  <li>减去 $\log r_t^2+1$，这一项只和数据有关，和预测无关。得到 $\frac Ph-\log\frac Ph-1$，其中 $P=r_t^2$。减掉它，是为了让 $h=P$ 时损失正好为 0。</li>
+</ol>
+<p>两步都不影响模型之间谁大谁小，所以按 QLIKE 排名，和按「正态似然」排名完全相同。真实分布不是正态也没关系：上面的推导只用到代理无偏，没有用到正态，QLIKE 仍然是方差的稳健损失。</p>
+<p><strong>QLIKE 和 MSE 选哪个？</strong>两者都稳健，但性格不同。</p>
+<ul>
+  <li>QLIKE 只看比值 $P/h$，高波动期和低波动期同等对待。假如预测都比真值高 20%：真实方差是 10 时，平方误差是 4；真实方差是 100 时，平方误差是 400。QLIKE 在两种情况下都约为 0.016。所以 MSE 的结论主要由高波动的日子决定，QLIKE 受的影响小得多。</li>
+  <li>QLIKE 对<em>低估</em>罚得更重。报成真值的一半，损失是 0.307；报成真值的两倍，只有 0.193。</li>
+</ul>
+<p>Patton 与 Sheppard 等人的模拟还发现，用 QLIKE 做检验，通常更容易查出两个模型的真实差别，也就是功效更高。3.5 的图 7 会看到同样的结论。</p>
+
+<div class="box example">
+  <div class="box-title">手算算例 1：把预测打五折，谁会发现？</div>
+  <p>设 $\sigma^2=1$，代理为 $r^2$，也就是 $m=1$，$X\sim\chi^2_1$。比较真值预测 $h=1$ 与打折预测 $h=0.5$。下面每一步算的都是「打折预测的期望损失 − 真值预测的期望损失」。结果是正数，说明这个损失能认出真值。$k$ 表示预测是真值的几倍。</p>
+  <p class="step"><b>第 1 步</b>MSE：$\E(X-k)^2=\Var X+(1-k)^2$。$\Var X$ 两边都有，相减抵消，差值 $=(1-0.5)^2=0.25\gt0$，认出来了。</p>
+  <p class="step"><b>第 2 步</b>QLIKE：$\E X=1$，所以期望损失是 $\frac1k+\log k-\E\log X-1$。减去 $k=1$ 时的值，差值 $=\frac1k+\log k-1=2-0.6931-1=0.3069\gt0$，也认出来了。</p>
+  <p class="step"><b>第 3 步</b>MAE：先把绝对值拆开，$|X-k|=(X-k)+2(k-X)^+$，其中 $(k-X)^+$ 在 $X\lt k$ 时等于 $k-X$，否则是 0。取平均得 $\E|X-k|=\E X-k+2\E(k-X)^+=1-k+2\big[kF_1(k)-F_3(k)\big]$，其中 $F_m$ 为 $\chi^2_m$ 的 CDF。最后一步用到 $x f_{\chi^2_1}(x)=f_{\chi^2_3}(x)$，它把 $X$ 小于 $k$ 那部分的平均变成了 $F_3(k)$。查表 $F_1(0.5)=0.5205$，$F_3(0.5)=0.0811$，$F_1(1)=0.6827$，$F_3(1)=0.1987$，代入得 $\E|X-0.5|=0.8583$，$\E|X-1|=0.9679$。</p>
+  <p class="step"><b>第 4 步</b>MAE 差值 $=-0.1096\lt0$：MAE 认为打五折的预测<em>更好</em>。Python [1] 用 40 万次模拟得到 −0.1093。在图 1 中把 $k$ 拖到 0.5、$m$ 设为 1 即可复现。</p>
+</div>
+
+<div class="viz" id="viz-patton">
+  <p class="viz-title"><span class="viz-no">图 1</span>五种波动率损失对代理噪声的稳健性</p>
+  <p class="viz-desc">这张图看的是：每种损失会把哪个预测判成最好。横轴是预测等于真值的几倍，$k=1$ 就是报对了。纵轴是「报 $k$ 倍」比「报对」多出来的期望损失 $\E L(P,k)-\E L(P,1)$。曲线落到 0 以下，说明这个损失偏爱一个错误的预测。设置：$\sigma^2=1$，预测 $h=k$，代理 $P=\chi^2_m/m$，也就是 $m$ 个日内收益算出的 RV，$m=1$ 就是 $r^2$。曲线由公式或一维数值计算得到。图例里的 MSE-log 是对数 MSE，MSE-sd 是标准差 MSE。</p>
+  <div class="controls" id="ctl-pat"></div>
+  <div class="sc-chart" id="ch-pat" style="height:360px"></div>
+  <div id="ro-pat"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「日内收益个数 $m$」设为 1，「预测倍数」拖到 0.5，对照算例 1。</li>
+      <li>把 $m$ 增加到 24、96，看三条虚线的最低点往哪边移。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MSE 与 QLIKE 的曲线对任何 $m$ 都在 $k=1$ 处取最小值 0，形状也不随 $m$ 变。这就是稳健：代理的噪声只加了一个常数。QLIKE 左陡右缓，因为低估罚得更重。</li>
+      <li>MAE、对数 MSE、标准差 MSE 在 $m=1$ 时最低点分别在 0.455、0.281、0.637，偏爱低估的预测。$m$ 越大，代理的噪声越小，最低点越靠近 1：$m=24$ 时为 0.972、0.959、0.979。但它们永远到不了 1，所以换更好的代理只能减轻问题，不能根除。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) 用 RV 代替 $r^2$ 作为代理，MSE 的排序结论会变吗？会变的是什么？(b) 为什么说「用 MAE 评价方差预测」等于要求预测条件中位数？</p>
+  <p><strong>答</strong>：(a) 按期望损失排的名次不变，因为两种代理都条件无偏。变的是噪声：RV 的方差小得多，天数有限时更容易分出高下，也就是检验的功效更高。(b) $\E|P-h|$ 对 $h$ 的导数为 $2F_P(h)-1$，$F_P$ 是 $P$ 的条件分布函数。令导数为 0，得到 $F_P(h)=\frac12$，$h$ 正是 $P$ 的条件中位数。</p>
+</details>
+<h3>3.2 恰当打分规则：对数得分与 CRPS</h3>
+<p>3.1 里的预测是一个数。给期权定价、做风险管理时，一个数不够，要的是明天收益的整个分布 $F$：涨 2% 的可能多大，跌 10% 的可能多大。可是明天只会出现一个实际值 $y$。拿一个分布和一个数，怎么比？</p>
+<p>办法是定一个打分规则 $S(F,y)$，给每一对「预测分布、实现值」打分，本章约定越小越好。打分规则不能乱定。最基本的要求是：<strong>如果你相信真实分布是 $G$，那么报告 $G$ 应当是你的最优策略</strong>。做不到这一点，打分规则就是在鼓励说假话。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">恰当打分规则（Gneiting–Raftery 2007）</div>
+  <p>记 $S(F,G)=\E_{Y\sim G}S(F,Y)$：真实分布是 $G$，你报的是 $F$，平均得多少分。若对所有 $F,G$ 都有 $S(G,G)\le S(F,G)$，称 $S$ <strong>恰当</strong>，也就是说实话不吃亏。若等号只在 $F=G$ 时成立，称<strong>严格恰当</strong>，也就是只有说实话才能拿到最好成绩。两个最常用的严格恰当规则是对数得分（log score，LogS）和连续排序概率得分（continuous ranked probability score，CRPS）：
+  $$\text{对数得分 }\ \text{LogS}(F,y)=-\log f(y),\qquad \text{CRPS}(F,y)=\int_{-\infty}^{\infty}\big(F(z)-\ind\{y\le z\}\big)^2dz.$$</p>
+</div>
+<p>两个规则可以这样理解：</p>
+<ul>
+  <li><strong>对数得分</strong>只看一个地方：你的密度 $f$ 在实现值 $y$ 处有多高。越高说明你越觉得它会发生，得分就越小。</li>
+  <li><strong>CRPS</strong> 把每一个门槛 $z$ 都考一遍。对门槛 $z$，你给出的概率是 $F(z)$，意思是「结果不超过 $z$ 的概率」。实际结果 $\ind\{y\le z\}$ 只有 0 或 1。两者之差的平方，正是 B02 的 Brier 分数。把所有门槛的 Brier 分数加起来，也就是对 $z$ 积分，就是 CRPS。</li>
+</ul>
+<p>下面证明两者都是严格恰当的。思路相同：算出报 $F$ 比报 $G$ 平均多付多少分，再说明多付的部分不会是负数。前两行是对数得分，后三行是 CRPS。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{LogS}(F,G)-\text{LogS}(G,G) &= \E_G\Big[\log\frac{g(Y)}{f(Y)}\Big]=\text{KL}(G\,\|\,F) && \text{合并对数} \\
+-\text{KL}(G\|F)=\E_G\log\frac{f(Y)}{g(Y)} &\le \log\E_G\frac{f(Y)}{g(Y)}=\log\int f=0 && \text{Jensen} \\
+\E_G\big(F(z)-\ind\{Y\le z\}\big)^2 &= F(z)^2-2F(z)G(z)+G(z) && \text{固定 }z\text{，展开平方} \\
+&= \big(F(z)-G(z)\big)^2+G(z)\big(1-G(z)\big) && \text{加减 }G(z)^2\text{，配方} \\
+\text{CRPS}(F,G) &= \int(F-G)^2dz+\int G(1-G)\,dz\ \ge\ \text{CRPS}(G,G) && \text{对 }z\text{ 积分}
+\end{aligned}
+$$
+</div>
+<p>有两步要说明理由。第二行用了 Jensen 不等式：$\log$ 是凹函数，对数的平均不超过平均的对数，等号仅当 $f=g$ 时成立。第三行用了指示函数的性质：它只取 0 和 1，平方等于自己，所以 $\E\ind\{Y\le z\}=\E\ind\{Y\le z\}^2=G(z)$。</p>
+<p>算下来，说假话多付的代价有明确的公式。对数得分多付的是 $\text{KL}(G\,\|\,F)$，也就是 F01 讲的 KL 散度，专门量「用 $F$ 代替 $G$ 要多付多少代价」；CRPS 多付的是 $\int(F-G)^2dz$。两者都是报对了才等于 0。CRPS 的第二项 $\int G(1-G)\,dz$ 是结果本身的随机性，谁来预测都躲不掉。</p>
+<p><strong>不恰当的例子。</strong>看起来合理的规则也可能鼓励说假话。例如<strong>线性得分</strong> $-f(y)$：实现值处的密度越高越好，听起来没问题。但设真值是 $\N(0,1)$，你报 $\N(0,s^2)$。求平均，就是把两个正态密度相乘再积分，取负号。这个积分等于「两个独立正态变量之差」在 0 处的密度，而这个差服从 $\N(0,1+s^2)$，所以平均得分是</p>
+$$\E[-f(Y)]=-1/\sqrt{2\pi(1+s^2)}$$
+<p>老实报 $s=1$，得 −0.282；报 $s=0.3$，得 −0.382，反而更好。$s\to0$ 时最小，所以它奖励极度自信的预测。</p>
+<p>只看「90% 区间的覆盖率」也不恰当。覆盖率只检查区间套住的比例，无数个错误的分布都能做到同样的比例，3.3 和 3.4 会看到例子。</p>
+<p><strong>CRPS 的正态闭式。</strong>CRPS 的定义是个积分，实际用时最好有现成的公式。下面对正态分布算出来，分两大步。</p>
+<p>第一步，把积分换成平均距离。令 $X,X'\iid F$，是从预测分布里独立抽的两个数；$H(z)=\ind\{y\le z\}$。</p>
+<ol>
+  <li>$F(z)$ 是 $\ind\{X\le z\}$ 的平均，$X$ 和 $X'$ 又独立，所以平方可以写成乘积的平均：$(F(z)-H)^2=\E[(\ind\{X\le z\}-H)(\ind\{X'\le z\}-H)]$。</li>
+  <li>乘积用恒等式 $ab=\frac12[a^2+b^2-(a-b)^2]$ 拆成三个平方。这里 $a-b=\ind\{X\le z\}-\ind\{X'\le z\}$，$H$ 正好消掉。</li>
+  <li>每个平方都是「两个阶跃函数之差的平方」。它只在两个跳跃点之间等于 1，别处是 0，所以积分就是两点的距离：$\int(\ind\{x\le z\}-\ind\{y\le z\})^2dz=|x-y|$。</li>
+</ol>
+<p>三个平方积分后，分别给出 $|X-y|$、$|X'-y|$ 和 $|X-X'|$。取平均，前两个相同，合起来就是下面推导的第一行。第二步，把 $X$ 换成正态分布，算出两个平均距离。注意字母 $z$ 从这里开始换了意思：前面是积分的门槛，下面是标准化后的实现值 $\frac{y-\mu}{\sigma}$。另外，$\varphi$ 是标准正态的密度函数，$\Phi$ 是标准正态的分布函数，$\Phi(z)$ 就是标准正态变量不超过 $z$ 的概率。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{CRPS}(F,y) &= \E|X-y|-\tfrac12\E|X-X'| && \text{核形式} \\
+\E|X-y| &= \sigma\,\E|Z-z|,\quad z=\tfrac{y-\mu}{\sigma},\ Z\sim\N(0,1) && X=\mu+\sigma Z\text{，提出 }\sigma \\
+\E(z-Z)^+ &= \int_{-\infty}^z(z-t)\varphi(t)\,dt=z\Phi(z)+\varphi(z) && \text{用到 }\varphi'(t)=-t\varphi(t) \\
+\E|Z-z| &= \E(Z-z)+2\E(z-Z)^+=-z+2\big[z\Phi(z)+\varphi(z)\big] && |a|=a+2(-a)^+,\ \E Z=0 \\
+\E|X-X'| &= \sigma\sqrt2\cdot\sqrt{2/\pi}=2\sigma/\sqrt\pi && X-X'\sim\N(0,2\sigma^2)
+\end{aligned}
+$$
+</div>
+<p>第一行叫核形式，对任何平均值存在的 $F$ 都成立（术语叫一阶矩有限），不限于正态。它也说明了 CRPS 在奖励什么。第一项是预测的样本离实际值平均有多远，越近越好。第二项减去预测自身分散程度的一半，这样就不会只奖励最窄的预测。最后一行用到正态分布的一个性质：均值为 0、方差为 $v$ 时，绝对值的平均是 $\E|\N(0,v)|=\sqrt{2v/\pi}$。把后面几行代回第一行，$-z+2z\Phi(z)$ 合并成 $z(2\Phi(z)-1)$，得到：</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">正态分布的 CRPS</div>
+  $$\text{CRPS}\big(\N(\mu,\sigma^2),y\big)=\sigma\Big[z\big(2\Phi(z)-1\big)+2\varphi(z)-\frac1{\sqrt\pi}\Big],\qquad z=\frac{y-\mu}{\sigma}.$$
+  <p>CRPS 与 $y$ 同单位，这里是 %。如果预测只有一个点 $x$，$F$ 就是单点分布，CRPS 退化为绝对误差 $|x-y|$，因此可以和 MAE 直接比较。$t$ 分布也有闭式，Python [4] 与数值积分对照到 4 位小数。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">手算算例 2：暴跌日，哪个预测得分更好？</div>
+  <p>某日 BTC 跌 6%，也就是 $y=-6$。预测 A 说波动小：$\N(0,3^2)$；预测 B 说波动大：$\N(0,5^2)$。</p>
+  <p class="step"><b>第 1 步</b>A：$z=-2$，$\Phi(-2)=0.02275$，$2\Phi-1=-0.9545$，$z(2\Phi-1)=1.9090$；$2\varphi(2)=0.1080$；$1/\sqrt\pi=0.5642$。CRPS $=3\times(1.9090+0.1080-0.5642)=4.358$。</p>
+  <p class="step"><b>第 2 步</b>B：$z=-1.2$，$2\Phi(-1.2)-1=-0.7699$，$z(2\Phi-1)=0.9238$，$2\varphi(1.2)=0.3884$。CRPS $=5\times(0.9238+0.3884-0.5642)=3.740$，比 A 小。</p>
+  <p class="step"><b>第 3 步</b>对数得分是 $\log\sigma+\frac12\log2\pi+\frac{z^2}2$。A 为 $\log3+\frac12\log2\pi+\frac{z^2}2=1.0986+0.9189+2=4.018$；B 为 $\log5+0.9189+0.72=3.248$，也比 A 小。</p>
+  <p class="step"><b>第 4 步</b>两个规则都认为这一天 B 更好，因为 B 事先说了会有大波动。但单日得分说明不了谁的模型对，恰当性只保证<em>期望</em>。换成一个平静的日子，$y=0$，A 的 CRPS 是 0.70，B 是 1.17，A 反过来更好。要比，就比很多天的平均。Python [2] 的闭式、数值积分与分位数积分都给出 4.3584；图 3 设 $\mu=0,\sigma=3,y=-6$ 可复现。</p>
+</div>
+
+<div class="viz" id="viz-proper">
+  <p class="viz-title"><span class="viz-no">图 2</span>恰当性：报告错误的分布要付出多少期望代价</p>
+  <p class="viz-desc">这张图让你看到：三种打分规则分别鼓励你报多宽的分布。你报的是 $\N(m,s^2)$，横轴是你报的标准差 $s$，纵轴是平均得分，越低越好。三条曲线各自缩放到 [0,1]，竖线标出各自的最低点。真实分布可以选 $\N(0,1)$，或方差也是 1 但尾巴更厚的 $t_5$。正态真值用闭式，$t_5$ 真值对 $y$ 数值积分。</p>
+  <div class="controls" id="ctl-prop"></div>
+  <div class="sc-chart" id="ch-prop" style="height:340px"></div>
+  <div id="ro-prop"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>真实分布选「N(0,1)」，「预测均值 $m$」放在 0，看三个最低点。</li>
+      <li>把「预测均值 $m$」拖到 1。</li>
+      <li>$m$ 拖回 0，真实分布切换到「t₅（单位方差）」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>真值正态、$m=0$ 时，对数得分与 CRPS 都在 $s=1$ 取最小，报对了成绩最好。线性得分则是 $s$ 越小越低，最低点落在图的最左端 $s=0.3$。那只是横轴的边界，$s$ 还能更小的话，得分会更低，因为它奖励过度自信。</li>
+      <li>均值报错了（$m=1$），两个恰当规则都选更宽的分布。原因是：中心放错了，只有报宽一点，才能把真实的结果盖住。对数得分的最优 $s=\sqrt{1+m^2}=1.414$，CRPS 的最优点也明显大于 1。</li>
+      <li>真值是 $t_5$ 时，正态怎么调都不可能完全对，只能选一个「最像的正态」。两个规则选得不一样：对数得分仍是 $s=1$，和真实方差一致；CRPS 约为 0.88，因为它更看重中间部分，而 $t_5$ 的中间比正态更集中。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-crps">
+  <p class="viz-title"><span class="viz-no">图 3</span>CRPS 的几何：预测 CDF 与阶跃函数之间的面积</p>
+  <p class="viz-desc">这张图把 CRPS 画成面积。左图有两条线：预测的分布函数 $F(z)$，这里是正态；实现值的阶跃函数 $\ind\{y\le z\}$，在 $y$ 处从 0 跳到 1。两条线贴得越近，预测越好，阴影是两者之差。右图是差的平方 $(F(z)-\ind\{y\le z\})^2$，它下面的面积就是 CRPS。单位：%。</p>
+  <div class="controls" id="ctl-crps"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-crps-c"></div>
+    <div class="sc-chart" id="ch-crps-i"></div>
+  </div>
+  <div id="ro-crps"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「预测均值 $\mu$」为 0、「实现值 $y$」为 −6，「预测标准差 $\sigma$」取 3 与 5，对照算例 2。</li>
+      <li>固定 $y=0$，把 $\sigma$ 从 5 缩到 0.5。</li>
+      <li>把 $\sigma$ 设为 1，$y$ 从 −6 拖到 −12，比较读数里 CRPS 和对数得分各涨了多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\sigma=3$ 时 CRPS = 4.358，$\sigma=5$ 时 3.740，闭式与数值积分一致。</li>
+      <li>$y$ 恰好落在中心时，$\sigma$ 越小 CRPS 越小（$\approx0.234\sigma$）。结果正好在你说的地方，你又说得很肯定，得分自然好。</li>
+      <li>$y$ 远离中心时，CRPS 大致每远 1 个单位多罚 1，是线性增长：$\sigma=1$ 时从 5.4 涨到 11.4。对数得分里有 $z^2/2$，越远涨得越快：从 18.9 涨到 72.9。所以 CRPS 对极端值更宽容，对数得分对尾部更敏感。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) 点预测 $x$（单点分布）的 CRPS 是什么？(b) 一个预测者知道真实分布是 $\N(0,1)$，若比赛用线性得分 $-f(y)$ 打分，他会报告什么？</p>
+  <p><strong>答</strong>：(a) 这时 $F(z)=\ind\{x\le z\}$，被积函数在 $x$ 与 $y$ 之间为 1，别处为 0，所以 CRPS $=|x-y|$。(b) 他会报尽可能窄的分布，$s\to0$，因为 $\E[-f(Y)]=-1/\sqrt{2\pi(1+s^2)}$ 随 $s$ 减小而减小。这不是他真正相信的分布，说明线性得分不恰当。</p>
+</details>
+
+<h3>3.3 分位数预测、pinball 损失与 VaR 回测</h3>
+<p>风控常常不需要整个分布，只要一条线：VaR，也就是收益分布的 $\tau$ 分位数预测 $q_t$。C06 的回测办法是数突破的次数。这一节要说明，次数对了还不够，并给出一个更好的分数。</p>
+<p>前置回顾说过，pinball 损失 $\rho_\tau(y-q)$ 的期望在真实分位数处最小，所以它就是分位数的「恰当」损失。手算一次：$\tau=0.05$，预测 $q=-4$，三天的收益是 $y=-5,1,2$。</p>
+<ul>
+  <li>$u=y-q=-1,5,6$。只有第一天跌破了 $q$。</li>
+  <li>跌破的那天每单位罚 0.95，没跌破的每单位罚 0.05，损失是 $0.95\times1,\ 0.05\times5,\ 0.05\times6=0.95,0.25,0.30$，平均 0.5000（Python [5]）。</li>
+</ul>
+<p>没跌破的日子也要罚一点，是为了防止你把线画得过低来躲避突破。</p>
+<p>分位数预测还可以和 3.2 的 CRPS 联系起来：把所有 $\tau$ 的 pinball 损失加起来，再乘以 2，就是 CRPS。如果你给的是一个区间，也有对应的区间得分（interval score，IS）：</p>
+<div class="box prop" id="fx-4">
+  <div class="box-title">CRPS 是所有分位数 pinball 损失的积分</div>
+  $$\text{CRPS}(F,y)=2\int_0^1\rho_\tau\big(y-F^{-1}(\tau)\big)\,d\tau,\qquad \text{区间得分 }\ \text{IS}_\alpha=(u-l)+\tfrac2\alpha(l-y)\ind\{y\lt l\}+\tfrac2\alpha(y-u)\ind\{y\gt u\}.$$
+  <p>第一式说明 CRPS 平等地对待每一个分位点（Python [2] 数值验证为 4.3584）。第二式评价中心 $1-\alpha$ 预测区间 $[l,u]$，「中心」是说两头各留出 $\alpha/2$ 的概率。它等于 $\frac2\alpha$ 乘以两端 pinball 损失之和，两端的水平是 $\tau=\alpha/2$ 与 $1-\alpha/2$。</p>
+</div>
+<p>第一式里的 2 从哪里来？拿单点预测 $x$ 验一下，这时每个分位数都是 $x$。若 $y\gt x$，右边是 $2\int_0^1\tau(y-x)\,d\tau=y-x$，正是 3.2 说的绝对误差。乘以 2，是为了抵消 $\int_0^1\tau\,d\tau=\frac12$。</p>
+<p>区间得分由两部分组成：区间的宽度，加上实际值跑出区间时的罚款。跑出去越远，罚得越多。例如 90% 区间，$\alpha=0.1$，每跑出 1 个单位罚 20。报 $[-5,5]$，实际值是 −6：宽度 10，罚 20，得 30。报 $[-4,4]$：宽度 8，罚 40，得 48。实际值在里面的日子，窄区间只省 2 分。宽度和覆盖率就这样被放在一起权衡。</p>
+<p><strong>突破率对了，为什么还不够？</strong>C06 的 Kupiec 与 Christoffersen 检验只用到突破指示 $I_t$。它们检查的是<em>校准</em>：突破率是不是 $\tau$，突破之间是不是独立。它们不问 VaR 离真实的分位数有多远。</p>
+<p>看一个极端的例子，「掷骰子」预测。每天以概率 $\tau$ 报 +50%，收益几乎不可能这么高，所以必然突破；其余的日子报 −50%，永远不会突破。它的期望突破率恰为 $\tau$，每天独立地掷，突破也互相独立，所以两个检验大多通过。偶尔被拒绝，也只是检验本身的误报。可是它对风险毫无信息。</p>
+<p>pinball 损失会立刻揭穿它。取 $\tau=1\%$ 估一下：平常日子的线离收益约 50，每单位罚 0.01，罚 0.5；掷中的日子每单位罚 0.99，罚约 49.5，但只有 1% 的日子会这样，摊下来又是约 0.5。合起来约 1.0。Python [5] 算出来正是 1.0024，而认真做的 GARCH-$t$ 只有 0.0982。</p>
+<p>GARCH-$t$ 这个名字分两半：前半是方差的算法，每天的方差用 GARCH 算；后半是涨跌的分布形状，用厚尾的 $t$ 分布。后面的「GARCH-正态」「EWMA-正态」也是这样命名。</p>
+<p><strong>不是每个风险度量都有这样的损失。</strong>如果存在一个损失，它的期望正好在某个量上最小，就说这个量是<strong>可引出的</strong>（elicitable）。VaR 可引出，用的就是 pinball。ES（expected shortfall，亏损超过 VaR 时平均亏多少）单独不可引出（Gneiting 2011），和 VaR 合在一起才可引出（Fissler–Ziegel 2016）。</p>
+<p>这为什么重要？一个量如果不可引出，就找不到一个只看「预测值与实现值」的损失，来比较两个模型谁报得更准，回测只能借助辅助量。这是 ES 回测比 VaR 难的根本原因：只看突破日的平均损失，你分不清一个更高的 ES 预测是「更准」还是「更保守」。解决办法是把 VaR 和 ES 放在一起打分，例如 Fissler–Ziegel 族中的 FZ0 损失。这样 VaR + ES 就可以像本章其他预测一样，用 3.5 的 DM 检验来比较。</p>
+
+<div class="viz" id="viz-var">
+  <p class="viz-title"><span class="viz-no">图 4</span>VaR 的回测检验 vs pinball 损失</p>
+  <p class="viz-desc">这张图要看的是：三种 VaR 都可能通过回测，pinball 损失却能分出好坏。三种 VaR 是：GARCH-$t$（真参数）、250 天历史模拟、「掷骰子」。历史模拟就是直接取过去 250 天收益的 $\tau$ 分位数。左图是最后 500 天的收益与前两条 VaR 线，× 为突破；右图是样本外的平均 pinball 损失，越低越好。数据是模拟的 BTC 日收益：GARCH(1,1) + 条件 $t_5$，年化波动约 60%。<strong>说明</strong>：「GARCH（真参数）」用的是真实条件方差 / 条件分布，相当于事先知道答案的理想预测（oracle）。这些图检验的是，天数有限、代理有噪声时能不能认出它，而不是「GARCH 类模型更好」。实务中 GARCH 的参数要估计，会有误差（见 Python [3]：$\hat\alpha=0.129,\hat\beta=0.870$，真值 0.08、0.90）。</p>
+  <div class="controls" id="ctl-var"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-var-p"></div>
+    <div class="sc-chart" id="ch-var-b"></div>
+  </div>
+  <div id="ro-var"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「VaR 水平 τ」选 1%，点「重新采样」3 次，看读数里三种方法的 Kupiec $p$ 值、独立性 $p$ 值与 pinball。</li>
+      <li>切换到 5%，「样本外天数」拉到 2000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「掷骰子」的突破率接近 $\tau$，两个检验大多不拒绝：重新采样 24 次，Kupiec 拒绝 4 次，独立性检验拒绝 1 次。但它的 pinball 损失约为 GARCH-$t$ 的 6–18 倍，因为它报的线离真实分位数太远。</li>
+      <li>历史模拟的突破会成串出现在波动上升期，因为它要等过去 250 天的数据慢慢换新，反应太慢。$\tau=5\%$ 时，独立性检验约一半会拒绝（重新采样 12 次，7 次 $p\lt0.05$）。$\tau=1\%$ 时突破太少，检验查不出来，多数不拒绝。</li>
+      <li>历史模拟的 pinball 绝大多数时候高于 GARCH-$t$，通常高 5–25%，偶尔反而略低，但差距远小于「掷骰子」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 为什么只用「突破率」评价 VaR 不是恰当的？(b) 区间得分中 $\frac2\alpha$ 的作用是什么？</p>
+  <p><strong>答</strong>：(a) 突破率只检验 $\P(Y\lt q_t)=\tau$ 平均下来对不对，「掷骰子」这种随机化的预测也能满足。真实分位数并不是唯一能让「突破率与 $\tau$ 之差」最小的预测，所以报真实分位数得不到额外的好处。(b) 它定出跑出区间的罚款有多重。罚款和 $\alpha$ 成反比，区间端点恰好落在 $\alpha/2$ 与 $1-\alpha/2$ 分位数时，期望得分才最小。罚得轻了，最划算的区间就会比真正的 $1-\alpha$ 区间窄，等于鼓励人报得过于自信。</p>
+</details>
+
+<h3>3.4 校准与锐度：PIT 直方图</h3>
+<p>打分规则告诉你谁的分数低，却不告诉你错在哪里：是分布太窄，太宽，还是中心偏了？要诊断问题，得换一个工具。</p>
+<p>想法是看「实现值在预测分布里排第几」。第 $t$ 天的预测分布是 $F_t$，实现值是 $y_t$，算 $u_t=F_t(y_t)$。例如预测是 $\N(0,3^2)$，结果跌了 6%，$u=\Phi(-2)\approx0.023$，也就是落在你认为最差的 2.3% 里。如果预测是对的，天数足够多时，「最差的 10%」就应该在大约 10% 的日子里出现，「最好的 10%」也一样。所以 $u_t$ 应该均匀地散布在 0 到 1 之间。这就是概率积分变换（PIT）的用法。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">PIT 的均匀性（Diebold–Gunther–Tay 1998）</div>
+  <p>若每天的预测分布 $F_t$ 等于 $y_t$ 的真实条件分布（连续），则 $u_t=F_t(y_t)$ 独立同分布于 $\operatorname{U}(0,1)$。</p>
+  $$\P(u_t\le u\mid\mathcal F_{t-1})=\P\big(y_t\le F_t^{-1}(u)\mid\mathcal F_{t-1}\big)=F_t\big(F_t^{-1}(u)\big)=u.$$
+  <p>均匀：上式说，$u_t$ 不超过 $u$ 的概率正好是 $u$，这就是均匀分布的定义。中间一步用到预测正确，$y_t$ 的分布函数就是 $F_t$。</p>
+  <p>独立：不管过去的信息 $\mathcal F_{t-1}$ 是什么，$u_t$ 的条件分布都是同一个均匀分布。一步预测时，过去的 $u_s$（$s\lt t$）都包含在 $\mathcal F_{t-1}$ 里，所以 $u_t$ 与它们独立。</p>
+  <p>$h$ 步预测（$h\ge2$）的 PIT，单独看每一天仍然均匀。但相邻的预测共用了同一段未来，所以相邻 $h-1$ 个之间相关，不再独立。</p>
+</div>
+<p>把所有的 $u_t$ 画成直方图，形状会直接说明错在哪里：</p>
+<ul>
+  <li><strong>U 形</strong>，两端太多：实现值老是跑到你认为很极端的地方，说明预测太窄、过度自信。预测的尾部太薄也会这样，只是要格子足够细才看得出，见图 5。</li>
+  <li><strong>驼峰形</strong>，中间太多：预测太宽。</li>
+  <li><strong>倾斜</strong>，一边高一边低：均值有偏。</li>
+</ul>
+<p>直方图只看每一天各自的位置，看不出前后几天的关系。所以再做一次变换：$z_t=\Phi^{-1}(u_t)$，把均匀分布变回正态。可以把 $z_t$ 看作「标准化残差」，正确的预测下 $z_t\iid\N(0,1)$。如果 $z_t^2$ 有自相关，说明大波动的日子连在一起，而模型没有跟上。Berkowitz（2001）就用 $z_t$ 做似然比检验。</p>
+<p><strong>两个实务细节。</strong></p>
+<ul>
+  <li><strong>离散的数据要先处理。</strong>成交笔数、未平仓变化的符号这类变量，有些取值会反复出现，分布函数在那里是跳上去的，PIT 就不连续。这时用<strong>随机化 PIT</strong>：$u_t=F_t(y_t^-)+V_t\,[F_t(y_t)-F_t(y_t^-)]$，$V_t\sim\operatorname{U}(0,1)$ 独立，$F_t(y_t^-)$ 是「严格小于 $y_t$」的概率。例如成交 0 笔的概率是 0.3，某天真的是 0 笔，就在 0 到 0.3 之间随机取一个数当 $u_t$。</li>
+  <li><strong>天数少时，别太相信眼睛。</strong>分成 10 格，每格的期望个数是 $n/10$，随机波动的标准差是 $\sqrt{0.09n}$。评估期只有 250 天时，每格是 25±4.7 个，肉眼看到的「不均匀」大多是噪声。所以要配合 $\chi^2$ 检验或 KS 检验（C10）。还要记住，PIT 序列如果自相关，这些检验说的「5% 误报」就不再是 5%。</li>
+</ul>
+<p><strong>均匀还不够。</strong>均匀性是必要条件，不是充分条件。<strong>气候预测</strong>就是一个反例。它每天都报同一个分布，也就是历史上所有日子的总分布，好比天气预报永远只报「本地的常年平均」。数据平稳时，它的 PIT 直方图也是均匀的，但它对今天的波动一无所知。</p>
+<p>所以好的预测要做到两点。一是校准：说的概率和实际频率对得上。二是锐度：分布尽量窄，说得尽量具体。Gneiting、Balabdaoui 与 Raftery（2007）的原则是：<strong>在校准的约束下最大化锐度</strong>。恰当打分规则自动同时奖励两者，和 B02 里把 Brier 分数拆成可靠性和分辨率是一个道理。实践中这样配合：用 PIT 诊断「错在哪」，用恰当得分决定「谁更好」。</p>
+<p>别的预测对象也有对应的图。二元事件的概率预测，例如「明天资金费率为正」，仍用 B02 的可靠性图。分位数预测可以画「名义 $\tau$ vs 实际突破率」，这条线就是 PIT 的经验分布函数。</p>
+
+<div class="viz" id="viz-pit">
+  <p class="viz-title"><span class="viz-no">图 5</span>PIT 直方图与标准化残差的自相关</p>
+  <p class="viz-desc">这张图练习看形状找毛病。左图是 $u_t$ 的直方图，共 10 格，虚线是 ±2 个二项标准差的范围，柱子大多落在虚线之间就算均匀。右图是 $z_t^2=\Phi^{-1}(u_t)^2$ 的自相关，超出虚线 $\pm2/\sqrt n$ 就说明波动没被充分解释。数据的生成办法同图 4，前 500 天用于估计，之后为评估期。「尺度 $c$」把预测分布整体拉宽或压窄 $c$ 倍。GARCH-$t$ 用真实的 $\sigma_t$ 与 $\nu=5$，是事先知道答案的理想预测，同图 4 的说明。</p>
+  <div class="controls" id="ctl-pit"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pit-h"></div>
+    <div class="sc-chart" id="ch-pit-a"></div>
+  </div>
+  <div id="ro-pit"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「尺度 $c$」放在 1，「预测」依次选四种，各重新采样几次。</li>
+      <li>选 GARCH-$t$，把 $c$ 拖到 0.7 与 1.4。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li><strong>GARCH-$t$</strong> 什么都对。直方图大体在虚线之间，均匀性检验的 $p$ 通常大于 0.05，$z^2$ 无自相关。在同一样本上切换预测，它的对数得分与 CRPS 都最好（重新采样 4 次均如此）。</li>
+      <li><strong>GARCH-正态</strong> 波动对了，形状不对。真实的 $t$ 分布中心更尖，所以中间几格偏高（1.1–1.35），两端略低。真正的厚尾藏在最外面的 1% 里，10 格的直方图看不到。均匀性检验能不能发现，要看天数：默认的 $T=1500$ 下通常拒绝（重新采样 6 次，$p$ 在 $10^{-8}$ 到 0.02 之间），$T=500$ 时常常不拒绝。</li>
+      <li><strong>EWMA-正态</strong> 也把形状报成了正态，所以直方图的毛病和 GARCH-正态一样。它的方差会跟着行情走，$z^2$ 自相关通常不大。</li>
+      <li><strong>无条件 $t$</strong> 正好相反：它每天报同一个分布，不知道今天是不是高波动日，所以 $z^2$ 自相关为正。重新采样多次，它在 0.05–0.38 之间，多数大于 0.1。</li>
+      <li>$c=0.7$ 时预测太窄，出现 U 形；$c=1.4$ 时太宽，出现驼峰形。两种情形的对数得分与 CRPS 都变差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) PIT 直方图向右倾斜（右边高）说明什么？(b) 两个预测的 PIT 直方图都在均匀带内，怎么比较？</p>
+  <p><strong>答</strong>：(a) $u_t$ 偏大，说明实现值常落在预测分布的上部，也就是预测均值偏低。(b) 比较平均对数得分或 CRPS，并用 3.5 的 DM 检验判断差异是否显著。直方图均匀只说明两者都没有明显的校准错误；这时更锐利的那个得分更好。</p>
+</details>
+
+<h3>3.5 比较两个预测：Diebold–Mariano 与 Giacomini–White</h3>
+<p>选好了损失，A 的平均损失比 B 低一点。这是真本事还是运气？这个问题和 A08 的均值检验一样：手上有一串数，问它们的平均是不是 0。</p>
+<p>样本外 $T$ 天，两个预测 A、B 每天的损失是 $L_t^A,L_t^B$，用哪种损失或打分规则都可以。每天相减，得到<strong>损失差</strong> $d_t=L_t^A-L_t^B$。$d_t$ 为正，说明这一天 A 更差。原假设是「期望损失相等」，$H_0:\E d_t=0$。</p>
+<p>和普通均值检验的不同，在于 $d_t$ 前后几天相关，标准误不能照旧算。Diebold–Mariano（DM）检验就是把 $\bar d$ 除以一个考虑了相关性的标准误：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bar d &= \frac1T\sum_{t=1}^Td_t && \text{样本平均损失差} \\
+\sqrt T(\bar d-\mu_d) &\xrightarrow{d}\N(0,S),\quad S=\gamma_0+2\sum_{\ell\ge1}\gamma_\ell && \text{相关数据的中心极限定理} \\
+\text{DM} &= \frac{\bar d}{\sqrt{\hat S/T}}\ \xrightarrow{d}\ \N(0,1)\ \text{under }H_0 && \hat S\text{ 用 Newey–West} \\
+\text{HLN 修正：}\ \text{DM}^* &= \text{DM}\cdot\sqrt{\frac{T+1-2h+h(h-1)/T}{T}},\quad \text{与 }t_{T-1}\text{ 比较} && \text{小样本修正}
+\end{aligned}
+$$
+</div>
+<p>第二行里 $\mu_d=\E d_t$ 是真正的平均损失差，$S$ 是前置回顾讲过的长期方差（D07）。这个极限要求 $d_t$ 协方差平稳、弱相关：统计规律不随时间变，隔得远的两天几乎没有关系。</p>
+<p>用法很简单：$|\text{DM}|$ 超过 1.96，就在 5% 水平上说两个预测的期望损失不同；符号告诉你谁更差，正的是 A 更差。</p>
+<p>最后一行是 HLN 修正，由 Harvey、Leybourne 与 Newbold 提出，是 $h$ 步预测的小样本修正。天数少时，把统计量缩小一点，再和尾巴更厚的 $t$ 分布比，免得误报太多。这里的 $h$ 是提前几步预测，不是方差预测 $h_t$。严格说，这个修正因子配的是另一种方差估计：只算到 $h-1$ 阶、每阶权重都是 1，叫矩形核。本章 $h=1$，却把它和 Bartlett 权重、$L=\lfloor4(T/100)^{2/9}\rfloor$ 的 Newey–West（NW）方差搭配，只是一种近似，$T$ 较大时两者差别很小。</p>
+<p><strong>为什么 $d_t$ 会前后相关？</strong>有两个来源。</p>
+<ul>
+  <li>波动聚集。动荡的日子连在一起，两个模型在同一段时间里都犯大错，损失差也就一段大、一段小。</li>
+  <li>多步预测。提前 $h$ 天预测时，今天的预测误差和明天的共用了 $h-1$ 天的意外。所以即使预测是最优的，误差也有 $h-1$ 阶相关，也就是 A14 的 MA($h-1$)。这时带宽至少取 $h-1$。</li>
+</ul>
+<p>忽略自相关的「朴素 $t$ 统计量」会出错：正自相关时标准误算小了，过度拒绝；负自相关时标准误算大了，过于保守。算例 3 就是后一种。</p>
+<div class="box example">
+  <div class="box-title">手算算例 3：6 天的 DM 统计量</div>
+  <p>6 天的损失差 $d_t$：0.8, −0.2, 1.1, 0.5, −0.4, 0.6。用带宽 $L=1$ 的 Newey–West。</p>
+  <p class="step"><b>第 1 步</b>平均：$\bar d=2.4/6=0.4$。每天减去平均，得离差 0.4, −0.6, 0.7, 0.1, −0.8, 0.2，平方和 1.70，单日方差 $\hat\gamma_0=1.70/6=0.2833$。</p>
+  <p class="step"><b>第 2 步</b>相邻两天的离差相乘：$-0.24,-0.42,0.07,-0.08,-0.16$，和 $-0.83$，隔 1 天的协方差 $\hat\gamma_1=-0.83/6=-0.1383$。是负的，因为这 6 天里高低常常交替。</p>
+  <p class="step"><b>第 3 步</b>长期方差：$\hat S_1=\hat\gamma_0+2(1-\tfrac12)\hat\gamma_1=0.2833-0.1383=0.1450$。</p>
+  <p class="step"><b>第 4 步</b>$\text{DM}=0.4/\sqrt{0.1450/6}=2.573$；忽略自相关的朴素 $t=0.4/\sqrt{0.2833/6}=1.841$。高低交替时，偏差会互相抵消，平均值比独立数据更稳，所以长期方差变小，DM 变大。Python [6] 与图 6 的「算例」模式给出相同数字。6 天的样本只用于演示，实际中远远不够。</p>
+</div>
+
+<div class="viz" id="viz-dm">
+  <p class="viz-title"><span class="viz-no">图 6</span>损失差的累积和与 DM 检验</p>
+  <p class="viz-desc">这张图要看的是：平均损失差是每天一点点攒出来的，还是靠几天决定的。左图是累积损失差 $\sum_{s\le t}d_s$，向上走说明 A 在这段时间更差。右图把各天按 $|d_t|$ 从大到小排序，画出前百分之几的日子贡献了 $|d_t|$ 总量的多少。虚线 $y=x$ 表示每天贡献相同；横轴为对数轴，所以它显示为曲线。数据是模拟的 BTC 波动率，前 500 天用于 HAR 的估计。GARCH 用真参数，等于真实条件方差，是事先知道答案的参照。</p>
+  <div class="controls" id="ctl-dm"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dm-c"></div>
+    <div class="sc-chart" id="ch-dm-s"></div>
+  </div>
+  <div id="ro-dm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「数据」选「算例」，对照算例 3。</li>
+      <li>「数据」选「模拟」，「A − B」选「EWMA 0.94 − GARCH」，「损失」在 QLIKE 与 MSE 之间切换，比较 DM 与右图。</li>
+      <li>「代理」从 RV 换成 $r^2$，看 NW 标准误。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例：$\bar d=0.4$，NW 标准误 0.155，DM = 2.573。</li>
+      <li>损失差高度集中。无论 QLIKE 还是 MSE，最大的 1% 的天都贡献了 $\sum|d_t|$ 的 10–58%；如果每天贡献相同，应该只有 1%。左图的累积和因此像台阶，几次暴跌就能改变结论。</li>
+      <li>同一样本上把代理从 RV 换成 $r^2$：两种代理都无偏，所以 $\bar d$ 的期望不变。但 $r^2$ 噪声更大，NW 标准误变大（重新采样多次，是用 RV 时的 1.2–2.2 倍），所以 |DM| 通常变小。</li>
+      <li>「通常」不是「总是」。代理更好，只保证<em>平均来说</em>更容易查出差别，个别样本会反过来。Python [6] 的那一个样本里，EWMA − GARCH 用 RV 的 DM 为 1.71，用 $r^2$ 反而是 2.14。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-pow">
+  <p class="viz-title"><span class="viz-no">图 7</span>DM 检验的水平与功效：代理越好，越容易分出高下</p>
+  <p class="viz-desc">这张图回答：两个预测确实有差别时，DM 检验有多大把握查出来？横轴是样本外天数 $T$，纵轴是拒绝率，也就是重复很多次，检验说「有差别」的比例。四条线是两种损失和两种代理的搭配。设置：$\sigma_t^2$ 对数正态；预测 A $=\sigma_t^2e^{0.2\varepsilon_t-0.02}$，预测 B $=\sigma_t^2e^{\delta\eta_t-\delta^2/2}$，都是在真值上乘一个随机误差。$\varepsilon_t,\eta_t$ 是互相独立的标准正态；指数里减去误差方差的一半（$0.02=0.2^2/2$），是为了让乘上去的倍数平均为 1。$\delta=0.2$ 时两者一样好，这时的拒绝率就是误报率，应该接近 5%。$\delta\gt0.2$ 时 B 更差，拒绝率就是功效，越高越好。代理为 $r^2=\sigma^2\chi^2_1$ 或 $\text{RV}=\sigma^2\chi^2_m/m$。每个 $T$ 100 次重复，5% 双侧 DM 检验（NW，$L=4$）。</p>
+  <div class="controls" id="ctl-pow"></div>
+  <div class="sc-chart" id="ch-pow" style="height:340px"></div>
+  <div id="ro-pow"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「预测 B 的噪声 $\delta$」拖到 0.2，检查误报率。</li>
+      <li>$\delta$ 拖回 0.3，「RV 的日内收益数 $m$」从 24 降到 1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\delta=0.2$ 时，四条线大多在 2–10% 之间，和 5% 相符，因为只重复 100 次，抽样误差约 ±4 个百分点。MSE 偶尔到 11–13%：它的 $d_t$ 尾巴很厚，正态近似变差。</li>
+      <li>$\delta=0.3$、$m=24$、$T=250$ 时，代理的好坏差别很大。QLIKE + RV 的功效约 0.9，QLIKE + $r^2$ 大多不到 0.2；Python [7] 重复 400 次，得到 0.950 和 0.133。</li>
+      <li>损失的选择也有影响。同样用 RV 代理，QLIKE 的功效明显高于 MSE（约 0.9 vs 0.55）。</li>
+      <li>$m=1$ 时 RV 退化为 $r^2$，两组曲线只差抽样误差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>会算 DM 之后，还要知道它在什么时候不能用。下面是三个常见的问题。</p>
+<p><strong>重尾的损失差。</strong>DM 依赖中心极限定理，而波动率损失差的分布很厚尾：一次暴跌日的 $d_t$ 可以是平常的上百倍。这时 $\bar d$ 要很多天才稳得下来，NW 方差估计本身的噪声也很大。$T$ 为几百时，实际的误报率可能偏离名义值，图 7 中 MSE 偶尔出现 11–13% 的拒绝率就是例子。缓解办法有三个：用 QLIKE，它只看比值，厚尾较轻；用更好的代理，RV 代替 $r^2$；或者用块自助法近似 $\bar d$ 的分布，也就是把连续的几天当作一块来重抽。</p>
+<p><strong>DM 检验的是预测，不是模型。</strong>Diebold（2015）专门强调：DM 把预测当作给定的两串数字，只问它们的期望损失是否相同。如果你想问的是模型的参数，情况就不同了。例如 HAR 是否需要月度项，这是在比较两个<em>嵌套</em>模型：一个是另一个去掉几项。原假设成立时，多出来的那一项系数为 0，两个模型的预测在极限下完全相同，$d_t$ 退化成 0。DM 的分子和分母都趋于 0，正态近似就失效了（Clark–McCracken 2001；Clark–West 2007 给出修正）。</p>
+<p><strong>参数估计误差算谁的？</strong>Giacomini 与 White（2006）换了一个问题。他们比较的是两种<em>预测方法</em>，「方法」包括模型、估计方式和估计窗口的长度。<strong>GW 检验</strong>问：在给定的<em>有限</em>滚动估计窗口下，两种方法的期望损失是否相等？它还能进一步问：能不能用今天的信息，预测明天谁更好？</p>
+<p>后一个问题叫条件版本，原假设是 $\E[d_{t+1}\mid\mathcal G_t]=0$，意思是知道今天的信息 $\mathcal G_t$ 之后，明天的损失差平均仍是 0。做法是挑几个今天已知的量，排成向量 $\bm h_t$，例如常数与 $d_t$，叫工具变量。它和方差预测 $h_t$ 不是一回事。如果原假设成立，这些量和明天的损失差相乘，平均应该是 0，所以检验 $\E[\bm h_td_{t+1}]=\bm0$：</p>
+$$\text{GW}=T\,\bar{\bm Z}\T\hat\Omega^{-1}\bar{\bm Z}\ \xrightarrow{d}\ \chi^2_q,\qquad \bm Z_{t}=\bm h_td_{t+1},\ \ q=\dim\bm h_t.$$
+<p>$\bar{\bm Z}$ 是这些乘积的平均，$\hat\Omega$ 是它们的方差矩阵。整个式子量的是 $\bar{\bm Z}$ 离 0 有多远，用自身的波动做单位；离得越远，GW 越大。</p>
+<p>因为估计窗口固定，参数估计误差始终存在，成了「方法」的一部分，嵌套模型也可以比较。Python [6] 中 EWMA 对 GARCH（QLIKE，RV 代理）的 DM = 1.71（$p=0.088$），GW 条件检验 $p=0.24$：没有证据表明能事先判断哪天谁更好。</p>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 5 步预测的 DM 检验，NW 带宽至少取多少？(b) DM 不拒绝，能否说「两个模型一样好」？</p>
+  <p><strong>答</strong>：(a) 最优 5 步预测误差是 MA(4)，$d_t$ 一般也有 4 阶自相关，所以 $L\ge4$。(b) 不能，只能说「在这个样本、这个损失下没有足够证据分辨」。图 7 显示，$r^2$ 代理下功效可以低到 10–20%，也就是真有差别时，十次里有八九次查不出来。</p>
+</details>
+<h3>3.6 比较多个预测：模型置信集</h3>
+<p>3.5 只比两个。手上有七个模型呢？两两做 DM 要做 21 次检验，做得多了，总有几个「显著」是碰巧的，这是 A09 的多重检验问题。另一种做法是挑出平均损失最低的模型，再声称它「显著最好」。这又是数据窥探：它看上去最好，有一部分正是因为运气好才被挑出来。</p>
+<p>换一个问法就能避开：不问「谁最好」，而问「哪些模型明显不是最好的，可以排除」。Hansen、Lunde 与 Nason（2011）的<strong>模型置信集</strong>（model confidence set，MCS）就是这样做的，它类似置信区间。置信区间给出参数的一个范围；MCS 给出一组模型 $\widehat{\mathcal M}_{1-\alpha}$，它以至少 $1-\alpha$ 的（渐近）概率包含真正最好的模型。</p>
+<p>做法是反复淘汰：先检验「剩下的模型是不是一样好」；不是，就踢掉最差的一个，再检验；直到分不出高下为止。</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">MCS 算法（$T_{\max}$ 版本）</div>
+  <ol style="margin:0">
+    <li>当前集合 $\mathcal M$ 中，对每个模型 $i$ 计算它每天比大家的平均差多少：$d_{i\cdot,t}=L_{i,t}-\frac1{|\mathcal M|}\sum_{j\in\mathcal M}L_{j,t}$。再除以标准误，$t_i=\bar d_{i\cdot}/\widehat{\text{se}}(\bar d_{i\cdot})$。$t_i$ 越大，模型 $i$ 越差。</li>
+    <li>检验 $H_0$：$\mathcal M$ 中所有模型期望损失相等。统计量是最差那个模型的 $t$ 值，$T_{\max}=\max_it_i$。它在 $H_0$ 下的分布没有现成的表，用块自助法得到：先把 $d_{i\cdot,t}$ 减去自己的平均，让 $H_0$ 成立；再把连续的几天当作一块重抽，这样能保持自相关；每次重抽都算一个 $T_{\max}$。真实的 $T_{\max}$ 在这些值里排得多靠前，就是 $p$ 值。</li>
+    <li>若 $p\lt\alpha$，剔除 $\argmax_it_i$，也就是最差的模型，回到第 1 步；否则停止，剩下的就是 $\widehat{\mathcal M}_{1-\alpha}$。</li>
+    <li>被剔除模型的 MCS $p$ 值 = 它被剔除时及之前各轮 $p$ 值的最大值。取最大值，能保证后剔除的模型，$p$ 值不会比先剔除的小。某模型在集合中当且仅当其 MCS $p$ 值 $\ge\alpha$。</li>
+  </ol>
+</div>
+<p><strong>怎么读结果。</strong>Python [8] 比较了七个模型，用 2000 天、RV 代理、QLIKE。90% 的 MCS 只剩 GARCH。EWMA 的 MCS $p=0.084$，小于 0.1，所以刚好被排除。如果改用 95% 的置信水平，它就会留下来。</p>
+<p>MCS 的大小随数据量而变。数据不够时，集合会很大，意思是「分不出来」。这也是有用的结论：它防止你在噪声中挑赢家。图 8 中缩短样本或换成 MSE，集合会变大。</p>
+<p><strong>另外两个常见的检验</strong>是 White（2000）的 Reality Check 和 Hansen（2005）的 SPA 检验（superior predictive ability，更优预测能力）。它们以一个<em>基准</em>为中心，问「候选中是否至少有一个显著优于基准」，适合「新模型 vs 现行模型」的决策。MCS 不设基准，对所有模型一视同仁，筛掉显著较差的。三者有一个共同点：都用自助法把「在很多模型中挑选」这一步算进零分布，所以挑得多不会白占便宜。</p>
+
+<div class="viz" id="viz-mcs">
+  <p class="viz-title"><span class="viz-no">图 8</span>模型置信集</p>
+  <p class="viz-desc">这张图让你看到：在给定的天数下，8 个波动率预测里有几个分不出高下。柱高为平均损失减去最小值，越低越好；橙色 = 在 MCS 中，灰色 = 被剔除；柱上数字为 MCS $p$ 值。留到最后的那个模型没有对手可比，$p$ 值按惯例记为 1，不表示「100% 确定它最好」。「$\alpha$」选 0.10 是 90% 的 MCS；选 0.25 是 75% 的 MCS，淘汰得更狠，集合通常更小。8 个预测是：GARCH 真参数、参数设错的 GARCH（$\alpha=0.04,\beta=0.95$，图上叫「GARCH 误设」）、EWMA 0.94 / 0.97、滚动 30 / 90 天、HAR、常数。用 RV 代理，块自助法 200 次、块长 10。<strong>说明</strong>：和图 4 一样，「GARCH（真参数）」= 真实条件方差 / 条件分布，是事先知道答案的理想预测。这张图检验的是，天数有限、代理有噪声时能不能认出它，而不是「GARCH 类模型更好」。实务中 GARCH 的参数有估计误差（见 Python [3]）。</p>
+  <div class="controls" id="ctl-mcs"></div>
+  <div class="sc-chart" id="ch-mcs" style="height:360px"></div>
+  <div id="ro-mcs"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「样本外天数 $T$」为 2000、「损失」为 QLIKE，重新采样几次；再把 $T$ 降到 250。</li>
+      <li>「损失」换成 MSE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$T=2000$、QLIKE 时，90% MCS 多数情况下只剩 GARCH（真参数），重新采样 16 次，14 次如此。例外时多留下 GARCH 误设或 EWMA 0.94，它们的 $p$ 在 0.1–0.4。</li>
+      <li>$T=250$ 时集合变大到 4–8 个模型：天数少，标准误大，差别淹没在噪声里。</li>
+      <li>MSE 下集合通常明显大于 QLIKE，$T=2000$ 时重新采样多次，会留下 2–7 个，每次差别很大。原因是 MSE 的损失差被少数高波动日主导，标准误大。连每天都报同一个数的常数预测，有时也留在集合中。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>MCS 中有 5 个模型，平均损失最低的是 HAR。能说「HAR 是最好的」吗？</p>
+  <p><strong>答</strong>：不能。只能说在 $1-\alpha$ 的置信水平下，最好的模型在这 5 个之中；数据不足以区分它们。此时可以考虑组合这 5 个预测（3.7）。</p>
+</details>
+
+<h3>3.7 预测组合：最优权重与「组合之谜」</h3>
+<p>几个模型分不出高下时，不必硬选一个，可以把它们加权平均。道理和分散投资一样：一个偏高、一个偏低时，误差会互相抵消。问题是权重怎么定。</p>
+<p>两个无偏预测 $f_1,f_2$，误差 $e_i=y-f_i$，方差 $\sigma_1^2,\sigma_2^2$，相关系数 $\rho$。组合是 $f_c=wf_1+(1-w)f_2$，权重加起来等于 1，这样组合仍然无偏。组合的误差是 $e_c=we_1+(1-w)e_2$（Bates–Granger 1969）。</p>
+<p>要找让误差方差最小的 $w$。思路是：先把方差写成 $w$ 的函数，再求导等于 0 得到最优权重，最后代回去看能降到多低。</p>
+<div class="derive">
+$$
+\begin{aligned}
+V(w) &= w^2\sigma_1^2+(1-w)^2\sigma_2^2+2w(1-w)\rho\sigma_1\sigma_2 && \Var(aX+bY)\text{ 展开} \\
+V'(w) &= 2w\sigma_1^2-2(1-w)\sigma_2^2+2(1-2w)\rho\sigma_1\sigma_2=0 && \text{对 }w\text{ 求导} \\
+w^* &= \frac{\sigma_2^2-\rho\sigma_1\sigma_2}{\sigma_1^2+\sigma_2^2-2\rho\sigma_1\sigma_2}=\frac{\sigma_2^2-\rho\sigma_1\sigma_2}{D} && \text{把含 }w\text{ 的项移到一边；}D=\Var(e_1-e_2) \\
+V(w) &= \sigma_2^2-2w(\sigma_2^2-\rho\sigma_1\sigma_2)+w^2D && \text{第一行按 }w\text{ 的次数重新整理} \\
+V(w^*) &= \sigma_2^2-\frac{(\sigma_2^2-\rho\sigma_1\sigma_2)^2}{D} && \text{代入 }w^*\text{，后两项合并} \\
+\sigma_c^2=V(w^*) &= \frac{\sigma_1^2\sigma_2^2(1-\rho^2)}{D}\ \le\ \min(\sigma_1^2,\sigma_2^2) && \text{通分}
+\end{aligned}
+$$
+</div>
+<p>先补一步计算。最后一行通分时，分子是 $\sigma_2^2D-(\sigma_2^2-\rho\sigma_1\sigma_2)^2$。展开后，$\sigma_2^4$ 和 $2\rho\sigma_1\sigma_2^3$ 两组项都抵消，剩下 $\sigma_1^2\sigma_2^2-\rho^2\sigma_1^2\sigma_2^2$。</p>
+<p>最后一行说：用最优权重组合，不会比任何一个单独的预测差。直接相减就能看出来：$\sigma_1^2-\sigma_c^2=\frac{(\sigma_1^2-\rho\sigma_1\sigma_2)^2}{D}\ge0$，对 $\sigma_2^2$ 同理。$D$ 是两个误差之差的方差，量的是两个预测有多不一样，后面会反复用到。权重 $w^*$ 有几种情形：</p>
+<ul>
+  <li>两个预测一样准，$\sigma_1=\sigma_2$，等权 $w=\frac12$ 就是最优的，与 $\rho$ 无关。</li>
+  <li>$f_1$ 更准，$w^*$ 就大于 $\frac12$。</li>
+  <li>$\rho\gt\sigma_1/\sigma_2$ 时 $w^*\gt1$，较差的 $f_2$ 得到<em>负</em>权重。两者的误差高度相关时，$f_2$ 错多少，能提示 $f_1$ 大概错了多少。减去一点 $f_2$，正好抵消共同的误差。</li>
+</ul>
+<p>B07 讲随机森林时的平均公式 $\rho\sigma^2+(1-\rho)\sigma^2/B$，是这里等方差、等相关的特例，$B$ 是预测的个数。</p>
+
+<div class="box example">
+  <div class="box-title">手算算例 4：等权有时比单个最好的模型还差</div>
+  <p>$\sigma_1=1$，$\sigma_2=1.5$，$\rho=0.5$。$f_1$ 明显更准。</p>
+  <p class="step"><b>第 1 步</b>最优权重：$D=1+2.25-2\times0.5\times1.5=1.75$；$w^*=(2.25-0.75)/1.75=0.857$。大部分权重给了 $f_1$。</p>
+  <p class="step"><b>第 2 步</b>最小方差：$\sigma_c^2=1\times2.25\times0.75/1.75=0.964$，只比单用 $f_1$（方差 1）好 3.6%。</p>
+  <p class="step"><b>第 3 步</b>等权：$V(\frac12)=0.25+0.5625+2\times0.25\times0.75=1.1875$，比单用 $f_1$ 还差。差的预测分到一半权重，拖累大于抵消。</p>
+  <p class="step"><b>第 4 步</b>Python [9] 给出相同数字；图 9 设 $\sigma_2=1.5,\rho=0.5$ 可复现。</p>
+</div>
+
+<div class="viz" id="viz-comb">
+  <p class="viz-title"><span class="viz-no">图 9</span>组合误差方差随权重的变化</p>
+  <p class="viz-desc">这张图看的是：两个预测的权重变化时，组合的误差方差怎么变，等权离最优差多远。横轴是 $f_1$ 的权重 $w$，画到了 0 和 1 之外：$w\gt1$ 表示 $f_2$ 的权重是负数。纵轴是误差方差 $V(w)$，越低越好。圆点为最优权重 $w^*$，方块为等权，三角为单个预测（$w=1$ 为 $f_1$，$w=0$ 为 $f_2$）。$\sigma_1=1$ 固定。</p>
+  <div class="controls" id="ctl-comb"></div>
+  <div class="sc-chart" id="ch-comb" style="height:330px"></div>
+  <div id="ro-comb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\sigma_2=1.5,\rho=0.5$，对照算例 4。</li>
+      <li>$\sigma_2=1.1$，$\rho$ 从 0 拖到 0.95，看圆点往哪边移。</li>
+      <li>$\sigma_2$ 调到 1.05，比较 $\rho=0.5$ 和 $\rho=0.95$ 时方块与圆点的距离。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>先看 $\sigma_2=1.1$、$\rho$ 不太高时：$\rho$ 越低，误差越能互相抵消，组合收益越大。$\rho=0$ 的组合方差约为 0.55，接近单个预测的一半；$\rho=0.9$ 时约为 1.00，和单用 $f_1$ 差不多。</li>
+      <li>$\rho\gt1/\sigma_2$（即 $\rho\gt\sigma_1/\sigma_2$）时，圆点移到 $w=1$ 右边，$w^*\gt1$，较差的预测得到负权重。$\sigma_2=1.1$ 时，这条界线在 $\rho\approx0.91$。过了界线，$\rho$ 再升高，最小方差反而下降，因为负权重能抵消共同的误差。$\sigma_2=1.5$ 时更明显：$\rho=0.65$ 的最小方差约为 1.00，$\rho=0.95$ 的只有 0.55。</li>
+      <li>$\sigma_2\approx1$、相关又不太高时，$w^*\approx\frac12$，等权几乎无损。例如 $\sigma_2=1.05$、$\rho=0.5$，$w^*$ 约为 0.55，方块和圆点几乎重合。$\rho$ 升到 0.95 就不是这样了，$w^*$ 约为 0.98，两者明显分开。只有 $\sigma_2$ 恰好等于 1，$w^*$ 才总是 $\frac12$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>组合之谜。</strong>既然有最优权重的公式，用数据估出来不就行了？大量实证却发现，估计出来的「最优」权重，在样本外常常输给简单平均（Stock–Watson 2004 等，见 Timmermann 2006 的综述）。Smith 与 Wallis（2009）的解释是<em>估计误差</em>：$w^*$ 本身是最优的，但你拿到的只是它的估计值 $\hat w$。$\hat w$ 会晃动，晃动带来的损失可能比等权的偏差还大。</p>
+<p>下面把这句话算清楚。先把 $w$ 看成一个回归系数。由 $e_c=we_1+(1-w)e_2$ 移项，得到 $e_2=w(e_2-e_1)+e_c$，用预测来写就是 $y-f_2=w(f_1-f_2)+e_c$。因变量是 $e_2$，解释变量是 $e_2-e_1$，残差是 $e_c$。在 $w^*$ 处，$e_c$ 与 $e_2-e_1$ 不相关。理由是：$e_c$ 对 $w$ 的导数是 $e_1-e_2$，所以方差的导数是 $V'(w)=2\Cov(e_c,\,e_1-e_2)$；最优点上它等于 0，也就是不相关。于是 $w^*$ 可以用 $T$ 期数据做无截距的最小二乘（OLS）来估。</p>
+<p>推导的路线是：先算 $\hat w$ 会晃多大，再算这个晃动让样本外误差增加多少，然后算等权的误差，最后两边一比。推导假设误差服从正态、各期独立。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat w-w^* &= \frac{\sum_t(e_{2t}-e_{1t})e_{ct}}{\sum_t(e_{2t}-e_{1t})^2} && \text{OLS 的估计误差} \\
+\E\big[(\hat w-w^*)^2\big] &= \sigma_c^2\,\E\Big[\frac1{\sum_t(e_{2t}-e_{1t})^2}\Big]=\frac{\sigma_c^2}{D(T-2)} && \E[1/\chi^2_T]=\tfrac1{T-2} \\
+\text{MSE}_{\text{out}}(\hat w) &= \sigma_c^2+D\,\E(\hat w-w^*)^2=\sigma_c^2\Big(1+\frac1{T-2}\Big) && \text{代入新观测，见下} \\
+\text{MSE}_{\text{out}}(\tfrac12) &= \sigma_c^2+D\big(\tfrac12-w^*\big)^2 && V(w)=\sigma_c^2+D(w-w^*)^2 \\
+\text{等权胜出} &\iff T-2\lt T^*=\frac{\sigma_c^2}{D(\frac12-w^*)^2} && \text{比较上面两式}
+\end{aligned}
+$$
+</div>
+<p>逐行说明理由：</p>
+<ul>
+  <li>第二行：联合正态下，不相关就是独立，所以 $e_c\perp(e_2-e_1)$。把 $e_2-e_1$ 当成已知，分子的方差是 $\sigma_c^2\sum_t(e_{2t}-e_{1t})^2$，除以分母的平方，剩下 $\sigma_c^2$ 除以平方和。这个平方和服从 $D\chi^2_T$，再用 $\E[1/\chi^2_T]=\frac1{T-2}$。</li>
+  <li>第三行：用 $\hat w$ 预测新的一期，误差是 $e_c+(w^*-\hat w)(e_2-e_1)$。前一半的方差是 $\sigma_c^2$，后一半来自权重估偏。两半不相关，交叉项期望为 0。</li>
+  <li>第四行：$V(w)$ 是二次函数，最低点在 $w^*$，所以多付的代价正比于「离最低点的距离」的平方，比例系数是 $D$。习题 6 会证明。</li>
+</ul>
+<p>第三、四行都是「最优方差 $\sigma_c^2$ + 一份额外代价」。估计权重的额外代价是 $\sigma_c^2/(T-2)$，数据越多越小。等权的额外代价是 $D(\frac12-w^*)^2$，固定不变，$w^*$ 离 $\frac12$ 越近越小。$T-2$ 小于门槛 $T^*$ 时，等权的代价更小。</p>
+<p>门槛有多高？由 $w^*$ 的公式可以算出 $w^*-\frac12=\frac{\sigma_2^2-\sigma_1^2}{2D}$。把它和 $\sigma_c^2$ 的公式一起代进 $T^*$，$D$ 消掉了：</p>
+$$T^*=\frac{4\sigma_1^2\sigma_2^2(1-\rho^2)}{(\sigma_2^2-\sigma_1^2)^2}$$
+<p>最要紧的是分母：两个预测越是一样准，$w^*$ 越靠近 $\frac12$，等权几乎没有损失，$T^*$ 就越大。相关性的作用相反。$\sigma_1,\sigma_2$ 不变时，正相关越强，$D$ 越小，$w^*$ 离 $\frac12$ 越远，等权越吃亏，$T^*$ 就越小。</p>
+<p>例如 $\sigma_2=1.1$、$\rho=0.6$：$w^*=0.618$，等权的方差只比最优高 1.4%，门槛是 $T^*=70$。也就是说，两个月的日数据还不足以让估计权重胜出。算例 4 的两个预测差得远，$T^*$ 只有 4.3。</p>
+<p>实际情况对「估计」更不利。$K$ 个预测时，要估的权重有 $K-1$ 个，额外误差约为 $\sigma_c^2(K-1)/T$，按 $K$ 线性增长。权重本身还会随市场状态漂移，很久以前的数据帮不上忙。</p>
+<p><strong>折中的办法</strong>有三种，都位于「完全等权」与「完全估计」之间，用少量信息换取稳定性：</p>
+<ul>
+  <li><strong>收缩组合</strong> $\hat w_s=\psi\hat w+(1-\psi)\frac1K$：把估计的权重往等权拉一拉。$\psi\in[0,1]$ 是对估计值的信任程度，随样本量增大而增大（Stock–Watson 2004 用了这类形式）。</li>
+  <li><strong>先修剪再平均</strong>：按过去一段的损失，剔除最差的若干个预测，对其余等权。</li>
+  <li><strong>按过去损失的倒数加权</strong>：$w_k\propto1/\overline{\text{MSE}}_k$，过去误差越小，权重越大。它忽略相关性，只需估计 $K$ 个方差，不必估计整个协方差矩阵。</li>
+</ul>
+<p>如果权重随市场状态漂移，例如高波动期 EWMA 反应更快、平静期 GARCH 更稳，可以用较短的滚动窗口，或给近期的数据更大的权重。但窗口越短，估计误差越大，又回到了 $T^*$ 的权衡。</p>
+<p><strong>分布预测也可以组合。</strong>最直接的做法是把几个分布函数加权平均，$\sum_kw_kF_k$，叫线性池。权重可以选成让样本外的对数得分最好（Hall–Mitchell 2007；Geweke–Amisano 2011）。要小心的是，即使每个成分都校准，线性池也倾向于过宽（Gneiting–Ranjan 2013）。用 PIT 看最清楚。组合之后的 $u$ 等于 $\sum_kw_kF_k(y)$，正是各成分的 $u$ 的加权平均。成分的意见不完全一致时，取平均会把靠近 0 和 1 的数拉向中间，$u$ 落在两端的日子变少，这就是预测太宽的样子。所以组合之后需要再校准。</p>
+
+<div class="viz" id="viz-puz">
+  <p class="viz-title"><span class="viz-no">图 10</span>组合之谜：估计权重 vs 等权的样本外 MSE</p>
+  <p class="viz-desc">这张图要找的是：数据积累到多少天，估计权重才开始胜过等权。横轴是估计权重用的天数 $T$，纵轴是样本外 MSE。实线为理论值：估计权重是 $\sigma_c^2(1+\frac1{T-2})$，随 $T$ 下降；等权是 $\sigma_c^2+D(\frac12-w^*)^2$，是一条水平线。点线是单个最好的预测，虚竖线标出理论交点 $T^*+2$。点是模拟：用前 $T$ 期估计 $\hat w$（无截距 OLS），在第 $T+1$ 期评价，每个 $T$ 1500 次取平均。$\sigma_1=1$，误差联合正态。</p>
+  <div class="controls" id="ctl-puz"></div>
+  <div class="sc-chart" id="ch-puz" style="height:340px"></div>
+  <div id="ro-puz"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\sigma_2=1.1,\rho=0.6$：找到两条实线的交点。</li>
+      <li>先把 $\sigma_2$ 增加到 1.5，再把 $\rho$ 降到 0.3，每一步都看读数里的 $T^*$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\sigma_2=1.1,\rho=0.6$ 时理论交点在 $T=72$，在此之前等权更好。$T\le12$ 时，模拟的估计权重明显更差，因为十来个数据估不准权重。</li>
+      <li>交点要从理论线上读，不要从点上读。每个点的蒙特卡洛标准误约 4%，较大的 $T$ 处，点会在理论线上下约 ±8% 内波动，而两条线那时已经靠得很近。</li>
+      <li>$\sigma_2$ 增加到 1.5，$T^*$ 就从 70 降到约 3.7。两个预测差得远，等权每天都要多付一笔不小的代价。这时最优组合的方差是 0.993，只比单用 $f_1$ 的 1 低一点，直接用较好的 $f_1$ 就行。</li>
+      <li>再把 $\rho$ 降到 0.3，$T^*$ 略升到约 5.2，仍是个位数。这时最优组合的方差是 0.871，比单用 $f_1$ 低得多，因为 $f_2$ 能抵消一部分误差。只要有十来天数据，就值得估计权重。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>换成波动率预测试一次。</strong>Python [9] 把三个 BTC 波动率预测（GARCH、EWMA、HAR）组合起来，权重用过去 250 天的滚动窗口估计。样本外成绩如下，两列都是越小越好，用 RV 代理：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>做法</th><th>QLIKE</th><th>MSE</th></tr></thead>
+<tbody>
+<tr><td>等权</td><td>0.3454</td><td>191.92</td></tr>
+<tr><td>收缩（$\psi=0.5$）</td><td>0.3487</td><td>193.00</td></tr>
+<tr><td>估计权重</td><td>0.3641</td><td>196.61</td></tr>
+<tr><td>只用 GARCH</td><td>0.3423</td><td>192.89</td></tr>
+<tr><td>只用 EWMA</td><td>0.3616</td><td>192.09</td></tr>
+<tr><td>只用 HAR</td><td>0.3760</td><td>205.22</td></tr>
+</tbody></table></div>
+<p>先看三种组合：两种损失下，等权都最好，收缩其次，估计权重最差。这正是组合之谜。估计权重在 QLIKE 下还多吃了一点亏，因为权重是对 RV 做 OLS 估的，瞄准的是 MSE，不是 QLIKE。</p>
+<p>再和单个模型比。按 QLIKE，GARCH 比等权略好；按 MSE，等权最好。数据本来就是用 GARCH 模拟的，但这里的 GARCH 参数是估计出来的，每 250 天重估一次，会有误差。例如第一次估出 $\hat\alpha=0.129$，真值是 0.08。所以它只是<em>近似</em>最优。真实数据中没有「真模型」，你也不会事先知道哪个最好，这正是组合的用武之地。</p>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) $\sigma_1=\sigma_2$ 时 $w^*$ 是多少？(b) 为什么权重估计误差只增加 $\sigma_c^2/(T-2)$，与 $D$ 无关？</p>
+  <p><strong>答</strong>：(a) $\frac12$，与 $\rho$ 无关。(b) $D$ 有两个作用，正好抵消。$D$ 大，说明两个预测差别大，回归量的方差大，权重估得更准；但权重偏一点，付出的代价也按 $D$ 放大。</p>
+</details>
+
+<h3>3.8 样本外评估的陷阱</h3>
+<p>前面的工具都假定样本外的成绩是干净的。实际操作中，样本外数据很容易在不知不觉中被用掉。B18 讲过前推验证与回测过拟合，预测评估中最常见的几种形式是：</p>
+<ul>
+  <li><strong>数据窥探。</strong>试了 $K$ 个模型或 $K$ 组超参数，只报告样本外最好的那个，并把它与基准的 DM $p$ 值当作单次检验。问题是，就算 $K$ 个预测都和基准一样好，其中最大的 DM 统计量也会远大于 0（图 11）。注意这里的方向和 3.5 的例子相反：$d_t$ 是基准的损失减去候选的损失，DM 越大，候选看起来越好。补救办法：事先固定评价方案；或者用 MCS、White 的 Reality Check、Hansen 的 SPA 检验，它们把「挑最好」这一步算进了零分布。</li>
+  <li><strong>时间对齐与前视。</strong>第 $t$ 天的预测只能用到 $t-1$ 天收盘的信息。两种错误最常见：用当天的 RV 构造当天的特征；用全样本估计的参数生成「样本外」预测。它们都偷看了未来，会让结果虚高。HAR 的回归也一样，要在每个估计窗口内重新拟合。</li>
+  <li><strong>评价期的选择。</strong>MSE 的结论可能由一两次暴跌决定（图 6 右）。评价期包含哪几次危机，会改变结论。应当分段报告结果，或改用 QLIKE。</li>
+  <li><strong>代理与目标不一致。</strong>例如预测的是「UTC 0 点到 0 点」的 RV，却用另一个时间切点的收盘到收盘收益 $r_t^2$ 来评价；或者 RV 中混入了微观结构噪声（D06）。这时代理不再条件无偏，3.1 中 Patton 的稳健性也不再成立。</li>
+</ul>
+
+<div class="viz" id="viz-snoop">
+  <p class="viz-title"><span class="viz-no">图 11</span>数据窥探：挑出来的「最好」模型</p>
+  <p class="viz-desc">这张图演示：一群和基准一样好的模型，挑出成绩最好的那个，看起来会有多「显著」。橙色为样本内最大 DM 的分布，也就是被挑中的成绩，「样本内」在这里指用来挑选的那段数据；蓝色为同一模型在新数据上的 DM 分布。DM 为正，表示候选的损失比基准低。虚竖线是显著的门槛 1.645。设置：$K$ 个候选预测与基准的期望损失完全相同，样本内 DM 统计量 $z_k=\sqrt\rho\,c+\sqrt{1-\rho}\,\varepsilon_k\sim\N(0,1)$，其中共同成分 $c$ 来自共享的基准与市场环境。挑出 $z_k$ 最大者，再在新的样本外期间检验它，重复 3000 次。「显著」指单侧 5%（$z\gt1.645$），与 3.5 的双侧 DM 检验不同。</p>
+  <div class="controls" id="ctl-snoop"></div>
+  <div class="sc-chart" id="ch-snoop" style="height:330px"></div>
+  <div id="ro-snoop"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「候选模型数 $K$」依次取 1、10、50，看橙色往哪边移。</li>
+      <li>固定 $K=50$，把「候选之间的相关 $\rho$」从 0 拖到 0.9。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$K=1$ 时两种分布相同，「显著」比例约 5%，没有挑选就没有膨胀。</li>
+      <li>候选越多，橙色越往右移。$\rho=0.5$ 时，$K=10$ 的样本内约 24–25% 显著，$K=50$ 时约 46–48%。而样本外都回到约 5%（4–6%），说明被挑中的模型并没有真本事。</li>
+      <li>候选模型越相似，窥探的膨胀越小，因为相似的模型等于没多试几次。$K=50$ 时，$\rho=0$ 的样本内显著比例接近 $1-0.95^K$，是 92%；$\rho=0.9$ 时降到约 17%。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>你用 2022–2023 年数据挑了 EWMA 的 $\lambda$，又在同一期间与 GARCH 比较并报告 DM。问题在哪？</p>
+  <p><strong>答</strong>：$\lambda$ 是在评价样本上选的，等于样本内拟合，EWMA 占了便宜。正确做法是在每个前推窗口内只用过去的数据选 $\lambda$，或留出一段从未用过的评价期。</p>
+</details>
+
+<details class="verify" id="verify-e10">
+  <summary>验证：稳健损失的期望与最优点、CRPS 闭式与积分、恰当性的期望得分、PIT、pinball、DM 与 NW 算例、组合权重与组合之谜、数据窥探</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛行使用固定种子）；Python 参考值来自 <code>code/E10_forecast_evaluation.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-7">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>选损失就是选目标。</strong>MSE 对应均值，MAE 对应中位数，pinball 对应分位数。真值看不到、只能用带噪声的条件无偏代理时，只有 MSE、QLIKE 这类 $\partial^2L/\partial P^2$ 不含 $h$ 的损失能保证排序正确。</li>
+    <li><strong>对数得分与 CRPS 是严格恰当的</strong>，报真实分布成绩最好。报错了多付的代价，分别是 KL 散度与 $\int(F-G)^2$。CRPS 有正态、$t$ 闭式，等于所有分位数 pinball 损失的积分乘以 2；点预测时退化为绝对误差。</li>
+    <li><strong>校准只是及格线。</strong>突破率、覆盖率只检查校准；PIT 均匀且独立，是分布预测正确的必要条件。校准之后比锐度，恰当得分同时奖励两者。</li>
+    <li><strong>差距要检验。</strong>两个预测用 DM：$\bar d/\sqrt{\hat S_{\text{NW}}/T}$，它检验的是给定预测的期望损失。涉及嵌套模型与估计误差，用 GW 的框架。多个模型用 MCS。</li>
+    <li><strong>最优权重不一定最好用。</strong>最优组合权重 $w^*=(\sigma_2^2-\rho\sigma_1\sigma_2)/D$，但估计它要付出样本外代价 $\sigma_c^2/(T-2)$。当 $T-2\lt\sigma_c^2/[D(\frac12-w^*)^2]$ 时，等权更好。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>QLIKE / MSE</td><td>波动率、方差预测</td><td>代理条件无偏</td><td>MSE 被极端日主导；代理有偏（噪声、时间不对齐）</td><td>分段报告；更好的代理（RV，或能抵抗微观结构噪声的已实现核）</td></tr>
+<tr><td>对数得分</td><td>密度预测，关心尾部</td><td>预测有密度</td><td>预测在实现值处密度为 0 时，得分无穷大；对尾部极敏感</td><td>CRPS；加权 CRPS</td></tr>
+<tr><td>CRPS</td><td>分布预测；用一批模拟样本表示的预测；想和 MAE 直接比</td><td>一阶矩有限</td><td>对尾部不敏感</td><td>对数得分；尾部加权 CRPS（给尾部的门槛更大权重）</td></tr>
+<tr><td>pinball / 区间得分</td><td>VaR、分位数、预测区间</td><td>—</td><td>只评价一个或两个分位点，看不到分布的其他部分</td><td>CRPS（所有分位点）</td></tr>
+<tr><td>PIT 直方图</td><td>诊断分布预测错在哪里</td><td>连续分布</td><td>均匀不等于好，例如每天报同一个分布的气候预测；离散数据需随机化 PIT</td><td>配合恰当得分</td></tr>
+<tr><td>DM 检验</td><td>两个给定预测</td><td>$d_t$ 协方差平稳</td><td>比较参数要估计的嵌套模型；$T$ 小；$d_t$ 重尾</td><td>GW、Clark–West、自助法</td></tr>
+<tr><td>MCS</td><td>多个模型的筛选</td><td>同 DM；块自助法有效</td><td>样本短时集合很大，排除不了几个</td><td>SPA / Reality Check（对基准）</td></tr>
+<tr><td>估计权重组合</td><td>预测差异大、样本长、关系稳定</td><td>权重不随时间漂移</td><td>$T\lt T^*$；$K$ 大</td><td>等权、收缩、剔除最差者后等权</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章是一个「评价层」，几乎所有预测模型都要经过它。</p>
+<ul>
+  <li><strong>被评价的模型和代理</strong>：A15 的 GARCH / EWMA，D06 的 RV。C04 的卡尔曼滤波与 C05 的体制切换模型会给出一步预测分布，也可以用本章的 PIT 与对数得分检验；C05 的伪残差就是把 PIT 再变成正态。</li>
+  <li><strong>打分规则的来源</strong>：D09 的 pinball 与 B02 的 Brier、对数损失，在这里推广为恰当打分规则的一般理论。</li>
+  <li><strong>检验的来源</strong>：C06 的 VaR 回测是分位数预测校准检验的特例；D07 的 Newey–West 给出 DM 的标准误；A09 的多重检验与 B18 的回测过拟合，在 MCS 与数据窥探中再次出现。</li>
+  <li><strong>组合</strong>：B07 的平均公式是预测组合的特例。</li>
+  <li><strong>区间</strong>：C07 的共形预测给出有覆盖率保证的区间，评价这些区间时正好用区间得分与 PIT。</li>
+  <li><strong>后面的章节</strong>：E11 的仓位管理需要校准的分布预测，因为 Kelly 比例依赖均值与方差的预测。E12 比较深度模型与线性基线，用的正是本章的 DM 检验、恰当打分规则与 QLIKE；同时比很多个模型时，还可以用本章的 MCS。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 12</span>E10 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「D07」与「E12」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>D07：Newey–West → DM 的 HAC 方差；E12：深度模型 vs 线性基线用本章的工具比较。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码按本章的顺序走一遍，只用 numpy / scipy：</p>
+<ul>
+  <li>[1]–[2]：稳健损失的期望与最优点；CRPS 的四种算法（闭式、数值积分、核形式、分位数积分）。</li>
+  <li>[3]：模拟 BTC 收益（GARCH + 条件 $t$ + 日内 RV），按时间前推，估计 GARCH-$t$、EWMA、滚动窗口、HAR 四种预测。</li>
+  <li>[4]–[5]：PIT 与得分；VaR 回测与 pinball。</li>
+  <li>[6]–[8]：DM（NW、HLN）与 GW；DM 的水平与功效；MCS。</li>
+  <li>[9]–[10]：预测组合；数据窥探。</li>
+</ul>
+<p>完整脚本见 <a href="code/E10_forecast_evaluation.py"><code>code/E10_forecast_evaluation.py</code></a>。</p>
+<pre><code class="language-python" id="code-e10">"""E10 预测评估、打分规则与预测组合。
+
+只用 numpy / scipy。场景：模拟的 BTC 日收益（GARCH(1,1) 条件方差 + 条件 t 分布），每天 24 个小时收益构成已实现方差 RV。
+年化波动约 60%（日波动 ≈ 3.2%），持续性 α+β = 0.98，t 自由度 5——都是加密主流币常见的量级，不对应任何具体历史时期。
+单位：收益用 %，方差用 %²。
+"""
+import numpy as np
+from scipy import stats, optimize, integrate, special
+
+rng = np.random.default_rng(10)
+np.set_printoptions(precision=4, suppress=True)
+Phi, phi = stats.norm.cdf, stats.norm.pdf
+
+# ---------------------------------------------------------------
+print("[1] 波动率损失的稳健性（Patton 2011）：代理 P = σ²·χ²_m/m，σ² = 1，预测 h = k·σ²")
+def exp_losses(k, m):
+    """各损失的期望减去 k=1 时的期望（解析 / 数值）。"""
+    Fm, Fm2 = stats.chi2(m).cdf, stats.chi2(m + 2).cdf
+    mae = lambda k: 1 - k + 2 * (k * Fm(m * k) - Fm2(m * k))            # E|X−k|，用 x·f_m(x) = m·f_{m+2}(x)
+    c = np.sqrt(2 / m) * np.exp(special.gammaln((m + 1) / 2) - special.gammaln(m / 2))   # E√X
+    elog = special.digamma(m / 2) + np.log(2 / m)                          # E log X
+    return {"MSE": (k - 1) ** 2, "QLIKE": 1 / k + np.log(k) - 1, "MAE": mae(k) - mae(1),
+            "MSE-sd": k - 1 - 2 * c * (np.sqrt(k) - 1), "MSE-log": np.log(k) ** 2 - 2 * np.log(k) * elog}
+for m in [1, 24]:
+    X = stats.chi2(m).rvs(400_000, random_state=rng) / m
+    ana = exp_losses(0.5, m)
+    mc = {"MSE": np.mean((X - .5) ** 2 - (X - 1) ** 2), "QLIKE": np.mean(X / .5 - np.log(X / .5) - X + np.log(X)),
+          "MAE": np.mean(np.abs(X - .5) - np.abs(X - 1))}
+    print(f"    m={m:&gt;2}，k=0.5：" + "，".join(f"{n} {ana[n]:+.4f}（MC {mc[n]:+.4f}）" for n in mc))
+    best = {n: optimize.minimize_scalar(lambda k: exp_losses(k, m)[n], bounds=(0.05, 3), method="bounded").x for n in ana}
+    print(f"          使期望损失最小的 k：" + "，".join(f"{n} {v:.4f}" for n, v in best.items()))
+print(f"    MAE 的最优 k = χ²_1 中位数 {stats.chi2(1).median():.4f}；MSE-log 的最优 k = exp(E log χ²_1) = {np.exp(special.digamma(.5) + np.log(2)):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 恰当打分规则：对数得分与 CRPS")
+def crps_norm(mu, s, y):
+    z = (y - mu) / s
+    return s * (z * (2 * Phi(z) - 1) + 2 * phi(z) - 1 / np.sqrt(np.pi))
+def crps_num(cdf, y, lo=-80, hi=80):
+    f = lambda z: (cdf(z) - (z &gt;= y)) ** 2
+    return integrate.quad(f, lo, y, limit=200)[0] + integrate.quad(f, y, hi, limit=200)[0]
+for s in [3.0, 5.0]:
+    y = -6.0
+    print(f"    预测 N(0, {s:.0f}²)，实现 y = −6%：CRPS 闭式 {crps_norm(0, s, y):.4f}，数值积分 {crps_num(stats.norm(0, s).cdf, y):.4f}，"
+          f"对数得分 −log f = {-stats.norm(0, s).logpdf(y):.4f}")
+Xs = rng.normal(0, 3, (2, 400_000))
+print(f"    核形式 E|X−y| − ½E|X−X'|（MC）：{np.mean(np.abs(Xs[0] + 6)) - 0.5 * np.mean(np.abs(Xs[0] - Xs[1])):.4f}")
+print(f"    CRPS = 2∫₀¹ pinball_τ(F⁻¹(τ), y) dτ：{2 * integrate.quad(lambda t: (t - (y &lt; 3 * stats.norm.ppf(t))) * (y - 3 * stats.norm.ppf(t)), 0, 1, limit=200)[0]:.4f}")
+# 期望得分随预测标准差 s 变化：真值 N(0,1) 或单位方差 t5
+t5 = stats.t(5, scale=np.sqrt(3 / 5))
+ss = np.linspace(0.3, 2.0, 341)
+for name, G in [("真值 N(0,1)", stats.norm()), ("真值 t5（单位方差）", t5)]:
+    ys = np.linspace(-15, 15, 6001); w = G.pdf(ys); w /= w.sum()
+    els = [np.sum(w * -stats.norm(0, s).logpdf(ys)) for s in ss]
+    ecr = [np.sum(w * crps_norm(0, s, ys)) for s in ss]
+    lin = [np.sum(w * -stats.norm(0, s).pdf(ys)) for s in ss]
+    print(f"    {name}：argmin_s 对数得分 {ss[np.argmin(els)]:.3f}，CRPS {ss[np.argmin(ecr)]:.3f}，线性得分 −f(y) {ss[np.argmin(lin)]:.3f}（网格下界 0.3）")
+
+# ---------------------------------------------------------------
+print("\n[3] 模拟 BTC：GARCH(1,1) + 条件 t5，日内 24 个小时收益 → RV")
+T, m, nu = 3000, 24, 5
+a_, b_ = 0.08, 0.90; vbar = 3.2 ** 2; om = (1 - a_ - b_) * vbar
+sig2 = np.empty(T); r = np.empty(T); RV = np.empty(T); s2 = vbar
+for t in range(T):
+    sig2[t] = s2
+    g = stats.invgamma(nu / 2, scale=(nu - 2) / 2).rvs(random_state=rng)       # 混合变量，均值 1：r | g ~ N(0, σ²g) ⇒ r/σ ~ 标准化 t5
+    x = rng.normal(0, np.sqrt(s2 * g / m), m)                                   # 24 个小时收益
+    r[t] = x.sum(); RV[t] = np.sum(x ** 2)
+    s2 = om + a_ * r[t] ** 2 + b_ * s2
+print(f"    年化波动 {np.sqrt(365 * r.var()):.1f}%，日收益峰度 {stats.kurtosis(r) + 3:.2f}，corr(RV, σ²) = {np.corrcoef(RV, sig2)[0, 1]:.3f}，corr(r², σ²) = {np.corrcoef(r ** 2, sig2)[0, 1]:.3f}")
+
+def garch_filter(p, r, v0):
+    w, a, b = p; h = np.empty(len(r)); h[0] = v0
+    for t in range(1, len(r)): h[t] = w + a * r[t - 1] ** 2 + b * h[t - 1]
+    return h
+def garch_t_nll(th, r):
+    w, a, b, v = np.exp(th[0]), special.expit(th[1]), special.expit(th[2]), 2.05 + np.exp(th[3])
+    if a + b &gt;= 0.9995: return 1e10
+    h = garch_filter((w, a, b), r, r.var()); z2 = r ** 2 / (h * (v - 2) / v)
+    return -np.sum(special.gammaln((v + 1) / 2) - special.gammaln(v / 2) - 0.5 * np.log(np.pi * v * h * (v - 2) / v) - (v + 1) / 2 * np.log1p(z2 / v))
+def fit_garch_t(r):
+    th = optimize.minimize(garch_t_nll, [np.log(0.2), special.logit(0.08), special.logit(0.9), np.log(4)], args=(r,), method="Nelder-Mead",
+                           options={"maxiter": 3000, "xatol": 1e-6, "fatol": 1e-6}).x
+    return np.exp(th[0]), special.expit(th[1]), special.expit(th[2]), 2.05 + np.exp(th[3])
+
+T0, step = 1000, 250                      # 前 1000 天只用来估计；之后每 250 天用扩展窗口重估一次
+fc = {k: np.full(T, np.nan) for k in ["GARCH", "EWMA", "Roll30", "HAR"]}; nu_hat = np.full(T, np.nan)
+for s0 in range(T0, T, step):
+    w, a, b, v = fit_garch_t(r[:s0])
+    h = garch_filter((w, a, b), r[:min(s0 + step, T)], r[:s0].var())
+    fc["GARCH"][s0:s0 + step] = h[s0:s0 + step]; nu_hat[s0:s0 + step] = v
+    if s0 == T0: print(f"    第一次估计：ω̂={w:.3f}，α̂={a:.3f}，β̂={b:.3f}，ν̂={v:.2f}（真值 {om:.3f}, 0.08, 0.90, 5）")
+    # HAR-RV（加密 7×24：日、周 7 天、月 30 天）
+    lag = lambda k, t_: RV[t_ - k:t_].mean()
+    idx = np.arange(30, s0)
+    Xh = np.c_[np.ones(len(idx)), [RV[t_ - 1] for t_ in idx], [lag(7, t_) for t_ in idx], [lag(30, t_) for t_ in idx]]
+    bh = np.linalg.lstsq(Xh, RV[idx], rcond=None)[0]
+    for t_ in range(s0, min(s0 + step, T)):
+        fc["HAR"][t_] = max(np.r_[1, RV[t_ - 1], lag(7, t_), lag(30, t_)] @ bh, 0.5)
+e = np.empty(T); e[0] = r[:30].var()
+for t in range(1, T): e[t] = 0.94 * e[t - 1] + 0.06 * r[t - 1] ** 2
+fc["EWMA"] = e
+fc["Roll30"][30:] = [np.mean(r[t - 30:t] ** 2) for t in range(30, T)]
+oos = np.arange(T0, T)
+qlike = lambda P, h: P / h - np.log(P / h) - 1
+print("    样本外 2000 天的平均损失（代理 = RV / r²；真值 σ² 作为参照）：")
+print("    模型      QLIKE(RV)  QLIKE(r²)  MSE(RV)   QLIKE(σ²)")
+for k, h in fc.items():
+    h = h[oos]
+    print(f"    {k:&lt;8} {qlike(RV[oos], h).mean():9.4f} {qlike(r[oos] ** 2 + 1e-8, h).mean():9.4f} {np.mean((RV[oos] - h) ** 2):9.2f} {qlike(sig2[oos], h).mean():9.4f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 概率校准：PIT 与得分")
+z_true = r[oos] / np.sqrt(fc["GARCH"][oos])
+preds = {"GARCH-t": stats.t.cdf(z_true / np.sqrt((nu_hat[oos] - 2) / nu_hat[oos]), nu_hat[oos]),
+         "GARCH-正态": Phi(z_true), "EWMA-正态": Phi(r[oos] / np.sqrt(fc["EWMA"][oos])),
+         }
+# 无条件 t（位置 0）：对每个 ν 用 EM 不动点求尺度的 MLE，再在 ν 网格上取似然最大者（只用前 1000 天）
+def t_scale_mle(y, v, it=60):
+    s2 = y.var()
+    for _ in range(it): s2 = np.mean((v + 1) / (v + y * y / s2) * y * y)
+    return np.sqrt(s2)
+grid = np.arange(2.1, 12.01, 0.1)
+ll = [np.sum(stats.t.logpdf(r[:T0] / t_scale_mle(r[:T0], g), g) - np.log(t_scale_mle(r[:T0], g))) for g in grid]
+nu_u = grid[int(np.argmax(ll))]; sc_u = t_scale_mle(r[:T0], nu_u)
+preds["无条件 t"] = stats.t.cdf(r[oos] / sc_u, nu_u)
+print(f"    无条件 t：ν̂ = {nu_u:.1f}，尺度 {sc_u:.3f}%（样本标准差 {r[:T0].std():.3f}%）")
+sd = {"GARCH-t": np.sqrt(fc["GARCH"][oos]), "GARCH-正态": np.sqrt(fc["GARCH"][oos]), "EWMA-正态": np.sqrt(fc["EWMA"][oos]), "无条件 t": None}
+def crps_t(y, sc, v):                     # 位置 0、尺度 sc 的 t_v 的 CRPS 闭式（v &gt; 1）
+    z = y / sc
+    B = lambda a, b: np.exp(special.betaln(a, b))
+    return sc * (z * (2 * stats.t.cdf(z, v) - 1) + 2 * stats.t.pdf(z, v) * (v + z * z) / (v - 1) - 2 * np.sqrt(v) * B(.5, v - .5) / ((v - 1) * B(.5, v / 2) ** 2))
+print(f"    t 分布 CRPS 闭式 vs 数值积分（y=−6, 标准差 3, v=5）：{crps_t(-6.0, 3 * np.sqrt(3 / 5), 5.0):.4f} vs {crps_num(stats.t(5, scale=3 * np.sqrt(3 / 5)).cdf, -6.0):.4f}")
+print("    预测        χ²均匀性 p   (Φ⁻¹(u))² 滞后1自相关   平均对数得分   平均 CRPS")
+for k, u in preds.items():
+    cnt = np.histogram(u, bins=10, range=(0, 1))[0]
+    p_u = stats.chisquare(cnt).pvalue
+    zz = stats.norm.ppf(np.clip(u, 1e-10, 1 - 1e-10)) ** 2; ac = np.corrcoef(zz[1:], zz[:-1])[0, 1]
+    if k in ("GARCH-t", "无条件 t"):
+        v = nu_hat[oos] if k == "GARCH-t" else nu_u; sc = sd[k] * np.sqrt((v - 2) / v) if k == "GARCH-t" else sc_u
+        ls = -np.mean(stats.t.logpdf(r[oos] / sc, v) - np.log(sc)); cr = np.mean(crps_t(r[oos], sc, v))
+    else:
+        ls = -np.mean(stats.norm.logpdf(r[oos], 0, sd[k])); cr = np.mean(crps_norm(0, sd[k], r[oos]))
+    print(f"    {k:&lt;10} {p_u:9.3f}   {ac:+12.3f}           {ls:9.4f}   {cr:9.4f}")
+
+# ---------------------------------------------------------------
+print("\n[5] VaR（τ = 1%）：突破率、Kupiec、Christoffersen 与 pinball 损失")
+tau = 0.01
+def kupiec(I, p):
+    n, x = len(I), I.sum(); ph = x / n
+    l0 = (n - x) * np.log(1 - p) + x * np.log(p); l1 = (n - x) * np.log(1 - ph) + (x * np.log(ph) if x else 0)
+    return stats.chi2.sf(-2 * (l0 - l1), 1)
+def christoffersen(I):
+    a, b = I[:-1], I[1:]
+    n00, n01, n10, n11 = [np.sum((a == i) &amp; (b == j)) for i in (0, 1) for j in (0, 1)]
+    p01, p11, p1 = n01 / max(n00 + n01, 1), n11 / max(n10 + n11, 1), (n01 + n11) / (n00 + n01 + n10 + n11)
+    L = lambda p, k0, k1: (k0 * np.log(1 - p) if k0 else 0) + (k1 * np.log(p) if k1 else 0)
+    return stats.chi2.sf(-2 * (L(p1, n00 + n10, n01 + n11) - L(p01, n00, n01) - L(p11, n10, n11)), 1)
+pin = lambda y, q, t: np.mean((y - q) * (t - (y &lt; q)))
+v = nu_hat[oos]
+var_f = {"GARCH-t": np.sqrt(fc["GARCH"][oos] * (v - 2) / v) * stats.t.ppf(tau, v),
+         "历史模拟 250 天": np.array([np.quantile(r[t - 250:t], tau) for t in oos]),
+         "掷骰子": np.where(rng.random(len(oos)) &lt; tau, 50.0, -50.0)}
+for k, q in var_f.items():
+    I = (r[oos] &lt; q).astype(int)
+    print(f"    {k:&lt;12} 突破率 {I.mean():.4f}，Kupiec p = {kupiec(I, tau):.3f}，独立性 p = {christoffersen(I):.3f}，平均 pinball = {pin(r[oos], q, tau):.4f}")
+print(f"    手算 pinball（τ=0.05，q=−4，y = −5, 1, 2）：{pin(np.array([-5., 1, 2]), -4.0, 0.05):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[6] Diebold–Mariano 检验（HAC 方差）与 Giacomini–White")
+def nw_lrv(d, L):
+    d = d - d.mean(); n = len(d); s = d @ d / n
+    for l in range(1, L + 1): s += 2 * (1 - l / (L + 1)) * (d[l:] @ d[:-l]) / n
+    return s
+def dm(d, L, h=1):
+    n = len(d); stat = d.mean() / np.sqrt(nw_lrv(d, L) / n)
+    hln = stat * np.sqrt((n + 1 - 2 * h + h * (h - 1) / n) / n)
+    return stat, 2 * stats.norm.sf(abs(stat)), hln, 2 * stats.t.sf(abs(hln), n - 1)
+d6 = np.array([0.8, -0.2, 1.1, 0.5, -0.4, 0.6])
+print(f"    算例 6 天：d̄ = {d6.mean():.4f}，γ̂0 = {np.var(d6):.4f}，γ̂1 = {np.sum((d6[1:] - d6.mean()) * (d6[:-1] - d6.mean())) / 6:.4f}，"
+      f"NW(L=1) 长期方差 = {nw_lrv(d6, 1):.4f}，DM = {dm(d6, 1)[0]:.4f}，朴素 t（γ̂0）= {d6.mean() / np.sqrt(np.var(d6) / 6):.4f}")
+Lnw = int(4 * (len(oos) / 100) ** (2 / 9))
+for A, B in [("EWMA", "GARCH"), ("Roll30", "GARCH"), ("HAR", "GARCH"), ("EWMA", "HAR")]:
+    d = qlike(RV[oos], fc[A][oos]) - qlike(RV[oos], fc[B][oos])
+    st, p, hl, ph = dm(d, Lnw)
+    d2 = qlike(r[oos] ** 2 + 1e-8, fc[A][oos]) - qlike(r[oos] ** 2 + 1e-8, fc[B][oos])
+    print(f"    {A} − {B}：d̄ = {d.mean():+.4f}，DM(NW, L={Lnw}) = {st:+.2f}，p = {p:.4f}，HLN p = {ph:.4f}；改用 r² 代理：DM = {dm(d2, Lnw)[0]:+.2f}")
+# GW 条件检验：工具变量 (1, d_{t-1})，统计量 T·Z̄ᵀΩ̂⁻¹Z̄ ~ χ²_2（单步预测，Ω 用样本外积矩）
+d = qlike(RV[oos], fc["EWMA"][oos]) - qlike(RV[oos], fc["GARCH"][oos])
+Z = np.c_[np.ones(len(d) - 1), d[:-1]] * d[1:, None]
+Zb = Z.mean(0); Om = (Z - 0).T @ Z / len(Z)
+gw = len(Z) * Zb @ np.linalg.solve(Om, Zb)
+print(f"    GW 条件检验 EWMA vs GARCH（工具 1, d_(t−1)）：统计量 {gw:.2f}，p = {stats.chi2.sf(gw, 2):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[7] DM 检验的水平与功效：A = σ²·exp(0.2ε₁ − 0.02)，B = σ²·exp(δε₂ − δ²/2)；δ = 0.2 时两者一样好（400 次重复，T = 250）")
+def dm_power(delta, proxy, loss, R=400, n=250):
+    rej = 0
+    for _ in range(R):
+        s2 = vbar * np.exp(rng.normal(0, 0.5, n))
+        ha = s2 * np.exp(0.2 * rng.normal(size=n) - 0.02); hb = s2 * np.exp(delta * rng.normal(size=n) - delta ** 2 / 2)
+        P = s2 * (rng.chisquare(1, n) if proxy == "r2" else rng.chisquare(m, n) / m)
+        L = (lambda h: qlike(P + 1e-8, h)) if loss == "QLIKE" else (lambda h: (P - h) ** 2)
+        rej += dm(L(hb) - L(ha), 4)[1] &lt; 0.05
+    return rej / R
+for delta in [0.2, 0.3, 0.4]:
+    print(f"    δ={delta}：拒绝率 " + "，".join(f"{lo}+{px} {dm_power(delta, px, lo):.3f}" for lo in ["QLIKE", "MSE"] for px in ["r2", "RV"]))
+
+# ---------------------------------------------------------------
+print("\n[8] 模型置信集（MCS，Hansen–Lunde–Nason 2011；T_max 统计量，块自助法 B=500，块长 10）")
+fc2 = dict(fc); fc2["EWMA0.97"] = np.empty(T); fc2["EWMA0.97"][0] = r[:30].var()
+for t in range(1, T): fc2["EWMA0.97"][t] = 0.97 * fc2["EWMA0.97"][t - 1] + 0.03 * r[t - 1] ** 2
+fc2["Roll90"] = np.full(T, np.nan); fc2["Roll90"][90:] = [np.mean(r[t - 90:t] ** 2) for t in range(90, T)]
+fc2["常数"] = np.full(T, r[:T0].var())
+names = list(fc2); Lmat = np.c_[[qlike(RV[oos], fc2[k][oos]) for k in names]].T
+def mcs(Lm, alpha=0.1, B=500, bl=10, seed=1):
+    R = np.random.default_rng(seed); n, k = Lm.shape; alive = list(range(k)); pv = {}; pmax = 0.0
+    nb = int(np.ceil(n / bl)); idx = (R.integers(0, n - bl + 1, (B, nb))[:, :, None] + np.arange(bl)).reshape(B, -1)[:, :n]
+    while len(alive) &gt; 1:
+        L = Lm[:, alive]; di = L - L.mean(1, keepdims=True); dbar = di.mean(0)
+        boot = np.stack([di[ix].mean(0) for ix in idx]) - dbar                # 中心化的自助法均值
+        se = boot.std(0); tst = dbar / se; Tmax = tst.max()
+        p = np.mean((boot / se).max(1) &gt;= Tmax); pmax = max(pmax, p)
+        worst = alive[int(np.argmax(tst))]; pv[names[worst]] = pmax; alive.remove(worst)
+    pv[names[alive[0]]] = 1.0
+    return pv
+pv = mcs(Lmat)
+for k in names:
+    print(f"    {k:&lt;9} 平均 QLIKE {Lmat[:, names.index(k)].mean():.4f}   MCS p = {pv[k]:.3f}  {'∈ 90% MCS' if pv[k] &gt;= 0.1 else ''}")
+
+# ---------------------------------------------------------------
+print("\n[9] 预测组合：最优权重、估计误差与「组合之谜」")
+s1, s2_, rho = 1.0, 1.5, 0.5
+D = s1 ** 2 + s2_ ** 2 - 2 * rho * s1 * s2_
+w_opt = (s2_ ** 2 - rho * s1 * s2_) / D; vmin = s1 ** 2 * s2_ ** 2 * (1 - rho ** 2) / D
+veq = 0.25 * s1 ** 2 + 0.25 * s2_ ** 2 + 0.5 * rho * s1 * s2_
+print(f"    算例 σ1=1, σ2=1.5, ρ=0.5：w* = {w_opt:.4f}，最小方差 {vmin:.4f}，等权方差 {veq:.4f}，D = Var(e1−e2) = {D:.4f}")
+print(f"    等权胜出的门槛 T* = σ_c²/((½−w*)²D) = {vmin / ((0.5 - w_opt) ** 2 * D):.2f}")
+s1, s2_, rho = 1.0, 1.1, 0.6                                     # 两个水平相近、高度相关的预测（实务中常见）
+D = s1 ** 2 + s2_ ** 2 - 2 * rho * s1 * s2_; w_opt = (s2_ ** 2 - rho * s1 * s2_) / D; vmin = s1 ** 2 * s2_ ** 2 * (1 - rho ** 2) / D
+Tstar = vmin / ((0.5 - w_opt) ** 2 * D)
+print(f"    σ1=1, σ2=1.1, ρ=0.6：w* = {w_opt:.4f}，T* = {Tstar:.1f}")
+C = np.array([[s1 ** 2, rho * s1 * s2_], [rho * s1 * s2_, s2_ ** 2]]); Lc = np.linalg.cholesky(C)
+for Tw in [20, 50, 200]:
+    E = rng.standard_normal((20000, Tw + 1, 2)) @ Lc.T                 # 20000 次重复
+    x, yv = E[:, :-1, 1] - E[:, :-1, 0], E[:, :-1, 1]                  # y − f2 = e2，f1 − f2 = e2 − e1
+    wh = np.sum(x * yv, 1) / np.sum(x * x, 1)
+    est = (wh * E[:, -1, 0] + (1 - wh) * E[:, -1, 1]) ** 2; eq = (0.5 * E[:, -1, 0] + 0.5 * E[:, -1, 1]) ** 2
+    print(f"    T={Tw:&gt;3}：估计权重的样本外 MSE {est.mean():.4f}（理论 σ_c²(1+1/(T−2)) = {vmin * (1 + 1 / (Tw - 2)):.4f}），等权 {eq.mean():.4f}（理论 {vmin + (0.5 - w_opt) ** 2 * D:.4f}）")
+# BTC 波动率：GARCH、EWMA、HAR 的组合（滚动 250 天估计权重，权重和为 1，最小化 MSE）
+keys = ["GARCH", "EWMA", "HAR"]; Fm_ = np.c_[[fc[k] for k in keys]].T
+ev = oos[250:]                                                  # 前 250 个样本外日只用来估计第一组权重
+comb = {"等权": Fm_[ev].mean(1), "估计权重": np.empty(len(ev)), "收缩(ψ=0.5)": np.empty(len(ev))}
+for i, t in enumerate(ev):
+    W = np.arange(t - 250, t)
+    X_ = Fm_[W][:, :2] - Fm_[W][:, [2]]; y_ = RV[W] - Fm_[W][:, 2]      # 约束 Σw = 1：对 HAR 做差分后回归
+    wv = np.linalg.lstsq(X_, y_, rcond=None)[0]; wfull = np.r_[wv, 1 - wv.sum()]
+    comb["估计权重"][i] = Fm_[t] @ wfull; comb["收缩(ψ=0.5)"][i] = Fm_[t] @ (0.5 * wfull + 0.5 / 3)
+for k in keys: comb[k] = fc[k][ev]
+print(f"    最后一个窗口的估计权重（GARCH, EWMA, HAR）：{wfull}")
+for k, h in comb.items():
+    h = np.maximum(h, 0.3)
+    print(f"    {k:&lt;10} 样本外 MSE(RV) {np.mean((RV[ev] - h) ** 2):8.2f}   QLIKE(RV) {qlike(RV[ev], h).mean():.4f}")
+
+# ---------------------------------------------------------------
+print("\n[10] 数据窥探：K 个与基准一样好的预测中挑样本内 DM 统计量最大的一个")
+for K in [1, 10, 50]:
+    ins, out = [], []
+    for _ in range(1000):
+        c = rng.standard_normal(); zi = np.sqrt(0.5) * c + np.sqrt(0.5) * rng.standard_normal(K)   # 每个 DM 统计量 ~ N(0,1)，两两相关 0.5
+        ins.append(zi.max()); out.append(rng.standard_normal())
+    ins = np.array(ins)
+    print(f"    K={K:&gt;2}：样本内最大 DM 均值 {ins.mean():.3f}，样本内「显著」(&gt;1.645) 比例 {np.mean(ins &gt; 1.645):.3f}；样本外同一模型显著比例 {np.mean(np.array(out) &gt; 1.645):.3f}")</code></pre>
+<div class="code-out" id="out-e10">[1] 波动率损失的稳健性（Patton 2011）：代理 P = σ²·χ²_m/m，σ² = 1，预测 h = k·σ²
+    m= 1，k=0.5：MSE +0.2500（MC +0.2519），QLIKE +0.3069（MC +0.3088），MAE -0.1096（MC -0.1093）
+          使期望损失最小的 k：MSE 1.0000，QLIKE 1.0000，MAE 0.4549，MSE-sd 0.6366，MSE-log 0.2807
+    m=24，k=0.5：MSE +0.2500（MC +0.2510），QLIKE +0.3069（MC +0.3078），MAE +0.2737（MC +0.2745）
+          使期望损失最小的 k：MSE 1.0000，QLIKE 1.0000，MAE 0.9724，MSE-sd 0.9794，MSE-log 0.9586
+    MAE 的最优 k = χ²_1 中位数 0.4549；MSE-log 的最优 k = exp(E log χ²_1) = 0.2807
+
+[2] 恰当打分规则：对数得分与 CRPS
+    预测 N(0, 3²)，实现 y = −6%：CRPS 闭式 4.3584，数值积分 4.3584，对数得分 −log f = 4.0176
+    预测 N(0, 5²)，实现 y = −6%：CRPS 闭式 3.7401，数值积分 3.7401，对数得分 −log f = 3.2484
+    核形式 E|X−y| − ½E|X−X'|（MC）：4.3505
+    CRPS = 2∫₀¹ pinball_τ(F⁻¹(τ), y) dτ：4.3584
+    真值 N(0,1)：argmin_s 对数得分 1.000，CRPS 1.000，线性得分 −f(y) 0.300（网格下界 0.3）
+    真值 t5（单位方差）：argmin_s 对数得分 1.000，CRPS 0.885，线性得分 −f(y) 0.300（网格下界 0.3）
+
+[3] 模拟 BTC：GARCH(1,1) + 条件 t5，日内 24 个小时收益 → RV
+    年化波动 63.7%，日收益峰度 10.07，corr(RV, σ²) = 0.552，corr(r², σ²) = 0.325
+    第一次估计：ω̂=0.206，α̂=0.129，β̂=0.870，ν̂=4.50（真值 0.205, 0.08, 0.90, 5）
+    样本外 2000 天的平均损失（代理 = RV / r²；真值 σ² 作为参照）：
+    模型      QLIKE(RV)  QLIKE(r²)  MSE(RV)   QLIKE(σ²)
+    GARCH       0.3350    1.5382    177.73    0.0051
+    EWMA        0.3537    1.5627    177.06    0.0169
+    Roll30      0.3853    1.5994    186.85    0.0517
+    HAR         0.3698    1.5613    189.56    0.0342
+
+[4] 概率校准：PIT 与得分
+    无条件 t：ν̂ = 2.5，尺度 2.205%（样本标准差 3.931%）
+    t 分布 CRPS 闭式 vs 数值积分（y=−6, 标准差 3, v=5）：4.5011 vs 4.5011
+    预测        χ²均匀性 p   (Φ⁻¹(u))² 滞后1自相关   平均对数得分   平均 CRPS
+    GARCH-t        0.948         -0.010              2.4334      1.5812
+    GARCH-正态       0.000         -0.016              2.4693      1.5911
+    EWMA-正态        0.001         +0.015              2.4816      1.5886
+    无条件 t          0.001         +0.117              2.4766      1.6019
+
+[5] VaR（τ = 1%）：突破率、Kupiec、Christoffersen 与 pinball 损失
+    GARCH-t      突破率 0.0070，Kupiec p = 0.154，独立性 p = 0.657，平均 pinball = 0.0982
+    历史模拟 250 天   突破率 0.0165，Kupiec p = 0.008，独立性 p = 0.119，平均 pinball = 0.1052
+    掷骰子          突破率 0.0105，Kupiec p = 0.824，独立性 p = 0.504，平均 pinball = 1.0024
+    手算 pinball（τ=0.05，q=−4，y = −5, 1, 2）：0.5000
+
+[6] Diebold–Mariano 检验（HAC 方差）与 Giacomini–White
+    算例 6 天：d̄ = 0.4000，γ̂0 = 0.2833，γ̂1 = -0.1383，NW(L=1) 长期方差 = 0.1450，DM = 2.5731，朴素 t（γ̂0）= 1.8407
+    EWMA − GARCH：d̄ = +0.0187，DM(NW, L=7) = +1.71，p = 0.0879，HLN p = 0.0881；改用 r² 代理：DM = +2.14
+    Roll30 − GARCH：d̄ = +0.0503，DM(NW, L=7) = +3.23，p = 0.0012，HLN p = 0.0012；改用 r² 代理：DM = +3.39
+    HAR − GARCH：d̄ = +0.0349，DM(NW, L=7) = +4.50，p = 0.0000，HLN p = 0.0000；改用 r² 代理：DM = +1.48
+    EWMA − HAR：d̄ = -0.0162，DM(NW, L=7) = -1.53，p = 0.1266，HLN p = 0.1268；改用 r² 代理：DM = +0.07
+    GW 条件检验 EWMA vs GARCH（工具 1, d_(t−1)）：统计量 2.85，p = 0.2408
+
+[7] DM 检验的水平与功效：A = σ²·exp(0.2ε₁ − 0.02)，B = σ²·exp(δε₂ − δ²/2)；δ = 0.2 时两者一样好（400 次重复，T = 250）
+    δ=0.2：拒绝率 QLIKE+r2 0.052，QLIKE+RV 0.043，MSE+r2 0.058，MSE+RV 0.040
+    δ=0.3：拒绝率 QLIKE+r2 0.133，QLIKE+RV 0.950，MSE+r2 0.092，MSE+RV 0.542
+    δ=0.4：拒绝率 QLIKE+r2 0.318，QLIKE+RV 1.000，MSE+r2 0.242，MSE+RV 0.950
+
+[8] 模型置信集（MCS，Hansen–Lunde–Nason 2011；T_max 统计量，块自助法 B=500，块长 10）
+    GARCH     平均 QLIKE 0.3350   MCS p = 1.000  ∈ 90% MCS
+    EWMA      平均 QLIKE 0.3537   MCS p = 0.084  
+    Roll30    平均 QLIKE 0.3853   MCS p = 0.026  
+    HAR       平均 QLIKE 0.3698   MCS p = 0.026  
+    EWMA0.97  平均 QLIKE 0.3756   MCS p = 0.026  
+    Roll90    平均 QLIKE 0.4439   MCS p = 0.000  
+    常数        平均 QLIKE 0.5814   MCS p = 0.000  
+
+[9] 预测组合：最优权重、估计误差与「组合之谜」
+    算例 σ1=1, σ2=1.5, ρ=0.5：w* = 0.8571，最小方差 0.9643，等权方差 1.1875，D = Var(e1−e2) = 1.7500
+    等权胜出的门槛 T* = σ_c²/((½−w*)²D) = 4.32
+    σ1=1, σ2=1.1, ρ=0.6：w* = 0.6180，T* = 70.2
+    T= 20：估计权重的样本外 MSE 0.9154（理论 σ_c²(1+1/(T−2)) = 0.9185），等权 0.8804（理论 0.8825）
+    T= 50：估计权重的样本外 MSE 0.8761（理论 σ_c²(1+1/(T−2)) = 0.8882），等权 0.8713（理论 0.8825）
+    T=200：估计权重的样本外 MSE 0.8726（理论 σ_c²(1+1/(T−2)) = 0.8745），等权 0.8826（理论 0.8825）
+    最后一个窗口的估计权重（GARCH, EWMA, HAR）：[ 0.6054  0.4855 -0.0909]
+    等权         样本外 MSE(RV)   191.92   QLIKE(RV) 0.3454
+    估计权重       样本外 MSE(RV)   196.61   QLIKE(RV) 0.3641
+    收缩(ψ=0.5)  样本外 MSE(RV)   193.00   QLIKE(RV) 0.3487
+    GARCH      样本外 MSE(RV)   192.89   QLIKE(RV) 0.3423
+    EWMA       样本外 MSE(RV)   192.09   QLIKE(RV) 0.3616
+    HAR        样本外 MSE(RV)   205.22   QLIKE(RV) 0.3760
+
+[10] 数据窥探：K 个与基准一样好的预测中挑样本内 DM 统计量最大的一个
+    K= 1：样本内最大 DM 均值 0.015，样本内「显著」(&gt;1.645) 比例 0.054；样本外同一模型显著比例 0.039
+    K=10：样本内最大 DM 均值 1.085，样本内「显著」(&gt;1.645) 比例 0.245；样本外同一模型显著比例 0.047
+    K=50：样本内最大 DM 均值 1.616，样本内「显著」(&gt;1.645) 比例 0.489；样本外同一模型显著比例 0.053</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 哪些损失会选错。</strong>与算例 1、图 1 一致：MAE、对数 MSE、标准差 MSE 偏爱打折的预测，$m=24$ 时偏差缩小但不消失。</li>
+  <li><strong>[2] 恰当性。</strong>算例 2 的两个 CRPS 是 4.3584 和 3.7401。真值换成 $t_5$ 时，对数得分选 $s=1$，CRPS 选约 0.88（网格 0.885），线性得分一直降到网格的下界。</li>
+  <li><strong>[3] 代理和损失都会影响结论。</strong>模拟数据年化波动 63.7%，日收益峰度 10.1，而正态是 3。RV 与 $\sigma^2$ 的相关是 0.55，$r^2$ 只有 0.33，所以 RV 是更好的代理。按 QLIKE，GARCH 最好；按 MSE，EWMA（177.06）反而略好于 GARCH（177.73），因为 MSE 的结论被少数极端日主导。</li>
+  <li><strong>[4] 分布预测。</strong>GARCH-$t$ 的 PIT 均匀（$p=0.95$）且得分最好，GARCH-正态与 EWMA-正态被均匀性检验拒绝。两个恰当规则也可以给出不同的名次：无条件 $t$ 的对数得分（2.477）好于 EWMA-正态（2.482），CRPS 却更差（1.602 vs 1.589）。对数得分更重视尾部，而无条件 $t$ 的长处正在尾部。</li>
+  <li><strong>[5] 回测通过不等于有用。</strong>掷骰子的突破率 1.05%，Kupiec $p=0.82$，pinball 却是 GARCH-$t$ 的 10 倍。</li>
+  <li><strong>[6]–[7] 代理越好，越容易分出高下。</strong>HAR − GARCH 的 DM 用 RV 为 4.50，用 $r^2$ 只有 1.48，不再显著。模拟里，$\delta=0.2$ 时两者一样好，拒绝率 4–6%，和名义的 5% 相符；$\delta=0.3$ 时 QLIKE + RV 的拒绝率是 0.95，QLIKE + $r^2$ 只有 0.13。</li>
+  <li><strong>[8]–[10]</strong> 90% MCS 只含 GARCH，见 3.6。组合与数据窥探见 3.7、3.8。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用 MAE 或对数 MSE 评价方差预测。</strong>看着更不怕极端值，其实在有噪声的代理下，它们会偏爱系统性偏低的预测（图 1）。应该用 QLIKE 或 MSE。</li>
+  <li><strong>只看覆盖率 / 突破率。</strong>它们是校准检验，不是恰当的评价，对风险一无所知的「掷骰子」VaR 也能通过回测（图 4）。应该再比 pinball 损失或区间得分。</li>
+  <li><strong>DM 不用 HAC 方差，或把它当作模型检验。</strong>$d_t$ 普遍自相关，朴素标准误不对，应该用 Newey–West。比较嵌套模型的参数时，DM 的正态近似失效，应该用 Clark–West 修正；想比较「方法」，用 GW 检验。</li>
+  <li><strong>平均损失低一点就宣布胜出。</strong>差距可能只是运气，先看 DM / MCS。反过来，检验不拒绝也不等于一样好：$r^2$ 代理下 DM 的功效可以很低（图 7）。</li>
+  <li><strong>短样本里估计组合权重。</strong>以为「最优权重」一定更好，忘了它要靠数据估计。$T\lt T^*$ 时等权更好，$K$ 大时更是如此（图 10）。</li>
+  <li><strong>在评价样本上挑模型再报告 $p$ 值。</strong>数据窥探让「显著」比例从 5% 膨胀到几十个百分点（图 11）。应该在另一段数据上挑，或用 MCS、SPA 这类把挑选算进去的检验。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>某日 RV = 16（%²），用它当代理 $P$。模型 A 预测方差 $h=9$，模型 B 预测 $h=25$。分别计算两者的 MSE（即 $(P-h)^2$）与 QLIKE（即 $\frac Ph-\log\frac Ph-1$）。哪个损失认为 A 更好？</p>
+  <details><summary>查看答案</summary>
+    <p>MSE：A $(16-9)^2=49$，B $(16-25)^2=81$，A 更好。</p>
+    <p>QLIKE：A $16/9-\log(16/9)-1=1.7778-0.5754-1=0.2024$；B $0.64-\log0.64-1=0.64+0.4463-1=0.0863$，B 更好。</p>
+    <p>所以只有 MSE 认为 A 更好。MSE 看差了多少，A 差 7，B 差 9。QLIKE 看比值，而且对低估罚得更重，A 恰好是低估的那个。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>设真实方差是 $\sigma^2$，代理 $P=\sigma^2X$，$X\sim\chi^2_m/m$，$h$ 是预测。证明对数 MSE $(\log P-\log h)^2$ 的期望最小点为 $h=\sigma^2\exp\big(\psi(m/2)+\log(2/m)\big)$（$\psi$ 为 digamma 函数），并说明 $m\to\infty$ 时它趋于 $\sigma^2$。提示：若 $Y\sim\text{Gamma}(a,2)$，$a$ 是形状参数，2 是尺度参数，则 $\E\log Y=\psi(a)+\log2$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：这是对 $\log h$ 的平方损失，最优点就是 $\log P$ 的均值，所以只要算出 $\E\log X$。</p>
+    <p>对 $\log h$ 求导并令其为 0：$-2\E(\log P-\log h)=0$，得 $\log h=\log\sigma^2+\E\log X$。</p>
+    <p>卡方分布是 Gamma 分布的特例，$mX\sim\text{Gamma}(m/2,2)$，所以 $\E\log(mX)=\psi(m/2)+\log2$。两边减去 $\log m$，得 $\E\log X=\psi(m/2)+\log(2/m)$，代回即得结论。</p>
+    <p>$m$ 很大时，用展开式 $\psi(x)=\log x-\frac1{2x}+O(x^{-2})$，取 $x=m/2$，$\log(m/2)$ 与 $\log(2/m)$ 抵消，剩下 $\E\log X\approx-1/m\to0$，所以 $h\to\sigma^2$。$m=1$ 时 $e^{\psi(1/2)+\log2}=0.281$，就是 3.1 里的那个倍数：用日收益平方当代理，这个损失会偏爱把方差报到不足三成的预测。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>预测 $\N(1,2^2)$，实现值 $y=1$。用 3.2 的正态闭式求 CRPS，再求对数得分 $-\log f(y)$。若预测变为 $\N(1,1)$ 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>实现值正好在中心，$z=0$，公式里带 $z$ 的项都消失。</p>
+    <p>CRPS $=\sigma(2\varphi(0)-1/\sqrt\pi)=\sigma(0.7979-0.5642)=0.2337\sigma$，$\sigma=2$ 时 0.467，$\sigma=1$ 时 0.234。</p>
+    <p>对数得分是 $\log\sigma+0.9189$，分别为 1.612 与 0.919。</p>
+    <p>两个规则都认为更窄的预测更好，因为结果正好落在它说的地方。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>事件发生记 $y=1$，不发生记 $y=0$，你报的发生概率是 $q$。证明 Brier 分数 $(q-y)^2$（$y\in\{0,1\}$）是严格恰当的，并说明它是 CRPS 在二元结果上的特例。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>严格恰当。</strong>设真实概率是 $p$，平均得分是 $\E_p(q-Y)^2=p(1-q)^2+(1-p)q^2$。对 $q$ 求导得 $2(q-p)$，令 $2(q-p)=0$，唯一最小点是 $q=p$。说实话最好，而且只有说实话最好。</p>
+    <p><strong>CRPS 的特例。</strong>结果只能是 0 或 1，不发生的概率是 $1-q$，所以预测的 CDF 在 $[0,1)$ 上为 $1-q$。阶跃函数 $\ind\{y\le z\}$ 在这一段上，$y=0$ 时为 1，$y=1$ 时为 0。区间 $[0,1)$ 之外，两条线重合，没有贡献。于是 CRPS $=\int_0^1(1-q-\ind\{y=0\})^2dz=(q-y)^2$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>$T=400$ 天的平均损失差 $\bar d=0.03$，单日方差 $\hat\gamma_0=0.25$，隔 1 天和 2 天的协方差 $\hat\gamma_1=0.05$，$\hat\gamma_2=0.03$，更高阶可忽略。求带宽 $L=2$ 的 Newey–West 长期方差、DM 统计量，以及忽略自相关的朴素 $t$。</p>
+  <details><summary>查看答案</summary>
+    <p>带宽为 2 时，权重是 $1-\frac13=\frac23$ 和 $1-\frac23=\frac13$：$\hat S=0.25+2(\frac23\times0.05+\frac13\times0.03)=0.25+0.0867=0.3367$。</p>
+    <p>DM $=0.03/\sqrt{0.3367/400}=1.034$；朴素 $t=0.03/\sqrt{0.25/400}=1.2$。</p>
+    <p>正自相关让平均值没有看上去那么准，朴素统计量因此夸大了显著性。这里两个数都没超过 1.96，都不能说有差别。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>沿用 3.7 的记号：$V(w)$ 是组合 $wf_1+(1-w)f_2$ 的误差方差，在 $w^*$ 处取最小值 $\sigma_c^2$，$D=\Var(e_1-e_2)$。证明 $V(w)=\sigma_c^2+D(w-w^*)^2$，并由此说明「等权何时优于单个最好的预测」。</p>
+  <details><summary>查看答案</summary>
+    <p>$V$ 是 $w$ 的二次函数，二次项系数是 $\sigma_1^2+\sigma_2^2-2\rho\sigma_1\sigma_2=D$。一个二次函数由二次项系数、最低点和最小值完全确定，最低点在 $w^*$、最小值是 $\sigma_c^2$，所以它就是 $\sigma_c^2+D(w-w^*)^2$。</p>
+    <p>这个式子说，误差方差只取决于 $w$ 离 $w^*$ 有多远。设 $\sigma_1\le\sigma_2$，单个最好的是 $f_1$，对应 $w=1$。等权更好 $\iff|\frac12-w^*|\lt|1-w^*|\iff w^*\lt\frac34$，因为 $\frac34$ 正好在 $\frac12$ 和 1 的中间。算例 4 中 $w^*=0.857\gt0.75$，所以等权更差。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>一个团队报告：「我们试了 30 种特征组合的 LSTM，最好的一个在样本外对 GARCH 的 DM 统计量为 2.4，$p=0.016$。」这里的损失差是 GARCH 的损失减去 LSTM 的损失，正数说明 LSTM 更好。你会怎样质疑？应当怎样重新评价？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>质疑。</strong>这是从 30 次尝试中挑出来的最大 DM，而 $p$ 值按「只试了一次」来算，没有考虑挑选。图 11 说明，$K=30$ 时纯噪声下也常出现 2 以上。如果 30 个候选互相独立、都没有真本事，最大的 DM 超过 2.4 的概率也有约 22%。</p>
+    <p><strong>重新评价。</strong></p>
+    <ul>
+      <li>在训练期内的验证段上选特征组合，在从未使用过的评价期上只比较一次。</li>
+      <li>或者把 30 个候选与 GARCH 一起放入 MCS / SPA 检验，让检验把挑选算进去。</li>
+      <li>检查是否有前视，也就是特征与代理的时间是否对齐；并报告 QLIKE 与 RV 代理下的结果。</li>
+    </ul>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 8</div>
+  <p>两个无偏预测的误差标准差是 $\sigma_1=1$，$\sigma_2=1.2$，误差相关系数 $\rho=0.7$。求 $D$、$f_1$ 的最优权重 $w^*$、最小方差 $\sigma_c^2$，以及等权胜出的门槛 $T^*$。</p>
+  <details><summary>查看答案</summary>
+    <p>依次代入 3.7 的公式：</p>
+    <ul>
+      <li>$D=1+1.44-2\times0.7\times1.2=0.76$</li>
+      <li>$w^*=(1.44-0.84)/0.76=0.789$</li>
+      <li>$\sigma_c^2=1.44\times0.51/0.76=0.966$</li>
+      <li>$T^*=0.966/(0.76\times0.289^2)=15.2$</li>
+    </ul>
+    <p>等权胜出的条件是 $T-2\lt15.17$，也就是用来估计权重的样本 $T\le17$ 天时，等权更好；再多，就值得估计权重了。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ESL</strong> 第 7 章「Model Assessment and Selection」与 <strong>ISLR</strong> 第 5 章「Resampling Methods」：样本内 / 样本外误差与交叉验证的一般框架。<strong>Murphy PML</strong> 讨论了校准与恰当打分规则。</li>
+  <li>Hyndman &amp; Athanasopoulos, <em>Forecasting: Principles and Practice</em>（在线教材）：预测精度度量、预测区间与组合的实用介绍；Elliott &amp; Timmermann, <em>Economic Forecasting</em>：损失函数、预测评价与组合的系统处理。</li>
+  <li>Gneiting &amp; Raftery (2007) Strictly Proper Scoring Rules, Prediction, and Estimation，<em>JASA</em>；Gneiting, Balabdaoui &amp; Raftery (2007) Probabilistic Forecasts, Calibration and Sharpness，<em>JRSS-B</em>；Gneiting (2011) Making and Evaluating Point Forecasts，<em>JASA</em>。</li>
+  <li>Patton (2011) Volatility Forecast Comparison Using Imperfect Volatility Proxies，<em>Journal of Econometrics</em>；Diebold, Gunther &amp; Tay (1998) Evaluating Density Forecasts，<em>International Economic Review</em>。</li>
+  <li>Diebold &amp; Mariano (1995) Comparing Predictive Accuracy，<em>JBES</em>；Harvey, Leybourne &amp; Newbold (1997)，<em>International Journal of Forecasting</em>；Giacomini &amp; White (2006) Tests of Conditional Predictive Ability，<em>Econometrica</em>；Diebold (2015) Comparing Predictive Accuracy, Twenty Years Later，<em>JBES</em>。</li>
+  <li>Hansen, Lunde &amp; Nason (2011) The Model Confidence Set，<em>Econometrica</em>；Bates &amp; Granger (1969) The Combination of Forecasts，<em>Operational Research Quarterly</em>；Timmermann (2006) Forecast Combinations，<em>Handbook of Economic Forecasting</em>；Smith &amp; Wallis (2009) A Simple Explanation of the Forecast Combination Puzzle，<em>Oxford Bulletin of Economics and Statistics</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const Phi = z => M.normCdf(z), phi = z => M.normPdf(z), SQPI = Math.sqrt(Math.PI);
+  const qlike = (P, h) => P / h - Math.log(P / h) - 1;
+  const crpsN = (mu, s, y) => { const z = (y - mu) / s; return s * (z * (2 * Phi(z) - 1) + 2 * phi(z) - 1 / SQPI); };
+  const lbeta = (a, b) => M.lgamma(a) + M.lgamma(b) - M.lgamma(a + b);
+  /* 位置 0、尺度 sc 的 t_v 的 CRPS */
+  const crpsT = (y, sc, v) => { const z = y / sc; return sc * (z * (2 * M.tCdf(z, v) - 1) + 2 * M.tPdf(z, v) * (v + z * z) / (v - 1) - 2 * Math.sqrt(v) * Math.exp(lbeta(0.5, v - 0.5) - 2 * lbeta(0.5, v / 2)) / (v - 1)); };
+  const pinball = (y, q, t) => (y - q) * (t - (y < q ? 1 : 0));
+  function nwLrv(d, L) { const n = d.length, m = M.mean(d), c = d.map(x => x - m); let s = 0; for (let i = 0; i < n; i++) s += c[i] * c[i]; s /= n;
+    for (let l = 1; l <= L; l++) { let g = 0; for (let i = l; i < n; i++) g += c[i] * c[i - l]; s += 2 * (1 - l / (L + 1)) * g / n; } return s; }
+  function dmTest(d, L) { const n = d.length, lrv = nwLrv(d, L), st = M.mean(d) / Math.sqrt(lrv / n), hln = st * Math.sqrt((n - 1) / n);
+    return { st, p: 2 * (1 - Phi(Math.abs(st))), hlnP: 2 * (1 - M.tCdf(Math.abs(hln), n - 1)), se: Math.sqrt(lrv / n), lrv }; }
+  function kupiec(I, p) { const n = I.length, x = M.sum(I), ph = x / n, l0 = (n - x) * Math.log(1 - p) + x * Math.log(p), l1 = (n - x) * Math.log(1 - ph) + (x ? x * Math.log(ph) : 0), lr = -2 * (l0 - l1); return { lr, p: 1 - M.chi2Cdf(Math.max(lr, 0), 1) }; }
+  function christ(I) { let n00 = 0, n01 = 0, n10 = 0, n11 = 0; for (let i = 1; i < I.length; i++) { const a = I[i - 1], b = I[i]; if (!a && !b) n00++; else if (!a && b) n01++; else if (a && !b) n10++; else n11++; }
+    const L = (p, k0, k1) => (k0 ? k0 * Math.log(1 - p) : 0) + (k1 ? k1 * Math.log(p) : 0), p01 = n01 / Math.max(n00 + n01, 1), p11 = n11 / Math.max(n10 + n11, 1), p1 = (n01 + n11) / (n00 + n01 + n10 + n11);
+    const lr = -2 * (L(p1, n00 + n10, n01 + n11) - L(p01, n00, n01) - L(p11, n10, n11)); return 1 - M.chi2Cdf(Math.max(lr, 0), 1); }
+  function solve(A, y) { const n = y.length, a = A.map((r, i) => r.concat([y[i]])); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c] / a[c][c]; for (let k = c; k <= n; k++) a[r][k] -= f * a[c][k]; } } return a.map((r, i) => r[n] / r[i]); }
+
+  /* ---------- 模拟 BTC：GARCH(1,1) + 条件 t5（逆 Gamma 混合）+ 日内 m 个收益 ---------- */
+  const NU = 5, A_ = 0.08, B_ = 0.90, VBAR = 3.2 * 3.2, OM = (1 - A_ - B_) * VBAR, BURN = 500;
+  function simBTC(R, T, m) { const N = BURN + T, r = new Array(N), RV = new Array(N), s2 = new Array(N); let h = VBAR;
+    for (let t = 0; t < N; t++) { s2[t] = h; const g = 1 / R.gamma(NU / 2, 2 / (NU - 2)); let sx = 0, sxx = 0; for (let j = 0; j < m; j++) { const x = R.normal(); sx += x; sxx += x * x; }
+      r[t] = Math.sqrt(h * g / m) * sx; RV[t] = h * g / m * sxx; h = OM + A_ * r[t] * r[t] + B_ * h; }
+    return { r, RV, s2, N, T }; }
+  const MODELS = ['GARCH', 'GARCH 误设', 'EWMA 0.94', 'EWMA 0.97', '滚动 30', '滚动 90', 'HAR', '常数'];
+  function forecasts(D) { const { r, RV, N } = D, f = {}, r2 = r.map(x => x * x), cs = [0]; r2.forEach(v => cs.push(cs[cs.length - 1] + v));
+    const cv = [0]; RV.forEach(v => cv.push(cv[cv.length - 1] + v));
+    f['GARCH'] = D.s2.slice();
+    { const a = 0.04, b = 0.95, o = (1 - a - b) * VBAR, h = [VBAR]; for (let t = 1; t < N; t++) h.push(o + a * r2[t - 1] + b * h[t - 1]); f['GARCH 误设'] = h; }
+    [0.94, 0.97].forEach(l => { const h = [VBAR]; for (let t = 1; t < N; t++) h.push(l * h[t - 1] + (1 - l) * r2[t - 1]); f['EWMA ' + l.toFixed(2)] = h; });
+    [30, 90].forEach(w => { f['滚动 ' + w] = r.map((_, t) => (t < w ? VBAR : (cs[t] - cs[t - w]) / w)); });
+    { const row = t => [1, RV[t - 1], (cv[t] - cv[t - 7]) / 7, (cv[t] - cv[t - 30]) / 30], XtX = [0, 1, 2, 3].map(() => [0, 0, 0, 0]), Xty = [0, 0, 0, 0];
+      for (let t = 30; t < BURN; t++) { const x = row(t); for (let i = 0; i < 4; i++) { Xty[i] += x[i] * RV[t]; for (let j = 0; j < 4; j++) XtX[i][j] += x[i] * x[j]; } }
+      const b = solve(XtX, Xty); f['HAR'] = r.map((_, t) => (t < 30 ? VBAR : Math.max(0.5, M.sum(row(t).map((v, i) => v * b[i]))))); }
+    { const c = (cs[BURN] - cs[0]) / BURN; f['常数'] = r.map(() => c); }
+    return f; }
+
+  /* ====================== 图 1：Patton 稳健损失 ====================== */
+  const LOSSES = ['MSE', 'QLIKE', 'MAE', 'MSE-log', 'MSE-sd'];
+  function pattonDiff(k, m) { const F1 = x => M.chi2Cdf(m * x, m), F3 = x => M.chi2Cdf(m * x, m + 2), mae = x => 1 - x + 2 * (x * F1(x) - F3(x));
+    const c = Math.sqrt(2 / m) * Math.exp(M.lgamma((m + 1) / 2) - M.lgamma(m / 2)), el = M.digamma(m / 2) + Math.log(2 / m);
+    return { 'MSE': (k - 1) ** 2, 'QLIKE': 1 / k + Math.log(k) - 1, 'MAE': mae(k) - mae(1), 'MSE-log': Math.log(k) ** 2 - 2 * Math.log(k) * el, 'MSE-sd': k - 1 - 2 * c * (Math.sqrt(k) - 1) }; }
+  (function () {
+    const s = { k: 0.5, m: 1 }, ro = SC.readout('ro-pat');
+    SC.slider('ctl-pat', { label: '预测倍数 $k=h/\\sigma^2$', min: 0.2, max: 2, step: 0.05, value: s.k, fmt: v => v.toFixed(2), onInput: v => { s.k = v; ch.update(); } });
+    SC.slider('ctl-pat', { label: '日内收益个数 $m$', min: 1, max: 96, step: 1, value: s.m, onInput: v => { s.m = v; ch.update(); } });
+    const ks = M.linspace(0.1, 2.5, 241);
+    const ch = SC.chart('ch-pat', P => { const vals = ks.map(k => pattonDiff(k, s.m)), cur = pattonDiff(s.k, s.m);
+      const am = LOSSES.map(n => { let bi = 0; vals.forEach((v, i) => { if (v[n] < vals[bi][n]) bi = i; }); return ks[bi]; });
+      ro.set(`$k=${F(s.k, 2)}$，$m=${s.m}$ 时 $\\E L(k)-\\E L(1)$：` + LOSSES.map(n => `${n} $${F(cur[n], 4)}$`).join(' · ') + ' &nbsp;|&nbsp; 最优 $k$：' + LOSSES.map((n, i) => `${n} $${F(am[i], 2)}$`).join(' · '));
+      return { data: LOSSES.map((n, i) => ({ x: ks, y: vals.map(v => v[n]), mode: 'lines', name: n, line: { color: P.c[i % P.c.length], width: i < 2 ? 3 : 2, dash: i < 2 ? 'solid' : 'dot' } })).concat([{ x: [s.k], y: [cur['MAE']], mode: 'markers', marker: { size: 10, color: P.c[2] }, name: 'MAE @ k', showlegend: false }]),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: s.k, x1: s.k, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '预测倍数 k = h/σ²' }, type: 'log' }, yaxis: { title: { text: 'E L(k) − E L(1)' }, range: [-1.4, 1.2] } } }; });
+  })();
+
+  /* ====================== 图 2：恰当性 ====================== */
+  (function () {
+    const s = { m: 0, truth: 'n' }, ro = SC.readout('ro-prop');
+    SC.slider('ctl-prop', { label: '预测均值 $m$', min: 0, max: 1.5, step: 0.05, value: s.m, fmt: v => v.toFixed(2), onInput: v => { s.m = v; ch.update(); } });
+    SC.segmented('ctl-prop', { label: '真实分布', options: [{ value: 'n', label: 'N(0,1)' }, { value: 't', label: 't₅（单位方差）' }], value: s.truth, onChange: v => { s.truth = v; ch.update(); } });
+    const ss = M.linspace(0.3, 2.5, 111), ys = M.linspace(-15, 15, 1201), dy = ys[1] - ys[0], sct = Math.sqrt(3 / 5), wt = ys.map(y => M.tPdf(y / sct, 5) / sct * dy);
+    const eAbsN = (mu, v) => { const sd = Math.sqrt(v), a = mu / sd; return sd * (2 * phi(a) + a * (2 * Phi(a) - 1)); };
+    function scores(sv) { if (s.truth === 'n') return { log: Math.log(sv) + 0.5 * Math.log(2 * Math.PI) + (1 + s.m * s.m) / (2 * sv * sv), crps: eAbsN(s.m, 1 + sv * sv) - sv / SQPI, lin: -M.normPdf(s.m, 0, Math.sqrt(1 + sv * sv)) };
+      let lg = 0, cr = 0, li = 0; ys.forEach((y, i) => { lg += wt[i] * (Math.log(sv) + 0.5 * Math.log(2 * Math.PI) + (y - s.m) ** 2 / (2 * sv * sv)); cr += wt[i] * crpsN(s.m, sv, y); li += wt[i] * -M.normPdf(y, s.m, sv); }); return { log: lg, crps: cr, lin: li }; }
+    const ch = SC.chart('ch-prop', P => { const v = ss.map(scores), keys = ['log', 'crps', 'lin'], nm = { log: '对数得分', crps: 'CRPS', lin: '线性得分 −f(y)' };
+      const am = {}, tr = keys.map((k, i) => { const ys_ = v.map(o => o[k]), lo = Math.min(...ys_), hi = Math.max(...ys_); am[k] = ss[ys_.indexOf(lo)]; return { x: ss, y: ys_.map(y => (y - lo) / (hi - lo)), mode: 'lines', name: nm[k], line: { color: P.c[i], width: 2.5, dash: i === 2 ? 'dot' : 'solid' } }; });
+      ro.set(`期望得分最小的 $s$：对数得分 $${F(am.log, 3)}$（正态族理论值 $\\sqrt{1+m^2}=${F(Math.sqrt(1 + s.m * s.m), 3)}$） · CRPS $${F(am.crps, 3)}$ · 线性得分 $${F(am.lin, 3)}$`);
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.12 }, shapes: keys.map((k, i) => ({ type: 'line', x0: am[k], x1: am[k], yref: 'paper', y0: 0, y1: 1, line: { color: P.c[i], dash: 'dash', width: 1.5 } })), xaxis: { title: { text: '预测标准差 s' } }, yaxis: { title: { text: '期望得分（缩放到 [0,1]）' }, range: [-0.03, 1.03] } } }; });
+  })();
+
+  /* ====================== 图 3：CRPS 几何 ====================== */
+  (function () {
+    const s = { mu: 0, sg: 3, y: -6 }, ro = SC.readout('ro-crps');
+    const up = () => { chC.update(); chI.update(); };
+    SC.slider('ctl-crps', { label: '预测均值 $\\mu$（%）', min: -5, max: 5, step: 0.5, value: s.mu, fmt: v => v.toFixed(1), onInput: v => { s.mu = v; up(); } });
+    SC.slider('ctl-crps', { label: '预测标准差 $\\sigma$（%）', min: 0.5, max: 8, step: 0.5, value: s.sg, fmt: v => v.toFixed(1), onInput: v => { s.sg = v; up(); } });
+    SC.slider('ctl-crps', { label: '实现值 $y$（%）', min: -12, max: 12, step: 0.5, value: s.y, fmt: v => v.toFixed(1), onInput: v => { s.y = v; up(); } });
+    const grid = () => { const lo = Math.min(s.mu - 4 * s.sg, s.y - 2), hi = Math.max(s.mu + 4 * s.sg, s.y + 2); return M.linspace(lo, hi, 500); };
+    const chC = SC.chart('ch-crps-c', P => { const zs = grid(), Fz = zs.map(z => M.normCdf(z, s.mu, s.sg)), H = zs.map(z => (z >= s.y ? 1 : 0));
+      const cl = crpsN(s.mu, s.sg, s.y), num = M.integrate(z => (M.normCdf(z, s.mu, s.sg)) ** 2, s.mu - 12 * s.sg - 30, s.y, 1e-10) + M.integrate(z => (1 - M.normCdf(z, s.mu, s.sg)) ** 2, s.y, s.mu + 12 * s.sg + 30, 1e-10), z = (s.y - s.mu) / s.sg;
+      ro.set(`$z=${F(z, 3)}$ · CRPS 闭式 $${F(cl, 4)}$，数值积分 $${F(num, 4)}$ · 对数得分 $-\\log f(y)=${F(-Math.log(M.normPdf(s.y, s.mu, s.sg)), 4)}$`);
+      return { data: [{ x: zs, y: Fz, mode: 'lines', name: '预测 F(z)', line: { color: P.c[0], width: 2.5 } }, { x: zs, y: H, mode: 'lines', name: '1{y ≤ z}', line: { color: P.c[1], width: 2.5, shape: 'hv' }, fill: 'tonexty', fillcolor: SC.alpha(P.c[1], 0.18) }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'z（%）' } }, yaxis: { title: { text: '累积概率' }, range: [-0.03, 1.05] } } }; });
+    const chI = SC.chart('ch-crps-i', P => { const zs = grid(), g = zs.map(z => (M.normCdf(z, s.mu, s.sg) - (z >= s.y ? 1 : 0)) ** 2);
+      return { data: [{ x: zs, y: g, mode: 'lines', fill: 'tozeroy', fillcolor: SC.alpha(P.c[2], 0.25), line: { color: P.c[2], width: 2 }, name: '(F − 1)²' }], layout: { showlegend: false, xaxis: { title: { text: 'z（%）' } }, yaxis: { title: { text: '(F(z) − 1{y ≤ z})²' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 4：VaR 与 pinball ====================== */
+  (function () {
+    const s = { tau: 0.01, T: 1000 }, ro = SC.readout('ro-var'); let R0, D;
+    SC.segmented('ctl-var', { label: 'VaR 水平 τ', options: [{ value: '0.01', label: '1%' }, { value: '0.05', label: '5%' }], value: '0.01', onChange: v => { s.tau = +v; up(); } });
+    SC.slider('ctl-var', { label: '样本外天数', min: 250, max: 2000, step: 50, value: s.T, onInput: v => { s.T = v; up(); } });
+    const seeder = SC.seedControl('ctl-var', { seed: 1004, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), S = simBTC(R, s.T, 24), qt = M.tInv(s.tau, NU), sc = Math.sqrt((NU - 2) / NU), R2 = SC.rng(R0 + 7), idx = M.range(BURN, S.N), y = idx.map(t => S.r[t]);
+      const q = { 'GARCH-t': idx.map(t => Math.sqrt(S.s2[t]) * sc * qt), '历史模拟 250 天': idx.map(t => M.quantile(S.r.slice(t - 250, t), s.tau)), '掷骰子': idx.map(() => (R2.random() < s.tau ? 50 : -50)) };
+      D = { y, q, res: Object.keys(q).map(k => { const I = y.map((v, i) => (v < q[k][i] ? 1 : 0)); return { k, I, rate: M.mean(I), kp: kupiec(I, s.tau).p, cp: christ(I), pb: M.mean(y.map((v, i) => pinball(v, q[k][i], s.tau))) }; }) }; }
+    function up() { comp(); chP.update(); chB.update(); }
+    comp();
+    const chP = SC.chart('ch-var-p', P => { const n = D.y.length, st = Math.max(0, n - 500), xs = M.range(st, n), tr = [{ x: xs, y: xs.map(i => D.y[i]), mode: 'markers', marker: { size: 3, color: SC.alpha(P.ink2, 0.5) }, name: '日收益', hoverinfo: 'skip' }];
+      ['GARCH-t', '历史模拟 250 天'].forEach((k, j) => { tr.push({ x: xs, y: xs.map(i => D.q[k][i]), mode: 'lines', line: { color: P.c[j], width: 1.8 }, name: k }); const h = xs.filter(i => D.y[i] < D.q[k][i]); tr.push({ x: h, y: h.map(i => D.y[i]), mode: 'markers', marker: { symbol: 'x', size: 8, color: P.c[j] }, showlegend: false, hoverinfo: 'skip' }); });
+      ro.set(D.res.map(o => `<b>${o.k}</b>：突破率 $${F(o.rate, 4)}$，Kupiec $p=${F(o.kp, 3)}$，独立性 $p=${F(o.cp, 3)}$，平均 pinball $${F(o.pb, 4)}$`).join('<br>'));
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '样本外第几天' } }, yaxis: { title: { text: '日收益（%）' }, range: [-22, 15] } } }; });
+    const chB = SC.chart('ch-var-b', P => ({ data: [{ type: 'bar', x: D.res.map(o => o.k), y: D.res.map(o => o.pb), marker: { color: [P.c[0], P.c[1], P.c[3]] }, text: D.res.map(o => o.pb.toFixed(4)), textposition: 'outside' }], layout: { showlegend: false, yaxis: { title: { text: '平均 pinball 损失（%，对数轴）' }, type: 'log', range: [Math.log10(Math.min(...D.res.map(o => o.pb)) * 0.6), Math.log10(Math.max(...D.res.map(o => o.pb)) * 2.2)] } } }));
+  })();
+
+  /* ====================== 图 5：PIT ====================== */
+  function tScaleMle(y, v) { let s2 = M.mean(y.map(x => x * x)); for (let it = 0; it < 60; it++) s2 = M.mean(y.map(x => (v + 1) / (v + x * x / s2) * x * x)); return Math.sqrt(s2); }
+  (function () {
+    const s = { f: 'GARCH-t', c: 1, T: 1500 }, ro = SC.readout('ro-pit'); let R0, D;
+    SC.select('ctl-pit', { label: '预测', options: ['GARCH-t', 'GARCH-正态', 'EWMA-正态', '无条件 t'].map(v => ({ value: v, label: v })), value: s.f, onChange: v => { s.f = v; up(); } });
+    SC.slider('ctl-pit', { label: '尺度 $c$', min: 0.6, max: 1.6, step: 0.05, value: s.c, fmt: v => v.toFixed(2), onInput: v => { s.c = v; up(); } });
+    SC.slider('ctl-pit', { label: '天数', min: 250, max: 3000, step: 50, value: s.T, onInput: v => { s.T = v; sim(); up(); } });
+    document.querySelectorAll('#ctl-pit input[type=range]').forEach(e => { e.style.width = '96px'; });
+    const seeder = SC.seedControl('ctl-pit', { seed: 1005, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); sim(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let S, Fc, tfit;
+    function sim() { S = simBTC(SC.rng(R0), s.T, 24); Fc = forecasts(S); const yb = S.r.slice(0, BURN); let best = null;
+      for (let v = 2.1; v <= 12.01; v += 0.1) { const sc = tScaleMle(yb, v), ll = M.sum(yb.map(x => Math.log(M.tPdf(x / sc, v) / sc))); if (!best || ll > best.ll) best = { v, sc, ll }; } tfit = best; }
+    function comp() { const idx = M.range(BURN, S.N), y = idx.map(t => S.r[t]), c = s.c, tsc = Math.sqrt((NU - 2) / NU); let u, ls, cr;
+      if (s.f === 'GARCH-t') { const sc = idx.map(t => c * Math.sqrt(S.s2[t]) * tsc); u = y.map((v, i) => M.tCdf(v / sc[i], NU)); ls = M.mean(y.map((v, i) => -Math.log(M.tPdf(v / sc[i], NU) / sc[i]))); cr = M.mean(y.map((v, i) => crpsT(v, sc[i], NU))); }
+      else if (s.f === '无条件 t') { const sc = c * tfit.sc, v_ = tfit.v; u = y.map(v => M.tCdf(v / sc, v_)); ls = M.mean(y.map(v => -Math.log(M.tPdf(v / sc, v_) / sc))); cr = M.mean(y.map(v => crpsT(v, sc, v_))); }
+      else { const h = s.f === 'GARCH-正态' ? S.s2 : Fc['EWMA 0.94'], sd = idx.map(t => c * Math.sqrt(h[t])); u = y.map((v, i) => Phi(v / sd[i])); ls = M.mean(y.map((v, i) => -Math.log(M.normPdf(v, 0, sd[i])))); cr = M.mean(y.map((v, i) => crpsN(0, sd[i], v))); }
+      const n = u.length, cnt = M.histogram(u, 0, 1, 10).counts, chi = M.sum(cnt.map(k => (k - n / 10) ** 2 / (n / 10))), z2 = u.map(x => M.normInv(Math.min(1 - 1e-10, Math.max(1e-10, x))) ** 2);
+      const zm = M.mean(z2), zc = z2.map(v => v - zm), g0 = M.sum(zc.map(v => v * v)), acf = M.range(1, 11).map(l => { let g = 0; for (let i = l; i < n; i++) g += zc[i] * zc[i - l]; return g / g0; });
+      D = { u, n, cnt, p: 1 - M.chi2Cdf(chi, 9), acf, ls, cr }; }
+    function up() { comp(); chH.update(); chA.update(); }
+    sim(); comp();
+    const chH = SC.chart('ch-pit-h', P => { const b = 3 / Math.sqrt(D.n);
+      ro.set(`${s.f}，$c=${F(s.c, 2)}$：均匀性 $\\chi^2_9$ 检验 $p${D.p < 1e-12 ? '\\lt10^{-12}' : '=' + (D.p < 1e-4 ? F(D.p, 2) : F(D.p, 3))}$ · $z^2$ 滞后 1 自相关 $${F(D.acf[0], 3)}$ · 平均对数得分 $${F(D.ls, 4)}$ · 平均 CRPS $${F(D.cr, 4)}$` + (s.f === '无条件 t' ? ` · 拟合 $\\hat\\nu=${F(tfit.v, 1)}$` : ''));
+      return { data: [{ type: 'bar', x: M.range(0, 10).map(i => 0.05 + 0.1 * i), y: D.cnt.map(k => k / (D.n * 0.1)), width: 0.095, marker: { color: P.c[0] }, name: 'PIT' }], layout: { showlegend: false, shapes: [1 - 2 * b, 1 + 2 * b].map(y => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color: P.ink2, dash: 'dash' } })), xaxis: { title: { text: 'u = F(y)' }, range: [0, 1] }, yaxis: { title: { text: '密度' }, range: [0, 2] } } }; });
+    const chA = SC.chart('ch-pit-a', P => ({ data: [{ type: 'bar', x: M.range(1, 11), y: D.acf, marker: { color: P.c[1] } }], layout: { showlegend: false, shapes: [2, -2].map(k => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: k / Math.sqrt(D.n), y1: k / Math.sqrt(D.n), line: { color: P.ink2, dash: 'dash' } })), xaxis: { title: { text: '滞后阶数' } }, yaxis: { title: { text: 'z² 的自相关' }, range: [-0.15, 0.3] } } }));
+  })();
+
+  /* ====================== 图 6：DM 与累积损失差 ====================== */
+  const EX_D = [0.8, -0.2, 1.1, 0.5, -0.4, 0.6];
+  (function () {
+    const s = { data: 'sim', pair: 'EWMA 0.94|GARCH', loss: 'QLIKE', px: 'RV', T: 1500 }, ro = SC.readout('ro-dm'); let R0, S, Fc, D;
+    SC.segmented('ctl-dm', { label: '数据', options: [{ value: 'sim', label: '模拟' }, { value: 'ex', label: '算例' }], value: s.data, onChange: v => { s.data = v; up(); } });
+    SC.select('ctl-dm', { label: 'A − B', options: ['EWMA 0.94|GARCH', '滚动 30|GARCH', 'HAR|GARCH', 'GARCH 误设|GARCH', 'EWMA 0.94|HAR'].map(v => ({ value: v, label: v.replace('|', ' − ') })), value: s.pair, onChange: v => { s.pair = v; up(); } });
+    SC.segmented('ctl-dm', { label: '损失', options: [{ value: 'QLIKE', label: 'QLIKE' }, { value: 'MSE', label: 'MSE' }], value: s.loss, onChange: v => { s.loss = v; up(); } });
+    SC.segmented('ctl-dm', { label: '代理', options: [{ value: 'RV', label: 'RV' }, { value: 'r2', label: 'r²' }], value: s.px, onChange: v => { s.px = v; up(); } });
+    SC.slider('ctl-dm', { label: '样本外天数 $T$', min: 250, max: 3000, step: 50, value: s.T, onInput: v => { s.T = v; sim(); up(); } });
+    const seeder = SC.seedControl('ctl-dm', { seed: 1006, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); sim(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function sim() { S = simBTC(SC.rng(R0), s.T, 24); Fc = forecasts(S); }
+    function comp() { let d, L;
+      if (s.data === 'ex') { d = EX_D.slice(); L = 1; }
+      else { const [a, b] = s.pair.split('|'), idx = M.range(BURN, S.N), P = idx.map(t => (s.px === 'RV' ? S.RV[t] : S.r[t] ** 2 + 1e-8)), Lf = s.loss === 'QLIKE' ? qlike : (p, h) => (p - h) ** 2;
+        d = idx.map((t, i) => Lf(P[i], Fc[a][t]) - Lf(P[i], Fc[b][t])); L = Math.floor(4 * Math.pow(d.length / 100, 2 / 9)); }
+      const n = d.length, dm = dmTest(d, L), ab = d.map(Math.abs).sort((x, y) => y - x), tot = M.sum(ab), k1 = Math.max(1, Math.round(0.01 * n)), cum = []; let c = 0; ab.forEach(v => { c += v; cum.push(c / tot); });
+      D = { d, n, L, dm, top: M.sum(ab.slice(0, k1)) / tot, cum, naive: Math.sqrt(M.variance(d, 0) / n) }; }
+    function up() { comp(); chC.update(); chS.update(); }
+    sim(); comp();
+    const chC = SC.chart('ch-dm-c', P => { let c = 0; const cs = D.d.map(v => (c += v));
+      ro.set(`$T=${D.n}$，$\\bar d=${F(M.mean(D.d), 4)}$ · 朴素标准误 $${F(D.naive, 4)}$ · NW 标准误（$L=${D.L}$）$${F(D.dm.se, 4)}$ · DM $=${F(D.dm.st, 3)}$，$p=${F(D.dm.p, 4)}$（HLN $p=${F(D.dm.hlnP, 4)}$） · 最大 1% 的天占 $\\sum|d_t|$ 的 $${F(100 * D.top, 1)}\\%$`);
+      return { data: [{ x: M.range(1, D.n + 1), y: cs, mode: s.data === 'ex' ? 'lines+markers' : 'lines', line: { color: P.c[0], width: 2 }, name: 'Σd' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '样本外第几天' } }, yaxis: { title: { text: '累积损失差 Σ d_t' } } } }; });
+    const chS = SC.chart('ch-dm-s', P => ({ data: [{ x: D.cum.map((_, i) => (i + 1) / D.n), y: D.cum, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '累积占比' }, { x: M.linspace(-4, 0, 60).map(v => Math.pow(10, v)), y: M.linspace(-4, 0, 60).map(v => Math.pow(10, v)), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '均匀' }],
+      layout: { showlegend: false, xaxis: { title: { text: '按 |d_t| 降序的天数占比' }, type: 'log', range: [Math.log10(Math.min(0.001, 1 / D.n)), 0] }, yaxis: { title: { text: 'Σ|d_t| 的累积占比' }, range: [0, 1.02] } } }));
+  })();
+
+  /* ====================== 图 7：DM 功效 ====================== */
+  (function () {
+    const s = { dl: 0.3, m: 24 }, ro = SC.readout('ro-pow'); let R0;
+    SC.slider('ctl-pow', { label: '预测 B 的噪声 $\\delta$', min: 0.2, max: 0.6, step: 0.05, value: s.dl, fmt: v => v.toFixed(2), onInput: v => { s.dl = v; ch.update(); } });
+    SC.slider('ctl-pow', { label: 'RV 的日内收益数 $m$', min: 1, max: 96, step: 1, value: s.m, onInput: v => { s.m = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-pow', { seed: 1007, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const Ts = [100, 250, 500, 1000, 2000], Rn = 100, combos = [['QLIKE', 'r2'], ['QLIKE', 'RV'], ['MSE', 'r2'], ['MSE', 'RV']];
+    const ch = SC.chart('ch-pow', P => { const R = SC.rng(R0), rej = combos.map(() => Ts.map(() => 0)), Tm = Ts[Ts.length - 1];
+      for (let rep = 0; rep < Rn; rep++) { const dd = combos.map(() => []);
+        for (let t = 0; t < Tm; t++) { const s2 = VBAR * Math.exp(0.5 * R.normal()), ha = s2 * Math.exp(0.2 * R.normal() - 0.02), hb = s2 * Math.exp(s.dl * R.normal() - s.dl * s.dl / 2), z = R.normal(), p1 = s2 * z * z + 1e-8, p2 = s2 * R.gamma(s.m / 2, 2 / s.m);
+          combos.forEach(([lo, px], j) => { const P_ = px === 'r2' ? p1 : p2; dd[j].push(lo === 'QLIKE' ? qlike(P_, hb) - qlike(P_, ha) : (P_ - hb) ** 2 - (P_ - ha) ** 2); }); }
+        combos.forEach((_, j) => Ts.forEach((T, k) => { if (dmTest(dd[j].slice(0, T), 4).p < 0.05) rej[j][k]++; })); }
+      const pw = rej.map(r => r.map(v => v / Rn)), lab = c => `${c[0]} + ${c[1] === 'r2' ? 'r²' : 'RV'}`;
+      ro.set(`$\\delta=${F(s.dl, 2)}$，$m=${s.m}$，$T=250$ 的拒绝率：` + combos.map((c, j) => `${lab(c)} $${F(pw[j][1], 2)}$`).join(' · '));
+      return { data: combos.map((c, j) => ({ x: Ts, y: pw[j], mode: 'lines+markers', name: lab(c), line: { color: P.c[j], width: 2.5, dash: c[0] === 'MSE' ? 'dot' : 'solid' }, marker: { size: 7 } })), layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '样本外天数 T' }, type: 'log' }, yaxis: { title: { text: '拒绝率' }, range: [0, 1.03] } } }; });
+  })();
+
+  /* ====================== 图 8：MCS ====================== */
+  function mcsRun(Lm, alpha, R, B, bl) { const n = Lm.length, k = Lm[0].length, nb = Math.ceil(n / bl), idx = M.range(0, B).map(() => { const a = []; for (let j = 0; j < nb; j++) { const st = Math.floor(R.random() * (n - bl + 1)); for (let i = 0; i < bl && a.length < n; i++) a.push(st + i); } return a; });
+    let alive = M.range(0, k); const pv = new Array(k).fill(1); let pmax = 0;
+    while (alive.length > 1) { const m = alive.length, di = Lm.map(row => { const mu = M.mean(alive.map(j => row[j])); return alive.map(j => row[j] - mu); }), db = M.range(0, m).map(j => M.mean(di.map(r => r[j])));
+      const boot = idx.map(ix => { const s = new Array(m).fill(0); ix.forEach(t => { for (let j = 0; j < m; j++) s[j] += di[t][j]; }); return s.map((v, j) => v / n - db[j]); });
+      const se = M.range(0, m).map(j => Math.sqrt(M.mean(boot.map(b => b[j] * b[j])))), ts = db.map((v, j) => v / se[j]), Tmax = Math.max(...ts), p = M.mean(boot.map(b => (Math.max(...b.map((v, j) => v / se[j])) >= Tmax ? 1 : 0)));
+      pmax = Math.max(pmax, p); const w = ts.indexOf(Tmax); pv[alive[w]] = pmax; alive = alive.filter((_, j) => j !== w); }
+    return pv; }
+  (function () {
+    const s = { T: 2000, a: 0.1, loss: 'QLIKE' }, ro = SC.readout('ro-mcs'); let R0, S, Fc;
+    SC.slider('ctl-mcs', { label: '样本外天数 $T$', min: 250, max: 2000, step: 50, value: s.T, onInput: v => { s.T = v; sim(); ch.update(); } });
+    SC.segmented('ctl-mcs', { label: '$\\alpha$', options: [{ value: '0.1', label: '0.10' }, { value: '0.25', label: '0.25' }], value: '0.1', onChange: v => { s.a = +v; ch.update(); } });
+    SC.segmented('ctl-mcs', { label: '损失', options: [{ value: 'QLIKE', label: 'QLIKE' }, { value: 'MSE', label: 'MSE' }], value: s.loss, onChange: v => { s.loss = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-mcs', { seed: 1008, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); sim(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function sim() { S = simBTC(SC.rng(R0), s.T, 24); Fc = forecasts(S); }
+    sim();
+    const ch = SC.chart('ch-mcs', P => { const idx = M.range(BURN, S.N), Lf = s.loss === 'QLIKE' ? qlike : (p, h) => (p - h) ** 2, Lm = idx.map(t => MODELS.map(k => Lf(S.RV[t], Fc[k][t])));
+      const pv = mcsRun(Lm, s.a, SC.rng(R0 + 11), 200, 10), mu = MODELS.map((_, j) => M.mean(Lm.map(r => r[j]))), mn = Math.min(...mu), inS = pv.map(p => p >= s.a);
+      ro.set(`${Math.round((1 - s.a) * 100)}% MCS（${s.loss}）：` + MODELS.filter((_, j) => inS[j]).map(k => `<b>${k}</b>`).join('、') + ' &nbsp;·&nbsp; MCS $p$：' + MODELS.map((k, j) => `${k} $${F(pv[j], 3)}$`).join('，'));
+      return { data: [{ type: 'bar', x: MODELS, y: mu.map(v => v - mn), marker: { color: inS.map(b => (b ? P.c[1] : SC.alpha(P.ink2, 0.45))) }, text: pv.map(p => 'p=' + p.toFixed(3)), textposition: 'outside' }], layout: { showlegend: false, yaxis: { title: { text: `平均 ${s.loss} − 最小值` }, range: [0, Math.max(...mu.map(v => v - mn)) * 1.15] } } }; });
+  })();
+
+  /* ====================== 图 9：组合权重 ====================== */
+  function combStats(s1, s2, rho) { const D = s1 * s1 + s2 * s2 - 2 * rho * s1 * s2, w = (s2 * s2 - rho * s1 * s2) / D, vmin = s1 * s1 * s2 * s2 * (1 - rho * rho) / D, V = x => x * x * s1 * s1 + (1 - x) ** 2 * s2 * s2 + 2 * x * (1 - x) * rho * s1 * s2; return { D, w, vmin, V, Tstar: vmin / (D * (0.5 - w) ** 2) }; }
+  (function () {
+    const s = { s2: 1.5, rho: 0.5 }, ro = SC.readout('ro-comb');
+    SC.slider('ctl-comb', { label: '$\\sigma_2$（$\\sigma_1=1$）', min: 0.5, max: 2.5, step: 0.05, value: s.s2, fmt: v => v.toFixed(2), onInput: v => { s.s2 = v; ch.update(); } });
+    SC.slider('ctl-comb', { label: '误差相关 $\\rho$', min: -0.8, max: 0.95, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; ch.update(); } });
+    const ws = M.linspace(-0.5, 1.5, 201);
+    const ch = SC.chart('ch-comb', P => { const c = combStats(1, s.s2, s.rho);
+      ro.set(`$w^*=${F(c.w, 4)}$ · 最小方差 $\\sigma_c^2=${F(c.vmin, 4)}$ · 等权 $V(\\tfrac12)=${F(c.V(0.5), 4)}$ · 单用 $f_1$：1，单用 $f_2$：$${F(s.s2 * s.s2, 4)}$ · $D=${F(c.D, 4)}$`);
+      return { data: [{ x: ws, y: ws.map(c.V), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'V(w)' }, { x: [c.w], y: [c.vmin], mode: 'markers', marker: { size: 12, color: P.c[1] }, name: '最优 w*' }, { x: [0.5], y: [c.V(0.5)], mode: 'markers', marker: { size: 11, symbol: 'square', color: P.c[2] }, name: '等权' }, { x: [0, 1], y: [s.s2 * s.s2, 1], mode: 'markers', marker: { size: 11, symbol: 'triangle-up', color: P.c[3] }, name: '单个预测' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'f₁ 的权重 w' } }, yaxis: { title: { text: '组合误差方差 V(w)' }, range: [0, Math.max(3, s.s2 * s.s2 * 1.1)] } } }; });
+  })();
+
+  /* ====================== 图 10：组合之谜 ====================== */
+  (function () {
+    const s = { s2: 1.1, rho: 0.6 }, ro = SC.readout('ro-puz'); let R0;
+    SC.slider('ctl-puz', { label: '$\\sigma_2$（$\\sigma_1=1$）', min: 0.8, max: 2, step: 0.05, value: s.s2, fmt: v => v.toFixed(2), onInput: v => { s.s2 = v; ch.update(); } });
+    SC.slider('ctl-puz', { label: '误差相关 $\\rho$', min: 0, max: 0.9, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-puz', { seed: 1010, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const Ts = [5, 8, 12, 20, 30, 50, 80, 120, 200, 300], Tl = M.linspace(Math.log(5), Math.log(300), 80).map(Math.exp);
+    const ch = SC.chart('ch-puz', P => { const c = combStats(1, s.s2, s.rho), R = SC.rng(R0), a = s.rho * s.s2, b = s.s2 * Math.sqrt(1 - s.rho * s.rho), mc = Ts.map(T => { let se = 0, sq = 0; const Rn = 1500;
+        for (let rep = 0; rep < Rn; rep++) { let xy = 0, xx = 0; for (let t = 0; t < T; t++) { const z1 = R.normal(), z2 = R.normal(), e1 = z1, e2 = a * z1 + b * z2, x = e2 - e1; xy += x * e2; xx += x * x; } const w = xy / xx, z1 = R.normal(), z2 = R.normal(), e1 = z1, e2 = a * z1 + b * z2; se += (w * e1 + (1 - w) * e2) ** 2; sq += (0.5 * e1 + 0.5 * e2) ** 2; }
+        return [se / Rn, sq / Rn]; }), eqv = c.vmin + c.D * (0.5 - c.w) ** 2;
+      ro.set(`$w^*=${F(c.w, 3)}$，$\\sigma_c^2=${F(c.vmin, 4)}$，等权 $${F(eqv, 4)}$ · 门槛 $T^*=${F(c.Tstar, 1)}$：估计样本 $T\\lt T^*+2=${F(c.Tstar + 2, 1)}$ 时等权更好 · 模拟（$T=20$）：估计权重 $${F(mc[3][0], 4)}$，等权 $${F(mc[3][1], 4)}$`);
+      const xm = c.Tstar + 2;
+      return { data: [{ x: Tl, y: Tl.map(T => c.vmin * (1 + 1 / (T - 2))), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '估计权重（理论）' }, { x: Tl, y: Tl.map(() => eqv), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '等权（理论）' }, { x: Tl, y: Tl.map(() => Math.min(1, s.s2 * s.s2)), mode: 'lines', line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '单个最好' },
+        { x: Ts, y: mc.map(v => v[0]), mode: 'markers', marker: { size: 8, color: P.c[0] }, name: '估计权重（模拟）' }, { x: Ts, y: mc.map(v => v[1]), mode: 'markers', marker: { size: 8, symbol: 'square', color: P.c[1] }, name: '等权（模拟）' }],
+        layout: { legend: { orientation: 'h', y: 1.16 }, shapes: xm >= 5 && xm <= 300 ? [{ type: 'line', x0: xm, x1: xm, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }] : [], xaxis: { title: { text: '估计窗口 T' }, type: 'log' }, yaxis: { title: { text: '样本外 MSE' }, range: [c.vmin * 0.85, Math.max(eqv, c.vmin * 1.35) * 1.08] } } }; });
+  })();
+
+  /* ====================== 图 11：数据窥探 ====================== */
+  (function () {
+    const s = { K: 10, rho: 0.5 }, ro = SC.readout('ro-snoop'); let R0;
+    SC.slider('ctl-snoop', { label: '候选模型数 $K$', min: 1, max: 100, step: 1, value: s.K, onInput: v => { s.K = v; ch.update(); } });
+    SC.slider('ctl-snoop', { label: '候选之间的相关 $\\rho$', min: 0, max: 0.9, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-snoop', { seed: 1011, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-snoop', P => { const R = SC.rng(R0), ins = [], out = [], a = Math.sqrt(s.rho), b = Math.sqrt(1 - s.rho);
+      for (let rep = 0; rep < 3000; rep++) { const c = R.normal(); let mx = -Infinity; for (let k = 0; k < s.K; k++) mx = Math.max(mx, a * c + b * R.normal()); ins.push(mx); out.push(R.normal()); }
+      const sig = xs => M.mean(xs.map(v => (v > 1.645 ? 1 : 0)));
+      ro.set(`样本内最大 DM 的均值 $${F(M.mean(ins), 3)}$ · 样本内「显著」（$\\gt1.645$）比例 $${F(sig(ins), 3)}$ · 样本外 $${F(sig(out), 3)}$ · $\\rho=0$ 时的理论值 $1-0.95^K=${F(1 - Math.pow(0.95, s.K), 3)}$`);
+      return { data: [{ type: 'histogram', x: ins, histnorm: 'probability density', xbins: { start: -4, end: 5, size: 0.2 }, marker: { color: SC.alpha(P.c[1], 0.6) }, name: '样本内最大' }, { type: 'histogram', x: out, histnorm: 'probability density', xbins: { start: -4, end: 5, size: 0.2 }, marker: { color: SC.alpha(P.c[0], 0.5) }, name: '样本外' }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 1.645, x1: 1.645, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'DM 统计量' }, range: [-4, 5] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 12：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a15', label: 'A15 时间序列 II', x: 9, y: 12, chapter: 'A15', tip: 'GARCH、EWMA：被比较的波动率模型' },
+    { id: 'd09', label: 'D09 稳健与分位数', x: 9, y: 37, chapter: 'D09', tip: 'pinball 损失 → 分位数预测的恰当损失' },
+    { id: 'b02', label: 'B02 模型评估', x: 9, y: 62, chapter: 'B02', tip: 'Brier、对数损失、可靠性图 → 恰当打分规则' },
+    { id: 'c06', label: 'C06 极值与 VaR', x: 9, y: 88, chapter: 'C06', tip: 'Kupiec / Christoffersen：校准检验' },
+    { id: 'self', label: 'E10 预测评估', x: 45, y: 50, self: true, tip: '恰当打分、PIT、DM、MCS、预测组合' },
+    { id: 'd07', label: 'D07 资产定价', x: 45, y: 10, chapter: 'D07', tip: 'Newey–West → DM 的 HAC 方差' },
+    { id: 'b18', label: 'B18 金融 ML', x: 45, y: 90, chapter: 'B18', tip: '前推验证、回测过拟合 → 数据窥探' },
+    { id: 'b07', label: 'B07 集成学习', x: 81, y: 12, chapter: 'B07', tip: 'ρσ² + (1−ρ)σ²/B 是预测组合的特例' },
+    { id: 'e11', label: 'E11 仓位管理', x: 81, y: 50, chapter: 'E11', tip: 'Kelly 需要校准的均值与方差预测' },
+    { id: 'e12', label: 'E12 时序深度学习', x: 81, y: 88, chapter: 'E12', tip: '深度模型 vs 线性基线：用 DM 检验、恰当打分规则、QLIKE 比较' },
+  ], [
+    { from: 'a15', to: 'self' }, { from: 'd09', to: 'self' }, { from: 'b02', to: 'self' }, { from: 'c06', to: 'self' }, { from: 'd07', to: 'self' }, { from: 'b18', to: 'self' },
+    { from: 'b07', to: 'self' }, { from: 'self', to: 'e11' }, { from: 'self', to: 'e12' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-e10', () => {
+    const rows = [], R = SC.rng(10010);
+    { const n = 200000, X = M.range(0, n).map(() => R.gamma(0.5, 2)), pd = pattonDiff(0.5, 1);
+      rows.push({ name: '算例 1：MSE 差值 0.25（MC，$n=2\\times10^5$）', analytic: pd.MSE, numeric: M.mean(X.map(x => (x - 0.5) ** 2 - (x - 1) ** 2)), tol: 0.02 });
+      rows.push({ name: '算例 1：QLIKE 差值 $1/k+\\log k-1=0.3069$（MC）', analytic: pd.QLIKE, numeric: M.mean(X.map(x => qlike(x, 0.5) - qlike(x, 1))), tol: 0.02 });
+      rows.push({ name: '算例 1：MAE 差值 −0.1096（$\\chi^2$ 公式 vs MC）', analytic: pd.MAE, numeric: M.mean(X.map(x => Math.abs(x - 0.5) - Math.abs(x - 1))), tol: 0.01 });
+      rows.push({ name: '$\\E[X\\ind\\{X\\lt k\\}]=F_{\\chi^2_3}(k)$，$X\\sim\\chi^2_1$，$k=0.8$', analytic: M.chi2Cdf(0.8, 3), numeric: M.mean(X.map(x => (x < 0.8 ? x : 0))), tol: 0.005 }); }
+    { const ks = M.linspace(0.2, 1.2, 10001), am = n => ks.reduce((b, k) => (pattonDiff(k, 1)[n] < pattonDiff(b, 1)[n] ? k : b), ks[0]);
+      rows.push({ name: 'MAE 最优 $k$ = $\\chi^2_1$ 中位数 0.4549', analytic: M.chi2Inv(0.5, 1), numeric: am('MAE'), tol: 0.002 });
+      rows.push({ name: '对数 MSE 最优 $k=e^{\\psi(1/2)+\\log2}=0.2807$', analytic: Math.exp(M.digamma(0.5) + Math.log(2)), numeric: (() => { const k2 = M.linspace(0.1, 0.6, 5001); return k2.reduce((b, k) => (pattonDiff(k, 1)['MSE-log'] < pattonDiff(b, 1)['MSE-log'] ? k : b), k2[0]); })(), tol: 0.002 });
+      rows.push({ name: '标准差 MSE 最优 $k=(\\E\\sqrt X)^2=2/\\pi$（$m=1$）', analytic: 2 / Math.PI, numeric: am('MSE-sd'), tol: 0.002 }); }
+    const crpsNum = (mu, sg, y) => M.integrate(z => M.normCdf(z, mu, sg) ** 2, mu - 15 * sg - 20, y, 1e-11) + M.integrate(z => (1 - M.normCdf(z, mu, sg)) ** 2, y, mu + 15 * sg + 20, 1e-11);
+    rows.push({ name: '算例 2：CRPS$(\\N(0,9),-6)=4.3584$（闭式 vs 数值积分）', analytic: crpsN(0, 3, -6), numeric: crpsNum(0, 3, -6), tol: 1e-5 });
+    rows.push({ name: '算例 2：CRPS$(\\N(0,25),-6)=3.7401$', analytic: crpsN(0, 5, -6), numeric: crpsNum(0, 5, -6), tol: 1e-5 });
+    { const n = 100000; let a = 0, b = 0; for (let i = 0; i < n; i++) { const x = 3 * R.normal(), x2 = 3 * R.normal(); a += Math.abs(x + 6); b += Math.abs(x - x2); }
+      rows.push({ name: '核形式 $\\E|X-y|-\\frac12\\E|X-X\'|$（MC，$n=10^5$）', analytic: crpsN(0, 3, -6), numeric: a / n - 0.5 * b / n, tol: 0.04 }); }
+    rows.push({ name: 'CRPS $=2\\int_0^1\\rho_\\tau(y-F^{-1}(\\tau))d\\tau$', analytic: crpsN(0, 3, -6), numeric: 2 * M.integrate(t => { const q = 3 * M.normInv(t); return pinball(-6, q, t); }, 1e-9, 1 - 1e-9, 1e-9), tol: 2e-3 });
+    rows.push({ name: '算例 2：对数得分 $\\log3+\\frac12\\log2\\pi+2=4.0176$', analytic: Math.log(3) + 0.5 * Math.log(2 * Math.PI) + 2, numeric: -Math.log(M.normPdf(-6, 0, 3)), tol: 1e-10 });
+    { const m = 0.5, sv = 1.3, eAbs = (mu, v) => { const sd = Math.sqrt(v), a = mu / sd; return sd * (2 * phi(a) + a * (2 * Phi(a) - 1)); };
+      rows.push({ name: '期望对数得分闭式（$m=0.5,s=1.3$）vs 积分', analytic: Math.log(sv) + 0.5 * Math.log(2 * Math.PI) + (1 + m * m) / (2 * sv * sv), numeric: M.integrate(y => phi(y) * -Math.log(M.normPdf(y, m, sv)), -12, 12), tol: 1e-6 });
+      rows.push({ name: '期望 CRPS $=\\E|\\N(m,1+s^2)|-s/\\sqrt\\pi$ vs 积分', analytic: eAbs(m, 1 + sv * sv) - sv / SQPI, numeric: M.integrate(y => phi(y) * crpsN(m, sv, y), -12, 12), tol: 1e-6 });
+      rows.push({ name: '线性得分期望 $-1/\\sqrt{2\\pi(1+s^2)}$（$m=0$）', analytic: -1 / Math.sqrt(2 * Math.PI * (1 + sv * sv)), numeric: M.integrate(y => phi(y) * -M.normPdf(y, 0, sv), -12, 12), tol: 1e-7 }); }
+    { const sc = 3 * Math.sqrt(3 / 5); rows.push({ name: '$t_5$ 的 CRPS 闭式 vs 数值积分（$y=-6$，标准差 3）：4.5011', analytic: crpsT(-6, sc, 5), numeric: M.integrate(z => M.tCdf(z / sc, 5) ** 2, -400, -6, 1e-10) + M.integrate(z => (1 - M.tCdf(z / sc, 5)) ** 2, -6, 400, 1e-10), tol: 2e-3 }); }
+    { const S = simBTC(SC.rng(77), 3000, 4), u = M.range(BURN, S.N).map(t => M.tCdf(S.r[t] / (Math.sqrt(S.s2[t] * 3 / 5)), 5));
+      rows.push({ name: '正确预测的 PIT：$\\Var(u)=1/12$（3000 天）', analytic: 1 / 12, numeric: M.variance(u, 0), tol: 0.004 });
+      rows.push({ name: '正确预测的 PIT：$\\E u=1/2$', analytic: 0.5, numeric: M.mean(u), tol: 0.015 }); }
+    rows.push({ name: '手算 pinball（$\\tau=0.05,q=-4$）= 0.5', analytic: 0.5, numeric: M.mean([-5, 1, 2].map(y => pinball(y, -4, 0.05))), tol: 1e-12 });
+    { const d = dmTest(EX_D, 1); rows.push({ name: '算例 3：NW 长期方差 0.1450', analytic: 0.2833333 - 0.1383333, numeric: d.lrv, tol: 1e-6 }); rows.push({ name: '算例 3：DM = 2.5731', analytic: 2.5731, numeric: d.st, tol: 1e-4 }); }
+    rows.push({ name: '习题 5：$\\hat S=0.25+2(\\frac23\\cdot0.05+\\frac13\\cdot0.03)=0.3367$', analytic: 0.3367, numeric: 0.25 + 2 * (2 / 3 * 0.05 + 1 / 3 * 0.03), tol: 1e-4 });
+    { const c = combStats(1, 1.5, 0.5); rows.push({ name: '算例 4：$w^*=0.8571$', analytic: 6 / 7, numeric: c.w, tol: 1e-10 }); rows.push({ name: '算例 4：$\\sigma_c^2=0.9643$ = 数值最小', analytic: c.vmin, numeric: M.linspace(0, 1.5, 150001).reduce((a, w) => Math.min(a, c.V(w)), Infinity), tol: 1e-8 }); rows.push({ name: '算例 4：等权 $V(\\frac12)=1.1875$', analytic: 1.1875, numeric: c.V(0.5), tol: 1e-12 }); rows.push({ name: '算例 4：$T^*=4.32$', analytic: 4.32, numeric: c.Tstar, tol: 0.005 });
+      rows.push({ name: '$V(w)=\\sigma_c^2+D(w-w^*)^2$（$w=0.2$）', analytic: c.vmin + c.D * (0.2 - c.w) ** 2, numeric: c.V(0.2), tol: 1e-12 }); }
+    { const c = combStats(1, 1.1, 0.6), a = 0.66, b = 1.1 * 0.8, T = 20, Rn = 20000; let se = 0;
+      for (let rep = 0; rep < Rn; rep++) { let xy = 0, xx = 0; for (let t = 0; t < T; t++) { const z1 = R.normal(), z2 = R.normal(), e2 = a * z1 + b * z2, x = e2 - z1; xy += x * e2; xx += x * x; } const w = xy / xx, z1 = R.normal(), z2 = R.normal(); se += (w * z1 + (1 - w) * (a * z1 + b * z2)) ** 2; }
+      rows.push({ name: '估计权重的样本外 MSE $=\\sigma_c^2(1+\\frac1{T-2})$（$T=20$，MC $2\\times10^4$）', analytic: c.vmin * (1 + 1 / 18), numeric: se / Rn, tol: 0.03 });
+      rows.push({ name: '习题 8：$T^*=15.2$（$\\sigma_2=1.2,\\rho=0.7$）', analytic: 15.2, numeric: combStats(1, 1.2, 0.7).Tstar, tol: 0.05 }); }
+    { const I = M.range(0, 1000).map(i => (i % 100 === 0 ? 1 : 0)); rows.push({ name: 'Kupiec：突破率恰为 $\\tau$ 时 LR = 0', analytic: 0, numeric: kupiec(I, 0.01).lr, tol: 1e-9 }); }
+    { let hit = 0; const n = 20000; for (let i = 0; i < n; i++) { let mx = -Infinity; for (let k = 0; k < 10; k++) mx = Math.max(mx, R.normal()); if (mx > 1.645) hit++; }
+      rows.push({ name: '数据窥探：$\\rho=0,K=10$ 时 $\\P(\\max z_k\\gt1.645)=1-0.95^{10}$', analytic: 1 - Math.pow(Phi(1.645), 10), numeric: hit / n, tol: 0.012 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

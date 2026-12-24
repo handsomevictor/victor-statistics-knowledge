@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A12 广义线性模型 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A12">
+<main><h1>A12 广义线性模型</h1>
+<p class="subtitle">A11 的线性回归适合预测连续的数值，它默认误差大致服从正态分布，而且每个观测的波动一样大。很多问题不是这样。有的结果只有「是」和「否」：公司会不会违约，明天是涨还是跌。有的结果是个数：一分钟成交几笔，一年跳空几次。广义线性模型（generalized linear model, GLM）把线性回归推广到这些情形。它先照旧算出各个变量的加权和，再用一个函数把加权和变成概率或平均个数。不管结果是哪一种，拟合用的都是同一个算法：迭代重加权最小二乘（iteratively reweighted least squares, IRLS），也就是一轮一轮地做加权最小二乘。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong></p>
+<ul>
+  <li>公司的违约概率如何随杠杆率变化？杠杆率每增加 1，违约的「优势」翻几倍？优势是违约概率除以不违约概率。</li>
+  <li>一个交易时段的成交笔数，如何随波动率增加？</li>
+  <li>如果计数数据的方差远大于均值，软件报出的标准误还可信吗？</li>
+</ul>
+<p>下面这张表是全章的骨架。三种回归的第二行完全一样，都是先算各个变量的加权和 $\eta$，不同的是其余几行。表里的名词会在本节的术语表和第 3 节逐个解释，现在可以先看最后一行：同样是系数 $\beta$，在三种回归里的含义不同。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>组成</th><th>线性回归（A11）</th><th>逻辑回归</th><th>泊松回归</th></tr></thead>
+<tbody>
+<tr><td>随机部分：$Y\mid\bm x$ 的分布</td><td>正态</td><td>伯努利</td><td>泊松</td></tr>
+<tr><td>系统部分：线性预测子</td><td colspan="3" style="text-align:center">$\eta=\bm x\T\bm\beta$</td></tr>
+<tr><td>连接函数 $g(\mu)=\eta$</td><td>恒等 $\mu$</td><td>logit $\log\frac{\mu}{1-\mu}$</td><td>对数 $\log\mu$</td></tr>
+<tr><td>方差函数 $V(\mu)$</td><td>$1$（乘 $\sigma^2$）</td><td>$\mu(1-\mu)$</td><td>$\mu$</td></tr>
+<tr><td>系数的含义</td><td>$x$ 增加 1，均值增加 $\beta$</td><td>$x$ 增加 1，优势乘以 $e^{\beta}$</td><td>$x$ 增加 1，均值乘以 $e^{\beta}$</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+<p>本章的 $\log$ 都是自然对数。</p>
+
+<div class="box recap">
+  <div class="box-title">最大似然（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>最大似然估计（maximum likelihood estimation, MLE）的做法是：数据固定不动，挑一个参数，让手上这批数据出现的可能性最大。很多个概率相乘不好算，所以取对数变成相加，叫对数似然，记作 $\ell$。</p>
+  <p>例子：10 家公司里有 2 家违约，违约概率设为 $p$，那么 $\ell(p)=2\log p+8\log(1-p)$。$p$ 取 0.1、0.2、0.4，$\ell$ 依次是 −5.45、−5.00、−5.92。最高点在 $p=0.2$，正好是样本里的违约比例。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">得分与 Fisher 信息（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>对数似然的一阶导数叫得分（score），也就是坡度，在最高点等于 0。二阶导数取负号、再取平均，叫 Fisher 信息，它量的是最高点附近有多尖。越尖，参数估得越准：样本大时，MLE 的方差约等于 Fisher 信息的倒数。</p>
+  <p>3.1 还要用到一条性质：把真实参数代进去，得分的平均是 0。验一下：一家公司的违约概率是 0.2，得分在违约时是 $1/0.2=5$，不违约时是 $-1/0.8=-1.25$，平均是 $0.2\times5-0.8\times1.25=0$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Newton 法</div>
+  <p>要找一条曲线 $f$ 的最高点，又没有现成公式，可以一步步逼近。Newton 法在当前位置用一条抛物线贴住曲线，然后直接跳到抛物线的顶点：</p>
+  $$x_{\text{新}}=x-\frac{f'(x)}{f''(x)}$$
+  <p>例子：观察到一个泊松计数 2，参数 $\lambda$ 的对数似然是 $2\log\lambda-\lambda$，再加一个和 $\lambda$ 无关的常数。最高点在 $\lambda=2$。从 1 出发，$f'(1)=1$、$f''(1)=-2$，跳到 1.5。接下来是 1.875、1.992、1.99997，离答案越近，误差缩小得越快。有多个参数时，$f'$ 换成一阶导数排成的向量（梯度），$f''$ 换成二阶导数排成的矩阵（Hessian），除法换成乘逆矩阵。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">加权最小二乘（在 <a href="A11-linear-regression.html">A11</a> 的公式里加上权重）</div>
+  <p>普通最小二乘把每个点看得一样重，$\hat{\bm\beta}=(X\T X)^{-1}X\T\bm y$。如果有的点测得更准，就给它更大的权重 $w_i$，最小化 $\sum_iw_i(y_i-\bm x_i\T\bm\beta)^2$。把权重排在对角矩阵 $W$ 的对角线上，解是：</p>
+  $$\hat{\bm\beta}=(X\T WX)^{-1}X\T W\bm y$$
+  <p>最好的权重是方差的倒数：方差越小，权重越大。例子：模型里只有一个常数，两个读数是 10 和 14，权重是 3 和 1，那么估计值就是加权平均 $(3\times10+1\times14)/4=11$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">伯努利、泊松、负二项的均值与方差（<a href="A02-discrete-distributions.html">A02</a>）</div>
+  <p>伯努利是一次「是 / 否」：概率为 $p$ 时，均值是 $p$，方差是 $p(1-p)$。泊松是一段时间里的次数：均值和方差都是 $\lambda$。负二项也是计数，但发生的强度时高时低，所以方差比均值大：均值为 $\mu$、形状参数为 $k$ 时，方差是 $\mu+\mu^2/k$。A02 把这个形状参数记作 $r$。</p>
+  <p>例子：平均每小时成交 20 笔。如果是泊松，标准差是 $\sqrt{20}\approx4.5$。如果是 $k=2$ 的负二项，方差是 $20+400/2=220$，标准差约 14.8。平均数一样，波动差了三倍多。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>响应变量</td><td>response</td><td>要预测或解释的那个结果，记作 $Y$，例如是否违约、成交笔数</td></tr>
+<tr><td>线性预测子</td><td>linear predictor, $\eta$</td><td>各个解释变量的加权和，可以是任何实数</td></tr>
+<tr><td>连接函数</td><td>link function, $g$</td><td>把均值拉到整条数轴上的函数，这样才能用加权和来表示。例如把 0 到 1 之间的概率变成任意实数</td></tr>
+<tr><td>指数族</td><td>exponential family</td><td>一大类分布的统一写法，正态、伯努利、泊松、伽马都在里面</td></tr>
+<tr><td>自然参数</td><td>canonical parameter, $\theta$</td><td>写成指数族以后，直接和 $y$ 相乘的那个参数</td></tr>
+<tr><td>累积量函数</td><td>log-partition, $b(\theta)$</td><td>指数族里的一个函数：它的斜率给出均值，弯曲程度给出方差</td></tr>
+<tr><td>离散参数</td><td>dispersion, $\phi$</td><td>在均值决定的方差之外，再整体放大或缩小多少倍。和 A02 里负二项的「离散参数」不是同一个数</td></tr>
+<tr><td>方差函数</td><td>variance function, $V(\mu)$</td><td>说明方差怎样随均值变化</td></tr>
+<tr><td>规范连接</td><td>canonical link</td><td>让 $\eta$ 恰好等于自然参数的那个连接函数，每个指数族分布自带一个</td></tr>
+<tr><td>优势</td><td>odds</td><td>发生的概率除以不发生的概率。概率 0.8 的优势是 4</td></tr>
+<tr><td>优势比</td><td>odds ratio</td><td>两个优势相除。逻辑回归里，$x$ 加 1 对应的优势比是 $e^\beta$</td></tr>
+<tr><td>logit</td><td>log-odds</td><td>优势的对数，也叫对数几率</td></tr>
+<tr><td>边际效应</td><td>marginal effect</td><td>$x$ 增加一点点，概率本身变化多少</td></tr>
+<tr><td>线性概率模型</td><td>linear probability model, LPM</td><td>直接用最小二乘拟合 0/1 结果，把直线的高度当作概率</td></tr>
+<tr><td>IRLS</td><td>iteratively reweighted least squares</td><td>迭代重加权最小二乘：每一轮做一次加权最小二乘，再按结果更新权重</td></tr>
+<tr><td>工作响应</td><td>working response, $z$</td><td>IRLS 每一轮里代替 $y$ 去做最小二乘的那个量</td></tr>
+<tr><td>完全分离</td><td>separation</td><td>某个变量组合把 0 和 1 完全分开。这时系数会一直变大，MLE 不存在</td></tr>
+<tr><td>偏移</td><td>offset</td><td>系数固定为 1 的一项，用来处理各个观测的时长或规模不同</td></tr>
+<tr><td>过度离散</td><td>overdispersion</td><td>数据的实际方差大于模型假设的方差</td></tr>
+<tr><td>拟泊松</td><td>quasi-Poisson</td><td>系数照泊松回归算，只把标准误按实际的离散程度放大</td></tr>
+<tr><td>饱和模型</td><td>saturated model</td><td>每个观测都拟合得分毫不差的模型，用来当作参照</td></tr>
+<tr><td>偏差</td><td>deviance, $D$</td><td>模型离「完美拟合」有多远，用对数似然来量，作用和残差平方和一样。它和估计的「偏差（bias）」是两回事</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A02 伯努利、泊松、负二项分布</li>
+      <li>A07 最大似然、Fisher 信息</li>
+      <li>A08 似然比检验；A11 最小二乘</li>
+      <li>Newton 法、加权最小二乘：看上面的回顾框就够</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>识别指数族，从 $b(\theta)$ 求出均值与方差</li>
+      <li>拟合逻辑回归和泊松回归，并说清楚系数的含义</li>
+      <li>推导 IRLS，理解它为什么就是 Newton 法</li>
+      <li>用偏差比较模型，诊断过度离散与完全分离</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：把直线「弯」到合法的范围里</h2>
+<p>先看直接用线性回归会出什么问题。把「违约」记成 1，「没违约」记成 0，拿它对杠杆率做最小二乘，直线的高度就当作违约概率。这种做法叫线性概率模型（linear probability model, LPM）。麻烦在于直线没有上限和下限，往两边一延伸，就会给出负的概率，或者大于 1 的概率。Python [3] 里就有约 10% 的公司分到了负的违约概率。用最小二乘拟合成交笔数也一样，会预测出负的笔数。</p>
+<p>GLM 的办法是分两步走：</p>
+<ul>
+  <li><strong>先算加权和。</strong>$\eta=\beta_0+\beta_1x$，和线性回归一样。$\eta$ 可以是任何实数，不加限制。</li>
+  <li><strong>再把它压进合法的范围。</strong>用一个单调函数 $\mu=g^{-1}(\eta)$，把 $\eta$ 变成均值 $\mu$。概率要压到 $(0,1)$，平均个数要压到 $(0,\infty)$。</li>
+</ul>
+<p>以逻辑回归为例，这个函数是一条 S 形曲线：$\eta=0$ 对应概率 0.5，$\eta=3$ 对应约 0.95，$\eta=-3$ 对应约 0.05。$\eta$ 再大，概率也只会贴近 1，不会超过 1。反过来，把 $\mu$ 变回 $\eta$ 的函数 $g$ 叫<strong id="gl-1">连接函数</strong>（link function），它把均值和加权和连在一起。</p>
+<p>还有一个想法和方差有关。线性回归默认每个观测的波动一样大，而 0/1 数据和计数数据的波动会跟着均值变。伯努利的方差是 $\mu(1-\mu)$：概率 0.5 时是 0.25，概率 0.01 时只有约 0.01。泊松的方差等于均值：平均 100 笔的时段，波动自然比平均 4 笔的时段大。所以拟合时不该把每个观测看得一样重：谁提供的信息多，谁的权重就大。</p>
+<p>谁提供的信息多？这里容易弄反：波动小的观测，权重不一定大。我们要估计的是加权和 $\eta$，不是概率本身。概率接近 0 或 1 时，$\eta$ 变很多，概率也几乎不动，所以从这样的观测里很难看出 $\eta$ 该是多少，权重反而小。权重取决于均值，而均值要拟合之后才知道，所以算法只能边拟合边更新权重。IRLS 名字里的「重加权」就是这个意思，3.4 会算出具体的权重。</p>
+
+<div class="viz" id="viz-link">
+  <p class="viz-title"><span class="viz-no">图 1</span>连接函数：手动调系数，与最大似然比较</p>
+  <p class="viz-desc">这张图让你亲手找一条最贴合数据的 S 形曲线。横轴是杠杆率，纵轴是违约概率。300 个小圆点是 300 家公司，违约的在 1 附近，没违约的在 0 附近，上下错开一点是为了不重叠。方块是把杠杆率分成 8 段后，每段的实际违约率。实线是当前系数对应的曲线。读数里的 $\ell$ 是对数似然，越大越好，也就是越接近 0 越好；$\ell_{\max}$ 是能达到的最大值。</p>
+  <div class="controls" id="ctl-link"></div>
+  <div class="sc-chart" id="ch-link"></div>
+  <div id="ro-link"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>手动调 $\beta_0$、$\beta_1$，让曲线尽量穿过方块。看读数里的「差」能缩到多小。</li>
+      <li>点「拟合 MLE」，直接跳到最优。再切换到 probit、cloglog，每次切换后都重新点一次「拟合 MLE」。这是另外两种连接函数，3.2 会讲。</li>
+      <li>勾选「线性概率模型」，看那条直线在哪里跌到 0 以下。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\beta_1$ 离 0 越远，曲线越陡：正数时往上升，负数时往下降。改变 $\beta_0$，曲线左右平移。曲线穿过 0.5 的位置是 $x=-\beta_0/\beta_1$，因为那里 $\eta=0$。</li>
+      <li>三种连接函数重新拟合后，曲线很接近。和 logit 相比，另外两条在任何位置的概率相差都不超过 3 个百分点。差得最多的是 probit 和 cloglog：在最右端杠杆率 4 处，约为 0.72 对 0.77。$\ell_{\max}$ 也很接近：logit 是 −122.98，probit 是 −122.56，cloglog 是 −124.24。所以选哪个连接函数，通常不如选哪些变量重要。</li>
+      <li>probit 的斜率约为 logit 的 $1/1.7$。这两条曲线几乎一样，系数却不同，是因为两者量 $\eta$ 的单位不同，3.2 会解释。</li>
+      <li>线性概率模型在杠杆率低的地方预测出负概率。这里真实的违约率接近 0，曲线会放平，直线却只能继续往下走。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 指数族</h3>
+<p>正态、伯努利、泊松看上去是三种毫不相干的分布。如果每种分布都要单独推一遍均值、方差和拟合算法，同样的事就要做很多次。好在这些分布可以写成同一个样子，叫指数族。写成这个样子以后，结论推一次就都能用。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">指数族（exponential family，单参数、带离散参数的形式）</div>
+  <p style="margin:0">$$f(y;\theta,\phi)=\exp\Big\{\frac{y\theta-b(\theta)}{a(\phi)}+c(y,\phi)\Big\}.$$ $\theta$ 是<strong>自然参数</strong>（canonical parameter），$b(\theta)$ 是<strong>累积量函数</strong>（log-partition），$\phi$ 是离散参数（dispersion）。通常 $a(\phi)=\phi$；伯努利、泊松的 $\phi=1$。</p>
+</div>
+<p>式子里的四样东西各管一件事：</p>
+<ul>
+  <li>$\theta$ 决定分布的位置，也就是均值在哪里。$y$ 和 $\theta$ 只在 $y\theta$ 这一项里相遇。</li>
+  <li>$b(\theta)$ 负责让所有概率加起来等于 1。下面会看到，均值和方差都藏在它里面。</li>
+  <li>$\phi$ 管波动的整体大小。正态的 $\phi$ 就是 $\sigma^2$。伯努利和泊松没有这个旋钮，$\phi$ 固定为 1。</li>
+  <li>$c(y,\phi)$ 和 $\theta$ 无关，估计 $\theta$ 时可以不管它。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">把伯努利装进这个样子</div>
+  <p class="step"><b>第 1 步：写出概率。</b>$y$ 取 1 的概率是 $p$，取 0 的概率是 $1-p$，合成一个式子是 $p^y(1-p)^{1-y}$。</p>
+  <p class="step"><b>第 2 步：取对数再取指数，把含 $y$ 的项放在一起。</b>$$p^y(1-p)^{1-y}=\exp\Big\{y\log\frac{p}{1-p}+\log(1-p)\Big\}$$</p>
+  <p class="step"><b>第 3 步：和定义对照。</b>乘在 $y$ 上的就是自然参数，所以 $\theta=\log\frac{p}{1-p}$，反解得到 $p=\frac{1}{1+e^{-\theta}}$，于是 $1-p=\frac{1}{1+e^{\theta}}$。剩下的一项是 $-b(\theta)$，所以 $b(\theta)=-\log(1-p)=\log(1+e^\theta)$。</p>
+  <p class="step"><b>第 4 步：代入数字。</b>设 $p=0.8$，那么 $\theta=\log4\approx1.386$，$b(\theta)=\log5\approx1.609$。</p>
+</div>
+
+<p>现在推均值和方差，结论是两者全部由 $b$ 决定。思路是：先对 $\theta$ 求一阶导数，利用「得分的平均为 0」得到均值；再求二阶导数，利用信息恒等式得到方差。要用的是得分函数的两条恒等式（A07）：$\E[\partial_\theta\log f]=0$，$\E[\partial^2_\theta\log f]=-\E[(\partial_\theta\log f)^2]$。第二条就是信息恒等式：曲线弯得有多厉害，等于坡度的平方平均有多大。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\partial_\theta\log f &= \frac{y-b'(\theta)}{a(\phi)} && \text{对 }\theta\text{ 求导，}c(y,\phi)\text{ 不含 }\theta\text{，导数为 0} \\
+\E[Y] &= b'(\theta) && \E[\partial_\theta\log f]=0\text{，所以分子的平均是 0} \\
+\partial^2_\theta\log f &= -\frac{b''(\theta)}{a(\phi)} && \text{再求导，}y\text{ 消失了，结果是常数} \\
+\frac{b''(\theta)}{a(\phi)} &= \E\Big[\frac{(Y-b'(\theta))^2}{a(\phi)^2}\Big]=\frac{\Var(Y)}{a(\phi)^2} && \text{信息恒等式；}b'(\theta)\text{ 是均值，所以分子是方差} \\
+\Var(Y) &= a(\phi)\,b''(\theta)=\phi\,V(\mu),\quad V(\mu)=b''\big((b')^{-1}(\mu)\big) && \text{两边乘 }a(\phi)^2\text{；取 }a(\phi)=\phi
+\end{aligned}
+$$
+</div>
+<p>结论是：$b$ 的斜率 $b'(\theta)$ 是均值，$b$ 的弯曲程度 $b''(\theta)$ 乘以 $\phi$ 是方差。最后一行的 $V(\mu)$ 叫<strong>方差函数</strong>，它只是把 $b''$ 改用均值来表示：先由均值 $\mu$ 反查出 $\theta$，再代进 $b''$。</p>
+<p>用刚才的伯努利检查一下。$b'(\theta)=\frac{e^\theta}{1+e^\theta}$，在 $\theta=\log4$ 处等于 $4/5=0.8$，正是 $p$。$b''(\theta)$ 等于 $0.8\times0.2=0.16$，正是方差 $p(1-p)$。</p>
+<p>常见分布都能这样拆开，结果列在下表。每一行只要看 $b(\theta)$，后面几列都可以由它求导得到。伽马分布描述正的、右偏的连续量，例如成交额。形状参数为 $k$ 时，它的方差是 $\mu^2/k$，所以标准差和均值成正比。它的自然参数是 $-1/\mu$，习惯上把负号并进系数里，所以规范连接直接叫「倒数」。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>分布</th><th>$\theta$</th><th>$b(\theta)$</th><th>$\mu=b'(\theta)$</th><th>$V(\mu)$</th><th>规范连接</th></tr></thead>
+<tbody>
+<tr><td>正态 $\N(\mu,\sigma^2)$</td><td>$\mu$</td><td>$\theta^2/2$</td><td>$\theta$</td><td>$1$（$\phi=\sigma^2$）</td><td>恒等</td></tr>
+<tr><td>伯努利 $(p)$</td><td>$\log\frac{p}{1-p}$</td><td>$\log(1+e^\theta)$</td><td>$\frac{1}{1+e^{-\theta}}$</td><td>$\mu(1-\mu)$</td><td>logit</td></tr>
+<tr><td>泊松 $(\lambda)$</td><td>$\log\lambda$</td><td>$e^\theta$</td><td>$e^\theta$</td><td>$\mu$</td><td>对数</td></tr>
+<tr><td>伽马（形状 $k$）</td><td>$-1/\mu$</td><td>$-\log(-\theta)$</td><td>$-1/\theta$</td><td>$\mu^2$（$\phi=1/k$）</td><td>倒数</td></tr>
+</tbody></table></div>
+<p>最后一列回答「连接函数该选哪个」。每个指数族分布都自带一个现成的选择：让加权和直接等于自然参数。使 $\theta=\eta$ 的连接函数 $g=(b')^{-1}$ 称为<strong id="gl-2">规范连接</strong>（canonical link）。对伯努利，它是 logit；对泊松，它是对数。选它有三个好处：</p>
+<ul>
+  <li><strong>数据可以压缩。</strong>把 $\theta_i=\bm x_i\T\bm\beta$ 代进对数似然，含数据 $\bm y$ 又含 $\bm\beta$ 的只有 $\bm\beta\T X\T\bm y$ 这一项。所以估计 $\bm\beta$ 只需要 $X\T\bm y$ 这几个数，不需要逐个记住每个 $y_i$。这样的量叫充分统计量（sufficient statistic）。</li>
+  <li><strong>对数似然是凹的。</strong>它像一个倒扣的碗，没有假的最高点，往上走总不会走错山头。</li>
+  <li><strong>两种算法合成一种。</strong>Newton 法用的是实际的二阶导数，另一种叫 Fisher scoring 的方法用的是二阶导数的平均值。规范连接下，二阶导数里没有 $\bm y$，取不取平均都一样，所以两种方法完全相同。</li>
+</ul>
+
+<div class="viz" id="viz-expfam">
+  <p class="viz-title"><span class="viz-no">图 2</span>指数族：$b(\theta)$ 的斜率是均值，曲率是方差</p>
+  <p class="viz-desc">这张图让你亲眼核对「斜率是均值，弯曲程度是方差」。左图的横轴是自然参数 $\theta$，曲线是 $b(\theta)$，虚线是当前位置的切线。右图是同一个 $\theta$ 对应的分布，竖线标出均值，横线标出均值左右各 1 个标准差。读数把 $b'(\theta)$、$b''(\theta)$ 和直接从分布算出的均值、方差放在一起比较。</p>
+  <div class="controls" id="ctl-expfam"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ef-b"></div>
+    <div class="sc-chart" id="ch-ef-p"></div>
+  </div>
+  <div id="ro-expfam"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「伯努利」，把 $\theta$ 从 −2.5 拉到 2.5。切线的斜率怎样变化？曲线在哪里弯得最厉害？</li>
+      <li>选「泊松」，把 $\theta$ 从 0 拉到 1。均值乘以多少？</li>
+      <li>选「正态（σ = 1）」，拉动 $\theta$，看右图的宽窄变不变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>伯努利：左端几乎是平的，右端的斜率接近 1。斜率就是均值，所以概率从接近 0 走到接近 1。曲线在 $\theta=0$ 处弯得最厉害，那里 $p=0.5$，方差达到最大值 0.25。</li>
+      <li>泊松：读数里的 $b'(\theta)$ 和 $b''(\theta)$ 始终相等，因为 $b=e^\theta$ 求几次导都是自己。这就是「泊松的均值等于方差」。$\theta$ 加 1，均值乘以 $e\approx2.72$。</li>
+      <li>正态：$b=\theta^2/2$ 的二阶导数处处是 1，所以右图只平移，不变宽。方差不随均值变，这正是普通最小二乘不需要加权的原因。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 GLM 的三个组成</h3>
+<p>有了指数族，就可以把第 2 节的想法写成正式的定义。要说清楚一个 GLM，只需要回答三个问题：结果服从什么分布？加权和里放哪些变量？用什么函数把两者连起来？</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">广义线性模型</div>
+  <ol style="margin:0">
+    <li><strong>随机部分：</strong>$Y_i\mid\bm x_i$ 独立，服从指数族分布，均值 $\mu_i$；</li>
+    <li><strong>系统部分：</strong>线性预测子 $\eta_i=\bm x_i\T\bm\beta$；</li>
+    <li><strong>连接：</strong>$g(\mu_i)=\eta_i$，$g$ 单调可微。</li>
+  </ol>
+</div>
+<p>$\bm x_i$ 是第 $i$ 个观测的解释变量，第一个分量通常是 1，对应截距。选正态分布和恒等连接 $g(\mu)=\mu$，就回到 A11 的线性回归。</p>
+<p>结果是 0 或 1 时，常用的连接函数有三个：</p>
+<ul>
+  <li><strong>logit：</strong>$g(\mu)=\log\frac{\mu}{1-\mu}$，也就是优势的对数。它是伯努利的规范连接，也是默认选择。</li>
+  <li><strong>probit：</strong>$g=\Phi^{-1}$，其中 $\Phi$ 是标准正态的分布函数。它有一个形象的来源：设想每家公司有一个看不见的「财务压力」$Y^*=\eta+\varepsilon$，$\varepsilon\sim\N(0,1)$。压力超过 0 就违约，也就是 $Y=\mathbb 1[Y^*\gt0]$，这个记号表示条件成立记 1，否则记 0。违约概率是 $\P(\eta+\varepsilon\gt0)=\P(\varepsilon\gt-\eta)$。标准正态左右对称，大于 $-\eta$ 的概率等于小于 $\eta$ 的概率，所以违约概率正好是 $\Phi(\eta)$。看不见的 $Y^*$ 叫潜变量（latent variable）。</li>
+  <li><strong>cloglog：</strong>$g(\mu)=\log(-\log(1-\mu))$，全称是互补双对数（complementary log-log）。前两条 S 形曲线左右对称，这一条不对称：离开 0 时慢，靠近 1 时快。它常用于稀有事件，背后有一个自然的场景：事件在一年里随时可能发生，而我们只记录「有没有发生过」。违约就常常这样记录。设一年里的信用事件次数服从泊松分布，均值是 $\lambda=e^\eta$。泊松取 0 的概率是 $e^{-\lambda}$，所以「次数 $\ge1$」的概率是 $1-e^{-\lambda}$，也就是 $\mu=1-e^{-e^\eta}$。反解出 $\eta$，就是 cloglog。</li>
+</ul>
+<p>logit 也可以用潜变量解释，只要让 $\varepsilon$ 服从标准逻辑分布。这个分布的形状很像正态，但更宽：方差是 $\pi^2/3$，标准差约 1.81，而 probit 里的标准差是 1。噪声更大，要得到同样的概率曲线，系数就要跟着放大。如果两种分布的形状完全一样，放大的倍数就是标准差之比 1.81。逻辑分布的中间更尖、尾巴更厚，所以实际的倍数略小：logit 系数约为 probit 的 1.6–1.8 倍。图 1 里的 $1/1.7$ 就是这么来的。</p>
+
+<h3>3.3 逻辑回归</h3>
+<p>逻辑回归是结果为 0 或 1、用 logit 连接的 GLM。第 $i$ 家公司的违约概率是：</p>
+$$\mu_i=\P(Y_i=1\mid\bm x_i)=\sigma(\bm x_i\T\bm\beta),\qquad\sigma(t)=1/(1+e^{-t})$$
+<p>$\sigma(t)$ 就是第 2 节说的 S 形曲线，它把任意实数变成 0 到 1 之间的数。这里的 $\sigma$ 是函数名，和标准差无关。</p>
+<p>要估计 $\bm\beta$，就要让对数似然最大。思路是：先把对数似然写成 $\eta_i$ 的函数，再求一阶导数，得到最高点要满足的方程，最后求二阶导数，确认它是一个倒扣的碗。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(\bm\beta) &= \sum_i\big[y_i\log\mu_i+(1-y_i)\log(1-\mu_i)\big] && y_i=1\text{ 时只剩前一项，}y_i=0\text{ 时只剩后一项} \\
+&=\sum_i\big[y_i\eta_i-\log(1+e^{\eta_i})\big] && \log\tfrac{\mu}{1-\mu}=\eta,\ \log(1-\mu)=-\log(1+e^{\eta}) \\
+\nabla\ell &= \sum_i\big(y_i-\sigma(\eta_i)\big)\bm x_i=X\T(\bm y-\bm\mu) && \tfrac{d}{d\eta}\log(1+e^\eta)=\sigma(\eta)\text{；}\eta_i\text{ 对 }\bm\beta\text{ 的导数是 }\bm x_i \\
+\nabla^2\ell &= -\sum_i\sigma(\eta_i)\big(1-\sigma(\eta_i)\big)\bm x_i\bm x_i\T=-X\T WX,\quad W=\operatorname{diag}\big(\mu_i(1-\mu_i)\big) && \sigma'=\sigma(1-\sigma) \\
+&\preceq 0 && \text{处处半负定 ⇒ }\ell\text{ 凹，局部最大即全局最大}
+\end{aligned}
+$$
+</div>
+<p>最后一行的「半负定」是说：不管从哪个方向走，曲面都只会往下弯，不会往上翘。因为每个 $\mu_i(1-\mu_i)$ 都是正数，前面又带负号。</p>
+<p><strong>最高点满足什么条件。</strong>令一阶导数为 0，得到得分方程 $X\T(\bm y-\hat{\bm\mu})=\bm0$。它的意思是：把残差 $y_i-\hat\mu_i$ 和任何一个解释变量逐个相乘再加起来，结果都是 0。所以残差和这些变量之间不再有直线关系；弯曲的关系仍然可能存在。$X$ 的第一列全是 1，所以方程的第一行就是残差之和为 0，也就是说：<strong>拟合的概率之和等于观测到的 1 的个数</strong>。模型预测的违约总数和实际违约总数正好对上，这叫整体上「校准」。</p>
+<p><strong>系数的含义。</strong>系数说的是优势（odds），不是概率。优势 $\frac{\mu}{1-\mu}=e^{\eta}$，所以 $x_j$ 增加 1 时，$\eta$ 增加 $\beta_j$，优势乘以 $e^{\beta_j}$。这个倍数叫优势比（odds ratio），不管从哪里出发都一样。</p>
+<p>概率本身的变化就不是常数了。$x_j$ 增加一点点，概率变化的速度叫边际效应：</p>
+$$\frac{\partial\mu}{\partial x_j}=\beta_j\mu(1-\mu)$$
+<p>它在 $\mu=0.5$ 处最大，等于 $\beta_j/4$。所以有个「除以 4」法则：系数除以 4，就是 $x_j$ 增加 1 时概率最多大约变多少。概率越靠近 0 或 1，同样的变化起的作用越小。</p>
+
+<div class="box example">
+  <div class="box-title">杠杆率加 1，优势和概率各变多少</div>
+  <p class="step"><b>设定</b>违约模型是 $\eta=-3+1\times\text{杠杆率}$，系数 $\beta=1$。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>杠杆率</th><th>$\eta$</th><th>优势 $e^\eta$</th><th>违约概率 $\mu$</th></tr></thead>
+  <tbody>
+  <tr><td>2</td><td>−1</td><td>0.37</td><td>0.269</td></tr>
+  <tr><td>3</td><td>0</td><td>1</td><td>0.500</td></tr>
+  <tr><td>6</td><td>3</td><td>20.1</td><td>0.953</td></tr>
+  <tr><td>7</td><td>4</td><td>54.6</td><td>0.982</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>看优势</b>从 2 到 3，优势从 0.37 变成 1；从 6 到 7，优势从 20.1 变成 54.6。两次都是乘以 $e^1\approx2.72$。</p>
+  <p class="step"><b>看概率</b>从 2 到 3，概率上升 23 个百分点，接近「除以 4」给出的上限 25 个百分点。从 6 到 7，只上升 3 个百分点，因为概率已经快到顶了。</p>
+</div>
+
+<p>逻辑回归有一种失败的方式：数据分得太开，反而算不出系数。</p>
+<div class="box prop" id="fx-3">
+  <div class="box-title">完全分离（separation）</div>
+  <p style="margin:0">若存在 $\bm\beta$ 使所有 $y_i=1$ 的点满足 $\bm x_i\T\bm\beta\gt0$、所有 $y_i=0$ 的点满足 $\bm x_i\T\bm\beta\lt0$，则沿该方向放大 $\bm\beta$ 时似然单调增加趋于 1。这时 MLE 不存在，软件会报告巨大的系数与标准误。</p>
+</div>
+<p>用四家公司看这是怎么发生的。杠杆率 1 和 2 的没违约，3 和 4 的违约了，在 2.5 处一刀就能分开。设 $\eta=\beta(x-2.5)$，$\beta$ 越大，S 形曲线越像一级台阶。$\beta$ 取 1、4、10 时，这批数据的似然依次是 0.26、0.77、0.99。继续加大，似然还会更靠近 1，但永远到不了。所以没有「最好」的 $\beta$，算法会一直把它往大里推。</p>
+<p>对策都是给系数加一点约束，不让它跑到无穷大：</p>
+<ul>
+  <li><strong>正则化：</strong>在目标里加一项，系数越大罚得越重（B03 的岭回归和 Lasso）。</li>
+  <li><strong>Firth 偏差修正：</strong>在似然上加一个固定形式的小修正，保证估计值有限。</li>
+  <li><strong>贝叶斯先验：</strong>事先说明系数不太可能特别大（A13）。</li>
+</ul>
+
+<div class="viz" id="viz-2d">
+  <p class="viz-title"><span class="viz-no">图 3</span>二维逻辑回归：概率曲面、决策边界与完全分离</p>
+  <p class="viz-desc">这张图让你看到两件事：逻辑回归的分界线是直的；两类完全分开时，系数会失控。横轴是杠杆率，纵轴是利息覆盖率，也就是利润够付几倍利息。数据是模拟的，两个轴都只表示相对高低：0 在两类公司的正中间，正数偏高，负数偏低。圆点是违约的公司，方块是没违约的公司。背景颜色是拟合的违约概率 $\hat\mu(\bm x)$。粗线是决策边界，线上的概率恰好是 $\hat\mu=0.5$，也就是 $\bm x\T\hat{\bm\beta}=0$。</p>
+  <div class="controls" id="ctl-2d"></div>
+  <div class="sc-chart" id="ch-2d" style="height:440px"></div>
+  <div id="ro-2d"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「类别分离度」从 1 开始逐步增大，看读数里的 $\hat{\bm\beta}$ 和 SE（标准误）怎样变。</li>
+      <li>继续增大，直到读数显示「完全分离」。背景颜色变成什么样子？</li>
+      <li>把 $n$ 改成 20，再试一次。完全分离来得更早还是更晚？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>分离度从 1 增大到 3，系数越来越大，背景的颜色过渡越来越急。边界始终是一条直线，因为 $\hat\mu=0.5$ 就是 $\eta=0$，而 $\eta$ 是 $\bm x$ 的线性函数。</li>
+      <li>默认的 $n=80$ 下，分离度到 3.25 时两类完全分开。读数变成「30 步未收敛」，系数跳到几百，标准误达到几十万，背景几乎只剩两种颜色。这不是「完美的模型」，而是 MLE 不存在。</li>
+      <li>分离度再往上拉，读数里的系数反而可能变小。这没有含义：答案本来就在无穷远，读数只是程序停下时的位置。两类隔得越远，不用很大的系数就能把概率推到几乎是 0 或 1，所以停下时的系数可能更小。</li>
+      <li>$n=20$ 时，分离度到 2.75 就完全分离了。点越少，越容易碰巧被一条直线分开。特征越多，能用来划线的方向越多，也越容易分离。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 IRLS：Newton 法即加权最小二乘</h3>
+<p>得分方程 $X\T(\bm y-\hat{\bm\mu})=\bm0$ 看着简单，但 $\hat{\bm\mu}$ 是 $\bm\beta$ 的 S 形函数，没有办法像线性回归那样直接解出 $\bm\beta$。只能一步步逼近，标准的办法是 Newton 法。把 3.3 的梯度和二阶导数代进 Newton 法，一步是：</p>
+$$\bm\beta^{(t+1)}=\bm\beta^{(t)}+(X\T WX)^{-1}X\T(\bm y-\bm\mu)$$
+<p>上标 $(t)$ 表示第 $t$ 轮，$W$ 和 $\bm\mu$ 都用当前的 $\bm\beta^{(t)}$ 来算。二阶导数是 $-X\T WX$，减去负数就成了加号。</p>
+<p>这一步还可以改写成一个加权最小二乘问题。思路是：先把 $\bm\beta^{(t)}$ 也写成带 $(X\T WX)^{-1}$ 的形式，和后一项合并，再把公共的 $X\T W$ 提出来，看括号里剩下什么。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm\beta^{(t+1)} &= (X\T WX)^{-1}\big[X\T WX\bm\beta^{(t)}+X\T(\bm y-\bm\mu)\big] && \bm\beta^{(t)}=(X\T WX)^{-1}X\T WX\bm\beta^{(t)}\text{，再提出 }(X\T WX)^{-1} \\
+&= (X\T WX)^{-1}X\T W\big[X\bm\beta^{(t)}+W^{-1}(\bm y-\bm\mu)\big] && X\T(\bm y-\bm\mu)=X\T WW^{-1}(\bm y-\bm\mu) \\
+&= (X\T WX)^{-1}X\T W\bm z,\quad z_i=\eta_i+\frac{y_i-\mu_i}{\mu_i(1-\mu_i)} && X\bm\beta^{(t)}=\bm\eta\text{；括号里的向量记作 }\bm z
+\end{aligned}
+$$
+</div>
+<p>最后一行和回顾框里的加权最小二乘公式一模一样，只是把 $\bm y$ 换成了 $\bm z$。所以 Newton 法的每一步，就是用权重 $W$ 把 $\bm z$ 对 $X$ 做一次加权最小二乘。$\bm z$ 叫<strong id="gl-6">工作响应</strong>（working response）。权重每一轮都按新的 $\bm\mu$ 重算，所以叫迭代重加权最小二乘（iteratively reweighted least squares, IRLS）。</p>
+<p>$z_i$ 是什么？$y_i$ 和 $\mu_i$ 在概率的尺度上，$\eta_i$ 在加权和的尺度上，两者不能直接相加。$\eta_i$ 变化一点点，概率的变化是它的 $\mu_i(1-\mu_i)$ 倍，这就是 3.3 算边际效应时用到的倍数。反过来，概率变化一点点，$\eta_i$ 的变化约是它的 $\frac{1}{\mu_i(1-\mu_i)}$ 倍，所以除以 $\mu_i(1-\mu_i)$ 就是换算单位。$z_i$ 的意思是：从当前的 $\eta_i$ 出发，加上换算过的残差，大致就是数据希望 $\eta_i$ 去的地方。</p>
+<p>权重为什么是 $\mu_i(1-\mu_i)$？这个数在概率接近 0 或 1 时很小，看起来像是「方差越小，权重越小」，和加权最小二乘的原则相反。其实没有矛盾。这里要看的是 $z_i$ 的方差，不是 $y_i$ 的方差。$y_i$ 的方差是 $\mu_i(1-\mu_i)$，除以 $\mu_i(1-\mu_i)$ 之后，$z_i$ 的方差是 $\frac{\mu_i(1-\mu_i)}{[\mu_i(1-\mu_i)]^2}=\frac{1}{\mu_i(1-\mu_i)}$。权重正好是它的倒数，和原则一致。</p>
+
+<div class="box example">
+  <div class="box-title">手算 IRLS：10 家公司，2 家违约</div>
+  <p class="step"><b>设定</b>模型里只有截距，$\eta=\beta_0$，每家公司的概率都一样。这时加权最小二乘就是对 $z_i$ 求平均。答案事先知道：概率应该是 0.2，$\beta_0=\log(0.2/0.8)=-1.386$。看 IRLS 几步能走到。</p>
+  <p class="step"><b>第 1 步</b>从 $\beta_0=0$ 出发，$\mu=0.5$，$\mu(1-\mu)=0.25$。违约的公司 $z=0+(1-0.5)/0.25=2$，没违约的 $z=0+(0-0.5)/0.25=-2$。平均是 $(2\times2-8\times2)/10=-1.2$。新的概率是 0.231。</p>
+  <p class="step"><b>第 2 步</b>从 $-1.2$ 出发，$\mu(1-\mu)=0.178$。$z$ 变成 3.12 和 −2.50，平均是 −1.377。新的概率是 0.2015。</p>
+  <p class="step"><b>第 3 步</b>同样再算一次，得到 −1.386，概率是 0.200。三步就到了答案。</p>
+</div>
+
+<p>上面的权重和工作响应用的是 logit 连接。换成别的连接函数或别的分布，算法不变，只是权重和工作响应写成更一般的形式：</p>
+$$w_i=\frac{(d\mu_i/d\eta_i)^2}{V(\mu_i)},\qquad z_i=\eta_i+(y_i-\mu_i)\frac{d\eta_i}{d\mu_i}$$
+<p>$\frac{d\eta_i}{d\mu_i}$ 就是刚才说的单位换算，$V(\mu_i)$ 是方差函数。对 logit，$d\mu/d\eta=\mu(1-\mu)=V(\mu)$，代进去就回到前面的式子。这个一般形式叫 Fisher scoring：它把 Newton 法里的二阶导数换成了平均值。规范连接下，两者完全一致。习题 4 会推导它。</p>
+<p>收敛以后，标准误也顺手得到了：$\widehat{\Var}(\hat{\bm\beta})=\phi\,(X\T\hat WX)^{-1}$，这是 Fisher 信息的逆（A07）。对角线上的数开根号，就是各个系数的标准误。上面手算的例子里，$X\T\hat WX=10\times0.16=1.6$，标准误是 $1/\sqrt{1.6}\approx0.79$。</p>
+<p>最后提醒一点。用规范连接时，对数似然是凹的，但这只保证没有假的最高点，不保证 Newton 法从任何地方出发都能走到。起点离答案很远时，抛物线贴得不准，第一步可能就飞出去，图 4 里有一个例子。实践中有两个习惯。</p>
+<ul>
+  <li><strong>选一个离数据不太远的起点。</strong>逻辑回归从 $\bm\beta=\bm0$ 出发就可以，这时所有概率都是 0.5。泊松回归不能照搬：从 $\bm0$ 出发，等于猜每个时段平均只有 1 笔，往往差得很远。更好的起点是让截距等于样本均值的对数，其余系数取 0。</li>
+  <li><strong>检查每一步。</strong>如果走完一步对数似然没有上升，就把步长减半再试（step halving）。</li>
+</ul>
+<p>有了这两条，通常都能收敛。</p>
+
+<div class="viz" id="viz-irls">
+  <p class="viz-title"><span class="viz-no">图 4</span>对数似然曲面上的 Newton（IRLS）与梯度上升</p>
+  <p class="viz-desc">这张图比较两种爬山的办法。左图是对数似然 $\ell(\beta_0,\beta_1)$ 的等高线图，像一张地形图，星号是最高点 MLE。数据是 150 个观测，$x$ 从标准正态分布抽取。两种算法从同一个起点出发。「Newton / IRLS」会看地面弯得多厉害，自己决定步子多大，这里没有加步长减半的保护。「梯度上升」只沿最陡的方向走，步长由滑块固定。右图的横轴是迭代步数，纵轴是离最高点还差多少，每一格是 10 的若干次方。</p>
+  <div class="controls" id="ctl-irls"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-irls-c"></div>
+    <div class="sc-chart" id="ch-irls-l"></div>
+  </div>
+  <div id="ro-irls"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「↺ 重置」，再点「⏭ 单步」几次。Newton 用几步走到星号？</li>
+      <li>看右图，Newton 的误差每一步怎样缩小？和梯度上升比呢？</li>
+      <li>把「梯度上升步长」从 0.002 拉到 0.03，看同样走 6 步，梯度上升能走多远。</li>
+      <li>把起点换成「(−3, −1)（远处）」。Newton 还收敛吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>从 (0, 0) 出发，Newton 第 4 步的误差已经小于 $10^{-12}$，差不多是计算机能算到的极限。右图里它的线越掉越快：离最高点越近，抛物线贴得越准，每一步正确的位数大约翻一倍。这叫平方收敛。</li>
+      <li>梯度上升的线几乎是直的：每一步只把误差缩小一个固定的比例。默认步长 0.008 走完 6 步，还差 1.7。</li>
+      <li>在滑块的范围内，步长越大，梯度上升越快：步长 0.002 走 6 步还差 10.8，步长 0.03 只差 0.001。但步长不能无限加大。这组数据里超过约 0.05，它就会在最高点两侧来回跳，停不下来。合适的步长要靠试。Newton 不用试，因为它把梯度乘上了 $(X\T WX)^{-1}$：曲面弯得急的方向，自动走短一点；弯得缓的方向，自动走长一点。梯度上升在所有方向上只能用同一个步长。B11 还会讲到这件事。</li>
+      <li>从远处出发，Newton 第一步就跳到 (9.1, 9.5)，飞出图外，之后越走越远。那里大多数 $\mu_i$ 接近 0，权重 $\mu_i(1-\mu_i)$ 很小，所以曲面很陡却几乎不弯，像一面直直的斜坡。Newton 的步长是坡度除以弯曲程度，弯曲程度太小，步子就迈得过大。从 $\bm\beta=\bm0$ 出发没有这个问题：那里所有 $\mu_i=0.5$，权重最大，曲面弯得最清楚。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 泊松回归与过度离散</h3>
+<p>现在换成计数。一个时段成交几笔、一年跳空几次，结果是 0、1、2……，没有上限，均值必须是正数。泊松回归假设 $Y_i\sim\text{Poisson}(\mu_i)$，再用对数连接保证均值为正：</p>
+$$\log\mu_i=\bm x_i\T\bm\beta$$
+<p>两边取指数，$\mu_i=e^{\bm x_i\T\bm\beta}$。所以 $x_j$ 增加 1，期望计数乘以 $e^{\beta_j}$。例如波动率的系数是 0.6，波动率加 1，平均成交笔数就乘以 $e^{0.6}\approx1.82$，也就是多 82%。</p>
+<p><strong>观测的时长不同怎么办。</strong>一个时段 1 小时成交 30 笔，另一个时段 2 小时成交 50 笔。直接比笔数，后者更多；比每小时的速率，前者是 30，后者是 25，前者更活跃。观测的时长、组合的规模这类量叫「暴露」，记作 $t_i$。处理办法是在线性预测子里加一项 $\log t_i$，系数固定为 1，不去估计。这一项叫<strong id="gl-3">偏移</strong>（offset）：</p>
+$$\log\mu_i=\log t_i+\bm x_i\T\bm\beta$$
+<p>把 $\log t_i$ 移到左边，左边就是 $\log(\mu_i/t_i)$，于是模型描述的是速率 $\mu_i/t_i$。</p>
+<p>估计的办法和逻辑回归一样。写出对数似然，求一阶和二阶导数：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(\bm\beta) &= \sum_i\big[y_i\eta_i-e^{\eta_i}-\log y_i!\big] && \log f=y\log\mu-\mu-\log y!\text{，代入 }\log\mu=\eta \\
+\nabla\ell &= X\T(\bm y-\bm\mu),\qquad \nabla^2\ell=-X\T\operatorname{diag}(\mu_i)X && e^{\eta}\text{ 的导数还是 }e^\eta=\mu\text{；规范连接：形式与逻辑回归相同}
+\end{aligned}
+$$
+</div>
+<p>和逻辑回归相比，式子的样子没有变，只换了两处：均值改成 $\mu_i=e^{\eta_i}$，权重从 $\mu_i(1-\mu_i)$ 变成 $\mu_i$。所以换掉这两处，3.4 的 IRLS 就能直接用。</p>
+<p><strong id="gl-4">过度离散</strong>（overdispersion）是泊松回归最常见的麻烦。泊松假设方差等于均值，而真实数据的方差常常远大于均值，因为成交会扎堆，波动也会扎堆。这时系数和标准误的命运不同：</p>
+<ul>
+  <li><strong>系数仍然可用。</strong>只要均值的公式写对了，样本越多，泊松 MLE 的系数越靠近真值，也就是仍然相合。</li>
+  <li><strong>标准误严重偏小。</strong>它是按 $\Var=\mu$ 算的，低估了数据的波动，于是置信区间太窄，$p$ 值太小。</li>
+</ul>
+<p>诊断的办法是看实际波动是泊松假设的多少倍。先把每个观测的偏离平方除以泊松假设的方差 $\hat\mu_i$，再全部加起来，这个和叫 Pearson 统计量。然后除以自由度 $n-p$，其中 $n$ 是观测数，$p$ 是系数个数：</p>
+$$\hat\phi=\frac{1}{n-p}\sum\frac{(y_i-\hat\mu_i)^2}{\hat\mu_i}$$
+<p>如果泊松假设成立，每一项平均约等于 1，所以 $\hat\phi$ 应该接近 1。除以 $n-p$ 而不是 $n$，是因为估计系数已经用掉了 $p$ 个自由度。$\hat\phi$ 如果是 4，说明实际方差约是泊松假设的 4 倍，标准误应该放大到 $\sqrt4=2$ 倍。</p>
+<p>发现过度离散以后，有三种对策：</p>
+<ul>
+  <li><strong id="gl-5">拟泊松</strong>（quasi-Poisson）：假设 $\Var(Y)=\phi\mu$。系数不变，标准误乘以 $\sqrt{\hat\phi}$。这是最省事的一种。</li>
+  <li><strong>负二项回归：</strong>假设 $\Var(Y)=\mu+\mu^2/k$，均值越大，方差超出得越多。它来自伽马–泊松混合：每个时段的成交强度本身也在随机变化（A02）。这时用 MLE 把 $k$ 和系数一起估出来。</li>
+  <li><strong>稳健（三明治）标准误：</strong>不假设方差是什么形状，直接用残差的平方来估，和 A11 的异方差稳健标准误（heteroskedasticity-consistent, HC）是同一个思路。</li>
+</ul>
+
+<div class="viz" id="viz-pois">
+  <p class="viz-title"><span class="viz-no">图 5</span>泊松回归与过度离散</p>
+  <p class="viz-desc">这张图让你看到：数据比泊松更散时，拟合的曲线不会系统性地偏，标准误却会严重偏小。左图的横轴是波动率，纵轴是成交笔数，点是一组数据，粗线是拟合均值。阴影是真实的 $\pm2$ 标准差范围，虚线是按泊松假设画的同样的范围，也就是均值 $\pm2\sqrt\mu$。右图把同样的实验重复 400 次，看斜率的 95% 区间实际套住真值的比例，点线标出应有的 95%。数据的真实均值是 $\mu=e^{1+0.6\,\text{vol}}$，由负二项分布生成，形状参数 $k$ 越小越离散，$k=\infty$ 就是泊松。</p>
+  <div class="controls" id="ctl-pois"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pois-s"></div>
+    <div class="sc-chart" id="ch-pois-c"></div>
+  </div>
+  <div id="ro-pois"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「负二项形状 $k$」拉到最右，也就是 $k=\infty$。两根柱子是否都接近 95%？读数里的 $\hat\phi$ 是多少？</li>
+      <li>把 $k$ 降到 2。泊松标准误那根柱子掉到多少？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=\infty$ 时 $\hat\phi\approx1$，左图的虚线和阴影重合，两种区间的覆盖率都在 95% 上下。</li>
+      <li>$k=2$ 时 $\hat\phi\approx5$，很多点跑到虚线外面。泊松区间只有约 60% 的时候套住真值，因为标准误只有应有大小的 $1/\sqrt5\approx0.45$ 倍，区间窄了一半多。拟泊松把标准误乘回 $\sqrt{\hat\phi}$，覆盖率就回到约 95%。</li>
+      <li>换不同的 $k$，拟合均值那条线会上下晃动，$k$ 越小往往晃得越厉害。真实斜率是 0.6，默认种子下 $k=\infty$ 时估出 0.63，$k=0.5$ 时只有 0.48。但它没有固定偏向哪一边，样本越多越靠近真值。所以过度离散不会让系数系统性地偏，它让系数更不稳，而泊松的标准误没有把这份不稳算进去。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 偏差与模型比较</h3>
+<p>线性回归用残差平方和（RSS）衡量拟合得好不好。GLM 里各个观测的波动不一样大，直接加残差平方不合适，需要一个替代品。</p>
+<p>办法是找一个完美的模型当参照：给每个观测都配一个参数，让拟合值恰好等于观测值，$\hat\mu_i=y_i$。这叫饱和模型。它没有预测价值，但对数似然是同类模型里最高的。你的模型比它低多少，就是离完美拟合有多远。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">偏差（deviance）</div>
+  <p style="margin:0">$D=2\phi\big[\ell(\text{饱和模型})-\ell(\hat{\bm\beta})\big]$，饱和模型令每个 $\hat\mu_i=y_i$。正态下 $D=\text{RSS}$；泊松下 $D=2\sum\big[y_i\log\frac{y_i}{\hat\mu_i}-(y_i-\hat\mu_i)\big]$；伯努利下 $D=-2\ell(\hat{\bm\beta})$。</p>
+</div>
+<p>为什么要乘 $2\phi$？为了和线性回归对上。正态分布的对数似然里，和拟合值有关的部分是 $-\frac{1}{2\sigma^2}\sum_i(y_i-\hat\mu_i)^2$。饱和模型的这一部分是 0，所以两者相差 $\frac{\text{RSS}}{2\sigma^2}$。正态的 $\phi$ 就是 $\sigma^2$，乘以 $2\phi$ 之后正好等于 RSS。所以说偏差是 RSS 在 GLM 里的推广：偏差越小，拟合越好。伯努利和泊松的 $\phi=1$，只剩一个 2。</p>
+<p>伯努利的公式最短。饱和模型对违约的公司给出 $\hat\mu_i=1$，对没违约的给出 $\hat\mu_i=0$。实际发生的结果，概率都是 1，所以对数似然是 0。</p>
+
+<div class="box example">
+  <div class="box-title">两个时段的泊松偏差</div>
+  <p class="step"><b>设定</b>两个时段分别成交 1 笔和 3 笔。模型只有截距，所以两个拟合值都是平均数 $\hat\mu=2$。</p>
+  <p class="step"><b>第 1 步：算对数项。</b>$1\times\log\frac12+3\times\log\frac32=-0.693+1.216=0.523$。</p>
+  <p class="step"><b>第 2 步：算残差项。</b>$(1-2)+(3-2)=0$。模型有截距时，这一项总是 0。</p>
+  <p class="step"><b>第 3 步：乘以 2。</b>$D=2\times0.523\approx1.05$。如果两个时段都成交 2 笔，偏差就是 0。</p>
+</div>
+
+<p><strong>用偏差比较两个模型。</strong>加一个变量，哪怕是没用的，偏差也会下降一点。要看的是下降得够不够多。设小模型 $M_0$ 包含在大模型 $M_1$ 里，记作 $M_0\subset M_1$，大模型多 $q$ 个参数。这样的两个模型叫嵌套模型。用 $D_0$、$D_1$ 表示它们的偏差，$\ell_0$、$\ell_1$ 表示它们各自的最大对数似然。偏差越小越好，对数似然越大越好，所以下面两处相减的顺序正好相反。如果多出来的变量其实没用，偏差下降的量近似服从自由度为 $q$ 的卡方分布：</p>
+$$D_0-D_1=2(\ell_1-\ell_0)\ \dot\sim\ \chi^2_q$$
+<p>这正是 A08 的似然比检验，饱和模型在相减时消掉了。式子里的点波浪号 $\dot\sim$ 读作「近似服从」。例如加入一个变量后，$\ell$ 从 −120 升到 −117，偏差下降 6。$\chi^2_1$ 的 5% 临界值是 3.84，6 超过了它。如果这个变量真的没用，偏差下降 6 或更多的机会只有约 1.4%，所以有理由认为它有用。</p>
+<p>这个式子要求 $\phi=1$，逻辑回归和泊松回归都满足。如果 $\phi$ 不是 1，例如用了拟泊松，要先把偏差之差除以 $\hat\phi$ 再比较。</p>
+<p>还有两种常用的工具：</p>
+<ul>
+  <li><strong>Wald 检验：</strong>只看一个系数时，算 $z=\hat\beta_j/\text{SE}_j$，看它离 0 有几个标准误。它不用重新拟合模型，但样本小或者系数很大、接近分离时不可靠，这时应该用似然比检验。</li>
+  <li><strong>AIC：</strong>赤池信息准则（Akaike information criterion），AIC $=-2\ell+2p$，越小越好。每多一个参数罚 2 分，免得模型越加越大。两个模型谁也不包含谁时，似然比检验用不了，可以比 AIC。</li>
+</ul>
+
+<div class="viz" id="viz-dev">
+  <p class="viz-title"><span class="viz-no">图 6</span>偏差之差的零分布：$\chi^2_1$</p>
+  <p class="viz-desc">这张图检查：加入一个没用的变量，偏差的下降量是不是真的服从 $\chi^2_1$。做法是模拟 1000 次，真实模型只含常数与一个变量，拟合时再多放一个无关变量，记录偏差下降了多少。横轴是下降量 $D_0-D_1$，柱子是模拟结果，曲线是 $\chi^2_1$ 的密度，点线标出 5% 临界值 3.841。</p>
+  <div class="controls" id="ctl-dev"></div>
+  <div class="sc-chart" id="ch-dev"></div>
+  <div id="ro-dev"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「逻辑回归」和「泊松回归」之间切换，看柱子和曲线贴不贴合。</li>
+      <li>把 $n$ 降到 20，看超过 3.841 的比例离 0.05 有多远。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>柱子贴着曲线走。下降量的平均值接近 1，超过 3.841 的比例接近 5%。所以加了一个变量后偏差只降了 1 左右，不能说明它有用，没用的变量平均也能降这么多。</li>
+      <li>这和 A11 是同一个道理：无关变量总能碰巧拟合掉一点噪声，所以 $R^2$ 也会上升。如果原来的模型几乎没有解释力，每个无关变量平均让 $R^2$ 上升约 $1/(n-1)$；原来的 $R^2$ 越高，上升得越少。</li>
+      <li>$n=20$ 时，逻辑回归超过 3.841 的比例约为 8%，比 5% 略高，泊松回归仍在 5% 附近。样本很小时近似会有偏离，但似然比检验总体上相当稳健。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a12">
+  <summary>验证：指数族矩、IRLS 收敛与得分方程、凹性、偏差公式、覆盖率与习题数值</summary>
+  <p class="verify-intro muted">在页面内的 JS 实现上数值检验；模拟量用固定种子；Python 参考值来自 <code>code/A12_glm.py</code>（numpy / scipy，逻辑回归系数与 scikit-learn 一致到小数点后 4 位）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<p>先回答最实际的问题：系数的标准误和置信区间凭什么可以用？依据是下面这条大样本结论。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">GLM 最大似然估计的渐近性质</div>
+  <p style="margin:0">在正则条件下，$\hat{\bm\beta}\ \dot\sim\ \N\big(\bm\beta,\ \phi(X\T WX)^{-1}\big)$。若只有均值模型 $g(\mu)=\bm x\T\bm\beta$ 正确而方差函数设错，$\hat{\bm\beta}$ 仍相合（准似然 / 估计方程的思想），但需要用三明治协方差 $(X\T WX)^{-1}X\T\operatorname{diag}\big((y_i-\hat\mu_i)^2\cdot\text{权}\big)X(X\T WX)^{-1}$。</p>
+</div>
+<p>「正则条件」是一组技术性要求，大意是：观测互相独立，系数的个数固定，样本增加时信息也跟着不断增加。</p>
+<p>前半句说：样本够大时，系数近似服从以真值为中心的正态分布，所以「估计值 ± 1.96 个标准误」是合理的 95% 区间。</p>
+<p>后半句说：均值公式和方差公式，哪个错了后果不一样。方差设错，样本大时系数仍然会靠近真值，因为得分方程只要求残差的平均为 0，不关心残差有多大。但标准误会错，要改用三明治公式。它的两边和原来一样，中间换成实际残差的平方，由数据来说波动有多大。「权」在规范连接下就是 1；一般连接下是 $\big(\frac{d\mu_i/d\eta_i}{V(\mu_i)}\big)^2$。这种只假设均值和方差的形式、不假设整个分布的做法，叫准似然，拟泊松就是一个例子。</p>
+<div class="box prop" id="fx-6">
+  <div class="box-title">规范连接的性质</div>
+  <ul style="margin:0">
+    <li><strong>总数对得上。</strong>得分方程为 $X\T(\bm y-\hat{\bm\mu})=\bm0$。有截距时 $\sum\hat\mu_i=\sum y_i$。有分类变量时，每一类内部也成立，例如放了行业变量，每个行业的预测违约数都等于实际违约数。</li>
+    <li><strong>答案唯一。</strong>对数似然是凹的。只要解释变量之间没有完全的线性关系，最高点最多只有一个。它也可能一个都没有，例如完全分离的时候。所以 MLE 只要存在，就是唯一的。IRLS、Newton、Fisher scoring 三者相同，通常 5–10 步收敛。</li>
+    <li><strong>逻辑回归不怕「按 $y$ 抽样」。</strong>违约很少见时，常常保留全部违约公司，只抽一部分没违约的，医学里叫病例–对照研究。这样做只有截距改变，斜率不受影响。</li>
+  </ul>
+</div>
+<p>最后一条可以这样理解。假设没违约的公司只留下十分之一，那么每家公司的优势都变成原来的 10 倍，$\eta$ 都加上 $\log10\approx2.30$。所有公司加的是同一个数，所以只影响截距。要用这个模型预测真实的违约概率，就要把截距减回去。</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">逻辑回归与其他模型</div>
+  <ul style="margin:0">
+    <li><strong>和神经网络。</strong>交叉熵损失就是伯努利对数似然取负号。所以神经网络的二分类输出层就是一个逻辑回归（B12）。类别多于两个时，推广为 softmax 回归：每一类算一个加权和，再一起换算成加起来等于 1 的概率。</li>
+    <li><strong>和线性判别分析（linear discriminant analysis, LDA）。</strong>如果两类公司的特征各自服从正态分布，而且协方差矩阵相同，那么由贝叶斯公式算出的 $\P(Y=1\mid\bm x)$ 恰好等于 $\sigma(\text{特征的加权和})$，也就是逻辑回归的形式（B04）。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>选模型先看结果是什么类型。下表按类型给出首选，最后一列是最容易出问题的地方。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>响应类型</th><th>首选模型</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>二元（违约、方向）</td><td>逻辑回归</td><td>检查有没有完全分离。事件很稀有时，例如违约率 &lt; 1%，考虑 cloglog，或者用 3.3 的 Firth 修正来减小系数的偏差（bias，指估计值系统性地偏离真值）。要看违约的个数够不够，不是总样本量够不够</td></tr>
+<tr><td>比例 $k/m$，也就是 $m$ 次里成功 $k$ 次</td><td>二项 GLM：和逻辑回归一样用 logit 连接，只是每一行代表 $m$ 次试验。$m$ 越大，比例越可靠，所以用 $m$ 作权重</td><td>同一组内的结果如果相关，会过度离散，改用拟二项：标准误同样乘以 $\sqrt{\hat\phi}$</td></tr>
+<tr><td>计数（成交笔数、跳空次数）</td><td>泊松回归</td><td>几乎总有过度离散，用拟泊松或负二项。0 特别多时用零膨胀模型，它单独估计「一定是 0」的比例</td></tr>
+<tr><td>正的、右偏的连续量（成交额、损失金额、持续时间）</td><td>伽马 GLM（对数连接）</td><td>它假设方差与 $\mu^2$ 成正比，也就是标准差除以均值是常数</td></tr>
+<tr><td>有序类别（评级）</td><td>有序 logit / probit</td><td>它假设变量对每一道评级门槛的作用相同，叫「平行性」，需要检验</td></tr>
+<tr><td>多类别</td><td>多项 logit（softmax）</td><td>类别多时参数也多，考虑正则化</td></tr>
+</tbody></table></div>
+<p><strong>不适用的情形：</strong></p>
+<ul>
+  <li><strong>观测之间相关。</strong>例如同一家公司的多年数据，或者时间序列。GLM 默认各个观测独立，直接套用时，标准误通常会偏小。有三种办法：
+    <ul>
+      <li>聚类稳健标准误：系数不变，算标准误时把同一家公司的残差合在一起，允许它们相关。</li>
+      <li>混合效应模型：给每家公司加一个自己的随机截距，用来代表它长期偏高或偏低的部分。</li>
+      <li>广义估计方程（generalized estimating equations, GEE）：直接为组内相关设定一个形式。</li>
+    </ul>
+  </li>
+  <li><strong>变量很多。</strong>变量数 $p$ 很大时，给 GLM 加正则化，罚的办法见 B03。</li>
+  <li><strong>关系弯得厉害。</strong>加权和是直的，抓不住强非线性。可以加样条，也就是分段拼接的光滑曲线，或者换用树模型（B06–B07）。</li>
+</ul>
+<p>还要提醒一句：在金融里用逻辑回归预测收益的涨跌方向，AUC（area under the ROC curve）常常只有 0.51–0.53。AUC 是随机挑一个「涨」和一个「跌」，模型把两者排对顺序的概率，瞎猜是 0.5。信号这么弱，样本内的好成绩很可能是碰巧，务必用样本外评估（B02）。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>GLM 把前面几章串在一起：A11 的线性回归提供加权和，A02 的离散分布描述结果，A07 的最大似然负责估计，A08 的似然比检验负责比较模型。往后有四章会接着用它：</p>
+<ul>
+  <li><strong>A13</strong> 给逻辑回归加上先验，得到贝叶斯逻辑回归，也能解决完全分离。</li>
+  <li><strong>B03</strong> 讲 L1 / L2 罚，也就是按系数的绝对值或平方来罚。那里用线性回归讲解，同样的罚也可以加到 GLM 上，B04 就会用到带 L2 罚的逻辑回归。</li>
+  <li><strong>B04</strong> 把逻辑回归当作分类器，和 LDA、朴素贝叶斯比较。</li>
+  <li><strong>B12</strong> 的神经网络，可以看作把线性预测子换成可学习的非线性函数的 GLM。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 7</span>A12 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B12」，再悬停「A11」：GLM 处在线性回归与神经网络之间的什么位置？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A11 是 GLM 的特例，用正态分布和恒等连接。神经网络则往前走一步，把 $\eta=\bm x\T\bm\beta$ 换成多层非线性函数，但输出层与损失函数仍是 GLM。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>下面的代码手写了 IRLS，用来拟合逻辑回归和泊松回归，并和 scikit-learn 的结果对照。此外还检验了前面的几个结论：指数族的均值和方差、线性概率模型的表现、完全分离、过度离散时的覆盖率，以及偏差之差的分布。完整脚本见 <a href="code/A12_glm.py"><code>code/A12_glm.py</code></a>。</p>
+<pre><code class="language-python" id="code-a12">"""A12 广义线性模型 —— 指数族、连接函数、IRLS、逻辑回归、泊松回归、偏差与过度离散。
+运行：python A12_glm.py   （Python 3.13+，numpy、scipy；scikit-learn 仅用于对照）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats, special
+
+rng = np.random.default_rng(12)
+
+
+def irls(X, y, family="binomial", tol=1e-10, max_iter=50, verbose=False):
+    """迭代重加权最小二乘（= Newton 法，规范连接下 = Fisher scoring）。返回系数、标准误、迭代次数、每步对数似然。"""
+    n, p = X.shape
+    beta = np.zeros(p)
+    hist = []
+    for it in range(max_iter):
+        eta = X @ beta
+        if family == "binomial":
+            mu = special.expit(eta)
+            w = mu * (1 - mu)                                   # Var(Y) = μ(1−μ)，dμ/dη = μ(1−μ)
+            ll = np.sum(y * eta - np.logaddexp(0, eta))
+        else:                                                   # poisson, log 连接
+            mu = np.exp(eta)
+            w = mu
+            ll = np.sum(y * eta - mu - special.gammaln(y + 1))
+        hist.append(ll)
+        z = eta + (y - mu) / w                                  # 工作响应（working response）
+        beta_new = np.linalg.solve(X.T @ (w[:, None] * X), X.T @ (w * z))
+        if np.max(np.abs(beta_new - beta)) &lt; tol:
+            beta = beta_new
+            break
+        beta = beta_new
+    eta = X @ beta
+    mu = special.expit(eta) if family == "binomial" else np.exp(eta)
+    w = mu * (1 - mu) if family == "binomial" else mu
+    cov = np.linalg.inv(X.T @ (w[:, None] * X))                 # Fisher 信息的逆
+    return beta, np.sqrt(np.diag(cov)), it + 1, hist, mu
+
+
+# ---------- 1. 指数族：E[Y] = b'(θ)，Var[Y] = φ b''(θ) ----------
+for name, theta, b, samp in [
+    ("伯努利", 0.7, lambda t: np.log1p(np.exp(t)), lambda t, m: rng.random(m) &lt; special.expit(t)),
+    ("泊松", 1.2, np.exp, lambda t, m: rng.poisson(np.exp(t), m)),
+]:
+    h = 1e-4
+    b1 = (b(theta + h) - b(theta - h)) / (2 * h)
+    b2 = (b(theta + h) - 2 * b(theta) + b(theta - h)) / h**2
+    s = samp(theta, 400_000).astype(float)
+    print(f"[1] {name} θ = {theta}：b'(θ) = {b1:.4f}，样本均值 {s.mean():.4f}；b''(θ) = {b2:.4f}，样本方差 {s.var():.4f}")
+
+# ---------- 2. 逻辑回归：违约概率 vs 杠杆率（IRLS vs scikit-learn） ----------
+n = 800
+lev = rng.uniform(0, 4, n)                                      # 杠杆率（示意）
+true_b = np.array([-4.0, 1.2])
+X = np.c_[np.ones(n), lev]
+y = rng.random(n) &lt; special.expit(X @ true_b)
+beta, se, iters, hist, mu = irls(X, y.astype(float))
+from sklearn.linear_model import LogisticRegression
+sk = LogisticRegression(C=np.inf, tol=1e-12, max_iter=10_000).fit(lev[:, None], y)
+print(f"[2] 逻辑回归（真值 −4.0, 1.2）：β̂ = ({beta[0]:.4f}, {beta[1]:.4f})   SE = ({se[0]:.4f}, {se[1]:.4f})   "
+      f"IRLS {iters} 步收敛   sklearn ({sk.intercept_[0]:.4f}, {sk.coef_[0, 0]:.4f})")
+print(f"    每步对数似然：" + "  ".join(f"{v:.3f}" for v in hist[:7]))
+print(f"    优势比 e^β̂₁ = {np.exp(beta[1]):.3f}：杠杆率每增加 1，违约优势（odds）乘以 {np.exp(beta[1]):.2f}；"
+      f"95% 区间 [{np.exp(beta[1] - 1.96 * se[1]):.2f}, {np.exp(beta[1] + 1.96 * se[1]):.2f}]")
+print(f"    得分方程 Xᵀ(y − μ̂) = {np.abs(X.T @ (y - mu)).max():.1e}   ⇒ 预测违约数 {mu.sum():.2f} = 实际违约数 {y.sum()}")
+
+# ---------- 3. 线性概率模型 vs 逻辑回归 ----------
+b_lpm = np.linalg.lstsq(X, y.astype(float), rcond=None)[0]
+pred_lpm = X @ b_lpm
+print(f"[3] 线性概率模型：斜率 {b_lpm[1]:.4f}   预测概率范围 [{pred_lpm.min():.3f}, {pred_lpm.max():.3f}]   "
+      f"&lt; 0 的比例 {np.mean(pred_lpm &lt; 0):.3f}；逻辑回归的平均边际效应（各公司 β̂₁·μ̂(1−μ̂) 的平均）= {np.mean(beta[1] * mu * (1 - mu)):.4f}")
+
+# ---------- 4. 完全分离：MLE 不存在 ----------
+xs = np.r_[rng.uniform(0, 1, 20), rng.uniform(1.2, 2, 20)]
+ys = np.r_[np.zeros(20), np.ones(20)]
+Xs = np.c_[np.ones(40), xs]
+traj = []
+b_sep = np.zeros(2)
+for it in range(12):                                            # 手动 Newton 步，记录 β̂₁ 与对数似然
+    eta = Xs @ b_sep
+    mu_s = special.expit(eta)
+    traj.append((it, b_sep[1], np.sum(ys * eta - np.logaddexp(0, eta))))
+    w = np.maximum(mu_s * (1 - mu_s), 1e-300)
+    b_sep = b_sep + np.linalg.solve(Xs.T @ (w[:, None] * Xs), Xs.T @ (ys - mu_s))
+print("[4] 完全分离（x &lt; 1 全为 0，x &gt; 1.2 全为 1），Newton 迭代：" +
+      "  ".join(f"第{i}步 β̂₁={b:.1f} ℓ={l:.2e}" for i, b, l in traj[2::3]) + "   —— β̂₁ 线性增长，ℓ → 0 但 MLE 不存在")
+
+# ---------- 5. 泊松回归：日内成交笔数 vs 波动率 ----------
+n = 500
+vol = rng.uniform(0.5, 3, n)
+Xp = np.c_[np.ones(n), vol]
+cnt = rng.poisson(np.exp(1.0 + 0.6 * vol))
+bp, sep, itp, _, mup = irls(Xp, cnt.astype(float), family="poisson")
+dev = 2 * np.sum(np.where(cnt &gt; 0, cnt * np.log(np.where(cnt &gt; 0, cnt, 1) / mup), 0) - (cnt - mup))
+pearson = np.sum((cnt - mup) ** 2 / mup)
+print(f"[5] 泊松回归（真值 1.0, 0.6）：β̂ = ({bp[0]:.4f}, {bp[1]:.4f})   SE = ({sep[0]:.4f}, {sep[1]:.4f})   {itp} 步   "
+      f"偏差 {dev:.1f}（df {n - 2}）   Pearson χ²/df = {pearson / (n - 2):.3f}")
+
+# ---------- 6. 过度离散：负二项数据用泊松拟合 ----------
+reps, k = 2000, 2.0                                             # NB 形状 k：Var = μ + μ²/k
+hit_p = hit_q = 0
+disp = []
+for _ in range(reps):
+    m = np.exp(1.0 + 0.6 * vol)
+    c = rng.poisson(rng.gamma(k, m / k))                          # 伽马–泊松混合 = 负二项
+    b, s, *_ , mu_ = irls(Xp, c.astype(float), family="poisson")
+    phi = np.sum((c - mu_) ** 2 / mu_) / (n - 2)
+    disp.append(phi)
+    hit_p += abs(b[1] - 0.6) &lt;= 1.96 * s[1]
+    hit_q += abs(b[1] - 0.6) &lt;= 1.96 * s[1] * np.sqrt(phi)
+print(f"[6] 过度离散（负二项 k = {k}）：Pearson φ̂ 平均 {np.mean(disp):.2f}   斜率 95% 区间覆盖率 泊松 {hit_p / reps:.3f}   拟泊松（SE×√φ̂）{hit_q / reps:.3f}")
+
+# ---------- 7. 偏差检验：嵌套模型的似然比 ~ χ² ----------
+lr = []
+for _ in range(2000):
+    x2 = rng.standard_normal(n)                                 # 无关变量
+    c = rng.poisson(np.exp(1.0 + 0.6 * vol))
+    _, _, _, h0, _ = irls(Xp, c.astype(float), family="poisson")
+    _, _, _, h1, _ = irls(np.c_[Xp, x2], c.astype(float), family="poisson")
+    lr.append(2 * (h1[-1] - h0[-1]))
+lr = np.array(lr)
+print(f"[7] 加入无关变量的偏差下降 2Δℓ：均值 {lr.mean():.3f}（χ²₁ 理论 1）   &gt; 3.841 的比例 {np.mean(lr &gt; 3.841):.3f}（名义 0.05）")</code></pre>
+<div class="code-out" id="out-a12">[1] 伯努利 θ = 0.7：b'(θ) = 0.6682，样本均值 0.6682；b''(θ) = 0.2217，样本方差 0.2217
+[1] 泊松 θ = 1.2：b'(θ) = 3.3201，样本均值 3.3213；b''(θ) = 3.3201，样本方差 3.3201
+[2] 逻辑回归（真值 −4.0, 1.2）：β̂ = (-3.4814, 0.9876)   SE = (0.2654, 0.0955)   IRLS 7 步收敛   sklearn (-3.4814, 0.9876)
+    每步对数似然：-554.518  -382.340  -370.017  -369.385  -369.382  -369.382  -369.382
+    优势比 e^β̂₁ = 2.685：杠杆率每增加 1，违约优势（odds）乘以 2.68；95% 区间 [2.23, 3.24]
+    得分方程 Xᵀ(y − μ̂) = 1.1e-12   ⇒ 预测违约数 190.00 = 实际违约数 190
+[3] 线性概率模型：斜率 0.1503   预测概率范围 [-0.068, 0.531]   &lt; 0 的比例 0.098；逻辑回归的平均边际效应（各公司 β̂₁·μ̂(1−μ̂) 的平均）= 0.1486
+[4] 完全分离（x &lt; 1 全为 0，x &gt; 1.2 全为 1），Newton 迭代：第2步 β̂₁=5.0 ℓ=-4.79e+00  第5步 β̂₁=17.0 ℓ=-6.45e-01  第8步 β̂₁=37.3 ℓ=-3.38e-02  第11步 β̂₁=58.3 ℓ=-1.75e-03   —— β̂₁ 线性增长，ℓ → 0 但 MLE 不存在
+[5] 泊松回归（真值 1.0, 0.6）：β̂ = (1.0341, 0.5969)   SE = (0.0487, 0.0228)   16 步   偏差 467.9（df 498）   Pearson χ²/df = 0.917
+[6] 过度离散（负二项 k = 2.0）：Pearson φ̂ 平均 5.22   斜率 95% 区间覆盖率 泊松 0.607   拟泊松（SE×√φ̂）0.952
+[7] 加入无关变量的偏差下降 2Δℓ：均值 1.022（χ²₁ 理论 1）   &gt; 3.841 的比例 0.049（名义 0.05）</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[2] 算法是对的。</strong>IRLS 用 7 步收敛，结果和不加罚的 scikit-learn 一致。对数似然从 −554.5 出发，第 4 步以后的变化已经不到 0.01。</li>
+  <li><strong>[2] 估计值会偏离真值。</strong>这次样本的 $\hat\beta_1=0.99$，比真值 1.2 低约 2.2 个标准误。这是单次样本的偶然偏离，也提醒我们不要只看一个点估计，要看区间。</li>
+  <li><strong>[2] 总数对得上。</strong>得分方程使预测违约数恰好等于实际违约数，都是 190。</li>
+  <li><strong>[3] 线性概率模型没有那么差。</strong>逻辑回归的边际效应 $\hat\beta_1\hat\mu_i(1-\hat\mu_i)$ 每家公司都不同，把 800 家公司的值取平均，叫平均边际效应，这里是 0.149。线性概率模型的斜率是 0.150，两者几乎相同。如果只关心「平均来说影响多大」，线性概率模型常常够用。但约 10% 的预测概率是负数，不能拿来当概率用。</li>
+  <li><strong>[4] 完全分离时停不下来。</strong>$\hat\beta_1$ 后来每一步都增加约 7，对数似然趋于 0，也就是似然趋于 1，迭代永远不会收敛。</li>
+  <li><strong>[5] 泊松回归用了 16 步。</strong>这是因为从 $\bm\beta=\bm0$ 出发，每个时段的均值都猜成 1，离实际的平均约 9 笔太远。第一步跨得过头，后面十来步都在往回走。换一个好的起点就没有这个问题。图 5 的脚本按 3.4 说的办法，先让截距等于样本均值的对数。R 和 statsmodels 的起点也是由数据算出来的，通常几步就能收敛。</li>
+  <li><strong>[6] 过度离散毁掉的是区间。</strong>负二项 $k=2$ 时 $\hat\phi\approx5.2$，泊松的 95% 区间只覆盖 61%，拟泊松修正后回到 95%。</li>
+  <li><strong>[7] 卡方近似很准。</strong>加入无关变量后，偏差下降的均值是 1.02，误报率是 4.9%，与 $\chi^2_1$ 吻合。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把优势比当作概率比。</strong>看到优势比是 3，就说「违约概率变成 3 倍」。这只在概率很小时近似成立：基准概率 1% 时，优势乘以 3 后概率约为 2.9%。基准概率 40% 时，优势乘以 3 后概率约为 67%，只是 1.7 倍。报告结果时，给出具体情形下的概率从多少变到多少。</li>
+  <li><strong>比较不同模型的系数大小。</strong>logit 与 probit 的系数单位不同，约差 1.6–1.8 倍，不能直接比。同一个逻辑回归加入一个影响结果的新变量后，原来的系数通常会离 0 更远，即使新变量与原变量无关。这叫「不可塌缩性」，线性回归没有这种现象。要比较就比概率的变化，例如平均边际效应。下面有一个例子。</li>
+  <li><strong>忽视过度离散。</strong>对真实的计数数据直接用泊松回归，$p$ 值常常小得离谱，因为标准误被低估了。先算 $\hat\phi$，明显大于 1 就换用拟泊松、负二项或稳健标准误。</li>
+  <li><strong>相信巨大的系数。</strong>系数几十、标准误上百，不是「极强的效应」，通常是完全分离，或者准分离：除了少数点落在分界线上，其余都分开了。先检查哪个变量把两类分开，再按 3.3 的对策处理。</li>
+  <li><strong>用 $R^2$ 或准确率评价逻辑回归。</strong>违约率 1% 时，「全部预测为不违约」也有 99% 准确率，却一家违约都没找出来。改用下面几种（B02）：
+    <ul>
+      <li>对数损失：就是第 4 节的交叉熵损失，伯努利对数似然取负号，再取平均。越小越好。</li>
+      <li>Brier 分数：预测概率和实际结果之差的平方，取平均。也是越小越好。</li>
+      <li>AUC：看排序对不对，第 5 节讲过。</li>
+      <li>校准图：B02 叫校准曲线，看预测约 10% 的那些公司，是不是真有约 10% 违约。</li>
+    </ul>
+  </li>
+</ol>
+<div class="box example">
+  <div class="box-title">不可塌缩性：加入一个和杠杆率无关、但影响违约的变量，系数也会变</div>
+  <p class="step"><b>设定</b>公司分成数量相等的两个行业。杠杆的高低和行业无关：两个行业里都是一半低、一半高。</p>
+  <p class="step"><b>分行业看</b>甲行业里，低杠杆公司的违约概率是 0.2，高杠杆公司是 0.5，优势从 0.25 变成 1，乘以 4。乙行业里是 0.5 和 0.8，优势从 1 变成 4，也是乘以 4。</p>
+  <p class="step"><b>合在一起看</b>低杠杆公司的平均概率是 $(0.2+0.5)/2=0.35$，高杠杆公司是 0.65，优势从 0.54 变成 1.86，只乘以 3.4。</p>
+  <p class="step"><b>结论</b>模型里放行业，优势比是 4；不放行业，优势比是 3.4。两个数都没有算错，问的问题不同：一个问同一行业内的变化，一个问全体平均的变化。</p>
+</div>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>某分析师用最小二乘（OLS）对「是否违约」（1 = 违约，0 = 未违约）做回归。列出这样做的三个问题，并说明逻辑回归如何解决。</p>
+  <details><summary>查看答案</summary>
+    <p>从三个方面想：预测值的范围、误差的方差、$x$ 的作用是否恒定。设 $\mu$ 是违约概率。</p>
+    <ul>
+      <li><strong>预测值会越界。</strong>直线没有上下限，预测值可以落在 $[0,1]$ 之外。逻辑回归用 logit 连接，把预测压到 $(0,1)$。</li>
+      <li><strong>误差的方差不相等。</strong>方差是 $\mu(1-\mu)$，随解释变量 $\bm x$ 变化，所以必然异方差，经典标准误是错的。逻辑回归用伯努利似然，方差随均值怎么变已经写在模型里。</li>
+      <li><strong>作用不可能处处一样。</strong>直线假设 $x$ 加 1 永远让概率变化同样多。概率接近 0 或 1 时，这不合理。逻辑回归的 S 形曲线在两端自动放平。</li>
+    </ul>
+    <p>如果只关心平均边际效应，线性概率模型配合稳健标准误，往往给出相近的数字。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>设 $\mu$ 是违约概率，违约模型是 $\text{logit}\,\mu=-4+1.2\times\text{杠杆率}$，其中 $\text{logit}\,\mu=\log\frac{\mu}{1-\mu}$。(a) 杠杆率 3 的公司违约概率是多少？(b) 杠杆率增加 1，优势乘以多少？(c) 杠杆率为 3 时的边际效应 $\partial\mu/\partial x$ 是多少？这里 $x$ 是杠杆率。</p>
+  <details><summary>查看答案</summary>
+    <p>先算加权和 $\eta$，再用 S 形函数变成概率。</p>
+    <p>(a) 杠杆率 3 代入得 $\eta=-0.4$，$\mu=1/(1+e^{0.4})\approx0.401$。违约概率约 40%。</p>
+    <p>(b) $e^{1.2}\approx3.32$。不管从哪个杠杆率出发，优势都乘以 3.32。</p>
+    <p>(c) 边际效应是 $\beta\mu(1-\mu)$，代入得 $1.2\times0.401\times0.599\approx0.288$。意思是在这一点附近，杠杆率增加 0.1 使违约概率约增加 2.9 个百分点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>把泊松分布 $f(y;\lambda)=\frac{\lambda^ye^{-\lambda}}{y!}$ 写成指数族形式 $\exp\big\{\frac{y\theta-b(\theta)}{a(\phi)}+c(y,\phi)\big\}$，找出 $\theta$、$b(\theta)$、$a(\phi)$、$c(y,\phi)$，并由 $b$ 求出均值与方差。</p>
+  <details><summary>查看答案</summary>
+    <p>思路和 3.1 的伯努利例子一样：取对数再取指数，看乘在 $y$ 上的是什么，那就是 $\theta$。</p>
+    $$
+    \begin{aligned}
+    f(y;\lambda) &= \exp\{y\log\lambda-\lambda-\log y!\} && \text{取对数再取指数} \\
+    \theta &= \log\lambda,\quad b(\theta)=e^\theta,\quad a(\phi)=1,\quad c(y)=-\log y! && \text{乘在 }y\text{ 上的是 }\log\lambda\text{；}b\text{ 是 }\lambda\text{，改用 }\theta\text{ 表示} \\
+    \E Y &= b'(\theta)=e^\theta=\lambda,\qquad \Var Y=b''(\theta)=e^\theta=\lambda && \text{3.1 的结论：均值是 }b'\text{，方差是 }\phi b''\text{，}\phi=1
+    \end{aligned}
+    $$
+    <p>$e^\theta$ 求导不变，所以泊松的均值和方差相等。规范连接是 $b'$ 的反函数，$g=(b')^{-1}=\log$，这就是泊松回归用对数连接的来历。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>对一般连接 $g$ 与方差函数 $V$（$\phi=1$），证明 Fisher scoring 的一步可以写成加权最小二乘，权重 $w_i=\frac{(d\mu_i/d\eta_i)^2}{V(\mu_i)}$，工作响应 $z_i=\eta_i+(y_i-\mu_i)\frac{d\eta_i}{d\mu_i}$。Fisher scoring 就是把 Newton 法里的二阶导数换成它的平均值。$\eta_i=\bm x_i\T\bm\beta$ 是线性预测子，$\mu_i$ 是均值，$W=\operatorname{diag}(w_i)$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先用链式法则求梯度，把它写成 $X\T W\bm u$ 的样子；再求二阶导数的平均值，得到 $X\T WX$；最后代进更新公式，合并成加权最小二乘。</p>
+    <p>对数似然通过 $\theta_i\to\mu_i\to\eta_i\to\bm\beta$ 一层层依赖 $\bm\beta$。由 $\mu=b'(\theta)$ 得 $\frac{d\mu}{d\theta}=b''(\theta)=V(\mu)$，倒过来就是 $\frac{d\theta}{d\mu}=\frac{1}{V(\mu)}$。</p>
+    <p>二阶导数这样求。记 $h_i=\frac{d\mu_i/d\eta_i}{V(\mu_i)}$，梯度里第 $i$ 个观测的系数就是 $(y_i-\mu_i)h_i$。对 $\eta_i$ 再求导，用乘法法则得到两项：</p>
+    $$\frac{d}{d\eta_i}\big[(y_i-\mu_i)h_i\big]=-\frac{d\mu_i}{d\eta_i}h_i+(y_i-\mu_i)\frac{dh_i}{d\eta_i}$$
+    <p>取平均时，$\E[y_i-\mu_i]=0$，第二项消失。第一项等于 $-\frac{(d\mu_i/d\eta_i)^2}{V(\mu_i)}$，正好是 $-w_i$。$\eta_i$ 对 $\bm\beta$ 求导又带出一个 $\bm x_i$，所以二阶导数的平均值取负号，就是 $\sum_iw_i\bm x_i\bm x_i\T=X\T WX$。下面把整个过程连起来。</p>
+    $$
+    \begin{aligned}
+    \frac{\partial\ell}{\partial\bm\beta} &= \sum_i\frac{y_i-\mu_i}{V(\mu_i)}\frac{d\mu_i}{d\eta_i}\bm x_i && \text{链式法则：}\tfrac{\partial\ell_i}{\partial\theta_i}\tfrac{d\theta_i}{d\mu_i}\tfrac{d\mu_i}{d\eta_i},\ \tfrac{d\theta}{d\mu}=\tfrac{1}{V(\mu)} \\
+    &= X\T W\bm u,\quad u_i=(y_i-\mu_i)\frac{d\eta_i}{d\mu_i} && \text{用 }w_i\text{ 改写：}w_iu_i=\tfrac{y_i-\mu_i}{V(\mu_i)}\tfrac{d\mu_i}{d\eta_i} \\
+    \mathcal I(\bm\beta) &= \E\Big[-\frac{\partial^2\ell}{\partial\bm\beta\partial\bm\beta\T}\Big]=X\T WX && \text{上面算过：含 }(y_i-\mu_i)\text{ 的项平均为 0} \\
+    \bm\beta^{+} &= \bm\beta+(X\T WX)^{-1}X\T W\bm u && \text{更新公式：加上信息矩阵的逆乘梯度} \\
+    &=(X\T WX)^{-1}X\T W(X\bm\beta+\bm u)=(X\T WX)^{-1}X\T W\bm z && \bm\beta=(X\T WX)^{-1}X\T WX\bm\beta\text{；}\bm z=\bm\eta+\bm u
+    \end{aligned}
+    $$
+    <p>最后一行就是用权重 $W$ 把 $\bm z$ 对 $X$ 做加权最小二乘的解。所以不管选什么分布、什么连接，只要会算 $w_i$ 和 $z_i$，同一段 IRLS 代码都能用。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>成交笔数对波动率的泊松回归给出斜率 $\hat\beta_{\text{vol}}=0.6$，标准误 0.023。Pearson 统计量除以自由度，得到 $\hat\phi=5$，也就是实际方差约为泊松假设的 5 倍。(a) 波动率增加 1，期望成交笔数乘以多少？(b) 拟泊松标准误是多少？(c) 用拟泊松标准误，$\beta$ 的 95% 区间是什么？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 对数连接下，系数取指数就是倍数：$e^{0.6}\approx1.82$。</p>
+    <p>(b) 方差是 5 倍，标准误就是 $\sqrt5$ 倍：$0.023\times\sqrt5\approx0.0514$。</p>
+    <p>(c) $0.6\pm1.96\times0.0514=[0.499,0.701]$。两端取指数，对应的乘法效应是 $[1.65,2.02]$：波动率加 1，成交笔数大约变成 1.65 到 2.02 倍。如果忘了修正，区间会窄一半多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>设 $y_i$ 是观测到的计数，$\hat\mu_i$ 是泊松回归的拟合值。偏差的定义是 $D=2\phi\big[\ell(\text{饱和模型})-\ell(\hat{\bm\beta})\big]$，饱和模型令每个拟合值等于 $y_i$。证明泊松回归的偏差为 $D=2\sum_i\big[y_i\log\frac{y_i}{\hat\mu_i}-(y_i-\hat\mu_i)\big]$；并说明有截距时第二项之和为 0。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：分别写出两个对数似然，再相减。$\log y_i!$ 两边都有，会消掉。</p>
+    $$
+    \begin{aligned}
+    \ell(\text{饱和}) &= \sum_i\big[y_i\log y_i-y_i-\log y_i!\big] && \text{代入 }\hat\mu_i=y_i\ (\text{约定 }0\log0:=0) \\
+    \ell(\hat{\bm\beta}) &= \sum_i\big[y_i\log\hat\mu_i-\hat\mu_i-\log y_i!\big] && \text{泊松对数似然在拟合值处的值} \\
+    D &= 2[\ell(\text{饱和})-\ell(\hat{\bm\beta})]=2\sum_i\Big[y_i\log\frac{y_i}{\hat\mu_i}-(y_i-\hat\mu_i)\Big] && \phi=1\text{；}\log y_i-\log\hat\mu_i=\log\tfrac{y_i}{\hat\mu_i} \\
+    \textstyle\sum_i(y_i-\hat\mu_i) &= 0 && \text{得分方程 }X\T(\bm y-\hat{\bm\mu})=\bm0\text{ 对应截距的那一行}
+    \end{aligned}
+    $$
+    <p>所以有截距时，$D$ 只剩对数项：拟合值和观测值的比越接近 1，偏差越小。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>某信用模型在训练集上对 3 个特征的逻辑回归报告：系数 $\hat\beta_2=38.5$，标准误 $=2140$，算法 IRLS「未收敛」。最可能的原因是什么？列出三种处理方法。</p>
+  <details><summary>查看答案</summary>
+    <p>最可能是完全分离或准完全分离：某个特征，或者几个特征的组合，把违约与未违约完全分开了。例如某个类别里一家违约都没有。这时 MLE 不存在，系数会一直往大里走，38.5 只是算法放弃时停下的位置。</p>
+    <p>三种处理方法：</p>
+    <ul>
+      <li>加 L2 或 L1 罚，不让系数变得太大（B03）。</li>
+      <li>用 Firth 修正。它在似然上乘一个 Jeffreys 先验，也就是由 Fisher 信息决定的一个固定的先验，保证估计有限。</li>
+      <li>用贝叶斯逻辑回归，给系数一个较宽松的先验（A13）。</li>
+    </ul>
+    <p>如果是因为某个类别的样本太少，也可以把它和相近的类别合并。不要报告这个系数的 Wald 检验：$38.5/2140\approx0.02$，看上去「不显著」，其实标准误本身就没有意义。</p>
+  </details>
+</div>
+
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§4.3 逻辑回归（估计、预测、多元与多项逻辑回归）；§4.6 广义线性模型（泊松回归的共享单车例子、GLM 的统一视角）。</li>
+  <li><strong>ESL</strong>（2nd ed.）§4.4 逻辑回归：§4.4.1 拟合（Newton–Raphson 与 IRLS 的推导）、§4.4.2 南非心脏病例子（偏差与模型选择）、§4.4.5 逻辑回归 vs LDA。</li>
+  <li><strong>Murphy PML</strong>（2022）§3.4 指数族；第 10 章逻辑回归（§10.2.3 MLE、§10.2.6 IRLS、§10.2.7 MAP / 正则化）；第 12 章广义线性模型（§12.2 例子、§12.3 规范与非规范的连接函数、§12.4 GLM 的 MLE）。</li>
+  <li>补充：McCullagh &amp; Nelder, <em>Generalized Linear Models</em>（2nd ed., 1989）——GLM 的经典专著；Cameron &amp; Trivedi, <em>Regression Analysis of Count Data</em>——过度离散与负二项。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = t => 1 / (1 + Math.exp(-t));
+
+  /* ---------- GLM 拟合（Fisher scoring / IRLS） ---------- */
+  function matInv(A) { const n = A.length, a = A.map((r, i) => [...r, ...M.range(0, n).map(j => (i === j ? 1 : 0))]); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; const d = a[c][c]; for (let j = 0; j < 2 * n; j++) a[c][j] /= d; for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c]; if (f) for (let j = 0; j < 2 * n; j++) a[r][j] -= f * a[c][j]; } } return a.map(r => r.slice(n)); }
+  const LINKS = {
+    logit: { inv: e => sig(e), d: e => { const m = sig(e); return m * (1 - m); } },
+    probit: { inv: e => M.normCdf(e), d: e => M.normPdf(e) },
+    cloglog: { inv: e => 1 - Math.exp(-Math.exp(e)), d: e => Math.exp(e - Math.exp(e)) },
+    log: { inv: e => Math.exp(e), d: e => Math.exp(e) },
+  };
+  const clampP = m => Math.min(1 - 1e-12, Math.max(1e-12, m));
+  function glmLL(X, y, b, fam, link) {
+    let ll = 0; for (let i = 0; i < y.length; i++) { const e = X[i].reduce((s, v, j) => s + v * b[j], 0);
+      if (fam === 'binomial') { if (link === 'logit') ll += y[i] * e - (e > 0 ? e + Math.log1p(Math.exp(-e)) : Math.log1p(Math.exp(e))); else { const m = clampP(LINKS[link].inv(e)); ll += y[i] * Math.log(m) + (1 - y[i]) * Math.log(1 - m); } }
+      else ll += y[i] * e - Math.exp(e) - M.lgamma(y[i] + 1); }
+    return ll;
+  }
+  function glmFit(X, y, fam = 'binomial', link = 'logit', opts = {}) {
+    const n = X.length, p = X[0].length, maxIt = opts.maxIt ?? 50;
+    let b = opts.start ? opts.start.slice() : new Array(p).fill(0);
+    if (!opts.start && fam === 'poisson') b[0] = Math.log(Math.max(M.mean(y), 1e-3));
+    const path = [b.slice()]; let it = 0, conv = false, info;
+    for (it = 1; it <= maxIt; it++) {
+      const A = M.range(0, p).map(() => new Array(p).fill(0)), r = new Array(p).fill(0);
+      for (let i = 0; i < n; i++) {
+        const e = X[i].reduce((s, v, j) => s + v * b[j], 0), L = LINKS[link];
+        let m = L.inv(e), dm = Math.max(L.d(e), 1e-300), V;
+        if (fam === 'binomial') { m = clampP(m); V = m * (1 - m); } else V = m;
+        const w = dm * dm / V, u = (y[i] - m) / dm;
+        for (let a = 0; a < p; a++) { r[a] += w * X[i][a] * u; for (let c = 0; c < p; c++) A[a][c] += w * X[i][a] * X[i][c]; }
+      }
+      info = A; const Ai = matInv(A), step = Ai.map(row => row.reduce((s, v, j) => s + v * r[j], 0));
+      b = b.map((v, j) => v + step[j]); path.push(b.slice());
+      if (!b.every(Number.isFinite)) break;
+      if (Math.max(...step.map(Math.abs)) < 1e-9) { conv = true; break; }
+    }
+    // 收敛点处的信息矩阵
+    const A = M.range(0, p).map(() => new Array(p).fill(0)), mu = [];
+    for (let i = 0; i < n; i++) { const e = X[i].reduce((s, v, j) => s + v * b[j], 0), L = LINKS[link]; let m = L.inv(e); const dm = L.d(e); let V; if (fam === 'binomial') { m = clampP(m); V = m * (1 - m); } else V = m; mu.push(m); const w = dm * dm / V; for (let a = 0; a < p; a++) for (let c = 0; c < p; c++) A[a][c] += w * X[i][a] * X[i][c]; }
+    const Ai = matInv(A);
+    return { b, se: M.range(0, p).map(j => Math.sqrt(Math.max(Ai[j][j], 0))), it, conv, path, mu, ll: glmLL(X, y, b, fam, link), Ai };
+  }
+  const nbDraw = (R, mu, k) => (k === Infinity ? R.poisson(mu) : R.poisson(R.gamma(k, mu / k)));
+
+  /* ====================== 图 1：连接函数 ====================== */
+  (function () {
+    const s = { b0: -2, b1: 0.5, link: 'logit', lpm: false, x: [], y: [], jit: [] }, n = 300;
+    const ro = SC.readout('ro-link');
+    let seeder, sl0, sl1;
+    const gen = R => { s.x = Array.from({ length: n }, () => 4 * R.random()); s.y = s.x.map(x => (R.random() < sig(-4 + 1.2 * x) ? 1 : 0)); s.jit = s.x.map(() => (R.random() - 0.5) * 0.06); };
+    sl0 = SC.slider('ctl-link', { label: '$\\beta_0$', min: -8, max: 2, step: 0.05, value: s.b0, onInput: v => { s.b0 = v; ch.update(); } });
+    sl1 = SC.slider('ctl-link', { label: '$\\beta_1$', min: -1, max: 4, step: 0.02, value: s.b1, onInput: v => { s.b1 = v; ch.update(); } });
+    SC.segmented('ctl-link', { label: '连接', options: [{ value: 'logit', label: 'logit' }, { value: 'probit', label: 'probit' }, { value: 'cloglog', label: 'cloglog' }], value: s.link, onChange: v => { s.link = v; ch.update(); } });
+    SC.button('ctl-link', { label: '拟合 MLE', primary: true, onClick: () => { const f = glmFit(s.x.map(v => [1, v]), s.y, 'binomial', s.link); sl0.set(+f.b[0].toFixed(2), false); sl1.set(+f.b[1].toFixed(2), false); s.b0 = f.b[0]; s.b1 = f.b[1]; ch.update(); } });
+    SC.checkbox('ctl-link', { label: '线性概率模型', value: false, onChange: v => { s.lpm = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-link', { seed: 12, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-link', P => {
+      const X = s.x.map(v => [1, v]), ll = glmLL(X, s.y, [s.b0, s.b1], 'binomial', s.link), fit = glmFit(X, s.y, 'binomial', s.link);
+      const xs = M.linspace(0, 4, 200), inv = LINKS[s.link].inv;
+      const nb = 8, bx = [], by = []; for (let k = 0; k < nb; k++) { const lo = 4 * k / nb, hi = 4 * (k + 1) / nb, I = s.x.map((v, i) => i).filter(i => s.x[i] >= lo && s.x[i] < hi); bx.push((lo + hi) / 2); by.push(M.mean(I.map(i => s.y[i]))); }
+      const data = [
+        { x: s.x, y: s.y.map((v, i) => v + s.jit[i]), mode: 'markers', marker: { color: SC.alpha(P.ink2, 0.35), size: 5 }, name: '公司（0 = 未违约，1 = 违约）', hovertemplate: '杠杆 %{x:.2f}<extra></extra>' },
+        { x: bx, y: by, mode: 'markers', marker: { color: P.c[1], size: 11, symbol: 'square', line: { color: P.surface, width: 2 } }, name: '分箱违约率', hovertemplate: '杠杆 ≈ %{x:.2f}<br>违约率 %{y:.3f}<extra></extra>' },
+        { x: xs, y: xs.map(x => inv(s.b0 + s.b1 * x)), line: { color: P.c[0], width: 3 }, name: `当前曲线（${s.link}）`, hovertemplate: 'x=%{x:.2f}<br>μ=%{y:.3f}<extra></extra>' },
+      ];
+      let extra = '';
+      if (s.lpm) { const o = glmFit(X, s.y, 'binomial', 'logit'); const xm = M.mean(s.x), ym = M.mean(s.y); let sxy = 0, sxx = 0; s.x.forEach((v, i) => { sxy += (v - xm) * (s.y[i] - ym); sxx += (v - xm) ** 2; }); const b1 = sxy / sxx, b0 = ym - b1 * xm; data.push({ x: [0, 4], y: [b0, b0 + 4 * b1], line: { color: P.c[3], width: 2.5, dash: 'dash' }, name: '线性概率模型（OLS）', hoverinfo: 'skip' }); extra = ` &nbsp;·&nbsp; LPM：$\\hat\\mu=${F(b0, 3)}+${F(b1, 3)}x$，预测为负的比例 $${F(s.x.filter(v => b0 + b1 * v < 0).length / n, 3)}$`; void o; }
+      ro.set(`当前 $\\ell(\\beta_0,\\beta_1)=${F(ll, 2)}$ &nbsp;·&nbsp; ${s.link} 的 MLE：$\\hat\\beta=(${F(fit.b[0], 3)},\\ ${F(fit.b[1], 3)})$，$\\ell_{\\max}=${F(fit.ll, 2)}$（差 $${F(fit.ll - ll, 2)}$）&nbsp;·&nbsp; $\\mu=0.5$ 处 $x=-\\beta_0/\\beta_1=${s.b1 !== 0 ? F(-s.b0 / s.b1, 2) : '\\infty'}$${extra}`);
+      return { data, layout: { xaxis: { title: { text: '杠杆率' }, range: [-0.05, 4.05] }, yaxis: { title: { text: '违约概率 μ' }, range: [-0.25, 1.12] }, legend: { orientation: 'h', y: 1.14 } } };
+    });
+  })();
+
+  /* ====================== 图 2：指数族 ====================== */
+  const FAM = {
+    bern: { label: '伯努利', b: t => Math.log1p(Math.exp(t)), b1: t => sig(t), b2: t => sig(t) * (1 - sig(t)), pmf: t => ({ k: [0, 1], p: [1 - sig(t), sig(t)] }) },
+    pois: { label: '泊松', b: t => Math.exp(t), b1: t => Math.exp(t), b2: t => Math.exp(t), pmf: t => { const lam = Math.exp(t), K = M.range(0, Math.ceil(lam + 8 * Math.sqrt(lam) + 8)); return { k: K, p: K.map(k => M.poisPmf(k, lam)) }; } },
+    norm: { label: '正态（σ = 1）', b: t => t * t / 2, b1: t => t, b2: () => 1, pdf: true },
+  };
+  (function () {
+    const s = { fam: 'bern', th: 0.7 };
+    const ro = SC.readout('ro-expfam');
+    SC.segmented('ctl-expfam', { label: '分布', options: Object.entries(FAM).map(([k, d]) => ({ value: k, label: d.label })), value: s.fam, onChange: v => { s.fam = v; up(); } });
+    SC.slider('ctl-expfam', { label: '自然参数 $\\theta$', min: -2.5, max: 2.5, step: 0.05, value: s.th, onInput: v => { s.th = v; up(); } });
+    function up() { chB.update(); chP.update(); }
+    const chB = SC.chart('ch-ef-b', P => {
+      const f = FAM[s.fam], ts = M.linspace(-2.5, 2.5, 200), b0 = f.b(s.th), sl = f.b1(s.th);
+      return { data: [
+        { x: ts, y: ts.map(f.b), line: { color: P.c[0], width: 3 }, name: 'b(θ)', hovertemplate: 'θ=%{x:.2f}<br>b=%{y:.3f}<extra></extra>' },
+        { x: [s.th - 1.2, s.th + 1.2], y: [b0 - 1.2 * sl, b0 + 1.2 * sl], line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: '切线（斜率 = 均值）', hoverinfo: 'skip' },
+        { x: [s.th], y: [b0], mode: 'markers', marker: { color: P.c[1], size: 11, line: { color: P.surface, width: 2 } }, showlegend: false, hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '自然参数 θ' } }, yaxis: { title: { text: 'b(θ)' }, range: s.fam === 'pois' ? [0, 13] : [0, 3.3] } } };
+    });
+    const chP = SC.chart('ch-ef-p', P => {
+      const f = FAM[s.fam]; let mean, vr, data;
+      if (f.pdf) { const xs = M.linspace(-6, 6, 300); mean = s.th; vr = 1; data = [{ x: xs, y: xs.map(x => M.normPdf(x, s.th, 1)), line: { color: P.c[0], width: 3 }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[0], 0.15), name: '密度', hovertemplate: 'y=%{x:.2f}<br>%{y:.3f}<extra></extra>' }]; }
+      else { const { k, p } = f.pmf(s.th); mean = k.reduce((a, v, i) => a + v * p[i], 0); vr = k.reduce((a, v, i) => a + (v - mean) ** 2 * p[i], 0); data = [{ type: 'bar', x: k, y: p, marker: { color: P.c[0] }, width: 0.6, name: '概率', hovertemplate: 'y=%{x}<br>P=%{y:.3f}<extra></extra>' }]; }
+      const top = f.pdf ? 0.42 : 1.05 * Math.max(...data[0].y);
+      data.push({ x: [mean, mean], y: [0, top], line: { color: P.c[1], width: 2.5 }, name: '均值', hoverinfo: 'skip' });
+      data.push({ x: [mean - Math.sqrt(vr), mean + Math.sqrt(vr)], y: [top * 0.9, top * 0.9], mode: 'lines+markers', line: { color: P.c[2], width: 3 }, marker: { symbol: 'line-ns-open', size: 12 }, name: '±1 标准差', hoverinfo: 'skip' });
+      ro.set(`$b'(\\theta)=${F(f.b1(s.th), 4)}$，由分布直接计算的均值 $${F(mean, 4)}$ &nbsp;·&nbsp; $b''(\\theta)=${F(f.b2(s.th), 4)}$，方差 $${F(vr, 4)}$ &nbsp;·&nbsp; 对应的常用参数：${s.fam === 'bern' ? `$p=${F(sig(s.th), 3)}$` : s.fam === 'pois' ? `$\\lambda=${F(Math.exp(s.th), 3)}$` : `$\\mu=${F(s.th, 2)}$`}`);
+      return { data, layout: { legend: { orientation: 'h', y: 1.14 }, bargap: 0.3, xaxis: { title: { text: 'y' }, range: f.pdf ? [-6, 6] : s.fam === 'bern' ? [-0.6, 1.6] : [-0.6, Math.max(8, data[0].x.length - 0.4)] }, yaxis: { title: { text: f.pdf ? '密度' : '概率' }, range: [0, top * 1.05] } } };
+    });
+  })();
+
+  /* ====================== 图 3：二维逻辑回归 ====================== */
+  (function () {
+    const s = { sep: 1.5, n: 80, x: [], y: [], fit: null };
+    const ro = SC.readout('ro-2d');
+    let seeder;
+    const gen = R => { s.x = []; s.y = []; for (let i = 0; i < s.n; i++) { const c = i < s.n / 2 ? 1 : 0, sgn = c ? 1 : -1; s.x.push([sgn * s.sep * 0.5 + R.normal(), -sgn * s.sep * 0.35 + R.normal()]); s.y.push(c); } s.fit = glmFit(s.x.map(v => [1, v[0], v[1]]), s.y, 'binomial', 'logit', { maxIt: 30 }); };
+    SC.slider('ctl-2d', { label: '类别分离度', min: 0, max: 6, step: 0.25, value: s.sep, onInput: v => { s.sep = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-2d', { label: '$n$', min: 20, max: 300, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-2d', { seed: 21, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-2d', P => {
+      const b = s.fit.b, g = M.linspace(-5, 5, 80), z = g.map(v => g.map(u => sig(Math.max(-700, Math.min(700, b[0] + b[1] * u + b[2] * v)))));
+      const separated = !s.fit.conv || Math.max(...b.map(Math.abs)) > 15;
+      const bx = Math.abs(b[2]) > 1e-9 ? [-5, 5] : [-b[0] / b[1], -b[0] / b[1]], by = Math.abs(b[2]) > 1e-9 ? bx.map(u => -(b[0] + b[1] * u) / b[2]) : [-5, 5];
+      ro.set(`$\\hat{\\bm\\beta}=(${F(b[0], 2)},\\ ${F(b[1], 2)},\\ ${F(b[2], 2)})$ &nbsp;·&nbsp; SE $(${s.fit.se.map(v => F(v, 2)).join(',\\ ')})$ &nbsp;·&nbsp; IRLS ${s.fit.conv ? `${s.fit.it} 步收敛` : '<strong>30 步未收敛</strong>'} &nbsp;·&nbsp; ${separated ? '<strong>完全分离：MLE 不存在</strong>' : `$\\ell=${F(s.fit.ll, 2)}$`}`);
+      return { data: [
+        { type: 'heatmap', x: g, y: g, z, zmin: 0, zmax: 1, colorscale: [[0, SC.alpha(P.c[0], 0.55)], [0.5, P.surface], [1, SC.alpha(P.c[1], 0.55)]], colorbar: { title: { text: 'μ̂', side: 'right' }, thickness: 12, len: 0.8, tickfont: { color: P.ink2 } }, hovertemplate: '杠杆 %{x:.2f}<br>覆盖率 %{y:.2f}<br>μ̂ = %{z:.3f}<extra></extra>' },
+        { x: bx, y: by, line: { color: P.ink, width: 2.5 }, name: '决策边界 μ̂ = 0.5', hoverinfo: 'skip' },
+        { x: s.x.filter((_, i) => s.y[i]).map(v => v[0]), y: s.x.filter((_, i) => s.y[i]).map(v => v[1]), mode: 'markers', marker: { color: P.c[1], size: 8, line: { color: P.surface, width: 1.5 } }, name: '违约', hovertemplate: '%{x:.2f}, %{y:.2f}<extra>违约</extra>' },
+        { x: s.x.filter((_, i) => !s.y[i]).map(v => v[0]), y: s.x.filter((_, i) => !s.y[i]).map(v => v[1]), mode: 'markers', marker: { color: P.c[0], size: 8, symbol: 'square', line: { color: P.surface, width: 1.5 } }, name: '未违约', hovertemplate: '%{x:.2f}, %{y:.2f}<extra>未违约</extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '杠杆率（相对高低，模拟数据）' }, range: [-5, 5] }, yaxis: { title: { text: '利息覆盖率（相对高低，模拟数据）' }, range: [-5, 5] } } };
+    });
+  })();
+
+  /* ====================== 图 4：IRLS vs 梯度上升 ====================== */
+  (function () {
+    const s = { lr: 0.008, k: 0, newton: [], gd: [], X: [], y: [], opt: null, grid: null };
+    const ro = SC.readout('ro-irls'), n = 150; let start = [0, 0];
+    let seeder;
+    const llf = b => glmLL(s.X, s.y, b, 'binomial', 'logit');
+    const grad = b => { const g = [0, 0]; s.X.forEach((r, i) => { const m = sig(b[0] + b[1] * r[1]); g[0] += s.y[i] - m; g[1] += (s.y[i] - m) * r[1]; }); return g; };
+    const gen = R => { const raw = Array.from({ length: n }, () => R.normal()); s.X = raw.map(v => [1, v]); s.y = raw.map(v => (R.random() < sig(-1 + 1.5 * v) ? 1 : 0)); s.opt = glmFit(s.X, s.y); const b0 = M.linspace(-4, 1.5, 70), b1 = M.linspace(-1.5, 4, 70); s.grid = { b0, b1, z: b1.map(c => b0.map(a => llf([a, c]))) }; reset(); };
+    function reset() { s.k = 0; s.newton = [start.slice()]; s.gd = [start.slice()]; }
+    function step() { if (s.k >= 40) return false; s.k++; const nb = glmFit(s.X, s.y, 'binomial', 'logit', { start: s.newton[s.newton.length - 1], maxIt: 1 }).b; s.newton.push(nb); const g = s.gd[s.gd.length - 1], gr = grad(g); s.gd.push([g[0] + s.lr * gr[0], g[1] + s.lr * gr[1]]); up(); return true; }
+    SC.slider('ctl-irls', { label: '梯度上升步长', min: 0.002, max: 0.03, step: 0.001, value: s.lr, fmt: v => v.toFixed(3), onInput: v => { s.lr = v; reset(); for (let i = 0; i < 6; i++) step(); } });
+    SC.segmented('ctl-irls', { label: '起点', options: [{ value: '0', label: '(0, 0)（标准）' }, { value: '1', label: '(−3, −1)（远处）' }], value: '0', onChange: v => { start = v === '0' ? [0, 0] : [-3, -1]; reset(); for (let i = 0; i < 6; i++) step(); } });
+    SC.animator('ctl-irls', { interval: 450, step, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-irls', { seed: 4, fixed: false, onResample: R => { gen(R); for (let i = 0; i < 6; i++) step(); } });
+    gen(seeder.rng());
+    function up() { chC.update(); chL.update(); }
+    const chC = SC.chart('ch-irls-c', P => {
+      const g = s.grid, lmax = s.opt.ll;
+      const nw = s.newton.map(b => b.map(v => M.clamp(v, -50, 50))), gd = s.gd;
+      const ln = llf(s.newton[s.newton.length - 1]), lg = llf(gd[gd.length - 1]);
+      ro.set(`第 ${s.k} 步 &nbsp;·&nbsp; Newton：$\\ell_{\\max}-\\ell=${F(Math.max(lmax - ln, 0), 3)}$ &nbsp;·&nbsp; 梯度上升：$\\ell_{\\max}-\\ell=${Number.isFinite(lg) ? F(lmax - lg, 3) : '\\infty'}$ &nbsp;·&nbsp; MLE $(${F(s.opt.b[0], 3)},\\ ${F(s.opt.b[1], 3)})$`);
+      return { data: [
+        { type: 'contour', x: g.b0, y: g.b1, z: g.z.map(r => r.map(v => Math.log(lmax - v + 0.5))), autocontour: false, contours: { coloring: 'lines', start: 0.2, end: 5.4, size: 0.4 }, line: { width: 1 }, colorscale: [[0, P.ink2], [1, P.ink2]], showscale: false, hoverinfo: 'skip', name: 'ℓ 等高线' },
+        { x: gd.map(b => b[0]), y: gd.map(b => b[1]), mode: 'lines+markers', line: { color: P.c[0], width: 2 }, marker: { size: 5 }, name: '梯度上升', hovertemplate: '(%{x:.3f}, %{y:.3f})<extra>梯度上升</extra>' },
+        { x: nw.map(b => b[0]), y: nw.map(b => b[1]), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 8 }, name: 'Newton / IRLS', hovertemplate: '(%{x:.3f}, %{y:.3f})<extra>Newton</extra>' },
+        { x: [s.opt.b[0]], y: [s.opt.b[1]], mode: 'markers', marker: { color: P.c[2], size: 13, symbol: 'star', line: { color: P.surface, width: 1.5 } }, name: 'MLE', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'β₀' }, range: [-4, 1.5] }, yaxis: { title: { text: 'β₁' }, range: [-1.5, 4] } } };
+    });
+    const chL = SC.chart('ch-irls-l', P => {
+      const lmax = s.opt.ll, f = b => Math.max(lmax - llf(b), 1e-16), it = M.range(0, s.k + 1);
+      return { data: [
+        { x: it, y: s.gd.map(f), mode: 'lines+markers', line: { color: P.c[0], width: 2 }, marker: { size: 5 }, name: '梯度上升', hovertemplate: '第 %{x} 步<br>%{y:.2e}<extra></extra>' },
+        { x: it, y: s.newton.map(f), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 7 }, name: 'Newton / IRLS', hovertemplate: '第 %{x} 步<br>%{y:.2e}<extra></extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '迭代步数' } }, yaxis: { title: { text: 'ℓ_max − ℓ（对数尺度）' }, type: 'log', range: [-16, 3], exponentformat: 'power' } } };
+    });
+    for (let i = 0; i < 6; i++) step();
+  })();
+
+  /* ====================== 图 5：泊松与过度离散 ====================== */
+  function poisCover(R, k, n, reps) { let hp = 0, hq = 0; const phis = []; const vol = Array.from({ length: n }, (_, i) => 0.5 + 2.5 * (i + 0.5) / n), X = vol.map(v => [1, v]); for (let r = 0; r < reps; r++) { const y = vol.map(v => nbDraw(R, Math.exp(1 + 0.6 * v), k)); const f = glmFit(X, y, 'poisson', 'log'); const phi = y.reduce((a, v, i) => a + (v - f.mu[i]) ** 2 / f.mu[i], 0) / (n - 2); phis.push(phi); const d = Math.abs(f.b[1] - 0.6); if (d <= 1.96 * f.se[1]) hp++; if (d <= 1.96 * f.se[1] * Math.sqrt(phi)) hq++; } return { cov: [hp / reps, hq / reps], phi: M.mean(phis) }; }
+  (function () {
+    const KS = [0.5, 1, 2, 5, 10, 30, Infinity];
+    const s = { ki: 2, n: 300, res: null, ex: null };
+    const ro = SC.readout('ro-pois');
+    let seeder;
+    const k = () => KS[s.ki];
+    const gen = R => { s.res = poisCover(R, k(), s.n, 400); const vol = Array.from({ length: s.n }, () => 0.5 + 2.5 * R.random()); s.ex = { vol, y: vol.map(v => nbDraw(R, Math.exp(1 + 0.6 * v), k())) }; };
+    SC.slider('ctl-pois', { label: '负二项形状 $k$', min: 0, max: KS.length - 1, step: 1, value: s.ki, fmt: v => (KS[v] === Infinity ? '∞（泊松）' : String(KS[v])), onInput: v => { s.ki = v; gen(seeder.rng()); up(); } });
+    SC.slider('ctl-pois', { label: '$n$', min: 50, max: 600, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-pois', { seed: 8, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chS.update(); chC.update(); }
+    const chS = SC.chart('ch-pois-s', P => {
+      const f = glmFit(s.ex.vol.map(v => [1, v]), s.ex.y, 'poisson', 'log'), xs = M.linspace(0.5, 3, 100), m = xs.map(v => Math.exp(f.b[0] + f.b[1] * v)), kk = k();
+      const sdT = m.map(v => Math.sqrt(v + (kk === Infinity ? 0 : v * v / kk)));
+      const phi = s.ex.y.reduce((a, v, i) => a + (v - f.mu[i]) ** 2 / f.mu[i], 0) / (s.n - 2);
+      ro.set(`本组数据：$\\hat\\beta=(${F(f.b[0], 3)},\\ ${F(f.b[1], 3)})$，泊松 SE$(\\hat\\beta_1)=${F(f.se[1], 4)}$，$\\hat\\phi=${F(phi, 2)}$，拟泊松 SE $=${F(f.se[1] * Math.sqrt(phi), 4)}$ &nbsp;·&nbsp; 400 次模拟：$\\bar{\\hat\\phi}=${F(s.res.phi, 2)}$，覆盖率 泊松 $${F(s.res.cov[0], 3)}$，拟泊松 $${F(s.res.cov[1], 3)}$`);
+      return { data: [
+        { x: [...xs, ...xs.slice().reverse()], y: [...m.map((v, i) => v + 2 * sdT[i]), ...m.map((v, i) => Math.max(0, v - 2 * sdT[i])).reverse()], fill: 'toself', fillcolor: SC.alpha(P.c[2], 0.18), line: { width: 0 }, name: '真实 ±2 sd', hoverinfo: 'skip' },
+        { x: s.ex.vol, y: s.ex.y, mode: 'markers', marker: { color: SC.alpha(P.c[0], 0.5), size: 5 }, name: '观测', hovertemplate: 'vol %{x:.2f}<br>笔数 %{y}<extra></extra>' },
+        { x: xs, y: m, line: { color: P.c[1], width: 3 }, name: '拟合均值', hoverinfo: 'skip' },
+        { x: xs, y: m.map(v => v + 2 * Math.sqrt(v)), line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '泊松 ±2√μ', hoverinfo: 'skip' },
+        { x: xs, y: m.map(v => Math.max(0, v - 2 * Math.sqrt(v))), line: { color: P.ink2, width: 1.5, dash: 'dash' }, showlegend: false, hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '波动率 vol' } }, yaxis: { title: { text: '成交笔数' }, range: [0, Math.min(Math.max(...s.ex.y) * 1.05, 120)] } } };
+    });
+    const chC = SC.chart('ch-pois-c', P => ({ data: [{ type: 'bar', x: ['泊松 SE', '拟泊松 SE×√φ̂'], y: s.res.cov, width: 0.5, marker: { color: [P.c[1], P.c[0]] }, text: s.res.cov.map(v => (100 * v).toFixed(1) + '%'), textposition: 'outside', textfont: { color: P.ink }, hovertemplate: '%{x}<br>%{y:.3f}<extra></extra>', showlegend: false }],
+      layout: { shapes: [{ type: 'line', x0: -0.5, x1: 1.5, y0: 0.95, y1: 0.95, line: { color: P.ink2, width: 1.5, dash: 'dot' } }], xaxis: { title: { text: '标准误' } }, yaxis: { title: { text: '斜率 95% 区间实际覆盖率' }, range: [0, 1.08], tickformat: '.0%' } } }));
+  })();
+
+  /* ====================== 图 6：偏差之差 ====================== */
+  function devSim(R, fam, n, reps) { const out = []; for (let r = 0; r < reps; r++) { const x = Array.from({ length: n }, () => R.normal()), z = Array.from({ length: n }, () => R.normal()); const y = x.map(v => (fam === 'binomial' ? (R.random() < sig(-0.3 + 0.8 * v) ? 1 : 0) : R.poisson(Math.exp(1 + 0.4 * v)))); const link = fam === 'binomial' ? 'logit' : 'log'; const f0 = glmFit(x.map(v => [1, v]), y, fam, link), f1 = glmFit(x.map((v, i) => [1, v, z[i]]), y, fam, link); if (f0.conv && f1.conv) out.push(2 * (f1.ll - f0.ll)); } return out; }
+  (function () {
+    const s = { fam: 'binomial', n: 100, d: [] };
+    const ro = SC.readout('ro-dev');
+    let seeder;
+    const gen = R => { s.d = devSim(R, s.fam, s.n, 1000); };
+    SC.segmented('ctl-dev', { label: '模型', options: [{ value: 'binomial', label: '逻辑回归' }, { value: 'poisson', label: '泊松回归' }], value: s.fam, onChange: v => { s.fam = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-dev', { label: '$n$', min: 20, max: 400, step: 20, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-dev', { seed: 9, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-dev', P => {
+      const h = M.histogram(s.d, 0, 10, 40), xs = M.linspace(0.05, 10, 200);
+      ro.set(`有效模拟 ${s.d.length} 次 &nbsp;·&nbsp; $D_0-D_1$ 的均值 $${F(M.mean(s.d), 3)}$（$\\chi^2_1$：1）&nbsp;·&nbsp; 超过 $\\chi^2_{1,0.95}=3.841$ 的比例 $${F(s.d.filter(v => v > 3.841).length / s.d.length, 3)}$（名义 0.05）`);
+      return { data: [
+        { type: 'bar', x: h.centers, y: h.density, width: h.width * 0.92, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '模拟的 D₀ − D₁', hovertemplate: '%{x:.2f}<br>密度 %{y:.3f}<extra></extra>' },
+        { x: xs, y: xs.map(v => M.chi2Pdf(v, 1)), line: { color: P.c[1], width: 3 }, name: 'χ²₁ 密度', hoverinfo: 'skip' },
+        { x: [3.841, 3.841], y: [0, 1.2], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '3.841（5% 临界值）', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '偏差下降 D₀ − D₁' }, range: [0, 10] }, yaxis: { title: { text: '密度' }, range: [0, 1.2] } } };
+    });
+  })();
+
+  /* ====================== 图 7：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a02', label: 'A02 离散分布', x: 9, y: 20, chapter: 'A02', tip: '伯努利、泊松、负二项（伽马–泊松混合）' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 50, chapter: 'A07', tip: 'MLE、得分、Fisher 信息' },
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 80, chapter: 'A11', tip: 'GLM 的特例：正态 + 恒等连接' },
+    { id: 'self', label: 'A12 GLM', x: 38, y: 50, self: true, tip: '指数族 + 连接函数 + IRLS' },
+    { id: 'a13', label: 'A13 贝叶斯', x: 66, y: 14, chapter: 'A13', tip: '贝叶斯逻辑回归；先验解决分离' },
+    { id: 'b03', label: 'B03 正则化', x: 66, y: 38, chapter: 'B03', tip: 'L1 / L2 罚的 GLM' },
+    { id: 'b04', label: 'B04 分类', x: 66, y: 62, chapter: 'B04', tip: '逻辑回归 vs LDA、朴素贝叶斯；评估指标' },
+    { id: 'b12', label: 'B12 神经网络', x: 66, y: 86, chapter: 'B12', tip: '输出层 + 交叉熵 = GLM' },
+    { id: 'b02', label: 'B02 模型评估', x: 92, y: 50, chapter: 'B02', tip: '对数损失、AUC、校准' },
+  ], [
+    { from: 'a02', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'a11', to: 'self' },
+    { from: 'self', to: 'a13' }, { from: 'self', to: 'b03' }, { from: 'self', to: 'b04' }, { from: 'self', to: 'b12' }, { from: 'b04', to: 'b02' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a12', () => {
+    const rows = [];
+    // 指数族矩
+    [['bern', 0.7], ['pois', 1.2]].forEach(([k, t]) => { const f = FAM[k], { k: K, p } = f.pmf(t), m = K.reduce((a, v, i) => a + v * p[i], 0), v = K.reduce((a, x, i) => a + (x - m) ** 2 * p[i], 0), h = 1e-4;
+      rows.push({ name: `${f.label}：$b'(\\theta)$ 的数值导数 = 均值`, analytic: m, numeric: (f.b(t + h) - f.b(t - h)) / (2 * h), tol: 1e-7 });
+      rows.push({ name: `${f.label}：$b''(\\theta)$ 的数值导数 = 方差`, analytic: v, numeric: (f.b(t + h) - 2 * f.b(t) + f.b(t - h)) / (h * h), tol: 1e-5 }); });
+    rows.push({ name: 'Python [1] 伯努利 θ = 0.7：均值 0.6682', analytic: 0.6682, numeric: sig(0.7), tol: 5e-5 });
+    rows.push({ name: 'Python [1] 泊松 θ = 1.2：均值 = 方差 = 3.3201', analytic: 3.3201, numeric: Math.exp(1.2), tol: 5e-5 });
+    // 逻辑回归 IRLS
+    const R = SC.rng(31), n = 400, x = Array.from({ length: n }, () => 4 * R.random()), y = x.map(v => (R.random() < sig(-4 + 1.2 * v) ? 1 : 0)), X = x.map(v => [1, v]);
+    const f = glmFit(X, y);
+    rows.push({ name: '逻辑回归 IRLS 收敛', analytic: 1, numeric: f.conv ? 1 : 0, tol: 0 });
+    rows.push({ name: '得分方程：$\\sum\\hat\\mu_i=\\sum y_i$', analytic: y.reduce((a, b) => a + b, 0), numeric: f.mu.reduce((a, b) => a + b, 0), tol: 1e-8 });
+    rows.push({ name: '得分方程：$\\sum x_i(y_i-\\hat\\mu_i)=0$', analytic: 0, numeric: x.reduce((a, v, i) => a + v * (y[i] - f.mu[i]), 0), tol: 1e-8 });
+    const h = 1e-4, dl = j => { const bp = f.b.slice(), bm = f.b.slice(); bp[j] += h; bm[j] -= h; return (glmLL(X, y, bp, 'binomial', 'logit') - glmLL(X, y, bm, 'binomial', 'logit')) / (2 * h); };
+    rows.push({ name: 'MLE 处对数似然的数值梯度为 0', analytic: 0, numeric: Math.max(Math.abs(dl(0)), Math.abs(dl(1))), tol: 1e-5 });
+    // Hessian = −XᵀWX（数值二阶导与 SE 对照）
+    const d2 = (() => { const bp = f.b.slice(), bm = f.b.slice(); bp[1] += 1e-3; bm[1] -= 1e-3; return (glmLL(X, y, bp, 'binomial', 'logit') - 2 * f.ll + glmLL(X, y, bm, 'binomial', 'logit')) / 1e-6; })();
+    let I11 = 0; x.forEach((v, i) => { I11 += f.mu[i] * (1 - f.mu[i]) * v * v; });
+    rows.push({ name: '$\\partial^2\\ell/\\partial\\beta_1^2=-\\sum\\mu_i(1-\\mu_i)x_i^2$', analytic: -I11, numeric: d2, tol: 1e-3 * I11 });
+    // 凹性：随机方向上二阶差分 ≤ 0
+    let maxD2 = -Infinity; const Rc = SC.rng(32); for (let t = 0; t < 200; t++) { const b = [Rc.normal() * 3, Rc.normal() * 2], d = [Rc.normal(), Rc.normal()], e = 0.05, l = c => glmLL(X, y, [b[0] + c * d[0], b[1] + c * d[1]], 'binomial', 'logit'); maxD2 = Math.max(maxD2, l(e) - 2 * l(0) + l(-e)); }
+    rows.push({ name: '凹性：200 个随机点与方向上的二阶差分最大值 ≤ 0', analytic: 1, numeric: maxD2 <= 1e-9 ? 1 : 0, tol: 0, note: `最大值 ${maxD2.toExponential(2)}` });
+    // Newton = IRLS 一步
+    const b0 = [-1, 0.3], one = glmFit(X, y, 'binomial', 'logit', { start: b0, maxIt: 1 }).b;
+    let A = [[0, 0], [0, 0]], g = [0, 0]; x.forEach((v, i) => { const m = sig(b0[0] + b0[1] * v), w = m * (1 - m); A[0][0] += w; A[0][1] += w * v; A[1][0] += w * v; A[1][1] += w * v * v; g[0] += y[i] - m; g[1] += (y[i] - m) * v; });
+    const Ai = matInv(A), nt = [b0[0] + Ai[0][0] * g[0] + Ai[0][1] * g[1], b0[1] + Ai[1][0] * g[0] + Ai[1][1] * g[1]];
+    rows.push({ name: 'IRLS 一步 = Newton 一步（$\\beta_1$）', analytic: nt[1], numeric: one[1], tol: 1e-10 });
+    // probit 系数 ≈ logit / 1.6–1.8
+    const fp = glmFit(X, y, 'binomial', 'probit');
+    rows.push({ name: 'logit / probit 斜率之比在 1.6–1.8 之间', analytic: 1.7, numeric: f.b[1] / fp.b[1], tol: 0.1 });
+    // 泊松偏差
+    const Rp = SC.rng(33), vol = Array.from({ length: 300 }, () => 0.5 + 2.5 * Rp.random()), cnt = vol.map(v => Rp.poisson(Math.exp(1 + 0.6 * v))), fpo = glmFit(vol.map(v => [1, v]), cnt, 'poisson', 'log');
+    const llSat = cnt.reduce((a, v) => a + (v > 0 ? v * Math.log(v) : 0) - v - M.lgamma(v + 1), 0), dev = cnt.reduce((a, v, i) => a + 2 * ((v > 0 ? v * Math.log(v / fpo.mu[i]) : 0) - (v - fpo.mu[i])), 0);
+    rows.push({ name: '习题 6：泊松偏差公式 = $2[\\ell_{\\text{饱和}}-\\ell(\\hat\\beta)]$', analytic: 2 * (llSat - fpo.ll), numeric: dev, tol: 1e-8 });
+    rows.push({ name: '泊松：$\\sum(y_i-\\hat\\mu_i)=0$', analytic: 0, numeric: cnt.reduce((a, v, i) => a + v - fpo.mu[i], 0), tol: 1e-8 });
+    // 过度离散覆盖率（Python [6]）
+    const pc = poisCover(SC.rng(34), 2, 500, 600);
+    rows.push({ name: 'Python [6]：$k=2$ 时 $\\bar{\\hat\\phi}\\approx5.22$', analytic: 5.22, numeric: pc.phi, tol: 0.25 });
+    rows.push({ name: 'Python [6]：泊松覆盖率 0.607', analytic: 0.607, numeric: pc.cov[0], tol: 4 * Math.sqrt(0.6 * 0.4 / 600) });
+    rows.push({ name: 'Python [6]：拟泊松覆盖率 0.952', analytic: 0.952, numeric: pc.cov[1], tol: 4 * Math.sqrt(0.95 * 0.05 / 600) });
+    const pc0 = poisCover(SC.rng(35), Infinity, 300, 600);
+    rows.push({ name: '纯泊松：$\\bar{\\hat\\phi}\\approx1$', analytic: 1, numeric: pc0.phi, tol: 0.03 });
+    // 偏差 χ²
+    const ds = devSim(SC.rng(36), 'poisson', 200, 1500);
+    rows.push({ name: 'Python [7]：$D_0-D_1$ 均值 ≈ 1（$\\chi^2_1$）', analytic: 1, numeric: M.mean(ds), tol: 4 * Math.sqrt(2 / ds.length) });
+    rows.push({ name: '拒绝率 ≈ 0.05', analytic: 0.05, numeric: ds.filter(v => v > 3.841).length / ds.length, tol: 4 * Math.sqrt(0.05 * 0.95 / ds.length) });
+    // Python 数值
+    rows.push({ name: 'Python [2]：优势比 $e^{0.9876}=2.685$', analytic: 2.685, numeric: Math.exp(0.9876), tol: 5e-4 });
+    rows.push({ name: 'Python [2]：95% 区间下限 $e^{0.9876-1.96\\times0.0955}=2.23$', analytic: 2.23, numeric: Math.exp(0.9876 - 1.96 * 0.0955), tol: 0.005 });
+    rows.push({ name: '读输出：$\\hat\\beta_1$ 偏离真值 $(1.2-0.9876)/0.0955\\approx2.2$ SE', analytic: 2.2, numeric: (1.2 - 0.9876) / 0.0955, tol: 0.05 });
+    // 习题
+    rows.push({ name: '习题 2(a)：$\\sigma(-0.4)=0.401$', analytic: 0.401, numeric: sig(-0.4), tol: 5e-4 });
+    rows.push({ name: '习题 2(b)：$e^{1.2}=3.32$', analytic: 3.32, numeric: Math.exp(1.2), tol: 5e-3 });
+    rows.push({ name: '习题 2(c)：$1.2\\mu(1-\\mu)=0.288$', analytic: 0.288, numeric: 1.2 * sig(-0.4) * (1 - sig(-0.4)), tol: 5e-4 });
+    rows.push({ name: '习题 5：$0.023\\sqrt5=0.0514$', analytic: 0.0514, numeric: 0.023 * Math.sqrt(5), tol: 5e-5 });
+    rows.push({ name: '习题 5：区间 $[e^{0.499},e^{0.701}]=[1.65,2.02]$', analytic: 1.65, numeric: Math.exp(0.6 - 1.96 * 0.023 * Math.sqrt(5)), tol: 0.005 });
+    rows.push({ name: '误区 1：优势 0.4/0.6 乘以 3 后概率 ≈ 0.67', analytic: 0.667, numeric: (3 * 0.4 / 0.6) / (1 + 3 * 0.4 / 0.6), tol: 1e-3 });
+    { let ok0 = 0, okF = 0; const Rn = SC.rng(37); for (let r = 0; r < 40; r++) { const v = Array.from({ length: 150 }, () => Rn.normal()), yy = v.map(t => (Rn.random() < sig(-1 + 1.5 * t) ? 1 : 0)), XX = v.map(t => [1, t]); if (glmFit(XX, yy, 'binomial', 'logit', { start: [0, 0], maxIt: 10 }).conv) ok0++; const fF = glmFit(XX, yy, 'binomial', 'logit', { start: [-3, -1], maxIt: 10 }); if (fF.conv && Math.abs(fF.b[1] - glmFit(XX, yy).b[1]) < 1e-6) okF++; }
+      rows.push({ name: '图 4：从 (0,0) 出发 10 步内收敛的比例（40 组数据）', analytic: 1, numeric: ok0 / 40, tol: 0 });
+      rows.push({ name: '图 4：从 (−3,−1) 出发纯 Newton 收敛的比例 ≈ 0', analytic: 0, numeric: okF / 40, tol: 0.1 }); }
+    rows.push({ name: '标准逻辑分布标准差 $\\pi/\\sqrt3\\approx1.81$', analytic: 1.81, numeric: Math.PI / Math.sqrt(3), tol: 0.005 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

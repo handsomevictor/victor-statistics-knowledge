@@ -1,0 +1,1903 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C16 图神经网络 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C16">
+<main>
+
+<h1>C16 图神经网络：让每个节点向邻居学习</h1>
+<p class="subtitle">交易网络里的钱包、相关性网络里的资产、分子里的原子，这些数据天然是一张图：一堆点，加上点与点之间的连线。「和谁相连」本身就是信息。图神经网络（graph neural network, GNN）利用它的办法很简单：每个节点带着一组描述自己的数；每过一层，节点先把邻居的数汇总起来，再和自己的合并，所有节点用同一组参数。本章先学会用矩阵描述一张图，弄清「图上的频率」是什么，由此推导出最常用的 GCN；再讲各种 GNN 共同的骨架，以及 GraphSAGE 和 GAT 两个改进版本；最后讲 GNN 为什么不能堆得很深。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>怎样用矩阵描述一张图？「信号在图上光滑」怎样度量？</td><td>邻接矩阵、度矩阵、拉普拉斯矩阵、二次型</td><td>3.1</td></tr>
+<tr><td>图上的「频率」是什么？怎样在图上做低通滤波？</td><td>拉普拉斯特征分解、图傅里叶变换、谱滤波</td><td>3.2</td></tr>
+<tr><td>GCN 的传播矩阵 $\hat A$ 从哪里来？</td><td>Chebyshev 近似 → 一阶近似 → 重归一化技巧</td><td>3.3</td></tr>
+<tr><td>各种 GNN 的共同骨架是什么？哪些图它们分不清？</td><td>消息传递（MPNN）、置换等变、WL 检验与图同构网络（GIN）</td><td>3.4</td></tr>
+<tr><td>只有少数节点有标签时怎样训练？</td><td>半监督节点分类、GCN 的反向传播、标签传播基线</td><td>3.5</td></tr>
+<tr><td>邻居和自己「不同类」时会怎样？</td><td>同配性与异配性</td><td>3.6</td></tr>
+<tr><td>节点有上万个邻居、图在不断长大怎么办？</td><td>GraphSAGE：拼接自身、邻居采样、归纳学习</td><td>3.7</td></tr>
+<tr><td>不同邻居应该给不同权重吗？</td><td>GAT：图注意力</td><td>3.8</td></tr>
+<tr><td>为什么 GNN 不能像卷积网络（CNN）那样堆几十层？</td><td>过平滑：$\hat A^k$ 的极限、Dirichlet 能量</td><td>3.9</td></tr>
+<tr><td>在金融中怎么用？</td><td>钱包欺诈检测、资产相关性网络</td><td>3.10</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">对称矩阵的特征分解与二次型（<a href="A16-multivariate.html">A16</a>、<a href="B09-dimensionality-reduction.html">B09</a>）</div>
+  <p>把一个对称矩阵乘到向量上，一般既会转方向又会改长度。但总有几个互相垂直的方向，矩阵只拉伸、不转向。这些方向叫特征向量，拉伸的倍数叫特征值。沿着它们看，矩阵乘法就变成了「每个坐标各乘一个数」，这就是特征分解的用处。</p>
+  <p>写成公式：实对称矩阵 $S\in\R^{n\times n}$ 可以写成</p>
+  $$S=U\Lambda U^\top=\sum_{i=1}^n\lambda_iu_iu_i^\top.$$
+  <p>$U=[u_1,\dots,u_n]$ 的列是两两垂直、长度为 1 的特征向量（$U^\top U=I$），$\Lambda=\text{diag}(\lambda_1,\dots,\lambda_n)$ 的对角线上是特征值。本章要用到它的两个推论。</p>
+  <p><strong>连乘很容易。</strong>中间的 $U^\top U$ 都抵消成 $I$，所以 $S^k=U\Lambda^kU^\top$：连乘 $k$ 次，只是每个特征值各自取 $k$ 次方。对任何多项式也一样，$p(S)=Up(\Lambda)U^\top$。</p>
+  <p><strong>二次型是加权平方和。</strong>$x^\top Sx$ 叫二次型，输入一个向量，输出一个数。把 $x$ 投影到各个特征向量上，得到 $x^\top Sx=\sum_i\lambda_i(u_i^\top x)^2$。例如 $S=\begin{pmatrix}2&1\\1&2\end{pmatrix}$，特征值是 3 和 1，方向是 $(1,1)/\sqrt2$ 和 $(1,-1)/\sqrt2$。取 $x=(3,1)$，两个投影的平方是 8 和 2，所以 $x^\top Sx=3\times8+1\times2=26$，直接做矩阵乘法也是 26。</p>
+  <p>再除以长度的平方，得到 $x^\top Sx/x^\top x$，叫 Rayleigh 商。它是各个特征值的加权平均，所以最小值就是最小的特征值，最大值就是最大的特征值。A16 的主成分分析（PCA）找的是让它最大的方向，本章更关心让它最小的方向。所有 $\lambda_i\ge0$ 时，二次型永远不会是负数，这样的 $S$ 叫半正定。本章的主角拉普拉斯矩阵就是半正定的。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">softmax 回归与交叉熵（<a href="B04-classification.html">B04</a>、<a href="A12-glm.html">A12</a>）</div>
+  <p>模型给 $K$ 个类别各打一个分，softmax 把这组分数变成加起来等于 1 的概率，分高的占得多。对打分向量 $z\in\R^K$，$\text{softmax}(z)_c=e^{z_c}/\sum_{c'}e^{z_{c'}}$，结果记作 $p$。训练时用交叉熵作损失，也就是负对数似然 $\ell=-\log p_y$：给真实类别 $y$ 的概率越低，损失越大。</p>
+  <p>本章会用到它的梯度：$\partial\ell/\partial z=p-e_y$。$e_y$ 是独热向量，真实类别的位置是 1，其余是 0。所以这个梯度就是「预测概率减去真实标签」。例如打分 $(2,1,0)$ 得到概率 $(0.67,0.24,0.09)$，真实类别是第一类，梯度约为 $(-0.33,0.24,0.09)$。训练沿梯度的反方向走，于是第一类的分数上升，另外两类下降。</p>
+  <p>GCN 的最后一层就是一个 softmax 回归，只不过输入换成了「聚合过邻居」的特征。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">反向传播与 Adam（<a href="B12-neural-networks.html">B12</a>、<a href="B11-optimization.html">B11</a>）</div>
+  <p>反向传播从损失出发，用链式法则一层一层往回算梯度。对线性层 $Z=HW$，如果已经知道损失对输出的梯度 $G=\partial L/\partial Z$，那么 $\partial L/\partial W=H^\top G$，用来更新参数；$\partial L/\partial H=GW^\top$，继续往前传。ReLU 层 $H=\max(Z,0)$ 把负数变成 0，反向时也只让 $Z>0$ 的位置通过，相当于把梯度乘以指示 $\mathbb 1\{Z>0\}$。GCN 层只是在 $HW$ 前面多乘一个固定矩阵 $\hat A$。</p>
+  <p>有了梯度，本章用 Adam 更新参数。它记两个滑动平均：$m_t$ 是梯度的平均，$v_t$ 是梯度平方的平均。更新式是 $W\leftarrow W-\eta\,\hat m_t/(\sqrt{\hat v_t}+\epsilon)$，$\eta$ 是学习率，$\epsilon$ 是防止除以 0 的小数。除以 $\sqrt{\hat v_t}$，是为了让梯度一直很大的参数步子小一点。两个平均都从 0 开始累积，头几步会偏小，所以要放大修正：$\hat m_t=m_t/(1-\beta_1^t)$、$\hat v_t=v_t/(1-\beta_2^t)$，$\beta_1,\beta_2$ 是两个平均的衰减系数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">卷积的两个假设（<a href="B13-cnn.html">B13</a>）</div>
+  <p>卷积神经网络（CNN）的卷积层有两个假设：(1) 局部连接，每个输出只看输入的一个小邻域；(2) 权重共享，所有位置用同一个卷积核。图片上每个像素都有固定的上下左右邻居，所以卷积核可以给「左边那个」和「右边那个」不同的权重。图上做不到：邻居没有上下左右之分，每个节点的邻居个数也不同。GNN 保留「局部」与「共享」，把卷积核换成一种与邻居排列顺序无关的汇总，例如求平均。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">马尔可夫链与平稳分布（<a href="C05-hmm-regimes.html">C05</a>）</div>
+  <p>马尔可夫链描述一个点在几个状态之间随机跳动，下一步去哪里只看现在在哪里。转移矩阵 $P$ 的第 $i$ 行，是从状态 $i$ 跳到各个状态的概率，每行加起来是 1。现在的分布是 $p_t$，走 $h$ 步之后是 $p_{t+h}=p_tP^h$。</p>
+  <p>走得足够久，分布会稳定下来，而且与起点无关。这个极限叫平稳分布 $\pi$，满足 $\pi=\pi P$。条件有两个：从任何状态都能走到任何别的状态（不可约），并且不会按固定节拍来回循环（非周期）。满足条件时 $p_tP^h\to\pi$，快慢由 $P$ 的第二大特征值的模决定，离 1 越近，收敛越慢。</p>
+  <p>图上最自然的马尔可夫链是随机游走：站在节点 $i$，等可能地挑一个邻居走过去。写成矩阵是 $P=D^{-1}A$，它的平稳分布正比于度（邻居个数）：$\pi_i=d_i/\sum_jd_j$。邻居多的节点被走到的机会也多。3.9 节的过平滑就是这个收敛。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">注意力（<a href="B15-transformer.html">B15</a>）与表示学习（<a href="C15-representation-retrieval.html">C15</a>）</div>
+  <p>注意力是「按相关程度取加权平均」。一个词发出查询，和所有词的键比对打分，分数经 softmax 变成权重，再用这些权重对各个词的值取平均。公式是 $\text{Attn}(Q,K,V)=\text{softmax}(QK^\top/\sqrt{d_k})V$，$Q,K,V$ 分别是查询、键、值，$d_k$ 是键的维数。</p>
+  <p>从图的角度看，自注意力就是在<em>完全图</em>上汇总邻居：每个词和所有词都相连。3.8 节的 GAT 把注意力限制在真实存在的边上。GNN 给每个节点算出的向量，和 C15 的 embedding 一样，可以拿去做检索与聚类。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>邻接矩阵</td><td>adjacency matrix</td><td>记录谁和谁相连的 0/1 表格：$A_{ij}=1$ 当且仅当节点 $i,j$ 之间有边；无向图中对称</td></tr>
+<tr><td>度矩阵</td><td>degree matrix</td><td>度就是邻居个数，$d_i=\sum_jA_{ij}$。把它们排在对角线上，得到 $D=\text{diag}(d_1,\dots,d_n)$</td></tr>
+<tr><td>图拉普拉斯</td><td>graph Laplacian</td><td>$L=D-A$；用来量一组节点数值沿着边变化得多厉害，量法是 $x^\top Lx$</td></tr>
+<tr><td>归一化拉普拉斯</td><td>normalized Laplacian</td><td>按度数缩放过的拉普拉斯，$L_{\text{sym}}=I-D^{-1/2}AD^{-1/2}$，特征值总在 $[0,2]$</td></tr>
+<tr><td>图傅里叶变换</td><td>graph Fourier transform</td><td>把节点上的数值拆成「变化慢」到「变化快」的若干成分，每种成分有多少：$\hat x=U^\top x$</td></tr>
+<tr><td>谱滤波</td><td>spectral filtering</td><td>给不同频率的成分乘不同的倍数，再合起来：$Ug(\Lambda)U^\top x$。只留低频叫低通</td></tr>
+<tr><td>消息传递</td><td>message passing</td><td>每层每个节点汇总邻居发来的消息，再更新自己的表示</td></tr>
+<tr><td>感受野</td><td>receptive field</td><td>一个节点的输出能「看到」的范围；$k$ 层 GNN 能看到 $k$ 跳（沿边走 $k$ 步）之内的节点</td></tr>
+<tr><td>置换等变</td><td>permutation equivariance</td><td>重新给节点编号，输出也只是跟着重新编号</td></tr>
+<tr><td>GCN</td><td>graph convolutional network</td><td>图卷积网络：每个节点反复和邻居取加权平均，再做一次变换。$H'=\sigma(\hat AHW)$，$\hat A=\tilde D^{-1/2}(A+I)\tilde D^{-1/2}$</td></tr>
+<tr><td>随机块模型</td><td>stochastic block model, SBM</td><td>生成人造图的办法：先把节点分成几类，再按「同类之间」「异类之间」两种概率随机连边</td></tr>
+<tr><td>半监督节点分类</td><td>semi-supervised node classification</td><td>只有少数节点有标签，利用全图结构预测其余节点</td></tr>
+<tr><td>标签传播</td><td>label propagation</td><td>只用图结构、让标签沿边扩散的经典基线</td></tr>
+<tr><td>同配性 / 异配性</td><td>homophily / heterophily</td><td>相连的节点倾向于同类 / 不同类；边同配性 $h$ 是两端同类的边所占的比例</td></tr>
+<tr><td>归纳学习</td><td>inductive learning</td><td>训练好的模型能直接用于训练时没见过的节点或图</td></tr>
+<tr><td>邻居采样</td><td>neighbour sampling</td><td>每层只随机取固定个数的邻居来近似聚合</td></tr>
+<tr><td>图注意力（GAT）</td><td>graph attention</td><td>让模型自己学「该听哪个邻居的」：给每条边打分，再用 softmax 变成权重 $\alpha_{ij}$</td></tr>
+<tr><td>过平滑</td><td>over-smoothing</td><td>平均的次数太多，各节点的表示越来越像，再也分不开</td></tr>
+<tr><td>Dirichlet 能量</td><td>Dirichlet energy</td><td>相连节点之间的差异总量。对节点表示是 $\text{tr}(H^\top\tilde LH)$，$\tilde L=I-\hat A$，过平滑时趋于 0</td></tr>
+<tr><td>WL 检验</td><td>Weisfeiler–Lehman test</td><td>判断两张图结构是否相同的办法：反复用「自己的颜色 + 邻居有哪些颜色」给节点重新着色，再比较两张图的颜色</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A16 / B09：对称矩阵的特征分解、二次型</li>
+      <li>B04 / A12：softmax 回归与交叉熵</li>
+      <li>B12 / B11：反向传播、Adam；B13：卷积的局部性与权重共享</li>
+      <li>C05：马尔可夫链的平稳分布；B15：注意力</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>解释拉普拉斯的二次型与特征向量，说清「图上的频率」是什么意思</li>
+      <li>从谱滤波一步步推导出 GCN 的传播矩阵 $\hat A$</li>
+      <li>用 numpy 手写 GCN 的前向与反向传播并训练</li>
+      <li>判断同配性，知道异配图上 GCN 为何失效</li>
+      <li>计算邻居采样的方差与 GAT 注意力系数</li>
+      <li>解释过平滑并知道对策</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：物以类聚的钱包</h2>
+<p>你在交易所做反洗钱。单看一个钱包的特征，例如账龄、交易频率、金额，可疑钱包和正常钱包长得差不多。但你手里还有转账记录：洗钱团伙的钱包之间会频繁互相转账。如果一个钱包的交易对手大多可疑，它自己可疑的概率就高得多。图的价值就在这里：<strong>样本之间的连接，携带了特征里没有的信息</strong>。</p>
+<p>怎样把「连接」交给模型？先看几种直接的做法，它们都有问题：</p>
+<ul>
+  <li><strong>忽略图</strong>，只用节点特征。这样最有用的信号就浪费了。</li>
+  <li><strong>把「和谁相连」直接当特征</strong>。给每个节点一行 0/1，长度等于节点总数，第 $j$ 个数表示和节点 $j$ 是否相连。这有三个毛病：特征太长；换一种节点编号，同一张图就变成另一组输入；来了一个新钱包，特征的长度就变了，模型得重新训练。</li>
+  <li><strong>手工构造图特征</strong>，例如交易对手的个数、对手中可疑钱包的比例，或者 PageRank（按「被重要节点指向」给节点打的重要性分）。这是有效的常用基线。但看多远、怎么汇总都要靠人决定，邻居自身的<em>特征</em>也没有充分用上。</li>
+</ul>
+<p>GNN 把第三种做法自动化。每个节点带着一组描述自己的数，叫它的<strong>表示</strong>。最开始，表示就是节点的原始特征；每过一层，更新一次。每一层做三件事：把邻居的表示<strong>聚合</strong>起来，例如求和或平均；和自己的表示合并；再过一次线性变换和非线性函数。变换的参数由所有节点共用。一层能看到直接相连的邻居，两层能看到邻居的邻居。</p>
+<p>这样就避开了前面的毛病。聚合只看「有哪些邻居」，不看编号和顺序。参数由大家共用，个数与图的大小无关，新来的钱包直接套同一个公式就能算。</p>
+<p>为什么取平均会有用？因为「物以类聚」。每个钱包的特征都是「所属类别的典型值」加上「自己的噪声」。把自己和邻居平均一下，各人的噪声互相抵消。如果邻居大多和自己同类，典型值就保留下来了。相连的节点倾向于同类，这个性质叫同配性，它是这种做法的前提。前提不成立时会怎样，图 1 可以直接看到。</p>
+
+<div class="viz" id="viz-intro">
+  <p class="viz-title"><span class="viz-no">图 1</span>邻居平均：同配图上的免费午餐</p>
+  <p class="viz-desc">这张图让你看到：和邻居取平均，什么时候有用，什么时候反而有害。150 个节点分成 3 类，用颜色区分。连边由随机块模型（stochastic block model, SBM）生成：同类之间用一个概率连边，异类之间用另一个概率。同配性 $h$ 是两端同类的边的期望比例，完全随机连边时 $h=1/3$。每个节点有 2 维特征 $x_i=\mu_{y_i}+\varepsilon_i$，前一项是类别 $y_i$ 的中心，后一项是很大的噪声。预测办法很简单：每类有 5 个节点已知标签（黑边），用它们的特征平均出三个类中心，其余节点离哪个中心近就判成哪一类。叉号是判错的节点。</p>
+  <div class="controls" id="ctl-intro"></div>
+  <div class="sc-chart" id="ch-intro" style="height:420px"></div>
+  <div id="ro-intro"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「只用自己的特征」「自己 + 邻居的平均」之间切换，看叉号变多还是变少。</li>
+      <li>把同配性 $h$ 从 0.9 降到 0.35（接近随机连边），再降到 0.05，比较读数里的两个准确率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$h=0.9$ 时，只用自己的特征，准确率只有一半左右；和邻居平均后升到 0.85 左右。每个节点的噪声互相独立，平均时抵消了大半；而邻居大多同类，类别信号还在。</li>
+      <li>$h$ 接近 $1/3$ 时，和邻居平均反而更差，准确率接近三类瞎猜的 $1/3$。邻居来自各个类别，平均之后大家都被拉向全体的中心，类别信号没了。</li>
+      <li>$h=0.05$ 时，邻居几乎全是异类，自己的信号和它们的信号互相抵消，剩下的很弱，结果仍然比只用自己差。这种「相连的多半不同类」的情况叫异配性，3.6 节会算清楚。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 图的表示与拉普拉斯矩阵</h3>
+<p>要让公式处理一张图，先得把「谁和谁相连」写成矩阵。然后还需要一个数，能回答「相连的节点，数值像不像」。这一小节就做这两件事。</p>
+<p>先定记号。图 $G=(V,E)$ 由节点集合 $V$ 和边集合 $E$ 组成，节点数 $n=|V|$，每条边 $(i,j)\in E$ 连接两个节点。本章只考虑最简单的图：边没有方向、没有权重，节点也不和自己相连。如果边有权重，例如转账金额，把下面的 $A_{ij}$ 换成权重就行。节点 $i$ 的特征 $x_i\in\R^{d}$ 是 $d$ 个数，所有节点的特征按行堆起来，得到 $X\in\R^{n\times d}$。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">邻接矩阵、度矩阵与拉普拉斯</div>
+  <p>邻接矩阵 $A\in\{0,1\}^{n\times n}$ 记录谁和谁相连：$A_{ij}=A_{ji}=1$ 当且仅当 $(i,j)\in E$，对角线为 0。度 $d_i=\sum_jA_{ij}$（节点 $i$ 的邻居个数），度矩阵 $D=\text{diag}(d_1,\dots,d_n)$。</p>
+  $$L=D-A\quad\text{（组合拉普拉斯）},\qquad L_{\text{sym}}=D^{-1/2}LD^{-1/2}=I-D^{-1/2}AD^{-1/2}\quad\text{（对称归一化拉普拉斯）}.$$
+  <p>$L_{\text{sym}}$ 要求所有 $d_i>0$，也就是没有孤立点。另有随机游走拉普拉斯 $L_{\text{rw}}=I-D^{-1}A$，它与 $L_{\text{sym}}$ 有相同的特征值。</p>
+</div>
+<p>为什么要定义 $L=D-A$ 这样一个矩阵？看它乘到一组数上会得到什么。给每个节点一个数，例如每只股票今天的收益，这组数 $x\in\R^n$ 叫<strong>图信号</strong>。$Lx$ 的第 $i$ 个数是 $d_ix_i-\sum_{j\in N(i)}x_j$，$N(i)$ 表示节点 $i$ 的邻居集合。把 $d_i$ 个 $x_i$ 分给每个邻居一个，就是 $(Lx)_i=\sum_{j\in N(i)}(x_i-x_j)$：自己和每个邻居的差，加起来。所以拉普拉斯做的事，就是「和邻居比一比」。</p>
+<p>$L_{\text{sym}}$ 是同一件事的归一化版本。邻居多的节点，加起来的差自然也大；先按度数的平方根缩放一下，度数差别很大的节点才能放在一起比。</p>
+<p>再把 $x$ 乘回来，得到二次型 $x^\top Lx$。它是一个数，正好等于信号沿着所有边变化的总量：</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">拉普拉斯二次型 = 沿边差的平方和</div>
+  $$x^\top Lx=\sum_{(i,j)\in E}(x_i-x_j)^2\ \ge0,\qquad x^\top L_{\text{sym}}x=\sum_{(i,j)\in E}\Big(\frac{x_i}{\sqrt{d_i}}-\frac{x_j}{\sqrt{d_j}}\Big)^2.$$
+  <p>因此 $L$ 半正定；$x^\top Lx=0$ 当且仅当 $x$ 在每个连通分量内为常数，所以特征值 0 的重数等于连通分量的个数。</p>
+</div>
+<p>先读结论。右边是平方和，相连的节点数值越接近，它越小。所以 $x^\top Lx$ 小，说明信号在图上「光滑」；$x^\top Lx$ 大，说明很多相连的节点数值差得远。</p>
+<p>框里的第二句话是这么来的。连通分量是图中互相走得到的一块，块与块之间没有边。平方和等于 0，只能是每条边两端都相等；沿着边一步步传下去，整块的数值都相同。如果图分成 3 块，每块可以各取一个常数，就有 3 个互相独立的方向让二次型等于 0，也就是特征值 0 出现 3 次。「重数」就是出现的次数。</p>
+<p>下面证明第一个等式。思路是：先把二次型写成求和，再把 $x_i^2$ 那一项拆成两半，最后凑成完全平方。拆的时候用到 $\sum_{i,j}A_{ij}x_i^2=\sum_{i,j}A_{ij}x_j^2$：$A$ 是对称的，把 $i$ 和 $j$ 两个名字对调，总和不变。</p>
+<div class="derive">
+$$
+\begin{aligned}
+x^\top Lx &= x^\top Dx-x^\top Ax && \text{代入 }L=D-A \\
+&= \sum_i d_ix_i^2-\sum_{i,j}A_{ij}x_ix_j && D\text{ 只有对角线非零，所以第一项只剩 }x_i^2\text{；第二项按矩阵乘法展开} \\
+&= \sum_{i,j}A_{ij}x_i^2-\sum_{i,j}A_{ij}x_ix_j && \text{把度写成求和 }d_i=\textstyle\sum_jA_{ij} \\
+&= \tfrac12\sum_{i,j}A_{ij}x_i^2+\tfrac12\sum_{i,j}A_{ij}x_j^2-\sum_{i,j}A_{ij}x_ix_j && \text{第一项拆成两半；}A\text{ 对称，后一半可交换 }i,j \\
+&= \tfrac12\sum_{i,j}A_{ij}(x_i-x_j)^2 && \text{三项合起来是 }x_i^2+x_j^2-2x_ix_j\text{ 的一半，配成平方} \\
+&= \sum_{(i,j)\in E}(x_i-x_j)^2 && \text{每条边在 }\textstyle\sum_{i,j}\text{ 中出现两次，}(i,j)\text{ 与 }(j,i)\text{，正好和 }\tfrac12\text{ 抵消}
+\end{aligned}
+$$
+</div>
+<p>框里的第二个式子不用重新推。因为 $L_{\text{sym}}=D^{-1/2}LD^{-1/2}$，所以 $x^\top L_{\text{sym}}x=(D^{-1/2}x)^\top L(D^{-1/2}x)$。把刚证完的等式里的 $x$ 换成 $D^{-1/2}x$，也就是把每个 $x_i$ 换成 $x_i/\sqrt{d_i}$，就得到了。</p>
+<p>归一化还带来一个好处：$L_{\text{sym}}$ 的特征值总在 $[0,2]$ 内，不管图多大。理由是对任何两个数都有 $(a-b)^2\le2a^2+2b^2$。用到每条边上，一条边最多贡献 $2x_i^2/d_i+2x_j^2/d_j$。节点 $i$ 一共有 $d_i$ 条边，全部加起来，它的贡献是 $2x_i^2$。所以 $x^\top L_{\text{sym}}x\le2\,x^\top x$，最大特征值不超过 2。</p>
+<p>什么时候恰好等于 2？当且仅当图有一个二部的连通分量。二部的意思是：节点能分成两边，每条边都连着这一边和那一边，同一边内部没有边。例如「用户–交易所」图，用户只和交易所相连。这时可以让两边取相反的符号，每条边的两端都差得最远。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：3 个节点的路径图</div>
+  <p class="step"><b>第 1 步</b>路径 $1-2-3$：$A=\begin{pmatrix}0&1&0\\1&0&1\\0&1&0\end{pmatrix}$，度 $(1,2,1)$，$L=D-A=\begin{pmatrix}1&-1&0\\-1&2&-1\\0&-1&1\end{pmatrix}$。每行之和为 0，所以乘上常数向量 $(1,1,1)$ 得到 0：常数向量是特征值 0 的特征向量。</p>
+  <p class="step"><b>第 2 步</b>信号 $x=(1,3,2)$：$Lx=(1-3,\ -1+6-2,\ -3+2)=(-2,\ 3,\ -1)$，$x^\top Lx=1\times(-2)+3\times3+2\times(-1)=5$。</p>
+  <p class="step"><b>第 3 步</b>按边求和：$(x_1-x_2)^2+(x_2-x_3)^2=4+1=5$，与第 2 步一致。</p>
+  <p class="step"><b>第 4 步</b>求特征值：$\det(L-\lambda I)=-\lambda(\lambda-1)(\lambda-3)$，得 $0,1,3$。对应的特征向量，看它们沿着 $1-2-3$ 怎么变：</p>
+  <ul>
+    <li>$\lambda=0$：$(1,1,1)/\sqrt3$，三个节点一样，完全不变。</li>
+    <li>$\lambda=1$：$(1,0,-1)/\sqrt2$，从一端到另一端慢慢下降。</li>
+    <li>$\lambda=3$：$(1,-2,1)/\sqrt6$，每走一条边就变一次号，来回振荡。</li>
+  </ul>
+  <p>$\lambda$ 越大，特征向量沿边变化越剧烈。Python [1] 与图 2（选「路径 P3」）能复现这些数。</p>
+</div>
+
+<div class="viz" id="viz-eig">
+  <p class="viz-title"><span class="viz-no">图 2</span>拉普拉斯的特征向量：图上的「频率」</p>
+  <p class="viz-desc">算例 1 里特征值越大、特征向量抖得越厉害。这张图让你在更大的图上看到同样的规律。左图：每个节点的颜色是特征向量 $u_k$ 在该节点的取值，红正蓝负。右图：全部特征值从小到大排列，橙点是当前的 $\lambda_k$。图里的序号 $k$ 从 0 数起，所以 $k=0$ 是最小的特征值。</p>
+  <div class="controls" id="ctl-eig"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-eig-g" style="height:380px"></div>
+    <div class="sc-chart" id="ch-eig-s" style="height:380px"></div>
+  </div>
+  <div id="ro-eig"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「30 节点环」，把 $k$ 从 0 拖到 5，再拖到最大。看红蓝交替了几次。</li>
+      <li>选「随机几何图」（随机撒点，距离够近就连边），比较 $k=1,2,3$ 与最大的 $k=99$。看读数里「两端异号的边」。</li>
+      <li>选「路径 P3」，读出三个特征值，和算例 1 对照。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=0$ 的特征向量处处相同，$\lambda_0=0$。环上其余的特征向量就是一圈正弦波或余弦波，$k$ 越大，一圈里的波越多。正弦和余弦只差一个起点，变化一样快，所以特征值成对出现。例外是两头：$k=0$ 的常数，和最大的 $k=29$。$k=29$ 时相邻节点一正一负，已经是最快的振荡，这样的波只有一种，所以特征值 4 是单独一个。环上的这组波，正是普通傅里叶变换用的那组。</li>
+      <li>随机几何图上，前几个特征向量是颜色缓慢渐变的大片区域，只有少数边两端异号；最大的 $k$ 时，一半以上的边两端异号。</li>
+      <li>读数里 $u_k^\top Lu_k=\lambda_k$：特征值就是这个特征向量沿边变化的总量。所以把它叫「频率」是有道理的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 图傅里叶变换与谱滤波</h3>
+<p>现在有一个新问题：每个节点上的数都带噪声，怎样借助图把噪声去掉？处理声音时有现成的办法。先用傅里叶变换把声音拆成低音到高音的各种波，再把高频的嘶嘶声压下去，剩下的合回来。这叫低通滤波。要在图上照做，先得知道图上的「波」是什么。</p>
+<p>实数轴上的波 $e^{i\omega t}$ 有一个特点：对它求两次导，形状不变，只乘上一个数。也就是说，它是二阶导数算子的特征函数。图上扮演二阶导数的，正是拉普拉斯。在一条路径的内部，节点 $i$ 只有左右两个邻居，$(Lx)_i=\sum_{j\in N(i)}(x_i-x_j)$ 就等于 $-(x_{i+1}-2x_i+x_{i-1})$，括号里是二阶导数的离散写法。所以我们把拉普拉斯的特征向量当作图上的波，把特征值当作频率。图 2 已经看到，特征值越大，波抖得越快。</p>
+<p>一个矩阵的全部特征值合起来，叫它的<strong>谱</strong>。后面名字里带「谱」字的，例如谱滤波、谱聚类、谱间隙，都是在用这些特征值和对应的特征向量做事。</p>
+<p>有了波，剩下的和处理声音一样：先算信号里每种波有多少，再给每种波乘一个倍数，最后合起来。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">图傅里叶变换与谱滤波</div>
+  <p>设 $L=U\Lambda U^\top$，$0=\lambda_1\le\lambda_2\le\cdots\le\lambda_n$。信号 $x\in\R^n$ 的图傅里叶变换与逆变换为</p>
+  $$\hat x=U^\top x\ \ (\hat x_k=u_k^\top x),\qquad x=U\hat x=\sum_k\hat x_ku_k.$$
+  <p>频率响应为 $g:\R\to\R$ 的谱滤波器把每个频率分量乘以 $g(\lambda_k)$：</p>
+  $$y=g(L)\,x:=U\,g(\Lambda)\,U^\top x=\sum_kg(\lambda_k)\,\hat x_k\,u_k.$$
+  <p>$g(\lambda)=\mathbb 1\{\lambda\le\lambda_K\}$ 是理想低通；$g(\lambda)=e^{-\tau\lambda}$ 是热核（热扩散 $\tau$ 时间后的状态）。</p>
+</div>
+<p>$\hat x_k=u_k^\top x$ 是信号在第 $k$ 个波上的投影，也就是「第 $k$ 种波有多少」。$g$ 叫频率响应，规定每种频率留多少。理想低通一刀切：前 $K$ 个频率原样保留，其余全部清零。热核是渐变的：频率越高，压得越低。它的名字来自物理：把每个节点的数看作温度，热量沿着边流动 $\tau$ 时间后，温度正好变成这样。</p>
+<p>用算例 1 的信号 $x=(1,3,2)$ 走一遍。它在三个波上的投影是 $\hat x=(3.464,\,-0.707,\,-1.225)$，对应频率 $0,1,3$。只留最低的一个频率，三个节点都变成平均值 2。留最低的两个，得到 $(1.5,\,2,\,2.5)$：中间那个突出的 3 被抹平了，但从左到右上升的趋势还在。</p>
+<p>为什么低通滤波能去噪？要用到两条事实。</p>
+<ul>
+  <li><strong>变换前后，总能量不变。</strong>$\|x\|^2=\|\hat x\|^2$，这里的「能量」就是平方和。$U$ 是正交矩阵，只相当于换了一套互相垂直的坐标轴，向量的长度不会变。这叫帕塞瓦尔恒等式。上面的例子里，$1+9+4=14$，$\hat x$ 的平方和 $12+0.5+1.5$ 也是 14。</li>
+  <li><strong>沿边的总变化，是各频率的能量按频率加权。</strong>$x^\top Lx=\sum_k\lambda_k\hat x_k^2$。同一个例子，$0\times12+1\times0.5+3\times1.5=5$，和算例 1 的结果一致。</li>
+</ul>
+<p>由第二条，光滑信号的总变化小，说明它的能量集中在低频。而噪声在每个节点上互相独立，不管相连不相连，它的能量平摊在所有频率上（自测 (c) 会证明）。把高频砍掉，信号损失很少，噪声却去掉了大半。</p>
+<p>Python [2] 做了一次实验。在平面上随机撒 150 个点，距离小于 0.16 的连边，光滑信号取 $f=\sin(2\pi p_1)+\cos(\pi p_2)$，$p_1,p_2$ 是点的坐标。它沿边的总变化 $f^\top Lf=107.9$，这个量也叫 Dirichlet 能量。名字里虽有「能量」，它和上面说的平方和不是一回事，它量的是相连节点之间的差异。加上标准差 0.6 的噪声后，总变化涨到 720.0：噪声让相连的节点也差得很远。</p>
+<p>该保留几个频率？什么都不滤，均方误差（MSE）是 0.384。留 15 个，降到 0.079。留 40 个是 0.110，因为多放进来的主要是噪声；只留 5 个是 0.171，因为连信号也砍掉了一部分。这就是偏差–方差权衡：留得太少有偏差，留得太多方差大。</p>
+<p>换成渐变的热核，$\tau=0.3$ 时也是 0.079。最值得留意的是最后一种：什么特征分解都不做，只把信号乘一次 3.3 节的 GCN 传播矩阵 $\hat A$，也就是和邻居做一次加权平均，误差就降到 0.062。所以 $\hat A$ 本身就是一个低通滤波器。</p>
+
+<div class="viz" id="viz-filt">
+  <p class="viz-title"><span class="viz-no">图 3</span>图上的低通滤波去噪</p>
+  <p class="viz-desc">这张图让你亲手选「留多少频率」，看误差怎样变。信号还是 $f=\sin(2\pi p_1)+\cos(\pi p_2)$ 加噪声，图是 120 个点的随机几何图。左图用颜色显示每个节点的数值，「左图显示」可以在真实、含噪、滤波后之间切换。右图的横轴是频率，点的高度是信号在该频率上的大小 $|\hat x_k|$：灰点是真实信号，蓝点是含噪信号，橙点是滤波后。绿线是频率响应 $g(\lambda)$，看右轴。</p>
+  <div class="controls" id="ctl-filt"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-filt-g" style="height:380px"></div>
+    <div class="sc-chart" id="ch-filt-s" style="height:380px"></div>
+  </div>
+  <div id="ro-filt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>滤波器选「理想低通」，把「保留频率数 $K$」从 120 逐步降到 3，看读数里滤波后的 MSE 怎样先降后升。</li>
+      <li>换成「$\hat A^k$」，也就是连乘 $k$ 次传播矩阵，比较 $k=1,3,10$。</li>
+      <li>把噪声标准差调到 0，再看滤波后的 MSE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>灰点几乎只在最左边的低频处高，蓝点一路铺到最右边：信号在低频，噪声到处都有。所以 $K$ 从 120 往下降，先砍掉的几乎全是噪声，MSE 下降；降到个位数，开始砍到信号，MSE 又上升。</li>
+      <li>$\hat A^k$ 的频率响应是 $(1-\tilde\lambda)^k$，$\tilde\lambda$ 是 $I-\hat A$ 的特征值（3.3 节）。它是一条平滑下降的曲线。$k=1$ 最好；$k=10$ 时曲线太陡，连信号也被抹平了。</li>
+      <li>没有噪声时，滤波前的 MSE 是 0，任何滤波都只会损害信号。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) 一张图的拉普拉斯有 3 个特征值等于 0，说明什么？(b) 二部图上 $L_{\text{sym}}$ 的最大特征值是多少？对应的特征向量长什么样？(c) 为什么噪声在图频域上是「白」的？</p>
+  <p><strong>答</strong>：(a) 图分成 3 个连通分量。在某一个分量上取 1、其余取 0，这样的向量就是 0 特征值的特征向量，一共有 3 个。</p>
+  <p>(b) 是 2。特征向量在一侧取 $+\sqrt{d_i}$、另一侧取 $-\sqrt{d_i}$，再缩放到长度为 1。每条边两端异号，变化最剧烈。</p>
+  <p>(c)「白」的意思是每个频率上一样强。设 $\varepsilon\sim N(0,\sigma^2I)$，用方差规则 $\Var(M\varepsilon)=M\Var(\varepsilon)M^\top$，取 $M=U^\top$，得到 $\hat\varepsilon=U^\top\varepsilon\sim N(0,\sigma^2U^\top U)=N(0,\sigma^2I)$。每个频率分量的方差都是 $\sigma^2$。</p>
+</details>
+
+<h3>3.3 从谱滤波到 GCN</h3>
+<p>上一节的滤波器 $g$ 是人定的：留 15 个频率，还是用热核。更好的办法是让数据来决定，也就是把 $g$ 变成可以<em>学习</em>的参数。这一小节从这个想法出发，一步步简化，最后得到 GCN。</p>
+<p>最直接的做法是给每个频率配一个参数，把 $g(\Lambda)$ 的 $n$ 个对角元都拿去学（Bruna 等 2014）。这有三个问题。第一，图有多少个节点，就有多少个参数。第二，要先做特征分解，计算量是 $O(n^3)$，节点数变成 10 倍，时间变成 1 000 倍。第三，学到的参数是跟着这张图的 $U$ 走的，换一张图就没有意义；而且一个节点的输出可能受到全图所有节点影响，不是局部的。</p>
+<p>解决方法是不让 $g$ 随意取值，只允许它是频率的<strong>多项式</strong>。下面三行说明，这样一来三个问题都没了。这里的 $K$ 是多项式的次数，和类别数无关。</p>
+<div class="derive">
+$$
+\begin{aligned}
+g_\theta(\Lambda) &= \sum_{k=0}^{K}\theta_k\Lambda^k && \text{只学 }K+1\text{ 个系数 }\theta_k\text{，与节点数 }n\text{ 无关} \\
+U g_\theta(\Lambda)U^\top &= \sum_{k=0}^K\theta_k\,U\Lambda^kU^\top=\sum_{k=0}^K\theta_kL^k && \text{前置回顾：}S^k=U\Lambda^kU^\top\text{，所以 }U\text{ 消失了，不用特征分解} \\
+(L^k)_{ij} &= 0\quad\text{若 }\text{dist}(i,j)>k && L\text{ 只在 }i=j\text{ 或 }i,j\text{ 相连处非零，乘 }k\text{ 次最多走 }k\text{ 步}
+\end{aligned}
+$$
+</div>
+<p>最后一行里，$\text{dist}(i,j)$ 是从 $i$ 走到 $j$ 最少要经过几条边，也叫几「跳」。它说明 $K$ 次多项式滤波器是局部的：节点 $i$ 的输出只依赖 $K$ 跳之内的节点，就像 CNN 的卷积核只看一个小窗口。计算也省事，$L^kx$ 只要反复拿 $L$ 去乘向量。$L$ 里绝大多数元素是 0，每次乘法只需沿着边走一遍。</p>
+<p>次数高的时候，直接用单项式 $\lambda^k$ 会有数值麻烦：特征值可以大于 1，高次方会变得非常大。ChebNet（Defferrard 等 2016）的办法是先把特征值缩放到 $[-1,1]$，再换一组多项式。Chebyshev 多项式 $T_k$ 在这个区间上，绝对值永远不超过 1，所以不会爆炸。它仍然是 $K$ 次多项式，只是换了一种写法：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\tilde L &= \frac{2}{\lambda_{\max}}L_{\text{sym}}-I && \text{把特征值从 }[0,\lambda_{\max}]\text{ 线性映到 }[-1,1] \\
+T_0(x)=1,\ T_1(x)&=x,\ T_k(x)=2xT_{k-1}(x)-T_{k-2}(x) && \text{每一个由前两个推出来；在 }[-1,1]\text{ 上 }|T_k|\le1 \\
+g_\theta\star x &\approx \sum_{k=0}^K\theta_k\,T_k(\tilde L)\,x && \text{仍是 }L_{\text{sym}}\text{ 的 }K\text{ 次多项式，所以还是 }K\text{ 跳局部}
+\end{aligned}
+$$
+</div>
+<p>式子里的 $g_\theta\star x$ 表示用滤波器 $g_\theta$ 去处理信号 $x$，星号借用了卷积的记号。</p>
+<p>Kipf &amp; Welling（2017）简化得更彻底：每层只取 $K=1$，只看直接邻居；想看得更远，就多堆几层。推导分三段。前四行，把 $K=1$ 代入，并把两个参数合成一个。中间两行，发现堆很多层时数值会爆炸，梯度也跟着不稳定。最后两行，用一个小改动修好它，叫重归一化技巧。记住 $L_{\text{sym}}=I-D^{-1/2}AD^{-1/2}$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+g_\theta\star x &\approx \theta_0T_0(\tilde L)x+\theta_1T_1(\tilde L)x=\theta_0x+\theta_1\tilde Lx && \text{只留 }k=0,1\text{ 两项；}T_0=1,\ T_1(\tilde L)=\tilde L \\
+&= \theta_0x+\theta_1(L_{\text{sym}}-I)x && \text{取 }\lambda_{\max}\approx2\text{（特征值上界），于是 }\tilde L=L_{\text{sym}}-I \\
+&= \theta_0x-\theta_1D^{-1/2}AD^{-1/2}x && \text{由定义，}L_{\text{sym}}-I=-D^{-1/2}AD^{-1/2} \\
+&= \theta\,\big(I+D^{-1/2}AD^{-1/2}\big)x && \text{规定 }\theta=\theta_0=-\theta_1\text{，只剩 1 个参数，减少过拟合} \\
+I+D^{-1/2}AD^{-1/2} &= 2I-L_{\text{sym}}\ \Rightarrow\ \text{特征值}=2-\lambda\in[0,2] && \text{因为 }L_{\text{sym}}\text{ 的特征值 }\lambda\in[0,2] \\
+\big(I+D^{-1/2}AD^{-1/2}\big)^kx &:\ \text{低频分量放大 }2^k\text{ 倍} && \lambda=0\text{ 时倍数是 2，堆 }k\text{ 层就是 }2^k \\
+I+D^{-1/2}AD^{-1/2} &\ \longrightarrow\ \hat A=\tilde D^{-1/2}\tilde A\tilde D^{-1/2} && \text{重归一化：}\tilde A=A+I,\ \tilde d_i=d_i+1 \\
+\text{特征值}(\hat A) &\in(-1,\,1] && \text{最大倍数是 1，不再爆炸；证明见下}
+\end{aligned}
+$$
+</div>
+<p>重归一化技巧就是把 $A$ 换成 $\tilde A=A+I$：给每个节点加一条连到自己的边（自环），把自己当作一个普通邻居，然后用新的度 $\tilde d_i=d_i+1$，对「自己 + 邻居」整体做归一化。原来的写法是「自己算一份，邻居的平均再算一份」，两份相加，所以会放大到 2 倍。改过之后，大致就是把自己和邻居放在一起取一次加权平均，平均不会放大。</p>
+<p>到这里，每个节点只有一个数。实际上每个节点有 $d$ 个特征，按行排成 $H\in\R^{n\times d}$，输出也可以有很多个。给每一对「输入特征 × 输出特征」配一个自己的 $\theta$，这些 $\theta$ 排成表，就是参数矩阵 $W$：</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">GCN 层（Kipf &amp; Welling 2017）</div>
+  $$H^{(l+1)}=\sigma\big(\hat AH^{(l)}W^{(l)}\big),\qquad \hat A=\tilde D^{-1/2}(A+I)\tilde D^{-1/2},\qquad (\hat AH)_i=\sum_{j\in N(i)\cup\{i\}}\frac{h_j}{\sqrt{\tilde d_i\tilde d_j}}.$$
+  <p>$H^{(0)}=X$，$W^{(l)}\in\R^{d_l\times d_{l+1}}$ 是可学习参数，$\sigma$ 是逐元素非线性（ReLU）。$\hat A$ 对称、特征值在 $(-1,1]$；图连通时特征值 1 是单重的，特征向量 $\propto\tilde D^{1/2}\mathbf 1$。</p>
+</div>
+<p>框里第一个式子从里往外读，就是一层 GCN 做的三件事。先乘 $\hat A$，每个节点和邻居取加权平均。再乘 $W$，把平均后的特征重新组合。最后过非线性 $\sigma$。</p>
+<p>第三个式子把平均写到单个节点上。邻居 $j$ 的权重是 $1/\sqrt{\tilde d_i\tilde d_j}$：$j$ 的连接越多，它对 $i$ 说话的分量越轻。像交易所热钱包这样和谁都有往来的节点，和它相连说明不了什么，所以权重小是合理的。这些权重加起来一般不正好等于 1，严格说是加权和；习惯上仍叫它加权平均。</p>
+<p>框里还说特征值都在 $(-1,1]$ 内，这保证了反复乘 $\hat A$ 不会让数值爆炸。参数 $W$ 仍可能放大数值，那是另一回事。证明的思路是：把 $x^\top(I-\hat A)x$ 和 $x^\top(I+\hat A)x$ 都写成平方和。前者不小于 0，说明特征值不超过 1；后者严格大于 0，说明特征值大于 $-1$。第二个式子的配方和 3.1 节一样，只是交叉项的符号是正的：$\sum_id_iz_i^2+\sum_{i,j}A_{ij}z_iz_j=\sum_{(i,j)\in E}(z_i+z_j)^2$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{设 }\hat Ax=\mu x,\ z&=\tilde D^{-1/2}x && \mu\text{ 是特征值；换成 }z\text{ 之后，}\tilde Az=\mu\tilde Dz \\
+x^\top(I-\hat A)x &= z^\top(\tilde D-\tilde A)z=\textstyle\sum_{(i,j)\in E}(z_i-z_j)^2\ \ge0 && \text{3.1 的二次型；自环贡献 }(z_i-z_i)^2=0 \\
+\Rightarrow\ \mu &\le 1,\ \text{等号}\iff z\text{ 在连通分量上为常数} && \text{左边是 }(1-\mu)x^\top x\text{；取等条件见 3.1} \\
+x^\top(I+\hat A)x &= z^\top(\tilde D+\tilde A)z=\textstyle\sum_i(d_i+1)z_i^2+\sum_{i,j}A_{ij}z_iz_j+\sum_iz_i^2 && \text{代入 }\tilde d_i=d_i+1,\ \tilde A=A+I\text{，逐项展开} \\
+&= \textstyle\sum_{(i,j)\in E}(z_i+z_j)^2+2\sum_iz_i^2 && \text{像 3.1 那样配方，只是交叉项为正} \\
+&> 0\ \ (x\ne0)\ \Rightarrow\ \mu>-1 && \text{自环项严格为正；左边是 }(1+\mu)x^\top x
+\end{aligned}
+$$
+</div>
+<p>第三行还顺带给出了特征值 1 的特征向量。图连通时，取等号要求 $z$ 在所有节点上是同一个常数。而 $z=\tilde D^{-1/2}x$，换回来就是 $x=\tilde D^{1/2}z\propto\tilde D^{1/2}\mathbf 1$，也就是节点 $i$ 的分量正比于 $\sqrt{\tilde d_i}$。这样的方向只有一个，所以特征值 1 只出现一次。3.9 节会用到这一点。</p>
+<p>最后一行说明为什么要加自环。没有自环时，只剩 $\sum_{(i,j)\in E}(z_i+z_j)^2$ 这一项。在二部图上让两边取相反的符号，它就等于 0，于是出现特征值 $-1$。乘一次变号，再乘一次变回来，$(D^{-1/2}AD^{-1/2})^k$ 会一直来回振荡，停不下来。加了自环，就多出一项严格为正的 $2\sum_iz_i^2$，这种振荡不会再有。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：4 个节点上的一层 GCN</div>
+  <p class="step"><b>第 1 步</b>边 $0\!-\!1$、$0\!-\!2$、$1\!-\!2$、$2\!-\!3$：一个三角形，外面挂一个叶子。度 $d=(2,2,3,1)$，加自环后 $\tilde d=(3,3,4,2)$。</p>
+  <p class="step"><b>第 2 步</b>$\hat A_{ij}=1/\sqrt{\tilde d_i\tilde d_j}$（$j\in N(i)\cup\{i\}$）：$\hat A_{00}=\hat A_{01}=1/3=0.3333$，$\hat A_{02}=1/\sqrt{12}=0.2887$，$\hat A_{22}=1/4$，$\hat A_{23}=1/\sqrt8=0.3536$，$\hat A_{33}=1/2$，其余由对称性得到，$\hat A_{03}=\hat A_{13}=0$。</p>
+  <p class="step"><b>第 3 步</b>一维特征 $x=(1,0,2,-1)$。节点 3 只有邻居 2：$(\hat Ax)_3=\frac{x_3}{2}+\frac{x_2}{\sqrt8}=-0.5+0.7071=0.2071$。节点 0：$\frac{1}{3}(1+0)+\frac{2}{\sqrt{12}}=0.3333+0.5774=0.9107$。全体 $\hat Ax=(0.9107,\ 0.9107,\ 0.4351,\ 0.2071)$。</p>
+  <p class="step"><b>第 4 步</b>取 $W=[0.5,\ -1]$（1 维输入映到 2 维输出），$\hat AxW$ 的第一列是 $0.5\hat Ax$，第二列是 $-\hat Ax$；ReLU 后 $H'=\begin{pmatrix}0.4553&0\\0.4553&0\\0.2176&0\\0.1036&0\end{pmatrix}$。注意节点 3 的原始值是 $-1$，聚合后变成了正的 $0.2071$：它唯一的邻居是节点 2，数值是 2，一层 GCN 就把它往邻居那边拉了过去。</p>
+  <p class="step"><b>第 5 步</b>$\hat A$ 的特征值为 $(-0.1477,\ 0,\ 0.5643,\ 1)$，都在 $(-1,1]$ 内。Python [1] 与图 5（选「4 节点算例」，$k=1$）复现这些数。</p>
+</div>
+
+<div class="viz" id="viz-resp">
+  <p class="viz-title"><span class="viz-no">图 4</span>重归一化技巧：频率响应与数值稳定</p>
+  <p class="viz-desc">这张图比较改动前后，堆 $k$ 层会把每个频率放大多少倍。横轴是频率：没勾选「重归一化」时是 $L_{\text{sym}}$ 的特征值 $\lambda$，勾选后是 $\tilde L=I-\hat A$ 的特征值 $\tilde\lambda$。纵轴是连乘 $k$ 次后的倍数，分别是 $(2-\lambda)^k$ 和 $(1-\tilde\lambda)^k$。点是一张 100 个节点的随机几何图实际拥有的特征值。</p>
+  <div class="controls" id="ctl-resp"></div>
+  <div class="sc-chart" id="ch-resp" style="height:340px"></div>
+  <div id="ro-resp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>不勾选「重归一化」，把层数 $k$ 从 1 拖到 10。</li>
+      <li>勾选「重归一化」，重复。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>未重归一化时，最左端 $\lambda=0$ 处的倍数是 $2^k$。$k=10$ 时达到 1024：信号每过一层，低频部分就翻一倍，很快爆炸。</li>
+      <li>重归一化后，最大倍数恒为 1，在 $\tilde\lambda=0$ 处；其余频率按 $|1-\tilde\lambda|^k$ 衰减。数值稳定了，但也留下一个隐患：$k$ 很大时，只剩 $\tilde\lambda=0$ 这一个成分，别的信息都没了。这就是 3.9 节的过平滑。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 消息传递：GNN 的共同骨架</h3>
+<p>GCN 是从频率的角度推出来的，但它做的事可以完全不提频率。把 GCN 层按单个节点写开：</p>
+$$h_i'=\sigma\big(\sum_{j\in N(i)\cup\{i\}}\frac{1}{\sqrt{\tilde d_i\tilde d_j}}W^\top h_j\big)$$
+<p>每个邻居 $j$ 发来一条消息 $W^\top h_j$，节点 $i$ 按固定的权重把消息加起来，再过一次非线性。这里的 $W$ 就是 $\hat AHW$ 里的 $W$，转置只是写法不同：在 $H$ 里，一个节点是一行，$W$ 从右边乘；单独写一个节点时，$h_j$ 竖着写成一列，同一个乘法就变成 $W^\top h_j$。3.7 和 3.8 节直接把左乘的那个矩阵记作 $W$，写成 $Wh_j$。</p>
+<p>后来出现的很多 GNN，都是在改这三步里的某一步：消息怎么算，消息怎么汇总，自己怎么更新。Gilmer 等（2017）把这个模式总结成一个统一的框架，叫<strong>消息传递神经网络</strong>（message passing neural network, MPNN）：</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">消息传递框架</div>
+  $$m_i^{(l)}=\bigoplus_{j\in N(i)}\phi^{(l)}\big(h_i^{(l)},h_j^{(l)},e_{ij}\big),\qquad h_i^{(l+1)}=\psi^{(l)}\big(h_i^{(l)},m_i^{(l)}\big).$$
+  <p>$\phi$ 计算消息，可以用到边特征 $e_{ij}$，例如转账金额。$\bigoplus$ 把邻居<em>集合</em>发来的消息汇总成一个 $m_i$，结果不受邻居排列顺序影响，例如求和、均值、最大值、注意力加权和。$\psi$ 用旧的自己和汇总后的消息，算出新的自己。$\phi,\psi$ 在所有节点、所有边之间共享，上标 $(l)$ 表示第 $l$ 层。</p>
+</div>
+<p><strong>为什么强调不受顺序影响？</strong>因为节点的编号是我们随手给的。同一张转账网络，把钱包 1 和钱包 2 的编号对调，对每个钱包的预测不应该改变。用公式说，重新编号由置换矩阵 $\Pi$ 表示，它左乘一个矩阵就是把行重新排列。编号换过之后，图变成 $\Pi A\Pi^\top$，特征变成 $\Pi X$。</p>
+<ul>
+  <li>如果给每个节点一个输出，输出应该只是跟着重新排列：$f(\Pi A\Pi^\top,\Pi X)=\Pi f(A,X)$。这叫<strong>置换等变</strong>。</li>
+  <li>如果给整张图一个输出，例如一个分子有没有毒，输出应该完全不变：$f(\Pi A\Pi^\top,\Pi X)=f(A,X)$。这叫<strong>置换不变</strong>。</li>
+</ul>
+<p>GCN 满足等变。重新编号后的传播矩阵正好是 $\Pi\hat A\Pi^\top$，代入一层 GCN：</p>
+$$\sigma\big((\Pi\hat A\Pi^\top)(\Pi H)W\big)=\Pi\,\sigma(\hat AHW)$$
+<p>这里用了两点。中间的 $\Pi^\top\Pi=I$ 抵消掉了；$\sigma$ 对每个元素单独作用，先换行再过 $\sigma$，和先过 $\sigma$ 再换行，结果一样。</p>
+<p><strong>GNN 分不清哪些图？</strong>消息传递有一个天花板。Xu 等（2019，GIN）与 Morris 等（2019）证明：任何消息传递 GNN 区分两张图的能力，都不超过 1 维 Weisfeiler–Lehman（WL）检验。WL 检验是判断两张图结构是否相同的老办法。开始时，特征相同的节点涂同一种颜色。每一轮，看「自己的颜色，加上邻居有哪些颜色、各几个」，不同的情况给不同的新颜色。几轮之后数一数，如果两张图里各种颜色的个数对不上，这两张图的结构一定不同。学术上把「结构相同」叫同构，把「有哪些、各几个」这种允许重复、不管顺序的集合叫多重集。</p>
+<p>怎样达到这个天花板？聚合时不能把不同的情况混为一谈：两组不同的邻居，汇总出来的结果必须不同。数学上叫多重集上的单射。均值和最大值做不到。比如一个节点有两个邻居，特征都是 1；另一个节点只有一个邻居，特征也是 1。写成多重集就是 $\{1,1\}$ 与 $\{1\}$。均值都是 1，最大值也都是 1，分不出来；求和是 2 与 1，分得出来（Python [10]）。</p>
+<p>不过，直接求和还不够：$\{1,3\}$ 与 $\{2,2\}$ 加起来都是 4。要先把每个邻居的特征变换一下，再相加。例如把 1、2、3 分别换成 $(1,0,0)$、$(0,1,0)$、$(0,0,1)$，两组的和就是 $(1,0,1)$ 与 $(0,2,0)$，正好记下了每种特征各有几个。Xu 等证明：只要特征的取值可以一个个列出来，邻居个数又有上限，这样的变换总是存在。均值和最大值则怎么变换都没用，上面的 $\{1,1\}$ 与 $\{1\}$ 仍然分不开。所以图同构网络（graph isomorphism network, GIN）用求和来聚合，变换交给 MLP 去学：</p>
+$$h_i'=\text{MLP}\big((1+\epsilon)h_i+\sum_{j\in N(i)}h_j\big)$$
+<p>MLP 是普通的多层神经网络。每一层求和时，$h_j$ 已经过上一层 MLP 的变换，这就是「先变换，再求和」。$\epsilon$ 用来把「自己」和「邻居」区分开。</p>
+<p>分得更细，不等于预测得更准。求和会让邻居多的节点数值特别大，均值就没有这个问题，在节点分类上常常更好。1-WL 本身也有看不出来的情况，例如它分不清「两个三角形」与「一个六元环」（习题 7）。</p>
+
+<div class="viz" id="viz-mp">
+  <p class="viz-title"><span class="viz-no">图 5</span>消息传递逐层扩散：感受野</p>
+  <p class="viz-desc">这张图让你看到，每多一层，一个节点的信息能传多远。在随机几何图上，只有黑圈标出的源节点初始值为 1，其余都是 0；颜色显示乘了 $k$ 次 $\hat A$ 之后每个节点的 $\hat A^kx$，为了看清楚，颜色深浅按数值的平方根显示。选「4 节点算例」时，初始值是算例 2 的 $x=(1,0,2,-1)$。</p>
+  <div class="controls" id="ctl-mp"></div>
+  <div class="sc-chart" id="ch-mp" style="height:400px"></div>
+  <div id="ro-mp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「随机几何图」，把层数 $k$ 从 0 逐步拖到 8，看有颜色的范围怎样扩大。</li>
+      <li>拖动「源节点」换一个起点，比较图中心与边缘的节点。</li>
+      <li>选「4 节点算例」，$k=1$ 时读出 $\hat Ax$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>读数里，非零的节点数和「$k$ 跳之内的节点数」永远相等。信息每层只能沿边走一步，所以 $k$ 层 GNN 里，一个节点最多看到 $k$ 跳之内。这个范围就是它的感受野。</li>
+      <li>源节点自己的值，第一步就从 1 降到 $1/(d+1)$，$d$ 是它的度。默认的源节点有 15 个邻居，所以是 $1/16=0.0625$。$k=2$ 时反而回升到约 0.10，因为第一步传给邻居的那部分，第二步又传回来一些。再往后慢慢下降，$k=8$ 时约 0.06：原来的 1 摊到了越来越多的节点上。</li>
+      <li>4 节点图 $k=1$ 时，读数为 $(0.9107,\ 0.9107,\ 0.4351,\ 0.2071)$，与算例 2 一致。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 训练 GCN：半监督节点分类</h3>
+<p>模型有了，怎么训练？困难在于标签很少。查清一个钱包是否涉案，要花人力；一张图里有几十万个钱包，可能只查过几百个。任务是这样的：一张图有 $n$ 个节点，只有一个小子集 $\mathcal L$ 有标签，例如每类 5 个，要预测其余节点的类别。</p>
+<p>用两层 GCN。第一层后面接 ReLU，第二层后面接 softmax，得到每个节点属于各类的概率 $P$。损失由两部分组成：有标签节点上的交叉熵，加上一项防止参数过大的惩罚。</p>
+$$P=\text{softmax}\big(\hat A\,\text{ReLU}(\hat AXW_1)\,W_2\big),\qquad \mathcal J=-\frac{1}{|\mathcal L|}\sum_{i\in\mathcal L}\log P_{i,y_i}+\lambda\big(\|W_1\|_F^2+\|W_2\|_F^2\big).$$
+<p>$P_{i,y_i}$ 是模型给节点 $i$ 的真实类别的概率。$\|W\|_F^2$ 是矩阵所有元素的平方和，$\lambda$ 控制惩罚的强弱，这里的 $\lambda$ 不是特征值。</p>
+<p>损失只在有标签的节点上算，但计算 $P$ 时用到了<em>整张图</em>。无标签节点的特征，会经过 $\hat A$ 流进它们的有标签邻居；梯度也会经过 $\hat A$ 流回去。没有标签的节点也参与了训练，所以叫「半监督」。</p>
+<p>梯度可以手写出来。思路是从输出往回走，每过一层做两件事：先算这一层参数的梯度，再把梯度传给上一层。记 $Z_1=\hat AXW_1$，$H_1=\text{ReLU}(Z_1)$，$Z_2=\hat AH_1W_2$。$Y$ 的每一行是一个节点的独热标签，$\odot$ 是对应元素相乘。$M$ 在有标签的行是 1，其余是 0，乘上它就只留下有标签的行。</p>
+<div class="derive">
+$$
+\begin{aligned}
+G_2:=\frac{\partial\mathcal J_{\text{CE}}}{\partial Z_2} &= \frac{1}{|\mathcal L|}M\odot(P-Y) && \text{概率减标签；}M\text{ 只留下有标签的行} \\
+\frac{\partial\mathcal J}{\partial W_2} &= (\hat AH_1)^\top G_2+2\lambda W_2 && \text{把 }\hat AH_1\text{ 看作输入，就是线性层 }Z_2=(\hat AH_1)W_2\text{；后一项来自惩罚} \\
+\frac{\partial\mathcal J}{\partial H_1} &= \hat A^\top G_2W_2^\top=\hat AG_2W_2^\top && \text{传回上一层：左边乘过 }\hat A\text{，梯度就左乘 }\hat A^\top\text{；}\hat A\text{ 对称} \\
+G_1:=\frac{\partial\mathcal J}{\partial Z_1} &= \big(\hat AG_2W_2^\top\big)\odot\mathbb 1\{Z_1>0\} && \text{ReLU 只让 }Z_1>0\text{ 的位置通过} \\
+\frac{\partial\mathcal J}{\partial W_1} &= (\hat AX)^\top G_1+2\lambda W_1 && \text{和第二行同理，}Z_1=(\hat AX)W_1
+\end{aligned}
+$$
+</div>
+<p>看第三行。一开始只有有标签节点的 $G_2$ 非零，左乘 $\hat A$ 之后，梯度传到了它们的直接邻居；再经过第一层，就传到两跳。与普通多层神经网络（MLP）的唯一区别，是每层多乘一个固定的矩阵 $\hat A$。</p>
+<p><code>C16_gnn.py</code> 的 <code>GCN</code> 类就是按这几行写的。检查手写梯度对不对，有个简单办法：把某个参数稍微调大、调小各一次，看损失变了多少，这叫中心差分。Python [3] 中两种算法的前 7 位有效数字相同。</p>
+<p>怎样知道 GCN 真的有用？要和更简单的方法比。这里用三个：</p>
+<ul>
+  <li><strong>只用特征</strong>：普通的 softmax 回归，完全忽略图。</li>
+  <li><strong>标签传播</strong>（Zhou 等 2004）：反过来，只用图，完全忽略特征。先令 $Y^{(0)}$ 为已知标签的独热矩阵，无标签的行全是 0。然后反复做 $F\leftarrow\alpha SF+(1-\alpha)Y^{(0)}$，其中 $S=D^{-1/2}AD^{-1/2}$。每一步，每个节点从邻居那里收集标签的分量，占比 $\alpha$；再把最初的已知标签混进来，占比 $1-\alpha$，免得它被冲淡。最后看哪一类的分量最大，取 $\arg\max_cF_{ic}$。</li>
+  <li><strong>SGC</strong>（simplifying graph convolution，Wu 等 2019）：去掉两层之间的非线性，只留 $P=\text{softmax}(\hat A^KXW)$。它先把特征和邻居平均 $K$ 次，也就是做低通滤波，然后就是普通的逻辑回归。</li>
+</ul>
+<p>Python [3] 用一张人造图比较它们：$n=300$、3 类、平均度 8、每个节点 16 维特征、每类只有 5 个标签，同配性 $h=0.8$，也就是八成的边连着同类。只用特征的准确率是 0.611。只用图的标签传播已经到 0.916。两样都用，SGC 是 0.972，两层 GCN 是 0.982。</p>
+<p>Python [4] 把标签减到每类 2 个，GCN 仍有 0.954，只用特征只有 0.522。标签越少，图越有价值。</p>
+
+<div class="viz" id="viz-gcn">
+  <p class="viz-title"><span class="viz-no">图 6</span>在浏览器里训练一个两层 GCN</p>
+  <p class="viz-desc">这张图让你看到，标签很少或同配性很低时，GCN 还管不管用。图由随机块模型生成：240 个节点、3 类、平均度 8，每个节点有 16 维特征，单看特征只能勉强分开。左图按 GCN 的预测给节点上色，黑边的大点是有标签的节点，叉号是判错的。右图的横轴是训练轮数。蓝线是训练损失，看左轴；橙线是测试准确率，看右轴。两种颜色里，实线都是 GCN，点线都是只用特征。绿色虚线是标签传播的准确率，它不用逐轮训练，所以是水平的。GCN 有 16 个隐藏单元，用 Adam 训练 200 轮，学习率 0.01，权重衰减 $5\times10^{-4}$。</p>
+  <div class="controls" id="ctl-gcn"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gcn-g" style="height:400px"></div>
+    <div class="sc-chart" id="ch-gcn-c" style="height:400px"></div>
+  </div>
+  <div id="ro-gcn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把每类标签数从 20 降到 2，看读数里三种方法的准确率。</li>
+      <li>把标签数调回 10，再把同配性 $h$ 从 0.85 降到 0.35。</li>
+      <li>多点几次「重新采样」，看三种方法的排序是否稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$h=0.85$ 时，GCN 与标签传播远好于只用特征，因为邻居大多同类。标签够多时，两者相当，各有胜负。每类只剩 2 个标签时，GCN 通常更稳：标签传播只靠这几个起点往外扩散，起点不好就会传错；GCN 还能用上特征。</li>
+      <li>$h=0.35$ 时，标签传播接近瞎猜，GCN 也不如只用特征。这时相连几乎不再说明同类，聚合只是把别的类的特征混了进来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3–3.5</summary>
+  <p>(a) 为什么 $K$ 阶多项式滤波器只依赖 $K$ 跳邻居？(b) 2 层 GCN 中，一个有标签节点的损失，会用到哪些节点的特征？</p>
+  <p><strong>答</strong>：(a) $L$（或 $\hat A$）只在对角线与边上非零。$(L^k)_{ij}$ 把从 $i$ 到 $j$ 的所有 $k$ 步走法加权求和，每一步要么沿边走，要么原地不动。$\text{dist}(i,j)>k$ 时，$k$ 步走不到，所以是 0。(b) 两跳之内的所有节点。每一层乘一次 $\hat A$，只能从直接邻居取到信息，两层就是两跳。梯度也沿着同样的边，反方向传回这些节点。</p>
+</details>
+
+<h3>3.6 同配性与异配性</h3>
+<p>图 6 里，同配性一低，GCN 就不如不用图。到底低到多少会出问题？可以算出来。</p>
+<p>GCN 的聚合本质上是和邻居取加权平均。所以问题变成：邻居的平均里，还剩多少「我属于哪一类」的信号？设有 $K$ 类，类 $c$ 的特征均值为 $\mu_c$，每个节点再加上方差为 $\sigma^2I$ 的噪声。节点 $i$ 属于类 $c$，有 $d$ 个邻居。每个邻居以概率 $h$ 与它同类，以概率 $(1-h)/(K-1)$ 属于其他每一类。下面先算邻居平均的期望，也就是信号；再算它的方差，也就是噪声。为了简单，做两个约定：把原点移到各类中心的平均处，于是 $\sum_{c'}\mu_{c'}=0$；算方差时只计 $d$ 个独立噪声，忽略「邻居抽到哪几类」带来的波动，所以最后一行是约等于。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\Big[\frac1d\sum_{j\in N(i)}x_j\Big] &= h\,\mu_c+\frac{1-h}{K-1}\sum_{c'\ne c}\mu_{c'} && \text{同类的机会是 }h\text{，其他每类各 }\tfrac{1-h}{K-1} \\
+&= h\,\mu_c+\frac{1-h}{K-1}\Big(\sum_{c'}\mu_{c'}-\mu_c\Big) && \text{求和里补上 }\mu_c\text{，再减去它} \\
+&= \frac{hK-1}{K-1}\,\mu_c && \text{设类中心之和为 }0\text{，再合并 }\mu_c\text{ 的系数} \\
+\Var\Big[\frac1d\sum_{j\in N(i)}x_j\Big] &\approx \frac{\sigma^2}{d}I && d\text{ 个独立噪声取平均，方差除以 }d
+\end{aligned}
+$$
+</div>
+<p>结论是：信号被乘以 $\frac{hK-1}{K-1}$，噪声的方差被除以 $d$，这里的 $d$ 是邻居个数。噪声变小总是好事；信号还剩多少，要看 $h$。以 3 类为例：</p>
+<ul>
+  <li>$h=1$：因子是 1，信号完整保留，噪声却小了。用「信号的平方除以噪声的方差」来量，信噪比约提高 $d$ 倍。</li>
+  <li>$h=0.8$：因子是 $(0.8\times3-1)/2=0.7$，信号还剩七成。有 8 个邻居时，噪声的标准差只剩原来的 $1/\sqrt8\approx0.35$，仍然划算。</li>
+  <li>$h=1/K$：这就是随机连边，因子是 0，信号<strong>完全消失</strong>。</li>
+  <li>$h<1/K$：因子是负数，邻居的平均指向「别的类」那一边。</li>
+</ul>
+<p>GCN 还加了自环，会把自己的特征也平均进来，但自己大约只占 $1/(d+1)$ 的权重。设 $d=8$、$K=3$，合起来的信号因子大约是 $\big(1+8\cdot\frac{3h-1}{2}\big)/9$，它在 $h=0.25$ 时等于 0。所以考虑自环后，最糟的位置比 $1/K$ 略低，这附近几乎只剩噪声。图 7 的谷底就在这里。</p>
+<p>要判断一张图属于哪种情况，先算下面这个数：</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">边同配性</div>
+  $$h=\frac{\big|\{(i,j)\in E:\ y_i=y_j\}\big|}{|E|}\in[0,1].$$
+  <p>$h$ 接近 1：同配，例如社交网络、引用网络。$h$ 远低于随机连边的水平：异配，例如欺诈者与受害者之间的交易、蛋白质相互作用中的互补结构、约会网络。注意 $h$ 的「随机水平」取决于类别比例，类别不平衡时应和它比较。</p>
+</div>
+<p>最后一句很容易被忽略。3 类一样多时，随机连边的 $h$ 是 $1/3$。但如果 95% 的钱包是正常的，随便连边，两端同类的比例也有 $0.95^2+0.05^2\approx0.905$。这时算出 $h=0.9$，并不说明同配。</p>
+<p>$h$ 很小时，并不是没有信息。邻居的平均与 $\mu_c$ 方向相反，而可学习的线性层只要给它一个负的系数，就能翻回来。所以准确率随 $h$ 常呈 U 形：两头高，中间低（Ma 等 2022）。Python [5] 给每类 20 个标签，只用特征的准确率在 0.63–0.69 之间。两层 GCN 在 $h=0.9$ 时是 0.996；在 $h=0.33$ 时只有 0.459，不如不用图；到 $h=0$，又回升到 0.694。</p>
+<p>异配图上怎么补救？核心想法是<strong>把自身与邻居分开</strong>（Zhu 等 2020，H2GCN 等）。GCN 把自己和邻居先混成一份，之后再也分不开。改成把两者并排放在一起，写作 $[h_i\,\|\,\text{AGG}(h_j)]$，AGG 是对邻居的某种聚合，$\|$ 表示首尾相接，带下标的 $h_i$ 是节点 $i$ 的表示，不是同配性。这样模型就能自己决定信任哪一部分。3.7 节的 GraphSAGE 正是这样做的。另外两种思路是：多看两跳、三跳的邻居；允许给邻居负的权重。</p>
+<p>Python [5] 里有一个最简单的拼接版本：对 $[X,\hat AX]$ 做逻辑回归。$h=0.15$ 时，它的准确率是 0.713，高于只用特征的 0.686，更高于 GCN 的 0.501。代价出现在强同配时：$h=0.9$ 时是 0.902，比不上 GCN 的 0.996。因为输入的维数翻了一倍，标签又少，多出来的参数学不准。</p>
+
+<div class="viz" id="viz-homo">
+  <p class="viz-title"><span class="viz-no">图 7</span>准确率 vs 同配性</p>
+  <p class="viz-desc">这张图让你看到刚才说的 U 形，以及「拼接」能补救多少。横轴是边同配性 $h$，纵轴是测试准确率，四条线是四种方法。水平虚线是三类瞎猜的水平 $1/3$，竖线标出 $h=1/3$。数据是随机块模型：300 个节点、3 类、平均度 8、16 维特征，每个 $h$ 重复 3 次取平均。前三种方法用岭回归做分类，有现成公式，不用迭代；GCN 训练 100 轮。</p>
+  <div class="controls" id="ctl-homo"></div>
+  <div class="sc-chart" id="ch-homo" style="height:360px"></div>
+  <div id="ro-homo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置下，找出「两层 GCN」曲线最低的位置。</li>
+      <li>把「特征的类间距离」从 1.5 调到 3，让特征本身更有用。</li>
+      <li>把类间距离调回 1.5，再把每类标签数调到 5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「只用聚合 $\hat AX$」与 GCN 呈 U 形，谷底在 $h\approx0.2$–$0.35$，低于只用特征，因为邻居的平均在这里几乎没有类别信号。强同配时，它们远高于只用特征。$h=0$ 附近回升，因为异类邻居的平均带有反向的信息。</li>
+      <li>「拼接 $[X,\hat AX]$」在谷底处高于 GCN 与 $\hat AX$，因为自己的特征还留着；但略低于只用特征，因为多出的那一半输入没有用，还得靠少量标签去识别它没用。强同配时，它不如 GCN。</li>
+      <li>类间距离调到 3，GCN 的谷底离「只用特征」更远了。特征越强，被邻居冲淡的损失就越大。</li>
+      <li>标签降到 5 个，只用特征和拼接都明显变差；强同配一端的 GCN 几乎不受影响，因为取平均已经把噪声去掉了大半。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 GraphSAGE：拼接自身、邻居采样与归纳学习</h3>
+<p>把 GCN 用到真实的交易网络上，会碰到两个工程问题。</p>
+<p>第一，图在不断长大。第 2 节说过，GNN 的参数由所有节点共用，新节点原则上也能套同一个公式。问题出在训练方式上。GCN 原来的训练是<strong>直推式</strong>（transductive）的：整张图，包括将来要预测的节点，一开始就放进 $\hat A$ 里一起算，训练和评估都针对这一张固定的图。遇到没见过的节点还准不准，没有检验过。可是交易所每天都有新钱包，每来一批，图和 $\hat A$ 都要更新。</p>
+<p>第二，图太大。全批量训练要把所有节点一次放进内存。想只取一小批节点也不容易：要算一个节点的两层 GCN，就得拿到它两跳之内的所有节点。交易所热钱包可能有上百万个交易对手，只要碰到它一次，就几乎牵出整张图。这叫「邻居爆炸」。</p>
+<p>Hamilton、Ying &amp; Leskovec（2017）的 GraphSAGE（名字取自 sample and aggregate，采样并聚合）就是为这两个问题设计的：</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">GraphSAGE 层（均值聚合）</div>
+  $$h_{N(i)}^{(l)}=\frac{1}{|S_i|}\sum_{j\in S_i}h_j^{(l)},\qquad h_i^{(l+1)}=\sigma\Big(W^{(l)}\big[h_i^{(l)}\,\big\|\,h_{N(i)}^{(l)}\big]\Big),\qquad h_i^{(l+1)}\leftarrow\frac{h_i^{(l+1)}}{\|h_i^{(l+1)}\|}.$$
+  <p>$S_i\subseteq N(i)$ 是每次前向计算时<em>随机采样</em>的固定个数 $S$ 个邻居，不足 $S$ 个时全取；$[\cdot\|\cdot]$ 为拼接。聚合器也可以是 LSTM（一种循环神经网络，见 B14），或对每一维取最大值的 max-pooling。</p>
+</div>
+<p>三个式子依次是：把抽到的邻居取平均；把自己和这个平均拼在一起，乘 $W$，过非线性；最后把向量缩放到长度为 1，免得数值一层层变大。和 GCN 相比，最要紧的是三点。前两点在式子里能看到，第三点是用法上的不同：</p>
+<ul>
+  <li><strong>拼接而非相加</strong>：自身与邻居各有各的权重，模型能学会「不信任邻居」。这就是 3.6 节说的异配性补救。</li>
+  <li><strong>邻居采样</strong>：每层每个节点只取 $S$ 个邻居。原论文两层分别取 $S_1=25$、$S_2=10$，于是每个目标节点最多涉及 $25\times10=250$ 个两跳邻居，不管它实际有多少。有了这个上限，就可以一小批一小批地训练。</li>
+  <li><strong>归纳式</strong>（inductive）：训练时每次只看随机抽到的一小片邻居，不依赖一张固定的 $\hat A$，学到的是「怎样聚合」的规则 $W$。新钱包来了，抽几个邻居，套上规则就能算出它的表示。</li>
+</ul>
+<p>只看一部分邻居，平均值当然不准。差多少？先看一个小例子。一个节点有 4 个邻居，特征是 1、2、3、6，平均是 3，方差是 3.5。每次随机抽 2 个取平均，有 6 种抽法，得到 1.5、2、3.5、2.5、4、4.5。这 6 个数的平均还是 3，所以没有系统性的偏差；它们的方差是 $7/6\approx1.17$，这就是采样带来的噪声。</p>
+<p>一般的公式这样推。设节点有 $d$ 个邻居，某一维特征取值 $h_1,\dots,h_d$，均值 $\bar h$，总体方差 $s^2=\frac1d\sum_j(h_j-\bar h)^2$。不放回地随机取 $S$ 个，用样本均值 $\hat m$ 估计 $\bar h$。思路是：用 0/1 变量 $I_j$ 表示邻居 $j$ 有没有被抽中，把 $\hat m$ 写成它们的加权和，再用方差公式展开。麻烦在于这些 $I_j$ 不独立，因为抽中了这个，别的机会就少一点，所以协方差要一起算。</p>
+<p>下面要用到两个小事实。第一，$j\ne k$ 两个邻居都被抽中的概率是 $\frac{S(S-1)}{d(d-1)}$：先抽中 $j$ 的机会是 $S/d$，剩下 $d-1$ 个里还有 $S-1$ 个名额。第二，记 $c_j=h_j-\bar h$，这些偏差加起来是 0，所以 $\sum_{j\ne k}c_jc_k=(\sum_jc_j)^2-\sum_jc_j^2=-\sum_jc_j^2$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat m &= \frac1S\sum_{j=1}^dI_jh_j,\quad I_j=\mathbb 1\{j\text{ 被选中}\} && \text{被抽中的才计入，再除以 }S \\
+\E I_j=\frac Sd,\quad \Var I_j &= \frac Sd\Big(1-\frac Sd\Big) && \text{被抽中的概率 }p=S/d\text{；0/1 变量的方差是 }p(1-p) \\
+\Cov(I_j,I_k) &= \frac{S(S-1)}{d(d-1)}-\frac{S^2}{d^2}=-\frac{S(d-S)}{d^2(d-1)} && j\ne k\text{：都被抽中的概率，减去均值之积} \\
+\textstyle\sum_jI_jh_j &= \textstyle\sum_jI_jc_j+S\bar h,\ \ c_j=h_j-\bar h && \text{减去均值：}\textstyle\sum_jI_j=S\text{ 是常数，不影响方差} \\
+\Var\Big(\textstyle\sum_jI_jc_j\Big) &= \textstyle\sum_jc_j^2\Var I_j+\sum_{j\ne k}c_jc_k\Cov(I_j,I_k) && \text{加权和的方差 = 各自的方差 + 两两的协方差} \\
+&= \textstyle\sum_jc_j^2\big[\Var I_j-\Cov(I_j,I_k)\big] && \text{协方差都一样，提出来；}\textstyle\sum_{j\ne k}c_jc_k=-\sum_jc_j^2 \\
+&= \textstyle\sum_jc_j^2\cdot\frac{S(d-S)}{d^2}\Big(1+\frac{1}{d-1}\Big)=ds^2\cdot\frac{S(d-S)}{d(d-1)} && \text{代入前面的方差与协方差并通分；}\textstyle\sum_jc_j^2=ds^2 \\
+\Var(\hat m) &= \frac{1}{S^2}\cdot s^2\frac{S(d-S)}{d-1}=\frac{s^2}{S}\cdot\frac{d-S}{d-1} && \hat m\text{ 是求和再除以 }S\text{，所以方差除以 }S^2
+\end{aligned}
+$$
+</div>
+<p>回到小例子验证：$d=4$、$S=2$、$s^2=3.5$，公式给出 $\frac{3.5}{2}\times\frac{2}{3}=\frac76$，和直接枚举一致。</p>
+<p>公式分成两块。$s^2/S$ 是最熟悉的那块：抽 $S$ 个取平均，方差除以 $S$。如果抽一个放回一个，可能重复抽到同一个，方差就正好是 $s^2/S$。$\frac{d-S}{d-1}$ 是不放回带来的折扣，叫有限总体修正。$S=d$ 时它是 0，因为所有邻居都取到了，没有误差；$S=1$ 时它是 1，方差就是 $s^2$。Python [7] 用 $d=50$、$s^2=2.383$ 模拟：$S=10$ 时方差是 0.199，公式给出 0.195；换成有放回是 0.238。</p>
+<p>有一点要留心。单独一层的平均是无偏的，但几层叠起来，中间又过了非线性，最后的输出就不再无偏。FastGCN、Cluster-GCN、GraphSAINT 这几种方法，用不同的采样方式来控制这个误差。</p>
+
+<div class="viz" id="viz-sage">
+  <p class="viz-title"><span class="viz-no">图 8</span>邻居采样的方差</p>
+  <p class="viz-desc">这张图让你看到，多抽几个邻居能把噪声压低多少。一个节点有 $d$ 个邻居。左图是不放回抽 $S$ 个邻居求均值，重复 4 000 次得到的直方图，竖线是用全部邻居算出的完整均值。右图的横轴是采样数 $S$，纵轴是方差，两个轴都是对数刻度：点是模拟结果；实线是公式 $\frac{s^2}{S}\frac{d-S}{d-1}$，虚线是有放回的 $s^2/S$。圆圈标出当前的 $S$；$S=d$ 时方差为 0，对数轴上画不出，圆圈会消失。</p>
+  <div class="controls" id="ctl-sage"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sage-h"></div>
+    <div class="sc-chart" id="ch-sage-v"></div>
+  </div>
+  <div id="ro-sage"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>度 $d=50$，把采样数 $S$ 从 1 拖到 50。</li>
+      <li>把 $d$ 调到 500，$S$ 调到 25（GraphSAGE 第一层的默认值），比较读数里的理论方差与有放回的 $s^2/S$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不管 $S$ 是多少，直方图都以完整均值为中心，这就是无偏。$S$ 越大，直方图越窄；$S=d$ 时所有邻居都抽到，变成一条线。</li>
+      <li>右图的点落在实线上，公式是对的。$S$ 接近 $d$ 时，实线远低于虚线：不放回时，剩下没看到的邻居已经很少了。</li>
+      <li>$d=500$、$S=25$ 时，修正因子约为 0.95，方差几乎就是 $s^2/25$。噪声主要由 $S$ 决定，邻居再多，要抽的个数也不用跟着涨，所以采样对超大图很划算。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.8 GAT：让模型决定听谁的</h3>
+<p>到目前为止，邻居的权重都不看内容。GCN 的权重 $1/\sqrt{\tilde d_i\tilde d_j}$ 只由度决定，GraphSAGE 的均值则一视同仁。但在反洗钱里，和混币服务（专门打乱资金来源的服务）的一笔往来，可能比和交易所热钱包的一百笔更说明问题。能不能让模型自己学会该听谁的？Veličković 等（2018）的图注意力网络（graph attention network, GAT）用可学习的注意力来分配权重：</p>
+<div class="box def" id="fx-8">
+  <div class="box-title">GAT 层（单头）</div>
+  $$e_{ij}=\text{LeakyReLU}\big(a^\top[Wh_i\,\|\,Wh_j]\big),\qquad \alpha_{ij}=\frac{\exp(e_{ij})}{\sum_{k\in N(i)\cup\{i\}}\exp(e_{ik})},\qquad h_i'=\sigma\Big(\sum_{j\in N(i)\cup\{i\}}\alpha_{ij}Wh_j\Big).$$
+  <p>$W\in\R^{d'\times d}$ 与 $a\in\R^{2d'}$ 是参数，LeakyReLU 的负半轴斜率取 0.2。多头注意力：$M$ 个头各自计算后，中间层拼接，输出层平均。</p>
+</div>
+<p>三个式子就是三步。第一步打分：把自己和邻居 $j$ 变换后的特征拼在一起，和参数向量 $a$ 做内积，再过 LeakyReLU，得到一个分数 $e_{ij}$。LeakyReLU 对正数原样保留，负数乘以 0.2。第二步归一：对节点 $i$ 的所有邻居（连同自己）做 softmax，分数变成加起来等于 1 的权重 $\alpha_{ij}$，分高的占得多。第三步按权重取平均。「多头」就是用几组不同的参数同时做这件事，每组可以关注邻居的不同方面。</p>
+<p>与 B15 的 Transformer 相比有两点不同：GAT 的打分是把两边的贡献相加，不是做点积；它只在图的边上做注意力，不是每个对每个。</p>
+<p>原版 GAT 有一个不容易发现的局限。把 $a$ 拆成前后两半，$a=[a_{\text{src}};a_{\text{dst}}]$。本章里，$a_{\text{src}}$ 乘的是自己，也就是发问的节点 $i$；$a_{\text{dst}}$ 乘的是被打分的邻居 $j$。打分就是两项相加：</p>
+$$a^\top[Wh_i\|Wh_j]=a_{\text{src}}^\top Wh_i+a_{\text{dst}}^\top Wh_j$$
+<p>第一项只和自己有关，对所有邻居 $j$ 都一样；第二项只和邻居有关。如果没有 LeakyReLU，第一项在 softmax 里会约掉，因为给所有分数加同一个数，权重不变。有了 LeakyReLU，权重的数值会受它影响，但 LeakyReLU 是单调的，分数高的仍然高。所以邻居的<em>排序</em>完全由 $a_{\text{dst}}^\top Wh_j$ 决定，与是谁在问（节点 $i$）无关。</p>
+<p>这意味着，只要两个节点有同一批邻居，它们对这批邻居的偏好顺序就一定相同，不能一个看重 A、另一个看重 B。Brody、Alon &amp; Yahav（2022）称之为「静态注意力」。他们的 GATv2 把非线性挪到里面，$a^\top\text{LeakyReLU}(W[h_i\|h_j])$，两边的信息先混合再打分，排序就可以随 $i$ 改变，叫「动态注意力」。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：手算 GAT 注意力系数</div>
+  <p class="step"><b>第 1 步</b>节点 $i$ 有两个邻居，连同自己共 3 个：$Wh_i=(1,0)$（自己），$Wh_{j_1}=(0,1)$，$Wh_{j_2}=(1,1)$。$a_{\text{src}}=(0.5,\,0)$，$a_{\text{dst}}=(1,\,-1)$。</p>
+  <p class="step"><b>第 2 步</b>$a_{\text{src}}^\top Wh_i=0.5$。$a_{\text{dst}}^\top Wh_j$：自己 $1$、$j_1$ 为 $-1$、$j_2$ 为 $0$。相加得 $(1.5,\ -0.5,\ 0.5)$。</p>
+  <p class="step"><b>第 3 步</b>过 LeakyReLU，只有负数 $-0.5$ 要乘 0.2：$e=(1.5,\ -0.1,\ 0.5)$。</p>
+  <p class="step"><b>第 4 步</b>$\exp(e)=(4.4817,\ 0.9048,\ 1.6487)$，和为 7.0352，$\alpha=(0.6370,\ 0.1286,\ 0.2344)$。</p>
+  <p class="step"><b>第 5 步</b>$h_i'=0.6370\,(1,0)+0.1286\,(0,1)+0.2344\,(1,1)=(0.8714,\ 0.3630)$，这里没有加 $\sigma$。对比一下：等权平均是 $(0.6667,\ 0.6667)$，GCN 在三个节点度数相同时就是这样。注意力给了自己 0.64 的权重，所以结果更靠近自己的 $(1,0)$。Python [8] 与图 9 的默认设置能复现这些数。</p>
+</div>
+
+<div class="viz" id="viz-gat">
+  <p class="viz-title"><span class="viz-no">图 9</span>一个节点的注意力系数</p>
+  <p class="viz-desc">这张图让你看到，参数 $a$ 怎样决定一个节点听谁的。左图：每个点是一个邻居（或自己）的 $Wh_j$，点越大，权重 $\alpha_{ij}$ 越大；橙色箭头是 $a_{\text{dst}}$ 的方向；星号是加权平均的结果 $h_i'=\sum_j\alpha_{ij}Wh_j$，叉号是等权平均。右图把注意力权重和等权重并排比较。缩放 $r$ 会乘到 $a_{\text{dst}}$ 的两个分量上，方向不变，只改变长度。</p>
+  <div class="controls" id="ctl-gat"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gat-p" style="height:360px"></div>
+    <div class="sc-chart" id="ch-gat-b" style="height:360px"></div>
+  </div>
+  <div id="ro-gat"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置就是算例 3，先从读数里找到 $\alpha$。</li>
+      <li>改变 $a_{\text{dst},1}$ 和 $a_{\text{dst},2}$，看箭头转向时哪个点变大。再把缩放 $r$ 调到 0 和 5。</li>
+      <li>恢复默认，拖动 $a_{\text{src},1}$，看 $\alpha$ 什么时候变、什么时候不变，以及读数最后的「排序」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>沿箭头方向走得最远的那个点最大：$Wh_j$ 在 $a_{\text{dst}}$ 方向上的投影越大，打分越高，权重就越大。$r=0$ 时所有分数相同，变成等权平均；$r$ 越大，分数差距越大，越接近「只听一个邻居」。$r$ 的作用相当于 softmax 温度的倒数。</li>
+      <li>$a_{\text{src},1}$ 在 1 以上时，$\alpha$ 一动不动；在 $-1$ 以下也是。这时所有打分同号，LeakyReLU 对它们用同一个斜率，加上去的公共数在 softmax 里约掉了。只有当打分有正有负时，$a_{\text{src}}$ 才影响 $\alpha$。</li>
+      <li>不管怎么拖 $a_{\text{src},1}$，邻居按 $\alpha$ 的排序都不变。这就是静态注意力：自己的特征影响不了谁排第一。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6–3.8</summary>
+  <p>(a) 3 类、$h=0.2$ 时，邻居均值的类别信号因子是多少？(b) GraphSAGE 在一个度为 5 的节点上取 $S=10$ 会怎样？(c) GAT 中若把 $a_{\text{src}}$ 设为 0，模型损失了什么？</p>
+  <p><strong>答</strong>：(a) $(0.2\times3-1)/2=-0.2$：信号方向反了，大小只剩原来的 20%。</p>
+  <p>(b) 邻居不足 $S$ 个，就取全部 5 个，没有采样误差，方差为 0。有的实现会用有放回抽样补足到 $S$ 个，那时方差是 $s^2/S$。</p>
+  <p>(c) 几乎没有损失。$a_{\text{src}}^\top Wh_i$ 对同一个 $i$ 的所有邻居都相同，只在打分有正有负时影响 $\alpha$ 的数值；邻居的排序本来就只由 $a_{\text{dst}}$ 决定。</p>
+</details>
+
+<h3>3.9 过平滑：为什么 GNN 不能很深</h3>
+<p>CNN 可以堆到上百层，GNN 常用的却只有 2–4 层，层数再多往往变差。原因出在「平均」上。平均一次，相邻的节点像了一点，噪声也少了，这是好事。但每多一层就多平均一次，平均的次数足够多，所有节点都变得一样，再也分不出类别。</p>
+<p>用算例 1 的三节点路径 $1-2-3$ 看一下。每个节点反复取「自己和邻居的平均」，信号从 $(1,3,2)$ 开始。一次之后是 $(2,\,2,\,2.5)$，四次之后是 $(2.11,\,2.14,\,2.17)$，再往后三个数都趋于 $15/7\approx2.143$。起点的差别完全消失了。</p>
+<p>Li、Han &amp; Wu（2018）首先指出，GCN 是一种拉普拉斯平滑，并把深层 GCN 的退化称为<strong>过平滑</strong>。下面的定理说明两件事：反复乘 $\hat A$ 最后会变成什么，以及变得有多快。为了看清楚，先去掉参数 $W$ 与非线性，只看线性的情形：</p>
+<div class="box thm" id="fx-9">
+  <div class="box-title">$\hat A^k$ 的极限</div>
+  <p>设图连通，$\hat A=\sum_{i=1}^n\mu_iu_iu_i^\top$，$1=\mu_1>\mu_2\ge\cdots\ge\mu_n>-1$，$u_1=\tilde D^{1/2}\mathbf 1/\|\tilde D^{1/2}\mathbf 1\|$。则对任意 $X$：</p>
+  $$\big\|\hat A^kX-u_1u_1^\top X\big\|_F\le\mu_*^k\,\big\|X-u_1u_1^\top X\big\|_F,\qquad \mu_*=\max(|\mu_2|,|\mu_n|)<1.$$
+  <p>极限 $u_1u_1^\top X$ 的第 $i$ 行为 $\sqrt{\tilde d_i}\cdot c^\top$（同一个行向量 $c^\top=u_1^\top X/\|\tilde D^{1/2}\mathbf 1\|$ 按 $\sqrt{\tilde d_i}$ 缩放）：节点之间只剩度数的差别，与特征和类别无关。</p>
+</div>
+<p>左边是「现在离极限还有多远」，用所有元素之差的平方和开根号来量。右边是「出发时离极限有多远」乘以 $\mu_*^k$。$\mu_*$ 是除了 1 以外的特征值中，绝对值的最大值。它小于 1，所以每多乘一次 $\hat A$，距离的上界就按固定比例缩小。例如 $\mu_*=0.83$，乘 10 次之后，剩下的距离不超过原来的 $0.83^{10}\approx16\%$。</p>
+<p>证明的思路和图 3 一样：把 $X$ 拆到各个特征向量上，每个方向乘 $k$ 次 $\hat A$ 就是乘 $\mu_i^k$。只有 $\mu_1=1$ 的那个方向不衰减，其余都趋于 0。为什么其余的绝对值都小于 1？3.3 节证过：图连通，所以特征值 1 只出现一次；有自环，所以 $\mu_n>-1$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat A^k &= \sum_{i=1}^n\mu_i^ku_iu_i^\top && \text{前置回顾：连乘 }k\text{ 次，特征值各取 }k\text{ 次方} \\
+\hat A^kX-u_1u_1^\top X &= \sum_{i=2}^n\mu_i^ku_i(u_i^\top X) && \mu_1^k=1\text{，所以第一项就是 }u_1u_1^\top X\text{，正好被减掉} \\
+\Big\|\sum_{i\ge2}\mu_i^ku_i(u_i^\top X)\Big\|_F^2 &= \sum_{i\ge2}\mu_i^{2k}\|u_i^\top X\|^2 && u_i\text{ 两两垂直，总长度的平方等于各方向的平方和} \\
+&\le \mu_*^{2k}\sum_{i\ge2}\|u_i^\top X\|^2=\mu_*^{2k}\|X-u_1u_1^\top X\|_F^2 && |\mu_i|\le\mu_*\ (i\ge2)\text{；再开根号} \\
+\mu_* &< 1 && \text{3.3 证过：连通且有自环}
+\end{aligned}
+$$
+</div>
+<p>这与 C05 的马尔可夫链收敛是同一个现象。上面路径图的例子里，「自己和邻居等权平均」用的矩阵是 $\tilde D^{-1}\tilde A$，它每行加起来是 1，正是加了自环的随机游走的转移矩阵。它和 $\hat A$ 只差一次缩放，$\tilde D^{-1}\tilde A=\tilde D^{-1/2}\hat A\tilde D^{1/2}$，这样的两个矩阵叫相似矩阵，特征值完全相同（习题 3）。所以 $(\tilde D^{-1}\tilde A)^k$ 的每一行都收敛到平稳分布 $\pi_j\propto\tilde d_j$。例子里 $\tilde d=(2,3,2)$，极限就是按 $2:3:2$ 加权的平均，$(2\times1+3\times3+2\times2)/7=15/7$。</p>
+<p>收敛的速度由谱间隙 $1-\mu_*$ 决定，间隙越大，越快变得一样。一般来说，图越稠密，信息混合得越快，过平滑也越快。如果图里有几个内部紧密、彼此很少来往的社区，信息在社区之间传得慢，$\mu_2$ 就接近 1，类别信息能保留得久一些。</p>
+<p>怎样度量「各节点还剩多少差异」？用 <strong>Dirichlet 能量</strong>，就是 3.1 节沿边差的平方和，只是换成了归一化的版本：</p>
+$$E(H)=\text{tr}(H^\top\tilde LH)=\sum_{(i,j)\in E}\big\|\frac{h_i}{\sqrt{\tilde d_i}}-\frac{h_j}{\sqrt{\tilde d_j}}\big\|^2$$
+<p>这里 $\tilde L=I-\hat A$。$H$ 有好几列特征，迹 tr 的作用是把每一列的二次型加起来。在极限中，$h_i/\sqrt{\tilde d_i}$ 全都相同，所以 $E\to0$。</p>
+<p>它每层缩小多少，也能算出来。把 $H$ 拆到特征向量上，$H=\sum_iu_ic_i^\top$，$c_i$ 是第 $i$ 个方向上的系数，就有 $E(H)=\sum_i(1-\mu_i)\|c_i\|^2$。乘一次 $\hat A$，每个 $c_i$ 变成 $\mu_ic_i$，所以 $E(\hat AH)=\sum_i(1-\mu_i)\mu_i^2\|c_i\|^2\le\mu_*^2E(H)$。$i=1$ 那一项的 $1-\mu_1=0$，不起作用；其余每项的 $\mu_i^2$ 都不超过 $\mu_*^2$。结论是：每过一层，能量最多剩下原来的 $\mu_*^2$。</p>
+<p>加回权重与 ReLU，情况会好转吗？Oono &amp; Suzuki（2020）证明：如果权重矩阵的奇异值（它对向量的拉伸倍数）不够大，节点表示仍以指数速度靠近那个「只含度信息」的子空间。</p>
+<p>Python [6] 在 $h=0.8$ 的人造图上看了整个过程。这张图的 $\mu_2=0.832$、$\mu_n=-0.451$，所以 $\mu_*=0.832$。下面的能量都除以了 $\|H\|_F^2$，这样量的是差异占总量的比例，不受整体变小的影响。准确率来自 SGC：把 $\hat A^kX$ 的每一行缩放到长度为 1，再做逻辑回归。</p>
+<ul>
+  <li>起初 $k=0$，能量是 0.784，准确率 0.675。</li>
+  <li>$k=2$ 时能量降到 0.159，准确率反而升到约 0.98。从 $k=2$ 到 $8$ 一直保持这个水平，尽管 $k=8$ 时能量已降到 0.0080。前几步抹掉的主要是噪声。</li>
+  <li>$k=16$ 时能量只剩 $3\times10^{-4}$，准确率开始往下走，$k=32$ 时是 0.921，$k=64$ 时只有 $1/3$。</li>
+</ul>
+<p>最后这个 $1/3$ 要小心读，它不表示类别信息正好清零。$k=64$ 时，各节点缩放后的特征只差百万分之几。差异这么小，损失的梯度也几乎是 0。逻辑回归的求解程序按默认精度，以为已经到了最低点，一步没走就停了，把所有节点判成同一类。残余的差异里其实还有类别信息，只是小到很难利用。图 11 用另一张随机图，分类器换成有现成公式的岭回归，不会提前停，默认设置下 $k=64$ 时仍有 0.917。可靠的结论是：层数太多，准确率会变差；差多少，和图、分类器都有关。</p>
+<p>所以平滑本身不是坏事：前几步是去噪，过了头才有害。真正训练一个多层 GCN（每层 16 个隐藏单元），2–8 层都在 0.92–0.97，16 层时只有 0.333，完全学不动。深层的失败既有过平滑，也有优化困难（层数多了，网络本来就难训练），两者很难分开。</p>
+<div class="box warn">
+  <div class="box-title">对策</div>
+  <p>各种对策的共同想法是：别让节点忘掉自己原来的样子。</p>
+  <ul>
+    <li><strong>残差 / 初始残差</strong>：$H^{(l+1)}=\sigma(\hat AH^{(l)}W)+H^{(l)}$，把上一层的表示直接加回来。初始残差加回的是最开始那一层的表示。</li>
+    <li><strong>APPNP</strong>（approximate personalized propagation of neural predictions，Gasteiger 等 2019）：先用普通神经网络 MLP 对每个节点单独算出 $Z^{(0)}$，再反复传播，每一步都混入比例为 $\alpha$ 的 $Z^{(0)}$，即 $Z^{(l+1)}=(1-\alpha)\hat AZ^{(l)}+\alpha Z^{(0)}$。这借自个性化 PageRank：随机游走时，每一步有 $\alpha$ 的概率跳回起点。它的极限是 $\alpha\big(I-(1-\alpha)\hat A\big)^{-1}Z^{(0)}$，始终带着各节点自己的信息，不会塌缩到一维。</li>
+    <li><strong>JK-Net</strong>（jumping knowledge network）：把各层的输出拼接起来，让每个节点自己选用近处还是远处的信息，也就是自选感受野。</li>
+    <li><strong>DropEdge</strong> 在训练时随机去掉一部分边，<strong>PairNorm</strong> 在每层之后把节点之间的总距离拉回固定水平，也都常用。</li>
+  </ul>
+</div>
+
+<div class="viz" id="viz-os">
+  <p class="viz-title"><span class="viz-no">图 10</span>过平滑：特征逐层塌缩</p>
+  <p class="viz-desc">这张图让你亲眼看到过平滑：先变好，再变糟。每个点是一个节点，横、纵坐标是它的两个特征，颜色是真实类别。滑块 $k$ 是传播次数，也就是乘了几次传播矩阵。图由随机块模型生成，300 个节点，平均度 8。坐标轴会自动缩放，点云的实际大小看读数里的「点云半径」。</p>
+  <div class="controls" id="ctl-os"></div>
+  <div class="sc-chart" id="ch-os" style="height:420px"></div>
+  <div id="ro-os"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「对称 $\hat A$」，把传播次数 $k$ 从 0 拖到 64。先慢慢看 0 到 4，再看后面。</li>
+      <li>换成「随机游走 $\tilde D^{-1}\tilde A$」，重复一遍，比较 $k$ 很大时点云的形状。</li>
+      <li>选「不加自环」，类别数选 2，同配性 $h$ 调到 0。这时每条边都连着两个不同的类，图是二部图。比较 $k=31$ 与 $k=32$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=1$–$4$：三类的点云各自收紧，彼此分开，这是去噪。$k$ 再大，三团点向同一条过原点的射线靠拢，颜色混在一起。原因是极限中第 $i$ 行 $\propto\sqrt{\tilde d_i}$：所有节点方向相同，只有长短不同，而长短只反映度数。</li>
+      <li>随机游走版本塌缩到<em>一个点</em>：看读数，点云半径趋于 0，$k=64$ 时只有百万分之几。坐标轴会自动放大，所以图上看起来仍是几团分开的点，要留意轴上的刻度。它的极限每行都相同，都是按平稳分布算出的加权平均，连度数的差别都没留下。</li>
+      <li>不加自环的二部图有特征值 $-1$，读数里 $\mu_*=1$。两类每传播一次就交换位置，所以 $k=31$ 和 $k=32$ 的两团点正好对调，永远不收敛。换回带自环的「对称 $\hat A$」，就正常收敛了。3.3 节证明 $\mu_n>-1$，意义就在这里。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-depth">
+  <p class="viz-title"><span class="viz-no">图 11</span>距离极限有多远？准确率随深度的变化</p>
+  <p class="viz-desc">这张图把定理和准确率放在一起看：特征离极限越来越近时，分类什么时候开始变差。两张图的横轴都是传播次数 $k$。左图是对数轴：实线是到极限的相对距离 $\|\hat A^kX-u_1u_1^\top X\|_F/\|X-u_1u_1^\top X\|_F$，虚线是定理给的上界 $\mu_*^k$，点线是归一化 Dirichlet 能量。右图是测试准确率：把 $\hat A^kX$ 的每一行缩放到长度为 1，再用岭回归分类，虚线是瞎猜水平。数据是随机块模型：300 个节点、3 类、16 维特征、每类 20 个标签。勾选「APPNP 传播」后，改用 $Z^{(k+1)}=(1-\alpha)\hat AZ^{(k)}+\alpha X$，每步都混入原始特征。</p>
+  <div class="controls" id="ctl-depth"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-depth-d"></div>
+    <div class="sc-chart" id="ch-depth-a"></div>
+  </div>
+  <div id="ro-depth"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把平均度从 8 调到 30，看左图的线变陡多少，右图的准确率有没有跟着变差。</li>
+      <li>平均度调回 8，把同配性 $h$ 从 0.8 调到 0.95。</li>
+      <li>$h$ 调回 0.8，勾选「APPNP 传播」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不用 APPNP 时，实线始终在虚线之下，说明定理的上界成立。</li>
+      <li>度越大，$\mu_*$ 越小，距离下降越快，但准确率未必更早下降。原因是：图稠密时，带有类别信息的那几个方向，特征值约为 $\frac{hK-1}{K-1}$，明显高于其余方向，衰减得最慢。残余的差异虽小，仍以类别信息为主；每行缩放到同样长度后，分类器还看得出来。</li>
+      <li>$h$ 越高，社区之间来往越少，$\mu_2$ 越接近 1，左图的曲线越平，类别信息保留得越久。</li>
+      <li>APPNP 的距离停在一个正的水平，不再往 0 走；$k$ 很大时准确率也不崩溃。因为每一步都混入了 $\alpha$ 比例的原始特征。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.10 金融应用：交易网络中的欺诈检测</h3>
+<p>前面的内容在反洗钱里怎样拼起来用？公开的常用基准是 Weber 等（2019）的 Elliptic 数据集：比特币交易组成一张图，其中一部分标注了合法或非法。那篇论文里，只用节点特征的随机森林就已经是很强的基线，所以图能带来多少增益，要看数据，不能想当然。</p>
+<p>下面用一个合成的例子讲机制。有 600 个钱包，约 5% 属于欺诈团伙。每个钱包都会随机找几个对手交易；欺诈钱包还会各自额外发起 6 笔转账，先假设全部转给同伙。每个钱包有 8 维特征，欺诈钱包只在其中 3 维上均值高 0.6，相对于标准差为 1 的噪声，这是很弱的信号。成绩用 AUC 来量：随机挑一个欺诈钱包和一个正常钱包，模型给前者打分更高的概率，瞎猜是 0.5。</p>
+<p>只用特征，AUC 约 0.72。把邻居的平均、邻居的邻居的平均也拼进来，用 $[X,\hat AX,\hat A^2X]$ 做逻辑回归，AUC 升到约 0.93（Python [9]）。因为团伙成员互相转账，把同伙的弱信号平均起来，就变成了强信号。</p>
+<p>但欺诈者会<strong>伪装</strong>（Dou 等 2020），故意与正常钱包交易。例子里用「伪装率」来控制：额外的 6 笔转账中，有多大比例改为转给正常钱包，其余仍转给同伙。伪装率 0.3 时，AUC 降到约 0.84；0.6 时，图带来的平均增益基本消失；0.9 时，加上图特征反而略低于只用特征。这就是 3.6 节的异配性：邻居大多不是同类，平均只会把信号冲淡。补救的办法是用上金额、时间这类边特征，并用注意力区分交易对手，或者改用适合异配图的聚合方式。</p>
+
+<div class="viz" id="viz-fraud">
+  <p class="viz-title"><span class="viz-no">图 12</span>钱包欺诈检测：图特征与伪装</p>
+  <p class="viz-desc">这张图让你看到，欺诈团伙越会伪装，图特征越不管用。左图是测试集上的 ROC 曲线：横轴是误报率，纵轴是抓到的欺诈钱包的比例，曲线越靠左上越好，三条线对应三组特征。右图解释原因：横轴是一个钱包的邻居中欺诈钱包所占的比例，两种颜色分别是正常钱包和欺诈钱包的分布。600 个钱包一半训练、一半测试，模型是逻辑回归。欺诈钱包很少，所以训练时给它们更大的权重，让两类的总权重相等。</p>
+  <div class="controls" id="ctl-fraud"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-fraud-r"></div>
+    <div class="sc-chart" id="ch-fraud-h"></div>
+  </div>
+  <div id="ro-fraud"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>伪装率保持 0，比较三条 ROC 曲线，再看右图两个分布隔得多开。</li>
+      <li>把伪装率逐步调到 0.9，同时看左、右两图。多点几次「重新采样」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不伪装时，欺诈钱包的邻居大部分也是欺诈钱包，而正常钱包的邻居几乎都正常，右图两个分布分得很开。所以加入 $\hat AX$、$\hat A^2X$ 后，AUC 明显高于只用特征。</li>
+      <li>伪装率升高，右图两个分布渐渐重叠：看邻居已经分不出谁是欺诈。图特征的 AUC 于是向「只用特征」靠拢，伪装率很高时与它相当或略低。</li>
+      <li>重新采样时数字会跳动。测试集里只有约 15 个欺诈钱包，AUC 的抽样波动可达 ±0.05，单次结果的小差异不要当真。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>另一种金融图是<strong>资产相关性网络</strong>：每只资产是一个节点，收益的相关系数超过某个阈值就连边。Python [2] 用 30 只资产（分属 3 个行业）、500 天的模拟收益建了一张，阈值取 0.3，结果 88% 的边连着同行业的资产。</p>
+<p>只看这张图，能不能把行业找出来？3.1 节说过，如果图完全断成 3 块，拉普拉斯就有 3 个特征值等于 0。现在三块之间还有少量的边，于是特征值不再正好是 0，但仍然很小：归一化拉普拉斯最小的 3 个是 0、0.097、0.170，第 4 个一下跳到 0.933。第 3 个和第 4 个之间的这个落差，也叫谱间隙，说明图里有 3 个联系松散的社区。它和 3.9 节的谱间隙 $1-\mu_*$ 不是同一处：那里比的是第 1 个特征值和其余的，看信息混合得多快；这里看特征值从第几个开始突然跳高，数有几个社区。拿最小的 3 个特征值对应的特征向量当坐标，再用 k-means 聚类，就是谱聚类。它完全恢复了行业：调整兰德指数（adjusted Rand index, ARI）为 1.000，这个指标 1 表示两种分组完全一致，0 相当于随便分。</p>
+<p>这类图可以作为 GNN 的输入，但有三点要小心。相关性随时间变化；阈值是人定的；用全样本的相关性建图，会把未来的信息泄漏进来（B18）。</p>
+
+<details class="quiz"><summary>自测 3.9–3.10</summary>
+  <p>(a) 某图的 $\hat A$ 有 $\mu_2=0.9$、$\mu_n=-0.3$。要让 $\hat A^kX$ 与极限的相对距离保证小于 1%，$k$ 至少多大？(b) 为什么随机游走版本塌缩到一个点，而对称版本塌缩到一条射线？</p>
+  <p><strong>答</strong>：(a) 除 1 以外绝对值最大的是 $\mu_2$，所以 $\mu_*=0.9$。定理保证相对距离不超过 $0.9^k$，要求 $0.9^k<0.01\Rightarrow k>\ln0.01/\ln0.9=43.7$，即 $k\ge44$。</p>
+  <p>(b) $(\tilde D^{-1}\tilde A)^k\to\mathbf 1\pi^\top$，极限矩阵的每一行都是 $\pi$，所以每个节点得到同一个加权平均，也就是同一个点。$\hat A^k\to u_1u_1^\top$，而 $u_1\propto\sqrt{\tilde d}$，所以每行是同一个向量乘以各自的 $\sqrt{\tilde d_i}$，落在同一条射线上，远近由度数决定。</p>
+</details>
+
+<details class="verify" id="verify-c16">
+  <summary>验证：拉普拉斯与 $\hat A$ 的谱、算例、GCN 梯度、采样方差、GAT、过平滑的界</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C16_gnn.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-10">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>$x^\top Lx=\sum_{(i,j)\in E}(x_i-x_j)^2$：拉普拉斯度量信号沿边的变化。它的特征向量是图上的「波」（傅里叶基），特征值是频率。</li>
+    <li>多项式谱滤波器 $\sum_k\theta_kL^k$ 只看 $K$ 跳之内的邻居，不需要特征分解。只取一阶，再给每个节点加自环后归一化，就得到 GCN 的 $\hat A=\tilde D^{-1/2}(A+I)\tilde D^{-1/2}$。它的特征值在 $(-1,1]$，是一个低通滤波器。</li>
+    <li>各种 GNN 都是消息传递：所有节点共享参数，聚合邻居时与顺序无关，所以重新编号不影响结果。区分图结构的能力不超过 1-WL 检验；用求和聚合，再配上足够强的 MLP（如 GIN），可以达到这个上限。</li>
+    <li>对邻居取平均，类别信号乘以 $\frac{hK-1}{K-1}$，噪声方差除以度。强同配时信噪比大幅提高，$h\approx1/K$ 时有害。把自身与邻居拼接而不是混合，可以缓解异配性。</li>
+    <li>GraphSAGE 的邻居采样，对单层的均值是无偏的，方差 $\frac{s^2}{S}\frac{d-S}{d-1}$ 主要由采样数 $S$ 决定，几乎不随度增大。它支持小批量训练，也能直接用于新节点。</li>
+    <li>GAT 用 softmax 注意力给邻居加权；原版 GAT 里，邻居的排序与查询节点无关（静态注意力），GATv2 修正了这一点。</li>
+    <li>过平滑：$\hat A^kX\to u_1u_1^\top X$，与极限的相对距离不超过 $\mu_*^k$，Dirichlet 能量每层最多剩下原来的 $\mu_*^2$。前几层的平滑是去噪，之后有害；残差、APPNP、JK 等可以缓解。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>只用节点特征（梯度提升树 GBDT、神经网络 MLP）</td><td>图缺失或噪声大；特征已很强</td><td>样本独立</td><td>浪费连接信息</td><td>加手工图特征（度、PageRank）</td></tr>
+<tr><td>标签传播</td><td>强同配、特征很弱或缺失；要快速基线</td><td>同配性</td><td>异配图；孤立节点无法预测</td><td>GCN、C&amp;S（correct and smooth：先用 MLP 预测，再沿图传播修正）</td></tr>
+<tr><td>GCN / SGC</td><td>中小规模同配图的半监督分类</td><td>同配性；图在训练时已知</td><td>异配图；超大图的内存；深层过平滑</td><td>GraphSAGE、APPNP</td></tr>
+<tr><td>GraphSAGE</td><td>大图、新节点不断加入</td><td>邻居特征的聚合有意义</td><td>采样方差；邻居之间差别很大，或关键邻居只有少数几个时，抽样可能正好漏掉</td><td>Cluster-GCN、GraphSAINT</td></tr>
+<tr><td>GAT</td><td>邻居重要性差异大，而且从节点特征能看出谁重要（原版的打分不看边特征）</td><td>注意力可以从数据中学到</td><td>小数据过拟合；静态注意力的局限</td><td>GATv2；要用转账金额这类边特征时，用带边特征的 MPNN</td></tr>
+<tr><td>GIN</td><td>图分类（分子、交易子图），需要区分结构</td><td>结构差异与标签相关</td><td>超出 1-WL 的结构差异</td><td>高阶 GNN、子图 GNN；给节点加位置编码</td></tr>
+<tr><td>深层 GNN</td><td>需要很远处的信息</td><td>有残差 / 归一化等对策</td><td>过平滑；过度挤压：远处大量节点的信息被压进一个固定长度的向量</td><td>APPNP、JK、图 Transformer</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>和神经网络。</strong>GNN 是 B13 的卷积在不规则结构上的推广：保留局部性与权重共享，卷积核换成与邻居顺序无关的聚合。训练与 B12 的 MLP 相同，只是每层多乘一个固定的、绝大部分元素为 0 的矩阵。</p>
+<p><strong>和降维、聚类。</strong>谱的视角来自 A16 / B09 的特征分解。拉普拉斯特征映射（Laplacian eigenmaps）与谱聚类，用拉普拉斯最小的几个特征向量做降维和聚类。降维方法 UMAP 的谱初始化也用到它，B09 的代码中出现过。</p>
+<p><strong>和马尔可夫链。</strong>过平滑与 C05 的马尔可夫链收敛到平稳分布是同一件事。标签传播则是标签在图上的「扩散」。</p>
+<p><strong>和 Transformer。</strong>B15 的 Transformer 是完全图上的注意力消息传递，GAT 把它限制在稀疏的边上。图 Transformer 又反过来，把图结构作为位置编码加进 Transformer。</p>
+<p><strong>和自监督学习、高斯过程。</strong>C15 的对比学习是让同一样本的两个版本靠近、不同样本远离，在图上也有对应的方法（DGI、GraphCL）。B10 的高斯过程用核函数刻画样本之间有多相似，图上的热核 $e^{-\tau L}$ 正是这样一种核。</p>
+<p><strong>和金融机器学习。</strong>B18 的数据泄漏问题在图上更隐蔽：用未来的交易边，或全样本的相关性来建图，都会泄漏信息。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>C16 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B13」「C05」与「B15」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B13：GNN 推广了卷积的局部性与权重共享；C05：过平滑就是随机游走收敛到平稳分布；B15：自注意力就是完全图上的消息传递。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码把全章的数字都算了一遍：手算例、谱聚类与低通滤波、随机块模型（SBM）上的半监督节点分类、同配性、过平滑、采样方差、GAT、欺诈检测。GCN 的反向传播是手写的，并做了梯度检查。只用 numpy / scipy / sklearn。完整脚本见 <a href="code/C16_gnn.py"><code>code/C16_gnn.py</code></a>，运行约 10 秒。</p>
+<pre><code class="language-python" id="code-c16">"""C16 图神经网络：图的表示与拉普拉斯、图傅里叶变换与低通滤波、随机块模型（SBM）上的半监督节点分类
+（标签传播、只用特征、特征 + 邻居聚合、手写反向传播的两层 GCN）、同配性与异配性、过平滑、
+GraphSAGE 的邻居采样方差、GAT 注意力系数、钱包欺诈检测。
+
+只用 numpy / scipy / sklearn（没有 torch / networkx）。
+"""
+import numpy as np
+from scipy import linalg
+from sklearn.linear_model import LogisticRegression
+from sklearn.cluster import KMeans
+from sklearn.metrics import adjusted_rand_score, roc_auc_score
+
+np.set_printoptions(precision=4, suppress=True)
+rng = np.random.default_rng(16)
+
+
+def gcn_norm(A, self_loops=True):
+    """Â = D̃^{-1/2} (A + I) D̃^{-1/2}（self_loops=False 时不加自环）。"""
+    At = A + np.eye(len(A)) if self_loops else A.astype(float)
+    d = At.sum(1)
+    dinv = 1 / np.sqrt(np.maximum(d, 1e-12))
+    return At * dinv[:, None] * dinv[None, :]
+
+
+def sbm(n, K, h, deg, rng):
+    """K 个等大社区的随机块模型；期望平均度 deg，期望的同类边比例（边同配性）h。"""
+    y = np.repeat(np.arange(K), n // K)
+    m = n // K
+    p_in = min(1.0, h * deg / (m - 1))
+    p_out = min(1.0, (1 - h) * deg / (n - m))
+    P = np.where(y[:, None] == y[None, :], p_in, p_out)
+    U = rng.uniform(size=(n, n))
+    A = np.triu(U &lt; P, 1)
+    A = (A | A.T).astype(float)
+    return A, y
+
+
+def features(y, d, sep, rng, K):
+    """节点特征：x_i = μ_{y_i} + 噪声；sep 控制类中心的距离（特征本身的信息量）。"""
+    mu = rng.standard_normal((K, d))
+    mu = sep * mu / np.linalg.norm(mu, axis=1, keepdims=True)
+    return mu[y] + rng.standard_normal((len(y), d))
+
+
+def split(y, per_class, rng):
+    tr = np.concatenate([rng.choice(np.where(y == c)[0], per_class, replace=False) for c in np.unique(y)])
+    te = np.setdiff1d(np.arange(len(y)), tr)
+    return tr, te
+
+
+def edge_homophily(A, y):
+    i, j = np.nonzero(np.triu(A, 1))
+    return np.mean(y[i] == y[j])
+
+
+def logreg_acc(Z, y, tr, te):
+    clf = LogisticRegression(C=1.0, max_iter=2000).fit(Z[tr], y[tr])
+    return clf.score(Z[te], y[te])
+
+
+def label_prop(A, y, tr, K, alpha=0.9, iters=50):
+    """Zhou et al. (2004)：F ← α S F + (1 − α) Y，S = D^{-1/2} A D^{-1/2}。不用任何特征。"""
+    S = gcn_norm(A, self_loops=False)
+    Y0 = np.zeros((len(y), K)); Y0[tr, y[tr]] = 1
+    F = Y0.copy()
+    for _ in range(iters):
+        F = alpha * S @ F + (1 - alpha) * Y0
+    return F.argmax(1)
+
+
+class GCN:
+    """L 层 GCN：H^{(l+1)} = ReLU(Â H^{(l)} W^{(l)})，最后一层不加 ReLU、接 softmax；全批量 Adam，手写反向传播。"""
+
+    def __init__(self, dims, rng):
+        self.W = [rng.standard_normal((a, b)) * np.sqrt(2.0 / (a + b)) for a, b in zip(dims[:-1], dims[1:])]
+
+    def forward(self, Ah, X):
+        H, cache = X, []
+        for l, W in enumerate(self.W):
+            AH = Ah @ H
+            Zl = AH @ W
+            cache.append((AH, Zl))
+            H = np.maximum(Zl, 0) if l &lt; len(self.W) - 1 else Zl
+        Zc = H - H.max(1, keepdims=True)
+        P = np.exp(Zc); P /= P.sum(1, keepdims=True)
+        return P, cache
+
+    def loss_grad(self, Ah, X, y, tr, wd):
+        P, cache = self.forward(Ah, X)
+        m = len(tr)
+        loss = -np.mean(np.log(P[tr, y[tr]] + 1e-12)) + wd * sum((W ** 2).sum() for W in self.W)
+        G = np.zeros_like(P); G[tr] = P[tr]; G[tr, y[tr]] -= 1; G /= m        # ∂loss/∂(最后一层的 logits)
+        grads = [None] * len(self.W)
+        for l in range(len(self.W) - 1, -1, -1):
+            AH, Zl = cache[l]
+            if l &lt; len(self.W) - 1:
+                G = G * (Zl &gt; 0)                                              # ReLU 的导数
+            grads[l] = AH.T @ G + 2 * wd * self.W[l]                          # ∂/∂W = (Â H)^T G
+            G = Ah.T @ (G @ self.W[l].T)                                      # 传回上一层：Â^T G W^T
+        return loss, grads, P
+
+    def fit(self, Ah, X, y, tr, epochs=200, lr=0.01, wd=5e-4):
+        mW = [np.zeros_like(W) for W in self.W]; vW = [np.zeros_like(W) for W in self.W]
+        b1, b2, eps = 0.9, 0.999, 1e-8
+        for t in range(1, epochs + 1):
+            loss, g, _ = self.loss_grad(Ah, X, y, tr, wd)
+            for l in range(len(self.W)):
+                mW[l] = b1 * mW[l] + (1 - b1) * g[l]; vW[l] = b2 * vW[l] + (1 - b2) * g[l] ** 2
+                self.W[l] -= lr * (mW[l] / (1 - b1 ** t)) / (np.sqrt(vW[l] / (1 - b2 ** t)) + eps)
+        return loss
+
+    def predict(self, Ah, X):
+        return self.forward(Ah, X)[0].argmax(1)
+
+
+def gcn_acc(A, X, y, tr, te, rng, hidden=16, layers=2, epochs=200):
+    Ah = gcn_norm(A)
+    K = y.max() + 1
+    net = GCN([X.shape[1]] + [hidden] * (layers - 1) + [K], rng)
+    net.fit(Ah, X, y, tr, epochs=epochs)
+    return np.mean(net.predict(Ah, X)[te] == y[te])
+
+
+# ---------------------------------------------------------------
+print("[1] 手算：3 节点路径图的拉普拉斯与二次型；4 节点图上的一层 GCN")
+A3 = np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]], float)
+L3 = np.diag(A3.sum(1)) - A3
+x3 = np.array([1.0, 3.0, 2.0])
+print(f"    L = D − A =\n{L3}")
+print(f"    x = {x3}：xᵀLx = {x3 @ L3 @ x3:.0f}；按边求和 (1−3)² + (3−2)² = {(1 - 3) ** 2 + (3 - 2) ** 2}")
+print(f"    L 的特征值 {np.linalg.eigvalsh(L3)}（最小为 0，对应常数向量）")
+A4 = np.zeros((4, 4))
+for i, j in [(0, 1), (0, 2), (1, 2), (2, 3)]:
+    A4[i, j] = A4[j, i] = 1
+x4 = np.array([1.0, 0.0, 2.0, -1.0])
+Ah4 = gcn_norm(A4)
+print(f"    4 节点图：边 0–1, 0–2, 1–2, 2–3；加自环后的度 d̃ = {(A4 + np.eye(4)).sum(1)}")
+print(f"    Â = D̃^(-1/2)(A+I)D̃^(-1/2) =\n{Ah4}")
+print(f"    x = {x4}，Âx = {Ah4 @ x4}")
+print(f"    节点 3：Âx₃ = x₃/2 + x₂/√8 = {-1 / 2 + 2 / np.sqrt(8):.4f}")
+W4 = np.array([[0.5, -1.0]])                     # 1 维输入 → 2 维输出
+print(f"    取 W = [0.5, −1]：H' = ReLU(Â x W) =\n{np.maximum(np.outer(Ah4 @ x4, W4[0]), 0)}")
+print(f"    Â 的特征值 {np.linalg.eigvalsh(Ah4)}（最大为 1，都在 (−1, 1] 内）")
+
+# ---------------------------------------------------------------
+print("\n[2] 谱视角：资产相关性网络的谱聚类；随机几何图上的图傅里叶变换与低通滤波")
+T, n_a, K_s = 500, 30, 3
+sector = np.repeat(np.arange(K_s), n_a // K_s)
+mkt = rng.standard_normal(T); fac = rng.standard_normal((T, K_s))
+R = 0.6 * mkt[:, None] + 0.5 * fac[:, sector] + rng.standard_normal((T, n_a))
+C = np.corrcoef(R.T)
+Ac = ((C &gt; 0.3) &amp; ~np.eye(n_a, dtype=bool)).astype(float)
+print(f"    30 只资产、3 个行业（市场因子 + 行业因子），相关系数阈值 0.3：边数 {int(Ac.sum() / 2)}，"
+      f"同行业边的比例 {edge_homophily(Ac, sector):.3f}")
+Lsym = np.eye(n_a) - gcn_norm(Ac, self_loops=False)
+lam, U = np.linalg.eigh(Lsym)
+print(f"    归一化拉普拉斯最小的 5 个特征值 {lam[:5]}（前 3 个远小于第 4 个：谱间隙 ⇔ 3 个松散连接的社区）")
+emb = U[:, :K_s] / np.linalg.norm(U[:, :K_s], axis=1, keepdims=True)
+lab = KMeans(K_s, n_init=10, random_state=0).fit_predict(emb)
+print(f"    谱聚类（前 3 个特征向量 + k-means）与真实行业的 ARI = {adjusted_rand_score(sector, lab):.3f}")
+
+ng = 150
+P2 = rng.uniform(size=(ng, 2))
+D2 = np.linalg.norm(P2[:, None] - P2[None], axis=2)
+Ag = ((D2 &lt; 0.16) &amp; (D2 &gt; 0)).astype(float)
+Lg = np.diag(Ag.sum(1)) - Ag
+lg, Ug = np.linalg.eigh(Lg)
+f_true = np.sin(2 * np.pi * P2[:, 0]) + np.cos(np.pi * P2[:, 1])
+f_obs = f_true + 0.6 * rng.standard_normal(ng)
+fh = Ug.T @ f_obs
+print(f"    随机几何图：150 个点，半径 0.16，平均度 {Ag.sum(1).mean():.1f}，连通分量数 {np.sum(lg &lt; 1e-9)}")
+print(f"    光滑信号 f 的 Dirichlet 能量 fᵀLf = {f_true @ Lg @ f_true:.1f}；加噪声后 {f_obs @ Lg @ f_obs:.1f}")
+print(f"    帕塞瓦尔：‖x‖² = {f_obs @ f_obs:.3f}，‖x̂‖² = {fh @ fh:.3f}；能量的 {np.sum(fh[:15] ** 2) / np.sum(fh ** 2):.1%} 在最低的 15 个频率")
+print(f"    含噪信号的 MSE = {np.mean((f_obs - f_true) ** 2):.4f}")
+for Kc in [5, 15, 40, 150]:
+    fl = Ug[:, :Kc] @ fh[:Kc]
+    print(f"      理想低通（保留 K={Kc:&gt;3} 个最低频率）：MSE = {np.mean((fl - f_true) ** 2):.4f}")
+for tau in [0.1, 0.3, 1.0]:
+    fl = Ug @ (np.exp(-tau * lg) * fh)
+    print(f"      热核 g(λ)=e^(−{tau}λ)：MSE = {np.mean((fl - f_true) ** 2):.4f}")
+Ahg = gcn_norm(Ag)
+fk = f_obs.copy()
+for k in range(1, 21):
+    fk = Ahg @ fk
+    if k in (1, 2, 4, 8, 20):
+        print(f"      Â^k x，k={k:&gt;2}：MSE = {np.mean((fk - f_true) ** 2):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[3] SBM 半监督节点分类（n=300，3 类，平均度 8，同配性 h=0.8，16 维特征，每类 5 个标签）")
+n, K, d = 300, 3, 16
+A, y = sbm(n, K, 0.8, 8, rng)
+X = features(y, d, 1.5, rng, K)
+tr, te = split(y, 5, rng)
+Ah = gcn_norm(A)
+print(f"    实际边数 {int(A.sum() / 2)}，平均度 {A.sum(1).mean():.2f}，边同配性 {edge_homophily(A, y):.3f}，孤立点 {int(np.sum(A.sum(1) == 0))}")
+# 梯度检查
+net = GCN([d, 16, K], np.random.default_rng(0))
+_, g, _ = net.loss_grad(Ah, X, y, tr, 5e-4)
+i0, j0, eps = 3, 5, 1e-6
+net.W[0][i0, j0] += eps; lp = net.loss_grad(Ah, X, y, tr, 5e-4)[0]
+net.W[0][i0, j0] -= 2 * eps; lm = net.loss_grad(Ah, X, y, tr, 5e-4)[0]
+net.W[0][i0, j0] += eps
+print(f"    梯度检查 ∂L/∂W1[3,5]：反向传播 {g[0][i0, j0]:.6e}，中心差分 {(lp - lm) / (2 * eps):.6e}")
+res = {}
+res["只用特征（逻辑回归）"] = logreg_acc(X, y, tr, te)
+res["标签传播（只用图）"] = np.mean(label_prop(A, y, tr, K)[te] == y[te])
+res["特征 + 邻居均值 [X, ÂX]"] = logreg_acc(np.hstack([X, Ah @ X]), y, tr, te)
+res["SGC：Â²X 上的逻辑回归"] = logreg_acc(Ah @ Ah @ X, y, tr, te)
+res["两层 GCN（手写反向传播）"] = gcn_acc(A, X, y, tr, te, np.random.default_rng(1))
+for k_, v in res.items():
+    print(f"    {k_:&lt;22} 测试准确率 {v:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 准确率 vs 每类标签数（10 次重复的平均；每次重新生成图、特征与标签）")
+print("    每类标签   只用特征   标签传播   [X, ÂX]    GCN")
+for pc in [2, 5, 10, 20, 50]:
+    acc = np.zeros(4)
+    for r in range(10):
+        A, y = sbm(n, K, 0.8, 8, rng); X = features(y, d, 1.5, rng, K); tr, te = split(y, pc, rng)
+        acc += [logreg_acc(X, y, tr, te), np.mean(label_prop(A, y, tr, K)[te] == y[te]),
+                logreg_acc(np.hstack([X, gcn_norm(A) @ X]), y, tr, te), gcn_acc(A, X, y, tr, te, rng, epochs=150)]
+    acc /= 10
+    print(f"    {pc:&gt;6}     {acc[0]:.3f}     {acc[1]:.3f}     {acc[2]:.3f}     {acc[3]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 准确率 vs 同配性 h（3 类，随机连边时 h = 1/3；每类 20 个标签，10 次重复）")
+print("      h     只用特征   ÂX（只用聚合）   [X, ÂX]    GCN")
+for h in [0.0, 0.15, 0.33, 0.5, 0.7, 0.9]:
+    acc = np.zeros(4)
+    for r in range(10):
+        A, y = sbm(n, K, h, 8, rng); X = features(y, d, 1.5, rng, K); tr, te = split(y, 20, rng); Ah = gcn_norm(A)
+        acc += [logreg_acc(X, y, tr, te), logreg_acc(Ah @ X, y, tr, te),
+                logreg_acc(np.hstack([X, Ah @ X]), y, tr, te), gcn_acc(A, X, y, tr, te, rng, epochs=150)]
+    acc /= 10
+    print(f"    {h:.2f}     {acc[0]:.3f}       {acc[1]:.3f}        {acc[2]:.3f}     {acc[3]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 过平滑：Â^k X 随 k 的变化（h=0.8 的 SBM）")
+A, y = sbm(n, K, 0.8, 8, rng); X = features(y, d, 1.5, rng, K); tr, te = split(y, 20, rng)
+Ah = gcn_norm(A)
+ev = np.linalg.eigvalsh(Ah)
+dt = A.sum(1) + 1
+u1 = np.sqrt(dt) / np.linalg.norm(np.sqrt(dt))
+print(f"    Â 的特征值：最大 {ev[-1]:.4f}，第二大 {ev[-2]:.4f}，第三大 {ev[-3]:.4f}，最小 {ev[0]:.4f}；"
+      f"图连通：{np.sum(np.abs(ev - 1) &lt; 1e-8) == 1}")
+Lt = np.eye(n) - Ah
+
+
+def dirichlet(H):
+    """归一化 Dirichlet 能量 tr(Hᵀ(I−Â)H) / ‖H‖²_F。"""
+    return np.trace(H.T @ Lt @ H) / np.sum(H ** 2)
+
+
+H = X.copy()
+lam_far = max(abs(ev[0]), ev[-2])
+print("      k    Dirichlet 能量   到极限 u₁u₁ᵀX 的相对距离   (max |λ|, λ≠1)^k   SGC 准确率")
+lim = np.outer(u1, u1 @ X)
+for k in range(0, 65):
+    if k in (0, 1, 2, 4, 8, 16, 32, 64):
+        dist = np.linalg.norm(H - lim) / np.linalg.norm(X - lim)
+        print(f"    {k:&gt;3}      {dirichlet(H):.5f}            {dist:.4f}                {lam_far ** k:.4f}        "
+              f"{logreg_acc(H / (np.linalg.norm(H, axis=1, keepdims=True) + 1e-12), y, tr, te):.3f}")
+    H = Ah @ H
+print(f"    极限中每一行 ∝ √d̃_i：极限行范数与 √d̃ 的相关系数 {np.corrcoef(np.linalg.norm(lim, axis=1), np.sqrt(dt))[0, 1]:.4f}")
+print("    训练的 GCN 随层数（隐藏 16 维，200 轮，3 次重复平均）：")
+for L_ in [1, 2, 3, 4, 6, 8, 16]:
+    accs = [gcn_acc(A, X, y, tr, te, np.random.default_rng(s), layers=L_, epochs=200) for s in range(3)]
+    print(f"      {L_:&gt;2} 层：测试准确率 {np.mean(accs):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[7] GraphSAGE 均值聚合的邻居采样：度 d=50 的节点，不放回采样 S 个邻居")
+d_nb = 50
+h_nb = rng.standard_normal(d_nb) * 1.5 + 0.3
+s2 = np.var(h_nb)
+print(f"    邻居特征的总体方差 s² = {s2:.4f}，完整均值 {h_nb.mean():.4f}")
+print("      S    模拟方差     理论 s²/S·(d−S)/(d−1)    有放回 s²/S")
+for S in [1, 5, 10, 25, 50]:
+    est = np.array([h_nb[rng.choice(d_nb, S, replace=False)].mean() for _ in range(20000)])
+    print(f"    {S:&gt;3}    {est.var():.5f}       {s2 / S * (d_nb - S) / (d_nb - 1):.5f}               {s2 / S:.5f}")
+fan = [25, 10]
+print(f"    两层、每层采样 {fan}：每个目标节点最多触及 {fan[0]}×{fan[1]} = {fan[0] * fan[1]} 个两跳邻居（不随度增长）")
+
+# ---------------------------------------------------------------
+print("\n[8] GAT 注意力系数（手算例）：Wh_i = (1,0)，邻居（含自身）Wh = (1,0), (0,1), (1,1)；a = [a_src; a_dst] = [(0.5,0); (1,−1)]")
+Wh = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+a_src, a_dst = np.array([0.5, 0.0]), np.array([1.0, -1.0])
+e_raw = a_src @ Wh[0] + Wh @ a_dst
+e = np.where(e_raw &gt; 0, e_raw, 0.2 * e_raw)
+alpha = np.exp(e) / np.exp(e).sum()
+print(f"    aᵀ[Wh_i ‖ Wh_j] = {e_raw}；LeakyReLU(0.2) 后 e = {e}")
+print(f"    α = softmax(e) = {alpha}；h_i' = Σ α_j Wh_j = {alpha @ Wh}")
+print(f"    对比 GCN 的固定权重（若 i 的度为 2、邻居度均为 2，加自环后都为 1/3）：均值 = {Wh.mean(0)}")
+
+# ---------------------------------------------------------------
+print("\n[9] 钱包欺诈检测：600 个钱包、5% 欺诈，欺诈团伙内部频繁转账；特征只有弱信号")
+
+
+def fraud_graph(n, frac, camo, rng):
+    y = (rng.uniform(size=n) &lt; frac).astype(int)
+    f, g = np.where(y == 1)[0], np.where(y == 0)[0]
+    A = np.zeros((n, n))
+    for i in range(n):                         # 所有钱包（含欺诈钱包）：各随机选 2 个对手连边
+        for j in rng.choice(n, 2, replace=False):
+            if i != j:
+                A[i, j] = A[j, i] = 1
+    for i in f:                                # 欺诈钱包：6 条边，其中 camo 比例连向正常钱包（伪装）
+        for _ in range(6):
+            j = rng.choice(g) if rng.uniform() &lt; camo else rng.choice(f)
+            if i != j:
+                A[i, j] = A[j, i] = 1
+    X = rng.standard_normal((n, 8)); X[y == 1, :3] += 0.6
+    return A, X, y
+
+
+print("    伪装比例   只用特征 AUC   [X, ÂX] AUC   [X, ÂX, Â²X] AUC")
+for camo in [0.0, 0.3, 0.6, 0.9]:
+    aucs = np.zeros(3)
+    for r in range(10):
+        A, X, y = fraud_graph(600, 0.05, camo, rng); Ah = gcn_norm(A)
+        idx = rng.permutation(600); tr, te = idx[:300], idx[300:]
+        for c_, Z in enumerate([X, np.hstack([X, Ah @ X]), np.hstack([X, Ah @ X, Ah @ Ah @ X])]):
+            clf = LogisticRegression(max_iter=2000, class_weight="balanced").fit(Z[tr], y[tr])
+            aucs[c_] += roc_auc_score(y[te], clf.predict_proba(Z[te])[:, 1])
+    aucs /= 10
+    print(f"      {camo:.1f}         {aucs[0]:.3f}          {aucs[1]:.3f}          {aucs[2]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[10] 聚合函数的表达力（WL / GIN）：邻居特征多重集 {1,1} 与 {1}")
+for name, f in [("均值", np.mean), ("最大", np.max), ("求和", np.sum)]:
+    print(f"    {name}聚合：{f([1.0, 1.0])} vs {f([1.0])} → {'能' if f([1.0, 1.0]) != f([1.0]) else '不能'}区分")</code></pre>
+<div class="code-out" id="out-c16">[1] 手算：3 节点路径图的拉普拉斯与二次型；4 节点图上的一层 GCN
+    L = D − A =
+[[ 1. -1.  0.]
+ [-1.  2. -1.]
+ [ 0. -1.  1.]]
+    x = [1. 3. 2.]：xᵀLx = 5；按边求和 (1−3)² + (3−2)² = 5
+    L 的特征值 [0. 1. 3.]（最小为 0，对应常数向量）
+    4 节点图：边 0–1, 0–2, 1–2, 2–3；加自环后的度 d̃ = [3. 3. 4. 2.]
+    Â = D̃^(-1/2)(A+I)D̃^(-1/2) =
+[[0.3333 0.3333 0.2887 0.    ]
+ [0.3333 0.3333 0.2887 0.    ]
+ [0.2887 0.2887 0.25   0.3536]
+ [0.     0.     0.3536 0.5   ]]
+    x = [ 1.  0.  2. -1.]，Âx = [0.9107 0.9107 0.4351 0.2071]
+    节点 3：Âx₃ = x₃/2 + x₂/√8 = 0.2071
+    取 W = [0.5, −1]：H' = ReLU(Â x W) =
+[[0.4553 0.    ]
+ [0.4553 0.    ]
+ [0.2176 0.    ]
+ [0.1036 0.    ]]
+    Â 的特征值 [-0.1477  0.      0.5643  1.    ]（最大为 1，都在 (−1, 1] 内）
+
+[2] 谱视角：资产相关性网络的谱聚类；随机几何图上的图傅里叶变换与低通滤波
+    30 只资产、3 个行业（市场因子 + 行业因子），相关系数阈值 0.3：边数 151，同行业边的比例 0.881
+    归一化拉普拉斯最小的 5 个特征值 [-0.      0.0971  0.1701  0.9326  0.9534]（前 3 个远小于第 4 个：谱间隙 ⇔ 3 个松散连接的社区）
+    谱聚类（前 3 个特征向量 + k-means）与真实行业的 ARI = 1.000
+    随机几何图：150 个点，半径 0.16，平均度 10.5，连通分量数 1
+    光滑信号 f 的 Dirichlet 能量 fᵀLf = 107.9；加噪声后 720.0
+    帕塞瓦尔：‖x‖² = 179.162，‖x̂‖² = 179.162；能量的 67.7% 在最低的 15 个频率
+    含噪信号的 MSE = 0.3836
+      理想低通（保留 K=  5 个最低频率）：MSE = 0.1705
+      理想低通（保留 K= 15 个最低频率）：MSE = 0.0788
+      理想低通（保留 K= 40 个最低频率）：MSE = 0.1101
+      理想低通（保留 K=150 个最低频率）：MSE = 0.3836
+      热核 g(λ)=e^(−0.1λ)：MSE = 0.0885
+      热核 g(λ)=e^(−0.3λ)：MSE = 0.0785
+      热核 g(λ)=e^(−1.0λ)：MSE = 0.1947
+      Â^k x，k= 1：MSE = 0.0618
+      Â^k x，k= 2：MSE = 0.0651
+      Â^k x，k= 4：MSE = 0.0977
+      Â^k x，k= 8：MSE = 0.1649
+      Â^k x，k=20：MSE = 0.3367
+
+[3] SBM 半监督节点分类（n=300，3 类，平均度 8，同配性 h=0.8，16 维特征，每类 5 个标签）
+    实际边数 1191，平均度 7.94，边同配性 0.796，孤立点 0
+    梯度检查 ∂L/∂W1[3,5]：反向传播 4.575377e-03，中心差分 4.575377e-03
+    只用特征（逻辑回归）             测试准确率 0.611
+    标签传播（只用图）              测试准确率 0.916
+    特征 + 邻居均值 [X, ÂX]      测试准确率 0.712
+    SGC：Â²X 上的逻辑回归         测试准确率 0.972
+    两层 GCN（手写反向传播）         测试准确率 0.982
+
+[4] 准确率 vs 每类标签数（10 次重复的平均；每次重新生成图、特征与标签）
+    每类标签   只用特征   标签传播   [X, ÂX]    GCN
+         2     0.522     0.790     0.625     0.954
+         5     0.575     0.895     0.704     0.963
+        10     0.612     0.912     0.785     0.977
+        20     0.655     0.937     0.849     0.973
+        50     0.737     0.973     0.919     0.977
+
+[5] 准确率 vs 同配性 h（3 类，随机连边时 h = 1/3；每类 20 个标签，10 次重复）
+      h     只用特征   ÂX（只用聚合）   [X, ÂX]    GCN
+    0.00     0.657       0.598        0.764     0.694
+    0.15     0.686       0.380        0.713     0.501
+    0.33     0.648       0.355        0.642     0.459
+    0.50     0.688       0.628        0.729     0.690
+    0.70     0.628       0.858        0.775     0.925
+    0.90     0.651       0.979        0.902     0.996
+
+[6] 过平滑：Â^k X 随 k 的变化（h=0.8 的 SBM）
+    Â 的特征值：最大 1.0000，第二大 0.8318，第三大 0.7948，最小 -0.4513；图连通：True
+      k    Dirichlet 能量   到极限 u₁u₁ᵀX 的相对距离   (max |λ|, λ≠1)^k   SGC 准确率
+      0      0.78431            1.0000                1.0000        0.675
+      1      0.36986            0.3779                0.8318        0.912
+      2      0.15911            0.2281                0.6919        0.979
+      4      0.04651            0.1236                0.4787        0.983
+      8      0.00798            0.0501                0.2291        0.979
+     16      0.00030            0.0097                0.0525        0.967
+     32      0.00000            0.0004                0.0028        0.921
+     64      0.00000            0.0000                0.0000        0.333
+    极限中每一行 ∝ √d̃_i：极限行范数与 √d̃ 的相关系数 1.0000
+    训练的 GCN 随层数（隐藏 16 维，200 轮，3 次重复平均）：
+       1 层：测试准确率 0.906
+       2 层：测试准确率 0.967
+       3 层：测试准确率 0.960
+       4 层：测试准确率 0.957
+       6 层：测试准确率 0.921
+       8 层：测试准确率 0.946
+      16 层：测试准确率 0.333
+
+[7] GraphSAGE 均值聚合的邻居采样：度 d=50 的节点，不放回采样 S 个邻居
+    邻居特征的总体方差 s² = 2.3829，完整均值 0.7998
+      S    模拟方差     理论 s²/S·(d−S)/(d−1)    有放回 s²/S
+      1    2.38262       2.38293               2.38293
+      5    0.44356       0.43768               0.47659
+     10    0.19871       0.19453               0.23829
+     25    0.04894       0.04863               0.09532
+     50    0.00000       0.00000               0.04766
+    两层、每层采样 [25, 10]：每个目标节点最多触及 25×10 = 250 个两跳邻居（不随度增长）
+
+[8] GAT 注意力系数（手算例）：Wh_i = (1,0)，邻居（含自身）Wh = (1,0), (0,1), (1,1)；a = [a_src; a_dst] = [(0.5,0); (1,−1)]
+    aᵀ[Wh_i ‖ Wh_j] = [ 1.5 -0.5  0.5]；LeakyReLU(0.2) 后 e = [ 1.5 -0.1  0.5]
+    α = softmax(e) = [0.637  0.1286 0.2344]；h_i' = Σ α_j Wh_j = [0.8714 0.363 ]
+    对比 GCN 的固定权重（若 i 的度为 2、邻居度均为 2，加自环后都为 1/3）：均值 = [0.6667 0.6667]
+
+[9] 钱包欺诈检测：600 个钱包、5% 欺诈，欺诈团伙内部频繁转账；特征只有弱信号
+    伪装比例   只用特征 AUC   [X, ÂX] AUC   [X, ÂX, Â²X] AUC
+      0.0         0.716          0.880          0.925
+      0.3         0.716          0.808          0.838
+      0.6         0.672          0.659          0.684
+      0.9         0.744          0.738          0.734
+
+[10] 聚合函数的表达力（WL / GIN）：邻居特征多重集 {1,1} 与 {1}
+    均值聚合：1.0 vs 1.0 → 不能区分
+    最大聚合：1.0 vs 1.0 → 不能区分
+    求和聚合：2.0 vs 1.0 → 能区分</div>
+<p>读输出时，重点看这几处：</p>
+<ul>
+  <li>[1] 和 [8] 是三个算例的数，可以和手算对照。</li>
+  <li>[2] 谱聚类恢复了行业；乘一次 $\hat A$，把误差从 0.384 降到 0.062。</li>
+  <li>[3] 梯度检查通过，GCN 远好于只用特征。[4] 标签越少，这个差距越大。</li>
+  <li>[5] GCN 在 $h\approx1/3$ 附近最差。[6] 到极限的距离始终在 $\mu_*^k$ 之下，SGC 的准确率先升后降；$k=64$ 的 0.333 是求解程序提前停止造成的，见 3.9 节。</li>
+  <li>[7] 采样方差符合公式。[9] 伪装让图特征失效。[10] 只有求和能区分 $\{1,1\}$ 与 $\{1\}$。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>默认图一定有帮助。</strong>GNN 从设计上就假设相连的节点大多同类。这个假设不成立时，聚合只会把信号冲淡（图 7 的谷底）。先算边同配性，并和随机连边的水平比；再和只用特征的强基线（如梯度提升树 GBDT）比较准确率。</li>
+  <li><strong>以为越深越好。</strong>每多一层就多平均一次，层数太多，节点的表示会变得几乎一样。先试 2 层；需要看得更远时，用 APPNP、残差或 JK，而不是堆层。</li>
+  <li><strong>训练 / 测试划分的泄漏。</strong>在直推式设定中，测试节点的特征参与了前向传播，这是允许的，因为预测时这些特征本来就有。不允许的是建图用到测试期的信息，例如未来的交易边、用全样本计算的相关性，这会让评估过于乐观。随时间演化的图要按时间切分。</li>
+  <li><strong>忽略度数的影响。</strong>求和聚合会让邻居多的节点数值特别大；对称归一化则让这些节点的每条边权重很小。度的分布极不均匀时，例如有交易所热钱包，要考虑截断或采样。</li>
+  <li><strong>把注意力权重当作解释。</strong>GAT 的 $\alpha_{ij}$ 是模型内部的权重，不等于「哪个邻居导致了预测」；而且原版 GAT 的注意力是静态的，对谁都是同一个排序。想要解释，应该改动输入看预测怎么变，或用归因方法来检验（B17）。</li>
+  <li><strong>混淆直推式与归纳式的评估。</strong>在同一张图上测出的准确率，不代表对新节点也这么准，因为测试节点的特征和边在训练时已经参与了计算。要测对新节点的表现，就把测试节点连同它们的边一起从训练图中移除。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>星形图：中心节点 0 连接叶子 1、2、3。写出它的拉普拉斯矩阵 $L=D-A$（$A$ 是邻接矩阵，$D$ 的对角线是各节点的邻居个数），求 $L$ 的特征值，并计算信号 $x=(2,1,1,0)$ 的 $x^\top Lx$。</p>
+  <details><summary>查看答案</summary>
+    <p>$L=\begin{pmatrix}3&-1&-1&-1\\-1&1&0&0\\-1&0&1&0\\-1&0&0&1\end{pmatrix}$。</p>
+    <p>找特征值时，猜特征向量再代入检验最快：</p>
+    <ul>
+      <li>常数向量，特征值 $0$。</li>
+      <li>中心为 0、叶子之和为 0 的向量，如 $(0,1,-1,0)$，特征值 $1$。这样的独立方向有 2 个，所以重数是 2。</li>
+      <li>$(3,-1,-1,-1)$，特征值 $4$。</li>
+    </ul>
+    <p>特征值之和应该等于对角线之和，也就是迹。迹 $=6=0+1+1+4$，对得上。二次型按边求和最快：$x^\top Lx=(2-1)^2+(2-1)^2+(2-0)^2=6$，其中 4 来自叶子 3 那条边，它和中心差得最远。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>对习题 1 的星形图计算 GCN 的传播矩阵 $\hat A$，以及 $\hat Ax$，$x=(2,1,1,0)$。$\hat A$ 的元素是 $1/\sqrt{\tilde d_i\tilde d_j}$，只在 $i=j$ 或 $i,j$ 相连时非零，$\tilde d_i$ 是邻居个数加 1。</p>
+  <details><summary>查看答案</summary>
+    <p>先算加自环后的度，$\tilde d=(4,2,2,2)$。再逐个填矩阵：$\hat A_{00}=1/4$，$\hat A_{0j}=1/\sqrt8=0.3536$（$j=1,2,3$），$\hat A_{jj}=1/2$，叶子之间没有边，为 0。</p>
+    <p>然后每个节点对自己和邻居加权求和：$(\hat Ax)_0=2/4+(1+1+0)/\sqrt8=0.5+0.7071=1.2071$；$(\hat Ax)_1=(\hat Ax)_2=2/\sqrt8+1/2=1.2071$；$(\hat Ax)_3=2/\sqrt8+0=0.7071$。叶子 3 原来是 0，现在被中心的 2 拉了上来。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>设图连通，$\tilde A=A+I$ 是加了自环的邻接矩阵，$\tilde D$ 是它的度矩阵，$\hat A=\tilde D^{-1/2}\tilde A\tilde D^{-1/2}$。证明随机游走矩阵 $\tilde D^{-1}\tilde A$ 与 $\hat A$ 有相同的特征值，并说明 $(\tilde D^{-1}\tilde A)^k\to\mathbf 1\pi^\top$，$\pi_j=\tilde d_j/\sum_l\tilde d_l$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先说明两个矩阵只差一次「换坐标」，再借用 $\hat A^k$ 的极限（3.9 节的定理）。</p>
+    <p>把 $\tilde D^{-1}$ 拆成 $\tilde D^{-1/2}\tilde D^{-1/2}$，再在右边乘上 $\tilde D^{-1/2}\tilde D^{1/2}=I$，得到 $\tilde D^{-1}\tilde A=\tilde D^{-1/2}(\tilde D^{-1/2}\tilde A\tilde D^{-1/2})\tilde D^{1/2}=\tilde D^{-1/2}\hat A\tilde D^{1/2}$。这种形式的两个矩阵叫相似矩阵，特征值相同。</p>
+    <p>连乘 $k$ 次时，中间的 $\tilde D^{1/2}\tilde D^{-1/2}$ 都抵消，所以 $(\tilde D^{-1}\tilde A)^k=\tilde D^{-1/2}\hat A^k\tilde D^{1/2}\to\tilde D^{-1/2}u_1u_1^\top\tilde D^{1/2}$。</p>
+    <p>代入 $u_1=\tilde D^{1/2}\mathbf 1/\sqrt{\sum_l\tilde d_l}$。左半边是 $\tilde D^{-1/2}u_1=\mathbf 1/\sqrt{\sum\tilde d}$，右半边是 $u_1^\top\tilde D^{1/2}=\tilde d^\top/\sqrt{\sum\tilde d}$，乘积为 $\mathbf 1\tilde d^\top/\sum_l\tilde d_l=\mathbf 1\pi^\top$。</p>
+    <p>含义：极限矩阵的每一行都是 $\pi$。不管从哪个节点出发，走得足够久，停在节点 $j$ 的概率只由 $j$ 的度决定。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>SGC 模型是 $P=\text{softmax}(\hat A^KXW)$：$X$ 是特征，$\hat A$ 是固定的传播矩阵，$W$ 是唯一的参数。损失 $\mathcal J$ 是有标签节点集合 $\mathcal L$ 上的平均交叉熵。写出 $\partial\mathcal J/\partial W$。为什么说 SGC 的训练与普通逻辑回归一样是凸的？</p>
+  <details><summary>查看答案</summary>
+    <p>关键是 $\tilde X=\hat A^KX$ 与 $W$ 无关，可以预先算好，当作新的特征。于是 $Z=\tilde XW$ 就是普通的线性层。对打分的梯度是「概率减标签」，只保留有标签的行：$G=\frac{1}{|\mathcal L|}M\odot(P-Y)$，$Y$ 是独热标签，$M$ 在有标签的行是 1，其余是 0。再用线性层的规则，$\partial\mathcal J/\partial W=\tilde X^\top G$。</p>
+    <p>所以 SGC 就是以 $\tilde X$ 为输入的 softmax 回归，负对数似然对 $W$ 凸（A12 / B04），像一个碗，没有假的最低点。GCN 不是凸的，因为两层参数相乘，中间还隔着 ReLU。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>一个节点有 $d=200$ 个邻居，某特征的总体方差 $s^2=4$。GraphSAGE 不放回采样 $S=25$ 个邻居，均值估计的标准差是多少？与有放回采样相比如何？</p>
+  <details><summary>查看答案</summary>
+    <p>代入 3.7 节的公式 $\frac{s^2}{S}\cdot\frac{d-S}{d-1}$：$\Var=\frac{4}{25}\cdot\frac{175}{199}=0.16\times0.8794=0.1407$，标准差 0.375。有放回时没有后面的修正因子，$\Var=0.16$，标准差 0.400。两者差别不大：200 个里只抽走 25 个，没看到的还占大多数，修正因子 0.8794 离 1 不远。$S\ll d$ 时，修正因子接近 1。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>GAT 中，节点 $i$ 对 3 个邻居的打分是 $e=(2,\ 0,\ -1)$，已经过了 LeakyReLU。对它做 softmax，求注意力权重 $\alpha$。若所有打分都乘以 3，例如参数 $a$ 的长度变为 3 倍，$\alpha$ 变成多少？</p>
+  <details><summary>查看答案</summary>
+    <p>$\exp(e)=(7.389,\ 1,\ 0.368)$，和 8.757，$\alpha=(0.844,\ 0.114,\ 0.042)$。</p>
+    <p>乘 3：$\exp(6,0,-3)=(403.4,\ 1,\ 0.0498)$，$\alpha=(0.9974,\ 0.0025,\ 0.0001)$。排序没变，但几乎所有权重都给了第一个邻居。$a$ 越长，注意力越集中，作用相当于 softmax 温度的倒数（逆温度）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>两张图：(A) 两个不相连的三角形；(B) 一个六元环。所有节点特征相同。一个用均值聚合的 GNN 能区分它们吗？用求和聚合的图同构网络（GIN）呢？这说明了什么？</p>
+  <details><summary>查看答案</summary>
+    <p>都不能。站在任何一个节点上看，两张图里的情形完全一样：自己有同样的特征，有 2 个邻居，邻居的特征也相同。所以第一层之后，所有节点的表示仍然全都相同；第二层、第三层也一样。换成求和聚合也没用，1-WL 检验同样区分不了。</p>
+    <p>这说明消息传递 GNN 看不到「环有多长」这类整体结构。补救办法是给节点加上能打破对称的信息，例如位置编码（如拉普拉斯特征向量）、随机特征，或改用高阶 / 子图 GNN。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>你在一个交易网络上训练 GCN 检测洗钱，验证集 AUC 0.95，上线后只有 0.70。列举可能的原因。</p>
+  <details><summary>查看答案</summary>
+    <p>可以分两头想：验证集的成绩是不是虚高，以及上线后的数据是不是变了。</p>
+    <ul>
+      <li>(1) 泄漏。建图用了验证期之后的交易边，或者同一团伙的钱包被随机分到训练与验证集。应该按时间、按团伙切分。</li>
+      <li>(2) 漂移。出现新手法，团伙学会了伪装，同配性下降。</li>
+      <li>(3) 线上多是新钱包，交易对手少，能从邻居得到的信息也少。</li>
+      <li>(4) 标签延迟与选择偏差。只有被调查过的钱包才有标签，它们和全体钱包本来就不一样。</li>
+    </ul>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Murphy PML</strong> 第 1 卷 <em>An Introduction</em>（2022）第 23 章「Graph embeddings」。<strong>ESL / ISLR</strong> 不涉及 GNN（ESL 第 17 章是无向图模型，另一回事）。</li>
+  <li>Hamilton (2020) <em>Graph Representation Learning</em>（Morgan &amp; Claypool）：系统讲解，免费在线。</li>
+  <li>Kipf &amp; Welling (2017) Semi-Supervised Classification with Graph Convolutional Networks，<em>ICLR</em>。Defferrard, Bresson &amp; Vandergheynst (2016) ChebNet，<em>NeurIPS</em>。</li>
+  <li>Gilmer et al. (2017) Neural Message Passing for Quantum Chemistry，<em>ICML</em>。Xu, Hu, Leskovec &amp; Jegelka (2019) How Powerful are Graph Neural Networks?，<em>ICLR</em>。</li>
+  <li>Hamilton, Ying &amp; Leskovec (2017) Inductive Representation Learning on Large Graphs（GraphSAGE），<em>NeurIPS</em>。Veličković et al. (2018) Graph Attention Networks，<em>ICLR</em>；Brody, Alon &amp; Yahav (2022) How Attentive are Graph Attention Networks?，<em>ICLR</em>。</li>
+  <li>Li, Han &amp; Wu (2018) Deeper Insights into Graph Convolutional Networks for Semi-Supervised Learning，<em>AAAI</em>；Oono &amp; Suzuki (2020)，<em>ICLR</em>；Gasteiger, Bojchevski &amp; Günnemann (2019) APPNP，<em>ICLR</em>。</li>
+  <li>Wu et al. (2019) Simplifying Graph Convolutional Networks（SGC），<em>ICML</em>。Zhu et al. (2020) Beyond Homophily in Graph Neural Networks（H2GCN），<em>NeurIPS</em>。</li>
+  <li>Bronstein, Bruna, Cohen &amp; Veličković (2021) <em>Geometric Deep Learning: Grids, Groups, Graphs, Geodesics, and Gauges</em>。</li>
+  <li>Weber et al. (2019) Anti-Money Laundering in Bitcoin: Experimenting with Graph Convolutional Networks for Financial Forensics（Elliptic 数据集），KDD 工作坊。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ====================== 图工具 ====================== */
+  function mkGraph(n, E) { const nb = M.range(0, n).map(() => []); E.forEach(([i, j]) => { nb[i].push(j); nb[j].push(i); }); return { n, E, nb, deg: nb.map(a => a.length) }; }
+  /* 随机块模型：K 个等大社区，期望平均度 deg，期望边同配性 h；孤立点随机连一条同类边 */
+  function sbm(R, n, K, h, deg) {
+    const m = n / K, y = M.range(0, n).map(i => Math.floor(i / m)), pin = Math.min(1, h * deg / (m - 1)), pout = Math.min(1, (1 - h) * deg / (n - m)), E = [], has = new Uint8Array(n);
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) if (R.random() < (y[i] === y[j] ? pin : pout)) { E.push([i, j]); has[i] = has[j] = 1; }
+    for (let i = 0; i < n; i++) if (!has[i]) { let j; do { j = Math.floor(R.random() * n); } while (j === i); E.push([Math.min(i, j), Math.max(i, j)]); has[i] = has[j] = 1; }
+    const G = mkGraph(n, E); G.y = y; G.K = K; return G;
+  }
+  function geoGraph(R, n, r) { const p = M.range(0, n).map(() => [R.random(), R.random()]), E = [];
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) if (Math.hypot(p[i][0] - p[j][0], p[i][1] - p[j][1]) < r) E.push([i, j]);
+    const G = mkGraph(n, E); G.pos = p; return G; }
+  const homophily = G => M.mean(G.E.map(([i, j]) => (G.y[i] === G.y[j] ? 1 : 0)));
+  /* 类中心在半径 sep 的单位向量上（d ≥ K 时取正交方向的随机组合），噪声 N(0, I) */
+  function feats(R, y, K, d, sep) { const mu = M.range(0, K).map(() => { const v = M.range(0, d).map(() => R.normal()), s = Math.hypot(...v); return v.map(t => sep * t / s); }); return y.map(c => Float64Array.from(mu[c], m => m + R.normal())); }
+  /* 传播：mode = 'gcn'（Â = D̃^-1/2 (A+I) D̃^-1/2）、'rw'（D̃^-1 (A+I)）、'sym'（D^-1/2 A D^-1/2）、'id' */
+  function prop(G, H, mode) {
+    if (mode === 'id') return H.map(r => Float64Array.from(r));
+    const n = G.n, d = H[0].length, out = new Array(n), dt = G.deg.map(v => v + 1);
+    for (let i = 0; i < n; i++) { const o = new Float64Array(d), hi = H[i];
+      if (mode === 'gcn') { const s = 1 / dt[i]; for (let c = 0; c < d; c++) o[c] = hi[c] * s; for (const j of G.nb[i]) { const w = 1 / Math.sqrt(dt[i] * dt[j]), hj = H[j]; for (let c = 0; c < d; c++) o[c] += w * hj[c]; } }
+      else if (mode === 'rw') { for (let c = 0; c < d; c++) o[c] = hi[c] / dt[i]; for (const j of G.nb[i]) { const hj = H[j]; for (let c = 0; c < d; c++) o[c] += hj[c] / dt[i]; } }
+      else { for (const j of G.nb[i]) { const w = 1 / Math.sqrt(G.deg[i] * G.deg[j]), hj = H[j]; for (let c = 0; c < d; c++) o[c] += w * hj[c]; } }
+      out[i] = o; }
+    return out;
+  }
+  const propVec = (G, x, mode) => prop(G, x.map(v => [v]), mode).map(r => r[0]);
+  /* 连通分量 */
+  function components(G) { const comp = new Int32Array(G.n).fill(-1); let c = 0; for (let s = 0; s < G.n; s++) { if (comp[s] >= 0) continue; const st = [s]; comp[s] = c; while (st.length) { const v = st.pop(); for (const u of G.nb[v]) if (comp[u] < 0) { comp[u] = c; st.push(u); } } c++; } return { comp, nc: c }; }
+  /* 特征值 1 的特征空间（每个连通分量一个 ∝ √d̃ 或 √d 的向量）；返回投影函数 */
+  function topSpace(G, mode) { const { comp, nc } = components(G), w = G.deg.map(v => Math.sqrt(mode === 'sym' ? v : v + 1)), U = M.range(0, nc).map(c => { const u = w.map((v, i) => (comp[i] === c ? v : 0)), s = Math.hypot(...u); return u.map(v => v / s); });
+    return { nc, U, proj: H => { const d = H[0].length, out = H.map(() => new Float64Array(d)); U.forEach(u => { const c = new Float64Array(d); H.forEach((r, i) => { if (u[i]) for (let k = 0; k < d; k++) c[k] += u[i] * r[k]; }); H.forEach((r, i) => { if (u[i]) for (let k = 0; k < d; k++) out[i][k] += u[i] * c[k]; }); }); return out; } }; }
+  /* μ* = 谱半径（去掉特征值 1 的空间后），幂迭代 */
+  function muStar(G, mode, R, iters = 400) { const T = topSpace(G, mode === 'rw' ? 'gcn' : mode), md = mode === 'rw' ? 'gcn' : mode; let v = M.range(0, G.n).map(() => [R.normal()]), lam = 0;
+    const defl = H => { const p = T.proj(H); return H.map((r, i) => [r[0] - p[i][0]]); };
+    v = defl(v);
+    for (let t = 0; t < iters; t++) { const nv = Math.hypot(...v.map(r => r[0])); v = v.map(r => [r[0] / nv]); const w = defl(prop(G, v, md)); lam = Math.hypot(...w.map(r => r[0])); v = w; }
+    return lam; }
+  /* Jacobi 特征分解（对称矩阵）：返回升序特征值与列特征向量 */
+  function eigSym(A0) { const n = A0.length, A = A0.map(r => Float64Array.from(r)), V = M.range(0, n).map(i => { const r = new Float64Array(n); r[i] = 1; return r; });
+    for (let sw = 0; sw < 60; sw++) { let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] * A[p][q]; if (off < 1e-22) break;
+      for (let p = 0; p < n - 1; p++) for (let q = p + 1; q < n; q++) { const apq = A[p][q]; if (Math.abs(apq) < 1e-15) continue;
+        const th = (A[q][q] - A[p][p]) / (2 * apq), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < n; k++) { const akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
+        for (let k = 0; k < n; k++) { const apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
+        for (let k = 0; k < n; k++) { const vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; } } }
+    const o = M.range(0, n).sort((a, b) => A[a][a] - A[b][b]);
+    return { vals: o.map(i => A[i][i]), vecs: o.map(i => V.map(r => r[i])) }; }
+  /* 稠密矩阵 */
+  function lapDense(G, type) { const n = G.n, L = M.range(0, n).map(() => new Float64Array(n));
+    if (type === 'L') { for (let i = 0; i < n; i++) L[i][i] = G.deg[i]; G.E.forEach(([i, j]) => { L[i][j] -= 1; L[j][i] -= 1; }); }
+    else if (type === 'Lsym') { for (let i = 0; i < n; i++) L[i][i] = 1; G.E.forEach(([i, j]) => { const w = 1 / Math.sqrt(G.deg[i] * G.deg[j]); L[i][j] -= w; L[j][i] -= w; }); }
+    else if (type === 'Ahat') { const dt = G.deg.map(v => v + 1); for (let i = 0; i < n; i++) L[i][i] = 1 / dt[i]; G.E.forEach(([i, j]) => { const w = 1 / Math.sqrt(dt[i] * dt[j]); L[i][j] += w; L[j][i] += w; }); }
+    else if (type === 'Lt') { const dt = G.deg.map(v => v + 1); for (let i = 0; i < n; i++) L[i][i] = 1 - 1 / dt[i]; G.E.forEach(([i, j]) => { const w = 1 / Math.sqrt(dt[i] * dt[j]); L[i][j] -= w; L[j][i] -= w; }); }
+    return L; }
+  const quad = (G, x) => M.sum(G.E.map(([i, j]) => (x[i] - x[j]) ** 2));
+  /* 力导向布局（Fruchterman–Reingold） */
+  function layout(G, R, init, iters = 180) { const n = G.n, p = init ? init.map(v => v.slice()) : M.range(0, n).map(() => [R.random(), R.random()]), k = Math.sqrt(1 / n); let t = 0.08;
+    for (let it = 0; it < iters; it++) { const dx = new Float64Array(n), dy = new Float64Array(n);
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { const ax = p[i][0] - p[j][0], ay = p[i][1] - p[j][1], d2 = ax * ax + ay * ay + 1e-6, f = k * k / d2; dx[i] += ax * f; dy[i] += ay * f; dx[j] -= ax * f; dy[j] -= ay * f; }
+      G.E.forEach(([i, j]) => { const ax = p[i][0] - p[j][0], ay = p[i][1] - p[j][1], f = Math.sqrt(ax * ax + ay * ay) / k; dx[i] -= ax * f; dy[i] -= ay * f; dx[j] += ax * f; dy[j] += ay * f; });
+      for (let i = 0; i < n; i++) { dx[i] -= 0.6 * (p[i][0] - 0.5); dy[i] -= 0.6 * (p[i][1] - 0.5); const l = Math.hypot(dx[i], dy[i]) + 1e-12, s = Math.min(l, t) / l; p[i][0] += dx[i] * s; p[i][1] += dy[i] * s; }
+      t *= 0.985; }
+    return p; }
+  function initByClass(R, y, K) { return y.map(c => [0.5 + 0.3 * Math.cos(2 * Math.PI * c / K) + 0.15 * R.normal(), 0.5 + 0.3 * Math.sin(2 * Math.PI * c / K) + 0.15 * R.normal()]); }
+  /* 绘图 */
+  function edgeTr(P, pos, E, op = 0.22, w = 0.7) { const x = [], y = []; E.forEach(([i, j]) => { x.push(pos[i][0], pos[j][0], null); y.push(pos[i][1], pos[j][1], null); }); return { x, y, mode: 'lines', line: { color: SC.alpha(P.ink2, op), width: w }, hoverinfo: 'skip', showlegend: false }; }
+  const noAx = { visible: false };
+  const gLayout = extra => Object.assign({ xaxis: noAx, yaxis: Object.assign({ scaleanchor: 'x' }, noAx), margin: { l: 10, r: 10, t: 30, b: 10 } }, extra || {});
+  /* 线性代数 */
+  function solve(A0, B0) { const n = A0.length, A = A0.map(r => r.slice()), B = B0.map(r => r.slice()), m = B[0].length;
+    for (let c = 0; c < n; c++) { let piv = c; for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r; [A[c], A[piv]] = [A[piv], A[c]]; [B[c], B[piv]] = [B[piv], B[c]];
+      for (let r = 0; r < n; r++) { if (r === c) continue; const f = A[r][c] / A[c][c]; if (!f) continue; for (let k = c; k < n; k++) A[r][k] -= f * A[c][k]; for (let k = 0; k < m; k++) B[r][k] -= f * B[c][k]; } }
+    return B.map((r, i) => r.map(v => v / A[i][i])); }
+  /* 岭回归分类器（独热目标、闭式解，偏置不惩罚） */
+  function ridgeAcc(Z, y, tr, te, K, lam = 1) { const p = Z[0].length + 1, G = M.range(0, p).map(() => new Array(p).fill(0)), B = M.range(0, p).map(() => new Array(K).fill(0));
+    tr.forEach(i => { const z = [...Z[i], 1]; for (let a = 0; a < p; a++) { for (let b = 0; b < p; b++) G[a][b] += z[a] * z[b]; B[a][y[i]] += z[a]; } });
+    for (let a = 0; a < p - 1; a++) G[a][a] += lam;
+    const W = solve(G, B); let ok = 0;
+    te.forEach(i => { const z = [...Z[i], 1]; let best = 0, bv = -Infinity; for (let c = 0; c < K; c++) { let s = 0; for (let a = 0; a < p; a++) s += z[a] * W[a][c]; if (s > bv) { bv = s; best = c; } } if (best === y[i]) ok++; });
+    return ok / te.length; }
+  function splitIdx(R, y, K, per) { const tr = []; for (let c = 0; c < K; c++) { const ids = R.shuffle(M.range(0, y.length).filter(i => y[i] === c)); tr.push(...ids.slice(0, per)); } const s = new Set(tr); return { tr, te: M.range(0, y.length).filter(i => !s.has(i)) }; }
+  const rowNorm = H => H.map(r => { const s = Math.hypot(...r) + 1e-300; return Float64Array.from(r, v => v / s); });
+  /* 矩阵乘法 */
+  function mm(H, W) { const q = W[0].length; return H.map(h => { const r = new Float64Array(q); for (let k = 0; k < W.length; k++) { const hk = h[k]; if (hk !== 0) { const w = W[k]; for (let j = 0; j < q; j++) r[j] += hk * w[j]; } } return r; }); }
+  function mmT(A, G) { const p = A[0].length, q = G[0].length, out = M.range(0, p).map(() => new Float64Array(q)); for (let i = 0; i < A.length; i++) { const a = A[i], g = G[i]; for (let k = 0; k < p; k++) { const ak = a[k]; if (ak !== 0) { const o = out[k]; for (let j = 0; j < q; j++) o[j] += ak * g[j]; } } } return out; }
+  function mmBT(G, W) { return G.map(g => Float64Array.from(W, w => { let s = 0; for (let j = 0; j < g.length; j++) s += g[j] * w[j]; return s; })); }
+  /* GCN：H^{l+1} = ReLU(Â H^l W^l)，最后一层 softmax；手写反向传播 */
+  function gcnInit(R, dims) { return dims.slice(0, -1).map((a, l) => { const b = dims[l + 1], s = Math.sqrt(2 / (a + b)); return M.range(0, a).map(() => Float64Array.from({ length: b }, () => s * R.normal())); }); }
+  function gcnForward(G, X, Ws, mode) { let H = X; const cache = []; Ws.forEach((W, l) => { const AH = prop(G, H, mode), Z = mm(AH, W); cache.push({ AH, Z }); H = l < Ws.length - 1 ? Z.map(r => r.map(v => Math.max(v, 0))) : Z; });
+    const P = H.map(r => { const m = Math.max(...r), e = r.map(v => Math.exp(v - m)), s = M.sum(e); return e.map(v => v / s); }); return { P, cache }; }
+  function gcnLossGrad(G, X, y, tr, Ws, mode, wd) { const { P, cache } = gcnForward(G, X, Ws, mode), m = tr.length, K = P[0].length;
+    let loss = -M.mean(tr.map(i => Math.log(P[i][y[i]] + 1e-12))) + wd * M.sum(Ws.map(W => M.sum(W.map(r => M.sum(Array.from(r, v => v * v))))));
+    let Gr = P.map(() => new Float64Array(K)); tr.forEach(i => { for (let c = 0; c < K; c++) Gr[i][c] = (P[i][c] - (c === y[i] ? 1 : 0)) / m; });
+    const grads = new Array(Ws.length);
+    for (let l = Ws.length - 1; l >= 0; l--) { const { AH, Z } = cache[l]; if (l < Ws.length - 1) Gr = Gr.map((g, i) => g.map((v, c) => (Z[i][c] > 0 ? v : 0)));
+      grads[l] = mmT(AH, Gr).map((r, a) => r.map((v, b) => v + 2 * wd * Ws[l][a][b]));
+      if (l > 0) Gr = prop(G, mmBT(Gr, Ws[l]), mode); }
+    return { loss, grads, P }; }
+  function gcnTrain(G, X, y, tr, te, o) { const Ws = gcnInit(o.R, o.dims), mW = Ws.map(W => W.map(r => new Float64Array(r.length))), vW = Ws.map(W => W.map(r => new Float64Array(r.length))), b1 = 0.9, b2 = 0.999, lr = o.lr || 0.01, wd = o.wd ?? 5e-4, losses = [], accs = [];
+    let P;
+    for (let t = 1; t <= o.epochs; t++) { const r = gcnLossGrad(G, X, y, tr, Ws, o.mode, wd); losses.push(r.loss); P = r.P;
+      if (o.track && (t === 1 || t % 5 === 0)) accs.push([t, M.mean(te.map(i => (argmax(P[i]) === y[i] ? 1 : 0)))]);
+      for (let l = 0; l < Ws.length; l++) for (let a = 0; a < Ws[l].length; a++) { const g = r.grads[l][a], w = Ws[l][a], mm_ = mW[l][a], vv = vW[l][a]; for (let b = 0; b < w.length; b++) { mm_[b] = b1 * mm_[b] + (1 - b1) * g[b]; vv[b] = b2 * vv[b] + (1 - b2) * g[b] * g[b]; w[b] -= lr * (mm_[b] / (1 - b1 ** t)) / (Math.sqrt(vv[b] / (1 - b2 ** t)) + 1e-8); } } }
+    P = gcnForward(G, X, Ws, o.mode).P; const pred = P.map(argmax);
+    return { losses, accs, pred, acc: M.mean(te.map(i => (pred[i] === y[i] ? 1 : 0))), Ws }; }
+  const argmax = r => { let b = 0; for (let i = 1; i < r.length; i++) if (r[i] > r[b]) b = i; return b; };
+  /* 标签传播（Zhou et al. 2004） */
+  function labelProp(G, y, tr, K, alpha = 0.9, iters = 50) { const Y0 = M.range(0, G.n).map(() => new Float64Array(K)); tr.forEach(i => { Y0[i][y[i]] = 1; }); let Fm = Y0.map(r => Float64Array.from(r));
+    for (let t = 0; t < iters; t++) { const S = prop(G, Fm, 'sym'); Fm = S.map((r, i) => r.map((v, c) => alpha * v + (1 - alpha) * Y0[i][c])); }
+    return Fm.map(r => (Math.max(...r) > 0 ? argmax(r) : -1)); }
+
+  /* ====================== 图 1：邻居平均 ====================== */
+  (function () {
+    const s = { h: 0.9, deg: 6, mode: 'self' }, n = 150, K = 3;
+    const ro = SC.readout('ro-intro');
+    let D;
+    SC.slider('ctl-intro', { label: '同配性 $h$', min: 0.05, max: 1, step: 0.05, value: s.h, fmt: v => v.toFixed(2), onInput: v => { s.h = v; build(); ch.update(); } });
+    SC.slider('ctl-intro', { label: '平均度 $\\bar d$', min: 2, max: 15, step: 1, value: s.deg, onInput: v => { s.deg = v; build(); ch.update(); } });
+    SC.segmented('ctl-intro', { label: '用于预测的特征', options: [{ value: 'self', label: '只用自己的特征' }, { value: 'avg', label: '自己 + 邻居的平均' }], value: s.mode, onChange: v => { s.mode = v; ch.update(); } });
+    let R0;
+    const seeder = SC.seedControl('ctl-intro', { seed: 161, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); build(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() { const R = SC.rng(R0), G = sbm(R, n, K, s.h, s.deg), mu = M.range(0, K).map(c => [1.0 * Math.cos(2 * Math.PI * c / K), 1.0 * Math.sin(2 * Math.PI * c / K)]), X = G.y.map(c => [mu[c][0] + 1.2 * R.normal(), mu[c][1] + 1.2 * R.normal()]);
+      const Xa = X.map((x, i) => { let a = x[0], b = x[1]; G.nb[i].forEach(j => { a += X[j][0]; b += X[j][1]; }); return [a / (G.deg[i] + 1), b / (G.deg[i] + 1)]; });
+      const { tr, te } = splitIdx(R, G.y, K, 5), pos = layout(G, R, initByClass(R, G.y, K));
+      const pred = Z => { const cen = M.range(0, K).map(c => { const ii = tr.filter(i => G.y[i] === c); return [M.mean(ii.map(i => Z[i][0])), M.mean(ii.map(i => Z[i][1]))]; }); return Z.map(z => argmax(cen.map(m => -((z[0] - m[0]) ** 2 + (z[1] - m[1]) ** 2)))); };
+      const ps = pred(X), pa = pred(Xa), lab = new Set(tr);
+      D = { G, pos, ps, pa, lab, te, accS: M.mean(te.map(i => (ps[i] === G.y[i] ? 1 : 0))), accA: M.mean(te.map(i => (pa[i] === G.y[i] ? 1 : 0))) }; }
+    build();
+    const ch = SC.chart('ch-intro', P => { const { G, pos } = D, pr = s.mode === 'self' ? D.ps : D.pa;
+      ro.set(`边同配性 $h=${F(homophily(G), 3)}$（期望 ${s.h.toFixed(2)}），边数 ${G.E.length}，平均度 $${F(2 * G.E.length / n, 2)}$ &nbsp;·&nbsp; 无标签节点的准确率：只用自己 $${F(D.accS, 3)}$，自己 + 邻居平均 $${F(D.accA, 3)}$`);
+      const tr = [edgeTr(P, pos, G.E)];
+      for (let c = 0; c < K; c++) { const ok = M.range(0, n).filter(i => G.y[i] === c && pr[i] === c), bad = M.range(0, n).filter(i => G.y[i] === c && pr[i] !== c);
+        tr.push({ x: ok.map(i => pos[i][0]), y: ok.map(i => pos[i][1]), mode: 'markers', marker: { size: ok.map(i => (D.lab.has(i) ? 12 : 8)), color: P.c[c], line: { color: ok.map(i => (D.lab.has(i) ? P.ink : P.surface)), width: ok.map(i => (D.lab.has(i) ? 2 : 0.5)) } }, name: '类别 ' + (c + 1), hovertemplate: `类别 ${c + 1}<extra></extra>` });
+        tr.push({ x: bad.map(i => pos[i][0]), y: bad.map(i => pos[i][1]), mode: 'markers', marker: { size: 10, color: P.c[c], symbol: 'x' }, name: `类别 ${c + 1}（预测错）`, showlegend: c === 0, legendgroup: 'bad', hovertemplate: `真实类别 ${c + 1}，预测错误<extra></extra>` }); }
+      return { data: tr, layout: gLayout({ legend: { orientation: 'h', y: 1.06 } }) }; });
+  })();
+
+  /* ====================== 图 2：拉普拉斯特征向量 ====================== */
+  const S2 = {};
+  (function () {
+    const s = { g: 'c30', t: 'L', k: 1 };
+    const ro = SC.readout('ro-eig');
+    let G, E2, R0;
+    const segG = SC.segmented('ctl-eig', { label: '图', options: [{ value: 'p3', label: '路径 P3' }, { value: 'c30', label: '30 节点环' }, { value: 'grid', label: '网格 8×8' }, { value: 'geo', label: '随机几何图' }], value: s.g, onChange: v => { s.g = v; build(); up(); } });
+    SC.segmented('ctl-eig', { label: '矩阵', options: [{ value: 'L', label: '$L=D-A$' }, { value: 'Lsym', label: '$L_{\\text{sym}}$' }], value: s.t, onChange: v => { s.t = v; E2 = eigSym(lapDense(G, s.t)); up(); } });
+    const sl = SC.slider('ctl-eig', { label: '特征向量序号 $k$', min: 0, max: 29, step: 1, value: s.k, onInput: v => { s.k = v; up(); } });
+    const seeder = SC.seedControl('ctl-eig', { seed: 162, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); if (s.g !== 'geo') segG.set('geo'); else { build(); up(); } } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() {
+      if (s.g === 'p3') { G = mkGraph(3, [[0, 1], [1, 2]]); G.pos = [[0, 0], [1, 0], [2, 0]]; }
+      else if (s.g === 'c30') { G = mkGraph(30, M.range(0, 30).map(i => [i, (i + 1) % 30])); G.pos = M.range(0, 30).map(i => [Math.cos(2 * Math.PI * i / 30), Math.sin(2 * Math.PI * i / 30)]); }
+      else if (s.g === 'grid') { const E = []; for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) { if (c < 7) E.push([r * 8 + c, r * 8 + c + 1]); if (r < 7) E.push([r * 8 + c, (r + 1) * 8 + c]); } G = mkGraph(64, E); G.pos = M.range(0, 64).map(i => [i % 8, Math.floor(i / 8)]); }
+      else { G = geoGraph(SC.rng(R0), 100, 0.18); }
+      E2 = eigSym(lapDense(G, s.t)); sl.el.max = G.n - 1; if (s.k > G.n - 1) sl.set(G.n - 1, false); s.k = Math.min(s.k, G.n - 1); }
+    build();
+    S2.get = () => ({ G, E2 });
+    function up() { chG.update(); chS.update(); }
+    const chG = SC.chart('ch-eig-g', P => { const u = E2.vecs[s.k], lam = E2.vals[s.k], m = Math.max(...u.map(Math.abs)) || 1, flips = G.E.filter(([i, j]) => u[i] * u[j] < -1e-12).length, Lq = s.t === 'L' ? quad(G, u) : M.sum(G.E.map(([i, j]) => (u[i] / Math.sqrt(G.deg[i] || 1) - u[j] / Math.sqrt(G.deg[j] || 1)) ** 2));
+      const nc = E2.vals.filter(v => Math.abs(v) < 1e-9).length;
+      ro.set(`$\\lambda_{${s.k}}=${F(lam, 4)}$，$u_{${s.k}}^\\top ${s.t === 'L' ? 'L' : 'L_{\\text{sym}}'}\\,u_{${s.k}}=${F(Lq, 4)}$（按边求和） &nbsp;·&nbsp; 两端异号的边：${flips} / ${G.E.length} &nbsp;·&nbsp; 特征值 0 的个数（连通分量）：${nc}${G.n <= 3 ? ` &nbsp;·&nbsp; 全部特征值 $${E2.vals.map(v => F(Math.abs(v) < 1e-12 ? 0 : v, 4)).join(',\\ ')}$` : ''}`);
+      return { data: [edgeTr(P, G.pos, G.E, 0.5, 1), { x: G.pos.map(p => p[0]), y: G.pos.map(p => p[1]), mode: 'markers', marker: { size: G.n <= 3 ? 26 : G.n <= 64 ? 14 : 10, color: u, cmin: -m, cmax: m, colorscale: SC.divergingScale(P), line: { color: P.ink2, width: 0.5 }, colorbar: { thickness: 10, len: 0.8 } }, text: u.map((v, i) => `节点 ${i}：${v.toFixed(4)}`), hovertemplate: '%{text}<extra></extra>', showlegend: false }], layout: gLayout() }; });
+    const chS = SC.chart('ch-eig-s', P => ({ data: [{ x: M.range(0, G.n), y: E2.vals, mode: 'markers', marker: { size: G.n > 64 ? 4 : 6, color: P.c[0] }, name: '特征值', hovertemplate: 'k=%{x}: λ=%{y:.4f}<extra></extra>' }, { x: [s.k], y: [E2.vals[s.k]], mode: 'markers', marker: { size: 13, color: P.c[1], line: { color: P.ink, width: 1 } }, name: '当前 k', hoverinfo: 'skip' }],
+      layout: { showlegend: false, xaxis: { title: { text: '序号 k' } }, yaxis: { title: { text: '特征值 λ_k（频率）' } } } }));
+  })();
+
+  /* ====================== 图 3：低通滤波 ====================== */
+  (function () {
+    const s = { sig: 0.6, f: 'ideal', K: 15, tau: 0.3, k: 1, show: 'filt' }, n = 120;
+    const ro = SC.readout('ro-filt');
+    let G, EL, EA, ftrue, noise, R0;
+    SC.slider('ctl-filt', { label: '噪声标准差', min: 0, max: 1.2, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; up(); } });
+    const segF = SC.segmented('ctl-filt', { label: '滤波器', options: [{ value: 'ideal', label: '理想低通' }, { value: 'heat', label: '热核 $e^{-\\tau\\lambda}$' }, { value: 'ahat', label: '$\\hat A^k$' }], value: s.f, onChange: v => { s.f = v; up(); } });
+    SC.slider('ctl-filt', { label: '保留频率数 $K$', min: 1, max: n, step: 1, value: s.K, onInput: v => { s.K = v; if (s.f !== 'ideal') segF.set('ideal'); else up(); } });
+    SC.slider('ctl-filt', { label: '$\\tau$', min: 0.05, max: 2, step: 0.05, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; if (s.f !== 'heat') segF.set('heat'); else up(); } });
+    SC.slider('ctl-filt', { label: '$k$', min: 1, max: 20, step: 1, value: s.k, onInput: v => { s.k = v; if (s.f !== 'ahat') segF.set('ahat'); else up(); } });
+    SC.segmented('ctl-filt', { label: '左图显示', options: [{ value: 'true', label: '真实信号' }, { value: 'noisy', label: '含噪信号' }, { value: 'filt', label: '滤波后' }], value: s.show, onChange: v => { s.show = v; chG.update(); } });
+    const seeder = SC.seedControl('ctl-filt', { seed: 163, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); build(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() { const R = SC.rng(R0); G = geoGraph(R, n, 0.17); ftrue = G.pos.map(p => Math.sin(2 * Math.PI * p[0]) + Math.cos(Math.PI * p[1])); noise = M.range(0, n).map(() => R.normal()); EL = eigSym(lapDense(G, 'L')); EA = eigSym(lapDense(G, 'Lt')); }
+    build();
+    let D;
+    function comp() { const x = ftrue.map((v, i) => v + s.sig * noise[i]); let y, E, g;
+      if (s.f === 'ahat') { E = EA; y = x.slice(); for (let t = 0; t < s.k; t++) y = propVec(G, y, 'gcn'); g = l => (1 - l) ** s.k; }
+      else { E = EL; g = s.f === 'ideal' ? ((l, idx) => (idx < s.K ? 1 : 0)) : (l => Math.exp(-s.tau * l)); const xh = E.vecs.map(u => M.sum(u.map((v, i) => v * x[i]))); y = new Array(n).fill(0); E.vecs.forEach((u, k) => { const c = g(E.vals[k], k) * xh[k]; for (let i = 0; i < n; i++) y[i] += c * u[i]; }); }
+      const tr = v => E.vecs.map(u => M.sum(u.map((w, i) => w * v[i])));
+      D = { x, y, E, g, xh: tr(x), th: tr(ftrue), yh: tr(y), mseN: M.mean(x.map((v, i) => (v - ftrue[i]) ** 2)), mseF: M.mean(y.map((v, i) => (v - ftrue[i]) ** 2)) }; }
+    function up() { comp(); chG.update(); chS.update(); }
+    comp();
+    const chG = SC.chart('ch-filt-g', P => { const v = s.show === 'true' ? ftrue : s.show === 'noisy' ? D.x : D.y;
+      return { data: [edgeTr(P, G.pos, G.E, 0.3, 0.7), { x: G.pos.map(p => p[0]), y: G.pos.map(p => p[1]), mode: 'markers', marker: { size: 10, color: v, cmin: -2.5, cmax: 2.5, colorscale: SC.divergingScale(P), line: { color: P.ink2, width: 0.5 }, colorbar: { thickness: 10, len: 0.8 } }, text: v.map(t => t.toFixed(3)), hovertemplate: '%{text}<extra></extra>', showlegend: false }], layout: gLayout() }; });
+    const chS = SC.chart('ch-filt-s', P => { const lam = D.E.vals, lowE = M.sum(D.th.slice(0, 15).map(v => v * v)) / M.sum(D.th.map(v => v * v)), xs = M.linspace(0, Math.max(...lam), 200);
+      ro.set(`含噪信号 MSE $${F(D.mseN, 4)}$ → 滤波后 MSE $${F(D.mseF, 4)}$ &nbsp;·&nbsp; 真实信号能量在最低 15 个频率中的比例 $${F(lowE, 3)}$ &nbsp;·&nbsp; 真实信号的 $f^\\top Lf=${F(quad(G, ftrue), 4)}$，含噪 $${F(quad(G, D.x), 4)}$，滤波后 $${F(quad(G, D.y), 4)}$ &nbsp;·&nbsp; 横轴：${s.f === 'ahat' ? '$\\tilde L=I-\\hat A$ 的特征值 $\\tilde\\lambda$' : '$L$ 的特征值 $\\lambda$'}`);
+      const gl = s.f === 'ideal' ? lam.map((l, k) => D.g(l, k)) : xs.map(l => D.g(l));
+      return { data: [{ x: lam, y: D.th.map(Math.abs), mode: 'markers', marker: { size: 5, color: SC.alpha(P.ink2, 0.8) }, name: '真实 |f̂|' }, { x: lam, y: D.xh.map(Math.abs), mode: 'markers', marker: { size: 5, color: SC.alpha(P.c[0], 0.6) }, name: '含噪 |x̂|' }, { x: lam, y: D.yh.map(Math.abs), mode: 'markers', marker: { size: 5, color: P.c[1] }, name: '滤波后 |ŷ|' }, { x: s.f === 'ideal' ? lam : xs, y: gl, mode: 'lines', line: { color: P.c[2], width: 2, shape: s.f === 'ideal' ? 'hv' : 'linear' }, name: 'g(λ)', yaxis: 'y2' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: s.f === 'ahat' ? '频率 λ̃' : '频率 λ' } }, yaxis: { title: { text: '|傅里叶系数|' } }, yaxis2: { overlaying: 'y', side: 'right', range: [-0.03, 1.05], title: { text: 'g(λ)' }, showgrid: false } } }; });
+  })();
+
+  /* ====================== 图 4：重归一化与频率响应 ====================== */
+  (function () {
+    const s = { k: 1, rn: false };
+    const ro = SC.readout('ro-resp');
+    let G, ev1, ev2, R0;
+    SC.slider('ctl-resp', { label: '层数 $k$', min: 1, max: 10, step: 1, value: s.k, onInput: v => { s.k = v; ch.update(); } });
+    SC.checkbox('ctl-resp', { label: '重归一化（$\\hat A=\\tilde D^{-1/2}\\tilde A\\tilde D^{-1/2}$）', value: s.rn, onChange: v => { s.rn = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-resp', { seed: 164, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); build(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() { const R = SC.rng(R0); let g; do { g = geoGraph(R, 100, 0.2); } while (g.deg.some(v => v === 0)); G = g; ev1 = eigSym(lapDense(G, 'Lsym')).vals; ev2 = eigSym(lapDense(G, 'Lt')).vals; }
+    build();
+    const ch = SC.chart('ch-resp', P => { const ev = s.rn ? ev2 : ev1, g = s.rn ? (l => (1 - l) ** s.k) : (l => (2 - l) ** s.k), xs = M.linspace(0, 2, 300), r = ev.map(g), mx = Math.max(...r.map(Math.abs));
+      ro.set(`${s.rn ? '$\\tilde L=I-\\hat A$' : '$L_{\\text{sym}}$'} 的特征值范围 $[${F(Math.max(0, ev[0]), 4)},\\ ${F(ev[ev.length - 1], 4)}]$ &nbsp;·&nbsp; 这张图上 $k$ 次传播后的最大 |响应| $${F(mx, 4)}$${s.rn ? '' : `（$=2^{${s.k}}=${2 ** s.k}$，在 $\\lambda=0$ 处）`} &nbsp;·&nbsp; 次大 |响应| $${F(r.map(Math.abs).sort((a, b) => b - a)[1], 4)}$`);
+      return { data: [{ x: xs, y: xs.map(g), mode: 'lines', line: { color: P.c[s.rn ? 1 : 0], width: 2.5 }, name: s.rn ? '(1 − λ̃)^k' : '(2 − λ)^k' }, { x: ev, y: r, mode: 'markers', marker: { size: 6, color: P.c[2] }, name: '这张图的特征值' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: s.rn ? '重归一化拉普拉斯的特征值 λ̃' : '归一化拉普拉斯的特征值 λ' }, range: [0, 2] }, yaxis: { title: { text: 'k 层后的响应' } } } }; });
+  })();
+
+  /* ====================== 图 5：消息传递的感受野 ====================== */
+  const TOY = (() => { const G = mkGraph(4, [[0, 1], [0, 2], [1, 2], [2, 3]]); G.pos = [[0, 1], [0, -1], [1.2, 0], [2.6, 0]]; return G; })();
+  (function () {
+    const s = { g: 'geo', src: 0, k: 2 };
+    const ro = SC.readout('ro-mp');
+    let G, R0;
+    SC.segmented('ctl-mp', { label: '图', options: [{ value: 'geo', label: '随机几何图' }, { value: 'toy', label: '4 节点算例' }], value: s.g, onChange: v => { s.g = v; ch.update(); } });
+    SC.slider('ctl-mp', { label: '层数 $k$', min: 0, max: 8, step: 1, value: s.k, onInput: v => { s.k = v; ch.update(); } });
+    SC.slider('ctl-mp', { label: '源节点', min: 0, max: 119, step: 1, value: s.src, onInput: v => { s.src = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-mp', { seed: 165, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); build(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() { G = geoGraph(SC.rng(R0), 120, 0.15); }
+    build();
+    const ch = SC.chart('ch-mp', P => {
+      if (s.g === 'toy') { let x = [1, 0, 2, -1]; for (let t = 0; t < s.k; t++) x = propVec(TOY, x, 'gcn');
+        ro.set(`4 节点图，初始 $x=(1,0,2,-1)$：$\\hat A^{${s.k}}x=(${x.map(v => F(v, 4)).join(',\\ ')})$`);
+        return { data: [edgeTr(P, TOY.pos, TOY.E, 0.8, 2), { x: TOY.pos.map(p => p[0]), y: TOY.pos.map(p => p[1]), mode: 'markers+text', marker: { size: 44, color: x, cmin: -2, cmax: 2, colorscale: SC.divergingScale(P), line: { color: P.ink, width: 1 } }, text: x.map((v, i) => `${i}: ${v.toFixed(4)}`), textposition: 'top center', textfont: { color: P.ink }, hoverinfo: 'skip', showlegend: false }], layout: gLayout({ yaxis: { visible: false, range: [-1.8, 1.8] }, xaxis: { visible: false, range: [-0.6, 3.2] } }) }; }
+      const src = Math.min(s.src, G.n - 1); let x = M.range(0, G.n).map(i => (i === src ? 1 : 0)); for (let t = 0; t < s.k; t++) x = propVec(G, x, 'gcn');
+      const dist = new Array(G.n).fill(Infinity); dist[src] = 0; const q = [src]; while (q.length) { const v = q.shift(); for (const u of G.nb[v]) if (dist[u] === Infinity) { dist[u] = dist[v] + 1; q.push(u); } }
+      const nz = x.filter(v => Math.abs(v) > 1e-14).length, ball = dist.filter(d => d <= s.k).length;
+      ro.set(`源节点 ${src}（度 ${G.deg[src]}） &nbsp;·&nbsp; $\\hat A^{${s.k}}e_{\\text{src}}$ 的非零节点数 ${nz}，${s.k} 跳之内的节点数 ${ball} &nbsp;·&nbsp; 源节点自身的值 $${F(x[src], 4)}$`);
+      const mx = Math.max(...x) || 1;
+      return { data: [edgeTr(P, G.pos, G.E, 0.3, 0.7), { x: G.pos.map(p => p[0]), y: G.pos.map(p => p[1]), mode: 'markers', marker: { size: 10, color: x.map(v => Math.sqrt(Math.max(v, 0) / mx)), cmin: 0, cmax: 1, colorscale: SC.sequentialScale(P), line: { color: P.ink2, width: 0.5 } }, text: x.map((v, i) => `节点 ${i}，距离 ${dist[i]}，值 ${v.toExponential(2)}`), hovertemplate: '%{text}<extra></extra>', showlegend: false }, { x: [G.pos[src][0]], y: [G.pos[src][1]], mode: 'markers', marker: { size: 18, color: 'rgba(0,0,0,0)', line: { color: P.ink, width: 2.5 } }, hoverinfo: 'skip', showlegend: false }], layout: gLayout() }; });
+  })();
+
+  /* ====================== 图 6：训练 GCN ====================== */
+  (function () {
+    const s = { per: 10, h: 0.85 }, n = 240, K = 3, d = 16;
+    const ro = SC.readout('ro-gcn');
+    let D, R0;
+    SC.slider('ctl-gcn', { label: '每类标签数', min: 2, max: 40, step: 1, value: s.per, onInput: v => { s.per = v; run(); } });
+    SC.slider('ctl-gcn', { label: '同配性 $h$', min: 0.1, max: 0.95, step: 0.05, value: s.h, fmt: v => v.toFixed(2), onInput: v => { s.h = v; run(); } });
+    const seeder = SC.seedControl('ctl-gcn', { seed: 166, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); run(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), G = sbm(R, n, K, s.h, 8), X = feats(R, G.y, K, d, 1.5), { tr, te } = splitIdx(R, G.y, K, s.per), pos = layout(G, R, initByClass(R, G.y, K), 120);
+      const g = gcnTrain(G, X, G.y, tr, te, { R, dims: [d, 16, K], epochs: 200, mode: 'gcn', track: true }), f = gcnTrain(G, X, G.y, tr, te, { R, dims: [d, K], epochs: 200, mode: 'id', track: true }), lp = labelProp(G, G.y, tr, K);
+      D = { G, pos, tr: new Set(tr), g, f, lpAcc: M.mean(te.map(i => (lp[i] === G.y[i] ? 1 : 0))), h: homophily(G) }; }
+    function run() { comp(); chG.update(); chC.update(); }
+    comp();
+    const chG = SC.chart('ch-gcn-g', P => { const { G, pos, g } = D, tr = [edgeTr(P, pos, G.E, 0.15, 0.6)];
+      ro.set(`边同配性 $${F(D.h, 3)}$ &nbsp;·&nbsp; 测试准确率：只用特征（softmax 回归）$${F(D.f.acc, 3)}$，标签传播 $${F(D.lpAcc, 3)}$，两层 GCN $${F(g.acc, 3)}$ &nbsp;·&nbsp; GCN 最终训练损失 $${F(g.losses[g.losses.length - 1], 3)}$`);
+      for (let c = 0; c < K; c++) { const ok = M.range(0, n).filter(i => g.pred[i] === c && G.y[i] === c), bad = M.range(0, n).filter(i => g.pred[i] === c && G.y[i] !== c);
+        tr.push({ x: ok.map(i => pos[i][0]), y: ok.map(i => pos[i][1]), mode: 'markers', marker: { size: ok.map(i => (D.tr.has(i) ? 12 : 7)), color: P.c[c], line: { color: ok.map(i => (D.tr.has(i) ? P.ink : P.surface)), width: ok.map(i => (D.tr.has(i) ? 2 : 0.5)) } }, name: `预测为 ${c + 1}`, hoverinfo: 'skip' });
+        tr.push({ x: bad.map(i => pos[i][0]), y: bad.map(i => pos[i][1]), mode: 'markers', marker: { size: 9, color: P.c[c], symbol: 'x' }, name: '预测错', showlegend: c === 0, hoverinfo: 'skip' }); }
+      return { data: tr, layout: gLayout({ legend: { orientation: 'h', y: 1.08 } }) }; });
+    const chC = SC.chart('ch-gcn-c', P => ({ data: [{ x: M.range(1, 201), y: D.g.losses, mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'GCN 训练损失' }, { x: M.range(1, 201), y: D.f.losses, mode: 'lines', line: { color: P.c[0], width: 1.5, dash: 'dot' }, name: '只用特征的训练损失' }, { x: D.g.accs.map(a => a[0]), y: D.g.accs.map(a => a[1]), mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'GCN 测试准确率', yaxis: 'y2' }, { x: D.f.accs.map(a => a[0]), y: D.f.accs.map(a => a[1]), mode: 'lines', line: { color: P.c[1], width: 1.5, dash: 'dot' }, name: '只用特征的测试准确率', yaxis: 'y2' }, { x: [1, 200], y: [D.lpAcc, D.lpAcc], mode: 'lines', line: { color: P.c[2], width: 1.5, dash: 'dash' }, name: '标签传播', yaxis: 'y2' }],
+      layout: { legend: { orientation: 'h', y: 1.2, font: { size: 11 } }, xaxis: { title: { text: '训练轮数' } }, yaxis: { title: { text: '交叉熵损失' }, rangemode: 'tozero' }, yaxis2: { overlaying: 'y', side: 'right', range: [0, 1.02], title: { text: '测试准确率' }, showgrid: false } } }));
+  })();
+
+  /* ====================== 图 7：准确率 vs 同配性 ====================== */
+  (function () {
+    const s = { sep: 1.5, per: 20 }, n = 300, K = 3, d = 16, HS = [0, 0.1, 0.2, 0.25, 0.3, 0.35, 0.45, 0.6, 0.75, 0.9, 1.0];
+    const ro = SC.readout('ro-homo');
+    let D, R0;
+    SC.slider('ctl-homo', { label: '特征的类间距离', min: 0.5, max: 3, step: 0.25, value: s.sep, fmt: v => v.toFixed(2), onInput: v => { s.sep = v; run(); } });
+    SC.slider('ctl-homo', { label: '每类标签数', min: 5, max: 50, step: 5, value: s.per, onInput: v => { s.per = v; run(); } });
+    const seeder = SC.seedControl('ctl-homo', { seed: 167, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); run(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), acc = HS.map(() => [0, 0, 0, 0]), reps = 3;
+      HS.forEach((h, hi) => { for (let r = 0; r < reps; r++) { const G = sbm(R, n, K, h, 8), X = feats(R, G.y, K, d, s.sep), { tr, te } = splitIdx(R, G.y, K, s.per), AX = prop(G, X, 'gcn');
+        acc[hi][0] += ridgeAcc(X, G.y, tr, te, K) / reps; acc[hi][1] += ridgeAcc(AX, G.y, tr, te, K) / reps; acc[hi][2] += ridgeAcc(X.map((x, i) => [...x, ...AX[i]]), G.y, tr, te, K) / reps;
+        acc[hi][3] += gcnTrain(G, X, G.y, tr, te, { R, dims: [d, 16, K], epochs: 100, mode: 'gcn' }).acc / reps; } });
+      D = acc; }
+    function run() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-homo', P => { const nm = ['只用特征 X', '只用聚合 ÂX', '拼接 [X, ÂX]', '两层 GCN'], col = [P.ink2, P.c[0], P.c[2], P.c[1]], gi = argmax(D.map(a => -a[3]));
+      ro.set(`GCN 最差处 $h=${HS[gi]}$，准确率 $${F(D[gi][3], 3)}$（同一 $h$ 下只用特征 $${F(D[gi][0], 3)}$、拼接 $${F(D[gi][2], 3)}$） &nbsp;·&nbsp; $h=1$：GCN $${F(D[HS.length - 1][3], 3)}$，只用特征 $${F(D[HS.length - 1][0], 3)}$ &nbsp;·&nbsp; $h=0$：GCN $${F(D[0][3], 3)}$，$\\hat AX$ $${F(D[0][1], 3)}$`);
+      return { data: nm.map((t, m) => ({ x: HS, y: D.map(a => a[m]), mode: 'lines+markers', line: { color: col[m], width: 2, dash: m === 0 ? 'dot' : 'solid' }, marker: { size: 6 }, name: t, hovertemplate: 'h=%{x}: %{y:.3f}<extra></extra>' })),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1 / 3, y1: 1 / 3, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: 1 / 3, x1: 1 / 3, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[2], dash: 'dot' } }], xaxis: { title: { text: '边同配性 h' } }, yaxis: { title: { text: '测试准确率' }, range: [0.2, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 8：邻居采样方差 ====================== */
+  function sampleMeans(R, h, S, B) { const d = h.length, idx = M.range(0, d), out = new Array(B); for (let b = 0; b < B; b++) { let s = 0; for (let t = 0; t < S; t++) { const j = t + Math.floor(R.random() * (d - t)); [idx[t], idx[j]] = [idx[j], idx[t]]; s += h[idx[t]]; } out[b] = s / S; } return out; }
+  (function () {
+    const s = { d: 50, S: 10 };
+    const ro = SC.readout('ro-sage');
+    let h, R0;
+    const slS = SC.slider('ctl-sage', { label: '采样数 $S$', min: 1, max: 50, step: 1, value: s.S, onInput: v => { s.S = v; up(); } });
+    SC.slider('ctl-sage', { label: '度 $d$', min: 5, max: 500, step: 5, value: s.d, onInput: v => { s.d = v; slS.el.max = v; if (s.S > v) { s.S = v; slS.set(v, false); } build(); up(); } });
+    const seeder = SC.seedControl('ctl-sage', { seed: 168, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); build(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() { const R = SC.rng(R0); h = M.range(0, s.d).map(() => 0.3 + 1.5 * R.normal()); }
+    build();
+    function up() { chH.update(); chV.update(); }
+    const s2 = () => M.variance(h, 0), th = S => s2() / S * (s.d - S) / Math.max(1, s.d - 1);
+    const chH = SC.chart('ch-sage-h', P => { const R = SC.rng(R0 + 7), est = sampleMeans(R, h, s.S, 4000), mh = M.mean(h);
+      ro.set(`$s^2=${F(s2(), 4)}$，完整均值 $${F(mh, 4)}$ &nbsp;·&nbsp; $S=${s.S}$：模拟均值 $${F(M.mean(est), 4)}$，模拟方差 $${F(M.variance(est, 0), 5)}$，理论 $\\frac{s^2}{S}\\frac{d-S}{d-1}=${F(th(s.S), 5)}$，有放回 $s^2/S=${F(s2() / s.S, 5)}$`);
+      return { data: [{ type: 'histogram', x: est, nbinsx: 50, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '采样均值', hovertemplate: '%{x}: %{y}<extra></extra>' }], layout: { showlegend: false, shapes: [{ type: 'line', x0: mh, x1: mh, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], width: 2.5 } }], xaxis: { title: { text: '邻居均值的估计' }, range: [mh - 2.2, mh + 2.2] }, yaxis: { title: { text: '次数' } } } }; });
+    const chV = SC.chart('ch-sage-v', P => { const Ss = M.range(1, s.d + 1), pts = [...new Set(M.linspace(0, Math.log(Math.max(1, s.d - 1)), 9).map(v => Math.round(Math.exp(v))))].filter(v => v < s.d), R = SC.rng(R0 + 11), sim = pts.map(S => M.variance(sampleMeans(R, h, S, 2000), 0));
+      return { data: [{ x: Ss, y: Ss.map(S => s2() / S), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '有放回 s²/S' }, { x: Ss.filter(S => S < s.d), y: Ss.filter(S => S < s.d).map(th), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '不放回（理论）' }, { x: pts, y: sim, mode: 'markers', marker: { size: 8, color: P.c[0] }, name: '模拟' }, { x: [s.S], y: [s.S < s.d ? th(s.S) : null], mode: 'markers', marker: { size: 14, color: 'rgba(0,0,0,0)', line: { color: P.ink, width: 2 } }, name: '当前 S', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '采样数 S' }, type: 'log' }, yaxis: { title: { text: '采样均值的方差' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 9：GAT 注意力 ====================== */
+  const leaky = v => (v > 0 ? v : 0.2 * v);
+  function gatAlpha(Wh, asrc, adst) { const base = asrc[0] * Wh[0][0] + asrc[1] * Wh[0][1], e = Wh.map(w => leaky(base + adst[0] * w[0] + adst[1] * w[1])), m = Math.max(...e), ex = e.map(v => Math.exp(v - m)), z = M.sum(ex); return { e, raw: Wh.map(w => base + adst[0] * w[0] + adst[1] * w[1]), a: ex.map(v => v / z) }; }
+  (function () {
+    const s = { a1: 1, a2: -1, r: 1, s1: 0.5, more: false };
+    const ro = SC.readout('ro-gat');
+    SC.slider('ctl-gat', { label: '$a_{\\text{dst},1}$', min: -3, max: 3, step: 0.1, value: s.a1, fmt: v => v.toFixed(1), onInput: v => { s.a1 = v; up(); } });
+    SC.slider('ctl-gat', { label: '$a_{\\text{dst},2}$', min: -3, max: 3, step: 0.1, value: s.a2, fmt: v => v.toFixed(1), onInput: v => { s.a2 = v; up(); } });
+    SC.slider('ctl-gat', { label: '缩放 $r$（逆温度）', min: 0, max: 5, step: 0.1, value: s.r, fmt: v => v.toFixed(1), onInput: v => { s.r = v; up(); } });
+    SC.slider('ctl-gat', { label: '$a_{\\text{src},1}$', min: -3, max: 3, step: 0.1, value: s.s1, fmt: v => v.toFixed(1), onInput: v => { s.s1 = v; up(); } });
+    SC.checkbox('ctl-gat', { label: '再加 2 个邻居 $(-1,0.5)$、$(0.5,-1)$', value: s.more, onChange: v => { s.more = v; up(); } });
+    function up() { chP.update(); chB.update(); }
+    const cur = () => { const Wh = [[1, 0], [0, 1], [1, 1]].concat(s.more ? [[-1, 0.5], [0.5, -1]] : []), ad = [s.r * s.a1, s.r * s.a2], r = gatAlpha(Wh, [s.s1, 0], ad); return { Wh, ad, ...r, out: [M.sum(r.a.map((a, j) => a * Wh[j][0])), M.sum(r.a.map((a, j) => a * Wh[j][1]))] }; };
+    const names = ['自己 i', '邻居 j₁', '邻居 j₂', '邻居 j₃', '邻居 j₄'];
+    const chP = SC.chart('ch-gat-p', P => { const c = cur(), mean = [M.mean(c.Wh.map(w => w[0])), M.mean(c.Wh.map(w => w[1]))], nrm = Math.hypot(...c.ad) || 1, ar = c.ad.map(v => 0.9 * v / nrm);
+      const order = c.a.map((a, j) => [a, j]).sort((p, q) => q[0] - p[0]).map(p => names[p[1]]).join(' > ');
+      ro.set(`$a^\\top[Wh_i\\|Wh_j]=(${c.raw.map(v => F(v, 4)).join(',\\ ')})$，LeakyReLU 后 $e=(${c.e.map(v => F(v, 4)).join(',\\ ')})$ &nbsp;·&nbsp; $\\alpha=(${c.a.map(v => F(v, 4)).join(',\\ ')})$ &nbsp;·&nbsp; $h_i'=(${F(c.out[0], 4)},\\ ${F(c.out[1], 4)})$ &nbsp;·&nbsp; 排序：${order}`);
+      return { data: c.Wh.map((w, j) => ({ x: [w[0]], y: [w[1]], mode: 'markers+text', marker: { size: 12 + 50 * c.a[j], color: P.c[j], line: { color: j === 0 ? P.ink : P.surface, width: j === 0 ? 2 : 1 } }, text: [names[j]], textposition: 'top center', name: names[j], hovertemplate: `${names[j]}：α=${c.a[j].toFixed(4)}<extra></extra>` })).concat([{ x: [c.out[0]], y: [c.out[1]], mode: 'markers', marker: { size: 16, symbol: 'star', color: P.ink }, name: "h_i'（注意力）" }, { x: [mean[0]], y: [mean[1]], mode: 'markers', marker: { size: 12, symbol: 'x', color: P.ink2 }, name: '等权平均' }]),
+        layout: { showlegend: false, annotations: [{ x: ar[0], y: ar[1], ax: 0, ay: 0, xref: 'x', yref: 'y', axref: 'x', ayref: 'y', showarrow: true, arrowhead: 3, arrowwidth: 2.5, arrowcolor: P.c[1], text: '' }, { x: ar[0], y: ar[1], text: 'a_dst', showarrow: false, yshift: 12, font: { color: P.c[1] } }], xaxis: { title: { text: '(Wh)₁' }, range: [-1.6, 1.8], zeroline: true }, yaxis: { title: { text: '(Wh)₂' }, range: [-1.6, 1.8], scaleanchor: 'x', zeroline: true } } }; });
+    const chB = SC.chart('ch-gat-b', P => { const c = cur(), m = c.Wh.length;
+      return { data: [{ type: 'bar', x: names.slice(0, m), y: c.a, name: 'GAT 注意力 α', marker: { color: P.c[1] }, text: c.a.map(v => v.toFixed(3)), textposition: 'outside' }, { type: 'bar', x: names.slice(0, m), y: c.a.map(() => 1 / m), name: '等权（1/邻居数）', marker: { color: SC.alpha(P.ink2, 0.5) } }], layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, yaxis: { title: { text: '权重' }, range: [0, 1.1] } } }; });
+  })();
+
+  /* ====================== 图 10：过平滑散点 ====================== */
+  (function () {
+    const s = { k: 0, mode: 'gcn', h: 0.8, K: 3 }, n = 300;
+    const ro = SC.readout('ro-os');
+    let G, X, mus, R0;
+    SC.slider('ctl-os', { label: '传播次数 $k$', min: 0, max: 64, step: 1, value: s.k, onInput: v => { s.k = v; ch.update(); } });
+    SC.segmented('ctl-os', { label: '传播矩阵', options: [{ value: 'gcn', label: '对称 $\\hat A$' }, { value: 'rw', label: '随机游走 $\\tilde D^{-1}\\tilde A$' }, { value: 'sym', label: '不加自环 $D^{-1/2}AD^{-1/2}$' }], value: s.mode, onChange: v => { s.mode = v; mus = null; ch.update(); } });
+    SC.slider('ctl-os', { label: '同配性 $h$', min: 0, max: 1, step: 0.05, value: s.h, fmt: v => v.toFixed(2), onInput: v => { s.h = v; build(); ch.update(); } });
+    SC.segmented('ctl-os', { label: '类别数', options: [{ value: 2, label: '2' }, { value: 3, label: '3' }], value: s.K, onChange: v => { s.K = +v; build(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-os', { seed: 169, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); build(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function build() { const R = SC.rng(R0); G = sbm(R, n, s.K, s.h, 8); X = G.y.map(c => Float64Array.from([1.5 * Math.cos(2 * Math.PI * c / s.K + 0.3) + R.normal(), 1.5 * Math.sin(2 * Math.PI * c / s.K + 0.3) + R.normal()])); mus = null; }
+    build();
+    const ch = SC.chart('ch-os', P => { let H = X; for (let t = 0; t < s.k; t++) H = prop(G, H, s.mode);
+      if (mus === null) mus = muStar(G, s.mode, SC.rng(5));
+      const norms = H.map(r => Math.hypot(...r)), cosm = (() => { let sx = 0, sy = 0; H.forEach((r, i) => { sx += r[0] / (norms[i] || 1); sy += r[1] / (norms[i] || 1); }); return Math.hypot(sx, sy) / n; })();
+      const cen = M.range(0, s.K).map(c => { const ii = M.range(0, n).filter(i => G.y[i] === c); return [M.mean(ii.map(i => H[i][0])), M.mean(ii.map(i => H[i][1]))]; }), within = Math.sqrt(M.mean(M.range(0, n).map(i => (H[i][0] - cen[G.y[i]][0]) ** 2 + (H[i][1] - cen[G.y[i]][1]) ** 2))), between = M.mean(M.range(0, s.K).map(c => M.range(0, s.K).filter(e => e !== c).map(e => Math.hypot(cen[c][0] - cen[e][0], cen[c][1] - cen[e][1]))).flat());
+      const { nc } = components(G);
+      const gm = [M.mean(H.map(r => r[0])), M.mean(H.map(r => r[1]))], spread = Math.sqrt(M.mean(H.map(r => (r[0] - gm[0]) ** 2 + (r[1] - gm[1]) ** 2)));
+      ro.set(`$\\mu_*=${F(mus, 4)}$（去掉特征值 1 后的谱半径，幂迭代）${nc > 1 ? `，图有 ${nc} 个连通分量` : ''} &nbsp;·&nbsp; 类中心平均间距 / 类内标准差 $=${F(between / (within || 1e-300), 3)}$ &nbsp;·&nbsp; 点云半径（到总均值的 RMS 距离）$${F(spread, 4)}$ &nbsp;·&nbsp; 各行方向的平均余弦一致度 $${F(cosm, 4)}$（1 = 全在一条射线上）`);
+      return { data: M.range(0, s.K).map(c => { const ii = M.range(0, n).filter(i => G.y[i] === c); return { x: ii.map(i => H[i][0]), y: ii.map(i => H[i][1]), mode: 'markers', marker: { size: 6, color: P.c[c], opacity: 0.75 }, name: '类别 ' + (c + 1), hoverinfo: 'skip' }; }),
+        layout: { legend: { orientation: 'h', y: 1.08 }, xaxis: { title: { text: '特征 1' }, zeroline: true }, yaxis: { title: { text: '特征 2' }, scaleanchor: 'x', zeroline: true } } }; });
+  })();
+
+  /* ====================== 图 11：距离与准确率 vs 深度 ====================== */
+  (function () {
+    const s = { deg: 8, h: 0.8, appnp: false, a: 0.1 }, n = 300, K = 3, d = 16, KMAX = 64;
+    const ro = SC.readout('ro-depth');
+    let D, R0;
+    SC.slider('ctl-depth', { label: '平均度', min: 4, max: 30, step: 1, value: s.deg, onInput: v => { s.deg = v; run(); } });
+    SC.slider('ctl-depth', { label: '同配性 $h$', min: 0.5, max: 1, step: 0.05, value: s.h, fmt: v => v.toFixed(2), onInput: v => { s.h = v; run(); } });
+    const cbA = SC.checkbox('ctl-depth', { label: 'APPNP 传播', value: s.appnp, onChange: v => { s.appnp = v; run(); } });
+    SC.slider('ctl-depth', { label: 'APPNP 的 $\\alpha$', min: 0.05, max: 0.5, step: 0.05, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; if (!s.appnp) cbA.set(true); else run(); } });
+    const seeder = SC.seedControl('ctl-depth', { seed: 170, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); run(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), G = sbm(R, n, K, s.h, s.deg), X = feats(R, G.y, K, d, 1.5), { tr, te } = splitIdx(R, G.y, K, 20), T = topSpace(G, 'gcn'), lim = T.proj(X), mu = muStar(G, 'gcn', SC.rng(9));
+      const fro = (A, B) => Math.sqrt(M.sum(A.map((r, i) => M.sum(Array.from(r, (v, k) => (v - B[i][k]) ** 2))))), base = fro(X, lim), dist = [], en = [], acc = [];
+      let H = X;
+      for (let k = 0; k <= KMAX; k++) { dist.push(fro(H, lim) / base); const AH = prop(G, H, 'gcn'); let num = 0, den = 0; H.forEach((r, i) => { for (let c = 0; c < d; c++) { num += r[c] * (r[c] - AH[i][c]); den += r[c] * r[c]; } }); en.push(num / den); acc.push(ridgeAcc(rowNorm(H), G.y, tr, te, K));
+        H = s.appnp ? AH.map((r, i) => r.map((v, c) => (1 - s.a) * v + s.a * X[i][c])) : AH; }
+      D = { mu, dist, en, acc, nc: T.nc }; }
+    function run() { comp(); chD.update(); chA.update(); }
+    comp();
+    const ks = M.range(0, KMAX + 1);
+    const chD = SC.chart('ch-depth-d', P => { const viol = ks.filter(k => D.dist[k] > D.mu ** k * (1 + 1e-9) + 1e-12).length;
+      ro.set(`$\\mu_*=${F(D.mu, 4)}$${D.nc > 1 ? `（${D.nc} 个连通分量）` : ''} &nbsp;·&nbsp; 相对距离：$k=8$ 为 $${F(D.dist[8], 4)}$，$k=32$ 为 $${F(D.dist[32], 4)}$ &nbsp;·&nbsp; 超过理论界的 $k$ 个数：${s.appnp ? '（APPNP 不适用该界）' : viol} &nbsp;·&nbsp; 准确率：$k=0$ 为 $${F(D.acc[0], 3)}$，最高 $${F(Math.max(...D.acc), 3)}$（$k=${argmax(D.acc)}$），$k=64$ 为 $${F(D.acc[KMAX], 3)}$`);
+      return { data: [{ x: ks, y: D.dist.map(v => Math.max(v, 1e-16)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '到极限的相对距离' }, { x: ks, y: ks.map(k => Math.max(D.mu ** k, 1e-16)), mode: 'lines', line: { color: P.c[0], dash: 'dash' }, name: 'μ*^k（上界）' }, { x: ks, y: D.en.map(v => Math.max(v, 1e-16)), mode: 'lines', line: { color: P.c[1], dash: 'dot', width: 2 }, name: '归一化 Dirichlet 能量' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '传播次数 k' } }, yaxis: { title: { text: '（对数）' }, type: 'log', range: [-8, 0.3] } } }; });
+    const chA = SC.chart('ch-depth-a', P => ({ data: [{ x: ks, y: D.acc, mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[2], width: 2 }, name: '准确率' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1 / 3, y1: 1 / 3, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '传播次数 k' } }, yaxis: { title: { text: '测试准确率' }, range: [0.2, 1.02] } } }));
+  })();
+
+  /* ====================== 图 12：欺诈检测 ====================== */
+  function fraudGraph(R, n, frac, camo) { const y = M.range(0, n).map(() => (R.random() < frac ? 1 : 0)), f = M.range(0, n).filter(i => y[i]), g = M.range(0, n).filter(i => !y[i]), set = new Set(), add = (i, j) => { if (i !== j) set.add(i < j ? i * n + j : j * n + i); };
+    for (let i = 0; i < n; i++) for (let t = 0; t < 2; t++) add(i, Math.floor(R.random() * n));
+    f.forEach(i => { for (let t = 0; t < 6; t++) add(i, R.random() < camo ? g[Math.floor(R.random() * g.length)] : f[Math.floor(R.random() * f.length)]); });
+    const G = mkGraph(n, [...set].map(k => [Math.floor(k / n), k % n])); G.y = y;
+    const X = y.map(c => Float64Array.from({ length: 8 }, (_, k) => R.normal() + (c && k < 3 ? 0.6 : 0))); return { G, X }; }
+  function logitScores(Z, y, tr, te) { const p = Z[0].length, mu = M.range(0, p).map(k => M.mean(tr.map(i => Z[i][k]))), sd = M.range(0, p).map(k => Math.sqrt(M.mean(tr.map(i => (Z[i][k] - mu[k]) ** 2))) || 1), S = Z.map(z => Array.from(z, (v, k) => (v - mu[k]) / sd[k]));
+    const n1 = tr.filter(i => y[i]).length, n0 = tr.length - n1, wt = tr.map(i => (y[i] ? tr.length / (2 * n1) : tr.length / (2 * n0))), w = new Float64Array(p); let b = 0;
+    for (let it = 0; it < 300; it++) { const gw = new Float64Array(p); let gb = 0; tr.forEach((i, t) => { let z = b; for (let k = 0; k < p; k++) z += w[k] * S[i][k]; const e = wt[t] * (1 / (1 + Math.exp(-z)) - y[i]); for (let k = 0; k < p; k++) gw[k] += e * S[i][k]; gb += e; });
+      for (let k = 0; k < p; k++) w[k] -= 0.5 * (gw[k] / tr.length + 1e-3 * w[k]); b -= 0.5 * gb / tr.length; }
+    return te.map(i => { let z = b; for (let k = 0; k < p; k++) z += w[k] * S[i][k]; return z; }); }
+  function aucOf(sc, lab) { const o = M.range(0, sc.length).sort((a, b) => sc[a] - sc[b]); let r = 0, n1 = 0; o.forEach((i, k) => { if (lab[i]) { r += k + 1; n1++; } }); const n0 = sc.length - n1; return (r - n1 * (n1 + 1) / 2) / (n1 * n0); }
+  function rocOf(sc, lab) { const o = M.range(0, sc.length).sort((a, b) => sc[b] - sc[a]), P1 = lab.filter(v => v).length, N0 = lab.length - P1, fx = [0], ty = [0]; let tp = 0, fp = 0; o.forEach(i => { if (lab[i]) tp++; else fp++; fx.push(fp / N0); ty.push(tp / P1); }); return { fx, ty }; }
+  (function () {
+    const s = { camo: 0 }, n = 600;
+    const ro = SC.readout('ro-fraud');
+    let D, R0;
+    SC.slider('ctl-fraud', { label: '伪装率', min: 0, max: 0.9, step: 0.1, value: s.camo, fmt: v => v.toFixed(1), onInput: v => { s.camo = v; run(); } });
+    const seeder = SC.seedControl('ctl-fraud', { seed: 171, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); run(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); let gx; do { gx = fraudGraph(R, n, 0.05, s.camo); } while (gx.G.y.filter(v => v).length < 10); const { G, X } = gx, AX = prop(G, X, 'gcn'), A2X = prop(G, AX, 'gcn'), idx = R.shuffle(M.range(0, n)), tr = idx.slice(0, n / 2), te = idx.slice(n / 2), lab = te.map(i => G.y[i]);
+      const sets = [X, X.map((x, i) => [...x, ...AX[i]]), X.map((x, i) => [...x, ...AX[i], ...A2X[i]])], res = sets.map(Z => { const sc = logitScores(Z, G.y, tr, te); return { auc: aucOf(sc, lab), roc: rocOf(sc, lab) }; });
+      const fn = M.range(0, n).map(i => (G.deg[i] ? G.nb[i].filter(j => G.y[j]).length / G.deg[i] : 0));
+      D = { res, fn, y: G.y, nte: lab.filter(v => v).length, nf: G.y.filter(v => v).length, hf: (() => { const fe = G.E.filter(([i, j]) => G.y[i] || G.y[j]); return M.mean(fe.map(([i, j]) => (G.y[i] && G.y[j] ? 1 : 0))); })() }; }
+    function run() { comp(); chR.update(); chH.update(); }
+    comp();
+    const nm = ['只用特征 X', '[X, ÂX]', '[X, ÂX, Â²X]'];
+    const chR = SC.chart('ch-fraud-r', P => { ro.set(`欺诈钱包 ${D.nf} 个（测试集 ${D.nte} 个） &nbsp;·&nbsp; 涉及欺诈钱包的边中两端都是欺诈的比例 $${F(D.hf, 3)}$ &nbsp;·&nbsp; 测试 AUC：${nm.map((t, i) => `${t} $${F(D.res[i].auc, 3)}$`).join('，')}`);
+      return { data: D.res.map((r, i) => ({ x: r.roc.fx, y: r.roc.ty, mode: 'lines', line: { color: [P.ink2, P.c[0], P.c[1]][i], width: 2, shape: 'hv' }, name: `${nm[i]}（AUC ${r.auc.toFixed(3)}）` })).concat([{ x: [0, 1], y: [0, 1], mode: 'lines', line: { color: P.ink2, dash: 'dot', width: 1 }, showlegend: false, hoverinfo: 'skip' }]),
+        layout: { legend: { orientation: 'h', y: 1.2, font: { size: 11 } }, xaxis: { title: { text: '假阳性率' }, range: [0, 1] }, yaxis: { title: { text: '真阳性率' }, range: [0, 1.02] } } }; });
+    const chH = SC.chart('ch-fraud-h', P => ({ data: [0, 1].map(c => ({ type: 'histogram', x: D.fn.filter((_, i) => D.y[i] === c), histnorm: 'probability', xbins: { start: 0, end: 1.0001, size: 0.05 }, marker: { color: SC.alpha(c ? P.c[7] : P.c[0], 0.6) }, name: c ? '欺诈钱包' : '正常钱包' })), layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '邻居中欺诈钱包的比例' } }, yaxis: { title: { text: '比例' } } } }));
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 12, chapter: 'A16', tip: '对称矩阵的特征分解、二次型 → 拉普拉斯的谱' },
+    { id: 'b13', label: 'B13 卷积网络', x: 9, y: 38, chapter: 'B13', tip: '局部连接 + 权重共享：GNN 把卷积推广到图上' },
+    { id: 'b12', label: 'B12 神经网络', x: 9, y: 64, chapter: 'B12', tip: '反向传播：GCN 只在每层多乘一个固定的 Â' },
+    { id: 'c05', label: 'C05 HMM 与体制', x: 9, y: 90, chapter: 'C05', tip: '马尔可夫链收敛到平稳分布 ↔ 过平滑' },
+    { id: 'self', label: 'C16 图神经网络', x: 45, y: 50, self: true, tip: '谱滤波、GCN、消息传递、GraphSAGE、GAT、过平滑' },
+    { id: 'b15', label: 'B15 Transformer', x: 80, y: 12, chapter: 'B15', tip: '自注意力 = 完全图上的消息传递；GAT 把它限制在边上' },
+    { id: 'b09', label: 'B09 降维', x: 80, y: 38, chapter: 'B09', tip: '拉普拉斯特征映射、谱初始化（UMAP）' },
+    { id: 'c15', label: 'C15 表示与检索', x: 80, y: 64, chapter: 'C15', tip: '节点 embedding、图对比学习' },
+    { id: 'b18', label: 'B18 金融 ML', x: 80, y: 90, chapter: 'B18', tip: '建图时的数据泄漏；时间切分' },
+  ], [
+    { from: 'a16', to: 'self' }, { from: 'b13', to: 'self' }, { from: 'b12', to: 'self' }, { from: 'c05', to: 'self' },
+    { from: 'b15', to: 'self' }, { from: 'b09', to: 'self' }, { from: 'self', to: 'c15' }, { from: 'self', to: 'b18' },
+  ], { height: 330 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c16', () => {
+    const rows = [], R = SC.rng(1601);
+    const P3 = mkGraph(3, [[0, 1], [1, 2]]), L3 = lapDense(P3, 'L'), x3 = [1, 3, 2];
+    rows.push({ name: '算例 1：$x^\\top Lx=5$（矩阵乘法）', analytic: 5, numeric: M.sum(x3.map((xi, i) => xi * M.sum(Array.from(L3[i], (v, j) => v * x3[j])))), tol: 1e-12 });
+    rows.push({ name: '算例 1：按边求和 $(1-3)^2+(3-2)^2=5$', analytic: 5, numeric: quad(P3, x3), tol: 1e-12 });
+    { const e = eigSym(L3).vals; rows.push({ name: '算例 1：$L$ 的特征值 $0,1,3$（Jacobi，差的绝对值之和）', analytic: 0, numeric: Math.abs(e[0]) + Math.abs(e[1] - 1) + Math.abs(e[2] - 3), tol: 1e-10 }); }
+    { const G = geoGraph(R, 60, 0.25), L = lapDense(G, 'L'), E = eigSym(L); let err = 0, orth = 0;
+      E.vecs.forEach((u, k) => { for (let i = 0; i < G.n; i++) { let s = 0; for (let j = 0; j < G.n; j++) s += L[i][j] * u[j]; err = Math.max(err, Math.abs(s - E.vals[k] * u[i])); } });
+      for (let a = 0; a < 5; a++) for (let b = a; b < 5; b++) orth = Math.max(orth, Math.abs(M.sum(E.vecs[a].map((v, i) => v * E.vecs[b][i])) - (a === b ? 1 : 0)));
+      rows.push({ name: 'Jacobi：随机几何图（60 点）上 $\\max|Lu-\\lambda u|$', analytic: 0, numeric: err, tol: 1e-9 });
+      rows.push({ name: 'Jacobi：特征向量正交归一（前 5 个）', analytic: 0, numeric: orth, tol: 1e-9 });
+      const x = M.range(0, G.n).map(() => R.normal()), xh = E.vecs.map(u => M.sum(u.map((v, i) => v * x[i])));
+      rows.push({ name: '二次型 $x^\\top Lx=\\sum_{(i,j)\\in E}(x_i-x_j)^2=\\sum_k\\lambda_k\\hat x_k^2$', analytic: quad(G, x), numeric: M.sum(E.vals.map((l, k) => l * xh[k] * xh[k])), tol: 1e-8, relative: true });
+      rows.push({ name: '帕塞瓦尔：$\\|x\\|^2=\\|\\hat x\\|^2$', analytic: M.sum(x.map(v => v * v)), numeric: M.sum(xh.map(v => v * v)), tol: 1e-10, relative: true });
+      const es = eigSym(lapDense(G, 'Lsym')).vals; rows.push({ name: '$L_{\\text{sym}}$ 的最大特征值 $\\le2$（记为 $\\min(0,2-\\lambda_{\\max})$）', analytic: 0, numeric: Math.min(0, 2 - es[es.length - 1]), tol: 1e-12 });
+      const ea = eigSym(lapDense(G, 'Ahat')).vals; rows.push({ name: '$\\hat A$ 的最大特征值 = 1', analytic: 1, numeric: ea[ea.length - 1], tol: 1e-10 }); rows.push({ name: '$\\hat A$ 的最小特征值 $>-1$（记为 $\\min(0,\\mu_n+1)$）', analytic: 0, numeric: Math.min(0, ea[0] + 1), tol: 0 }); }
+    { const ax = propVec(TOY, [1, 0, 2, -1], 'gcn'); rows.push({ name: '算例 2：$(\\hat Ax)_0=0.9107$', analytic: 0.9107, numeric: ax[0], tol: 5e-5 }); rows.push({ name: '算例 2：$(\\hat Ax)_3=-1/2+2/\\sqrt8=0.2071$', analytic: -0.5 + 2 / Math.sqrt(8), numeric: ax[3], tol: 1e-12 }); rows.push({ name: '算例 2：$(\\hat Ax)_2=0.4351$', analytic: 0.4351, numeric: ax[2], tol: 5e-5 });
+      const e = eigSym(lapDense(TOY, 'Ahat')).vals; rows.push({ name: '算例 2：$\\hat A$ 的特征值 $-0.1477$、$0.5643$', analytic: 0, numeric: Math.abs(e[0] + 0.1477) + Math.abs(e[2] - 0.5643), tol: 1e-4 }); }
+    { const G = sbm(R, 60, 3, 0.8, 6), X = feats(R, G.y, 3, 5, 1.5), tr = [0, 1, 20, 21, 40, 41], Ws = gcnInit(R, [5, 4, 3]), g = gcnLossGrad(G, X, G.y, tr, Ws, 'gcn', 5e-4).grads[0][2][1], eps = 1e-6;
+      Ws[0][2][1] += eps; const lp = gcnLossGrad(G, X, G.y, tr, Ws, 'gcn', 5e-4).loss; Ws[0][2][1] -= 2 * eps; const lm = gcnLossGrad(G, X, G.y, tr, Ws, 'gcn', 5e-4).loss; Ws[0][2][1] += eps;
+      rows.push({ name: '3.5：GCN 反向传播 $\\partial\\mathcal J/\\partial W_1[2,1]$ = 中心差分', analytic: (lp - lm) / (2 * eps), numeric: g, tol: 1e-6, relative: true });
+      const g2 = gcnLossGrad(G, X, G.y, tr, Ws, 'gcn', 5e-4).grads[1][3][2]; Ws[1][3][2] += eps; const lp2 = gcnLossGrad(G, X, G.y, tr, Ws, 'gcn', 5e-4).loss; Ws[1][3][2] -= 2 * eps; const lm2 = gcnLossGrad(G, X, G.y, tr, Ws, 'gcn', 5e-4).loss; Ws[1][3][2] += eps;
+      rows.push({ name: '3.5：GCN 反向传播 $\\partial\\mathcal J/\\partial W_2[3,2]$ = 中心差分', analytic: (lp2 - lm2) / (2 * eps), numeric: g2, tol: 1e-6, relative: true }); }
+    { const K = 3, h = 0.2, mu = [[1, 0], [-0.5, Math.sqrt(3) / 2], [-0.5, -Math.sqrt(3) / 2]], B = 200000; let s = 0; for (let b = 0; b < B; b++) { const c = R.random() < h ? 0 : 1 + Math.floor(R.random() * 2); s += mu[c][0]; }
+      rows.push({ name: '3.6：邻居均值的信号因子 $(hK-1)/(K-1)=-0.2$（$h=0.2$，模拟）', analytic: (h * K - 1) / (K - 1), numeric: s / B, tol: 0.006 }); }
+    { const d = 50, S = 10, h = M.range(0, d).map(() => R.normal() * 1.5), s2 = M.variance(h, 0), est = sampleMeans(R, h, S, 40000);
+      rows.push({ name: '3.7：采样方差 $\\frac{s^2}{S}\\frac{d-S}{d-1}$（$d=50,S=10$，模拟 40 000 次）', analytic: s2 / S * (d - S) / (d - 1), numeric: M.variance(est, 0), tol: 0.04, relative: true });
+      rows.push({ name: '3.7：采样均值无偏', analytic: M.mean(h), numeric: M.mean(est), tol: 0.01 }); }
+    rows.push({ name: '习题 5：$\\frac{4}{25}\\cdot\\frac{175}{199}=0.1407$', analytic: 0.1407, numeric: 4 / 25 * 175 / 199, tol: 5e-5 });
+    { const r = gatAlpha([[1, 0], [0, 1], [1, 1]], [0.5, 0], [1, -1]); rows.push({ name: '算例 3：$\\alpha_{ii}=0.6370$', analytic: 0.637, numeric: r.a[0], tol: 5e-5 }); rows.push({ name: '算例 3：$\\alpha_{ij_1}=0.1286$', analytic: 0.1286, numeric: r.a[1], tol: 5e-5 });
+      rows.push({ name: "算例 3：$h_i'=(0.8714,\\ 0.3630)$（两分量之和）", analytic: 0.8714 + 0.363, numeric: r.a[0] + r.a[2] + r.a[1] + r.a[2], tol: 1e-4 });
+      const r2 = gatAlpha([[1, 0], [0, 1], [1, 1]], [0.9, 0], [1, -1]), r3 = gatAlpha([[1, 0], [0, 1], [1, 1]], [0.5, 0], [1, -1]);
+      rows.push({ name: '3.8：静态注意力——改变 $a_{\\text{src}}$ 不改变邻居的排序', analytic: 1, numeric: JSON.stringify(r2.a.map((v, i) => i).sort((p, q) => r2.a[q] - r2.a[p])) === JSON.stringify(r3.a.map((v, i) => i).sort((p, q) => r3.a[q] - r3.a[p])) ? 1 : 0, tol: 0 }); }
+    { const e = [2, 0, -1], ex = e.map(Math.exp), z = M.sum(ex); rows.push({ name: '习题 6：$\\alpha_1=e^2/(e^2+1+e^{-1})=0.844$', analytic: 0.844, numeric: ex[0] / z, tol: 5e-4 }); }
+    { const G = sbm(R, 200, 3, 0.8, 8), X = feats(R, G.y, 3, 4, 1.5), T = topSpace(G, 'gcn'), lim = T.proj(X), mu = muStar(G, 'gcn', SC.rng(3), 600);
+      const fro = (A, B) => Math.sqrt(M.sum(A.map((r, i) => M.sum(Array.from(r, (v, k) => (v - B[i][k]) ** 2))))); let H = X; for (let k = 0; k < 10; k++) H = prop(G, H, 'gcn');
+      rows.push({ name: '3.9：$\\|\\hat A^{10}X-u_1u_1^\\top X\\|\\le\\mu_*^{10}\\|X-u_1u_1^\\top X\\|$（记为 $\\min(0,\\text{界}-\\text{距离})$）', analytic: 0, numeric: Math.min(0, mu ** 10 * fro(X, lim) * (1 + 1e-6) - fro(H, lim)), tol: 0 });
+      const Ae = eigSym(lapDense(G, 'Ahat')).vals, muJ = Math.max(Math.abs(Ae[0]), Ae[Ae.length - 1 - T.nc]); rows.push({ name: '3.9：幂迭代的 $\\mu_*$ = Jacobi 的 $\\max(|\\mu_2|,|\\mu_n|)$', analytic: muJ, numeric: mu, tol: 2e-3 });
+      const rn = lim.map(r => Math.hypot(...r)), sd = G.deg.map(v => Math.sqrt(v + 1)); rows.push({ name: '3.9：极限的行范数 $\\propto\\sqrt{\\tilde d_i}$（相关系数）', analytic: 1, numeric: T.nc === 1 ? M.corr(rn, sd) : 1, tol: 1e-9 });
+      const Ed = Hh => { const AH = prop(G, Hh, 'gcn'); let s = 0; Hh.forEach((r, i) => { for (let c = 0; c < r.length; c++) s += r[c] * (r[c] - AH[i][c]); }); return s; };
+      rows.push({ name: '3.9：$E(\\hat AH)\\le\\mu_*^2E(H)$（记为 $\\min(0,\\mu_*^2E(H)-E(\\hat AH))$）', analytic: 0, numeric: Math.min(0, mu * mu * Ed(X) * (1 + 1e-6) - Ed(prop(G, X, 'gcn'))), tol: 0 }); }
+    { const st = mkGraph(4, [[0, 1], [0, 2], [0, 3]]), e = eigSym(lapDense(st, 'L')).vals, ax = propVec(st, [2, 1, 1, 0], 'gcn');
+      rows.push({ name: '习题 1：星形图 $L$ 的特征值 $0,1,1,4$', analytic: 0, numeric: Math.abs(e[0]) + Math.abs(e[1] - 1) + Math.abs(e[2] - 1) + Math.abs(e[3] - 4), tol: 1e-10 });
+      rows.push({ name: '习题 1：$x^\\top Lx=6$', analytic: 6, numeric: quad(st, [2, 1, 1, 0]), tol: 1e-12 });
+      rows.push({ name: '习题 2：$(\\hat Ax)_0=0.5+2/\\sqrt8=1.2071$', analytic: 1.2071, numeric: ax[0], tol: 5e-5 }); rows.push({ name: '习题 2：$(\\hat Ax)_3=2/\\sqrt8=0.7071$', analytic: 0.7071, numeric: ax[3], tol: 5e-5 });
+      /* 行向量 e_0ᵀ Pᵏ：q ← q P */
+      const dt = st.deg.map(v => v + 1); let q = [1, 0, 0, 0]; for (let k = 0; k < 300; k++) { const nq = [0, 0, 0, 0]; for (let i = 0; i < 4; i++) { nq[i] += q[i] / dt[i]; st.nb[i].forEach(j => { nq[j] += q[i] / dt[i]; }); } q = nq; }
+      rows.push({ name: '习题 3：$(\\tilde D^{-1}\\tilde A)^{k}$ 的行 → $\\pi_0=\\tilde d_0/\\sum\\tilde d=4/10$', analytic: 0.4, numeric: q[0], tol: 1e-9 }); }
+    rows.push({ name: '自测 3.9(a)：$\\lceil\\ln0.01/\\ln0.9\\rceil=44$', analytic: 44, numeric: Math.ceil(Math.log(0.01) / Math.log(0.9)), tol: 0 });
+    rows.push({ name: '自测 3.6(a)：信号因子 $(0.2\\times3-1)/2=-0.2$', analytic: -0.2, numeric: (0.2 * 3 - 1) / 2, tol: 1e-12 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

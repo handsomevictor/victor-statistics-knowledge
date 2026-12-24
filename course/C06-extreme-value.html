@@ -1,0 +1,1283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C06 极值理论与尾部风险 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C06">
+<main><h1>C06 极值理论与尾部风险：为最坏的一天建模</h1>
+<p class="subtitle">风险管理关心的不是平均的一天，而是最坏的那几天：一年一遇、十年一遇的损失有多大？两种顺手的办法都靠不住。用正态分布算，会错得离谱：按日波动 3% 计，正态分布说 BTC 单日跌 25% 这种事，从宇宙诞生等到今天也等不到一次。直接数历史数据也不行：99.9% 的分位数背后可能只有两三个观测。极值理论（extreme value theory，EVT）给出了一条中间道路。它证明：不论原来的分布是什么，只要满足适当的条件，最极端的那一段都近似服从同一族分布，而这族分布只有少数几个参数。所以我们可以只用尾部的观测去拟合尾部，再沿着拟合出的曲线，推算比样本更极端的水平。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>正态分布在尾部错在哪？「厚尾」到底是什么意思？</td><td>尾部概率、幂律、尾部指数</td><td>3.1</td></tr>
+<tr><td>每个月最坏的一天服从什么分布？</td><td>块最大值与广义极值分布 GEV（Fisher–Tippett–Gnedenko 定理）</td><td>3.2–3.3</td></tr>
+<tr><td>超过某个高阈值的损失服从什么分布？阈值怎么选？</td><td>超阈值方法 POT 与广义帕累托分布 GPD、平均超额图</td><td>3.4</td></tr>
+<tr><td>尾部有多厚？</td><td>Hill 估计量</td><td>3.5</td></tr>
+<tr><td>怎样算 99.9% 的风险价值 VaR 与期望损失 ES？波动率在变怎么办？</td><td>GPD 尾部公式、条件 EVT（GARCH + GPD）</td><td>3.6–3.7</td></tr>
+<tr><td>VaR 模型好不好？</td><td>Kupiec 与 Christoffersen 回测</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">分位数、VaR 与 ES（<a href="A03-continuous-distributions.html">A03</a>、<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>这两个指标把「最坏的情况有多坏」变成一个数。本章用损失 $L$ 来写，$L$ 等于负的收益：跌 5% 就是 $L=5\%$。</p>
+  <p><strong>风险价值</strong>（Value at Risk，VaR，也叫在险价值）是一条线。取置信水平 $p$，例如 99%，那么损失超过这条线的概率只有 $1-p$，也就是 1%。写成公式，它就是损失的 $p$ 分位数：$\text{VaR}_p=F_L^{-1}(p)$，其中 $F_L$ 是 $L$ 的分布函数。</p>
+  <p><strong>期望损失</strong>（expected shortfall，ES，又叫 CVaR）回答下一个问题：一旦越过这条线，平均亏多少？</p>
+  $$\text{ES}_p=\E[L\mid L>\text{VaR}_p]=\frac1{1-p}\int_p^1\text{VaR}_u\,du$$
+  <p>第一个等号是定义。第二个等号说的是同一件事：把比 $p$ 更高的所有 VaR 取平均。例如有 1 000 天的数据，99% VaR 大约卡在第 10 坏的那一天，99% ES 就是最坏的 10 天的平均损失。Basel 的市场风险框架 FRTB（交易账簿基本审查）采用的指标就是 ES。</p>
+  <p>如果损失服从正态 $N(\mu,\sigma^2)$，两者都有现成公式：$\text{VaR}_p=\mu+\sigma z_p$，$\text{ES}_p=\mu+\sigma\,\varphi(z_p)/(1-p)$。$z_p$ 是标准正态的 $p$ 分位数，$\varphi$ 是标准正态的密度函数。例如 $\mu=0$、$\sigma=3\%$、$p=99\%$ 时 $z_p=2.326$，VaR 约 7.0%，ES 约 8.0%。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">最大值的分布与极大似然（<a href="A09-multiple-testing.html">A09</a>、<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>最大值不超过 $x$，等于说每一个数都不超过 $x$。所以，若 $X_1,\dots,X_n$ 独立同分布、分布函数为 $F$，则 $M_n=\max_iX_i$ 的分布函数是 $\P(M_n\le x)=\P(\text{所有 }X_i\le x)=F(x)^n$。例如每天有 99% 的可能损失不超过 7%，那么一个月 21 天全都不超过 7% 的概率是 $0.99^{21}\approx0.81$。</p>
+  <p>后面取极限时要用到：$(1+a/n)^n\to e^{a}$。例如 $a=-1$、$n=1000$ 时，左边是 0.3677，右边 $e^{-1}=0.3679$，已经几乎一样。</p>
+  <p>极大似然估计（maximum likelihood estimation，MLE）是选参数的办法：哪组参数让手上这批数据出现的可能性最大，就选哪组。估计值的标准误来自信息矩阵，也就是对数似然在最高点附近弯得多厉害：越尖，估得越准。本章 GEV 和 GPD 的参数都用它估计。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">GARCH 与波动率聚集（<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>大涨大跌往往扎堆出现，这叫波动率聚集。GARCH 模型用来预测「今天的波动有多大」。它先把收益拆成两部分：$r_t=\sigma_tz_t$，$\sigma_t$ 是当天的波动率，$z_t$ 是去掉波动率之后剩下的随机部分，独立同分布、均值 0、方差 1。</p>
+  <p>GARCH(1,1) 再规定方差怎么变：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$。今天的方差等于一个保底常数，加上对昨天涨跌的反应，再加上对昨天方差的记忆。右边全是昨天就知道的量，所以可以提前一天算出 $\sigma_t$。</p>
+  <p>拟合以后，用收益除以估计的波动率，得到标准化残差 $\hat z_t=r_t/\hat\sigma_t$。它近似独立同分布，但通常仍有厚尾，也就是峰度大于正态的 3。3.7 节会对标准化残差使用极值理论，只是那里先把收益换成损失 $L_t=-r_t$，这样大跌就落在右尾。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>厚尾 / 幂律尾</td><td>heavy / power-law tail</td><td>极端值比正态分布预计的多得多。幂律尾指 $\P(L>x)\approx Cx^{-\alpha}$：$x$ 越大，概率按幂函数慢慢降，而不是按指数飞快地降</td></tr>
+<tr><td>尾部指数</td><td>tail index</td><td>上式里的 $\alpha$，越小尾部越厚。它的倒数 $\xi=1/\alpha$ 叫形状参数，越大尾部越厚。$\alpha$ 阶及以上的矩不存在</td></tr>
+<tr><td>块最大值</td><td>block maxima</td><td>把数据分成等长的块（如每月），取每块的最大损失</td></tr>
+<tr><td>广义极值分布</td><td>generalized extreme value (GEV)</td><td>块最大值标准化后大致服从的分布，含 Gumbel、Fréchet、Weibull 三型</td></tr>
+<tr><td>超阈值方法</td><td>peaks over threshold (POT)</td><td>定一个很高的门槛 $u$，只用超过它的观测建模</td></tr>
+<tr><td>广义帕累托分布</td><td>generalized Pareto distribution (GPD)</td><td>超过高门槛的那部分 $L-u\mid L>u$ 大致服从的分布</td></tr>
+<tr><td>平均超额函数</td><td>mean excess function</td><td>已经超过 $u$ 时，平均再多出多少：$e(u)=\E[L-u\mid L>u]$。GPD 下，它对 $u$ 画出来是直线</td></tr>
+<tr><td>Hill 估计量</td><td>Hill estimator</td><td>用最大的 $k$ 个观测的对数估计 $\xi$</td></tr>
+<tr><td>返回水平</td><td>return level</td><td>平均每 $T$ 个块被超过一次的水平（「$T$ 年一遇」）</td></tr>
+<tr><td>期望损失</td><td>expected shortfall (ES)</td><td>损失超过 VaR 的那些日子，平均亏多少</td></tr>
+<tr><td>突破</td><td>violation / exceedance</td><td>某天的实际损失超过了当天的 VaR</td></tr>
+<tr><td>回测</td><td>backtesting</td><td>把过去每天的 VaR 预测与实际损失对比，检查突破的次数对不对、是不是扎堆</td></tr>
+</tbody></table></div>
+<p>有几个字母在本章里有两个意思，先说明一下。$\alpha$ 在 3.1–3.5 是尾部指数，在 GARCH 里是对昨天涨跌的反应。$\beta$ 在 GPD 里是尺度，在 GARCH 里是对昨天方差的记忆。GEV 的 $\mu$ 和 $\sigma$ 只表示位置和尺度，不是均值和标准差。$p$ 一般指置信水平，只有在检验结果里写成「$p=0.013$」时才是 p 值。</p>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A03：分布函数、分位数；A05：矩与峰度</li>
+      <li>A09：最大值的分布；A07：极大似然</li>
+      <li>A15：GARCH</li>
+      <li>A08：似然比检验与 $\chi^2$ 分布</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>解释为什么正态分布严重低估尾部风险，并用尾部指数度量厚尾</li>
+      <li>推导块最大值的极限分布，拟合 GEV 并计算返回水平及其不确定性</li>
+      <li>用平均超额图和参数稳定图选阈值，拟合 GPD，用 Hill 估计量交叉检查</li>
+      <li>手算 GPD 下的 VaR 与 ES，并用 GARCH + EVT 做条件风险估计</li>
+      <li>用 Kupiec 与 Christoffersen 检验回测 VaR 模型，理解它们查出问题的能力（功效）有限</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：从中心猜尾部是行不通的</h2>
+<p>假设 BTC 日收益的标准差是 3%。正态分布说：单日跌超 15%（5 个标准差）的概率是 $2.9\times10^{-7}$，平均九千多年才有一次。但 2020 年 3 月 12 日 BTC 一天跌了将近 40%，2017–2022 年间跌超 15% 的日子有好几个。</p>
+<p>问题出在哪里？正态分布只有均值和方差两个参数。这两个数一定，尾部降得多快也就跟着定死了，没有单独的参数去描述极端的日子。用它去猜尾部，等于假设极端的日子和普通的日子遵循同一条衰减规律。正态的尾部按 $e^{-x^2/2}$ 衰减，越往外降得越快。真实的金融收益更像按 $x^{-3}$ 衰减：损失的幅度翻一倍，概率只降到八分之一。</p>
+<p>那直接数历史数据呢？5 年约 1 800 个交易日，99% 分位数背后有 18 个观测，还算可以。99.9% 分位数背后只有不到 2 个观测，换一段历史，结果就会大变。而且这个办法永远给不出比历史最坏还坏的值。</p>
+<p>极值理论的思路和中心极限定理很像。中心极限定理说：很多个独立的量加起来，不管单个长什么样，只要方差有限，<em>和</em>的分布标准化后都趋于正态。极值理论说：<em>最大值</em>的分布标准化后，也会趋于一族固定的分布；<em>超过高阈值的部分</em>，则趋于另一族密切相关的分布。两者都几乎与原分布无关，而且共用一个关键的形状参数 $\xi$，它描述尾部有多厚。</p>
+<p>所以做法是：只用尾部的数据，估计出 $\xi$ 和尺度，再沿着拟合出的曲线往外推。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 厚尾与尾部指数</h3>
+<p>「厚尾」要能量出来，才谈得上建模。先做一个公平的比较：取两个方差都为 1 的分布，一个是正态，一个是自由度为 3 的 $t$ 分布，看它们超过 $k$ 个标准差的概率差多少（Python [1]）。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$k$</th><th>正态 $\P(X>k)$</th><th>$t_3$（标准化）$\P(X>k)$</th><th>比值</th></tr></thead>
+<tbody>
+<tr><td>3</td><td>$1.35\times10^{-3}$</td><td>$6.92\times10^{-3}$</td><td>5</td></tr>
+<tr><td>5</td><td>$2.87\times10^{-7}$</td><td>$1.62\times10^{-3}$</td><td>5 650</td></tr>
+<tr><td>10</td><td>$7.6\times10^{-24}$</td><td>$2.1\times10^{-4}$</td><td>$2.8\times10^{19}$</td></tr>
+</tbody></table></div>
+<p>方差明明一样，尾部却天差地别。原因是衰减的方式不同：</p>
+<ul>
+  <li><strong>正态</strong>：$x$ 较大时，$\P(X>x)\approx\varphi(x)/x\propto e^{-x^2/2}/x$。指数上是 $x^2$，所以越往外降得越快。表里从 5 走到 10，概率缩小了 16 个数量级。</li>
+  <li><strong>$t_\nu$</strong>：$x$ 较大时，$\P(X>x)\approx Cx^{-\nu}$，是一个幂函数。$x$ 每翻一倍，概率总是乘上同一个数 $2^{-\nu}$。$\nu=3$ 时是八分之一：表里从 5 走到 10，$1.62\times10^{-3}$ 变成 $2.1\times10^{-4}$，差不多正是这个比例。</li>
+</ul>
+<p>像 $Cx^{-\alpha}$ 这样按幂函数衰减的尾部，叫<strong>幂律尾</strong>。两边取对数，得到 $\log\P(X>x)\approx\log C-\alpha\log x$。所以把横轴和纵轴都取对数，幂律尾是一条斜率为 $-\alpha$ 的直线，正态尾则不断向下弯折。</p>
+<p>$\alpha$ 叫<strong>尾部指数</strong>，越小尾部越厚。它的倒数 $\xi=1/\alpha$ 叫<strong>形状参数</strong>，越大尾部越厚。后面的公式都用 $\xi$ 来写。</p>
+<p>$\alpha$ 还决定哪些矩存在。$m$ 阶矩（<a href="A05-transformations-moments.html">A05</a>）要对 $|x|^m$ 取平均。$x$ 越大，$|x|^m$ 越大，出现的概率越小，就看哪边更快。</p>
+<p>把横轴切成 1 到 2、2 到 4、4 到 8 这样一段段，每一段都比前一段远一倍。从一段走到下一段，$|x|^m$ 变成 $2^m$ 倍，落在这一段里的概率变成 $2^{-\alpha}$ 倍。两者相乘，这一段对平均值的贡献就是前一段的 $2^{m-\alpha}$ 倍。$m<\alpha$ 时，这个倍数小于 1，贡献一段比一段小，加起来有限。$m\ge\alpha$ 时，贡献不缩小，加起来就是无穷。结论是：$\E|X|^m<\infty$ 当且仅当 $m<\alpha$。</p>
+<p>拿 $t_3$ 来说，$\alpha=3$：二阶矩存在，所以有方差；四阶矩无穷，所以没有峰度。这时硬去算样本峰度，数字会随样本量不断变大，永远稳定不下来。</p>
+<p>实证研究中，股票日收益的 $\alpha$ 通常在 3–5，加密货币在 2.5–4。也就是说方差一般存在，峰度常常不存在。</p>
+
+<div class="viz" id="viz-tail">
+  <p class="viz-title"><span class="viz-no">图 1</span>正态尾 vs 幂律尾</p>
+  <p class="viz-desc">这张图对比两种尾部衰减的快慢，两条曲线的方差都是 1。左图是密度，纵轴取对数。右图是尾部概率 $\P(X>x)$，横轴和纵轴都取对数，幂律尾在右端会变成直线。</p>
+  <div class="controls" id="ctl-tail"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tail-d"></div>
+    <div class="sc-chart" id="ch-tail-s"></div>
+  </div>
+  <div id="ro-tail"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先看默认的 $\nu=3$：左图中间部分和最右边，两条曲线各差多远？</li>
+      <li>看右图中 $t$ 分布在 $x>4$ 的部分：是不是接近直线，斜率大约是多少？</li>
+      <li>把「t 分布自由度 ν」从 3 调到 30。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认的 $\nu=3$ 时，左图在 3 个标准差以内，两条曲线看起来挨得很近，而且互有高低。正中间 $t$ 分布高，1–2.5 个标准差处正态高，最多差两倍左右。纵轴取了对数，这点差别不显眼。过了 3 个标准差，$t$ 分布一直在上面，越往右差得越多，最后差好几个数量级。所以只看中间，猜不出尾部会差这么多。</li>
+      <li>$\nu=3$ 时，右图 $t$ 分布的尾部接近直线，斜率接近 $-\nu=-3$；正态曲线一路加速下坠。$\nu$ 很大时，要到更远的地方斜率才会接近 $-\nu$，图里这一段还看不到。</li>
+      <li>$\nu$ 越大越接近正态。但即使 $\nu=30$，在 6 个标准差以外两者仍相差一个数量级以上：中间早就像正态了，尾部是最后才收敛的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 块最大值的极限：GEV</h3>
+<p>现在问：每个月最坏的一天，服从什么分布？如果知道每日损失的分布 $F$，答案就是 $F(x)^n$。但我们恰恰不知道 $F$ 的尾部长什么样，而 $F$ 差一点点，$n$ 次方之后会差很多。所以要另找一条路：看看 $n$ 很大时，最大值的分布有没有一个不依赖 $F$ 细节的极限。</p>
+<p>设 $M_n$ 是 $n$ 个独立同分布的损失的最大值。$n$ 越大，$M_n$ 越往右跑，直接取极限没有意义。做法和中心极限定理一样，先标准化：减去一个中心 $b_n$，再除以一个尺度 $a_n>0$。问题变成：能不能找到 $a_n$、$b_n$，使 $(M_n-b_n)/a_n$ 的分布收敛到某个分布 $G$？这里要求 $G$ 是「非退化」的，意思是它不能缩成一个点。</p>
+<p>先看两个能手算的例子。思路都是：写出 $F^n$，代入标准化，再用 $(1+a/n)^n\to e^a$。中心怎么挑？挑一个「$n$ 个数里平均恰好有一个超过它」的位置，也就是单个数超过它的概率为 $1/n$。</p>
+<ul>
+  <li>对指数分布，$e^{-x}=1/n$ 解出 $x=\log n$。$n$ 变大时，它的最大值只是整体右移，散开的程度几乎不变。所以减去 $\log n$ 就够了，尺度取 1。</li>
+  <li>对 Pareto 分布，$x^{-\alpha}=1/n$ 解出 $x=n^{1/\alpha}$。它的最大值不只是右移，散开的程度也按 $n^{1/\alpha}$ 放大，光做减法不够。所以改用除法：把 $n^{1/\alpha}$ 当尺度，中心取 0。</li>
+</ul>
+<div class="derive">
+$$
+\begin{aligned}
+&\textbf{指数分布 }F(x)=1-e^{-x}\textbf{，取 }a_n=1,\ b_n=\log n\textbf{：} \\
+\P(M_n-\log n\le x) &= F(x+\log n)^n && \text{最大值：}F\text{ 的 }n\text{ 次方} \\
+&= \big(1-e^{-x-\log n}\big)^n=\Big(1-\frac{e^{-x}}{n}\Big)^n && e^{-\log n}=1/n \\
+&\to \exp(-e^{-x}) && \text{取 }a=-e^{-x}\text{：Gumbel} \\[4pt]
+&\textbf{Pareto 分布 }F(x)=1-x^{-\alpha}\ (x\ge1)\textbf{，取 }a_n=n^{1/\alpha},\ b_n=0\textbf{：} \\
+\P(M_n/n^{1/\alpha}\le x) &= \big(1-(n^{1/\alpha}x)^{-\alpha}\big)^n=\Big(1-\frac{x^{-\alpha}}{n}\Big)^n && (n^{1/\alpha})^{-\alpha}=1/n \\
+&\to \exp(-x^{-\alpha}) && \text{取 }a=-x^{-\alpha}\text{：Fréchet}
+\end{aligned}
+$$
+</div>
+<p>两个「→」都用了 $(1+a/n)^n\to e^a$，右栏写的是 $a$ 取什么。两个例子的极限不一样：第一个叫 Gumbel 分布，第二个叫 Fréchet 分布。指数尾的最大值，典型水平按 $\log n$ 慢慢涨；幂律尾的最大值按 $n^{1/\alpha}$ 涨，快得多。第三种情形是有上界的分布，例如均匀分布，极限是反向 Weibull 分布。</p>
+<p>会不会还有第四种、第五种？Fisher–Tippett–Gnedenko 定理说：不会。只要极限存在，就只有这三种，而且可以统一写成一个分布族，叫<strong>广义极值分布</strong>（generalized extreme value，GEV）。</p>
+<div class="box thm" id="fx-1">
+  <div class="box-title">Fisher–Tippett–Gnedenko 定理与 GEV</div>
+  <p>若 $(M_n-b_n)/a_n$ 依分布收敛到非退化分布 $G$，则 $G$ 必属于广义极值分布族</p>
+  $$G_{\xi,\mu,\sigma}(x)=\exp\Big\{-\Big[1+\xi\,\frac{x-\mu}{\sigma}\Big]^{-1/\xi}\Big\},\qquad 1+\xi\frac{x-\mu}{\sigma}>0,$$
+  <p>其中 $\xi=0$ 时理解为极限 $\exp\{-e^{-(x-\mu)/\sigma}\}$，也就是 Gumbel 分布。</p>
+  <ul>
+    <li>$\xi>0$：Fréchet 型，幂律尾，$\xi=1/\alpha$。$t$、Pareto 和多数金融收益属于这一型。</li>
+    <li>$\xi=0$：Gumbel 型，指数型尾，衰减比任何幂函数都快。正态、指数、对数正态属于这一型。</li>
+    <li>$\xi<0$：Weibull 型，有上界。均匀、Beta 属于这一型。</li>
+  </ul>
+</div>
+<p>这个式子和前面的两个例子是什么关系？把参数代进去就能看出来。</p>
+<ul>
+  <li>取 $\xi=1/\alpha$、$\mu=1$、$\sigma=\xi$。方括号里是 $1+\xi(x-1)/\xi=x$，它的指数是 $-1/\xi=-\alpha$，整个式子就变成 $\exp(-x^{-\alpha})$，正是刚才的 Fréchet。</li>
+  <li>取 $\mu=0$、$\sigma=1$，让 $\xi$ 趋于 0。把 $1/\xi$ 看成 $n$，$(1+\xi x)^{1/\xi}$ 就是 $(1+x/n)^n$，趋于 $e^x$。取倒数，$(1+\xi x)^{-1/\xi}$ 就趋于 $e^{-x}$。整个式子变成 $\exp(-e^{-x})$，正是刚才的 Gumbel。</li>
+</ul>
+<p>三个参数各管一件事。$\mu$ 是位置，决定块最大值的典型水平在哪里。$\sigma$ 是尺度，决定散得多开。$\xi$ 是形状，决定右尾有多厚，外推到远处时主要看它。</p>
+<p>这个定理的地位和中心极限定理相似。它说的是「如果有极限，极限只能是什么」，而对绝大多数常见分布，极限确实存在。</p>
+<p>但收敛的快慢因分布而异。正态分布的最大值收敛到 Gumbel 极慢。Python [2] 用 2 500 个正态数取一次最大值，反复做，再拟合 GEV，得到的 $\xi$ 仍是 −0.065，还没到极限值 0。实践中这不是大问题：我们不去假定 $\xi=0$，而是用 GEV 直接拟合手上的块最大值，$\xi$ 由数据决定。</p>
+
+<div class="viz" id="viz-bm">
+  <p class="viz-title"><span class="viz-no">图 2</span>块最大值的收敛</p>
+  <p class="viz-desc">这张图检验定理：最大值标准化之后，是不是真的接近极限分布？做法是从选定的分布抽 $n$ 个数取最大值，标准化，重复 2 000 次。直方图是这 2 000 个结果，橙色曲线是极限分布。正态分布使用 $b_n=\Phi^{-1}(1-1/n)$，$a_n=1/(n\varphi(b_n))$。读数里的 KS（Kolmogorov–Smirnov）距离，是两条分布函数曲线竖直方向差得最远的地方差多少，越小越像。</p>
+  <div class="controls" id="ctl-bm"></div>
+  <div class="sc-chart" id="ch-bm" style="height:320px"></div>
+  <div id="ro-bm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「原分布」选「指数」，把「块大小 n」从 5 增加到 1000，看 KS 距离怎么变。</li>
+      <li>切换到「正态」，同样操作，这次再看一眼样本均值。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>指数、Pareto、均匀分布在 $n=50$ 左右已和极限分布几乎重合：KS 距离降到约 0.03，这么小的差别光靠抽样噪声就能造成。</li>
+      <li>这三种分布的 KS 距离完全相同，这不是巧合。三种情形下，标准化最大值的精确分布函数都形如 $(1-g(x)/n)^n$，极限都是 $e^{-g(x)}$，而图中三者用的又是同一组均匀随机数。</li>
+      <li>正态分布收敛最慢：$n=5$ 时它的 KS 距离是四种里最大的。到 $n=1000$，KS 距离已经看不出差别，但样本均值约 0.49，仍明显低于 Gumbel 的均值 0.577。原因是正态的误差只按 $1/\log n$ 的速度缩小，$n$ 要大很多倍才能改善一点点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-gev">
+  <p class="viz-title"><span class="viz-no">图 3</span>GEV 分布族</p>
+  <p class="viz-desc">这张图看形状参数 $\xi$ 怎样改变尾部，固定 $\mu=0,\ \sigma=1$。左图是密度。右图把纵轴换成 $-\log(-\log G(x))$，叫「Gumbel 坐标」：Gumbel 分布在这个坐标里正好是直线，所以谁弯了、往哪边弯，一眼就能看出来。虚线是 $\xi=0$ 的 Gumbel 分布。</p>
+  <div class="controls" id="ctl-gev"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gev-d"></div>
+    <div class="sc-chart" id="ch-gev-g"></div>
+  </div>
+  <div id="ro-gev"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「形状参数 ξ」从 −0.5 拖到 0.5，看左图两端在哪里截止、右图往哪边弯，再看读数里的 99% 分位。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\xi<0$：密度在 $\mu-\sigma/\xi$ 处截止，右边有上界，再大的值不会出现。右图的曲线越来越陡，向上弯。</li>
+      <li>$\xi>0$：右尾拉长，改在左侧的 $\mu-\sigma/\xi$ 处截止。右图的曲线越来越平，向下弯。意思是要走到更大的 $x$，才能达到同样的概率：极端值比 Gumbel 预计的更极端。</li>
+      <li>影响很大：$\xi=0$ 时 99% 分位是 4.60，$\xi=0.3$ 时变成 9.92，翻了一倍还多。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 拟合 GEV 与返回水平</h3>
+<p>定理给了分布的形状，还剩三个参数要从数据里估。不过定理说的是标准化之后的最大值，而 $a_n$、$b_n$ 我们并不知道，怎么办？</p>
+<p>其实不需要知道。标准化只是减一个数、再除以一个数。设 $(M_n-b_n)/a_n$ 近似服从 GEV，位置是 $\mu_0$，尺度是 $\sigma_0$。倒推回去，$M_n$ 自己也近似服从 GEV：位置变成 $b_n+a_n\mu_0$，尺度变成 $a_n\sigma_0$，形状 $\xi$ 不变。所以可以直接拿原始的最大损失去拟合，$a_n$、$b_n$ 已经并进拟合出的 $\mu$ 和 $\sigma$ 里了。</p>
+<p>做法是：把日损失按月分块，每块 21 个交易日，取每月的最大损失 $m_1,\dots,m_N$，再用极大似然拟合 $(\mu,\sigma,\xi)$。把 GEV 的分布函数求导得到密度，取对数，对 $N$ 个月求和，就得到 $\xi\ne0$ 时的对数似然：</p>
+$$\ell(\mu,\sigma,\xi)=-N\log\sigma-\Big(1+\frac1\xi\Big)\sum_{i=1}^N\log t_i-\sum_{i=1}^Nt_i^{-1/\xi},\qquad t_i=1+\xi\frac{m_i-\mu}{\sigma}>0.$$
+<p>$t_i$ 只是把第 $i$ 个月的最大损失代进 GEV 方括号里的结果。让 $\ell$ 最大的那组 $(\mu,\sigma,\xi)$ 没有现成的公式，要用数值优化去找。</p>
+<p>参数本身不好懂，拟合后最有用的量是<strong>返回水平</strong>。「$T$ 个月一遇」的单日损失 $z_T$ 是这样一条线：任何一个月里，最大损失超过它的概率是 $1/T$。写成公式就是 $G(z_T)=1-1/T$。把 GEV 代进去，一层层剥开，就能解出 $z_T$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\exp\Big\{-\Big[1+\xi\frac{z_T-\mu}{\sigma}\Big]^{-1/\xi}\Big\} &= 1-\frac1T && \text{返回水平的定义} \\
+\Big[1+\xi\frac{z_T-\mu}{\sigma}\Big]^{-1/\xi} &= -\log\Big(1-\frac1T\Big)\equiv y_T && \text{两边取 }-\log\text{，右边记作 }y_T \\
+z_T &= \mu+\frac\sigma\xi\big(y_T^{-\xi}-1\big) && \text{两边取 }-\xi\text{ 次方，再解出 }z_T
+\end{aligned}
+$$
+</div>
+<p>$T$ 较大时，$y_T$ 约等于 $1/T$，所以 $y_T^{-\xi}$ 大约是 $T^\xi$。读法是：$\xi>0$ 时，返回水平随 $T$ 按幂函数增长，$\xi$ 越大涨得越快。</p>
+
+<div class="box example">
+  <div class="box-title">月度最大损失的返回水平</div>
+  <p class="step"><b>第 1 步</b>拟合。Python [3] 模拟了 20 年的日损失，共 240 个月，用 $t_3$ 分布，日波动 3%。对月度最大值拟合 GEV，得到 $\hat\xi=0.378$，$\hat\mu=4.287$，$\hat\sigma=2.072$。</p>
+  <p class="step"><b>第 2 步</b>算 $y_T$。取 $T=100$：$y_T=-\log(0.99)=0.01005$，$y_T^{-\xi}=0.01005^{-0.378}=5.69$。</p>
+  <p class="step"><b>第 3 步</b>代入公式：$z_{100}=4.287+\frac{2.072}{0.378}(5.69-1)=4.287+5.481\times4.69=30.0\%$。</p>
+  <p class="step"><b>第 4 步</b>和真值比。数据是模拟的，所以真值算得出来。设 $F$ 是 $t_3$ 日损失的分布函数，一个月 21 天都不超过 $z$ 的概率是 $F(z)^{21}$。令它等于 $1-1/T$，两边开 21 次方，再用分位数函数 $F^{-1}$ 反查，得到 $z$ 等于 $F^{-1}((1-1/T)^{1/21})$。代入 $T=100$，结果是 22.7%。估计偏高了 7 个百分点。</p>
+  <p class="step"><b>第 5 步</b>看不确定性。用参数自助法（parametric bootstrap）：把拟合出的 GEV 当成真的，反复生成 240 个月的数据，每次重新拟合，看估计值散得多开。100 个月一遇的 95% 区间是 [22.4, 40.9]，非常宽。原因是 240 个月里，平均只有 2.4 个月会超过这条线。那一带几乎没有数据，只能靠拟合出的曲线来推。</p>
+  <p class="step"><b>第 6 步</b>换成 10 个月一遇，对比一下。估计是 11.6%，区间是 [10.5, 13.2]，窄得多，因为平均有 24 个月会超过这条线。但真值 10.1% 恰好落在区间外面一点：区间窄，不等于每次都套得住真值。</p>
+</div>
+<p>这个例子说明了极值理论的基本代价：越往极端处走，不确定性越大。这种不确定性主要来自 $\xi$，它自己的 95% 区间就是 [0.26, 0.50]。把 $\mu$ 和 $\sigma$ 固定，只把 $\xi$ 从 0.26 换成 0.50，$z_{100}$ 就从 22.7% 变成 41.5%，和上面整个区间差不多宽。原因是 $\xi$ 出现在 $y_T^{-\xi}$ 的指数上。所以报告返回水平时，必须同时报告区间。</p>
+<p>「100 个月一遇」也容易误解。它不是说每隔 100 个月准时来一次，而是说每个月都有 1% 的可能。连续 100 个月里至少碰上一次的概率是 $1-0.99^{100}\approx63\%$，前提是各个月相互独立。</p>
+
+<div class="viz" id="viz-rl">
+  <p class="viz-title"><span class="viz-no">图 4</span>GEV 拟合与返回水平图</p>
+  <p class="viz-desc">这张图看返回水平估得准不准。横轴是返回期，也就是「多少块一遇」，取对数刻度；纵轴是返回水平。橙线是 GEV 拟合，阴影是参数自助法的 95% 区间，用了 100 次模拟，灰色虚线是真值。圆点是直接从数据读出的经验返回水平：第 $i$ 小的块最大值，对应返回期 $1/(1-(i-0.5)/N)$。数据是模拟的 $t_\nu$ 日损失，取 $\nu=3$，日波动 3%。</p>
+  <div class="controls" id="ctl-rl"></div>
+  <div class="sc-chart" id="ch-rl" style="height:340px"></div>
+  <div id="ro-rl"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「样本年数」从 20 降到 5，再增加到 40，看阴影的宽度。</li>
+      <li>比较「块大小」5 天（周）、21 天（月）、63 天（季），看橙线和灰色虚线差多远、阴影有多宽。注意横轴的单位是「块」，会跟着变：同样是 100 块一遇，选 5 天约是 2 年一遇，选 63 天是 25 年一遇。所以每次只看橙线离虚线多远，不要拿三次的高度互相比。</li>
+      <li>多次重新采样，观察橙线在右端的摆动。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>样本越短，区间越宽。而且越往右，区间张得越开，因为右端几乎没有数据，主要靠 $\hat\xi$ 推出来。</li>
+      <li>块越大，每块的最大值越接近 GEV，偏差越小；但块数越少，方差越大。这是典型的偏差–方差权衡。默认设置下选 5 天，区间很窄，右端却整段落在真值下方；选 63 天，区间宽，但套住了真值。</li>
+      <li>重新采样时，橙线的右端在真值上下大幅摆动，但真值通常仍落在阴影内。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.4 超阈值方法与 GPD</h3>
+<p>块最大值方法有一个明显的缺点：浪费数据。每个月 21 个观测只用了 1 个，某个月第二坏的一天，哪怕比别的月最坏的一天还糟，也被扔掉了。更节省的办法是定一个很高的阈值 $u$，凡是超过 $u$ 的观测都留下。这叫<strong>超阈值方法</strong>（peaks over threshold，POT）。</p>
+<p>我们关心的是超出的部分 $Y=L-u$，叫<strong>超额</strong>。要问的是：已经超过 $u$ 的条件下，再多出 $y$ 以内的概率是多少？记作 $F_u(y)=\P(L-u\le y\mid L>u)$。下面的定理说，$u$ 足够高时，超额也有一个固定的分布族，叫<strong>广义帕累托分布</strong>（generalized Pareto distribution，GPD）。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">Pickands–Balkema–de Haan 定理与 GPD</div>
+  <p>若 $F$ 的块最大值收敛到形状参数为 $\xi$ 的 GEV，则当阈值 $u$ 趋于分布的右端点时，超额的条件分布趋于广义帕累托分布：</p>
+  $$F_u(y)\approx H_{\xi,\beta}(y)=1-\Big(1+\frac{\xi y}{\beta}\Big)^{-1/\xi},\qquad y\ge0,\ \ \beta=\beta(u)>0.$$
+  <p>$\xi$ 与 GEV 的形状参数相同；$\xi=0$ 时为指数分布 $1-e^{-y/\beta}$；$\xi>0$ 时是（平移的）Pareto 型；$\xi<0$ 时 $y\le-\beta/\xi$。</p>
+</div>
+<p>「右端点」是损失可能取到的最大值，没有上界时就是无穷大。两个参数里，$\beta$ 是尺度，管超额大概有多大，它随阈值 $u$ 变。$\xi$ 是形状，管尾部有多厚，它不随 $u$ 变。拿一个数感受一下 $\xi$ 的作用：设 $u=4\%$、$\beta=2$。损失已经超过 4%，再多亏 4 个百分点以上的概率，$\xi=0$ 时是 $e^{-2}\approx13.5\%$，$\xi=0.3$ 时是 $1.6^{-1/0.3}\approx20.9\%$。</p>
+<p>为什么是这个形式？可以从 GEV 推过来，下面是一个启发式的推导，不是严格证明。思路是：先由 GEV 得到尾部概率 $1-F(x)$ 的近似，再代进条件概率相除。</p>
+<p>第一步，设 $F^n\approx G_{\xi,\mu,\sigma}$，两边取对数。</p>
+<p>左边是 $n\log F(x)$。$x$ 很大时 $F(x)$ 接近 1，而 $\log(1-\varepsilon)\approx-\varepsilon$，所以 $n\log F(x)\approx-n(1-F(x))$。</p>
+<p>右边取对数，外层的 $\exp$ 去掉，剩下 $-[1+\xi(x-\mu)/\sigma]^{-1/\xi}$。令两边相等，再除以 $-n$，就得到尾部概率的近似：</p>
+$$1-F(x)\approx\frac1n[1+\xi(x-\mu)/\sigma]^{-1/\xi}$$
+<p>第二步，代入条件概率：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(L>u+y\mid L>u) &= \frac{1-F(u+y)}{1-F(u)} && \text{条件概率的定义} \\
+&\approx \frac{[1+\xi(u+y-\mu)/\sigma]^{-1/\xi}}{[1+\xi(u-\mu)/\sigma]^{-1/\xi}} && \text{代入尾部近似，}1/n\text{ 约掉} \\
+&= \Big[1+\frac{\xi y}{\sigma+\xi(u-\mu)}\Big]^{-1/\xi} && \text{方括号里，分子除以分母 }1+\xi(u-\mu)/\sigma \\
+&= \Big(1+\frac{\xi y}{\beta}\Big)^{-1/\xi},\quad \beta=\sigma+\xi(u-\mu) && \text{正是 GPD 超过 }y\text{ 的概率}
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，GPD 的 $\xi$ 就是 GEV 的 $\xi$，而尺度 $\beta=\sigma+\xi(u-\mu)$ 随阈值 $u$ 按直线变化。</p>
+<p>由此还得到一个很有用的性质：<strong>阈值稳定性</strong>。若超过 $u_0$ 的超额服从 GPD$(\xi,\beta_0)$，那么把阈值再抬高到 $u>u_0$，超额仍然服从 GPD。形状 $\xi$ 不变，尺度变为 $\beta_0+\xi(u-u_0)$。习题 3 会证明它。</p>
+<p>阈值稳定性能帮我们选阈值。定义<strong>平均超额函数</strong> $e(u)$：损失已经超过 $u$ 时，平均再多出多少。$\xi<1$ 时，GPD$(\xi,\beta)$ 的均值是 $\beta/(1-\xi)$。把 $\beta$ 换成阈值 $u$ 处的尺度，就得到：</p>
+$$e(u)=\E[L-u\mid L>u]=\frac{\beta_0+\xi(u-u_0)}{1-\xi},$$
+<p>它是 $u$ 的线性函数，斜率 $\xi/(1-\xi)$。例如 $\xi=1/3$ 时斜率是 0.5：阈值每抬高 1 个百分点，平均超额就多半个百分点。这和正态的直觉相反。厚尾之下，损失越大，后面还可能多亏的就越多。</p>
+<p>阈值该定多高？这里要在两种毛病之间权衡。$u$ 太低，GPD 近似还不成立，估计有偏差。$u$ 太高，剩下的超额太少，估计的方差大。上面的性质给出了两个工具：</p>
+<ul>
+  <li><strong>平均超额图</strong>：对每个 $u$ 算出样本平均超额 $\hat e(u)$，画成曲线。厚尾数据的曲线从某个 $u$ 开始，大致成为向上倾斜的直线，那里就是 GPD 开始适用的地方。最右端只剩很少几个点，噪声大，不要过度解读。</li>
+  <li><strong>参数稳定图</strong>：在一系列阈值上分别拟合 GPD，画 $\hat\xi(u)$ 及其置信区间。阈值足够高之后，$\hat\xi$ 应大致不变。</li>
+</ul>
+<p>Python [4] 用 5 000 个观测试了几个阈值，真值是 0.333。以 80% 分位为阈值，$\hat\xi=0.21$，偏低，因为用进了太多中间的普通日子。以 90%–97.5% 分位为阈值，在 0.34–0.49 之间，忽高忽低。到 99% 分位，只剩 50 个超额，区间宽达 $\pm0.4$，几乎说明不了什么。实践中常取 90%–95% 分位附近，并检查结论对阈值是否敏感。</p>
+
+<div class="viz" id="viz-me">
+  <p class="viz-title"><span class="viz-no">图 5</span>阈值选择：平均超额图与参数稳定图</p>
+  <p class="viz-desc">这张图练习选阈值，数据是 5 000 天模拟日损失。左图是平均超额图，横轴是阈值 $u$，纵轴是样本平均超额 $\hat e(u)$，橙点为当前阈值。右图是参数稳定图：在各阈值上拟合 GPD，得到 $\hat\xi$ 与近似 95% 区间 $\hat\xi\pm1.96(1+\hat\xi)/\sqrt{N_u}$，其中 $N_u$ 是超额的个数。虚线为真值。</p>
+  <div class="controls" id="ctl-me"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-me-e"></div>
+    <div class="sc-chart" id="ch-me-x"></div>
+  </div>
+  <div id="ro-me"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「t₃」下，把「阈值分位」从 0.80 拖到 0.995，看左图橙点在曲线上的位置，以及右图的 $\hat\xi$ 和区间宽度。</li>
+      <li>换成「正态」，再看左图往哪边倾斜。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$t_3$：左图从中间起大致是一条向上的直线，这是厚尾的标志。右图里，低阈值的 $\hat\xi$ 偏低；阈值越高，超额越少，区间迅速变宽。</li>
+      <li>正态：左图向下倾斜。标准正态的平均超额在 $u$ 较大时约为 $1/u$，随 $u$ 递减：损失越大，后面能再多亏的越少，这是薄尾。右图的 $\hat\xi$ 多在 −0.2 左右，略低于极限值 0，原因和 3.2 一样，正态收敛得很慢。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 Hill 估计量</h3>
+<p>拟合 GPD 要用数值优化。如果只想快速知道尾部有多厚，而且确信是厚尾（$\xi>0$），有一个一行就能算完的估计量。把损失从大到小排序 $L_{(1)}\ge L_{(2)}\ge\cdots$，取最大的 $k$ 个：</p>
+$$\hat\xi^{\text{Hill}}_k=\frac1k\sum_{i=1}^k\log L_{(i)}-\log L_{(k+1)}.$$
+<p>第 $k+1$ 大的损失 $L_{(k+1)}$ 在这里当阈值。对数相减就是比值取对数，所以这个式子在算：最大的 $k$ 个损失各是阈值的多少倍，把这些倍数取对数，再平均。倍数越大，尾部越厚。</p>
+<p>为什么这个平均正好估计 $\xi$？设超过 $u$ 的部分精确服从 Pareto，$\P(L>x\mid L>u)=(x/u)^{-\alpha}$。看比值的对数 $\log(L/u)$，它超过 $s$ 就等于 $L$ 超过 $ue^s$，概率是 $(e^s)^{-\alpha}=e^{-\alpha s}$。这正是指数分布，均值为 $1/\alpha=\xi$。指数分布均值的极大似然估计就是样本均值。于是用 $L_{(k+1)}$ 当 $u$，把这 $k$ 个对数取平均，就得到 Hill 估计量。</p>
+
+<div class="box example">
+  <div class="box-title">手算 Hill</div>
+  <p class="step"><b>第 1 步</b>最大的 5 个日损失（%）：12、9、8、7、6。取 $k=4$，阈值是第 5 大的 $L_{(5)}=6$。</p>
+  <p class="step"><b>第 2 步</b>取对数：$\log12=2.485$，$\log9=2.197$，$\log8=2.079$，$\log7=1.946$，均值 2.177。阈值的对数是 $\log6=1.792$。</p>
+  <p class="step"><b>第 3 步</b>相减：$\hat\xi=2.177-1.792=0.385$，取倒数得 $\hat\alpha=2.60$。标准误约为 $\hat\xi/\sqrt k=0.19$，是估计值的一半。只用 4 个观测，这只是演示算法。</p>
+</div>
+
+<p>Hill 估计量的主要问题和选阈值一样。$k$ 太小，方差大。$k$ 太大，会用到不服从幂律的中心部分，产生偏差。常用的办法是画 <strong>Hill 图</strong>，也就是 $\hat\xi_k$ 对 $k$ 的曲线，从中找一段平稳的区域。Python [5] 的样本真值是 0.333：$k=25$–250 时估计在 0.37–0.42，偏高但还算稳定；$k=1000$ 时升到 0.60，因为 $t_3$ 的中心部分不是幂律。</p>
+<p>它还有两个限制。一是对平移敏感：给每个损失都加上同一个数，结果就变了，而且参与计算的损失必须是正的。二是不能估计 $\xi\le0$，因为它算出来总是正数。</p>
+
+<div class="viz" id="viz-hill">
+  <p class="viz-title"><span class="viz-no">图 6</span>Hill 图</p>
+  <p class="viz-desc">这张图练习在 Hill 图上找平稳段，数据是 5 000 天模拟损失。横轴是用了多少个最大的观测 $k$，蓝线是 Hill 估计 $\hat\xi_k$，阴影是近似 95% 区间 $\hat\xi_k(1\pm1.96/\sqrt k)$，橙点为当前的 $k$。虚线为真值，对 $t_\nu$ 分布就是 $1/\nu$。</p>
+  <div class="controls" id="ctl-hill"></div>
+  <div class="sc-chart" id="ch-hill" style="height:320px"></div>
+  <div id="ro-hill"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次选「t₂」「t₃」「t₅」（$\nu=2,3,5$），分别找 Hill 图中平稳的区段，看它到多大的 $k$ 为止。</li>
+      <li>切换到「精确 Pareto(α=3)」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k$ 小时剧烈波动，因为只用了几十个点。$k$ 增大后，在真值附近稳定一段。再往后向上偏离，因为混进了不服从幂律的中心部分。</li>
+      <li>$\nu$ 越大，可用的平稳区段越短：尾部越薄，要到越极端的地方才像幂律。默认设置下，$k=200$ 时 $t_2$ 的估计是 0.54，离真值 0.5 不远；$t_5$ 的估计是 0.33，真值只有 0.2，已经偏得很多。</li>
+      <li>精确 Pareto 没有「中心部分」，处处都是幂律，所以 $k$ 再大也不会偏离，一直稳定在真值附近。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.5</summary>
+  <p>(a) 某资产收益的尾部指数 $\alpha=2.5$，它的方差存在吗？峰度呢？(b) GEV 拟合得到 $\hat\xi=-0.1$，这对损失分布意味着什么？(c) 平均超额图在某个阈值之后变成水平线，说明什么？</p>
+  <p><strong>答</strong>：(a) 比 $\alpha$ 低的矩才存在。方差是二阶矩，$2<2.5$，存在；峰度要用四阶矩，$4>2.5$，所以峰度无穷。(b) 字面上说，损失有上界，属于 Weibull 型。这对金融损失通常不合理，更可能是样本太少或块太小造成的估计误差。(c) 斜率 $\xi/(1-\xi)=0$，也就是 $\xi=0$：指数型尾部，不管已经亏了多少，平均再多亏的数都一样。</p>
+</details>
+
+<h3>3.6 用 GPD 计算 VaR 与 ES</h3>
+<p>拟合好 GPD，就可以算我们真正要的东西：99% 甚至 99.9% 的 VaR 和 ES。难点是，GPD 只描述「已经超过 $u$ 之后」的事，还差一个「超过 $u$ 的概率」。这个概率不极端，直接数就行：$n$ 天里有 $N_u$ 天超过，频率就是 $N_u/n$。</p>
+<p>推导的思路是：先把两块乘起来，得到整条尾部的概率；再令尾部概率等于 $1-p$，反解出 VaR；最后在 VaR 上再加一段平均超额，得到 ES。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(L>x) &= \P(L>u)\,\P(L>x\mid L>u) && x>u\text{，乘法公式} \\
+&\approx \frac{N_u}n\Big(1+\xi\frac{x-u}\beta\Big)^{-1/\xi} && \text{经验频率 × GPD 超过 }x-u\text{ 的概率} \\
+1-p &= \frac{N_u}n\Big(1+\xi\frac{\text{VaR}_p-u}\beta\Big)^{-1/\xi} && \text{VaR 的定义：尾部概率等于 }1-p \\
+\text{VaR}_p &= u+\frac\beta\xi\Big[\Big(\frac{n}{N_u}(1-p)\Big)^{-\xi}-1\Big] && \text{乘 }n/N_u\text{，取 }-\xi\text{ 次方，解出 VaR} \\
+\text{ES}_p &= \text{VaR}_p+e(\text{VaR}_p)=\text{VaR}_p+\frac{\beta+\xi(\text{VaR}_p-u)}{1-\xi} && \text{把 VaR 当新阈值，用阈值稳定性} \\
+&= \frac{\text{VaR}_p}{1-\xi}+\frac{\beta-\xi u}{1-\xi} && \text{通分合并 VaR 的系数，要求 }\xi<1
+\end{aligned}
+$$
+</div>
+<p>VaR 公式里的 $\frac{n}{N_u}(1-p)$ 量的是「推得多远」：它是目标概率 $1-p$ 除以阈值处的概率 $N_u/n$。例如从 5% 推到 1%，这个数是 0.2；推到 0.1%，就是 0.02。它越小，取 $-\xi$ 次方以后越大，VaR 离 $u$ 越远；$\xi$ 越大，走得越快。</p>
+<div class="box example">
+  <div class="box-title">GPD 的 99% VaR 与 ES</div>
+  <p class="step"><b>第 1 步</b>列出输入。阈值 $u=4\%$，超过阈值的比例 $N_u/n=0.05$，GPD 拟合 $\xi=0.3$，$\beta=2$。</p>
+  <p class="step"><b>第 2 步</b>算推得多远。$\frac{n}{N_u}(1-p)=20\times0.01=0.2$，$0.2^{-0.3}=5^{0.3}=1.621$。</p>
+  <p class="step"><b>第 3 步</b>算 VaR。$\text{VaR}_{0.99}=4+\frac{2}{0.3}(1.621-1)=4+6.667\times0.621=8.14\%$。</p>
+  <p class="step"><b>第 4 步</b>算 ES。$\text{ES}_{0.99}=\frac{8.14}{0.7}+\frac{2-1.2}{0.7}=11.63+1.14=12.77\%$。</p>
+  <p class="step"><b>第 5 步</b>对比。若损失服从均值为 0 的正态，99% 的 ES 只比 VaR 高约 15%；这里高 57%。所以厚尾之下只看 VaR 是不够的：越过那条线之后，平均还要多亏一大截。</p>
+</div>
+<p>这个办法真的比别的好吗？Python [6] 在一份 5 000 天的 $t_3$ 样本上比较了四种数（单位 %）。「正态」用样本均值和标准差套正态公式；「历史」也叫历史模拟，直接取过去损失的分位数；「真」是 $t_3$ 分布的理论值。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$p$</th><th>正态 VaR</th><th>历史 VaR</th><th>GPD VaR</th><th>真 VaR</th><th>正态 ES</th><th>历史 ES</th><th>GPD ES</th><th>真 ES</th></tr></thead>
+<tbody>
+<tr><td>99%</td><td>6.68</td><td>8.18</td><td>7.73</td><td>7.86</td><td>7.64</td><td>12.94</td><td>13.93</td><td>12.13</td></tr>
+<tr><td>99.5%</td><td>7.39</td><td>10.52</td><td>10.35</td><td>10.12</td><td>8.29</td><td>16.74</td><td>19.04</td><td>15.44</td></tr>
+<tr><td>99.9%</td><td>8.85</td><td>18.69</td><td>21.23</td><td>17.69</td><td>9.64</td><td>30.96</td><td>40.25</td><td>26.69</td></tr>
+</tbody></table></div>
+<p>最清楚的一点是正态不行：在 99.9% 处，它的 VaR 只有真值的一半，ES 只有真值的三分之一多一点。GPD 在这份样本上反而高估了极端处，因为这次的 $\hat\xi=0.49$ 碰巧偏高，真值是 0.333。</p>
+<p>单个样本的比较说明不了太多，要看重复很多次的平均表现。Python [6] 的后半部分重复了 300 次，每次 2 000 天，都去估 99.9% VaR，真值是 17.69：</p>
+<ul>
+  <li>正态平均只有 9.19，约为真值的一半。</li>
+  <li>历史模拟平均 16.97，标准差 3.89：略微偏低，波动较大。</li>
+  <li>GPD 平均 17.57，标准差 3.18：偏差和波动都更小。</li>
+</ul>
+<p>GPD 最好，但它的标准差仍有真值的 18%。极端分位数本来就很难估计，好方法只能减轻困难，不能消除它。</p>
+
+<div class="viz" id="viz-var">
+  <p class="viz-title"><span class="viz-no">图 7</span>尾部拟合与 VaR / ES</p>
+  <p class="viz-desc">这张图看各种方法画出的尾部和真实尾部差多少。横轴是损失，纵轴是超过它的概率，都取对数。灰点是 5 000 天 $t_3$ 模拟损失的经验尾部概率，几条曲线是正态拟合、GPD 拟合和真值，GPD 的阈值取 95% 分位。水平虚线的高度是 $1-p$，它与各曲线的交点，横坐标就是各自的 VaR。</p>
+  <div class="controls" id="ctl-var"></div>
+  <div class="sc-chart" id="ch-var" style="height:360px"></div>
+  <div id="ro-var"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「置信水平 p」从 0.95 拖到 0.999，比较读数里的四种 VaR。</li>
+      <li>停在 0.999，多次重新采样，看哪种估计跳得最厉害。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p=0.95$ 时，历史、GPD 都和真值很接近，正态的 VaR 反而偏高：默认设置下是 4.70，真值是 4.08。原因是，厚尾分布的方差有很大一部分来自少数极端的日子。正态把这份方差摊到了普通的坏日子上，把它们说得比实际更坏。</li>
+      <li>$p$ 再往上走，关系就倒过来。正态曲线降得太快，和灰点越离越远，VaR 越来越偏低。ES 要把更极端的日子也平均进去，所以在 $p=0.95$ 时，正态的 ES 就已经偏低了。</li>
+      <li>历史模拟在 99.9% 处只依赖最大的 5 个观测，重新采样时跳动很大，且无法超出样本最大值。</li>
+      <li>GPD 是一条平滑的曲线，可以延伸到样本之外。但它的弯曲程度由 $\hat\xi$ 决定，$\hat\xi$ 本身也随样本摆动，所以 GPD 的 99.9% VaR 同样会跳。要比较谁更准，得看下一张图。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-mc">
+  <p class="viz-title"><span class="viz-no">图 8</span>99.9% VaR 估计的抽样分布</p>
+  <p class="viz-desc">这张图比较三种方法重复使用时的表现。从 $t_3$（日波动 3%）抽取 $n$ 天，分别用正态、历史模拟、GPD（阈值 95% 分位）估计 99.9% VaR，重复 200 次。每个箱子是 200 个估计的分布：箱子的位置看偏不偏，高矮看稳不稳。虚线为真值 17.69%。读数里的 RMSE（均方根误差）把偏差和波动合成一个数，越小越好。</p>
+  <div class="controls" id="ctl-mc"></div>
+  <div class="sc-chart" id="ch-mc" style="height:320px"></div>
+  <div id="ro-mc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「样本量 n」依次设为 500、2000、10000，比较三个箱子的位置、高矮和读数里的 RMSE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>正态估计很「稳定」，但稳定地错：箱子很矮，却远在真值下方。增加样本也无济于事，因为错在分布的形状，不在数据太少。</li>
+      <li>$n=500$ 时，历史模拟的 99.9% 分位就是最大值附近的观测，偏低且分散。GPD 的中位数更接近真值，但上方拖着很长的尾巴，因为 $\hat\xi$ 偶尔会估得很大。这时 GPD 的 RMSE 反而可能比历史模拟大。</li>
+      <li>$n$ 增大时，历史模拟与 GPD 都收敛到真值。$n=2000$ 和 10 000 时，GPD 的 RMSE 一般更小。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.7 条件 EVT：GARCH + GPD</h3>
+<p>以上方法都假设损失独立同分布。真实收益不是这样：波动率会聚集，平静期和动荡期的 99% VaR 应该不同。前面算出来的是一个「长期平均」的 VaR，也叫无条件 VaR，每天都用同一个数。它在动荡期会被频繁突破，在平静期又过于保守。</p>
+<p>聚集还带来第二个问题：极值会<strong>成串出现</strong>，大跌之后往往紧跟着大跌或大涨。度量这种聚集的量叫<strong>极值指数</strong> $\theta\in(0,1]$，$1/\theta$ 近似为一串极值的平均长度。例如 $\theta=0.5$，大致是说极值平均两个两个地来。$\theta<1$ 时，直接套用独立同分布下的公式，会错在三处：</p>
+<ul>
+  <li>高估「一段时间里至少碰上一次超过」的概率。例如问：这个月会不会至少有一天超过 $u$？超过的总天数没有变，但它们挤在少数几个月里，其余月份一次都没有，所以碰上的月份比独立时少。</li>
+  <li>低估一旦发生时的持续损失，因为坏日子会接连来。</li>
+  <li>GPD 的标准误算得偏小。一串里的几个超额讲的是同一件事，不能当成几份独立的证据。</li>
+</ul>
+<p>对策有两种。一种是<em>去聚类</em>：把相隔不远的超额视为同一串，只保留每串的最大值，再拟合 GPD。另一种是先把聚集「过滤」掉，再做 EVT。McNeil &amp; Frey（2000）的两步法用的就是第二种：</p>
+<ol>
+  <li>用 GARCH 拟合收益，得到条件波动率 $\hat\sigma_t$，再算标准化残差 $\hat z_t=L_t/\hat\sigma_t$。第 1 节的残差用的是收益 $r_t$，这里换成损失 $L_t=-r_t$，只差一个负号。这样大跌就在 $\hat z_t$ 的右尾，可以直接套 GPD。残差近似独立同分布，但仍厚尾，正好适合 EVT。</li>
+  <li>用 GPD 估计残差的 $p$ 分位数 $\hat q_p^z$，再乘回明天的波动率。明天的条件 VaR 为 $\text{VaR}_{t+1}=\hat\sigma_{t+1}\hat q^z_p$，ES 同理。这里假设平均收益小到可以忽略。</li>
+</ol>
+<p>两个工具分工明确：GARCH 处理「波动率在变」，EVT 处理「即使标准化后，尾部仍比正态厚」。</p>
+<p>算一个例子。Python [7] 中，残差的 99% 分位估计为 2.78。如果明天的波动率预测是 2%，VaR 就是 $2\%\times2.78=5.56\%$；如果市场动荡，预测是 5%，VaR 就升到 13.9%。残差的真实分布是方差为 1 的 $t_4$，99% 分位的真值是 2.65，估计相差不大。假如偷懒，直接假设残差是正态，就会用 2.33，99% VaR 会系统性偏低。</p>
+
+<h3>3.8 VaR 回测</h3>
+<p>有了 VaR 模型，怎么知道它好不好？把过去每天的预测拿出来，和当天的实际损失对比，这叫回测。损失超过 VaR 的那天记为一次「突破」，用 $I_t=\mathbb 1\{L_t>\text{VaR}_t\}$ 表示：突破了是 1，没突破是 0。</p>
+<p>若 VaR 模型正确，$I_t$ 应独立同分布于 Bernoulli$(1-p)$。意思是：每天像抛一枚不均匀的硬币，以 $1-p$ 的概率得到 1，也就是突破；各天互不影响。这句话包含两个要求。第一，突破的频率要对：99% VaR 应该约有 1% 的日子突破。第二，突破要散开：今天突破了，不该让明天更容易突破。两个经典检验各管一个，用的都是似然比检验（A08）：比较「假设模型正确」和「不加这个假设」时，数据出现的可能性差多少，差得太多就拒绝。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\textbf{Kupiec 无条件覆盖（POF）检验：}H_0:\ \P(I_t=1)=\pi_0=1-p \\
+\text{LR}_{\text{uc}} &= -2\log\frac{(1-\pi_0)^{n-x}\pi_0^{\,x}}{(1-\hat\pi)^{n-x}\hat\pi^{\,x}},\quad \hat\pi=\frac xn && n\text{ 天里突破 }x\text{ 次} \\
+&\stackrel{H_0}{\sim}\chi^2_1 && \text{一个约束的 Wilks 定理（A08）} \\[4pt]
+&\textbf{Christoffersen 独立性检验：} && \\
+\pi_{01} &= \P(I_t=1\mid I_{t-1}=0),\quad \pi_{11}=\P(I_t=1\mid I_{t-1}=1) && \text{一阶马尔可夫链（见 C05）} \\
+\text{LR}_{\text{ind}} &= -2\log\frac{L(\hat\pi_1)}{L(\hat\pi_{01},\hat\pi_{11})}\ \stackrel{H_0:\ \pi_{01}=\pi_{11}}{\sim}\ \chi^2_1 && \text{突破是否成串出现}
+\end{aligned}
+$$
+</div>
+<p>先看 <strong>Kupiec</strong>。它只数次数，不管突破发生在哪几天，所以叫「无条件」覆盖检验。名字里的 POF 是 proportion of failures，也就是突破的比例。</p>
+<p>设每天突破的概率是 $\pi$。没突破的 $n-x$ 天，每天的概率是 $1-\pi$；突破的 $x$ 天，每天的概率是 $\pi$；全部乘起来就是似然。</p>
+<p>公式里，分子用模型宣称的 $\pi_0$，对 99% VaR 就是 0.01；分母用实际频率 $\hat\pi$。统计量 LR 是似然比（likelihood ratio）取对数再乘 −2，$\hat\pi$ 离 $\pi_0$ 越远，LR 越大。突破太多或太少，LR 都会变大：太多说明 VaR 报低了，太少说明报高了。模型正确时，LR 在 $n$ 较大时近似服从自由度为 1 的 $\chi^2$ 分布，超过 3.84 的概率只有 5%，所以 3.84 就是 5% 水平的临界值。</p>
+<p>再看 <strong>Christoffersen</strong>。$\pi_{01}$ 是「昨天没突破，今天突破」的概率，$\pi_{11}$ 是「昨天突破了，今天又突破」的概率。突破互不相关时，两者应该相等。公式里的 $L(\cdot)$ 是似然，不是损失。分子不管昨天如何，只用一个突破概率 $\hat\pi_1$；分母允许两个概率不同。这个检验只比较相邻两天。如果扎堆的突破之间隔着一两天，它就不容易发现。</p>
+<div class="box example">
+  <div class="box-title">Kupiec 检验</div>
+  <p class="step"><b>第 1 步</b>数突破。2 000 天的 99% VaR，期望突破 20 次，实际 32 次，$\hat\pi=0.016$。</p>
+  <p class="step"><b>第 2 步</b>假设突破率真是 1%，算对数似然。没突破的有 1 968 天：$1968\log0.99+32\log0.01=-19.779-147.365=-167.144$。</p>
+  <p class="step"><b>第 3 步</b>改用实际频率 1.6% 再算：$1968\log0.984+32\log0.016=-31.743-132.325=-164.068$。</p>
+  <p class="step"><b>第 4 步</b>相减再乘 2：$\text{LR}=2\times(167.144-164.068)=6.15>3.84$，$p=0.013$。结论是拒绝「突破率为 1%」：突破太多，模型低估了风险。</p>
+</div>
+<p>现在用这两个检验给四种方法打分。Python [7] 用模拟数据，真实模型是 GARCH，残差服从 $t_4$。每条路径用 1 500 天训练、2 000 天回测，一共重复 40 条：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>平均突破率（目标 1%）</th><th>Kupiec 拒绝率</th><th>独立性检验拒绝率</th></tr></thead>
+<tbody>
+<tr><td>正态（滚动 500 天）</td><td>1.93%</td><td>85%</td><td>57%</td></tr>
+<tr><td>历史模拟（滚动 500 天）</td><td>1.35%</td><td>28%</td><td>32%</td></tr>
+<tr><td>GARCH-正态</td><td>1.55%</td><td>52%</td><td>0%</td></tr>
+<tr><td>GARCH-EVT</td><td>1.02%</td><td>15%</td><td>0%</td></tr>
+</tbody></table></div>
+<p>拒绝率是 40 条路径里被检验判为「不合格」的比例。检验的名义水平是 5%，意思是模型完全正确时，也会有 5% 左右被误判。所以 Kupiec 一列，理想的模型应该接近 5%。独立性一列还会更低：突破本来就少，连着两天突破更少，$\chi^2$ 近似在这里不准。用完全独立的突破做模拟，被拒绝的只有 1%–2%。40 条路径里一次都没拒绝，是正常的。</p>
+<ul>
+  <li><strong>前两行是无条件方法。</strong>它们看的是过去 500 天的整体，对波动率变化反应太慢。动荡期来了，VaR 还没抬上去，突破就成串出现，独立性常常被拒绝。</li>
+  <li><strong>GARCH-正态</strong>解决了聚集问题，独立性一次都没被拒绝。但正态残差假设让 VaR 太低，突破太多。</li>
+  <li><strong>GARCH-EVT</strong> 两方面都好。不过它的 Kupiec 拒绝率是 15%，仍高于名义的 5%：GARCH 与 GPD 的参数都有估计误差，而检验没有考虑这一点。</li>
+</ul>
+<p><strong>回测查不出多少问题。</strong>检验的功效，指模型真有问题时能查出来的概率。Basel 的标准窗口是 250 天，99% VaR 只期望 2.5 次突破。就算真实突破率是 2%，也就是突破次数是应有的两倍，平均也只多出 2.5 次，和运气不好很难区分，Kupiec 检验常常无法拒绝。Basel 另有一套简单的「交通灯」规则：250 天内突破 0–4 次为绿区，5–9 次黄区，10 次及以上红区。</p>
+<p><strong>ES 的回测更难，</strong>原因有两个。第一是数据少。VaR 每天都有「突破 / 没突破」的结果可以数；ES 是突破之后的平均损失，只有在突破发生时才有观测，而突破本来就少。</p>
+<p>第二是缺少打分的办法。要比较两个预测，通常找一个评分函数，让报出正确答案的人平均得分最好。例如报均值时可以用误差平方。能找到这种评分函数的量叫<strong>可引出的</strong>（elicitable）。VaR 可以，ES 单独不行：不管怎么设计评分函数，都做不到「报出真实 ES 的人，平均得分总比报别的数的人好」。所以不能只凭 ES 的预测给两个模型排名。不过，让模型同时报 VaR 和 ES，把两个数放在一起评分，是可以的。</p>
+<p>实践中常用 Acerbi–Székely 检验。它的想法很直接：在模型正确时，突破日的 $L_t/\text{ES}_t$ 平均应等于 1。明显大于 1，说明 ES 报低了。</p>
+
+<div class="viz" id="viz-bt">
+  <p class="viz-title"><span class="viz-no">图 9</span>VaR 回测：无条件 vs 条件</p>
+  <p class="viz-desc">这张图看 VaR 跟不跟得上市场的变化。横轴是回测的第几天，灰色为损失，曲线为所选方法的 99% VaR，橙点是突破的日子。数据由 GARCH(1,1) 模拟，残差服从 $t_4$，前 1 500 天用于拟合，后 2 000 天回测。读数给出四种方法的回测结果。</p>
+  <div class="controls" id="ctl-bt"></div>
+  <div class="sc-chart" id="ch-bt" style="height:340px"></div>
+  <div id="ro-bt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用「显示方法」依次切换四种方法，看曲线跟不跟着灰色的损失起伏，突破点是散开还是扎堆。</li>
+      <li>多次重新采样，看哪些结论每次都在，哪些只是碰巧。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>滚动正态与历史模拟的 VaR 曲线平缓，动荡期来临时突破点扎堆出现。原因是 500 天的窗口里，大部分还是平静期的数据。</li>
+      <li>两种 GARCH 方法的 VaR 随波动率起伏，突破点分散得多。GARCH-正态的突破次数通常明显多于 20，因为它的分位数偏低。</li>
+      <li>GARCH-EVT 平均最接近 20，但单条路径上可能偏多，也可能偏少到 11–13 次。这很正常：就算模型完全正确，2 000 天里突破次数本身的标准差就有约 4.4。</li>
+      <li>单条路径上的检验结果也会碰巧。默认这条路径上，GARCH-EVT 的独立性 $p=0.027$，看起来不合格；但在上面 40 条路径的表里，它一次都没被拒绝。判断方法的好坏，要看很多条路径。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-kup">
+  <p class="viz-title"><span class="viz-no">图 10</span>回测检验的功效</p>
+  <p class="viz-desc">这张图回答：回测要多少天，才查得出一个不合格的模型？设定是 99% VaR，回测 $n$ 天。若真实突破概率为 $\pi$，突破次数服从 Binomial$(n,\pi)$，柱子就是每个次数出现的概率。绿色柱是 Kupiec 检验在 5% 水平下接受的次数，橙色柱是拒绝的次数。橙色柱加起来就是拒绝的概率。</p>
+  <div class="controls" id="ctl-kup"></div>
+  <div class="sc-chart" id="ch-kup" style="height:300px"></div>
+  <div id="ro-kup"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「真实突破概率 π」调到 $\pi=1\%$，也就是模型正确：拒绝的概率是多少？再把「回测天数 n」加大，看它怎么变。</li>
+      <li>把 $\pi$ 调到 2%，比较 $n=250$ 与 $n=2000$：各有多大的机会查出问题？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>模型正确时，拒绝就是误报。$n$ 较大时，误报的概率接近设定的 5%。$n=250$ 时约为 9.5%：突破次数只能取整数，而且一次突破都没有也会被拒绝，光这一种情况就有约 8% 的概率。</li>
+      <li>$n=250$ 时，即使突破次数是应有的两倍（$\pi=2\%$），检验也只有约四分之一的机会发现；$n=2000$ 时约有 96% 的机会。所以只用一年的数据回测，几乎检验不出问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6–3.8</summary>
+  <p>(a) 为什么 GPD 的 ES 公式要求 $\xi<1$？(b) 一个 VaR 模型 Kupiec 检验通过、独立性检验被拒，说明什么？</p>
+  <p><strong>答</strong>：(a) $\xi\ge1$ 相当于尾部指数 $\alpha\le1$，这时 GPD 的均值无穷，「超过 VaR 的平均损失」不存在，公式自然没有意义。(b) 突破的总次数大致正确，但它们成串出现。说明模型对波动率变化反应太慢，在动荡期集中低估风险，在平静期又过于保守。</p>
+</details>
+
+<details class="verify" id="verify-c06">
+  <summary>验证：极限分布的推导、GEV 返回水平、GPD 的 VaR / ES 公式与平均超额、Hill 算例、GPD 的 MLE、Kupiec 检验、t 分布的 ES</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C06_evt.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>尾部的衰减方式决定极端风险。幂律尾 $\P(L>x)\sim Cx^{-1/\xi}$ 比正态尾厚得多，而且 $1/\xi$ 阶及以上的矩不存在。</li>
+    <li>块最大值的极限分布只能是 GEV（Fisher–Tippett–Gnedenko）；超额的极限分布是 GPD（Pickands–Balkema–de Haan）。两者共享形状参数 $\xi$。</li>
+    <li>GPD 有阈值稳定性：平均超额函数关于阈值线性，斜率 $\xi/(1-\xi)$。选阈值就看平均超额图和参数稳定图，在偏差与方差之间权衡。</li>
+    <li>POT 下 $\text{VaR}_p=u+\frac\beta\xi[(\frac n{N_u}(1-p))^{-\xi}-1]$，$\text{ES}_p=\frac{\text{VaR}_p+\beta-\xi u}{1-\xi}$，后者要求 $\xi<1$。</li>
+    <li>EVT 减少了偏差，但外推的不确定性依然很大，主要来自 $\xi$；必须报告置信区间。</li>
+    <li>有波动率聚集时，应先用 GARCH 标准化，再对残差做 EVT（McNeil–Frey）。</li>
+    <li>回测用 Kupiec 检查突破次数，用 Christoffersen 检查突破是否独立。回测窗口短时，两者都很难查出问题。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>正态 VaR</td><td>中等置信水平（95%）、粗略估计</td><td>损失服从正态</td><td>99% 以上严重低估</td><td>$t$ 分布、EVT</td></tr>
+<tr><td>历史模拟</td><td>样本长、置信水平不太极端</td><td>未来像过去；独立同分布</td><td>极端分位数，因为给不出比样本最坏还坏的值；对波动率变化反应慢</td><td>过滤历史模拟（FHS）：先用 GARCH 除掉波动率，再对残差做历史模拟；EVT</td></tr>
+<tr><td>块最大值 + GEV</td><td>只有极值数据（如年最大洪水）；要算返回水平</td><td>块内独立同分布、块足够大</td><td>浪费数据；块数少时方差大</td><td>POT</td></tr>
+<tr><td>POT + GPD</td><td>有完整的日数据，估计高分位数</td><td>超额独立；阈值足够高</td><td>阈值选择不当；极值成串出现</td><td>去聚类（declustering）、条件 EVT</td></tr>
+<tr><td>Hill</td><td>快速估计尾部指数</td><td>$\xi>0$，Pareto 型尾</td><td>$k$ 选得不当；数据整体加减一个常数，结果就变</td><td>GPD 的 MLE</td></tr>
+<tr><td>GARCH-EVT</td><td>每日风险管理、有波动率聚集</td><td>GARCH 正确刻画了波动率</td><td>市场结构突然改变（结构性断点）；多资产组合</td><td>多元 EVT；用 copula 描述资产怎么一起动；情景分析</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>A06 中心极限定理</strong>：极值理论是它的「姊妹定理」。中心极限定理处理和，极值理论处理最大值，两者都给出了与原分布几乎无关的极限分布族。</li>
+  <li><strong>A07、A08</strong>：GEV 与 GPD 的参数估计用的是 A07 的极大似然，回测检验是 A08 似然比检验的直接应用。</li>
+  <li><strong>A15</strong>：GARCH 提供当天的波动率，让 VaR 能随市场变化，这就是「条件化」。</li>
+  <li><strong>C05</strong>：体制切换从另一个角度解释了厚尾，因为平静期和动荡期的正态分布混在一起，合起来就有厚尾。C05 的马尔可夫链也出现在 Christoffersen 独立性检验中。</li>
+  <li><strong>B18</strong>：交易策略可以用本章的尾部模型做风险控制与仓位约束。</li>
+  <li><strong>C07</strong>：下一章的共形预测关注另一种「尾部」保证，也就是预测区间在有限样本下的覆盖率。但它只保证平均覆盖，不外推到样本之外。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 11</span>C06 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A06」与「A15」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A06：一个是和的极限，一个是最大值的极限。A15：GARCH 先把收益标准化，EVT 才能用在残差上。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码按正文的顺序走一遍，分成七段：</p>
+<ul>
+  <li>[1] 正态与 $t_3$ 的尾部概率。</li>
+  <li>[2] 三种分布的块最大值向 GEV 收敛，用 KS 距离衡量，以及正态的慢收敛。</li>
+  <li>[3] 月度最大值的 GEV 拟合、返回水平与参数自助法区间。</li>
+  <li>[4] 平均超额与不同阈值下的 GPD 拟合。</li>
+  <li>[5] Hill 估计量。</li>
+  <li>[6] 四种 VaR / ES 的对比，以及 300 次重复的抽样分布。</li>
+  <li>[7] GARCH-EVT 与 Kupiec / Christoffersen 回测，共 40 条路径。</li>
+</ul>
+<p>完整脚本见 <a href="code/C06_evt.py"><code>code/C06_evt.py</code></a>。自己写代码时要留意 scipy 的符号：<code>genextreme</code> 的形状参数是 $c=-\xi$，正负号和本章相反；<code>genpareto</code> 是 $c=\xi$，和本章一致。</p>
+<pre><code class="language-python" id="code-c06">"""C06 极值理论与尾部风险：GEV、GPD/POT、Hill、VaR/ES 估计与回测。
+
+只用 numpy / scipy。注意 scipy 的形状参数约定：
+  genextreme 的 c = -ξ（ξ&gt;0 的 Fréchet 型对应 c&lt;0）；genpareto 的 c = ξ。
+"""
+import numpy as np
+from scipy import stats, optimize
+
+rng = np.random.default_rng(6)
+np.set_printoptions(precision=4, suppress=True)
+
+# ---------------------------------------------------------------
+print("[1] 正态与厚尾：同样标准差下的尾部概率")
+nu = 3
+t_sd = np.sqrt(nu / (nu - 2))           # t3 的标准差
+for k in [3, 5, 10]:
+    pn = stats.norm.sf(k)
+    pt = stats.t.sf(k * t_sd, nu)        # 标准化到方差 1 的 t3
+    print(f"    P(X &gt; {k:&gt;2} sd)：正态 {pn:.2e}，t3 {pt:.2e}，比值 {pt / pn:.3g}")
+print(f"    t3 的尾部指数 α = ν = {nu}，ξ = 1/α = {1 / nu:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 块最大值的极限分布（Fisher–Tippett–Gnedenko）")
+B = 4000
+for n in [5, 50, 500]:
+    # 指数分布：M_n - log n → Gumbel
+    me = rng.exponential(size=(B, n)).max(axis=1) - np.log(n)
+    ks_e = stats.kstest(me, stats.gumbel_r.cdf).statistic
+    # Pareto(α=3)：M_n / n^{1/3} → Fréchet(α=3)
+    mp = (rng.pareto(3, size=(B, n)) + 1).max(axis=1) / n ** (1 / 3)
+    ks_p = stats.kstest(mp, lambda x: np.exp(-np.maximum(x, 1e-12) ** -3.0)).statistic
+    # 均匀分布：n(M_n - 1) → 反向 Weibull（ξ=-1）：P(≤x)=e^{x}, x≤0
+    mu_ = n * (rng.uniform(size=(B, n)).max(axis=1) - 1)
+    ks_u = stats.kstest(mu_, lambda x: np.exp(np.minimum(x, 0))).statistic
+    print(f"    n={n:&gt;3}：KS 距离 指数→Gumbel {ks_e:.3f}，Pareto→Fréchet {ks_p:.3f}，均匀→Weibull {ks_u:.3f}")
+print(f"    （B={B} 时 KS 的 95% 临界值约 {1.36 / np.sqrt(B):.3f}）")
+
+# 正态的块最大值收敛很慢：拟合 GEV 的 ξ 随块大小的变化
+for n in [20, 250, 2500]:
+    mn = rng.standard_normal(size=(2000, n)).max(axis=1)
+    c, loc, sc = stats.genextreme.fit(mn)
+    print(f"    正态块大小 {n:&gt;4}：拟合 GEV 的 ξ = {-c:+.3f}（极限为 0，收敛极慢）")
+
+# ---------------------------------------------------------------
+print("\n[3] 对日损失（t3，日波动 3%）的月度最大值拟合 GEV")
+n_days = 21 * 240                      # 20 年，每月 21 个交易日
+loss = 3 * rng.standard_t(nu, size=n_days) / t_sd    # 损失 = -收益，单位 %
+bm = loss.reshape(-1, 21).max(axis=1)
+c, loc, sc = stats.genextreme.fit(bm)
+xi = -c
+print(f"    {len(bm)} 个月度最大值；GEV MLE：ξ={xi:.3f}，μ={loc:.3f}，σ={sc:.3f}")
+for T in [10, 100]:      # T 个月一遇
+    z = stats.genextreme.ppf(1 - 1 / T, c, loc, sc)
+    tr = stats.t.ppf((1 - 1 / T) ** (1 / 21), nu) * 3 / t_sd
+    print(f"    {T:&gt;3} 个月一遇的单日损失：GEV {z:.2f}%，真值 {tr:.2f}%")
+# 手算返回水平公式
+T = 100; yp = -np.log(1 - 1 / T)
+z_hand = loc + sc / xi * (yp ** (-xi) - 1)
+print(f"    手算：z_T = μ + σ/ξ·[(−log(1−1/T))^(−ξ) − 1] = {z_hand:.2f}%")
+bs = []
+for r in range(200):
+    sim = stats.genextreme.rvs(c, loc, sc, size=len(bm), random_state=rng)
+    cb, lb, sb = stats.genextreme.fit(sim)
+    bs.append([stats.genextreme.ppf(0.9, cb, lb, sb), stats.genextreme.ppf(0.99, cb, lb, sb), -cb])
+bs = np.array(bs)
+print(f"    参数自助法 95% 区间（200 次）：10 个月一遇 [{np.quantile(bs[:, 0], 0.025):.1f}, {np.quantile(bs[:, 0], 0.975):.1f}]，"
+      f"100 个月一遇 [{np.quantile(bs[:, 1], 0.025):.1f}, {np.quantile(bs[:, 1], 0.975):.1f}]，ξ [{np.quantile(bs[:, 2], 0.025):.2f}, {np.quantile(bs[:, 2], 0.975):.2f}]")
+
+# ---------------------------------------------------------------
+print("\n[4] 超阈值（POT）与 GPD：阈值的选择")
+n = 5000
+L = 3 * rng.standard_t(nu, size=n) / t_sd
+Ls = np.sort(L)
+print("    平均超额 e(u) = E[L-u | L&gt;u]，GPD 下关于 u 线性、斜率 ξ/(1-ξ)：")
+for q in [0.80, 0.90, 0.95, 0.975, 0.99]:
+    u = np.quantile(L, q); ex = L[L &gt; u] - u
+    print(f"      u = {q:.3f} 分位 = {u:5.2f}%：超额个数 {len(ex):&gt;4}，平均超额 {ex.mean():.2f}")
+print("    不同阈值下 GPD 的 MLE（真值 ξ = 0.333）：")
+for q in [0.80, 0.90, 0.95, 0.975, 0.99]:
+    u = np.quantile(L, q); ex = L[L &gt; u] - u
+    xi_, _, be_ = stats.genpareto.fit(ex, floc=0)
+    # 观测信息的近似标准误：Var(ξ̂) ≈ (1+ξ)^2 / N_u
+    se = (1 + xi_) / np.sqrt(len(ex))
+    print(f"      q={q:.3f}：N_u={len(ex):&gt;4}，ξ̂={xi_:.3f}（±{1.96 * se:.3f}），β̂={be_:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[5] Hill 估计量")
+Ld = Ls[::-1]                                   # 降序
+for k in [25, 50, 100, 250, 500, 1000]:
+    h = np.mean(np.log(Ld[:k])) - np.log(Ld[k])
+    print(f"    k={k:&gt;4}：Hill ξ̂ = {h:.3f}，α̂ = {1 / h:.2f}")
+
+# ---------------------------------------------------------------
+print("\n[6] VaR 与 ES：正态、历史模拟、GPD 与真值")
+u = np.quantile(L, 0.95); ex = L[L &gt; u] - u
+xi_g, _, be_g = stats.genpareto.fit(ex, floc=0); Nu = len(ex)
+def gpd_var(p):
+    return u + be_g / xi_g * (((n / Nu) * (1 - p)) ** (-xi_g) - 1)
+def gpd_es(p):
+    v = gpd_var(p); return v / (1 - xi_g) + (be_g - xi_g * u) / (1 - xi_g)
+mu_n, sd_n = L.mean(), L.std(ddof=1)
+def t_var(p): return stats.t.ppf(p, nu) * 3 / t_sd
+def t_es(p):
+    q = stats.t.ppf(p, nu)
+    return (stats.t.pdf(q, nu) / (1 - p) * (nu + q ** 2) / (nu - 1)) * 3 / t_sd
+print("    p      | 正态 VaR | 历史 VaR | GPD VaR | 真 VaR || 正态 ES | 历史 ES | GPD ES | 真 ES")
+for p in [0.99, 0.995, 0.999]:
+    nv = mu_n + sd_n * stats.norm.ppf(p); ne = mu_n + sd_n * stats.norm.pdf(stats.norm.ppf(p)) / (1 - p)
+    hv = np.quantile(L, p); he = L[L &gt;= hv].mean()
+    print(f"    {p:.3f}  | {nv:7.2f} | {hv:7.2f}  | {gpd_var(p):6.2f}  | {t_var(p):6.2f} || {ne:6.2f}  | {he:6.2f}  | {gpd_es(p):6.2f} | {t_es(p):6.2f}")
+print(f"    （阈值 u = 95% 分位 = {u:.2f}%，N_u = {Nu}，ξ̂ = {xi_g:.3f}，β̂ = {be_g:.3f}）")
+
+print("\n    手算例：u=4%，N_u/n=0.05，ξ=0.3，β=2 → 99% VaR 与 ES")
+u0, r0, x0, b0, p0 = 4.0, 0.05, 0.3, 2.0, 0.99
+v0 = u0 + b0 / x0 * ((r0 / (1 - p0)) ** x0 - 1)
+e0 = v0 / (1 - x0) + (b0 - x0 * u0) / (1 - x0)
+print(f"    VaR = 4 + (2/0.3)·[(0.05/0.01)^0.3 − 1] = {v0:.3f}%；ES = VaR/(1−ξ) + (β−ξu)/(1−ξ) = {e0:.3f}%")
+
+# 抽样不确定性：重复 300 次，比较 99.9% VaR 估计的偏差与离散程度
+reps = []
+for r in range(300):
+    Lr = 3 * rng.standard_t(nu, size=2000) / t_sd
+    ur = np.quantile(Lr, 0.95); er = Lr[Lr &gt; ur] - ur
+    xr, _, br = stats.genpareto.fit(er, floc=0)
+    gv = ur + br / xr * ((2000 / len(er) * 0.001) ** (-xr) - 1)
+    reps.append([np.quantile(Lr, 0.999), gv, Lr.mean() + Lr.std() * stats.norm.ppf(0.999)])
+reps = np.array(reps)
+print(f"\n    n=2000 重复 300 次，99.9% VaR（真值 {t_var(0.999):.2f}）：")
+for j, nm in enumerate(["历史模拟", "GPD", "正态"]):
+    print(f"      {nm}：均值 {reps[:, j].mean():.2f}，标准差 {reps[:, j].std():.2f}，RMSE {np.sqrt(np.mean((reps[:, j] - t_var(0.999)) ** 2)):.2f}")
+
+# ---------------------------------------------------------------
+print("\n[7] 条件 EVT（McNeil–Frey）与 VaR 回测")
+def sim_garch(n, w, a, b, nu, rng):
+    z = rng.standard_t(nu, size=n) / np.sqrt(nu / (nu - 2))
+    s2 = np.empty(n); r = np.empty(n); s2[0] = w / (1 - a - b)
+    for t in range(n):
+        if t: s2[t] = w + a * r[t - 1] ** 2 + b * s2[t - 1]
+        r[t] = np.sqrt(s2[t]) * z[t]
+    return r, np.sqrt(s2)
+def garch_filter(r, w, a, b):
+    s2 = np.empty(len(r)); s2[0] = np.var(r)
+    for t in range(1, len(r)): s2[t] = w + a * r[t - 1] ** 2 + b * s2[t - 1]
+    return np.sqrt(s2)
+def garch_nll(th, r):
+    w, a, b = th
+    s = garch_filter(r, w, a, b)
+    return 0.5 * np.sum(np.log(2 * np.pi * s ** 2) + (r / s) ** 2)
+
+def kupiec(x, n, p):
+    pi = x / n
+    l0 = (n - x) * np.log(1 - p) + x * np.log(p)
+    l1 = (n - x) * np.log(1 - pi) + (x * np.log(pi) if x &gt; 0 else 0)
+    lr = -2 * (l0 - l1); return lr, stats.chi2.sf(lr, 1)
+def christoffersen(h):
+    h = h.astype(int); a, b = h[:-1], h[1:]
+    n00 = np.sum((a == 0) &amp; (b == 0)); n01 = np.sum((a == 0) &amp; (b == 1))
+    n10 = np.sum((a == 1) &amp; (b == 0)); n11 = np.sum((a == 1) &amp; (b == 1))
+    p01 = n01 / (n00 + n01); p11 = n11 / (n10 + n11) if n10 + n11 else 0; p1 = (n01 + n11) / len(a)
+    def ll(k, q): return k * np.log(q) if k &gt; 0 else 0.0
+    l0 = ll(n00 + n10, 1 - p1) + ll(n01 + n11, p1)
+    l1 = ll(n00, 1 - p01) + ll(n01, p01) + ll(n10, 1 - p11) + ll(n11, p11)
+    lr = -2 * (l0 - l1); return lr, stats.chi2.sf(lr, 1), n11
+# 重新参数化：ω=e^θ0，α+β=logistic(θ1)，α/(α+β)=logistic(θ2)，无约束优化
+def unpack(th):
+    w = np.exp(th[0]); pers = 1 / (1 + np.exp(-th[1])); fr = 1 / (1 + np.exp(-th[2]))
+    return w, pers * fr, pers * (1 - fr)
+
+N, n_tr, W, p = 3500, 1500, 500, 0.99
+NAMES = ["正态（滚动 500 天）", "历史模拟（滚动 500 天）", "GARCH-正态", "GARCH-EVT"]
+def backtest(rng, verbose=False):
+    ret, _ = sim_garch(N, 0.2, 0.10, 0.88, 4, rng); lossg = -ret
+    fit = optimize.minimize(lambda th: garch_nll(unpack(th), ret[:n_tr]), [np.log(0.1), 3.0, -2.0], method="BFGS")
+    w_h, a_h, b_h = unpack(fit.x)
+    sig = garch_filter(ret, w_h, a_h, b_h)       # σ_t 只用到 t-1 的信息
+    zres = lossg[:n_tr] / sig[:n_tr]
+    uz = np.quantile(zres, 0.90); exz = zres[zres &gt; uz] - uz
+    xz, _, bz = stats.genpareto.fit(exz, floc=0)
+    qz_evt = uz + bz / xz * ((n_tr / len(exz) * (1 - p)) ** (-xz) - 1)
+    win = np.lib.stride_tricks.sliding_window_view(lossg, W)[n_tr - W:N - W]   # 第 t 天之前的 500 天
+    test = np.arange(n_tr, N)
+    V = [win.mean(1) + win.std(1, ddof=1) * stats.norm.ppf(p), np.quantile(win, p, axis=1),
+         sig[test] * stats.norm.ppf(p), sig[test] * qz_evt]
+    if verbose:
+        print(f"    第一条路径：GARCH(1,1) 拟合（前 {n_tr} 天，正态 QMLE）ω={w_h:.3f}，α={a_h:.3f}，β={b_h:.3f}（真值 0.2, 0.10, 0.88）")
+        print(f"    标准化残差的 GPD：ξ̂={xz:.3f}；99% 分位 {qz_evt:.3f}（正态 2.326，真 t4 标准化 {stats.t.ppf(p, 4) / np.sqrt(2):.3f}）")
+    return [lossg[test] &gt; v for v in V]
+
+nt = N - n_tr
+hits = backtest(rng, verbose=True)
+print(f"    回测 {nt} 天，99% VaR，期望突破 {nt * (1 - p):.0f} 次：")
+for k, h in zip(NAMES, hits):
+    lr, pv = kupiec(h.sum(), nt, 1 - p); lri, pvi, n11 = christoffersen(h)
+    print(f"      {k:&lt;16} 突破 {h.sum():&gt;3} 次（{100 * h.mean():.2f}%）；Kupiec p={pv:.3f}；独立性 p={pvi:.3f}（连续突破 {n11} 次）")
+R = 40; res = np.zeros((R, 4, 3))
+for r in range(R):
+    for m, h in enumerate(backtest(rng)):
+        res[r, m] = [h.mean(), kupiec(h.sum(), nt, 1 - p)[1] &lt; 0.05, christoffersen(h)[1] &lt; 0.05]
+print(f"    重复 {R} 条路径：平均突破率、Kupiec 拒绝率、独立性检验拒绝率（5% 水平）")
+for m, k in enumerate(NAMES):
+    print(f"      {k:&lt;16} {100 * res[:, m, 0].mean():.2f}%   {100 * res[:, m, 1].mean():3.0f}%   {100 * res[:, m, 2].mean():3.0f}%")
+
+print("\n    手算 Kupiec：n=2000，p=1%，突破 x=32 次")
+x, nn, pp = 32, 2000, 0.01
+lr = -2 * ((nn - x) * np.log(1 - pp) + x * np.log(pp) - (nn - x) * np.log(1 - x / nn) - x * np.log(x / nn))
+print(f"    LR = {lr:.3f}，p 值 = {stats.chi2.sf(lr, 1):.4f}（χ²₁ 的 5% 临界值 3.841）")</code></pre>
+<div class="code-out" id="out-c06">[1] 正态与厚尾：同样标准差下的尾部概率
+    P(X &gt;  3 sd)：正态 1.35e-03，t3 6.92e-03，比值 5.13
+    P(X &gt;  5 sd)：正态 2.87e-07，t3 1.62e-03，比值 5.65e+03
+    P(X &gt; 10 sd)：正态 7.62e-24，t3 2.10e-04，比值 2.75e+19
+    t3 的尾部指数 α = ν = 3，ξ = 1/α = 0.333
+
+[2] 块最大值的极限分布（Fisher–Tippett–Gnedenko）
+    n=  5：KS 距离 指数→Gumbel 0.065，Pareto→Fréchet 0.062，均匀→Weibull 0.066
+    n= 50：KS 距离 指数→Gumbel 0.016，Pareto→Fréchet 0.018，均匀→Weibull 0.011
+    n=500：KS 距离 指数→Gumbel 0.016，Pareto→Fréchet 0.018，均匀→Weibull 0.018
+    （B=4000 时 KS 的 95% 临界值约 0.022）
+    正态块大小   20：拟合 GEV 的 ξ = -0.140（极限为 0，收敛极慢）
+    正态块大小  250：拟合 GEV 的 ξ = -0.086（极限为 0，收敛极慢）
+    正态块大小 2500：拟合 GEV 的 ξ = -0.065（极限为 0，收敛极慢）
+
+[3] 对日损失（t3，日波动 3%）的月度最大值拟合 GEV
+    240 个月度最大值；GEV MLE：ξ=0.378，μ=4.287，σ=2.072
+     10 个月一遇的单日损失：GEV 11.64%，真值 10.11%
+    100 个月一遇的单日损失：GEV 30.02%，真值 22.72%
+    手算：z_T = μ + σ/ξ·[(−log(1−1/T))^(−ξ) − 1] = 30.02%
+    参数自助法 95% 区间（200 次）：10 个月一遇 [10.5, 13.2]，100 个月一遇 [22.4, 40.9]，ξ [0.26, 0.50]
+
+[4] 超阈值（POT）与 GPD：阈值的选择
+    平均超额 e(u) = E[L-u | L&gt;u]，GPD 下关于 u 线性、斜率 ξ/(1-ξ)：
+      u = 0.800 分位 =  1.77%：超额个数 1000，平均超额 1.96
+      u = 0.900 分位 =  2.99%：超额个数  500，平均超额 2.17
+      u = 0.950 分位 =  4.19%：超额个数  250，平均超额 2.66
+      u = 0.975 分位 =  5.42%：超额个数  125，平均超额 3.63
+      u = 0.990 分位 =  8.18%：超额个数   50，平均超额 4.76
+    不同阈值下 GPD 的 MLE（真值 ξ = 0.333）：
+      q=0.800：N_u=1000，ξ̂=0.214（±0.075），β̂=1.520
+      q=0.900：N_u= 500，ξ̂=0.343（±0.118），β̂=1.421
+      q=0.950：N_u= 250，ξ̂=0.487（±0.184），β̂=1.451
+      q=0.975：N_u= 125，ξ̂=0.350（±0.237），β̂=2.371
+      q=0.990：N_u=  50，ξ̂=0.459（±0.405），β̂=2.705
+
+[5] Hill 估计量
+    k=  25：Hill ξ̂ = 0.370，α̂ = 2.70
+    k=  50：Hill ξ̂ = 0.365，α̂ = 2.74
+    k= 100：Hill ξ̂ = 0.415，α̂ = 2.41
+    k= 250：Hill ξ̂ = 0.385，α̂ = 2.60
+    k= 500：Hill ξ̂ = 0.434，α̂ = 2.30
+    k=1000：Hill ξ̂ = 0.604，α̂ = 1.65
+
+[6] VaR 与 ES：正态、历史模拟、GPD 与真值
+    p      | 正态 VaR | 历史 VaR | GPD VaR | 真 VaR || 正态 ES | 历史 ES | GPD ES | 真 ES
+    0.990  |    6.68 |    8.18  |   7.73  |   7.86 ||   7.64  |  12.94  |  13.93 |  12.13
+    0.995  |    7.39 |   10.52  |  10.35  |  10.12 ||   8.29  |  16.74  |  19.04 |  15.44
+    0.999  |    8.85 |   18.69  |  21.23  |  17.69 ||   9.64  |  30.96  |  40.25 |  26.69
+    （阈值 u = 95% 分位 = 4.19%，N_u = 250，ξ̂ = 0.487，β̂ = 1.451）
+
+    手算例：u=4%，N_u/n=0.05，ξ=0.3，β=2 → 99% VaR 与 ES
+    VaR = 4 + (2/0.3)·[(0.05/0.01)^0.3 − 1] = 8.138%；ES = VaR/(1−ξ) + (β−ξu)/(1−ξ) = 12.768%
+
+    n=2000 重复 300 次，99.9% VaR（真值 17.69）：
+      历史模拟：均值 16.97，标准差 3.89，RMSE 3.96
+      GPD：均值 17.57，标准差 3.18，RMSE 3.18
+      正态：均值 9.19，标准差 1.47，RMSE 8.63
+
+[7] 条件 EVT（McNeil–Frey）与 VaR 回测
+    第一条路径：GARCH(1,1) 拟合（前 1500 天，正态 QMLE）ω=0.152，α=0.119，β=0.860（真值 0.2, 0.10, 0.88）
+    标准化残差的 GPD：ξ̂=0.140；99% 分位 2.778（正态 2.326，真 t4 标准化 2.649）
+    回测 2000 天，99% VaR，期望突破 20 次：
+      正态（滚动 500 天）     突破  36 次（1.80%）；Kupiec p=0.001；独立性 p=0.167（连续突破 2 次）
+      历史模拟（滚动 500 天）   突破  26 次（1.30%）；Kupiec p=0.197；独立性 p=0.045（连续突破 2 次）
+      GARCH-正态         突破  28 次（1.40%）；Kupiec p=0.090；独立性 p=0.372（连续突破 0 次）
+      GARCH-EVT        突破  14 次（0.70%）；Kupiec p=0.154；独立性 p=0.657（连续突破 0 次）
+    重复 40 条路径：平均突破率、Kupiec 拒绝率、独立性检验拒绝率（5% 水平）
+      正态（滚动 500 天）     1.93%    85%    57%
+      历史模拟（滚动 500 天）   1.35%    28%    32%
+      GARCH-正态         1.55%    52%     0%
+      GARCH-EVT        1.02%    15%     0%
+
+    手算 Kupiec：n=2000，p=1%，突破 x=32 次
+    LR = 6.153，p 值 = 0.0131（χ²₁ 的 5% 临界值 3.841）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 5 个标准差处 $t_3$ 的尾部概率是正态的 5 650 倍：方差相同，尾部可以天差地别。</li>
+  <li>[2] 指数、Pareto、均匀的块最大值在 $n=50$ 时已与极限分布难以区分，正态块最大值的 $\hat\xi$ 则极慢地趋于 0。</li>
+  <li>[3] 100 个月一遇的估计是 30.0%，真值 22.7%，自助法区间 [22.4, 40.9]：极端处的不确定性很大。</li>
+  <li>[4]–[5] 阈值太低时，GPD 的 $\hat\xi$ 偏低。Hill 估计在 $k\le250$ 时稳定，$k=1000$ 时明显偏高。两种方法都怕混进中间的普通日子，只是在这份数据上偏的方向不同。</li>
+  <li>[6] 正态在 99.9% 处把 VaR 低估一半。300 次重复中，GPD 的 RMSE 是 3.18，低于历史模拟的 3.96。</li>
+  <li>[7] GARCH-EVT 的平均突破率 1.02%，最接近 1%；无条件方法的突破成串出现。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把 EVT 当作「预测极端事件」的工具。</strong>EVT 估计的是极端事件的概率与大小，不预测何时发生。它的外推还依赖一个假设：样本之外，尾部仍保持同样的形状。用的时候要把这个假设说出来。</li>
+  <li><strong>只报告点估计。</strong>99.9% VaR 或百年一遇的点估计很容易差出百分之几十，3.3 的例子就高估了约三成。必须附上区间，用剖面似然或自助法都可以。剖面似然的做法是：固定要估的量，让其余参数各自取最优，看似然掉多少。</li>
+  <li><strong>直接对原始收益做 POT。</strong>波动率聚集使超额成串出现、不独立，标准误被低估。先用 GARCH 标准化，或者做去聚类，每串只留最大值。</li>
+  <li><strong>阈值只试一个。</strong>换一个阈值，$\hat\xi$ 可能差很多，只试一个就看不到这种敏感。应该在一系列合理的阈值上都算一遍，结论差不多才可信。</li>
+  <li><strong>用样本峰度度量厚尾。</strong>$\xi\ge1/4$ 时峰度不存在，样本峰度不收敛、被单个极值主导。应该改用 GPD 拟合出的 $\xi$ 或 Hill 估计。</li>
+  <li><strong>回测通过 = 模型正确。</strong>一年的回测功效很低，「没被拒绝」提供的证据很弱。应该用更长的回测，同时还要看 ES 与压力情景。</li>
+  <li><strong>把单资产的 EVT 直接用于组合。</strong>组合的尾部取决于各个资产会不会同时大跌，而危机中相关性往往上升。需要多元 EVT，或者能描述这种尾部相依的 copula。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>沿用 3.6 的算例：阈值 $u=4\%$，超过阈值的比例 $N_u/n=0.05$，超额服从 GPD，形状 $\xi=0.3$，尺度 $\beta=2$。计算 99.5% 的 VaR 与 ES。</p>
+  <details><summary>查看答案</summary>
+    <p>步骤和 3.6 一样，只把 $1-p$ 从 0.01 换成 0.005。先算推得多远：$\frac n{N_u}(1-p)=20\times0.005=0.1$，$0.1^{-0.3}=1.995$。</p>
+    <p>代入 VaR 公式：$\text{VaR}=4+6.667\times0.995=10.64\%$，其中 $6.667=\beta/\xi$。再算 ES：$\text{ES}=(10.64+2-1.2)/0.7=16.34\%$，其中 $1.2=\xi u$，$0.7=1-\xi$。</p>
+    <p>和 99% 时的 8.14% 与 12.77% 相比，超过的概率减半，VaR 多了 2.5 个百分点，ES 多了 3.6 个百分点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>设 $X_1,\dots,X_n$ 独立，都服从标准 Gumbel 分布 $F(x)=\exp(-e^{-x})$，$M_n$ 是它们的最大值。证明 $M_n-\log n$ 的分布与 $X_1$ 完全相同。这个性质叫「最大值稳定」。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：最大值的分布函数是 $F$ 的 $n$ 次方，代进去看 $n$ 能不能消掉。</p>
+    <p>$\P(M_n-\log n\le x)=F(x+\log n)^n=\exp(-ne^{-x-\log n})=\exp(-e^{-x})$。第二个等号把 $n$ 次方乘进指数里，第三个等号用了 $e^{-\log n}=1/n$，正好和前面的 $n$ 约掉。右边就是 $F(x)$。</p>
+    <p>含义是：Gumbel 分布取最大值之后，除了整体右移 $\log n$，形状一点没变。一般地，GEV 族正是全部的最大值稳定分布：对每个 $n$ 都有合适的 $a_n>0$、$b_n$，使 $G^n(a_nx+b_n)=G(x)$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>设超额 $Y$ 服从形状为 $\xi$、尺度为 $\beta$ 的广义帕累托分布，也就是 $\P(Y>y)=(1+\xi y/\beta)^{-1/\xi}$，其中 $\xi<1$。证明阈值稳定性：超过 $v>0$ 的超额 $Y-v\mid Y>v$ 服从 GPD$(\xi,\beta+\xi v)$，并由此得到平均超额 $e(v)=(\beta+\xi v)/(1-\xi)$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先用条件概率写出新超额的分布，认出它仍是 GPD；再套用 GPD 的均值。</p>
+    <p>第一步：$\P(Y-v>y\mid Y>v)=\frac{(1+\xi(v+y)/\beta)^{-1/\xi}}{(1+\xi v/\beta)^{-1/\xi}}=\big(1+\frac{\xi y}{\beta+\xi v}\big)^{-1/\xi}$。第二个等号是把分子、分母的括号都乘上 $\beta$ 再相除：$\frac{\beta+\xi v+\xi y}{\beta+\xi v}=1+\frac{\xi y}{\beta+\xi v}$。这正是 GPD$(\xi,\beta+\xi v)$。</p>
+    <p>第二步：非负随机变量的均值等于 $\P(Y>y)$ 从 0 到无穷的积分。所以 GPD$(\xi,\beta')$ 的均值是 $\int_0^\infty(1+\xi y/\beta')^{-1/\xi}dy=\beta'/(1-\xi)$。$\xi<0$ 时，积分只到上端点 $-\beta'/\xi$，结果一样。代入 $\beta'=\beta+\xi v$ 就得到 $e(v)$。</p>
+    <p>含义是：换一个更高的阈值，不用换模型，只要把尺度改一改。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>2 年（500 天）的 99% VaR 回测中，有 9 天的损失超过了 VaR，也就是 9 次突破。用 Kupiec 检验在 5% 水平下判断：突破率是不是 1%？</p>
+  <details><summary>查看答案</summary>
+    <p>模型正确时期望 5 次，实际频率是 9/500，所以 $\hat\pi=0.018$。比较「突破率 1%」和「突破率 1.8%」两种情况下的对数似然，没突破的有 491 天：</p>
+    <p>$\text{LR}=-2[491\log0.99+9\log0.01-491\log0.982-9\log0.018]=2.61<3.84$，$p=0.106$，不拒绝。</p>
+    <p>突破次数接近期望的两倍，500 天的数据仍不足以拒绝。这不能证明模型没问题，只说明数据太少。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>Basel 交通灯规则看 250 天里 99% VaR 被突破几次：5–9 次进黄区，10 次及以上进红区。若模型正确，落入黄区或红区（≥5 次突破）的概率是多少？落入红区（≥10 次）呢？若真实突破率为 2%，落入红区的概率是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>各天独立时，突破次数服从二项分布，把对应次数的概率加起来就行。</p>
+    <p>模型正确，用 Binomial(250, 0.01)：$\P(\ge5)=0.108$，$\P(\ge10)=0.00025$。约有十分之一的机会冤枉一个好模型，但几乎不会把它打进红区。</p>
+    <p>真实突破率 2%，用 Binomial(250, 0.02)：$\P(\ge10)=0.030$。即使突破次数是应有的两倍，进入红区的概率也只有 3%。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>用 3.3 拟合月度最大损失得到的 GEV 参数（形状 $\xi=0.378$，位置 $\mu=4.287$，尺度 $\sigma=2.072$），计算 10 个月一遇的单日损失 $z_{10}$。</p>
+  <details><summary>查看答案</summary>
+    <p>套用返回水平公式 $z_T=\mu+\frac\sigma\xi(y_T^{-\xi}-1)$，取 $T=10$。先算 $y=-\log0.9=0.1054$，$y^{-0.378}=2.340$。</p>
+    <p>代入：$z_{10}=4.287+5.481\times1.340=11.63\%$，其中 $5.481=\sigma/\xi$。结果与 Python [3] 的 11.64% 一致，差别来自四舍五入。意思是：任何一个月里，最坏的一天亏损超过 11.63% 的概率约为十分之一。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>为什么 McNeil–Frey 方法对 GARCH 残差而不是原始损失做 EVT？若直接对原始损失做 POT，会有什么问题？</p>
+  <details><summary>查看答案</summary>
+    <p>直接对原始损失做，有两个问题：</p>
+    <ul>
+      <li>原始损失有波动率聚集，超过阈值的观测集中在动荡期、彼此相关。这违反了 GPD 似然的独立性假设，标准误被低估。</li>
+      <li>更重要的是，得到的是无条件 VaR，每天都是同一个数，不随当前波动率调整。到了动荡期，它会频繁、成串地被突破。</li>
+    </ul>
+    <p>GARCH 残差近似独立同分布，EVT 的假设近似成立。对残差估出分位数，再乘以明天的波动率预测 $\hat\sigma_{t+1}$，就得到随市场变化的条件 VaR。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>某基金经理说：「我们用 10 年数据的历史模拟估计 99.9% VaR，结果是 −12%。1987 年 10 月那样的单日 −20% 不在我们的样本里，所以不用担心。」指出问题。</p>
+  <details><summary>查看答案</summary>
+    <p>至少有三个问题：</p>
+    <ul>
+      <li>数据太少。10 年约 2 500 天，99.9% 分位只由最大的 2–3 个观测决定，估计方差极大。</li>
+      <li>方法有天花板。历史模拟永远不会给出比样本最大损失更大的值。</li>
+      <li>推理有错。「样本中没有」不等于「不会发生」。</li>
+    </ul>
+    <p>应该用 EVT 外推并报告区间，同时做压力测试，也就是直接假设一个比历史更坏的情景，看组合会亏多少。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ESL / ISLR / Murphy PML</strong> 都不涉及极值理论，以下为专门参考。</li>
+  <li>Coles (2001) <em>An Introduction to Statistical Modeling of Extreme Values</em>：第 3 章「Classical Extreme Value Theory and Models」（GEV、返回水平）、第 4 章「Threshold Models」（GPD、平均超额图、参数稳定图）。最好的入门书。</li>
+  <li>McNeil, Frey &amp; Embrechts (2015) <em>Quantitative Risk Management</em>（修订版）第 5 章「Extreme Value Theory」，第 9 章「Market Risk」中的回测。</li>
+  <li>McNeil &amp; Frey (2000) Estimation of Tail-Related Risk Measures for Heteroscedastic Financial Time Series: An Extreme Value Approach，<em>Journal of Empirical Finance</em>。</li>
+  <li>Embrechts, Klüppelberg &amp; Mikosch (1997) <em>Modelling Extremal Events for Insurance and Finance</em>：理论的权威参考（Hill 估计量的性质见第 6 章）。</li>
+  <li>Kupiec (1995) Techniques for Verifying the Accuracy of Risk Measurement Models；Christoffersen (1998) Evaluating Interval Forecasts。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const tsd = nu => Math.sqrt(nu / (nu - 2));
+  const tLoss = (R, n, nu) => { const s = nu > 2 ? 3 / tsd(nu) : 1.5; return M.range(0, n).map(() => s * R.studentT(nu)); };
+  const tVaR = (p, nu) => M.tInv(p, nu) * 3 / tsd(nu);
+  /* Nelder–Mead */
+  function nm(f, x0, steps, iters) { const n = x0.length; let S = [x0.slice()]; for (let i = 0; i < n; i++) { const x = x0.slice(); x[i] += steps[i]; S.push(x); } let fv = S.map(f);
+    for (let it = 0; it < (iters || 400); it++) { const o = M.range(0, n + 1).sort((a, b) => fv[a] - fv[b]); S = o.map(i => S[i]); fv = o.map(i => fv[i]); if (Math.abs(fv[n] - fv[0]) < 1e-10) break;
+      const c = M.range(0, n).map(j => M.mean(S.slice(0, n).map(x => x[j]))), pt = a => c.map((v, j) => v + a * (S[n][j] - v));
+      const xr = pt(-1), fr = f(xr); if (fr < fv[0]) { const xe = pt(-2), fe = f(xe); if (fe < fr) { S[n] = xe; fv[n] = fe; } else { S[n] = xr; fv[n] = fr; } }
+      else if (fr < fv[n - 1]) { S[n] = xr; fv[n] = fr; }
+      else { const xc = pt(0.5), fc = f(xc); if (fc < fv[n]) { S[n] = xc; fv[n] = fc; } else { for (let i = 1; i <= n; i++) { S[i] = S[i].map((v, j) => S[0][j] + 0.5 * (v - S[0][j])); fv[i] = f(S[i]); } } } }
+    const b = fv.indexOf(Math.min(...fv)); return { x: S[b], f: fv[b] }; }
+  /* GPD MLE（超额 y > 0）：参数 (log β, ξ) */
+  function gpdNll(y, lb, xi) { const b = Math.exp(lb); let s = y.length * lb; if (Math.abs(xi) < 1e-6) return s + M.sum(y) / b; for (const v of y) { const t = 1 + xi * v / b; if (t <= 0) return 1e10; s += (1 + 1 / xi) * Math.log(t); } return s; }
+  function gpdFit(y) { const m = M.mean(y), v = M.variance(y, 1), xi0 = Math.max(-0.4, Math.min(0.8, 0.5 * (1 - m * m / v))), b0 = Math.max(1e-3, m * (1 - xi0)); const r = nm(th => gpdNll(y, th[0], th[1]), [Math.log(b0), xi0], [0.2, 0.1], 500); return { beta: Math.exp(r.x[0]), xi: r.x[1] }; }
+  /* GEV MLE：参数 (μ, log σ, ξ) */
+  function gevNll(m, mu, ls, xi) { const s = Math.exp(ls); let r = m.length * ls; for (const x of m) { const z = (x - mu) / s; if (Math.abs(xi) < 1e-6) { r += z + Math.exp(-z); continue; } const t = 1 + xi * z; if (t <= 0) return 1e10; const lt = Math.log(t); r += (1 + 1 / xi) * lt + Math.exp(-lt / xi); } return r; }
+  function gevFit(m) { const sd = M.sd(m), s0 = sd * Math.sqrt(6) / Math.PI, mu0 = M.mean(m) - 0.5772 * s0; let best = null; for (const xi0 of [0.1, 0.3]) { const r = nm(th => gevNll(m, th[0], th[1], th[2]), [mu0, Math.log(s0), xi0], [0.3 * s0, 0.2, 0.1], 800); if (!best || r.f < best.f) best = r; } return { mu: best.x[0], sigma: Math.exp(best.x[1]), xi: best.x[2] }; }
+  const gevQ = (q, g) => (Math.abs(g.xi) < 1e-8 ? g.mu - g.sigma * Math.log(-Math.log(q)) : g.mu + g.sigma / g.xi * (Math.pow(-Math.log(q), -g.xi) - 1));
+  function gevRand(R, g) { return gevQ(Math.min(1 - 1e-12, Math.max(1e-12, R.random())), g); }
+  const potVaR = (p, u, b, xi, ratio) => u + b / xi * (Math.pow(ratio * (1 - p), -xi) - 1);   // ratio = n / N_u
+  const potES = (p, u, b, xi, ratio) => { const v = potVaR(p, u, b, xi, ratio); return v / (1 - xi) + (b - xi * u) / (1 - xi); };
+  function potFit(L, q) { const u = M.quantile(L, q), ex = L.filter(v => v > u).map(v => v - u), g = gpdFit(ex); return { u, Nu: ex.length, ratio: L.length / ex.length, beta: g.beta, xi: g.xi }; }
+
+  /* ====================== 图 1：尾部 ====================== */
+  (function () {
+    const s = { nu: 3 };
+    const ro = SC.readout('ro-tail');
+    SC.slider('ctl-tail', { label: 't 分布自由度 ν', min: 2.5, max: 30, step: 0.5, value: s.nu, fmt: v => v.toFixed(1), onInput: v => { s.nu = v; chD.update(); chS.update(); } });
+    const tPdfStd = (x, nu) => M.tPdf(x * tsd(nu), nu) * tsd(nu), tSfStd = (x, nu) => 1 - M.tCdf(x * tsd(nu), nu);
+    const chD = SC.chart('ch-tail-d', P => { const xs = M.linspace(0, 10, 300);
+      const ex = v => { const [m, e] = v.toExponential(2).split('e'); return m + '×10<sup>' + (+e) + '</sup>'; };
+      ro.set(`$\\P(X>5)$：正态 ${ex(1 - M.normCdf(5))}，$t_{${s.nu}}$ ${ex(tSfStd(5, s.nu))}（${ex(tSfStd(5, s.nu) / (1 - M.normCdf(5)))} 倍） &nbsp;·&nbsp; $\\P(X>8)$：正态 ${ex(1 - M.normCdf(8))}，$t_{${s.nu}}$ ${ex(tSfStd(8, s.nu))} &nbsp;·&nbsp; 尾部指数 $\\alpha=\\nu=${s.nu}$，$\\xi=${F(1 / s.nu, 3)}$`);
+      return { data: [{ x: xs, y: xs.map(x => M.normPdf(x, 0, 1)), mode: 'lines', name: '正态', line: { color: P.c[0], width: 2.5 } }, { x: xs, y: xs.map(x => tPdfStd(x, s.nu)), mode: 'lines', name: `t(${s.nu})，标准化`, line: { color: P.c[1], width: 2.5 } }], layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'x（标准差）' } }, yaxis: { title: { text: '密度（对数）' }, type: 'log', range: [-12, 0] } } }; });
+    const chS = SC.chart('ch-tail-s', P => { const xs = M.linspace(Math.log10(0.5), 1.3, 200).map(v => 10 ** v);
+      return { data: [{ x: xs, y: xs.map(x => Math.max(1e-30, 1 - M.normCdf(x))), mode: 'lines', name: '正态', line: { color: P.c[0], width: 2.5 } }, { x: xs, y: xs.map(x => tSfStd(x, s.nu)), mode: 'lines', name: 't', line: { color: P.c[1], width: 2.5 } }], layout: { showlegend: false, xaxis: { title: { text: 'x（标准差，对数）' }, type: 'log' }, yaxis: { title: { text: 'P(X > x)（对数）' }, type: 'log', range: [-12, 0] } } }; });
+  })();
+
+  /* ====================== 图 2：块最大值 ====================== */
+  (function () {
+    const B = 2000, s = { d: 'exp', n: 50 };
+    const ro = SC.readout('ro-bm');
+    let R0;
+    SC.segmented('ctl-bm', { label: '原分布', options: [{ value: 'exp', label: '指数' }, { value: 'par', label: 'Pareto(α=3)' }, { value: 'uni', label: '均匀' }, { value: 'nor', label: '正态' }], value: s.d, onChange: v => { s.d = v; ch.update(); } });
+    SC.segmented('ctl-bm', { label: '块大小 n', options: [5, 20, 50, 200, 1000].map(v => ({ value: v, label: String(v) })), value: s.n, onChange: v => { s.n = +v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-bm', { seed: 61, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const LIM = { exp: { cdf: x => Math.exp(-Math.exp(-x)), pdf: x => Math.exp(-x - Math.exp(-x)), lo: -2.5, hi: 6, nm: 'Gumbel' }, nor: { cdf: x => Math.exp(-Math.exp(-x)), pdf: x => Math.exp(-x - Math.exp(-x)), lo: -2.5, hi: 6, nm: 'Gumbel' }, par: { cdf: x => (x > 0 ? Math.exp(-(x ** -3)) : 0), pdf: x => (x > 0 ? 3 * x ** -4 * Math.exp(-(x ** -3)) : 0), lo: 0, hi: 4, nm: 'Fréchet(α=3)' }, uni: { cdf: x => (x < 0 ? Math.exp(x) : 1), pdf: x => (x < 0 ? Math.exp(x) : 0), lo: -5, hi: 0, nm: '反向 Weibull' } };
+    const ch = SC.chart('ch-bm', P => { const R = SC.rng(R0), n = s.n, L = LIM[s.d]; let bn = 0, an = 1; if (s.d === 'nor') { bn = M.normInv(1 - 1 / n); an = 1 / (n * M.normPdf(bn, 0, 1)); }
+      const m = M.range(0, B).map(() => { let mx = -Infinity; for (let i = 0; i < n; i++) { let x; if (s.d === 'exp') x = -Math.log(1 - R.random()); else if (s.d === 'par') x = Math.pow(1 - R.random(), -1 / 3); else if (s.d === 'uni') x = R.random(); else x = R.normal(); if (x > mx) mx = x; }
+        return s.d === 'exp' ? mx - Math.log(n) : s.d === 'par' ? mx / n ** (1 / 3) : s.d === 'uni' ? n * (mx - 1) : (mx - bn) / an; });
+      const ms = m.slice().sort((a, b) => a - b); let ks = 0; ms.forEach((v, i) => { const c = L.cdf(v); ks = Math.max(ks, Math.abs(c - i / B), Math.abs(c - (i + 1) / B)); });
+      ro.set(`标准化最大值与 ${L.nm} 的 KS 距离 $${F(ks, 3)}$（$B=${B}$ 时抽样噪声的 95% 临界值约 $${F(1.36 / Math.sqrt(B), 3)}$） &nbsp;·&nbsp; 样本均值 $${F(M.mean(m), 3)}$`);
+      const xs = M.linspace(L.lo, L.hi, 300);
+      return { data: [{ type: 'histogram', x: m.filter(v => v >= L.lo && v <= L.hi), histnorm: 'probability density', xbins: { start: L.lo, end: L.hi, size: (L.hi - L.lo) / 50 }, marker: { color: SC.alpha(P.c[0], 0.55) }, name: '标准化的块最大值' }, { x: xs, y: xs.map(L.pdf), mode: 'lines', line: { color: P.c[1], width: 3 }, name: L.nm + '（极限）' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '(M_n − b_n) / a_n' } }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 3：GEV 族 ====================== */
+  (function () {
+    const s = { xi: 0.3 };
+    const ro = SC.readout('ro-gev');
+    SC.slider('ctl-gev', { label: '形状参数 ξ', min: -0.5, max: 0.5, step: 0.05, value: s.xi, fmt: v => v.toFixed(2), onInput: v => { s.xi = Math.abs(v) < 1e-9 ? 0 : v; chD.update(); chG.update(); } });
+    const cdf = (x, xi) => { if (Math.abs(xi) < 1e-9) return Math.exp(-Math.exp(-x)); const t = 1 + xi * x; if (t <= 0) return xi > 0 ? 0 : 1; return Math.exp(-Math.pow(t, -1 / xi)); };
+    const pdf = (x, xi) => { if (Math.abs(xi) < 1e-9) return Math.exp(-x - Math.exp(-x)); const t = 1 + xi * x; if (t <= 0) return 0; return Math.pow(t, -1 / xi - 1) * Math.exp(-Math.pow(t, -1 / xi)); };
+    const chD = SC.chart('ch-gev-d', P => { const xs = M.linspace(-3, 8, 500), typ = s.xi > 0 ? 'Fréchet 型（幂律尾）' : s.xi < 0 ? 'Weibull 型（有上界）' : 'Gumbel 型';
+      ro.set(`$\\xi=${F(s.xi, 2)}$：${typ}${s.xi !== 0 ? ` &nbsp;·&nbsp; 支撑的${s.xi > 0 ? '下' : '上'}端点 $\\mu-\\sigma/\\xi=${F(-1 / s.xi, 2)}$` : ''} &nbsp;·&nbsp; 99% 分位 $${F(gevQ(0.99, { mu: 0, sigma: 1, xi: s.xi }), 2)}$（Gumbel $4.60$）`);
+      return { data: [{ x: xs, y: xs.map(x => pdf(x, 0)), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 1.8 }, name: 'Gumbel（ξ=0）' }, { x: xs, y: xs.map(x => pdf(x, s.xi)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: `ξ = ${s.xi.toFixed(2)}` }], layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '密度' } } } }; });
+    const chG = SC.chart('ch-gev-g', P => { const xs = M.linspace(-2.5, 8, 500), g = xi => xs.map(x => { const c = cdf(x, xi); return c > 1e-12 && c < 1 - 1e-12 ? -Math.log(-Math.log(c)) : null; });
+      return { data: [{ x: xs, y: g(0), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 1.8 }, name: 'Gumbel' }, { x: xs, y: g(s.xi), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'GEV' }], layout: { showlegend: false, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '−log(−log G(x))' }, range: [-2, 8] } } }; });
+  })();
+
+  /* ====================== 图 4：返回水平 ====================== */
+  (function () {
+    const s = { yrs: 20, blk: 21, nu: 3 };
+    const ro = SC.readout('ro-rl');
+    let R0;
+    SC.slider('ctl-rl', { label: '样本年数（每年 252 天）', min: 5, max: 40, step: 1, value: s.yrs, onInput: v => { s.yrs = v; ch.update(); } });
+    SC.segmented('ctl-rl', { label: '块大小', options: [{ value: 5, label: '5 天' }, { value: 21, label: '21 天' }, { value: 63, label: '63 天' }], value: s.blk, onChange: v => { s.blk = +v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-rl', { seed: 63, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-rl', P => { const R = SC.rng(R0), nb = Math.floor(s.yrs * 252 / s.blk), L = tLoss(R, nb * s.blk, s.nu), m = M.range(0, nb).map(i => Math.max(...L.slice(i * s.blk, (i + 1) * s.blk))), g = gevFit(m);
+      const Ts = M.linspace(0.05, 3, 60).map(v => 10 ** v).filter(T => T > 1.05), fit = Ts.map(T => gevQ(1 - 1 / T, g)), tru = Ts.map(T => tVaR(Math.pow(1 - 1 / T, 1 / s.blk), s.nu));
+      const Rb = SC.rng(R0 + 7), boots = M.range(0, 100).map(() => { const sim = M.range(0, nb).map(() => gevRand(Rb, g)); const gb = gevFit(sim); return Ts.map(T => gevQ(1 - 1 / T, gb)); });
+      const lo = Ts.map((_, j) => M.quantile(boots.map(b => b[j]), 0.025)), hi = Ts.map((_, j) => M.quantile(boots.map(b => b[j]), 0.975));
+      const ms = m.slice().sort((a, b) => a - b), emT = ms.map((_, i) => 1 / (1 - (i + 0.5) / nb));
+      const j100 = Ts.findIndex(T => T >= 100);
+      ro.set(`${nb} 个块，GEV：$\\hat\\xi=${F(g.xi, 3)}$，$\\hat\\mu=${F(g.mu, 2)}$，$\\hat\\sigma=${F(g.sigma, 2)}$（真 $\\xi=${F(1 / s.nu, 3)}$） &nbsp;·&nbsp; 100 块一遇：估计 $${F(fit[j100], 1)}\\%$，95% 区间 $[${F(lo[j100], 1)},\\ ${F(hi[j100], 1)}]$，真值 $${F(tru[j100], 1)}\\%$`);
+      return { data: [{ x: Ts.concat(Ts.slice().reverse()), y: hi.concat(lo.slice().reverse()), fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.18), line: { width: 0 }, name: '自助法 95% 区间', hoverinfo: 'skip' }, { x: Ts, y: tru, mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: '真值' }, { x: Ts, y: fit, mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'GEV 拟合' }, { x: emT, y: ms, mode: 'markers', marker: { size: 6, color: P.c[0] }, name: '经验' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '返回期（块数，对数）' }, type: 'log' }, yaxis: { title: { text: '返回水平：单日损失（%）' } } } }; });
+  })();
+
+  /* ====================== 图 5：阈值选择 ====================== */
+  (function () {
+    const n = 5000, s = { q: 0.95, d: 3 };
+    const ro = SC.readout('ro-me');
+    let R0, L;
+    SC.slider('ctl-me', { label: '阈值分位', min: 0.8, max: 0.995, step: 0.005, value: s.q, fmt: v => v.toFixed(3), onInput: v => { s.q = v; up(); } });
+    SC.segmented('ctl-me', { label: '分布', options: [{ value: 3, label: 't₃（ξ = 1/3）' }, { value: 5, label: 't₅（ξ = 0.2）' }, { value: 0, label: '正态（ξ = 0）' }], value: s.d, onChange: v => { s.d = +v; gen(); up(); } });
+    const seeder = SC.seedControl('ctl-me', { seed: 65, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); gen(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let stab;
+    function gen() { const R = SC.rng(R0); L = s.d ? tLoss(R, n, s.d) : M.range(0, n).map(() => 3 * R.normal()); stab = M.linspace(0.8, 0.995, 40).map(q => { const f = potFit(L, q); return { q, u: f.u, xi: f.xi, se: Math.max(0, 1 + f.xi) / Math.sqrt(f.Nu), Nu: f.Nu }; }); }
+    gen();
+    function up() { chE.update(); chX.update(); }
+    const chE = SC.chart('ch-me-e', P => { const Ls = L.slice().sort((a, b) => a - b), us = M.linspace(0.5, 0.998, 120).map(q => Ls[Math.floor(q * n)]), e = us.map(u => M.mean(L.filter(v => v > u).map(v => v - u))), u0 = M.quantile(L, s.q), e0 = M.mean(L.filter(v => v > u0).map(v => v - u0)), f = potFit(L, s.q);
+      ro.set(`阈值 $u=${F(u0, 2)}\\%$，超额个数 $N_u=${f.Nu}$，平均超额 $${F(e0, 2)}$ &nbsp;·&nbsp; GPD：$\\hat\\xi=${F(f.xi, 3)}\\pm${F(1.96 * Math.max(0, 1 + f.xi) / Math.sqrt(f.Nu), 3)}$，$\\hat\\beta=${F(f.beta, 3)}$（真 $\\xi=${s.d ? F(1 / s.d, 3) : 0}$）`);
+      return { data: [{ x: us, y: e, mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[0], width: 1.5 }, name: 'ê(u)' }, { x: [u0], y: [e0], mode: 'markers', marker: { size: 13, color: P.c[1], line: { color: P.surface, width: 2 } }, name: '当前阈值' }], layout: { showlegend: false, xaxis: { title: { text: '阈值 u（%）' } }, yaxis: { title: { text: '平均超额 ê(u)' } } } }; });
+    const chX = SC.chart('ch-me-x', P => { const q = stab.map(r => r.q), cur = potFit(L, s.q);
+      return { data: [{ x: q.concat(q.slice().reverse()), y: stab.map(r => r.xi + 1.96 * r.se).concat(stab.map(r => r.xi - 1.96 * r.se).reverse()), fill: 'toself', fillcolor: SC.alpha(P.c[0], 0.18), line: { width: 0 }, hoverinfo: 'skip', name: '95% 区间' }, { x: q, y: stab.map(r => r.xi), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'ξ̂(u)' }, { x: [s.q], y: [cur.xi], mode: 'markers', marker: { size: 13, color: P.c[1], line: { color: P.surface, width: 2 } }, name: '当前' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: s.d ? 1 / s.d : 0, y1: s.d ? 1 / s.d : 0, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '阈值分位' } }, yaxis: { title: { text: 'ξ̂' }, range: [-0.6, 1.1] } } }; });
+  })();
+
+  /* ====================== 图 6：Hill ====================== */
+  (function () {
+    const n = 5000, s = { d: 3, k: 200 };
+    const ro = SC.readout('ro-hill');
+    let R0;
+    SC.segmented('ctl-hill', { label: '分布', options: [{ value: 2, label: 't₂' }, { value: 3, label: 't₃' }, { value: 5, label: 't₅' }, { value: -3, label: '精确 Pareto(α=3)' }], value: s.d, onChange: v => { s.d = +v; ch.update(); } });
+    SC.slider('ctl-hill', { label: 'k', min: 10, max: 1500, step: 10, value: s.k, onInput: v => { s.k = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-hill', { seed: 66, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-hill', P => { const R = SC.rng(R0), L = s.d > 0 ? tLoss(R, n, s.d) : M.range(0, n).map(() => Math.pow(1 - R.random(), -1 / 3)), Ld = L.slice().sort((a, b) => b - a), lg = Ld.map(v => Math.log(Math.max(v, 1e-12))), cs = M.cumsum(lg);
+      const ks = M.range(10, 1501, 5), h = ks.map(k => cs[k - 1] / k - lg[k]), tr = s.d > 0 ? 1 / s.d : 1 / 3, hk = cs[s.k - 1] / s.k - lg[s.k];
+      ro.set(`$k=${s.k}$：$\\hat\\xi=${F(hk, 3)}$，$\\hat\\alpha=${F(1 / hk, 2)}$，近似 95% 区间 $[${F(hk * (1 - 1.96 / Math.sqrt(s.k)), 3)},\\ ${F(hk * (1 + 1.96 / Math.sqrt(s.k)), 3)}]$ &nbsp;·&nbsp; 真值 $\\xi=${F(tr, 3)}$ &nbsp;·&nbsp; 阈值 $L_{(k+1)}=${F(Ld[s.k], 2)}$`);
+      return { data: [{ x: ks.concat(ks.slice().reverse()), y: h.map((v, i) => v * (1 + 1.96 / Math.sqrt(ks[i]))).concat(h.map((v, i) => v * (1 - 1.96 / Math.sqrt(ks[i]))).reverse()), fill: 'toself', fillcolor: SC.alpha(P.c[0], 0.18), line: { width: 0 }, hoverinfo: 'skip' }, { x: ks, y: h, mode: 'lines', line: { color: P.c[0], width: 2.2 }, name: 'Hill' }, { x: [s.k], y: [hk], mode: 'markers', marker: { size: 13, color: P.c[1], line: { color: P.surface, width: 2 } } }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: tr, y1: tr, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'k（使用的最大观测个数）' } }, yaxis: { title: { text: 'Hill ξ̂' }, range: [0, 1.2] } } }; });
+  })();
+
+  /* ====================== 图 7：VaR / ES ====================== */
+  (function () {
+    const n = 5000, nu = 3, s = { p: 0.99 };
+    const ro = SC.readout('ro-var');
+    let L, f;
+    SC.slider('ctl-var', { label: '置信水平 p', min: 0.95, max: 0.999, step: 0.001, value: s.p, fmt: v => v.toFixed(3), onInput: v => { s.p = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-var', { seed: 67, fixed: false, onResample: R => { L = tLoss(R, n, nu); f = potFit(L, 0.95); ch.update(); } });
+    L = tLoss(seeder.rng(), n, nu); f = potFit(L, 0.95);
+    const tES = p => { const q = M.tInv(p, nu); return M.tPdf(q, nu) / (1 - p) * (nu + q * q) / (nu - 1) * 3 / tsd(nu); };
+    const ch = SC.chart('ch-var', P => { const p = s.p, mu = M.mean(L), sd = M.sd(L), Ld = L.slice().sort((a, b) => b - a), pos = Ld.filter(v => v > 0.5), emp = pos.map((_, i) => (i + 1) / n);
+      const xs = M.linspace(Math.log10(f.u), Math.log10(Math.max(60, Ld[0] * 1.5)), 120).map(v => 10 ** v), xa = M.linspace(-0.3, Math.log10(Math.max(60, Ld[0] * 1.5)), 150).map(v => 10 ** v);
+      const nv = mu + sd * M.normInv(p), ne = mu + sd * M.normPdf(M.normInv(p), 0, 1) / (1 - p), hv = M.quantile(L, p), hs = L.filter(v => v >= hv), he = M.mean(hs), gv = potVaR(p, f.u, f.beta, f.xi, f.ratio), ge = f.xi < 1 ? potES(p, f.u, f.beta, f.xi, f.ratio) : Infinity, tv = tVaR(p, nu), te = tES(p);
+      ro.set(`$p=${p.toFixed(3)}$（$\\hat\\xi=${F(f.xi, 3)}$，$N_u=${f.Nu}$） &nbsp;·&nbsp; VaR：正态 $${F(nv, 2)}$，历史 $${F(hv, 2)}$，GPD $${F(gv, 2)}$，真值 $${F(tv, 2)}$ &nbsp;·&nbsp; ES：正态 $${F(ne, 2)}$，历史 $${F(he, 2)}$（${hs.length} 个观测），GPD $${F(ge, 2)}$，真值 $${F(te, 2)}$`);
+      return { data: [{ x: pos, y: emp, mode: 'markers', marker: { size: 4, color: SC.alpha(P.ink2, 0.6) }, name: '经验' }, { x: xa, y: xa.map(x => Math.max(1e-9, 1 - M.normCdf(x, mu, sd))), mode: 'lines', line: { color: P.c[0], width: 2.2 }, name: '正态' }, { x: xs, y: xs.map(x => (1 / f.ratio) * Math.pow(Math.max(1e-12, 1 + f.xi * (x - f.u) / f.beta), -1 / f.xi)), mode: 'lines', line: { color: P.c[1], width: 2.8 }, name: 'GPD' }, { x: xa, y: xa.map(x => 1 - M.tCdf(x * tsd(nu) / 3, nu)), mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dash' }, name: '真值' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1 - p, y1: 1 - p, line: { color: P.ink, dash: 'dot', width: 1.5 } }], xaxis: { title: { text: '损失 x（%，对数）' }, type: 'log' }, yaxis: { title: { text: 'P(L > x)（对数）' }, type: 'log', range: [-5, 0] } } }; });
+  })();
+
+  /* ====================== 图 8：抽样分布 ====================== */
+  (function () {
+    const nu = 3, p = 0.999, s = { n: 2000 };
+    const ro = SC.readout('ro-mc');
+    let R0;
+    SC.segmented('ctl-mc', { label: '样本量 n', options: [500, 2000, 10000].map(v => ({ value: v, label: String(v) })), value: s.n, onChange: v => { s.n = +v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-mc', { seed: 68, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-mc', P => { const R = SC.rng(R0), tv = tVaR(p, nu), est = { 正态: [], 历史模拟: [], GPD: [] };
+      for (let r = 0; r < 200; r++) { const L = tLoss(R, s.n, nu), f = potFit(L, 0.95); est.正态.push(M.mean(L) + M.sd(L) * M.normInv(p)); est.历史模拟.push(M.quantile(L, p)); est.GPD.push(potVaR(p, f.u, f.beta, f.xi, f.ratio)); }
+      const st = k => { const v = est[k]; return `${k}：中位数 $${F(M.quantile(v, 0.5), 1)}$，均值 $${F(M.mean(v), 1)}$，RMSE $${F(Math.sqrt(M.mean(v.map(x => (x - tv) ** 2))), 2)}$`; };
+      ro.set(Object.keys(est).map(st).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 真值 $${F(tv, 2)}$`);
+      return { data: Object.keys(est).map((k, i) => ({ type: 'box', y: est[k], name: k, marker: { color: P.c[i], size: 3 }, boxpoints: 'outliers', line: { width: 1.5 } })), layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: tv, y1: tv, line: { color: P.ink2, dash: 'dash', width: 2 } }], yaxis: { title: { text: '99.9% VaR 估计（%）' }, range: [0, 60] } } }; });
+  })();
+
+  /* ====================== 图 9：回测 ====================== */
+  function simGarch(R, n, w, a, b, nu) { const r = [], s = []; let s2 = w / (1 - a - b); for (let t = 0; t < n; t++) { if (t) s2 = w + a * r[t - 1] ** 2 + b * s2; const z = R.studentT(nu) / tsd(nu); s.push(Math.sqrt(s2)); r.push(Math.sqrt(s2) * z); } return { r, s }; }
+  function garchFilter(r, w, a, b) { const s = [Math.sqrt(M.variance(r, 0))]; let s2 = s[0] ** 2; for (let t = 1; t < r.length; t++) { s2 = w + a * r[t - 1] ** 2 + b * s2; s.push(Math.sqrt(s2)); } return s; }
+  function garchFit(r) { const unpack = th => { const w = Math.exp(th[0]), pe = 1 / (1 + Math.exp(-th[1])), fr = 1 / (1 + Math.exp(-th[2])); return [w, pe * fr, pe * (1 - fr)]; };
+    const nll = th => { const [w, a, b] = unpack(th), s = garchFilter(r, w, a, b); let v = 0; for (let t = 0; t < r.length; t++) v += Math.log(s[t] * s[t]) + (r[t] / s[t]) ** 2; return 0.5 * v; };
+    return unpack(nm(nll, [Math.log(0.1), 3, -2], [0.5, 0.5, 0.5], 600).x); }
+  function kupiec(x, n, p) { const pi = x / n, l0 = (n - x) * Math.log(1 - p) + x * Math.log(p), l1 = (n - x) * Math.log(1 - pi) + (x > 0 ? x * Math.log(pi) : 0), lr = -2 * (l0 - l1); return { lr, pv: 1 - M.chi2Cdf(Math.max(lr, 0), 1) }; }
+  function christ(h) { let n00 = 0, n01 = 0, n10 = 0, n11 = 0; for (let t = 1; t < h.length; t++) { if (!h[t - 1] && !h[t]) n00++; else if (!h[t - 1] && h[t]) n01++; else if (h[t - 1] && !h[t]) n10++; else n11++; }
+    const ll = (k, q) => (k > 0 ? k * Math.log(q) : 0), p01 = n01 / (n00 + n01), p11 = n10 + n11 ? n11 / (n10 + n11) : 0, p1 = (n01 + n11) / (h.length - 1);
+    const lr = -2 * (ll(n00 + n10, 1 - p1) + ll(n01 + n11, p1) - ll(n00, 1 - p01) - ll(n01, p01) - ll(n10, 1 - p11) - ll(n11, p11)); return { lr, pv: 1 - M.chi2Cdf(Math.max(lr, 0), 1), n11 }; }
+  (function () {
+    const N = 3500, ntr = 1500, W = 500, p = 0.99, s = { m: 3 };
+    const ro = SC.readout('ro-bt');
+    let D;
+    const NAMES = ['正态（滚动 500 天）', '历史模拟（滚动 500 天）', 'GARCH-正态', 'GARCH-EVT'];
+    SC.segmented('ctl-bt', { label: '显示方法', options: NAMES.map((v, i) => ({ value: i, label: v })), value: s.m, onChange: v => { s.m = +v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-bt', { seed: 69, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    function gen(R) { const { r } = simGarch(R, N, 0.2, 0.1, 0.88, 4), L = r.map(v => -v), [w, a, b] = garchFit(r.slice(0, ntr)), sig = garchFilter(r, w, a, b), z = L.slice(0, ntr).map((v, t) => v / sig[t]), f = potFit(z, 0.9), qz = potVaR(p, f.u, f.beta, f.xi, f.ratio);
+      const V = [[], [], [], []]; for (let t = ntr; t < N; t++) { const win = L.slice(t - W, t); V[0].push(M.mean(win) + M.sd(win) * M.normInv(p)); V[1].push(M.quantile(win, p)); V[2].push(sig[t] * M.normInv(p)); V[3].push(sig[t] * qz); }
+      const Lt = L.slice(ntr), H = V.map(v => v.map((x, i) => Lt[i] > x)); D = { Lt, V, H, par: [w, a, b], qz }; }
+    gen(seeder.rng());
+    const ch = SC.chart('ch-bt', P => { const { Lt, V, H, par, qz } = D, tt = M.range(1, Lt.length + 1), h = H[s.m];
+      ro.set(`GARCH 拟合 $\\hat\\omega=${F(par[0], 3)}$，$\\hat\\alpha=${F(par[1], 3)}$，$\\hat\\beta=${F(par[2], 3)}$；残差 GPD 的 99% 分位 $${F(qz, 3)}$（正态 2.326） &nbsp;·&nbsp; ` + NAMES.map((nm_, i) => { const x = H[i].filter(Boolean).length, k = kupiec(x, Lt.length, 1 - p), c = christ(H[i]); return `${nm_}：突破 ${x} 次（期望 20），Kupiec $p=${F(k.pv, 3)}$，独立性 $p=${F(c.pv, 3)}$`; }).join(' &nbsp;·&nbsp; '));
+      return { data: [{ x: tt, y: Lt, type: 'bar', marker: { color: SC.alpha(P.ink2, 0.45) }, name: '日损失', hoverinfo: 'skip' }, { x: tt, y: V[s.m], mode: 'lines', line: { color: P.c[0], width: 1.8 }, name: '99% VaR' }, { x: tt.filter((_, i) => h[i]), y: Lt.filter((_, i) => h[i]), mode: 'markers', marker: { size: 8, color: P.c[1], line: { color: P.surface, width: 1.5 } }, name: '突破' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0, xaxis: { title: { text: '回测天数' } }, yaxis: { title: { text: '损失（%）' }, range: [-2, Math.max(...Lt) * 1.05] } } }; });
+  })();
+
+  /* ====================== 图 10：检验功效 ====================== */
+  (function () {
+    const s = { n: 250, pi: 0.02 };
+    const ro = SC.readout('ro-kup');
+    SC.slider('ctl-kup', { label: '回测天数 n', min: 250, max: 5000, step: 250, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    SC.slider('ctl-kup', { label: '真实突破概率 π', min: 0.005, max: 0.03, step: 0.0025, value: s.pi, fmt: v => (100 * v).toFixed(2) + '%', onInput: v => { s.pi = v; ch.update(); } });
+    const ch = SC.chart('ch-kup', P => { const n = s.n, xmax = Math.min(n, Math.ceil(n * 0.03 + 4 * Math.sqrt(n * 0.03) + 5)), xs = M.range(0, xmax + 1), pm = xs.map(x => M.binomPmf(x, n, s.pi)), acc = xs.map(x => kupiec(x, n, 0.01).lr < 3.841);
+      const pw = 1 - M.sum(pm.filter((_, i) => acc[i])), size = 1 - M.sum(xs.filter((_, i) => acc[i]).map(x => M.binomPmf(x, n, 0.01))), a0 = xs.filter((_, i) => acc[i]);
+      ro.set(`接受区域：突破 ${a0[0]}–${a0[a0.length - 1]} 次（期望 ${(n * 0.01).toFixed(1)}） &nbsp;·&nbsp; 模型正确时的拒绝概率 $${F(size, 3)}$ &nbsp;·&nbsp; 真实 $\\pi=${(100 * s.pi).toFixed(2)}\\%$ 时的拒绝概率（功效）$${F(pw, 3)}$`);
+      return { data: [{ type: 'bar', x: xs, y: pm, marker: { color: acc.map(a => (a ? P.c[2] : P.c[1])) }, hovertemplate: '%{x} 次：%{y:.4f}<extra></extra>' }], layout: { showlegend: false, bargap: 0.1, xaxis: { title: { text: '突破次数' } }, yaxis: { title: { text: '概率' } } } }; });
+  })();
+
+  /* ====================== 图 11：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a08', label: 'A06 极限定理', x: 9, y: 12, chapter: 'A06', tip: '和的极限（CLT）vs 最大值的极限（GEV）' },
+    { id: 'a07', label: 'A07 估计', x: 9, y: 38, chapter: 'A07', tip: 'GEV / GPD 的极大似然' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 9, y: 64, chapter: 'A15', tip: 'GARCH 标准化 → 条件 EVT' },
+    { id: 'c05', label: 'C05 隐马尔可夫', x: 9, y: 90, chapter: 'C05', tip: '混合分布的厚尾；马尔可夫链与独立性检验' },
+    { id: 'self', label: 'C06 极值理论', x: 45, y: 50, self: true, tip: 'GEV、GPD、Hill、VaR / ES、回测' },
+    { id: 'a09', label: 'A08 假设检验', x: 80, y: 18, chapter: 'A08', tip: 'Kupiec / Christoffersen 是似然比检验' },
+    { id: 'b18', label: 'B18 金融 ML', x: 80, y: 50, chapter: 'B18', tip: '用 EVT 的 VaR / ES 约束策略的尾部风险' },
+    { id: 'c07', label: 'C07 共形预测', x: 80, y: 82, chapter: 'C07', tip: '有限样本的覆盖保证（不外推）' },
+  ], [
+    { from: 'a08', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'a15', to: 'self' }, { from: 'c05', to: 'self' },
+    { from: 'a09', to: 'self' }, { from: 'self', to: 'b18' }, { from: 'self', to: 'c07' },
+  ], { height: 330 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c06', () => {
+    const rows = [], R = SC.rng(6601);
+    rows.push({ name: '指数分布：$(1-e^{-x}/n)^n\\to\\exp(-e^{-x})$（$x=1$，$n=10^6$）', analytic: Math.exp(-Math.exp(-1)), numeric: Math.pow(1 - Math.exp(-1) / 1e6, 1e6), tol: 1e-6 });
+    rows.push({ name: '习题 2：Gumbel 最大值稳定 $F(x+\\log n)^n=F(x)$（$n=7$，$x=0.3$）', analytic: Math.exp(-Math.exp(-0.3)), numeric: Math.pow(Math.exp(-Math.exp(-0.3 - Math.log(7))), 7), tol: 1e-12 });
+    rows.push({ name: '5 个标准差处 $t_3$ / 正态的尾部概率比 ≈ 5 650', analytic: 5650, numeric: (1 - M.tCdf(5 * Math.sqrt(3), 3)) / (1 - M.normCdf(5)), tol: 20 });
+    { const g = { mu: 4.287, sigma: 2.072, xi: 0.378 }; rows.push({ name: '3.3 算例：100 个月一遇 $z_{100}=30.0$', analytic: 30.0, numeric: gevQ(0.99, g), tol: 0.05 }); rows.push({ name: '习题 6：10 个月一遇 $z_{10}=11.63$', analytic: 11.63, numeric: gevQ(0.9, g), tol: 0.01 }); rows.push({ name: '返回水平满足 $G(z_T)=1-1/T$', analytic: 0.99, numeric: Math.exp(-Math.pow(1 + g.xi * (gevQ(0.99, g) - g.mu) / g.sigma, -1 / g.xi)), tol: 1e-12 }); }
+    rows.push({ name: '3.6 算例：GPD 99% VaR = 8.138%', analytic: 8.138, numeric: potVaR(0.99, 4, 2, 0.3, 20), tol: 0.001 });
+    rows.push({ name: '3.6 算例：GPD 99% ES = 12.768%', analytic: 12.768, numeric: potES(0.99, 4, 2, 0.3, 20), tol: 0.001 });
+    rows.push({ name: '习题 1：99.5% VaR = 10.635%，ES = 16.336%', analytic: 10.635 + 16.336, numeric: potVaR(0.995, 4, 2, 0.3, 20) + potES(0.995, 4, 2, 0.3, 20), tol: 0.002 });
+    { const y = M.range(0, 200000).map(() => (Math.pow(1 - R.random(), -0.25) - 1) / 0.25), ex = y.filter(v => v > 2).map(v => v - 2); rows.push({ name: '平均超额：GPD(0.25, 1) 在 $v=2$ 处 $e(v)=(\\beta+\\xi v)/(1-\\xi)=2$（模拟）', analytic: 2, numeric: M.mean(ex), tol: 0.06 }); }
+    { const y = M.range(0, 5000).map(() => 1.5 * (Math.pow(1 - R.random(), -0.3) - 1) / 0.3), g = gpdFit(y); rows.push({ name: 'GPD 的 MLE 恢复 $\\xi=0.3$（$n=5000$）', analytic: 0.3, numeric: g.xi, tol: 0.06 }); rows.push({ name: 'GPD 的 MLE 恢复 $\\beta=1.5$', analytic: 1.5, numeric: g.beta, tol: 0.1 }); }
+    { const d = [12, 9, 8, 7, 6]; rows.push({ name: 'Hill 算例：$\\hat\\xi=0.385$', analytic: 0.3851, numeric: M.mean(d.slice(0, 4).map(Math.log)) - Math.log(6), tol: 1e-4 }); }
+    { const L = M.range(0, 20000).map(() => Math.pow(1 - R.random(), -1 / 3)), Ld = L.sort((a, b) => b - a), k = 2000; rows.push({ name: '精确 Pareto(α=3) 上的 Hill 估计 ≈ 1/3（k=2000）', analytic: 1 / 3, numeric: M.mean(Ld.slice(0, k).map(Math.log)) - Math.log(Ld[k]), tol: 0.025 }); }
+    rows.push({ name: 'Kupiec 算例：$x=32$，$n=2000$，LR = 6.153', analytic: 6.153, numeric: kupiec(32, 2000, 0.01).lr, tol: 0.001 });
+    rows.push({ name: '习题 4：$x=9$，$n=500$，LR = 2.613', analytic: 2.613, numeric: kupiec(9, 500, 0.01).lr, tol: 0.001 });
+    rows.push({ name: '$\\chi^2_1$ 的 95% 分位 3.841', analytic: 0.95, numeric: M.chi2Cdf(3.841, 1), tol: 1e-4 });
+    { let s = 0; for (let x = 5; x <= 250; x++) s += M.binomPmf(x, 250, 0.01); rows.push({ name: '习题 5：Binomial(250, 1%) 的 $\\P(\\ge5)=0.108$', analytic: 0.1078, numeric: s, tol: 1e-3 }); }
+    { const nu = 3, p = 0.99, q = M.tInv(p, nu), es = M.tPdf(q, nu) / (1 - p) * (nu + q * q) / (nu - 1) * 3 / tsd(nu); let s = 0; const K = 20000; for (let i = 0; i < K; i++) s += tVaR(p + (1 - p) * (i + 0.5) / K, nu); rows.push({ name: '$t_3$ 的 99% ES：闭式 = $\\frac1{1-p}\\int_p^1\\text{VaR}_u\\,du$ = 12.13', analytic: es, numeric: s / K, tol: 0.05 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

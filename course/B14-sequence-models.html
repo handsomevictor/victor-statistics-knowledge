@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B14 序列模型 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B14">
+<main>
+
+<h1>B14 序列模型：RNN、LSTM、GRU、梯度消失</h1>
+<p class="subtitle">预测明天的波动率，要看过去很多天的行情；理解一句话，要记得前面说过什么。这类数据的顺序有意义，长度也不固定。循环神经网络（recurrent neural network, RNN）的办法是带着一份「记忆」往前走：每来一个新输入，就用同一组权重，把旧记忆和新输入合成新记忆。这份记忆叫隐藏状态，记作 $\bm h_t$。A14 的自回归（AR）模型、A15 预测波动率的 GARCH 模型，也是这样一期一期往前推的。它们推进的规则是线性的，RNN 的规则是非线性的。本章先讲怎样训练 RNN，这个方法叫随时间反向传播（BPTT）；再解释简单 RNN 为什么记不住很久以前的事（梯度消失 / 爆炸）；然后介绍两种改进的 RNN：长短期记忆网络（LSTM）与门控循环单元（GRU），它们用「门」控制记忆的去留，缓解这个问题；最后说明 GARCH(1,1) 本身就是一个线性 RNN。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>主题</th><th>核心问题</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>简单 RNN</td><td>怎样用一份固定大小的记忆概括任意长的历史；为什么每一步用同一组权重</td><td>3.1</td></tr>
+<tr><td>BPTT</td><td>把网络沿时间展开，就能照常做反向传播</td><td>3.2</td></tr>
+<tr><td>梯度消失与爆炸</td><td>梯度每往回传一步就乘一个矩阵，连乘几十次会怎样；梯度裁剪能解决哪一半问题</td><td>3.3</td></tr>
+<tr><td>LSTM 与 GRU</td><td>用门控制记忆的保留、写入和读出，让梯度传得更远</td><td>3.4</td></tr>
+<tr><td>与时间序列模型的关系</td><td>线性 RNN 就是 AR / 状态空间模型；GARCH 也是一个线性 RNN</td><td>3.5</td></tr>
+<tr><td>实践</td><td>序列太长时只回传一段（截断 BPTT）；双向 RNN；由一个序列生成另一个序列</td><td>3.6</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">反向传播与有限差分（<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>神经网络是一层套一层的函数。要知道损失 $\mathcal L$ 对前面某一层有多敏感，就用链式法则，从输出往回，把每一层的导数乘起来。例如 $y=3u$，$u=x^2$，在 $x=2$ 处，$y$ 对 $x$ 的导数是 $3\times2x=12$。</p>
+  <p>梯度算得对不对，可以用有限差分检查：把参数加一点、减一点，看损失变了多少，再除以参数的变化量。它很慢，但几乎不会写错，适合拿来核对。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">tanh 与 sigmoid（<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>$\tanh$ 把任意实数压到 $-1$ 和 1 之间。它的导数是 $1-\tanh^2$，最大是 1，只在 0 处取到。输入的绝对值很大时，输出贴近 $\pm1$，导数接近 0，这叫<strong>饱和</strong>。</p>
+  <p>sigmoid 函数 $\sigma(z)=1/(1+e^{-z})$ 把任意实数压到 0 和 1 之间，适合当「开关」。几个常用的值：$\sigma(0)=0.5$，$\sigma(3)\approx0.95$，$\sigma(6)\approx0.998$，$\sigma(-5)\approx0.007$。本章里，带括号的 $\sigma(\cdot)$ 是这个函数，$\sigma_t$ 是第 $t$ 天的波动率，两者无关。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">反复乘一个矩阵：谱半径与最大奇异值（<a href="B11-optimization.html">B11</a>、<a href="A16-multivariate.html">A16</a>）</div>
+  <p>一个数反复乘 0.5 会变成 0，反复乘 1.5 会越来越大。换成矩阵，有两个量可以说明这件事。<strong>最大奇异值</strong> $\|W\|_2$：乘一次，向量的长度最多变成几倍。<strong>谱半径</strong>：把每个特征值取绝对值，其中最大的那个数。它说的是反复乘很多次以后，长期来看每次缩放几倍。</p>
+  <p>两者可以差很多。矩阵 $\begin{pmatrix}0.5&2\\0&0.5\end{pmatrix}$ 的最大奇异值约 2.1，谱半径只有 0.5。拿它去乘 $(0,1)\T$：第一次得到 $(2,0.5)\T$，变长了；乘 20 次以后，长度不到 $10^{-4}$。</p>
+  <p>正交矩阵 $Q$ 只旋转或翻转，不改变长度，这两个量都是 1。所以 $\rho Q$ 每乘一次，长度正好变成 $\rho$ 倍，本章的实验用的就是它。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">一阶自回归 AR(1) 与波动率模型 GARCH(1,1)（<a href="A14-time-series-1.html">A14</a>、<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>AR(1)：$y_t=\phi y_{t-1}+\varepsilon_t$，今天等于昨天的 $\phi$ 倍加上新的冲击。$|\phi|\lt1$ 时序列平稳，过去的影响每期剩下 $\phi$ 倍。</p>
+  <p>GARCH(1,1) 预测今天的方差：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$，也就是保底的常数，加上对昨天涨跌的反应，加上昨天的方差留下来的部分。$\alpha+\beta$ 叫持续性。一次大的冲击过后，方差会高出长期水平一截。高出的这一截，平均来说每天剩下前一天的 $\alpha+\beta$ 倍。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>循环神经网络</td><td>recurrent neural network, RNN</td><td>一步一步读序列，每读一步更新一次「记忆」</td></tr>
+<tr><td>隐藏状态</td><td>hidden state</td><td>RNN 的记忆 $\bm h_t$，一个固定长度的向量，概括到第 $t$ 步为止看到的内容</td></tr>
+<tr><td>随时间反向传播</td><td>backpropagation through time, BPTT</td><td>把 RNN 每一步画成一层，得到一个很深的网络，再照常做反向传播</td></tr>
+<tr><td>雅可比矩阵</td><td>Jacobian</td><td>输出向量对输入向量的一阶导数，排成一个矩阵。一维时就是普通的导数</td></tr>
+<tr><td>梯度消失 / 爆炸</td><td>vanishing / exploding gradient</td><td>梯度往回传很多步以后，变得几乎是 0，或者大得离谱</td></tr>
+<tr><td>梯度裁剪</td><td>gradient clipping</td><td>给梯度的大小设一个上限，超过了就缩小</td></tr>
+<tr><td>长短期记忆网络</td><td>long short-term memory, LSTM</td><td>给记忆装上门的 RNN，自己决定留什么、忘什么，能记得更久</td></tr>
+<tr><td>门</td><td>gate</td><td>一个 0 到 1 之间的数，乘在信号上：0 是全部挡住，1 是全部放行。开多大由网络根据当前输入和上一步的隐藏状态算出来</td></tr>
+<tr><td>细胞状态</td><td>cell state</td><td>LSTM 里专门用来长期保存信息的那份记忆 $\bm c_t$</td></tr>
+<tr><td>门控循环单元</td><td>gated recurrent unit, GRU</td><td>LSTM 的精简版，少一个门，也不另设细胞状态</td></tr>
+<tr><td>截断 BPTT</td><td>truncated BPTT</td><td>只往回传最近 $K$ 步，更早的不算</td></tr>
+<tr><td>编码器–解码器</td><td>encoder–decoder, seq2seq</td><td>先把输入序列读成一个状态，再由这个状态一步步写出另一个序列</td></tr>
+<tr><td>HAR 模型</td><td>heterogeneous autoregressive</td><td>用过去一天、一周、一个月的平均波动率，做线性回归预测明天的波动率。它是波动率预测常用的基准</td></tr>
+<tr><td>状态空间模型</td><td>state space model</td><td>假设背后有一个看不见的状态在一步步变化，我们只看得到由它产生的观测值。C04 讲</td></tr>
+<tr><td>时间卷积网络</td><td>temporal convolutional network, TCN</td><td>用只看过去的卷积处理序列，不用循环。B13 讲过</td></tr>
+<tr><td>Transformer</td><td>Transformer</td><td>用注意力处理序列的网络：每个位置直接去看其他位置，按相关程度加权。B15 讲</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B12 反向传播与初始化；B13 一维卷积</li>
+      <li>A14 AR 模型；A15 GARCH</li>
+      <li>B11 优化方法（Adam、梯度裁剪）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手推简单 RNN 的 BPTT，并解释梯度为什么随时间跨度指数变化</li>
+      <li>说明 LSTM 的每个门在做什么，以及它为什么能让梯度传得更远</li>
+      <li>把 AR、GARCH 写成 RNN，并用 BPTT 计算似然的梯度</li>
+      <li>在金融序列上，知道什么时候用 RNN，什么时候用 TCN、Transformer 或经典模型</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一个带记忆的函数</h2>
+<p>前两章的多层感知机（MLP）和卷积网络（CNN），通常把输入当成一个固定大小的数组。价格、文本、语音这类序列不一样：长度不定，而且顺序很重要。「先涨后跌」和「先跌后涨」用的是同样几个数，意思却不同。</p>
+<p>RNN 的做法很像人读句子。你不会记住每一个字，而是在脑子里留一份「摘要」。每读一个词，就更新一下摘要；下一个词怎么理解，要看摘要里有什么。这份摘要就是隐藏状态 $\bm h_t$。</p>
+<p>这样做有两个好处。摘要的大小是固定的，所以序列多长都能处理。每一步用同一套更新规则，所以序列变长，参数也不会变多。CNN 用同一个小窗口扫过整张图，RNN 用同一套规则走过整段时间，想法是一样的。</p>
+<p>问题在于摘要会「褪色」。每走一步，旧信息都要乘一次权重，再被一个函数压到 $-1$ 和 1 之间。假如每步只留下 90%，50 步以后就只剩 $0.9^{50}\approx0.5\%$。反过来，假如每步放大 1.1 倍，50 步以后就是 117 倍，早就顶到这个函数的上限，看不出原来是多少了。</p>
+<p>训练时也有同样的麻烦。要让网络学会「第 1 步的输入很重要」，最后一步的误差信号必须一路传回第 1 步。它每往回传一步，也要乘一个系数，所以传几十步以后，多半已经接近 0。网络收不到来自远处的信号，自然学不会记住远处的事。这叫梯度消失。</p>
+<p>LSTM 的办法是另开一条「传送带」，专门用来存东西，叫细胞状态 $\bm c_t$。信息在传送带上不会每步都被权重矩阵搅拌、再被压缩，只经过两种操作：乘上一个 0 到 1 之间的保留比例，再加上新写入的内容。保留比例由「遗忘门」控制，网络可以学着让它接近 1。这样，信息和误差信号都能多保留很多步。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 简单 RNN</h3>
+<p>先把「读一步、更新一次摘要」写成公式。第 $t$ 步手上有两样东西：新输入 $\bm x_t$，以及上一步留下的摘要 $\bm h_{t-1}$。各乘一个权重矩阵，加起来，再用 $\tanh$ 压到 $-1$ 和 1 之间，就是新的摘要 $\bm h_t$。需要输出预测时，再从 $\bm h_t$ 算出来。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">Elman RNN（1990）</div>
+  $$\bm h_t=\tanh\!\big(W_x\T\bm x_t+W_h\T\bm h_{t-1}+\bm b\big),\qquad \hat{\bm y}_t=g\big(V\T\bm h_t+\bm c\big),\qquad \bm h_0=\bm0 .$$
+  <p style="margin:0">参数 $(W_x,W_h,\bm b,V,\bm c)$ 在所有时间步共享。隐藏维度 $m$、输入维度 $d$ 时，循环部分的参数量为 $m(d+m+1)$。</p>
+</div>
+<p>逐个看这些符号：</p>
+<ul>
+  <li>$W_x$ 决定怎样读新输入，$W_h$ 决定怎样处理旧记忆，$\bm b$ 是偏置。$W_h$ 是本章的主角，因为记忆每走一步都要乘它一次。它的第 $i$ 行第 $j$ 列，连接旧记忆的第 $i$ 个分量和新记忆的第 $j$ 个分量。行对应旧、列对应新，所以公式里要写转置 $W_h\T$。</li>
+  <li>$V$、$\bm c$ 和函数 $g$ 负责输出。预测涨跌概率时，$g$ 用 sigmoid；预测一个实数时，$g$ 什么都不做。这里的 $\bm c$ 是输出层的偏置，和 3.4 节的细胞状态 $\bm c_t$ 无关。</li>
+  <li>$\bm h_0=\bm0$ 表示开始时没有任何记忆。</li>
+</ul>
+<p>参数量是这样数的：$\bm h_t$ 有 $m$ 个分量，每个分量要用到 $d$ 个输入权重、$m$ 个记忆权重和 1 个偏置。例如 $d=3$、$m=6$，一共 $6\times(3+6+1)=60$ 个。这个数和序列长度无关。</p>
+<p>同一个 RNN 可以按任务接成不同的形式：</p>
+<ul>
+  <li><strong>多对一</strong>：读完整个序列，只输出一个预测，例如给一段文字分类，或者预测下一期收益。</li>
+  <li><strong>多对多</strong>：每一步都输出，例如逐日预测波动率。</li>
+  <li><strong>编码器–解码器</strong>：读完一个序列，再写出另一个序列，例如翻译。3.6 节会再提到。</li>
+</ul>
+
+<div class="viz" id="viz-mem">
+  <p class="viz-title"><span class="viz-no">图 1</span>一个隐藏单元的记忆</p>
+  <p class="viz-desc">这张图让你看记忆能保留多久。网络小到只剩一个隐藏单元：$h_t=\tanh(w\,h_{t-1}+u\,x_t)$，$w$ 是旧记忆的权重，$u$ 是新输入的权重。横轴是时间。上图是输入 $x_t$，下图是隐藏状态 $h_t$。「脉冲」是只在某一步输入 1，其余都是 0。脉冲过去以后，$h_t$ 还剩多少，就是网络对「刚才有过一个脉冲」这件事还记得多少。</p>
+  <div class="controls" id="ctl-mem"></div>
+  <div class="sc-chart" id="ch-mem" style="height:400px"></div>
+  <div id="ro-mem"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「脉冲」，把 $w$ 从 0.5 调到 0.95，看下图的曲线多快回到 0。</li>
+      <li>选「正负脉冲」，把 $w$ 调到 1.5，$u$ 保持 1.5。再把 $w$ 调到 2，看第二个脉冲还有没有用。</li>
+      <li>选「噪声」，比较 $w=0.9$ 与 $w=0.3$ 时 $h_t$ 的样子。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$|w|\lt1$ 时，记忆一定会褪掉。$h_t$ 很小时，$\tanh$ 几乎不起作用，每步大约剩下 $w$ 倍，$k$ 步后剩 $w^k$ 倍。$w=0.5$ 时几步就看不见了，$w=0.95$ 时几十步后还有一点。刚开始 $h_t$ 较大，$\tanh$ 会多压掉一些，所以实际比 $w^k$ 褪得更快，读数里两个数都给出来了。</li>
+      <li>$w\gt1$ 时，记忆可以不褪掉。以 $w=1.5$ 为例。第一个脉冲把 $h_t$ 推高以后，它停在约 0.86，不再往下掉，因为 $\tanh(1.5\times0.86)\approx0.86$，再算一遍还是自己。这种点叫<strong>不动点</strong>，正的一侧有一个，负的一侧也有一个。相反的脉冲到来时，$h_t$ 被翻到负的一侧，再停住。这个单元成了一个「锁存器」，记住的是上一个脉冲的正负。</li>
+      <li>$w=2$ 时，第二个脉冲翻不动它了。旧记忆的那一项是 $2\times0.958\approx1.92$，负脉冲只有 $-1.5$，加起来还是正的。把 $u$ 调到 2 以上，才又翻得过去。记忆越牢固，也越难改写，后面 LSTM 用单独的门来解决这个矛盾。</li>
+      <li>输入是噪声时，$w=0.9$ 的 $h_t$ 比较平滑，它大致是过去一段输入的加权平均，和 A15 的指数加权平均（EWMA）相似。$w=0.3$ 的 $h_t$ 几乎只跟着当前的输入跳。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 随时间反向传播（BPTT）</h3>
+<p>训练 RNN 需要损失对权重的梯度。麻烦的是，同一个 $W_h$ 在每一步都用到了，而且早先的 $\bm h_t$ 会影响后面所有的状态。</p>
+<p>办法是把 RNN 沿时间展开：第 1 步画成第 1 层，第 2 步画成第 2 层，一直到第 $T$ 步。这样就得到一个 $T$ 层的深层网络，只是每层的权重都相同。对它做 B12 的反向传播就行，这叫随时间反向传播（backpropagation through time, BPTT）。</p>
+<p>先定几个记号。第 $t$ 步自己的损失记作 $\mathcal L_t$，总损失是各步相加：$\mathcal L=\sum_t\mathcal L_t$。$\bm z_t=W_x\T\bm x_t+W_h\T\bm h_{t-1}+\bm b$ 是套上 $\tanh$ 之前的值。$\bm\delta_t=\partial\mathcal L/\partial\bm h_t$ 是总损失对第 $t$ 步隐藏状态的梯度，含义是：$\bm h_t$ 变一点，总损失变多少。</p>
+<p>思路是：先从最后一步往回，一步步算出每个 $\bm\delta_t$；再用 $\bm\delta_t$ 算出权重的梯度；最后看梯度跨越很多步时会变成什么样。$\odot$ 表示对应位置相乘，$\bm h_t^2$ 也是逐个分量平方，$\operatorname{diag}(\cdot)$ 是把一个向量摆在对角线上的矩阵。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm\delta_t &= \frac{\partial\mathcal L_t}{\partial\bm h_t}+W_h\big[\bm\delta_{t+1}\odot(1-\bm h_{t+1}^2)\big] && \text{从未来往回传：先乘 tanh 的导数，再乘 }W_h \\
+\frac{\partial\mathcal L}{\partial W_h} &= \sum_{t=1}^{T}\bm h_{t-1}\big[\bm\delta_t\odot(1-\bm h_t^2)\big]\T && \text{共享权重：所有时间步的贡献相加} \\
+\frac{\partial\bm h_T}{\partial\bm h_t} &= \prod_{k=t+1}^{T}\underbrace{\operatorname{diag}(1-\bm h_k^2)\,W_h\T}_{J_k\text{（雅可比矩阵）}} && \text{跨越 }T-t\text{ 步的梯度是 }T-t\text{ 个雅可比矩阵的乘积} \\
+\Big\|\frac{\partial\bm h_T}{\partial\bm h_t}\Big\| &\le \big(\|W_h\|_2\cdot\max|\tanh'|\big)^{T-t}\le\|W_h\|_2^{\,T-t} && \|W_h\|_2\lt1\text{ 时必然指数式消失}
+\end{aligned}
+$$
+</div>
+<p><strong>第 1 行。</strong>$\bm h_t$ 通过两条路影响总损失。一条是直接的：影响第 $t$ 步自己的损失 $\mathcal L_t$。另一条是间接的：$\bm h_t$ 会进入 $\bm h_{t+1}$，再影响后面的一切。第二条路的梯度从 $\bm\delta_{t+1}$ 出发，往回穿过 $\tanh$，乘上它的导数 $1-\bm h_{t+1}^2$；再往回穿过线性变换，乘上 $W_h$。最后一步后面没有别的步骤，只剩直接的那条路，所以 $\bm\delta_T=\partial\mathcal L_T/\partial\bm h_T$，递推从这里开始。如果只有最后一步有损失，中间各步的 $\partial\mathcal L_t/\partial\bm h_t$ 就是 0。</p>
+<p><strong>第 2 行。</strong>先看 $W_h$ 的一个元素，第 $i$ 行第 $j$ 列。在第 $t$ 步里，它把 $\bm h_{t-1}$ 的第 $i$ 个分量乘进 $\bm z_t$ 的第 $j$ 个分量。所以它在这一步的梯度，是「$\bm h_{t-1}$ 的第 $i$ 个分量」乘以「传到 $\bm z_t$ 第 $j$ 个分量的梯度」。传到 $\bm z_t$ 的梯度，就是 $\bm\delta_t$ 往回穿过 $\tanh$ 的结果 $\bm\delta_t\odot(1-\bm h_t^2)$。把所有 $i,j$ 的结果排成矩阵，正好是列向量 $\bm h_{t-1}$ 乘以一个行向量，和 $W_h$ 一样大。同一个 $W_h$ 用了 $T$ 次，$T$ 份贡献要加起来。</p>
+<p><strong>第 3 行。</strong>$J_k$ 是第 $k$ 步的雅可比矩阵 $\partial\bm h_k/\partial\bm h_{k-1}$，说的是上一步的记忆变一点，这一步的记忆变多少。跨很多步，就把每一步的 $J_k$ 连乘起来，时间晚的排在左边。</p>
+<p><strong>第 4 行。</strong>乘一次 $W_h\T$，长度最多变成 $\|W_h\|_2$ 倍，也就是最大奇异值那么多倍。乘一次 $\tanh$ 的导数，长度不会变大，因为导数不超过 1。每步都这样估计，$T-t$ 步连乘，就得到这个上限。</p>
+<p>这一串算下来，结论是：梯度每往回传一步，就乘一个 $J_k$。传得越远，连乘的次数越多，结果随距离按指数变化。</p>
+
+<div class="box example">
+  <div class="box-title">三步的 RNN，手算一遍 BPTT</div>
+  <p class="step"><b>题目</b>只有一个隐藏单元：$h_t=\tanh(w\,h_{t-1}+x_t)$，$w=0.5$。输入是 $x_1=1$，$x_2=x_3=0$。只在最后一步有损失 $\mathcal L=\frac12(h_3-1)^2$。求 $\partial\mathcal L/\partial w$。</p>
+  <p class="step"><b>第 1 步，往前算</b>$h_1=\tanh(1)=0.7616$，$h_2=\tanh(0.5\times0.7616)=0.3634$，$h_3=\tanh(0.5\times0.3634)=0.1797$。</p>
+  <p class="step"><b>第 2 步，往回传</b>最后一步 $\delta_3=h_3-1=-0.8203$。穿过 $\tanh$，乘 $1-h_3^2=0.9677$，得 $-0.7938$；再乘 $w$，得 $\delta_2=-0.3969$。重复一次：乘 $1-h_2^2=0.8679$，得 $-0.3445$；再乘 $w$，得 $\delta_1=-0.1722$。</p>
+  <p class="step"><b>第 3 步，把贡献加起来</b>第 $t$ 步的贡献是 $h_{t-1}$ 乘以「穿过 $\tanh$ 之后的梯度」。第 3 步：$0.3634\times(-0.7938)=-0.2885$。第 2 步：$0.7616\times(-0.3445)=-0.2624$。第 1 步的 $h_0=0$，没有贡献。合计 $\partial\mathcal L/\partial w=-0.551$。把 $w$ 加减一点点，用有限差分算，也是 $-0.551$。</p>
+  <p class="step"><b>看结果</b>梯度是负的，说明 $w$ 调大，损失会变小：记忆保留得多一点，$h_3$ 就离 1 近一点。再看 $\delta$：只往回传了两步，就从 $-0.82$ 缩到 $-0.17$。</p>
+</div>
+
+<p>BPTT 的计算量与序列长度成正比。它还要把所有时间步的隐藏状态都存下来，因为往回传时要用，所以内存也与序列长度成正比。公式多、下标多，手写时很容易写错。Python [1] 用有限差分检查了代码里的 BPTT，相对误差是 $2.5\times10^{-10}$，可以放心。</p>
+
+<h3>3.3 梯度消失与爆炸</h3>
+<p>上一节的上限说：$\|W_h\|_2\lt1$ 时，梯度一定按指数缩小。下面的定理把这件事说得更完整，另一头的爆炸也包括在内。$\phi$ 是激活函数，在本章就是 $\tanh$；$\gamma$ 是激活函数导数的最大值。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">Bengio, Simard &amp; Frasconi（1994）；Pascanu, Mikolov &amp; Bengio（2013）</div>
+  <p style="margin:0">若 $W_h$ 的最大奇异值 $\lt1/\gamma$（$\gamma=\max|\phi'|$，tanh 为 1），则 $\|\partial\bm h_T/\partial\bm h_t\|$ 随 $T-t$ 指数趋于 0，远处的输入对梯度几乎没有贡献，模型学不到长程依赖；若谱半径 $\gt1$，梯度可能指数爆炸（但 tanh 饱和时导数很小，又会把它压回去一部分，造成训练极不稳定）。</p>
+</div>
+<p>两半用的量不同，语气也不一样。前一半用最大奇异值，它管的是乘一次最多放大几倍。每步的倍数都小于 1，连乘当然趋于 0，所以是「一定」。</p>
+<p>后一半问的是会不会一直变大，要看长期的趋势，所以换成谱半径。只看最大奇异值不行：前置回顾里那个矩阵的最大奇异值约 2.1，反复乘下去却趋于 0。即使谱半径大于 1，也只是「可能」爆炸，因为每步实际乘的是「$W_h$ 的放大」和「$\tanh$ 导数的缩小」两样东西。$W_h$ 大，隐藏状态也容易大，$\tanh$ 就容易饱和，导数随之变小。两样东西谁占上风，要看具体的网络和输入。</p>
+<p>梯度消失的后果容易误解。总梯度往往并不小，因为近处几步的贡献仍然很大。消失的是远处那一部分，所以模型照样在学，只是学不到相隔很远的关系。</p>
+<p>两个问题的解法不同。</p>
+<ul>
+  <li><strong>爆炸</strong>相对容易处理，用<strong id="gl-1">梯度裁剪</strong>（gradient clipping）：设一个阈值，梯度的长度超过它，就按比例缩小到阈值，方向不变。例如阈值是 1，梯度是 $(30,40)$，长度 50，就缩成 $(0.6,0.8)$。本页的代码用的是更简单的一种：把每个分量各自限制在 $-1$ 和 1 之间。这样方向可能改变，各分量大小悬殊时会变得很多，例如 $(30,0.5)$ 会变成 $(1,0.5)$。</li>
+  <li><strong>消失</strong>不能靠放大梯度解决，因为远处的信号已经淹没在近处的信号里了。要么改变结构：用 LSTM / GRU 的门，加残差 / 跳跃连接，或者干脆换用时间卷积网络（TCN，B13）与注意力（B15）。要么改变初始化：让 $W_h$ 一开始是正交矩阵或单位矩阵，乘它不改变长度。IRNN 就是用单位矩阵初始化、激活函数用 ReLU 的 RNN。</li>
+</ul>
+<p>Python [2] 量了一次。隐藏状态有 64 维，$W_h=\rho Q$，$Q$ 是正交矩阵，所以乘一次 $W_h$，长度正好变成 $\rho$ 倍。往回传 50 步以后：</p>
+<ul>
+  <li>$\rho=0.8$ 时，梯度只剩 $4\times10^{-8}$。</li>
+  <li>$\rho=1$ 时，$W_h$ 不改变长度，可是梯度仍然只剩 $2\times10^{-4}$。这是 $\tanh$ 的导数造成的：它只要不在 0 处，就小于 1。</li>
+  <li>$\rho=3$ 时，梯度放大到 $2.5\times10^6$ 倍。这时有 29% 的隐藏单元已经饱和，还是压不住。</li>
+</ul>
+
+<div class="viz" id="viz-grad">
+  <p class="viz-title"><span class="viz-no">图 2</span>梯度随回传步数的变化：简单 RNN vs LSTM</p>
+  <p class="viz-desc">这张图比较两种网络的梯度能传多远。横轴是往回传了多少步，纵轴是梯度的长度，除以 $t=T$ 处的值，所以两条线都从 1 出发。纵轴是对数，指数变化画出来是一条直线。蓝线是简单 RNN 的 $\|\partial\mathcal L/\partial\bm h_t\|$，$W_h=\rho Q$，$Q$ 为随机正交矩阵。橙线是 LSTM 细胞状态的 $\|\partial\mathcal L/\partial\bm c_t\|$。LSTM 在 3.4 节细讲，这里只要知道一点：它有一个「遗忘门」，偏置 $b_f$ 越大，门开得越大，旧记忆留得越多。两个网络都没有训练过，隐藏 32 维，权重和输入都是随机的，$T=100$，在最后一步放进一个随机的梯度往回传。</p>
+  <div class="controls" id="ctl-grad"></div>
+  <div class="sc-chart" id="ch-grad"></div>
+  <div id="ro-grad"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「RNN 谱半径 $\rho$」从 0.8 调到 1.0，再调到 2.5，看蓝线。</li>
+      <li>把「LSTM 遗忘门偏置 $b_f$」从 0 调到 3，再调到 6，看橙线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>蓝线大致是一条直线，也就是按指数变化。$\rho\le1$ 时向下，梯度消失；$\rho=2.5$ 时向上，梯度爆炸。分界点不在 1，而在 1.5 到 2 之间，因为 $\tanh$ 的导数会抵掉一部分放大。这个位置还与输入的大小有关：Python [2] 的输入权重较小，隐藏状态不大，$\rho=1.5$ 时梯度已经在增大。</li>
+      <li>沿直接的路，细胞状态的梯度每步乘以遗忘门 $f\approx\sigma(b_f)$。$b_f=0$ 时 $f\approx0.5$，每步剩一半。加上下面要说的间接的路，实际掉得慢一些，但传 99 步后也只剩约 $10^{-14}$。门没有打开，LSTM 一样会忘。</li>
+      <li>$b_f\ge3$ 时，遗忘门在 0.95 左右或更高，前二十步左右，橙线在对数轴上几乎看不出下降，默认的随机种子下最多掉三成左右。$b_f=6$ 时门约 0.998，光靠直接的路就几乎不掉。$b_f=3$ 时门约 0.95，光靠直接的路，20 步后只剩 $0.95^{20}\approx0.36$；图上没有掉这么多，是间接的路补上了一部分。再往后，橙线反而上升，99 步时常常放大到几十倍甚至上百倍。</li>
+      <li>为什么会上升？细胞状态还有一条间接的路：$\bm c_t$ 影响 $\bm h_t$，$\bm h_t$ 又影响下一步的各个门。这条路上仍然有权重矩阵，乘多了照样会放大。所以 LSTM 减轻的是消失，爆炸还是要靠梯度裁剪。</li>
+      <li>这也解释了一个常见做法：把遗忘门偏置初始化为 1 或更大，让网络一开始就倾向于「先记住」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 LSTM 与 GRU</h3>
+<p>简单 RNN 只有一份记忆，每一步都被整个改写：先乘 $W_h$，再过 $\tanh$。想长期保存一个数，就得让它每次改写后刚好不变，这很难。图 1 还说明，记得越牢，越难更新。</p>
+<p>长短期记忆网络（long short-term memory, LSTM）把两件事分开。$\bm c_t$ 叫细胞状态，专门存东西；$\bm h_t$ 是给外面看的输出。再用三个门控制 $\bm c_t$：要不要忘，要不要写，要不要读。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">LSTM（Hochreiter &amp; Schmidhuber 1997；带遗忘门的版本见 Gers et al. 2000）</div>
+  $$
+  \begin{aligned}
+  \bm f_t &= \sigma(W_f\T[\bm x_t;\bm h_{t-1}]+\bm b_f),\quad \bm i_t=\sigma(W_i\T[\cdot]+\bm b_i),\quad \bm o_t=\sigma(W_o\T[\cdot]+\bm b_o),\quad \tilde{\bm c}_t=\tanh(W_c\T[\cdot]+\bm b_c)\\
+  \bm c_t &= \bm f_t\odot\bm c_{t-1}+\bm i_t\odot\tilde{\bm c}_t,\qquad \bm h_t=\bm o_t\odot\tanh(\bm c_t)
+  \end{aligned}
+  $$
+  <p style="margin:0">遗忘门 $\bm f$ 决定保留多少旧记忆，输入门 $\bm i$ 决定写入多少新候选值 $\tilde{\bm c}$，输出门 $\bm o$ 决定读出多少。参数量为 $4m(d+m+1)$，是简单 RNN 的 4 倍。</p>
+</div>
+<p>$[\bm x_t;\bm h_{t-1}]$ 是把两个向量上下接成一个长向量，$[\cdot]$ 表示同样的东西。</p>
+<p>第一行算出四样东西，算法都一样：看一眼当前输入和上一步的输出，做一次线性变换，再压缩。三个门用 sigmoid，结果在 0 到 1 之间，适合当比例。候选值 $\tilde{\bm c}_t$ 用 $\tanh$，它是准备写进去的内容，可正可负。四样东西各有一套权重，所以参数是简单 RNN 的 4 倍。</p>
+<p>第二行才是更新。$\bm c_t$ 等于「旧记忆 × 保留比例」加上「新内容 × 写入比例」。$\bm h_t$ 是把 $\bm c_t$ 压缩一下，再乘以读出比例。$\bm c_t$ 的每个分量各有各的门，可以有的长期保留，有的随时更新。</p>
+
+<div class="box example">
+  <div class="box-title">一个 LSTM 单元走一步</div>
+  <p class="step"><b>题目</b>旧记忆 $c_{t-1}=2$。这一步算出遗忘门 $f=0.9$，输入门 $i=0.5$，候选值 $\tilde c=-0.4$，输出门 $o=0.5$。</p>
+  <p class="step"><b>第 1 步，更新细胞状态</b>$c_t=0.9\times2+0.5\times(-0.4)=1.8-0.2=1.6$。旧记忆留下九成，新内容写进一半。</p>
+  <p class="step"><b>第 2 步，算输出</b>$h_t=0.5\times\tanh(1.6)=0.5\times0.922=0.461$。</p>
+  <p class="step"><b>第 3 步，看梯度</b>$c_{t-1}$ 变动 1，$c_t$ 直接变动 $f=0.9$。假如遗忘门一直是 0.9，50 步后只剩 $0.9^{50}\approx0.005$；一直是 0.99，50 步后还有 $0.99^{50}\approx0.61$。能记多久，全看遗忘门离 1 有多近。</p>
+</div>
+
+<p>现在推导梯度。$\bm c_{t-1}$ 影响 $\bm c_t$ 有两条路。直接的路是乘以 $\bm f_t$ 留下来。间接的路是先影响 $\bm h_{t-1}$，再改变这一步的门和候选值。下面只算直接的路，把门和候选值当成固定的数。最后一行是另一种结构 GRU，放在一起对照。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial\bm c_t}{\partial\bm c_{t-1}}\Big|_{\text{直接路径}} &= \operatorname{diag}(\bm f_t) && \text{细胞状态的更新是逐元素线性的：没有权重矩阵、没有 tanh} \\
+\frac{\partial\bm c_T}{\partial\bm c_t}\Big|_{\text{直接路径}} &= \operatorname{diag}\Big(\prod_{k=t+1}^{T}\bm f_k\Big) && \text{遗忘门接近 1 时梯度几乎无损地传回去：「常数误差传送带」} \\
+\text{GRU：}\ \bm h_t &= (1-\bm z_t)\odot\bm h_{t-1}+\bm z_t\odot\tilde{\bm h}_t && \text{更新门 }\bm z\text{ 同时扮演遗忘门与输入门（Cho et al. 2014），参数是 LSTM 的 3/4}
+\end{aligned}
+$$
+</div>
+<p>和简单 RNN 比一比。简单 RNN 每往回一步，要乘 $W_h$，还要乘 $\tanh$ 的导数，后者通常小于 1。LSTM 的直接路径每步只乘 $\bm f_t$。$\bm f_t$ 是网络自己算出来的，需要长期记忆时，可以学到接近 1。</p>
+<p>「常数误差」的意思是：遗忘门等于 1 时，误差信号沿着细胞状态往回传，大小不变。实际的梯度是直接、间接两条路加在一起的。图 2 默认的 $b_f=1$ 就是例子：遗忘门平均约 0.72，只算直接路径，99 步后应该只剩 $10^{-14}$，实际却有约 $3\times10^{-3}$，多出来的来自间接路径。</p>
+<p><strong>GRU</strong>（gated recurrent unit，门控循环单元）是精简版。它不设单独的细胞状态，$\bm h_t$ 自己就是新旧两份内容的加权平均：更新门 $\bm z_t$ 接近 0，就几乎原样保留旧状态；接近 1，就换成新的候选值。这里的 $\bm z_t$ 是门，和 3.2 节「套上 $\tanh$ 之前的值」只是碰巧用了同一个字母。候选值是</p>
+<p>$$\tilde{\bm h}_t=\tanh(W\T\bm x_t+U\T(\bm r_t\odot\bm h_{t-1}))$$</p>
+<p>其中重置门 $\bm r$ 决定计算候选值时参考多少旧状态。$\bm r$ 接近 0，就相当于从头开始。两个门的算法和 LSTM 的门一样：对 $\bm x_t$ 和 $\bm h_{t-1}$ 做一次线性变换，再过 sigmoid，各有一套自己的权重。GRU 要算更新门、重置门和候选值三样东西，LSTM 要算四样，所以参数是 3/4。实证上 LSTM 与 GRU 的表现通常相近（Chung et al. 2014）。LSTM 自己也有很多变体，Greff et al.（2017）比较了八种，没有一种明显胜过标准的 LSTM。</p>
+<p>Python [3] 用有限差分检查了手写的 LSTM 反向传播，相对误差约 $4\times10^{-10}$。Python [4] 让两种网络做同一道记忆题：序列的第一个数是 $+1$ 或 $-1$，后面全是噪声，读完以后要说出第一个数的正负。序列长度是 50 时，简单 RNN 的准确率是 0.49，和抛硬币一样；LSTM 达到 0.91。这只是一个随机种子的结果，LSTM 换个种子也可能学不会，图 4 会讲原因。</p>
+
+<div class="viz" id="viz-lstm">
+  <p class="viz-title"><span class="viz-no">图 3</span>LSTM 的门：写入、保持、读出</p>
+  <p class="viz-desc">这张图把三个门的分工拆开给你看。它是一个只有一个单元的 LSTM，权重是手工设定的，没有训练。任务是：在「写」的时刻记下一个数，中间一直保持，到「读」的时刻再说出来。横轴是时间。上图是三个门的开合，下图是细胞状态 $c_t$ 和输出 $h_t$，两条竖虚线标出写和读的时刻。输入有三路：数值 $v_t$、写信号（只在 $t_w$ 时刻为 1）、读信号（只在 $t_r$ 时刻为 1）。具体设定是：输入门 $i_t=\sigma(10\cdot\text{写}-5)$，输出门 $o_t=\sigma(10\cdot\text{读}-5)$。信号为 1 时，门是 $\sigma(5)\approx0.993$，几乎全开；信号为 0 时，门是 $\sigma(-5)\approx0.007$，几乎全关。遗忘门 $f_t=\sigma(b_f-10\cdot\text{写})$ 平时开多大由 $b_f$ 决定，写入的那一刻被压低，用来清掉旧值。候选值是 $\tilde c_t=\tanh(2v_t)$。</p>
+  <div class="controls" id="ctl-lstm"></div>
+  <div class="sc-chart" id="ch-lstm" style="height:420px"></div>
+  <div id="ro-lstm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $b_f=6$。看写入以后「细胞状态 c」是不是几乎水平，再比较读数里的 $c_{t_r}$ 与写入时的 $\tanh(2v)$。</li>
+      <li>把 $b_f$ 降到 2，再降到 0，看细胞状态多快回到 0。</li>
+      <li>点「重新采样」换一组写入 / 读出时刻和数值。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>写入的那一刻，输入门打开、遗忘门关闭（$b_f=6$ 时），旧值清掉，$c_t$ 跳到 $\tanh(2v)$ 附近。之后输入门几乎关死，$c_t$ 每步大致只是乘以 $f=\sigma(b_f)$。</li>
+      <li>$b_f=6$ 时 $f\approx0.998$，二十步左右之后，细胞状态还剩约 95%。$b_f=2$ 时 $f\approx0.88$，同样的步数只剩不到一成。$b_f=0$ 时 $f=0.5$，几步就忘光。读数里的 $\prod f$ 就是保留比例。</li>
+      <li>只有在读的时刻，输出门打开，$h_t$ 才明显不是 0。输出门把「存着」与「说出来」分开了：东西一直在，但不需要时不会干扰别的计算。</li>
+      <li>读出来的 $h_t$ 比 $c_t$ 小一点，例如默认设置下是 0.60 对 0.70。这不是忘了，而是因为 $h_t=o_t\tanh(c_t)$，读出时又压缩了一次。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-train">
+  <p class="viz-title"><span class="viz-no">图 4</span>在浏览器里训练：记住第一个符号</p>
+  <p class="viz-desc">前面都是在分析梯度，这张图看它对训练的实际影响。任务和 Python [4] 一样：$x_1=\pm1$ 是要记住的符号，之后 $T-1$ 步都是 $\N(0,1)$ 噪声，在最后一步预测 $x_1$ 的符号。横轴是参数更新了多少步，纵轴是测试准确率，在 500 条新序列上计算，0.5 等于瞎猜。简单 RNN 与 LSTM 都是隐藏 8 维，用 Adam 训练，学习率 0.01，每步用 32 条序列，并做梯度裁剪。简单 RNN 的循环矩阵初始化为 $0.9\times$ 正交矩阵，LSTM 的遗忘门偏置初始化为 3（$f\approx0.95$，见图 2）。</p>
+  <div class="controls" id="ctl-train"></div>
+  <div class="sc-chart" id="ch-train"></div>
+  <div id="ro-train"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$T=5$：点「播放」，看两条线是不是都能升到 1。</li>
+      <li>$T=40$：再点「播放」，重新训练。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$T=5$ 时，两者都很快达到接近 100%。梯度只要往回传几步，还没有消失。</li>
+      <li>$T=40$ 时，简单 RNN 的准确率长时间停在 50% 附近，和瞎猜一样：最后一步的损失传回第 1 步时，梯度已经消失。LSTM 通常在几百步内学会，只有少数随机种子例外。</li>
+      <li>LSTM 能学会，也离不开合适的初始化。这里的遗忘门偏置是 3。若初始化为 1（Python [4] 的设置），在 $T=40$ 时就要看运气：同样训练 1 500 步，多数随机种子学不会。初始化决定了训练刚开始时，梯度能不能传回第 1 步。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 与时间序列模型的关系</h3>
+<p>RNN 听起来很新，其实时间序列里早有它的近亲。把 $\tanh$ 去掉，就得到线性 RNN。它也是 C04 要讲的线性状态空间模型的骨架。这类模型假设背后有一个看不见的状态，状态按固定的线性规则一步步变化，我们只看得到由状态算出来的观测值：</p>
+<p>$$\bm h_t=A\bm h_{t-1}+B\bm x_t,\qquad y_t=C\bm h_t$$</p>
+<p>$A$ 是循环矩阵，决定记忆怎样往前传；$B$ 决定怎样读入新信息；$C$ 决定怎样由状态得到输出。</p>
+<p>最简单的例子是 AR(1)。取一维状态 $h_t=y_t$，输入是当期的冲击 $\varepsilon_t$，循环权重是 $\phi$，递推就成了 $y_t=\phi y_{t-1}+\varepsilon_t$。A14 的平稳性条件 $|\phi|\lt1$，正是「循环权重的谱半径小于 1」，也就是过去的影响会逐渐褪掉。</p>
+<p>更有意思的是 A15 的 GARCH(1,1)。它的条件方差 $\sigma_t^2$ 看不见，要靠一期一期地递推，这正是隐藏状态。下面先把它写成 RNN，再用 BPTT 求似然的梯度。思路是：先认出谁是状态、谁是输入；再写出每一步的损失；然后像 3.2 节那样，从最后一天往回传梯度。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sigma_t^2 &= \omega+\alpha\,r_{t-1}^2+\beta\,\sigma_{t-1}^2 && \text{隐藏状态 }h_t=\sigma_t^2\text{，输入 }x_t=r_{t-1}^2\text{，循环权重 }\beta \\
+-\log L &= \tfrac12\textstyle\sum_t\big(\log\sigma_t^2+r_t^2/\sigma_t^2\big)+\text{常数} && \text{输出层：每一步的高斯负对数似然} \\
+\frac{\partial(-\log L)}{\partial\theta} &= \sum_t\underbrace{\Big(\sum_{s\ge t}\beta^{s-t}\frac{\partial\ell_s}{\partial\sigma_s^2}\Big)}_{\text{从未来回传的梯度}}\frac{\partial^{\text{局部}}\sigma_t^2}{\partial\theta},\quad \frac{\partial^{\text{局部}}\sigma_t^2}{\partial(\omega,\alpha,\beta)}=(1,\,r_{t-1}^2,\,\sigma_{t-1}^2) && \text{BPTT：每回传一步乘以 }\beta \\
+\text{冲击的半衰期} &= \frac{\ln0.5}{\ln(\alpha+\beta)} && \text{把 }r^2\text{ 换成期望 }\sigma^2\text{ 后，递推的系数是 }\alpha+\beta
+\end{aligned}
+$$
+</div>
+<p><strong>第 1 行</strong>就是 GARCH 的定义，只是换个角度看：旧状态乘 $\beta$，新输入 $r_{t-1}^2$ 乘 $\alpha$，再加偏置 $\omega$，没有 $\tanh$。</p>
+<p><strong>第 2 行</strong>是损失。第 $t$ 天的损失记作 $\ell_t=\frac12(\log\sigma_t^2+r_t^2/\sigma_t^2)$。预测的方差太小，第二项会很大；预测的方差太大，第一项会很大。两头都要罚，所以方差要预测得刚好。</p>
+<p><strong>第 3 行</strong>是梯度，$\theta$ 代表 $\omega,\alpha,\beta$ 中的任何一个。$\sigma_t^2$ 变一点，除了影响当天的损失，还会按 $\beta^{s-t}$ 的比例影响以后第 $s$ 天的方差。左边括号里就是把这些影响全部加起来，相当于 3.2 节的 $\delta_t$。「局部」导数只看这一步公式里直接出现的参数，把 $\sigma_{t-1}^2$ 当成固定的数，所以分别是 1、$r_{t-1}^2$ 和 $\sigma_{t-1}^2$。</p>
+<p><strong>第 4 行</strong>换了一个问题：一次冲击对未来波动的影响，多久减半？这里要小心，有两个系数。收益已经观测到、当成给定输入时，状态每步乘 $\beta$，梯度回传用的就是它。往未来看，$r^2$ 还不知道，只能用它的期望 $\sigma^2$ 代替，于是 $\alpha r^2+\beta\sigma^2$ 变成 $(\alpha+\beta)\sigma^2$，每步乘的是 $\alpha+\beta$。所以，一次冲击要多久才消退，由 $\alpha+\beta$ 决定，不是由 $\beta$ 决定。</p>
+
+<div class="box example">
+  <div class="box-title">三天的 GARCH，手算 BPTT</div>
+  <p class="step"><b>题目</b>$\omega=0.02$，$\alpha=0.1$，$\beta=0.88$。三天的收益是 3、1、2（单位是 %），第一天的方差取 $\sigma_1^2=1$。求负对数似然对 $\alpha$ 的导数。</p>
+  <p class="step"><b>第 1 步，往前算方差</b>$\sigma_2^2=0.02+0.1\times3^2+0.88\times1=1.8$，$\sigma_3^2=0.02+0.1\times1^2+0.88\times1.8=1.704$。</p>
+  <p class="step"><b>第 2 步，算每天的损失对当天方差的导数</b>对 $\ell_t$ 求导，得 $\frac12\big(\frac1{\sigma_t^2}-\frac{r_t^2}{\sigma_t^4}\big)$。第 3 天是 $\frac12\big(\frac1{1.704}-\frac4{1.704^2}\big)=-0.3954$，第 2 天是 $\frac12\big(\frac1{1.8}-\frac1{1.8^2}\big)=0.1235$。</p>
+  <p class="step"><b>第 3 步，往回传</b>第 3 天传来的梯度是 $-0.3954$。传到第 2 天，先乘 $\beta$，再加上第 2 天自己的：$0.88\times(-0.3954)+0.1235=-0.2245$。</p>
+  <p class="step"><b>第 4 步，乘上局部导数再相加</b>$\alpha$ 的局部导数是前一天的 $r^2$：第 3 天是 1，第 2 天是 9。合计 $-0.3954\times1+(-0.2245)\times9\approx-2.416$，和有限差分一致。导数是负的，说明在这三天的数据上，把 $\alpha$ 调大一点，似然会更高。</p>
+</div>
+
+<p>Python [5] 在 3 000 天的模拟数据上做了完整的估计。一种做法是用 BPTT 梯度，交给 L-BFGS-B 优化，也就是 B11 的 L-BFGS 加上参数的取值范围。它与不用梯度、只靠试探函数值的 Nelder–Mead 方法结果一致：$\hat\alpha=0.074$，$\hat\beta=0.899$，真值是 0.08 / 0.90。持续性 0.973 对应约 25 天的半衰期。</p>
+<p>从这个角度看，LSTM 用于波动率预测，就是「非线性、多维、门控的 GARCH」。它更灵活，但也更容易过拟合，所以必须与 GARCH 基准比较。</p>
+
+<div class="viz" id="viz-garch">
+  <p class="viz-title"><span class="viz-no">图 5</span>GARCH(1,1) 就是一个线性 RNN：用 BPTT 梯度做极大似然</p>
+  <p class="viz-desc">这张图演示怎样像训练神经网络那样估计 GARCH。左图是负对数似然在 $(\alpha,\beta)$ 上的等高线，横轴是 $\alpha$，纵轴是 $\beta$。颜色越浓，负对数似然越小，参数越好；只画 $\alpha+\beta\lt1$ 的区域。白点为真值，橙线是优化算法 Adam 用 BPTT 梯度从起点一步步走出的路径。右图是最后 300 天：细线是 $|r_t|$，粗线是当前参数算出的 $\sigma_t$。数据是模拟的 1 000 天 GARCH(1,1) 收益，不是真实行情，真值是 $\alpha=0.08,\beta=0.90$。每天的冲击来自自由度为 6 的 $t$ 分布（$t_6$），它比正态分布更容易出现大涨大跌。为了只剩两个参数，$\omega$ 不单独估计，而是由样本方差 $\hat\sigma^2$ 定出：$\omega=\hat\sigma^2(1-\alpha-\beta)$。这样取，模型的长期平均方差正好等于样本方差。</p>
+  <div class="controls" id="ctl-garch"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-garch-c" style="height:400px"></div>
+    <div class="sc-chart" id="ch-garch-s" style="height:400px"></div>
+  </div>
+  <div id="ro-garch"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「播放」。起点是 $\alpha=0.03,\beta=0.6$，在左图的左下角。看橙线怎样从那里走到白点附近。</li>
+      <li>比较起点与终点的 $\sigma_t$ 曲线。</li>
+      <li>在左图里点一下（右上角 $\alpha+\beta\ge1$ 的空白处除外），就把那里设成新的起点。再播放，看终点会不会变。</li>
+      <li>点「重新采样」换一条模拟路径，再播放，看终点落在哪里。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图里有一条狭长的「山谷」，大致沿 $\alpha+\beta\approx$ 常数的方向，从左上往右下延伸。沿着山谷走，$\alpha$ 大一点、$\beta$ 小一点，似然几乎不变，所以数据很难把这两个参数分清楚。</li>
+      <li>Adam 的路径先往右上走，$\alpha$ 和 $\beta$ 一起变大。$\alpha$ 冲过了头，再折回来，沿着山谷走到底。一开始两个方向的步子差不多大，是因为 Adam 会把每个参数的梯度除以它自己的大小（B11）。</li>
+      <li>起点的 $\sigma_t$ 几乎是一条平线，偶尔跳一下就回去；终点的 $\sigma_t$ 会跟着 $|r_t|$ 一片一片地起落，这就是波动聚集。读数里，起点处的 BPTT 梯度与有限差分一致。</li>
+      <li>数据不变时，换起点几乎不影响终点：默认数据下，走完都停在 $\alpha\approx0.067,\beta\approx0.919$ 附近。</li>
+      <li>只有 1 000 天数据，估计误差不小。换一条路径，$\hat\alpha$、$\hat\beta$ 都会变，而且常常一个偏大、另一个偏小，两者部分抵消。所以 $\hat\alpha+\hat\beta$ 比 $\hat\beta$ 单独看要稳一些。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 实践中的变体</h3>
+<p><strong>截断 BPTT。</strong>多年的日频数据有几千步，完整的 BPTT 每更新一次参数，就要从头走到尾，再从尾传到头，又慢又占内存。截断 BPTT 只回传最近 $K$ 步。往前算时，隐藏状态照样从上一段接着往下传，断掉的只是往回传的梯度。代价是梯度有偏：$K$ 步以前的贡献直接丢掉了，跨度超过 $K$ 的依赖没有梯度来教，很难学到。记忆越长，也就是循环权重 $w$ 越接近 1，丢掉的越多（Python [6]，图 6）。</p>
+<p><strong>双向 RNN。</strong>用两个 RNN，一个从前往后读，一个从后往前读，再把两边的状态合起来。它适合离线的标注任务，例如判断一句话里每个词的词性，这时整句话都已经在手上。用于预测就不行，因为从后往前读会用到未来的信息，属于 B18 讲的泄漏。</p>
+<p><strong id="gl-2">编码器–解码器</strong>（seq2seq）。先把输入序列编码成一个状态，再从这个状态出发，逐步生成输出序列。输入很长时，一个固定大小的状态装不下。改进的办法是：每生成一步，就把编码器全部状态的加权平均送给解码器，权重取决于当前最需要哪一部分。这就是注意力机制的起源（Bahdanau et al. 2015，B15）。</p>
+<p><strong>堆叠 RNN。</strong>把第一层的隐藏状态序列当作输入，交给第二层 RNN，再往上叠。</p>
+<p>图 6 用一个线性 RNN 看截断到底丢了什么。先说明柱子是怎么来的。对 $h_t=w\,h_{t-1}+x_t$ 求导，得 $\frac{\partial h_t}{\partial w}=h_{t-1}+w\frac{\partial h_{t-1}}{\partial w}$。把右边的导数继续往前代，就得到</p>
+<p>$$\frac{\partial h_t}{\partial w}=h_{t-1}+w\,h_{t-2}+w^2h_{t-3}+\cdots$$</p>
+<p>第 $j$ 项 $w^jh_{t-1-j}$ 就是往回传 $j$ 步得到的贡献，$j$ 从 0 数起。截断 BPTT 只保留前 $K$ 项。</p>
+
+<div class="viz" id="viz-trunc">
+  <p class="viz-title"><span class="viz-no">图 6</span>截断 BPTT 丢掉了什么</p>
+  <p class="viz-desc">这张图把 $\partial\mathcal L/\partial w$ 按「往回传了几步」拆开。模型是 $h_t=w\,h_{t-1}+x_t$，损失是 $\frac12\sum_t(h_t-y_t)^2$，$T=300$，$x,y$ 都是随机数。横轴是回传步数 $j$，柱高是这一步的贡献 $\sum_te_t\,w^{j}h_{t-1-j}$ 的绝对值，其中 $e_t=h_t-y_t$，纵轴是对数。截断 BPTT 只保留虚线左侧的 $K$ 项，右边浅色的都丢掉。</p>
+  <div class="controls" id="ctl-trunc"></div>
+  <div class="sc-chart" id="ch-trunc"></div>
+  <div id="ro-trunc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$w=0.5$，$K=10$：看读数中的相对误差。</li>
+      <li>$w=0.9$，把 $K$ 从 10 调到 20，再调到 40。</li>
+      <li>$w=0.99$：把 $K$ 一直调到 80，误差能稳定在 1% 以下吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>柱高大致按 $w^j$ 往右降低。$w=0.5$ 时降得很快，10 步之后可以忽略，截断几乎没有影响，相对误差只有万分之几。</li>
+      <li>$w=0.9$ 时，记忆长度 $1/(1-w)$ 是 10 步。$K=10$ 误差还有 14%，要到两倍以上才降到约 1%。</li>
+      <li>$w=0.99$ 时，记忆长度是 100 步，柱子降得很慢，$K=80$ 仍有百分之几的误差。默认设置下，$K=50$ 附近误差会短暂低于 1%，那只是有正有负的几项碰巧抵消，$K$ 再大一点又升回去了。所以 $K$ 要取到记忆长度的数倍才可靠。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b14">
+  <summary>验证：RNN / LSTM 的 BPTT vs 有限差分、LSTM 细胞梯度的乘积结构、GARCH 递推 = 线性 RNN、GARCH 似然的 BPTT 梯度、截断 BPTT 在 K ≥ T 时无偏、参数量与习题数值</summary>
+  <p class="verify-intro muted">页面内手写的 RNN、LSTM、GARCH 似然与有限差分和解析结论对照（固定种子）；Python 参考值来自 <code>code/B14_rnn.py</code>（GARCH 极大似然与 scipy 优化器对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-4">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>参数量与序列长度无关</strong>，因为权重在时间上共享。但是第 $t$ 步必须等第 $t-1$ 步算完，无法在时间维上并行。这是 Transformer 取代 RNN 的主要原因之一。</li>
+    <li><strong>表达能力很强。</strong>有限精度下，带 sigmoid / tanh 的 RNN 可以模拟有限状态自动机，也就是「在有限几个状态之间按规则跳转」的机器，图 1 的锁存器就是两个状态的例子。理论上，如果数字可以有无限精度，RNN 是图灵完备的，能做任何计算机能做的计算。能表达不等于能训练出来，本章的困难都在训练上。</li>
+    <li><strong>线性 RNN 等价于线性状态空间模型。</strong>它稳不稳定，由循环矩阵的谱半径决定，与 AR 模型的平稳性条件一一对应。</li>
+    <li><strong>梯度随跨度指数变化。</strong>跨 $k$ 步，粗略地按 $(\rho\gamma)^k$ 变化，$\rho$ 是循环矩阵的谱半径，$\gamma$ 是激活函数导数的最大值。实际的导数通常小于 $\gamma$，所以往往比这更小：Python [2] 里 $\rho=1$ 时，这个式子给出 1，实测却在消失。LSTM 的直接路径按 $\prod f$ 变化，$f$ 可以由数据学成接近 1。</li>
+    <li><strong>LSTM 减轻的是「梯度消失」，不是「梯度爆炸」。</strong>爆炸仍需梯度裁剪。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>在线 / 流式预测（每来一个观测就更新）</td><td>RNN / LSTM / GRU：来一个新数据，只要更新一次状态，成本固定</td><td>训练时用截断 BPTT</td></tr>
+<tr><td>长文本、长序列建模</td><td>Transformer（B15）或 TCN（B13）：可并行，长程依赖更好</td><td>RNN 难以训练超过几百步的依赖</td></tr>
+<tr><td>金融波动率预测</td><td>GARCH 和 HAR 作为基准，HAR 用过去一天、一周、一个月的波动率做线性回归。LSTM 可加入多维特征，例如成交量、期权隐含波动率</td><td>在样本外比较，损失用 QLIKE：专门评价方差预测，低估波动罚得更重（E10）。LSTM 常常只是略优或不优</td></tr>
+<tr><td>收益预测（信号弱、噪声大，也叫低信噪比）</td><td>小型 GRU / LSTM，加强正则化，再把几个模型的预测平均（集成）；与线性模型、梯度提升树（GBDT，B07）比较</td><td>按时间先后划分验证集；警惕双向 RNN 的前视偏差，也就是偷看了未来</td></tr>
+<tr><td>不规则采样、缺失值多的序列</td><td>GRU-D：专门处理缺失值的 GRU。它用到「是否缺失」和「距上次观测多久」，隔得越久，旧观测和隐藏状态的影响就衰减得越多。也可以用连续时间模型</td><td>不要简单地用前值填充后当作等间隔序列</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>时间序列模型。</strong>线性 RNN 包括 A14 的 AR 模型和 C04 的状态空间模型。C04 的卡尔曼滤波用递推的办法，由观测估计看不见的状态，它就是线性高斯情形下的「最优 RNN」。GARCH 是作用在平方收益上的线性 RNN（A15）。</li>
+  <li><strong>前馈网络。</strong>BPTT 是 B12 的反向传播在展开后的计算图上的应用。RNN 的梯度消失，与 B12 中深层网络的问题本质相同：都是很多个雅可比矩阵连乘。LSTM 的细胞状态与 B13 的残差连接，用的是同一个思路，都是「加法式的捷径」：让信息加上去、传下去，而不是每层都被改写一遍。</li>
+  <li><strong>不用循环的序列模型。</strong>B13 的 TCN 用因果膨胀卷积在时间上取代循环。「因果」是只看过去，「膨胀」是跳着取值，这样层数不多也能看到很远。B15 的注意力让每个位置直接看到所有历史位置，彻底绕开了长路径上的连乘。</li>
+  <li><strong>评估。</strong>B18 讨论这些模型在金融中的评估方法。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 7</span>B14 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A15」与「B15」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A15：GARCH(1,1) 是一个线性 RNN；B15：注意力绕开了 RNN 的长路径连乘。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码只用 numpy 手写，环境中没有 PyTorch（见 QUESTIONS.md）。它做四件事：</p>
+<ul>
+  <li>写出简单 RNN、LSTM 与 GRU 的前向传播。前两种还手写了 BPTT，用有限差分检查；GRU 的从略。</li>
+  <li>测量梯度随回传步数的变化，并在「记住第一个符号」的任务上比较简单 RNN 与 LSTM。</li>
+  <li>把 GARCH(1,1) 写成线性 RNN，用 BPTT 梯度求极大似然，并与 scipy 的无梯度优化对照。</li>
+  <li>量化截断 BPTT 的偏差。</li>
+</ul>
+<p>完整脚本见 <a href="code/B14_rnn.py"><code>code/B14_rnn.py</code></a>。</p>
+<pre><code class="language-python" id="code-b14">"""B14 序列模型 —— 简单 RNN 与随时间反向传播（BPTT，梯度检查）、梯度消失 / 爆炸、LSTM 与 GRU（numpy 手写，梯度检查）、
+长程记忆任务上 RNN 与 LSTM 的对比、GARCH(1,1) 就是一个线性 RNN（BPTT 求梯度做极大似然，与 scipy 优化对照）、截断 BPTT。
+运行：python B14_rnn.py   （Python 3.13+，numpy、scipy；环境中没有 PyTorch，见 QUESTIONS.md）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from scipy.optimize import minimize
+
+rng = np.random.default_rng(114)
+sig = lambda z: 1 / (1 + np.exp(-z))
+rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(a + b)
+
+def num_grad(P, f, eps=1e-6):
+    g = np.zeros_like(P)
+    for idx in np.ndindex(P.shape):
+        o = P[idx]; P[idx] = o + eps; lp = f(); P[idx] = o - eps; lm = f(); P[idx] = o; g[idx] = (lp - lm) / (2 * eps)
+    return g
+
+# ---------- 1. 简单 RNN：前向与 BPTT ----------
+def rnn_forward(X, Wx, Wh, b, h0):
+    """X: (T, n, d)。h_t = tanh(x_t Wx + h_{t-1} Wh + b)"""
+    H = [h0]
+    for x in X:
+        H.append(np.tanh(x @ Wx + H[-1] @ Wh + b))
+    return H
+def rnn_bptt(X, H, Wx, Wh, dH_last, dH_all=None):
+    """从最后一步往回传：dh_{t-1} = (dh_t ⊙ (1-h_t²)) Whᵀ（再加上第 t-1 步自己损失的梯度）"""
+    gWx, gWh, gb = np.zeros_like(Wx), np.zeros_like(Wh), np.zeros(Wh.shape[0]); dh = dH_last.copy(); norms = []
+    for t in range(len(X), 0, -1):
+        if dH_all is not None:
+            dh = dh + dH_all[t - 1]
+        norms.append(np.linalg.norm(dh))
+        dz = dh * (1 - H[t] ** 2)
+        gWx += X[t - 1].T @ dz; gWh += H[t - 1].T @ dz; gb += dz.sum(0)
+        dh = dz @ Wh.T
+    return gWx, gWh, gb, norms[::-1]
+T, n, d, m = 12, 5, 3, 6
+X = rng.normal(size=(T, n, d)); Wx = rng.normal(0, 0.5, (d, m)); Wh = rng.normal(0, 0.4, (m, m)); b = np.zeros(m); v = rng.normal(size=m); y = rng.normal(size=n)
+loss = lambda: 0.5 * np.sum((rnn_forward(X, Wx, Wh, b, np.zeros((n, m)))[-1] @ v - y) ** 2)
+H = rnn_forward(X, Wx, Wh, b, np.zeros((n, m))); r = H[-1] @ v - y
+gWx, gWh, gb, _ = rnn_bptt(X, H, Wx, Wh, np.outer(r, v))
+print(f"[1] 简单 RNN（T={T}，隐藏 {m}）：BPTT vs 有限差分 相对误差 ∂L/∂Wh {rel(gWh, num_grad(Wh, loss)):.1e}，∂L/∂Wx {rel(gWx, num_grad(Wx, loss)):.1e}")
+
+# ---------- 2. 梯度消失 / 爆炸：‖∂L/∂h_t‖ 随 T−t 的变化 ----------
+print("[2] 隐藏 64 维的 tanh RNN，T=100，Wh = ρ·正交矩阵：‖∂L/∂h_t‖ / ‖∂L/∂h_T‖ 在 T−t = 10 / 50 / 99 时")
+Q, _ = np.linalg.qr(rng.normal(size=(64, 64)))
+X2 = rng.normal(0, 1, (100, 32, 8)); Wx2 = rng.normal(0, 0.1, (8, 64))
+for rho in [0.8, 1.0, 1.5, 3.0]:
+    H2 = rnn_forward(X2, Wx2, rho * Q, np.zeros(64), np.zeros((32, 64)))
+    nr = rnn_bptt(X2, H2, Wx2, rho * Q, rng.normal(size=(32, 64)))[3]
+    sat = np.mean(np.abs(H2[-1]) &gt; 0.99)
+    print(f"    ρ = {rho:&lt;4}：{nr[89] / nr[99]:.1e} / {nr[49] / nr[99]:.1e} / {nr[0] / nr[99]:.1e}   （|h|&gt;0.99 的饱和比例 {sat:.2f}）")
+
+# ---------- 3. LSTM 与 GRU：前向、BPTT 与梯度检查 ----------
+def lstm_forward(X, W, b, m):
+    """W: (d+m, 4m)，门的顺序 [f, i, g, o]；c_t = f⊙c_{t-1} + i⊙g，h_t = o⊙tanh(c_t)"""
+    n = X.shape[1]; h = np.zeros((n, m)); c = np.zeros((n, m)); cache = []
+    for x in X:
+        z = np.c_[x, h] @ W + b
+        f, i, g, o = sig(z[:, :m]), sig(z[:, m:2 * m]), np.tanh(z[:, 2 * m:3 * m]), sig(z[:, 3 * m:])
+        c_new = f * c + i * g; h_new = o * np.tanh(c_new)
+        cache.append((x, h, c, f, i, g, o, c_new)); h, c = h_new, c_new
+    return h, cache
+def lstm_bptt(cache, W, m, dh_last):
+    gW = np.zeros_like(W); gb = np.zeros(W.shape[1]); dh = dh_last; dc = np.zeros_like(dh); cnorm = []
+    for x, h_prev, c_prev, f, i, g, o, c in reversed(cache):
+        tc = np.tanh(c); do = dh * tc; dc = dc + dh * o * (1 - tc ** 2); cnorm.append(np.linalg.norm(dc))
+        df, di, dg = dc * c_prev, dc * g, dc * i
+        dz = np.c_[df * f * (1 - f), di * i * (1 - i), dg * (1 - g ** 2), do * o * (1 - o)]
+        gW += np.c_[x, h_prev].T @ dz; gb += dz.sum(0)
+        dxh = dz @ W.T; dh = dxh[:, x.shape[1]:]; dc = dc * f                       # 细胞状态的梯度只乘以遗忘门：「常数误差传送带」
+    return gW, gb, cnorm[::-1]
+Wl = rng.normal(0, 0.3, (d + m, 4 * m)); bl = rng.normal(0, 0.1, 4 * m)
+lossL = lambda: 0.5 * np.sum((lstm_forward(X, Wl, bl, m)[0] @ v - y) ** 2)
+hL, cache = lstm_forward(X, Wl, bl, m); gWl, gbl, _ = lstm_bptt(cache, Wl, m, np.outer(hL @ v - y, v))
+print(f"[3] LSTM（T={T}，隐藏 {m}）：BPTT vs 有限差分 相对误差 ∂L/∂W {rel(gWl, num_grad(Wl, lossL)):.1e}，∂L/∂b {rel(gbl, num_grad(bl, lossL)):.1e}")
+def gru_forward(X, W, U, b, m):
+    """z = σ(·)（更新门），r = σ(·)（重置门），h̃ = tanh(x Wh + (r⊙h) Uh)，h_t = (1−z)⊙h_{t−1} + z⊙h̃"""
+    h = np.zeros((X.shape[1], m))
+    for x in X:
+        zr = sig(x @ W[:, :2 * m] + h @ U[:, :2 * m] + b[:2 * m]); z, r = zr[:, :m], zr[:, m:]
+        h = (1 - z) * h + z * np.tanh(x @ W[:, 2 * m:] + (r * h) @ U[:, 2 * m:] + b[2 * m:])
+    return h
+Wg = rng.normal(0, 0.3, (d, 3 * m)); Ug = rng.normal(0, 0.3, (m, 3 * m)); bg = np.zeros(3 * m)
+lossG = lambda: 0.5 * np.sum((gru_forward(X, Wg, Ug, bg, m) @ v - y) ** 2)
+print(f"    GRU：参数 {Wg.size + Ug.size + bg.size}（LSTM {Wl.size + bl.size}，简单 RNN {Wx.size + Wh.size + b.size}）；有限差分梯度的范数 {np.linalg.norm(num_grad(Ug, lossG)):.3f}（GRU 的 BPTT 与 LSTM 同理，这里从略）")
+
+# ---------- 4. 长程记忆任务：记住第一个符号 ----------
+def make_task(T, n, r):
+    """x_1 = ±1（要记住的符号），之后 T−1 步都是 N(0, 1) 噪声；在最后一步预测 x_1 的符号"""
+    X = r.normal(0, 1, (T, n, 1)); s = r.choice([-1.0, 1.0], n); X[0, :, 0] = s
+    return X, (s &gt; 0).astype(float)
+def train(kind, T, steps=1500, m=16, lr=0.01, seed=0):
+    r = np.random.default_rng(seed)
+    if kind == "RNN":
+        P = [r.normal(0, 1, (1, m)), np.linalg.qr(r.normal(size=(m, m)))[0] * 0.9, np.zeros(m), r.normal(0, 1 / np.sqrt(m), m), np.zeros(1)]
+    else:
+        b0 = np.zeros(4 * m); b0[:m] = 1.0                                            # 遗忘门偏置初始化为 1（常用技巧）
+        P = [r.normal(0, 1 / np.sqrt(1 + m), (1 + m, 4 * m)), b0, r.normal(0, 1 / np.sqrt(m), m), np.zeros(1)]
+    M = [np.zeros_like(p) for p in P]; V = [np.zeros_like(p) for p in P]
+    for t in range(1, steps + 1):
+        Xb, yb = make_task(T, 64, r)
+        if kind == "RNN":
+            H = rnn_forward(Xb, P[0], P[1], P[2], np.zeros((64, m))); hT = H[-1]
+        else:
+            hT, cache = lstm_forward(Xb, P[0], P[1], m)
+        p = sig(hT @ P[-2] + P[-1]); dlog = (p - yb) / 64
+        dh = np.outer(dlog, P[-2]); gv = hT.T @ dlog; gc = np.array([dlog.sum()])
+        if kind == "RNN":
+            gWx, gWh, gb, _ = rnn_bptt(Xb, H, P[0], P[1], dh); G = [gWx, gWh, gb, gv, gc]
+        else:
+            gW, gb, _ = lstm_bptt(cache, P[0], m, dh); G = [gW, gb, gv, gc]
+        G = [np.clip(g, -1, 1) for g in G]                                             # 梯度裁剪
+        for k, g in enumerate(G):
+            M[k] = 0.9 * M[k] + 0.1 * g; V[k] = 0.999 * V[k] + 0.001 * g * g
+            P[k] -= lr * (M[k] / (1 - 0.9 ** t)) / (np.sqrt(V[k] / (1 - 0.999 ** t)) + 1e-8)
+    Xt, yt = make_task(T, 2000, np.random.default_rng(99))
+    hT = rnn_forward(Xt, P[0], P[1], P[2], np.zeros((2000, m)))[-1] if kind == "RNN" else lstm_forward(Xt, P[0], P[1], m)[0]
+    return np.mean((sig(hT @ P[-2] + P[-1]) &gt; 0.5) == yt)
+print("[4] 「记住第一个符号」任务（隐藏 16，Adam，1500 步，梯度裁剪），测试准确率：")
+for T in [5, 20, 50]:
+    print(f"    T = {T:&lt;3}：简单 RNN {train('RNN', T):.3f}   LSTM {train('LSTM', T):.3f}")
+
+# ---------- 5. GARCH(1,1) 是一个线性 RNN：BPTT 求似然梯度 ----------
+def garch_sim(Tn, w, a, bb, r):
+    s2 = w / (1 - a - bb); ret = np.zeros(Tn)
+    for t in range(Tn):
+        ret[t] = np.sqrt(s2) * r.standard_t(6) / np.sqrt(1.5); s2 = w + a * ret[t] ** 2 + bb * s2
+    return ret
+ret = garch_sim(3000, 0.02, 0.08, 0.90, rng)
+def garch_nll(theta, ret, grad=False):
+    """隐藏状态 σ²_t，输入 r²_{t−1}：σ²_t = ω + α r²_{t−1} + β σ²_{t−1}（线性 RNN），输出层是高斯负对数似然"""
+    w, a, bb = theta; s2 = np.empty(len(ret)); s2[0] = ret.var()
+    for t in range(1, len(ret)):
+        s2[t] = w + a * ret[t - 1] ** 2 + bb * s2[t - 1]
+    nll = 0.5 * np.sum(np.log(s2) + ret ** 2 / s2)
+    if not grad:
+        return nll
+    ds = 0.5 * (1 / s2 - ret ** 2 / s2 ** 2); g = np.zeros(3); carry = 0.0                 # BPTT：∂L/∂σ²_t 往回传，每步乘以 β
+    for t in range(len(ret) - 1, 0, -1):
+        carry = ds[t] + carry
+        g += carry * np.array([1, ret[t - 1] ** 2, s2[t - 1]]); carry *= bb
+    return nll, g
+th = np.array([0.05, 0.1, 0.8])
+print(f"[5] GARCH(1,1) = 线性 RNN：BPTT 梯度 vs 有限差分 相对误差 {rel(garch_nll(th, ret, True)[1], num_grad(th_c := th.copy(), lambda: garch_nll(th_c, ret))):.1e}")
+res_b = minimize(lambda t: garch_nll(t, ret, True), th, jac=True, method="L-BFGS-B", bounds=[(1e-6, None), (0, 1), (0, 1)])
+res_n = minimize(lambda t: garch_nll(t, ret), th, method="Nelder-Mead", options={"xatol": 1e-8, "fatol": 1e-8, "maxiter": 5000})
+print(f"    极大似然（BPTT 梯度 + L-BFGS-B）：ω={res_b.x[0]:.4f} α={res_b.x[1]:.4f} β={res_b.x[2]:.4f}；无梯度 Nelder–Mead：ω={res_n.x[0]:.4f} α={res_n.x[1]:.4f} β={res_n.x[2]:.4f}（真值 0.02 / 0.08 / 0.90）")
+print(f"    持续性 α+β = {res_b.x[1] + res_b.x[2]:.3f}：冲击的半衰期 ln0.5/ln(α+β) = {np.log(0.5) / np.log(res_b.x[1] + res_b.x[2]):.1f} 天（= 这个 RNN 的「记忆长度」）")
+
+# ---------- 6. 截断 BPTT ----------
+def lin_grad(w, x, yv, K=None):
+    """h_t = w h_{t−1} + x_t，L = ½Σ(h_t − y_t)²；∂L/∂w 只回传 K 步（K=None 为完整 BPTT）"""
+    h = np.zeros(len(x) + 1)
+    for t in range(len(x)):
+        h[t + 1] = w * h[t] + x[t]
+    e = h[1:] - yv; g = 0.0
+    for t in range(len(x)):
+        for j in range(0, t + 1 if K is None else min(t + 1, K)):                       # ∂h_t/∂w = Σ_j w^j h_{t−1−j}
+            g += e[t] * w ** j * h[t - j]
+    return g
+xs = rng.normal(size=300); ys = rng.normal(size=300)
+print("[6] 截断 BPTT（线性 RNN，T=300）：截断 K 步的梯度相对误差 " + "；".join(
+    f"w={w}: " + ", ".join(f"K={K} {abs(lin_grad(w, xs, ys, K) / lin_grad(w, xs, ys) - 1):.1e}" for K in [5, 20, 80]) for w in [0.5, 0.9, 0.99]))</code></pre>
+<div class="code-out" id="out-b14">[1] 简单 RNN（T=12，隐藏 6）：BPTT vs 有限差分 相对误差 ∂L/∂Wh 2.5e-10，∂L/∂Wx 9.4e-11
+[2] 隐藏 64 维的 tanh RNN，T=100，Wh = ρ·正交矩阵：‖∂L/∂h_t‖ / ‖∂L/∂h_T‖ 在 T−t = 10 / 50 / 99 时
+    ρ = 0.8 ：3.2e-02 / 4.0e-08 / 2.3e-15   （|h|&gt;0.99 的饱和比例 0.00）
+    ρ = 1.0 ：1.8e-01 / 2.0e-04 / 5.8e-08   （|h|&gt;0.99 的饱和比例 0.00）
+    ρ = 1.5 ：1.4e+00 / 5.5e+00 / 4.7e+01   （|h|&gt;0.99 的饱和比例 0.01）
+    ρ = 3.0 ：2.0e+01 / 2.5e+06 / 7.6e+12   （|h|&gt;0.99 的饱和比例 0.29）
+[3] LSTM（T=12，隐藏 6）：BPTT vs 有限差分 相对误差 ∂L/∂W 3.9e-10，∂L/∂b 2.5e-10
+    GRU：参数 180（LSTM 240，简单 RNN 60）；有限差分梯度的范数 0.343（GRU 的 BPTT 与 LSTM 同理，这里从略）
+[4] 「记住第一个符号」任务（隐藏 16，Adam，1500 步，梯度裁剪），测试准确率：
+    T = 5  ：简单 RNN 1.000   LSTM 1.000
+    T = 20 ：简单 RNN 1.000   LSTM 1.000
+    T = 50 ：简单 RNN 0.493   LSTM 0.906
+[5] GARCH(1,1) = 线性 RNN：BPTT 梯度 vs 有限差分 相对误差 1.7e-10
+    极大似然（BPTT 梯度 + L-BFGS-B）：ω=0.0226 α=0.0741 β=0.8985；无梯度 Nelder–Mead：ω=0.0226 α=0.0741 β=0.8985（真值 0.02 / 0.08 / 0.90）
+    持续性 α+β = 0.973：冲击的半衰期 ln0.5/ln(α+β) = 24.9 天（= 这个 RNN 的「记忆长度」）
+[6] 截断 BPTT（线性 RNN，T=300）：截断 K 步的梯度相对误差 w=0.5: K=5 1.2e-03, K=20 1.3e-07, K=80 0.0e+00；w=0.9: K=5 2.5e-01, K=20 2.3e-03, K=80 7.8e-05；w=0.99: K=5 7.6e-01, K=20 3.4e-01, K=80 1.0e-01</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1]、[3]</strong> 手写的 BPTT 与有限差分的相对误差都在 $10^{-10}$ 上下，说明梯度写对了。</li>
+  <li><strong>[2]</strong> $\rho\le1$ 时梯度随回传步数指数衰减，$\rho$ 大时爆炸。$\rho$ 越大，tanh 饱和的比例也越高，到 $\rho=3$ 时是 29%。</li>
+  <li><strong>[4]</strong> 序列长度 5、20 时两者都能学会。长度 50 时，简单 RNN 只有随机水平，LSTM 的准确率仍有 0.91。每种设置只跑了一个随机种子，LSTM 的结果会随种子变化很大（见图 4）。</li>
+  <li><strong>[5]</strong> BPTT 梯度正确；两种优化方法得到相同的 GARCH 估计，接近真值。</li>
+  <li><strong>[6]</strong> 截断误差大致取决于 $w^K$，也就是被丢掉的第一项还剩多大。$w=0.5$ 时 $K=20$ 已可忽略，$w=0.99$ 时 $K=80$ 仍有 10% 的误差。图 6 默认数据下是百分之几，因为两处的随机数据不同；结论一样，$K=80$ 还不够。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>认为 LSTM 能记住任意长的历史。</strong>门控只是让长程梯度「有可能」保留，并不保证。实际有效的记忆长度通常是几十到几百步，还依赖初始化（遗忘门偏置）与数据。需要更长的记忆时，先做一个图 4 那样的小任务，看模型到底记得住多少步。</li>
+  <li><strong>用双向 RNN 或在整个序列上标准化后做预测。</strong>两种做法都会把未来的信息带进当前的预测。双向 RNN 从后往前读，直接看到了未来；整段标准化用的均值和标准差，里面也含有未来的数据。预测时应该用单向 RNN，标准化只用当时已有的数据。</li>
+  <li><strong>不做梯度裁剪。</strong>平时训练得好好的，不代表用不着。只要有一次梯度爆炸，参数就可能一步跳到很差的区域，损失变成 NaN（无效数值），前面的训练全部白费。裁剪几乎没有成本，应该默认加上。</li>
+  <li><strong>状态没有在批次之间正确重置或传递。</strong>长序列常常切成几段，分批训练。如果把上一批结束时的隐藏状态传给下一批（这叫有状态训练，stateful），批次就必须按时间顺序排列，否则隐藏状态连接的是不相关的序列。如果各批之间没有先后关系，每批开始时就要把状态清零。</li>
+  <li><strong>不和经典基准比较。</strong>LSTM 有很低的误差，不等于它有用。在金融时间序列上，AR、GARCH、HAR、指数平滑往往难以被 LSTM 显著超越。应该先建立基准，再看复杂模型是否在样本外真的更好（B18）。</li>
+  <li><strong>以为多步预测可以直接把一步预测迭代下去。</strong>训练时，模型的输入都是真实值；迭代预测时，输入变成了它自己上一步的输出，里面带着误差。模型训练时没见过这种带误差的输入，误差往往会一步步累积，预测得越远越不准。这叫暴露偏差（exposure bias）。一种办法是直接训练一个输出多步的模型。另一种是在训练中逐渐把一部分真实输入换成模型自己的预测，这叫计划采样（scheduled sampling）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>输入维度 $d=10$、隐藏维度 $m=32$。简单 RNN、GRU、LSTM 的循环部分各有多少参数（含偏置，不含输出层）？</p>
+  <details><summary>查看答案</summary>
+    <p>先数「一套权重」有多少个。32 个隐藏单元，每个要连 10 个输入、32 个旧状态，再加 1 个偏置。然后看每种网络用几套。</p>
+    <p>简单 RNN 用一套：$m(d+m+1)=32\times43=1\,376$。</p>
+    <p>GRU 用三套（更新门、重置门、候选值）：$3m(d+m+1)=4\,128$。</p>
+    <p>LSTM 用四套（三个门和候选值）：$4m(d+m+1)=5\,504$。</p>
+    <p>有的实现给输入和循环部分各配一组偏置，参数会略多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>标量 RNN $h_t=\tanh(wh_{t-1}+ux_t)$，$w$ 是循环权重，$u$ 是输入权重，$T$ 是最后一步。写出 $\partial h_T/\partial h_t$，并证明 $|w|\lt1$ 时它随 $T-t$ 指数趋于 0。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先求相邻两步之间的导数，再用链式法则连乘，最后估计上限。$\tanh$ 的导数是 $1-\tanh^2$，而 $\tanh(\cdot)$ 的值就是 $h_k$，所以可以写成 $1-h_k^2$。</p>
+    $$
+    \begin{aligned}
+    \frac{\partial h_k}{\partial h_{k-1}} &= w\,(1-h_k^2) && \text{链式法则：先是 tanh 的导数，再乘 }h_{k-1}\text{ 的系数 }w \\
+    \frac{\partial h_T}{\partial h_t} &= w^{T-t}\prod_{k=t+1}^{T}(1-h_k^2) && \text{从 }t+1\text{ 到 }T\text{ 逐步相乘} \\
+    \Big|\frac{\partial h_T}{\partial h_t}\Big| &\le |w|^{T-t}\to0 && \text{因为 }0\le1-h_k^2\le1
+    \end{aligned}
+    $$
+    <p>反过来 $|w|\gt1$ 也不保证不消失：若隐藏状态饱和（$|h_k|\to1$），$1-h_k^2\to0$，梯度同样消失。例如 $w=1.5$，状态停在图 1 的不动点 0.859 处，每步的系数是 $1.5\times(1-0.859^2)\approx0.39$，比 1 小得多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>LSTM 的细胞状态按 $\bm c_k=\bm f_k\odot\bm c_{k-1}+\bm i_k\odot\tilde{\bm c}_k$ 更新，$\bm f_k$、$\bm i_k$ 是遗忘门和输入门，$\tilde{\bm c}_k$ 是候选值。证明沿细胞状态的直接路径上 $\partial\bm c_T/\partial\bm c_t=\operatorname{diag}(\prod_{k=t+1}^{T}\bm f_k)$，并说明若遗忘门恒为 1、输入门恒为 0 时会发生什么。</p>
+  <details><summary>查看答案</summary>
+    <p>「直接路径」的意思是：把门和候选值当成固定的数，只看 $\bm c_{k-1}$ 乘以 $\bm f_k$ 这一项。先求一步的导数，再连乘。</p>
+    $$
+    \begin{aligned}
+    \bm c_k &= \bm f_k\odot\bm c_{k-1}+\bm i_k\odot\tilde{\bm c}_k && \text{把 }\bm f_k,\bm i_k,\tilde{\bm c}_k\text{ 视为给定（忽略它们经 }\bm h_{k-1}\text{ 对 }\bm c_{k-1}\text{ 的间接依赖）} \\
+    \frac{\partial\bm c_k}{\partial\bm c_{k-1}} &= \operatorname{diag}(\bm f_k) && \text{第 }j\text{ 个输出只依赖第 }j\text{ 个输入，所以雅可比是对角阵} \\
+    \frac{\partial\bm c_T}{\partial\bm c_t} &= \prod_{k=t+1}^{T}\operatorname{diag}(\bm f_k)=\operatorname{diag}\Big(\prod_k\bm f_k\Big) && \text{对角阵相乘，就是对角线上的数各自相乘}
+    \end{aligned}
+    $$
+    <p>$\bm f\equiv1$、$\bm i\equiv0$ 时 $\bm c_T=\bm c_t$：信息与直接路径上的梯度都被完整保留。原始的 1997 年版本没有遗忘门，相当于 $\bm f$ 恒为 1，正是这种「常数误差传送带」。</p>
+    <p>代价是细胞无法清除旧内容；输入门又恒为 0，新内容也写不进去。后来加上的遗忘门，让网络可以在需要时把记忆清空。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>GARCH(1,1) 模型 $\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$ 估计得 $\alpha=0.06$，$\beta=0.92$。波动率冲击的半衰期是多少天？若遗忘门恒为 $f=0.98$，LSTM 细胞状态的「半衰期」呢？</p>
+  <details><summary>查看答案</summary>
+    <p>半衰期就是问：每步剩下固定的比例，乘多少次才剩一半？解 $0.98^k=0.5$，两边取对数。</p>
+    <p>GARCH 的方差受到冲击后，高出长期水平的那部分，平均来说每天剩下前一天的 $\alpha+\beta=0.98$ 倍，所以半衰期是 $\ln0.5/\ln0.98=34.3$ 天。</p>
+    <p>LSTM 的细胞状态每步乘以 0.98（只看直接路径），半衰期同样是 34.3 步。两者的「记忆长度」由同一类量，也就是递推系数决定。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 5</div>
+  <p>为什么梯度裁剪能缓解梯度爆炸，却对梯度消失无能为力？</p>
+  <details><summary>查看答案</summary>
+    <p>裁剪只做一件事：梯度的范数过大时，按比例把它缩小，保留方向，防止一步跨得太远。这正好对付爆炸。</p>
+    <p>消失的情况不同。总梯度往往并不小，因为近处几步的贡献占了大头；接近 0 的只是其中远程依赖的那部分，它已经被连乘压没了。裁剪不能把它恢复出来。把整个梯度放大也没用，近处的部分会跟着一起放大，比例不变。</p>
+    <p>所以解决消失需要改变结构（门控、捷径连接）或初始化，让远处的梯度一开始就不要被压没。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>AR(2) 模型 $y_t=\phi_1y_{t-1}+\phi_2y_{t-2}+\varepsilon_t$ 用前两期的值预测今天，$\varepsilon_t$ 是当期的冲击。把它写成二维线性 RNN $\bm h_t=A\bm h_{t-1}+\bm b\,\varepsilon_t$，并说明平稳性条件与 $A$ 的谱半径的关系。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：今天要用到前两期的值，所以状态里要同时存 $y_t$ 和 $y_{t-1}$。然后求 $A$ 的特征值，看它们的绝对值（特征值是复数时，看它的模）是不是都小于 1。</p>
+    $$
+    \begin{aligned}
+    \bm h_t &= \begin{pmatrix}y_t\\y_{t-1}\end{pmatrix}=\underbrace{\begin{pmatrix}\phi_1&\phi_2\\1&0\end{pmatrix}}_{A}\begin{pmatrix}y_{t-1}\\y_{t-2}\end{pmatrix}+\begin{pmatrix}1\\0\end{pmatrix}\varepsilon_t && \text{第一行是 AR(2) 本身，第二行把 }y_{t-1}\text{ 照抄下来} \\
+    \det(\lambda I-A) &= \lambda^2-\phi_1\lambda-\phi_2 && A\text{ 的特征多项式} \\
+    \text{平稳} &\iff |\lambda_{1,2}|\lt1\iff\rho(A)\lt1 && \text{与 A14 中 }\Phi(z)=0\text{ 的根在单位圆外等价（互为倒数）}
+    \end{aligned}
+    $$
+    <p>这种写法叫伴随矩阵形式。$\lambda_{1,2}$ 是 $A$ 的两个特征值，$\rho(A)$ 是两者的绝对值中较大的那个数。例如 $\phi_1=0.5$、$\phi_2=0.3$ 时，两个特征值约为 0.85 和 $-0.35$，绝对值都小于 1，所以平稳。含义是：每走一步，旧状态的影响长期来看乘以 $\rho(A)$，小于 1，过去的冲击就会逐渐褪掉。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>你要预测下一日的已实现波动率，也就是由日内各小段收益算出的当天波动率。手上有 10 年日频数据。比较 HAR 模型、GARCH 与 LSTM 的优缺点，并设计一个公平的比较方案。</p>
+  <details><summary>查看答案</summary>
+    <p>三个模型各有长短：</p>
+    <ul>
+      <li><strong>HAR</strong> 用过去一天、一周、一个月的平均已实现波动率做线性回归。它简单、稳健、可解释，常是很强的基准。</li>
+      <li><strong>GARCH</strong> 参数少，但只用每天的收益，没有用到更精确的已实现波动率。</li>
+      <li><strong>LSTM</strong> 可以融合多维输入，例如成交量、隐含波动率、宏观事件。但它参数多，对超参数与初始化敏感，10 年日频只有两三千个样本，可能过拟合。</li>
+    </ul>
+    <p>公平比较要做到这几点：</p>
+    <ul>
+      <li>用滚动或扩展窗口，按时间顺序重新估计，不能随机打乱。</li>
+      <li>所有模型使用同样的信息。如果只有 LSTM 看得到成交量，赢了也不知道是模型好还是数据多。</li>
+      <li>在样本外评价，用 QLIKE（低估波动罚得更重的损失）或对数波动率的均方误差（MSE）。</li>
+      <li>检验差别是不是运气。Diebold–Mariano 检验看两个模型的损失之差平均是不是 0；模型置信集从一堆模型里淘汰明显差的，留下分不出高下的一组（E10）。</li>
+      <li>LSTM 的超参数只能在训练窗口内的验证段上选。</li>
+      <li>LSTM 换一个随机种子，结果就会变，所以要报告多个种子的结果。</li>
+    </ul>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>为什么在长序列上 Transformer 和 TCN 通常比 RNN 更容易训练？RNN 还有什么优势？</p>
+  <details><summary>查看答案</summary>
+    <p>关键是看信息从一个位置走到另一个位置，中间要经过多少步。相距 $k$ 步的两个位置：</p>
+    <ul>
+      <li>RNN 要走 $k$ 步，梯度要经过 $k$ 个雅可比矩阵，容易消失或爆炸。</li>
+      <li>TCN 用膨胀卷积，每加一层，看到的范围大约翻倍，所以路径长度约 $\log k$。</li>
+      <li>Transformer 的注意力直接相连，路径长度为 1。</li>
+    </ul>
+    <p>后两种的梯度不必经过长链连乘。它们还能在时间维上并行计算，训练快得多。</p>
+    <p>RNN 的优势在推理时。每来一个新数据，只更新一次大小固定的状态，成本不变，内存也不随历史长度增长，适合流式在线预测。它的参数往往更少，小数据上不一定更差。近年的状态空间模型（S4、Mamba）试图兼得二者之长：训练时能并行，推理时又像 RNN 那样只更新状态。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§10.5 循环神经网络：§10.5.1 文档分类的序列模型、§10.5.2 时间序列预测（用 RNN 预测纽约证交所交易量，并与自回归模型比较）、§10.5.3 RNN 小结；§10.7 拟合神经网络。</li>
+  <li><strong>ESL</strong>（2nd ed.）没有专门讨论循环网络；相关背景见 §11.4–11.5（反向传播与训练中的问题），以及时间序列与状态空间模型的统计视角（本课程 A14、A15、C04）。</li>
+  <li><strong>Murphy PML</strong>（2022）§15.2 循环神经网络：vec2seq、seq2vec、seq2seq、随时间反向传播、梯度消失与爆炸、门控与长期记忆（GRU、LSTM）、束搜索（生成序列时，每步保留几个最好的候选，不只留一个）；§15.3 一维 CNN；§15.4 注意力（为 B15 做准备）。</li>
+  <li>补充：Goodfellow, Bengio &amp; Courville (2016) <em>Deep Learning</em> 第 10 章；Hochreiter &amp; Schmidhuber (1997)；Gers, Schmidhuber &amp; Cummins (2000)；Cho et al. (2014)；Bengio, Simard &amp; Frasconi (1994)；Pascanu, Mikolov &amp; Bengio (2013)；Chung et al. (2014) Empirical Evaluation of Gated Recurrent Neural Networks on Sequence Modeling；Greff et al. (2017) <em>LSTM: A Search Space Odyssey</em>；Bollerslev (1986)；Lim &amp; Zohren (2021) <em>Time-series forecasting with deep learning: a survey</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = z => 1 / (1 + Math.exp(-z));
+  const ex = v => (v === 0 ? '0' : v.toExponential(1).replace(/e([+-]\d+)/, (m, e) => `\\times10^{${+e}}`));
+  const randn = (R, n, sd) => Float64Array.from({ length: n }, () => sd * R.normal());
+  function orth(R, m) { const Q = []; for (let i = 0; i < m; i++) { let v = M.range(0, m).map(() => R.normal()); Q.forEach(q => { const d = v.reduce((a, x, k) => a + x * q[k], 0); v = v.map((x, k) => x - d * q[k]); }); const nv = Math.hypot(...v); Q.push(v.map(x => x / nv)); } return Q; }
+
+  /* ---------- 批量简单 RNN 与 LSTM（X: T × n × d，全部为平铺数组） ---------- */
+  function rnnFwd(P, X, T, n, d, m) { const H = [new Float64Array(n * m)]; for (let t = 0; t < T; t++) { const Hp = H[t], Hn = new Float64Array(n * m); for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) { let s = P.b[j]; for (let k = 0; k < d; k++) s += X[t][i * d + k] * P.Wx[k * m + j]; for (let k = 0; k < m; k++) s += Hp[i * m + k] * P.Wh[k * m + j]; Hn[i * m + j] = Math.tanh(s); } H.push(Hn); } return H; }
+  function rnnBwd(P, X, H, T, n, d, m, dhT) { const G = { Wx: new Float64Array(d * m), Wh: new Float64Array(m * m), b: new Float64Array(m) }, norms = new Array(T); let dh = dhT;
+    for (let t = T; t >= 1; t--) { norms[t - 1] = Math.sqrt(dh.reduce((a, v) => a + v * v, 0)); const Ht = H[t], Hp = H[t - 1], dz = new Float64Array(n * m); for (let q = 0; q < n * m; q++) dz[q] = dh[q] * (1 - Ht[q] * Ht[q]);
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) { const g = dz[i * m + j]; G.b[j] += g; for (let k = 0; k < d; k++) G.Wx[k * m + j] += X[t - 1][i * d + k] * g; for (let k = 0; k < m; k++) G.Wh[k * m + j] += Hp[i * m + k] * g; }
+      const nd = new Float64Array(n * m); for (let i = 0; i < n; i++) for (let k = 0; k < m; k++) { let s = 0; for (let j = 0; j < m; j++) s += dz[i * m + j] * P.Wh[k * m + j]; nd[i * m + k] = s; } dh = nd; }
+    return { G, norms }; }
+  function lstmFwd(P, X, T, n, d, m) { const D = d + m, M4 = 4 * m; let h = new Float64Array(n * m), c = new Float64Array(n * m); const cache = [];
+    for (let t = 0; t < T; t++) { const xh = new Float64Array(n * D); for (let i = 0; i < n; i++) { for (let k = 0; k < d; k++) xh[i * D + k] = X[t][i * d + k]; for (let k = 0; k < m; k++) xh[i * D + d + k] = h[i * m + k]; }
+      const f = new Float64Array(n * m), ig = new Float64Array(n * m), g = new Float64Array(n * m), o = new Float64Array(n * m), cn = new Float64Array(n * m), hn = new Float64Array(n * m);
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) { const z = [0, 1, 2, 3].map(q => { let s = P.b[q * m + j]; for (let k = 0; k < D; k++) s += xh[i * D + k] * P.W[k * M4 + q * m + j]; return s; }); const q = i * m + j; f[q] = sig(z[0]); ig[q] = sig(z[1]); g[q] = Math.tanh(z[2]); o[q] = sig(z[3]); cn[q] = f[q] * c[q] + ig[q] * g[q]; hn[q] = o[q] * Math.tanh(cn[q]); }
+      cache.push({ xh, cp: c, f, ig, g, o, c: cn }); h = hn; c = cn; }
+    return { h, cache }; }
+  function lstmBwd(P, cache, n, d, m, dhT) { const D = d + m, M4 = 4 * m, G = { W: new Float64Array(D * M4), b: new Float64Array(M4) }, cn = []; let dh = dhT, dc = new Float64Array(n * m);
+    for (let t = cache.length - 1; t >= 0; t--) { const C = cache[t], dz = new Float64Array(n * M4), dcn = new Float64Array(n * m);
+      for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) { const q = i * m + j, tc = Math.tanh(C.c[q]), dO = dh[q] * tc, dcc = dc[q] + dh[q] * C.o[q] * (1 - tc * tc); dcn[q] = dcc; dz[i * M4 + j] = dcc * C.cp[q] * C.f[q] * (1 - C.f[q]); dz[i * M4 + m + j] = dcc * C.g[q] * C.ig[q] * (1 - C.ig[q]); dz[i * M4 + 2 * m + j] = dcc * C.ig[q] * (1 - C.g[q] * C.g[q]); dz[i * M4 + 3 * m + j] = dO * C.o[q] * (1 - C.o[q]); }
+      cn.unshift(Math.sqrt(dcn.reduce((a, v) => a + v * v, 0)));
+      for (let i = 0; i < n; i++) for (let q = 0; q < M4; q++) { const g = dz[i * M4 + q]; if (!g) continue; G.b[q] += g; for (let k = 0; k < D; k++) G.W[k * M4 + q] += C.xh[i * D + k] * g; }
+      const ndh = new Float64Array(n * m); for (let i = 0; i < n; i++) for (let k = 0; k < m; k++) { let s = 0; for (let q = 0; q < M4; q++) s += dz[i * M4 + q] * P.W[(d + k) * M4 + q]; ndh[i * m + k] = s; }
+      dh = ndh; dc = dcn.map((v, q) => v * C.f[q]); }
+    return { G, cnorm: cn }; }
+  function adamStep(P, G, st, lr, keys) { st.t++; const c1 = 1 - 0.9 ** st.t, c2 = 1 - 0.999 ** st.t; keys.forEach(k => { const p = P[k], g = G[k]; st.m[k] = st.m[k] || new Float64Array(p.length); st.v[k] = st.v[k] || new Float64Array(p.length); const mm = st.m[k], vv = st.v[k]; for (let i = 0; i < p.length; i++) { const gi = Math.max(-1, Math.min(1, g[i])); mm[i] = 0.9 * mm[i] + 0.1 * gi; vv[i] = 0.999 * vv[i] + 0.001 * gi * gi; p[i] -= lr * (mm[i] / c1) / (Math.sqrt(vv[i] / c2) + 1e-8); } }); }
+
+  /* ====================== 图 1：单单元记忆 ====================== */
+  (function () {
+    const T = 60, s = { w: 0.8, u: 1.5, inp: 'pulse' };
+    const ro = SC.readout('ro-mem');
+    let seeder;
+    const gen = R => { s.noise = M.range(0, T).map(() => R.normal()); s.pt = 5 + Math.floor(R.random() * 8); };
+    const inputs = () => M.range(0, T).map(t => (s.inp === 'pulse' ? (t === s.pt ? 1 : 0) : s.inp === 'pm' ? (t === s.pt ? 1 : t === s.pt + 30 ? -1 : 0) : s.noise[t] * 0.5));
+    SC.segmented('ctl-mem', { label: '输入', options: [{ value: 'pulse', label: '脉冲' }, { value: 'pm', label: '正负脉冲' }, { value: 'noise', label: '噪声' }], value: s.inp, onChange: v => { s.inp = v; ch.update(); } });
+    SC.slider('ctl-mem', { label: '循环权重 $w$', min: -1.5, max: 3, step: 0.05, value: s.w, onInput: v => { s.w = v; ch.update(); } });
+    SC.slider('ctl-mem', { label: '输入权重 $u$', min: 0.2, max: 3, step: 0.1, value: s.u, onInput: v => { s.u = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-mem', { seed: 141, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-mem', P => { const x = inputs(), h = []; let hp = 0; x.forEach(v => { hp = Math.tanh(s.w * hp + s.u * v); h.push(hp); }); const xs = M.range(1, T + 1);
+      const k = 10, hk = s.inp !== 'noise' && s.pt + k < T ? h[s.pt + k] / h[s.pt] : null, fp = Math.abs(s.w) > 1 ? (() => { let z = 1; for (let i = 0; i < 200; i++) z = Math.tanh(s.w * z); return z; })() : 0;
+      ro.set(`$w=${F(s.w, 2)}$，$u=${F(s.u, 1)}$ &nbsp;·&nbsp; ${hk != null ? `脉冲后第 10 步 $h/h_{\\text{脉冲}}=${F(hk, 3)}$（线性近似 $w^{10}=${F(s.w ** 10, 3)}$）` : `$h_t$ 的标准差 $${F(M.sd(h), 3)}$`} &nbsp;·&nbsp; ${Math.abs(s.w) > 1 ? `$|w|\\gt1$：非零不动点 $h^*=\\pm${F(fp, 3)}$（$h^*=\\tanh(wh^*)$）` : '$|w|\\le1$：唯一不动点 $h^*=0$，记忆必然衰减'}`);
+      return { data: [{ type: 'bar', x: xs, y: x, marker: { color: x.map(v => (v >= 0 ? P.c[0] : P.c[1])) }, name: '输入 x_t', hovertemplate: 't=%{x}: %{y:.2f}<extra>x</extra>' }, { x: xs, y: h, xaxis: 'x2', yaxis: 'y2', mode: 'lines+markers', marker: { size: 5 }, line: { color: P.c[2], width: 2.5 }, name: '隐藏状态 h_t', hovertemplate: 't=%{x}: %{y:.3f}<extra>h</extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { anchor: 'y', matches: 'x2', showticklabels: false }, yaxis: { domain: [0.62, 1], title: { text: 'x_t' } }, xaxis2: { anchor: 'y2', title: { text: '时间 t' } }, yaxis2: { domain: [0, 0.52], title: { text: 'h_t' }, range: [-1.05, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 2：梯度随回传步数 ====================== */
+  (function () {
+    const T = 100, n = 8, d = 4, m = 32, s = { rho: 1, bf: 1 };
+    const ro = SC.readout('ro-grad');
+    let seeder;
+    const gen = R => { s.X = M.range(0, T).map(() => randn(R, n * d, 1)); s.Q = orth(R, m); s.Wx = randn(R, d * m, 0.3); s.Wl = randn(R, (d + m) * 4 * m, 1 / Math.sqrt(d + m)); s.dh = randn(R, n * m, 1); comp(); };
+    const comp = () => { const Wh = new Float64Array(m * m); for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) Wh[i * m + j] = s.rho * s.Q[i][j]; const P = { Wx: s.Wx, Wh, b: new Float64Array(m) }, H = rnnFwd(P, s.X, T, n, d, m); s.rn = rnnBwd(P, s.X, H, T, n, d, m, s.dh).norms;
+      const b = new Float64Array(4 * m); for (let j = 0; j < m; j++) b[j] = s.bf; const PL = { W: s.Wl, b }, f = lstmFwd(PL, s.X, T, n, d, m); s.ln = lstmBwd(PL, f.cache, n, d, m, s.dh).cnorm; s.fmean = M.mean(Array.from(f.cache[T - 1].f)); };
+    SC.slider('ctl-grad', { label: 'RNN 谱半径 $\\rho$', min: 0.5, max: 3, step: 0.05, value: s.rho, onInput: v => { s.rho = v; comp(); ch.update(); } });
+    SC.slider('ctl-grad', { label: 'LSTM 遗忘门偏置 $b_f$', min: -1, max: 8, step: 0.5, value: s.bf, onInput: v => { s.bf = v; comp(); ch.update(); } });
+    seeder = SC.seedControl('ctl-grad', { seed: 142, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-grad', P => { const back = M.range(0, T).map(k => k), r = back.map(k => s.rn[T - 1 - k] / s.rn[T - 1]), l = back.map(k => s.ln[T - 1 - k] / s.ln[T - 1]);
+      ro.set(`回传 50 / 99 步后的相对梯度：简单 RNN $${ex(r[50])}$ / $${ex(r[99])}$，LSTM $${ex(l[50])}$ / $${ex(l[99])}$ &nbsp;·&nbsp; LSTM 遗忘门平均值 $\\bar f=${F(s.fmean, 3)}$（$\\bar f^{99}=${ex(s.fmean ** 99)}$）`);
+      return { data: [{ x: back, y: r.map(v => Math.max(v, 1e-300)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '简单 RNN ‖∂L/∂h_t‖', hovertemplate: '回传 %{x} 步: %{y:.3g}<extra>RNN</extra>' }, { x: back, y: l.map(v => Math.max(v, 1e-300)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'LSTM ‖∂L/∂c_t‖', hovertemplate: '回传 %{x} 步: %{y:.3g}<extra>LSTM</extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '回传步数 T − t' } }, yaxis: { title: { text: '相对梯度范数（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 3：LSTM 的门 ====================== */
+  (function () {
+    const T = 32, s = { bf: 6 };
+    const ro = SC.readout('ro-lstm');
+    let seeder;
+    const gen = R => { s.tw = 2 + Math.floor(R.random() * 6); s.tr = s.tw + 15 + Math.floor(R.random() * 10); s.v = M.range(0, T).map(() => 2 * R.random() - 1); s.v[s.tw] = (R.random() < 0.5 ? -1 : 1) * (0.3 + 0.4 * R.random()); };
+    const run = () => { let c = 0; const out = { f: [], i: [], o: [], c: [], h: [], g: [] }; for (let t = 0; t < T; t++) { const w = t === s.tw ? 1 : 0, r = t === s.tr ? 1 : 0, i = sig(10 * w - 5), f = sig(s.bf - 10 * w), o = sig(10 * r - 5), g = Math.tanh(2 * s.v[t]); c = f * c + i * g; const h = o * Math.tanh(c); out.f.push(f); out.i.push(i); out.o.push(o); out.c.push(c); out.h.push(h); out.g.push(g); } return out; };
+    SC.slider('ctl-lstm', { label: '遗忘门偏置 $b_f$', min: -2, max: 8, step: 0.25, value: s.bf, onInput: v => { s.bf = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-lstm', { seed: 143, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-lstm', P => { const o = run(), xs = M.range(0, T), stored = o.g[s.tw], ret = o.f.slice(s.tw + 1, s.tr + 1).reduce((a, b) => a * b, 1);
+      ro.set(`写入 $t_w=${s.tw}$，$\\tanh(2v)=${F(stored, 3)}$ &nbsp;·&nbsp; 读出 $t_r=${s.tr}$：$c_{t_r}=${F(o.c[s.tr], 3)}$，$h_{t_r}=${F(o.h[s.tr], 3)}$ &nbsp;·&nbsp; 保留比例 $\\prod f=\\sigma(${F(s.bf, 2)})^{${s.tr - s.tw}}\\approx${F(ret, 3)}$`);
+      return { data: [{ x: xs, y: o.f, mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[0], width: 2 }, name: '遗忘门 f', hoverinfo: 'skip' }, { x: xs, y: o.i, mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[2], width: 2 }, name: '输入门 i', hoverinfo: 'skip' }, { x: xs, y: o.o, mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[3], width: 2, dash: 'dot' }, name: '输出门 o', hoverinfo: 'skip' },
+        { x: xs, y: o.c, xaxis: 'x2', yaxis: 'y2', mode: 'lines+markers', marker: { size: 5 }, line: { color: P.c[1], width: 2.5 }, name: '细胞状态 c', hovertemplate: 't=%{x}: %{y:.3f}<extra>c</extra>' }, { x: xs, y: o.h, xaxis: 'x2', yaxis: 'y2', mode: 'lines+markers', marker: { size: 5 }, line: { color: P.ink, width: 2 }, name: '输出 h', hovertemplate: 't=%{x}: %{y:.3f}<extra>h</extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [s.tw, s.tr].map((t, k) => ({ type: 'line', x0: t, x1: t, yref: 'paper', y0: 0, y1: 1, line: { color: k ? P.c[3] : P.c[2], dash: 'dash', width: 1.5 } })), annotations: [{ x: s.tw, y: 1.02, yref: 'paper', text: '写', showarrow: false, font: { color: P.ink2 } }, { x: s.tr, y: 1.02, yref: 'paper', text: '读', showarrow: false, font: { color: P.ink2 } }],
+          xaxis: { anchor: 'y', matches: 'x2', showticklabels: false }, yaxis: { domain: [0.58, 1], title: { text: '门' }, range: [-0.05, 1.05] }, xaxis2: { anchor: 'y2', title: { text: '时间 t' } }, yaxis2: { domain: [0, 0.48], title: { text: 'c_t, h_t' }, range: [-1.05, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 4：记住第一个符号 ====================== */
+  (function () {
+    const m = 8, n = 32, NT = 500, s = { T: 5 }, MAX = 1500;
+    const ro = SC.readout('ro-train');
+    let seeder;
+    const task = (R, T, nn) => { const X = M.range(0, T).map(() => randn(R, nn, 1)), y = new Float64Array(nn); for (let i = 0; i < nn; i++) { const sg = R.random() < 0.5 ? -1 : 1; X[0][i] = sg; y[i] = sg > 0 ? 1 : 0; } return { X, y }; };
+    const gen = R => { s.seed = Math.floor(R.random() * 1e9); reset(); };
+    const reset = () => { const R = SC.rng(s.seed); s.R = SC.rng(s.seed + 1); s.test = task(SC.rng(s.seed + 2), s.T, NT);
+      const Q = orth(R, m), Wh = new Float64Array(m * m); for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) Wh[i * m + j] = 0.9 * Q[i][j];
+      s.rnn = { Wx: randn(R, m, 1), Wh, b: new Float64Array(m), v: randn(R, m, 1 / Math.sqrt(m)), c: new Float64Array(1) }; const bl = new Float64Array(4 * m); for (let j = 0; j < m; j++) bl[j] = 3;
+      s.lstm = { W: randn(R, (1 + m) * 4 * m, 1 / Math.sqrt(1 + m)), b: bl, v: randn(R, m, 1 / Math.sqrt(m)), c: new Float64Array(1) }; s.oR = { t: 0, m: {}, v: {} }; s.oL = { t: 0, m: {}, v: {} }; s.step = 0; s.hist = [evalAcc()]; };
+    const head = (P, h, nn) => { const p = new Float64Array(nn); for (let i = 0; i < nn; i++) { let z = P.c[0]; for (let j = 0; j < m; j++) z += h[i * m + j] * P.v[j]; p[i] = sig(z); } return p; };
+    const acc = (p, y) => { let a = 0; for (let i = 0; i < y.length; i++) if ((p[i] > 0.5 ? 1 : 0) === y[i]) a++; return a / y.length; };
+    const evalAcc = () => ({ step: s.step, rnn: acc(head(s.rnn, rnnFwd(s.rnn, s.test.X, s.T, NT, 1, m)[s.T], NT), s.test.y), lstm: acc(head(s.lstm, lstmFwd(s.lstm, s.test.X, s.T, NT, 1, m).h, NT), s.test.y) });
+    const gradHead = (P, h, p, y) => { const gv = new Float64Array(m), gc = new Float64Array(1), dh = new Float64Array(n * m); for (let i = 0; i < n; i++) { const dl = (p[i] - y[i]) / n; gc[0] += dl; for (let j = 0; j < m; j++) { gv[j] += h[i * m + j] * dl; dh[i * m + j] = P.v[j] * dl; } } return { gv, gc, dh }; };
+    const train = k => { for (let it = 0; it < k; it++) { const B = task(s.R, s.T, n);
+        const H = rnnFwd(s.rnn, B.X, s.T, n, 1, m), hr = H[s.T], gr = gradHead(s.rnn, hr, head(s.rnn, hr, n), B.y), br = rnnBwd(s.rnn, B.X, H, s.T, n, 1, m, gr.dh).G; adamStep(s.rnn, { Wx: br.Wx, Wh: br.Wh, b: br.b, v: gr.gv, c: gr.gc }, s.oR, 0.01, ['Wx', 'Wh', 'b', 'v', 'c']);
+        const fl = lstmFwd(s.lstm, B.X, s.T, n, 1, m), gl = gradHead(s.lstm, fl.h, head(s.lstm, fl.h, n), B.y), bl = lstmBwd(s.lstm, fl.cache, n, 1, m, gl.dh).G; adamStep(s.lstm, { W: bl.W, b: bl.b, v: gl.gv, c: gl.gc }, s.oL, 0.01, ['W', 'b', 'v', 'c']); s.step++; }
+      s.hist.push(evalAcc()); };
+    SC.slider('ctl-train', { label: '序列长度 $T$', min: 5, max: 60, step: 5, value: s.T, fmt: v => v.toFixed(0), onInput: v => { s.T = v; reset(); ch.update(); } });
+    SC.animator('ctl-train', { interval: 20, step: () => { train(25); ch.update(); return s.step < MAX; }, reset: () => { reset(); ch.update(); } });
+    seeder = SC.seedControl('ctl-train', { seed: 144, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-train', P => { const h = s.hist[s.hist.length - 1]; ro.set(`$T=${s.T}$ &nbsp;·&nbsp; 已更新 ${s.step} / ${MAX} 步 &nbsp;·&nbsp; 测试准确率：简单 RNN ${(100 * h.rnn).toFixed(1)}%，LSTM ${(100 * h.lstm).toFixed(1)}%（随机猜测 50%）`);
+      return { data: [{ x: s.hist.map(v => v.step), y: s.hist.map(v => v.rnn), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '简单 RNN', hovertemplate: '%{x} 步: %{y:.3f}<extra>RNN</extra>' }, { x: s.hist.map(v => v.step), y: s.hist.map(v => v.lstm), mode: 'lines', line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: 'LSTM', hovertemplate: '%{x} 步: %{y:.3f}<extra>LSTM</extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '参数更新步数' }, range: [0, MAX] }, yaxis: { title: { text: '测试准确率' }, range: [0.3, 1.02] } } }; });
+  })();
+
+  /* ---------- GARCH 似然与 BPTT 梯度 ---------- */
+  function garchNLL(r, a, b, v0, grad) { const n = r.length, w = v0 * (1 - a - b), s2 = new Float64Array(n); s2[0] = v0; let L = 0; for (let t = 1; t < n; t++) s2[t] = w + a * r[t - 1] ** 2 + b * s2[t - 1]; for (let t = 0; t < n; t++) L += 0.5 * (Math.log(s2[t]) + r[t] ** 2 / s2[t]); if (!grad) return { L, s2 };
+    let ga = 0, gb = 0, carry = 0; for (let t = n - 1; t >= 1; t--) { carry = 0.5 * (1 / s2[t] - r[t] ** 2 / s2[t] ** 2) + carry; ga += carry * (r[t - 1] ** 2 - v0); gb += carry * (s2[t - 1] - v0); carry *= b; } return { L, s2, ga, gb }; }
+
+  /* ====================== 图 5：GARCH = 线性 RNN ====================== */
+  (function () {
+    const N = 1000, s = { a: 0.03, b: 0.6 }, AG = M.linspace(0.005, 0.3, 36), BG = M.linspace(0.4, 0.99, 36);
+    const ro = SC.readout('ro-garch');
+    let seeder;
+    const gen = R => { let s2 = 1, r = []; for (let t = 0; t < 1200; t++) { let z = 0; for (let k = 0; k < 6; k++) { const g = R.normal(); z += g * g; } const e = R.normal() / Math.sqrt(z / 6) / Math.sqrt(1.5); const rt = Math.sqrt(s2) * e; r.push(rt); s2 = 0.02 + 0.08 * rt * rt + 0.9 * s2; } s.r = r.slice(200); s.v0 = M.variance(s.r);
+      s.grid = BG.map(b => AG.map(a => (a + b < 0.995 ? garchNLL(s.r, a, b, s.v0).L : null))); const flat = s.grid.flat().filter(v => v != null); s.gmin = Math.min(...flat); const best = []; BG.forEach((b, i) => AG.forEach((a, j) => { if (s.grid[i][j] === s.gmin) best.push([a, b]); })); s.best = best[0]; s.path = [[s.a, s.b]]; };
+    const step = k => { let a = s.path[s.path.length - 1][0], b = s.path[s.path.length - 1][1]; s.opt = s.opt || { t: 0, m: [0, 0], v: [0, 0] }; const o = s.opt;
+      for (let i = 0; i < k; i++) { const g = garchNLL(s.r, a, b, s.v0, true), gr = [g.ga / N, g.gb / N]; o.t++; for (let q = 0; q < 2; q++) { o.m[q] = 0.9 * o.m[q] + 0.1 * gr[q]; o.v[q] = 0.999 * o.v[q] + 0.001 * gr[q] ** 2; } a -= 0.01 * (o.m[0] / (1 - 0.9 ** o.t)) / (Math.sqrt(o.v[0] / (1 - 0.999 ** o.t)) + 1e-8); b -= 0.01 * (o.m[1] / (1 - 0.9 ** o.t)) / (Math.sqrt(o.v[1] / (1 - 0.999 ** o.t)) + 1e-8); a = Math.max(1e-4, a); b = Math.max(0, b); if (a + b > 0.999) { const sc = 0.999 / (a + b); a *= sc; b *= sc; } }
+      s.path.push([a, b]); };
+    SC.animator('ctl-garch', { interval: 60, step: () => { step(10); up(); return s.path.length < 120; }, reset: () => { s.path = [s.path[0]]; s.opt = null; up(); } });
+    seeder = SC.seedControl('ctl-garch', { seed: 145, fixed: false, onResample: R => { gen(R); s.opt = null; up(); } });
+    gen(seeder.rng());
+    function up() { chC.update(); chS.update(); }
+    const chC = SC.chart('ch-garch-c', P => { const cur = s.path[s.path.length - 1], st0 = s.path[0], g = garchNLL(s.r, cur[0], cur[1], s.v0, true), g0 = garchNLL(s.r, st0[0], st0[1], s.v0, true), e = 1e-6, fd = (garchNLL(s.r, st0[0], st0[1] + e, s.v0).L - garchNLL(s.r, st0[0], st0[1] - e, s.v0).L) / (2 * e);
+      ro.set(`当前 $\\alpha=${F(cur[0], 3)}$，$\\beta=${F(cur[1], 3)}$，$\\alpha+\\beta=${F(cur[0] + cur[1], 3)}$（半衰期 $${F(Math.log(0.5) / Math.log(cur[0] + cur[1]), 1)}$ 天） &nbsp;·&nbsp; 负对数似然 $${F(g.L, 1)}$（网格最优 $${F(s.gmin, 1)}$，在 $(${F(s.best[0], 3)},${F(s.best[1], 3)})$） &nbsp;·&nbsp; 起点处 $\\partial/\\partial\\beta$：BPTT $${F(g0.gb, 3)}$，有限差分 $${F(fd, 3)}$`);
+      return { data: [{ type: 'contour', x: AG, y: BG, z: s.grid.map(r => r.map(v => (v == null ? null : Math.log(v - s.gmin + 1)))), colorscale: [[0, SC.alpha(P.c[0], 0.85)], [1, P.surface]], contours: { coloring: 'heatmap', showlines: true }, line: { color: SC.alpha(P.ink, 0.25), width: 0.5 }, showscale: false, hoverinfo: 'none', connectgaps: false },
+        { x: s.path.map(p => p[0]), y: s.path.map(p => p[1]), mode: 'lines+markers', marker: { size: 4, color: P.c[1] }, line: { color: P.c[1], width: 2.5 }, name: 'Adam 路径', hoverinfo: 'skip' },
+        { x: [0.08], y: [0.9], mode: 'markers', marker: { size: 12, color: '#ffffff', line: { color: P.ink, width: 2 } }, name: '真值', hoverinfo: 'skip' }, { x: [cur[0]], y: [cur[1]], mode: 'markers', marker: { size: 11, color: P.c[1], symbol: 'diamond', line: { color: P.ink, width: 1 } }, name: '当前', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'α' }, range: [0, 0.3] }, yaxis: { title: { text: 'β' }, range: [0.4, 1] } } }; });
+    chC.el.on('plotly_click', ev => { const pt = ev.points[0]; if (!pt || pt.x + pt.y >= 0.99) return; s.path = [[pt.x, pt.y]]; s.opt = null; up(); });
+    const chS = SC.chart('ch-garch-s', P => { const cur = s.path[s.path.length - 1], st = garchNLL(s.r, cur[0], cur[1], s.v0).s2, xs = M.range(N - 300, N); return { data: [{ x: xs, y: xs.map(t => Math.abs(s.r[t])), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.6), width: 1 }, name: '|r_t|', hoverinfo: 'skip' }, { x: xs, y: xs.map(t => Math.sqrt(st[t])), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'σ_t（当前参数）', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '交易日 t' } }, yaxis: { title: { text: '|r_t| 与 σ_t（%）' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 6：截断 BPTT ====================== */
+  (function () {
+    const T = 300, J = 80, s = { w: 0.9, K: 10 };
+    const ro = SC.readout('ro-trunc');
+    let seeder;
+    const gen = R => { s.x = M.range(0, T).map(() => R.normal()); s.y = M.range(0, T).map(() => R.normal()); comp(); };
+    const comp = () => { const h = [0]; for (let t = 0; t < T; t++) h.push(s.w * h[t] + s.x[t]); const e = M.range(0, T).map(t => h[t + 1] - s.y[t]); s.contrib = M.range(0, T).map(j => { let c = 0; for (let t = j; t < T; t++) c += e[t] * s.w ** j * h[t - j]; return c; }); s.full = s.contrib.reduce((a, b) => a + b, 0); };
+    SC.slider('ctl-trunc', { label: '循环权重 $w$', min: 0.1, max: 0.99, step: 0.01, value: s.w, onInput: v => { s.w = v; comp(); ch.update(); } });
+    SC.slider('ctl-trunc', { label: '截断长度 $K$', min: 1, max: 80, step: 1, value: s.K, fmt: v => v.toFixed(0), onInput: v => { s.K = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-trunc', { seed: 146, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-trunc', P => { const tr = s.contrib.slice(0, s.K).reduce((a, b) => a + b, 0), err = Math.abs(tr / s.full - 1);
+      ro.set(`$w=${F(s.w, 2)}$（记忆长度 $1/(1-w)\\approx${F(1 / (1 - s.w), 0)}$ 步），$K=${s.K}$ &nbsp;·&nbsp; 完整梯度 $${F(s.full, 2)}$，截断梯度 $${F(tr, 2)}$，相对误差 $${ex(err)}$`);
+      return { data: [{ type: 'bar', x: M.range(0, J), y: s.contrib.slice(0, J).map(v => Math.max(Math.abs(v), 1e-12)), marker: { color: M.range(0, J).map(j => (j < s.K ? P.c[0] : SC.alpha(P.c[0], 0.3))) }, hovertemplate: 'j=%{x}: %{y:.3g}<extra></extra>' }], layout: { showlegend: false, shapes: [{ type: 'line', x0: s.K - 0.5, x1: s.K - 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dash', width: 2 } }], annotations: [{ x: s.K - 0.5, y: 1.03, yref: 'paper', text: `截断 K=${s.K}`, showarrow: false, font: { color: P.ink } }], xaxis: { title: { text: '回传步数 j' } }, yaxis: { title: { text: '|贡献|（对数）' }, type: 'log', exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 7：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a14', label: 'A14 时间序列 I', x: 9, y: 15, chapter: 'A14', tip: 'AR 模型是一个线性 RNN' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 9, y: 50, chapter: 'A15', tip: 'GARCH(1,1) 是作用在 r² 上的线性 RNN' },
+    { id: 'b12', label: 'B12 神经网络', x: 9, y: 85, chapter: 'B12', tip: 'BPTT = 展开图上的反向传播' },
+    { id: 'self', label: 'B14 序列模型', x: 40, y: 50, self: true, tip: 'RNN、BPTT、LSTM、GRU' },
+    { id: 'b13', label: 'B13 CNN', x: 72, y: 15, chapter: 'B13', tip: 'TCN：用因果膨胀卷积替代循环' },
+    { id: 'b15', label: 'B15 Transformer', x: 72, y: 50, chapter: 'B15', tip: '注意力绕开长路径上的雅可比连乘' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 72, y: 85, chapter: 'B18', tip: '时序验证、泄漏、与经典基准比较' },
+  ], [
+    { from: 'a14', to: 'self' }, { from: 'a15', to: 'self' }, { from: 'b12', to: 'self' },
+    { from: 'self', to: 'b13' }, { from: 'self', to: 'b15' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b14', () => {
+    const rows = [], R = SC.rng(1401), T = 9, n = 4, d = 3, m = 5, X = M.range(0, T).map(() => randn(R, n * d, 1)), v = randn(R, m, 1), y = randn(R, n, 1);
+    const lossOf = h => { let L = 0; for (let i = 0; i < n; i++) { let z = -y[i]; for (let j = 0; j < m; j++) z += h[i * m + j] * v[j]; L += 0.5 * z * z; } return L; };
+    const dhOf = h => { const dh = new Float64Array(n * m); for (let i = 0; i < n; i++) { let z = -y[i]; for (let j = 0; j < m; j++) z += h[i * m + j] * v[j]; for (let j = 0; j < m; j++) dh[i * m + j] = z * v[j]; } return dh; };
+    const fdCheck = (arr, g, L) => { let num = 0, den = 0; for (let i = 0; i < arr.length; i++) { const o = arr[i]; arr[i] = o + 1e-6; const lp = L(); arr[i] = o - 1e-6; const lm = L(); arr[i] = o; const fd = (lp - lm) / 2e-6; num += (fd - g[i]) ** 2; den += (fd + g[i]) ** 2; } return Math.sqrt(num / den); };
+    { const P = { Wx: randn(R, d * m, 0.5), Wh: randn(R, m * m, 0.4), b: randn(R, m, 0.1) }, H = rnnFwd(P, X, T, n, d, m), G = rnnBwd(P, X, H, T, n, d, m, dhOf(H[T])).G, L = () => lossOf(rnnFwd(P, X, T, n, d, m)[T]);
+      rows.push({ name: 'Python [1]：简单 RNN 的 BPTT vs 有限差分（$W_h$，相对误差）', analytic: 0, numeric: fdCheck(P.Wh, G.Wh, L), tol: 1e-6 }); rows.push({ name: '简单 RNN 的 BPTT vs 有限差分（$W_x$）', analytic: 0, numeric: fdCheck(P.Wx, G.Wx, L), tol: 1e-6 }); }
+    { const P = { W: randn(R, (d + m) * 4 * m, 0.4), b: randn(R, 4 * m, 0.2) }, f = lstmFwd(P, X, T, n, d, m), G = lstmBwd(P, f.cache, n, d, m, dhOf(f.h)).G, L = () => lossOf(lstmFwd(P, X, T, n, d, m).h);
+      rows.push({ name: 'Python [3]：LSTM 的 BPTT vs 有限差分（$W$）', analytic: 0, numeric: fdCheck(P.W, G.W, L), tol: 1e-6 }); rows.push({ name: 'LSTM 的 BPTT vs 有限差分（$\\bm b$）', analytic: 0, numeric: fdCheck(P.b, G.b, L), tol: 1e-6 }); }
+    { const W = new Float64Array(8); W[1] = 60; W[2] = 1; const Xs = M.range(0, 20).map(t => Float64Array.from([t === 0 ? 1 : 0])), f = lstmFwd({ W, b: Float64Array.from([2, -30, 0, 0]) }, Xs, 20, 1, 1, 1);
+      rows.push({ name: 'LSTM 细胞状态：输入门关闭时 $c_{t+k}=\\sigma(b_f)^k c_t$（$b_f=2,k=19$）', analytic: sig(2) ** 19 * Math.tanh(1), numeric: f.cache[19].c[0], tol: 1e-10 }); }
+    { const Rr = SC.rng(1402), r = M.range(0, 400).map(() => Rr.normal()), v0 = M.variance(r), a = 0.07, b = 0.88, g = garchNLL(r, a, b, v0, true), e = 1e-6, fa = (garchNLL(r, a + e, b, v0).L - garchNLL(r, a - e, b, v0).L) / (2 * e), fb = (garchNLL(r, a, b + e, v0).L - garchNLL(r, a, b - e, v0).L) / (2 * e);
+      rows.push({ name: 'Python [5]：GARCH 似然的 BPTT 梯度 vs 有限差分（$\\partial/\\partial\\alpha$）', analytic: fa, numeric: g.ga, tol: 1e-4 * Math.max(1, Math.abs(fa)) }); rows.push({ name: 'GARCH 似然的 BPTT 梯度 vs 有限差分（$\\partial/\\partial\\beta$）', analytic: fb, numeric: g.gb, tol: 1e-4 * Math.max(1, Math.abs(fb)) });
+      let s2 = v0, err = 0; const w = v0 * (1 - a - b); for (let t = 1; t < 400; t++) { s2 = w + a * r[t - 1] ** 2 + b * s2; err = Math.max(err, Math.abs(s2 - g.s2[t])); } rows.push({ name: 'GARCH 递推 = 线性 RNN 的状态（最大差）', analytic: 0, numeric: err, tol: 1e-12 }); }
+    { const Rr = SC.rng(1403), x = M.range(0, 50).map(() => Rr.normal()), yy = M.range(0, 50).map(() => Rr.normal()), w = 0.8, h = [0]; for (let t = 0; t < 50; t++) h.push(w * h[t] + x[t]); const L = ww => { let hh = 0, s = 0; for (let t = 0; t < 50; t++) { hh = ww * hh + x[t]; s += 0.5 * (hh - yy[t]) ** 2; } return s; }; let g = 0; for (let t = 0; t < 50; t++) for (let j = 0; j <= t; j++) g += (h[t + 1] - yy[t]) * w ** j * h[t - j];
+      rows.push({ name: '截断 BPTT 在 $K\\ge T$ 时等于完整梯度（vs 有限差分）', analytic: (L(w + 1e-6) - L(w - 1e-6)) / 2e-6, numeric: g, tol: 1e-5 }); }
+    rows.push({ name: '习题 1：LSTM 参数 $4m(d+m+1)$，$d=10,m=32$', analytic: 5504, numeric: 4 * 32 * (10 + 32 + 1), tol: 0 });
+    rows.push({ name: '习题 1：GRU 参数 $3m(d+m+1)$', analytic: 4128, numeric: 3 * 32 * 43, tol: 0 });
+    rows.push({ name: '习题 4：半衰期 $\\ln0.5/\\ln0.98$', analytic: 34.31, numeric: Math.log(0.5) / Math.log(0.98), tol: 0.01 });
+    { const Rr = SC.rng(1404), phi1 = 0.5, phi2 = 0.3, disc = phi1 * phi1 + 4 * phi2, lam = Math.max(Math.abs((phi1 + Math.sqrt(disc)) / 2), Math.abs((phi1 - Math.sqrt(disc)) / 2)); let v = [Rr.normal(), Rr.normal()]; for (let k = 0; k < 400; k++) { v = [phi1 * v[0] + phi2 * v[1], v[0]]; const nv = Math.hypot(...v); v = v.map(x => x / nv); } const Av = [phi1 * v[0] + phi2 * v[1], v[0]]; rows.push({ name: '习题 6：AR(2) 伴随矩阵的谱半径（幂迭代 vs 特征根）', analytic: lam, numeric: Math.hypot(...Av), tol: 1e-8 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

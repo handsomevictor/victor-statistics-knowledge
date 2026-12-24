@@ -1,0 +1,1118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B12 神经网络基础 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  #cg-svg { width: 100%; height: auto; display: block; }
+  #cg-svg .nd rect { stroke-width: 1.5; rx: 8; }
+  #cg-svg text { font-family: var(--font); }
+</style>
+</head>
+<body data-chapter="B12">
+<main>
+
+<h1>B12 神经网络基础：感知机、MLP、激活函数、反向传播、初始化、BatchNorm、Dropout</h1>
+<p class="subtitle">多层感知机（multilayer perceptron, MLP）是最基本的神经网络：先做加权求和，再套一个非线性函数，这样的一层反复叠起来。有了非线性和多层，它能表示很复杂的关系。要把它训练出来，就得知道每个参数该往哪个方向调，这靠一个高效的求导算法：反向传播，也就是从损失出发，用链式法则一层一层往回算。本章从单个感知机讲起，带你手算一遍前向和反向，然后回答两个实际问题。第一，层数一多就训练不动，怎么办？答案是选对激活函数、权重初始化，再加上批归一化。第二，网络太灵活、把噪声也学进去了，怎么办？答案是 Dropout 与权重衰减。本章图里的网络都在浏览器里实时计算。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>主题</th><th>核心问题</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>感知机</td><td>最早的「看一个样本、改一次权重」的分类器；为什么它学不会 XOR</td><td>3.1</td></tr>
+<tr><td>MLP 与激活函数</td><td>为什么非线性必不可少；网络能表示多复杂的函数（万能逼近）</td><td>3.2</td></tr>
+<tr><td>反向传播</td><td>参数成千上万，怎样一次算出所有参数的梯度</td><td>3.3</td></tr>
+<tr><td>初始化</td><td>权重的初始值取多大，信号和梯度穿过很多层后才不会爆炸或消失</td><td>3.4</td></tr>
+<tr><td>BatchNorm</td><td>每层算完加权和、套激活函数之前，把数值重新标准化，从而可以用更大的学习率</td><td>3.5</td></tr>
+<tr><td>Dropout 与权重衰减</td><td>网络很大、数据不多时，怎样防止过拟合</td><td>3.6</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">sigmoid 与交叉熵（<a href="B04-classification.html">B04</a>）</div>
+  <p>逻辑回归先算一个加权和 $z=\bm w\T\bm x+b$，叫 logit，中文是对数几率。再用 sigmoid 函数 $\sigma(z)=1/(1+e^{-z})$ 把它变成 0 到 1 之间的概率 $\hat p$。例如 $\sigma(0)=0.5$，$\sigma(2)=0.88$，$\sigma(-2)=0.12$。</p>
+  <p>预测得好不好，用交叉熵来量，B04 里叫对数损失，是同一个东西。真实标签 $y=1$ 时，损失是 $-\log\hat p$；$y=0$ 时，损失是 $-\log(1-\hat p)$。设 $y=1$：你给出 0.9 的概率，损失是 0.105；只给 0.1，损失是 2.303。瞎猜，也就是永远给 0.5，损失是 $\log2=0.693$。记住这个数，后面看训练曲线时会用到。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">链式法则</div>
+  <p>$x$ 影响 $h$，$h$ 又影响损失 $\mathcal L$，那么 $\frac{\partial\mathcal L}{\partial x}=\frac{\partial\mathcal L}{\partial h}\cdot\frac{\partial h}{\partial x}$：两段的变化率相乘。例如 $h=3x$，并且 $h$ 每增加 1，损失增加 2，那么 $x$ 每增加 1，损失增加 $2\times3=6$。</p>
+  <p>如果 $x$ 同时影响好几个中间量，就把每条路上的乘积加起来：$\frac{\partial\mathcal L}{\partial x}=\sum_j\frac{\partial\mathcal L}{\partial h_j}\frac{\partial h_j}{\partial x}$。反向传播用到的数学就是这两条。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">梯度下降与 Adam（<a href="B11-optimization.html">B11</a>）</div>
+  <p>梯度告诉我们：每个参数增加一点点，损失会怎么变。所以每一步都让参数往梯度的反方向走：$w\leftarrow w-\eta\,\partial\mathcal L/\partial w$。$\eta$ 叫学习率，决定步子多大。</p>
+  <p>每步用全部数据算梯度，叫全批量；每步只用一小批，叫随机梯度下降（stochastic gradient descent, SGD）。把全部数据用过一遍，叫一个 epoch。Adam 是一种常用的改进，它自动为每个参数调整步子的大小。如果损失曲面在有的方向上很陡、有的方向上很平，就叫病态，这时梯度下降走得很慢。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">独立随机变量之和的方差（<a href="A01-probability.html">A01</a>）</div>
+  <p>几个相互独立的随机变量加起来，方差也直接相加。所以 100 个独立、方差都是 1 的数加起来，方差是 100，标准差是 10。每个数先乘以 0.1，方差就变成原来的 0.01，和的方差回到 1。3.4 节选初始权重的大小，靠的就是这笔账。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>单元（神经元）</td><td>unit / neuron</td><td>网络里的一个小计算：把输入加权求和，加上偏置，再套一个激活函数</td></tr>
+<tr><td>偏置</td><td>bias</td><td>加权和后面加的那个常数 $b$，相当于回归里的截距。和统计里「估计有偏」的偏差不是一回事</td></tr>
+<tr><td>感知机</td><td>perceptron</td><td>只有一个单元的线性分类器，也是早期能从数据里学习的神经网络：分对了不动，分错了就把权重往纠正的方向挪一下</td></tr>
+<tr><td>间隔</td><td>margin</td><td>样本离分界线有多远。最近的那个点决定了整份数据的间隔</td></tr>
+<tr><td>线性可分</td><td>linearly separable</td><td>能用一条直线把两类完全分开；高维时是一个超平面</td></tr>
+<tr><td>XOR（异或）</td><td>exclusive or</td><td>两个输入「恰好有一个是 1」时输出 1，否则输出 0。没有一条直线能分开它</td></tr>
+<tr><td>多层感知机</td><td>multilayer perceptron, MLP</td><td>最基本的神经网络：一层线性变换、一层非线性，反复叠起来</td></tr>
+<tr><td>隐藏层</td><td>hidden layer</td><td>输入和输出之间的那些层，它们的值在数据里看不到</td></tr>
+<tr><td>全连接层</td><td>fully connected layer</td><td>这一层的每个单元都和上一层的所有单元相连</td></tr>
+<tr><td>激活函数</td><td>activation function</td><td>加权求和之后套上的非线性函数，例如 ReLU</td></tr>
+<tr><td>预激活 / 激活</td><td>pre-activation / activation</td><td>套激活函数之前的值 $z$，和套了之后的值 $h$</td></tr>
+<tr><td>ReLU</td><td>rectified linear unit</td><td>$\max(0,z)$：正数原样通过，负数变成 0</td></tr>
+<tr><td>饱和</td><td>saturation</td><td>激活函数的曲线到了几乎水平的那一段：输入再变，输出也不怎么动，导数接近 0</td></tr>
+<tr><td>前向传播</td><td>forward pass</td><td>从输入到损失，一层一层把值算出来</td></tr>
+<tr><td>反向传播</td><td>backpropagation</td><td>用链式法则从损失往回一层层算梯度，每个中间结果只算一次</td></tr>
+<tr><td>计算图</td><td>computational graph</td><td>把一次计算画成图：节点是中间结果，箭头是「谁用到了谁」</td></tr>
+<tr><td>有限差分</td><td>finite difference</td><td>把参数挪一点点，看损失变了多少，用这个比值近似导数</td></tr>
+<tr><td>梯度消失 / 爆炸</td><td>vanishing / exploding gradient</td><td>梯度往回传很多层以后，变得极小或极大</td></tr>
+<tr><td>Xavier（Glorot）初始化</td><td>Xavier / Glorot initialization</td><td>为 tanh 这类激活函数设计的初始权重大小。Xavier Glorot 是作者的名字</td></tr>
+<tr><td>He 初始化</td><td>He initialization</td><td>为 ReLU 设计的初始权重大小，以作者何恺明命名</td></tr>
+<tr><td>随机梯度下降（SGD）</td><td>stochastic gradient descent</td><td>每次只用一小批数据算下坡方向，走一小步</td></tr>
+<tr><td>批归一化（BN）</td><td>batch normalization, BatchNorm</td><td>用当前这批数据的均值和标准差，把一层的预激活重新标准化</td></tr>
+<tr><td>Dropout</td><td>dropout</td><td>训练时每一步随机关掉一部分单元，防止过拟合</td></tr>
+<tr><td>权重衰减</td><td>weight decay</td><td>每一步都把权重往 0 缩一点。用普通梯度下降时，它和 L2 惩罚是一回事</td></tr>
+<tr><td>早停</td><td>early stopping</td><td>验证集上的损失不再下降，就停止训练</td></tr>
+<tr><td>泛化</td><td>generalization</td><td>模型在没见过的数据上表现如何</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B04 逻辑回归（对数损失、sigmoid）</li>
+      <li>B11 优化方法（SGD、Adam、条件数）</li>
+      <li>多元函数的链式法则、矩阵乘法</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手推一个小网络的前向与反向传播</li>
+      <li>用有限差分检查反向传播的实现</li>
+      <li>解释 Xavier / He 初始化的推导</li>
+      <li>判断训练失败是优化问题还是过拟合问题，并选择对策</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：把空间折叠起来</h2>
+<p>逻辑回归只能画一条直线把两类分开，变量多时是一个超平面。很多数据不是这样的。看一个最小的例子：数轴上有三个点 $-2$、$0$、$2$，两头的属于「外」，中间的属于「内」。在数轴上切一刀，怎么切都分不开。</p>
+<p>办法是先换坐标，再切。用两个隐藏单元：$h_1=\max(0,x)$ 只保留正的部分，$h_2=\max(0,-x)$ 只保留负的部分。两个加起来就是 $|x|$，三个点变成 $2$、$0$、$2$。现在在 1 处切一刀就分开了。这相当于把数轴在 0 处对折，两头的点叠到了一起。</p>
+<p>神经网络做的就是这件事，只是维数更高、折得更多。每个隐藏单元先在空间里画一条直线，再用非线性函数处理直线的两侧。用 ReLU，就是把一侧全部压成 0，另一侧原样保留；用 sigmoid，就是把两侧远处分别压到 0 和 1 附近。下一层拿这些新坐标继续画直线、继续折。几层之后，原来缠在一起的两类数据，例如同心圆和螺旋，在新坐标里就能用一个平面分开。</p>
+<p>所以网络学了两样东西：最后那个简单的分类器，以及一套让分类变简单的新坐标。后一样叫<strong>表示学习</strong>。以前这套坐标要靠人手工设计特征，现在从数据里学。</p>
+<p>代价有三个：</p>
+<ul>
+  <li>参数多，从成千上万到上千亿。</li>
+  <li>损失函数不是一个规整的碗形，也就是非凸，不保证能走到最低点。</li>
+  <li>需要大量数据和计算。</li>
+</ul>
+<p>所以它不是处处都合适。中小规模的表格数据，包括大部分金融截面数据，也就是同一时点上很多资产的特征，通常还是 B07 的梯度提升树更好用。神经网络的优势在图像、序列、文本这类有结构的高维数据上，见 B13–B15。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 感知机</h3>
+<p>先看最简单的一种：只有一个单元，只会画一条直线。它的学法很直接：一个一个看样本，分对了就不动，分错了就把直线往纠正的方向挪一点。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">感知机（Rosenblatt 1958）</div>
+  <p style="margin:0">标签 $y_i\in\{-1,+1\}$，预测 $\operatorname{sign}(\bm w\T\bm x+b)$。逐个查看样本，若分错（$y_i(\bm w\T\bm x_i+b)\le0$），则更新 $\bm w\leftarrow\bm w+y_i\bm x_i$，$b\leftarrow b+y_i$。等价于对损失 $\max(0,-y_i(\bm w\T\bm x_i+b))$ 做步长为 1 的随机梯度下降。</p>
+</div>
+<p>$\bm w\T\bm x+b$ 可以看作打分：正分判为 $+1$，负分判为 $-1$。打分乘以标签，正数说明分对了，负数说明分错了；正好等于 0 时没有主意，也按分错处理。所以「分错」写成 $\le0$。</p>
+<p>更新为什么能纠错？设一个 $+1$ 的样本被判错。把 $\bm x_i$ 加到 $\bm w$ 上、把 1 加到 $b$ 上，再给它打分，分数会增加 $\|\bm x_i\|^2+1$，一定是往正的方向走。一次不一定够，但方向是对的。</p>
+<p>框里最后一句是换个角度看同一件事。分对时损失是 0，梯度也是 0，不更新；分错时，损失对 $\bm w$ 的梯度是 $-y_i\bm x_i$，往反方向走一步就是 $+y_i\bm x_i$。</p>
+
+<div class="box example">
+  <div class="box-title">三个样本，手算感知机</div>
+  <p>A $=(2,1)$，标签 $+1$；B $=(-1,-1)$，标签 $-1$；C $=(0,2)$，标签 $-1$。从 $\bm w=(0,0)$，$b=0$ 开始。</p>
+  <p class="step"><b>看 A</b>打分是 0，按分错处理。加上 A：$\bm w=(2,1)$，$b=1$。</p>
+  <p class="step"><b>看 B</b>打分 $-2-1+1=-2$，是负的，标签也是 $-1$，对了，不动。</p>
+  <p class="step"><b>看 C</b>打分 $0+2+1=3$，是正的，标签却是 $-1$，错了。减去 C：$\bm w=(2,-1)$，$b=0$。</p>
+  <p class="step"><b>第二遍</b>A、B、C 的打分是 $3$、$-1$、$-2$，全部正确。停止，一共错了 2 次。</p>
+</div>
+
+<p>这样挪来挪去，会不会没完没了？只要数据能被一条直线分开，就不会。而且犯错的次数有上限，下面的定理给出了它。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">Novikoff 收敛定理（1962）</div>
+  <p style="margin:0">若存在单位向量 $\bm w^*$ 使所有样本 $y_i\bm w^{*\top}\bm x_i\ge\gamma\gt0$（间隔为 $\gamma$），且 $\|\bm x_i\|\le R$，则感知机的总错误次数不超过 $R^2/\gamma^2$，与样本数、维数无关（习题 2）。数据线性不可分时，感知机永不收敛：Minsky &amp; Papert（1969）用 XOR 指出了这一点，这需要隐藏层来解决。</p>
+</div>
+<p>这里为了写得简单，把 $b$ 并进了 $\bm w$：每个 $\bm x_i$ 的末尾补一个 1，$b$ 就成了 $\bm w$ 的最后一个分量。$\bm w^*$ 是一条能全部分对的分界线；$\gamma$ 是离它最近的样本有多远；$R$ 是最长的样本向量有多长。两者都在补了 1 之后的空间里量，所以 $b\ne0$ 时，$\gamma$ 比图上看到的「点到直线的距离」要小一些。两类之间的空隙越窄，$\gamma$ 越小，允许犯错的上限就越高。</p>
+<p>代进上面的例子。补上 1 以后，最长的是 A，$R^2=4+1+1=6$。取最后得到的 $(2,-1,0)$，除以它的长度 $\sqrt5$，作为 $\bm w^*$。这里 $b=0$，所以 $\gamma$ 正好就是图上的距离。离它最近的是 B，距离 $1/\sqrt5$，所以 $\gamma^2=1/5$。上限是 $6/(1/5)=30$ 次，实际只错了 2 次。这个上限是最坏情况的保证，通常比实际大很多。</p>
+
+<div class="viz" id="viz-perc">
+  <p class="viz-title"><span class="viz-no">图 1</span>感知机的在线更新</p>
+  <p class="viz-desc">这张图让你看感知机怎样一步步把直线挪到位，以及什么时候永远挪不到位。横轴和纵轴是两个特征，两种颜色的点是两类样本。每一步查看一个样本，用黑圈标出；分错时更新权重，读数里会记一次。直线是当前的决策边界，箭头是 $\bm w$ 的方向，指向判为 $+1$ 的一侧。「XOR」数据里，两个特征同号的点是一类，异号的是另一类，和 XOR 一样，没有直线能分开。</p>
+  <div class="controls" id="ctl-perc"></div>
+  <div class="sc-chart" id="ch-perc"></div>
+  <div id="ro-perc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「间隔大」：播放，数一下一共犯了几次错。</li>
+      <li>「间隔小」：多点几次「🎲 重新采样」，每次都播放到停，比较错误次数和读数里的 Novikoff 上界。</li>
+      <li>「XOR」：播放很久，看边界是否稳定下来。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>间隔大时，一般只犯两到五次错就停止更新。间隔小时，多数情况要犯十几到三十几次，因为两类几乎贴在一起，直线要调得更准。偶尔运气好，也会很快停下，默认的那份数据就是这样。</li>
+      <li>无论哪种，错误次数都低于 $R^2/\gamma^2$，间隔小时更是远远低于它：上界常常是几百到一千多。</li>
+      <li>XOR 上边界一直在晃，不会收敛。图放到 60 个 epoch 会自动停下，但读数写着「仍未收敛」，再放下去也一样。因为不存在一条能分开它的直线，所以每过一遍数据总会有样本分错，权重总在改。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 多层感知机与激活函数</h3>
+<p>一个单元只能画一条直线。要解决 XOR，就得像第 2 节那样，先用一层单元换坐标，再分类。把很多单元并排放成一层，再把几层叠起来，就是 MLP。</p>
+<p>先看一层。这一层的第 $j$ 个单元把上一层的输出加权求和：$z_j=\sum_kW_{jk}h_k+b_j$。把所有单元的式子摞起来，就是矩阵乘法 $\bm z=W\bm h+\bm b$。$W$ 的一行对应这一层的一个单元，一列对应上一层的一个输出。</p>
+<p>再看整个网络，设它有 $L$ 层。上标 $(l)$ 表示第几层。输入当作第 0 层的输出，$\bm h^{(0)}=\bm x$。然后对 $l=1,\dots,L$ 一层接一层地做：拿上一层的输出加权求和，再套非线性：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm z^{(l)} &= W^{(l)}\bm h^{(l-1)}+\bm b^{(l)} && \text{仿射变换：线性变换加常数} \\
+\bm h^{(l)} &= \phi(\bm z^{(l)}) && \text{隐藏层：逐个元素套激活函数} \\
+\hat p &= \sigma(z^{(L)}),\quad \mathcal L=-\big[y\log\hat p+(1-y)\log(1-\hat p)\big] && \text{最后一层：同 B04 的逻辑回归} \\
+\text{若 }\phi(z)=z\text{：}\ \bm z^{(L)} &= W^{(L)}\cdots W^{(1)}\bm x+\text{常数} && \text{矩阵连乘还是一个矩阵}
+\end{aligned}
+$$
+</div>
+<p>第二行只用在隐藏层，也就是前 $L-1$ 层。最后一层不套 $\phi$，而是用 sigmoid 把打分 $z^{(L)}$ 变成概率。</p>
+<p>最后一行说明非线性为什么必不可少：没有它，层数再多也等于一层。假如每层只做加权求和，第一层先乘 3，第二层再乘 2，合起来就是乘 6，一层就够了。中间夹一个 $\max(0,\cdot)$，才折得动空间。</p>
+<p>数一下参数。图 4 默认的网络是 2 个输入、4 个隐藏单元、1 个输出。第一层有 $2\times4$ 个权重和 4 个偏置，第二层有 4 个权重和 1 个偏置，一共 17 个。</p>
+<p>这种结构能表示多复杂的函数？<strong>万能逼近定理</strong>的回答是：只要激活函数连续、又不是多项式，单隐层 MLP 在隐藏单元足够多时，能以任意精度逼近紧集上的任何连续函数。「紧集」就是有界、并且包含边界的范围，例如区间 $[-\pi,\pi]$。意思是：你先划定输入的范围，再说允许多大的误差，总有一个足够宽的网络能做到，而且只要一个隐藏层。Cybenko（1989）和 Hornik（1991）先对 sigmoid 这类有界的激活函数证明了它，Leshno 等人（1993）推广到上面的条件，这才包括了 ReLU。</p>
+<p>Python [7] 用它拟合一条弯弯曲曲的函数 $\sin(2x)+0.5\cos(5x)$。宽度 2、5、20 时，均方误差是 0.54、0.021、0.0003。作为对照，只用一个常数去拟合，误差是 0.62。也就是说，2 个单元几乎没学到东西，20 个单元就贴得很紧了。</p>
+<p>这个定理只保证「存在」这样一个网络。它没说需要多少单元，没说训练能不能找到它，也没说在新数据上准不准。实践中，要达到同样的效果，深而窄的网络往往比浅而宽的网络用更少的参数。</p>
+<p>激活函数选哪个？关键看它的导数。3.3 节会讲到，梯度往回传时，每经过一层都要乘一次 $\phi'(z)$。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>激活函数</th><th>$\phi(z)$</th><th>$\phi'(z)$</th><th>特点</th></tr></thead>
+<tbody>
+<tr><td>sigmoid</td><td>$1/(1+e^{-z})$</td><td>$\phi(1-\phi)\le\frac14$</td><td>两端饱和：$|z|$ 大时曲线几乎是平的，导数接近 0。导数最大也只有 1/4，层数一多梯度就消失。输出全是正数，不以 0 为中心，会让下一层的更新走得曲折。3.3 节会算出，权重的梯度等于「传到这个单元的梯度」乘以「这条边的输入」。输入全是正数时，对一个样本来说，同一个单元的各个权重只能一起变大或一起变小。要是需要一个变大、另一个变小，就得来回绕</td></tr>
+<tr><td>tanh</td><td>$\tanh z$</td><td>$1-\phi^2\le1$</td><td>输出在 $-1$ 到 1 之间，以 0 为中心；两端仍会饱和</td></tr>
+<tr><td>ReLU</td><td>$\max(0,z)$</td><td>$\mathbb 1[z\gt0]$：$z$ 为正是 1，否则是 0</td><td>正的一侧不饱和，计算便宜，是现代的默认选择。缺点是单元可能「死亡」：如果它对所有样本的 $z$ 都是负的，输出永远是 0，梯度也是 0，再也学不动</td></tr>
+<tr><td>Leaky ReLU</td><td>$\max(\alpha z,z)$</td><td>$1$ 或 $\alpha$</td><td>负的一侧留一个小斜率 $\alpha$，图 2 里是 0.1，避免死亡单元</td></tr>
+<tr><td>GELU</td><td>$z\,\Phi(z)$</td><td>$\Phi(z)+z\varphi(z)$</td><td>高斯误差线性单元（Gaussian error linear unit），平滑版的 ReLU，Transformer 中常用（B15）。$\Phi$ 和 $\varphi$ 是标准正态的分布函数和密度函数</td></tr>
+</tbody></table></div>
+
+<div class="viz" id="viz-act">
+  <p class="viz-title"><span class="viz-no">图 2</span>激活函数、导数与饱和</p>
+  <p class="viz-desc">这张图让你看为什么 sigmoid 会让梯度消失，ReLU 却好得多。左图的横轴是 $z$，实线是激活函数，虚线是它的导数。右图假设预激活 $z\sim\N(0,\sigma^2)$，抽 2000 个样本，画出导数 $\phi'(z)$ 的直方图：柱子越靠左，梯度经过这里时被削弱得越厉害。这里的 $\sigma$ 是标准差，和 sigmoid 函数的记号 $\sigma(\cdot)$ 不是一回事。</p>
+  <div class="controls" id="ctl-act"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-act-f"></div>
+    <div class="sc-chart" id="ch-act-h"></div>
+  </div>
+  <div id="ro-act"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选 sigmoid，把 $\sigma$ 从 0.5 增大到 5，看右图的柱子往哪边移，再看读数里「10 层后梯度乘以」多少。</li>
+      <li>换成 ReLU 与 GELU，再拖一次 $\sigma$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>sigmoid 的导数最多 0.25。$\sigma=5$ 时，一半以上的 $z$ 落在两端很平的区域，柱子堆到 0 附近，平均导数只有约 0.08。</li>
+      <li>哪怕 $\sigma=0.5$，几乎没有饱和，平均导数也只有约 0.24，乘 10 次就剩千万分之几。这就是梯度消失：不是某一层坏了，而是小于 1 的数连乘的结果。</li>
+      <li>ReLU 的导数只有 0 和 1 两个值，各占一半左右，拖动 $\sigma$ 也不变。单元开着的时候，梯度原样通过，不会因为 $z$ 大而饱和。</li>
+      <li>GELU 的导数是连续变化的。$\sigma$ 小时，柱子散在 0.5 两边；$\sigma=5$ 时，多数 $z$ 离 0 很远，柱子大多堆到 0 和 1 附近，就很像 ReLU 了。平均导数也一直在 0.5 左右。</li>
+      <li>ReLU 的平均导数约 0.5，乘 10 次约 0.001，读数把它显示成 0。这不表示 ReLU 也不行：这个粗略的读数没有算权重。把权重调大一点就能补回来，3.4 节的 He 初始化做的正是这件事。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 反向传播</h3>
+<p>训练要用梯度下降，所以需要知道每个权重动一点，损失会变多少，也就是 $\partial\mathcal L/\partial W^{(l)}$。最笨的办法是有限差分：把一个参数挪一点点，重算一遍损失，看变了多少。但这要对每个参数都做一次，有一百万个参数，走一步就要做一百万次以上的前向计算。</p>
+<p>反向传播（Rumelhart, Hinton &amp; Williams 1986）只需要一次前向、一次反向，就能算出所有参数的梯度，总代价约为一次前向的 2–3 倍。它省在哪里？各个参数的梯度有大量公共部分。第一层的每个权重要影响损失，都得先经过第二层、第三层。这段「后面的路」只要算一次，大家共用。</p>
+<p>先用最小的网络走一遍，再写一般的公式。</p>
+
+<div class="box example">
+  <div class="box-title">2-2-1 网络，手算一次前向和反向</div>
+  <p>记号和图 3 一样：$z_1,z_2$ 是隐藏层的预激活，$h_1,h_2$ 是激活，$o$ 是输出的 logit。为了好算，激活函数用 ReLU。输入 $\bm x=(1,2)$，标签 $y=1$，偏置全为 0，输出层的偏置记作 $c$。第一层的权重是 $w_{11}=1$、$w_{12}=0.5$、$w_{21}=1$、$w_{22}=-1$。第一个下标是隐藏单元，第二个是输入，所以 $w_{12}$ 是从 $x_2$ 连到第 1 个隐藏单元的权重。第二层是 $v_1=0.5$、$v_2=1$，分别从 $h_1$、$h_2$ 连到输出。</p>
+  <p class="step"><b>前向</b>$z_1=1\times1+0.5\times2=2$，$z_2=1\times1-1\times2=-1$。套 ReLU：$h_1=2$，$h_2=0$。输出 $o=0.5\times2+1\times0=1$，$\hat p=\sigma(1)=0.731$，损失 $-\log0.731=0.313$。</p>
+  <p class="step"><b>反向：输出</b>$\partial\mathcal L/\partial o=\hat p-y=0.731-1=-0.269$。负号的意思是：$o$ 再大一点，损失会变小。</p>
+  <p class="step"><b>反向：第二层权重</b>$o=v_1h_1+v_2h_2+c$，$v_1$ 前面乘的是 $h_1$，所以 $\partial\mathcal L/\partial v_1=-0.269\times2=-0.538$，$\partial\mathcal L/\partial v_2=-0.269\times0=0$。</p>
+  <p class="step"><b>反向：回到隐藏层</b>$h_1$ 前面乘的是 $v_1$，所以 $\partial\mathcal L/\partial h_1=-0.269\times0.5=-0.134$，同样 $\partial\mathcal L/\partial h_2=-0.269\times1=-0.269$。</p>
+  <p class="step"><b>反向：穿过 ReLU</b>$z_1=2$ 是正的，导数 1，梯度原样通过，$-0.134$。$z_2=-1$ 是负的，导数 0，梯度在这里断掉。</p>
+  <p class="step"><b>反向：第一层权重</b>$w_{11}$ 前面乘的是 $x_1=1$，$w_{12}$ 前面乘的是 $x_2=2$，梯度分别是 $-0.134$ 和 $-0.269$，后一个是用没有四舍五入的数乘出来的。$w_{21}$、$w_{22}$ 的梯度是 0。</p>
+  <p class="step"><b>走一步</b>取学习率 0.5，每个权重和偏置都减去 0.5 乘以自己的梯度。重新前向算一遍，$\hat p$ 从 0.731 升到 0.879，损失从 0.313 降到 0.129。</p>
+</div>
+
+<p>一般的公式就是把这几步写成矩阵。思路是：先求损失对最后一层打分的导数，再重复两个动作：算出这一层权重的梯度，然后把梯度传给前一层。用 $\bm\delta^{(l)}=\partial\mathcal L/\partial\bm z^{(l)}$ 表示传到第 $l$ 层的梯度，它就是那段大家共用的「后面的路」：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\delta^{(L)} &= \hat p-y && \text{sigmoid 配交叉熵，导数正好约成这么简单（习题 3）} \\
+\frac{\partial\mathcal L}{\partial W^{(l)}} &= \bm\delta^{(l)}\,\bm h^{(l-1)\top},\qquad \frac{\partial\mathcal L}{\partial\bm b^{(l)}}=\bm\delta^{(l)} && \bm z=W\bm h+\bm b\text{，所以 }z_j\text{ 对 }W_{jk}\text{ 的导数是 }h_k \\
+\frac{\partial\mathcal L}{\partial\bm h^{(l-1)}} &= W^{(l)\top}\bm\delta^{(l)} && \text{梯度沿着权重矩阵的转置往回传} \\
+\bm\delta^{(l-1)} &= \big(W^{(l)\top}\bm\delta^{(l)}\big)\odot\phi'(\bm z^{(l-1)}) && \text{再乘激活函数的导数，逐个元素相乘} \\
+\Rightarrow\ \bm\delta^{(1)} &= \operatorname{diag}(\phi'^{(1)})W^{(2)\top}\cdots\operatorname{diag}(\phi'^{(L-1)})W^{(L)\top}\delta^{(L)} && \text{把上一行反复代入自己：很多矩阵连乘}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第 2 行</strong>写成一个一个元素，就是 $\partial\mathcal L/\partial W_{jk}=\delta_jh_k$：到达这个单元的梯度，乘以这条边的输入。所有的 $\delta_jh_k$ 排成一张表，正好是列向量 $\bm\delta$ 乘以行向量 $\bm h\T$。例子里 $w_{12}$ 的梯度 $-0.269$，就是 $\delta_1=-0.134$ 乘以 $x_2=2$。</li>
+  <li><strong>第 3 行</strong>为什么是转置？$h_k$ 同时影响下一层的每个单元 $z_j$，影响的倍数是 $W_{jk}$。把每条路加起来，得到 $\sum_jW_{jk}\delta_j$。前向时是对 $k$ 求和，现在是对 $j$ 求和，行和列换了位置，所以是 $W\T$。</li>
+  <li><strong>第 4 行</strong>的 $\odot$ 是对应位置相乘。例子里 ReLU 的导数是 $(1,0)$，第二个单元的梯度就被乘成了 0。</li>
+  <li><strong>第 5 行</strong>的 $\phi'^{(l)}$ 是 $\phi'(\bm z^{(l)})$ 的简写，也就是第 $l$ 层各个单元的激活函数导数，排成一串。$\operatorname{diag}(\cdot)$ 把这串数放在一个矩阵的对角线上。左乘这个矩阵，和用 $\odot$ 逐个相乘是一回事。</li>
+</ul>
+<p>这种从结果往回算的求导方法，一般的名字叫<strong>反向模式自动微分</strong>。它不只用于神经网络：任何能画成计算图、每一步都能求导的计算，都可以按计算图的逆序，把「上游传来的梯度」乘以「这一步自己的导数」，一路传回去。</p>
+<p>回到公式的第 5 行，它解释了深层网络的根本困难：梯度传到第一层，要连着乘很多个矩阵。拿一个 20 层的网络来说，从第 20 层传到第 1 层，要乘 19 次。如果每一层平均把梯度的大小乘以 0.8，最后只剩 1.4%，这是梯度消失；如果每层乘 1.2，就变成 32 倍，这是梯度爆炸。这个「每层平均乘多少」叫<strong>增益</strong>。3.4 节的初始化和 3.5 节的 BatchNorm，都有一个目的：让增益保持在 1 附近。</p>
+<p>反向传播的代码很容易写错，而且错了往往不报错，只是训练得差一些。所以写完一定要做<strong>梯度检查</strong>：挑一些参数 $\theta$，把它加上和减去一个很小的 $\epsilon$，各算一次损失，用下面的中心差分近似导数，再和反向传播的结果比较。</p>
+$$\frac{\mathcal L(\theta+\epsilon)-\mathcal L(\theta-\epsilon)}{2\epsilon}$$
+<p>用双精度计算、激活函数光滑时，两者的相对误差应该在 $10^{-7}$ 量级或更小。Python [2] 查了 256 个权重，误差是 $6\times10^{-10}$，说明实现是对的。</p>
+
+<div class="viz" id="viz-cg">
+  <p class="viz-title"><span class="viz-no">图 3</span>计算图上的前向与反向传播</p>
+  <p class="viz-desc">这张图把上面的手算变成动画，每次走一步。网络也是 2-2-1，只是隐藏层改用 tanh，权重是随机的，只有一个样本。前 5 步从左往右算值，节点中的<span style="color:var(--c1)">蓝色数字</span>就是值。后 5 步从损失往回算梯度，<span style="color:var(--c2)">橙色数字</span>是 $\partial\mathcal L/\partial(\cdot)$，也就是这个量增加一点，损失变多少。图比手算多拆了一步：先算损失对 $\hat p$ 的导数，再乘以 sigmoid 的导数 $\hat p(1-\hat p)$，两步合起来就是手算里直接写出的 $\hat p-y$。边上的数字是权重，走到相应的步骤后，下面会出现它的梯度。读数里写着当前这一步用的公式。</p>
+  <div class="controls" id="ctl-cg"></div>
+  <div id="cg-wrap" style="border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);padding:6px"></div>
+  <div id="ro-cg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>一步步点「下一步」，对照读数中的公式手算一两个数。</li>
+      <li>反向完成后，把标签 $y$ 从 1 改成 0，看 $o$ 的梯度怎么变。再改回 1，把 $x_1$ 调到 3，看 $h_1$ 的值，以及 $h_1$ 和 $z_1$ 的梯度差多少倍。</li>
+      <li>把 $x_1$ 调回 1，点「梯度下降一步（η = 0.5）」，看损失是否减小。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\partial\mathcal L/\partial o=\hat p-y$：预测越接近标签，回传的梯度越小。默认设置下 $\hat p$ 约为 0.66。标签是 1 时，这个梯度约 $-0.34$；标签改成 0，约 $0.66$。错得更多，改得也更多，方向也反了过来。</li>
+      <li>每经过一个 tanh 节点，梯度乘以 $1-h^2$。$x_1$ 调到 3 后，$h_1$ 约为 0.87，这个因子只有约 0.24。$|z|$ 再大一些，也就是饱和时，它接近 0，通向这个单元的权重几乎得不到梯度。</li>
+      <li>走完 10 步后，读数中的「有限差分检查」和反向传播的梯度相差不超过 $10^{-9}$ 左右。默认设置下，梯度下降一步后，损失从 0.416 降到 0.233。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>会算梯度，就能训练了。下面的图把前向、反向、更新反复做几百上千遍，你可以看到决策边界一点点弯过来。</p>
+
+<div class="viz" id="viz-play">
+  <p class="viz-title"><span class="viz-no">图 4</span>在浏览器里训练一个 MLP</p>
+  <p class="viz-desc">这张图让你看隐藏层的大小、激活函数和学习率怎样影响学到的边界。左图的横轴和纵轴是两个特征，背景色是网络给出的概率 $\hat p(\bm x)$，实心点是训练数据，空心点是测试数据。右图的横轴是 epoch，纵轴是交叉熵，用对数刻度，实线是训练，虚线是测试。300 个点里 70% 用来训练、30% 用来测试，优化用全批量 Adam。「1 × 4」表示 1 个隐藏层、4 个单元，「3 × 16」表示 3 层、每层 16 个。改动网络结构或超参数后，会自动重新初始化。</p>
+  <p class="viz-desc">「视图」切换到「3D logit 曲面」后，左图把输出层 sigmoid 之前的打分 $z(\bm x)$ 画成曲面的高度。颜色仍为 $\hat p$，黑线是决策边界 $z=0$，点是训练样本在曲面上的位置，高度截断在 $\pm12$。可以拖动旋转。</p>
+  <div class="controls" id="ctl-play"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-play-b" style="height:420px"></div>
+    <div class="sc-chart" id="ch-play-l" style="height:420px"></div>
+  </div>
+  <div id="ro-play"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>同心圆，隐藏层选「无」，也就是逻辑回归：能学会吗？再换成 1 × 4。</li>
+      <li>螺旋：分别用 1 × 4、1 × 16、3 × 16 训练。</li>
+      <li>还是螺旋和 3 × 16，把学习率拉到最右边，约 0.3：损失曲线怎样？</li>
+      <li>XOR 上比较 tanh 与 ReLU 的决策边界形状。</li>
+      <li>切换到 3D，用 ReLU、1 × 4 训练同心圆：曲面由几块平面拼成？再换成 tanh 对比。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>没有隐藏层时只能画直线，同心圆与 XOR 都学不会：损失停在 0.69 附近，准确率约 50%，和瞎猜差不多。加上一层 4 个单元，同心圆的准确率就到了 95% 以上。</li>
+      <li>螺旋绕得多，1 × 4 不够用，训练准确率停在七成左右；1 × 16 和 3 × 16 都能把训练数据全部分对。</li>
+      <li>3 × 16 训练久了，训练损失还在往 0 走，测试损失却在先降后升。这就是过拟合：网络开始记住训练点的细节，对新的点反而越来越自信地犯错。</li>
+      <li>3 × 16 的网络在学习率约 0.3 时，损失剧烈振荡，或者卡在 0.6–0.7 附近不动。步子太大，权重容易一下子被推到单元饱和或者全部关闭的地方，那里梯度几乎是 0，很难再退回来。</li>
+      <li>小网络对大学习率更宽容。想看到这一点，可以换成同心圆，用 tanh，学习率仍约 0.3，多重新采样几次。1 × 4 慢的时候要一千多个 epoch，但最后都能把训练损失降到接近 0。3 × 16 有时顺利，有时卡在 0.5 以上，或者降下去又突然弹回来。</li>
+      <li>ReLU 网络的边界由折线段组成，tanh 网络的边界是光滑曲线。3D 视图解释了原因：ReLU 网络的 $z(\bm x)$ 由若干平面拼成，像一个多面体，每个隐藏单元贡献一条折痕，它与 $z=0$ 的交线当然是折线；tanh 网络的曲面处处光滑。</li>
+      <li>训练过程中，曲面在类别 1 的区域被抬高、在类别 0 的区域被压低。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 初始化：保持方差</h3>
+<p>训练从随机的权重开始。这些随机数该多大？看起来是小事，层数一多就很要紧。每层都是加权求和，权重太小，信号每过一层就缩一截；太大，每过一层就放大一截。梯度往回传时也一样。目标是：让每一层输出的方差和输入的差不多。</p>
+<p>设某层 $z_j=\sum_{k=1}^{n_{\text{in}}}W_{jk}h_k$。$n_{\text{in}}$ 是这一层有多少个输入，$n_{\text{out}}$ 是有多少个输出。权重相互独立、均值 0、方差 $\Var(W)$，与输入独立，偏置取 0。推导分两步：先算 $z_j$ 的方差，再看激活函数把它变成多少，然后反过来选 $\Var(W)$。下面的 $z_{\text{prev}}$ 是前一层的预激活：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Var(z_j) &= n_{\text{in}}\Var(W)\,\E[h_k^2] && \text{各项零均值、互不相关，方差相加} \\
+\text{tanh（线性区 }\phi(z)\approx z\text{）：}\ \E[h^2] &\approx \Var(z_{\text{prev}})\ \Rightarrow\ \Var(W)=\frac1{n_{\text{in}}} && \text{反向则要 }1/n_{\text{out}} \\
+\text{Xavier / Glorot：}\ \Var(W) &= \frac2{n_{\text{in}}+n_{\text{out}}} && \text{两者折中（Glorot \& Bengio 2010）} \\
+\text{ReLU：}\ \E[h^2] &= \tfrac12\Var(z_{\text{prev}})\ \Rightarrow\ \text{He：}\Var(W)=\frac2{n_{\text{in}}} && \text{少一半，方差加倍}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>第 1 行。</strong>一项 $W_{jk}h_k$ 的均值是 0，所以方差就是平方的均值 $\E[W_{jk}^2h_k^2]$。权重和输入独立，可以拆成 $\Var(W)\,\E[h_k^2]$。同一层的各个 $h_k$ 可能相关，但不同的权重相互独立、均值为 0，所以任意两项的协方差是 0，方差可以直接相加。一共 $n_{\text{in}}$ 项，乘以 $n_{\text{in}}$。</li>
+  <li><strong>第 2 行。</strong>tanh 在 0 附近几乎是一条斜率为 1 的直线，信号不大时，出来的和进去的差不多。要让 $\Var(z_j)=\Var(z_{\text{prev}})$，就得 $n_{\text{in}}\Var(W)=1$。反向传播时，每个输入收到的梯度是 $n_{\text{out}}$ 项之和，同样的账算出来是 $n_{\text{out}}\Var(W)=1$。</li>
+  <li><strong>第 3 行。</strong>$n_{\text{in}}\ne n_{\text{out}}$ 时，两个要求没法同时满足，Xavier 取两者的折中。两边相等时，它就是 $1/n_{\text{in}}$。</li>
+  <li><strong>第 4 行。</strong>$z_{\text{prev}}$ 正负对称，ReLU 把负的一半变成 0，平方的均值就少了一半。每层都少一半，所以权重的方差要加倍补回来。这就是 He 初始化（He et al. 2015）。</li>
+</ul>
+<p>算一次。每层 100 个单元，用 tanh，权重的标准差取 0.01。每过一层，标准差乘以 $\sqrt{100}\times0.01=0.1$，15 层以后只剩 $10^{-15}$。取 1，则每层乘 10，tanh 很快就饱和。取 Xavier 的 $\sqrt{1/100}=0.1$，每层乘 1，正好。tanh 并不完全是直线，会把信号压小一点，所以实际用 Xavier 时，激活还是会慢慢变小，但不会一下子消失。</p>
+<p>Python [4] 用 10 层、每层 256 个单元的网络验证，结果和这笔账一致：</p>
+<ul>
+  <li><strong>权重太小。</strong>标准差都取 0.01 时，第 10 层 tanh 的激活标准差只有 $10^{-8}$，信号消失了。</li>
+  <li><strong>权重太大。</strong>标准差取 1 时，tanh 的绝大多数输出都贴在 $\pm1$ 附近，也就是饱和。</li>
+  <li><strong>配错了。</strong>ReLU 用 Xavier 时，激活每层缩小约 $\sqrt2$ 倍；改用 He 初始化，就保持在 1 附近。</li>
+  <li><strong>sigmoid。</strong>即使用 Xavier，第 1 层的梯度也只有第 10 层的 $3\times10^{-6}$。中间隔了 9 层，每层大约乘 1/4，$0.25^9\approx4\times10^{-6}$，对得上。</li>
+</ul>
+
+<div class="viz" id="viz-init">
+  <p class="viz-title"><span class="viz-no">图 5</span>初始化：信号在 15 层网络中的传播</p>
+  <p class="viz-desc">这张图让你看初始权重的大小怎样决定信号和梯度能走多远。两图的横轴都是第几层，纵轴都用对数刻度，所以一条斜线就表示每层乘以同一个倍数。左图是每层激活的标准差，右图是每层权重梯度的范数，也就是这一层所有梯度合起来有多大。理想情况是两条线都大致水平，而且数值不太小也不太大。网络有 15 层、每层 100 个单元，输入为 500 个 $\N(0,I)$ 样本，标签是随机的，损失是交叉熵，还没有开始训练。</p>
+  <div class="controls" id="ctl-init"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-init-a"></div>
+    <div class="sc-chart" id="ch-init-g"></div>
+  </div>
+  <div id="ro-init"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>ReLU：依次选「标准差 0.01」「Xavier」「He」，看左图的斜率。</li>
+      <li>tanh：「Xavier」与「标准差 1」。</li>
+      <li>sigmoid + Xavier：看右边的梯度图。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>ReLU + He：激活标准差在各层基本不变，都在 1 上下。Xavier 逐层缩小，到第 15 层约为 0.006。0.01 缩得更快：权重这一步乘以 $\sqrt{100}\times0.01=0.1$，ReLU 又把负的一半变成 0，再除以约 $\sqrt2$，所以每层只剩约 7%。到最后一两层已经在 $10^{-15}$ 以下。</li>
+      <li>ReLU 用 0.01 时，右图的梯度看起来却是平的。这不是好事，请看纵轴：每层都小到约 $10^{-18}$，权重根本不会动。之所以平，是因为权重梯度是 $\bm\delta$ 乘以这一层的输入：越靠前，输入越大，但 $\bm\delta$ 越小，两者抵消了。所以既要看线平不平，也要看数值有多大。</li>
+      <li>tanh + 标准差 1：激活大多饱和在 ±1 附近，标准差约 1，左图看起来很稳，毛病在右图：前面几层的梯度比后面大 $10^4$–$10^5$ 倍，这是梯度爆炸，训练极不稳定。原因是两个倍数在较劲。一个是 tanh 的导数 $1-h^2$，它大多接近 0，只有少数没饱和的单元接近 1，整体上把梯度缩到约 0.23 倍。这个 0.23 是把导数平方、取平均、再开方得到的，因为梯度的范数也是先平方再相加。另一个是权重，它把梯度放大约 $\sqrt{100}\times1=10$ 倍。合起来每层放大约 2.3 倍，连乘 14 次就到了 $10^5$ 量级。</li>
+      <li>sigmoid：左图正常，激活标准差稳定在 0.1 左右。右图却是一条很陡的线：默认设置下，第 1 层的梯度只有第 15 层的约 $1.6\times10^{-10}$ 倍。每层的导数 $\le1/4$，连乘下来就是这样，所以深层 sigmoid 网络难以训练。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 批归一化（BatchNorm）</h3>
+<p>好的初始化只管得了训练刚开始的时候。训练一开始，权重就在变，每层的信号又可能变大或变小，后面的层得不断适应。批归一化（batch normalization，BN；Ioffe &amp; Szegedy 2015）的想法是：别只在开头管一次，每一步都把信号的大小拉回标准。</p>
+<p>做法分两步。先对每一层的预激活，用当前小批量的均值与方差做标准化，变成均值 0、标准差 1。但网络有时需要别的大小，所以再乘以 $\gamma$、加上 $\beta$。$\gamma,\beta$ 和权重一样，由训练来决定。下面 $i$ 是批里的第几个样本，$j$ 是第几个单元，$B$ 是批量大小，$g_{ij}$ 是损失对 $y_{ij}$ 的梯度，也就是后面的层传回来的那个数。有两个字母前面用过，这里换了意思：$y_{ij}$ 是 BN 的输出，不是标签；$\gamma$ 是缩放倍数，不是 3.1 节的间隔。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat z_{ij} &= \frac{z_{ij}-\mu_j}{\sqrt{\sigma_j^2+\epsilon}},\quad \mu_j=\frac1B\sum_iz_{ij},\ \sigma_j^2=\frac1B\sum_i(z_{ij}-\mu_j)^2 && \text{每个单元各自在批内标准化；很小的 }\epsilon\text{ 防止除以 0} \\
+y_{ij} &= \gamma_j\hat z_{ij}+\beta_j && \gamma,\beta\text{ 可学习；}\gamma=\sigma,\beta=\mu\text{ 时恢复原值} \\
+\frac{\partial\mathcal L}{\partial z_{ij}} &= \frac{\gamma_j}{B\sqrt{\sigma_j^2+\epsilon}}\Big(B\,g_{ij}-\sum_kg_{kj}-\hat z_{ij}\sum_kg_{kj}\hat z_{kj}\Big),\ g=\frac{\partial\mathcal L}{\partial y} && \text{改动一个 }z_{ij}\text{，}\mu,\sigma\text{ 也跟着变，后两项就是它们的影响}
+\end{aligned}
+$$
+</div>
+<p>算一次前两行。某个单元在 4 个样本上的预激活是 $1,1,5,5$。均值是 3，标准差是 2，忽略 $\epsilon$，标准化后是 $-1,-1,1,1$。设 $\gamma=0.5$、$\beta=1$，输出就是 $0.5,0.5,1.5,1.5$。如果前面的权重突然变大 10 倍，预激活变成 $10,10,50,50$，标准化后还是 $-1,-1,1,1$。前面怎么放大缩小，后面都感觉不到。</p>
+<p>第三行是反向传播。它比普通的一层复杂，因为改动一个 $z_{ij}$，批里的均值和标准差都会变，同一批的所有样本都受影响。推导的思路是：先算 $z_{ij}$ 动一点时，$\mu_j$ 和 $s_j=\sqrt{\sigma_j^2+\epsilon}$ 各变多少，再把批里每个样本受到的影响加起来。</p>
+<ul>
+  <li>均值是 $B$ 个数的平均，所以 $\partial\mu_j/\partial z_{ij}=1/B$。</li>
+  <li>方差的导数是 $\partial\sigma_j^2/\partial z_{ij}=2(z_{ij}-\mu_j)/B$。$\mu_j$ 虽然也跟着变，但它带来的影响正比于 $\sum_k(z_{kj}-\mu_j)$，这个和是 0，所以不用管。</li>
+  <li>$s_j$ 是 $\sigma_j^2+\epsilon$ 的平方根。对平方根求导，要再除以 $2s_j$，于是 $\partial s_j/\partial z_{ij}=\frac{z_{ij}-\mu_j}{B\,s_j}=\hat z_{ij}/B$。</li>
+  <li>第 $k$ 个样本的 $\hat z_{kj}=(z_{kj}-\mu_j)/s_j$，对 $z_{ij}$ 求导有三份：$\frac1{s_j}\big(\mathbb 1[k=i]-\frac1B-\frac1B\hat z_{kj}\hat z_{ij}\big)$，依次来自它自己、均值、标准差。</li>
+  <li>损失对 $\hat z_{kj}$ 的梯度是 $\gamma_jg_{kj}$。和上一条相乘，对 $k$ 求和，就是第三行。</li>
+</ul>
+<p>怎么读这个结果？假如批里每个样本传来的 $g$ 都一样，前两项正好抵消，第三项因为 $\hat z$ 加起来是 0 也没有了，梯度为 0。这很合理：把整批 $z$ 一起加一个常数，标准化后什么都没变，损失当然不会变。同样，把整批 $z$ 相对均值一起放大，结果也几乎不变，第三项减掉的就是这个方向。</p>
+<p>测试时可能一次只来一个样本，没有「批」可言。所以训练时顺便记下 $\mu,\sigma$ 的滑动平均，也就是最近很多批的平均水平，测试时直接用它。</p>
+<p>BatchNorm 带来的好处：</p>
+<ul>
+  <li>激活函数收到的数值，大小不再依赖前面的权重，所以可以用大得多的学习率，对初始化也不那么敏感。</li>
+  <li>损失曲面的病态程度降低了，也就是最陡和最平方向的弯曲差得没那么多（B11 的条件数），走起来更顺。</li>
+  <li>每一批算出的均值和方差都有点随机，相当于加了一点噪声，有轻微的正则化效果。</li>
+</ul>
+<p>缺点也来自「依赖这一批」：批量小的时候，均值和方差估不准，噪声很大；训练和测试时的行为也不同，容易出错。所以序列模型与 Transformer 通常换成 LayerNorm。它不看同一批的其他样本，而是把一个样本自己的所有特征拿来标准化。</p>
+
+<div class="viz" id="viz-bn">
+  <p class="viz-title"><span class="viz-no">图 6</span>BatchNorm：深层网络训练得更快</p>
+  <p class="viz-desc">这张图让你比较同一个网络加不加 BN，训练损失降得多快。横轴是 epoch，纵轴是训练交叉熵。蓝线没有 BN，橙线在每个隐藏层的预激活后加 BN，灰色点线是 $\log 2$，也就是瞎猜的损失。数据是 300 个点的螺旋。网络有 $d$ 个隐藏层、每层 16 个单元，用 Xavier 初始化和全批量 Adam，两边的学习率与随机种子都相同。</p>
+  <div class="controls" id="ctl-bn"></div>
+  <div class="sc-chart" id="ch-bn"></div>
+  <div id="ro-bn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>sigmoid 激活、6 层：点「播放」，比较两条曲线。</li>
+      <li>把学习率调到 0.001 和 0.05，各播放一次。</li>
+      <li>换成 ReLU、层数 2，学习率调回 0.01。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>6 层 sigmoid、学习率 0.01：无 BN 的损失先在 0.69 附近停留，约 80 个 epoch 都没有进展，因为梯度传不到前面几层。之后也只降到 0.6 左右。加 BN 后，约 300 个 epoch 就降到接近 0。</li>
+      <li>学习率 0.001 时，无 BN 停留得更久，到约 400 个 epoch 才开始动。调到 0.05，有 BN 的网络降得更快，约 200 个 epoch 就接近 0。无 BN 的虽然更早离开 0.69，却很快卡在 0.61 左右，到最后也只有 0.6。换几份数据，有的能再降一些，但都远不如有 BN 的：光把步子调大，解决不了问题。</li>
+      <li>2 层 ReLU：不加 BN 也能降到接近 0，只是慢一些，最后两者差别很小。BN 的好处主要在层数深、激活函数会饱和、学习率较大时体现。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 Dropout 与权重衰减</h3>
+<p>前面几节解决的是「训不动」。训得动之后，下一个问题是训得太好：网络大、数据少，就会把噪声也背下来。这一节讲几种防止过拟合的办法。</p>
+<p><strong>Dropout</strong>（Srivastava et al. 2014）在训练时，每一步都随机关掉一部分单元：以概率 $p$ 把每个隐藏单元的输出置零，保留的单元乘以 $1/(1-p)$。测试时一个都不关。</p>
+<p>为什么要乘 $1/(1-p)$？为了让平均值不变。设某个单元的输出是 2，$p=0.5$。训练时一半的时间是 0，一半的时间是 $2/(1-0.5)=4$，平均还是 2，和测试时一致。这种在训练时就放大的写法叫「反向 dropout」。这里的「反向」是指把缩放从测试挪到训练，和反向传播没有关系。</p>
+<p>随机关单元为什么能防止过拟合？有两种理解：</p>
+<ul>
+  <li><strong>像很多网络投票。</strong>每次关掉的单元不同，等于每一步都在训练一个不同的小网络，它们共用同一套权重。单元有 $n$ 个，小网络就有 $2^n$ 种。测试时用完整的网络，近似于取它们的平均。这和 B07 的 bagging 相似：很多个不同的模型取平均，结果更稳。</li>
+  <li><strong>不许互相依赖。</strong>任何一个单元都可能下一步就不在，所以每个单元都得自己有用，不能只靠和某几个固定的单元配合。这种过分的配合叫共适应。</li>
+</ul>
+<p>对线性模型，dropout 近似等价于一种按特征方差加权的 L2 惩罚。线性回归、特征已中心化时，可以算得很清楚。</p>
+<p>对输入的特征做 dropout，每个 $x_{ij}$ 就变成一个随机数：以概率 $p$ 是 0，以概率 $1-p$ 是 $x_{ij}/(1-p)$。它的平均仍是 $x_{ij}$，方差是 $\frac p{1-p}x_{ij}^2$。乘上系数再加起来，预测值的平均不变，但多了一份方差 $\frac p{1-p}\sum_jw_j^2x_{ij}^2$，平方误差平均也就多出这么多。把所有样本加起来，平均损失等于原来的残差平方和加上 $\frac p{1-p}\sum_jw_j^2\sum_ix_{ij}^2$。$p$ 越大，惩罚越重；波动越大的特征，它的系数被压得越厉害。</p>
+<p><strong>权重衰减</strong>即 L2 惩罚 $\frac\lambda2\|W\|^2$（B03）：在损失后面加上权重的平方和，权重大就要付出代价，学到的函数也就不会拐得太急。它对权重的梯度是 $\lambda W$，所以每一步都把权重往 0 缩一点，这就是「衰减」。用 Adam 时要小心：惩罚的梯度也会被 Adam 重新缩放，效果就变了，应采用 AdamW，把「缩小权重」单独拿出来做（B11）。</p>
+<p>其他常用的办法：</p>
+<ul>
+  <li><strong>早停。</strong>验证损失不再下降就停。权重从接近 0 的地方出发，走的步数少，就走不远，所以效果和惩罚大权重相似。对线性模型的梯度下降，早停近似等价于 L2 惩罚。学习率固定时，步数的倒数起 $\lambda$ 的作用：停得越早，惩罚越强。</li>
+  <li><strong>数据增强。</strong>把已有的样本稍微变一变，当作新样本，例如把图片平移几格。</li>
+  <li><strong>更小的网络。</strong>参数少，能记住的噪声也少。</li>
+</ul>
+
+<div class="viz" id="viz-drop">
+  <p class="viz-title"><span class="viz-no">图 7</span>小样本上的过拟合与 Dropout</p>
+  <p class="viz-desc">这张图让你看过拟合长什么样，以及两种正则化各有多大用。左图是决策边界，实心点是训练数据，空心点是一部分测试数据。右图的横轴是 epoch，纵轴是交叉熵，用对数刻度，实线是训练，虚线是测试，菱形标出测试损失的最低点。数据是「双月」：两类点各排成一个月牙，互相交错，这里加了较大的噪声。训练点只有 60 个，测试集有 1000 点。网络为 2-64-64-1，用 ReLU、He 初始化和 Adam，学习率 0.01。</p>
+  <div class="controls" id="ctl-drop"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-drop-b"></div>
+    <div class="sc-chart" id="ch-drop-l"></div>
+  </div>
+  <div id="ro-drop"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>dropout 0、L2 0：训练到 1500 个 epoch 自动停下，看测试损失。</li>
+      <li>dropout 调到 0.5，再训练一次。</li>
+      <li>dropout 调回 0，L2 调到 0.01，再训练一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>无正则化：训练损失趋于 0，边界弯弯曲曲地绕过每个噪声点。测试损失先降后升：默认数据上最低约 0.16，训练完却升到约 1.0。准确率没有降多少，损失却涨了好几倍，是因为网络越来越自信，错的那些点错得非常肯定。</li>
+      <li>L2：训练损失停在 0.17 左右，不再往 0 走，因为权重变大要付代价。边界更平滑，测试损失也不再回升，最后约 0.16。</li>
+      <li>Dropout：训练损失降得更慢，最终测试损失通常降低，默认数据上从约 1.0 降到约 0.4。但它不如 L2 稳定，重新采样几次，有时反而变差。只有 60 个点时，dropout 的随机性本身也带来波动。网络大、数据也不太少时，它更有用。</li>
+      <li>右图的菱形提示了「早停」的时机：在那里停下，不加任何惩罚也能得到不错的模型。实际做的时候，要用单独的验证集来找这个点，不能用测试集。</li>
+    </ul></div>
+  </div>
+</div>
+<p>Python [6] 用更大的网络、另外 60 个训练点，换 3 个随机种子取平均。测试准确率从不加正则化的 0.861，提高到 dropout 的 0.869 和 L2 的 0.899。只有 60 个点时，dropout 的提升很小，L2 更有用。</p>
+
+<details class="verify" id="verify-b12">
+  <summary>验证：反向传播 vs 有限差分（MLP 与计算图）、BatchNorm 的梯度与输出矩、反向 dropout 的期望、Xavier/He 的方差、感知机的 Novikoff 上界、sigmoid 导数上界、习题数值</summary>
+  <p class="verify-intro muted">页面内手写的 MLP（前向、反向、BatchNorm、Dropout、Adam）与有限差分和解析结论对照（固定种子）；Python 参考值来自 <code>code/B12_nn.py</code>（与 scikit-learn 的 <code>MLPClassifier</code> 逐步对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>没有非线性激活，任意深的网络都等价于一个线性模型。</li>
+    <li>反向传播的计算量与一次前向同阶，也就是只差一个不大的倍数，而且这个倍数和参数有多少个无关。梯度是许多雅可比矩阵（一层的输出对输入的导数排成的矩阵）的乘积，所以容易消失或爆炸。</li>
+    <li>损失非凸，有很多局部极小值。但对过参数化网络，也就是参数比样本还多的网络，大多数局部极小值的训练损失都差不多，所以单看训练损失，落到哪一个差别不大。在新数据上的表现却可以不同，见下一条。真正的困难更多来自鞍点、平坦区与病态（B11）。</li>
+    <li>参数可以多于样本却仍然泛化良好。继续加参数，测试误差可能先升、过了某个点又降，这叫「双下降」现象（B01）。所以「参数越多越容易过拟合」这条经典的偏差–方差直觉不够用，还要考虑隐式正则化：SGD、早停这些训练方式，本身就偏向比较简单的解。</li>
+    <li>置换对称性：交换同一层的两个隐藏单元，连同它们的权重一起换，得到完全相同的函数。所以同一个函数对应很多套权重，只看数据分不清是哪一套，这叫权重不可识别。因此也不能直接拿某个权重的大小来解释模型（B17）。</li>
+  </ul>
+</div>
+<p>第 2 节说，ReLU 网络是在把空间折来折去。下面的结论把它说得更准确。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">ReLU 网络是分段线性函数</div>
+  <p style="margin:0">ReLU 激活的 MLP（输出层前）是输入的连续分段线性函数：每个隐藏单元的开 / 关状态把输入空间分成若干线性区域，在每个区域内网络就是一个线性函数。区域数最多随深度指数增长（Montúfar et al. 2014），这是「深度比宽度更有效」的一种解释。图 4 中 ReLU 网络的折线形边界就是它的直接体现。</p>
+</div>
+<p>为什么每个区域内是线性的？ReLU 只有两种状态：开着时输出 $z$，关着时输出 0。只要输入在一个小范围里移动，没有单元切换开关，每一层就都是固定的加权求和，合起来还是线性的。某个单元一切换，就出现一条折痕。</p>
+<p>深度为什么厉害？可以想成折纸：每多一层就能再折一次。折得最好时，折一次层数翻倍，折 10 次就有 1024 层。这是能做到的上限，训练出来的网络通常远没有这么多区域。加宽则像多画几道折痕，增加得慢得多。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>避免</th></tr></thead>
+<tbody>
+<tr><td>图像、音频、文本、长序列</td><td>为这类数据设计的结构：图像用卷积神经网络 CNN（B13）；序列用循环神经网络 RNN 或 Transformer（B14、B15）</td><td>树模型、手工特征 + 线性模型：它们不知道相邻的像素、前后的词有关系</td></tr>
+<tr><td>中小规模表格数据（$n$ 几千到几十万）</td><td>先用梯度提升树（B07）；MLP 可以和它一起取平均</td><td>只用 MLP，不与梯度提升树比较</td></tr>
+<tr><td>需要一个灵活、又能求导的函数。例如用网络代替很慢的期权定价程序，或强化学习里表示策略</td><td>MLP</td><td>树模型：它的输出是一级一级的台阶，导数处处是 0 或不存在</td></tr>
+<tr><td>预测收益，信号远小于噪声</td><td>正则化很强的小网络；多个网络取平均；始终与线性模型比较；验证集按时间划分（B18）</td><td>大网络 + 少量数据</td></tr>
+<tr><td>需要向监管或客户解释的模型，例如信用评分</td><td>广义线性模型（GLM）；加了单调约束的梯度提升树，例如规定「负债越高，风险不能越低」；可解释模型（B17）</td><td>说不清理由的 MLP</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>和前面学过的方法对照：</p>
+<ul>
+  <li><strong>逻辑回归（B04）。</strong>没有隐藏层、sigmoid 输出的网络，就是逻辑回归。</li>
+  <li><strong>多项式和样条（A11、B01）。</strong>它们也是先把 $x$ 变成一组新特征，再做线性回归，只是新特征由人事先选好。隐藏层做同样的事，但新特征是从数据里学的。</li>
+  <li><strong>训练和正则化。</strong>优化器来自 B11；L2 权重衰减来自 B03；早停在 B07 的梯度提升中已经出现；Dropout 与 B07 的 bagging 思想相近。</li>
+  <li><strong>主成分分析（B09）。</strong>自编码器是一种先压缩、再还原输入的网络。用线性激活和平方损失时，它学到的就是主成分分析（PCA）找到的那个子空间。</li>
+  <li><strong>高斯过程（B10）。</strong>权重随机、宽度趋于无穷的网络，在适当初始化下趋于一个高斯过程，也就是「未知函数」的一种概率分布。</li>
+</ul>
+<p>后续章节在 MLP 的基础上加入结构，让网络事先知道数据的特点：</p>
+<ul>
+  <li><strong>卷积（B13）</strong>，用于图像。局部性：只看相邻的像素。平移等变：图案挪了位置，提取出的特征跟着挪。</li>
+  <li><strong>循环（B14）</strong>，用于序列。一步一步读，每一步用同一套权重。</li>
+  <li><strong>注意力（B15）</strong>。每个位置去看其他位置，按相关程度取加权平均。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B12 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看它和本章的联系；已完成的章节可点击跳转。左边是本章用到的，右边是用到本章的。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B04」与「B13」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B04：无隐藏层的网络就是逻辑回归。B13：卷积层是一种特殊的全连接层，每个单元只连相邻的一小块输入，而且所有单元共用同一组权重，所以参数少得多。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码只用 numpy，把本章的内容从头写一遍：感知机、MLP 的前向与反向传播、BatchNorm、反向 dropout 与 Adam。写完后做两种检查：梯度用有限差分核对，训练过程与 scikit-learn 的 <code>MLPClassifier</code> 逐步对照。最后比较几种初始化，并验证单隐层网络的万能逼近。环境中没有 PyTorch，见 QUESTIONS.md。完整脚本见 <a href="code/B12_nn.py"><code>code/B12_nn.py</code></a>。</p>
+<p>读代码时注意一点：正文把一个样本写成一列，代码里一行是一个样本，所以权重矩阵的行和列与正文相反。正文的 $W\bm h$ 在代码里是 <code>H @ W</code>，正文的 $\bm\delta\bm h\T$ 在代码里是 <code>H.T @ d</code>。</p>
+<pre><code class="language-python" id="code-b12">"""B12 神经网络基础 —— 感知机、MLP 的前向 / 反向传播（numpy 手写，梯度用有限差分检查，并与 scikit-learn MLPClassifier
+逐步对照）、激活函数与初始化（Xavier / He）、梯度消失、BatchNorm（手写前向 / 反向）、Dropout、万能逼近。
+运行：python B12_nn.py   （Python 3.13+，numpy、scikit-learn；环境中没有 PyTorch，见 QUESTIONS.md）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from sklearn.datasets import make_moons
+from sklearn.neural_network import MLPClassifier, MLPRegressor
+
+rng = np.random.default_rng(112)
+sigmoid = lambda z: 1 / (1 + np.exp(-z))
+
+# ---------- 1. 感知机 ----------
+def perceptron(X, y, epochs=100):
+    w = np.zeros(X.shape[1] + 1); mistakes = 0
+    for _ in range(epochs):
+        err = 0
+        for xi, yi in zip(np.c_[X, np.ones(len(X))], y):
+            if yi * (w @ xi) &lt;= 0:
+                w += yi * xi; err += 1
+        mistakes += err
+        if err == 0:
+            return w, mistakes, True
+    return w, mistakes, False
+X = rng.normal(size=(200, 2)); y = np.where(X @ [1, -1] + 0.3 &gt; 0, 1, -1)
+keep = np.abs(X @ [1, -1] + 0.3) / np.sqrt(2) &gt; 0.1; X, y = X[keep], y[keep]      # 留出间隔
+Xa = np.c_[X, np.ones(len(X))]; R2 = (Xa ** 2).sum(1).max()
+w_opt = np.array([1, -1, 0.3]); gamma = (y * (Xa @ w_opt)).min() / np.linalg.norm(w_opt)
+w, m, ok = perceptron(X, y)
+print(f"[1] 感知机（可分数据，n={len(X)}）：收敛 {ok}，总错误次数 {m} ≤ Novikoff 上界 R²/γ² = {R2 / gamma ** 2:.0f}")
+Xx = np.array([[0, 0], [0, 1], [1, 0], [1, 1]]); yx = np.array([-1, 1, 1, -1])
+print(f"    XOR：100 个 epoch 后收敛 {perceptron(Xx, yx)[2]}（线性不可分）")
+
+
+# ---------- 2. MLP：前向、反向与梯度检查 ----------
+def init(sizes, scheme="xavier", r=rng):
+    Ws, bs = [], []
+    for a, b in zip(sizes[:-1], sizes[1:]):
+        s = {"xavier": np.sqrt(2 / (a + b)), "he": np.sqrt(2 / a), "std1": 1.0, "small": 0.01}[scheme]
+        Ws.append(r.normal(0, s, (a, b))); bs.append(np.zeros(b))
+    return Ws, bs
+
+def forward(Ws, bs, X, act="tanh"):
+    f = {"tanh": np.tanh, "relu": lambda z: np.maximum(z, 0), "sigmoid": sigmoid}[act]
+    H = [X]; Z = []
+    for l, (W, b) in enumerate(zip(Ws, bs)):
+        z = H[-1] @ W + b; Z.append(z)
+        H.append(sigmoid(z) if l == len(Ws) - 1 else f(z))
+    return H, Z
+
+def backward(Ws, bs, H, Z, y, act="tanh"):
+    df = {"tanh": lambda z, h: 1 - h ** 2, "relu": lambda z, h: (z &gt; 0).astype(float), "sigmoid": lambda z, h: h * (1 - h)}[act]
+    n = len(y); d = (H[-1] - y[:, None]) / n                              # ∂L/∂z（输出层：sigmoid + 交叉熵）
+    gW, gb = [None] * len(Ws), [None] * len(Ws)
+    for l in range(len(Ws) - 1, -1, -1):
+        gW[l] = H[l].T @ d; gb[l] = d.sum(0)
+        if l:
+            d = (d @ Ws[l].T) * df(Z[l - 1], H[l])                          # 链式法则：先乘 Wᵀ，再乘激活函数的导数
+    return gW, gb
+
+def loss(Ws, bs, X, y, act="tanh"):
+    p = forward(Ws, bs, X, act)[0][-1][:, 0]
+    return -np.mean(y * np.log(p) + (1 - y) * np.log(1 - p))
+
+Xm, ym = make_moons(300, noise=0.2, random_state=0)
+Ws, bs = init([2, 16, 16, 1])
+H, Z = forward(Ws, bs, Xm); gW, gb = backward(Ws, bs, H, Z, ym)
+num = np.zeros_like(Ws[1]); eps = 1e-6
+for i in range(Ws[1].shape[0]):
+    for j in range(Ws[1].shape[1]):
+        Ws[1][i, j] += eps; lp = loss(Ws, bs, Xm, ym); Ws[1][i, j] -= 2 * eps; lm = loss(Ws, bs, Xm, ym); Ws[1][i, j] += eps
+        num[i, j] = (lp - lm) / (2 * eps)
+print(f"[2] 2-16-16-1 MLP（tanh）：反向传播梯度与有限差分的相对误差 {np.linalg.norm(gW[1] - num) / np.linalg.norm(gW[1] + num):.1e}（第 2 层 256 个权重）")
+
+# ---------- 3. 与 scikit-learn MLPClassifier 逐步对照（全批量 SGD，无动量、无正则） ----------
+Ws, bs = init([2, 8, 1]); lr = 0.5
+sk = MLPClassifier((8,), activation="tanh", solver="sgd", learning_rate_init=lr, momentum=0, alpha=0, batch_size=len(Xm), shuffle=False, max_iter=1)
+sk.partial_fit(Xm, ym, classes=[0, 1])
+sk.coefs_ = [W.copy() for W in Ws]; sk.intercepts_ = [b.copy() for b in bs]
+for _ in range(200):
+    H, Z = forward(Ws, bs, Xm); gW, gb = backward(Ws, bs, H, Z, ym)
+    Ws = [W - lr * g for W, g in zip(Ws, gW)]; bs = [b - lr * g for b, g in zip(bs, gb)]
+    sk.partial_fit(Xm, ym)
+diff = max(np.abs(a - b).max() for a, b in zip(Ws + bs, sk.coefs_ + sk.intercepts_))
+print(f"[3] 手写全批量梯度下降 200 步 vs sklearn MLPClassifier（solver='sgd'）：参数最大差 {diff:.1e}   训练准确率 手写 {np.mean((forward(Ws, bs, Xm)[0][-1][:, 0] &gt; 0.5) == ym):.3f}  sklearn {sk.score(Xm, ym):.3f}")
+
+
+# ---------- 4. 初始化与激活函数：深层网络各层激活的标准差 ----------
+print("[4] 10 层、每层 256 个单元，输入 N(0,1)：各层激活的标准差（第 1 / 5 / 10 层）与第 1 层梯度范数 / 第 10 层梯度范数")
+Xd = rng.normal(size=(500, 256)); yd = (rng.random(500) &lt; 0.5).astype(float)
+for act, scheme in [("tanh", "std1"), ("tanh", "small"), ("tanh", "xavier"), ("relu", "xavier"), ("relu", "he"), ("sigmoid", "xavier")]:
+    Ws, bs = init([256] * 11 + [1], scheme, np.random.default_rng(0))
+    H, Z = forward(Ws, bs, Xd, act); gW, _ = backward(Ws, bs, H, Z, yd, act)
+    sd = [H[l].std() for l in (1, 5, 10)]
+    print(f"    {act:&lt;7} + {scheme:&lt;6}：激活标准差 {sd[0]:.3g} / {sd[1]:.3g} / {sd[2]:.3g}   梯度范数比（第 1 层 / 第 10 层）{np.linalg.norm(gW[0]) / np.linalg.norm(gW[9]):.3g}")
+
+
+# ---------- 5. BatchNorm：手写前向 / 反向，梯度检查 ----------
+def bn_forward(Zl, g, b, eps=1e-5):
+    mu = Zl.mean(0); var = Zl.var(0); xh = (Zl - mu) / np.sqrt(var + eps)
+    return g * xh + b, (xh, var, eps)
+def bn_backward(dY, g, cache):
+    xh, var, eps = cache; n = len(dY); dxh = dY * g
+    return (n * dxh - dxh.sum(0) - xh * (dxh * xh).sum(0)) / (n * np.sqrt(var + eps)), (dY * xh).sum(0), dY.sum(0)
+Zb = rng.normal(2, 3, (64, 5)); gm = rng.normal(size=5); bt = rng.normal(size=5); Up = rng.normal(size=(64, 5))
+out, cache = bn_forward(Zb, gm, bt); dZ, dg, db = bn_backward(Up, gm, cache)
+num = np.zeros_like(Zb)
+for i in range(64):
+    for j in range(5):
+        Zb[i, j] += 1e-6; lp = (bn_forward(Zb, gm, bt)[0] * Up).sum(); Zb[i, j] -= 2e-6; lm = (bn_forward(Zb, gm, bt)[0] * Up).sum(); Zb[i, j] += 1e-6
+        num[i, j] = (lp - lm) / 2e-6
+print(f"[5] BatchNorm 反向传播 vs 有限差分：相对误差 {np.linalg.norm(dZ - num) / np.linalg.norm(dZ + num):.1e}   输出每列均值 {np.abs(out.mean(0) - bt).max():.1e}（= β）、标准差 = |γ| 偏差 {np.abs(out.std(0) - np.abs(gm)).max():.1e}")
+
+
+# ---------- 6. Dropout 与过拟合（手写 Adam 训练） ----------
+def train(X, y, Xt, yt, sizes, drop=0.0, l2=0.0, epochs=2000, lr=0.01, seed=0):
+    r = np.random.default_rng(seed); Ws, bs = init(sizes, "he", r); P = Ws + bs
+    m = [np.zeros_like(p) for p in P]; v = [np.zeros_like(p) for p in P]
+    for t in range(1, epochs + 1):
+        H = [X]; Z = []; masks = []
+        for l, (W, b) in enumerate(zip(Ws, bs)):
+            z = H[-1] @ W + b; Z.append(z)
+            if l == len(Ws) - 1:
+                H.append(sigmoid(z))
+            else:
+                h = np.maximum(z, 0); mk = (r.random(h.shape) &gt; drop) / (1 - drop); masks.append(mk); H.append(h * mk)   # 反向 dropout
+        d = (H[-1] - y[:, None]) / len(y); grads = [None] * (2 * len(Ws))
+        for l in range(len(Ws) - 1, -1, -1):
+            grads[l] = H[l].T @ d + l2 * Ws[l]; grads[len(Ws) + l] = d.sum(0)
+            if l:
+                d = (d @ Ws[l].T) * masks[l - 1] * (Z[l - 1] &gt; 0)
+        for i, (p, g) in enumerate(zip(P, grads)):
+            m[i] = 0.9 * m[i] + 0.1 * g; v[i] = 0.999 * v[i] + 0.001 * g * g
+            p -= lr * (m[i] / (1 - 0.9 ** t)) / (np.sqrt(v[i] / (1 - 0.999 ** t)) + 1e-8)
+    acc = lambda A, b: np.mean((forward(Ws, bs, A, "relu")[0][-1][:, 0] &gt; 0.5) == b)
+    return acc(X, y), acc(Xt, yt)
+Xtr, ytr = make_moons(60, noise=0.3, random_state=1); Xte, yte = make_moons(2000, noise=0.3, random_state=2)
+print("[6] 小样本（n=60）双月数据，2-128-128-1 ReLU 网络，Adam 2000 步：")
+for drop, l2 in [(0, 0), (0.5, 0), (0, 1e-2)]:
+    res = np.mean([train(Xtr, ytr, Xte, yte, [2, 128, 128, 1], drop, l2, seed=s) for s in range(3)], 0)
+    print(f"    dropout p={drop:&lt;3} L2={l2:&lt;5}：训练准确率 {res[0]:.3f}   测试准确率 {res[1]:.3f}")
+
+# ---------- 7. 万能逼近：单隐层网络拟合 sin ----------
+xs = np.linspace(-np.pi, np.pi, 200)[:, None]; ys = np.sin(2 * xs[:, 0]) + 0.5 * np.cos(5 * xs[:, 0])
+print("[7] 单隐层 tanh 网络拟合 sin(2x)+0.5cos(5x)（sklearn MLPRegressor，L-BFGS）：" + "   ".join(
+    f"宽度 {h}: MSE {np.mean((MLPRegressor(hidden_layer_sizes=(h,), activation='tanh', solver='lbfgs', max_iter=5000, tol=1e-10, random_state=0).fit(xs, ys).predict(xs) - ys) ** 2):.1e}"
+    for h in [2, 5, 10, 20, 50]))</code></pre>
+<div class="code-out" id="out-b12">[1] 感知机（可分数据，n=186）：收敛 True，总错误次数 15 ≤ Novikoff 上界 R²/γ² = 1096
+    XOR：100 个 epoch 后收敛 False（线性不可分）
+[2] 2-16-16-1 MLP（tanh）：反向传播梯度与有限差分的相对误差 6.1e-10（第 2 层 256 个权重）
+[3] 手写全批量梯度下降 200 步 vs sklearn MLPClassifier（solver='sgd'）：参数最大差 2.2e-16   训练准确率 手写 0.883  sklearn 0.883
+[4] 10 层、每层 256 个单元，输入 N(0,1)：各层激活的标准差（第 1 / 5 / 10 层）与第 1 层梯度范数 / 第 10 层梯度范数
+    tanh    + std1  ：激活标准差 0.975 / 0.974 / 0.974   梯度范数比（第 1 层 / 第 10 层）1.62e+04
+    tanh    + small ：激活标准差 0.156 / 0.000102 / 1.08e-08   梯度范数比（第 1 层 / 第 10 层）1.04
+    tanh    + xavier：激活标准差 0.628 / 0.32 / 0.229   梯度范数比（第 1 层 / 第 10 层）1.03
+    relu    + xavier：激活标准差 0.584 / 0.148 / 0.0353   梯度范数比（第 1 层 / 第 10 层）1.44
+    relu    + he    ：激活标准差 0.826 / 0.837 / 1.13   梯度范数比（第 1 层 / 第 10 层）0.556
+    sigmoid + xavier：激活标准差 0.208 / 0.13 / 0.122   梯度范数比（第 1 层 / 第 10 层）3.18e-06
+[5] BatchNorm 反向传播 vs 有限差分：相对误差 4.2e-09   输出每列均值 4.4e-16（= β）、标准差 = |γ| 偏差 1.2e-06
+[6] 小样本（n=60）双月数据，2-128-128-1 ReLU 网络，Adam 2000 步：
+    dropout p=0   L2=0    ：训练准确率 1.000   测试准确率 0.861
+    dropout p=0.5 L2=0    ：训练准确率 0.983   测试准确率 0.869
+    dropout p=0   L2=0.01 ：训练准确率 0.950   测试准确率 0.899
+[7] 单隐层 tanh 网络拟合 sin(2x)+0.5cos(5x)（sklearn MLPRegressor，L-BFGS）：宽度 2: MSE 5.4e-01   宽度 5: MSE 2.1e-02   宽度 10: MSE 1.8e-02   宽度 20: MSE 2.7e-04   宽度 50: MSE 3.0e-04</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 感知机。</strong>可分数据上收敛，一共错了 15 次，远低于 Novikoff 上界 1096。XOR 上一直不收敛。</li>
+  <li><strong>[2] 梯度检查。</strong>反向传播与有限差分的相对误差在 $10^{-10}$ 量级，说明梯度的代码是对的。</li>
+  <li><strong>[3] 与 scikit-learn 对照。</strong>从同样的权重出发，各训练 200 步，参数最多只差 $2\times10^{-16}$，这是计算机舍入误差的大小，可以当作完全相同。</li>
+  <li><strong>[4] 初始化。</strong>激活函数与初始化要匹配：tanh + Xavier、ReLU + He 这两组，激活和梯度都保持在合适的范围。单看一个数会上当。tanh + 标准差 1 的激活标准差很稳定，梯度却差了一万多倍；tanh + 标准差 0.01 的梯度比接近 1，激活却几乎消失了。</li>
+  <li><strong>[5] BatchNorm。</strong>手写的梯度通过检查。输出每列的均值就是 $\beta$，标准差就是 $|\gamma|$，约 $10^{-6}$ 的微小偏差来自分母里的 $\epsilon$。</li>
+  <li><strong>[6] 过拟合。</strong>60 个点训练大网络，训练准确率 100%，测试只有 86%。Dropout 与 L2 都让训练准确率降了一点，测试准确率升了一点。</li>
+  <li><strong>[7] 万能逼近。</strong>单隐层网络从宽度 2 加到 20，拟合误差降了三个数量级。再加到 50 没有更好：理论保证更宽的网络能做到，但优化算法不一定找得到。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>所有权重初始化为 0（或相同的值）。</strong>这样同一层的所有单元算出的值相同，收到的梯度也相同，更新后还是相同，永远分不开，等于只有一个单元。必须随机初始化，让它们一开始就不一样，这叫打破对称性。偏置可以为 0。</li>
+  <li><strong>不标准化输入。</strong>一列以十亿计、另一列是百分之几，第一层的损失曲面就会严重病态（B11），训练很慢。3.4 节的方差计算也假设各个输入的大小差不多，不标准化就不成立。训练前先把每个特征减去均值、除以标准差，均值和标准差只用训练集来算。</li>
+  <li><strong>输出层用 sigmoid、损失却用平方误差。</strong>这时梯度 $\propto\hat p(1-\hat p)$，也就是多乘了这个因子。预测饱和时，例如真实标签是 1，你却给出 0.001，这个因子几乎为 0，错得最厉害，反而学不动。分类要用交叉熵，见习题 3。</li>
+  <li><strong>测试时忘了关闭 Dropout，或 BatchNorm 仍用批统计量。</strong>忘了关 Dropout，同一个输入每次的预测都不一样；BatchNorm 用当前批的均值和方差，一个样本的预测就会受同批其他样本影响。框架中的 <code>model.eval()</code> 就是做切换这件事的，预测前要记得调用。</li>
+  <li><strong>只看训练损失。</strong>足够大的神经网络几乎总能把训练损失降到很低，这不说明它在新数据上有用。用验证集选择结构、正则化强度与早停时机。</li>
+  <li><strong>在金融时间序列上随机划分训练 / 验证集。</strong>相邻的样本高度相关：今天在训练集、明天在验证集，等于提前看到了答案，表现会被高估。应该按时间划分，用过去训练、用未来验证（B18）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>XOR 的规则是：两个输入恰好有一个是 1 时输出 1，否则输出 0。也就是 $(0,0),(1,1)\mapsto0$，$(0,1),(1,0)\mapsto1$。构造一个 2-2-1 的 ReLU 网络来计算它，写出权重和偏置。输出层是线性的，不用 sigmoid。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：输出只取决于 $x_1+x_2$ 这个和。和是 0、1、2 时，要输出 0、1、0，也就是先升后降。单个 ReLU 只会往上走，要往下走，得在第二层给它一个负的权重。第一个单元从 0 开始，和每增加 1，输出就升 1。第二个单元从 1 才开始起作用，这之后要把「升 1」变成「降 1」，差了 2，所以它的权重是 $-2$。</p>
+    <p>取 $h_1=\mathrm{ReLU}(x_1+x_2)$，$h_2=\mathrm{ReLU}(x_1+x_2-1)$，输出 $o=h_1-2h_2$。第一层的权重全是 1，偏置是 0 和 $-1$；第二层的权重是 1 和 $-2$，偏置是 0。</p>
+    <p>检验：$(0,0)$：$0-0=0$；$(0,1),(1,0)$：$1-0=1$；$(1,1)$：$2-2\cdot1=0$。</p>
+    <p>隐藏层把四个点映射到 $(0,0),(1,0),(1,0),(2,1)$。原来要分成同一类的 $(0,1)$ 和 $(1,0)$ 叠到了一起，在这个新空间中就线性可分了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>证明 Novikoff 定理：感知机的错误次数 $k\le R^2/\gamma^2$。设 $b$ 已并入 $\bm w$，从 $\bm w_0=\bm0$ 出发。$\bm w^*$ 是一条能全部分对的分界线，$\|\bm w^*\|=1$，对所有样本都有 $y_i\bm w^{*\top}\bm x_i\ge\gamma$，并且 $\|\bm x_i\|\le R$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：用 $\bm w_k$ 表示第 $k$ 次犯错并更新之后的权重。先证明它在 $\bm w^*$ 方向上至少走了 $k\gamma$，再证明它的长度最多是 $\sqrt k\,R$。一个随 $k$ 增长，另一个只随 $\sqrt k$ 增长，而一个向量在某个方向上走的距离不能超过它的长度，所以 $k$ 不能太大。</p>
+    $$
+    \begin{aligned}
+    \bm w_{k}\T\bm w^* &= \bm w_{k-1}\T\bm w^*+y\bm x\T\bm w^*\ge\bm w_{k-1}\T\bm w^*+\gamma\ \Rightarrow\ \bm w_k\T\bm w^*\ge k\gamma && \text{每次错误都朝 }\bm w^*\text{ 前进至少 }\gamma \\
+    \|\bm w_k\|^2 &= \|\bm w_{k-1}\|^2+2y\bm w_{k-1}\T\bm x+\|\bm x\|^2\le\|\bm w_{k-1}\|^2+R^2\ \Rightarrow\ \|\bm w_k\|^2\le kR^2 && \text{分错意味着 }y\bm w_{k-1}\T\bm x\le0 \\
+    k\gamma &\le \bm w_k\T\bm w^*\le\|\bm w_k\|\le\sqrt k\,R\ \Rightarrow\ k\le R^2/\gamma^2 && \text{柯西–施瓦茨}
+    \end{aligned}
+    $$
+    <p>前两行都用了更新规则 $\bm w_k=\bm w_{k-1}+y\bm x$，$(\bm x,y)$ 是这次分错的样本。第二行把平方展开，中间那一项不是正的，所以可以丢掉。第三行的柯西–施瓦茨不等式说 $\bm a\T\bm b\le\|\bm a\|\|\bm b\|$，这里 $\|\bm w^*\|=1$。最后由 $k\gamma\le\sqrt k\,R$，两边除以 $\sqrt k\,\gamma$ 再平方。</p>
+    <p>证明里没有用到样本有多少个，也没有用到维数，所以上界只看 $R$ 和 $\gamma$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>$z$ 是最后一层的打分，$\hat p=\sigma(z)$ 是预测的概率，$y$ 是 0 或 1 的标签。证明：用交叉熵损失时，$\partial\mathcal L/\partial z=\hat p-y$；而若用平方损失 $\frac12(\hat p-y)^2$，则 $\partial\mathcal L/\partial z=(\hat p-y)\hat p(1-\hat p)$。说明后者的问题。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$z$ 先影响 $\hat p$，$\hat p$ 再影响损失，所以用链式法则，把两段导数相乘。</p>
+    $$
+    \begin{aligned}
+    \frac{d\hat p}{dz} &= \hat p(1-\hat p) && \sigma'=\sigma(1-\sigma) \\
+    \text{交叉熵：}\ \frac{\partial\mathcal L}{\partial z} &= \Big(-\frac y{\hat p}+\frac{1-y}{1-\hat p}\Big)\hat p(1-\hat p)=\hat p-y && \text{约掉了 }\hat p(1-\hat p) \\
+    \text{平方损失：}\ \frac{\partial\mathcal L}{\partial z} &= (\hat p-y)\hat p(1-\hat p) && \hat p\approx0\text{ 而 }y=1\text{ 时：错得最离谱，梯度却} \approx0
+    \end{aligned}
+    $$
+    <p>第二行乘开是 $-y(1-\hat p)+(1-y)\hat p$，两个 $y\hat p$ 抵消，剩下 $\hat p-y$。</p>
+    <p>代个数看差别。标签是 1，预测 $\hat p=0.01$，错得很厉害。交叉熵的梯度是 $-0.99$，推力很大；平方损失的梯度是 $-0.99\times0.01\times0.99\approx-0.0098$，只有它的百分之一。所以分类用交叉熵：错得越多，改得越多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>一个 784-256-128-10 的 MLP，也就是 784 个输入、两个隐藏层各有 256 和 128 个单元、10 个输出，一共有多少个参数？He 初始化让权重的方差等于 $2/n_{\text{in}}$，$n_{\text{in}}$ 是这一层的输入个数。第一层权重的标准差是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：每一层的参数是「输入个数 × 输出个数」个权重，再加「输出个数」个偏置。三层加起来：</p>
+    <p>$784\times256+256+256\times128+128+128\times10+10=200\,704+256+32\,768+128+1\,280+10=235\,146$。</p>
+    <p>第一层有 784 个输入，He 的标准差是 $\sqrt{2/784}=0.0505$。</p>
+    <p>八成以上的参数在第一层，因为输入的维数高。图像更大时，这个数会大得难以接受，这是 B13 改用卷积的原因之一。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>一个 20 层的网络，反向传播时，每经过一层，梯度的大小就乘以一个「典型增益」$g$。$g=0.8$ 与 $g=1.2$ 时，第 1 层与第 20 层的梯度之比各约是多少？sigmoid 的导数 $\le0.25$，如果权重本身的增益是 1，这个比最大是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>从第 20 层传到第 1 层，中间经过 19 次相乘，所以比值是 $g^{19}$。</p>
+    <p>$0.8^{19}\approx0.0144$，梯度消失；$1.2^{19}\approx31.9$，梯度爆炸；$0.25^{19}\approx3.6\times10^{-12}$，几乎什么都不剩。</p>
+    <p>增益只偏离 1 两成，19 层以后就差了几十倍。所以初始化要让增益接近 1，并且 sigmoid 不适合做深层网络的隐藏层激活。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>反向 dropout 在训练时以概率 $p$ 把单元置零，并把保留的单元乘以 $1/(1-p)$。为什么要乘？如果不乘，测试时应该怎么做？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：让下一层在训练和测试时看到的输入，平均来说一样大。</p>
+    <p>设单元原来的输出是 $h$，做完 dropout 后是 $\tilde h$。它以概率 $1-p$ 保留，乘以 $1/(1-p)$ 后，$\E[\tilde h]=(1-p)\cdot\frac h{1-p}=h$。下一层输入的期望在训练与测试时一致，测试时直接用完整网络即可。</p>
+    <p>若训练时不缩放，下一层在训练时看到的输入期望是 $(1-p)h$，测试时单元全开，输入却是 $h$，偏大了。所以测试时要把权重或激活乘以 $1-p$ 来匹配，这是原始论文的做法。例如 $p=0.5$、$h=2$，训练时平均是 1，测试时就要把 2 减半。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>你用 MLP 预测股票下月收益。训练损失一直在下降，验证损失在第 5 个 epoch 后开始上升，而且验证集的 $R^2$ 始终为负。你会如何诊断？</p>
+  <details><summary>查看答案</summary>
+    <p>先读懂两个信号。训练损失降、验证损失升，是过拟合。验证集的 $R^2$ 为负，说明连「永远预测历史均值」都不如（B02 的 3.6 节）。也就是说，不只是训练得太久：按平方误差算，模型在哪个 epoch 都没有赢过这个最简单的基准。这还不等于预测完全没用，最后一段会讲。按下面的顺序查：</p>
+    <ol>
+      <li><strong>数据有没有问题。</strong>检查数据泄漏与时间划分：验证集必须在训练集之后。</li>
+      <li><strong>简单模型行不行。</strong>比较历史均值、线性模型和梯度提升树（GBDT）。它们也不行，多半是特征里没有信号，换网络没有用。</li>
+      <li><strong>网络是不是太大。</strong>收益里噪声远多于信号，大网络 5 个 epoch 后就开始拟合噪声。可以缩小网络、加强 dropout 和权重衰减、早停，或者用多个随机种子各训一个网络再取平均。</li>
+      <li><strong>目标能不能更干净。</strong>不预测收益本身，改为预测它在同一时点所有股票里的排名，或者标准化后的收益。也可以缩尾，也就是把极端值截到某个界限。损失可以换成 Huber 损失，它对很大的误差惩罚得轻一些，不会被几个极端值带着走。</li>
+      <li><strong>输入是否正常。</strong>检查特征是否标准化、是否有极端值。</li>
+    </ol>
+    <p>还要注意：即使 $R^2$ 略为负，预测的截面排序仍可能有用。如果你只是买入排名靠前的、卖出排名靠后的，大小猜不准没关系，次序对就行。所以评价指标应与用途一致，例如用信息系数（IC，预测值和实际收益的相关系数），或直接看组合收益。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>BatchNorm 先把批里的 $z_{ij}$ 标准化成 $\hat z_{ij}=(z_{ij}-\mu_j)/\sqrt{\sigma_j^2+\epsilon}$，再输出 $y_{ij}=\gamma_j\hat z_{ij}+\beta_j$。$i$ 是样本，$j$ 是单元，$\mu_j,\sigma_j^2$ 是批内的均值和方差。证明输出 $y_{\cdot j}$ 在批内的均值为 $\beta_j$、标准差为 $|\gamma_j|\sqrt{\sigma_j^2/(\sigma_j^2+\epsilon)}$，这里的标准差是除以 $B$ 的那种；并说明为什么 BN 之前那一层的偏置 $b$ 是多余的。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先求 $\hat z$ 的均值和平方的均值，再用「乘以常数、加上常数」时均值和标准差的变化规则。</p>
+    $$
+    \begin{aligned}
+    \tfrac1B\textstyle\sum_i\hat z_{ij} &= 0,\quad \tfrac1B\textstyle\sum_i\hat z_{ij}^2=\frac{\sigma_j^2}{\sigma_j^2+\epsilon} && \text{分子平方的平均是 }\sigma_j^2 \\
+    \bar y_j &= \gamma_j\cdot0+\beta_j=\beta_j,\quad \operatorname{sd}(y_{\cdot j})=|\gamma_j|\sqrt{\sigma_j^2/(\sigma_j^2+\epsilon)}\approx|\gamma_j| && \text{加常数不变，乘 }\gamma_j\text{ 则乘 }|\gamma_j| \\
+    z_{ij}+b_j-\mu_j(z+b) &= z_{ij}-\mu_j(z) && \text{}b_j\text{ 被减均值抵消}
+    \end{aligned}
+    $$
+    <p>第三行里，$\mu_j(z)$ 表示用 $z$ 算出的批均值。给每个样本都加上 $b_j$，均值也增加 $b_j$，一减就没了。所以加常数会被减均值抵消，前面的偏置取什么值都不影响输出，可以省掉。要整体平移，由 BN 自己的 $\beta_j$ 来做。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）第 10 章深度学习：§10.1 单层神经网络、§10.2 多层神经网络、§10.7 拟合神经网络（§10.7.1 反向传播、§10.7.2 正则化与 SGD、§10.7.3 Dropout 学习）、§10.8 插值与双下降。</li>
+  <li><strong>ESL</strong>（2nd ed.）第 11 章神经网络：§11.3 神经网络、§11.4 拟合神经网络（反向传播）、§11.5 训练中的问题（初始值、过拟合与权重衰减、输入的尺度、隐藏单元与层数、多个极小值）。</li>
+  <li><strong>Murphy PML</strong>（2022）第 13 章结构化数据的神经网络：§13.2 多层感知机（激活函数、万能逼近）、§13.3 反向传播、§13.4 训练神经网络（梯度消失与爆炸、非饱和激活、残差连接、初始化）、§13.5 正则化（权重衰减、Dropout）；§14.2.4 归一化层（BatchNorm、LayerNorm）。</li>
+  <li>补充：Goodfellow, Bengio &amp; Courville (2016) <em>Deep Learning</em> 第 6–8 章；Glorot &amp; Bengio (2010)；He et al. (2015)；Ioffe &amp; Szegedy (2015)；Srivastava et al. (2014)；Gu, Kelly &amp; Xiu (2020) <em>Empirical Asset Pricing via Machine Learning</em>（神经网络在收益预测中的应用与基准比较）。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = z => 1 / (1 + Math.exp(-z));
+  const ACT = {
+    sigmoid: { f: sig, d: (z, a) => a * (1 - a) },
+    tanh: { f: Math.tanh, d: (z, a) => 1 - a * a },
+    relu: { f: z => (z > 0 ? z : 0), d: z => (z > 0 ? 1 : 0) },
+    leaky: { f: z => (z > 0 ? z : 0.1 * z), d: z => (z > 0 ? 1 : 0.1) },
+    gelu: { f: z => z * M.normCdf(z), d: z => M.normCdf(z) + z * Math.exp(-z * z / 2) / Math.sqrt(2 * Math.PI) },
+  };
+  const ANAME = { sigmoid: 'sigmoid', tanh: 'tanh', relu: 'ReLU', leaky: 'Leaky ReLU', gelu: 'GELU' };
+
+  /* ---------- 通用 MLP（二分类，单个 sigmoid 输出） ---------- */
+  function mlpInit(sizes, act, R, scheme = 'auto', bn = false) {
+    const W = [], b = [], G = [], B = [], rm = [], rv = [];
+    for (let l = 0; l < sizes.length - 1; l++) { const a = sizes[l], o = sizes[l + 1], sd = scheme === 'he' || (scheme === 'auto' && act === 'relu') ? Math.sqrt(2 / a) : scheme === 'std1' ? 1 : scheme === 'small' ? 0.01 : Math.sqrt(2 / (a + o)); const w = new Float64Array(a * o); for (let i = 0; i < a * o; i++) w[i] = sd * R.normal(); W.push(w); b.push(new Float64Array(o)); G.push(new Float64Array(o).fill(1)); B.push(new Float64Array(o)); rm.push(new Float64Array(o)); rv.push(new Float64Array(o).fill(1)); }
+    return { sizes, act, W, b, G, B, rm, rv, bn };
+  }
+  function mlpForward(net, X, n, opt = {}) {
+    const L = net.W.length, H = [X], Zs = [], Ys = [], Xh = [], St = [], masks = [], af = ACT[net.act].f;
+    for (let l = 0; l < L; l++) { const a = net.sizes[l], o = net.sizes[l + 1], Hin = H[l], W = net.W[l], bb = net.b[l], Z = new Float64Array(n * o);
+      for (let i = 0; i < n; i++) for (let j = 0; j < o; j++) { let s = bb[j]; for (let k = 0; k < a; k++) s += Hin[i * a + k] * W[k * o + j]; Z[i * o + j] = s; }
+      Zs.push(Z);
+      if (l === L - 1) { const P = new Float64Array(n); for (let i = 0; i < n; i++) P[i] = sig(Z[i]); H.push(P); break; }
+      let Y = Z;
+      if (net.bn) { Y = new Float64Array(n * o); const xh = new Float64Array(n * o), inv = new Float64Array(o); for (let j = 0; j < o; j++) { let mu, va; if (opt.train) { mu = 0; for (let i = 0; i < n; i++) mu += Z[i * o + j]; mu /= n; va = 0; for (let i = 0; i < n; i++) va += (Z[i * o + j] - mu) ** 2; va /= n; net.rm[l][j] = 0.9 * net.rm[l][j] + 0.1 * mu; net.rv[l][j] = 0.9 * net.rv[l][j] + 0.1 * va; } else { mu = net.rm[l][j]; va = net.rv[l][j]; } inv[j] = 1 / Math.sqrt(va + 1e-5); for (let i = 0; i < n; i++) { const v = (Z[i * o + j] - mu) * inv[j]; xh[i * o + j] = v; Y[i * o + j] = net.G[l][j] * v + net.B[l][j]; } } Xh.push(xh); St.push(inv); }
+      Ys.push(Y); const A = new Float64Array(n * o); for (let i = 0; i < n * o; i++) A[i] = af(Y[i]);
+      if (opt.train && opt.drop > 0) { const mk = new Float64Array(n * o); for (let i = 0; i < n * o; i++) { mk[i] = opt.R.random() > opt.drop ? 1 / (1 - opt.drop) : 0; A[i] *= mk[i]; } masks.push(mk); } else masks.push(null);
+      H.push(A); }
+    return { H, Zs, Ys, Xh, St, masks, n, P: H[H.length - 1] };
+  }
+  function mlpBackward(net, c, y, l2 = 0) {
+    const L = net.W.length, n = c.n, gW = [], gb = [], gG = [], gB = [], ad = ACT[net.act].d; let d = new Float64Array(n); for (let i = 0; i < n; i++) d[i] = (c.P[i] - y[i]) / n;
+    for (let l = L - 1; l >= 0; l--) { const a = net.sizes[l], o = net.sizes[l + 1], Hin = c.H[l], W = net.W[l], g = new Float64Array(a * o), gbb = new Float64Array(o);
+      for (let i = 0; i < n; i++) for (let j = 0; j < o; j++) { const dij = d[i * o + j]; if (!dij) continue; gbb[j] += dij; for (let k = 0; k < a; k++) g[k * o + j] += Hin[i * a + k] * dij; }
+      if (l2) for (let k = 0; k < a * o; k++) g[k] += l2 * W[k];
+      gW[l] = g; gb[l] = gbb; if (l === 0) break;
+      const dH = new Float64Array(n * a); for (let i = 0; i < n; i++) for (let k = 0; k < a; k++) { let s = 0; for (let j = 0; j < o; j++) s += d[i * o + j] * W[k * o + j]; dH[i * a + k] = s; }
+      const pl = l - 1, mk = c.masks[pl], Y = c.Ys[pl], A = c.H[l], dY = new Float64Array(n * a); for (let i = 0; i < n * a; i++) { let v = dH[i]; if (mk) v *= mk[i]; const av = mk ? (mk[i] ? A[i] / mk[i] : ACT[net.act].f(Y[i])) : A[i]; dY[i] = v * ad(Y[i], av); }
+      if (net.bn) { const xh = c.Xh[pl], inv = c.St[pl], dz = new Float64Array(n * a), gg = new Float64Array(a), gB2 = new Float64Array(a); for (let j = 0; j < a; j++) { let s1 = 0, s2 = 0; for (let i = 0; i < n; i++) { const g0 = dY[i * a + j]; gB2[j] += g0; gg[j] += g0 * xh[i * a + j]; const dx = g0 * net.G[pl][j]; s1 += dx; s2 += dx * xh[i * a + j]; } for (let i = 0; i < n; i++) dz[i * a + j] = inv[j] / n * (n * dY[i * a + j] * net.G[pl][j] - s1 - xh[i * a + j] * s2); } gG[pl] = gg; gB[pl] = gB2; d = dz; } else d = dY; }
+    return { gW, gb, gG, gB };
+  }
+  const bce = (P, y) => { let s = 0; for (let i = 0; i < y.length; i++) { const p = Math.min(Math.max(P[i], 1e-12), 1 - 1e-12); s -= y[i] * Math.log(p) + (1 - y[i]) * Math.log(1 - p); } return s / y.length; };
+  function adamNew(net) { const z = arr => arr.map(a => new Float64Array(a.length)); return { t: 0, m: [z(net.W), z(net.b), z(net.G), z(net.B)], v: [z(net.W), z(net.b), z(net.G), z(net.B)] }; }
+  function adamStep(net, g, st, lr) { st.t++; const P = [net.W, net.b, net.G, net.B], Gs = [g.gW, g.gb, g.gG, g.gB], c1 = 1 - 0.9 ** st.t, c2 = 1 - 0.999 ** st.t; for (let q = 0; q < 4; q++) for (let l = 0; l < P[q].length; l++) { const gr = Gs[q][l]; if (!gr) continue; const p = P[q][l], m = st.m[q][l], v = st.v[q][l]; for (let i = 0; i < p.length; i++) { m[i] = 0.9 * m[i] + 0.1 * gr[i]; v[i] = 0.999 * v[i] + 0.001 * gr[i] * gr[i]; p[i] -= lr * (m[i] / c1) / (Math.sqrt(v[i] / c2) + 1e-8); } } }
+  const flat = X => { const n = X.length, d = X[0].length, out = new Float64Array(n * d); X.forEach((x, i) => x.forEach((v, j) => (out[i * d + j] = v))); return out; };
+  /* ---------- 数据 ---------- */
+  function dataset(kind, R, n, noise = 1) { const X = [], y = []; for (let i = 0; i < n; i++) { const c = i % 2; let x; if (kind === 'circles') { const r = c ? 0.5 : 1, t = 2 * Math.PI * R.random(); x = [r * Math.cos(t) + 0.1 * noise * R.normal(), r * Math.sin(t) + 0.1 * noise * R.normal()]; } else if (kind === 'xor') { x = [2 * R.random() - 1, 2 * R.random() - 1]; y.push(x[0] * x[1] > 0 ? 1 : 0); X.push([x[0] + 0.05 * noise * R.normal(), x[1] + 0.05 * noise * R.normal()]); continue; } else if (kind === 'spiral') { const t = 0.12 + 0.88 * R.random(), r = 1.25 * t, a = 3.6 * Math.PI * t + c * Math.PI; x = [r * Math.cos(a) + 0.04 * noise * R.normal(), r * Math.sin(a) + 0.04 * noise * R.normal()]; } else { const t = Math.PI * R.random(); x = c ? [1 - Math.cos(t), 0.5 - Math.sin(t)] : [Math.cos(t), Math.sin(t)]; x = [(x[0] - 0.5) / 1.2 + 0.15 * noise * R.normal() / 1.2, (x[1] - 0.25) / 1.2 + 0.15 * noise * R.normal() / 1.2]; } X.push(x); y.push(c); } return { X, y }; }
+  const GRID = M.linspace(-1.5, 1.5, 46);
+  const gridX = flat(GRID.flatMap(yv => GRID.map(xv => [xv, yv])));
+  const boundaryTrace = (P, net) => { const out = mlpForward(net, gridX, GRID.length * GRID.length).P, Z = GRID.map((_, i) => Array.from(out.slice(i * GRID.length, (i + 1) * GRID.length))); return { type: 'contour', x: GRID, y: GRID, z: Z, zmin: 0, zmax: 1, colorscale: [[0, SC.alpha(P.c[0], 0.55)], [0.5, P.surface], [1, SC.alpha(P.c[1], 0.55)]], contours: { coloring: 'heatmap', showlines: false, start: 0, end: 1, size: 0.1 }, line: { width: 0 }, showscale: false, hoverinfo: 'skip' }; };
+  const ptsTrace = (P, X, y, open, name) => ({ x: X.map(v => v[0]), y: X.map(v => v[1]), mode: 'markers', marker: { color: open ? 'rgba(0,0,0,0)' : y.map(c => (c ? P.c[1] : P.c[0])), size: open ? 6 : 7, line: { color: open ? y.map(c => (c ? P.c[1] : P.c[0])) : P.surface, width: open ? 1.5 : 1 } }, name, hoverinfo: 'skip' });
+
+  /* ====================== 图 1：感知机 ====================== */
+  (function () {
+    const s = { kind: 'wide' };
+    const ro = SC.readout('ro-perc');
+    let seeder;
+    const gen = R => { s.R = R; const X = [], y = []; if (s.kind === 'xor') { for (let i = 0; i < 40; i++) { const x = [2 * R.random() - 1, 2 * R.random() - 1]; if (Math.abs(x[0]) < 0.1 || Math.abs(x[1]) < 0.1) { i--; continue; } X.push(x); y.push(x[0] * x[1] > 0 ? 1 : -1); } } else { const mg = s.kind === 'wide' ? 0.35 : 0.04, wv = [0.8, -0.6], b0 = 0.2; while (X.length < 40) { const x = [2 * R.random() - 1, 2 * R.random() - 1], m = wv[0] * x[0] + wv[1] * x[1] + b0; if (Math.abs(m) < mg) continue; X.push(x); y.push(m > 0 ? 1 : -1); } const Xa = X.map(x => [x[0], x[1], 1]), R2 = Math.max(...Xa.map(x => x[0] ** 2 + x[1] ** 2 + 1)), nw = Math.hypot(wv[0], wv[1], b0), gm = Math.min(...Xa.map((x, i) => y[i] * (wv[0] * x[0] + wv[1] * x[1] + b0))) / nw; s.bound = R2 / gm ** 2; } s.X = X; s.y = y; reset(); };
+    const reset = () => { s.w = [0, 0, 0]; s.i = 0; s.mist = 0; s.ep = 0; s.cleanEp = false; s.lastUp = false; s.errEp = 0; };
+    const step = () => { const x = s.X[s.i], yy = s.y[s.i], m = yy * (s.w[0] * x[0] + s.w[1] * x[1] + s.w[2]); s.lastUp = m <= 0; if (s.lastUp) { s.w = [s.w[0] + yy * x[0], s.w[1] + yy * x[1], s.w[2] + yy]; s.mist++; s.errEp++; } s.cur = s.i; s.i++; if (s.i >= s.X.length) { s.i = 0; s.ep++; s.cleanEp = s.errEp === 0; s.errEp = 0; } return !(s.cleanEp) && s.ep < 60; };
+    SC.segmented('ctl-perc', { label: '数据', options: [{ value: 'wide', label: '间隔大' }, { value: 'narrow', label: '间隔小' }, { value: 'xor', label: 'XOR' }], value: s.kind, onChange: v => { s.kind = v; gen(s.R); ch.update(); } });
+    SC.animator('ctl-perc', { interval: 60, step: () => { const r = step(); ch.update(); return r; }, reset: () => { reset(); ch.update(); } });
+    seeder = SC.seedControl('ctl-perc', { seed: 121, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-perc', P => { const w = s.w, xs = [-1.2, 1.2], line = Math.abs(w[1]) > 1e-9 ? { x: xs, y: xs.map(x => -(w[0] * x + w[2]) / w[1]) } : Math.abs(w[0]) > 1e-9 ? { x: [-w[2] / w[0], -w[2] / w[0]], y: xs } : { x: [], y: [] }, nr = Math.hypot(w[0], w[1]) || 1, cx = 0, cy = Math.abs(w[1]) > 1e-9 ? -(w[2]) / w[1] : 0;
+      ro.set(`第 ${s.ep + 1} 个 epoch，样本 ${s.i}/${s.X.length} &nbsp;·&nbsp; 累计错误（更新）${s.mist} 次${s.kind !== 'xor' ? `（Novikoff 上界 $R^2/\\gamma^2=${F(s.bound, 0)}$）` : ''} &nbsp;·&nbsp; $\\bm w=(${F(w[0], 2)},${F(w[1], 2)})$，$b=${F(w[2], 2)}$ &nbsp;·&nbsp; ${s.cleanEp ? '<b>一整个 epoch 没有错误：已收敛</b>' : s.ep >= 60 ? '60 个 epoch 仍未收敛' : s.lastUp ? '刚才分错，已更新' : ''}`);
+      return { data: [
+        ptsTrace(P, s.X.filter((_, i) => s.y[i] < 0), s.y.filter(v => v < 0).map(() => 0), false, '−1'),
+        ptsTrace(P, s.X.filter((_, i) => s.y[i] > 0), s.y.filter(v => v > 0).map(() => 1), false, '+1'),
+        { ...line, mode: 'lines', line: { color: P.ink, width: 2.5 }, name: '决策边界', hoverinfo: 'skip' },
+        ...(s.cur != null ? [{ x: [s.X[s.cur][0]], y: [s.X[s.cur][1]], mode: 'markers', marker: { size: 16, color: 'rgba(0,0,0,0)', line: { color: P.ink, width: 2.5 } }, name: '当前样本', hoverinfo: 'skip' }] : []),
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, annotations: nr > 1e-9 && Math.abs(cy) < 1.2 ? [{ x: cx + 0.4 * w[0] / nr, y: cy + 0.4 * w[1] / nr, ax: cx, ay: cy, xref: 'x', yref: 'y', axref: 'x', ayref: 'y', showarrow: true, arrowhead: 2, arrowwidth: 2, arrowcolor: P.c[2] }] : [], xaxis: { title: { text: 'x₁' }, range: [-1.2, 1.2], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-1.2, 1.2], scaleanchor: 'x' } } }; });
+  })();
+
+  /* ====================== 图 2：激活函数 ====================== */
+  (function () {
+    const s = { a: 'sigmoid', sd: 2 }, Z = M.linspace(-5, 5, 201);
+    const ro = SC.readout('ro-act');
+    let seeder;
+    const gen = R => { s.z = M.range(0, 2000).map(() => R.normal()); };
+    SC.segmented('ctl-act', { label: '激活函数', options: Object.entries(ANAME).map(([value, label]) => ({ value, label })), value: s.a, onChange: v => { s.a = v; up(); } });
+    SC.slider('ctl-act', { label: '预激活标准差 $\\sigma$', min: 0.2, max: 5, step: 0.1, value: s.sd, onInput: v => { s.sd = v; chH.update(); } });
+    seeder = SC.seedControl('ctl-act', { seed: 122, fixed: false, onResample: R => { gen(R); chH.update(); } });
+    gen(seeder.rng());
+    function up() { chF.update(); chH.update(); }
+    const chF = SC.chart('ch-act-f', P => { const A = ACT[s.a]; return { data: [{ x: Z, y: Z.map(A.f), mode: 'lines', line: { color: P.c[0], width: 3 }, name: 'φ(z)', hoverinfo: 'skip' }, { x: Z, y: Z.map(z => A.d(z, A.f(z))), mode: 'lines', line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: "φ′(z)", hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'z' } }, yaxis: { title: { text: '值' }, range: [-1.2, 2.2] } } }; });
+    const chH = SC.chart('ch-act-h', P => { const A = ACT[s.a], d = s.z.map(z => A.d(z * s.sd, A.f(z * s.sd))), mu = M.mean(d), sat = d.filter(v => v < 0.05).length / d.length, h = M.histogram(d, 0, 1.2, 48);
+      ro.set(`${ANAME[s.a]}，$z\\sim\\N(0,${F(s.sd, 1)}^2)$：平均导数 $\\E[\\phi'(z)]=${F(mu, 3)}$ &nbsp;·&nbsp; 导数 $\\lt0.05$（饱和 / 关闭）的比例 ${(100 * sat).toFixed(1)}% &nbsp;·&nbsp; 粗略看，10 层后梯度乘以 $\\E[\\phi']^{10}\\approx${F(mu ** 10, 2)}$`);
+      return { data: [{ type: 'bar', x: h.centers, y: h.density.map(v => v * h.width), marker: { color: SC.alpha(P.c[1], 0.7) }, name: "φ′(z) 的分布", hovertemplate: "φ′≈%{x:.2f}: %{y:.3f}<extra></extra>" }], layout: { showlegend: false, xaxis: { title: { text: "导数 φ′(z)" }, range: [0, 1.2] }, yaxis: { title: { text: '比例' } } } }; });
+  })();
+
+  /* ====================== 图 3：计算图 ====================== */
+  (function () {
+    const s = { x1: 1, x2: -0.5, y: 1, stage: 0 }, N = 10;
+    const ro = SC.readout('ro-cg');
+    let seeder;
+    const gen = R => { s.R = R; s.w = { w11: 0.8 * R.normal(), w12: 0.8 * R.normal(), w21: 0.8 * R.normal(), w22: 0.8 * R.normal(), b1: 0.3 * R.normal(), b2: 0.3 * R.normal(), v1: R.normal(), v2: R.normal(), c: 0.3 * R.normal() }; s.stage = 0; };
+    const fwd = (w, x1, x2) => { const z1 = w.w11 * x1 + w.w12 * x2 + w.b1, z2 = w.w21 * x1 + w.w22 * x2 + w.b2, h1 = Math.tanh(z1), h2 = Math.tanh(z2), o = w.v1 * h1 + w.v2 * h2 + w.c, p = sig(o), L = -(s.y * Math.log(p) + (1 - s.y) * Math.log(1 - p)); return { z1, z2, h1, h2, o, p, L }; };
+    const bwd = (w, f) => { const dL = 1, dp = -(s.y / f.p) + (1 - s.y) / (1 - f.p), dO = f.p - s.y, dh1 = dO * w.v1, dh2 = dO * w.v2, dz1 = dh1 * (1 - f.h1 ** 2), dz2 = dh2 * (1 - f.h2 ** 2), dx1 = dz1 * w.w11 + dz2 * w.w21, dx2 = dz1 * w.w12 + dz2 * w.w22; return { dL, dp, o: dO, h1: dh1, h2: dh2, z1: dz1, z2: dz2, x1: dx1, x2: dx2, gw: { w11: dz1 * s.x1, w12: dz1 * s.x2, w21: dz2 * s.x1, w22: dz2 * s.x2, b1: dz1, b2: dz2, v1: dO * f.h1, v2: dO * f.h2, c: dO } }; };
+    const fdCheck = () => { const e = 1e-6, out = {}; Object.keys(s.w).forEach(k => { const a = { ...s.w }, b = { ...s.w }; a[k] += e; b[k] -= e; out[k] = (fwd(a, s.x1, s.x2).L - fwd(b, s.x1, s.x2).L) / (2 * e); }); return out; };
+    const STEPS = [
+      ['前向 1：隐藏层预激活', 'z_1=w_{11}x_1+w_{12}x_2+b_1,\\quad z_2=w_{21}x_1+w_{22}x_2+b_2'],
+      ['前向 2：tanh', 'h_i=\\tanh z_i'],
+      ['前向 3：输出 logit', 'o=v_1h_1+v_2h_2+c'],
+      ['前向 4：sigmoid', '\\hat p=\\sigma(o)=1/(1+e^{-o})'],
+      ['前向 5：损失', '\\mathcal L=-[y\\log\\hat p+(1-y)\\log(1-\\hat p)]'],
+      ['反向 1：从损失到概率', '\\partial\\mathcal L/\\partial\\hat p=-y/\\hat p+(1-y)/(1-\\hat p)'],
+      ['反向 2：穿过 sigmoid', '\\partial\\mathcal L/\\partial o=\\partial\\mathcal L/\\partial\\hat p\\cdot\\hat p(1-\\hat p)=\\hat p-y'],
+      ['反向 3：到隐藏单元', '\\partial\\mathcal L/\\partial h_i=\\partial\\mathcal L/\\partial o\\cdot v_i,\\quad \\partial\\mathcal L/\\partial v_i=\\partial\\mathcal L/\\partial o\\cdot h_i'],
+      ['反向 4：穿过 tanh', '\\partial\\mathcal L/\\partial z_i=\\partial\\mathcal L/\\partial h_i\\cdot(1-h_i^2)'],
+      ['反向 5：到输入与第一层权重', '\\partial\\mathcal L/\\partial w_{ij}=\\partial\\mathcal L/\\partial z_i\\cdot x_j,\\quad \\partial\\mathcal L/\\partial x_j=\\textstyle\\sum_i\\partial\\mathcal L/\\partial z_i\\cdot w_{ij}'],
+    ];
+    SC.slider('ctl-cg', { label: '$x_1$', min: -3, max: 3, step: 0.1, value: s.x1, onInput: v => { s.x1 = v; draw(); } });
+    SC.slider('ctl-cg', { label: '$x_2$', min: -3, max: 3, step: 0.1, value: s.x2, onInput: v => { s.x2 = v; draw(); } });
+    SC.segmented('ctl-cg', { label: '标签 $y$', options: [{ value: '1', label: '1' }, { value: '0', label: '0' }], value: '1', onChange: v => { s.y = +v; draw(); } });
+    SC.button('ctl-cg', { label: '下一步', primary: true, onClick: () => { s.stage = Math.min(N, s.stage + 1); draw(); } });
+    SC.button('ctl-cg', { label: '全部完成', onClick: () => { s.stage = N; draw(); } });
+    SC.button('ctl-cg', { label: '重新开始', onClick: () => { s.stage = 0; draw(); } });
+    SC.button('ctl-cg', { label: '梯度下降一步（η = 0.5）', onClick: () => { const f = fwd(s.w, s.x1, s.x2), g = bwd(s.w, f).gw; s.before = f.L; Object.keys(s.w).forEach(k => (s.w[k] -= 0.5 * g[k])); s.stage = N; s.stepped = true; draw(); } });
+    seeder = SC.seedControl('ctl-cg', { seed: 123, fixed: false, onResample: R => { gen(R); s.stepped = false; draw(); } });
+    gen(seeder.rng());
+    const host = document.getElementById('cg-wrap');
+    function draw() {
+      const f = fwd(s.w, s.x1, s.x2), b = bwd(s.w, f), st = s.stage, fs = st, bs = Math.max(0, st - 5);
+      const col = [58, 330, 480, 650, 790, 910], nodes = [
+        { k: 'x1', l: 'x₁', x: col[0], y: 70, v: s.x1, fv: 0, g: b.x1, gb: 5 }, { k: 'x2', l: 'x₂', x: col[0], y: 230, v: s.x2, fv: 0, g: b.x2, gb: 5 },
+        { k: 'z1', l: 'z₁', x: col[1], y: 70, v: f.z1, fv: 1, g: b.z1, gb: 4 }, { k: 'z2', l: 'z₂', x: col[1], y: 230, v: f.z2, fv: 1, g: b.z2, gb: 4 },
+        { k: 'h1', l: 'h₁ = tanh', x: col[2], y: 70, v: f.h1, fv: 2, g: b.h1, gb: 3 }, { k: 'h2', l: 'h₂ = tanh', x: col[2], y: 230, v: f.h2, fv: 2, g: b.h2, gb: 3 },
+        { k: 'o', l: 'o', x: col[3], y: 150, v: f.o, fv: 3, g: b.o, gb: 2 }, { k: 'p', l: 'p̂ = σ(o)', x: col[4], y: 150, v: f.p, fv: 4, g: b.dp, gb: 1 }, { k: 'L', l: 'ℒ', x: col[5], y: 150, v: f.L, fv: 5, g: 1, gb: 0 } ];
+      const pos = Object.fromEntries(nodes.map(n => [n.k, n]));
+      const edges = [['x1', 'z1', 'w11'], ['x2', 'z1', 'w12'], ['x1', 'z2', 'w21'], ['x2', 'z2', 'w22'], ['z1', 'h1'], ['z2', 'h2'], ['h1', 'o', 'v1'], ['h2', 'o', 'v2'], ['o', 'p'], ['p', 'L']];
+      const showV = n => n.fv === 0 || fs >= n.fv, showG = n => st > 5 && bs >= n.gb + 0 && (n.gb <= bs - 0) , fmt = v => (Math.abs(v) >= 100 ? v.toExponential(1) : v.toFixed(3));
+      let lab = ''; let svg = `<svg id="cg-svg" viewBox="0 0 970 330" xmlns="http://www.w3.org/2000/svg"><defs><marker id="cg-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:var(--axis)"/></marker></defs>`;
+      edges.forEach(([a, c, wk]) => { const A = pos[a], C = pos[c], x1 = A.x + 52, x2 = C.x - 52, fr = wk && wk[0] === 'w' ? (wk === 'w11' || wk === 'w22' ? 0.3 : 0.62) : 0.5, mx = x1 + fr * (x2 - x1), my = A.y + fr * (C.y - A.y); svg += `<line x1="${x1}" y1="${A.y}" x2="${x2}" y2="${C.y}" style="stroke:var(--axis);stroke-width:1.5" marker-end="url(#cg-arr)"/>`; if (wk) { const gshow = st >= (wk[0] === 'v' ? 8 : 10); lab += `<text x="${mx}" y="${my - 6}" text-anchor="middle" font-size="12" style="fill:var(--ink-2);paint-order:stroke;stroke:var(--surface);stroke-width:4px">${wk.replace(/(\d)(\d)?/, (m0, p1, p2) => (p2 ? `₍${p1}${p2}₎` : `₍${p1}₎`)).replace('₍', '').replace('₎', '')}=${s.w[wk].toFixed(2)}</text>`; if (gshow) lab += `<text x="${mx}" y="${my + 12}" text-anchor="middle" font-size="11" style="fill:var(--c2);paint-order:stroke;stroke:var(--surface);stroke-width:4px">∂=${fmt(b.gw[wk])}</text>`; } });
+      nodes.forEach(n => { const act = (st >= 1 && st <= 5 && n.fv === st) || (st > 5 && n.gb === st - 6 + 0 && st - 5 === 5 - n.gb + 0); svg += `<g class="nd"><rect x="${n.x - 52}" y="${n.y - 34}" width="104" height="68" style="fill:var(--surface-2);stroke:${act ? 'var(--c3)' : 'var(--border)'};stroke-width:${act ? 3 : 1.5}"/><text x="${n.x}" y="${n.y - 14}" text-anchor="middle" font-size="13" font-weight="600" style="fill:var(--ink)">${n.l}</text>`; if (showV(n)) svg += `<text x="${n.x}" y="${n.y + 5}" text-anchor="middle" font-size="13" style="fill:var(--c1)">${fmt(n.v)}</text>`; if (st > 5 && (5 - n.gb) <= bs - 0 && n.gb >= 5 - bs) svg += `<text x="${n.x}" y="${n.y + 24}" text-anchor="middle" font-size="12" style="fill:var(--c2)">∂=${fmt(n.g)}</text>`; svg += `</g>`; });
+      svg += lab; svg += `<text x="485" y="318" text-anchor="middle" font-size="12" style="fill:var(--ink-2)">每个节点：名称 / 值（蓝）/ ∂ℒ/∂节点（橙）；边上：权重与 ∂ℒ/∂权重</text></svg>`;
+      host.innerHTML = svg;
+      const fd = fdCheck(), maxErr = Math.max(...Object.keys(s.w).map(k => Math.abs(fd[k] - b.gw[k])));
+      const cur = st === 0 ? '点击「下一步」开始前向传播' : `<b>${STEPS[st - 1][0]}</b>：$${STEPS[st - 1][1]}$`;
+      ro.set(`${cur} &nbsp;·&nbsp; 损失 $\\mathcal L=${F(f.L, 4)}$${s.stepped && s.before != null ? `（梯度下降一步前为 $${F(s.before, 4)}$）` : ''} &nbsp;·&nbsp; ${st === N ? `有限差分检查：9 个参数梯度的最大误差 $${F(maxErr, 2)}$` : `第 ${st} / ${N} 步`}`);
+      if (window.renderMathInElement) renderMathInElement(document.getElementById('ro-cg'), { delimiters: [{ left: '$', right: '$', display: false }], throwOnError: false });
+    }
+    draw();
+  })();
+
+  /* ====================== 图 4：浏览器内训练 ====================== */
+  (function () {
+    const s = { kind: 'circles', arch: '1x4', act: 'tanh', lr: 0.03, l2: 0, view: '2d' }, ARCH = { '0': [], '1x4': [4], '1x16': [16], '2x8': [8, 8], '3x16': [16, 16, 16] };
+    const ro = SC.readout('ro-play');
+    let seeder;
+    const gen = R => { s.R = R; const D = dataset(s.kind, R, 300); const idx = M.range(0, 300); s.tr = { X: D.X.slice(0, 210), y: D.y.slice(0, 210) }; s.te = { X: D.X.slice(210), y: D.y.slice(210) }; s.Xtr = flat(s.tr.X); s.Xte = flat(s.te.X); reinit(); };
+    const reinit = () => { s.net = mlpInit([2, ...ARCH[s.arch], 1], s.act, SC.rng(Math.floor(s.R.random() * 1e9))); s.opt = adamNew(s.net); s.hist = []; s.ep = 0; record(); };
+    const record = () => { const ptr = mlpForward(s.net, s.Xtr, 210).P, pte = mlpForward(s.net, s.Xte, 90).P, acc = (P, y) => y.filter((v, i) => (P[i] > 0.5 ? 1 : 0) === v).length / y.length; s.hist.push({ ep: s.ep, tr: bce(ptr, s.tr.y), te: bce(pte, s.te.y), atr: acc(ptr, s.tr.y), ate: acc(pte, s.te.y) }); };
+    const train = k => { for (let i = 0; i < k; i++) { const c = mlpForward(s.net, s.Xtr, 210, { train: true }), g = mlpBackward(s.net, c, s.tr.y, s.l2); adamStep(s.net, g, s.opt, s.lr); s.ep++; } record(); };
+    SC.segmented('ctl-play', { label: '数据', options: [{ value: 'circles', label: '同心圆' }, { value: 'xor', label: 'XOR' }, { value: 'moons', label: '双月' }, { value: 'spiral', label: '螺旋' }], value: s.kind, onChange: v => { s.kind = v; gen(s.R); up(); } });
+    SC.segmented('ctl-play', { label: '隐藏层', options: Object.keys(ARCH).map(k => ({ value: k, label: k === '0' ? '无' : k.replace('x', ' × ') })), value: s.arch, onChange: v => { s.arch = v; reinit(); up(); } });
+    SC.segmented('ctl-play', { label: '激活', options: [{ value: 'tanh', label: 'tanh' }, { value: 'relu', label: 'ReLU' }], value: s.act, onChange: v => { s.act = v; reinit(); up(); } });
+    SC.slider('ctl-play', { label: '学习率', min: -3, max: -0.5, step: 0.1, value: Math.log10(s.lr), fmt: v => (10 ** v).toPrecision(2), onInput: v => { s.lr = 10 ** v; reinit(); up(); } });
+    SC.slider('ctl-play', { label: 'L2', min: 0, max: 0.05, step: 0.005, value: s.l2, fmt: v => v.toFixed(3), onInput: v => { s.l2 = v; reinit(); up(); } });
+    SC.segmented('ctl-play', { label: '视图', options: [{ value: '2d', label: '2D 决策区域' }, { value: '3d', label: '3D logit 曲面' }], value: s.view, onChange: v => { s.view = v; up(); } });
+    SC.animator('ctl-play', { interval: 50, step: () => { train(10); up(); return s.ep < 3000; }, reset: () => { reinit(); up(); } });
+    seeder = SC.seedControl('ctl-play', { seed: 124, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chB.update(); chL.update(); }
+    const CL = 12, clip = v => Math.max(-CL, Math.min(CL, v));
+    function surface3d(P) {
+      const n = GRID.length, f = mlpForward(s.net, gridX, n * n), zl = f.Zs[f.Zs.length - 1], Z = GRID.map((_, i) => Array.from(zl.slice(i * n, (i + 1) * n), clip)), Pc = GRID.map((_, i) => Array.from(f.P.slice(i * n, (i + 1) * n)));
+      const ft = mlpForward(s.net, s.Xtr, 210), zt = ft.Zs[ft.Zs.length - 1];
+      const ax = (t, r) => ({ title: { text: t }, range: r, color: P.ink2, gridcolor: P.grid, zerolinecolor: P.axis, backgroundcolor: P.surface, showbackground: true });
+      const pts = k => { const I = M.range(0, 210).filter(i => s.tr.y[i] === k); return { type: 'scatter3d', mode: 'markers', x: I.map(i => s.tr.X[i][0]), y: I.map(i => s.tr.X[i][1]), z: I.map(i => clip(zt[i]) + 0.15), marker: { size: 3, color: k ? P.c[1] : P.c[0], line: { color: P.surface, width: 0.5 } }, name: '类别 ' + k, hovertemplate: 'z = %{z:.2f}<extra>类别 ' + k + '</extra>' }; };
+      return { data: [{ type: 'surface', x: GRID, y: GRID, z: Z, surfacecolor: Pc, cmin: 0, cmax: 1, colorscale: [[0, P.c[0]], [0.5, P.surface], [1, P.c[1]]], opacity: 0.85, showscale: false, hovertemplate: 'x₁=%{x:.2f}, x₂=%{y:.2f}<br>z=%{z:.2f}<extra></extra>', contours: { z: { show: true, start: 0, end: 0.001, size: 1, color: P.ink, width: 6, usecolormap: false } } }, pts(0), pts(1)],
+        layout: { uirevision: 'mlp3d', margin: { l: 0, r: 0, t: 10, b: 0 }, legend: { orientation: 'h', y: 1.04 }, scene: { aspectmode: 'manual', aspectratio: { x: 1, y: 1, z: 0.6 }, xaxis: ax('x₁', [-1.5, 1.5]), yaxis: ax('x₂', [-1.5, 1.5]), zaxis: ax('logit z', [-CL - 1.5, CL + 1.5]), camera: { eye: { x: 1.4, y: -1.5, z: 1.0 } } } } };
+    }
+    const chB = SC.chart('ch-play-b', P => { const h = s.hist[s.hist.length - 1], np = s.net.W.reduce((t, w) => t + w.length, 0) + s.net.b.reduce((t, b) => t + b.length, 0); ro.set(`epoch ${s.ep} &nbsp;·&nbsp; 参数 ${np} 个 &nbsp;·&nbsp; 训练损失 $${F(h.tr, 3)}$、准确率 ${(100 * h.atr).toFixed(1)}% &nbsp;·&nbsp; 测试损失 $${F(h.te, 3)}$、准确率 ${(100 * h.ate).toFixed(1)}%`); if (s.view === '3d') return surface3d(P); return { data: [boundaryTrace(P, s.net), ptsTrace(P, s.tr.X, s.tr.y, false, '训练'), ptsTrace(P, s.te.X, s.te.y, true, '测试')], layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-1.5, 1.5], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-1.5, 1.5], scaleanchor: 'x' } } }; });
+    const chL = SC.chart('ch-play-l', P => ({ data: [{ x: s.hist.map(h => h.ep), y: s.hist.map(h => h.tr), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '训练', hovertemplate: 'epoch %{x}<br>%{y:.4f}<extra>训练</extra>' }, { x: s.hist.map(h => h.ep), y: s.hist.map(h => h.te), mode: 'lines', line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: '测试', hovertemplate: 'epoch %{x}<br>%{y:.4f}<extra>测试</extra>' }], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'epoch' }, rangemode: 'tozero' }, yaxis: { title: { text: '交叉熵（对数）' }, type: 'log' } } }));
+  })();
+
+  /* ====================== 图 5：初始化 ====================== */
+  (function () {
+    const lr = a => { const v = a.filter(x => x > 0), lo = Math.log10(Math.max(Math.min(...v), 1e-30)), hi = Math.log10(Math.max(...v)), c = (lo + hi) / 2; return hi - lo < 2 ? [c - 1.1, c + 1.1] : [lo - 0.3, hi + 0.3]; };
+    const s = { act: 'relu', sch: 'he' }, D = 15, W = 100, n = 500;
+    const ro = SC.readout('ro-init');
+    let seeder;
+    const gen = R => { s.R = R; s.X = new Float64Array(n * W); for (let i = 0; i < n * W; i++) s.X[i] = R.normal(); s.y = M.range(0, n).map(() => (R.random() < 0.5 ? 1 : 0)); s.seed = Math.floor(R.random() * 1e9); comp(); };
+    const comp = () => { const net = mlpInit([W, ...new Array(D).fill(W), 1], s.act, SC.rng(s.seed), s.sch), c = mlpForward(net, s.X, n), g = mlpBackward(net, c, s.y); s.sd = M.range(1, D + 1).map(l => { const H = c.H[l]; let m = 0, v = 0; for (let i = 0; i < H.length; i++) m += H[i]; m /= H.length; for (let i = 0; i < H.length; i++) v += (H[i] - m) ** 2; return Math.sqrt(v / H.length); }); s.gn = M.range(0, D).map(l => Math.sqrt(g.gW[l].reduce((t, v) => t + v * v, 0))); };
+    SC.segmented('ctl-init', { label: '激活', options: [{ value: 'relu', label: 'ReLU' }, { value: 'tanh', label: 'tanh' }, { value: 'sigmoid', label: 'sigmoid' }], value: s.act, onChange: v => { s.act = v; comp(); up(); } });
+    SC.segmented('ctl-init', { label: '初始化', options: [{ value: 'small', label: '标准差 0.01' }, { value: 'xavier', label: 'Xavier' }, { value: 'he', label: 'He' }, { value: 'std1', label: '标准差 1' }], value: s.sch, onChange: v => { s.sch = v; comp(); up(); } });
+    seeder = SC.seedControl('ctl-init', { seed: 125, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chA.update(); chG.update(); }
+    const chA = SC.chart('ch-init-a', P => { ro.set(`${ANAME[s.act]} + ${{ small: '标准差 0.01', xavier: 'Xavier', he: 'He', std1: '标准差 1' }[s.sch]} &nbsp;·&nbsp; 激活标准差：第 1 层 $${F(s.sd[0], 3)}$，第 ${D} 层 $${F(s.sd[D - 1], 3)}$ &nbsp;·&nbsp; 梯度范数之比（第 1 层 / 第 ${D} 层）$${F(s.gn[0] / s.gn[D - 1], 3)}$`); return { data: [{ x: M.range(1, D + 1), y: s.sd.map(v => Math.max(v, 1e-30)), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 7 }, name: '激活标准差', hovertemplate: '第 %{x} 层<br>%{y:.3g}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '层' }, dtick: 1 }, yaxis: { title: { text: '激活的标准差（对数）' }, type: 'log', exponentformat: 'power', range: lr(s.sd) } } }; });
+    const chG = SC.chart('ch-init-g', P => ({ data: [{ x: M.range(1, D + 1), y: s.gn.map(v => Math.max(v, 1e-30)), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 7 }, name: '梯度范数', hovertemplate: '第 %{x} 层<br>%{y:.3g}<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '层' }, dtick: 1 }, yaxis: { title: { text: '‖∂ℒ/∂W‖（对数）' }, type: 'log', exponentformat: 'power', range: lr(s.gn) } } }));
+  })();
+
+  /* ====================== 图 6：BatchNorm ====================== */
+  (function () {
+    const s = { act: 'sigmoid', depth: 6, lr: 0.01 }, EP = 600;
+    const ro = SC.readout('ro-bn');
+    let seeder;
+    const gen = R => { s.R = R; const D = dataset('spiral', R, 300); s.X = flat(D.X); s.y = D.y; s.seed = Math.floor(R.random() * 1e9); reset(); };
+    const reset = () => { s.nets = [false, true].map(bn => { const net = mlpInit([2, ...new Array(s.depth).fill(16), 1], s.act, SC.rng(s.seed), 'xavier', bn); return { net, opt: adamNew(net), hist: [bce(mlpForward(net, s.X, 300, { train: bn }).P, s.y)] }; }); s.ep = 0; };
+    const train = k => { for (let i = 0; i < k; i++) { s.nets.forEach(o => { const c = mlpForward(o.net, s.X, 300, { train: true }), g = mlpBackward(o.net, c, s.y); adamStep(o.net, g, o.opt, s.lr); }); s.ep++; } s.nets.forEach(o => o.hist.push(bce(mlpForward(o.net, s.X, 300, { train: true }).P, s.y))); };
+    SC.segmented('ctl-bn', { label: '激活', options: [{ value: 'sigmoid', label: 'sigmoid' }, { value: 'tanh', label: 'tanh' }, { value: 'relu', label: 'ReLU' }], value: s.act, onChange: v => { s.act = v; reset(); ch.update(); } });
+    SC.slider('ctl-bn', { label: '隐藏层数 $d$', min: 2, max: 8, step: 1, value: s.depth, fmt: v => v.toFixed(0), onInput: v => { s.depth = v; reset(); ch.update(); } });
+    SC.slider('ctl-bn', { label: '学习率', min: -3, max: -1, step: 0.1, value: Math.log10(s.lr), fmt: v => (10 ** v).toPrecision(2), onInput: v => { s.lr = 10 ** v; reset(); ch.update(); } });
+    SC.animator('ctl-bn', { interval: 40, step: () => { train(10); ch.update(); return s.ep < EP; }, reset: () => { reset(); ch.update(); } });
+    seeder = SC.seedControl('ctl-bn', { seed: 126, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-bn', P => { const h0 = s.nets[0].hist, h1 = s.nets[1].hist, x = M.range(0, h0.length).map(i => i * 10); ro.set(`${ANAME[s.act]}，${s.depth} 个隐藏层，学习率 ${s.lr.toPrecision(2)} &nbsp;·&nbsp; epoch ${s.ep} / ${EP} &nbsp;·&nbsp; 训练交叉熵：无 BN $${F(h0[h0.length - 1], 3)}$，有 BN $${F(h1[h1.length - 1], 3)}$ &nbsp;·&nbsp; 参考：$\\log2=0.693$（随机猜测）`); return { data: [{ x, y: h0, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '无 BN', hoverinfo: 'skip' }, { x, y: h1, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '有 BN', hoverinfo: 'skip' }, { x: [0, EP], y: [Math.log(2), Math.log(2)], mode: 'lines', line: { color: P.ink2, dash: 'dot', width: 1.5 }, name: 'log 2', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'epoch（全批量）' }, range: [0, EP] }, yaxis: { title: { text: '训练交叉熵' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 7：Dropout ====================== */
+  (function () {
+    const s = { drop: 0, l2: 0 }, EP = 1500;
+    const ro = SC.readout('ro-drop');
+    let seeder;
+    const gen = R => { s.R = R; const tr = dataset('moons', R, 60, 1.6), te = dataset('moons', R, 1000, 1.6); s.tr = tr; s.te = te; s.Xtr = flat(tr.X); s.Xte = flat(te.X); s.seed = Math.floor(R.random() * 1e9); reset(); };
+    const reset = () => { s.net = mlpInit([2, 64, 64, 1], 'relu', SC.rng(s.seed), 'he'); s.opt = adamNew(s.net); s.DR = SC.rng(s.seed + 1); s.ep = 0; s.hist = []; rec(); };
+    const rec = () => { const pt = mlpForward(s.net, s.Xte, 1000).P; s.acc = s.te.y.filter((v, i) => (pt[i] > 0.5 ? 1 : 0) === v).length / 1000; s.hist.push({ ep: s.ep, tr: bce(mlpForward(s.net, s.Xtr, 60).P, s.tr.y), te: bce(pt, s.te.y) }); };
+    const train = k => { for (let i = 0; i < k; i++) { const c = mlpForward(s.net, s.Xtr, 60, { train: true, drop: s.drop, R: s.DR }), g = mlpBackward(s.net, c, s.tr.y, s.l2); adamStep(s.net, g, s.opt, 0.01); s.ep++; } rec(); };
+    SC.slider('ctl-drop', { label: 'dropout 概率 $p$', min: 0, max: 0.7, step: 0.05, value: s.drop, onInput: v => { s.drop = v; reset(); up(); } });
+    SC.slider('ctl-drop', { label: 'L2', min: 0, max: 0.03, step: 0.0025, value: s.l2, fmt: v => v.toFixed(4), onInput: v => { s.l2 = v; reset(); up(); } });
+    SC.animator('ctl-drop', { interval: 40, step: () => { train(15); up(); return s.ep < EP; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-drop', { seed: 5, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chB.update(); chL.update(); }
+    const chB = SC.chart('ch-drop-b', P => ({ data: [boundaryTrace(P, s.net), ptsTrace(P, s.te.X.slice(0, 300), s.te.y.slice(0, 300), true, '测试（部分）'), ptsTrace(P, s.tr.X, s.tr.y, false, '训练')], layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-1.5, 1.5], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-1.5, 1.5], scaleanchor: 'x' } } }));
+    const chL = SC.chart('ch-drop-l', P => { const h = s.hist[s.hist.length - 1], best = s.hist.reduce((b, v) => (v.te < b.te ? v : b)); ro.set(`epoch ${s.ep} &nbsp;·&nbsp; 训练损失 $${F(h.tr, 3)}$ &nbsp;·&nbsp; 测试损失 $${F(h.te, 3)}$（最低 $${F(best.te, 3)}$，在 epoch ${best.ep}），测试准确率 ${(100 * s.acc).toFixed(1)}% &nbsp;·&nbsp; dropout $p=${F(s.drop, 2)}$，L2 $=${F(s.l2, 4)}$`); return { data: [{ x: s.hist.map(v => v.ep), y: s.hist.map(v => v.tr), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '训练', hoverinfo: 'skip' }, { x: s.hist.map(v => v.ep), y: s.hist.map(v => v.te), mode: 'lines', line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: '测试', hoverinfo: 'skip' }, { x: [best.ep], y: [best.te], mode: 'markers', marker: { color: P.c[1], size: 10, symbol: 'diamond' }, name: '测试最低点', hoverinfo: 'skip' }], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'epoch' }, range: [0, EP] }, yaxis: { title: { text: '交叉熵（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b03', label: 'B04 逻辑回归', x: 9, y: 15, chapter: 'B04', tip: '无隐藏层的网络 = 逻辑回归' },
+    { id: 'b11', label: 'B11 优化方法', x: 9, y: 50, chapter: 'B11', tip: 'SGD、Adam、学习率调度' },
+    { id: 'b02', label: 'B03 正则化', x: 9, y: 85, chapter: 'B03', tip: '权重衰减 = L2 惩罚' },
+    { id: 'self', label: 'B12 神经网络', x: 38, y: 50, self: true, tip: 'MLP、反向传播、初始化、BN、Dropout' },
+    { id: 'b13', label: 'B13 CNN', x: 68, y: 15, chapter: 'B13', tip: '卷积：局部连接、共享权重' },
+    { id: 'b14', label: 'B14 序列模型', x: 68, y: 50, chapter: 'B14', tip: 'RNN / LSTM：沿时间反向传播' },
+    { id: 'b16', label: 'B16 生成模型', x: 68, y: 85, chapter: 'B16', tip: 'VAE、GAN 都由 MLP 等网络参数化' },
+  ], [
+    { from: 'b03', to: 'self' }, { from: 'b11', to: 'self' }, { from: 'b02', to: 'self' },
+    { from: 'self', to: 'b13' }, { from: 'self', to: 'b14' }, { from: 'self', to: 'b16' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b12', () => {
+    const rows = [], R = SC.rng(1201), D = dataset('moons', R, 40), X = flat(D.X), y = D.y;
+    const gradCheck = (bn, act) => { const net = mlpInit([2, 5, 4, 1], act, SC.rng(1202), 'xavier', bn), c = mlpForward(net, X, 40, { train: true }), g = mlpBackward(net, c, y), L = () => bce(mlpForward(net, X, 40, { train: true }).P, y); let num = 0, den = 0; for (let k = 0; k < net.W[1].length; k++) { const o = net.W[1][k]; net.W[1][k] = o + 1e-6; const lp = L(); net.W[1][k] = o - 1e-6; const lm = L(); net.W[1][k] = o; const fd = (lp - lm) / 2e-6; num += (fd - g.gW[1][k]) ** 2; den += (fd + g.gW[1][k]) ** 2; } return Math.sqrt(num / den); };
+    rows.push({ name: 'Python [2]：MLP（tanh）反向传播 vs 有限差分（相对误差）', analytic: 0, numeric: gradCheck(false, 'tanh'), tol: 1e-6 });
+    rows.push({ name: 'MLP（ReLU）反向传播 vs 有限差分', analytic: 0, numeric: gradCheck(false, 'relu'), tol: 1e-6 });
+    rows.push({ name: 'Python [5]：带 BatchNorm 的反向传播 vs 有限差分', analytic: 0, numeric: gradCheck(true, 'tanh'), tol: 1e-6 });
+    { const net = mlpInit([2, 6, 1], 'tanh', SC.rng(1203), 'xavier', true); net.G[0] = Float64Array.from([1.5, -0.7, 2, 1, 0.3, 1.2]); net.B[0] = Float64Array.from([0.2, -1, 0.5, 0, 3, -0.4]); const c = mlpForward(net, X, 40, { train: true }), Y = c.Ys[0]; let errM = 0; for (let j = 0; j < 6; j++) { let m = 0; for (let i = 0; i < 40; i++) m += Y[i * 6 + j]; errM = Math.max(errM, Math.abs(m / 40 - net.B[0][j])); } rows.push({ name: 'BatchNorm 输出每列均值 = $\\beta$（最大偏差）', analytic: 0, numeric: errM, tol: 1e-12 }); }
+    { const Rr = SC.rng(1204), p = 0.4, N = 200000; let s = 0; for (let i = 0; i < N; i++) s += Rr.random() > p ? 1 / (1 - p) : 0; rows.push({ name: '反向 dropout：$\\E[\\text{mask}]=1$（$p=0.4$）', analytic: 1, numeric: s / N, tol: 0.01 }); }
+    { const net = mlpInit([400, 300, 1], 'relu', SC.rng(1205), 'he'); let v = 0; net.W[0].forEach(w => (v += w * w)); rows.push({ name: 'He 初始化：$\\Var(W)=2/n_{\\text{in}}$', analytic: 2 / 400, numeric: v / net.W[0].length, tol: 1e-4 }); const nx = mlpInit([400, 300, 1], 'tanh', SC.rng(1206), 'xavier'); let vx = 0; nx.W[0].forEach(w => (vx += w * w)); rows.push({ name: 'Xavier 初始化：$\\Var(W)=2/(n_{\\text{in}}+n_{\\text{out}})$', analytic: 2 / 700, numeric: vx / nx.W[0].length, tol: 1e-4 }); }
+    rows.push({ name: 'sigmoid 导数最大值 $=1/4$（在 0 处）', analytic: 0.25, numeric: Math.max(...M.linspace(-5, 5, 1001).map(z => ACT.sigmoid.d(z, sig(z)))), tol: 1e-12 });
+    { const Rr = SC.rng(1207), Xp = [], yp = []; while (Xp.length < 60) { const x = [2 * Rr.random() - 1, 2 * Rr.random() - 1], m = 0.8 * x[0] - 0.6 * x[1] + 0.2; if (Math.abs(m) < 0.1) continue; Xp.push([x[0], x[1], 1]); yp.push(m > 0 ? 1 : -1); } let w = [0, 0, 0], mist = 0; for (let ep = 0; ep < 200; ep++) { let e = 0; Xp.forEach((x, i) => { if (yp[i] * (w[0] * x[0] + w[1] * x[1] + w[2] * x[2]) <= 0) { w = w.map((v, j) => v + yp[i] * x[j]); e++; mist++; } }); if (!e) break; } const R2 = Math.max(...Xp.map(x => x[0] ** 2 + x[1] ** 2 + 1)), nw = Math.hypot(0.8, 0.6, 0.2), gm = Math.min(...Xp.map((x, i) => yp[i] * (0.8 * x[0] - 0.6 * x[1] + 0.2))) / nw; rows.push({ name: 'Novikoff：感知机错误次数 ≤ $R^2/\\gamma^2$（1 = 成立）', analytic: 1, numeric: mist <= R2 / gm ** 2 ? 1 : 0, tol: 0, note: `${mist} ≤ ${(R2 / gm ** 2).toFixed(0)}` }); }
+    { const relu = z => Math.max(z, 0), xor = (a, b) => relu(a + b) - 2 * relu(a + b - 1); rows.push({ name: '习题 1：ReLU 网络计算 XOR（四个点的误差和）', analytic: 0, numeric: Math.abs(xor(0, 0)) + Math.abs(xor(0, 1) - 1) + Math.abs(xor(1, 0) - 1) + Math.abs(xor(1, 1)), tol: 0 }); }
+    rows.push({ name: '习题 4：784-256-128-10 的参数个数', analytic: 235146, numeric: 784 * 256 + 256 + 256 * 128 + 128 + 128 * 10 + 10, tol: 0 });
+    rows.push({ name: '习题 5：$0.8^{19}$', analytic: 0.0144, numeric: 0.8 ** 19, tol: 1e-4 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

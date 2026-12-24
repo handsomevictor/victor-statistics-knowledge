@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A10 重抽样方法 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A10">
+<main><h1>A10 重抽样方法</h1>
+<p class="subtitle">一个估计值准不准，要看换一批数据它会晃多少。很多统计量没有现成的公式来算这个晃动，例如中位数、最大回撤、复杂模型的输出。有些虽然有公式，但公式假设数据是正态的、互相独立的，而金融数据常常不是。重抽样的办法是让计算机从手上的数据里反复抽样，用计算代替推导。本章讲三种：Bootstrap 估计不确定性，置换检验算 p 值，Jackknife 估计偏差。它们简单、通用，但不是万能的，所以本章也讲它们什么时候会失效。</p>
+
+<div id="toc"></div>
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong>A06–A08 的标准误和检验都靠公式。公式有两个来源。一个是中心极限定理和 Delta 方法：前者说样本均值近似正态，后者把这个结论推广到均值的函数，办法是在真值附近用直线代替曲线。另一个是正态假设下的 $t$、$\chi^2$、$F$ 分布。实际工作中，这条路常常走不通，原因有两种：</p>
+<ul>
+  <li><strong>没有公式。</strong>例如最大回撤，也就是从最高点跌到之后最低点的最大跌幅。它的标准误没有现成的公式。</li>
+  <li><strong>公式的假设不成立。</strong>例如数据厚尾、偏向一边，或者前后几天相关。</li>
+</ul>
+<p>重抽样方法换了一个思路：<strong>把样本当作总体的替身</strong>。总体只能抽一次，样本却在我们手上，想抽多少次就抽多少次。反复从样本里抽，就能模拟「如果重新收集数据会怎样」。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>怎么抽</th><th>回答的问题</th><th>关键假设</th></tr></thead>
+<tbody>
+<tr><td>Bootstrap（自助法）</td><td>从 $n$ 个观测里有放回地抽 $n$ 个</td><td>标准误、置信区间、偏差</td><td>观测独立同分布；统计量「光滑」，也就是数据变一点，它也只变一点，而且变化大致可以用直线来近似</td></tr>
+<tr><td>块 Bootstrap</td><td>有放回地抽一段一段连续的数据</td><td>同上，用于时间序列</td><td>统计规律不随时间变，隔得远的数据几乎不相关；每一段足够长</td></tr>
+<tr><td>置换检验</td><td>打乱标签</td><td>p 值</td><td>零假设成立时，标签可以随便换</td></tr>
+<tr><td>Jackknife（刀切法）</td><td>每次删去 1 个</td><td>偏差、标准误</td><td>统计量光滑，中位数就不行</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">抽样分布、标准误和偏差（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>$\theta$ 是想知道的真值，$\hat\theta$ 是从样本算出来的估计值。换一批样本，$\hat\theta$ 就会变。设想把「收集数据、算 $\hat\theta$」重复无数次，这些 $\hat\theta$ 的分布叫抽样分布。</p>
+  <p>抽样分布的标准差叫标准误（standard error，SE），说的是 $\hat\theta$ 会晃多少。抽样分布的平均减去真值叫偏差，说的是 $\hat\theta$ 有没有系统地偏高或偏低。</p>
+  <p>样本均值有现成的公式：$n$ 个独立的数据、样本标准差是 $s$ 时，标准误约为 $s/\sqrt n$。本章要解决的，是没有这种公式的情形。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">置信区间、覆盖率和 $z$（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>95% 置信区间的意思是：用同样的办法重复做很多次，约 95% 的区间会套住真值。95% 是它号称的把握，叫名义水平。实际套住的比例叫覆盖率。假设不成立时，覆盖率可能只有 85%。</p>
+  <p>$\Phi(x)$ 是标准正态变量不超过 $x$ 的概率，$\Phi^{-1}$ 反过来，由概率查位置。$z_q=\Phi^{-1}(q)$，例如 $z_{0.975}=1.96$，$z_{0.025}=-1.96$。</p>
+  <p>枢轴量是含有未知参数、但分布不依赖未知参数的量，例如 $t$ 统计量 $\frac{\bar X-\mu}{s/\sqrt n}$。知道了它的分布，就能反解出 $\mu$ 的区间。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">p 值和零分布（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>零假设 $H_0$ 通常是「没有差别」。零假设成立时，检验统计量服从的分布叫零分布。p 值是在零分布里，出现「像现在这样极端，或者更极端」的结果的概率。</p>
+  <p>例如 20 种同样可能的结果里，只有 1 种和观测值一样极端，p 值就是 $1/20=0.05$。A08 用公式给出零分布，本章的置换检验用打乱标签的办法得到它。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">数据前后相关时，标准误要改（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>AR(1) 是一阶自回归（autoregressive），最简单的前后相关的序列：今天的值等于昨天的值乘以 $\rho$，再加一份新的噪声。</p>
+  <p>$\rho>0$ 时，今天偏高，明天多半也偏高，偏差不容易互相抵消，所以平均值晃得更厉害。$n$ 很大时，真正的标准误约是 $\sigma/\sqrt n$ 的 $\sqrt{\frac{1+\rho}{1-\rho}}$ 倍。$\rho=0.5$ 时是 $\sqrt3\approx1.73$ 倍。</p>
+  <p>把前后各期的相关都算进去的方差，叫长期方差。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>统计量</td><td>statistic</td><td>从样本算出来的一个数，例如均值、中位数、夏普比率</td></tr>
+<tr><td>有放回抽样</td><td>sampling with replacement</td><td>抽到一个之后放回去再抽下一个，所以同一个数可能被抽中好几次</td></tr>
+<tr><td>经验分布 $\hat F_n$</td><td>empirical distribution</td><td>把 $n$ 个观测当成全部可能的取值，每个的概率都是 $1/n$</td></tr>
+<tr><td>插件估计</td><td>plug-in estimate</td><td>想算总体的某个量，就把总体换成经验分布，照原来的定义算一遍</td></tr>
+<tr><td>Bootstrap（自助法）</td><td>bootstrap</td><td>从手上的样本里有放回地重抽很多次，用重抽结果的波动，代替「换一批样本」的波动</td></tr>
+<tr><td>袋外观测</td><td>out-of-bag, OOB</td><td>一次重抽里一次也没被抽中的观测，约占 36.8%</td></tr>
+<tr><td>学生化</td><td>studentized</td><td>把误差除以它自己的标准误，变成「差了几个标准误」。$t$ 统计量就是学生化的均值</td></tr>
+<tr><td>一阶 / 二阶精确</td><td>first- / second-order accurate</td><td>数据变多时，区间的实际把握靠近名义水平的速度。二阶更快</td></tr>
+<tr><td>BCa 区间</td><td>bias-corrected and accelerated</td><td>修正了偏差和偏斜的 Bootstrap 区间</td></tr>
+<tr><td>块 Bootstrap</td><td>block bootstrap</td><td>一次抽连续的一整段，而不是单个观测，好把前后相关保留下来</td></tr>
+<tr><td>置换检验</td><td>permutation test</td><td>如果两组没有差别，标签就可以随便换。反复打乱标签，看观测到的差值在打乱后的结果里排在哪里</td></tr>
+<tr><td>可交换</td><td>exchangeable</td><td>把数据的顺序或标签打乱，联合分布不变</td></tr>
+<tr><td>Jackknife（刀切法）</td><td>jackknife</td><td>每次去掉一个观测重算一遍，看结果变多少</td></tr>
+<tr><td>相合</td><td>consistent</td><td>样本越来越多，估计值越来越靠近真值</td></tr>
+<tr><td>bp</td><td>basis point</td><td>基点，万分之一。50 bp 就是 0.5%</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A07：偏差、标准误、抽样分布</li>
+      <li>A08：置信区间、p 值、覆盖率</li>
+      <li>A06：相关数据的长期方差</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>用 Bootstrap 估计统计量的标准误与置信区间，并选择合适的区间类型</li>
+      <li>为时间序列选择块 Bootstrap 及其块长</li>
+      <li>设计置换检验并计算精确 p 值</li>
+      <li>用 Jackknife 做偏差校正，识别 Bootstrap 与 Jackknife 的失效场景</li>
+    </ul>
+  </div>
+</div>
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：把样本当作总体</h2>
+<p>想知道一个统计量会晃多少，理想的办法是从总体里反复抽新样本，每次算一遍，看结果散得多开。可是我们手上只有一个样本。</p>
+<p>Bootstrap 的想法是拿这个样本代替总体。样本里有 $n$ 个观测，就当总体只有这 $n$ 个可能的取值，每个的概率都是 $1/n$。这样造出来的分布叫经验分布，记作 $\hat F_n$，用来代替看不见的总体分布 $F$。如果对 $F$ 的形状没有别的了解，这是很自然的估计。</p>
+<p>接下来<strong>从 $\hat F_n$ 中抽样</strong>。具体做法就是从原样本里有放回地抽 $n$ 个。抽出来的一组叫一个 Bootstrap 样本。其中有的观测出现好几次，有的一次也没出现，所以每组算出来的统计量都不太一样。</p>
+<p>为什么一定要放回？不放回地抽 $n$ 个，每次都会把原样本原封不动地抽出来，均值一点也不会变，就看不到波动了。</p>
+
+<div class="viz" id="viz-boot">
+  <p class="viz-title"><span class="viz-no">图 1</span>动画：Bootstrap 是怎样工作的</p>
+  <p class="viz-desc">这张图让你看到重抽的过程，并检查重抽得到的波动像不像真实的波动。上图是原始样本：20 个日收益，单位 %，来自 $\N(0.05,\,1.2^2)$。圆圈越大，表示这个观测在当前的 Bootstrap 样本里被抽中的次数越多；次数超过 1 时，上方标出数字；空心表示没被抽中。下图的橙色柱是到目前为止所有 Bootstrap 统计量的分布。灰色是真实抽样分布，由总体重新抽样 20000 次得到，实际工作中看不到它。</p>
+  <div class="controls" id="ctl-boot"></div>
+  <div class="sc-chart" id="ch-boot-s" style="height:150px"></div>
+  <div class="sc-chart" id="ch-boot-h"></div>
+  <div id="ro-boot"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先点「重置」清空，再点几次「单步」，每次新增一个 Bootstrap 样本。每次大约有几个观测没被抽中？</li>
+      <li>点「播放」，累积到 2000 次以上。橙色柱的<em>宽度</em>和灰色的接近吗？<em>中心</em>呢？</li>
+      <li>换成「中位数」「标准差」，再点几次「重新采样」，换一批原始样本。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>20 个观测里，每次平均约有 7 个缺席。算出来就是：出现的比例约为 $1-(1-1/n)^n\approx64\%$，缺席约 36%。3.1 节会推导这个式子。</li>
+      <li>两个分布的宽度接近，所以 Bootstrap 能用来估计标准误。中心却不同：Bootstrap 分布围着样本统计量 $\hat\theta$，而不是真值 $\theta$。重抽只能用到这一个样本，如果这个样本碰巧偏高，Bootstrap 也会跟着偏高，它无法纠正「运气不好」。</li>
+      <li>中位数的 Bootstrap 分布像锯齿，不是平滑的一片。因为重抽出来的数都来自原来的 20 个，中位数只能落在少数几个位置上。</li>
+      <li>换一批原始样本，Bootstrap 算出的标准误也会变，因为它自己也是一个估计值。厚尾数据下，这种变化会大得多，见图 3。</li>
+    </ul></div>
+  </div>
+</div>
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 插件原理与 Bootstrap 标准误</h3>
+<p>第 2 节的想法要写成能计算的步骤。先固定几个名字。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">经验分布与 Bootstrap 样本</div>
+  <p>经验分布 $\hat F_n(x)=\frac1n\sum_{i=1}^n\ind\{X_i\le x\}$，也就是样本里不超过 $x$ 的观测占多少。</p>
+  <p>Bootstrap 样本 $X_1^*,\dots,X_n^*\overset{\iid}{\sim}\hat F_n$，做法是从 $\{X_1,\dots,X_n\}$ 中有放回地抽 $n$ 次。</p>
+  <p style="margin:0">如果参数能写成 $\theta=T(F)$，<strong>插件估计</strong>就是 $\hat\theta=T(\hat F_n)$。</p>
+</div>
+<p>框里的 $\ind\{\cdot\}$ 是指示函数，括号里的话成立时等于 1，不成立时等于 0。带星号的量都来自重抽，不带星号的来自原样本。</p>
+<p>$T$ 是一个「输入分布、输出一个数」的规则。例如 $T$ 是「求方差」。输入总体 $F$，得到真实的方差 $\sigma^2$；输入经验分布 $\hat F_n$，得到 $\frac1n\sum(X_i-\bar X)^2$。注意这里除以 $n$，不是 $n-1$，因为经验分布给每个观测的概率正好是 $1/n$。</p>
+<p>Bootstrap 的核心是一个类比：左边的事做不了，就照样在右边做一遍。</p>
+$$\underbrace{F\ \to\ X_1,\dots,X_n\ \to\ \hat\theta}_{\text{真实世界：分布未知}}\qquad\text{vs}\qquad\underbrace{\hat F_n\ \to\ X_1^*,\dots,X_n^*\ \to\ \hat\theta^*}_{\text{Bootstrap 世界：可以无限次模拟}}$$
+<p>我们想知道估计误差 $\hat\theta-\theta$ 的分布，可是 $\theta$ 未知，算不出来。右边有一个对应的量 $\hat\theta^*-\hat\theta$：在 Bootstrap 世界里，$\hat\theta$ 就是「真值」，$\hat\theta^*$ 是估计值。它的分布可以模拟，就拿来作近似。</p>
+<p>只想要标准误时，做法很简单。抽 $B$ 个 Bootstrap 样本，每个算一次统计量，再求这 $B$ 个数的标准差。这就是 <strong>Bootstrap 标准误</strong>：</p>
+$$\widehat{\text{SE}}_{\text{boot}}=\operatorname{sd}(\hat\theta^*_1,\dots,\hat\theta^*_B)$$
+
+<div class="box example">
+  <div class="box-title">五笔交易，手算一遍 Bootstrap 标准误</div>
+  <p class="step"><b>第 1 步</b>原样本。五笔交易的盈亏是 −2、0、1、3、8，单位 %。样本均值 $\hat\theta=10/5=2$。</p>
+  <p class="step"><b>第 2 步</b>有放回地抽 5 个，算均值。假设第一次抽到 3、0、8、3、−2，均值是 $12/5=2.4$。3 被抽中两次，1 一次也没抽中。</p>
+  <p class="step"><b>第 3 步</b>再抽三次。假设抽到 1、1、−2、0、8，均值 1.6；抽到 8、3、8、1、0，均值 4.0；抽到 0、−2、1、0、3，均值 0.4。</p>
+  <p class="step"><b>第 4 步</b>求 2.4、1.6、4.0、0.4 的标准差，约为 1.51。这就是 $B=4$ 时的 Bootstrap 标准误：换一批交易，平均盈亏大概会晃 1.5 个百分点。</p>
+  <p class="step"><b>核对</b>四次当然太少。五个数一共只有 $5^5=3125$ 种抽法，让计算机全部列出来，标准差是 1.52。公式 $s/\sqrt n$ 给出 1.70。差别来自除数：Bootstrap 用的是除以 $n$ 的方差，$\sqrt{11.6/5}=1.52$；公式用的是除以 $n-1$ 的方差，$\sqrt{14.5/5}=1.70$。$n$ 大了以后，两者几乎一样。</p>
+</div>
+
+<p>这里有两层近似，不要混在一起：</p>
+<ul>
+  <li><strong>用样本代替总体</strong>，$\hat F_n\approx F$。这是统计误差，只有增加数据量 $n$ 才能减小。</li>
+  <li><strong>用 $B$ 次模拟代替所有可能的抽法。</strong>这是蒙特卡洛误差，也就是模拟次数有限带来的误差。加大 $B$ 就能减小，想多小都可以。</li>
+</ul>
+<p>估计标准误时，$B=200$–1000 通常足够。构造区间需要 $B\ge1000$，因为区间要用到分布两头 2.5% 的位置，落在那里的模拟结果本来就少。</p>
+
+<p><strong>一个 Bootstrap 样本会漏掉多少观测？</strong>图 1 里大约缺席三分之一，这个比例可以算出来。思路是：先算某一个观测一直没被抽中的概率，再对全部 $n$ 个观测加起来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(X_i\notin\text{Bootstrap 样本}) &= \Big(1-\frac1n\Big)^n && \text{每次没抽中 }i\text{ 的概率是 }1-\tfrac1n\text{，}n\text{ 次独立，所以连乘} \\
+&\xrightarrow{n\to\infty} e^{-1}\approx0.368 && \text{用极限 }\Big(1+\frac an\Big)^n\to e^a\text{，取 }a=-1 \\
+\E[\text{不同观测个数}] &= n\Big(1-\big(1-\tfrac1n\big)^n\Big)\approx0.632\,n && \text{每个观测出现的概率相同，}n\text{ 个加起来}
+\end{aligned}
+$$
+</div>
+<p>所以每个 Bootstrap 样本平均只用到约 63.2% 的观测。剩下约 36.8% 叫「袋外」（out-of-bag）观测。它们没有参与这一次计算，可以拿来当考题。B07 的随机森林就用它们估计预测误差，不必另留数据。</p>
+
+<h3>3.2 Bootstrap 置信区间</h3>
+<p>有了标准误，最省事的区间是「估计值 ± 1.96 个标准误」。它假设抽样分布是左右对称的正态。盈亏数据常常偏向一边，这样画出的区间也会偏。Bootstrap 给出的不只是标准误，而是一整个分布，可以把不对称也用上。常见的做法有五种，先列在表里。正态和百分位区间看表就能明白，另外三种在表后逐一解释。</p>
+<p>记号先说清楚。$\hat\theta^*_{(\alpha)}$ 是 Bootstrap 分布的 $\alpha$ 分位数，也就是有 $\alpha$ 这么多的重抽结果不超过它。$\widehat{\text{SE}}$ 是用原样本算出的标准误，$\widehat{\text{SE}}^*$ 是用某个 Bootstrap 样本算出的标准误。做 95% 区间时 $\alpha=0.05$，两头各留 2.5%。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>区间</th><th>公式</th><th>想法</th><th>精度</th></tr></thead>
+<tbody>
+<tr><td>正态</td><td>$\hat\theta\pm z_{1-\alpha/2}\widehat{\text{SE}}_{\text{boot}}$</td><td>只用 Bootstrap 算标准误，形状仍当成正态</td><td>一阶；不管偏斜</td></tr>
+<tr><td>百分位</td><td>$\big[\hat\theta^*_{(\alpha/2)},\ \hat\theta^*_{(1-\alpha/2)}\big]$</td><td>把重抽结果排好，掐掉两头，留中间 95%</td><td>一阶；换尺度也不变</td></tr>
+<tr><td>基本（basic）</td><td>$\big[2\hat\theta-\hat\theta^*_{(1-\alpha/2)},\ 2\hat\theta-\hat\theta^*_{(\alpha/2)}\big]$</td><td>把 $\hat\theta-\theta$ 当成枢轴量，从误差的分布反解 $\theta$</td><td>一阶</td></tr>
+<tr><td>Bootstrap-$t$</td><td>$\big[\hat\theta-t^*_{(1-\alpha/2)}\widehat{\text{SE}},\ \hat\theta-t^*_{(\alpha/2)}\widehat{\text{SE}}\big]$，$t^*=\frac{\hat\theta^*-\hat\theta}{\widehat{\text{SE}}^*}$</td><td>误差先除以标准误再反解，不查 $t$ 表，自己造一张</td><td>二阶</td></tr>
+<tr><td>BCa</td><td>百分位，但分位水平按偏差 $z_0$ 与加速度 $a$ 调整</td><td>自动校正偏差与偏斜</td><td>二阶</td></tr>
+</tbody></table></div>
+<p>「换尺度也不变」的意思是：先算波动率的百分位区间再取对数，和先取对数再算区间，结果一样。只要变换是单调的就成立，因为单调变换不改变排序。</p>
+
+<p><strong>「一阶」和「二阶」是什么？</strong>说的是 $n$ 变大时，实际覆盖率靠近名义水平有多快。只看区间的一头，也就是单侧区间，一阶方法的覆盖率误差是 $O(1/\sqrt n)$，二阶方法是 $O(1/n)$。数据量变成 4 倍，前者的误差大约减半，后者大约只剩四分之一。双侧区间里，左右两头最大的那部分误差会互相抵消，所以一阶方法的总覆盖率误差也是 $O(1/n)$。但它常常一头漏得多、一头漏得少，二阶方法的两头更均衡。</p>
+
+<p><strong>基本区间怎么来的。</strong>思路是：先用 Bootstrap 误差的分位数框住真实的误差，再把不等式改写成关于 $\theta$ 的。前提是 $\hat\theta-\theta$ 的分布与 $\hat\theta^*-\hat\theta$ 近似相同。</p>
+<div class="derive">
+$$
+\begin{aligned}
+1-\alpha &\approx \P\big(\hat\theta^*_{(\alpha/2)}-\hat\theta\le\hat\theta-\theta\le\hat\theta^*_{(1-\alpha/2)}-\hat\theta\big) && \text{用 Bootstrap 分布的分位数代替 }\hat\theta-\theta\text{ 的分位数} \\
+&= \P\big(2\hat\theta-\hat\theta^*_{(1-\alpha/2)}\le\theta\le2\hat\theta-\hat\theta^*_{(\alpha/2)}\big) && \text{各项减去 }\hat\theta\text{ 再乘 }-1\text{，不等号反向，上下分位数对调}
+\end{aligned}
+$$
+</div>
+<p>得到的区间，是把百分位区间以 $\hat\theta$ 为中心左右翻转。百分位区间向右伸得长，基本区间就向左伸得长。</p>
+<p>那该往哪边伸？数据右偏时，样本常常没抽到那几个很大的值，样本均值容易偏低，真值多半在它右边，所以区间应该向右多伸一些。基本区间恰好伸反了，这时它的覆盖率通常比百分位区间还低。下面两种二阶方法都会按偏斜的方向调整，右偏时就往右调。</p>
+
+<p><strong>Bootstrap-$t$ 多做了什么。</strong>它对每个 Bootstrap 样本都算一个 $t^*$，也就是「这次的估计离 $\hat\theta$ 有几个标准误」。上一个例子里，第一次重抽的均值是 2.4。用这次抽到的 5 个数算 $s/\sqrt n$，标准误是 1.69，所以 $t^*=(2.4-2)/1.69\approx0.24$。抽很多次，得到 $t^*$ 的分布，用它的分位数代替 $t$ 表。区间的左端用的是上分位数，右端用的是下分位数，对调的原因和基本区间一样。</p>
+<p>除以标准误以后，这个量的分布不太依赖总体的方差有多大，更接近枢轴量，所以从样本搬到总体时更可靠。$t^*$ 的分布可以不对称，偏斜的影响也就算进去了。代价是每次重抽都要算标准误，没有标准误公式的统计量用起来麻烦。</p>
+
+<p><strong>BCa 怎么调整。</strong>BCa 的全称是「偏差校正和加速」（bias-corrected and accelerated）。它仍然从 Bootstrap 分布里取分位数，只是不一定取 2.5% 和 97.5%，而是先算出该取哪两个位置。它用两个数来决定。</p>
+<p>第一个数 $z_0$ 看 Bootstrap 分布的中位数偏了多少：</p>
+$$z_0=\Phi^{-1}\big(\#\{\hat\theta^*\lt\hat\theta\}/B\big)$$
+<p>括号里是小于 $\hat\theta$ 的重抽结果所占的比例。正好一半时，$z_0=0$，不用校正。多于一半时，$z_0>0$，取的位置向右移；少于一半时相反。</p>
+<p>第二个数 $a$ 叫加速度，看统计量的标准误会不会随真值变化。右偏的数据常常这样：平均水平越高，波动也越大。这时要多考虑一种可能：真值其实比估计值大不少。真值越大，估计值晃得越厉害，偏低这么多也就不稀奇，所以区间的右端要伸得更远。</p>
+<p>对样本均值来说，这种变化有多快，可以从数据的偏斜看出来，所以下面用三次方来算。算的时候要用到「每次删掉一个观测」得到的估计。删掉第 $i$ 个观测后的估计记作 $\theta_{(i)}$，这 $n$ 个估计的平均记作 $\bar\theta_{(\cdot)}$。它们就是 3.5 节 Jackknife 里的 $\hat\theta_{(i)}$ 和它的平均。括号里的 $i$ 是删掉的序号，不是分位数。</p>
+$$a=\frac{\sum(\bar\theta_{(\cdot)}-\theta_{(i)})^3}{6[\sum(\bar\theta_{(\cdot)}-\theta_{(i)})^2]^{3/2}}$$
+<p>分子是三次方的和，会保留正负号，所以 $a$ 反映的是偏斜。对样本均值来说，数据右偏时 $a>0$，左偏时 $a<0$，对称时 $a=0$。分母的作用是去掉单位。</p>
+<p>有了这两个数，就能算出新的分位水平。这里的 $\alpha$ 指原来要取的水平，也就是 2.5% 或 97.5%。求区间的左端时代入 $z_{0.025}=-1.96$，求右端时代入 $z_{0.975}=1.96$：</p>
+$$\Phi\Big(z_0+\frac{z_0+z_\alpha}{1-a(z_0+z_\alpha)}\Big)$$
+<p>检查一下：$z_0=0$、$a=0$ 时，式子变成 $\Phi(z_\alpha)=\alpha$，BCa 就是普通的百分位区间。</p>
+
+<div class="box example">
+  <div class="box-title">同样五笔交易，四种区间放在一起</div>
+  <p class="step"><b>第 1 步</b>列出全部 3125 种抽法的均值，从小到大排。2.5% 分位数是 −0.6，97.5% 分位数是 5.2。估计值是 2，所以这个分布向右伸得更长。</p>
+  <p class="step"><b>第 2 步</b>百分位区间直接取这两个数：$[-0.6,\ 5.2]$。</p>
+  <p class="step"><b>第 3 步</b>基本区间把它翻转：$[2\times2-5.2,\ 2\times2+0.6]=[-1.2,\ 4.6]$。正态区间是 $2\pm1.96\times1.52$，约为 $[-1.0,\ 5.0]$，左右对称。</p>
+  <p class="step"><b>第 4 步</b>算 BCa 的两个数。3125 个均值里有 1528 个小于 2，比例 0.489，所以 $z_0=\Phi^{-1}(0.489)\approx-0.028$，几乎不用校正。加速度算出来是 $a\approx0.0543$。</p>
+  <p class="step"><b>第 5 步</b>代入。左端：$z_0+z_{0.025}=-1.988$，除以 $1+0.0543\times1.988\approx1.108$，得 $-1.794$，再加 $z_0$ 得 $-1.82$，$\Phi(-1.82)\approx3.4\%$。右端同样算，得到 98.3%。</p>
+  <p class="step"><b>第 6 步</b>所以 BCa 取的是 3.4% 和 98.3% 分位数，区间是 $[-0.6,\ 5.4]$。右端从 5.2 移到了 5.4。左端也该右移，但 3.4% 和 2.5% 分位数在这里碰巧是同一个值，所以没动。</p>
+</div>
+<p>这里没有算 Bootstrap-$t$。3125 种抽法里，有 5 种是五次都抽到同一个数，标准误是 0，$t^*$ 要除以 0，算不出来。五个数只是为了演示算法。这么少的数据，哪种区间都不可靠。</p>
+
+<div class="viz" id="viz-ci">
+  <p class="viz-title"><span class="viz-no">图 2</span>五种区间的实际覆盖率</p>
+  <p class="viz-desc">这张图比较五种 95% 区间，看谁真的能在 95% 的情况下套住总体均值。横轴是区间类型，纵轴是实际覆盖率，虚线是 95%。灰色柱是不用 Bootstrap 的 $t$ 区间，放在这里当对照。橙色柱是两种一阶方法：正态和百分位。蓝色柱是两种二阶方法：Bootstrap-$t$ 和 BCa。上表的「基本」区间没有画。每种设置模拟 400 个样本，每个样本重抽 $B=400$ 次。对数正态是右偏的数据：大多数值不大，偶尔出现很大的，单笔交易盈亏、期权收益常是这样。</p>
+  <div class="controls" id="ctl-ci"></div>
+  <div class="sc-chart" id="ch-ci"></div>
+  <div id="ro-ci"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>数据选「正态」，$n$ 调到 10：哪些方法明显低于 95%？</li>
+      <li>数据选「对数正态」，$n$ 调到 20：五种区间的覆盖率怎么排？</li>
+      <li>把 $n$ 加到 100：差距缩小了多少？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>正态数据、$n=10$ 时，「正态」「百分位」和 BCa 三种区间的覆盖率只有 90% 左右，因为它们太窄。$t$ 区间和 Bootstrap-$t$ 接近 95%。三种区间太窄，原因有两个：Bootstrap 的方差除以 $n$ 而不是 $n-1$，偏小；它们也没有像 $t$ 分布那样，为「标准误本身也是估出来的」留余地。</li>
+      <li>对数正态、$n=20$ 时，五种都不到 95%。Bootstrap-$t$ 最好，约 92%–93%，BCa 其次，另外三种在 85%–86% 左右。右偏的样本常常没抽到那几个很大的值，均值偏低，区间的右端不够远。二阶方法会按偏斜调整，所以漏得少一些。</li>
+      <li>对数正态、$n=100$ 时，五种都升到 91%–93% 左右，彼此只差两个百分点上下，和模拟误差差不多大，所以每次「重新采样」排名都可能变。数据多了，均值的抽样分布更接近对称的正态，选哪种区间就没那么要紧。</li>
+      <li>Bootstrap 不能变出数据里没有的信息。10 个观测里几乎看不到尾部长什么样，怎么重抽也补不回来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 Bootstrap 何时失效</h3>
+<p>Bootstrap 要靠得住，需要两个条件。第一，经验分布 $\hat F_n$ 要在统计量关心的那部分上接近 $F$。第二，统计量要是 $F$ 的「光滑」泛函。泛函就是 3.1 节的 $T$，输入分布、输出一个数。光滑的意思是：分布变一点点，输出也只变一点点，而且变化可以用直线来近似。中位数在这里算合格：只要总体的密度在中位数附近大于 0，它的 Bootstrap 就可靠。3.5 节的 Jackknife 要求更严，中位数就不合格了。</p>
+<p>下面几种情况不满足这两个条件。</p>
+<ul>
+  <li><strong>极值统计量</strong>，例如样本最大值 $X_{(n)}$。只要最大的那个观测被抽中，重抽的最大值就等于它，概率是 $1-(1-1/n)^n\approx63\%$。所以 Bootstrap 分布有约 63% 的概率压在 $X_{(n)}$ 这一个点上，而且永远不会超过它。真实的抽样分布却是连续的，不会压在一个点上。极端分位数也有同样的问题：500 天的数据，超过 99.9% VaR 的日子平均只有半天。VaR 是在险价值，99.9% VaR 就是 99.9% 的日子里亏损都不会超过的那个数。
+    <br>修正办法有两种。一种是 $m$-out-of-$n$ Bootstrap：每次只抽 $m$ 个，$m$ 比 $n$ 小得多，记作 $m\ll n$。这样，最大的那个观测多半抽不到，抽中的概率约为 $m/n$。例如 500 个里抽 5 个，只有约 1%，结果就不再堆在一个点上。不过 $m$ 个数的最大值比 $n$ 个数的晃得更厉害，用之前要按样本量换算回来。另一种是给尾部套一个参数模型，用极值理论外推，见 C06。</li>
+  <li><strong>厚尾到方差无穷</strong>，也就是尾指数 $\alpha\lt2$。尾指数越小，尾巴越厚；这里的 $\alpha$ 和置信水平的 $\alpha$ 无关。这时均值主要由最大的那一两个观测决定，它们被抽中 0 次、1 次还是 2 次，结果差很多。样本均值的 Bootstrap 不相合：数据再多，Bootstrap 分布也不会稳定下来，换一个样本就变样。</li>
+  <li><strong>前后相关的数据</strong>。一个一个地重抽，时间顺序就乱了，自相关和波动率聚集也没有了。波动率聚集是指大涨大跌的日子常常连在一起。正自相关时，均值的标准误会被低估，和 A06 图 7 里忽略相关性的朴素标准误是同一个问题。修正办法是下面的块 Bootstrap。</li>
+  <li><strong>参数在取值范围的边界上</strong>，例如已知均值不可能小于 0，估计时用 $\max(\bar X,0)$，而真值正好是 0；或者统计量会跳变，例如「某个变量有没有被选中」，只能是 0 或 1。</li>
+</ul>
+
+<div class="viz" id="viz-fail">
+  <p class="viz-title"><span class="viz-no">图 3</span>Bootstrap 失效：极值与厚尾</p>
+  <p class="viz-desc">这张图让你看到 Bootstrap 分布什么时候和真实的不像。橙色柱是用一个样本重抽 4000 次得到的 Bootstrap 分布。帕累托的样本有 $n=100$ 个观测，另外两种是 $n=50$。灰线是真实抽样分布，由总体重复抽样 20000 次得到。橙色虚线是样本统计量。用上方的按钮选统计量。</p>
+  <div class="controls" id="ctl-fail"></div>
+  <div class="sc-chart" id="ch-fail"></div>
+  <div id="ro-fail"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「均匀分布的最大值」：橙色最高的柱在哪里？多点几次「重新采样」。</li>
+      <li>选「帕累托 $\alpha=1.5$ 的均值」，反复重新采样：Bootstrap 分布的宽度稳定吗？</li>
+      <li>选「正态均值（对照）」，和前两个比较。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>最大值：约 63% 的重抽结果正好等于样本最大值，全部堆在一根柱子上，其余落在它左边。真实分布是 1 的左侧一片连续的区域。两者形状完全不同，所以 Bootstrap 的区间不能用。</li>
+      <li>帕累托：样本里碰巧有一个巨大的观测，Bootstrap 分布就很宽，还可能出现几个峰；没有，就很窄。所以不同样本算出的标准误可以差好几倍。这时读数里的「真实 SE」也只是 20000 次模拟的结果，理论上它是无穷大。</li>
+      <li>正态均值：两个分布形状基本一致，只是 Bootstrap 分布以 $\bar x$ 为中心。这是 Bootstrap 正常工作的样子。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>块 Bootstrap。</strong>数据前后相关时，一次抽一整段，而不是一个点，段内的先后关系就保留下来了。前提是序列平稳，也就是统计规律不随时间变。最常用的移动块 Bootstrap 这样做：</p>
+<ol>
+  <li>把序列里所有长度为 $L$ 的连续片段都列出来，它们可以重叠。每个片段叫一个块。</li>
+  <li>有放回地抽 $\lceil n/L\rceil$ 个块，$\lceil\cdot\rceil$ 表示向上取整。</li>
+  <li>把抽到的块首尾相接，多出来的截掉，得到一条长度为 $n$ 的新序列。</li>
+  <li>在新序列上算统计量。重复很多次，求标准差或分位数，和普通 Bootstrap 一样。</li>
+</ol>
+<p>例如 6 天的数据，$L=2$，一共有 5 个块：第 1–2 天、2–3 天、3–4 天、4–5 天、5–6 天。抽 3 个，抽到 4–5、1–2、4–5，接起来就是一条 6 天的新序列。第 4 天后面仍然跟着第 5 天，只有块与块的接头处，先后关系是假的。</p>
+<p>块长 $L$ 要取舍：</p>
+<ul>
+  <li><strong>$L$ 太小</strong>，接头太多，相关保留不住。$L=1$ 就是普通 Bootstrap。</li>
+  <li><strong>$L$ 太大</strong>，一条新序列只由寥寥几个块拼成，结果很不稳定，平均来说也偏低。样本方差要除以 $n-1$ 而不是 $n$，也是同样的道理：我们量的是块的均值离它们自己的平均有多远，不是离真值有多远，所以会量少。块越少，少算的越多。</li>
+</ul>
+<p>估计均值的方差时，最优块长的阶为 $n^{1/3}$，也就是数据变成 8 倍，块长大约变成 2 倍。前面的倍数由相关的强弱决定。还有一种变体叫「平稳 Bootstrap」，每个块的长度不固定，从几何分布里随机抽。这样重抽出来的序列仍然是平稳的，而固定块长做不到：离接头近的点和离接头远的点，前后关系不一样。</p>
+
+<div class="viz" id="viz-block">
+  <p class="viz-title"><span class="viz-no">图 4</span>块 Bootstrap：块长 $L$ 的影响</p>
+  <p class="viz-desc">这张图看块长取多少，算出的标准误最接近真值。左图灰线是一条 $n=500$ 的 AR(1) 序列，彩色线是一个块 Bootstrap 样本，只画前 150 个点，颜色交替标出不同的块；$L=1$ 时每块只有一个点，就画成散点。右图横轴是块长，纵轴是估计出的 $\operatorname{sd}(\bar X)$，也就是样本均值的标准误。蓝线对 40 条独立序列取平均，每条重抽 $B=300$ 次。虚线是用长期方差算出的真值，点线是忽略相关的 $\sigma/\sqrt n$。</p>
+  <div class="controls" id="ctl-block"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-block-s"></div>
+    <div class="sc-chart" id="ch-block-c"></div>
+  </div>
+  <div id="ro-block"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>自相关 $\rho=0.5$：右图最左边 $L=1$ 的点，比虚线低多少？</li>
+      <li>在右图里沿着蓝线从左往右看：块长多大时最接近虚线？把 $\rho$ 调到 0.9 再看。</li>
+      <li>拖动「示例块长 $L$」，它只改变左图。比较 $L=3$ 和 $L=40$：下面的彩色样本，哪个更像上面的灰线？</li>
+      <li>把 $\rho$ 调到 0：块长还重要吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\rho=0.5$ 时，普通 Bootstrap 的标准误只有真值的约 58%。这和公式 $\sqrt{(1-\rho)/(1+\rho)}\approx0.58$ 对得上，它就是忽略相关时，标准误缩小的倍数。块长取 10–30，就接近真值了，只略低一点。</li>
+      <li>$\rho$ 越大，相关拖得越久，需要的块越长。$\rho=0.9$ 时，最好的块长也只能达到真值的八成左右，500 个点对这么强的相关来说太少。块长过大时，曲线会停止上升，甚至回落，因为块太少了。</li>
+      <li>$\rho=0$ 时，短块的结果几乎都一样，很接近真值。块很长时仍然会低一些，$L=80$ 约低一成。这里没有相关可以丢，低的部分完全是块太少造成的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 置换检验</h3>
+<p>Bootstrap 回答「估计值会晃多少」。另一类问题是「这个差别是不是碰巧」。例如某个信号出现的日子，平均收益比其他日子高，是信号有用，还是运气？</p>
+<p>零假设是「信号日与非信号日的收益分布相同」。如果它成立，「信号」只是贴在日子上的标签，和收益无关。把标签随机打乱，得到的任何一种分组都和实际分组一样可能。这叫零假设下的<strong id="gl-1">可交换性</strong>（exchangeability）。</p>
+<p>于是可以这样检验：反复打乱标签，每次重算两组的均值差。如果观测到的差值比绝大多数打乱后的差值都大，就很难说是碰巧。</p>
+<p>用前面的五笔交易试一次。假设盈亏 3 和 8 的两笔有信号，−2、0、1 的三笔没有。均值差是 $5.5-(-\tfrac13)\approx5.83$。五笔里挑两笔贴上「有信号」，一共有 $\binom52=10$ 种贴法。实际的贴法给出的差值是 10 种里最大的，所以单侧 p 值是 $1/10=0.1$。</p>
+<p>数据一多，贴法就列不完，改成随机打乱 $B$ 次。下面的定理说明 p 值该怎么算，以及为什么可信。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">置换检验的精确性</div>
+  <p style="margin:0">设零假设下数据的联合分布在标签置换下不变。对观测统计量 $T_0$ 与 $B$ 次随机置换得到的 $T_1,\dots,T_B$，取 $p=\frac{1+\#\{b:\ T_b\ge T_0\}}{1+B}$。则对任意 $\alpha$，$\P_{H_0}(p\le\alpha)\le\alpha$。这个结论<strong>不需要任何分布假设，在有限样本下精确成立</strong>。</p>
+</div>
+<p>式子里的 $\#\{b:\ T_b\ge T_0\}$，是打乱后至少和观测值一样大的次数。例如打乱 $B=999$ 次，有 23 次不小于观测值，$p=(1+23)/1000=0.024$。最后的不等式说：零假设为真时，用「$p\le5\%$ 就拒绝」的规则，误报的概率不超过 5%。只要零假设下标签可以随便换，不管数据多厚尾、样本多小，都成立。</p>
+<p>这样算出的是单侧 p 值，只看差值是不是特别大。想同时看「特别大」和「特别小」，就把 $T$ 取成均值差的绝对值，公式不变，得到的就是双侧 p 值。图 5 和第 7 节用的都是双侧。</p>
+<p>证明的思路是：零假设下，实际的标签没有任何特殊之处，所以 $T_0$ 排在第几名都一样可能。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&T_0,T_1,\dots,T_B\ \text{在 }H_0\text{ 下可交换} && \text{实际标签只是所有等可能标签之一} \\
+&\Rightarrow\ T_0\text{ 在这 }B+1\text{ 个值中的排名在 }\{1,\dots,B+1\}\text{ 上均匀（无并列时）} && \text{可交换，所以谁排第几名的机会都相同} \\
+&\Rightarrow\ \P\Big(\frac{1+\#\{T_b\ge T_0\}}{B+1}\le\frac{k}{B+1}\Big)=\frac{k}{B+1} && \text{左边就是「}T_0\text{ 从大到小排在前 }k\text{ 名」}
+\end{aligned}
+$$
+</div>
+<p>这样就得到了定理。$\alpha$ 正好是 $\frac{k}{B+1}$ 时取等号。$\alpha$ 落在两档之间，或者有并列时，误报的概率只会更小，所以定理里写的是「$\le$」。</p>
+<p>使用时要注意三点：</p>
+<ul>
+  <li><strong>分子里的「$1+$」不能省。</strong>它把观测值本身也算作一次置换，保证 $p$ 永远不为 0。</li>
+  <li><strong>零假设是「分布完全相同」</strong>，比「均值相等」要求更多。两组均值相同、方差不同时，置换检验也可能拒绝。</li>
+  <li><strong>时间序列要小心。</strong>如果信号和收益都前后相关，就不能一天一天地打乱标签。例如信号常常连着亮好几天，收益也常常连着涨好几天，两段碰巧重合一次，均值差就会很大。打乱以后，信号变得零零散散，很少再有这种碰巧。所以打乱得到的零分布太窄，会把运气当成信号。只有一边前后相关、另一边每天独立时，没有这个问题。
+    <br>两边都相关时怎么办？应该一整块一整块地置换。也可以用循环平移（circular shift）：把整条信号序列向后移若干天，尾部多出来的接回开头。信号自身的先后结构保留了，和收益的对应关系被打断了。这些做法是近似的，不再精确。</li>
+</ul>
+
+<div class="viz" id="viz-perm">
+  <p class="viz-title"><span class="viz-no">图 5</span>置换检验：信号日的平均收益是否更高？</p>
+  <p class="viz-desc">这张图看观测到的差值，在「标签随便贴」的结果里算不算反常。柱是打乱标签 5000 次得到的均值差的分布，竖线是实际观测的均值差。橙色柱是至少和观测值一样极端的部分，两边都算，它们占的比例就是双侧 p 值。数据是 $n$ 个交易日，每天有 30% 的概率是信号日。日收益厚尾，服从放缩后的 $t_3$，标准差约 1.7%，信号日平均高 $\delta$。</p>
+  <div class="controls" id="ctl-perm"></div>
+  <div class="sc-chart" id="ch-perm"></div>
+  <div id="ro-perm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把真实效应调到 $\delta=0$，多次「重新采样」：置换 p 值是不是有大有小，各处都差不多常见？</li>
+      <li>$\delta=50$ bp、$n=250$：检验显著吗？再把 $n$ 加到 1000。</li>
+      <li>比较读数里的置换 p 值和 Welch $t$ 检验 p 值。Welch 检验是不要求两组方差相等的 $t$ 检验。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\delta=0$ 时，p 值从 0 到 1 各处都差不多常见，平均 20 次里有 1 次低于 0.05。因为没有真差别时，观测值排在第几名都一样可能。这就是定理说的「误报的概率不超过 5%」。</li>
+      <li>置换分布以 0 为中心，因为打乱以后两组没有系统差别。形状接近正态，这是中心极限定理作用在组均值上的结果。观测值落在尾部时，p 值就小。</li>
+      <li>$n=250$ 约是一年的数据。日均差 50 bp 已经不小，可是多点几次「重新采样」，十次里大约有四次不显著，因为日收益的波动有 170 bp 左右，把它盖住了。加到 $n=1000$，就几乎每次都显著。这是功效问题，A08 讲过：真有效应时，检验能查出来的概率不够高。置换检验也躲不开它，只能靠更多数据。</li>
+      <li>样本大时，两个 p 值很接近。置换检验的价值在别处：样本小，或者统计量没有现成的零分布时，它仍然精确，例如两组的夏普之差、中位数之差。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 Jackknife</h3>
+<p>Jackknife 中文叫刀切法，比 Bootstrap 更早（Quenouille 1949、Tukey 1958）。它不随机抽样，而是每次删掉一个观测，用剩下的 $n-1$ 个重算一遍。算 $n$ 次就结束，结果是确定的，重跑一遍也不会变。它最有用的地方是估计偏差：不知道真值，也能知道估计值大约偏了多少。</p>
+<p>记 $\hat\theta_{(i)}$ 为删去第 $i$ 个观测后的估计，它们的平均是 $\bar\theta_{(\cdot)}=\frac1n\sum_i\hat\theta_{(i)}$。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">Jackknife 偏差与标准误</div>
+  <p>偏差估计：$\widehat{\text{bias}}_{\text{jack}}=(n-1)\big(\bar\theta_{(\cdot)}-\hat\theta\big)$。</p>
+  <p>偏差校正估计：$\hat\theta_{\text{jack}}=\hat\theta-\widehat{\text{bias}}_{\text{jack}}$。</p>
+  <p style="margin:0">标准误：$\widehat{\text{SE}}_{\text{jack}}=\sqrt{\frac{n-1}{n}\sum_i\big(\hat\theta_{(i)}-\bar\theta_{(\cdot)}\big)^2}$。</p>
+</div>
+<p>偏差的式子这样读：少用一个观测，估计值平均变了多少？把这个变化放大 $n-1$ 倍，就得到全样本估计的偏差大约是多少。标准误的式子看删掉不同的观测时，结果散得多开。只差一个观测，结果彼此很接近，所以同样要放大。标准差里常见的 $\frac1{n-1}$，在这里换成了大得多的 $\frac{n-1}n$。</p>
+
+<div class="box example">
+  <div class="box-title">还是那五笔交易，用 Jackknife 校正方差的偏差</div>
+  <p class="step"><b>第 1 步</b>盈亏是 −2、0、1、3、8，均值 2。各数减去均值再平方，加起来是 $16+4+1+1+36=58$。除以 $n$ 的插件方差是 $\hat\theta=58/5=11.6$。</p>
+  <p class="step"><b>第 2 步</b>删掉 −2，剩下 0、1、3、8，均值 3，插件方差是 $(9+4+0+25)/4=9.5$。</p>
+  <p class="step"><b>第 3 步</b>同样依次删掉 0、1、3、8，得到 13.25、14.1875、14.1875、3.25。五个数的平均是 $\bar\theta_{(\cdot)}=10.875$。</p>
+  <p class="step"><b>第 4 步</b>偏差估计是 $(5-1)\times(10.875-11.6)=-2.9$。意思是插件方差偏低，大约少了 2.9。</p>
+  <p class="step"><b>第 5 步</b>校正后是 $11.6+2.9=14.5$。它正好等于除以 $n-1$ 的无偏方差 $58/4=14.5$。这不是巧合，习题 5 会证明。</p>
+</div>
+
+<p><strong>为什么放大 $n-1$ 倍？</strong>很多估计量的偏差大致和 $1/n$ 成正比，也就是可以展开成 $\E\hat\theta_n=\theta+\frac an+O(n^{-2})$。推导时要多写一项，把 $O(n^{-2})$ 拆成 $\frac b{n^2}+O(n^{-3})$。$a$、$b$ 是不随 $n$ 变的常数，我们不知道它们是多少。这里的 $a$ 和 3.2 节 BCa 的加速度 $a$ 没有关系，只是用了同一个字母。</p>
+<p>思路是：用 $n$ 个观测和用 $n-1$ 个观测，偏差略有不同；从这点差别就能倒推出 $\frac an$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\bar\theta_{(\cdot)} &= \theta+\frac{a}{n-1}+\frac{b}{(n-1)^2}+O(n^{-3}) && \text{每个 }\hat\theta_{(i)}\text{ 基于 }n-1\text{ 个观测，展开式里 }n\text{ 换成 }n-1 \\
+\E\big[\bar\theta_{(\cdot)}-\hat\theta\big] &= a\Big(\frac{1}{n-1}-\frac1n\Big)+O(n^{-3})=\frac{a}{n(n-1)}+O(n^{-3}) && \text{相减，}\theta\text{ 消掉；}b\text{ 的两项之差只有 }n^{-3}\text{ 量级} \\
+\E\big[(n-1)(\bar\theta_{(\cdot)}-\hat\theta)\big] &= \frac an+O(n^{-2}) && \text{乘 }n-1\text{，恰好得到一阶偏差 }\tfrac an \\
+\Rightarrow\ \E\hat\theta_{\text{jack}} &= \theta+O(n^{-2}) && \text{从 }\hat\theta\text{ 里减掉它，一阶偏差被消除}
+\end{aligned}
+$$
+</div>
+<p>所以校正以后，偏差从 $1/n$ 的量级降到 $1/n^2$ 的量级。方差是最经典的例子：插件估计 $\frac1n\sum(X_i-\bar X)^2$ 的偏差正好是 $-\sigma^2/n$，没有更高阶的项，所以 Jackknife 校正后<em>精确</em>等于无偏的 $S^2$。</p>
+
+<p><strong>什么时候不能用。</strong>Jackknife 每次只动一个观测，看到的都是很小的变化，再按直线放大，去推断整体的波动。所以它本质上是对统计量做线性近似，对<strong>不光滑</strong>的统计量（中位数、分位数）会失效。</p>
+<p>还看那五笔交易，中位数是 1。删掉 −2 或 0，中位数变成 2；删掉 1，变成 1.5；删掉 3 或 8，变成 0.5。五次只有三种结果，全由中间三个数 0、1、3 决定。最大的 8 换成 800，结果也一样。只靠中间两三个数的间隔来算标准误，当然很不稳定，而且数据再多也不会收敛到真值，也就是不相合。</p>
+
+<div class="viz" id="viz-jack">
+  <p class="viz-title"><span class="viz-no">图 6</span>Jackknife vs Bootstrap：估计标准误的表现</p>
+  <p class="viz-desc">这张图比较两种方法算标准误谁更稳。从总体中抽 300 个样本，每个有 $n$ 个观测。对每个样本，分别用 Jackknife 与 Bootstrap（$B=200$）估计标准误，得到两组各 300 个估计值，画成两个箱线图。箱子中间的线是中位数，箱子包住中间一半的估计值。横着的虚线是真实标准误，由模拟得到。箱子靠近虚线、又短，说明又准又稳。</p>
+  <div class="controls" id="ctl-jack"></div>
+  <div class="sc-chart" id="ch-jack"></div>
+  <div id="ro-jack"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次选「均值」「标准差」「相关系数」：两个箱子是不是都围着虚线？</li>
+      <li>切换到「中位数」：Jackknife 的箱子有什么异常？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均值、标准差、相关系数都是光滑的统计量，两种方法表现相近。对均值，Jackknife 给出的就是公式 $s/\sqrt n$，一点不差，习题 4 会证明。</li>
+      <li>中位数：Jackknife 的箱子拉得很长，有的估计接近 0，有的是真值的两三倍。中间两三个数碰巧挨得近，它就以为中位数几乎不会动；碰巧隔得远，它又以为会动很多。Bootstrap 每次重抽会换掉很多观测，看到的范围更大，结果仍然大致合理。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a10">
+  <summary>验证：抽中概率、Jackknife 恒等式、区间覆盖率、块 Bootstrap 与习题数值</summary>
+  <p class="verify-intro muted">Jackknife 的恒等式用代数关系精确检验；覆盖率与标准误用固定种子模拟，并与 Python（numpy / scipy.stats.bootstrap）的结果对照。</p>
+</details>
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<p>先看 Bootstrap 凭什么可信。下面的结论说，数据越来越多时，重抽得到的误差分布会和真实的误差分布重合。式子里的 $\P$ 是真实世界的概率，$\P^*$ 是样本已经固定、只有重抽是随机的概率。</p>
+<div class="box prop" id="fx-4">
+  <div class="box-title">Bootstrap 的相合性</div>
+  <p>对样本均值（方差有限）及其光滑函数（Delta 方法适用的统计量），Bootstrap 分布在依概率意义下收敛到真实抽样分布：</p>
+  $$\sup_x\big|\P^*(\sqrt n(\hat\theta^*-\hat\theta)\le x)-\P(\sqrt n(\hat\theta-\theta)\le x)\big|\xrightarrow{P}0$$
+  <p style="margin:0">对学生化统计量，收敛速度比正态近似快一阶（Edgeworth 展开），这是 Bootstrap-$t$ 优于 $z$ 区间的理论原因。</p>
+</div>
+<p>两个概率各是一条分布函数曲线：一条是 Bootstrap 的，一条是真实的。$\sup_x$ 取两条曲线相差最大的那一处。连最大的差距都趋于 0，说明整条曲线都对上了。乘 $\sqrt n$ 是为了把误差放大到固定的尺度，否则两边都会缩成 0，没有可比的。最后一句里的 Edgeworth 展开，是在正态近似后面再加修正项，第一个修正项反映偏斜。正态近似丢掉了这一项，Bootstrap-$t$ 把它也学到了。</p>
+
+<p>前面的 Bootstrap 都是从观测值里重抽。如果知道数据大致服从什么模型，也可以从模型里抽。例如 GARCH 是描述波动率聚集的模型：今天的波动由一个保底常数、昨天的涨跌幅、昨天的波动共同决定。A15 会讲它。</p>
+<div class="box prop" id="fx-5">
+  <div class="box-title">参数 Bootstrap</div>
+  <p style="margin:0">若对分布族有信心，可从拟合的参数模型 $F_{\hat\theta}$（而非 $\hat F_n$）中抽样，例如从拟合的 GARCH 模型模拟收益路径。它在模型正确时更有效，在模型错误时会继承模型的错误。</p>
+</div>
+<p>做法是先估参数，再生成数据。例如数据看起来像正态，先估出均值和标准差，再从这个正态分布里反复生成新数据。这样能抽到样本里没有出现过的值。</p>
+
+<p>最后是偏差。Bootstrap 也能估偏差：看重抽结果的平均 $\overline{\hat\theta^*}$ 比 $\hat\theta$ 高多少或低多少。</p>
+<div class="box prop" id="fx-6">
+  <div class="box-title">Bootstrap 与偏差</div>
+  <p style="margin:0">对光滑的统计量，Bootstrap 偏差估计 $\overline{\hat\theta^*}-\hat\theta$ 与 Jackknife 偏差估计一阶等价，也就是 $n$ 较大时两者几乎相同。但偏差校正往往会增大方差，除非偏差相对于标准误不可忽略，否则通常不建议校正。</p>
+</div>
+<p>为什么不总是校正？因为偏差也是从数据里估出来的，带着噪声，减掉它就把噪声也带了进来。如果偏差是 0.01，标准误是 0.3，校正几乎没有好处，还可能让估计值更晃。</p>
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>避免</th></tr></thead>
+<tbody>
+<tr><td>夏普比率、最大回撤、Calmar 比率的不确定性</td><td>Bootstrap；收益前后相关或波动率聚集时用块 Bootstrap。夏普比率的区间用百分位或 BCa。最大回撤和 Calmar 比率取决于涨跌的先后顺序，第 4 节的保证不适用，算出的区间只当作粗略参考</td><td>一天一天地独立重抽，波动率聚集会被打乱</td></tr>
+<tr><td>比较两个策略的夏普</td><td>配对的块 Bootstrap：抽到哪几段日期，两条收益序列就都取这几段</td><td>两条序列各自独立重抽，会丢掉两者在同一天的相关</td></tr>
+<tr><td>检验信号有没有预测力</td><td>置换检验；信号和收益都前后相关时，用循环平移保留信号的先后结构</td><td>信号和收益都前后相关时，仍然一天一天地打乱标签</td></tr>
+<tr><td>99% / 99.9% VaR、最大损失</td><td>极值理论（用广义帕累托分布 GPD 拟合尾部，见 C06）+ 参数 Bootstrap</td><td>用非参数 Bootstrap 求极端分位数</td></tr>
+<tr><td>多个策略中最好的是否显著（A09）</td><td>对「所有策略里最大的那个统计量」做 Bootstrap（A09 里的 Reality Check、SPA 检验）</td><td>只对选中的那一个单独做 Bootstrap，这样忽略了它是挑出来的</td></tr>
+<tr><td>机器学习模型的评估误差</td><td>交叉验证（B02）；Bootstrap .632 估计</td><td>用重抽的数据训练，再拿原来的训练数据打分。考题大多见过，误差会偏低</td></tr>
+</tbody></table></div>
+<p>表里有几个词要解释。SPA 是优越预测能力检验（superior predictive ability）。Calmar 比率是年化收益除以最大回撤。Bootstrap .632 估计把两种误差加权平均：训练误差占 0.368，袋外误差占 0.632。训练误差偏低；袋外误差则偏高，因为训练时平均只用到 63.2% 的不同观测。两者一平均，偏差就抵消掉一部分。</p>
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>重抽样替代了前几章的一些公式，也是后面很多方法的零件。</p>
+<ul>
+  <li><strong>A06、A07</strong>：标准误和抽样分布原来靠中心极限定理和 Delta 方法推导，Bootstrap 改用模拟得到。它的基础是插件估计：把未知的总体换成经验分布。</li>
+  <li><strong>A08</strong>：$t$、$F$ 检验的零分布依赖正态假设，置换检验靠打乱标签得到零分布。</li>
+  <li><strong>A09</strong>：很多策略里挑最好的，它的统计量服从什么分布？策略之间互相关联时没有简单的公式，可以用 Bootstrap 估计。</li>
+  <li><strong>B07 集成学习</strong>：装袋（bagging）和随机森林在每个 Bootstrap 样本上训练一个模型，再取平均。袋外观测相当于免费的验证集。</li>
+  <li><strong>B02 模型评估</strong>：交叉验证里的留一法和 Jackknife 都是每次留出一个观测。目的不同：前者拿留出的那个当考题，后者看少了它结果变多少。</li>
+  <li><strong>A14–A15 时间序列</strong>：拟合好模型以后，可以用参数 Bootstrap 从模型里生成很多条可能的未来路径。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 7</span>A10 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B07 集成学习」与「B02 模型评估」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>两章都把重抽样用在预测模型上。B07 的提示里有 Bagging 和袋外误差：前者在很多个 Bootstrap 样本上各训练一个模型再平均，后者用每次缺席的约 36.8% 观测来打分。B02 的提示里有交叉验证和 .632 Bootstrap，都用来估计模型在新数据上的误差。</li></ul></div>
+  </div>
+</div>
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本依次做八件事，编号和输出里的一致：</p>
+<ul>
+  <li>[1] 夏普比率的 Bootstrap 标准误，和 A06 的 Lo 公式对照。</li>
+  <li>[2] 一个 Bootstrap 样本里有多少不同的观测。</li>
+  <li>[3] 五种区间的覆盖率，其中 BCa 用 <code>scipy.stats.bootstrap</code> 计算。</li>
+  <li>[4] 样本最大值的 Bootstrap 失效。</li>
+  <li>[5] 相关数据上的块 Bootstrap。</li>
+  <li>[6] 置换检验与 Welch $t$ 检验。</li>
+  <li>[7] Jackknife 的偏差校正与标准误。</li>
+  <li>[8] Jackknife 对中位数失效。</li>
+</ul>
+<p>完整脚本见 <a href="code/A10_resampling.py"><code>code/A10_resampling.py</code></a>。</p>
+<pre><code class="language-python" id="code-a10">"""A10 重抽样方法 —— Bootstrap（标准误、置信区间、块 Bootstrap）、置换检验、Jackknife。
+运行：python A10_resampling.py   （Python 3.13+，numpy、scipy）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats
+
+rng = np.random.default_rng(10)
+
+# ---------- 1. Bootstrap 夏普比率的标准误 vs Lo 公式 ----------
+T = 3 * 252
+r = 0.0006 + 0.012 * rng.standard_t(4, T) / np.sqrt(2)          # 厚尾日收益（t_4，方差缩放到 0.012²）；真实年化 SR ≈ 0.79
+sr = lambda x: x.mean() / x.std(ddof=1) * np.sqrt(252)
+B = 5000
+boot = np.array([sr(r[rng.integers(0, T, T)]) for _ in range(B)])
+lo_se = np.sqrt((1 + (sr(r) / np.sqrt(252)) ** 2 / 2) / T) * np.sqrt(252)
+print(f"[1] 3 年日收益：SR̂ = {sr(r):.3f}   Bootstrap SE = {boot.std(ddof=1):.3f}   Lo 公式 SE = {lo_se:.3f}   "
+      f"百分位 95% 区间 [{np.percentile(boot, 2.5):.2f}, {np.percentile(boot, 97.5):.2f}]")
+
+# ---------- 2. 一个 Bootstrap 样本包含多少个不同的原始观测？ ----------
+n = 100
+uniq = np.mean([len(np.unique(rng.integers(0, n, n))) / n for _ in range(20_000)])
+print(f"[2] n = {n}：Bootstrap 样本中不同观测的比例 {uniq:.4f}   理论 1 − (1 − 1/n)^n = {1 - (1 - 1 / n) ** n:.4f}（n→∞：1 − 1/e = {1 - np.exp(-1):.4f}）")
+
+# ---------- 3. 区间的覆盖率：对数正态均值，n = 20 ----------
+n, reps, B = 20, 1000, 999
+mu = np.exp(0.5)
+hit = {"正态近似 x̄±1.96·SE*": 0, "百分位": 0, "Bootstrap-t": 0, "BCa (scipy)": 0, "t 区间": 0}
+for _ in range(reps):
+    x = np.exp(rng.standard_normal(n))
+    idx = rng.integers(0, n, (B, n))
+    xb = x[idx]
+    m_b = xb.mean(axis=1)
+    se_b = xb.std(axis=1, ddof=1) / np.sqrt(n)
+    m, se = x.mean(), x.std(ddof=1) / np.sqrt(n)
+    se_boot = m_b.std(ddof=1)
+    tstar = (m_b - m) / se_b
+    q_lo, q_hi = np.percentile(tstar, [2.5, 97.5])
+    cis = {
+        "正态近似 x̄±1.96·SE*": (m - 1.96 * se_boot, m + 1.96 * se_boot),
+        "百分位": tuple(np.percentile(m_b, [2.5, 97.5])),
+        "Bootstrap-t": (m - q_hi * se, m - q_lo * se),
+        "t 区间": (m - stats.t.ppf(0.975, n - 1) * se, m + stats.t.ppf(0.975, n - 1) * se),
+    }
+    bca = stats.bootstrap((x,), np.mean, n_resamples=B, method="BCa", random_state=rng).confidence_interval
+    cis["BCa (scipy)"] = (bca.low, bca.high)
+    for k, (a, b) in cis.items():
+        hit[k] += a &lt;= mu &lt;= b
+print(f"[3] 对数正态均值，n = {n}，名义 95%，{reps} 次：" + "   ".join(f"{k} {v / reps:.3f}" for k, v in hit.items()))
+
+# ---------- 4. Bootstrap 失效：样本最大值 ----------
+n = 50
+x = rng.uniform(0, 1, n)
+mx = np.array([x[rng.integers(0, n, n)].max() for _ in range(20_000)])
+print(f"[4] U(0,1) 的最大值，n = {n}：P(max* = max) = {np.mean(mx == x.max()):.4f}（理论 1 − (1 − 1/n)^n = {1 - (1 - 1 / n) ** n:.4f}）"
+      f"——真实抽样分布是连续的，P(max = 某个值) = 0")
+
+# ---------- 5. 相关数据：独立 Bootstrap vs 块 Bootstrap（AR(1), ρ = 0.5） ----------
+rho, n = 0.5, 500
+true_sd = np.sqrt((1 + rho) / (1 - rho)) / np.sqrt(1 - rho**2) / np.sqrt(n)   # 长期方差（A06）
+def ar1(n):
+    e = rng.standard_normal(n); x = np.empty(n); x[0] = e[0] / np.sqrt(1 - rho**2)
+    for t in range(1, n):
+        x[t] = rho * x[t - 1] + e[t]
+    return x
+def block_boot_se(x, L, B=1000):
+    n = len(x); k = int(np.ceil(n / L))
+    starts = rng.integers(0, n - L + 1, (B, k))
+    idx = (starts[:, :, None] + np.arange(L)).reshape(B, -1)[:, :n]
+    return x[idx].mean(axis=1).std(ddof=1)
+res = {L: [] for L in [1, 5, 20, 50]}
+for _ in range(200):
+    x = ar1(n)
+    for L in res:
+        res[L].append(block_boot_se(x, L))
+print(f"[5] AR(1) ρ = {rho}，n = {n}：真实 sd(x̄) = {true_sd:.4f}；块 Bootstrap SE 的平均：" +
+      "   ".join(f"L={L}: {np.mean(v):.4f}" for L, v in res.items()))
+
+# ---------- 6. 置换检验：信号日 vs 非信号日的平均收益 ----------
+n = 250
+signal = rng.random(n) &lt; 0.3
+ret = 0.01 * rng.standard_t(3, n) + 0.005 * signal                  # 信号日平均高 50bp（示意）
+obs = ret[signal].mean() - ret[~signal].mean()
+perm = np.array([(lambda s: ret[s].mean() - ret[~s].mean())(rng.permutation(signal)) for _ in range(20_000)])
+p_perm = (1 + np.sum(np.abs(perm) &gt;= abs(obs))) / (1 + len(perm))
+p_welch = stats.ttest_ind(ret[signal], ret[~signal], equal_var=False).pvalue
+print(f"[6] 信号日 {signal.sum()} 天：均值差 {obs * 1e4:.1f} bp   置换检验 p = {p_perm:.4f}   Welch t 检验 p = {p_welch:.4f}")
+
+# ---------- 7. Jackknife：偏差校正与标准误 ----------
+n = 30
+x = rng.standard_normal(n)
+plug = lambda v: np.mean((v - v.mean()) ** 2)                     # 方差的 plug-in 估计（除以 n）
+loo = np.array([plug(np.delete(x, i)) for i in range(n)])
+bias_jk = (n - 1) * (loo.mean() - plug(x))
+print(f"[7] 方差 plug-in = {plug(x):.5f}   Jackknife 偏差校正后 = {plug(x) - bias_jk:.5f}   无偏 s² = {x.var(ddof=1):.5f}（二者完全相等）")
+y = 0.6 * x + 0.8 * rng.standard_normal(n)
+corr = lambda a, b: np.corrcoef(a, b)[0, 1]
+loo_c = np.array([corr(np.delete(x, i), np.delete(y, i)) for i in range(n)])
+se_jk = np.sqrt((n - 1) / n * np.sum((loo_c - loo_c.mean()) ** 2))
+bc = np.array([(lambda i: corr(x[i], y[i]))(rng.integers(0, n, n)) for _ in range(5000)])
+r_ = corr(x, y)
+print(f"    相关系数 r = {r_:.4f}：Jackknife SE = {se_jk:.4f}   Bootstrap SE = {bc.std(ddof=1):.4f}   正态理论近似 (1 − r²)/√n = {(1 - r_**2) / np.sqrt(n):.4f}")
+
+# ---------- 8. Jackknife 对中位数失效 ----------
+n, reps = 99, 2000
+true_med_sd, jk = [], []
+for _ in range(reps):
+    x = rng.standard_normal(n)
+    true_med_sd.append(np.median(x))
+    loo = np.array([np.median(np.delete(x, i)) for i in range(n)])
+    jk.append(np.sqrt((n - 1) / n * np.sum((loo - loo.mean()) ** 2)))
+print(f"[8] 中位数，n = {n}：真实 sd = {np.std(true_med_sd):.4f}（渐近 √(π/2n) = {np.sqrt(np.pi / (2 * n)):.4f}）   "
+      f"Jackknife SE 的中位数 {np.median(jk):.4f}、变异系数 {np.std(jk) / np.mean(jk):.2f}（不稳定且不相合）")</code></pre>
+<div class="code-out" id="out-a10">[1] 3 年日收益：SR̂ = -0.925   Bootstrap SE = 0.574   Lo 公式 SE = 0.578   百分位 95% 区间 [-2.04, 0.19]
+[2] n = 100：Bootstrap 样本中不同观测的比例 0.6339   理论 1 − (1 − 1/n)^n = 0.6340（n→∞：1 − 1/e = 0.6321）
+[3] 对数正态均值，n = 20，名义 95%，1000 次：正态近似 x̄±1.96·SE* 0.843   百分位 0.849   Bootstrap-t 0.928   BCa (scipy) 0.874   t 区间 0.858
+[4] U(0,1) 的最大值，n = 50：P(max* = max) = 0.6407（理论 1 − (1 − 1/n)^n = 0.6358）——真实抽样分布是连续的，P(max = 某个值) = 0
+[5] AR(1) ρ = 0.5，n = 500：真实 sd(x̄) = 0.0894；块 Bootstrap SE 的平均：L=1: 0.0517   L=5: 0.0767   L=20: 0.0841   L=50: 0.0822
+[6] 信号日 74 天：均值差 28.7 bp   置换检验 p = 0.2342   Welch t 检验 p = 0.2935
+[7] 方差 plug-in = 0.75652   Jackknife 偏差校正后 = 0.78260   无偏 s² = 0.78260（二者完全相等）
+    相关系数 r = 0.5365：Jackknife SE = 0.1283   Bootstrap SE = 0.1257   正态理论近似 (1 − r²)/√n = 0.1300
+[8] 中位数，n = 99：真实 sd = 0.1256（渐近 √(π/2n) = 0.1260）   Jackknife SE 的中位数 0.1068、变异系数 0.70（不稳定且不相合）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 真实年化夏普约 0.79，这个 3 年样本却给出 −0.93，运气很差。Bootstrap 的 95% 区间是 $[-2.04,0.19]$，没有套住真值。它只能以这个样本为中心，说明周围的不确定性，纠正不了样本本身的偏离。标准误倒是可靠的，Bootstrap 给出 0.574。A06 推导过夏普比率标准误的公式，叫 Lo 公式：日频夏普的标准误约为 $\sqrt{(1+SR^2/2)/n}$，$n$ 是天数，乘 $\sqrt{252}$ 就换成年化的。它给出 0.578，几乎一样。Bootstrap 没有用这个公式，也得到了同样的答案。</li>
+  <li>[3] 对数正态数据的均值，$n=20$。名义水平是 95%，Bootstrap-$t$ 做到 92.8%，最接近。百分位和正态区间约 85%，并不比普通的 $t$ 区间好。所以「用了 Bootstrap」不等于「更准」，要看用的是哪一种区间。</li>
+  <li>[5] 前后相关的数据，真实的标准误是 0.089。普通 Bootstrap（$L=1$）只有 0.052，是真值的 58%。$L=20$ 时是 0.084，接近真值。$L=50$ 又略微降低，因为块太少了。</li>
+  <li>[6] 真实差别是 50 bp，这个样本只估出 29 bp，置换检验的 p 值是 0.23，不显著。换成重抽样检验，数据不够的问题仍然在。</li>
+  <li>[8] 中位数的真实标准误是 0.126。Jackknife 估计的变异系数是 0.70，变异系数就是标准差除以均值。也就是说，每换一个样本，它给出的标准误就上下晃七成左右，没法用。</li>
+</ul>
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「Bootstrap 能解决小样本问题」。</strong>Bootstrap 依赖 $\hat F_n\approx F$。$n$ 小时这个近似很差，尾部尤其差，重抽再多次也补不上。小样本应该收集更多数据，或者用有依据的参数模型，并如实报告很宽的区间。</li>
+  <li><strong>对时间序列逐点重抽样。</strong>这会打乱自相关和波动率聚集。收益正自相关时，均值的标准误会系统性地低估；负自相关时相反，会高估。应该用块 Bootstrap，并多试几个块长。</li>
+  <li><strong>用 Bootstrap 分布的均值作为「更好的估计」。</strong>Bootstrap 分布以 $\hat\theta$ 为中心，不是以真值 $\theta$ 为中心。把重抽结果平均起来，并不会更接近 $\theta$。估计值仍然报告 $\hat\theta$，Bootstrap 只用来说明它的不确定性。</li>
+  <li><strong>对极端分位数、最大值做非参数 Bootstrap。</strong>重抽只能抽到样本里已有的值，比样本最大值更极端的情况永远不会出现。应该用极值理论拟合尾部，见 C06。</li>
+  <li><strong>把置换检验的零假设当成「均值相等」。</strong>它检验的是两组分布完全相同，均值相等但方差不同时也可能拒绝。如果只关心均值，方差又可能不同，可以用 Welch $t$ 检验。也可以仍然打乱标签，但每次比较的是 Welch $t$ 统计量，也就是两组方差分开估计的那种，而不是均值差。把两组方差合在一起估计的 $t$ 统计量不行，它排出来的名次和均值差完全一样。方差不同时，这种做法不再精确，样本较大时才近似有效。</li>
+  <li><strong>先在全样本上做特征选择 / 调参，再对结果 Bootstrap。</strong>选择这一步也有随机性，换一批数据可能选出别的特征。只对选好的结果做 Bootstrap，会低估不确定性，和 A09 的选择偏差是同一个来源。应该在每次重抽之内，把选择和调参都重做一遍，这样能看出选择本身有多不稳定。但选择会跳变，见 3.3 节，所以这样仍不保证区间达到 95% 的覆盖率。要严格的区间，就用没参与选择的数据，或用 <a href="F03-high-dim-inference-1.html">F03</a> 的选择后推断。</li>
+</ol>
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>对以下任务选择合适的重抽样方法并说明理由：</p>
+  <p>(a) 一年日收益的 99% VaR 的置信区间，99% VaR 是 99% 的日子里亏损都不会超过的那个数；</p>
+  <p>(b) 有明显波动率聚集的 5 年日收益的夏普比率标准误；</p>
+  <p>(c) 30 笔交易盈亏中位数的置信区间；</p>
+  <p>(d) 检验一个每月调仓信号对次月收益有无预测力。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先问统计量光不光滑、数据独不独立，再选方法。</p>
+    <p>(a) 普通的非参数 Bootstrap 不可靠。一年有 252 个观测，超过 99% 分位数的平均只有 2–3 个，重抽来重抽去都是这几个数。应该用极值理论拟合尾部，再做参数 Bootstrap。</p>
+    <p>(b) 用块 Bootstrap。5 年约 1260 天，按 $n^{1/3}$ 法则，块长约 $n^{1/3}\approx11$ 天。波动率聚集常常持续更久，可以取更长的块来覆盖它，多试几个。</p>
+    <p>(c) 用普通 Bootstrap 的百分位区间。不要用 Jackknife，因为中位数不光滑。样本小，所以区间会很宽，端点也只能落在少数几个值上。</p>
+    <p>(d) 用置换检验。保持收益序列不动，把信号序列循环平移，这样信号的自相关还在，和收益的对应关系却打断了。每平移一次算一遍预测统计量，得到零分布，再看观测到的统计量排在哪里。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>原样本有 $n=10$ 个互不相同的观测，有放回地抽 10 个得到一个 Bootstrap 样本。(a) 某个观测不出现在一个 Bootstrap 样本中的概率？(b) 一个 Bootstrap 样本中不同观测的期望个数？(c) 一共有多少种不同的 Bootstrap 样本（作为多重集）？多重集的意思是：只看每个观测被抽中几次，不看先后顺序。</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 每次没抽中它的概率是 $9/10$，10 次独立，所以是 $0.9^{10}\approx0.3487$。</p>
+    <p>(b) 每个观测出现的概率是 $1-0.3487$，10 个加起来：$10(1-0.3487)=6.513$。平均只用到 6 个半不同的观测。</p>
+    <p>(c) 把 10 次抽取看成 10 颗球，分给 10 个观测，每个观测分到几颗就是被抽中几次。用 9 块隔板把 10 颗球隔成 10 份，一共 19 个位置，选 10 个放球。所以是 $\binom{2n-1}{n}=\binom{19}{10}=92378$ 种。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>3 个信号日收益为 2%、3%、5%，3 个非信号日为 −1%、0%、1%。零假设是信号与收益无关。用全部 $\binom63=20$ 种分组做精确置换检验，单侧检验「信号日均值更高」，p 值是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：不必把 20 种分组的均值差都算出来，只要看实际的分组排第几。</p>
+    <p>观测均值差是 $\frac{10}{3}-0=3.33\%$。</p>
+    <p>6 个数的总和是 10。某一组 3 个数的和为 $S$ 时，另一组的和是 $10-S$，均值差 $=\frac{S-(10-S)}{3}$。$S$ 越大，均值差越大，所以只比较 $S$ 就行。</p>
+    <p>$\{2,3,5\}$ 是最大的三个数，和是 10，其他任何三个数的和都更小。20 种分组里只有它自己达到 3.33%，所以 $p=1/20=0.05$。</p>
+    <p>这里已经列出了全部分组，观测值本身也在其中，不用再加 1。0.05 也是 3 对 3 时能得到的最小单侧 p 值：数据太少，差别再明显，也低不过 5%。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>证明：对样本均值，Jackknife 标准误精确等于 $s/\sqrt n$（$s$ 为除以 $n-1$ 的样本标准差），且 Jackknife 偏差估计为 0。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先写出删掉第 $i$ 个观测后的均值 $\bar X_{(i)}$，也就是总和 $n\bar X$ 减去 $X_i$，再除以 $n-1$。然后代入 3.5 节的两个公式。</p>
+    $$
+    \begin{aligned}
+    \bar X_{(i)} &= \frac{n\bar X-X_i}{n-1},\qquad \bar\theta_{(\cdot)}=\frac1n\sum_i\bar X_{(i)}=\frac{n\bar X-\bar X}{n-1}=\bar X && X_i\text{ 的平均是 }\bar X\text{；偏差估计 }(n-1)(\bar X-\bar X)=0 \\
+    \bar X_{(i)}-\bar\theta_{(\cdot)} &= \frac{n\bar X-X_i-(n-1)\bar X}{n-1}=-\frac{X_i-\bar X}{n-1} && \text{通分后合并 }\bar X\text{ 的项} \\
+    \widehat{\text{SE}}^2_{\text{jack}} &= \frac{n-1}{n}\sum_i\frac{(X_i-\bar X)^2}{(n-1)^2}=\frac{1}{n}\cdot\frac{\sum_i(X_i-\bar X)^2}{n-1}=\frac{s^2}{n} && \text{代入标准误公式，约掉一个 }n-1
+    \end{aligned}
+    $$
+    <p>第二行说，删掉一个观测，均值只移动它的偏差的 $\frac1{n-1}$。标准误公式里的 $\frac{n-1}n$ 正好把这个缩小补回来，所以得到熟悉的 $s/\sqrt n$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>证明：对插件方差 $\hat\theta=\frac1n\sum(X_i-\bar X)^2$，Jackknife 偏差校正估计 $\hat\theta-\widehat{\text{bias}}_{\text{jack}}$ 恰好等于 $S^2=\frac{1}{n-1}\sum(X_i-\bar X)^2$。（提示：先验证 $\hat\theta_{\text{jack}}=n\hat\theta-(n-1)\bar\theta_{(\cdot)}$。再对每个 $i$，把 $\sum_{j\ne i}(X_j-\bar X_{(i)})^2$ 改写成用全样本均值 $\bar X$ 表示的式子。）</p>
+  <details><summary>查看答案</summary>
+    <p>先改写要算的量。$\hat\theta_{\text{jack}}=\hat\theta-(n-1)(\bar\theta_{(\cdot)}-\hat\theta)=n\hat\theta-(n-1)\bar\theta_{(\cdot)}$。所以只差 $\bar\theta_{(\cdot)}$。</p>
+    <p>思路是：先求删掉第 $i$ 个观测后的插件方差 $\hat\theta_{(i)}$，再对 $i$ 平均，最后代入。第一步要用「平移公式」：$m$ 个数到某个点 $c$ 的平方和，等于到自己均值的平方和，加上 $m$ 乘以「均值到 $c$ 的距离」的平方。这里 $m=n-1$，$c=\bar X$。</p>
+    $$
+    \begin{aligned}
+    \hat\theta_{(i)} &= \frac{1}{n-1}\sum_{j\ne i}(X_j-\bar X_{(i)})^2=\frac{1}{n-1}\Big[\sum_{j\ne i}(X_j-\bar X)^2-(n-1)(\bar X_{(i)}-\bar X)^2\Big] && \text{平移公式} \\
+    &= \frac{1}{n-1}\Big[SS-(X_i-\bar X)^2-\frac{(X_i-\bar X)^2}{n-1}\Big]=\frac{SS}{n-1}-\frac{n(X_i-\bar X)^2}{(n-1)^2} && SS=\textstyle\sum(X_j-\bar X)^2,\ \bar X_{(i)}-\bar X=-\frac{X_i-\bar X}{n-1} \\
+    \bar\theta_{(\cdot)} &= \frac{SS}{n-1}-\frac{SS}{(n-1)^2}=\frac{(n-2)SS}{(n-1)^2} && \text{对 }i\text{ 平均，}(X_i-\bar X)^2\text{ 的平均是 }SS/n \\
+    \hat\theta_{\text{jack}} &= n\cdot\frac{SS}{n}-(n-1)\frac{(n-2)SS}{(n-1)^2}=SS\Big(1-\frac{n-2}{n-1}\Big)=\frac{SS}{n-1}=S^2 && \text{代入 }\hat\theta=SS/n
+    \end{aligned}
+    $$
+    <p>第二行里 $\bar X_{(i)}-\bar X$ 的结果来自习题 4。用 3.5 节的五笔交易核对：$SS=58$，$n=5$，$\bar\theta_{(\cdot)}=3\times58/16=10.875$，校正后是 $58/4=14.5$，和那里算的一样。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>(a) Bootstrap 标准误是用 $B$ 次重抽算出来的，换一组随机数会略有不同。这个蒙特卡洛误差，占标准误本身的比例约为 $1/\sqrt{2B}$（正态近似下样本标准差的相对标准误）。要让它低于 5%，$B$ 至少多大？(b) 对 1000 个日收益做块 Bootstrap，按 $n^{1/3}$ 法则块长取多少？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) $1/\sqrt{2B}\le0.05$，两边平方再取倒数，得 $2B\ge400$，所以 $B\ge200$。3.1 节说估计标准误时 $B=200$ 起步，就是这个道理。</p>
+    <p>(b) $1000^{1/3}=10$ 天。这个法则只说了块长随 $n$ 怎样增长，前面的倍数取决于相关的强弱。实践中常取几个不同的块长各算一遍，看结果变不变，就像图 4 那样。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>某研究员在 2000 个候选特征上用全样本做了 LASSO 选择，保留 15 个特征，然后在同一数据上对最终模型的系数做 Bootstrap，得到很窄的置信区间。LASSO 是一种带惩罚的回归，会把不重要的特征的系数直接压成 0。指出问题并给出正确做法。</p>
+  <details><summary>查看答案</summary>
+    <p>问题在于，选择这一步用了全部数据，却没有放进 Bootstrap。算出的区间只回答「给定这 15 个特征，系数会晃多少」，没有回答「换一批数据，还会不会选出这 15 个」。这就是 A09 讲的选择偏差，所以区间太窄。</p>
+    <p>改进的办法有两种。一种是在每个 Bootstrap 样本内部重复整个流程，包括 LASSO 选择，看哪些特征反复被选中、系数晃多少。这比只对选好的模型做 Bootstrap 诚实得多，但「选不选中」会跳变，见 3.3 节，所以不保证区间的覆盖率正好达标。另一种更稳妥：用没有参与选择的样本外数据，来估计系数和区间。</p>
+  </details>
+</div>
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§5.2：Bootstrap（以投资组合配置的方差为例）；§5.1：交叉验证（与 Jackknife 的留一思想对照）；§13.5：重抽样方法用于多重检验（置换检验）。</li>
+  <li><strong>ESL</strong>（2nd ed.）§7.11：Bootstrap 方法与 .632 估计；§8.2：Bootstrap 与最大似然的关系；§8.4：Bootstrap 与贝叶斯推断的关系；§8.7：Bagging。</li>
+  <li><strong>Murphy PML</strong>（2022）§4.7.3：Bootstrap 近似抽样分布；§18.3：Bagging。</li>
+  <li>补充：Efron &amp; Tibshirani, <em>An Introduction to the Bootstrap</em>（1993）；Politis &amp; Romano (1994), "The Stationary Bootstrap"；Ledoit &amp; Wolf (2008), "Robust Performance Hypothesis Testing with the Sharpe Ratio"（用 Bootstrap 比较两个夏普比率）。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const median = xs => { const a = Float64Array.from(xs).sort(), n = a.length; return n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2; };
+  const sdPop = xs => { const m = M.mean(xs); return Math.sqrt(xs.reduce((s, x) => s + (x - m) ** 2, 0) / xs.length); };
+  const corr = (x, y) => { const mx = M.mean(x), my = M.mean(y); let a = 0, b = 0, c = 0; for (let i = 0; i < x.length; i++) { a += (x[i] - mx) * (y[i] - my); b += (x[i] - mx) ** 2; c += (y[i] - my) ** 2; } return a / Math.sqrt(b * c); };
+  const resample = (R, n) => { const idx = new Int32Array(n); for (let i = 0; i < n; i++) idx[i] = Math.floor(R.random() * n); return idx; };
+
+  /* ====================== 图 1：Bootstrap 动画 ====================== */
+  (function () {
+    const STAT = { mean: { label: '均值', f: xs => M.mean(xs) }, median: { label: '中位数', f: median }, sd: { label: '标准差', f: xs => M.sd(xs) } };
+    const pop = R => R.normal(0.05, 1.2);   // 日收益（%）
+    const n = 20;
+    const s = { key: 'mean', x: [], boots: [], last: null, truth: null };
+    const ro = SC.readout('ro-boot');
+    let seeder, R;
+    const truthDist = () => { const Rt = SC.rng(2024), f = STAT[s.key].f; return Array.from({ length: 20000 }, () => f(Array.from({ length: n }, () => pop(Rt)))); };
+    const one = () => { const idx = resample(R, n), xs = Array.from(idx, i => s.x[i]); s.last = idx; s.boots.push(STAT[s.key].f(xs)); };
+    function restart(newR) { if (newR) { R = newR; s.x = Array.from({ length: n }, () => pop(R)); } s.boots = []; for (let i = 0; i < 300; i++) one(); up(); }
+    SC.segmented('ctl-boot', { label: '统计量', options: Object.entries(STAT).map(([k, d]) => ({ value: k, label: d.label })), value: s.key, onChange: v => { s.key = v; s.truth = truthDist(); restart(); } });
+    seeder = SC.seedControl('ctl-boot', { seed: 3, fixed: false, onResample: Rn => restart(Rn) });
+    SC.animator('ctl-boot', { interval: 60, step: () => { const k = s.boots.length < 50 ? 1 : 25; for (let i = 0; i < k; i++) one(); up(); return s.boots.length < 5000; }, reset: () => { s.boots = []; one(); up(); } });
+    R = seeder.rng(); s.x = Array.from({ length: n }, () => pop(R)); s.truth = truthDist();
+    function up() { chS.update(); chH.update(); }
+    const chS = SC.chart('ch-boot-s', P => {
+      const cnt = new Array(n).fill(0); if (s.last) for (const i of s.last) cnt[i]++;
+      const absent = cnt.filter(c => c === 0).length;
+      return { data: [
+        { x: s.x, y: s.x.map(() => 0), mode: 'markers+text', text: cnt.map(c => (c > 1 ? String(c) : '')), textposition: 'top center', textfont: { color: P.ink, size: 11 }, marker: { size: cnt.map(c => 9 + 6 * c), color: cnt.map(c => (c ? SC.alpha(P.c[1], 0.8) : 'rgba(0,0,0,0)')), line: { color: cnt.map(c => (c ? P.c[1] : P.ink2)), width: 1.5 } }, hovertemplate: '%{x:.2f}%<extra></extra>', showlegend: false },
+      ], layout: { margin: { t: 10, b: 36 }, xaxis: { title: { text: `原始样本（%），本次缺席 ${absent} 个` }, zeroline: false }, yaxis: { visible: false, range: [-1, 1.4] } } };
+    });
+    const chH = SC.chart('ch-boot-h', P => {
+      const th = STAT[s.key].f(s.x), all = s.truth.concat(s.boots), lo = M.quantile(all, 0.002), hi = M.quantile(all, 0.998);
+      const hb = M.histogram(s.boots, lo, hi, 60), ht = M.histogram(s.truth, lo, hi, 60);
+      const trueVal = M.mean(s.truth);
+      ro.set(`已抽 $B=${s.boots.length}$ 次 &nbsp;·&nbsp; 样本统计量 $\\hat\\theta=${F(th, 3)}$ &nbsp;·&nbsp; Bootstrap SE $${s.boots.length > 1 ? F(M.sd(s.boots), 4) : '—'}$ vs 真实 SE $${F(M.sd(s.truth), 4)}$ &nbsp;·&nbsp; Bootstrap 分布中心 $${F(M.mean(s.boots), 3)}$ vs 真实抽样分布中心 $${F(trueVal, 3)}$`);
+      return { data: [
+        { x: ht.centers, y: ht.density, line: { color: P.ink2, width: 2, shape: 'hvh' }, fill: 'tozeroy', fillcolor: SC.alpha(P.ink2, 0.12), name: '真实抽样分布', hoverinfo: 'skip' },
+        { type: 'bar', x: hb.centers, y: hb.density, width: hb.width * 0.92, marker: { color: SC.alpha(P.c[1], 0.7) }, name: 'Bootstrap 分布', hovertemplate: '%{x:.3f}<br>%{y:.2f}<extra></extra>' },
+      ], layout: { shapes: [{ type: 'line', x0: th, x1: th, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[1], width: 2, dash: 'dash' } }, { type: 'line', x0: trueVal, x1: trueVal, y0: 0, y1: 1, yref: 'paper', line: { color: P.ink2, width: 2, dash: 'dot' } }], xaxis: { title: { text: `${STAT[s.key].label}（橙色虚线：θ̂；灰色点线：真实分布中心）` }, range: [lo, hi] }, yaxis: { title: { text: '密度' }, rangemode: 'tozero' } } };
+    });
+    restart();
+  })();
+
+  /* ====================== 图 2：区间覆盖率 ====================== */
+  function ciCoverage(R, draw, mu, n, reps, B) {
+    const names = ['t 区间', '正态', '百分位', 'Bootstrap-t', 'BCa'], hit = [0, 0, 0, 0, 0];
+    const tq = M.tInv(0.975, n - 1), zl = M.normInv(0.025), zh = M.normInv(0.975);
+    for (let r = 0; r < reps; r++) {
+      const x = Array.from({ length: n }, () => draw(R)), m = M.mean(x), s = M.sd(x), se = s / Math.sqrt(n);
+      const mb = new Float64Array(B), tb = new Float64Array(B);
+      for (let b = 0; b < B; b++) { let a = 0, q = 0; for (let i = 0; i < n; i++) { const v = x[Math.floor(R.random() * n)]; a += v; q += v * v; } const mm = a / n, ss = Math.sqrt(Math.max(1e-300, (q - n * mm * mm) / (n - 1))); mb[b] = mm; tb[b] = (mm - m) / (ss / Math.sqrt(n)); }
+      const ms = Array.from(mb).sort((a, b) => a - b), ts = Array.from(tb).sort((a, b) => a - b), q = (arr, p) => arr[Math.min(B - 1, Math.max(0, Math.floor(p * B)))];
+      const seb = M.sd(Array.from(mb));
+      // BCa
+      const z0 = M.normInv(Math.min(1 - 1e-6, Math.max(1e-6, ms.filter(v => v < m).length / B)));
+      const loo = x.map((xi, i) => (n * m - xi) / (n - 1)), lm = M.mean(loo); let num = 0, den = 0; for (const v of loo) { num += (lm - v) ** 3; den += (lm - v) ** 2; }
+      const a = num / (6 * Math.pow(den, 1.5) || 1), adj = z => M.normCdf(z0 + (z0 + z) / (1 - a * (z0 + z)));
+      const cis = [[m - tq * se, m + tq * se], [m - zh * seb, m + zh * seb], [q(ms, 0.025), q(ms, 0.975)], [m - q(ts, 0.975) * se, m - q(ts, 0.025) * se], [q(ms, adj(zl)), q(ms, adj(zh))]];
+      cis.forEach((c, j) => { if (c[0] <= mu && mu <= c[1]) hit[j]++; });
+    }
+    return { names, cov: hit.map(h => h / reps) };
+  }
+  const DD = { normal: { label: '正态', draw: R => R.normal(), mu: 0 }, lnorm: { label: '对数正态', draw: R => Math.exp(R.normal()), mu: Math.exp(0.5) }, exp: { label: '指数', draw: R => R.exponential(1), mu: 1 } };
+  (function () {
+    const s = { key: 'lnorm', n: 20, res: null }, reps = 400, B = 400;
+    const ro = SC.readout('ro-ci');
+    let seeder;
+    const gen = R => { const d = DD[s.key]; s.res = ciCoverage(R, d.draw, d.mu, s.n, reps, B); };
+    SC.segmented('ctl-ci', { label: '数据', options: Object.entries(DD).map(([k, d]) => ({ value: k, label: d.label })), value: s.key, onChange: v => { s.key = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-ci', { label: '样本量 $n$', min: 10, max: 100, step: 5, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-ci', { seed: 2, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-ci', P => {
+      const band = 2 * Math.sqrt(0.95 * 0.05 / reps);
+      ro.set(`${DD[s.key].label}，$n=${s.n}$：${s.res.names.map((nm, i) => `${nm} $${F(s.res.cov[i], 3)}$`).join('，')}（模拟误差约 $\\pm${F(band, 3)}$）`);
+      return { data: [{ type: 'bar', x: s.res.names, y: s.res.cov, width: 0.55, marker: { color: s.res.names.map((_, i) => (i === 0 ? P.ink2 : P.c[i === 3 || i === 4 ? 0 : 1])) }, text: s.res.cov.map(v => (100 * v).toFixed(1) + '%'), textposition: 'outside', textfont: { color: P.ink }, hovertemplate: '%{x}<br>%{y:.3f}<extra></extra>', showlegend: false }],
+        layout: { shapes: [{ type: 'line', x0: -0.5, x1: 4.5, y0: 0.95, y1: 0.95, line: { color: P.ink2, width: 1.5, dash: 'dot' } }], xaxis: { title: { text: '区间类型（蓝：二阶方法；橙：一阶 Bootstrap；灰：t 区间）' } }, yaxis: { title: { text: '实际覆盖率' }, range: [0.75, 1], tickformat: '.0%' } } };
+    });
+  })();
+
+  /* ====================== 图 3：失效 ====================== */
+  (function () {
+    const CASES = {
+      max: { label: '均匀分布的最大值', draw: R => R.random(), f: xs => Math.max(...xs), n: 50 },
+      pareto: { label: '帕累托 $\\alpha=1.5$ 的均值', draw: R => Math.pow(1 - R.random(), -1 / 1.5), f: xs => M.mean(xs), n: 100 },
+      normal: { label: '正态均值（对照）', draw: R => R.normal(), f: xs => M.mean(xs), n: 50 },
+    };
+    const s = { key: 'max', x: [], boots: [], truth: {} };
+    const ro = SC.readout('ro-fail');
+    let seeder;
+    const truthOf = k => { if (!s.truth[k]) { const c = CASES[k], Rt = SC.rng(321); s.truth[k] = Array.from({ length: 20000 }, () => c.f(Array.from({ length: c.n }, () => c.draw(Rt)))); } return s.truth[k]; };
+    const gen = R => { const c = CASES[s.key]; s.x = Array.from({ length: c.n }, () => c.draw(R)); s.boots = Array.from({ length: 4000 }, () => { const idx = resample(R, c.n); return c.f(Array.from(idx, i => s.x[i])); }); };
+    SC.segmented('ctl-fail', { label: '统计量', options: Object.entries(CASES).map(([k, d]) => ({ value: k, label: d.label })), value: s.key, onChange: v => { s.key = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-fail', { seed: 4, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-fail', P => {
+      const c = CASES[s.key], tr = truthOf(s.key), th = c.f(s.x);
+      let lo, hi;
+      if (s.key === 'max') { lo = Math.min(M.quantile(tr, 0.001), M.quantile(s.boots, 0.001)); hi = 1.002; }
+      else if (s.key === 'pareto') { lo = 1.5; hi = Math.max(6, M.quantile(s.boots, 0.995)); }
+      else { lo = Math.min(M.quantile(tr, 0.001), M.quantile(s.boots, 0.001)); hi = Math.max(M.quantile(tr, 0.999), M.quantile(s.boots, 0.999)); }
+      const hb = M.histogram(s.boots, lo, hi, 70), ht = M.histogram(tr, lo, hi, 70);
+      const atMax = s.boots.filter(v => v === th).length / s.boots.length;
+      ro.set(`样本统计量 $${F(th, 4)}$ &nbsp;·&nbsp; Bootstrap SE $${F(M.sd(s.boots), 4)}$ vs 真实 SE $${F(M.sd(tr), 4)}$${s.key === 'max' ? ` &nbsp;·&nbsp; $\\P^*(\\hat\\theta^*=\\hat\\theta)=${F(atMax, 3)}$（理论 $1-(1-1/n)^n=${F(1 - (1 - 1 / c.n) ** c.n, 3)}$）` : ''}`);
+      return { data: [
+        { x: ht.centers, y: ht.density, line: { color: P.ink2, width: 2, shape: 'hvh' }, fill: 'tozeroy', fillcolor: SC.alpha(P.ink2, 0.12), name: '真实抽样分布', hoverinfo: 'skip' },
+        { type: 'bar', x: hb.centers, y: hb.density, width: hb.width * 0.92, marker: { color: SC.alpha(P.c[1], 0.7) }, name: 'Bootstrap 分布', hovertemplate: '%{x:.4f}<br>%{y:.2f}<extra></extra>' },
+      ], layout: { shapes: [{ type: 'line', x0: th, x1: th, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[1], width: 2, dash: 'dash' } }], xaxis: { title: { text: '统计量（橙色虚线：样本值）' }, range: [lo, hi] }, yaxis: { title: { text: '密度' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 4：块 Bootstrap ====================== */
+  function ar1(R, n, rho) { const x = new Float64Array(n); x[0] = R.normal() / Math.sqrt(1 - rho * rho); for (let t = 1; t < n; t++) x[t] = rho * x[t - 1] + R.normal(); return x; }
+  function blockIdx(R, n, L) { const out = new Int32Array(n), starts = []; let k = 0; while (k < n) { const st = Math.floor(R.random() * (n - L + 1)); starts.push(st); for (let j = 0; j < L && k < n; j++) out[k++] = st + j; } return { idx: out, starts }; }
+  function blockSE(R, x, L, B) { const n = x.length, ms = new Float64Array(B); for (let b = 0; b < B; b++) { const { idx } = blockIdx(R, n, L); let a = 0; for (let i = 0; i < n; i++) a += x[idx[i]]; ms[b] = a / n; } return M.sd(Array.from(ms)); }
+  (function () {
+    const Ls = [1, 2, 3, 5, 8, 12, 20, 30, 50, 80], n = 500;
+    const s = { rho: 0.5, L: 20, x: null, curve: null, ex: null };
+    const ro = SC.readout('ro-block');
+    let seeder, R;
+    const gen = () => { s.x = ar1(R, n, s.rho); s.ex = blockIdx(R, n, s.L); const reps = 40; s.curve = Ls.map(() => 0); for (let r = 0; r < reps; r++) { const xx = r === 0 ? s.x : ar1(R, n, s.rho); Ls.forEach((L, j) => { s.curve[j] += blockSE(R, xx, L, 300) / reps; }); } };
+    SC.slider('ctl-block', { label: '自相关 $\\rho$', min: 0, max: 0.9, step: 0.05, value: s.rho, onInput: v => { s.rho = v; gen(); up(); } });
+    SC.slider('ctl-block', { label: '示例块长 $L$', min: 1, max: 80, step: 1, value: s.L, fmt: v => v.toFixed(0), onInput: v => { s.L = v; s.ex = blockIdx(R, n, s.L); up(); } });
+    seeder = SC.seedControl('ctl-block', { seed: 5, fixed: false, onResample: Rn => { R = Rn; gen(); up(); } });
+    R = seeder.rng(); gen();
+    function up() { chS.update(); chC.update(); }
+    const trueSD = () => Math.sqrt((1 + s.rho) / (1 - s.rho)) / Math.sqrt(1 - s.rho * s.rho) / Math.sqrt(n);
+    const chS = SC.chart('ch-block-s', P => {
+      const T = 150, t = M.range(0, T), data = [{ x: t, y: Array.from(s.x.slice(0, T)), line: { color: P.ink2, width: 1.5 }, name: '原序列', hoverinfo: 'skip' }];
+      let k = 0, b = 0; const idx = s.ex.idx;
+      while (k < T) { const len = Math.min(s.L, T - k), xs = M.range(k, k + len); data.push({ x: xs, y: xs.map(i => s.x[idx[i]] - 6), line: { color: b % 2 ? P.c[0] : P.c[1], width: 1.8 }, showlegend: b === 0, mode: len === 1 ? 'markers' : 'lines', marker: { size: 4, color: b % 2 ? P.c[0] : P.c[1] }, name: 'Bootstrap 样本（下移 6）', legendgroup: 'bs', hoverinfo: 'skip' }); k += len; b++; }
+      return { data, layout: { xaxis: { title: { text: '时间' } }, yaxis: { title: { text: '取值' }, showticklabels: false } } };
+    });
+    const chC = SC.chart('ch-block-c', P => {
+      const tsd = trueSD(), j1 = s.curve[0];
+      ro.set(`真实 $\\operatorname{sd}(\\bar X)=${F(tsd, 4)}$ &nbsp;·&nbsp; 普通 Bootstrap（$L=1$）$${F(j1, 4)}$，比值 $${F(j1 / tsd, 3)}$（理论 $\\sqrt{(1-\\rho)/(1+\\rho)}=${F(Math.sqrt((1 - s.rho) / (1 + s.rho)), 3)}$）&nbsp;·&nbsp; 最接近真值的块长 $L=${Ls[s.curve.map(v => Math.abs(v - tsd)).indexOf(Math.min(...s.curve.map(v => Math.abs(v - tsd))))]}$`);
+      return { data: [
+        { x: Ls, y: s.curve, mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 8 }, name: '块 Bootstrap SE（40 条序列平均）', hovertemplate: 'L=%{x}<br>%{y:.4f}<extra></extra>' },
+        { x: [1, 80], y: [tsd, tsd], line: { color: P.c[1], width: 2, dash: 'dash' }, name: '真值（长期方差）', hoverinfo: 'skip' },
+        { x: [1, 80], y: [1 / Math.sqrt(1 - s.rho * s.rho) / Math.sqrt(n), 1 / Math.sqrt(1 - s.rho * s.rho) / Math.sqrt(n)], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '忽略相关的 σ/√n', hoverinfo: 'skip' },
+      ], layout: { xaxis: { type: 'log', title: { text: '块长 L（对数）' } }, yaxis: { title: { text: 'sd(X̄) 的估计' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 5：置换检验 ====================== */
+  function permTest(R, ret, sig, B) {
+    const n = ret.length, k = sig.reduce((a, b) => a + b, 0), tot = ret.reduce((a, b) => a + b, 0);
+    const diff = lab => { let a = 0; for (let i = 0; i < n; i++) if (lab[i]) a += ret[i]; return a / k - (tot - a) / (n - k); };
+    const obs = diff(sig), lab = sig.slice(), perm = new Float64Array(B);
+    for (let b = 0; b < B; b++) { for (let i = n - 1; i > 0; i--) { const j = Math.floor(R.random() * (i + 1)); const t = lab[i]; lab[i] = lab[j]; lab[j] = t; } perm[b] = diff(lab); }
+    let c = 0; for (const v of perm) if (Math.abs(v) >= Math.abs(obs) - 1e-15) c++;
+    return { obs, perm: Array.from(perm), p: (1 + c) / (1 + B) };
+  }
+  function welchP(a, b) { const ma = M.mean(a), mb = M.mean(b), va = M.variance(a), vb = M.variance(b), se2 = va / a.length + vb / b.length, t = (ma - mb) / Math.sqrt(se2), df = se2 * se2 / ((va / a.length) ** 2 / (a.length - 1) + (vb / b.length) ** 2 / (b.length - 1)); return 2 * (1 - M.tCdf(Math.abs(t), df)); }
+  (function () {
+    const s = { d: 50, n: 250, res: null, wp: null };
+    const ro = SC.readout('ro-perm');
+    let seeder;
+    const gen = R => { const sig = Array.from({ length: s.n }, () => (R.random() < 0.3 ? 1 : 0)), ret = sig.map(g => 0.01 * R.studentT(3) + g * s.d * 1e-4); s.res = permTest(R, ret, sig, 5000); s.wp = welchP(ret.filter((_, i) => sig[i]), ret.filter((_, i) => !sig[i])); };
+    SC.slider('ctl-perm', { label: '真实效应 $\\delta$（bp）', min: 0, max: 150, step: 5, value: s.d, fmt: v => v.toFixed(0), onInput: v => { s.d = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-perm', { label: '交易日 $n$', min: 50, max: 2000, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-perm', { seed: 6, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-perm', P => {
+      const { obs, perm, p } = s.res, lim = Math.max(Math.abs(obs) * 1.2, M.quantile(perm.map(Math.abs), 0.999)) * 1e4, h = M.histogram(perm.map(v => v * 1e4), -lim, lim, 60);
+      ro.set(`观测均值差 $${F(obs * 1e4, 1)}$ bp（真实 $${s.d}$ bp）&nbsp;·&nbsp; 置换 p 值（双侧）$${F(p, 4)}$ &nbsp;·&nbsp; Welch $t$ 检验 p 值 $${F(s.wp, 4)}$`);
+      return { data: [{ type: 'bar', x: h.centers, y: h.density, width: h.width * 0.92, marker: { color: h.centers.map(c => (Math.abs(c) >= Math.abs(obs) * 1e4 ? P.c[1] : SC.alpha(P.c[0], 0.6))) }, name: '置换分布', hovertemplate: '%{x:.1f} bp<br>%{y:.4f}<extra></extra>', showlegend: false }],
+        layout: { shapes: [{ type: 'line', x0: obs * 1e4, x1: obs * 1e4, y0: 0, y1: 1, yref: 'paper', line: { color: P.ink, width: 2.5 } }], annotations: [{ x: obs * 1e4, y: 1, yref: 'paper', text: '观测值', showarrow: false, yanchor: 'bottom', font: { size: 11.5, color: P.ink2 } }], xaxis: { title: { text: '均值差（bp；橙色 = 至少与观测值一样极端）' }, range: [-lim, lim] }, yaxis: { title: { text: '密度' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 6：Jackknife vs Bootstrap ====================== */
+  const JS = {
+    mean: { label: '均值', f: (x) => M.mean(x), biv: false },
+    sd: { label: '标准差', f: (x) => M.sd(x), biv: false },
+    corr: { label: '相关系数', f: (x, y) => corr(x, y), biv: true },
+    median: { label: '中位数', f: (x) => median(x), biv: false },
+  };
+  function jackSE(f, x, y) { const n = x.length, v = []; for (let i = 0; i < n; i++) { const xi = x.filter((_, j) => j !== i), yi = y ? y.filter((_, j) => j !== i) : null; v.push(f(xi, yi)); } const m = M.mean(v); return Math.sqrt((n - 1) / n * v.reduce((s, a) => s + (a - m) ** 2, 0)); }
+  function bootSE(R, f, x, y, B) { const n = x.length, v = []; for (let b = 0; b < B; b++) { const idx = resample(R, n), xb = Array.from(idx, i => x[i]), yb = y ? Array.from(idx, i => y[i]) : null; v.push(f(xb, yb)); } return M.sd(v); }
+  const drawXY = (R, n) => { const x = [], y = []; for (let i = 0; i < n; i++) { const a = R.normal(); x.push(a); y.push(0.6 * a + 0.8 * R.normal()); } return [x, y]; };
+  (function () {
+    const s = { key: 'median', n: 30, jk: [], bs: [], truth: {} }, reps = 300;
+    const ro = SC.readout('ro-jack');
+    let seeder;
+    const truthSE = () => { const k = s.key + s.n; if (!s.truth[k]) { const Rt = SC.rng(55), d = JS[s.key]; s.truth[k] = M.sd(Array.from({ length: 20000 }, () => { const [x, y] = drawXY(Rt, s.n); return d.f(x, y); })); } return s.truth[k]; };
+    const gen = R => { const d = JS[s.key]; s.jk = []; s.bs = []; for (let r = 0; r < reps; r++) { const [x, y] = drawXY(R, s.n); s.jk.push(jackSE(d.f, x, d.biv ? y : null)); s.bs.push(bootSE(R, d.f, x, d.biv ? y : null, 200)); } };
+    SC.segmented('ctl-jack', { label: '统计量', options: Object.entries(JS).map(([k, d]) => ({ value: k, label: d.label })), value: s.key, onChange: v => { s.key = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-jack', { label: '样本量 $n$', min: 10, max: 100, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-jack', { seed: 7, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-jack', P => {
+      const t = truthSE(), cv = a => M.sd(a) / M.mean(a);
+      ro.set(`${JS[s.key].label}，$n=${s.n}$：真实 SE $${F(t, 4)}$ &nbsp;·&nbsp; Jackknife：中位数 $${F(M.quantile(s.jk, 0.5), 4)}$，变异系数 $${F(cv(s.jk), 2)}$ &nbsp;·&nbsp; Bootstrap：中位数 $${F(M.quantile(s.bs, 0.5), 4)}$，变异系数 $${F(cv(s.bs), 2)}$`);
+      return { data: [
+        { type: 'box', y: s.jk, name: 'Jackknife', marker: { color: P.c[1] }, boxpoints: 'outliers', hovertemplate: '%{y:.4f}<extra>Jackknife</extra>' },
+        { type: 'box', y: s.bs, name: 'Bootstrap (B=200)', marker: { color: P.c[0] }, boxpoints: 'outliers', hovertemplate: '%{y:.4f}<extra>Bootstrap</extra>' },
+      ], layout: { showlegend: false, shapes: [{ type: 'line', x0: -0.5, x1: 1.5, y0: t, y1: t, line: { color: P.ink, width: 2, dash: 'dash' } }], xaxis: { title: { text: '方法（虚线：真实 SE）' } }, yaxis: { title: { text: '标准误的估计值' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 7：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a06', label: 'A06 极限定理', x: 9, y: 22, chapter: 'A06', tip: 'CLT / Delta：Bootstrap 的解析替代' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 50, chapter: 'A07', tip: '插件估计、偏差、标准误' },
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 78, chapter: 'A08', tip: '覆盖率、p 值、零分布' },
+    { id: 'self', label: 'A10 重抽样', x: 38, y: 50, self: true, tip: 'Bootstrap、置换检验、Jackknife' },
+    { id: 'a09', label: 'A09 多重检验', x: 66, y: 14, chapter: 'A09', tip: '最大统计量的 Bootstrap（Reality Check）' },
+    { id: 'a14', label: 'A14 时间序列', x: 66, y: 40, chapter: 'A14', tip: '块 Bootstrap、参数 Bootstrap 情景' },
+    { id: 'b02', label: 'B02 模型评估', x: 66, y: 66, chapter: 'B02', tip: '交叉验证、.632 Bootstrap' },
+    { id: 'b07', label: 'B07 集成学习', x: 66, y: 90, chapter: 'B07', tip: 'Bagging、随机森林、袋外误差' },
+  ], [
+    { from: 'a06', to: 'self', label: '替代' }, { from: 'a07', to: 'self' }, { from: 'a08', to: 'self' },
+    { from: 'self', to: 'a09' }, { from: 'self', to: 'a14' }, { from: 'self', to: 'b02' }, { from: 'self', to: 'b07', label: 'Bagging' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a10', () => {
+    const rows = [];
+    rows.push({ name: '$n=100$：$1-(1-1/n)^n$（Python 0.6340）', analytic: 0.634, numeric: 1 - 0.99 ** 100, tol: 5e-5 });
+    const Ru = SC.rng(1); let u = 0; const NU = 5000; for (let r = 0; r < NU; r++) { const seen = new Set(resample(Ru, 100)); u += seen.size / 100; }
+    rows.push({ name: '模拟：Bootstrap 样本中不同观测的比例', analytic: 1 - 0.99 ** 100, numeric: u / NU, tol: 4 * 0.046 / Math.sqrt(NU) });
+    rows.push({ name: '习题 2：$0.9^{10}$', analytic: 0.3487, numeric: 0.9 ** 10, tol: 5e-5 });
+    rows.push({ name: '习题 2：$\\binom{19}{10}=92378$', analytic: 92378, numeric: M.choose(19, 10), tol: 0 });
+    // Jackknife 恒等式
+    const Rj = SC.rng(2), x = Array.from({ length: 30 }, () => Rj.normal()), n = 30;
+    const plug = v => { const m = M.mean(v); return v.reduce((s, a) => s + (a - m) ** 2, 0) / v.length; };
+    const loo = x.map((_, i) => plug(x.filter((__, j) => j !== i))), jk = n * plug(x) - (n - 1) * M.mean(loo);
+    rows.push({ name: '习题 5：Jackknife 校正的插件方差 $=S^2$', analytic: M.variance(x), numeric: jk, tol: 1e-12 });
+    rows.push({ name: '习题 4：均值的 Jackknife SE $=s/\\sqrt n$', analytic: M.sd(x) / Math.sqrt(n), numeric: jackSE(v => M.mean(v), x, null), tol: 1e-12 });
+    rows.push({ name: '习题 4：均值的 Jackknife 偏差 $=0$', analytic: 0, numeric: (n - 1) * (M.mean(x.map((_, i) => M.mean(x.filter((__, j) => j !== i)))) - M.mean(x)), tol: 1e-12 });
+    // 习题 3：精确置换
+    const vals = [2, 3, 5, -1, 0, 1]; let cnt = 0, tot = 0;
+    for (let a = 0; a < 6; a++) for (let b = a + 1; b < 6; b++) for (let c = b + 1; c < 6; c++) { tot++; const sIn = vals[a] + vals[b] + vals[c]; if ((sIn - (10 - sIn)) / 3 >= 10 / 3 - 1e-12) cnt++; }
+    rows.push({ name: '习题 3：精确置换 p 值 $1/20$', analytic: 0.05, numeric: cnt / tot, tol: 1e-12 });
+    // 置换检验水平
+    const Rp = SC.rng(3); let rej = 0; const NP = 300;
+    for (let r = 0; r < NP; r++) { const sig = Array.from({ length: 40 }, () => (Rp.random() < 0.3 ? 1 : 0)); if (sig.reduce((a, b) => a + b, 0) < 2) { r--; continue; } const ret = sig.map(() => Rp.studentT(3)); if (permTest(Rp, ret, sig, 199).p <= 0.05) rej++; }
+    rows.push({ name: '置换检验在零假设下的实际水平 ≤ 5%（$t_3$ 数据，300 次）', analytic: 0.05, numeric: rej / NP, tol: 4 * Math.sqrt(0.05 * 0.95 / NP) });
+    // 覆盖率（Python 参考）
+    const cv = ciCoverage(SC.rng(4), DD.lnorm.draw, DD.lnorm.mu, 20, 1000, 499);
+    rows.push({ name: '对数正态 $n=20$：Bootstrap-t 覆盖率（Python 0.928）', analytic: 0.928, numeric: cv.cov[3], tol: 4 * Math.sqrt(0.93 * 0.07 / 1000) });
+    rows.push({ name: '对数正态 $n=20$：百分位覆盖率（Python 0.849）', analytic: 0.849, numeric: cv.cov[2], tol: 4 * Math.sqrt(0.85 * 0.15 / 1000) });
+    rows.push({ name: '对数正态 $n=20$：$t$ 区间（Python 0.858）', analytic: 0.858, numeric: cv.cov[0], tol: 4 * Math.sqrt(0.86 * 0.14 / 1000) });
+    rows.push({ name: '对数正态 $n=20$：BCa（scipy 0.874）', analytic: 0.874, numeric: cv.cov[4], tol: 4 * Math.sqrt(0.87 * 0.13 / 1000) });
+    // 最大值
+    const Rm = SC.rng(5), xm = Array.from({ length: 50 }, () => Rm.random()), mx = Math.max(...xm); let at = 0; const NM = 20000;
+    for (let r = 0; r < NM; r++) { const idx = resample(Rm, 50); let m = -1; for (const i of idx) if (xm[i] > m) m = xm[i]; if (m === mx) at++; }
+    rows.push({ name: '最大值：$\\P^*(\\max^*=\\max)=1-(1-1/50)^{50}$', analytic: 1 - 0.98 ** 50, numeric: at / NM, tol: 4 * Math.sqrt(0.64 * 0.36 / NM) });
+    // 块 Bootstrap（Python [5]）
+    const Rb = SC.rng(6); let s1 = 0, s20 = 0; const NB = 60;
+    for (let r = 0; r < NB; r++) { const xx = ar1(Rb, 500, 0.5); s1 += blockSE(Rb, xx, 1, 300); s20 += blockSE(Rb, xx, 20, 300); }
+    rows.push({ name: 'AR(1) $\\rho=0.5$：$L=1$ 平均 SE（Python 0.0517）', analytic: 0.0517, numeric: s1 / NB, tol: 0.002 });
+    rows.push({ name: 'AR(1) $\\rho=0.5$：$L=20$ 平均 SE（Python 0.0841）', analytic: 0.0841, numeric: s20 / NB, tol: 0.004 });
+    rows.push({ name: 'AR(1) 真实 $\\operatorname{sd}(\\bar X)$（Python 0.0894）', analytic: 0.0894, numeric: Math.sqrt(1.5 / 0.5) / Math.sqrt(0.75) / Math.sqrt(500), tol: 5e-5 });
+    rows.push({ name: '图 4 文字：$\\rho=0.5$ 普通 Bootstrap 比值 $\\sqrt{(1-\\rho)/(1+\\rho)}\\approx0.58$', analytic: 0.58, numeric: Math.sqrt(0.5 / 1.5), tol: 0.005 });
+    // 中位数
+    rows.push({ name: '中位数渐近 SE $\\sqrt{\\pi/(2n)}$，$n=99$（Python 0.1260）', analytic: 0.126, numeric: Math.sqrt(Math.PI / 198), tol: 5e-5 });
+    const Rmd = SC.rng(7), meds = Array.from({ length: 8000 }, () => median(Array.from({ length: 99 }, () => Rmd.normal())));
+    rows.push({ name: '中位数真实 SE（模拟；Python 0.1256）', analytic: 0.1256, numeric: M.sd(meds), tol: 0.004 });
+    // 相关系数 SE
+    const Rc = SC.rng(8), [cx, cy] = drawXY(Rc, 30), rr = corr(cx, cy);
+    rows.push({ name: '相关系数：Jackknife SE ≈ Bootstrap SE（同一样本，相对差 &lt; 15%）', analytic: 1, numeric: jackSE((a, b) => corr(a, b), cx, cy) / bootSE(Rc, (a, b) => corr(a, b), cx, cy, 4000), tol: 0.15 });
+    rows.push({ name: '相关系数：Bootstrap SE vs $(1-r^2)/\\sqrt n$（相对差 &lt; 25%）', analytic: 1, numeric: bootSE(Rc, (a, b) => corr(a, b), cx, cy, 4000) / ((1 - rr * rr) / Math.sqrt(30)), tol: 0.25 });
+    // 夏普 Bootstrap SE vs Lo
+    const Rs = SC.rng(9), T = 756, r_ = Array.from({ length: T }, () => 0.0006 + 0.012 * Rs.studentT(4) / Math.sqrt(2)), sr = v => M.mean(v) / M.sd(v) * Math.sqrt(252);
+    const bs = Array.from({ length: 2000 }, () => { const idx = resample(Rs, T); return sr(Array.from(idx, i => r_[i])); });
+    rows.push({ name: '夏普 Bootstrap SE ≈ Lo 公式 $\\sqrt{(1+SR_d^2/2)\\cdot252/T}$', analytic: Math.sqrt((1 + (sr(r_) / Math.sqrt(252)) ** 2 / 2) / T * 252), numeric: M.sd(bs), tol: 0.06 });
+    rows.push({ name: '习题 6：$1/\\sqrt{2\\cdot200}=0.05$', analytic: 0.05, numeric: 1 / Math.sqrt(400), tol: 1e-12 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

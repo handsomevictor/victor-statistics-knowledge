@@ -1,0 +1,1847 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C12 强化学习 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C12">
+<main>
+
+<h1>C12 强化学习：从贝尔曼方程到 PPO</h1>
+<p class="subtitle">在多臂老虎机（C11）里，选哪台机器只影响这一次的奖励。强化学习（reinforcement learning, RL）处理更难的情况：动作还会<em>改变状态</em>，影响以后能拿到的奖励。例如现在卖多少，决定了之后还剩多少要卖。本章先把这类问题写成马尔可夫决策过程（MDP），推导贝尔曼方程，用动态规划精确求解小问题。然后去掉「环境的规律已知」这个前提，用蒙特卡洛、时序差分（TD）与 Q-learning 从经验中学习。最后直接调整「怎样做决定」的规则：先是策略梯度和 Actor–Critic，再到大语言模型对齐（C14）所用的近端策略优化（PPO）。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>方法</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>怎样把「做决策、改变状态、拿奖励」写成数学对象？</td><td>马尔可夫决策过程、回报、折现</td><td>3.1</td></tr>
+<tr><td>一个策略好不好，怎样精确地算出来？</td><td>价值函数、贝尔曼期望方程、线性方程组</td><td>3.2</td></tr>
+<tr><td>知道环境模型时，怎样求最优策略？</td><td>贝尔曼最优方程、压缩映射、价值迭代、策略迭代</td><td>3.3</td></tr>
+<tr><td>不知道模型，只能试错时怎样评估策略？</td><td>蒙特卡洛、TD(0)、偏差–方差</td><td>3.4</td></tr>
+<tr><td>不知道模型时怎样学到最优策略？</td><td>Q-learning、SARSA、ε-贪心、同策略 / 异策略</td><td>3.5</td></tr>
+<tr><td>能否直接对策略求梯度？方差为什么这么大？</td><td>策略梯度定理、REINFORCE、基线</td><td>3.6</td></tr>
+<tr><td>怎样用价值函数给策略梯度降方差？</td><td>优势函数、Actor–Critic、GAE</td><td>3.7</td></tr>
+<tr><td>怎样安全地在同一批数据上多走几步？</td><td>重要性比率、代理目标、PPO 截断</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">马尔可夫链（<a href="C05-hmm-regimes.html">C05</a>）</div>
+  <p>马尔可夫链描述一步步变化的状态 $X_0,X_1,\dots$。它的特点是：下一步去哪里，只看现在在哪里，和之前怎么走过来的无关。写成公式是</p>
+  $$\P(X_{t+1}=j\mid X_t=i,X_{t-1},\dots,X_0)=\P(X_{t+1}=j\mid X_t=i)=A_{ij}$$
+  <p>$A_{ij}$ 是从状态 $i$ 跳到状态 $j$ 的概率。把它们排成转移矩阵 $A$，每行和为 1。如果今天在各状态的概率是行向量 $p_t$，明天就是 $p_{t+1}=p_tA$；走 $h$ 步的转移概率是 $A^h$。满足 $\pi=\pi A$ 的分布叫平稳分布：处在这个分布时，再走一步，分布不变。</p>
+  <p>算一次。流动性有「好」「差」两种状态，每期以 0.8 的概率保持不变。今天是好的，明天好的概率是 0.8，后天是 $0.8\times0.8+0.2\times0.2=0.68$。</p>
+  <p>马尔可夫决策过程就是「转移矩阵由动作选择」的马尔可夫链：每个动作 $a$ 对应一个矩阵 $P_a$，做决定的规则选定后，又回到一条普通的马尔可夫链 $P^\pi$。注意从 3.1 节起，$\pi$ 都表示策略，也就是做决定的规则，不再表示平稳分布。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">条件期望与全期望公式（<a href="A01-probability.html">A01</a> §3.7）</div>
+  <p>想求一个总平均，可以先分情况各算一个平均，再按每种情况的概率加权。这就是全期望公式 $\E[X]=\E\big[\E[X\mid Y]\big]$，$Y$ 表示是哪种情况。例如流动性好时成本是 5，差时是 30，两种情况各占一半，平均成本就是 $0.5\times5+0.5\times30=17.5$。</p>
+  <p>如果一开始就已经知道 $Z$，同样的做法仍然成立，只是每一步都带上 $Z$ 这个条件：$\E[X\mid Z]=\E\big[\E[X\mid Y,Z]\mid Z\big]$。这叫塔性质。若给定 $Y$ 后 $X$ 与 $Z$ 无关，里面那层可以把 $Z$ 去掉：$\E[X\mid Y,Z]=\E[X\mid Y]$。</p>
+  <p>贝尔曼方程用的就是这两步：先按「下一步到了哪个状态」分情况求平均，再用马尔可夫性去掉多余的条件。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">多臂老虎机（<a href="C11-bandits.html">C11</a>）与增量均值</div>
+  <p>有 $K$ 个动作可选，选动作 $a$ 会得到一个随机奖励，平均值 $q(a)$ 未知。要一边试一边找出最好的动作。最简单的办法是 ε-贪心：以概率 $\varepsilon$ 随机选一个动作，其余时候选目前平均成绩最好的。</p>
+  <p>平均成绩不必每次从头算。设 $Q_n$ 是前 $n-1$ 次奖励的平均，第 $n$ 次拿到 $R_n$，新的平均是</p>
+  $$Q_{n+1}=Q_n+\frac1n(R_n-Q_n)$$
+  <p>读作「旧估计 + 步长 × 误差」。例如前 4 次平均是 3，第 5 次拿到 8，新平均是 $3+(8-3)/5=4$。把 $\frac1n$ 换成固定的步长 $\alpha$，得到的是指数加权平均：越新的数据权重越大。</p>
+  <p>老虎机是只有一个状态的马尔可夫决策过程，动作不改变状态。本章的 TD 与 Q-learning 沿用同样的「估计 ← 估计 + α（目标 − 估计）」，区别在于「目标」里还含有对未来的估计。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">随机梯度与 Robbins–Monro 条件（<a href="B11-optimization.html">B11</a> §3.3）</div>
+  <p>随机梯度下降（SGD）每次只用一小批数据算梯度 $\bm g_t$。它带噪声，但平均来说是对的，也就是无偏。更新是 $\bm w_{t+1}=\bm w_t-\eta_t\bm g_t$。</p>
+  <p>步长 $\eta_t$ 若一直不变，参数走到最小值附近后会不停地晃，B11 把这片晃动的范围叫「噪声球」。想真正停到最小值，步长要慢慢变小，并同时满足两个条件。$\sum_t\eta_t=\infty$：步子加起来足够长，起点再远也走得到。$\sum_t\eta_t^2\lt\infty$：后面的步子足够小，噪声能被平均掉。$\eta_t=1/t$ 两条都满足。这时在常规条件下，算法几乎必然（概率为 1）收敛。</p>
+  <p>同样的办法还能解方程。想找让 $\E[h(\bm w,\xi)]=0$ 的 $\bm w$，但每次只能看到带噪声的 $h(\bm w,\xi_t)$，就反复做 $\bm w\leftarrow\bm w+\eta_t h(\bm w,\xi_t)$。这叫随机逼近，TD 与 Q-learning 都是这种形式。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">得分函数估计、重要性权重与 KL 散度（<a href="B16-generative-models.html">B16</a>、<a href="C02-causal-inference-2.html">C02</a>）</div>
+  <p>PPO 要用到三样工具。</p>
+  <p><strong>得分函数估计</strong>（B16，也叫 REINFORCE 估计）解决的问题是：参数 $\theta$ 不在函数 $f$ 里，而在「怎样抽样」里，怎么对平均值求导？答案是</p>
+  $$\nabla_\theta\E_{x\sim p_\theta}[f(x)]=\E_{x\sim p_\theta}\big[f(x)\nabla_\theta\log p_\theta(x)\big]$$
+  <p>右边又是一个平均值，所以抽一批 $x$，算出 $f(x)$ 乘以 $\nabla_\theta\log p_\theta(x)$，再取平均就行。它不需要 $f$ 可微，缺点是方差大。把 $f(x)$ 减去一个与 $x$ 无关的数（叫基线），期望不变，方差可以变小。</p>
+  <p><strong>重要性权重</strong>（C02 的逆概率加权 IPW 用的也是它）解决的问题是：样本来自 $q$，却想知道 $p$ 下的平均。办法是给每个样本乘上权重 $p(X)/q(X)$：</p>
+  $$\E_{p}[f(X)]=\E_q\big[f(X)\,p(X)/q(X)\big]$$
+  <p>例如 $q$ 下 0 和 1 各占一半，$p$ 下 1 的概率是 0.8。那么抽到 1 时权重是 $0.8/0.5=1.6$，抽到 0 时是 $0.2/0.5=0.4$。权重越极端，结果的方差越大。</p>
+  <p><strong>KL 散度</strong>（B16）衡量两个分布差多远：$\text{KL}(p\|q)=\sum_xp(x)\log\frac{p(x)}{q(x)}\ge0$，两者相同时才等于 0。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">softmax 与它的对数导数（<a href="B04-classification.html">B04</a>）</div>
+  <p>softmax 把一组任意的打分 $\theta_a$ 变成加起来等于 1 的概率：$\pi_\theta(a)=e^{\theta_a}/\sum_be^{\theta_b}$。取对数得 $\log\pi_\theta(a)=\theta_a-\log\sum_be^{\theta_b}$。对 $\theta_b$ 求导，第一项只在 $b=a$ 时贡献 1，第二项的导数正好是 $\pi_\theta(b)$，所以</p>
+  $$\frac{\partial\log\pi_\theta(a)}{\partial\theta_b}=\mathbb 1\{a=b\}-\pi_\theta(b)$$
+  <p>写成向量是 $\bm e_a-\bm\pi_\theta$，其中 $\bm e_a$ 只在第 $a$ 个位置是 1。例如三个动作的概率是 $(0.5,0.3,0.2)$，选中第一个，导数就是 $(0.5,-0.3,-0.2)$：沿它走一步，被选中的动作打分上升，其余的下降。</p>
+  <p>只有两个动作时，$\pi(\text{右})=\sigma(\theta_{\text{右}}-\theta_{\text{左}})$，$\sigma$ 是 S 形函数 $1/(1+e^{-x})$。记 $\theta$ 为两个打分之差，$p=\sigma(\theta)$ 就是向右的概率。动作用 $a\in\{0,1\}$ 表示，1 是右，0 是左，则 $\frac{\partial}{\partial\theta}\log\pi(a)=a-p$。本章策略梯度的例子只用到这两个式子：两个动作时用 $a-p$，3.8 节有 5 个动作的试验用向量形式 $\bm e_a-\bm\pi_\theta$。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>马尔可夫决策过程</td><td>Markov decision process, MDP</td><td>描述一步步做决定的问题。由四样东西组成，记作 $(\mathcal S,\mathcal A,p,\gamma)$：状态、动作、「下一状态与奖励」的分布 $p(s',r\mid s,a)$、折现因子</td></tr>
+<tr><td>策略</td><td>policy</td><td>做决定的规则：看到什么状态，就选什么动作。$\pi(a\mid s)$ 是在状态 $s$ 选动作 $a$ 的概率；不带随机性的策略记为 $a=\pi(s)$</td></tr>
+<tr><td>回报</td><td>return</td><td>从时刻 $t$ 起，以后所有奖励打折后的总和：$G_t=\sum_{k\ge0}\gamma^kR_{t+k+1}$。它是随机的</td></tr>
+<tr><td>状态价值 / 动作价值</td><td>state value / action value</td><td>从状态 $s$ 出发、一直按 $\pi$ 行动，平均能拿到的回报：$V^\pi(s)=\E_\pi[G_t\mid S_t=s]$。动作价值再指定第一步做 $a$：$Q^\pi(s,a)=\E_\pi[G_t\mid S_t=s,A_t=a]$</td></tr>
+<tr><td>贝尔曼方程</td><td>Bellman equation</td><td>现在的价值 = 这一步的平均奖励 + 折现因子 × 下一状态的平均价值</td></tr>
+<tr><td>价值迭代 / 策略迭代</td><td>value / policy iteration</td><td>环境规律已知时，求最优策略的两种算法。前者反复更新价值，后者轮流「评估策略、改进策略」。两者都属于动态规划</td></tr>
+<tr><td>蒙特卡洛</td><td>Monte Carlo, MC</td><td>走完整条轨迹，用实际拿到的回报 $G_t$ 当作学习目标</td></tr>
+<tr><td>时序差分</td><td>temporal difference, TD</td><td>只走一步，用「这一步的奖励 + 自己对下一状态的估计」当作学习目标。拿自己的估计当目标叫自举（bootstrapping），和 A10 的 Bootstrap 重抽样无关</td></tr>
+<tr><td>TD 误差</td><td>TD error</td><td>走了一步之后，发现原来的估计差了多少：$\delta_t=R_{t+1}+\gamma V(S_{t+1})-V(S_t)$</td></tr>
+<tr><td>同策略 / 异策略</td><td>on-policy / off-policy</td><td>要学的策略和产生数据的策略是同一个 / 不是同一个</td></tr>
+<tr><td>Q-learning / SARSA</td><td>—</td><td>两种用 TD 学 $Q$ 的算法：Q-learning 直接学最优策略的价值（异策略），SARSA 学正在执行的策略的价值（同策略）</td></tr>
+<tr><td>策略梯度</td><td>policy gradient</td><td>把策略写成带参数 $\theta$ 的函数，对期望回报 $J(\theta)$ 求梯度，往回报更高的方向走：拿到高回报的动作，以后更常做</td></tr>
+<tr><td>基线</td><td>baseline</td><td>从回报里减掉的一个参考水平 $b(s)$。不改变梯度的期望，选得好能大幅降低方差</td></tr>
+<tr><td>优势函数</td><td>advantage</td><td>$A^\pi(s,a)=Q^\pi(s,a)-V^\pi(s)$：动作 $a$ 比策略的平均水平好多少</td></tr>
+<tr><td>Actor–Critic</td><td>—</td><td>同时学两样东西：演员是策略，负责选动作；评论家是价值函数，负责给动作打分。演员按这个分数更新</td></tr>
+<tr><td>GAE</td><td>generalized advantage estimation</td><td>估计优势的一种办法：把后面各步的 TD 误差按 $(\gamma\lambda)$ 的幂次加权相加，用 $\lambda$ 在偏差与方差之间折中</td></tr>
+<tr><td>重要性比率</td><td>importance ratio</td><td>同一个动作，新策略选它的概率是旧策略的几倍：$\rho_t(\theta)=\pi_\theta(a_t\mid s_t)/\pi_{\text{old}}(a_t\mid s_t)$</td></tr>
+<tr><td>PPO</td><td>proximal policy optimization</td><td>近端策略优化。把 $\rho$ 截断在 $[1-\epsilon,1+\epsilon]$ 内，让同一批数据可以安全地多用几次</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>C05：马尔可夫链与转移矩阵；A01：条件期望与全期望公式</li>
+      <li>C11：探索与利用、ε-贪心</li>
+      <li>B11：SGD 与 Robbins–Monro 条件；B16：得分函数估计；B04：softmax</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>把序贯决策问题写成 MDP，说明固定计划为何不是最优</li>
+      <li>逐行推导贝尔曼期望方程与最优方程，证明价值迭代收敛</li>
+      <li>手算价值迭代、TD 与 Q-learning 的更新</li>
+      <li>区分 Q-learning 与 SARSA 的行为（悬崖行走）</li>
+      <li>推出策略梯度定理，解释基线、优势与 Actor–Critic</li>
+      <li>写出 PPO 的截断目标并逐情形分析它何时让梯度为零</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：分五次卖掉 10 个 BTC</h2>
+<p>你要在 5 个时段内卖完 10 个单位的 BTC。难处在于两种成本互相拉扯。</p>
+<p><strong>卖得急，价格差。</strong>一个时段卖出 $n$ 个单位，会把价格往下压，这部分冲击成本是 $\kappa n^2$。因为是平方，一次卖得多特别贵。设 $\kappa=0.05$：一次卖 10 个，成本是 $0.05\times100=5$；分两次各卖 5 个，只要 $2\times0.05\times25=2.5$。系数 $\kappa$ 取决于当时的流动性，好时 $\kappa=0.05$，差时 $\kappa=0.30$。流动性在「好」「差」两种状态之间切换，像 C05 的两状态马尔可夫链一样，每个时段以概率 $\rho$ 保持不变。</p>
+<p><strong>卖得慢，手上的货担着价格风险。</strong>每个时段结束时，如果还剩 $q$ 个没卖，就加上一笔惩罚 $\lambda q^2$。$\lambda$ 等于风险厌恶乘以每时段的价格方差：你越怕亏、价格晃得越厉害，$\lambda$ 越大。</p>
+<p>目标是让两种成本之和的期望最小。下面取 $\lambda=0.05$，$\rho=0.8$，开始时流动性好坏各占一半。好变差和差变好的概率相同，所以以后每个时段仍然各占一半，$\kappa$ 的平均值都是 $(0.05+0.30)/2=0.175$。先看三种不看流动性的做法：</p>
+<ul>
+  <li><strong>立即全卖</strong>：没有库存风险，但一次卖 10 个单位，冲击成本是 $100\kappa$，期望 17.50。</li>
+  <li><strong>TWAP</strong>（time-weighted average price，均匀卖出）：每个时段卖 2 个。冲击成本是 $5\times2^2\times0.175=3.5$，在所有固定计划里最小。但各时段结束时还剩 8、6、4、2、0 个，库存惩罚是 $0.05\times(64+36+16+4)=6$，合计 9.50。</li>
+  <li><strong>最优固定计划</strong>：把所有整数卖出序列 $(n_0,\dots,n_4)$ 都试一遍，选期望成本最小的。答案是 $(4,2,2,1,1)$，它和 $(4,3,1,1,1)$ 并列，期望成本 7.40。前面多卖一点，早点把库存降下来。</li>
+</ul>
+<p>7.40 已经是固定计划的极限。还能更低吗？能，只要允许自己<strong>边看边调整</strong>。Python [1] 算出，根据当前流动性决定卖多少的最优策略，期望成本只有 6.43。它在第一个时段这样做：流动性好就卖 7 个，流动性差只卖 3 个，其余的等一等。</p>
+<p>固定计划输在开盘前就把每一步都定死，看到流动性变了也不改。这类问题要连续做好几次决定，而且每次决定前都能看到新情况，叫<em>序贯决策</em>。它的答案不是一串数字，而是一个<strong>策略</strong>：输入现在的状态（时间、剩余库存、流动性），输出现在卖多少。</p>
+<p>这也是强化学习与 C11 老虎机的根本区别。卖多少既决定这个时段的成本，也决定之后还剩多少要卖。所以不能只看眼前。假如每一步都只求当下的冲击成本最小，那就一个都不卖，前四个时段的冲击成本全是 0。可是最后一个时段必须把 10 个一次卖掉，光这一下平均就要 17.5。</p>
+<p>要在「现在」和「以后」之间权衡，就得知道「处在某个状态有多好」。衡量它的叫价值函数，相邻两步的价值之间有一个递推关系，叫贝尔曼方程。上面的最优策略就是从最后一个时段开始，用这个关系一步步往前倒推得到的，这种算法叫动态规划。第 3 节从头讲这三样东西。</p>
+
+<div class="viz" id="viz-exec">
+  <p class="viz-title"><span class="viz-no">图 1</span>分批卖出：固定计划 vs 随状态调整的策略</p>
+  <p class="viz-desc">这张图比较上面四种做法。左图是随机抽出的一条流动性路径，横轴是时段，纵轴是剩余库存；背景绿色表示流动性好，红色表示差。右图的柱子是四种做法的<em>期望</em>总成本，由精确计算得到，不随左图的路径变化。最优策略由动态规划在状态 $(t,q,z)$ 上倒推得到，$z$ 表示流动性好或差。</p>
+  <div class="controls" id="ctl-exec"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-exec-p"></div>
+    <div class="sc-chart" id="ch-exec-c"></div>
+  </div>
+  <div id="ro-exec"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>多次点「重新采样」，看左图「最优策略」的线在绿色和红色时段各怎么走。</li>
+      <li>把「风险厌恶 λ」拖到 0，再拖到 0.2，看右图四根柱子的高低。</li>
+      <li>把「体制持续概率 ρ」从 0.5 拖到 0.95。「体制」指流动性好或差的状态，$\rho$ 越大，状态越不容易变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>最优策略的线在绿色时段陡降，因为流动性好时多卖便宜；在红色时段变平，因为它在等。固定计划与 TWAP 不看流动性，每次都走同一条线。</li>
+      <li>$\lambda=0$ 时不怕库存风险，均匀卖出的冲击成本最小，所以 TWAP 就是最优固定计划，成本 3.50。看流动性的最优策略仍然更好，是 3.18。$\lambda=0.2$ 时，TWAP 手上留货太久，成本升到 27.5，比立即全卖还差；最优固定计划和最优策略都改成一开始就多卖。</li>
+      <li>$\rho$ 越大，最优策略相对固定计划的优势越小。原因是流动性差时，「等一等」不一定能等到好时段。$\rho=0.5$ 时下一期好坏各半，等待最有价值，最优策略的成本降到 5.82，而固定计划仍是 7.40。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 马尔可夫决策过程与回报</h3>
+<p>第 2 节的卖币问题里有几样东西：现在的状态、可以选的动作、每一步的成本、下一步会变成什么状态。把它们用统一的记号写下来，同一套算法就能用在卖币、走迷宫、训练语言模型上。这套记号叫马尔可夫决策过程（Markov decision process，MDP）。</p>
+<p>对照卖币问题来看：状态是「第几个时段、还剩几个、流动性好坏」，动作是「这一段卖几个」，奖励是成本的负数。做决定的一方叫智能体，其余的一切叫环境。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">马尔可夫决策过程（MDP）</div>
+  <p>一个 MDP 由四样东西组成：状态集合 $\mathcal S$、动作集合 $\mathcal A$、动力学 $p(s',r\mid s,a)=\P(S_{t+1}=s',R_{t+1}=r\mid S_t=s,A_t=a)$ 与折现因子 $\gamma\in[0,1]$。动力学就是环境的规律：在状态 $s$ 做动作 $a$，下一状态是 $s'$、奖励是 $r$ 的概率有多大。</p>
+  <p>交互过程是这样的。在时刻 $t$，智能体观察到 $S_t$，按策略 $\pi(a\mid s)$ 选动作 $A_t$；环境返回奖励 $R_{t+1}$ 与下一状态 $S_{t+1}$；然后重复。走完一遍得到轨迹 $\tau=(S_0,A_0,R_1,S_1,A_1,R_2,\dots)$。马尔可夫性指 $(S_{t+1},R_{t+1})$ 的分布只依赖 $(S_t,A_t)$，与更早的历史无关。</p>
+  <p>后面还常用两个简写。$P(s'\mid s,a)=\sum_rp(s',r\mid s,a)$ 是转移概率，不管奖励是多少。$r(s,a)=\E[R_{t+1}\mid S_t=s,A_t=a]$ 是在 $s$ 做 $a$ 的平均即时奖励。从时刻 $t$ 起的<strong>回报</strong>是</p>
+  $$G_t=R_{t+1}+\gamma R_{t+2}+\gamma^2R_{t+3}+\cdots=\sum_{k=0}^{\infty}\gamma^kR_{t+k+1},\qquad G_t=R_{t+1}+\gamma G_{t+1}.$$
+</div>
+<p>回报是以后所有奖励的总和，越远的奖励折扣越大：晚一步打一次折，晚两步打两次折。右边的递推式把它拆成「这一步的奖励」加上「打一次折之后的、下一步起的回报」。这个递推式是后面所有推导的起点。例如 $\gamma=0.9$，接下来两步的奖励是 0 和 5，然后结束，那么 $G_1=5$，$G_0=0+0.9\times5=4.5$。</p>
+<p><strong>折现因子有什么用？</strong>一是保证总和有限。奖励有界 $|R|\le R_{\max}$ 且 $\gamma\lt1$ 时，$|G_t|\le R_{\max}/(1-\gamma)$。二是表示耐心。它像利率：明天的 1 元不如今天的 1 元。$1/(1-\gamma)$ 叫「有效视野」，大致是策略会往前看多少步，$\gamma=0.99$ 时约 100 步。</p>
+<p><strong>什么时候可以不打折？</strong>有终止状态的任务叫<strong>分幕任务</strong>，走完一遍叫一幕，也叫一局。如果所有策略都以概率 1 终止，就可以取 $\gamma=1$。这个条件还可以放宽：只要有策略能走到终点，而永远走不到终点的策略总回报是 $-\infty$，也可以取 $\gamma=1$，因为最优策略不会选它们。本节末尾要讲的小迷宫属于后一种：从起点开始每一步都选「←」，会一直撞墙，困在最左一列出不来。但它每步都扣分，越扣越多。永远不结束的叫<strong>持续任务</strong>，必须取 $\gamma\lt1$，或者把目标改成平均每步的奖励。</p>
+<p><strong>状态看不全怎么办？</strong>例如流动性好坏其实观察不到，只能从成交数据去猜。这时的问题叫部分可观测 MDP（partially observable MDP，POMDP）。一个办法是用 C05 的前向算法（滤波）：根据到目前为止看到的数据，算出现在流动性是好还是差的概率 $\P(z_t\mid\text{历史})$，$z_t$ 表示时刻 $t$ 的流动性。用这个概率顶替看不见的流动性，叫「信念状态」。把它和看得见的部分（第几个时段、还剩几个）合在一起当作状态，就又回到一个普通的 MDP。</p>
+<p>本章反复使用一个小迷宫做试验，它来自 Russell &amp; Norvig 的教科书（书名缩写 AIMA），叫 4×3 网格世界。规则如下：</p>
+<ul>
+  <li><strong>地图</strong>：格子记作 $(x,y)$，$x=1..4$、$y=1..3$。$(2,2)$ 是墙。$(4,3)$ 是 +1 的出口，$(4,2)$ 是 −1 的陷阱，走进这两格就结束。起点是 $(1,1)$。</li>
+  <li><strong>动作</strong>：↑→↓← 四个方向。但脚下会打滑：以 0.8 的概率按预期方向移动，各以 0.1 的概率<em>滑</em>向预期方向的左侧或右侧。撞到墙或边界就留在原地。</li>
+  <li><strong>奖励</strong>：每走一步得到 $r=-0.04$，相当于时间成本；这一步走进出口或陷阱时，再加 ±1。</li>
+</ul>
+
+<div class="viz" id="viz-ret">
+  <p class="viz-title"><span class="viz-no">图 2</span>回报是随机变量，价值是它的期望</p>
+  <p class="viz-desc">同一个策略，每次走出来的回报都不一样。左图从 $(1,1)$ 出发，按所选策略走 4 000 条轨迹，画出回报 $G_0$ 的直方图。橙色竖线是这 4 000 个回报的平均，虚线是精确值 $V^\pi(1,1)$，由 3.2 节的线性方程解出。右图是其中一条轨迹走过的路。</p>
+  <div class="controls" id="ctl-ret"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ret-h"></div>
+    <div class="sc-chart" id="ch-ret-p"></div>
+  </div>
+  <div id="ro-ret"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「随机策略」与「最优策略」之间切换，比较两个直方图的位置和宽窄。</li>
+      <li>选「随机策略」，把「折现因子 γ」从 1 拖到 0.8。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>随机策略乱走，平均要 32 步才结束，只有约 35% 走到 +1 出口，所以回报散得很开，平均只有 $V^\pi(1,1)=-1.587$，标准差约 1.37（Python [4]）。最优策略约 98% 走到 +1，平均回报是 $V^*(1,1)=0.705$。两种情况下，橙线都贴着虚线：价值就是回报的期望。</li>
+      <li>$\gamma$ 变小后，直方图向 0 收拢，随机策略的价值从 −1.59 上升到 −0.2 左右。原因是远处的东西都被打了折：长时间乱走积累的步数成本变轻了，最后的 ±1 也变轻了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 价值函数与贝尔曼期望方程</h3>
+<p>怎样判断一个策略好不好？图 2 的办法是走 4 000 遍再取平均，既慢又有误差。如果环境的规律 $p(s',r\mid s,a)$ 已知，就不用模拟，可以直接算出精确答案。先给「好不好」下定义。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">状态价值与动作价值</div>
+  $$V^\pi(s)=\E_\pi\big[G_t\mid S_t=s\big],\qquad Q^\pi(s,a)=\E_\pi\big[G_t\mid S_t=s,A_t=a\big],$$
+  <p>下标 $\pi$ 表示轨迹中此后的动作都按 $\pi$ 选取。$V^\pi(s)$ 是从状态 $s$ 出发、一直按 $\pi$ 行动的平均回报。$Q^\pi(s,a)$ 是第一步指定做 $a$、之后再按 $\pi$ 行动的平均回报。两者可以互相换算：</p>
+  <ul>
+    <li>$V^\pi(s)=\sum_a\pi(a\mid s)Q^\pi(s,a)$：把各个动作的价值按选中的概率加权平均。</li>
+    <li>$Q^\pi(s,a)=r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)V^\pi(s')$：先走一步拿到奖励，再从新状态接着按 $\pi$ 走。</li>
+  </ul>
+  <p>终止状态的价值定义为 0。</p>
+</div>
+<p>把第二个换算式代进第一个，$Q$ 就消掉了，得到一个只含 $V^\pi$ 的方程。它说的是：<strong>现在的价值 = 这一步的平均奖励 + $\gamma$ × 下一状态的平均价值</strong>。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">贝尔曼期望方程（Bellman expectation equation）</div>
+  $$V^\pi(s)=\sum_a\pi(a\mid s)\sum_{s',r}p(s',r\mid s,a)\big[r+\gamma V^\pi(s')\big]\quad\text{对所有 }s\in\mathcal S.$$
+  <p>状态个数有限时，可以写成矩阵形式：$\bm v^\pi=\bm r^\pi+\gamma P^\pi\bm v^\pi$。其中 $P^\pi_{ss'}=\sum_a\pi(a\mid s)P(s'\mid s,a)$ 是按 $\pi$ 行动时从 $s$ 到 $s'$ 的概率，$r^\pi_s=\sum_a\pi(a\mid s)r(s,a)$ 是在 $s$ 的平均即时奖励。当 $\gamma\lt1$（或 $\gamma=1$ 但策略必然终止）时 $I-\gamma P^\pi$ 可逆，$\bm v^\pi=(I-\gamma P^\pi)^{-1}\bm r^\pi$。</p>
+</div>
+<p>外层求和是对动作取平均，内层是对环境的反应取平均，方括号里是「奖励 + 打折后的下一状态价值」。方程两边都有 $V^\pi$，每个状态一个方程、一个未知数。所以它是一个线性方程组，解出来就得到所有状态的价值。</p>
+<p>下面从定义出发，把它严格推导一遍。思路是：先用回报的递推式拆出第一步，再对「走完第一步后看到了什么」取条件期望，最后用马尔可夫性把条件化简。</p>
+<div class="derive">
+$$
+\begin{aligned}
+V^\pi(s) &= \E_\pi\big[G_t\mid S_t=s\big] && \text{状态价值的定义} \\
+&= \E_\pi\big[R_{t+1}+\gamma G_{t+1}\mid S_t=s\big] && \text{代入回报的递推 }G_t=R_{t+1}+\gamma G_{t+1} \\
+&= \E_\pi\big[R_{t+1}\mid S_t=s\big]+\gamma\,\E_\pi\big[G_{t+1}\mid S_t=s\big] && \text{和的期望等于期望的和} \\
+&= \E_\pi\big[R_{t+1}\mid S_t=s\big]+\gamma\,\E_\pi\Big[\E_\pi\big[G_{t+1}\mid S_t=s,A_t,R_{t+1},S_{t+1}\big]\,\Big|\,S_t=s\Big] && \text{塔性质：先按 }(A_t,R_{t+1},S_{t+1})\text{ 分情况求平均，再合起来平均} \\
+&= \E_\pi\big[R_{t+1}\mid S_t=s\big]+\gamma\,\E_\pi\Big[\E_\pi\big[G_{t+1}\mid S_{t+1}\big]\,\Big|\,S_t=s\Big] && \text{马尔可夫性：知道 }S_{t+1}\text{ 后，}G_{t+1}\text{ 与更早的量无关} \\
+&= \E_\pi\big[R_{t+1}+\gamma V^\pi(S_{t+1})\mid S_t=s\big] && \text{里层正是 }V^\pi(S_{t+1})\text{；规律不随时间变，所以与 }t\text{ 无关} \\
+&= \sum_a\pi(a\mid s)\sum_{s',r}p(s',r\mid s,a)\big[r+\gamma V^\pi(s')\big] && \text{把期望写成对 }A_t\text{ 与 }(S_{t+1},R_{t+1})\text{ 的加权求和}
+\end{aligned}
+$$
+</div>
+<p>整个推导只用了两样东西：回报的递推式，和马尔可夫性。</p>
+<p><strong>为什么这个方程组一定有唯一解？</strong>$P^\pi$ 每行非负、和不超过 1，因为转到终止状态的概率不计入。用 $\|\cdot\|_\infty$ 表示矩阵「每行绝对值之和」的最大值，就有 $\|\gamma P^\pi\|_\infty\le\gamma\lt1$。普通的数 $|x|\lt1$ 时有 $1/(1-x)=1+x+x^2+\cdots$，矩阵也有同样的展开，叫 Neumann 级数：</p>
+$$(I-\gamma P^\pi)^{-1}=\sum_{k\ge0}\gamma^k(P^\pi)^k$$
+<p>级数收敛，逆矩阵就存在。代进解的公式，$\bm v^\pi=\sum_k\gamma^k(P^\pi)^k\bm r^\pi$，每一项都有含义：第 $k$ 项正是「$k$ 步之后的期望奖励」再打 $k$ 次折。$\gamma=1$ 但策略必然终止时，$(P^\pi)^k$ 会随 $k$ 趋于 0，因为走久了总会结束，级数仍然收敛。</p>
+<p><strong>怎么解？</strong>直接解方程组的计算量是 $O(|\mathcal S|^3)$，状态数变成 10 倍，计算量约变成 1 000 倍。状态多时改用迭代：随便猜一组 $\bm v_0$，反复代进方程右边，$\bm v_{k+1}=\bm r^\pi+\gamma P^\pi\bm v_k$。这叫迭代策略评估，每轮之后的最大误差不超过上一轮的 $\gamma$ 倍。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例 1：两个状态的随机策略评估</div>
+  <p class="step"><b>第 1 步</b>先看规则。小 MDP 有状态 $s_1$、$s_2$ 与终止状态，$\gamma=0.9$。在 $s_1$：「左」得奖励 0.2 并留在 $s_1$；「右」得 0，以 0.8 的概率到 $s_2$、0.2 的概率留在 $s_1$。在 $s_2$：「左」得 0 并回到 $s_1$；「右」得 5 并终止。要评估的策略 $\pi$ 在每个状态各以 0.5 的概率选左右。</p>
+  <p class="step"><b>第 2 步</b>算 $P^\pi$ 与 $\bm r^\pi$。$s_1$ 这一行：留在 $s_1$ 的概率是 $0.5\times1+0.5\times0.2=0.6$，到 $s_2$ 的概率是 $0.5\times0.8=0.4$，平均奖励 $r^\pi_1=0.5\times0.2+0.5\times0=0.1$。$s_2$ 这一行：回到 $s_1$ 的概率是 0.5，另外 0.5 终止，不进矩阵，平均奖励 $r^\pi_2=0.5\times5=2.5$。</p>
+  <p class="step"><b>第 3 步</b>写出方程：$V_1=0.1+0.9(0.6V_1+0.4V_2)=0.1+0.54V_1+0.36V_2$，$V_2=2.5+0.9\times0.5V_1=2.5+0.45V_1$。</p>
+  <p class="step"><b>第 4 步</b>把 $V_2$ 代入第一个方程：$V_1=0.1+0.54V_1+0.36(2.5+0.45V_1)=1.0+0.702V_1$。移项得 $V_1=1/0.298=3.3557$，再得 $V_2=2.5+0.45\times3.3557=4.0101$。Python [2] 用 <code>linalg.solve</code> 得到同样的 $(3.3557,\ 4.0101)$。在图 3 选「随机策略评估」，可以看到迭代一步步逼近这两个数。</p>
+</div>
+
+<h3>3.3 贝尔曼最优方程与动态规划</h3>
+<p>3.2 节能给一个策略打分，但我们真正想要的是最好的策略。把所有策略都打一遍分行不通：4×3 网格有 9 个需要做决定的格子、4 个动作，光是每格固定选一个动作的策略就有 $4^9=262144$ 个，状态再多就数不过来了。这一节的办法是直接写出「最好的价值」要满足的方程。</p>
+<p>先说清楚什么叫「最好」。若 $V^{\pi'}(s)\ge V^\pi(s)$ 对所有 $s$ 成立，就说 $\pi'$ 不比 $\pi$ 差。两个策略可能各有所长，一个在这些状态好，另一个在那些状态好，那就分不出高下。幸运的是，只要状态和动作的个数有限，就总存在一个策略 $\pi^*$，对<em>所有</em>状态同时最优，而且它不带随机性，每个状态固定选一个动作。这种策略叫<strong>确定性策略</strong>。$\pi^*$ 的价值记为 $V^*(s)=\max_\pi V^\pi(s)$、$Q^*(s,a)=\max_\pi Q^\pi(s,a)$。</p>
+<p>$V^*$ 满足的方程和上一节几乎一样，只改一处：以前对动作按策略取平均，现在直接取最好的那个。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">贝尔曼最优方程与贪心策略</div>
+  $$V^*(s)=\max_a\sum_{s',r}p(s',r\mid s,a)\big[r+\gamma V^*(s')\big],\qquad Q^*(s,a)=\sum_{s',r}p(s',r\mid s,a)\big[r+\gamma\max_{a'}Q^*(s',a')\big].$$
+  <p>知道 $Q^*$ 就知道最优策略：在每个状态选 $Q^*$ 最大的动作，$\pi^*(s)=\argmax_aQ^*(s,a)$。$Q^*$ 可以由 $V^*$ 算出来，所以这也叫对 $V^*$ 贪心。</p>
+  <p>把方程右边看成一台机器，记作 $\mathcal T$，叫贝尔曼最优算子。输入一张价值表 $V$，它输出一张更新过的价值表：$(\mathcal T V)(s)=\max_a\big[r(s,a)+\gamma\sum_{s'}P(s'\mid s,a)V(s')\big]$。最优方程说的就是 $V^*$ 经过这台机器后不变，也就是说 $V^*$ 是 $\mathcal T$ 的不动点。</p>
+  <p>当 $\gamma\lt1$ 时，$\mathcal T$ 是 $\|\cdot\|_\infty$ 下的 $\gamma$-压缩映射：$\|\mathcal TV-\mathcal TU\|_\infty\le\gamma\|V-U\|_\infty$。</p>
+</div>
+<p>最后一行的 $\|V-U\|_\infty$ 是两张价值表相差最大的那一格差多少。「压缩」的意思是：随便拿两张表，各过一遍 $\mathcal T$，它们的最大差距至多剩下原来的 $\gamma$ 倍。</p>
+<p>这一点很有用。拿 $V^*$ 当其中一张表，它经过 $\mathcal T$ 不变，所以另一张表每过一遍 $\mathcal T$，就离 $V^*$ 更近一截。下面证明压缩性。思路是：固定一个状态，先把「两个最大值之差」换成「差的最大值」，这时即时奖励消掉，只剩下一状态的价值差，它前面带着 $\gamma$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\big|(\mathcal TV)(s)-(\mathcal TU)(s)\big| &= \Big|\max_a q_V(s,a)-\max_a q_U(s,a)\Big| && \text{记 }q_V(s,a):=r(s,a)+\gamma\textstyle\sum_{s'}P(s'\mid s,a)V(s') \\
+&\le \max_a\big|q_V(s,a)-q_U(s,a)\big| && |\max f-\max g|\le\max|f-g|\text{，理由见下文} \\
+&= \max_a\gamma\Big|\sum_{s'}P(s'\mid s,a)\big(V(s')-U(s')\big)\Big| && \text{两边的即时奖励 }r(s,a)\text{ 相同，相减抵消} \\
+&\le \gamma\max_a\sum_{s'}P(s'\mid s,a)\big|V(s')-U(s')\big| && \text{三角不等式：和的绝对值不超过绝对值的和；}P\ge0 \\
+&\le \gamma\,\|V-U\|_\infty && \text{每个差都不超过最大差，且 }\textstyle\sum_{s'}P(s'\mid s,a)\le1 \\
+\Rightarrow\ \|V_k-V^*\|_\infty=\|\mathcal TV_{k-1}-\mathcal TV^*\|_\infty &\le \gamma\|V_{k-1}-V^*\|_\infty\le\cdots\le\gamma^k\|V_0-V^*\|_\infty && V^*=\mathcal TV^*\text{，把压缩性连用 }k\text{ 次}
+\end{aligned}
+$$
+</div>
+<p>第二行的理由：不妨设 $\max f\ge\max g$，$f$ 在 $a_1$ 处取到最大。$g$ 的最大值不会小于 $g(a_1)$，所以 $\max f-\max g\le f(a_1)-g(a_1)$，而右边不超过 $|f-g|$ 的最大值。</p>
+<p>最后一行就是算法。从任何 $V_0$ 出发，反复应用 $\mathcal T$，每轮之后误差至多剩下上一轮的 $\gamma$ 倍。数学上的 Banach 不动点定理还保证，压缩映射的不动点存在而且唯一，所以不会收敛到别的地方。这个算法叫<strong>价值迭代</strong>：</p>
+$$V_{k+1}(s)=\max_a\sum_{s'}P(s'\mid s,a)\big[r(s,a,s')+\gamma V_k(s')\big].$$
+<p>式中 $r(s,a,s')$ 是从 $s$ 做 $a$ 并到达 $s'$ 时的平均奖励。如果从 $V_0=0$ 开始，$V_k(s)$ 有一个直观的含义：只剩 $k$ 步可走时，从 $s$ 出发最多平均能拿多少。$k$ 越大看得越远，最后就是 $V^*$。</p>
+<p>另一个算法叫<strong>策略迭代</strong>（policy iteration），交替做两步：(1) 评估：解 3.2 节的线性方程，得到当前策略的价值 $V^{\pi_k}$；(2) 改进：在每个状态改选当前看来最好的动作，$\pi_{k+1}(s)=\argmax_aQ^{\pi_k}(s,a)$。</p>
+<p>第 (2) 步有一个疑问。$Q^{\pi_k}$ 假设的是「这一步换成新动作，以后还按老策略走」。真的每一步都换掉，会不会反而变差？<strong>策略改进定理</strong>说不会：若对所有 $s$ 有 $Q^\pi(s,\pi'(s))\ge V^\pi(s)$，则 $V^{\pi'}\ge V^\pi$。</p>
+<p>证明的思路是：先只在第一步换成 $\pi'$，价值不降；再在第二步也换，价值又不降；一步一步换下去，最后每一步都是 $\pi'$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+V^\pi(s) &\le Q^\pi\big(s,\pi'(s)\big) && \text{定理的假设；贪心选择取的是最大值，保证它成立} \\
+&= \E\big[R_{t+1}+\gamma V^\pi(S_{t+1})\mid S_t=s,A_t=\pi'(s)\big] && \text{用 }V^\pi\text{ 表示 }Q^\pi\text{：走一步，再按 }\pi\text{ 走} \\
+&\le \E_{\pi'}\big[R_{t+1}+\gamma Q^\pi\big(S_{t+1},\pi'(S_{t+1})\big)\mid S_t=s\big] && \text{对 }S_{t+1}\text{ 再用一次假设：第二步也换成 }\pi' \\
+&= \E_{\pi'}\big[R_{t+1}+\gamma R_{t+2}+\gamma^2V^\pi(S_{t+2})\mid S_t=s\big] && \text{再把 }Q^\pi\text{ 展开一步} \\
+&\le \cdots\le \E_{\pi'}\big[R_{t+1}+\gamma R_{t+2}+\gamma^2R_{t+3}+\cdots\mid S_t=s\big]=V^{\pi'}(s) && \text{一直换下去，剩下的 }\gamma^kV^\pi\text{ 项趋于 0}
+\end{aligned}
+$$
+</div>
+<p>确定性策略只有有限多个，而策略迭代每轮要么严格变好，要么已经最优，所以有限轮内一定停下，通常只要几轮。价值迭代每轮很便宜，但轮数多。</p>
+<p>Python [3] 在 4×3 网格上比较了两者（$\gamma=1$，$r=-0.04$）。$\gamma=1$ 时，上面的压缩不等式只说误差不会变大，保证不了收敛。这里仍然收敛，靠的是迷宫自己的规则：每走一步都扣分，永远走不到出口的策略总回报是 $-\infty$，不会被选中；其余的策略走得越久，还没结束的概率越接近 0，很多步以后的奖励也就不再影响价值。</p>
+<p>结果是，价值迭代要 46 轮，相邻两轮的变化才降到 $10^{-12}$ 以下；策略迭代只要 5 轮，每轮解一次方程组。两者得到同样的 $V^*(1,1)=0.7053$，与 AIMA 书上的数一致。理论上的 $\gamma$ 倍只是最坏情况：$\gamma=0.9$ 时，误差实际上每轮缩到约 0.43 倍，比 0.9 快得多。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例 2：手算价值迭代</div>
+  <p class="step"><b>第 1 步</b>还是算例 1 的小 MDP，$\gamma=0.9$，从 $V_0=(0,0)$ 开始。第 1 轮：在 $s_1$，$Q(\text{左})=0.2+0.9\times0=0.2$，$Q(\text{右})=0.8\times0.9\times0+0.2\times0.9\times0=0$，取大的，$V_1(s_1)=0.2$。在 $s_2$，$Q(\text{左})=0+0.9\times0=0$，$Q(\text{右})=5$，取 $V_1(s_2)=5$。注意下标的意思和算例 1 不同：算例 1 的 $V_1$、$V_2$ 指两个状态，这里的 $V_1$、$V_2$ 指第 1、第 2 轮的价值表，是哪个状态写在括号里。</p>
+  <p class="step"><b>第 2 步</b>第 2 轮，等号右边全部用上一轮的 $V_1$。在 $s_1$，$Q(\text{左})=0.2+0.9\times0.2=0.38$。向右有 0.8 的概率到 $s_2$、0.2 的概率留在原地，折现后的系数是 $0.8\times0.9=0.72$ 和 $0.2\times0.9=0.18$，所以 $Q(\text{右})=0.72\times5+0.18\times0.2=3.636$，$V_2(s_1)=3.636$。在 $s_2$，$\max(0.9\times0.2,\ 5)=5$。</p>
+  <p class="step"><b>第 3 步</b>第 3 轮：$Q(\text{左})=0.2+0.9\times3.636=3.4724$，$Q(\text{右})=3.6+0.18\times3.636=4.2545$，$V_3(s_1)=4.2545$。第 4 轮得到 4.3658。</p>
+  <p class="step"><b>第 4 步</b>求极限。最优策略在两处都选「右」，所以 $V^*(s_2)=5$，$V^*(s_1)=0.72\times5+0.18V^*(s_1)\Rightarrow V^*(s_1)=3.6/0.82=4.3902$。误差 $4.3902-V_k(s_1)$ 依次为 4.19、0.754、0.136、0.024，每轮约乘 0.18。0.18 正是上一轮的 $V(s_1)$ 在式子里的系数，远小于上界 $\gamma=0.9$。Python [2] 打印同样的四轮数值，不过那里的 V1、V2 又是指两个状态；图 3 中按「单步」可以逐轮复现。</p>
+</div>
+
+<div class="viz" id="viz-tiny">
+  <p class="viz-title"><span class="viz-no">图 3</span>小 MDP 逐步计算：价值迭代、策略评估与 Q-learning</p>
+  <p class="viz-desc">这张图把算例 1–3 的手算一步步重放一遍，用的是同一个两状态 MDP。左图是估计值随迭代轮数（或更新步数）的变化，点线是最后的极限。右图的柱子是当前值，横线是极限。这一步的算式写在图下方的读数里。「Q-learning 轨迹」模式对应 3.4 节的算例 3：两条转移 $(s_1,\text{右},0,s_2)$、$(s_2,\text{右},5,\text{终止})$ 轮流出现，步长 $\alpha=0.5$。</p>
+  <div class="controls" id="ctl-tiny"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tiny-v"></div>
+    <div class="sc-chart" id="ch-tiny-t"></div>
+  </div>
+  <div id="ro-tiny"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「价值迭代」模式下按 3 次「单步」，与算例 2 的 0.2、3.636、4.2545 对照。</li>
+      <li>把「γ」拖到 0.97，再看读数里的「最优动作」。</li>
+      <li>这一条等读完 3.4 节的算例 3 再回来做：把「γ」拖回 0.90，切到「Q-learning 轨迹」，按 4 次「单步」，与算例 3 的手算对照。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>价值迭代的 $V(s_1)$ 依次为 0.2、3.636、4.2545、4.3658，收敛到 4.3902。切到「随机策略评估」，收敛到 $(3.3557,\ 4.0101)$，和算例 1 解方程的结果一样。</li>
+      <li>$\gamma=0.97$ 时最优动作变成「左、左」。原因是折扣很轻时，慢慢领小钱更划算。在 $s_1$ 一直向左，每步领 0.2，折现总和是 $0.2/(1-\gamma)$。$\gamma$ 超过约 0.958 后，这个数就超过了去 $s_2$ 拿 5 的价值，因为后者要晚一步才到，还可能滑回原地。超过约 0.962 后（$0.2\gamma/(1-\gamma)\gt5$），连已经站在 $s_2$ 的人也宁可回到 $s_1$。可见最优策略取决于 $\gamma$。</li>
+      <li>第 3 个操作里，Q-learning 的 $Q(s_1,\text{右})$ 依次为 0、0、1.125、1.125。第一次走过 $s_1$ 时还不知道前面有 5，要等 $s_2$ 先学到，第二次路过才传回来：奖励的信息每走一遍轨迹，只往前传一步。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-vi">
+  <p class="viz-title"><span class="viz-no">图 4</span>4×3 网格世界上的价值迭代</p>
+  <p class="viz-desc">这张图看价值怎样从出口一轮轮传开，以及奖励怎样改变最优路线。左图是第 $k$ 轮的 $V_k$（颜色与数字），箭头是对 $V_k$ 贪心的动作，写着「墙」的是墙，最右列上面两格是出口和陷阱。右图是误差随轮数的变化，纵轴取对数：一条是价值迭代的 $\|V_k-V^*\|_\infty$，一条是策略迭代每轮策略的 $\|V^{\pi_k}-V^*\|_\infty$；$\gamma\lt1$ 时还会出现一条虚线，是理论上界 $\gamma^k\|V_0-V^*\|_\infty$。</p>
+  <div class="controls" id="ctl-vi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-vi-g" style="height:340px"></div>
+    <div class="sc-chart" id="ch-vi-e" style="height:340px"></div>
+  </div>
+  <div id="ro-vi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「迭代轮数 k」从 0 慢慢拖到 20，看数字从出口向外「扩散」。</li>
+      <li>把 $k$ 拖回 46，让「每步奖励 r」依次取 −2、−0.5、−0.2、−0.04、−0.01，观察 $(3,1)$、$(3,2)$ 与 $(4,1)$ 处的箭头。</li>
+      <li>$r$ 回到 −0.04，把「γ」从 1 降到 0.9，比较右图的价值迭代曲线与虚线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=1$ 时只有紧邻出口的 $(3,3)$「知道」出口，它的值是 $0.8\times1-0.04=0.76$，其余格子只有一步成本 −0.04。之后出口的信息每轮向外推进一格。默认参数下 $V^*(1,1)=0.705$，与 Python [3] 和 AIMA 一致。读数里价值迭代用了 49 轮，比 Python [3] 的 46 轮多，因为图上的停止门槛更严，是 $10^{-13}$。</li>
+      <li>步子越贵，智能体越急；步子越便宜，越小心。$r=-2$ 时多走一步太贵，$(3,2)$ 直接冲进 −1 的陷阱，好早点结束。$r=-0.5$ 与 $-0.2$ 时，$(3,1)$ 向上，冒险贴着陷阱走最短路。$r=-0.04$ 时，$(3,1)$ 改为向左绕远路。$r=-0.01$ 时，$(3,2)$ 向左撞墙、$(4,1)$ 向下撞边界：宁可在原地浪费步数，靠打滑慢慢离开，也不冒 10% 滑进陷阱的风险。奖励怎么设，决定了学到什么行为。</li>
+      <li>$\gamma\lt1$ 时，价值迭代的误差始终不高于虚线，这就是压缩性，而且实际往往快得多。策略迭代只需几轮误差就降到 0，在图上落到底部。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.3</summary>
+  <p>(a) 每步奖励恒为 1，$\gamma=0.95$，回报是多少？(b) 为什么贝尔曼期望方程是线性方程，而最优方程不是？(c) 价值迭代在第 $k$ 轮停止时，怎样不知道 $V^*$ 也能判断误差大小？</p>
+  <p><strong>答</strong>：(a) $1/(1-0.95)=20$。(b) 期望方程中策略固定，右边是 $V^\pi$ 的加权平均，所以是线性的，能直接解方程组。最优方程中有 $\max_a$，不是线性的，不能像期望方程那样解一次方程组就得到答案。常用的办法是价值迭代，或者用策略迭代把它化为一串线性问题。(c) 看相邻两轮变化多大。由压缩性，$\|V_{k}-V^*\|_\infty\le\frac{\gamma}{1-\gamma}\|V_k-V_{k-1}\|_\infty$（证明见习题 3），所以相邻两轮的最大变化给出误差的上界。</p>
+</details>
+<h3>3.4 无模型预测：蒙特卡洛与时序差分</h3>
+<p>3.2 和 3.3 节的算法都要用到环境的规律 $p(s',r\mid s,a)$。真实的卖币问题里没有人告诉你这个概率表，你只能去做、去看结果。不用这张表、直接从轨迹中学习的方法，叫<strong>无模型</strong>方法。先看较简单的一半，<em>预测</em>：策略 $\pi$ 已经给定，只要估计它的价值 $V^\pi$。</p>
+<p>假设你想知道「还剩 5 个没卖」这个状态平均要花多少成本。有两种学法。</p>
+<p><strong>蒙特卡洛（Monte Carlo，MC）</strong>：把剩下的全部卖完，看实际总共花了多少，再回头修改估计。$V^\pi(s)$ 是回报的期望，所以跑完整条轨迹，算出每个时刻实际的回报 $G_t$，对 $S_t=s$ 的所有 $G_t$ 取平均就行。用常数步长 $\alpha$ 写成增量形式，每次把估计往实际回报的方向挪一点：</p>
+$$V(S_t)\leftarrow V(S_t)+\alpha\big[G_t-V(S_t)\big].$$
+<p><strong>时序差分（temporal difference，TD）</strong>：不等卖完，只走一步就修改估计。这一步的成本是实际看到的，剩下的部分先用自己对下一状态的估计来顶替：</p>
+$$V(S_t)\leftarrow V(S_t)+\alpha\big[\underbrace{R_{t+1}+\gamma V(S_{t+1})}_{\text{TD 目标}}-V(S_t)\big]=V(S_t)+\alpha\,\delta_t,\qquad \delta_t=R_{t+1}+\gamma V(S_{t+1})-V(S_t).$$
+<p>$\delta_t$ 叫 TD 误差：走了一步之后的新判断，减去走之前的旧判断。它大于 0，说明情况比原来以为的好，估计就调高一点。这种只看一步的 TD 记作 TD(0)，括号里的 0 是本节后面 TD($\lambda$) 中 $\lambda$ 的取值。</p>
+<p>TD 拿自己的估计当目标，靠得住吗？下面比较两种目标的平均值和真值差多少。为此把 3.2 节方程的右边也写成一台机器 $\mathcal T^\pi$，叫贝尔曼期望算子：输入价值表 $V$，输出「走一步、再按 $V$ 估计」的平均。它和 $\mathcal T$ 的区别是对动作取平均，而不是取最大。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E_\pi\big[G_t\mid S_t=s\big] &= V^\pi(s) && \text{MC 目标：平均正好等于真值，无偏} \\
+\E_\pi\big[R_{t+1}+\gamma V(S_{t+1})\mid S_t=s\big] &= \sum_a\pi(a\mid s)\sum_{s',r}p(s',r\mid s,a)\big[r+\gamma V(s')\big]=(\mathcal T^\pi V)(s) && \text{TD 目标：平均等于 }\mathcal T^\pi\text{ 作用在当前估计 }V\text{ 上} \\
+\E_\pi[\text{TD 目标}]-V^\pi(s) &= (\mathcal T^\pi V)(s)-(\mathcal T^\pi V^\pi)(s)=\gamma\,\E_\pi\big[V(S_{t+1})-V^\pi(S_{t+1})\mid S_t=s\big] && V^\pi=\mathcal T^\pi V^\pi\text{；相减后奖励抵消，偏差只来自 }V\text{ 的误差} \\
+V\leftarrow V+\alpha\big(\widehat{\mathcal T^\pi V}-V\big) &\ \ \text{求解 }\mathcal T^\pi V-V=0 && \widehat{\mathcal T^\pi V}\text{ 是一次抽样得到的 TD 目标；这是随机逼近（B11）}
+\end{aligned}
+$$
+</div>
+<p>第三行说，TD 目标的偏差等于「下一状态的估计误差」取平均，再乘上 $\gamma$。所以 $\gamma\lt1$ 时，它不超过各状态中最大误差的 $\gamma$ 倍，平均来看，更新是在把 $V$ 往 $V^\pi$ 拉。这和 3.3 节的压缩性是同一件事：$\mathcal T^\pi$ 也是压缩映射。</p>
+<p>所以 TD(0) 在三个条件下以概率 1 收敛到 $V^\pi$：每个状态用一格单独记录，这叫表格情形；每个状态都被反复访问；步长满足 Robbins–Monro 条件。$\gamma=1$ 时，只要按 $\pi$ 走必然终止，结论同样成立，下面的随机游走就是这样。</p>
+<p>两种方法是典型的偏差–方差权衡。MC 目标无偏，但 $G_t$ 累积了此后每一步的随机性，方差大，还要等轨迹结束。TD 目标只含一步的随机性，方差小，但 $V$ 还不准时有偏。</p>
+<p>也可以折中：先实际走 $n$ 步，再用估计顶替剩下的，$R_{t+1}+\cdots+\gamma^{n-1}R_{t+n}+\gamma^nV(S_{t+n})$，叫 $n$ 步回报。把各种 $n$ 的结果平均起来，$n$ 每加 1，权重就乘一次 $\lambda$，叫 TD($\lambda$)。$\lambda=0$ 时只看一步，就是 TD(0)；$\lambda=1$ 时就是蒙特卡洛。这里的 $\lambda$ 在 0 和 1 之间，和第 2 节的风险厌恶 $\lambda$ 无关。3.7 节的 GAE 把同一思想用在优势估计上。</p>
+<p>比较两种方法的标准试验是 Sutton &amp; Barto 的<strong>随机游走</strong>。5 个状态 A–E 排成一行，从中间的 C 出发，每步等概率向左或向右。从 E 右侧离开得奖励 1，从 A 左侧离开得 0，$\gamma=1$。回报只能是 1 或 0，所以一个状态的价值就是从这里最终走到右端的概率，$V(A..E)=1/6,\ 2/6,\dots,5/6$。所有估计从 0.5 开始。</p>
+<div class="box example">
+  <div class="box-title">逐步算例 3：一次 TD 更新与一次 Q-learning 更新</div>
+  <p class="step"><b>第 1 步</b>随机游走，$\alpha=0.1$，所有 $V=0.5$。第一局的轨迹是 C → D → E → 右端，奖励 1。TD 的更新：$V(\text{C})\leftarrow0.5+0.1(0+0.5-0.5)=0.5$，因为没有奖励，而下一状态 D 的估计也是 0.5。$V(\text{D})$ 同样不变。$V(\text{E})\leftarrow0.5+0.1(1+0-0.5)=0.55$，式中的 0 是终止状态的价值。MC 的更新：三个状态的回报都是 1，各自变成 $0.5+0.1(1-0.5)=0.55$。可见第一局里 TD 只改了最后一个状态，奖励的信息要再走几局才能传到前面。</p>
+  <p class="step"><b>第 2 步</b>回到算例 1 的小 MDP，看 Q-learning。所有 $Q=0$，$\alpha=0.5$，$\gamma=0.9$。更新规则是 $Q(s,a)\leftarrow Q(s,a)+\alpha[r+\gamma\max_{a'}Q(s',a')-Q(s,a)]$，和 TD 一样是「旧估计 + 步长 × 误差」，只是目标里用下一状态最好的那个动作，3.5 节会解释为什么。第一条转移是 $(s_1,\text{右},0,s_2)$：目标是 $0+0.9\times\max(0,0)=0$，$Q(s_1,\text{右})$ 仍为 0。</p>
+  <p class="step"><b>第 3 步</b>转移 $(s_2,\text{右},5,\text{终止})$：目标是 5，$Q(s_2,\text{右})\leftarrow0+0.5\times5=2.5$。</p>
+  <p class="step"><b>第 4 步</b>第二次走 $(s_1,\text{右},0,s_2)$：目标是 $0+0.9\times2.5=2.25$，$Q(s_1,\text{右})\leftarrow0+0.5\times2.25=1.125$。再走 $(s_2,\text{右},5,\text{终止})$：$Q(s_2,\text{右})\leftarrow2.5+0.5(5-2.5)=3.75$。Python [2] 与图 3 的「Q-learning 轨迹」模式给出相同的 0、2.5、1.125、3.75。</p>
+</div>
+
+<div class="viz" id="viz-td">
+  <p class="viz-title"><span class="viz-no">图 5</span>随机游走：蒙特卡洛 vs TD(0)</p>
+  <p class="viz-desc">这张图比较 TD 和 MC 谁学得快、最后停在多准的地方。左图横轴是局数，纵轴是均方根误差（RMS）：5 个状态的估计误差先平方，取平均，再开根号，最后对 100 次独立重复取平均。右图是某一次重复在 100 局后的估计值（点），虚线是真实价值 $1/6,\dots,5/6$。</p>
+  <div class="controls" id="ctl-td"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-td-e"></div>
+    <div class="sc-chart" id="ch-td-v"></div>
+  </div>
+  <div id="ro-td"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先不动滑块，比较左图两条曲线。</li>
+      <li>把「TD 步长 α」调到 0.15，再调到 0.05，看曲线下降的快慢和最后停在多高。</li>
+      <li>把「MC 步长 α」调到 0.04。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>在常用步长（0.05–0.15）下，TD 比 MC 学得快。Python [5] 中，50 局后 TD（$\alpha=0.1$）的 RMS 约 0.05，MC（$\alpha=0.02$）约 0.11。原因是 TD 每次更新只带进一步的随机性。但步长也不能太小：TD 的步长只有 0.01 时，挪得太慢，反而落后于 MC。</li>
+      <li>步长大，早期下降快，但很快就降不下去了。TD 用 $\alpha=0.15$，100 局后停在约 0.07；用 $\alpha=0.05$ 下降慢，最终却能到约 0.036。这就是 B11 的噪声球：步长不变，估计就一直被新的随机性推来推去。</li>
+      <li>MC 也一样，$\alpha=0.04$ 在 100 局后仍有约 0.11。回报的方差大，步长又固定，噪声平均不掉。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 无模型控制：Q-learning 与 SARSA</h3>
+<p>上一节只是给一个固定的策略打分。现在要找出最优策略，这叫<em>控制</em>。会碰到两个新问题。</p>
+<p>第一，只学 $V$ 不够。知道每个状态有多好，还得知道哪个动作会把你带到好状态，而这又要用到环境的概率表。改学 $Q(s,a)$ 就没有这个麻烦：在每个状态直接选 $\argmax_aQ(s,a)$。第二，不去试就不知道好坏。所以还需要探索，最简单的办法仍是 C11 的 ε-贪心。</p>
+<p>剩下的问题是，TD 目标里「下一状态的价值」该怎么算。下面两个算法的差别只在这里。SARSA 的名字来自它每次更新用到的五样东西：$S_t,A_t,R_{t+1},S_{t+1},A_{t+1}$。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">SARSA 与 Q-learning</div>
+  <p>在 $S_t$ 用 ε-贪心选 $A_t$，观察 $R_{t+1},S_{t+1}$：</p>
+  $$\text{SARSA：}\ Q(S_t,A_t)\leftarrow Q(S_t,A_t)+\alpha\big[R_{t+1}+\gamma Q(S_{t+1},A_{t+1})-Q(S_t,A_t)\big],\quad A_{t+1}\text{ 是实际将执行的（ε-贪心）动作；}$$
+  $$\text{Q-learning：}\ Q(S_t,A_t)\leftarrow Q(S_t,A_t)+\alpha\big[R_{t+1}+\gamma\max_{a'}Q(S_{t+1},a')-Q(S_t,A_t)\big].$$
+  <p>SARSA 的目标用下一步<em>真的要做</em>的动作，所以学到的是正在执行的 ε-贪心策略的 $Q^\pi$。要学的策略就是产生数据的策略，这叫同策略（on-policy）。</p>
+  <p>Q-learning 的目标用下一步<em>最好</em>的动作，不管实际会不会选它，所以学到的是 $Q^*$，与数据由什么策略产生无关。这叫异策略（off-policy）。</p>
+</div>
+<p>为什么差一个动作，学到的东西就不同？把两个目标各取平均，看它们分别对应哪个贝尔曼方程。下面的 $\mathcal T^*$ 是 3.3 节的最优算子写成 $Q$ 的形式。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\big[R_{t+1}+\gamma\max_{a'}Q(S_{t+1},a')\mid S_t=s,A_t=a\big] &= \sum_{s',r}p(s',r\mid s,a)\big[r+\gamma\max_{a'}Q(s',a')\big] && \text{只需对环境的反应取平均，式中没有出现行为策略} \\
+&= (\mathcal T^*Q)(s,a) && \text{这正是 }Q\text{ 形式的贝尔曼最优算子} \\
+Q^* &= \mathcal T^*Q^* && \text{最优方程：}Q^*\text{ 是它的不动点，所以 Q-learning 学到 }Q^* \\
+\E\big[R_{t+1}+\gamma Q(S_{t+1},A_{t+1})\mid s,a\big] &= \sum_{s',r}p\,\big[r+\gamma\textstyle\sum_{a'}\pi(a'\mid s')Q(s',a')\big]=(\mathcal T^\pi Q)(s,a) && \text{SARSA：}A_{t+1}\text{ 由 }\pi\text{ 选出，要对 }\pi\text{ 取平均，不动点是 }Q^\pi
+\end{aligned}
+$$
+</div>
+<p>第一行是 Q-learning 能「异策略」的原因：给定 $(s,a)$ 之后，目标里再没有出现「数据是谁产生的」。只要每个 $(s,a)$ 被无限次访问，且步长满足 Robbins–Monro 条件，表格型 Q-learning 就以概率 1 收敛到 $Q^*$（Watkins &amp; Dayan 1992）。因此它可以从历史数据中学习，也可以把旧数据存起来反复使用，后一种做法叫经验回放。</p>
+<p>它有两个代价：</p>
+<ul>
+  <li><strong>学的和做的不一致。</strong>它学到的是「以后每一步都按最优行动」的价值，而执行时还在探索，会犯错。后面的悬崖行走专门展示这一点。</li>
+  <li><strong>会高估，叫最大化偏差。</strong>估计有噪声时，取最大值容易挑中运气好的那个。例如两个动作的真实价值都是 0，两个估计值互不影响，各以一半概率是 +1 或 −1。真实的最大值是 0，但两个估计中较大的那个有 3/4 的概率是 +1，平均是 $0.75-0.25=0.5$。写成一般的式子是 $\E[\max_a\hat Q(a)]\ge\max_a\E[\hat Q(a)]$。双 Q-learning 用两套估计来修正：一套负责挑动作，另一套负责给它打分。</li>
+</ul>
+<p>状态太多、表格放不下时，改用一个带参数 $\bm w$ 的函数 $Q_{\bm w}(s,a)$ 来近似，例如 B12 的神经网络。更新变成调整参数：$\bm w\leftarrow\bm w+\alpha\,\delta_t\nabla_{\bm w}Q_{\bm w}(S_t,A_t)$。它叫半梯度更新，因为目标里其实也含有 $\bm w$，求导时却当成了常数。</p>
+<p>要小心的是，「函数逼近 + 自举 + 异策略」同时出现时，估计可能发散，这个组合叫「致命三角」。深度 Q 网络（deep Q-network，DQN，Mnih 等 2015）用两个办法稳定训练。一是经验回放，从存下来的旧数据里随机抽样。二是目标网络，用一份隔一段时间才更新的 $Q$ 来计算目标。</p>
+
+<div class="viz" id="viz-ql">
+  <p class="viz-title"><span class="viz-no">图 6</span>Q-learning 的学习过程</p>
+  <p class="viz-desc">这张图看 Q-learning 不用概率表，能不能学到图 4 算出的答案。环境是 4×3 网格（$r=-0.04$，$\gamma=1$），每局从 $(1,1)$ 出发，用 ε-贪心探索，步长 $\alpha$ 固定。左图是训练到第 $n$ 局时每格的 $\max_aQ(s,a)$ 与贪心动作；和最优策略 $\pi^*$ 不一致的格子标成红色。右图有两条线：价值误差 $\|\max_aQ-V^*\|_\infty$，和「贪心动作正确的比例」。</p>
+  <div class="controls" id="ctl-ql"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ql-g" style="height:340px"></div>
+    <div class="sc-chart" id="ch-ql-c" style="height:340px"></div>
+  </div>
+  <div id="ro-ql"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「已训练局数」从 0 拖到 3 000，或者按「重置」再按「播放」。</li>
+      <li>把「探索率 ε」分别设为 0.02 与 0.4，各重新采样几次，比较右图。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>价值先在出口附近出现，再沿着智能体常走的路线传回起点。Python [6] 重复了 20 次：100 局后贪心动作正确的状态约占 0.68，2 000 局后约 0.87，5 000 局后约 0.89。误差一直在降，但不会归零，因为步长是固定的。</li>
+      <li>陷阱旁的 $(4,1)$ 这类格子最晚学对。一是很少走到，二是那里最好的两个动作价值本来就很接近，一点噪声就能让贪心动作来回翻转。</li>
+      <li>ε 小时，偏僻的格子更新得少，平均误差更大。Python [6] 训练 3 000 局、重复 30 次：ε=0.02 时误差 0.32，动作正确的占 79%；ε=0.4 时误差 0.11，正确的占 93%。不过单次运行之间的波动和这个差别差不多大，只采样几次不一定看得出。另外，打滑本身也提供了一部分探索。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>悬崖行走</strong>（Sutton &amp; Barto 例 6.6）把同策略与异策略的差别摆在了一张地图上。网格是 4×12，起点在左下，终点在右下，两者之间的底边是悬崖。掉下去得 −100 并被送回起点，其余每步 −1。最短路线紧贴悬崖，走 13 步。安全路线先走到最上面一行，和悬崖隔开两行，要走 17 步。</p>
+<div class="viz" id="viz-cliff">
+  <p class="viz-title"><span class="viz-no">图 7</span>悬崖行走：SARSA vs Q-learning</p>
+  <p class="viz-desc">这张图比较两种算法学到的路线，以及训练途中各付出多大代价。两者都用 ε-贪心探索、$\alpha=0.5$，训练 500 局，重复 20 次。左图是训练中每局的回报（含探索，20 次平均后再取 10 局滑动平均），越高越好。右图是最后一次重复学到的贪心路径，不再探索；底边深色的格子是悬崖，S 是起点，G 是终点。</p>
+  <div class="controls" id="ctl-cliff"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cliff-r"></div>
+    <div class="sc-chart" id="ch-cliff-p"></div>
+  </div>
+  <div id="ro-cliff"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认的 $\varepsilon=0.1$，比较左图两条曲线与右图两条路径。</li>
+      <li>把「探索率 ε」降到 0.02。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Q-learning 学到紧贴悬崖的最短路径（13 步），SARSA 多数时候学到绕远的安全路径（17 步）。不过右图只画最后一次重复，而步长固定为 0.5，SARSA 的估计一直在晃，所以重新采样时，有时会看到步数不同的路线，甚至在原地来回走、到不了终点。典型结果要看读数里 20 次重复的中位数。</li>
+      <li>训练中 SARSA 的回报反而比 Q-learning 高：Python [7] 中最后 100 局，SARSA 平均约 −25，Q-learning 约 −49。原因是 Q-learning 的路线贴着悬崖，而训练时每一步都有 $\varepsilon$ 的概率随机选动作。在崖边随机走一步，就可能掉下去，一次扣 100。</li>
+      <li>SARSA 把「自己会犯错」算进了价值。它学的是 ε-贪心策略的价值，崖边的格子随时可能因为探索而掉下去，所以价值低，它就绕开。</li>
+      <li>ε 降到 0.02 后，犯错变少，两者训练中的回报很接近，Python [7] 里都是约 −19。但学到的路径仍然不同。</li>
+    </ul></div>
+  </div>
+</div>
+<p>交易中也有同样的情形。异策略学到的价值，默认以后每一步都执行得完美。如果实际执行有噪声，例如延迟、部分成交，那么在保证金线这类「悬崖」附近，这种乐观会很昂贵：仓位按「每一步都执行得完美」来算，刚好不越线；实际晚成交一会儿，就可能越线，被强制平仓。</p>
+
+<details class="quiz"><summary>自测 3.4–3.5</summary>
+  <p>(a) 为什么说 TD 是「用猜测更新猜测」？这为什么在 $V$ 一开始很差时仍能收敛？(b) 把 Q-learning 的 $\max_{a'}$ 换成按 ε-贪心策略的期望 $\sum_{a'}\pi(a'\mid s')Q(s',a')$，得到的算法叫 Expected SARSA。它是同策略还是异策略？(c) 历史交易记录是由旧策略产生的，能直接用 SARSA 学新策略吗？</p>
+  <p><strong>答</strong>：(a) TD 目标含有自己的估计 $V(S_{t+1})$，所以是猜测。但它也含有真实的奖励，而且 $\mathcal T^\pi$ 是压缩映射，每次更新都把初始的错误缩小一点，最后被真实奖励盖过去。(b) 如果期望是对正在执行的 ε-贪心策略取的，学的就是该策略的价值，是同策略。若期望改为对贪心策略取，它就退化为 Q-learning，是异策略。(c) 不能。SARSA 的目标 $Q(S_{t+1},A_{t+1})$ 用的是数据中实际的下一个动作，学到的是产生数据的旧策略的价值。要学新策略，需要 Q-learning 这类异策略方法，或者加上重要性权重。</p>
+</details>
+
+<h3>3.6 策略梯度</h3>
+<p>前面的方法都是先学 $Q$，再选 $Q$ 最大的动作。有些情形下这条路不好走：</p>
+<ul>
+  <li><strong>动作连续或很多</strong>，例如仓位大小、语言模型词表里的几万个词，光是求 $\argmax$ 就很难。</li>
+  <li><strong>最好的策略本身就要随机</strong>。状态信息不全时会这样，3.7 节的短走廊是一个例子。</li>
+  <li><strong>希望策略平滑地变化</strong>。$\argmax$ 会因为 $Q$ 的一点点变动，突然跳到另一个动作。</li>
+</ul>
+<p>换一条路：把策略直接写成带参数的函数 $\pi_\theta(a\mid s)$，例如一个输出 softmax 概率的神经网络，然后调整 $\theta$，让平均回报变大。拿到高回报的动作，以后更常做；拿到低回报的，以后少做。</p>
+<p>要最大化的目标是平均回报 $J(\theta)=\E_{\tau\sim p_\theta}[R(\tau)]$。其中 $R(\tau)=\sum_{t=0}^{T-1}\gamma^tR_{t+1}$ 是一条轨迹 $\tau$ 的回报。一条轨迹出现的概率，是起点的概率乘上每一步「选了这个动作」和「环境这样反应」的概率：</p>
+$$p_\theta(\tau)=\rho_0(s_0)\prod_{t}\pi_\theta(a_t\mid s_t)P(s_{t+1}\mid s_t,a_t)$$
+<p>$\rho_0$ 是初始状态的分布。求 $J$ 的梯度有一个难处：$\theta$ 不出现在被平均的 $R(\tau)$ 里，而是影响<em>抽到哪些轨迹</em>。这正是 B16 的得分函数估计处理的情形。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">策略梯度定理（REINFORCE 形式）</div>
+  $$\nabla_\theta J(\theta)=\E_{\tau\sim p_\theta}\Big[\sum_{t=0}^{T-1}\nabla_\theta\log\pi_\theta(a_t\mid s_t)\,\big(G_t-b(s_t)\big)\Big],\qquad G_t=\sum_{k=t}^{T-1}\gamma^{k}R_{k+1},$$
+  <p>对任意只依赖状态的基线 $b(s_t)$ 成立。等价地，$\nabla J=\sum_t\gamma^t\E\big[\nabla\log\pi_\theta(a_t\mid s_t)\,Q^{\pi_\theta}(s_t,a_t)\big]$。梯度中<strong>不含</strong>环境动力学 $P$ 的导数，所以不需要知道环境的模型。</p>
+</div>
+<p>怎么读：$\nabla_\theta\log\pi_\theta(a_t\mid s_t)$ 是「让 $a_t$ 更常被选中」的方向，$G_t-b(s_t)$ 是这个方向的权重。回报比参考水平 $b$ 高，就往这个方向走；比 $b$ 低，就往反方向走。</p>
+<p>有一个记号要注意。框里的 $G_t$ 从整条轨迹的起点开始打折，第一项是 $\gamma^tR_{t+1}$，等于 3.1 节的 $G_t$ 再乘 $\gamma^t$。等价形式里的 $\gamma^t$ 就是从这里来的。$\gamma=1$ 时两种写法相同。</p>
+<p>推导分三段。先用「对数导数技巧」把梯度写成期望，这样才能用抽样来估计。再把轨迹的概率取对数，连乘变成连加，环境的部分不含 $\theta$，求导后消失。最后去掉每个动作之前就已经拿到的奖励，因为它们和这个动作无关。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\nabla_\theta J(\theta) &= \nabla_\theta\sum_\tau p_\theta(\tau)R(\tau)=\sum_\tau\nabla_\theta p_\theta(\tau)\,R(\tau) && \text{期望写成加权和；}R(\tau)\text{ 不含 }\theta\text{，只需对概率求导} \\
+&= \sum_\tau p_\theta(\tau)\,\nabla_\theta\log p_\theta(\tau)\,R(\tau) && \text{对数导数技巧：}\nabla\log p=\nabla p/p\text{，所以 }\nabla p=p\,\nabla\log p \\
+&= \E_{\tau\sim p_\theta}\big[\nabla_\theta\log p_\theta(\tau)\,R(\tau)\big] && \text{又变回按 }p_\theta\text{ 加权的平均，可以用采样估计} \\
+\log p_\theta(\tau) &= \log\rho_0(s_0)+\sum_t\big[\log\pi_\theta(a_t\mid s_t)+\log P(s_{t+1}\mid s_t,a_t)\big] && \text{轨迹概率是连乘，取对数变成连加} \\
+\nabla_\theta\log p_\theta(\tau) &= \sum_t\nabla_\theta\log\pi_\theta(a_t\mid s_t) && \rho_0\text{ 与 }P\text{ 不含 }\theta\text{，导数是 0：环境的部分消失} \\
+\nabla_\theta J &= \E\Big[\sum_t\nabla_\theta\log\pi_\theta(a_t\mid s_t)\sum_{k=0}^{T-1}\gamma^kR_{k+1}\Big] && \text{把上一行和 }R(\tau)\text{ 的定义代回第三行} \\
+\E\big[\nabla_\theta\log\pi_\theta(a_t\mid s_t)\,R_{k+1}\big] &= 0\quad(k\lt t) && \text{因果性：在 }a_t\text{ 之前拿到的奖励不受 }a_t\text{ 影响，证明见下} \\
+\nabla_\theta J &= \E\Big[\sum_t\nabla_\theta\log\pi_\theta(a_t\mid s_t)\,G_t\Big] && \text{去掉 }k\lt t\text{ 的项，剩下的正是从 }t\text{ 起的回报}
+\end{aligned}
+$$
+</div>
+<p>倒数第二行，以及「可以随便减一个基线」，都靠同一个引理：<strong>得分函数的期望为零</strong>。直观地说，概率加起来总是 1，让一个动作的概率上升，别的动作就要下降，按概率平均下来，推动正好互相抵消。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E_{a\sim\pi_\theta(\cdot\mid s)}\big[\nabla_\theta\log\pi_\theta(a\mid s)\big] &= \sum_a\pi_\theta(a\mid s)\frac{\nabla_\theta\pi_\theta(a\mid s)}{\pi_\theta(a\mid s)}=\sum_a\nabla_\theta\pi_\theta(a\mid s) && \nabla\log\pi=\nabla\pi/\pi\text{，分母和前面的概率约掉} \\
+&= \nabla_\theta\sum_a\pi_\theta(a\mid s)=\nabla_\theta1=0 && \text{概率之和恒为 1，常数的导数是 0} \\
+\E\big[R_{k+1}\nabla\log\pi_\theta(a_t\mid s_t)\big] &= \E\Big[R_{k+1}\,\E\big[\nabla\log\pi_\theta(a_t\mid s_t)\mid s_0,a_0,\dots,s_t\big]\Big]=0\quad(k\lt t) && \text{塔性质；}R_{k+1}\text{ 在选 }a_t\text{ 之前已确定，可提到里层外面} \\
+\E\big[b(s_t)\nabla\log\pi_\theta(a_t\mid s_t)\big] &= \E\Big[b(s_t)\,\E\big[\nabla\log\pi_\theta(a_t\mid s_t)\mid s_t\big]\Big]=0 && \text{同样的道理：}b(s_t)\text{ 只看状态，给定 }s_t\text{ 后是常数}
+\end{aligned}
+$$
+</div>
+<p>这些项的期望是零，但<em>方差</em>不是零。留着它们，估计平均来说没错，却会多出很多噪声。所以要做两件事：用因果性去掉过去的奖励，再减去一个合适的基线。</p>
+<p>基线的作用可以这样看。假设步数固定，给所有奖励都加上常数 $c$，哪个动作更好并没有变，真实梯度也不变。但没有基线时，估计中每一项都多出 $c\cdot(\text{剩余步数})\cdot\nabla\log\pi$，方差随 $c^2$ 增长。减去基线，就把这份公共的水平扣掉了。</p>
+<p>最自然的基线是 $b(s)=V^\pi(s)$，也就是这个状态的平均水平。这时把 $G_t$ 按 3.1 节的定义来算，权重 $G_t-V^\pi(s_t)$ 就是优势 $A^\pi(s_t,a_t)=Q^\pi-V^\pi$ 的无偏估计。优势回答的是「这个动作比平均好多少」：好就增大它的概率，差就减小。</p>
+<p><strong>REINFORCE</strong>（Williams 1992）就是用一条轨迹的样本估计上面的梯度，再沿它走一步：$\theta\leftarrow\theta+\alpha\sum_t\gamma^t\nabla_\theta\log\pi_\theta(a_t\mid s_t)(G_t-b(s_t))$。这里的 $G_t$ 是 3.1 节的回报，所以前面有 $\gamma^t$。实践中常省略 $\gamma^t$，这相当于优化一个略有不同的目标。只有一步、只有一个状态时，它就是老虎机问题里的「梯度老虎机」算法（gradient bandit）。</p>
+<div class="box example">
+  <div class="box-title">逐步算例 4：一次 REINFORCE 更新</div>
+  <p class="step"><b>第 1 步</b>两个动作，$\pi(\text{右})=p=\sigma(\theta)$，$\theta=0$ 时 $p=0.5$。由 softmax 回顾框，$\nabla_\theta\log\pi(a)=a-p$，其中 $a=1$ 表示右，$a=0$ 表示左。</p>
+  <p class="step"><b>第 2 步</b>抽到一条 3 步轨迹：右、左、右，每步奖励 −1，$\gamma=1$。从 $t$ 起的回报是 $G_0=-3$、$G_1=-2$、$G_2=-1$，三步的得分是 $0.5,\ -0.5,\ 0.5$。</p>
+  <p class="step"><b>第 3 步</b>用三种权重各算一次梯度估计。无基线：$\hat g=0.5\times(-3)+(-0.5)\times(-2)+0.5\times(-1)=-1.0$。用整条回报代替 $G_t$：$\hat g=(0.5-0.5+0.5)\times(-3)=-1.5$。用基线 $b_t=-(3-t)$，也就是已知走到第 $t$ 步时平均还要付这么多：三个权重全为 0，$\hat g=0$。</p>
+  <p class="step"><b>第 4 步</b>$\alpha=0.1$ 时，无基线的更新是 $\theta\leftarrow-0.1$，$p$ 降为 $\sigma(-0.1)=0.475$。如果这个问题里向左向右都是固定走 3 步、每步 −1，那么选哪边毫无差别，真实梯度就是 0。三种估计的期望都是 0，但前两种在这一条轨迹上给出了 −1.0 和 −1.5，全是噪声；只有带基线的那个正好是 0。</p>
+</div>
+
+<div class="viz" id="viz-pg">
+  <p class="viz-title"><span class="viz-no">图 8</span>策略梯度估计的方差：因果性与基线</p>
+  <p class="viz-desc">这张图比较三种梯度估计：平均都对，但散开的程度差很多。问题很简单：共 $T$ 步，每步独立地以 $p=\sigma(\theta)$ 选动作 $a_t=1$，奖励 $r_t=c+a_t+\sigma_r\varepsilon_t$，其中 $\varepsilon_t$ 是标准正态噪声。真实梯度是 $\partial J/\partial\theta=T\,p(1-p)$。三种估计都只用一条轨迹：整条回报 $\sum_t(a_t-p)\,G_0$；从 $t$ 起的回报 $\sum_t(a_t-p)\,G_t$；再减基线 $b_t=\E[G_t]=(T-t)(c+p)$。左图是 4 000 次估计的直方图，虚线是真实梯度；右图是三种估计的样本方差，纵轴取对数。</p>
+  <div class="controls" id="ctl-pg"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pg-h"></div>
+    <div class="sc-chart" id="ch-pg-v"></div>
+  </div>
+  <div id="ro-pg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「步数 T」设为 1，再把「奖励偏移 c」从 0 拖到 5，看右图三根柱子。</li>
+      <li>把 $c$ 设回 0，把 $T$ 从 1 拖到 50。</li>
+      <li>把「θ」拖到 3 或 −3，这时策略接近确定，看读数里的「真实梯度」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>三种估计的均值都在真实梯度附近，但方差差别巨大。$T=1$、$c=5$ 时，无基线的方差约 7.8，带基线约 0.3（Python [8]）。所有奖励一起抬高 5，对选哪个动作没有任何影响，却让没有基线的估计乱了套。</li>
+      <li>$T$ 增大时，整条回报的方差增长最快。$T=50$、$c=0$ 时，它约为 8 700，从 $t$ 起的回报约 3 100，加基线约 400。原因是用整条回报时，每一步的得分都乘上了整条轨迹的噪声，包括和这一步无关的部分。</li>
+      <li>$\theta=\pm3$ 时 $p(1-p)=0.045$，真实梯度缩小到 $\theta=0$ 时的约 1/5.5；$\theta\to\pm\infty$ 时趋于 0。策略越接近确定，另一个动作越少被试到，能学到的信号就越弱。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 策略梯度为什么不需要知道 $P(s'\mid s,a)$？(b) 若基线依赖于当前动作 $a_t$，梯度还无偏吗？</p>
+  <p><strong>答</strong>：(a) $\log p_\theta(\tau)$ 中的 $\log P$ 项与 $\theta$ 无关，求导后消失。我们只需要能从环境中采样轨迹，并计算 $\nabla\log\pi_\theta$。(b) 一般不再无偏。引理用到了 $b$ 在给定 $s_t$ 时是常数，才能把它提出来，剩下 $\E[\nabla\log\pi\mid s_t]=0$。基线若依赖动作，就要另外加一个修正项。</p>
+</details>
+
+<h3>3.7 Actor–Critic 与优势估计</h3>
+<p>REINFORCE 减了基线，还有两个缺点：权重 $G_t-b(s_t)$ 要等整条轨迹结束才知道，而且仍含有此后全部的噪声。3.4 节的 TD 解决过同样的问题：只走一步，剩下的用估计顶替。这里照搬过来，同时学两样东西。</p>
+<ul>
+  <li><strong>评论家</strong>（critic）：一个价值函数 $V_{\bm w}(s)$，参数是 $\bm w$，用来判断状态有多好。</li>
+  <li><strong>演员</strong>（actor）：策略 $\pi_\theta$，负责选动作，按评论家给的分数更新。</li>
+</ul>
+<p>评论家给的分数就是 TD 误差 $\delta_t$：做了这个动作之后，情况比原来预计的好了还是差了。下面先证明：如果评论家完全准确，也就是 $V_{\bm w}=V^\pi$，$\delta_t$ 平均正好等于优势。再把 $n$ 步的 $\delta$ 加起来，得到一族可以在偏差和方差之间调节的估计。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\big[\delta_t\mid s_t,a_t\big] &= \E\big[R_{t+1}+\gamma V^\pi(S_{t+1})\mid s_t,a_t\big]-V^\pi(s_t) && \delta_t=R_{t+1}+\gamma V^\pi(S_{t+1})-V^\pi(S_t)\text{，这里用真实的 }V^\pi \\
+&= Q^\pi(s_t,a_t)-V^\pi(s_t)=A^\pi(s_t,a_t) && \text{第一项正是 }Q^\pi\text{：先走一步，再按 }\pi\text{ 走} \\
+\sum_{l=0}^{n-1}\gamma^l\delta_{t+l} &= \sum_{l=0}^{n-1}\gamma^lR_{t+l+1}+\gamma^nV(S_{t+n})-V(S_t) && \text{中间的 }\gamma^{l+1}V(S_{t+l+1})\text{ 一加一减，全部抵消} \\
+\hat A_t^{\text{GAE}(\gamma,\lambda)} &= \sum_{l\ge0}(\gamma\lambda)^l\delta_{t+l}=(1-\lambda)\sum_{n\ge1}\lambda^{n-1}\Big[\sum_{l=0}^{n-1}\gamma^l\delta_{t+l}\Big] && \text{把各种 }n\text{ 的估计按 }\lambda^{n-1}\text{ 递减的权重平均} \\
+\lambda=0:\ \hat A_t=\delta_t;\qquad \lambda=1:\ \hat A_t &= G_t-V(S_t) && \text{一步 TD（方差小、有偏）↔ 蒙特卡洛（无偏、方差大）}
+\end{aligned}
+$$
+</div>
+<p>读的时候注意 $V$ 的变化。前两行用的是真实的 $V^\pi$。从第三行起，$V$ 是评论家学到的估计，不一定准，最后一行说的「有偏」就从这里来。</p>
+<p>第三行的抵消对任何 $V$ 都成立，写出 $n=2$ 的情形就能看清楚：</p>
+$$\delta_t+\gamma\delta_{t+1}=\big[R_{t+1}+\gamma V(S_{t+1})-V(S_t)\big]+\gamma\big[R_{t+2}+\gamma V(S_{t+2})-V(S_{t+1})\big]$$
+<p>两个 $\gamma V(S_{t+1})$ 抵消，剩下两步的真实奖励、走完两步后的估计 $\gamma^2V(S_{t+2})$，再减去起点的 $V(S_t)$。这种首尾相接的抵消叫望远镜求和，3.8 节还会用一次。</p>
+<p>第四行定义的就是广义优势估计（generalized advantage estimation，GAE）。中间的等号要交换求和次序。$\delta_{t+l}$ 出现在所有 $n\gt l$ 的方括号里，把它的权重收集起来：在 $\sum_n(1-\lambda)\lambda^{n-1}\sum_{l\lt n}\gamma^l\delta_{t+l}$ 中，$\delta_{t+l}$ 的系数为 $\gamma^l(1-\lambda)\sum_{n\gt l}\lambda^{n-1}=\gamma^l\lambda^l$。</p>
+<p>算一次。$\gamma=1$，后面三步的 TD 误差是 $1$、$-0.5$、$2$，然后结束。取 $\lambda=0.5$，优势估计是 $1+0.5\times(-0.5)+0.25\times2=1.25$。取 $\lambda=0$ 只看第一步，是 1；取 $\lambda=1$ 三步全算，是 2.5。$\lambda$ 越小，越少受远处的噪声影响，但越依赖评论家估得准。</p>
+<p>$\lambda=1$ 时情况特殊。这时 $\hat A_t=G_t-V(S_t)$，后面各步的估计都抵消了，$V$ 只剩下减去起点的那一个，正好就是 3.6 节的基线。基线不改变梯度的期望，所以 $V$ 估得不准也不会带来偏差，只影响方差。</p>
+<p>最简单的版本叫一步 Actor–Critic。每走一步，做三件事：</p>
+<ol>
+  <li>算 TD 误差：$\delta_t=R_{t+1}+\gamma V_{\bm w}(S_{t+1})-V_{\bm w}(S_t)$。</li>
+  <li>评论家用 TD(0) 更新：$\bm w\leftarrow\bm w+\alpha_w\delta_t\nabla_{\bm w}V_{\bm w}(S_t)$。</li>
+  <li>演员按这个分数更新：$\theta\leftarrow\theta+\alpha_\theta\,\delta_t\nabla_\theta\log\pi_\theta(A_t\mid S_t)$。</li>
+</ol>
+<p>评论家不准时，$\delta_t$ 是有偏的优势估计；换来的是低方差，而且边走边学，不用等一局结束。这个框架有几个常见的版本。A3C（异步优势 Actor–Critic）让多个线程各自和环境交互，不等别人就去更新同一套参数。A2C（advantage actor–critic）是它的同步版本：等大家都走完一段，再一起更新。3.8 节的 PPO 也属于这个框架。它们通常用 GAE（Schulman 等 2016，$\lambda\approx0.95$）计算优势。</p>
+<p>下面用<strong>短走廊</strong>（Sutton &amp; Barto 例 13.1）比较这几种方法，它也是「最优策略需要随机」的例子。三个非终止状态排成一行，终点在最右边，每步奖励 −1，动作是「左 / 右」。麻烦在于第二个状态中方向是<em>反的</em>：选「右」反而往左走。策略看不到自己在哪个状态，只能在每一步都用同一个概率 $p=\P(\text{右})$。$p=1$ 会在前两格之间来回跑，$p=0$ 一直停在起点，都永远走不到终点。所以必须随机。</p>
+<p>由贝尔曼期望方程可以解出 $J(p)=V(\text{起点})=-\frac{2(2-p)}{p(1-p)}$，最大值在 $p^*=2-\sqrt2\approx0.586$，$J(p^*)\approx-11.66$（习题 6）。也就是说，最好的策略平均要走约 11.66 步。ε-贪心做不到这一点：它总有一个动作是「贪心」的，所以只能在 $p=\varepsilon/2$ 与 $1-\varepsilon/2$ 之间二选一。$\varepsilon=0.1$ 时，$p=0.95$，平均要走约 44 步；$p=0.05$，约 82 步。策略梯度可以直接学到 0.586。</p>
+
+<div class="viz" id="viz-ac">
+  <p class="viz-title"><span class="viz-no">图 9</span>短走廊：REINFORCE、带基线的 REINFORCE、Actor–Critic</p>
+  <p class="viz-desc">这张图看三种方法能不能学到 $p^*$，以及步长大了谁先出问题。策略参数是 $\theta=(\theta_{\text{右}},\theta_{\text{左}})$，初始为 $(0,2.2)$，即 $\P(\text{右})=0.10$、$J=-42.3$，离最优很远。基线与评论家都用表格型 $V(s)$，它们可以看到状态，演员不能。左图是 $J(p)$ 的解析曲线，圆点是各方法最后学到的平均 $p$，星号是 $p^*$。右图横轴是局数，纵轴是每局的回报，也就是步数的负值，20 次重复平均后再取 20 局滑动平均。每局最多 300 步。</p>
+  <div class="controls" id="ctl-ac"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ac-j"></div>
+    <div class="sc-chart" id="ch-ac-c"></div>
+  </div>
+  <div id="ro-ac"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认的演员步长 $\alpha_\theta=2^{-9}$，比较三条曲线，再看读数最后的「最后 100 局均值 $\gt-13$ 的重复比例」。它表示 20 次重复里有多大比例学到了接近最优。</li>
+      <li>把「演员步长 log₂ α_θ」（即 $\log_2\alpha_\theta$）调到 −13，再依次调到 −8、−7、−6，每次重新采样几下。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$2^{-9}$ 时，三种方法都从约 −42 爬到最优值 −11.66 附近，学到的 $p$ 落在 0.586 附近。平均曲线差别不大，差别在稳不稳：学到接近最优（$\gt-13$）的重复比例，纯 REINFORCE 约 0.55–0.9，带基线约 0.7–0.95，Actor–Critic 约 0.8–1。Actor–Critic 通常最高。每次采样只有 20 次重复，所以前两种方法的高低有时会颠倒。</li>
+      <li>$\alpha_\theta=2^{-13}$ 是 Sutton &amp; Barto 书中 Figure 13.1 用过的步长。这时三种方法都学得很慢，600 局后仍未到最优。</li>
+      <li>步长调大，方差大的方法先出问题。$2^{-8}$ 时，纯 REINFORCE 只有约一半的重复接近最优。$2^{-7}$ 时，约三分之一的重复崩溃：一次很大的负回报，把策略推成几乎确定（$p\approx0$ 或 1），智能体困在走廊里，每局走到 300 步被截断。平均曲线被这些重复拖到图外。策略一旦定死，$p(1-p)\approx0$，梯度几乎消失，再也回不来。</li>
+      <li>带基线的版本撑得久一点，$2^{-7}$ 时只有个别重复崩溃，$2^{-6}$ 时约一半崩溃。Actor–Critic 的 TD 误差量级小，约为 1，在这个范围内仍然稳定。可见基线只是推迟崩溃，不能消除，步长仍需要控制。这引出 PPO。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.8 PPO：在同一批数据上安全地多走几步</h3>
+<p>策略梯度还有两个实际的麻烦。一是<strong>浪费数据</strong>。它是同策略的：梯度公式要求轨迹由当前策略产生，参数一更新，旧轨迹就作废了。可是真实交易、让语言模型生成长回答，都很贵，我们希望同一批数据多用几次。二是<strong>步子难控制</strong>。图 9 表明，一步走得太大，策略会坍缩，而且回不来。</p>
+<p>近端策略优化（proximal policy optimization，PPO，Schulman 等 2017）用一个叫「截断」的办法同时应付这两个问题。先要弄清楚：只有旧策略的数据，怎样估计新策略有多好？</p>
+<p>起点是一个精确的恒等式，叫<strong>性能差引理</strong>（Kakade &amp; Langford 2002）。它说：平均来看，新策略比旧策略多拿的回报，等于新策略一路上每个动作的优势打折后加起来；优势是用<em>旧</em>策略的价值函数来量的。下面的上标 old 都指旧策略 $\pi_{\text{old}}$。推导的思路是：先把差写成沿途 TD 误差之和，再取条件期望，变成优势之和。这时还需要新策略的数据，所以接着用重要性权重，把动作换成旧策略抽的。最后把状态也换成旧策略的，只有这一步是近似。</p>
+<div class="derive">
+$$
+\begin{aligned}
+J(\theta)-J(\theta_{\text{old}}) &= \E_{\tau\sim\pi_\theta}\Big[\sum_t\gamma^t\big(R_{t+1}+\gamma V^{\text{old}}(S_{t+1})-V^{\text{old}}(S_t)\big)\Big] && \text{望远镜求和：}\textstyle\sum_t\gamma^t(\gamma V_{t+1}-V_t)=-V^{\text{old}}(S_0) \\
+&= \E_{\tau\sim\pi_\theta}\Big[\sum_t\gamma^tA^{\text{old}}(S_t,A_t)\Big] && \text{对 }S_{t+1}\text{ 取条件期望：}\E[R+\gamma V^{\text{old}}(S')\mid s,a]=Q^{\text{old}}(s,a) \\
+&= \sum_t\gamma^t\,\E_{S_t\sim d_t^{\theta}}\,\E_{a\sim\pi_\theta(\cdot\mid S_t)}\big[A^{\text{old}}(S_t,a)\big] && \text{按时刻拆开；}d_t^\theta\text{ 是新策略 }\pi_\theta\text{ 下 }S_t\text{ 的分布} \\
+&= \sum_t\gamma^t\,\E_{S_t\sim d_t^{\theta}}\,\E_{a\sim\pi_{\text{old}}}\Big[\frac{\pi_\theta(a\mid S_t)}{\pi_{\text{old}}(a\mid S_t)}A^{\text{old}}(S_t,a)\Big] && \text{动作改由旧策略抽，乘上重要性权重（C02）} \\
+&\approx \sum_t\gamma^t\,\E_{S_t\sim d_t^{\text{old}}}\,\E_{a\sim\pi_{\text{old}}}\big[\rho_t(\theta)\,A^{\text{old}}(S_t,a)\big]=:L_{\text{old}}(\theta) && \text{状态也改用旧策略的分布：}\pi_\theta\approx\pi_{\text{old}}\text{ 时误差小}
+\end{aligned}
+$$
+</div>
+<p>第一行再说细一点。右边求和里，奖励部分加起来就是 $J(\theta)$；价值部分首尾抵消，只剩 $-V^{\text{old}}(S_0)$。而 $J(\theta_{\text{old}})=\E[V^{\text{old}}(S_0)]$，又因为起点的分布与策略无关，所以两边相等。</p>
+<p>最后得到的 $L_{\text{old}}$ 只需要旧策略的数据就能计算，叫<strong>代理目标</strong>（surrogate objective）：拿它代替真正想要的提升量。式中的 $\rho_t(\theta)$ 是新策略选这个动作的概率，除以旧策略选它的概率：大于 1 表示新策略更常选它，小于 1 表示更少选它。它和 3.6 节的初始分布 $\rho_0$、第 2 节的流动性持续概率 $\rho$ 都无关，只是用了同一个字母。</p>
+<p>在 $\theta=\theta_{\text{old}}$ 处，$L_{\text{old}}$ 的梯度正是策略梯度，因为 $\nabla_\theta\rho_t\big|_{\theta_{\text{old}}}=\nabla\pi_\theta/\pi_{\text{old}}=\nabla\log\pi_\theta\big|_{\theta_{\text{old}}}$。所以第一步和普通的策略梯度一样，之后可以在同一批数据上接着走。</p>
+<p>但不能走太远。新旧策略离得远了，最后一步的近似就不成立：新策略会到达的状态，旧数据里可能很少。比率 $\rho$ 也可能很大，几个样本就主导了整个平均，这是重要性权重的老毛病。</p>
+<p>一种办法是直接限制距离。信任区域策略优化（trust region policy optimization，TRPO，Schulman 等 2015）要求新旧策略的平均 KL 散度不超过一个小数：$\E[\text{KL}(\pi_{\text{old}}\|\pi_\theta)]\le\delta$。它有效，但要用二阶导数的信息，实现麻烦。PPO 改用简单得多的截断：</p>
+<div class="box thm" id="fx-7">
+  <div class="box-title">PPO 的截断代理目标</div>
+  $$L^{\text{CLIP}}(\theta)=\hat\E_t\Big[\min\big(\rho_t(\theta)\hat A_t,\ \operatorname{clip}(\rho_t(\theta),1-\epsilon,1+\epsilon)\,\hat A_t\big)\Big],\qquad\rho_t(\theta)=\frac{\pi_\theta(a_t\mid s_t)}{\pi_{\text{old}}(a_t\mid s_t)},$$
+  <p>$\hat\E_t$ 是对一批样本的平均。$\operatorname{clip}(\rho,1-\epsilon,1+\epsilon)$ 把 $\rho$ 限制在这个区间里，超出就取端点。$\hat A_t$ 由 GAE 在旧策略下算好，更新期间固定。$\epsilon\approx0.1$–$0.2$，和 ε-贪心的探索率无关。</p>
+  <p>完整的损失还要加两项：$-L^{\text{CLIP}}+c_1\hat\E_t\big(V_{\bm w}(s_t)-\hat G_t\big)^2-c_2\hat\E_t\,\mathcal H\big(\pi_\theta(\cdot\mid s_t)\big)$。第一项加了负号，因为训练是让损失变小。第二项是评论家的平方误差，$\hat G_t$ 是用这批数据估计的回报，也就是评论家要学的目标。第三项奖励熵 $\mathcal H$，也就是鼓励策略保留一些随机性，不要过早定死。$c_1$、$c_2$ 是事先选定的正数，决定后两项各占多大分量。</p>
+</div>
+<p>式子里又是 min 又是 clip，直接看不出它在做什么。分「好动作」（$\hat A\gt0$）和「坏动作」（$\hat A\lt0$）两种情形展开，就清楚了。每种情形先化简，再对 $\rho$ 求导，看这个样本什么时候不再推动参数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat A\gt0:\quad \min\big(\rho\hat A,\ \operatorname{clip}(\rho)\hat A\big) &= \hat A\cdot\min\big(\rho,\operatorname{clip}(\rho,1-\epsilon,1+\epsilon)\big)=\hat A\cdot\min(\rho,\ 1+\epsilon) && \hat A\gt0\text{ 可提到外面；}\rho\lt1-\epsilon\text{ 时 }\min(\rho,1-\epsilon)=\rho\text{，下端截断不起作用} \\
+\frac{\partial}{\partial\rho}:\quad &= \hat A\ \ (\rho\lt1+\epsilon),\qquad 0\ \ (\rho\gt1+\epsilon) && \text{好动作的概率提高到 }(1+\epsilon)\text{ 倍后，不再有动力继续提高} \\
+\hat A\lt0:\quad \min\big(\rho\hat A,\ \operatorname{clip}(\rho)\hat A\big) &= \hat A\cdot\max\big(\rho,\operatorname{clip}(\rho,1-\epsilon,1+\epsilon)\big)=\hat A\cdot\max(\rho,\ 1-\epsilon) && \text{提出一个负数，min 变成 max} \\
+\frac{\partial}{\partial\rho}:\quad &= \hat A\ \ (\rho\gt1-\epsilon),\qquad 0\ \ (\rho\lt1-\epsilon) && \text{坏动作的概率降到 }(1-\epsilon)\text{ 倍后，不再有动力继续降低} \\
+L^{\text{CLIP}}(\theta) &\le L_{\text{old}}(\theta)\text{（逐项）},\qquad L^{\text{CLIP}}=L_{\text{old}}\ \text{当 }\rho\in[1-\epsilon,1+\epsilon] && \text{取两者中较小的，所以每个样本都不会高于不截断的值}
+\end{aligned}
+$$
+</div>
+<p>代入数字看好动作的情形：$\hat A=1$，$\epsilon=0.2$。新策略选它的概率涨到 1.5 倍，不截断的值是 1.5，截断后只算 1.2，再往上涨也还是 1.2，所以没有动力继续涨。</p>
+<p>这个设计有三点要记住：</p>
+<ul>
+  <li><strong>截断只挡一个方向。</strong>好动作的概率提高太多，梯度归零。但如果好动作的概率反被<em>降低</em>（$\rho\lt1-\epsilon$），说明更新走错了方向，这时仍按 $\rho\hat A$ 计算，梯度会把它拉回来。坏动作对称。</li>
+  <li><strong>走够了就停。</strong>一个样本的比率越过边界，就不再推动参数。所以可以在同一批数据上反复做小批量梯度更新，常见 3–10 轮。</li>
+  <li><strong>截断不是硬约束。</strong>更新别的样本也会改动参数，新旧策略的 KL 仍会增长。实践中常监控 $\hat\E[\text{KL}]$，太大就提前停止。</li>
+</ul>
+<p>C14 会用这个 PPO 来做基于人类反馈的强化学习（reinforcement learning from human feedback，RLHF）：先从人的偏好里学一个给回答打分的奖励模型，再训练语言模型去拿高分。它还在奖励里减去 $\beta\,\text{KL}(\pi_\theta\|\pi_{\text{ref}})$，其中 $\pi_{\text{ref}}$ 是强化学习开始之前的语言模型，叫参考模型。这一项防止语言模型为了讨好奖励模型而偏离太远。</p>
+
+<div class="viz" id="viz-clip">
+  <p class="viz-title"><span class="viz-no">图 10</span>截断目标作为比率 $\rho$ 的函数</p>
+  <p class="viz-desc">这张图画的是上面推导的两种情形：一个样本对 $L^{\text{CLIP}}$ 贡献多少。横轴是比率 $\rho$，纵轴是目标值。蓝线是未截断的 $\rho\hat A$，灰虚线是 $\operatorname{clip}(\rho)\hat A$，橙色粗线是两者中较小的，也就是 PPO 用的目标。阴影区域里橙线是平的，对 $\rho$ 的导数为 0，这个样本不再推动参数。</p>
+  <div class="controls" id="ctl-clip"></div>
+  <div class="sc-chart" id="ch-clip" style="height:320px"></div>
+  <div id="ro-clip"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用按钮在 $\hat A=+1$ 与 $\hat A=-1$ 之间切换，看橙线在哪一侧变平。</li>
+      <li>把「ε」从 0.2 拖到 0.05，再拖到 0.5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\hat A\gt0$ 时，橙线在 $\rho\gt1+\epsilon$ 后变平，在 $\rho\lt1$ 一侧仍是斜线。$\hat A\lt0$ 时，它在 $\rho\lt1-\epsilon$ 后变平，在 $\rho\gt1$ 一侧继续下降。两种情形说的是同一件事：朝正确方向走够了就停，朝错误方向偏离时不截断，惩罚照算。</li>
+      <li>橙线始终不高于蓝线，两者在 $[1-\epsilon,1+\epsilon]$ 内重合。所以 PPO 的目标值不会高于不截断的代理目标。注意这是和代理目标比，不是和真实提升比：截断之后，目标值仍可能比真实提升高一点，下面的 Python [10] 就是这样。$\epsilon$ 越小，允许新旧策略相差的范围越窄。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>截断到底有没有用？Python [10] 用一个小问题来检验：只有一步，5 个动作，用 softmax 策略，和语言模型在一个位置上选词是同样的结构。各动作的平均奖励是 $(1.0,0.8,0.6,0.3,0.0)$，标准差 1.5，最好的是第一个。每批 32 个样本，优势 = 奖励 − 批均值，学习率 2，从均匀策略开始。</p>
+<ul>
+  <li><strong>在同一批数据上做 20 轮。</strong>不截断时，代理目标说提升了 0.81，真实提升只有 0.23，平均有 91% 的概率压在了一个动作上，KL 达 2.1。策略离 $\pi_{\text{old}}$ 太远，代理目标严重高估，等于把这 32 个样本里的噪声当真了。用 PPO-clip，代理目标 0.07，真实提升 0.04，仍然偏高，但差距小得多，KL 只有 0.03。</li>
+  <li><strong>迭代 30 批，每批 10 轮。</strong>「锁死」指 30 批之后，某个不是最好的动作的概率超过了 0.8。不截断的平均 $J$ 只有 0.755，61% 的重复锁死。PPO-clip 达到 0.951，锁死的只有 6%，与每批只走 1 步的 0.96 相当。</li>
+</ul>
+<p>可见截断的代价是每批进步较小，换来的是不会被一批数据带偏。</p>
+
+<div class="viz" id="viz-ppo">
+  <p class="viz-title"><span class="viz-no">图 11</span>多轮更新：截断 vs 不截断</p>
+  <p class="viz-desc">这张图把上面的第二个试验画成曲线，看多轮更新时截断能不能防止策略锁死。设置相同：5 个动作的 softmax 策略，从均匀策略出发，迭代 30 批；每批 32 个样本，在同一批上做 $E$ 轮梯度上升，每轮都用全部 32 个样本。左图是真实期望奖励 $J$，最优为 1.0；实线是 100 次重复的平均，虚线是 10% 分位，也就是运气较差的那些重复。右图是 30 批后策略在各动作上的平均概率。</p>
+  <div class="controls" id="ctl-ppo"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ppo-j"></div>
+    <div class="sc-chart" id="ch-ppo-p"></div>
+  </div>
+  <div id="ro-ppo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $E=10$，比较左图两条实线与两条虚线。</li>
+      <li>把「每批轮数 E」降到 1。</li>
+      <li>让 $E=10$，把「学习率」降到 0.5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$E=10$ 时，不截断的版本前几批涨得最快，随后停滞，虚线很低：相当一部分重复过早认定了一个次优动作，右图的概率也分散在好几个动作上。PPO-clip 稳步上升到 0.95 左右，概率集中在最好的动作上。</li>
+      <li>$E=1$ 时，两者几乎相同。每批只走一步，算这一步的梯度时新旧策略还是同一个，比率正好等于 1，没有样本越界，截断没有机会起作用。剩下的差别只是抽样不同造成的。</li>
+      <li>学习率降到 0.5 后，不截断的版本也变得稳妥。这说明问题出在每批走得太远。截断相当于自动限制每批的步长，学习率大、轮数多时也比较安全。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7–3.8</summary>
+  <p>(a) 评论家完全准确时，一步 Actor–Critic 的更新是无偏的策略梯度吗？(b) PPO 中若某个样本 $\hat A\gt0$ 且 $\rho=0.5$，它的梯度会被截断吗？(c) 为什么 PPO 通常还要监控 KL？</p>
+  <p><strong>答</strong>：(a) 是。$\E[\delta_t\mid s_t,a_t]=A^\pi(s_t,a_t)$，所以 $\E[\delta_t\nabla\log\pi]=\E[A^\pi\nabla\log\pi]$，就是带基线 $V^\pi$ 的策略梯度。$\gamma\lt1$ 时严格来说还差一个 $\gamma^t$，实践中常省略。(b) 不会。$\hat A\gt0$ 时只截断 $\rho\gt1+\epsilon$ 一侧。$\rho=0.5$ 说明好动作的概率被降低了，目标按 $\rho\hat A$ 计算，梯度会把它拉回来。(c) 截断只让越界样本自己的梯度为零。所有样本共用一套参数，别的样本的更新仍会间接推动越界样本的比率。多轮更新后，策略仍可能偏离较远，KL 直接量出「走了多远」。</p>
+</details>
+
+<details class="verify" id="verify-c12">
+  <summary>验证：算例数值、AIMA 网格的 $V^*$、压缩性、回报均值、基线无偏、短走廊 $p^*$、执行 DP、截断目标</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C12_rl.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-8">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>一步步做决定的问题，答案是策略（看到什么状态，做什么动作），不是一串固定的动作。看状态行事能省多少，图 1 给了例子：成本 6.43 vs 7.40。</li>
+    <li>贝尔曼期望方程是线性方程，$\bm v^\pi=(I-\gamma P^\pi)^{-1}\bm r^\pi$。$\gamma\lt1$ 时贝尔曼最优算子是 $\gamma$-压缩，价值迭代的误差以不慢于 $\gamma^k$ 的速度缩小。策略迭代有限步终止。</li>
+    <li>MC 目标无偏、方差大；TD 目标用了自己的估计（自举），有偏、方差小。两者都是随机逼近，步长固定时只收敛到噪声球。</li>
+    <li>Q-learning 是异策略的，目标中取 $\max$，收敛到 $Q^*$，但会高估，探索时可能冒险。SARSA 是同策略的，把探索时会犯的错计入价值。</li>
+    <li>策略梯度 $\nabla J=\E[\sum_t\nabla\log\pi_\theta(a_t\mid s_t)(G_t-b(s_t))]$ 不需要模型。去掉过去的奖励、减去基线，都不改变期望，目的是降低方差。它还能学到随机的最优策略。</li>
+    <li>TD 误差是优势的估计。Actor–Critic 和 GAE 用一点偏差换来小得多的方差。</li>
+    <li>代理目标 $L_{\text{old}}$ 只在 $\pi_\theta\approx\pi_{\text{old}}$ 附近可信。PPO 的截断目标不高于它，越界样本的梯度为零，多轮更新因此更安全。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>选方法时先问三个问题：动作会不会影响以后的状态？环境的规律知不知道？动作是几个选项，还是连续的数？表中几个没讲过的名字，在表后说明。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>动态规划（价值 / 策略迭代）</td><td>模型已知、状态少（执行问题、库存、期权提前行权）</td><td>转移与奖励已知，状态可以一一列出</td><td>变量一多，状态数爆炸式增长（维数灾难）；模型写错</td><td>近似动态规划、无模型方法</td></tr>
+<tr><td>蒙特卡洛</td><td>分幕任务、可以完整模拟</td><td>轨迹会终止</td><td>轨迹长时方差大、学得慢</td><td>TD、$n$ 步回报</td></tr>
+<tr><td>TD / SARSA</td><td>在线学习、需要把执行噪声计入价值</td><td>数据由正在学的策略产生（同策略）</td><td>状态多时表格放不下；探索不足</td><td>函数逼近、Expected SARSA</td></tr>
+<tr><td>Q-learning / DQN</td><td>离散动作、想利用历史数据或经验回放</td><td>充分探索；离散动作</td><td>高估；致命三角导致发散；连续动作</td><td>双 Q-learning、目标网络、Actor–Critic</td></tr>
+<tr><td>REINFORCE</td><td>想先跑一个简单的参照方法；动作空间大或连续</td><td>能采样完整轨迹</td><td>方差极大、步长难调</td><td>加基线、Actor–Critic</td></tr>
+<tr><td>Actor–Critic / A2C</td><td>连续动作、在线学习</td><td>评论家能学准</td><td>评论家有偏差；对超参数敏感</td><td>PPO、SAC</td></tr>
+<tr><td>PPO</td><td>采样昂贵、需要稳定的多轮更新；RLHF</td><td>同策略（近似）；优势估计合理</td><td>奖励被钻空子；对 $\epsilon$、轮数、KL 上限等超参数敏感</td><td>TRPO、DPO（C14，绕开 RL）</td></tr>
+<tr><td>老虎机（C11）</td><td>动作不影响未来状态</td><td>无状态转移</td><td>动作有长期后果时短视</td><td>完整的强化学习</td></tr>
+<tr><td>模仿学习</td><td>有专家示范、奖励难定义</td><td>示范足够好</td><td>偏离示范后不会纠正</td><td>DAgger、离线强化学习</td></tr>
+</tbody></table></div>
+<p>表里的几个名字：SAC（soft actor–critic）是一种 Actor–Critic，在奖励之外还鼓励策略保持随机，并且能反复使用旧数据。DPO（直接偏好优化）跳过奖励模型，直接用成对的好坏回答训练语言模型，C14 会推导。模仿学习是照着专家的做法学；DAgger 是它的改进版，让专家在学生自己走到的状态上补充示范。离线强化学习只用一批已有的数据，不再和环境交互。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章用到的零件大多在前面出现过。</p>
+<ul>
+  <li><strong>C05 马尔可夫链</strong>加上动作与奖励，就是 MDP。看不到状态时，C05 的前向算法（滤波）给出信念状态；状态是连续的、模型线性且噪声为正态时，对应的是 <strong>C04 的卡尔曼滤波</strong>。</li>
+  <li>线性模型配上平方成本的控制问题叫线性二次调节器（linear quadratic regulator，LQR）。它和卡尔曼滤波互为对偶，也就是两套递推公式的形式一一对应。Almgren–Chriss 最优执行属于这一类，<a href="E07-optimal-control.html">E07</a> 会推导。</li>
+  <li><strong>C11 的老虎机</strong>是单状态的 MDP，它的探索方法在这里照样使用。</li>
+  <li>TD 与 Q-learning 是 <strong>B11 随机逼近</strong>的实例，状态太多时用 <strong>B12 的神经网络</strong>来近似。</li>
+  <li>策略梯度是 <strong>B16 得分函数估计</strong>在轨迹上的应用，PPO 中的比率是 <strong>C02 的重要性权重</strong>。</li>
+</ul>
+<p>往后，C14 用 PPO 加 KL 惩罚对大语言模型做 RLHF，并推导绕开强化学习的 DPO。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 12</span>C12 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C05」「C11」与「C14」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C05：马尔可夫链是 MDP 的骨架。C11：老虎机是只有一个状态的强化学习。C14：PPO 加上 KL 惩罚，用来对齐语言模型。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码按正文的顺序分十段，输出的编号就是正文里引用的 Python [1]–[10]：[1] 卖币问题的动态规划与固定计划枚举；[2] 小 MDP 的手算；[3] 网格上的价值迭代与策略迭代，以及奖励改变时最优动作怎么变；[4] 回报的分布；[5] 随机游走上的 MC 与 TD；[6] 网格上的 Q-learning；[7] 悬崖行走；[8] 策略梯度估计的方差；[9] 短走廊；[10] PPO 截断的效果。完整脚本见 <a href="code/C12_rl.py"><code>code/C12_rl.py</code></a>（只用 numpy / scipy，约 10 秒）。</p>
+<pre><code class="language-python" id="code-c12">"""C12 强化学习：MDP、贝尔曼方程、动态规划、蒙特卡洛与 TD、Q-learning / SARSA、策略梯度、Actor–Critic 与 PPO。
+
+只用 numpy / scipy；所有环境（执行问题、网格世界、悬崖行走、随机游走、短走廊）都从定义手写。
+"""
+import random
+import numpy as np
+from scipy import linalg, optimize
+
+rng = np.random.default_rng(12)
+pyr = random.Random(12)          # 标量循环里用标准库的随机数（比逐个调用 numpy 快）
+np.set_printoptions(precision=4, suppress=True)
+
+
+# ---------------------------------------------------------------
+# 环境 1：最优执行（卖出 Q 单位，T 步，流动性体制是一条两状态马尔可夫链）
+# ---------------------------------------------------------------
+Q_INV, T_EX = 10, 5
+KAPPA = np.array([0.05, 0.30])            # 冲击系数：0 = 流动性好，1 = 流动性差；卖 n 单位的成本 κ_z n²
+
+
+def exec_dp(lam, rho):
+    """倒推求最优策略。状态 (t, q, z)，动作 n ∈ {0..q}；回报 = −(κ_z n² + λ (q−n)²)；最后一步必须卖完。"""
+    P = np.array([[rho, 1 - rho], [1 - rho, rho]])
+    V = np.zeros((T_EX + 1, Q_INV + 1, 2)); pol = np.zeros((T_EX, Q_INV + 1, 2), int)
+    for t in range(T_EX - 1, -1, -1):
+        for q in range(Q_INV + 1):
+            for z in range(2):
+                acts = [q] if t == T_EX - 1 else range(q + 1)
+                best, bn = -np.inf, 0
+                for n in acts:
+                    v = -(KAPPA[z] * n * n + lam * (q - n) ** 2) + P[z] @ V[t + 1, q - n]
+                    if v &gt; best + 1e-12: best, bn = v, n
+                V[t, q, z], pol[t, q, z] = best, bn
+    return V, pol
+
+
+def exec_eval(lam, rho, policy):
+    """给定策略 policy(t, q, z) -&gt; n，精确计算期望成本（初始体制按平稳分布 50/50）。"""
+    P = np.array([[rho, 1 - rho], [1 - rho, rho]])
+    V = np.zeros((T_EX + 1, Q_INV + 1, 2))
+    for t in range(T_EX - 1, -1, -1):
+        for q in range(Q_INV + 1):
+            for z in range(2):
+                n = q if t == T_EX - 1 else min(q, policy(t, q, z))   # 固定计划在不可达的状态上可能超卖，截到 q
+                V[t, q, z] = -(KAPPA[z] * n * n + lam * (q - n) ** 2) + P[z] @ V[t + 1, q - n]
+    return -0.5 * (V[0, Q_INV, 0] + V[0, Q_INV, 1])
+
+
+def open_loop_best(lam, rho):
+    """不看体制的最优「固定计划」：枚举所有整数卖出序列 (n_0..n_{T-1})。
+    对称链从平稳分布出发，每一步 κ_z 的边际期望都是 κ̄ = (κ_好 + κ_差)/2，所以固定计划的期望成本 = κ̄Σn² + λΣ(剩余)²（与 ρ 无关）。"""
+    kb = KAPPA.mean(); best, bs = np.inf, None
+    def rec(prefix, left):
+        nonlocal best, bs
+        if len(prefix) == T_EX - 1:
+            seq = prefix + [left]; rem = Q_INV - np.cumsum(seq)
+            c = kb * np.sum(np.square(seq)) + lam * np.sum(np.square(rem))
+            if c &lt; best: best, bs = c, seq
+            return
+        for n in range(left + 1): rec(prefix + [n], left - n)
+    rec([], Q_INV)
+    assert abs(best - exec_eval(lam, rho, lambda t, q, z: bs[t])) &lt; 1e-9     # 与精确的策略评估一致
+    return best, bs
+
+
+print("[1] 最优执行：10 单位、5 步，冲击 κ_z·n²（κ = 0.05 好 / 0.30 差），库存风险 λ·q²；期望成本")
+for lam, rho in [(0.0, 0.8), (0.05, 0.8), (0.2, 0.8), (0.05, 0.5)]:
+    V, pol = exec_dp(lam, rho)
+    c_opt = -0.5 * (V[0, Q_INV, 0] + V[0, Q_INV, 1])
+    twap = lambda t, q, z: int(round(q / (T_EX - t)))
+    c_twap = exec_eval(lam, rho, twap)
+    c_all = exec_eval(lam, rho, lambda t, q, z: q)
+    c_ol, seq = open_loop_best(lam, rho)
+    print(f"    λ={lam:&lt;4} ρ={rho}：自适应 {c_opt:.3f}｜固定计划 {seq} {c_ol:.3f}｜TWAP {c_twap:.3f}｜全卖 {c_all:.3f}")
+    print(f"        t=0 卖出：好 {pol[0, Q_INV, 0]}，差 {pol[0, Q_INV, 1]}")
+V, pol = exec_dp(0.05, 0.8)
+print(f"    λ=0.05, ρ=0.8，t=1 的最优卖出量（q = 0..10）：")
+print("      好:", pol[1, :, 0].tolist()); print("      差:", pol[1, :, 1].tolist())
+
+# ---------------------------------------------------------------
+print("\n[2] 手算小 MDP：s1、s2 与终止状态，γ = 0.9")
+# s1：左 → 奖励 0.2，留在 s1；右 → 奖励 0，0.8 到 s2、0.2 留在 s1
+# s2：左 → 奖励 0，回到 s1；右 → 奖励 5，终止
+g = 0.9
+P_small = {  # (s, a) -&gt; [(prob, s', r)]，s' = 2 为终止
+    (0, 0): [(1.0, 0, 0.2)], (0, 1): [(0.8, 1, 0.0), (0.2, 0, 0.0)],
+    (1, 0): [(1.0, 0, 0.0)], (1, 1): [(1.0, 2, 5.0)],
+}
+def q_small(V, s, a):
+    return sum(p * (r + g * (V[s2] if s2 &lt; 2 else 0.0)) for p, s2, r in P_small[(s, a)])
+# 策略评估：随机策略 π(左)=π(右)=0.5 → 线性方程 (I − γP^π) v = r^π
+Ppi = np.zeros((2, 2)); rpi = np.zeros(2)
+for s in range(2):
+    for a in range(2):
+        for p, s2, r in P_small[(s, a)]:
+            rpi[s] += 0.5 * p * r
+            if s2 &lt; 2: Ppi[s, s2] += 0.5 * p
+v_rand = linalg.solve(np.eye(2) - g * Ppi, rpi)
+print(f"    随机策略：P^π = {Ppi.tolist()}，r^π = {rpi.tolist()}，V^π = (I − γP^π)⁻¹ r^π = {v_rand.round(4).tolist()}")
+v_right = linalg.solve(np.eye(2) - g * np.array([[0.2, 0.8], [0.0, 0.0]]), np.array([0.0, 5.0]))
+print(f"    「总是向右」策略：V = {v_right.round(4).tolist()}")
+V = np.zeros(3)
+for k in range(1, 61):
+    Vn = V.copy()
+    for s in range(2): Vn[s] = max(q_small(V, s, 0), q_small(V, s, 1))
+    if k &lt;= 4: print(f"    VI 第 {k} 轮：V1 = {Vn[0]:.4f}, V2 = {Vn[1]:.4f}（s1：Q左 {q_small(V, 0, 0):.4f}，Q右 {q_small(V, 0, 1):.4f}）")
+    V = Vn
+print(f"    60 轮后 V* = ({V[0]:.4f}, {V[1]:.4f})；解析 V*(s1) = 3.6/0.82 = {3.6 / 0.82:.4f}")
+# Q-learning 的两条固定轨迹（α = 0.5）
+Qs = np.zeros((3, 2)); al = 0.5
+trace = [(0, 1, 0.0, 1), (1, 1, 5.0, 2), (0, 1, 0.0, 1), (1, 1, 5.0, 2)]
+for i, (s, a, r, s2) in enumerate(trace):
+    tgt = r + g * (Qs[s2].max() if s2 &lt; 2 else 0.0); old = Qs[s, a]
+    Qs[s, a] += al * (tgt - Qs[s, a])
+    print(f"    Q-learning 第 {i + 1} 步 (s{s + 1}, {'右' if a else '左'}, r={r}, {'s' + str(s2 + 1) if s2 &lt; 2 else '终止'})：目标 {tgt:.4f}，Q {old:.4f} → {Qs[s, a]:.4f}")
+# TD(0) 对同一轨迹估计 V
+Vt = np.zeros(3)
+for s, a, r, s2 in trace:
+    Vt[s] += al * (r + g * Vt[s2] - Vt[s])
+print(f"    TD(0) 走完同样四步：V(s1) = {Vt[0]:.4f}, V(s2) = {Vt[1]:.4f}")
+
+# ---------------------------------------------------------------
+# 环境 2：AIMA 4×3 网格世界
+# ---------------------------------------------------------------
+W_, H_ = 4, 3
+WALL = (1, 1); GOAL = (3, 2); PIT = (3, 1)          # (x, y)，从 0 开始；y 向上
+CELLS = [(x, y) for y in range(H_) for x in range(W_) if (x, y) != WALL]
+IDX = {c: i for i, c in enumerate(CELLS)}
+DIRS = [(0, 1), (1, 0), (0, -1), (-1, 0)]          # 上 右 下 左
+TERM = {IDX[GOAL]: 1.0, IDX[PIT]: -1.0}
+
+
+def grid_model(r_step, slip):
+    """P[a, s, s']，R[a, s, s']。转移到终止格时得到 ±1，终止格吸收且价值为 0。"""
+    nS = len(CELLS); P = np.zeros((4, nS, nS)); R = np.zeros((4, nS, nS))
+    for s, (x, y) in enumerate(CELLS):
+        if s in TERM: continue
+        for a in range(4):
+            for d, p in [(a, 1 - 2 * slip), ((a + 1) % 4, slip), ((a + 3) % 4, slip)]:
+                nx, ny = x + DIRS[d][0], y + DIRS[d][1]
+                s2 = IDX.get((nx, ny), s) if 0 &lt;= nx &lt; W_ and 0 &lt;= ny &lt; H_ else s
+                P[a, s, s2] += p
+                R[a, s, s2] = r_step + TERM.get(s2, 0.0)
+    return P, R
+
+
+def value_iteration(P, R, gam, tol=1e-12, kmax=100000):
+    V = np.zeros(P.shape[1]); hist = []
+    for k in range(kmax):
+        Qv = (P * (R + gam * V[None, None, :])).sum(2)
+        Vn = Qv.max(0); d = np.abs(Vn - V).max(); hist.append(Vn); V = Vn
+        if d &lt; tol: break
+    return V, Qv.argmax(0), hist
+
+
+def policy_eval(P, R, gam, pi):
+    """pi: [nS, 4] 的动作概率。终止格行全零，故 I − γP^π 可逆（γ=1 时也可逆，只要策略能到达终止）。"""
+    nS = P.shape[1]
+    Ppi = np.einsum('sa,ast-&gt;st', pi, P); rpi = np.einsum('sa,ast,ast-&gt;s', pi, P, R)
+    return linalg.solve(np.eye(nS) - gam * Ppi, rpi)
+
+
+def policy_iteration(P, R, gam):
+    nS = P.shape[1]; pol = np.zeros(nS, int); it = 0
+    while True:
+        it += 1
+        V = policy_eval(P, R, gam, np.eye(4)[pol])
+        newp = (P * (R + gam * V[None, None, :])).sum(2).argmax(0)
+        if np.array_equal(newp, pol): return V, pol, it
+        pol = newp
+
+
+ARROW = '↑→↓←'
+def show_grid(V, pol=None):
+    rows = []
+    for y in range(H_ - 1, -1, -1):
+        row = []
+        for x in range(W_):
+            if (x, y) == WALL: row.append('  墙  '); continue
+            s = IDX[(x, y)]
+            if s in TERM: row.append(f"{TERM[s]:+.0f}终止".rjust(6)); continue
+            row.append(f"{V[s]:+.3f}" + (ARROW[pol[s]] if pol is not None else ''))
+        rows.append('      ' + '  '.join(row))
+    return '\n'.join(rows)
+
+
+print("\n[3] 4×3 网格世界（AIMA Fig. 17.1）：每步 r = −0.04，滑移 0.1+0.1，γ = 1")
+P, R = grid_model(-0.04, 0.1)
+Vs, pols, hist = value_iteration(P, R, 1.0)
+print(show_grid(Vs, pols))
+print(f"    价值迭代收敛轮数（sup 变化 &lt; 1e-12）：{len(hist)}；V*(起点 (1,1)) = {Vs[IDX[(0, 0)]]:.4f}（AIMA 给出 0.705）")
+Vp, polp, it = policy_iteration(P, R, 1.0)
+print(f"    策略迭代：{it} 轮评估后策略不再变化；与价值迭代的最大差 {np.abs(Vp - Vs).max():.2e}")
+for gam in [0.9, 0.99]:
+    Vg, _, hg = value_iteration(P, R, gam)
+    err = [np.abs(h - Vg).max() for h in hg]
+    ratios = [err[k + 1] / err[k] for k in range(5, 15)]
+    print(f"    γ={gam}：VI 轮数 {len(hg)}，误差逐轮收缩比 ≈ {np.mean(ratios):.3f}（上界 γ = {gam}），第 10 轮误差 {err[9]:.2e}，界 γ^10·‖V0−V*‖ = {gam ** 10 * np.abs(Vg).max():.2e}")
+print("    每步奖励 r 改变时 (1,1)、(3,2)、(3,1)、(4,1) 处的最优动作（γ = 1）：")
+for r_ in [-2.0, -0.5, -0.2, -0.04, -0.01]:
+    P_, R_ = grid_model(r_, 0.1); V_, p_, _ = value_iteration(P_, R_, 1.0)
+    acts = ''.join(ARROW[p_[IDX[c]]] for c in [(0, 0), (2, 1), (2, 0), (3, 0)])
+    print(f"      r={r_:+.2f}：{acts}，V*(1,1) = {V_[IDX[(0, 0)]]:+.3f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 回报 G_0 的分布（γ = 1，从 (1,1) 出发，各 10 000 条轨迹）")
+CUMP = np.cumsum(P, axis=2)                      # 用累积概率 + 均匀数抽下一个状态（比 rng.choice 快得多）
+def rollout_grid(pi_cum, s0, gam, R_, cum, max_steps=1000):
+    s, G, disc, n = s0, 0.0, 1.0, 0
+    while s not in TERM and n &lt; max_steps:
+        a = int(np.searchsorted(pi_cum[s], pyr.random(), side='right'))
+        s2 = int(np.searchsorted(cum[a, s], pyr.random(), side='right'))
+        G += disc * R_[a, s, s2]; disc *= gam; s = s2; n += 1
+    return G, n, s
+pi_rand = np.full((len(CELLS), 4), 0.25)
+for nm, pi in [("随机策略", pi_rand), ("最优策略", np.eye(4)[pols])]:
+    Vex = policy_eval(P, R, 1.0, pi)[IDX[(0, 0)]]
+    pc = np.cumsum(pi, 1); pc[:, -1] = 1.0
+    sims = np.array([rollout_grid(pc, IDX[(0, 0)], 1.0, R, CUMP) for _ in range(10000)])
+    print(f"    {nm}：精确 V^π(1,1) = {Vex:+.4f}；模拟 {sims[:, 0].mean():+.4f} ± {1.96 * sims[:, 0].std() / np.sqrt(len(sims)):.4f}，"
+          f"G_0 标准差 {sims[:, 0].std():.3f}，到达 +1 出口的比例 {np.mean(sims[:, 2] == IDX[GOAL]):.3f}，平均步数 {sims[:, 1].mean():.1f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 随机游走 A–E（从 C 出发，右端奖励 1）：RMS 误差，100 次重复平均")
+true_rw = np.arange(1, 6) / 6
+def rw_run(method, alpha, n_ep):
+    V = [0.5] * 7; V[0] = V[6] = 0.0; errs = []          # 下标 1..5 = A..E，0 与 6 为终止
+    for ep in range(n_ep):
+        s, traj = 3, []
+        while 0 &lt; s &lt; 6:
+            s2 = s + (1 if pyr.random() &lt; 0.5 else -1); traj.append((s, 1.0 if s2 == 6 else 0.0, s2)); s = s2
+        if method == 'td':
+            for s, r, s2 in traj: V[s] += alpha * (r + V[s2] - V[s])
+        else:
+            G = traj[-1][1]                              # γ = 1、只有终点有奖励：每个时刻的回报都等于最终奖励
+            for s, r, s2 in traj: V[s] += alpha * (G - V[s])
+        errs.append(np.sqrt(np.mean((np.array(V[1:6]) - true_rw) ** 2)))
+    return np.array(errs)
+for method, alphas in [('td', [0.05, 0.1, 0.15]), ('mc', [0.01, 0.02, 0.04])]:
+    for a_ in alphas:
+        E = np.mean([rw_run(method, a_, 100) for _ in range(100)], 0)
+        print(f"    {method.upper()} α={a_:&lt;5}：RMS 第 10 / 50 / 100 局 {E[9]:.3f} / {E[49]:.3f} / {E[99]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 4×3 网格上的 Q-learning（γ = 1，r = −0.04，α = 0.1，ε = 0.2，20 次重复）")
+NXT = [[[(float(CUMP[a, s, s2]), s2) for s2 in range(len(CELLS)) if P[a, s, s2] &gt; 0] for s in range(len(CELLS))] for a in range(4)]
+def grid_next(a, s):
+    u = pyr.random()
+    for c, s2 in NXT[a][s]:
+        if u &lt; c: return s2
+    return NXT[a][s][-1][1]
+def q_learning_grid(n_ep, alpha, eps, r_step=-0.04, keep=(100, 500, 2000, 5000)):
+    nS = len(CELLS); Q = [[0.0] * 4 for _ in range(nS)]; snaps = {}
+    for ep in range(1, n_ep + 1):
+        s = IDX[(0, 0)]; n = 0
+        while s not in TERM and n &lt; 500:
+            q = Q[s]
+            if pyr.random() &lt; eps: a = pyr.randrange(4)
+            else:
+                m = max(q); a = pyr.choice([i for i in range(4) if q[i] == m])
+            s2 = grid_next(a, s); r = r_step + TERM.get(s2, 0.0)
+            q[a] += alpha * (r + (0.0 if s2 in TERM else max(Q[s2])) - q[a])
+            s = s2; n += 1
+        if ep in keep: snaps[ep] = np.array(Q)
+    return snaps
+nonterm = [s for s in range(len(CELLS)) if s not in TERM]
+res = {ep: [] for ep in (100, 500, 2000, 5000)}
+for rep in range(20):
+    for ep, Qm in q_learning_grid(5000, 0.1, 0.2).items():
+        Vq = Qm.max(1)
+        res[ep].append((np.abs(Vq[nonterm] - Vs[nonterm]).max(), np.mean(Qm[nonterm].argmax(1) == pols[nonterm]), Vq[IDX[(0, 0)]]))
+for ep in res:
+    a_ = np.array(res[ep])
+    print(f"    {ep:&gt;5} 局：‖maxQ − V*‖∞ {a_[:, 0].mean():.3f}，贪心正确比例 {a_[:, 1].mean():.3f}，maxQ(1,1) {a_[:, 2].mean():.3f}（V* = {Vs[IDX[(0, 0)]]:.3f}）")
+for eps in [0.02, 0.2, 0.4]:                              # 探索率的影响：3 000 局后，30 次重复
+    out = []
+    for rep in range(30):
+        Qm = q_learning_grid(3000, 0.1, eps, keep=(3000,))[3000]
+        out.append((np.abs(Qm.max(1)[nonterm] - Vs[nonterm]).max(), np.mean(Qm[nonterm].argmax(1) == pols[nonterm])))
+    out = np.array(out)
+    print(f"    ε={eps:&lt;4} 3000 局（30 次）：‖maxQ − V*‖∞ {out[:, 0].mean():.3f}（标准差 {out[:, 0].std():.3f}），贪心正确比例 {out[:, 1].mean():.3f}")
+
+# ---------------------------------------------------------------
+print("\n[7] 悬崖行走（4×12，每步 −1，掉崖 −100）：α = 0.5，500 局，30 次重复；贪心路径 13 步 = 贴崖，17 步 = 安全路")
+CW, CH = 12, 4
+def cliff_step(x, y, a):
+    nx, ny = min(CW - 1, max(0, x + DIRS[a][0])), min(CH - 1, max(0, y + DIRS[a][1]))
+    if ny == 0 and 1 &lt;= nx &lt;= CW - 2: return 0, 0, -100.0, False
+    return nx, ny, -1.0, (nx == CW - 1 and ny == 0)
+def cliff_run(method, eps, n_ep, alpha=0.5):
+    Q = [[[0.0] * 4 for _ in range(CH)] for _ in range(CW)]; rets = []
+    def pick(x, y):
+        if pyr.random() &lt; eps: return pyr.randrange(4)
+        q = Q[x][y]; m = max(q); return pyr.choice([i for i in range(4) if q[i] == m])
+    for ep in range(n_ep):
+        x, y = 0, 0; a = pick(x, y); G = 0.0; done = False; n = 0
+        while not done and n &lt; 1000:
+            nx, ny, r, done = cliff_step(x, y, a); G += r; n += 1
+            a2 = pick(nx, ny)
+            nxt = 0.0 if done else (Q[nx][ny][a2] if method == 'sarsa' else max(Q[nx][ny]))
+            Q[x][y][a] += alpha * (r + nxt - Q[x][y][a]); x, y, a = nx, ny, a2
+        rets.append(G)
+    x, y, L, top = 0, 0, 0, 0                            # 学到的贪心路径（不探索）
+    while not (x == CW - 1 and y == 0) and L &lt; 100:
+        q = Q[x][y]; x, y, r, _ = cliff_step(x, y, q.index(max(q))); L += 1; top = max(top, y)
+    return np.array(rets), L
+for eps in [0.1, 0.02]:
+    for method in ['sarsa', 'q']:
+        out = [cliff_run(method, eps, 500) for _ in range(30)]
+        R_ = np.mean([o[0] for o in out], 0); Ls = [o[1] for o in out]
+        print(f"    ε={eps:&lt;4} {'SARSA' if method == 'sarsa' else 'Q-learning':&lt;10}：最后 100 局平均回报 {R_[-100:].mean():7.2f}，贪心路径步数中位数 {int(np.median(Ls))}")
+
+# ---------------------------------------------------------------
+print("\n[8] 策略梯度的方差：a_t ~ Bern(σ(θ))，r_t = c + a_t + N(0,1)，θ = 0，真实梯度 T·p(1−p)；G0 = 整条回报，Gt = 从 t 起，Gt-b = 再减基线")
+def pg_estimators(T, c, theta, n, sd=1.0):
+    p = 1 / (1 + np.exp(-theta))
+    A = (rng.random((n, T)) &lt; p).astype(float)
+    Rw = c + A + sd * rng.standard_normal((n, T))
+    score = A - p                                    # ∂/∂θ log π(a) = a − p
+    G = Rw.sum(1, keepdims=True)
+    Gt = np.cumsum(Rw[:, ::-1], 1)[:, ::-1]          # 从 t 起的回报（reward-to-go）
+    bt = (T - np.arange(T)) * (c + p)                 # b_t = E[G_t]
+    return p, {"G0": (score * G).sum(1), "Gt": (score * Gt).sum(1), "Gt-b": (score * (Gt - bt)).sum(1)}
+for T, c in [(1, 0.0), (1, 5.0), (10, 0.0), (10, 5.0), (50, 0.0)]:
+    p, est = pg_estimators(T, c, 0.0, 200000)
+    s = "；".join(f"{k} 均值 {v.mean():.2f} 方差 {v.var():.1f}" for k, v in est.items())
+    print(f"    T={T:&lt;3} c={c}：真实梯度 {T * p * (1 - p):.2f}｜{s}")
+
+# ---------------------------------------------------------------
+print("\n[9] 短走廊（Sutton &amp; Barto 例 13.1），30 次重复的平均")
+def corridor_J(p):
+    # V0 = −1 + p V1 + (1−p) V0；V1 = −1 + p V0 + (1−p) V2；V2 = −1 + (1−p) V1
+    A = np.array([[p, -p, 0], [-p, 1, -(1 - p)], [0, -(1 - p), 1]]); b = -np.ones(3)
+    return linalg.solve(A, b)[0]
+res_opt = optimize.minimize_scalar(lambda p: -corridor_J(p), bounds=(0.01, 0.99), method='bounded')
+print(f"    J(p) = V(起点)：J(0.1) = {corridor_J(0.1):.2f}，J(0.5) = {corridor_J(0.5):.2f}，J(0.9) = {corridor_J(0.9):.2f}；"
+      f"最优 p* = {res_opt.x:.4f}（解析 2 − √2 = {2 - np.sqrt(2):.4f}），J(p*) = {-res_opt.fun:.4f}")
+def corridor_step(s, a):                                 # a = 1 向右；状态 1 中方向相反
+    return max(0, s + (1 if a else -1) * (-1 if s == 1 else 1))
+def corridor_run(method, n_ep, a_th, a_w=0.0, theta0=(0.0, 2.2)):
+    """策略只有两个参数 (θ_右, θ_左)，看不到状态；评论家 / 基线 w[s] 是表格型的（可以看到状态）。"""
+    th = list(theta0); w = [0.0] * 4; Gs = []
+    for ep in range(n_ep):
+        pR = 1 / (1 + np.exp(-(th[0] - th[1]))); s, traj = 0, []
+        while s &lt; 3 and len(traj) &lt; 1000:
+            a = 1 if pyr.random() &lt; pR else 0
+            s2 = corridor_step(s, a); traj.append((s, a))
+            if method == 'ac':                           # δ = r + v(s') − v(s)
+                delta = -1.0 + w[s2] - w[s]; w[s] += a_w * delta
+                gsc = a - pR                             # ∂ log π / ∂θ_右 = a − p，∂/∂θ_左 = −(a − p)
+                th[0] += a_th * delta * gsc; th[1] -= a_th * delta * gsc
+                pR = 1 / (1 + np.exp(-(th[0] - th[1])))
+            s = s2
+        L = len(traj); Gs.append(-L)
+        if method != 'ac':
+            for t, (s, a) in enumerate(traj):
+                Gt = -(L - t); gsc = a - pR
+                if method == 'baseline':
+                    d = Gt - w[s]; w[s] += a_w * d
+                else:
+                    d = Gt
+                th[0] += a_th * d * gsc; th[1] -= a_th * d * gsc
+    return np.array(Gs)
+print(f"    初始策略 θ = (0, 2.2)：P(右) = {1 / (1 + np.exp(2.2)):.3f}，J = {corridor_J(1 / (1 + np.exp(2.2))):.2f}")
+for nm, method, a_th, a_w in [('REINFORCE', 'reinforce', 2 ** -13, 0), ('REINFORCE', 'reinforce', 2 ** -9, 0),
+                             ('REINFORCE + 基线', 'baseline', 2 ** -9, 2 ** -6), ('Actor–Critic', 'ac', 2 ** -7, 2 ** -4)]:
+    runs = np.array([corridor_run(method, 1000, a_th, a_w) for _ in range(30)]); m = runs.mean(0)
+    print(f"    {nm:&lt;15} α_θ=2^{int(np.log2(a_th))}{'' if not a_w else f'，α_w=2^{int(np.log2(a_w))}'}：局 1–50 {m[:50].mean():7.2f}｜"
+          f"201–250 {m[200:250].mean():7.2f}｜951–1000 {m[950:].mean():7.2f}｜末 100 局均值的跨重复标准差 {runs[:, 900:].mean(1).std():.2f}")
+
+# ---------------------------------------------------------------
+MU = np.array([1.0, 0.8, 0.6, 0.3, 0.0]); SDR = 1.5
+def softmax(z): e = np.exp(z - z.max()); return e / e.sum()
+def ppo_update(th, p0, a, adv, epochs, lr, clip, eps_clip=0.2):
+    """在同一批 (a, adv) 上做 epochs 轮全批量梯度上升；clip=False 为不截断的重要性采样代理目标。"""
+    for e in range(epochs):
+        p = softmax(th); rho = p[a] / p0[a]
+        dr = rho[:, None] * (np.eye(5)[a] - p[None, :])         # ∂ρ_i/∂θ = ρ_i (e_{a_i} − π)
+        active = np.ones(len(a), bool) if not clip else ~(((adv &gt; 0) &amp; (rho &gt; 1 + eps_clip)) | ((adv &lt; 0) &amp; (rho &lt; 1 - eps_clip)))
+        th = th + lr * (active[:, None] * adv[:, None] * dr).mean(0)
+    return th
+print("\n[10] PPO 截断：5 动作 softmax，奖励均值 (1.0, 0.8, 0.6, 0.3, 0.0)、标准差 1.5，N = 32，优势 = r − 批均值，学习率 2，ε = 0.2")
+print("    (a) 一批数据上做 E 轮（1 000 次重复）")
+for clip in [False, True]:
+    for E in [1, 5, 20]:
+        st = []
+        for _ in range(1000):
+            th0 = np.zeros(5); p0 = softmax(th0)
+            a = rng.choice(5, size=32, p=p0); r = MU[a] + SDR * rng.standard_normal(32); adv = r - r.mean()
+            p = softmax(ppo_update(th0, p0, a, adv, E, 2.0, clip)); rho = p[a] / p0[a]
+            surr = np.mean(np.minimum(rho * adv, np.clip(rho, 0.8, 1.2) * adv)) if clip else np.mean(rho * adv)
+            st.append((p @ MU - p0 @ MU, surr, np.sum(p0 * np.log(p0 / p)), p.max()))
+        x = np.array(st)
+        print(f"      {'PPO-clip' if clip else '不截断  '} E={E:&gt;2}：真实 ΔJ {x[:, 0].mean():+.3f}，代理目标 {x[:, 1].mean():+.3f}，"
+              f"KL(π_old‖π) {x[:, 2].mean():.3f}，max π {x[:, 3].mean():.2f}")
+print("    (b) 迭代 30 批、每批 E 轮（300 次重复）")
+for E in [1, 10]:
+    for clip in [False, True]:
+        Js, wrong = [], 0
+        for _ in range(300):
+            th = np.zeros(5); J = []
+            for it in range(30):
+                p0 = softmax(th); a = rng.choice(5, size=32, p=p0); r = MU[a] + SDR * rng.standard_normal(32)
+                th = ppo_update(th, p0, a, r - r.mean(), E, 2.0, clip); J.append(softmax(th) @ MU)
+            pf = softmax(th); wrong += (pf.argmax() != 0) and pf.max() &gt; 0.8; Js.append(J)
+        Js = np.array(Js)
+        print(f"      E={E:&gt;2} {'PPO-clip' if clip else '不截断  '}：平均 J 第 5 批 {Js[:, 4].mean():.3f}，第 30 批 {Js[:, 29].mean():.3f}（10% 分位 {np.quantile(Js[:, 29], 0.1):.3f}），"
+              f"锁死在次优动作（π&gt;0.8）{wrong / 300:.3f}")
+print(f"    参考：J(均匀策略) = {MU.mean():.2f}，最优 J = {MU.max():.2f}")</code></pre>
+<div class="code-out" id="out-c12">[1] 最优执行：10 单位、5 步，冲击 κ_z·n²（κ = 0.05 好 / 0.30 差），库存风险 λ·q²；期望成本
+    λ=0.0  ρ=0.8：自适应 3.180｜固定计划 [2, 2, 2, 2, 2] 3.500｜TWAP 3.500｜全卖 17.500
+        t=0 卖出：好 4，差 1
+    λ=0.05 ρ=0.8：自适应 6.429｜固定计划 [4, 3, 1, 1, 1] 7.400｜TWAP 9.500｜全卖 17.500
+        t=0 卖出：好 7，差 3
+    λ=0.2  ρ=0.8：自适应 10.171｜固定计划 [6, 3, 1, 0, 0] 11.450｜TWAP 27.500｜全卖 17.500
+        t=0 卖出：好 8，差 5
+    λ=0.05 ρ=0.5：自适应 5.820｜固定计划 [4, 3, 1, 1, 1] 7.400｜TWAP 9.500｜全卖 17.500
+        t=0 卖出：好 7，差 3
+    λ=0.05, ρ=0.8，t=1 的最优卖出量（q = 0..10）：
+      好: [0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7]
+      差: [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]
+
+[2] 手算小 MDP：s1、s2 与终止状态，γ = 0.9
+    随机策略：P^π = [[0.6, 0.4], [0.5, 0.0]]，r^π = [0.1, 2.5]，V^π = (I − γP^π)⁻¹ r^π = [3.3557, 4.0101]
+    「总是向右」策略：V = [4.3902, 5.0]
+    VI 第 1 轮：V1 = 0.2000, V2 = 5.0000（s1：Q左 0.2000，Q右 0.0000）
+    VI 第 2 轮：V1 = 3.6360, V2 = 5.0000（s1：Q左 0.3800，Q右 3.6360）
+    VI 第 3 轮：V1 = 4.2545, V2 = 5.0000（s1：Q左 3.4724，Q右 4.2545）
+    VI 第 4 轮：V1 = 4.3658, V2 = 5.0000（s1：Q左 4.0290，Q右 4.3658）
+    60 轮后 V* = (4.3902, 5.0000)；解析 V*(s1) = 3.6/0.82 = 4.3902
+    Q-learning 第 1 步 (s1, 右, r=0.0, s2)：目标 0.0000，Q 0.0000 → 0.0000
+    Q-learning 第 2 步 (s2, 右, r=5.0, 终止)：目标 5.0000，Q 0.0000 → 2.5000
+    Q-learning 第 3 步 (s1, 右, r=0.0, s2)：目标 2.2500，Q 0.0000 → 1.1250
+    Q-learning 第 4 步 (s2, 右, r=5.0, 终止)：目标 5.0000，Q 2.5000 → 3.7500
+    TD(0) 走完同样四步：V(s1) = 1.1250, V(s2) = 3.7500
+
+[3] 4×3 网格世界（AIMA Fig. 17.1）：每步 r = −0.04，滑移 0.1+0.1，γ = 1
+      +0.812→  +0.868→  +0.918→    +1终止
+      +0.762↑    墙    +0.660↑    -1终止
+      +0.705↑  +0.655←  +0.611←  +0.388←
+    价值迭代收敛轮数（sup 变化 &lt; 1e-12）：46；V*(起点 (1,1)) = 0.7053（AIMA 给出 0.705）
+    策略迭代：5 轮评估后策略不再变化；与价值迭代的最大差 6.30e-13
+    γ=0.9：VI 轮数 37，误差逐轮收缩比 ≈ 0.431（上界 γ = 0.9），第 10 轮误差 6.07e-03，界 γ^10·‖V0−V*‖ = 3.10e-01
+    γ=0.99：VI 轮数 44，误差逐轮收缩比 ≈ 0.581（上界 γ = 0.99），第 10 轮误差 5.60e-02，界 γ^10·‖V0−V*‖ = 8.27e-01
+    每步奖励 r 改变时 (1,1)、(3,2)、(3,1)、(4,1) 处的最优动作（γ = 1）：
+      r=-2.00：→→→↑，V*(1,1) = -10.815
+      r=-0.50：↑↑↑↑，V*(1,1) = -2.235
+      r=-0.20：↑↑↑←，V*(1,1) = -0.327
+      r=-0.04：↑↑←←，V*(1,1) = +0.705
+      r=-0.01：↑←←↓，V*(1,1) = +0.923
+
+[4] 回报 G_0 的分布（γ = 1，从 (1,1) 出发，各 10 000 条轨迹）
+    随机策略：精确 V^π(1,1) = -1.5873；模拟 -1.5798 ± 0.0269，G_0 标准差 1.371，到达 +1 出口的比例 0.353，平均步数 32.1
+    最优策略：精确 V^π(1,1) = +0.7053；模拟 +0.6996 ± 0.0053，G_0 标准差 0.270，到达 +1 出口的比例 0.984，平均步数 6.7
+
+[5] 随机游走 A–E（从 C 出发，右端奖励 1）：RMS 误差，100 次重复平均
+    TD α=0.05 ：RMS 第 10 / 50 / 100 局 0.175 / 0.053 / 0.036
+    TD α=0.1  ：RMS 第 10 / 50 / 100 局 0.129 / 0.054 / 0.054
+    TD α=0.15 ：RMS 第 10 / 50 / 100 局 0.093 / 0.071 / 0.069
+    MC α=0.01 ：RMS 第 10 / 50 / 100 局 0.212 / 0.143 / 0.100
+    MC α=0.02 ：RMS 第 10 / 50 / 100 局 0.198 / 0.109 / 0.087
+    MC α=0.04 ：RMS 第 10 / 50 / 100 局 0.178 / 0.111 / 0.117
+
+[6] 4×3 网格上的 Q-learning（γ = 1，r = −0.04，α = 0.1，ε = 0.2，20 次重复）
+      100 局：‖maxQ − V*‖∞ 0.599，贪心正确比例 0.683，maxQ(1,1) 0.501（V* = 0.705）
+      500 局：‖maxQ − V*‖∞ 0.312，贪心正确比例 0.767，maxQ(1,1) 0.684（V* = 0.705）
+     2000 局：‖maxQ − V*‖∞ 0.218，贪心正确比例 0.872，maxQ(1,1) 0.701（V* = 0.705）
+     5000 局：‖maxQ − V*‖∞ 0.150，贪心正确比例 0.889，maxQ(1,1) 0.709（V* = 0.705）
+    ε=0.02 3000 局（30 次）：‖maxQ − V*‖∞ 0.317（标准差 0.134），贪心正确比例 0.793
+    ε=0.2  3000 局（30 次）：‖maxQ − V*‖∞ 0.226（标准差 0.117），贪心正确比例 0.859
+    ε=0.4  3000 局（30 次）：‖maxQ − V*‖∞ 0.111（标准差 0.057），贪心正确比例 0.930
+
+[7] 悬崖行走（4×12，每步 −1，掉崖 −100）：α = 0.5，500 局，30 次重复；贪心路径 13 步 = 贴崖，17 步 = 安全路
+    ε=0.1  SARSA     ：最后 100 局平均回报  -25.04，贪心路径步数中位数 17
+    ε=0.1  Q-learning：最后 100 局平均回报  -48.61，贪心路径步数中位数 13
+    ε=0.02 SARSA     ：最后 100 局平均回报  -19.38，贪心路径步数中位数 17
+    ε=0.02 Q-learning：最后 100 局平均回报  -19.15，贪心路径步数中位数 13
+
+[8] 策略梯度的方差：a_t ~ Bern(σ(θ))，r_t = c + a_t + N(0,1)，θ = 0，真实梯度 T·p(1−p)；G0 = 整条回报，Gt = 从 t 起，Gt-b = 再减基线
+    T=1   c=0.0：真实梯度 0.25｜G0 均值 0.25 方差 0.3；Gt 均值 0.25 方差 0.3；Gt-b 均值 0.25 方差 0.3
+    T=1   c=5.0：真实梯度 0.25｜G0 均值 0.25 方差 7.8；Gt 均值 0.25 方差 7.8；Gt-b 均值 0.25 方差 0.3
+    T=10  c=0.0：真实梯度 2.50｜G0 均值 2.47 方差 98.7；Gt 均值 2.49 方差 40.7；Gt-b 均值 2.50 方差 16.6
+    T=10  c=5.0：真实梯度 2.50｜G0 均值 2.48 方差 7625.4；Gt 均值 2.51 方差 2938.3；Gt-b 均值 2.50 方差 16.6
+    T=50  c=0.0：真实梯度 12.50｜G0 均值 12.39 方差 8733.4；Gt 均值 12.44 方差 3071.9；Gt-b 均值 12.50 方差 396.2
+
+[9] 短走廊（Sutton &amp; Barto 例 13.1），30 次重复的平均
+    J(p) = V(起点)：J(0.1) = -42.22，J(0.5) = -12.00，J(0.9) = -24.44；最优 p* = 0.5858（解析 2 − √2 = 0.5858），J(p*) = -11.6569
+    初始策略 θ = (0, 2.2)：P(右) = 0.100，J = -42.32
+    REINFORCE       α_θ=2^-13：局 1–50  -35.54｜201–250  -19.33｜951–1000  -12.07｜末 100 局均值的跨重复标准差 0.95
+    REINFORCE       α_θ=2^-9：局 1–50  -20.89｜201–250  -12.75｜951–1000  -11.82｜末 100 局均值的跨重复标准差 1.22
+    REINFORCE + 基线  α_θ=2^-9，α_w=2^-6：局 1–50  -19.99｜201–250  -12.25｜951–1000  -11.93｜末 100 局均值的跨重复标准差 1.16
+    Actor–Critic    α_θ=2^-7，α_w=2^-4：局 1–50  -17.44｜201–250  -12.14｜951–1000  -12.18｜末 100 局均值的跨重复标准差 1.03
+
+[10] PPO 截断：5 动作 softmax，奖励均值 (1.0, 0.8, 0.6, 0.3, 0.0)、标准差 1.5，N = 32，优势 = r − 批均值，学习率 2，ε = 0.2
+    (a) 一批数据上做 E 轮（1 000 次重复）
+      不截断   E= 1：真实 ΔJ +0.048，代理目标 +0.161，KL(π_old‖π) 0.033，max π 0.27
+      不截断   E= 5：真实 ΔJ +0.176，代理目标 +0.620，KL(π_old‖π) 0.682，max π 0.63
+      不截断   E=20：真实 ΔJ +0.227，代理目标 +0.805，KL(π_old‖π) 2.126，max π 0.91
+      PPO-clip E= 1：真实 ΔJ +0.049，代理目标 +0.075，KL(π_old‖π) 0.031，max π 0.27
+      PPO-clip E= 5：真实 ΔJ +0.042，代理目标 +0.070，KL(π_old‖π) 0.033，max π 0.27
+      PPO-clip E=20：真实 ΔJ +0.044，代理目标 +0.069，KL(π_old‖π) 0.034，max π 0.27
+    (b) 迭代 30 批、每批 E 轮（300 次重复）
+      E= 1 不截断  ：平均 J 第 5 批 0.748，第 30 批 0.959（10% 分位 0.909），锁死在次优动作（π&gt;0.8）0.050
+      E= 1 PPO-clip：平均 J 第 5 批 0.747，第 30 批 0.961（10% 分位 0.911），锁死在次优动作（π&gt;0.8）0.053
+      E=10 不截断  ：平均 J 第 5 批 0.797，第 30 批 0.755（10% 分位 0.300），锁死在次优动作（π&gt;0.8）0.610
+      E=10 PPO-clip：平均 J 第 5 批 0.733，第 30 批 0.951（10% 分位 0.833），锁死在次优动作（π&gt;0.8）0.060
+    参考：J(均匀策略) = 0.54，最优 J = 1.00</div>
+<p>读输出时看这几点：</p>
+<ul>
+  <li>[1] 看流动性的策略（输出里叫「自适应」）在四组参数下都优于最优固定计划。[2] 与算例 1–3 的数值对照。[3] $V^*$ 与 AIMA 一致，$r$ 改变时最优动作的变化与图 4 相同。</li>
+  <li>[4] 回报的样本均值落在精确 $V^\pi$ 附近。[5] 所选的几个步长下，TD 比 MC 学得快。[6] 步长固定，Q-learning 的误差不归零。[7] ε=0.1 时，Q-learning 学到的路径更短，训练中的回报却更差。</li>
+  <li>[8] 三种估计的均值都接近 $T\,p(1-p)$，但 $T$ 大或 $c$ 大时，整条回报的方差是带基线的几倍到几百倍。[9] 最优的 $p^*=2-\sqrt2$，三种方法都学到了附近。[10] 不截断又更新很多轮，代理目标会高估，策略容易锁死。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把 RL 当成「有奖励的监督学习」。</strong>监督学习的数据是现成的，模型怎么变，数据都不变。强化学习的数据由策略自己产生，策略一变，看到的状态就变了。所以旧数据不能不加处理地拿来评估新策略。</li>
+  <li><strong>忽视奖励设计。</strong>智能体优化的是你写下的奖励，不是你心里想的目标。两者有出入，它就会钻空子（reward hacking）。图 4 中每步奖励从 −0.04 改到 −2，陷阱旁的最优行为就从「绕开陷阱」变成「跳进陷阱」。交易里只奖励盈亏、不惩罚风险，它就会学到加杠杆。设计奖励时，要把不希望发生的事也写进去。</li>
+  <li><strong>以为 $\gamma$ 只是一个数值技巧。</strong>$\gamma$ 改变的是问题本身。图 3 中 $\gamma$ 超过约 0.958 后，$s_1$ 处的最优策略从「去拿 5」变成「永远领 0.2」。应该按真实的时间价值和关心的时间长短来选它，而不是哪个值收敛快就用哪个。</li>
+  <li><strong>用训练时的回报评估 Q-learning。</strong>训练时的回报包含探索犯的错，不代表学到的贪心策略有多好。评估时要关掉探索，单独跑一遍。反过来，如果实际使用时仍有执行噪声，异策略学到的「最优」可能并不安全，悬崖行走就是例子。这时评估也要加上同样的噪声。</li>
+  <li><strong>策略梯度不减基线、不看方差。</strong>图 8 这类步数固定的问题里，所有奖励一起加一个常数，不改变最优策略，却能让无基线的梯度方差放大几十倍。方差大时步长稍大，策略就会坍缩成几乎确定，不再探索（图 9）。应该减去基线，并从小步长开始试。</li>
+  <li><strong>以为 PPO 的截断是严格的信任区域。</strong>截断只让越界样本自己的梯度为零，不保证新旧策略一定离得近，KL 仍会增长。要配合较少的轮数、提前停止或 KL 惩罚。</li>
+  <li><strong>用单次运行下结论。</strong>强化学习的学习曲线噪声极大，换一个随机种子带来的差异，常大于换一个算法的差异（图 6、图 9）。比较算法时要用多个种子重复，并报告结果的波动。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>$G_t$ 是从时刻 $t$ 起的折现奖励和，$R_{t+1}$ 是它的第一项。(a) 奖励序列 $R_1,R_2,R_3=1,0,2$ 后终止，折现因子 $\gamma=0.5$，求 $G_0$、$G_1$、$G_2$，并验证 $G_0=R_1+\gamma G_1$。(b) 每步奖励恒为 −1 的无限序列，$\gamma=0.99$，$G_0$ 是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 从最后往前算最省事，每次只用一遍递推。$G_2=2$，$G_1=0+0.5\times2=1$，$G_0=1+0.5\times1=1.5$。直接按定义计算也是 $1+0+0.25\times2=1.5$，两者一致。(b) 等比级数求和，$-1/(1-0.99)=-100$。这相当于不打折地走 100 步，每步付 1。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>用算例 1 的小 MDP（$\gamma=0.9$）。规则是：在 $s_1$，「左」得 0.2 并留在 $s_1$，「右」得 0，以 0.8 的概率到 $s_2$、0.2 的概率留在 $s_1$；在 $s_2$，「左」得 0 并回到 $s_1$，「右」得 5 并终止。从「两个状态都向左」的策略开始做策略迭代，写出每一轮的价值与改进后的策略。</p>
+  <details><summary>查看答案</summary>
+    <p>每一轮做两件事：先解出当前策略的价值，再在每个状态改选 $Q$ 最大的动作。下面的 $V_1$、$V_2$ 指 $s_1$、$s_2$ 的价值。系数 $0.72=0.8\times0.9$，$0.18=0.2\times0.9$。</p>
+    <p><strong>第 1 轮</strong>，$\pi_0=(\text{左},\text{左})$。评估：$V_1=0.2+0.9V_1\Rightarrow V_1=2$，$V_2=0.9\times2=1.8$。改进：在 $s_1$，$Q(\text{左})=0.2+0.9\times2=2.0$，$Q(\text{右})=0.72\times1.8+0.18\times2=1.656$，仍选左；在 $s_2$，$Q(\text{左})=1.8$，$Q(\text{右})=5$，改为右。</p>
+    <p><strong>第 2 轮</strong>，$\pi_1=(\text{左},\text{右})$。评估：$V=(2,\ 5)$。改进：在 $s_1$，$Q(\text{右})=0.72\times5+0.18\times2=3.96\gt2$，改为右。</p>
+    <p><strong>第 3 轮</strong>，$\pi_2=(\text{右},\text{右})$。评估：$V=(4.3902,\ 5)$。再改进，策略不变，终止。</p>
+    <p>共 3 轮评估，得到的价值与算例 2 价值迭代的极限相同。第 1 轮里 $s_1$ 没有改，因为那时 $s_2$ 的价值还很低，要等 $s_2$ 先改好。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>价值迭代什么时候可以停？设 $\mathcal T$ 是 $\gamma$-压缩，$\gamma\lt1$，也就是 $\|\mathcal TV-\mathcal TU\|_\infty\le\gamma\|V-U\|_\infty$；$V^*$ 是它的不动点，$V_{k}=\mathcal TV_{k-1}$。证明 $\|V_k-V^*\|_\infty\le\frac{\gamma}{1-\gamma}\|V_k-V_{k-1}\|_\infty$，并据此给出一个停止准则。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是在 $V_k$ 和 $V^*$ 之间插入 $V_{k+1}$，用三角不等式拆成两段，每段各用一次压缩性：</p>
+    $$\|V_k-V^*\|\le\|V_k-V_{k+1}\|+\|V_{k+1}-V^*\|\le\gamma\|V_{k-1}-V_k\|+\gamma\|V_k-V^*\|$$
+    <p>第一段用到 $V_{k+1}-V_k=\mathcal TV_k-\mathcal TV_{k-1}$，第二段用到 $V_{k+1}-V^*=\mathcal TV_k-\mathcal TV^*$。把右边的 $\gamma\|V_k-V^*\|$ 移到左边，得 $(1-\gamma)\|V_k-V^*\|\le\gamma\|V_k-V_{k-1}\|$，两边除以 $1-\gamma$ 即可。</p>
+    <p>停止准则：想让误差 $\le\varepsilon$，就等到相邻两轮的最大变化 $\le\varepsilon(1-\gamma)/\gamma$。$\gamma=0.99$ 时这个门槛约为 $\varepsilon/100$，也就是说，相邻两轮的变化要比容许的误差小 100 倍才能停。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>3.4 节的随机游走：状态 A–E 排成一行，从右端离开得 1，从左端离开得 0，$\gamma=1$。步长 $\alpha=0.1$，所有 $V=0.5$。第一局轨迹为 C → B → A → 左端（奖励 0）。分别写出 TD(0) 与常数步长 MC 更新后的 $V(\text{A})$、$V(\text{B})$、$V(\text{C})$。</p>
+  <details><summary>查看答案</summary>
+    <p>TD 的目标是「奖励 + 下一状态的估计」，MC 的目标是整局的回报 0。</p>
+    <p>TD：$V(\text{C})\leftarrow0.5+0.1(0+0.5-0.5)=0.5$；$V(\text{B})=0.5$，理由相同；A 的下一步是终止，价值为 0，$V(\text{A})\leftarrow0.5+0.1(0+0-0.5)=0.45$。</p>
+    <p>MC：三个状态的回报都是 0，各自变成 $0.5+0.1(0-0.5)=0.45$。</p>
+    <p>A、B、C 的真实值是 $1/6,2/6,3/6$。C 的估计本来就对，MC 因为这一局运气不好，把它拉偏了，TD 没有动它。代价是 TD 这一局也没有改 B，而 B 本该调低。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>基线取多少最好？考虑只有一个参数 $\theta$、只有一步的问题。记得分 $g=\partial_\theta\log\pi_\theta(a)$，奖励为 $R$，$Rg$ 是没有基线的梯度估计。证明对常数基线 $b$，估计 $(R-b)g$ 无偏，且使其方差最小的常数基线是 $b^*=\E[g^2R]/\E[g^2]$。</p>
+  <details><summary>查看答案</summary>
+    <p>无偏：$b$ 是常数，得分的期望为零，所以 $\E[bg]=b\E[g]=0$，减去 $bg$ 不改变期望。</p>
+    <p>方差最小：方差等于平方的期望减去期望的平方，所以方差 $=\E[(R-b)^2g^2]-(\E[Rg])^2$。第二项与 $b$ 无关，只需让第一项最小。对 $b$ 求导并令它为 0：$-2\E[(R-b)g^2]=0\Rightarrow b^*=\E[g^2R]/\E[g^2]$。第一项是 $b$ 的二次函数，开口向上，所以这是最小值。</p>
+    <p>$b^*$ 是奖励的加权平均，权重是得分的平方 $g^2$：得分的绝对值越大，权重越大，不论正负。实践中常直接用普通的平均 $\E[R]$ 或 $V(s)$，更容易估计。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>短走廊（3.7 节）：三个状态 0、1、2 排成一行，从 0 出发，从 2 再往右就终止，每步奖励 −1，$\gamma=1$。每步都以概率 $p$ 选「右」。在状态 0 选「左」会留在原地，在状态 1 方向相反。由贝尔曼期望方程推出 $J(p)=V_0=-\frac{2(2-p)}{p(1-p)}$，并求最优的 $p$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是对三个状态各列一个方程，把 $V_0$、$V_2$ 都用 $V_1$ 表示，解出 $V_1$，再代回去。</p>
+    <p><strong>列方程。</strong>状态 0：$V_0=-1+pV_1+(1-p)V_0\Rightarrow V_0=V_1-1/p$。状态 2：向右就终止，向左回到状态 1，$V_2=-1+(1-p)V_1$。状态 1 方向相反，选「右」回到 0，选「左」到 2：</p>
+    $$V_1=-1+pV_0+(1-p)V_2=-1+pV_1-1-(1-p)+(1-p)^2V_1$$
+    <p><strong>求解。</strong>把含 $V_1$ 的项移到左边。左边的系数是 $1-p-(1-p)^2=p(1-p)$，右边的常数是 $-1-1-(1-p)=p-3$，所以 $V_1[1-p-(1-p)^2]=V_1\,p(1-p)=p-3$，$V_1=\frac{p-3}{p(1-p)}$。代回第一个方程，把 $1/p$ 写成 $\frac{1-p}{p(1-p)}$：</p>
+    $$V_0=\frac{p-3-(1-p)}{p(1-p)}=-\frac{2(2-p)}{p(1-p)}$$
+    <p><strong>求最优的 $p$。</strong>$V_0$ 最大等价于 $f(p)=\frac{2-p}{p(1-p)}$ 最小。按商的求导法则，导数的分子为 0：$f'=0\iff-p(1-p)-(2-p)(1-2p)=0\iff p^2-4p+2=0$。取 $(0,1)$ 内的根，$p^*=2-\sqrt2\approx0.586$，$J(p^*)\approx-11.66$。</p>
+    <p>含义：看不到自己在哪里时，最好的做法是略微偏向右，但保留约四成的机会向左，平均约 11.66 步走到终点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>PPO 的截断目标，$\epsilon=0.2$。$\hat A$ 是动作的优势，$\rho$ 是新旧策略选这个动作的概率之比，$\operatorname{clip}(\rho)$ 把 $\rho$ 限制在 0.8 到 1.2 之间。对以下三个样本，写出 $\min(\rho\hat A,\operatorname{clip}(\rho)\hat A)$ 的值及它对 $\rho$ 的导数：(i) $\hat A=2$，$\rho=1.5$；(ii) $\hat A=-1$，$\rho=0.7$；(iii) $\hat A=-1$，$\rho=1.5$。</p>
+  <details><summary>查看答案</summary>
+    <p>先算出两个候选值，取小的。取到的是截断的那个，$\rho$ 再变它也不变，导数就是 0；取到的是没截断的那个，导数就是 $\hat A$。</p>
+    <p>(i) $\min(3,\ 2.4)=2.4$，取到截断值，导数 0：好动作的概率已经提高够了。(ii) $\min(-0.7,\ -0.8)=-0.8$，取到截断值，导数 0：坏动作的概率已经降低够了。(iii) $\min(-1.5,\ -1.2)=-1.5$，取到没截断的值，导数 $\hat A=-1$：坏动作的概率反而被提高了，梯度把它往回拉。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>用两年的历史成交数据训练执行策略（状态：剩余时间、库存、价差、深度；奖励：负执行成本）。列举三个「回测很好、上线变差」的原因及对应的概念。</p>
+  <details><summary>查看答案</summary>
+    <ol>
+      <li><strong>没算上自己的影响。</strong>历史数据里没有你的订单，上线后你的卖出会改变订单簿。对应的概念是「转移依赖动作」：策略一变，遇到的状态分布也变了。需要模拟器，或者专为离线数据设计的保守方法。</li>
+      <li><strong>探索不足。</strong>历史上没出现过的「状态–动作」组合，价值全靠外推，而 $\max$ 会专挑被高估的动作。对应的概念是最大化偏差。</li>
+      <li><strong>状态不完整。</strong>流动性好坏看不到，这其实是部分可观测 MDP。需要用滤波（C05）估计它，或者使用随机化的策略。</li>
+    </ol>
+    <p>还可以举两个。奖励设计：奖励里没有价格风险，就会学成卖得太慢，手上长时间留着大量库存（图 1 中 $\lambda=0$ 的情形），价格一跌就亏很多。非平稳：两年里市场的规律本身变了。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Sutton &amp; Barto</strong> <em>Reinforcement Learning: An Introduction</em>（第 2 版，2018）：第 3 章 MDP、第 4 章动态规划、第 5 章蒙特卡洛、第 6 章 TD（随机游走例 6.2、悬崖行走例 6.6）、第 13 章策略梯度（短走廊例 13.1）。本章的大部分例子来自这里。</li>
+  <li><strong>Murphy PML</strong> 第 2 卷 <em>Advanced Topics</em>（2023）第 35 章「Reinforcement learning」。<strong>ESL / ISLR</strong> 不涉及强化学习。</li>
+  <li>Russell &amp; Norvig <em>Artificial Intelligence: A Modern Approach</em> 第 17 章（4×3 网格世界，价值与策略迭代）。</li>
+  <li>Bertsekas <em>Dynamic Programming and Optimal Control</em>：动态规划与压缩映射的严格处理。</li>
+  <li>Watkins &amp; Dayan (1992) Q-learning；Mnih et al. (2015) Human-level control through deep reinforcement learning（DQN）；van Hasselt (2010) Double Q-learning。</li>
+  <li>Williams (1992) REINFORCE；Schulman et al. (2015) TRPO；Schulman et al. (2016) GAE；Schulman et al. (2017) Proximal Policy Optimization Algorithms。</li>
+  <li>Almgren &amp; Chriss (2001) Optimal Execution of Portfolio Transactions；Cartea, Jaimungal &amp; Penalva (2015) <em>Algorithmic and High-Frequency Trading</em>：执行问题的随机控制方法。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = x => 1 / (1 + Math.exp(-x));
+  /* 高斯消元解线性方程组 */
+  function solve(A, b) { const n = b.length, a = A.map((r, i) => r.concat([b[i]]));
+    for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]];
+      for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c] / a[c][c]; for (let k = c; k <= n; k++) a[r][k] -= f * a[c][k]; } }
+    return a.map((r, i) => r[n] / r[i]); }
+
+  /* ====================== 4×3 网格世界 ====================== */
+  const GW = 4, GH = 3, DIRS = [[0, 1], [1, 0], [0, -1], [-1, 0]], ARW = '↑→↓←';
+  const CELLS = []; for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) if (!(x === 1 && y === 1)) CELLS.push([x, y]);
+  const idx = (x, y) => CELLS.findIndex(c => c[0] === x && c[1] === y);
+  const NS = CELLS.length, S0 = idx(0, 0), GOAL = idx(3, 2), PIT = idx(3, 1);
+  const TERM = { [GOAL]: 1, [PIT]: -1 }, isT = s => s === GOAL || s === PIT;
+  /* T[a][s] = [[p, s', 奖励], …] */
+  function gridModel(r, slip) { return M.range(0, 4).map(a => CELLS.map(([x, y], s) => { if (isT(s)) return [];
+    const out = new Map(); [[a, 1 - 2 * slip], [(a + 1) % 4, slip], [(a + 3) % 4, slip]].forEach(([d, p]) => { if (p <= 0) return; const nx = x + DIRS[d][0], ny = y + DIRS[d][1]; let s2 = (nx >= 0 && nx < GW && ny >= 0 && ny < GH) ? idx(nx, ny) : s; if (s2 < 0) s2 = s; out.set(s2, (out.get(s2) || 0) + p); });
+    return [...out].map(([s2, p]) => [p, s2, r + (TERM[s2] || 0)]); })); }
+  const qOf = (T, V, g, s, a) => T[a][s].reduce((acc, [p, s2, rw]) => acc + p * (rw + g * V[s2]), 0);
+  function viGrid(T, g, kmax, tol) { let V = new Array(NS).fill(0); const hist = [V.slice()];
+    for (let k = 0; k < kmax; k++) { const Vn = CELLS.map((_, s) => isT(s) ? 0 : Math.max(...[0, 1, 2, 3].map(a => qOf(T, V, g, s, a)))); const d = Math.max(...Vn.map((v, i) => Math.abs(v - V[i]))); V = Vn; hist.push(V.slice()); if (tol && d < tol) break; }
+    return hist; }
+  const greedy = (T, V, g) => CELLS.map((_, s) => { if (isT(s)) return -1; let b = 0, bv = -Infinity; for (let a = 0; a < 4; a++) { const q = qOf(T, V, g, s, a); if (q > bv + 1e-12) { bv = q; b = a; } } return b; });
+  function evalPolicy(T, g, pi) { /* pi[s] = [π(a|s)]；解 (I − γP^π)v = r^π */
+    const A = CELLS.map((_, s) => CELLS.map((_, j) => (s === j ? 1 : 0))), b = new Array(NS).fill(0);
+    CELLS.forEach((_, s) => { if (isT(s)) return; for (let a = 0; a < 4; a++) T[a][s].forEach(([p, s2, rw]) => { b[s] += pi[s][a] * p * rw; if (!isT(s2)) A[s][s2] -= g * pi[s][a] * p; }); });
+    return solve(A, b); }
+  const detPi = pol => pol.map(a => [0, 1, 2, 3].map(j => (j === a ? 1 : 0)));
+  function piGrid(T, g) { let pol = new Array(NS).fill(0); const hist = [];
+    for (let it = 0; it < 30; it++) { let V = evalPolicy(T, g, detPi(pol)); if (!V.every(v => Number.isFinite(v) && Math.abs(v) < 1e6)) V = evalPolicy(T, Math.min(g, 0.999999), detPi(pol)); hist.push(V); const np = greedy(T, V, g).map(a => Math.max(a, 0)); if (np.every((a, i) => a === pol[i] || isT(i))) break; pol = np; }
+    return hist; }
+  /* 在网格上画价值热力图 + 箭头 */
+  function gridFig(P, V, pol, opt) { opt = opt || {}; const z = M.range(0, GH).map(y => M.range(0, GW).map(x => { const s = idx(x, y); return s < 0 ? null : (isT(s) ? TERM[s] : V[s]); }));
+    const vmax = Math.max(1, ...V.map(Math.abs)), ann = [];
+    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) { const s = idx(x, y); if (s < 0) { ann.push({ x, y, text: '墙', showarrow: false, font: { color: P.ink2 } }); continue; }
+      const t = isT(s) ? (TERM[s] > 0 ? '+1 出口' : '−1 陷阱') : `${V[s].toFixed(3)}<br><span style="font-size:20px">${pol && pol[s] >= 0 ? ARW[pol[s]] : ''}</span>`;
+      ann.push({ x, y, text: t, showarrow: false, font: { color: opt.bad && opt.bad[s] ? '#d62728' : P.ink, size: 13 } }); }
+    return { data: [{ type: 'heatmap', z, x: M.range(0, GW), y: M.range(0, GH), zmin: -vmax, zmax: vmax, colorscale: SC.divergingScale(P), showscale: false, xgap: 2, ygap: 2, hovertemplate: '(%{x}+1, %{y}+1): %{z:.3f}<extra></extra>' }],
+      layout: { annotations: ann, xaxis: { tickvals: [0, 1, 2, 3], ticktext: ['1', '2', '3', '4'], title: { text: 'x' }, showgrid: false }, yaxis: { tickvals: [0, 1, 2], ticktext: ['1', '2', '3'], title: { text: 'y' }, showgrid: false, scaleanchor: 'x' }, plot_bgcolor: P.ink2, margin: { l: 40, r: 10, t: 20, b: 40 } } }; }
+  const T0 = gridModel(-0.04, 0.1), VSTAR = viGrid(T0, 1, 3000, 1e-13).slice(-1)[0], POLSTAR = greedy(T0, VSTAR, 1);
+
+  /* ====================== 图 1：执行问题 ====================== */
+  const QI = 10, TE = 5, KAP = [0.05, 0.30];
+  function execDP(lam, rho) { const Pz = [[rho, 1 - rho], [1 - rho, rho]], V = M.range(0, TE + 1).map(() => M.range(0, QI + 1).map(() => [0, 0])), pol = M.range(0, TE).map(() => M.range(0, QI + 1).map(() => [0, 0]));
+    for (let t = TE - 1; t >= 0; t--) for (let q = 0; q <= QI; q++) for (let z = 0; z < 2; z++) { let best = -Infinity, bn = 0; const lo = t === TE - 1 ? q : 0;
+      for (let n = lo; n <= q; n++) { const v = -(KAP[z] * n * n + lam * (q - n) ** 2) + Pz[z][0] * V[t + 1][q - n][0] + Pz[z][1] * V[t + 1][q - n][1]; if (v > best + 1e-12) { best = v; bn = n; } }
+      V[t][q][z] = best; pol[t][q][z] = bn; }
+    return { V, pol, cost: -0.5 * (V[0][QI][0] + V[0][QI][1]) }; }
+  function execEval(lam, rho, f) { const Pz = [[rho, 1 - rho], [1 - rho, rho]], V = M.range(0, TE + 1).map(() => M.range(0, QI + 1).map(() => [0, 0]));
+    for (let t = TE - 1; t >= 0; t--) for (let q = 0; q <= QI; q++) for (let z = 0; z < 2; z++) { const n = t === TE - 1 ? q : Math.min(q, f(t, q, z)); V[t][q][z] = -(KAP[z] * n * n + lam * (q - n) ** 2) + Pz[z][0] * V[t + 1][q - n][0] + Pz[z][1] * V[t + 1][q - n][1]; }
+    return -0.5 * (V[0][QI][0] + V[0][QI][1]); }
+  function openLoop(lam) { const kb = (KAP[0] + KAP[1]) / 2; let best = Infinity, bs = null;
+    (function rec(pre, left) { if (pre.length === TE - 1) { const seq = pre.concat([left]); let q = QI, c = 0; seq.forEach(n => { q -= n; c += kb * n * n + lam * q * q; }); if (c < best - 1e-12) { best = c; bs = seq; } return; } for (let n = 0; n <= left; n++) rec(pre.concat([n]), left - n); })([], QI);
+    return { cost: best, seq: bs }; }
+  const twapF = (t, q) => Math.round(q / (TE - t));
+  (function () {
+    const s = { lam: 0.05, rho: 0.8 }, ro = SC.readout('ro-exec'); let path;
+    SC.slider('ctl-exec', { label: '风险厌恶 λ', min: 0, max: 0.3, step: 0.01, value: s.lam, fmt: v => v.toFixed(2), onInput: v => { s.lam = v; up(); } });
+    SC.slider('ctl-exec', { label: '体制持续概率 ρ', min: 0.5, max: 0.95, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; newPath(seeder.rng()); up(); } });
+    const seeder = SC.seedControl('ctl-exec', { seed: 121, fixed: false, onResample: R => { newPath(R); up(); } });
+    let mcSeed = 1;
+    function genPath(R) { const z = [R.random() < 0.5 ? 0 : 1]; for (let t = 1; t < TE; t++) z.push(R.random() < s.rho ? z[t - 1] : 1 - z[t - 1]); return z; }
+    function newPath(R) { path = genPath(R); mcSeed = Math.floor(R.random() * 1e9); }
+    newPath(seeder.rng());
+    let D;
+    function comp() { const dp = execDP(s.lam, s.rho), ol = openLoop(s.lam);
+      const strat = { '最优策略（看体制）': (t, q, z) => dp.pol[t][q][z], '最优固定计划': t => ol.seq[t], 'TWAP': twapF, '立即全卖': (t, q) => q };
+      const traj = {}, pathCost = {};
+      Object.entries(strat).forEach(([k, f]) => { let q = QI, c = 0; const qs = [QI]; for (let t = 0; t < TE; t++) { const n = t === TE - 1 ? q : f(t, q, path[t]); q -= n; c += KAP[path[t]] * n * n + s.lam * q * q; qs.push(q); } traj[k] = qs; pathCost[k] = c; });
+      const RM = SC.rng(mcSeed), mc = {}; Object.keys(strat).forEach(k => (mc[k] = 0)); for (let i = 0; i < 500; i++) { const zp = genPath(RM); Object.entries(strat).forEach(([k, f]) => { let q = QI; for (let t = 0; t < TE; t++) { const n = t === TE - 1 ? q : f(t, q, zp[t]); q -= n; mc[k] += (KAP[zp[t]] * n * n + s.lam * q * q) / 500; } }); }
+      D = { dp, ol, strat, traj, pathCost, mc, exp: { '最优策略（看体制）': dp.cost, '最优固定计划': ol.cost, 'TWAP': execEval(s.lam, s.rho, twapF), '立即全卖': execEval(s.lam, s.rho, (t, q) => q) } }; }
+    function up() { comp(); chP.update(); chC.update(); }
+    comp();
+    const chP = SC.chart('ch-exec-p', P => { const keys = Object.keys(D.traj), cols = [P.c[1], P.c[0], P.c[2], P.c[3]];
+      const shapes = path.map((z, t) => ({ type: 'rect', x0: t, x1: t + 1, yref: 'paper', y0: 0, y1: 1, fillcolor: z === 0 ? 'rgba(44,160,44,0.12)' : 'rgba(214,39,40,0.12)', line: { width: 0 }, layer: 'below' }));
+      return { data: keys.map((k, i) => ({ x: M.range(0, TE + 1), y: D.traj[k], mode: 'lines+markers', line: { color: cols[i], width: i === 0 ? 3.5 : 2, shape: 'hv' }, marker: { size: 6 }, name: k })),
+        layout: { shapes, legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: '时段 t（绿 = 流动性好，红 = 差）' }, dtick: 1 }, yaxis: { title: { text: '剩余库存 q' }, range: [-0.5, 10.5] } } }; });
+    const chC = SC.chart('ch-exec-c', P => { const keys = Object.keys(D.exp), cols = [P.c[1], P.c[0], P.c[2], P.c[3]];
+      ro.set(`期望成本：最优策略 $${F(D.exp[keys[0]], 3)}$，最优固定计划 $(${D.ol.seq.join(',')})$ $${F(D.exp[keys[1]], 3)}$，TWAP $${F(D.exp[keys[2]], 3)}$，立即全卖 $${F(D.exp[keys[3]], 3)}$ &nbsp;·&nbsp; 最优策略在 $t=0$：流动性好卖 $${D.dp.pol[0][QI][0]}$，差卖 $${D.dp.pol[0][QI][1]}$ &nbsp;·&nbsp; 这条路径上的实际成本：${keys.map(k => `${k.replace('（看体制）', '')} $${F(D.pathCost[k], 2)}$`).join('，')} &nbsp;·&nbsp; 500 条随机路径的平均：最优 $${F(D.mc[keys[0]], 3)}$，固定计划 $${F(D.mc[keys[1]], 3)}$`);
+      return { data: [{ type: 'bar', x: keys, y: keys.map(k => D.exp[k]), marker: { color: cols }, text: keys.map(k => D.exp[k].toFixed(2)), textposition: 'outside', hovertemplate: '%{x}: %{y:.3f}<extra></extra>' }],
+        layout: { showlegend: false, yaxis: { title: { text: '期望总成本' }, range: [0, Math.max(...keys.map(k => D.exp[k])) * 1.18] } } }; });
+  })();
+
+  /* ====================== 图 2：回报分布 ====================== */
+  function rollout(T, piCum, g, R, maxSteps) { let s = S0, G = 0, disc = 1, n = 0; const path = [s];
+    while (!isT(s) && n < maxSteps) { const u = R.random(); let a = 0; while (a < 3 && u >= piCum[s][a]) a++; const tr = T[a][s]; let v = R.random(), k = 0; while (k < tr.length - 1 && v >= tr[k][0]) { v -= tr[k][0]; k++; }
+      G += disc * tr[k][2]; disc *= g; s = tr[k][1]; path.push(s); n++; }
+    return { G, n, path }; }
+  (function () {
+    const s = { pol: 'rand', g: 1 }, ro = SC.readout('ro-ret'); let R0, D;
+    SC.segmented('ctl-ret', { label: '策略', options: [{ value: 'rand', label: '随机策略' }, { value: 'eps', label: 'ε-贪心（ε=0.3）' }, { value: 'opt', label: '最优策略' }], value: s.pol, onChange: v => { s.pol = v; up(); } });
+    SC.slider('ctl-ret', { label: '折现因子 γ', min: 0.8, max: 1, step: 0.01, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; up(); } });
+    const seeder = SC.seedControl('ctl-ret', { seed: 122, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const optPol = greedy(T0, viGrid(T0, s.g, 3000, 1e-12).slice(-1)[0], s.g);
+      const pi = CELLS.map((_, st) => { if (s.pol === 'rand') return [0.25, 0.25, 0.25, 0.25]; const e = s.pol === 'eps' ? 0.3 : 0; return [0, 1, 2, 3].map(a => e / 4 + (a === Math.max(0, optPol[st]) ? 1 - e : 0)); });
+      const cum = pi.map(p => M.cumsum(p)), Vex = evalPolicy(T0, s.g, pi)[S0], R = SC.rng(R0), sims = M.range(0, 4000).map(() => rollout(T0, cum, s.g, R, 1000));
+      D = { Vex, G: sims.map(o => o.G), n: sims.map(o => o.n), ex: sims[0].path, reach: M.mean(sims.map(o => (o.path[o.path.length - 1] === GOAL ? 1 : 0))) }; }
+    function up() { comp(); chH.update(); chP.update(); }
+    comp();
+    const chH = SC.chart('ch-ret-h', P => { const m = M.mean(D.G), se = M.sd(D.G) / Math.sqrt(D.G.length);
+      ro.set(`精确 $V^\\pi(1,1)=${F(D.Vex, 4)}$ &nbsp;·&nbsp; 4 000 条轨迹的平均回报 $${F(m, 4)}\\pm${F(1.96 * se, 4)}$ &nbsp;·&nbsp; 回报标准差 $${F(M.sd(D.G), 3)}$ &nbsp;·&nbsp; 到达 +1 的比例 $${F(D.reach, 3)}$，平均步数 $${F(M.mean(D.n), 1)}$`);
+      return { data: [{ type: 'histogram', x: D.G, nbinsx: 60, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '回报' }], layout: { showlegend: false, bargap: 0.02, shapes: [{ type: 'line', x0: m, x1: m, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], width: 3 } }, { type: 'line', x0: D.Vex, x1: D.Vex, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash', width: 2 } }], xaxis: { title: { text: '回报 G₀' } }, yaxis: { title: { text: '轨迹数' } } } }; });
+    const chP = SC.chart('ch-ret-p', P => { const fig = gridFig(P, new Array(NS).fill(0), null); const pts = D.ex.slice(0, 80).map(st => CELLS[st]), jit = pts.map((_, i) => (i % 5 - 2) * 0.05);
+      fig.data[0].colorscale = [[0, P.surface], [1, P.surface]]; fig.layout.annotations = fig.layout.annotations.filter(a => a.text === '墙' || /出口|陷阱/.test(a.text));
+      fig.data.push({ x: pts.map((c, i) => c[0] + jit[i]), y: pts.map((c, i) => c[1] + jit[(i + 2) % pts.length]), mode: 'lines+markers', line: { color: P.c[1], width: 2 }, marker: { size: 5 }, hoverinfo: 'skip', name: '路径' });
+      fig.layout.showlegend = false; fig.layout.title = { text: `示例轨迹：${D.ex.length - 1} 步${D.ex.length > 80 ? '（只画前 80 步）' : ''}`, font: { size: 13 } }; return fig; });
+  })();
+
+  /* ====================== 图 3：小 MDP ====================== */
+  const SM = { 0: [[[1, 0, 0.2]], [[0.8, 1, 0], [0.2, 0, 0]]], 1: [[[1, 0, 0]], [[1, 2, 5]]] };   /* SM[s][a] = [[p, s', r]]，s'=2 为终止 */
+  const qSmall = (V, s, a, g) => SM[s][a].reduce((acc, [p, s2, r]) => acc + p * (r + g * (s2 < 2 ? V[s2] : 0)), 0);
+  const QTRACE = [[0, 1, 0, 1], [1, 1, 5, 2]];
+  (function () {
+    const s = { mode: 'vi', g: 0.9 }, ro = SC.readout('ro-tiny'); let hist, k;
+    SC.segmented('ctl-tiny', { label: '模式', options: [{ value: 'vi', label: '价值迭代' }, { value: 'pe', label: '随机策略评估' }, { value: 'ql', label: 'Q-learning 轨迹' }], value: s.mode, onChange: v => { s.mode = v; reset(); } });
+    SC.slider('ctl-tiny', { label: 'γ', min: 0.5, max: 0.99, step: 0.01, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; reset(); } });
+    SC.button('ctl-tiny', { label: '⏭ 单步', primary: true, onClick: () => { if (k < 60) k++; draw(); } });
+    SC.button('ctl-tiny', { label: '⏩ 10 步', onClick: () => { k = Math.min(60, k + 10); draw(); } });
+    SC.button('ctl-tiny', { label: '↺ 重置', onClick: () => reset() });
+    function build() { const g = s.g; hist = [];
+      if (s.mode === 'ql') { const Q = [[0, 0], [0, 0]]; hist.push({ v: [Q[0][1], Q[1][1]], info: '初始：所有 $Q=0$' }); for (let i = 0; i < 60; i++) { const [st, a, r, s2] = QTRACE[i % 2], tgt = r + g * (s2 < 2 ? Math.max(...Q[s2]) : 0), old = Q[st][a]; Q[st][a] += 0.5 * (tgt - Q[st][a]); hist.push({ v: [Q[0][1], Q[1][1]], info: `$(s_${st + 1},\\text{右},${r},${s2 < 2 ? 's_2' : '\\text{终止}'})$：目标 $${F(tgt, 4)}$，$Q(s_${st + 1},\\text{右})$：$${F(old, 4)}\\to${F(Q[st][a], 4)}$` }); } return; }
+      let V = [0, 0]; hist.push({ v: V.slice(), info: '初始：$V_0=(0,0)$' });
+      for (let i = 0; i < 60; i++) { let Vn, info;
+        if (s.mode === 'vi') { const q = [0, 1].map(st => [0, 1].map(a => qSmall(V, st, a, g))); Vn = q.map(r => Math.max(...r)); info = `$s_1$：左 $${F(q[0][0], 4)}$，右 $${F(q[0][1], 4)}$ → $${F(Vn[0], 4)}$；$s_2$：左 $${F(q[1][0], 4)}$，右 $${F(q[1][1], 4)}$ → $${F(Vn[1], 4)}$`; }
+        else { Vn = [0, 1].map(st => 0.5 * qSmall(V, st, 0, g) + 0.5 * qSmall(V, st, 1, g)); info = `$V(s_1)=0.5\\,Q(\\text{左})+0.5\\,Q(\\text{右})=${F(Vn[0], 4)}$；$V(s_2)=${F(Vn[1], 4)}$`; }
+        V = Vn; hist.push({ v: V.slice(), info }); } }
+    function reset() { k = 0; build(); draw(); }
+    function exact() { const g = s.g; if (s.mode === 'pe') return solve([[1 - g * 0.6, -g * 0.4], [-g * 0.5, 1]], [0.1, 2.5]);
+      let V = [0, 0]; for (let i = 0; i < 3000; i++) V = [0, 1].map(st => Math.max(qSmall(V, st, 0, g), qSmall(V, st, 1, g)));
+      if (s.mode === 'vi') return V; return [qSmall(V, 0, 1, g), 5]; }
+    function draw() { chV.update(); chT.update(); }
+    build(); k = 0;
+    const lab = () => (s.mode === 'ql' ? ['Q(s₁, 右)', 'Q(s₂, 右)'] : ['V(s₁)', 'V(s₂)']);
+    const chV = SC.chart('ch-tiny-v', P => { const ex = exact(), xs = M.range(0, k + 1);
+      return { data: [0, 1].map(i => ({ x: xs, y: hist.slice(0, k + 1).map(h => h.v[i]), mode: 'lines+markers', line: { color: P.c[i] }, name: lab()[i] })).concat([0, 1].map(i => ({ x: [0, Math.max(k, 5)], y: [ex[i], ex[i]], mode: 'lines', line: { color: P.c[i], dash: 'dot' }, name: lab()[i] + ' 极限', hoverinfo: 'skip' }))),
+        layout: { legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: s.mode === 'ql' ? '更新步数' : '迭代轮数 k' } }, yaxis: { title: { text: '估计值' } } } }; });
+    const chT = SC.chart('ch-tiny-t', P => { const h = hist[k], g = s.g, Vst = exact(); let opt = '';
+      if (s.mode === 'vi') { let V = [0, 0]; for (let i = 0; i < 3000; i++) V = [0, 1].map(st => Math.max(qSmall(V, st, 0, g), qSmall(V, st, 1, g))); opt = [0, 1].map(st => (qSmall(V, st, 0, g) > qSmall(V, st, 1, g) ? '左' : '右')).join('、'); }
+      ro.set(`第 $${k}$ 步：${h.info} &nbsp;·&nbsp; 极限 $(${F(Vst[0], 4)},\\ ${F(Vst[1], 4)})$${opt ? ` &nbsp;·&nbsp; 最优动作（$s_1$、$s_2$）：${opt}` : ''}`);
+      return { data: [{ type: 'bar', x: lab(), y: h.v, marker: { color: [P.c[0], P.c[1]] }, text: h.v.map(v => v.toFixed(4)), textposition: 'outside', name: '当前' }, { type: 'scatter', mode: 'markers', x: lab(), y: Vst, marker: { symbol: 'line-ew-open', size: 40, color: P.ink, line: { width: 2 } }, name: '极限' }],
+        layout: { showlegend: false, yaxis: { title: { text: '当前值（横线 = 极限）' }, range: [0, Math.max(5.5, ...Vst.map(v => v * 1.15))] } } }; });
+  })();
+
+  /* ====================== 图 4：价值迭代 ====================== */
+  (function () {
+    const s = { k: 46, r: -0.04, slip: 0.1, g: 1 }, ro = SC.readout('ro-vi'); let D;
+    SC.slider('ctl-vi', { label: '迭代轮数 k', min: 0, max: 60, step: 1, value: s.k, onInput: v => { s.k = v; chG.update(); } });
+    SC.slider('ctl-vi', { label: '每步奖励 r', min: -2, max: -0.01, step: 0.01, value: s.r, fmt: v => v.toFixed(2), onInput: v => { s.r = v; up(); } });
+    SC.slider('ctl-vi', { label: '侧滑概率（每侧）', min: 0, max: 0.3, step: 0.01, value: s.slip, fmt: v => v.toFixed(2), onInput: v => { s.slip = v; up(); } });
+    SC.slider('ctl-vi', { label: 'γ', min: 0.5, max: 1, step: 0.01, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; up(); } });
+    function comp() { const T = gridModel(s.r, s.slip), all = viGrid(T, s.g, 5000, 1e-13), Vs = all[all.length - 1], hist = viGrid(T, s.g, 60), pih = piGrid(T, s.g);
+      D = { T, Vs, hist, pih, conv: all.length - 1, pol: greedy(T, Vs, s.g) }; }
+    function up() { comp(); chG.update(); chE.update(); }
+    comp();
+    const chG = SC.chart('ch-vi-g', P => { const V = D.hist[s.k]; return gridFig(P, V, greedy(D.T, V, s.g)); });
+    const chE = SC.chart('ch-vi-e', P => { const err = D.hist.map(V => Math.max(1e-16, Math.max(...V.map((v, i) => Math.abs(v - D.Vs[i]))))), e0 = err[0], ks = M.range(0, D.hist.length), pe = D.pih.map(V => Math.max(1e-16, Math.max(...V.map((v, i) => Math.abs(v - D.Vs[i])))));
+      const ac = c => ARW[D.pol[idx(c[0], c[1])]];
+      ro.set(`$V^*(1,1)=${F(D.Vs[S0], 4)}$ &nbsp;·&nbsp; 价值迭代收敛（相邻变化 $\\lt10^{-13}$）用了 $${D.conv}$ 轮，策略迭代 $${D.pih.length}$ 轮 &nbsp;·&nbsp; 最优动作：$(1,1)$ ${ac([0, 0])}，$(3,1)$ ${ac([2, 0])}，$(3,2)$ ${ac([2, 1])}，$(4,1)$ ${ac([3, 0])} &nbsp;·&nbsp; 当前 $k=${s.k}$：$\\|V_k-V^*\\|_\\infty=${err[s.k] < 1e-3 ? err[s.k].toExponential(2).replace(/e([+-]\d+)/, '\\times10^{$1}') : F(err[s.k], 4)}$`);
+      const data = [{ x: ks, y: err, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '价值迭代' }, { x: pe.map((_, i) => i), y: pe, mode: 'lines+markers', line: { color: P.c[1], width: 2 }, marker: { size: 8 }, name: '策略迭代' }];
+      if (s.g < 1) data.push({ x: ks, y: ks.map(k => e0 * s.g ** k), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'γᵏ‖V₀−V*‖' });
+      return { data, layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: s.k, x1: s.k, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '迭代轮数 k' } }, yaxis: { title: { text: '‖V − V*‖∞（对数）' }, type: 'log', range: [-14, 1.5] } } }; });
+  })();
+
+  /* ====================== 图 5：MC vs TD ====================== */
+  function rwRun(method, alpha, nEp, R) { const V = [0, 0.5, 0.5, 0.5, 0.5, 0.5, 0], tv = [1, 2, 3, 4, 5].map(i => i / 6), errs = [];
+    for (let ep = 0; ep < nEp; ep++) { let st = 3; const tr = []; while (st > 0 && st < 6) { const s2 = st + (R.random() < 0.5 ? 1 : -1); tr.push([st, s2 === 6 ? 1 : 0, s2]); st = s2; }
+      if (method === 'td') tr.forEach(([a, r, b]) => { V[a] += alpha * (r + V[b] - V[a]); }); else { const G = tr[tr.length - 1][1]; tr.forEach(([a]) => { V[a] += alpha * (G - V[a]); }); }
+      errs.push(Math.sqrt(M.mean([1, 2, 3, 4, 5].map(i => (V[i] - tv[i - 1]) ** 2)))); }
+    return { errs, V: V.slice(1, 6) }; }
+  (function () {
+    const s = { atd: 0.1, amc: 0.02 }, ro = SC.readout('ro-td'); let R0, D;
+    SC.slider('ctl-td', { label: 'TD 步长 α', min: 0.01, max: 0.3, step: 0.01, value: s.atd, fmt: v => v.toFixed(2), onInput: v => { s.atd = v; up(); } });
+    SC.slider('ctl-td', { label: 'MC 步长 α', min: 0.005, max: 0.1, step: 0.005, value: s.amc, fmt: v => v.toFixed(3), onInput: v => { s.amc = v; up(); } });
+    const seeder = SC.seedControl('ctl-td', { seed: 125, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), avg = (m, a) => { const runs = M.range(0, 100).map(() => rwRun(m, a, 100, R)); return { e: M.range(0, 100).map(i => M.mean(runs.map(r => r.errs[i]))), V: runs[0].V }; }; D = { td: avg('td', s.atd), mc: avg('mc', s.amc) }; }
+    function up() { comp(); chE.update(); chV.update(); }
+    comp();
+    const chE = SC.chart('ch-td-e', P => { const xs = M.range(1, 101);
+      ro.set(`平均 RMS 误差：TD（$\\alpha=${F(s.atd, 2)}$）第 10 / 50 / 100 局 $${F(D.td.e[9], 3)}$ / $${F(D.td.e[49], 3)}$ / $${F(D.td.e[99], 3)}$ &nbsp;·&nbsp; MC（$\\alpha=${F(s.amc, 3)}$）$${F(D.mc.e[9], 3)}$ / $${F(D.mc.e[49], 3)}$ / $${F(D.mc.e[99], 3)}$`);
+      return { data: [{ x: xs, y: D.td.e, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'TD(0)' }, { x: xs, y: D.mc.e, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '蒙特卡洛' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '局数' } }, yaxis: { title: { text: 'RMS 误差（100 次平均）' }, range: [0, 0.26] } } }; });
+    const chV = SC.chart('ch-td-v', P => { const L = ['A', 'B', 'C', 'D', 'E'];
+      return { data: [{ x: L, y: [1, 2, 3, 4, 5].map(i => i / 6), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实值' }, { x: L, y: D.td.V, mode: 'lines+markers', marker: { size: 9 }, line: { color: P.c[1] }, name: 'TD 估计' }, { x: L, y: D.mc.V, mode: 'lines+markers', marker: { size: 9 }, line: { color: P.c[0] }, name: 'MC 估计' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '状态' } }, yaxis: { title: { text: '100 局后的估计 V' }, range: [0, 1] } } }; });
+  })();
+
+  /* ====================== 图 6：Q-learning on grid ====================== */
+  function qlGrid(T, nEp, alpha, eps, R, every) { const Q = CELLS.map(() => [0, 0, 0, 0]), snaps = [Q.map(q => q.slice())], curve = [];
+    const nonT = CELLS.map((_, i) => i).filter(i => !isT(i));
+    const measure = () => { const Vq = Q.map(q => Math.max(...q)); return [Math.max(...nonT.map(i => Math.abs(Vq[i] - VSTAR[i]))), M.mean(nonT.map(i => { const m = Math.max(...Q[i]); return Q[i][POLSTAR[i]] >= m - 1e-12 && Q[i].filter(v => v >= m - 1e-12).length === 1 ? 1 : 0; }))]; };
+    curve.push(measure());
+    for (let ep = 1; ep <= nEp; ep++) { let st = S0, n = 0;
+      while (!isT(st) && n < 500) { let a; if (R.random() < eps) a = R.int(4); else { const m = Math.max(...Q[st]), c = [0, 1, 2, 3].filter(i => Q[st][i] === m); a = c[R.int(c.length)]; }
+        const tr = T[a][st]; let v = R.random(), k = 0; while (k < tr.length - 1 && v >= tr[k][0]) { v -= tr[k][0]; k++; } const [, s2, rw] = tr[k];
+        Q[st][a] += alpha * (rw + (isT(s2) ? 0 : Math.max(...Q[s2])) - Q[st][a]); st = s2; n++; }
+      if (ep % every === 0) { snaps.push(Q.map(q => q.slice())); curve.push(measure()); } }
+    return { snaps, curve }; }
+  (function () {
+    const s = { n: 3000, a: 0.1, e: 0.2 }, EV = 25, NMAX = 3000, ro = SC.readout('ro-ql'); let R0, D;
+    const sl = SC.slider('ctl-ql', { label: '已训练局数', min: 0, max: NMAX, step: EV, value: s.n, onInput: v => { s.n = v; chG.update(); chC.update(); } });
+    SC.slider('ctl-ql', { label: '步长 α', min: 0.02, max: 0.5, step: 0.01, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-ql', { label: '探索率 ε', min: 0.02, max: 0.5, step: 0.01, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; up(); } });
+    SC.animator('ctl-ql', { step: () => { if (s.n >= NMAX) return false; s.n = Math.min(NMAX, s.n + 50); sl.set(s.n, false); chG.update(); chC.update(); return true; }, reset: () => { s.n = 0; sl.set(0, false); chG.update(); chC.update(); }, interval: 80 });
+    const seeder = SC.seedControl('ctl-ql', { seed: 126, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { D = qlGrid(T0, NMAX, s.a, s.e, SC.rng(R0), EV); }
+    function up() { comp(); chG.update(); chC.update(); }
+    comp();
+    const chG = SC.chart('ch-ql-g', P => { const Q = D.snaps[Math.round(s.n / EV)], V = Q.map((q, i) => (isT(i) ? 0 : Math.max(...q))), pol = Q.map((q, i) => (isT(i) ? -1 : q.indexOf(Math.max(...q))));
+      return gridFig(P, V, pol, { bad: pol.map((a, i) => !isT(i) && a !== POLSTAR[i]) }); });
+    const chC = SC.chart('ch-ql-c', P => { const xs = D.curve.map((_, i) => i * EV), c = D.curve[Math.round(s.n / EV)], Q = D.snaps[Math.round(s.n / EV)];
+      ro.set(`第 $${s.n}$ 局：$\\|\\max_aQ-V^*\\|_\\infty=${F(c[0], 3)}$，贪心动作正确的状态比例 $${F(c[1], 3)}$（共 9 个非终止格） &nbsp;·&nbsp; $\\max_aQ(1,1)=${F(Math.max(...Q[S0]), 3)}$（$V^*=0.705$）`);
+      return { data: [{ x: xs, y: D.curve.map(v => v[0]), mode: 'lines', line: { color: P.c[0], width: 2 }, name: '‖max Q − V*‖∞' }, { x: xs, y: D.curve.map(v => v[1]), mode: 'lines', line: { color: P.c[2], width: 2 }, name: '贪心动作正确的比例' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: s.n, x1: s.n, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '局数' } }, yaxis: { range: [0, 1.25] } } }; });
+  })();
+
+  /* ====================== 图 7：悬崖行走 ====================== */
+  const CW = 12, CH = 4;
+  function cliffStep(x, y, a) { const nx = Math.min(CW - 1, Math.max(0, x + DIRS[a][0])), ny = Math.min(CH - 1, Math.max(0, y + DIRS[a][1])); if (ny === 0 && nx >= 1 && nx <= CW - 2) return [0, 0, -100, false]; return [nx, ny, -1, nx === CW - 1 && ny === 0]; }
+  function cliffRun(method, eps, nEp, alpha, R) { const Q = M.range(0, CW * CH).map(() => [0, 0, 0, 0]), id = (x, y) => x * CH + y, rets = [];
+    const pick = (x, y) => { if (R.random() < eps) return R.int(4); const q = Q[id(x, y)], m = Math.max(...q), c = [0, 1, 2, 3].filter(i => q[i] === m); return c[R.int(c.length)]; };
+    for (let ep = 0; ep < nEp; ep++) { let x = 0, y = 0, a = pick(0, 0), G = 0, done = false, n = 0;
+      while (!done && n < 1000) { const [nx, ny, r, d] = cliffStep(x, y, a); done = d; G += r; n++; const a2 = pick(nx, ny), nxt = done ? 0 : (method === 'sarsa' ? Q[id(nx, ny)][a2] : Math.max(...Q[id(nx, ny)])); Q[id(x, y)][a] += alpha * (r + nxt - Q[id(x, y)][a]); x = nx; y = ny; a = a2; }
+      rets.push(G); }
+    let x = 0, y = 0; const path = [[0, 0]]; while (!(x === CW - 1 && y === 0) && path.length < 60) { const q = Q[id(x, y)]; [x, y] = cliffStep(x, y, q.indexOf(Math.max(...q))); path.push([x, y]); }
+    return { rets, path }; }
+  (function () {
+    const s = { e: 0.1, a: 0.5 }, ro = SC.readout('ro-cliff'); let R0, D;
+    SC.slider('ctl-cliff', { label: '探索率 ε', min: 0.01, max: 0.3, step: 0.01, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; up(); } });
+    SC.slider('ctl-cliff', { label: '步长 α', min: 0.1, max: 1, step: 0.05, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    const seeder = SC.seedControl('ctl-cliff', { seed: 127, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); D = {}; ['sarsa', 'q'].forEach(m => { const runs = M.range(0, 20).map(() => cliffRun(m, s.e, 500, s.a, R)); D[m] = { r: M.range(0, 500).map(i => M.mean(runs.map(o => o.rets[i]))), path: runs[19].path, lens: runs.map(o => o.path.length - 1) }; }); }
+    function up() { comp(); chR.update(); chP.update(); }
+    comp();
+    const smooth = a => a.map((_, i) => M.mean(a.slice(Math.max(0, i - 9), i + 1)));
+    const chR = SC.chart('ch-cliff-r', P => { const xs = M.range(1, 501), last = m => M.mean(D[m].r.slice(400));
+      ro.set(`最后 100 局的平均每局回报：SARSA $${F(last('sarsa'), 2)}$，Q-learning $${F(last('q'), 2)}$ &nbsp;·&nbsp; 20 次重复中贪心路径的步数中位数：SARSA $${M.quantile(D.sarsa.lens, 0.5)}$，Q-learning $${M.quantile(D.q.lens, 0.5)}$（13 = 贴崖最短路，17 = 安全路）`);
+      return { data: [{ x: xs, y: smooth(D.sarsa.r), mode: 'lines', line: { color: P.c[2], width: 2 }, name: 'SARSA' }, { x: xs, y: smooth(D.q.r), mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'Q-learning' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '局数' } }, yaxis: { title: { text: '每局回报（训练中）' }, range: [-120, 0] } } }; });
+    const chP = SC.chart('ch-cliff-p', P => { const shapes = [];
+      for (let x = 0; x < CW; x++) for (let y = 0; y < CH; y++) shapes.push({ type: 'rect', x0: x - 0.5, x1: x + 0.5, y0: y - 0.5, y1: y + 0.5, line: { color: P.grid, width: 1 }, fillcolor: (y === 0 && x >= 1 && x <= CW - 2) ? SC.alpha(P.ink2, 0.55) : 'rgba(0,0,0,0)', layer: 'below' });
+      const tr = (m, col, off, nm) => ({ x: D[m].path.map(p => p[0]), y: D[m].path.map(p => p[1] + off), mode: 'lines+markers', line: { color: col, width: 3 }, marker: { size: 5 }, name: `${nm}（${D[m].path.length - 1} 步）` });
+      return { data: [tr('sarsa', P.c[2], 0.08, 'SARSA'), tr('q', P.c[1], -0.08, 'Q-learning')], layout: { shapes, legend: { orientation: 'h', y: 1.15 }, annotations: [{ x: 0, y: 0, text: 'S', showarrow: false, font: { size: 15, color: P.ink } }, { x: CW - 1, y: 0, text: 'G', showarrow: false, font: { size: 15, color: P.ink } }, { x: 5.5, y: 0, text: '悬崖 −100', showarrow: false, font: { color: P.surface } }], xaxis: { range: [-0.6, CW - 0.4], showgrid: false, zeroline: false, showticklabels: false }, yaxis: { range: [-0.6, CH - 0.4], showgrid: false, scaleanchor: 'x', showticklabels: false } } }; });
+  })();
+
+  /* ====================== 图 8：策略梯度方差 ====================== */
+  function pgEst(T, c, th, sd, n, R) { const p = sig(th), out = [[], [], []];
+    for (let i = 0; i < n; i++) { const a = [], r = []; for (let t = 0; t < T; t++) { const at = R.random() < p ? 1 : 0; a.push(at); r.push(c + at + sd * R.normal()); }
+      const Gt = new Array(T); let acc = 0; for (let t = T - 1; t >= 0; t--) { acc += r[t]; Gt[t] = acc; }
+      let e0 = 0, e1 = 0, e2 = 0; for (let t = 0; t < T; t++) { const sc = a[t] - p; e0 += sc * Gt[0]; e1 += sc * Gt[t]; e2 += sc * (Gt[t] - (T - t) * (c + p)); }
+      out[0].push(e0); out[1].push(e1); out[2].push(e2); }
+    return { p, out }; }
+  (function () {
+    const s = { T: 10, c: 0, sd: 1, th: 0 }, ro = SC.readout('ro-pg'), NAMES = ['整条回报 G₀', '从 t 起的回报 Gₜ', 'Gₜ − 基线']; let R0, D;
+    SC.slider('ctl-pg', { label: '步数 T', min: 1, max: 50, step: 1, value: s.T, onInput: v => { s.T = v; up(); } });
+    SC.slider('ctl-pg', { label: '奖励偏移 c', min: -10, max: 10, step: 0.5, value: s.c, fmt: v => v.toFixed(1), onInput: v => { s.c = v; up(); } });
+    SC.slider('ctl-pg', { label: '奖励噪声 σ_r', min: 0, max: 3, step: 0.1, value: s.sd, fmt: v => v.toFixed(1), onInput: v => { s.sd = v; up(); } });
+    SC.slider('ctl-pg', { label: 'θ', min: -3, max: 3, step: 0.1, value: s.th, fmt: v => v.toFixed(1), onInput: v => { s.th = v; up(); } });
+    const seeder = SC.seedControl('ctl-pg', { seed: 128, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { D = pgEst(s.T, s.c, s.th, s.sd, 4000, SC.rng(R0)); }
+    function up() { comp(); chH.update(); chV.update(); }
+    comp();
+    const chH = SC.chart('ch-pg-h', P => { const tg = s.T * D.p * (1 - D.p), sd2 = M.sd(D.out[2]), lo = tg - 5 * Math.max(sd2, 0.05), hi = tg + 5 * Math.max(sd2, 0.05);
+      ro.set(`真实梯度 $T\\,p(1-p)=${F(tg, 3)}$ &nbsp;·&nbsp; ${NAMES.map((nm, i) => `${nm}：均值 $${F(M.mean(D.out[i]), 3)}$，方差 $${F(M.variance(D.out[i]), 3)}$`).join(' &nbsp;·&nbsp; ')}`);
+      return { data: D.out.map((o, i) => ({ type: 'histogram', x: o, name: NAMES[i], opacity: 0.55, marker: { color: P.c[i] }, xbins: { start: lo, end: hi, size: (hi - lo) / 60 } })), layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: tg, x1: tg, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash' } }], xaxis: { title: { text: '单条轨迹的梯度估计（按基线版本的 ±5 标准差截取）' }, range: [lo, hi] }, yaxis: { title: { text: '次数' } } } }; });
+    const chV = SC.chart('ch-pg-v', P => ({ data: [{ type: 'bar', x: NAMES, y: D.out.map(o => Math.max(1e-6, M.variance(o))), marker: { color: [P.c[0], P.c[1], P.c[2]] }, text: D.out.map(o => M.variance(o).toPrecision(3)), textposition: 'outside' }], layout: { showlegend: false, yaxis: { title: { text: '方差（对数）' }, type: 'log' } } }));
+  })();
+
+  /* ====================== 图 9：短走廊 ====================== */
+  const corrJ = p => -2 * (2 - p) / (p * (1 - p));
+  function corrStep(st, a) { return Math.max(0, st + (a ? 1 : -1) * (st === 1 ? -1 : 1)); }
+  function corrRun(method, nEp, ath, aw, R, cap) { const th = [0, 2.2], w = [0, 0, 0, 0], Gs = [];
+    for (let ep = 0; ep < nEp; ep++) { let pR = sig(th[0] - th[1]), st = 0; const tr = [];
+      while (st < 3 && tr.length < cap) { const a = R.random() < pR ? 1 : 0, s2 = corrStep(st, a); tr.push([st, a]);
+        if (method === 'ac') { const d = -1 + w[s2] - w[st]; w[st] += aw * d; const g = a - pR; th[0] += ath * d * g; th[1] -= ath * d * g; pR = sig(th[0] - th[1]); }
+        st = s2; }
+      const L = tr.length; Gs.push(-L);
+      if (method !== 'ac') tr.forEach(([st2, a], t) => { const Gt = -(L - t), g = a - pR; let d = Gt; if (method === 'base') { d = Gt - w[st2]; w[st2] += aw * d; } th[0] += ath * d * g; th[1] -= ath * d * g; }); }
+    return { Gs, p: sig(th[0] - th[1]) }; }
+  (function () {
+    const s = { la: -9 }, ro = SC.readout('ro-ac'), NE = 600, NR = 20, CAP = 300, MS = [['reinforce', 'REINFORCE', 0], ['base', 'REINFORCE + 基线', 2 ** -6], ['ac', 'Actor–Critic', 2 ** -4]]; let R0, D;
+    SC.slider('ctl-ac', { label: '演员步长 log₂ α_θ', min: -13, max: -6, step: 1, value: s.la, onInput: v => { s.la = v; up(); } });
+    const seeder = SC.seedControl('ctl-ac', { seed: 129, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); D = MS.map(([m, , aw]) => { const runs = M.range(0, NR).map(() => corrRun(m, NE, 2 ** s.la, aw, R, CAP)); return { c: M.range(0, NE).map(i => M.mean(runs.map(o => o.Gs[i]))), p: runs.map(o => o.p), fin: runs.map(o => M.mean(o.Gs.slice(NE - 100))) }; }); }
+    function up() { comp(); chJ.update(); chC.update(); }
+    comp();
+    const chJ = SC.chart('ch-ac-j', P => { const ps = M.linspace(0.03, 0.97, 200);
+      return { data: [{ x: ps, y: ps.map(corrJ), mode: 'lines', line: { color: P.ink2, width: 2 }, name: 'J(p)' }].concat(D.map((d, i) => ({ x: [M.mean(d.p)], y: [corrJ(Math.min(0.97, Math.max(0.03, M.mean(d.p))))], mode: 'markers', marker: { size: 13 - 2 * i, color: P.c[i], line: { color: P.surface, width: 1 } }, name: MS[i][1] + ' 的平均 p' }))).concat([{ x: [2 - Math.SQRT2], y: [corrJ(2 - Math.SQRT2)], mode: 'markers', marker: { symbol: 'star', size: 14, color: P.ink }, name: 'p* = 2 − √2' }]),
+        layout: { legend: { orientation: 'h', y: 1.22 }, xaxis: { title: { text: 'p = P(向右)' }, range: [0, 1] }, yaxis: { title: { text: 'J(p) = V(起点)' }, range: [-100, 0] } } }; });
+    const chC = SC.chart('ch-ac-c', P => { const xs = M.range(1, NE + 1), sm = a => a.map((_, i) => M.mean(a.slice(Math.max(0, i - 19), i + 1)));
+      ro.set(`$\\alpha_\\theta=2^{${s.la}}$ &nbsp;·&nbsp; 最后 100 局平均回报（最优 $-11.66$）：${D.map((d, i) => `${MS[i][1]} $${F(M.mean(d.fin), 2)}$`).join('，')} &nbsp;·&nbsp; 最后 100 局均值 $\\gt-13$ 的重复比例：${D.map((d, i) => `${MS[i][1]} $${F(M.mean(d.fin.map(v => (v > -13 ? 1 : 0))), 2)}$`).join('，')}`);
+      return { data: D.map((d, i) => ({ x: xs, y: sm(d.c), mode: 'lines', line: { color: P.c[i], width: 2 }, name: MS[i][1] })), layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: -11.657, y1: -11.657, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '局数' } }, yaxis: { title: { text: '每局回报（20 次平均）' }, range: [-60, 0] } } }; });
+  })();
+
+  /* ====================== 图 10：截断目标 ====================== */
+  const clipObj = (rho, A, e) => Math.min(rho * A, Math.min(1 + e, Math.max(1 - e, rho)) * A);
+  (function () {
+    const s = { e: 0.2, A: 1 }, ro = SC.readout('ro-clip');
+    SC.segmented('ctl-clip', { label: '优势', options: [{ value: 1, label: '$\\hat A=+1$' }, { value: -1, label: '$\\hat A=-1$' }], value: s.A, onChange: v => { s.A = +v; ch.update(); } });
+    SC.slider('ctl-clip', { label: 'ε', min: 0.05, max: 0.5, step: 0.01, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; ch.update(); } });
+    const ch = SC.chart('ch-clip', P => { const rs = M.linspace(0, 2, 401), A = s.A, e = s.e, flat = A > 0 ? [1 + e, 2] : [0, 1 - e];
+      ro.set(`$\\hat A=${A}$，$\\epsilon=${F(e, 2)}$：${A > 0 ? `$\\rho\\gt${F(1 + e, 2)}$ 时梯度为 0；$\\rho\\lt1$ 时仍按 $\\rho\\hat A$ 计算` : `$\\rho\\lt${F(1 - e, 2)}$ 时梯度为 0；$\\rho\\gt1$ 时仍按 $\\rho\\hat A$ 计算`} &nbsp;·&nbsp; 例：$\\rho=1.5$ 时 $L=${F(clipObj(1.5, A, e), 3)}$，$\\rho=0.5$ 时 $L=${F(clipObj(0.5, A, e), 3)}$`);
+      return { data: [{ x: rs, y: rs.map(r => r * A), mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'ρÂ（不截断）' }, { x: rs, y: rs.map(r => Math.min(1 + e, Math.max(1 - e, r)) * A), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: 'clip(ρ)Â' }, { x: rs, y: rs.map(r => clipObj(r, A, e)), mode: 'lines', line: { color: P.c[1], width: 4 }, name: 'min（PPO）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'rect', x0: flat[0], x1: flat[1], yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.c[3], 0.15), line: { width: 0 }, layer: 'below' }, { type: 'line', x0: 1, x1: 1, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '比率 ρ = π_θ(a|s) / π_old(a|s)' } }, yaxis: { title: { text: '单个样本的目标值' }, range: [-2.1, 2.1] } } }; });
+  })();
+
+  /* ====================== 图 11：PPO 多轮 ====================== */
+  const MU = [1.0, 0.8, 0.6, 0.3, 0.0], SDR = 1.5;
+  const softmax = z => { const m = Math.max(...z), e = z.map(v => Math.exp(v - m)), s = M.sum(e); return e.map(v => v / s); };
+  function ppoUpdate(th, p0, acts, adv, E, lr, clip, eps) { th = th.slice(); const N = acts.length;
+    for (let e = 0; e < E; e++) { const p = softmax(th), g = [0, 0, 0, 0, 0];
+      for (let i = 0; i < N; i++) { const a = acts[i], rho = p[a] / p0[a];
+        if (clip && ((adv[i] > 0 && rho > 1 + eps) || (adv[i] < 0 && rho < 1 - eps))) continue;
+        for (let b = 0; b < 5; b++) g[b] += adv[i] * rho * ((a === b ? 1 : 0) - p[b]) / N; }
+      for (let b = 0; b < 5; b++) th[b] += lr * g[b]; }
+    return th; }
+  function ppoRun(E, lr, clip, eps, R, iters) { let th = [0, 0, 0, 0, 0]; const J = [];
+    for (let it = 0; it < iters; it++) { const p0 = softmax(th), c = M.cumsum(p0), acts = M.range(0, 32).map(() => { const u = R.random(); let a = 0; while (a < 4 && u >= c[a]) a++; return a; }), r = acts.map(a => MU[a] + SDR * R.normal()), mr = M.mean(r);
+      th = ppoUpdate(th, p0, acts, r.map(v => v - mr), E, lr, clip, eps); J.push(M.sum(softmax(th).map((v, i) => v * MU[i]))); }
+    return { J, p: softmax(th) }; }
+  (function () {
+    const s = { E: 10, lr: 2, eps: 0.2 }, ro = SC.readout('ro-ppo'), NR = 100, IT = 30; let R0, D;
+    SC.slider('ctl-ppo', { label: '每批轮数 E', min: 1, max: 20, step: 1, value: s.E, onInput: v => { s.E = v; up(); } });
+    SC.slider('ctl-ppo', { label: '学习率', min: 0.25, max: 4, step: 0.25, value: s.lr, fmt: v => v.toFixed(2), onInput: v => { s.lr = v; up(); } });
+    SC.slider('ctl-ppo', { label: '截断 ε', min: 0.05, max: 0.5, step: 0.05, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; up(); } });
+    const seeder = SC.seedControl('ctl-ppo', { seed: 130, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); D = [false, true].map(clip => { const runs = M.range(0, NR).map(() => ppoRun(s.E, s.lr, clip, s.eps, R, IT));
+      return { m: M.range(0, IT).map(i => M.mean(runs.map(o => o.J[i]))), q: M.range(0, IT).map(i => M.quantile(runs.map(o => o.J[i]), 0.1)), p: M.range(0, 5).map(b => M.mean(runs.map(o => o.p[b]))), stuck: M.mean(runs.map(o => (o.p.indexOf(Math.max(...o.p)) !== 0 && Math.max(...o.p) > 0.8 ? 1 : 0))) }; }); }
+    function up() { comp(); chJ.update(); chP.update(); }
+    comp();
+    const NM = ['不截断', 'PPO-clip'];
+    const chJ = SC.chart('ch-ppo-j', P => { const xs = M.range(1, IT + 1);
+      ro.set(`第 30 批的平均 $J$：不截断 $${F(D[0].m[IT - 1], 3)}$（10% 分位 $${F(D[0].q[IT - 1], 3)}$），PPO-clip $${F(D[1].m[IT - 1], 3)}$（10% 分位 $${F(D[1].q[IT - 1], 3)}$） &nbsp;·&nbsp; 锁死在次优动作（$\\pi\\gt0.8$）的比例：不截断 $${F(D[0].stuck, 2)}$，PPO-clip $${F(D[1].stuck, 2)}$ &nbsp;·&nbsp; 第 5 批：$${F(D[0].m[4], 3)}$ vs $${F(D[1].m[4], 3)}$`);
+      return { data: D.flatMap((d, i) => [{ x: xs, y: d.m, mode: 'lines', line: { color: P.c[i], width: 2.5 }, name: NM[i] + ' 平均' }, { x: xs, y: d.q, mode: 'lines', line: { color: P.c[i], width: 1.5, dash: 'dash' }, name: NM[i] + ' 10% 分位' }]),
+        layout: { legend: { orientation: 'h', y: 1.2 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '批次' } }, yaxis: { title: { text: '真实期望奖励 J' }, range: [0, 1.05] } } }; });
+    const chP = SC.chart('ch-ppo-p', P => ({ data: D.map((d, i) => ({ type: 'bar', x: ['a₁ (1.0)', 'a₂ (0.8)', 'a₃ (0.6)', 'a₄ (0.3)', 'a₅ (0.0)'], y: d.p, name: NM[i], marker: { color: P.c[i] } })), layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '动作（括号内为奖励均值）' } }, yaxis: { title: { text: '30 批后的平均概率' }, range: [0, 1] } } }));
+  })();
+
+  /* ====================== 图 12：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'c05', label: 'C05 HMM 与体制', x: 9, y: 12, chapter: 'C05', tip: '马尔可夫链 + 动作 + 奖励 = MDP；看不到状态时用前向算法（滤波）得到信念状态' },
+    { id: 'a01', label: 'A01 概率基础', x: 9, y: 38, chapter: 'A01', tip: '全期望公式：贝尔曼方程推导的核心一步' },
+    { id: 'c11', label: 'C11 多臂老虎机', x: 9, y: 64, chapter: 'C11', tip: '单状态的 RL：探索–利用、ε-贪心' },
+    { id: 'c04', label: 'C04 卡尔曼滤波', x: 9, y: 90, chapter: 'C04', tip: '状态连续、模型线性、噪声正态时，用它得到信念状态' },
+    { id: 'self', label: 'C12 强化学习', x: 45, y: 50, self: true, tip: 'MDP、贝尔曼方程、DP、TD、Q-learning、策略梯度、PPO' },
+    { id: 'b11', label: 'B11 优化方法', x: 80, y: 10, chapter: 'B11', tip: 'TD / Q-learning 是随机逼近；Robbins–Monro 步长' },
+    { id: 'b16', label: 'B16 生成模型', x: 80, y: 32, chapter: 'B16', tip: '得分函数（REINFORCE）估计与基线' },
+    { id: 'b12', label: 'B12 神经网络', x: 80, y: 54, chapter: 'B12', tip: '函数逼近：DQN、策略网络与价值网络' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 80, y: 76, chapter: 'C02', tip: '重要性权重 = PPO 中的比率 ρ' },
+    { id: 'c14', label: 'C14 LLM 训练 II', x: 45, y: 92, chapter: 'C14', tip: 'RLHF：PPO + KL 惩罚；DPO 绕开 RL' },
+  ], [
+    { from: 'c05', to: 'self' }, { from: 'a01', to: 'self' }, { from: 'c11', to: 'self' }, { from: 'c04', to: 'self' },
+    { from: 'b11', to: 'self' }, { from: 'b16', to: 'self' }, { from: 'b12', to: 'self' }, { from: 'c02', to: 'self' }, { from: 'self', to: 'c14' },
+  ], { height: 360 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c12', () => {
+    const rows = [], R = SC.rng(1201);
+    const vr = solve([[1 - 0.9 * 0.6, -0.9 * 0.4], [-0.9 * 0.5, 1]], [0.1, 2.5]);
+    rows.push({ name: '算例 1：随机策略 $V^\\pi(s_1)=1/0.298=3.3557$', analytic: 1 / 0.298, numeric: vr[0], tol: 1e-9 });
+    { let V = [0, 0]; for (let i = 0; i < 400; i++) V = [0, 1].map(st => 0.5 * qSmall(V, st, 0, 0.9) + 0.5 * qSmall(V, st, 1, 0.9)); rows.push({ name: '算例 1：迭代评估 $V^\\pi(s_2)=4.0101$', analytic: 4.0101, numeric: V[1], tol: 1e-4 }); }
+    { let V = [0, 0]; const seq = []; for (let i = 0; i < 4; i++) { V = [0, 1].map(st => Math.max(qSmall(V, st, 0, 0.9), qSmall(V, st, 1, 0.9))); seq.push(V[0]); }
+      rows.push({ name: '算例 2：价值迭代第 2 轮 $V(s_1)=3.636$', analytic: 3.636, numeric: seq[1], tol: 1e-12 }); rows.push({ name: '算例 2：第 3 轮 $V(s_1)=4.2545$', analytic: 4.2545, numeric: seq[2], tol: 1e-4 });
+      for (let i = 0; i < 500; i++) V = [0, 1].map(st => Math.max(qSmall(V, st, 0, 0.9), qSmall(V, st, 1, 0.9))); rows.push({ name: '算例 2：$V^*(s_1)=3.6/0.82$', analytic: 3.6 / 0.82, numeric: V[0], tol: 1e-10 }); }
+    { const Q = [[0, 0], [0, 0]], out = []; for (let i = 0; i < 4; i++) { const [st, a, r, s2] = QTRACE[i % 2]; Q[st][a] += 0.5 * (r + 0.9 * (s2 < 2 ? Math.max(...Q[s2]) : 0) - Q[st][a]); out.push(Q[st][a]); }
+      rows.push({ name: '算例 3：Q-learning 第 3 步 $Q(s_1,\\text{右})=1.125$', analytic: 1.125, numeric: out[2], tol: 1e-12 }); rows.push({ name: '算例 3：第 4 步 $Q(s_2,\\text{右})=3.75$', analytic: 3.75, numeric: out[3], tol: 1e-12 }); }
+    { rows.push({ name: '图 3：无差异点 $4\\gamma^2-4.04\\gamma+0.2=0$ 的大根 0.958', analytic: 0.9578, numeric: (4.04 + Math.sqrt(4.04 ** 2 - 3.2)) / 8, tol: 1e-4 }); }
+    rows.push({ name: '图 4 / Python [3]：AIMA 网格 $V^*(1,1)=0.7053$', analytic: 0.7053, numeric: VSTAR[S0], tol: 1e-4 });
+    rows.push({ name: 'AIMA：$V^*(1,3)+V^*(3,1)=0.812+0.611$', analytic: 0.812 + 0.611, numeric: VSTAR[idx(0, 2)] + VSTAR[idx(2, 0)], tol: 2e-3 });
+    { const pih = piGrid(T0, 1); rows.push({ name: '策略迭代与价值迭代的 $V^*$ 之差', analytic: 0, numeric: Math.max(...pih[pih.length - 1].map((v, i) => Math.abs(v - VSTAR[i]))), tol: 1e-9 }); }
+    { const T = gridModel(-0.04, 0.1), g = 0.9; let worst = 0; for (let k = 0; k < 50; k++) { const V = CELLS.map(() => R.normal() * 3), U = CELLS.map(() => R.normal() * 3), TV = CELLS.map((_, s) => (isT(s) ? 0 : Math.max(...[0, 1, 2, 3].map(a => qOf(T, V, g, s, a))))), TU = CELLS.map((_, s) => (isT(s) ? 0 : Math.max(...[0, 1, 2, 3].map(a => qOf(T, U, g, s, a)))));
+        const rat = Math.max(...TV.map((v, i) => Math.abs(v - TU[i]))) / Math.max(...V.map((v, i) => Math.abs(v - U[i]))); worst = Math.max(worst, rat); }
+      rows.push({ name: '压缩性：50 对随机 $V,U$，$\\min(0,\\gamma-\\|\\mathcal TV-\\mathcal TU\\|/\\|V-U\\|)$', analytic: 0, numeric: Math.min(0, 0.9 - worst), tol: 0 }); }
+    { const pi = CELLS.map(() => [0.25, 0.25, 0.25, 0.25]), cum = pi.map(p => M.cumsum(p)), Vex = evalPolicy(T0, 1, pi)[S0], G = M.range(0, 20000).map(() => rollout(T0, cum, 1, R, 2000).G);
+      rows.push({ name: 'Python [4]：随机策略 $V^\\pi(1,1)=-1.5873$（线性方程）', analytic: -1.5873, numeric: Vex, tol: 1e-4 }); rows.push({ name: '随机策略：20 000 条轨迹的平均回报', analytic: Vex, numeric: M.mean(G), tol: 0.06 }); }
+    { const n = 200000, p = 0.5; let m = 0; for (let i = 0; i < n; i++) m += (R.random() < p ? 1 : 0) - p; rows.push({ name: '得分函数期望为零 $\\E[a-p]=0$', analytic: 0, numeric: m / n, tol: 0.005 }); }
+    { const e = pgEst(10, 5, 0, 1, 20000, R); rows.push({ name: '图 8：$T=10,c=5$，带基线估计的均值 2.5', analytic: 2.5, numeric: M.mean(e.out[2]), tol: 0.12 }); rows.push({ name: '图 8：同上，无基线估计的均值 2.5', analytic: 2.5, numeric: M.mean(e.out[0]), tol: 2.0 }); }
+    rows.push({ name: '算例 4：REINFORCE 估计 $0.5(-3)-0.5(-2)+0.5(-1)=-1$', analytic: -1, numeric: 0.5 * -3 + -0.5 * -2 + 0.5 * -1, tol: 1e-12 });
+    { let best = -Infinity, bp = 0; for (let i = 1; i < 100000; i++) { const p = i / 100000, j = corrJ(p); if (j > best) { best = j; bp = p; } }
+      rows.push({ name: '习题 6：$p^*=2-\\sqrt2$（网格搜索）', analytic: 2 - Math.SQRT2, numeric: bp, tol: 2e-5 }); rows.push({ name: '短走廊 $J(p^*)=-11.6569$', analytic: -11.6569, numeric: best, tol: 1e-4 });
+      const A = [[0.5, -0.5, 0], [-0.5, 1, -0.5], [0, -0.5, 1]]; rows.push({ name: '短走廊：$J(0.5)$ 解析式 vs 解方程', analytic: corrJ(0.5), numeric: solve(A, [-1, -1, -1])[0], tol: 1e-10 }); }
+    { const dp = execDP(0.05, 0.8); rows.push({ name: 'Python [1]：最优策略成本 6.429', analytic: 6.429, numeric: dp.cost, tol: 6e-4 }); rows.push({ name: 'Python [1]：最优固定计划 7.400', analytic: 7.4, numeric: openLoop(0.05).cost, tol: 1e-9 });
+      rows.push({ name: '固定计划：$\\bar\\kappa\\sum n^2+\\lambda\\sum q^2$ vs 精确评估', analytic: openLoop(0.05).cost, numeric: execEval(0.05, 0.8, t => openLoop(0.05).seq[t]), tol: 1e-9 }); rows.push({ name: 'Python [1]：TWAP 9.500', analytic: 9.5, numeric: execEval(0.05, 0.8, twapF), tol: 1e-9 }); }
+    { let worst = 0; for (let k = 0; k < 2000; k++) { const rho = 2 * R.random(), A = R.normal(), e = 0.2, pw = A > 0 ? Math.min(rho, 1 + e) * A : Math.max(rho, 1 - e) * A; worst = Math.max(worst, Math.abs(pw - clipObj(rho, A, e))); }
+      rows.push({ name: '截断目标的分段形式（2 000 个随机点的最大差）', analytic: 0, numeric: worst, tol: 1e-12 }); }
+    rows.push({ name: '习题 7：$2.4-0.8-1.5=0.1$', analytic: 0.1, numeric: clipObj(1.5, 2, 0.2) + clipObj(0.7, -1, 0.2) + clipObj(1.5, -1, 0.2), tol: 1e-12 });
+    { const th = [0.3, -0.2, 0.5, 0.1, -0.4], p0 = softmax([0, 0, 0, 0, 0]), a = 2, h = 1e-6, an = softmax(th)[a] / p0[a] * ((a === 0 ? 1 : 0) - softmax(th)[0]), th2 = th.slice(); th2[0] += h;
+      rows.push({ name: '$\\partial\\rho/\\partial\\theta_b=\\rho(\\mathbb 1\\{a=b\\}-\\pi_b)$（有限差分）', analytic: an, numeric: (softmax(th2)[a] - softmax(th)[a]) / p0[a] / h, tol: 1e-5 }); }
+    rows.push({ name: '习题 3：$(1-\\gamma)/\\gamma=0.0101$', analytic: 0.0101, numeric: 0.01 / 0.99, tol: 1e-4 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

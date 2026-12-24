@@ -1,0 +1,1630 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C11 多臂老虎机 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C11">
+<main><h1>C11 多臂老虎机：边学边赚的探索与利用</h1>
+<p class="subtitle">你有 $K$ 个选项，可能是几个交易所、几套交易策略，或者几个页面版本。每个选项平均能带来多少收益，事先不知道，用过才知道。用到差的选项要付代价；可是一直不用，就永远不知道它是不是其实更好。多臂老虎机（multi-armed bandit）研究的就是这个两难：花多少次去试不熟悉的选项，这叫探索（exploration）；又花多少次用目前看来最好的，这叫利用（exploitation）。衡量做法好坏的尺子是<em>遗憾</em>：和一直选最优选项相比，一共少赚了多少。本章先把遗憾拆到每个选项头上，再讲两种主要算法：UCB 和 Thompson 采样。我们会看到它们的遗憾为什么增长得很慢，以及最慢能慢到什么程度。最后讨论三种现实情况：收益会随时间变、决策前能看到市场状态、什么时候该改用 A/B 测试。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>方法</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>怎样衡量一个「边学边做」的策略好不好？</td><td>遗憾与遗憾分解</td><td>3.1</td></tr>
+<tr><td>最朴素的做法为什么不行？固定探索预算行不行？</td><td>贪心、ε-greedy、先探索后利用（ETC）</td><td>3.2</td></tr>
+<tr><td>怎样「乐观地」探索，且只在需要时探索？</td><td>Hoeffding 不等式 → UCB 指数</td><td>3.3</td></tr>
+<tr><td>UCB 的遗憾到底有多小？</td><td>UCB1 的遗憾上界：只按 $\ln T$ 增长（完整证明）</td><td>3.4</td></tr>
+<tr><td>能否用贝叶斯后验来决定探索？</td><td>Thompson 采样、概率匹配</td><td>3.5</td></tr>
+<tr><td>再聪明的算法，遗憾最少也要多少？</td><td>Lai–Robbins 下界、KL-UCB、极小极大下界</td><td>3.6</td></tr>
+<tr><td>收益会随时间漂移怎么办？</td><td>折扣 Thompson、滑动窗口 UCB</td><td>3.7</td></tr>
+<tr><td>每次决策前能看到特征（市场状态）怎么办？</td><td>上下文老虎机、LinUCB</td><td>3.8</td></tr>
+<tr><td>什么时候该用 A/B 测试，什么时候该用老虎机？</td><td>少损失，还是估得准：两个目标的取舍</td><td>3.9</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">指示函数、线性性与全期望公式（<a href="A01-probability.html">A01</a>）</div>
+  <p>3.1 节要数「差的选项平均被选了多少次」，用到下面三样工具。</p>
+  <p><b>指示函数</b>把「发生没发生」变成数字。事件 $E$ 发生时 $\ind\{E\}$ 取 1，否则取 0。它的平均值就是事件的概率：$\E[\ind\{E\}]=\P(E)$。</p>
+  <p><b>期望的线性性</b>：和的期望等于期望的和，$\E\big[\sum_t Y_t\big]=\sum_t\E[Y_t]$。这些随机变量不必互相独立。</p>
+  <p><b>全期望公式</b>：$\E[Y]=\E\big[\E[Y\mid\mathcal G]\big]$。先在已知信息 $\mathcal G$ 的条件下求平均，再把各种 $\mathcal G$ 的情况平均起来。本章的用法是：先假定已经知道这一轮选了哪个选项，这时奖励的平均就是这个选项的均值；再对「选了哪个」求平均。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Hoeffding 不等式（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>用 $n$ 个数据算出的平均值，会离真值多远？Hoeffding 不等式给「偏离很多」的概率一个上限。若 $X_1,\dots,X_n$ 独立、取值于 $[0,1]$、均值都是 $\mu$，样本均值 $\hat\mu_n=\frac1n\sum_iX_i$，则对任意 $c>0$：</p>
+  $$\P(\hat\mu_n-\mu\ge c)\le e^{-2nc^2},\qquad \P(\hat\mu_n-\mu\le -c)\le e^{-2nc^2}.$$
+  <p>左边管「高估了至少 $c$」，右边管「低估了至少 $c$」。例如 $n=20$、$c=0.2$，上限是 $e^{-1.6}\approx0.20$；数据加到 $n=100$，上限只剩 $e^{-8}\approx0.0003$。这个上限随 $n$ 按指数下降，比切比雪夫不等式给的上限（按 $1/n$ 下降）快得多。而且它对每个有限的 $n$ 都成立，不需要「样本足够大」。</p>
+  <p>A06 写的是双侧形式 $\P(|\hat\mu_n-\mu|\ge c)\le2e^{-2nc^2/(b-a)^2}$，单侧各占一半；$[a,b]$ 是数据的取值范围，这里 $b-a=1$。3.3 节会反过来用它：先定好允许出错的概率，再解出 $c$，这就是 UCB 的来历。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Beta–Bernoulli 共轭（<a href="A13-bayesian.html">A13</a>）</div>
+  <p>一个策略的胜率 $\theta$ 不知道，怎样边看输赢边更新判断？贝叶斯的做法是用一个分布表示对 $\theta$ 的判断。看数据之前的判断叫先验，看完之后的叫后验。结果只有「成功 / 失败」（Bernoulli 分布）时，用 Beta 分布最方便：更新只需要数数。</p>
+  <p>先验 $\text{Beta}(a,b)$ 的密度 $\propto\theta^{a-1}(1-\theta)^{b-1}$，均值 $a/(a+b)$。观察到 $s$ 次成功、$f$ 次失败后，后验 $\propto\theta^{s}(1-\theta)^{f}\cdot\theta^{a-1}(1-\theta)^{b-1}$，把指数合并，仍是 Beta：</p>
+  $$\theta\mid\text{数据}\sim\text{Beta}(a+s,\ b+f),\qquad \E[\theta\mid\text{数据}]=\frac{a+s}{a+b+s+f}.$$
+  <p>例如先验是 $\text{Beta}(1,1)$，也就是认为 0 到 1 之间的胜率都一样可能。看到 3 胜 1 负，后验就是 $\text{Beta}(4,2)$，均值 $4/6\approx0.67$。A13 图 1 用它更新策略胜率。3.5 节的 Thompson 采样每一轮从这个后验里抽一个样本来做决策。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">岭回归与系数的方差（<a href="A11-linear-regression.html">A11</a>、<a href="B03-regularization.html">B03</a>）</div>
+  <p>3.8 节用回归预测「在当前市场状态下，这个交易所能拿到多少奖励」，还需要知道这个预测有多准。</p>
+  <p>线性模型 $\bm y=X\bm\theta+\bm\varepsilon$，噪声 $\Var(\bm\varepsilon)=\sigma^2I$，意思是每个观测的噪声方差都是 $\sigma^2$，而且互不相关。最小二乘（OLS）估计的 $\Var(\hat{\bm\theta})=\sigma^2(X\T X)^{-1}$（A11）。所以在新点 $\bm x$ 处，预测值 $\bm x\T\hat{\bm\theta}$ 的标准差是 $\sigma\sqrt{\bm x\T(X\T X)^{-1}\bm x}$。如果 $\bm x$ 附近的情况见过很多次，它就小；如果是没见过的方向，它就大。</p>
+  <p>数据太少时 $X\T X$ 没有逆矩阵，算不下去。岭回归（B03）给它加上 $\lambda I$，保证总能求逆：$\hat{\bm\theta}=(X\T X+\lambda I)^{-1}X\T\bm y$。LinUCB（3.8）把「预测值 + 若干倍标准差」当作乐观的估计。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">A/B 测试的样本量（<a href="C03-experiment-design.html">C03</a>）</div>
+  <p>A/B 测试把用户随机分成两组，各看一个版本，再比较转化率 $p_A,p_B$。每组要多少人才够？设双侧显著性为 $\alpha$，功效（真有差别时能查出来的概率）为 $1-\beta$，每组需要</p>
+  $$n=\frac{(z_{1-\alpha/2}+z_{1-\beta})^2\,[p_A(1-p_A)+p_B(1-p_B)]}{(p_B-p_A)^2}.$$
+  <p>$z$ 是标准正态的分位数。分母是差距的平方，所以差距小一半，人数要多到约 4 倍。例如转化率 0.10 对 0.12，$\alpha=0.05$、功效 80%，每组约 3839 人。</p>
+  <p>实验期间，一半流量一直给了较差的版本。这份代价换来的是对差异的无偏估计和可控的错误率。C03 还讨论了「中途偷看结果」的问题和允许中途看的序贯检验。老虎机走另一个极端：一边实验，一边把流量移向表现好的版本。3.9 节比较两者。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">KL 散度（<a href="B16-generative-models.html">B16</a>）</div>
+  <p>两个交易所的成交率很接近时，要看很多单才能分清；差得远，看几单就够了。KL 散度量的就是「有多容易分清」。对两个分布 $P$ 和 $Q$，$\mathrm{KL}(P\,\|\,Q)=\E_P[\ln(p(X)/q(X))]\ge0$，等号当且仅当 $P=Q$。对两个 Bernoulli 分布，它写成</p>
+  $$\mathrm{kl}(p,q)=p\ln\frac pq+(1-p)\ln\frac{1-p}{1-q}.$$
+  <p>假设数据真的来自 $P$。每看一个样本，平均得到 $\mathrm{kl}(p,q)$ 这么多「不是 $Q$」的证据，单位叫纳特。例如 $\mathrm{kl}(0.5,0.6)\approx0.0204$，要攒够 1 纳特的证据，约需 $1/0.0204\approx49$ 个样本。</p>
+  <p>Pinsker 不等式把它和普通的差距联系起来：$\mathrm{kl}(p,q)\ge2(p-q)^2$。上面的例子里右边是 0.02，两边几乎相等。3.6 节的下界就用 KL 散度来写。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>臂</td><td>arm</td><td>一个可以选的选项，例如一个交易所、一套交易策略、一个页面版本。每选一次，得到一个随机的奖励</td></tr>
+<tr><td>策略（算法）</td><td>policy</td><td>根据过去的记录，决定下一轮选哪个臂的规则。注意它和「交易策略」不同：交易策略在本章里是被选的臂</td></tr>
+<tr><td>探索 / 利用</td><td>exploration / exploitation</td><td>为了多了解而选不熟悉的臂 / 选目前看来最好的臂</td></tr>
+<tr><td>遗憾</td><td>regret</td><td>$R_T=T\mu^*-\E[\sum_tX_t]$：和一直选最优臂相比，$T$ 轮下来平均少赚多少</td></tr>
+<tr><td>差距</td><td>gap</td><td>$\Delta_a=\mu^*-\mu_a$：臂 $a$ 比最优臂差多少</td></tr>
+<tr><td>大 O 记号</td><td>big-O notation</td><td>只看增长得有多快，不管前面的常数。遗憾是 $O(\ln T)$，意思是它不超过某个常数乘以 $\ln T$</td></tr>
+<tr><td>先探索后利用</td><td>explore-then-commit (ETC)</td><td>每个臂先试 $m$ 次，之后永远选样本均值最大的</td></tr>
+<tr><td>置信上界</td><td>upper confidence bound (UCB)</td><td>样本均值加上一个「了解得越少就越大」的奖励项，选加完之后最高的臂</td></tr>
+<tr><td>UCB1 / KL-UCB</td><td>—</td><td>UCB 的两个版本，区别在奖励项怎么算。UCB1 用 Hoeffding 不等式，公式简单，但探索偏多；KL-UCB 用 KL 散度，探索得更省</td></tr>
+<tr><td>Thompson 采样</td><td>Thompson sampling</td><td>从每个臂均值的后验中各随机抽一个值，选抽到的值最大的臂</td></tr>
+<tr><td>概率匹配</td><td>probability matching</td><td>选某个臂的概率，等于目前认为「它是最优臂」的概率</td></tr>
+<tr><td>一致的策略</td><td>consistent policy</td><td>不管各臂的均值是多少，遗憾都比 $T^{a}$ 增长得慢，这里 $a$ 可以是任意小的正数。它排除了只在某些问题上碰巧表现好的规则</td></tr>
+<tr><td>上下文老虎机</td><td>contextual bandit</td><td>每轮先看到特征 $\bm x_t$（例如波动率），再选臂。哪个臂最好，取决于 $\bm x_t$</td></tr>
+<tr><td>非平稳</td><td>non-stationary</td><td>各臂的均值会随时间变化</td></tr>
+<tr><td>最优臂识别</td><td>best-arm identification</td><td>目标是有把握地找出最优臂，不在意过程中损失多少</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01：期望的线性性、全期望公式</li>
+      <li>A06：Hoeffding 不等式</li>
+      <li>A13：Beta–Bernoulli 共轭；A11 / B03：岭回归与系数方差</li>
+      <li>C03：A/B 测试的样本量与偷看问题</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>写出遗憾分解 $R_T=\sum_a\Delta_a\E[N_a(T)]$ 并用它分析任何算法</li>
+      <li>从 Hoeffding 推出 UCB1 的指数与 $8\ln T/\Delta^2$ 的次数上界</li>
+      <li>实现 ε-greedy、UCB1、KL-UCB、Thompson 采样并比较它们的遗憾</li>
+      <li>解释 Lai–Robbins 下界的含义，以及为什么它只管 $T$ 很大的时候</li>
+      <li>在漂移环境中选择折扣或窗口，在有特征时使用 LinUCB</li>
+      <li>判断一个业务问题该用 A/B 测试还是老虎机</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：把限价单发到哪个交易所？</h2>
+<p>你在做智能订单路由：每来一笔小额限价单，要在若干个交易所里选一个挂出去，规定时间内成交记为 1，否则为 0。各交易所的成交率事先未知，只能边发单边统计；每发一单到差的交易所，平均就少成交一点。</p>
+<p><strong>朴素做法一：每个交易所先试一次，以后都发给成交率最高的。</strong>第一次的结果几乎全是运气。设真实成交率为 0.55 和 0.45。好交易所第一次没成交的概率是 $1-0.55=0.45$，差交易所第一次成交的概率也是 0.45，两件事同时发生的概率是 $0.45\times0.45\approx20\%$。这时好交易所的估计停在 0，而差交易所已经成交过一次，估计永远大于 0。你再也不会回到好交易所，每一单都在吃亏。损失和单数成正比，这叫遗憾<em>线性</em>增长。</p>
+<p><strong>朴素做法二：每个交易所先各试 100 次，再固定选最好的。</strong>这是 A/B 测试的思路。但 100 怎么定？差距大时，100 次太多，白白浪费；差距小时又不够，仍会选错，而选错以后又是线性的损失。差距是多少，恰恰是你事先不知道的。</p>
+<p>好的算法只在<em>还不确定</em>的选项上继续探索，越有把握，探索得越少。有两种办法做到这一点：</p>
+<ul>
+  <li><strong>乐观。</strong>给每个交易所打分时，不看它「平均有多好」，而看「照现有的数据，它<em>最好可能</em>有多好」，然后挑分数最高的。分数高只有两种原因：要么它真的好，那就选对了；要么是试得太少、还说不准，那么试一试正好能学到东西。这就是 UCB。</li>
+  <li><strong>按把握大小随机选。</strong>用后验分布表示对每个成交率的判断，每一轮从各个后验里各抽一个值，谁抽到的值最大就选谁。这就是 Thompson 采样。</li>
+</ul>
+<p>两种办法都能让遗憾只按 $\ln T$ 增长，$T$ 是总轮数。这有多慢？$T$ 从 1 000 增加到 1 000 000，线性的遗憾变成 1 000 倍，而 $\ln T$ 只从 6.9 变到 13.8，刚好翻一倍。本章会完整证明 UCB 的结论，Thompson 采样的结论引用文献。3.6 节还会说明：长期来看，没有哪种靠得住的算法能比 $\ln T$ 增长得更慢。</p>
+
+<div class="viz" id="viz-greedy">
+  <p class="viz-title"><span class="viz-no">图 1</span>贪心为什么会被锁死</p>
+  <p class="viz-desc">这张图演示「朴素做法一」会出什么事。这种只选目前看来最好的做法叫贪心：每个臂（交易所）先各试 $m_0$ 次，之后永远选样本均值更大的，并列时随机。两个交易所的成交率是 $\mu_1=0.5+\Delta/2$（好）与 $\mu_2=0.5-\Delta/2$（差）。左图：独立运行 400 次，每次 1 000 单，画出「发往好交易所的比例」的直方图。右图：如果最后 100 单里多数发往差交易所，就算「锁死」，曲线是锁死的比例随 $m_0$ 的变化，每个 $m_0$ 跑 200 次，每次 600 单。虚线是下界 $(1-\mu_1)^{m_0}[1-(1-\mu_2)^{m_0}]$，也就是「好交易所试的 $m_0$ 次全没成交，而差交易所至少成交一次」的概率。</p>
+  <div class="controls" id="ctl-greedy"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-greedy-h"></div>
+    <div class="sc-chart" id="ch-greedy-l"></div>
+  </div>
+  <div id="ro-greedy"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $m_0=1$、$\Delta=0.1$，看左图两端的柱子各有多高。</li>
+      <li>把 $m_0$ 增加到 10、30，再把 $\Delta$ 调到 0.02，看读数里的锁死比例。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>直方图两头高、中间空。大部分运行几乎全发往好交易所，但有相当一部分几乎全发往差交易所。原因是贪心一旦认定某一家，就很少再给另一家翻身的机会。$m_0=1$ 时锁死比例高于下界 $0.45\times0.45\approx0.20$，因为下界只算了「好交易所一次都没成交」这一种锁死方式，实际还有别的方式。</li>
+      <li>$m_0$ 增大，锁死比例下降，但前期固定的探索也要付成本。差距 $\Delta$ 很小时，即使 $m_0=30$，锁死比例依然很高，因为 30 次还不足以分清两家。固定的探索量没法同时适应大差距与小差距。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 问题设定与遗憾分解</h3>
+<p>要比较不同的做法，先得有一把尺子。这一节把「边学边做」写成数学问题，定义遗憾，再把遗憾拆成一个个选项各自的贡献。后面所有分析都靠这个拆法。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">随机多臂老虎机</div>
+  <p>有 $K$ 个臂。臂 $a\in\{1,\dots,K\}$ 的奖励独立同分布于某个未知分布 $\nu_a$，均值 $\mu_a$。本章多数情况下奖励取值于 $[0,1]$，例如成交记 1、不成交记 0 的 Bernoulli 分布。</p>
+  <p>在第 $t=1,2,\dots,T$ 轮，策略根据历史 $H_{t-1}=(A_1,X_1,\dots,A_{t-1},X_{t-1})$（可以再加上自己的随机数）选一个臂 $A_t$，得到奖励 $X_t\sim\nu_{A_t}$。记</p>
+  $$\mu^*=\max_a\mu_a,\qquad \Delta_a=\mu^*-\mu_a\ge0,\qquad N_a(t)=\sum_{s=1}^{t}\ind\{A_s=a\}.$$
+  <p>$\mu^*$ 是最优臂的均值。$\Delta_a$ 是臂 $a$ 的差距，也就是每选它一次平均少赚多少，最优臂的差距为 0。$N_a(t)$ 是前 $t$ 轮中选了臂 $a$ 的次数，所有臂的次数加起来就是轮数：$\sum_aN_a(t)=t$。<strong>遗憾</strong>定义为</p>
+  $$R_T=T\mu^*-\E\Big[\sum_{t=1}^TX_t\Big].$$
+  <p>第一项是「从第一轮起就知道最优臂，并一直选它」平均能赚到的，第二项是你的策略平均赚到的，两者之差就是期望损失。期望同时对两种随机性取平均：奖励的随机，和策略自身的随机。</p>
+</div>
+
+<p>定义里的遗憾是一个总数，看不出钱亏在哪里。下面的定理把它拆开：每个臂的贡献，等于「选它一次亏多少」乘以「平均选了它多少次」。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">遗憾分解</div>
+  $$R_T=\sum_{a=1}^K\Delta_a\,\E\big[N_a(T)\big].$$
+</div>
+<p>推导的思路是：先把策略赚到的总奖励，从「按轮加」改成「按臂加」；再把 $T\mu^*$ 也写成按臂加的样子；最后两式相减。第四行把 $\mu_{A_t}$ 写成了一个和：$\mu_{A_t}=\sum_a\mu_a\ind\{A_t=a\}$，被选中的那个臂对应的指示函数是 1，其余都是 0。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\Big[\sum_{t=1}^TX_t\Big] &= \sum_{t=1}^T\E\big[X_t\big] && \text{期望的线性性} \\
+&= \sum_{t=1}^T\E\Big[\E\big[X_t\mid H_{t-1},A_t\big]\Big] && \text{全期望公式} \\
+&= \sum_{t=1}^T\E\big[\mu_{A_t}\big] && \text{给定 }A_t=a\text{，}X_t\text{ 与历史独立，均值 }\mu_a \\
+&= \sum_{t=1}^T\E\Big[\sum_{a=1}^K\mu_a\ind\{A_t=a\}\Big] && \text{每轮只选一个臂，和里恰有一项非零} \\
+&= \sum_{a=1}^K\mu_a\,\E\Big[\sum_{t=1}^T\ind\{A_t=a\}\Big]=\sum_{a=1}^K\mu_a\,\E[N_a(T)] && \text{交换求和顺序，括号里是次数} \\
+T\mu^* &= \sum_{a=1}^K\mu^*\,\E[N_a(T)] && \textstyle\sum_aN_a(T)=T\text{，两边乘 }\mu^* \\
+R_T=T\mu^*-\E\Big[\sum_tX_t\Big] &= \sum_{a=1}^K(\mu^*-\mu_a)\,\E[N_a(T)]=\sum_{a=1}^K\Delta_a\,\E[N_a(T)] && \text{两式相减}
+\end{aligned}
+$$
+</div>
+<p>结论是：<strong>要让遗憾小，就要让每个次优臂被选的次数少</strong>，差距越大的臂越不能多选。$\Delta_a$ 由问题决定，算法能控制的只有次数。所以后面所有上界证明，都是在估计 $\E[N_a(T)]$。</p>
+<p>注意遗憾用<em>均值</em>计算。某次运行可能因运气好，赚得比「一直选最优臂」还多，但期望遗憾总是 $\ge0$。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例：三个交易所的遗憾</div>
+  <p class="step"><b>第 1 步</b>成交率 $\mu=(0.6,\ 0.5,\ 0.4)$，所以 $\mu^*=0.6$，差距 $\Delta=(0,\ 0.1,\ 0.2)$。</p>
+  <p class="step"><b>第 2 步</b>某算法在 $T=100$ 单中平均发往三个交易所 $\E[N]=(70,\ 20,\ 10)$ 次。</p>
+  <p class="step"><b>第 3 步</b>遗憾 $R_{100}=0\times70+0.1\times20+0.2\times10=2+2=4$：相当于比「全发第一个」平均少成交 4 单。直接算也一样：$100\times0.6-(70\times0.6+20\times0.5+10\times0.4)=60-56=4$。</p>
+  <p class="step"><b>第 4 步</b>Python [3] 在同一问题上模拟验证。算法是 3.2 节要讲的 ε-greedy，$\varepsilon=0.1$，$T=1000$，运行 2 000 次。直接累加 $\sum_t(\mu^*-\mu_{A_t})$，平均为 28.155；按 $\sum_a\Delta_a\cdot\overline{N_a}$ 算，也是 28.155，这里 $\overline{N_a}$ 是各次运行的平均次数。两种算法只是求和的顺序不同，每次运行都相等，平均后当然也相等。</p>
+</div>
+
+<div class="viz" id="viz-decomp">
+  <p class="viz-title"><span class="viz-no">图 2</span>遗憾分解：每个次优臂贡献多少</p>
+  <p class="viz-desc">这张图把总遗憾按臂拆开，看钱主要亏在哪几个臂上。5 个交易所的成交率 $\mu=(0.40,0.45,0.50,0.55,0.60)$，100 次运行取平均。左图：横轴是轮次，每一层的厚度是一个次优臂的贡献 $\Delta_a\,\overline{N_a(t)}$，黑色虚线是直接累加的遗憾 $\sum_{s\le t}(\mu^*-\mu_{A_s})$。右图：到第 $T$ 轮为止，各臂平均被选的次数 $\overline{N_a(T)}$。</p>
+  <div class="controls" id="ctl-decomp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-decomp-s"></div>
+    <div class="sc-chart" id="ch-decomp-n"></div>
+  </div>
+  <div id="ro-decomp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换三种算法，比较堆叠面积的形状。</li>
+      <li>把 $T$ 从 1 000 拉到 5 000，看左图的顶端在后段是继续直线上升，还是逐渐变平；再看右图里哪几个次优臂的次数还在明显增加。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>堆叠的顶端与虚线完全重合：遗憾分解是恒等式，不是近似。</li>
+      <li>ε-greedy 的面积后段接近直线上升，连差距最大的臂（0.40）也一直在贡献。因为它探索时不分好坏，明知很差的臂也照样试。</li>
+      <li>Thompson 的曲线逐渐变平，贡献最大的是差距最小、最难区分的臂（0.55）。明显差的臂很快就不选了。</li>
+      <li>UCB1 的遗憾最大，且四个次优臂都贡献不少：它对每个臂的探索都偏多，原因见 3.4 节。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 贪心、ε-greedy 与先探索后利用</h3>
+<p>先看三种最容易想到的做法。它们分别是：不专门探索、一直按固定比例探索、开头集中探索一次。用遗憾分解可以算出每种做法亏在哪里。</p>
+<p><strong>贪心</strong>永远选样本均值最大的臂。第 2 节已经看到，它有一定的概率被永久锁死在次优臂上，而且这个概率不会随 $T$ 变大而消失。于是次优臂平均被选的次数和 $T$ 成正比，写成 $\E[N_a(T)]\ge cT$，$c$ 是某个正的常数，遗憾就是线性的。设两个臂先各试 $m_0$ 次，之后锁死在差臂上的概率为 $p_{\text{lock}}$。锁死以后还剩 $T-2m_0$ 轮，每轮亏 $\Delta$，所以 $R_T\ge p_{\text{lock}}\,\Delta\,(T-2m_0)$。</p>
+<p><strong>ε-greedy</strong> 每一轮掷一次骰子：以概率 $1-\varepsilon$ 选样本均值最大的臂，以概率 $\varepsilon$ 在 $K$ 个臂中均匀随机选一个。每个臂都会被不断重新尝试，所以它不会被锁死。但探索从不停止，这会带来线性的遗憾。推导的思路是：先算每一轮因探索而选中某个臂的概率，再对所有轮求和，最后代入遗憾分解。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(A_t=a) &\ge \P(\text{第 }t\text{ 轮探索})\cdot\P(\text{探索时选中 }a)=\varepsilon\cdot\frac1K && \text{利用时也可能选中 }a\text{，这里只算探索的部分，所以是 }\ge \\
+\E[N_a(T)] &= \sum_{t=1}^T\P(A_t=a)\ge\frac{\varepsilon T}{K} && \E[\ind\{A_t=a\}]=\P(A_t=a)\text{，再对 }T\text{ 轮求和} \\
+R_T &= \sum_a\Delta_a\E[N_a(T)]\ge\frac{\varepsilon T}{K}\sum_a\Delta_a && \text{代入遗憾分解}
+\end{aligned}
+$$
+</div>
+<p>所以固定 $\varepsilon$ 的遗憾至少随 $T$ 线性增长，平均每轮至少亏 $\frac{\varepsilon}{K}\sum_a\Delta_a$。在 5 个交易所的例子里，随机选一个平均亏 $\frac1K\sum_a\Delta_a=0.1$；$\varepsilon=0.1$ 时平均每 10 轮探索一次，于是平均每轮至少损失 $0.1\times0.1=0.01$。哪怕早就知道哪家最好，这笔钱也要一直付下去。</p>
+<p>补救办法是让 $\varepsilon_t$ 随时间衰减，开头多探索，后来越来越少。例如 $\varepsilon_t=\min(1,\,cK/t)$，$c$ 是要自己定的常数。前 $cK$ 轮全在探索；之后每轮探索的概率是 $cK/t$，加起来大约是 $cK\ln\frac{t}{cK}$。所以前 $t$ 轮的期望探索次数约为 $cK(1+\ln\frac{t}{cK})$，只按 $\ln t$ 增长。</p>
+<p>Auer 等（2002）证明，只要 $c$ 够大，衰减 ε-greedy 的遗憾就是 $O(\ln T)$，也就是不超过某个常数乘以 $\ln T$。多大才算够？设 $d$ 是次优臂里最小的差距，$c$ 至少要有 $1/d^2$ 的量级，写作 $c\gtrsim1/d^2$：差距越小，越要多探索。麻烦在于，这需要事先知道差距大概是多少。$c$ 取小了，探索很快变得极少，表现接近贪心；取大了，又在早期浪费。</p>
+
+<div class="viz" id="viz-eps">
+  <p class="viz-title"><span class="viz-no">图 3</span>ε-greedy：线性遗憾与 ε 的权衡</p>
+  <p class="viz-desc">这张图看两件事：探索的比例取多大合适，以及让它衰减有没有好处。设置同图 2 的 5 个交易所，$T=3000$，100 次运行平均。左图是累积遗憾随轮次的变化：橙线是你所选的设置，灰线是贪心（$\varepsilon=0$），蓝线是 UCB1（3.3 节），虚线是纯探索部分的下界 $\varepsilon t\cdot\frac1K\sum_a\Delta_a$。右图是跑完 3000 轮的总遗憾 $R_T$ 随固定 $\varepsilon$ 的变化，水平线为衰减方案 $\varepsilon_t=\min(1,cK/t)$ 的 $R_T$。</p>
+  <div class="controls" id="ctl-eps"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-eps-c"></div>
+    <div class="sc-chart" id="ch-eps-g"></div>
+  </div>
+  <div id="ro-eps"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\varepsilon$ 从 0 拖到 0.5，观察左图曲线的斜率与右图的 U 形。</li>
+      <li>勾选「ε 衰减」，把 $c$ 从 1 调到 20。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>右图大致呈 U 形，最优的 $\varepsilon$ 在 0.1 附近。左端 $\varepsilon=0$ 就是贪心，一部分运行锁死，平均遗憾已经不小。$\varepsilon$ 稍大于 0，锁死就能慢慢解开，遗憾明显下降。再大则探索成本占主导，左图曲线变成斜率约 $0.1\varepsilon$ 的直线，紧贴虚线上方。</li>
+      <li>衰减方案的曲线后段变平。$c=1$ 时探索减少得太快，读数里「遗憾 $>150$ 的运行比例」明显更高；默认种子下 $c=5$ 左右最好。</li>
+      <li>在 $T=3000$ 内，$\varepsilon\approx0.1$ 或调好的衰减方案，遗憾只有 UCB1 的一半左右，因为 UCB1 探索得偏多（3.4 节）。但 ε-greedy 的好成绩依赖于调参，而且固定 $\varepsilon$ 时，时间一长终究是线性的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>先探索后利用（explore-then-commit，ETC）</strong>：每个臂先各试 $m$ 次，然后永远选探索阶段样本均值最大的臂。这就是「先做 A/B 测试、再全量上线」。问题是 $m$ 该取多大。试得少，容易选错，后面一直亏；试得多，试的过程本身就在亏。</p>
+<p>用两个臂、奖励为方差 1 的正态分布，可以把这笔账算清楚。设臂 1 更好，$\mu_1-\mu_2=\Delta>0$。思路是：先写出遗憾和「选错」概率的关系，再算选错的概率，得到一个只含 $m$ 的上界，最后求导找出让上界最小的 $m$。</p>
+<p>第一行是这样来的：探索期里，差的臂 2 被选了 $m$ 次；如果选错，剩下的 $T-2m$ 轮也全给臂 2。</p>
+<div class="derive">
+$$
+\begin{aligned}
+R_T(m) &= \Delta\,\E[N_2(T)]=\Delta\big[m+(T-2m)\,\P(\text{选错})\big] && \text{遗憾分解} \\
+\hat\mu_2-\hat\mu_1 &\sim \N\Big(-\Delta,\ \frac2m\Big) && \text{方差各为 }1/m\text{，独立所以相加} \\
+\P(\text{选错}) &= \P(\hat\mu_2-\hat\mu_1>0)=\Phi\Big(-\Delta\sqrt{m/2}\Big) && \text{标准化：}(0-(-\Delta))/\sqrt{2/m} \\
+&\le \exp\Big(-\frac{m\Delta^2}{4}\Big) && \text{正态尾部的上界 }\Phi(-x)\le e^{-x^2/2}\ (x\ge0) \\
+R_T(m) &\le m\Delta+T\Delta\,e^{-m\Delta^2/4} && \text{代回第一行，并用 }T-2m\le T \\
+\frac{\d}{\d m}\big[m\Delta+T\Delta e^{-m\Delta^2/4}\big] &= \Delta-\frac{T\Delta^3}{4}e^{-m\Delta^2/4}=0 && \text{对 }m\text{ 求导，令其为 0} \\
+m^* &= \frac4{\Delta^2}\ln\frac{T\Delta^2}{4} && \text{解出 }m\text{（要求 }T\Delta^2>4\text{）} \\
+R_T(m^*) &\le \frac4\Delta\ln\frac{T\Delta^2}4+\frac4\Delta=\frac4\Delta\Big(1+\ln\frac{T\Delta^2}4\Big) && \text{代回：}e^{-m^*\Delta^2/4}=4/(T\Delta^2)
+\end{aligned}
+$$
+</div>
+<p>这里 $\Phi$ 是标准正态的分布函数，$\Phi(-x)$ 是「低于 $-x$」的概率，由对称性也等于「高于 $x$」的概率。选错就是正态变量比它的均值高出 $\Delta\sqrt{m/2}$ 个标准差以上，所以出现了 $\Phi(-\Delta\sqrt{m/2})$。第五行是关键：第一项 $m\Delta$ 是探索的成本，随 $m$ 增加；第二项是选错的代价，随 $m$ 按指数减少。最好的 $m$ 在两者的平衡处。最后一行把 $m^*$ 代回这两项：第一项变成 $m^*\Delta=\frac4\Delta\ln\frac{T\Delta^2}4$，第二项变成 $T\Delta\cdot\frac4{T\Delta^2}=\frac4\Delta$。</p>
+<p>所以「知道 $\Delta$ 的 ETC」也能做到 $O(\ln T/\Delta)$ 的遗憾。问题在于 $m^*$ 依赖未知的 $\Delta$。$m$ 取小了，$\Delta$ 小时选错的概率大，遗憾线性；取大了，$\Delta$ 大时白白浪费。</p>
+<p>如果只知道差距不会超过某个上限，此外对 $\Delta$ 一无所知，$m$ 就只能按最坏的情况来定。看前面的上界 $m\Delta+T\Delta e^{-m\Delta^2/4}$，对两项分别找最坏的 $\Delta$：</p>
+<ul>
+  <li>第一项 $m\Delta$：差距有上限，所以它最多和 $m$ 成正比。</li>
+  <li>第二项 $T\Delta e^{-m\Delta^2/4}$：对 $\Delta$ 求导可知，它在 $\Delta=\sqrt{2/m}$ 时最大。差距再小，选错也亏不多；差距再大，又不容易选错。把 $\sqrt{2/m}$ 代进去，它和 $T/\sqrt m$ 成正比。</li>
+</ul>
+<p>一项随 $m$ 增大，一项随 $m$ 减小，让 $m$ 和 $T/\sqrt m$ 相等最合适，得 $m=T^{2/3}$。所以最好的选择是 $m\propto T^{2/3}$，保证遗憾不超过 $O(T^{2/3})$ 的量级。</p>
+<p>3.4 节会证明，UCB 不需要知道 $\Delta$，就能保证 $O(\sqrt{KT\ln T})$。两者的差别要在 $T$ 变大时看。$T$ 从 1 000 变到 1 000 000，$T^{2/3}$ 变成 100 倍，$\sqrt T$ 只变成约 32 倍；连 $\sqrt{\ln T}$ 一起算，也只有约 45 倍。</p>
+<p>另外，$m^*$ 是让<em>上界</em>最小的值，不是让遗憾本身最小的值，所以比精确的最优值偏大，也就是偏保守。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例：ETC 该探索多少次</div>
+  <p class="step"><b>第 1 步</b>两个策略的日收益，标准化后方差为 1，均值差 $\Delta=0.2$，计划运行 $T=10\,000$ 天。</p>
+  <p class="step"><b>第 2 步</b>代入公式：$T\Delta^2/4=10\,000\times0.04/4=100$，$m^*=\frac{4}{0.04}\ln100=100\times4.605=460.5$，取 461。</p>
+  <p class="step"><b>第 3 步</b>精确遗憾是推导第一行和第三行合起来：$R(m)=0.2m+(10\,000-2m)\times0.2\times\Phi(-0.2\sqrt{m/2})$。取 $m=461$，选错的概率 $\Phi(-0.2\times15.18)=\Phi(-3.04)\approx0.0012$。探索成本是 $0.2\times461=92.2$。剩下 $10\,000-2\times461=9\,078$ 天，把天数、差距和选错的概率三者相乘，选错的代价约 2.2。合计 $R\approx92.2+9\,078\times0.2\times0.0012\approx94.4$。Python [4]：94.37。</p>
+  <p class="step"><b>第 4 步</b>逐个 $m$ 扫描，精确最优是 $m=279$，遗憾 72.95。取 $m=50$，选错的概率高达 $\Phi(-1)=0.159$，遗憾 324.14，几乎全是选错的代价。取 $m=1000$，几乎不会选错，但探索本身就花掉 200。在图 4 中把 $\Delta$ 设为 0.2、$T=10\,000$ 可以复现这些数。</p>
+</div>
+
+<div class="viz" id="viz-etc">
+  <p class="viz-title"><span class="viz-no">图 4</span>先探索后利用：探索量的两难</p>
+  <p class="viz-desc">这张图看探索次数 $m$ 太少和太多各会怎样，以及最好的 $m$ 怎样随差距变化。两臂正态奖励，方差 1，差距 $\Delta$。横轴是 $m$，纵轴是遗憾，两个轴都是对数刻度。曲线为精确遗憾 $R_T(m)=m\Delta+(T-2m)\Delta\,\Phi(-\Delta\sqrt{m/2})$，圆点为 2 000 次蒙特卡洛模拟。两条竖线为精确最优 $m$（绿）与公式 $m^*=\frac4{\Delta^2}\ln\frac{T\Delta^2}4$（橙）。</p>
+  <div class="controls" id="ctl-etc"></div>
+  <div class="sc-chart" id="ch-etc" style="height:340px"></div>
+  <div id="ro-etc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $\Delta=0.2$、$T=10\,000$，读出两条竖线处的遗憾。</li>
+      <li>盯住横轴上一个固定的 $m$，把 $\Delta$ 从 0.05 拖到 1，看曲线最低点怎样移走。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>曲线左侧很高，因为 $m$ 太小，常常选错，后面一直亏；右侧又升上去，因为 $m$ 太大，探索成本 $m\Delta$ 占主导。蒙特卡洛圆点落在曲线上，说明公式算对了。公式的 $m^*$ 在精确最优的右边，遗憾高出一截但量级相同。例外是 $T=1000$、$\Delta=0.05$：这时 $T\Delta^2<4$，公式不适用，橙线不会出现。</li>
+      <li>最优的 $m$ 随 $\Delta$ 剧烈移动。$T=10\,000$ 时，$\Delta=0.05$ 要探索一千多次，$\Delta=1$ 二十多次就够。所以一个固定的 $m$ 不可能对所有 $\Delta$ 都好。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) 4 个臂的差距为 $(0,\,0.05,\,0.1,\,0.3)$，某算法 $T=1000$ 时 $\E[N]=(850,\,100,\,40,\,10)$。遗憾是多少？哪个臂贡献最多？(b) 为什么 ε-greedy 的遗憾下界中出现的是 $\sum_a\Delta_a$ 的平均，而不是最小差距？(c) ETC 中若 $T\Delta^2\le4$，$m^*$ 公式给出非正数，这说明什么？</p>
+  <p><strong>答</strong>：(a) $0.05\times100+0.1\times40+0.3\times10=5+4+3=12$，差距最小的臂贡献最多，因为它被选的次数多。(b) 探索时均匀地选所有臂，包括差距很大的臂，所以每次探索的平均损失是 $\frac1K\sum_a\Delta_a$。(c) 差距太小、时间太短，花在探索上的成本收不回来，不如不探索。随便选一个臂一直用下去，有一半机会选对，遗憾是 $T\Delta/2\le2/\Delta$，平均每轮只亏 $\Delta/2$。</p>
+</details>
+<h3>3.3 UCB：从 Hoeffding 不等式到置信上界</h3>
+<p>贪心的问题是只看估计值，不看这个估计有多可靠：试过 1 次得到的 0，和试过 1 000 次得到的 0，它一视同仁。UCB（upper confidence bound，置信上界）的原则叫「面对不确定性保持乐观」（optimism in the face of uncertainty）。具体做法是：给每个臂算一个上界，使真实均值几乎不可能比它还高，然后选上界最大的臂。</p>
+<p>选中的臂有两种可能。如果它真的好，我们在利用。如果它其实不好，它的上界之所以高，只是因为样本少；选它几次，上界就会迅速下降，以后就很少选了，这几次是在探索。这样探索就有了针对性：只探索那些<em>还有可能</em>是最优的臂。</p>
+<p>上界从哪来？设臂 $a$ 已被选了 $n$ 次，样本均值 $\hat\mu_{a,n}$，奖励取值于 $[0,1]$。我们要在样本均值上加一个 $c$，使得 $\mu_a\le\hat\mu_{a,n}+c$ 以很高的概率成立。思路是：先用 Hoeffding 不等式写出「上界失效」的概率，再规定这个概率不超过 $\delta$，反过来解出 $c$，最后选一个合适的 $\delta$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P\big(\mu_a\ge\hat\mu_{a,n}+c\big) &= \P\big(\hat\mu_{a,n}-\mu_a\le-c\big)\le e^{-2nc^2} && \text{上界失效就是「低估了至少 }c\text{」，用 Hoeffding 的右边那式} \\
+e^{-2nc^2} &= \delta && \text{要求失效的概率不超过 }\delta \\
+c &= \sqrt{\frac{\ln(1/\delta)}{2n}} && \text{两边取对数得 }2nc^2=\ln(1/\delta)\text{，再解出 }c \\
+\delta=t^{-4}\ \Rightarrow\ c &= \sqrt{\frac{4\ln t}{2n}}=\sqrt{\frac{2\ln t}{n}} && \ln(1/\delta)=4\ln t\text{；让失效的概率随轮次 }t\text{ 快速变小}
+\end{aligned}
+$$
+</div>
+<p>为什么 $\delta$ 要随 $t$ 变小，还偏偏是 $t^{-4}$？因为每一轮都可能失效，轮数越多，累计失效的次数就越多。3.4 节的证明里，第 $t$ 轮要考虑约 $t^2$ 种情况，所以要让 $\sum_tt^{-4}\cdot t^2$ 这个总和有限。$t^{-4}\cdot t^2=t^{-2}$，加到无穷也是有限的数。取 $t^{-4}$ 正好得到 Auer、Cesa-Bianchi 与 Fischer（2002）提出的 UCB1，它是 UCB 类算法里最基本的一个版本。</p>
+
+<div class="box def" id="fx-3">
+  <div class="box-title">UCB1 算法</div>
+  <p>前 $K$ 轮每个臂各选一次。之后在第 $t$ 轮，选</p>
+  $$A_t=\argmax_a\ \Big[\underbrace{\hat\mu_a(t-1)}_{\text{利用}}+\underbrace{\sqrt{\frac{2\ln t}{N_a(t-1)}}}_{\text{探索奖励项}}\Big],$$
+  <p>其中 $\hat\mu_a(t-1)$ 与 $N_a(t-1)$ 是前 $t-1$ 轮中臂 $a$ 的样本均值与次数。方括号里的总分叫 UCB 指数。注意「奖励项」和「奖励」是两回事：奖励是选了臂以后真正得到的结果 $X_t$；奖励项只是打分时额外加上的分数，不会真的赚到。</p>
+  <p>奖励项受两股力量影响。$N_a$ 在分母上：被选得越多，奖励项按 $1/\sqrt{N_a}$ 缩小，表示越来越有把握。$t$ 在分子上：奖励项按 $\sqrt{\ln t}$ 缓慢增大。长时间没被选的臂，奖励项会慢慢涨回来，保证每个臂都会被一次次重新检查。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">逐步算例：第 11 单发往哪个交易所</div>
+  <p class="step"><b>第 1 步</b>前 10 单的记录：交易所 1、2、3 分别下了 $N=(4,\ 3,\ 3)$ 单，成交 $(2,\ 2,\ 1)$ 单。样本均值 $\hat\mu=(0.500,\ 0.667,\ 0.333)$。</p>
+  <p class="step"><b>第 2 步</b>第 $t=11$ 轮：$2\ln11=2\times2.3979=4.7958$。奖励项：交易所 1 为 $\sqrt{4.7958/4}=\sqrt{1.1989}=1.0950$；交易所 2、3 为 $\sqrt{4.7958/3}=\sqrt{1.5986}=1.2644$。</p>
+  <p class="step"><b>第 3 步</b>UCB 指数：$0.500+1.0950=1.5950$，$0.667+1.2644=1.9310$，$0.333+1.2644=1.5977$。选交易所 2。</p>
+  <p class="step"><b>第 4 步</b>看交易所 3：均值最低，指数却略高于交易所 1，因为它只试了 3 次，不确定性更大。指数大于 1 也不矛盾，它是「乐观的上界」，不是概率。</p>
+  <p class="step"><b>第 5 步</b>对照 ε-greedy（$\varepsilon=0.1$）：选交易所 2 的概率是 $0.9+0.1/3=0.9333$，选 1、3 各 $0.0333$，并不区分交易所 1 和 3 的不确定性。Python [1] 给出相同数值；在图 5 选「算例」可以看到同样的柱子。</p>
+</div>
+
+<div class="viz" id="viz-ucb">
+  <p class="viz-title"><span class="viz-no">图 5</span>UCB1 的内部状态</p>
+  <p class="viz-desc">这张图让你看到 UCB1 每一轮在比较什么。左图：每个臂一根柱子，柱高是样本均值，误差线顶端是 UCB 指数，误差线的长度就是奖励项；菱形为真实均值，只在随机运行模式下显示；被选中的臂用橙色标出。右图：奖励项 $\sqrt{2\ln t/n}$ 随次数 $n$ 的曲线（当前 $t$），圆点为各臂当前的 $N_a$。「随机运行」为 5 个交易所上的一次 UCB1 运行，拖动 $t$ 回放。</p>
+  <div class="controls" id="ctl-ucb"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ucb-b"></div>
+    <div class="sc-chart" id="ch-ucb-c"></div>
+  </div>
+  <div id="ro-ucb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例」，核对三根柱子的指数 1.5950、1.9310、1.5977。</li>
+      <li>选「随机运行」，把 $t$ 从 10 拖到 1 000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>早期各臂都只试过几次，误差线很长，指数都很高，选择在各臂之间轮换。</li>
+      <li>随 $t$ 增大，最优臂（0.60）的次数最多，误差线最短。均值低的臂次数少，误差线长，刚好把指数抬到差不多的高度。所以各臂的指数始终相差不大：谁的指数冒头就选谁，一选它的奖励项就缩短，指数又落回来。UCB 就是这样分配探索的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 UCB1 的遗憾界</h3>
+<p>按 UCB1 去选，次优臂最多会被选多少次？下面的定理给出一个上限：大约 $8\ln T/\Delta_a^2$ 次，再加一个不随 $T$ 增长的小常数。差距越大的臂，这个上限越低。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">UCB1 的遗憾上界（Auer, Cesa-Bianchi &amp; Fischer 2002）</div>
+  <p>奖励取值于 $[0,1]$。对每个次优臂 $a$（$\Delta_a>0$），</p>
+  $$\E[N_a(T)]\le\frac{8\ln T}{\Delta_a^2}+1+\frac{\pi^2}{3},\qquad\text{从而}\qquad R_T\le\sum_{a:\Delta_a>0}\Big(\frac{8\ln T}{\Delta_a}+\Big(1+\frac{\pi^2}3\Big)\Delta_a\Big).$$
+</div>
+<p>后一个式子就是把前一个代入遗憾分解，每项乘上 $\Delta_a$。所以只需要证明前一个。</p>
+<p>证明的思路是：一个次优臂已经被选了足够多次（记为 $\ell$ 次），它的奖励项就很小了，小到补不上它和最优臂的差距。这时它还被选中，只可能是某次估计偏离太多，超出了奖励项的范围，我们说界「失效」了。而所有失效的概率加起来是有限的。分三步走：先把次数写成「前 $\ell$ 次」加「之后的次数」；再说明之后被选中必定有某个界失效；最后把失效的概率加起来。</p>
+<p>先约定记号。$c_{t,s}=\sqrt{2\ln t/s}$ 是第 $t$ 轮、某臂已被选 $s$ 次时的奖励项。$\hat\mu^*_s$ 是最优臂前 $s$ 次的样本均值，$\hat\mu_{a,s}$ 是臂 $a$ 前 $s$ 次的样本均值。门槛取 $\ell=\lceil8\ln T/\Delta_a^2\rceil$，$\lceil\cdot\rceil$ 表示向上取整。下面用 $N^*$ 和 $N_a$ 表示第 $t$ 轮之前最优臂和臂 $a$ 各被选了多少次。</p>
+<p><strong>第一步：把次数拆开。</strong></p>
+<div class="derive">
+$$
+\begin{aligned}
+N_a(T) &\le \ell+\sum_{t=K+1}^T\ind\{A_t=a,\ N_a(t-1)\ge\ell\} && \text{前 }\ell\text{ 次最多贡献 }\ell\text{，之后都有 }N_a\ge\ell \\
+\{A_t=a\} &\subseteq \big\{\hat\mu^*_{N^*}+c_{t,N^*}\le\hat\mu_{a,N_a}+c_{t,N_a}\big\} && \text{选了 }a\text{，说明它的指数不低于最优臂的指数} \\
+N_a(T) &\le \ell+\sum_{t=1}^{T}\ \sum_{s=1}^{t-1}\ \sum_{s_a=\ell}^{t-1}\ind\big\{\hat\mu^*_s+c_{t,s}\le\hat\mu_{a,s_a}+c_{t,s_a}\big\} && \text{把 }N^*,N_a\text{ 所有可能的取值都加上}
+\end{aligned}
+$$
+</div>
+<p>把第二行代进第一行，再把范围放大，就得到第三行。放大后只会多算，不会少算：每次选中 $a$，第二行说的那件事都会发生，而实际发生的那一对 $(N^*,N_a)$ 一定在求和里面。为什么要多加这两个求和？因为 $N^*$ 和 $N_a$ 本身取决于前面的运气，不能直接套用 Hoeffding 不等式。改成对每一对<em>固定</em>的 $s$ 和 $s_a$ 分别讨论，$\hat\mu^*_s$ 就是固定 $s$ 个独立样本的平均，不等式才能用。代价是把可能的情况全加了一遍，上界变松。</p>
+<p><strong>第二步：说明被选中意味着某个界失效。</strong>若 $\hat\mu^*_s+c_{t,s}\le\hat\mu_{a,s_a}+c_{t,s_a}$，则以下三件事至少有一件发生：</p>
+$$\text{(i)}\ \hat\mu^*_s\le\mu^*-c_{t,s},\qquad\text{(ii)}\ \hat\mu_{a,s_a}\ge\mu_a+c_{t,s_a},\qquad\text{(iii)}\ \mu^*<\mu_a+2c_{t,s_a}.$$
+<p>(i) 是最优臂被低估得太厉害，它的上界低于真实均值。(ii) 是臂 $a$ 被高估得太厉害。(iii) 是臂 $a$ 试得还不够，奖励项还大得足以盖过差距。用反证法：假设三件事都没发生，看看会推出什么。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{若 (i)(ii)(iii) 都不成立：}\quad \hat\mu^*_s+c_{t,s} &> \mu^* && \text{(i) 不成立，把 }c_{t,s}\text{ 移到左边} \\
+\mu^* &\ge \mu_a+2c_{t,s_a} && \text{(iii) 不成立} \\
+\mu_a+2c_{t,s_a} &> \hat\mu_{a,s_a}+c_{t,s_a} && \text{(ii) 不成立：}\hat\mu_{a,s_a}<\mu_a+c_{t,s_a}\text{，两边再加 }c_{t,s_a} \\
+\Rightarrow\ \hat\mu^*_s+c_{t,s} &> \hat\mu_{a,s_a}+c_{t,s_a} && \text{三式首尾相接：最优臂的指数更高，与假设矛盾}
+\end{aligned}
+$$
+</div>
+<p><strong>第三步：算这三件事的概率。</strong>门槛 $\ell$ 是特意选的：当 $s_a\ge\ell$ 时，(iii) 不可能发生。(i)(ii) 可能发生，但概率都很小，由 Hoeffding 不等式控制。</p>
+<div class="derive">
+$$
+\begin{aligned}
+2c_{t,s_a} &= 2\sqrt{\frac{2\ln t}{s_a}}\le2\sqrt{\frac{2\ln T}{\ell}} && t\le T\text{ 使分子变大，}s_a\ge\ell\text{ 使分母变小} \\
+&\le 2\sqrt{\frac{2\ln T\cdot\Delta_a^2}{8\ln T}}=\Delta_a && \text{代入 }\ell\ge8\ln T/\Delta_a^2\text{，根号里剩 }\Delta_a^2/4 \\
+\Rightarrow\ \mu_a+2c_{t,s_a} &\le \mu_a+\Delta_a=\mu^* && \text{这与 (iii) 相反，所以 (iii) 不成立} \\
+\P(\text{(i)}) &\le e^{-2s\,c_{t,s}^2}=e^{-4\ln t}=t^{-4} && \text{Hoeffding（低估的一侧），代入 }c_{t,s}^2=2\ln t/s \\
+\P(\text{(ii)}) &\le e^{-2s_a c_{t,s_a}^2}=t^{-4} && \text{Hoeffding（高估的一侧），同样代入} \\
+\E[N_a(T)] &\le \ell+\sum_{t=1}^{\infty}\sum_{s=1}^{t}\sum_{s_a=1}^{t}2t^{-4} && \text{(i) 或 (ii) 的概率不超过两者之和；求和范围放大} \\
+&= \ell+\sum_{t=1}^\infty2t^{-2}=\ell+\frac{\pi^2}{3} && \text{内层两个和各 }t\text{ 项，共 }t^2\text{ 项；}\textstyle\sum t^{-2}=\pi^2/6 \\
+&\le \frac{8\ln T}{\Delta_a^2}+1+\frac{\pi^2}{3} && \text{向上取整最多加 1：}\lceil x\rceil\le x+1
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，结论是：次优臂的次数由两部分组成。$8\ln T/\Delta_a^2$ 是分清它和最优臂所需的次数，$1+\pi^2/3\approx4.3$ 是取整和界偶尔失效造成的零头。代入遗憾分解即得定理。这个界还有两点要说明。</p>
+<p>第一，<strong>与差距无关的界</strong>。定理里 $\Delta_a$ 在分母上，差距趋于 0 时上界会变成无穷大，看起来很糟。其实差距极小的臂，选错也没什么损失。把这一点用上：取一条分界线 $\delta$，这里的 $\delta$ 是差距的大小，不是前面的失效概率。</p>
+<ul>
+  <li>差距 $\Delta_a<\delta$ 的臂，每次最多亏 $\delta$。总共只有 $T$ 轮，所以这类臂不管有几个，合起来最多贡献 $T\delta$。</li>
+  <li>差距 $\Delta_a\ge\delta$ 的臂，用定理，每个最多贡献 $8\ln T/\delta+O(1)$。</li>
+</ul>
+<p>合起来，$R_T\le T\delta+8K\ln T/\delta+O(K)$。$\delta$ 大了第一项大，小了第二项大，让两项相等最合适。取 $\delta=\sqrt{8K\ln T/T}$，得 $R_T=O(\sqrt{KT\ln T})$，对任何差距都成立。</p>
+<p>第二，<strong>这个界很松</strong>。常数 8 有两个来源：Hoeffding 按 $[0,1]$ 上可能的最大方差 1/4 来估计，再加上证明中的几次放大。Python [6] 取 $T=10\,000$，看实际次数：差距 0.2 的臂只被 UCB1 选了 291 次，上界是 1 846；差距 0.05 的臂被选 1 758 次，上界 29 477，比总轮数 $T$ 还大，毫无约束力。所以这个定理的价值在于「按 $\ln T$ 增长」，不在于具体的数。</p>
+
+<div class="viz" id="viz-ucbn">
+  <p class="viz-title"><span class="viz-no">图 6</span>次优臂的次数：实际值与理论量</p>
+  <p class="viz-desc">这张图看次优臂实际被选了多少次，和理论差多远。两个臂，$\mu^*=0.6$，$\mu_2=0.6-\Delta$。横轴是轮次（对数），纵轴是次优臂的次数 $\overline{N_2(t)}$，100 次运行取平均。三条实线是 UCB1、KL-UCB（3.6 节）和 Thompson（3.5 节）。虚线为定理的上界 $8\ln t/\Delta^2+1+\pi^2/3$，图例叫「Auer 上界」。点线为 $\ln t/\mathrm{kl}(\mu_2,\mu^*)$，它是 3.6 节 Lai–Robbins 下界给出的长期次数。</p>
+  <div class="controls" id="ctl-ucbn"></div>
+  <div class="sc-chart" id="ch-ucbn" style="height:340px"></div>
+  <div id="ro-ucbn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $\Delta=0.2$，比较三条实线与两条参考线的斜率。</li>
+      <li>把 $\Delta$ 调到 0.04。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>三条实线后段都接近直线。横轴是对数，直线就表示次数按 $\ln t$ 增长。UCB1 的斜率大于点线，但远低于 Auer 上界，说明它探索偏多，而定理的上界更松。Thompson 的斜率最小，它和 KL-UCB 都接近点线。</li>
+      <li>$\Delta=0.04$ 时，实线全都低于点线，更远低于 Auer 上界。差距太小，$t\le5000$ 内各算法都还没把两个臂充分区分开；点线描述的是 $t$ 足够大以后的行为，这时还用不上。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3–3.4</summary>
+  <p>(a) 若奖励取值于 $[0,10]$ 而不是 $[0,1]$，UCB1 的奖励项应怎样修改？(b) 某臂已被选 50 次、均值 0.3，最优臂被选 500 次、均值 0.6，$t=550$。UCB1 下一轮选谁？(c) 为什么 UCB1 证明里要让失效概率 $\delta_t$ 随 $t$ 变小，而不能用固定的 $\delta=0.05$？</p>
+  <p><strong>答</strong>：(a) Hoeffding 变为 $e^{-2nc^2/(b-a)^2}$，奖励项乘以 $b-a=10$：$10\sqrt{2\ln t/n}$（或先把奖励缩放到 $[0,1]$）。(b) $2\ln550=12.62$；次优臂的指数是 $0.3+\sqrt{12.62/50}=0.3+0.502=0.802$；最优臂的指数是 $0.6+\sqrt{12.62/500}=0.6+0.159=0.759$。选次优臂，因为它的不确定性还大。(c) 固定 $\delta$ 时，奖励项 $\sqrt{\ln(1/\delta)/(2n)}$ 不再随 $t$ 增长。最优臂若开头运气差，上界可能一直停在次优臂的上界下面，从此不再被选，也就没有机会纠正。这件事发生的概率不随 $T$ 消失，所以期望遗憾是线性的。$\delta_t=t^{-4}$ 让失效的总次数期望有限。</p>
+</details>
+<h3>3.5 Thompson 采样</h3>
+<p>UCB 需要专门推导一个奖励项。有没有办法让「不确定」自己产生探索？Thompson（1933）的方法做到了，它比 UCB1 早了近七十年：对每个臂的均值维护一个后验分布，每一轮<strong>从每个后验中各抽一个样本，选样本最大的臂</strong>。</p>
+<p>为什么这样就有探索？试得少的臂，后验分布很宽，偶尔会抽到很大的值，于是被选中。试得多的臂，后验很窄，抽到的值总在它的均值附近，不会乱跳。</p>
+<p>对 Bernoulli 奖励，用 $\text{Beta}(1,1)$（均匀）先验。臂 $a$ 有 $S_a$ 次成功、$F_a$ 次失败时，后验为 $\text{Beta}(1+S_a,1+F_a)$，就是前置回顾里的共轭更新。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">Thompson 采样（Beta–Bernoulli）</div>
+  <p>每一轮 $t$：</p>
+  <ol>
+    <li>对每个臂独立抽取 $\tilde\theta_a\sim\text{Beta}(1+S_a,\,1+F_a)$；</li>
+    <li>选 $A_t=\argmax_a\tilde\theta_a$，也就是抽到的值最大的臂；</li>
+    <li>观察 $X_t\in\{0,1\}$，更新计数：$S_{A_t}\mathrel{+}=X_t$，$F_{A_t}\mathrel{+}=1-X_t$。</li>
+  </ol>
+  <p>对正态奖励，则用正态后验 $\N(\hat\mu_a,\sigma^2/N_a)$ 抽样。这里 $\sigma^2$ 是单次奖励的方差，假设已知，先验取成完全平坦的。试得越多，$N_a$ 越大，后验越窄。</p>
+</div>
+<p>它的核心性质是<strong>概率匹配</strong>：选某个臂的概率，等于目前认为「它是最优臂」的概率。推导的关键只有一点：抽出来的 $\tilde{\bm\theta}$ 和我们对真值 $\bm\theta$ 的判断，来自同一个分布。所以「抽到的值里 $a$ 最大」和「真值里 $a$ 最大」概率相同。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(A_t=a\mid H_{t-1}) &= \P\big(\tilde\theta_a>\tilde\theta_b\ \ \forall b\ne a\mid H_{t-1}\big) && \text{算法的定义（并列概率为 0）} \\
+&= \P\big(\theta_a>\theta_b\ \ \forall b\ne a\mid H_{t-1}\big) && \tilde{\bm\theta}\text{ 与 }\bm\theta\text{ 的后验分布相同} \\
+&= \P\big(a\text{ 是最优臂}\mid H_{t-1}\big) && \text{最优臂就是均值最大的臂} \\
+&= \int_0^1 p_a(x)\prod_{b\ne a}F_b(x)\,\d x && \text{对 }\theta_a=x\text{ 取条件；各臂后验独立}
+\end{aligned}
+$$
+</div>
+<p>其中 $p_a$ 是臂 $a$ 后验的密度，$F_b(x)$ 是臂 $b$ 后验的分布函数，也就是「臂 $b$ 的均值不超过 $x$」的概率。带括号的 $F_b(x)$ 和前面表示失败次数的 $F_a$ 不是一回事。最后一行是这样算的：先假设 $\theta_a=x$，其余臂都不超过 $x$ 的概率是各个 $F_b(x)$ 相乘；再按 $\theta_a$ 取各个 $x$ 的可能性，把结果平均起来。</p>
+<p>由此可见，一个臂越可能是最优，被选得越多。当后验集中到确信某个臂最优时，其余臂几乎不再被选。和 UCB 相比，Thompson 采样不需要设计置信界，探索强度自动来自后验宽度。它带有随机性，所以在两种场景里也好用：一种是延迟反馈，结果要过一阵才知道；另一种是批量决策，一次要为很多笔单子做选择。UCB 在新结果到来之前会反复选同一个臂，Thompson 采样会自动分散开。因此它在广告、推荐和交易执行中很流行。</p>
+<p>理论上它也足够好。Agrawal &amp; Goyal（2012）证明，Beta–Bernoulli Thompson 采样的遗憾只按 $\ln T$ 增长。Kaufmann 等（2012）进一步证明，连 $\ln T$ 前面的常数也是最好的：它渐近地达到 3.6 节的 Lai–Robbins 下界。也就是说，$T$ 很大时，没有哪种靠得住的算法能比它增长得更慢。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例：两个策略的后验与选择概率</div>
+  <p class="step"><b>第 1 步</b>策略 A 3 胜 1 负，策略 B 1 胜 1 负，先验 $\text{Beta}(1,1)$。后验：A $\sim\text{Beta}(4,2)$（均值 $4/6=0.667$），B $\sim\text{Beta}(2,2)$（均值 0.5）。</p>
+  <p class="step"><b>第 2 步</b>Thompson 选 B 的概率 $=\P(\theta_B>\theta_A)=\int_0^1p_B(x)F_A(x)\,\d x$。意思是：先设 B 的胜率是 $x$，乘上 A 的胜率不超过 $x$ 的概率，再对所有 $x$ 平均。需要两样东西。B 的密度是 $p_B(x)=6x(1-x)$。A 的密度是 $p_A(x)=20x^3(1-x)$，从 0 积分到 $x$，得 $F_A(x)=20(x^4/4-x^5/5)=5x^4-4x^5$。密度前面的 6 和 20，是让曲线下的面积等于 1 的常数。</p>
+  <p class="step"><b>第 3 步</b>展开后逐项积分：$\int_0^16x(1-x)(5x^4-4x^5)\,\d x=6\int_0^1(5x^5-9x^6+4x^7)\,\d x=6\big(\tfrac56-\tfrac97+\tfrac12\big)=5-\tfrac{54}7+3=\tfrac27\approx0.2857$。</p>
+  <p class="step"><b>第 4 步</b>所以 Thompson 有 28.6% 的概率选 B、71.4% 选 A，而贪心 100% 选 A。B 目前虽然落后，但只试了 2 次，还有翻身的机会。若下一次选了 B 并且赢了，B 的后验变为 $\text{Beta}(3,2)$，$\P(\theta_B>\theta_A)$ 升到 0.4048。</p>
+  <p class="step"><b>第 5 步</b>Python [2] 验证：数值积分 0.2857，40 万次蒙特卡洛 0.2846。图 7 选「算例」可以看到两条后验密度与 1 万次抽样的选择频率。</p>
+</div>
+
+<div class="viz" id="viz-ts">
+  <p class="viz-title"><span class="viz-no">图 7</span>Thompson 采样：后验与选择概率</p>
+  <p class="viz-desc">这张图把两样东西放在一起看：左图是对每个策略胜率的判断（后验密度），右图是由此产生的选择概率。「算例」模式：左为 A、B 的后验密度，右比较积分算出的选择概率与 10 000 次 Thompson 抽样中的选择频率。「随机运行」模式：3 个策略（胜率 0.45、0.55、0.60）上的一次 Thompson 运行，左为第 $t$ 轮的后验密度，右为每轮选择各臂的概率 $\P(a\text{ 最优}\mid H_{t})$ 随时间的变化，竖线为当前 $t$。</p>
+  <div class="controls" id="ctl-ts"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ts-d"></div>
+    <div class="sc-chart" id="ch-ts-p"></div>
+  </div>
+  <div id="ro-ts"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例」，比较解析概率与抽样频率。</li>
+      <li>选「随机运行」，把 $t$ 从 0 拖到 1 000；多点几次「重新采样」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例中 B 的选择频率约 0.286，与 $2/7$ 一致：选择概率 = 后验最优概率。</li>
+      <li>$t=0$ 时三条后验都是平的，选择概率各 1/3。随着数据积累，最差的策略（0.45）的后验移到左边，选择概率通常最先降到接近 0。它此后很少被选，数据少，所以它的后验反而比最常选的那条更宽。</li>
+      <li>0.55 与 0.60 两个策略差距小，要很久才分开，期间选择概率在两者之间来回摆动。每次重新采样，分开所需的时间差别很大，因为早期的运气每次都不同。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 下界：能做到多好？</h3>
+<p>UCB1 的遗憾是 $O(\ln T)$，能否更好？这个问题问的不是某一种算法，而是所有算法：遗憾最少也要多少？这样的结论叫下界。Lai 与 Robbins（1985）证明：任何在所有问题上都「不太差」的策略，$\ln T$ 的增长率是不可避免的，而且前面的常数由 KL 散度决定。</p>
+<p>为什么要加「在所有问题上都不太差」这个条件？因为有一种取巧的策略：完全不看数据，永远选臂 1。如果臂 1 恰好最优，它的遗憾是 0；换一个问题，它就一塌糊涂。下面的「一致」就是用来排除这种策略的。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">Lai–Robbins 渐近下界</div>
+  <p>设各臂为 Bernoulli（或更一般的单参数指数族）。若策略是<strong>一致的</strong>（对每个问题实例与每个 $a>0$，$R_T=o(T^a)$），则对每个次优臂</p>
+  $$\liminf_{T\to\infty}\frac{\E[N_a(T)]}{\ln T}\ge\frac{1}{\mathrm{kl}(\mu_a,\mu^*)},\qquad\text{从而}\qquad \liminf_{T\to\infty}\frac{R_T}{\ln T}\ge\sum_{a:\Delta_a>0}\frac{\Delta_a}{\mathrm{kl}(\mu_a,\mu^*)}.$$
+</div>
+<p>几个词和记号的意思。「单参数指数族」是一大类只有一个未知参数的分布，Bernoulli、泊松、方差已知的正态都在里面（A12）。「问题实例」就是一组具体的均值 $(\mu_1,\dots,\mu_K)$。$R_T=o(T^a)$ 表示 $R_T$ 除以 $T^a$ 趋于 0，这里的 $a$ 是任意小的正数，不是臂的编号。$\liminf_{T\to\infty}$ 可以读成「$T$ 足够大以后，这个比值再低也低不过的水平」。所以左式说的是：长期来看，每个次优臂至少要被选约 $\ln T/\mathrm{kl}(\mu_a,\mu^*)$ 次。和最优臂越难区分，KL 越小，要选的次数越多。右式是把左式代入遗憾分解。</p>
+<p>为什么必须选这么多次？下面是直觉，不是严格证明。这种论证叫「换测度」，也就是比较两个假想的世界：</p>
+<ol>
+  <li>原来的世界里，臂 $a$ 是次优臂。另设一个世界，只把臂 $a$ 的均值改成略大于 $\mu^*$，其余不变，那里 $a$ 是最优臂。</li>
+  <li>一致的策略在另一个世界必须几乎总选 $a$，在原世界必须几乎不选 $a$。所以它必须分清自己在哪个世界。</li>
+  <li>两个世界只有臂 $a$ 不同，能提供线索的只有臂 $a$ 的样本。每个样本平均提供 $\mathrm{kl}(\mu_a,\mu^*)$ 的证据，选了 $N_a$ 次，证据累积到 $N_a\cdot\mathrm{kl}(\mu_a,\mu^*)$。</li>
+  <li>认错世界的代价很大：若在另一个世界里不选 $a$，剩下的轮次每轮都亏，损失和 $T$ 成正比。所以认错的概率要压到 $1/T$ 量级。</li>
+  <li>证据量为 $E$ 时，认错的概率大约是 $e^{-E}$。要 $e^{-E}\approx1/T$，就要 $E\approx\ln T$，也就是 $N_a\cdot\mathrm{kl}(\mu_a,\mu^*)\gtrsim\ln T$。</li>
+</ol>
+<p><strong>UCB1 离下界有多远？</strong>由 Pinsker 不等式 $\mathrm{kl}(\mu_a,\mu^*)\ge2\Delta_a^2$，下界中的系数 $1/\mathrm{kl}\le1/(2\Delta_a^2)$，而 UCB1 的上界系数是 $8/\Delta_a^2$，至少差 16 倍。均值接近 0 或 1 时差距更大。例如成交率 0.02 与 0.03：几乎每单都不成交，结果很稳定，Bernoulli 的方差很小，所以比 0.50 与 0.51 容易区分得多，$\mathrm{kl}$ 远大于 $2\Delta^2$。UCB1 却仍按最大的方差来探索。</p>
+<p><strong>KL-UCB</strong>（Garivier &amp; Cappé 2011）改进的就是这一点。它不用 Hoeffding，直接用 KL 构造置信上界：</p>
+$$\text{KL-UCB 指数}=\max\Big\{q\in[\hat\mu_a,1]:\ N_a\cdot\mathrm{kl}(\hat\mu_a,q)\le\ln t\Big\}.$$
+<p>怎么读：假设臂 $a$ 的真实均值是 $q$，手上的数据和 $q$ 矛盾到什么程度？矛盾的程度就是 $N_a\cdot\mathrm{kl}(\hat\mu_a,q)$。只要不超过 $\ln t$，就算「还说得通」。指数取所有说得通的 $q$ 里最大的一个。$q$ 从 $\hat\mu_a$ 往上走，矛盾程度单调增加，所以用二分法就能求出来。</p>
+<p>Garivier 与 Cappé 证明了它渐近地达到下界。证明里 $\ln t$ 要换成略大一点的 $\ln t+3\ln\ln t$，他们建议实际使用时就取 $\ln t$。</p>
+<p>比较一下两种上界。某个臂选了 100 次、成交 2 次，$\hat\mu_a=0.02$，当前 $t=1000$。UCB1 的指数是 $0.02+\sqrt{2\ln1000/100}\approx0.39$，KL-UCB 的指数约 0.12。看过 100 单只成交 2 单，还认为成交率可能有 39%，确实太乐观了。</p>
+<p>Lai–Robbins 下界随问题而变：各臂的均值不同，常数就不同。还有一种不依赖具体问题的下界，叫<strong>极小极大下界</strong>。它给每个策略配一个对它最不利的问题，然后问：最好的策略在自己最不利的问题上，遗憾有多大？答案是，对任何策略都存在某个问题实例使 $R_T\ge c\sqrt{KT}$，$c$ 是一个常数。UCB1 的 $O(\sqrt{KT\ln T})$ 只差一个 $\sqrt{\ln T}$。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例：Lai–Robbins 常数</div>
+  <p class="step"><b>第 1 步</b>5 个交易所 $\mu=(0.40,0.45,0.50,0.55,0.60)$，$\mu^*=0.6$。先算差距最小的臂：$\mathrm{kl}(0.55,0.60)=0.55\ln\frac{0.55}{0.60}+0.45\ln\frac{0.45}{0.40}=0.55\times(-0.08701)+0.45\times0.11778=0.005146$。</p>
+  <p class="step"><b>第 2 步</b>对照 $2\Delta^2=2\times0.05^2=0.005$：均值在 0.5 附近时，Pinsker 不等式的两边几乎相等。$T=10\,000$ 时，下界给出的次数是 $\ln T/\mathrm{kl}=9.2103/0.005146=1\,790$。</p>
+  <p class="step"><b>第 3 步</b>四个次优臂的 $\Delta_a/\mathrm{kl}(\mu_a,\mu^*)$ 相加得常数 $20.36$（Python [5]），所以渐近地 $R_T\gtrsim20.36\ln T$，$T=10\,000$ 时约 187.6。</p>
+  <p class="step"><b>第 4 步</b>但 Python [5] 中 Thompson 在 $T=10\,000$ 时的平均遗憾只有 74.3，低于 187.6。这并不矛盾：下界只约束 $T\to\infty$ 时的增长率，不约束有限的 $T$。这时差距 0.05 的臂还没被「充分区分」，Thompson 只选了它 597 次，而不是 1 790 次。该付的探索成本还没付完。</p>
+  <p class="step"><b>第 5 步</b>更有意义的是比较增长斜率 $[R(10\,000)-R(1\,000)]/\ln10$，也就是 $\ln T$ 每增加 1，遗憾增加多少。Thompson 为 17.2，已接近常数 20.36；它仍略低，因为差距 0.05 的臂还处在「被逐步排除」的过渡期。KL-UCB 为 29.5。UCB1 为 98.9，约是常数的 5 倍。</p>
+</div>
+
+<p>六种做法放在一起，差别有多大？下面是 Python [5] 的完整对比：5 个交易所，$T=10\,000$，300 次重复。最后一列是遗憾超过 500 的运行所占的比例，用来看算法会不会偶尔出大错。为什么用 500 划线？一直选第二好的臂（差距 0.05），10 000 轮正好亏 $0.05\times10\,000=500$。超过 500，就是比这样做还差。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>算法</th><th>$R(1000)$</th><th>$R(10000)$</th><th>最优臂占比</th><th>$R>500$ 的运行比例</th></tr></thead>
+<tbody>
+<tr><td>贪心</td><td>56.1</td><td>543.6</td><td>0.429</td><td>0.563</td></tr>
+<tr><td>ε-greedy，$\varepsilon=0.1$</td><td>36.4</td><td>167.0</td><td>0.807</td><td>0.063</td></tr>
+<tr><td>衰减 ε，$\varepsilon_t=\min(1,5K/t)$</td><td>33.1</td><td>172.0</td><td>0.713</td><td>0.260</td></tr>
+<tr><td>UCB1</td><td>65.2</td><td>292.9</td><td>0.671</td><td>0</td></tr>
+<tr><td>KL-UCB</td><td>39.6</td><td>107.5</td><td>0.867</td><td>0</td></tr>
+<tr><td>Thompson</td><td>34.6</td><td>74.3</td><td>0.907</td><td>0</td></tr>
+</tbody></table></div>
+<ul>
+  <li><strong>贪心</strong>：56% 的运行遗憾超过 500，这些运行基本都锁死在了次优臂上。</li>
+  <li><strong>固定 $\varepsilon=0.1$</strong>：此时低于 UCB1，但它的遗憾是线性的，平均每 10 000 轮至少多 100，时间再长必然落后。</li>
+  <li><strong>衰减 ε</strong>：有 26% 的运行出现大遗憾。$c=5$ 对差距 0.05 来说太小，探索减少得太快，选错以后要很久才能改过来。</li>
+  <li><strong>UCB1</strong>：没有一次出大错，但过度探索，平均遗憾偏高。</li>
+  <li><strong>KL-UCB 与 Thompson</strong>：平均遗憾最低，也没有一次出大错。</li>
+</ul>
+
+<div class="viz" id="viz-cmp">
+  <p class="viz-title"><span class="viz-no">图 8</span>四种算法与 Lai–Robbins 下界</p>
+  <p class="viz-desc">这张图比较四种算法的遗憾增长得多快，以及离理论极限多远。纵轴都是 80 次运行的平均累积遗憾。左图横轴是普通的轮次。右图横轴改成对数，点线为 Lai–Robbins 渐近量 $\big(\sum_a\Delta_a/\mathrm{kl}(\mu_a,\mu^*)\big)\ln t$，图例写作 $c\cdot\ln t$。它在对数横轴上是一条直线，应当比较各曲线后段的<em>斜率</em>与它的斜率，而不是比较高低。</p>
+  <div class="controls" id="ctl-cmp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cmp-l"></div>
+    <div class="sc-chart" id="ch-cmp-g"></div>
+  </div>
+  <div id="ro-cmp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换三个问题，看读数最后的「斜率」，和读数开头的常数 $c$ 比。斜率按 $[R(T)-R(T/10)]/\ln10$ 计算，也就是在最后这一段里，$\ln t$ 每增加 1，遗憾增加多少。</li>
+      <li>多点几次「重新采样」，看哪条曲线的波动最大。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「容易」问题的差距大，很快就能分清，理论已经生效。Thompson 与 KL-UCB 很快变平，斜率（约 2.6 与 4–5）接近常数 3.47。UCB1 在 $T=2000$ 和 4000 时，斜率约为常数的 5–6 倍。ε-greedy 近似直线上升，$T=4000$ 时斜率最大。</li>
+      <li>「5 个交易所」与「困难」问题的差距小，$T$ 还不够大，渐近理论尚未生效。右图的曲线仍在往上弯，几乎都低于 $c\ln t$。此时 ε-greedy 的遗憾低于 UCB1，读数中 UCB1 的斜率最大。</li>
+      <li>波动最大的通常是 ε-greedy，它的标准误最大。少数运行长时间选错臂，把平均值拉得忽高忽低。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5–3.6</summary>
+  <p>(a) A 的后验 $\text{Beta}(1,1)$，B 的后验 $\text{Beta}(2,1)$。Thompson 选 B 的概率是多少？(b) 两个臂成交率 0.02 与 0.03，比较 $\mathrm{kl}(0.02,0.03)$ 与 $2\Delta^2$，并说明 UCB1 在这种问题上的劣势。(c) 一个算法在 $T=10^4$ 时遗憾低于 Lai–Robbins 的 $c\ln T$，它违反了定理吗？</p>
+  <p><strong>答</strong>：(a) B 的密度是 $2x$，A 不超过 $x$ 的概率是 $x$，所以 $\int_0^12x\cdot x\,\d x=2/3$。(b) $\mathrm{kl}=0.02\ln\frac{0.02}{0.03}+0.98\ln\frac{0.98}{0.97}=-0.00811+0.01005=0.00194$，而 $2\Delta^2=0.0002$，大约 10 倍。UCB1 的奖励项按最坏方差 1/4 设计，对方差只有约 0.02 的臂严重过度探索；KL-UCB 或 Thompson 能自动利用小方差。(c) 没有。下界是 $T\to\infty$ 的渐近陈述，有限 $T$ 下可以低于 $c\ln T$。但只要策略是一致的，长期看它的增长斜率不可能低于 $c$。</p>
+</details>
+<h3>3.7 非平稳环境：折扣与滑动窗口</h3>
+<p>到目前为止，我们都假设每个臂的均值 $\mu_a$ 不变。加密市场不是这样：策略优势会衰减，流动性会迁移，动量与均值回归策略会随市场状态轮换（C05 把这种状态叫体制）。均值会随时间变，就叫非平稳。</p>
+<p>这时前面的算法会出问题。数据越积越多，后验越来越集中，算法越来越自信。最优臂一旦换了，要等很多新证据来抵消旧证据，才肯改主意。解决办法是让算法忘掉旧数据，常用的有两种：</p>
+<ul>
+  <li><strong>折扣 Thompson</strong>（Raj &amp; Kalyani 2017）：旧数据慢慢褪色。每轮先把所有臂的计数乘以 $\gamma\in(0,1)$，再加上新观测：$S_a\leftarrow\gamma S_a+X_t\ind\{A_t=a\}$，$F_a\leftarrow\gamma F_a+(1-X_t)\ind\{A_t=a\}$。于是 $k$ 轮前的观测权重为 $\gamma^k$，总权重至多 $\sum_{k\ge0}\gamma^k=\frac1{1-\gamma}$。例如 $\gamma=0.99$，总权重至多 100，后验永远不会比「约 100 个样本」更集中，所以总保留着一点探索。</li>
+  <li><strong>滑动窗口 UCB</strong>（Garivier &amp; Moulines 2011）：旧数据到期就整个扔掉。只用最近 $W$ 轮的数据计算 $\hat\mu_a$、$N_a$ 与奖励项。</li>
+</ul>
+<p>两者都有一个需要调的「记忆长度」：折扣法约 $1/(1-\gamma)$ 轮，窗口法是 $W$ 轮。太短，估计噪声大，相当于样本少；太长，跟不上变化。经验法则有两条：记忆长度应明显短于两次变化之间的间隔；又要长到足以把最优臂与次优臂分开，这大约需要 $1/\Delta^2$ 个样本。</p>
+<p>均值会变以后，遗憾和谁比也要改：不再是一个固定的最优臂，而是每一轮当时最好的那个臂。</p>
+<p>Python [7] 试了一个例子：3 个策略的胜率 (0.55, 0.50, 0.45) 每 2 000 步轮换一次，$T=10\,000$。每次都随机选，平均胜率是 0.50，每轮比当时最好的 0.55 少 0.05，所以遗憾是 $0.05\times10\,000=500$。不遗忘的 Thompson 是 438.0，只比随机好一点。加上折扣后，$\gamma=0.99$（记忆约 100）降到 339.3，$\gamma=0.999$（记忆约 1 000）最好，为 289.3。滑动窗口 UCB（$W=500$）为 385.6。这里差距只有 0.05，要较长的记忆才分得清，所以 1 000 比 100 好。</p>
+<p>以上办法都指望变化不太快：要么一直变得很慢，要么两次突变之间有一段相对稳定的时间。如果变化是对抗性的，没有任何统计规律，好像有个对手故意跟你作对，就需要 EXP3 一类的对抗性老虎机算法。它们的保证是 $O(\sqrt{KT\ln K})$，但比较对象换成了事后看来最好的<em>固定</em>臂，而不是每一刻最好的臂。</p>
+
+<div class="viz" id="viz-ns">
+  <p class="viz-title"><span class="viz-no">图 9</span>体制轮换下的折扣 Thompson</p>
+  <p class="viz-desc">这张图看最优策略换人以后，算法多久能跟上。3 个策略的胜率 (0.55, 0.50, 0.45) 每隔一个周期轮换，$T=6000$，60 次运行。左图：同一种颜色是同一个策略，虚线是真实胜率，实线是折扣 Thompson 选择它的比例（各运行平均后再做 50 步平滑）。右图：累积遗憾，比较不遗忘的 Thompson（$\gamma=1$）、折扣 Thompson（当前 $\gamma$）与均匀随机。</p>
+  <div class="controls" id="ctl-ns"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ns-s"></div>
+    <div class="sc-chart" id="ch-ns-r"></div>
+  </div>
+  <div id="ro-ns"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>周期 2 000：把 $\gamma$ 从 1 依次调到 0.999、0.99、0.95。</li>
+      <li>把周期改成 500，再找一次最好的 $\gamma$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\gamma=1$ 时，第一次轮换后，选择比例要很久才转向新的最优策略；之后的轮换反应更慢，因为旧证据越积越多。</li>
+      <li>$\gamma=0.999$ 时，每次轮换后都能较快切换，遗憾明显降低。$\gamma=0.95$ 时，记忆只有约 20 步，根本分不清 0.05 的差距。左图三条实线都挤在 1/3 附近，接近随便选，遗憾又升上去。</li>
+      <li>周期改成 500，最好的 $\gamma$ 变小，默认种子下在 0.99 附近。变化越频繁，记忆就要越短。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.8 上下文老虎机：LinUCB</h3>
+<p>决策前常能看到一些信息：波动率、买卖价差、资金费率、订单大小。这些信息叫特征，也叫上下文。哪个交易所最好，可能取决于它们：高波动时，深度好的成交率更高；低波动时，手续费低的更划算。</p>
+<p>如果忽略特征，每个臂只估计一个平均值，算法最多学会「平均来说哪个最好」。只要有一部分时候最优臂不是它，这些时候每一次都要亏。所以和「看特征再选」的最优策略相比，遗憾仍是线性的。这一节让每个臂的均值随特征变化，最简单的变法是线性的。</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">线性上下文老虎机</div>
+  <p>第 $t$ 轮先观察特征 $\bm x_t\in\R^d$（第一个分量为常数 1 作截距），再选臂 $A_t$，奖励 $X_t=\bm x_t\T\bm\theta_{A_t}+\varepsilon_t$，$\varepsilon_t$ 均值 0、方差 $\sigma^2$。每个臂有自己的未知系数 $\bm\theta_a\in\R^d$。</p>
+  <p>遗憾相对于「每轮都选 $\argmax_a\bm x_t\T\bm\theta_a$」定义，也就是每轮都选当前特征下最好的臂：$R_T=\E\sum_t\big(\max_a\bm x_t\T\bm\theta_a-\bm x_t\T\bm\theta_{A_t}\big)$。</p>
+</div>
+<p>要沿用 UCB 的思路，需要两样东西：在当前特征下每个臂的预测值，以及这个预测有多不确定。两样都能从岭回归得到。每个臂只用自己的历史数据，各做一个回归。</p>
+<p>先认清符号，这里大写字母容易混：$A_t$ 是第 $t$ 轮选的臂，$A_a$ 是臂 $a$ 的一个矩阵；$X_t$ 是第 $t$ 轮的奖励，$X_a$ 是选了臂 $a$ 的那些轮的特征矩阵，每行一个 $\bm x\T$。$\bm y_a$ 是对应的奖励，$\bm\varepsilon_a$ 是对应的噪声。</p>
+<p>下面推导预测值 $\bm x\T\hat{\bm\theta}_a$ 的方差。思路是：先写出岭回归的解，再把其中随机的部分单独拿出来，最后算它的方差，并化简成一个上界。第一行里，矩阵写法 $X_a\T X_a$ 和逐条记录相加 $\sum\bm x_s\bm x_s\T$ 是同一个东西；$\lambda>0$ 保证 $A_a$ 可逆。</p>
+<div class="derive">
+$$
+\begin{aligned}
+A_a &= \lambda I+X_a\T X_a=\lambda I+\sum_{s:A_s=a}\bm x_s\bm x_s\T,\qquad \bm b_a=X_a\T\bm y_a=\sum_{s:A_s=a}X_s\bm x_s && \text{定义} \\
+\hat{\bm\theta}_a &= A_a^{-1}\bm b_a && \text{岭回归的解（B03）} \\
+\hat{\bm\theta}_a-\E[\hat{\bm\theta}_a] &= A_a^{-1}X_a\T\bm\varepsilon_a && \bm y_a=X_a\bm\theta_a+\bm\varepsilon_a\text{，不随机的部分减去期望后消掉} \\
+\Var(\bm x\T\hat{\bm\theta}_a) &= \sigma^2\,\bm x\T A_a^{-1}X_a\T X_aA_a^{-1}\bm x && \Var(\bm u\T\bm\varepsilon)=\sigma^2\bm u\T\bm u\text{，}\bm u=X_aA_a^{-1}\bm x \\
+&= \sigma^2\,\bm x\T A_a^{-1}(A_a-\lambda I)A_a^{-1}\bm x && X_a\T X_a=A_a-\lambda I \\
+&= \sigma^2\big(\bm x\T A_a^{-1}\bm x-\lambda\,\bm x\T A_a^{-2}\bm x\big)\le\sigma^2\,\bm x\T A_a^{-1}\bm x && \text{展开；}\bm x\T A_a^{-2}\bm x=\|A_a^{-1}\bm x\|^2\ge0
+\end{aligned}
+$$
+</div>
+<p>第四行用到方差的规则。噪声互不相关、方差都是 $\sigma^2$ 时，加权和 $\bm u\T\bm\varepsilon$ 的方差，等于 $\sigma^2$ 乘以各权重的平方和，也就是 $\sigma^2\bm u\T\bm u$。这里的权重是 $\bm u=X_aA_a^{-1}\bm x$。</p>
+<p>结论是：在特征 $\bm x$ 处，预测值的标准差不超过 $\sigma\sqrt{\bm x\T A_a^{-1}\bm x}$。所以 $\sqrt{\bm x\T A_a^{-1}\bm x}$ 可以用来衡量不确定的程度，LinUCB 就把它当作奖励项。</p>
+<p>这里有一处不严格：推导时把特征当作事先给定的，而老虎机的数据是边看边选的，$X_a$ 依赖于过去的噪声。严格的分析要用一类专门处理这种数据的工具，叫自归一化鞅不等式，得到的结论形式相同。</p>
+<div class="box def" id="fx-8">
+  <div class="box-title">LinUCB（Li, Chu, Langford &amp; Schapire 2010）</div>
+  $$A_t=\argmax_a\ \Big[\bm x_t\T\hat{\bm\theta}_a+\alpha\sqrt{\bm x_t\T A_a^{-1}\bm x_t}\Big].$$
+  <p>第一项是预测的奖励。第二项是奖励项，对当前特征越没把握，它越大。$\alpha$ 控制乐观的程度，$\alpha$ 越大，探索越多。理论上取 $\alpha\approx\sigma\sqrt{d\ln T}$ 量级，可得 $\tilde O(d\sqrt T)$ 的遗憾；波浪号表示连 $\ln T$ 这样的因子也略去不写。实践中 $\alpha$ 常调到 0.1–2。</p>
+  <p>选中臂 $a$ 并观察到 $X_t$ 后，把这条新记录加进去：$A_a\leftarrow A_a+\bm x_t\bm x_t\T$，$\bm b_a\leftarrow\bm b_a+X_t\bm x_t$。逆矩阵不必每次重算，用 Sherman–Morrison 公式可以从旧的逆直接改出新的逆，计算量只有 $O(d^2)$：$(A+\bm x\bm x\T)^{-1}=A^{-1}-\frac{A^{-1}\bm x\bm x\T A^{-1}}{1+\bm x\T A^{-1}\bm x}$。</p>
+</div>
+<p>它和 UCB1 是同一个想法。没有特征时，$d=1$、$\bm x=1$，每条记录给 $A_a$ 加 1，所以 $A_a=\lambda+N_a$，奖励项变成 $\alpha/\sqrt{\lambda+N_a}$，也是次数越多越小。</p>
+<p>有特征时多了一层：不确定性是<em>方向性</em>的。一个臂在高波动下试过很多次、低波动下没试过，那么低波动时它的奖励项依然很大。LinUCB 也有对应的贝叶斯版本，叫线性 Thompson 采样：不加奖励项，改为从 $\N(\hat{\bm\theta}_a,\sigma^2A_a^{-1})$ 抽一组系数来预测。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例：$d=2$ 的一步 LinUCB</div>
+  <p class="step"><b>第 1 步</b>特征有两个分量：截距 1，和「是否高波动」（1 是，0 否）。某个交易所此前被选了两次：特征 $\bm x_1=(1,0)$（低波动）得奖励 1.0，$\bm x_2=(1,1)$（高波动）得 0.5。取 $\lambda=1$。</p>
+  <p class="step"><b>第 2 步</b>$A=I+\bm x_1\bm x_1\T+\bm x_2\bm x_2\T=\begin{pmatrix}1&0\\0&1\end{pmatrix}+\begin{pmatrix}1&0\\0&0\end{pmatrix}+\begin{pmatrix}1&1\\1&1\end{pmatrix}=\begin{pmatrix}3&1\\1&2\end{pmatrix}$；$\bm b=1.0\cdot(1,0)+0.5\cdot(1,1)=(1.5,\ 0.5)$。</p>
+  <p class="step"><b>第 3 步</b>求系数。$\det A=3\times2-1\times1=5$，$A^{-1}=\frac15\begin{pmatrix}2&-1\\-1&3\end{pmatrix}$。$\hat{\bm\theta}=A^{-1}\bm b=\frac15(2\times1.5-0.5,\ -1.5+3\times0.5)=\frac15(2.5,\ 0)=(0.5,\ 0)$。</p>
+  <p class="step"><b>第 4 步</b>新一单是高波动，特征 $\bm x=(1,1)$。预测 $\bm x\T\hat{\bm\theta}=0.5$；$\bm x\T A^{-1}\bm x=\frac15(2-1-1+3)=0.6$，奖励项 $\sqrt{0.6}=0.7746$；$\alpha=1$ 时 UCB $=1.2746$。</p>
+  <p class="step"><b>第 5 步</b>若是低波动，特征为 $(1,0)$：预测仍是 0.5，但 $\bm x\T A^{-1}\bm x=2/5$，奖励项 0.6325，比高波动时小。原因是，低波动的预测只用到截距，两条记录都含有截距的信息；高波动的预测还要用到第二个系数，而只有一条记录涉及它。Python [8] 给出相同数值。</p>
+</div>
+
+<p>特征到底有多大用处？Python [8] 取 $d=4$，3 个交易场所，$T=3000$，运行 100 次：</p>
+<ul>
+  <li>忽略特征的 UCB1，遗憾为 1161.4。最优臂随特征变化，「平均最好」的臂在大量状态下不是最优。</li>
+  <li>线性 ε-greedy（$\varepsilon=0.1$）用了特征，降到 268.8，亏在它一直在随机探索。</li>
+  <li>LinUCB（$\alpha=1$）只有 20.6。减小到 $\alpha=0.1$，变成 32.5：探索不足，偶尔锁定错误的系数。</li>
+</ul>
+<p>另外，用公式 $A^{-1}\bm b$ 算出的岭回归解，与 sklearn 的 <code>Ridge(alpha=1, fit_intercept=False)</code> 一致到 $10^{-16}$。</p>
+
+<div class="viz" id="viz-lin">
+  <p class="viz-title"><span class="viz-no">图 10</span>LinUCB：用市场状态选择交易场所</p>
+  <p class="viz-desc">这张图看利用特征能省下多少遗憾，以及 LinUCB 学完以后还会在哪里选错。特征 $\bm x=(1,x_1,x_2)$，$x_1$（波动率）、$x_2$（价差）独立标准正态；3 个场所的系数 $\bm\theta_a$ 每次重新采样随机生成；噪声 $\sigma=0.5$；$T=1500$，30 次运行。左图：累积遗憾。右图：横轴 $x_1$、纵轴 $x_2$，背景色为真实的最优场所。叉号标出第一次运行结束后仍会选错的位置。判断方法是：不加奖励项，只选预测值最大的场所 $\argmax_a\bm x\T\hat{\bm\theta}_a$；如果它不是真实的最优场所，就打一个叉。</p>
+  <div class="controls" id="ctl-lin"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lin-r"></div>
+    <div class="sc-chart" id="ch-lin-m" style="height:340px"></div>
+  </div>
+  <div id="ro-lin"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\alpha$ 从 1 调到 0，再调到 3。</li>
+      <li>把 $\alpha$ 留在 0，多次重新采样，看 LinUCB 的遗憾怎样变化；再观察叉号出现在哪里。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>忽略特征的 UCB1 遗憾直线上升；线性 ε-greedy 也是直线，这是一直随机探索的代价；LinUCB 的曲线很快变平。</li>
+      <li>$\alpha=3$ 时前期探索过多，曲线起步更高。$\alpha=0$ 是不加奖励项的贪心，结果看运气：默认种子下反而比 $\alpha=1$ 还低，换几个种子就会明显变差，因为有的运行早早锁定了错误的系数。</li>
+      <li>叉号集中在两个场所的分界线附近，那里两者的期望奖励几乎相等，选错的代价也很小。还有一些在特征的极端组合处，因为那里的数据很少。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.9 老虎机 vs A/B 测试</h3>
+<p>C03 的 A/B 测试与老虎机解决的是<em>不同的</em>问题。A/B 测试的目标是<strong>推断</strong>：以可控的错误率回答「B 是否比 A 好、好多少」。老虎机的目标是<strong>实验期间的收益</strong>。两者冲突：好的推断需要按事先定好的比例，给两个版本都分足够多的样本；老虎机却边看结果边改比例，把差版本的样本压到最少。</p>
+<p>Python [9] 比较了两者：两个版本转化率 0.10 与 0.12，$T=20\,000$。</p>
+<ul>
+  <li>全程 50/50 的 A/B 测试，一半的人看到较差版本，遗憾 $10\,000\times0.02=200$。换来的是可靠的结论：双侧 $z$ 检验的功效 0.995，也就是几乎总能查出差别；差异估计无偏，标准误只有 0.0044。</li>
+  <li>Thompson 采样的遗憾只有 30.2，只把 7.6% 的流量给了较差版本。代价是较差版本只有约 1 500 个样本，差异的估计精度远低于 A/B。</li>
+</ul>
+<p>更隐蔽的问题是<strong>自适应采样造成的偏差</strong>。自适应采样是指：下一个样本给谁，取决于前面的结果。Python [9] 另做了一组更短的实验来看它，$T=2000$，重复 4 000 次。Thompson 下较差版本的样本均值平均为 0.0905，比真值 0.10 低（偏差 $-0.0095$）；较好版本为 0.1176，也偏低（偏差 $-0.0024$）。</p>
+<p>为什么会偏低？一个臂若早期运气差，估计偏低，就会被少选，偏低的估计得不到纠正。若早期运气好，估计偏高，就会被多选，大量新数据很快把高估纠正过来。低估会留下，高估会消失，平均起来就系统性偏低（Nie 等 2018）。所以<strong>不能直接用老虎机各臂的样本均值做 $t$ 检验或报告效应</strong>。</p>
+<p>实践中怎么选？</p>
+<ul>
+  <li>需要可靠的效应估计，而且效应长期有效，例如产品改版、定价：用 A/B 测试，必要时用 C03 的序贯检验提前停止。</li>
+  <li>效应短暂、探索代价高、不需要精确估计，例如促销文案、订单路由、做市参数微调：用老虎机。</li>
+</ul>
+<p>也有折中方案。一种是给每个臂保留最低流量，并记下每次的选择概率，事后用逆概率加权（IPW，C02）估计。做法是：当时被选中的概率越小，样本的权重越大，这样可以修正偏差。另一种是改用为「最优臂识别」设计的算法，如 top-two Thompson。它让排在前两名的臂都得到足够样本，目标是尽快有把握地找出最优臂，不是最小化遗憾。</p>
+
+<div class="viz" id="viz-ab">
+  <p class="viz-title"><span class="viz-no">图 11</span>A/B 测试、ETC 与 Thompson 采样</p>
+  <p class="viz-desc">这张图把「少亏钱」和「估得准」放在一起比较。版本 A 转化率 0.10，版本 B 为 $0.10+\delta$；$T=10\,000$，150 次运行。三种方案：全程 50/50 的 A/B；ETC，每组先跑 C03 公式给出的 80% 功效样本量 $n$，之后全给样本均值较高的版本，$2n>T$ 时等同 A/B；Thompson 采样。左图：平均累积遗憾。右图：实验结束时差异估计 $\hat\delta=\hat\mu_B-\hat\mu_A$ 的分布，比较 A/B 与 Thompson，竖线为真值。</p>
+  <div class="controls" id="ctl-ab"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ab-r"></div>
+    <div class="sc-chart" id="ch-ab-h"></div>
+  </div>
+  <div id="ro-ab"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $\delta=0.02$，比较三条遗憾曲线和右图两个直方图的宽度。</li>
+      <li>把 $\delta$ 调到 0.005，再调到 0.05。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图：A/B 的遗憾是直线 $\delta t/2$，因为始终有一半流量在差版本上。ETC 在探索期与 A/B 重合，之后基本变平。Thompson 最低。</li>
+      <li>右图：A/B 的 $\hat\delta$ 以真值为中心、较窄。Thompson 的 $\hat\delta$ 更分散，因为差版本的样本少；中心也偏离真值，因为较差版本的估计偏低，使 $\hat\delta$ 偏大。</li>
+      <li>$\delta=0.005$ 时三者的遗憾都很小，选错也没什么损失，但 A/B 在 $T$ 内多半也得不到显著结果。$\delta=0.05$ 时 Thompson 的优势最明显，而 A/B 白白付出 $\delta T/2$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7–3.9</summary>
+  <p>(a) 折扣因子 $\gamma=0.995$ 对应大约多长的记忆？若策略优势大约每 300 步变化一次，这个 $\gamma$ 合适吗？(b) LinUCB 中某个臂从未被选过，它的奖励项是多少？(c) 老板要求「用老虎机跑完实验后，给出 B 比 A 提升了多少的 95% 置信区间」。你会提醒什么？</p>
+  <p><strong>答</strong>：(a) $1/(1-0.995)=200$ 步，虽然短于变化间隔 300，但算不上「明显短于」，偏长。最优策略换人以后，要过约 139 步，旧数据的权重才降到一半（$0.995^{139}\approx0.5$），这时已经过了将近半个周期。差距够大时，可以把 $\gamma$ 调小，例如 0.99（记忆约 100 步）。若差距很小、需要更多样本才能区分，那么「记得够久」和「忘得够快」两个要求互相矛盾，只能接受较高的遗憾。(b) 没有数据时 $A_a=\lambda I$，奖励项是 $\alpha\|\bm x\|/\sqrt\lambda$。数据只会把奖励项压低，所以在同样的特征下，没试过的臂奖励项最大。但它不一定很快被选到：没有数据时 $\hat{\bm\theta}_a=\bm0$，预测是 0，要靠奖励项盖过别的臂的总分才行。$\alpha$ 太小时它可能一直选不到，所以实践中常让每个臂先各试几次。(c) 自适应采样使样本均值有偏，通常的标准误也不对，直接套 $t$ 区间不可信；较差版本样本少，区间会很宽。应在设计时保留最低流量，再用 IPW 或增广 IPW（IPW 再加一个预测结果的回归模型，C02）估计；或另做一个固定分配的 A/B 测试来估计效应。</p>
+</details>
+
+<details class="verify" id="verify-c11">
+  <summary>验证：Hoeffding 尾界、UCB 指数、遗憾分解、ETC 最优探索量、UCB1 次数上界、Thompson 选择概率、KL 与 Lai–Robbins 常数、LinUCB 的岭回归与 Sherman–Morrison 更新、方差不等式、习题答案</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C11_bandits.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-9">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>遗憾分解 $R_T=\sum_a\Delta_a\E[N_a(T)]$：分析任何算法，都是在估计次优臂平均被选了多少次。</li>
+    <li>贪心有一定概率被永久锁死在次优臂上；固定 $\varepsilon$ 的 ε-greedy 一直在随机探索，遗憾 $\ge\frac{\varepsilon T}{K}\sum_a\Delta_a$。两者的遗憾都是线性的。</li>
+    <li>先探索后利用（ETC）在已知差距时，遗憾可以做到 $O(\ln T/\Delta)$；差距未知时，最坏情况只能保证 $O(T^{2/3})$。</li>
+    <li>UCB1：用 Hoeffding 不等式，并取失效概率 $\delta_t=t^{-4}$，得到奖励项 $\sqrt{2\ln t/N_a}$。次优臂的次数 $\E[N_a(T)]\le8\ln T/\Delta_a^2+1+\pi^2/3$。不管差距多大，遗憾都是 $O(\sqrt{KT\ln T})$。</li>
+    <li>Thompson 采样做概率匹配：选某臂的概率 = 它是最优臂的后验概率。奖励是 Bernoulli、先验是 Beta 时，它渐近最优，也就是 $T$ 很大时达到下面的 Lai–Robbins 下界。</li>
+    <li>Lai–Robbins 下界：一致的策略满足 $\liminf R_T/\ln T\ge\sum_a\Delta_a/\mathrm{kl}(\mu_a,\mu^*)$，KL-UCB 与 Thompson 能达到它。它是渐近的，$T$ 有限时应比较增长的斜率，不比较高低。</li>
+    <li>极小极大下界：对任何策略，最不利的问题上遗憾至少是 $\sqrt{KT}$ 的量级，写作 $\Omega(\sqrt{KT})$。</li>
+    <li>均值会随时间变（非平稳）时，用折扣或滑动窗口忘掉旧数据。记忆长度 $\approx1/(1-\gamma)$ 或 $W$。</li>
+    <li>LinUCB 的奖励项 $\alpha\sqrt{\bm x\T A_a^{-1}\bm x}$ 和预测值标准差的上界成正比。不确定性是方向性的：在没见过的特征上大，在常见的特征上小。</li>
+    <li>老虎机最小化实验期间的损失，代价是估计有偏、检验功效低。需要可靠结论时，用 A/B 测试。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>ε-greedy</td><td>快速原型、非常多的臂、需要极简实现</td><td>平稳：各臂均值不随时间变</td><td>固定 ε 时遗憾线性增长；探索不区分好坏</td><td>衰减 ε、Thompson</td></tr>
+<tr><td>ETC / A/B 后全量</td><td>需要一次性决策并报告效应</td><td>平稳；差距量级大致已知</td><td>探索量定错：选错或浪费</td><td>序贯检验（C03）、UCB</td></tr>
+<tr><td>UCB1</td><td>需要确定性、可复现、有最坏情况保证</td><td>有界奖励、平稳</td><td>过度探索；奖励范围设错</td><td>KL-UCB、UCB-V（按实际方差定奖励项）</td></tr>
+<tr><td>KL-UCB</td><td>Bernoulli / 指数族奖励，追求渐近最优</td><td>选对了奖励的分布类型</td><td>分布类型选错</td><td>Thompson</td></tr>
+<tr><td>Thompson 采样</td><td>大多数实际场景；延迟反馈、批量决策</td><td>先验与似然合理</td><td>先验过于自信；后验难以计算</td><td>近似后验，如自助法、用正态近似后验的 Laplace 法</td></tr>
+<tr><td>折扣 Thompson / 滑动窗口 UCB</td><td>策略优势、流动性随时间漂移</td><td>变化足够慢，或每一段内基本不变</td><td>记忆长度设错</td><td>检测到突变就清空重来（变点检测 + 重启）；对抗性变化用 EXP3</td></tr>
+<tr><td>LinUCB / 线性 Thompson</td><td>有决策前可观察的特征</td><td>期望奖励对特征线性</td><td>非线性关系；特征维度高、数据少</td><td>神经网络 / 树模型 + Thompson 采样；强化学习（C12）</td></tr>
+<tr><td>A/B 测试</td><td>需要无偏的效应估计与错误率控制</td><td>分流比例固定；随机分组，两组可比（可交换）</td><td>实验期间损失大；偷看</td><td>老虎机 + 最低流量 + IPW</td></tr>
+</tbody></table></div>
+<p>老虎机有一个没有明说的前提：<strong>当前的选择不影响未来的状态</strong>。如果大单会推动价格、改变下一轮的盘口，这一步选什么就会影响后面能赚多少。这种问题属于强化学习（C12），不是老虎机。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>老虎机的工具几乎都来自前面的章节：</p>
+<ul>
+  <li><strong>A01</strong>：遗憾分解只用到期望的线性性和全期望公式。</li>
+  <li><strong>A06、A08</strong>：UCB 的上界是把 A06 的 Hoeffding 不等式反过来解，也可以看作 A08 的置信区间，只是每一轮都重新算一次。</li>
+  <li><strong>A13</strong>：Thompson 采样直接应用共轭更新。臂很多时，可以用 A13 的层次模型让相似的臂共享信息。</li>
+  <li><strong>A11、B03</strong>：LinUCB 用的是岭回归和 OLS 的方差公式。</li>
+  <li><strong>B10</strong>：贝叶斯优化用高斯过程在一段连续的参数里找最好的值，相当于有无穷多个臂。其中的 UCB（求最小时叫 LCB）就是同一个思路：预测值加上几个标准差，决定下一次试哪里。文献里常把它叫 GP-UCB。</li>
+</ul>
+<p>与 C03 的关系最为直接。A/B 测试是「纯探索」的极端，ETC 是「先 A/B 再全量」，老虎机是「边实验边优化」。C03 的偷看问题在老虎机中以另一种形式出现：分配比例随结果改变，经典检验因此失效。</p>
+<p>往后，C12 强化学习把老虎机推广到「动作会改变状态」的情形。它用马尔可夫决策过程（MDP）描述问题：每一步处在某个状态，选一个动作，得到奖励，再转到下一个状态。老虎机就是只有一个状态的 MDP，不管选什么，下一轮面对的局面都一样。C12 会讲到 Q-learning，它边试边估计每个动作长期能赚多少，同样需要探索；ε-greedy 与 UCB 式的探索在那里可以继续使用。C14 的 RLHF 用人的偏好训练语言模型，对模型输出的奖励做优化，也可以看作一个巨大的上下文老虎机：问题是特征，回答是臂。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 12</span>C11 在全课中的位置</p>
+  <p class="viz-desc">这张图显示本章用到了哪些章节，又通向哪些章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C03」与「C12」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C03：A/B 测试是纯探索、老虎机是边实验边优化；C12：老虎机是只有一个状态的强化学习问题。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本按本章的顺序分成九段，输出里的编号就是正文引用的 Python [n]：</p>
+<ul>
+  <li>[1] Hoeffding 界与 UCB 奖励项的手算；[2] Beta 后验的选择概率，用数值积分与蒙特卡洛各算一遍；[3] 遗憾分解的模拟验证；[4] ETC 的精确遗憾与最优探索量。</li>
+  <li>[5] 贪心、ε-greedy、衰减 ε、UCB1、KL-UCB 与 Thompson 采样的对比（300 次重复）及 Lai–Robbins 常数；[6] UCB1 的次数与理论上界。</li>
+  <li>[7] 体制轮换下的折扣 Thompson 与滑动窗口 UCB；[8] LinUCB，并与 sklearn 岭回归对照；[9] A/B 测试与 Thompson 采样的遗憾、功效与估计偏差。</li>
+</ul>
+<p>完整脚本见 <a href="code/C11_bandits.py"><code>code/C11_bandits.py</code></a>。</p>
+<pre><code class="language-python" id="code-c11">"""C11 多臂老虎机：Hoeffding 与 UCB 奖励项、Thompson 采样的 Beta 后验、遗憾分解、
+先探索后利用（ETC）、ε-greedy / UCB1 / KL-UCB / Thompson 的遗憾对比与 Lai–Robbins 下界、
+非平稳（折扣 Thompson、滑动窗口 UCB）、上下文老虎机 LinUCB、A/B 测试与老虎机的取舍。
+
+只用 numpy / scipy / sklearn。
+"""
+import numpy as np
+from scipy import stats, integrate
+from sklearn.linear_model import Ridge
+
+rng = np.random.default_rng(11)
+np.set_printoptions(precision=4, suppress=True)
+
+
+def kl_bern(p, q):
+    """Bernoulli 的 KL 散度 KL(Ber(p) || Ber(q))。"""
+    p = np.clip(p, 1e-12, 1 - 1e-12); q = np.clip(q, 1e-12, 1 - 1e-12)
+    return p * np.log(p / q) + (1 - p) * np.log((1 - p) / (1 - q))
+
+
+# ---------------------------------------------------------------
+print("[1] Hoeffding 尾界与 UCB1 的奖励项")
+mu, n, B = 0.3, 20, 200_000
+xbar = rng.binomial(n, mu, B) / n
+for c in [0.1, 0.2, 0.3]:
+    print(f"    n={n}, μ={mu}：P(μ̂ − μ ≥ {c}) 模拟 {np.mean(xbar - mu &gt;= c - 1e-12):.4f} ≤ Hoeffding exp(−2nc²) = {np.exp(-2 * n * c * c):.4f}")
+t = 11
+for nn in [4, 3]:
+    print(f"    δ = t⁻⁴ ⇒ c = √(ln(1/δ)/(2n)) = √(2 ln t / n)：t={t}, n={nn} 时 c = {np.sqrt(2 * np.log(t) / nn):.4f}")
+print("    手算：3 个交易所，前 10 轮的下单次数 n = (4, 3, 3)，成交次数 s = (2, 2, 1)；第 t = 11 轮决策")
+n_a = np.array([4, 3, 3]); s_a = np.array([2, 2, 1])
+mh = s_a / n_a; bonus = np.sqrt(2 * np.log(t) / n_a)
+print(f"    均值 μ̂ = {mh}，奖励项 √(2 ln 11 / n) = {bonus}，UCB 指数 = {mh + bonus} → 选第 {np.argmax(mh + bonus) + 1} 个")
+eps = 0.1
+print(f"    对照 ε-greedy（ε = {eps}）：选第 2 个的概率 = 1 − ε + ε/3 = {1 - eps + eps / 3:.4f}，其余各 {eps / 3:.4f}")
+
+# ---------------------------------------------------------------
+print("\n[2] Thompson 采样：两个策略的 Beta 后验（先验 Beta(1,1)）")
+aA, bA, aB, bB = 1 + 3, 1 + 1, 1 + 1, 1 + 1       # A：3 胜 1 负；B：1 胜 1 负
+pB = integrate.quad(lambda x: stats.beta.pdf(x, aB, bB) * stats.beta.cdf(x, aA, bA), 0, 1)[0]
+print(f"    A ~ Beta({aA},{bA})，均值 {aA / (aA + bA):.4f}；B ~ Beta({aB},{bB})，均值 {aB / (aB + bB):.4f}")
+print(f"    P(θ_B &gt; θ_A) = ∫ f_B(x) F_A(x) dx = {pB:.4f}（精确分数 {pB * 35:.4f}/35），即 Thompson 选 B 的概率")
+draws = rng.beta(aB, bB, 400_000) &gt; rng.beta(aA, bA, 400_000)
+print(f"    蒙特卡洛：{draws.mean():.4f}")
+print(f"    B 再赢一次 → Beta(3,2)：P(θ_B &gt; θ_A) = {integrate.quad(lambda x: stats.beta.pdf(x, 3, 2) * stats.beta.cdf(x, aA, bA), 0, 1)[0]:.4f}")
+
+
+# ---------------------------------------------------------------
+def run(policy, mu, T, R, rng, **kw):
+    """向量化地同时跑 R 条独立的 Bernoulli 老虎机。返回 (每步伪遗憾的平均累积, 最终各臂次数 N[R,K])。"""
+    mu = np.asarray(mu); K = len(mu); best = mu.max()
+    N = np.zeros((R, K)); S = np.zeros((R, K)); reg = np.zeros(T); rows = np.arange(R)
+    for t in range(1, T + 1):
+        if policy == "ts":
+            a = np.argmax(rng.beta(S + 1, N - S + 1), axis=1)
+        elif t &lt;= K:
+            a = np.full(R, t - 1)
+        else:
+            m = S / N
+            if policy == "greedy":
+                idx = m
+            elif policy == "eps":
+                idx = m
+            elif policy == "ucb":
+                idx = m + np.sqrt(2 * np.log(t) / N)
+            elif policy == "klucb":
+                lo, hi = m.copy(), np.ones_like(m); bound = np.log(t) / N
+                for _ in range(25):
+                    q = (lo + hi) / 2; ok = kl_bern(m, q) &lt;= bound
+                    lo = np.where(ok, q, lo); hi = np.where(ok, hi, q)
+                idx = lo
+            a = np.argmax(idx + 1e-9 * rng.random((R, K)), axis=1)
+            if policy == "eps":
+                e = kw["eps"] if "eps" in kw else min(1.0, kw["c"] * K / t)
+                ex = rng.random(R) &lt; e
+                a = np.where(ex, rng.integers(0, K, R), a)
+        r = rng.random(R) &lt; mu[a]
+        N[rows, a] += 1; S[rows, a] += r
+        reg[t - 1] = np.mean(best - mu[a])
+    return np.cumsum(reg), N
+
+
+print("\n[3] 遗憾分解：R_T = Σ_a Δ_a E[N_a(T)]")
+mu3 = np.array([0.6, 0.5, 0.4]); N3 = np.array([70, 20, 10])
+print(f"    手算：μ = {mu3}，T = 100，N = {N3}：R = 0.1×20 + 0.2×10 = {np.sum((mu3.max() - mu3) * N3):.1f}")
+cr, N = run("eps", mu3, 1000, 2000, rng, eps=0.1)
+print(f"    模拟（ε = 0.1，T = 1000，2000 次）：直接累计 Σ_t (μ* − μ_At) = {cr[-1]:.3f}；Σ_a Δ_a · mean(N_a) = {np.sum((mu3.max() - mu3) * N.mean(0)):.3f}")
+print(f"    平均次数 E[N_a] = {N.mean(0)}；理论 ε 部分下界 εT(1/K)ΣΔ = {0.1 * 1000 / 3 * 0.3:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 先探索后利用（ETC）：两个 N(μ_i, 1) 臂，差距 Δ")
+T = 10000
+for D in [0.1, 0.2, 0.5]:
+    ms = np.arange(1, T // 2)
+    Rm = ms * D + (T - 2 * ms) * D * stats.norm.cdf(-D * np.sqrt(ms / 2))
+    m_star = int(np.ceil(4 / D ** 2 * np.log(T * D ** 2 / 4)))
+    print(f"    Δ={D}：精确最优 m = {ms[np.argmin(Rm)]}，遗憾 {Rm.min():.2f}；公式 m* = (4/Δ²)ln(TΔ²/4) = {m_star}，遗憾 {Rm[m_star - 1]:.2f}；"
+          f"m=50 时 {Rm[49]:.2f}，m=1000 时 {Rm[999]:.2f}")
+D, m = 0.2, 300
+R = 20000
+x1 = rng.normal(D, 1 / np.sqrt(m), R); x2 = rng.normal(0, 1 / np.sqrt(m), R)
+wrong = x2 &gt; x1
+print(f"    蒙特卡洛（Δ=0.2, m=300，{R} 次）：选错概率 {wrong.mean():.4f}（理论 Φ(−Δ√(m/2)) = {stats.norm.cdf(-D * np.sqrt(m / 2)):.4f}），"
+      f"遗憾 {np.mean(m * D + (T - 2 * m) * D * wrong):.2f}（理论 {m * D + (T - 2 * m) * D * stats.norm.cdf(-D * np.sqrt(m / 2)):.2f}）")
+
+# ---------------------------------------------------------------
+print("\n[5] 5 个交易所的成交率 μ = (0.40, 0.45, 0.50, 0.55, 0.60)，T = 10 000，各 300 次重复")
+mu5 = np.array([0.40, 0.45, 0.50, 0.55, 0.60]); T = 10000; R = 300
+Dl = mu5.max() - mu5; sub = Dl &gt; 0
+c_lr = np.sum(Dl[sub] / kl_bern(mu5[sub], mu5.max()))
+print(f"    Lai–Robbins 常数 Σ Δ_a / KL(μ_a, μ*) = {c_lr:.2f}；下界 c·ln T：T=1000 时 {c_lr * np.log(1000):.1f}，T=10000 时 {c_lr * np.log(T):.1f}")
+res = {}
+for name, pol, kw in [("greedy", "greedy", {}), ("ε=0.1", "eps", {"eps": 0.1}), ("ε_t=min(1,5K/t)", "eps", {"c": 5}),
+                      ("UCB1", "ucb", {}), ("KL-UCB", "klucb", {}), ("Thompson", "ts", {})]:
+    cr, N = run(pol, mu5, T, R, rng, **kw)
+    res[name] = (cr, N)
+    # 标准误：用 Σ Δ_a N_a 在各次之间的标准差
+    per = (N * Dl).sum(1)
+    print(f"    {name:&lt;16} R(1000) = {cr[999]:7.1f}   R(10000) = {cr[-1]:7.1f} ± {per.std() / np.sqrt(R):5.1f}   "
+          f"R(10000)/ln(10000) = {cr[-1] / np.log(T):6.2f}   最优臂占比 {N[:, -1].mean() / T:.3f}   "
+          f"线性遗憾（R&gt;500）的比例 {np.mean(per &gt; 500):.3f}")
+print("    斜率 [R(10000) − R(1000)] / ln 10（与 Lai–Robbins 常数 %.2f 比较）：" % c_lr
+      + "，".join(f"{k} {(v[0][-1] - v[0][999]) / np.log(10):.1f}" for k, v in res.items() if k in ("UCB1", "KL-UCB", "Thompson")))
+
+# ---------------------------------------------------------------
+print("\n[6] UCB1：次优臂次数 E[N_a(T)] 与两个理论量（T = 10000）")
+N_ucb = res["UCB1"][1].mean(0); N_ts = res["Thompson"][1].mean(0)
+for a in range(4):
+    print(f"    μ_a={mu5[a]:.2f}（Δ={Dl[a]:.2f}）：UCB1 {N_ucb[a]:7.1f}，Thompson {N_ts[a]:7.1f}，"
+          f"Auer 上界 8lnT/Δ² + 1 + π²/3 = {8 * np.log(T) / Dl[a] ** 2 + 1 + np.pi ** 2 / 3:8.1f}，Lai–Robbins lnT/KL = {np.log(T) / kl_bern(mu5[a], 0.6):7.1f}")
+
+# ---------------------------------------------------------------
+print("\n[7] 非平稳：3 个策略的胜率每 2000 步轮换（T = 10000，200 次）")
+T = 10000; R = 200; K = 3
+base = np.array([0.55, 0.50, 0.45])
+def mu_at(t): return np.roll(base, (t // 2000) % 3)
+def run_ns(kind, R, rng, gamma=0.99, W=500):
+    S = np.zeros((R, K)); F = np.zeros((R, K)); reg = 0.0; rows = np.arange(R)
+    hist_a = np.zeros((T, R), dtype=int); hist_r = np.zeros((T, R))
+    for t in range(T):
+        m_ = mu_at(t)
+        if kind in ("ts", "dts"):
+            a = np.argmax(rng.beta(S + 1, F + 1), axis=1)
+        else:   # 滑动窗口 UCB
+            if t &lt; K:
+                a = np.full(R, t)
+            else:
+                lo = max(0, t - W)
+                Nw = np.stack([(hist_a[lo:t] == k).sum(0) for k in range(K)], 1)
+                Sw = np.stack([((hist_a[lo:t] == k) * hist_r[lo:t]).sum(0) for k in range(K)], 1)
+                idx = np.where(Nw &gt; 0, Sw / np.maximum(Nw, 1) + np.sqrt(2 * np.log(min(t, W)) / np.maximum(Nw, 1)), np.inf)
+                a = np.argmax(idx + 1e-9 * rng.random((R, K)), axis=1)
+        r = (rng.random(R) &lt; m_[a]).astype(float)
+        if kind == "dts":
+            S *= gamma; F *= gamma
+        S[rows, a] += r; F[rows, a] += 1 - r
+        hist_a[t] = a; hist_r[t] = r
+        reg += np.mean(m_.max() - m_[a])
+    return reg
+for name, kind, kw in [("Thompson（不遗忘）", "ts", {}), ("折扣 Thompson γ=0.99", "dts", {"gamma": 0.99}),
+                       ("折扣 Thompson γ=0.999", "dts", {"gamma": 0.999}), ("滑动窗口 UCB W=500", "swucb", {"W": 500})]:
+    print(f"    {name:&lt;22} R(10000) = {run_ns(kind, R, rng, **kw):7.1f}")
+print(f"    参照：均匀随机选 R = {T * np.mean(base.max() - base):.1f}")
+
+# ---------------------------------------------------------------
+print("\n[8] 上下文老虎机：LinUCB（d = 4 维市场特征，K = 3 个交易场所，T = 3000，100 次）")
+d, K, T, R, sig = 4, 3, 3000, 100, 0.5
+def run_lin(kind, rng, alpha=1.0, lam=1.0, eps=0.1):
+    tot = np.zeros(T)
+    for rep in range(R):
+        th = rng.normal(0, 1, (K, d)) / np.sqrt(d)
+        A = np.stack([lam * np.eye(d)] * K); b = np.zeros((K, d)); Ainv = np.stack([np.eye(d) / lam] * K)
+        Nn = np.zeros(K); Ss = np.zeros(K); reg = np.zeros(T)
+        for t in range(T):
+            x = np.r_[1.0, rng.normal(0, 1, d - 1)]
+            ex = th @ x
+            if kind == "lin":
+                thh = np.einsum("kij,kj-&gt;ki", Ainv, b)
+                ucb = thh @ x + alpha * np.sqrt(np.einsum("i,kij,j-&gt;k", x, Ainv, x))
+                a = int(np.argmax(ucb))
+            elif kind == "lin_eps":
+                thh = np.einsum("kij,kj-&gt;ki", Ainv, b)
+                a = int(rng.integers(K)) if rng.random() &lt; eps else int(np.argmax(thh @ x))
+            else:   # 不看上下文的 UCB1（奖励是连续值，用同样的形式）
+                a = t if t &lt; K else int(np.argmax(Ss / Nn + np.sqrt(2 * np.log(t) / Nn)))
+            r = ex[a] + sig * rng.standard_normal()
+            if kind.startswith("lin"):
+                Ax = Ainv[a] @ x
+                Ainv[a] -= np.outer(Ax, Ax) / (1 + x @ Ax)       # Sherman–Morrison
+                A[a] += np.outer(x, x); b[a] += r * x
+            Nn[a] += 1; Ss[a] += r
+            reg[t] = ex.max() - ex[a]
+        tot += np.cumsum(reg)
+    return tot / R, A, b
+for name, kind, kw in [("LinUCB α=1", "lin", {"alpha": 1.0}), ("LinUCB α=0.1", "lin", {"alpha": 0.1}),
+                       ("线性 ε-greedy ε=0.1", "lin_eps", {}), ("UCB1（忽略上下文）", "ucb", {})]:
+    cr, A, b = run_lin(kind, rng, **kw)
+    print(f"    {name:&lt;20} R(500) = {cr[499]:7.1f}   R(3000) = {cr[-1]:7.1f}")
+# 岭回归闭式解 A⁻¹b 与 sklearn Ridge 对照
+X = np.c_[np.ones(200), rng.normal(0, 1, (200, d - 1))]; y = X @ np.array([0.2, -0.5, 0.3, 0.1]) + sig * rng.standard_normal(200)
+th_cf = np.linalg.solve(np.eye(d) + X.T @ X, X.T @ y)
+th_sk = Ridge(alpha=1.0, fit_intercept=False).fit(X, y).coef_
+print(f"    θ̂ = (λI + XᵀX)⁻¹Xᵀy = {th_cf}；sklearn Ridge(α=1, 无截距) = {th_sk}；最大差 {np.abs(th_cf - th_sk).max():.2e}")
+print("    手算（d = 2）：x₁ = (1,0) 得 r = 1.0，x₂ = (1,1) 得 r = 0.5，λ = 1")
+A2 = np.eye(2) + np.outer([1, 0], [1, 0]) + np.outer([1, 1], [1, 1]); b2 = 1.0 * np.array([1, 0]) + 0.5 * np.array([1, 1])
+A2i = np.linalg.inv(A2); th2 = A2i @ b2
+print(f"    A = {A2.tolist()}，b = {b2}，A⁻¹ = {A2i.round(4).tolist()}，θ̂ = {th2}")
+for xx in ([1, 1], [1, 0]):
+    xx = np.array(xx, float); w = np.sqrt(xx @ A2i @ xx)
+    print(f"    x = {xx}：xᵀθ̂ = {xx @ th2:.4f}，√(xᵀA⁻¹x) = {w:.4f}，α = 1 时 UCB = {xx @ th2 + w:.4f}")
+x0 = np.array([1.0, 0.5, -1.0, 0.0]); Ainv0 = np.linalg.inv(np.eye(d) + X.T @ X)
+print(f"    x = {x0}：x̂ᵀθ = {x0 @ th_cf:.4f}，宽度 √(xᵀA⁻¹x) = {np.sqrt(x0 @ Ainv0 @ x0):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[9] A/B 测试 vs 老虎机：两个版本的转化率 (0.10, 0.12)，T = 20 000，各 1000 次")
+mu2 = np.array([0.10, 0.12]); T = 20000; R = 1000
+# (a) 全程 50/50
+nA = T // 2
+pa = rng.binomial(nA, mu2[0], R) / nA; pb = rng.binomial(nA, mu2[1], R) / nA
+se = np.sqrt(pa * (1 - pa) / nA + pb * (1 - pb) / nA); z = (pb - pa) / se
+print(f"    全程 50/50 A/B：遗憾 {T / 2 * 0.02:.1f}；双侧 z 检验显著（α=0.05）的比例（功效）{np.mean(np.abs(z) &gt; 1.96):.3f}；"
+      f"Δ̂ 的标准误 {se.mean():.4f}；μ̂_A 偏差 {pa.mean() - mu2[0]:+.5f}")
+# (b) Thompson
+cr, N = run("ts", mu2, T, R, rng)
+print(f"    Thompson：遗憾 {cr[-1]:.1f}；分给较差版本的流量 {N[:, 0].mean():.0f}（占 {N[:, 0].mean() / T:.3f}）；"
+      f"最终多数流量在较好版本的比例 {np.mean(N[:, 1] &gt; N[:, 0]):.3f}")
+# 自适应采样下样本均值的偏差：重新跑一次记录成功次数
+def ts_bias(mu, T, R, rng):
+    K = len(mu); N = np.zeros((R, K)); S = np.zeros((R, K)); rows = np.arange(R)
+    for t in range(T):
+        a = np.argmax(rng.beta(S + 1, N - S + 1), axis=1)
+        r = rng.random(R) &lt; mu[a]; N[rows, a] += 1; S[rows, a] += r
+    return S / N, N
+est, N = ts_bias(mu2, 2000, 4000, rng)
+print(f"    自适应采样的偏差（T = 2000，4000 次）：μ̂_A 平均 {est[:, 0].mean():.4f}（真值 0.10，偏差 {est[:, 0].mean() - 0.10:+.4f}），"
+      f"μ̂_B 平均 {est[:, 1].mean():.4f}（偏差 {est[:, 1].mean() - 0.12:+.4f}）")
+nAB = int(np.ceil((1.96 + 0.8416) ** 2 * (0.1 * 0.9 + 0.12 * 0.88) / 0.02 ** 2))
+print(f"    参照：80% 功效所需的每组样本量（C03 公式）≈ {nAB}")</code></pre>
+<div class="code-out" id="out-c11">[1] Hoeffding 尾界与 UCB1 的奖励项
+    n=20, μ=0.3：P(μ̂ − μ ≥ 0.1) 模拟 0.2279 ≤ Hoeffding exp(−2nc²) = 0.6703
+    n=20, μ=0.3：P(μ̂ − μ ≥ 0.2) 模拟 0.0481 ≤ Hoeffding exp(−2nc²) = 0.2019
+    n=20, μ=0.3：P(μ̂ − μ ≥ 0.3) 模拟 0.0050 ≤ Hoeffding exp(−2nc²) = 0.0273
+    δ = t⁻⁴ ⇒ c = √(ln(1/δ)/(2n)) = √(2 ln t / n)：t=11, n=4 时 c = 1.0950
+    δ = t⁻⁴ ⇒ c = √(ln(1/δ)/(2n)) = √(2 ln t / n)：t=11, n=3 时 c = 1.2644
+    手算：3 个交易所，前 10 轮的下单次数 n = (4, 3, 3)，成交次数 s = (2, 2, 1)；第 t = 11 轮决策
+    均值 μ̂ = [0.5    0.6667 0.3333]，奖励项 √(2 ln 11 / n) = [1.095  1.2644 1.2644]，UCB 指数 = [1.595  1.931  1.5977] → 选第 2 个
+    对照 ε-greedy（ε = 0.1）：选第 2 个的概率 = 1 − ε + ε/3 = 0.9333，其余各 0.0333
+
+[2] Thompson 采样：两个策略的 Beta 后验（先验 Beta(1,1)）
+    A ~ Beta(4,2)，均值 0.6667；B ~ Beta(2,2)，均值 0.5000
+    P(θ_B &gt; θ_A) = ∫ f_B(x) F_A(x) dx = 0.2857（精确分数 10.0000/35），即 Thompson 选 B 的概率
+    蒙特卡洛：0.2846
+    B 再赢一次 → Beta(3,2)：P(θ_B &gt; θ_A) = 0.4048
+
+[3] 遗憾分解：R_T = Σ_a Δ_a E[N_a(T)]
+    手算：μ = [0.6 0.5 0.4]，T = 100，N = [70 20 10]：R = 0.1×20 + 0.2×10 = 4.0
+    模拟（ε = 0.1，T = 1000，2000 次）：直接累计 Σ_t (μ* − μ_At) = 28.155；Σ_a Δ_a · mean(N_a) = 28.155
+    平均次数 E[N_a] = [772.8585 172.735   54.4065]；理论 ε 部分下界 εT(1/K)ΣΔ = 10.000
+
+[4] 先探索后利用（ETC）：两个 N(μ_i, 1) 臂，差距 Δ
+    Δ=0.1：精确最优 m = 655，遗憾 96.06；公式 m* = (4/Δ²)ln(TΔ²/4) = 1288，遗憾 132.94；m=50 时 310.45，m=1000 时 110.14
+    Δ=0.2：精确最优 m = 279，遗憾 72.95；公式 m* = (4/Δ²)ln(TΔ²/4) = 461，遗憾 94.37；m=50 时 324.14，m=1000 时 200.01
+    Δ=0.5：精确最优 m = 71，遗憾 42.62；公式 m* = (4/Δ²)ln(TΔ²/4) = 104，遗憾 52.76；m=50 时 55.74，m=1000 时 500.00
+    蒙特卡洛（Δ=0.2, m=300，20000 次）：选错概率 0.0069（理论 Φ(−Δ√(m/2)) = 0.0072），遗憾 72.97（理论 73.45）
+
+[5] 5 个交易所的成交率 μ = (0.40, 0.45, 0.50, 0.55, 0.60)，T = 10 000，各 300 次重复
+    Lai–Robbins 常数 Σ Δ_a / KL(μ_a, μ*) = 20.36；下界 c·ln T：T=1000 时 140.7，T=10000 时 187.6
+    greedy           R(1000) =    56.1   R(10000) =   543.6 ±  34.4   R(10000)/ln(10000) =  59.03   最优臂占比 0.429   线性遗憾（R&gt;500）的比例 0.563
+    ε=0.1            R(1000) =    36.4   R(10000) =   167.0 ±   7.1   R(10000)/ln(10000) =  18.13   最优臂占比 0.807   线性遗憾（R&gt;500）的比例 0.063
+    ε_t=min(1,5K/t)  R(1000) =    33.1   R(10000) =   172.0 ±  14.3   R(10000)/ln(10000) =  18.68   最优臂占比 0.713   线性遗憾（R&gt;500）的比例 0.260
+    UCB1             R(1000) =    65.2   R(10000) =   292.9 ±   1.9   R(10000)/ln(10000) =  31.80   最优臂占比 0.671   线性遗憾（R&gt;500）的比例 0.000
+    KL-UCB           R(1000) =    39.6   R(10000) =   107.5 ±   1.7   R(10000)/ln(10000) =  11.67   最优臂占比 0.867   线性遗憾（R&gt;500）的比例 0.000
+    Thompson         R(1000) =    34.6   R(10000) =    74.3 ±   2.3   R(10000)/ln(10000) =   8.07   最优臂占比 0.907   线性遗憾（R&gt;500）的比例 0.000
+    斜率 [R(10000) − R(1000)] / ln 10（与 Lai–Robbins 常数 20.36 比较）：UCB1 98.9，KL-UCB 29.5，Thompson 17.2
+
+[6] UCB1：次优臂次数 E[N_a(T)] 与两个理论量（T = 10000）
+    μ_a=0.40（Δ=0.20）：UCB1   290.7，Thompson    60.9，Auer 上界 8lnT/Δ² + 1 + π²/3 =   1846.4，Lai–Robbins lnT/KL =   113.6
+    μ_a=0.45（Δ=0.15）：UCB1   448.4，Thompson    99.5，Auer 上界 8lnT/Δ² + 1 + π²/3 =   3279.1，Lai–Robbins lnT/KL =   201.6
+    μ_a=0.50（Δ=0.10）：UCB1   795.8，Thompson   173.3，Auer 上界 8lnT/Δ² + 1 + π²/3 =   7372.6，Lai–Robbins lnT/KL =   451.2
+    μ_a=0.55（Δ=0.05）：UCB1  1758.4，Thompson   597.3，Auer 上界 8lnT/Δ² + 1 + π²/3 =  29477.4，Lai–Robbins lnT/KL =  1789.8
+
+[7] 非平稳：3 个策略的胜率每 2000 步轮换（T = 10000，200 次）
+    Thompson（不遗忘）          R(10000) =   438.0
+    折扣 Thompson γ=0.99     R(10000) =   339.3
+    折扣 Thompson γ=0.999    R(10000) =   289.3
+    滑动窗口 UCB W=500         R(10000) =   385.6
+    参照：均匀随机选 R = 500.0
+
+[8] 上下文老虎机：LinUCB（d = 4 维市场特征，K = 3 个交易场所，T = 3000，100 次）
+    LinUCB α=1           R(500) =    15.7   R(3000) =    20.6
+    LinUCB α=0.1         R(500) =    17.5   R(3000) =    32.5
+    线性 ε-greedy ε=0.1    R(500) =    56.9   R(3000) =   268.8
+    UCB1（忽略上下文）          R(500) =   209.6   R(3000) =  1161.4
+    θ̂ = (λI + XᵀX)⁻¹Xᵀy = [ 0.227  -0.5034  0.2471  0.1366]；sklearn Ridge(α=1, 无截距) = [ 0.227  -0.5034  0.2471  0.1366]；最大差 1.11e-16
+    手算（d = 2）：x₁ = (1,0) 得 r = 1.0，x₂ = (1,1) 得 r = 0.5，λ = 1
+    A = [[3.0, 1.0], [1.0, 2.0]]，b = [1.5 0.5]，A⁻¹ = [[0.4, -0.2], [-0.2, 0.6]]，θ̂ = [0.5 0. ]
+    x = [1. 1.]：xᵀθ̂ = 0.5000，√(xᵀA⁻¹x) = 0.7746，α = 1 时 UCB = 1.2746
+    x = [1. 0.]：xᵀθ̂ = 0.5000，√(xᵀA⁻¹x) = 0.6325，α = 1 时 UCB = 1.1325
+    x = [ 1.   0.5 -1.   0. ]：x̂ᵀθ = -0.2718，宽度 √(xᵀA⁻¹x) = 0.1126
+
+[9] A/B 测试 vs 老虎机：两个版本的转化率 (0.10, 0.12)，T = 20 000，各 1000 次
+    全程 50/50 A/B：遗憾 200.0；双侧 z 检验显著（α=0.05）的比例（功效）0.995；Δ̂ 的标准误 0.0044；μ̂_A 偏差 +0.00005
+    Thompson：遗憾 30.2；分给较差版本的流量 1510（占 0.076）；最终多数流量在较好版本的比例 0.996
+    自适应采样的偏差（T = 2000，4000 次）：μ̂_A 平均 0.0905（真值 0.10，偏差 -0.0095），μ̂_B 平均 0.1176（偏差 -0.0024）
+    参照：80% 功效所需的每组样本量（C03 公式）≈ 3839</div>
+<p>读输出时，可以重点看这几处：</p>
+<ul>
+  <li>[1] Hoeffding 界成立但保守：$n=20$ 时高估至少 0.2 的实际概率是 0.0481，它给的上限是 0.2019。</li>
+  <li>[2][3] 手算得到 B 被选中的概率是 $2/7$，和蒙特卡洛一致；两种遗憾算法结果相等。</li>
+  <li>[4] 公式给出的 $m^*$ 偏大，但量级正确。</li>
+  <li>[5][6] Thompson 与 KL-UCB 最好；UCB1 的次数远低于 Auer 上界。</li>
+  <li>[7] 折扣取 $\gamma=0.999$ 最好；[8] LinUCB 远优于忽略特征的 UCB1。</li>
+  <li>[9] Thompson 的遗憾约为 A/B 的 15%，但在 $T=2000$ 的实验里，较差版本的转化率被低估约 0.01。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用老虎机的样本均值做显著性检验。</strong>有人觉得样本已经收集好了，直接比较就行。但老虎机按结果分配样本，样本均值有偏，通常偏低，常用的方差公式也失效。需要估计效应时，用逆概率加权（IPW），或另做固定分配的实验。</li>
+  <li><strong>把 Lai–Robbins 下界当作有限样本下界。</strong>看到遗憾低于 $c\ln T$，就以为算错了或者算法特别好。其实它是 $T\to\infty$ 的结论，$T$ 有限时遗憾可以低于 $c\ln T$。比较时要看增长的斜率。</li>
+  <li><strong>UCB1 的奖励范围没有缩放。</strong>奖励项 $\sqrt{2\ln t/N_a}$ 假设奖励在 $[0,1]$。如果奖励是几百美元的收益，奖励项相比之下太小，几乎不探索，所以必须先缩放。厚尾收益会偶尔出现极端的大涨大跌，没有固定的范围，连 Hoeffding 的前提都不满足，需要先截断极端值，或改用稳健的均值估计。</li>
+  <li><strong>在非平稳环境用不遗忘的算法。</strong>数据越多未必越好：后验越来越自信，变化发生后反应越来越慢。至少要用折扣、窗口，或检测到突变就重来（变点检测）。</li>
+  <li><strong>忽略延迟反馈。</strong>算法都假设选完立刻知道结果，而盈亏可能几小时后才知道。确定性的 UCB 在反馈到来前会反复选同一个臂，Thompson 的随机性会把选择分散开，更稳健。</li>
+  <li><strong>把动作会影响环境的问题当作老虎机。</strong>大额订单会冲击价格，用户的长期偏好会被改变，这些都意味着这一步的选择会影响后面的状态。这时应使用强化学习（C12）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>第 $t=21$ 轮，两个臂的记录：臂 1 选了 15 次、均值 0.6；臂 2 选了 5 次、均值 0.4。UCB1 的指数是样本均值加奖励项 $\sqrt{2\ln t/N_a}$，$N_a$ 是该臂已被选的次数。计算两个臂的指数，并说明选谁。</p>
+  <details><summary>查看答案</summary>
+    <p>$2\ln21=6.089$。臂 1：$0.6+\sqrt{6.089/15}=0.6+0.637=1.237$；臂 2：$0.4+\sqrt{6.089/5}=0.4+1.104=1.504$。选臂 2：它的均值虽低，但只试了 5 次，上界更高。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>ε-greedy 每轮以概率 $\varepsilon$ 在 $K$ 个臂中均匀随机选一个，否则选样本均值最大的臂。记 $\Delta_a$ 为臂 $a$ 与最优臂的均值之差，$R_T$ 为 $T$ 轮的遗憾。证明：$\varepsilon$ 固定时，$R_T\ge\frac{\varepsilon T}{K}\sum_a\Delta_a$。再说明若让它衰减，$\varepsilon_t=\min(1,cK/t)$（$c$ 为常数），期望的探索轮数随 $T$ 怎样增长。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先算每个臂因探索至少被选多少次，再代入遗憾分解 $R_T=\sum_a\Delta_a\E[N_a(T)]$。</p>
+    <p>每轮探索的概率是 $\varepsilon$，探索时选中臂 $a$ 的概率是 $1/K$，所以 $\P(A_t=a)\ge\varepsilon/K$。对 $T$ 轮求和得 $\E[N_a(T)]\ge\varepsilon T/K$，代入遗憾分解即得。</p>
+    <p>衰减时，前 $cK$ 轮 $\varepsilon_t=1$，全在探索；之后 $\varepsilon_t=cK/t$。期望探索轮数是 $\sum_{t\le T}\varepsilon_t=cK+\sum_{t=cK+1}^TcK/t\approx cK\big(1+\ln\frac T{cK}\big)$，最后一步用了 $\sum1/t$ 约等于对数。所以探索只按 $\ln T$ 增长，不再是线性的。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>策略 A 的后验 $\text{Beta}(1,1)$，策略 B 的后验 $\text{Beta}(2,1)$。Thompson 采样从两个后验各抽一个值，选较大的。计算选 B 的概率；若 B 再赢一次（$\text{Beta}(3,1)$）呢？</p>
+  <details><summary>查看答案</summary>
+    <p>选 B 的概率是 $\P(\theta_B>\theta_A)$：先设 B 抽到 $x$，乘上 A 小于 $x$ 的概率，再对 $x$ 积分。A 的后验是均匀分布，所以 $F_A(x)=x$。$\text{Beta}(2,1)$ 的密度 $2x$：$\int_0^12x\cdot x\,\d x=2/3$。$\text{Beta}(3,1)$ 的密度 $3x^2$：$\int_0^13x^2\cdot x\,\d x=3/4$。多赢一次，B 被选中的概率从 2/3 升到 3/4。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>岭回归的估计是 $\hat{\bm\theta}=A^{-1}X\T\bm y$，其中 $A=\lambda I+X\T X$，$\lambda>0$。数据来自 $\bm y=X\bm\theta+\bm\varepsilon$，噪声均值为 0，$\Var(\bm\varepsilon)=\sigma^2I$，$X$ 固定。对一个新的特征 $\bm x$，证明预测值的方差满足 $\Var(\bm x\T\hat{\bm\theta})\le\sigma^2\bm x\T A^{-1}\bm x$，并求预测的偏差 $\E[\bm x\T\hat{\bm\theta}]-\bm x\T\bm\theta$。</p>
+  <details><summary>查看答案</summary>
+    <p>两问都用同一个替换：$X\T X=A-\lambda I$。</p>
+    <p>方差：$\bm x\T\hat{\bm\theta}$ 里随机的部分是 $\bm x\T A^{-1}X\T\bm\varepsilon$，它的方差是 $\sigma^2\bm x\T A^{-1}X\T XA^{-1}\bm x$。替换后，$\sigma^2\bm x\T A^{-1}(A-\lambda I)A^{-1}\bm x=\sigma^2(\bm x\T A^{-1}\bm x-\lambda\|A^{-1}\bm x\|^2)$。减去的项不是负数，所以方差不超过 $\sigma^2\bm x\T A^{-1}\bm x$。</p>
+    <p>偏差：$\E\hat{\bm\theta}=A^{-1}X\T X\bm\theta=A^{-1}(A-\lambda I)\bm\theta=\bm\theta-\lambda A^{-1}\bm\theta$，所以偏差为 $-\lambda\,\bm x\T A^{-1}\bm\theta$。只要各个方向上都不断有新数据，$A$ 就越来越大，偏差趋于 0。</p>
+    <p>含义：岭回归的惩罚把方差压小了一点，代价是预测有一点偏差，数据多了以后两者都会消失。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 5</div>
+  <p>用一句话分别解释：为什么贪心会失败？为什么「乐观」能修复它？为什么 Thompson 采样不需要显式的奖励项？</p>
+  <details><summary>查看答案</summary>
+    <p>贪心：它只看估计值，一个被低估的好臂不再被选，也就再也得不到纠正的机会。</p>
+    <p>乐观：试得少的臂上界仍高，会被重新尝试，直到数据多到足以确认它好还是差。</p>
+    <p>Thompson：样本少的臂后验宽，抽到大值的机会自然较多，后验宽度本身就起到了奖励项的作用。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>两个交易所成交率 0.6 与 0.5。两个 Bernoulli 分布的 KL 散度是 $\mathrm{kl}(p,q)=p\ln\frac pq+(1-p)\ln\frac{1-p}{1-q}$。取 $T=10^4$，计算 $\mathrm{kl}(0.5,0.6)$、Lai–Robbins 下界给出的次优臂的渐近次数 $\ln T/\mathrm{kl}$，以及对应的遗憾；再与 UCB1 的次数上界 $8\ln T/\Delta^2$ 比较，$\Delta$ 是两者成交率之差。</p>
+  <details><summary>查看答案</summary>
+    <p>$\mathrm{kl}=0.5\ln\frac{0.5}{0.6}+0.5\ln\frac{0.5}{0.4}=0.5(-0.18232+0.22314)=0.02041$。$\ln10^4/0.02041=9.2103/0.02041\approx451$，遗憾约 $0.1\times451=45.1$。UCB1 的上界 $8\times9.2103/0.01=7\,368$ 次（加常数约 7 373），远大于 451。Python [6] 中有 5 个臂，差距同为 0.1 的那个臂，UCB1 实际选了 796 次，介于两者之间。UCB1 比渐近次数多探索了一些，但远没有上界说的那么多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>你要在 4 个交易所之间做订单路由。成交结果 30 秒后才知道；各交易所的流动性在亚洲、欧洲、美洲时段明显不同；有时某交易所会突然宕机几分钟。你会怎样设计算法？</p>
+  <details><summary>查看答案</summary>
+    <p>思路是逐个对应：题目里每一个麻烦，本章都有一种工具。</p>
+    <ol>
+      <li>时段不同：时段是决策前就能看到的特征，用上下文老虎机。把时段（用 0/1 变量表示）、波动率、订单大小作为 $\bm x$，或至少按时段分开统计。</li>
+      <li>结果 30 秒后才知道：用 Thompson 采样，它的随机性避免在反馈到来前重复选同一个臂。</li>
+      <li>突然宕机：这是非平稳，用折扣或滑动窗口忘掉旧数据，并加入硬规则，连续失败就暂时禁用。</li>
+      <li>事后评估：记录每次的选择概率，以后可以用逆概率加权（IPW）无偏地评估各交易所。</li>
+    </ol>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>折扣 Thompson 每轮先把成功次数 $S_a$ 和失败次数 $F_a$ 乘以 $\gamma\in(0,1)$，再加上新的一次结果。若某臂每轮都被选中，证明它的有效样本量 $S_a+F_a$（相当于还记得多少个样本）收敛到 $\frac1{1-\gamma}$；$\gamma=0.99$、$0.999$ 时分别是多少？据此解释：在 Python [7] 里，胜率 0.55、0.50、0.45 每 2 000 步轮换一次，为什么 $\gamma=0.999$ 优于 $0.99$？</p>
+  <details><summary>查看答案</summary>
+    <p>令 $n_t=S_a+F_a$。每轮旧的乘 $\gamma$，再加 1 次新结果，所以 $n_{t+1}=\gamma n_t+1$。如果收敛，极限 $n$ 要满足代进去不变：$n=\gamma n+1\Rightarrow n=\frac1{1-\gamma}$。再验证确实收敛：每一轮，和极限的差距都乘上 $\gamma$，所以 $n_t-\frac1{1-\gamma}=\gamma^t(n_0-\frac1{1-\gamma})\to0$。$\gamma=0.99$ 为 100，$\gamma=0.999$ 为 1 000。</p>
+    <p>差距 0.05 的两个策略，例如胜率 0.50 与 0.55，$1/\mathrm{kl}\approx200$：约 200 个样本才攒够 1 纳特的证据，要稳定区分还得更多。3.7 节的经验法则 $1/\Delta^2=1/0.05^2=400$ 也是几百个。记忆 100 太短，后验太宽，会反复误选。记忆 1 000 够用，又只有 2 000 步周期的一半，换人之后还来得及忘掉旧数据，因此更好。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Murphy PML</strong> 第 2 卷 <em>Advanced Topics</em>（2023）第 34 章「Decision making under uncertainty」中的老虎机部分（UCB、Thompson 采样、上下文老虎机）。<strong>ESL / ISLR</strong> 不涉及老虎机。</li>
+  <li>Lattimore &amp; Szepesvári (2020) <em>Bandit Algorithms</em>（剑桥大学出版社，作者主页免费）：第 6 章 ETC、第 7–8 章 UCB、第 10 章 KL-UCB、第 15–16 章下界、第 19 章 LinUCB、第 36 章 Thompson 采样。</li>
+  <li>Sutton &amp; Barto (2018) <em>Reinforcement Learning: An Introduction</em> 第 2 章：老虎机作为强化学习的入门。</li>
+  <li>Russo, Van Roy, Kazerouni, Osband &amp; Wen (2018) A Tutorial on Thompson Sampling，<em>Foundations and Trends in ML</em>。</li>
+  <li>Lai &amp; Robbins (1985) Asymptotically Efficient Adaptive Allocation Rules；Auer, Cesa-Bianchi &amp; Fischer (2002) Finite-time Analysis of the Multiarmed Bandit Problem。</li>
+  <li>Garivier &amp; Cappé (2011) The KL-UCB Algorithm；Agrawal &amp; Goyal (2012) Analysis of Thompson Sampling；Kaufmann, Korda &amp; Munos (2012) Thompson Sampling: An Asymptotically Optimal Finite Time Analysis；Li, Chu, Langford &amp; Schapire (2010) A Contextual-Bandit Approach to Personalized News Article Recommendation。</li>
+  <li>Garivier &amp; Moulines (2011) On Upper-Confidence Bound Policies for Switching Bandit Problems；Nie, Tian, Taylor &amp; Zou (2018) Why Adaptively Collected Data Have Negative Bias and How to Correct for It。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const MU5 = [0.40, 0.45, 0.50, 0.55, 0.60];
+  const clip = p => Math.min(1 - 1e-12, Math.max(1e-12, p));
+  function klB(p, q) { p = clip(p); q = clip(q); return p * Math.log(p / q) + (1 - p) * Math.log((1 - p) / (1 - q)); }
+  /* 随机打破并列的 argmax */
+  function argmaxR(v, R) { let best = -Infinity, idx = 0, cnt = 0; for (let i = 0; i < v.length; i++) { if (v[i] > best + 1e-12) { best = v[i]; idx = i; cnt = 1; } else if (Math.abs(v[i] - best) <= 1e-12) { cnt++; if (R.random() * cnt < 1) idx = i; } } return idx; }
+  function klucbIdx(m, n, t) { const bd = Math.log(t) / n; let lo = m, hi = 1; for (let i = 0; i < 14; i++) { const q = (lo + hi) / 2; if (klB(m, q) <= bd) lo = q; else hi = q; } return lo; }
+  const lrConst = mu => { const b = Math.max(...mu); return M.sum(mu.filter(m => m < b).map(m => (b - m) / klB(m, b))); };
+  /* 通用 Bernoulli 老虎机模拟：pol ∈ greedy / eps / ucb / klucb / ts；返回平均累积遗憾、平均最终次数、可选的每臂累计次数轨迹 */
+  function simB(pol, mu, T, Rn, R, o = {}) {
+    const K = mu.length, best = Math.max(...mu), reg = new Float64Array(T), Nf = new Float64Array(K), finals = [];
+    const st = o.trackEvery || 0, nck = st ? Math.floor(T / st) : 0, Nt = st ? M.range(0, K).map(() => new Float64Array(nck)) : null;
+    const idx = new Float64Array(K);
+    for (let r = 0; r < Rn; r++) {
+      const N = new Float64Array(K), S = new Float64Array(K); let rr = 0;
+      for (let t = 1; t <= T; t++) {
+        let a;
+        if (pol === 'ts') { for (let k = 0; k < K; k++) idx[k] = R.beta(S[k] + 1, N[k] - S[k] + 1); a = argmaxR(idx, R); }
+        else if (t <= K) a = t - 1;
+        else {
+          for (let k = 0; k < K; k++) { const m = S[k] / N[k]; idx[k] = pol === 'ucb' ? m + Math.sqrt(2 * Math.log(t) / N[k]) : pol === 'klucb' ? klucbIdx(m, N[k], t) : m; }
+          a = argmaxR(idx, R);
+          if (pol === 'eps') { const e = o.eps !== undefined ? o.eps : Math.min(1, o.c * K / t); if (R.random() < e) a = Math.floor(R.random() * K); }
+        }
+        const x = R.random() < mu[a] ? 1 : 0; N[a]++; S[a] += x; reg[t - 1] += best - mu[a]; rr += best - mu[a];
+        if (st && t % st === 0) { const j = t / st - 1; for (let k = 0; k < K; k++) Nt[k][j] += N[k]; }
+      }
+      for (let k = 0; k < K; k++) Nf[k] += N[k]; finals.push(rr);
+    }
+    const cum = new Float64Array(T); let c = 0; for (let t = 0; t < T; t++) { c += reg[t]; cum[t] = c / Rn; }
+    for (let k = 0; k < K; k++) { Nf[k] /= Rn; if (Nt) for (let j = 0; j < nck; j++) Nt[k][j] /= Rn; }
+    return { reg: cum, N: Array.from(Nf), Nt, finals };
+  }
+  const sub = (arr, step) => { const x = [], y = []; for (let i = step - 1; i < arr.length; i += step) { x.push(i + 1); y.push(arr[i]); } return { x, y }; };
+  const logIdx = (T, n) => { const s = new Set(); for (let i = 0; i < n; i++) s.add(Math.max(1, Math.round(Math.exp(Math.log(T) * i / (n - 1))))); return Array.from(s).sort((a, b) => a - b); };
+
+  /* ====================== 图 1：贪心锁死 ====================== */
+  (function () {
+    const s = { m0: 1, d: 0.1 }, T = 1000, B = 400;
+    const ro = SC.readout('ro-greedy');
+    let R0, runs, curve;
+    function greedyRun(R, mu, m0, T) { const N = [0, 0], S = [0, 0]; let last = 0;
+      for (let t = 0; t < T; t++) { let a; if (t < 2 * m0) a = t % 2; else { const p = S[0] / N[0], q = S[1] / N[1]; a = p > q ? 0 : q > p ? 1 : (R.random() < 0.5 ? 0 : 1); }
+        const x = R.random() < mu[a] ? 1 : 0; N[a]++; S[a] += x; if (t >= T - 100 && a === 0) last++; }
+      return { share: N[0] / T, lock: last < 50 }; }
+    const mus = () => [0.5 + s.d / 2, 0.5 - s.d / 2];
+    function compRuns() { const R = SC.rng(R0 + s.m0), mu = mus(); runs = M.range(0, B).map(() => greedyRun(R, mu, s.m0, T)); }
+    function compCurve() { const R = SC.rng(R0 + 7), mu = mus(); curve = M.range(1, 31).map(m0 => { let L = 0; for (let i = 0; i < 200; i++) if (greedyRun(R, mu, m0, 600).lock) L++; return L / 200; }); }
+    SC.slider('ctl-greedy', { label: '每个臂的初始试验次数 $m_0$', min: 1, max: 30, step: 1, value: s.m0, onInput: v => { s.m0 = v; compRuns(); chH.update(); chL.update(); } });
+    SC.slider('ctl-greedy', { label: '成交率差距 $\\Delta$', min: 0.02, max: 0.3, step: 0.02, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; compRuns(); compCurve(); chH.update(); chL.update(); } });
+    const seeder = SC.seedControl('ctl-greedy', { seed: 111, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); compRuns(); compCurve(); chH.update(); chL.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); compRuns(); compCurve();
+    const lb = m0 => { const [a, b] = mus(); return Math.pow(1 - a, m0) * (1 - Math.pow(1 - b, m0)); };
+    const chH = SC.chart('ch-greedy-h', P => { const sh = runs.map(r => r.share), pl = M.mean(runs.map(r => (r.lock ? 1 : 0))), reg = M.mean(sh.map(v => s.d * (1 - v) * T));
+      ro.set(`$\\mu=(${F(0.5 + s.d / 2, 2)},\\ ${F(0.5 - s.d / 2, 2)})$，$m_0=${s.m0}$ &nbsp;·&nbsp; 锁死在差交易所的比例 $${F(pl, 3)}$（下界 $(1-\\mu_1)^{m_0}[1-(1-\\mu_2)^{m_0}]=${F(lb(s.m0), 4)}$） &nbsp;·&nbsp; 平均遗憾 $${F(reg, 1)}$（全部发往差交易所时为 $${F(s.d * T, 0)}$）`);
+      return { data: [{ type: 'histogram', x: sh, xbins: { start: 0, end: 1.0001, size: 0.05 }, marker: { color: P.c[0] }, hovertemplate: '比例 %{x}: %{y} 次<extra></extra>' }], layout: { showlegend: false, xaxis: { title: { text: '发往好交易所的比例' }, range: [0, 1] }, yaxis: { title: { text: '运行次数（共 400）' } } } }; });
+    const chL = SC.chart('ch-greedy-l', P => { const ms = M.range(1, 31);
+      return { data: [{ x: ms, y: curve, mode: 'lines+markers', marker: { size: 5, color: P.c[1] }, line: { color: P.c[1] }, name: '模拟锁死比例' }, { x: ms, y: ms.map(lb), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '下界' }, { x: [s.m0], y: [curve[s.m0 - 1]], mode: 'markers', marker: { size: 12, color: P.c[2], symbol: 'circle-open', line: { width: 2 } }, name: '当前 m₀', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '初始试验次数 m₀' } }, yaxis: { title: { text: '锁死比例' }, range: [0, 0.55] } } }; });
+  })();
+
+  /* ====================== 图 2：遗憾分解 ====================== */
+  (function () {
+    const s = { pol: 'eps', T: 2000 }, Rn = 100, best = 0.6;
+    const ro = SC.readout('ro-decomp');
+    let R0, O;
+    const comp = () => { O = simB(s.pol, MU5, s.T, Rn, SC.rng(R0), { eps: 0.1, trackEvery: s.T / 100 }); };
+    const up = () => { comp(); chS.update(); chN.update(); };
+    SC.segmented('ctl-decomp', { label: '算法', options: [{ value: 'eps', label: 'ε-greedy（ε = 0.1）' }, { value: 'ucb', label: 'UCB1' }, { value: 'ts', label: 'Thompson' }], value: s.pol, onChange: v => { s.pol = v; up(); } });
+    SC.slider('ctl-decomp', { label: '轮数 $T$', min: 500, max: 5000, step: 500, value: s.T, onInput: v => { s.T = v; up(); } });
+    const seeder = SC.seedControl('ctl-decomp', { seed: 112, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); comp();
+    const chS = SC.chart('ch-decomp-s', P => { const st = s.T / 100, ts = M.range(1, 101).map(i => i * st);
+      const tr = [0, 1, 2, 3].map(a => ({ x: ts, y: Array.from(O.Nt[a]).map(n => (best - MU5[a]) * n), mode: 'lines', stackgroup: 'one', line: { width: 0.5, color: P.c[a] }, fillcolor: SC.alpha(P.c[a], 0.55), name: `μ=${MU5[a].toFixed(2)}（Δ=${(best - MU5[a]).toFixed(2)}）` }));
+      tr.push({ x: ts, y: ts.map(t => O.reg[t - 1]), mode: 'lines', line: { color: P.ink, dash: 'dash', width: 2 }, name: '直接累加' });
+      const dec = M.sum(MU5.map((m, a) => (best - m) * O.N[a]));
+      ro.set(`$T=${s.T}$：直接累加的遗憾 $${F(O.reg[s.T - 1], 2)}$，$\\sum_a\\Delta_a\\overline{N_a(T)}=${F(dec, 2)}$ &nbsp;·&nbsp; 最优臂占比 $${F(O.N[4] / s.T, 3)}$ &nbsp;·&nbsp; 贡献最大的臂：$\\mu=${F(MU5[[0, 1, 2, 3].reduce((b, a) => ((best - MU5[a]) * O.N[a] > (best - MU5[b]) * O.N[b] ? a : b), 0)], 2)}$`);
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.22, font: { size: 11 } }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '累积遗憾' } } } }; });
+    const chN = SC.chart('ch-decomp-n', P => ({ data: [{ type: 'bar', x: MU5.map(m => 'μ=' + m.toFixed(2)), y: O.N, marker: { color: MU5.map((m, a) => P.c[a]) }, text: O.N.map(v => v.toFixed(0)), textposition: 'outside', hovertemplate: '%{x}: %{y:.1f}<extra></extra>' }],
+      layout: { showlegend: false, xaxis: { title: { text: '交易所' } }, yaxis: { title: { text: '平均次数 N_a(T)' }, range: [0, s.T * 1.12] } } }));
+  })();
+
+  /* ====================== 图 3：ε-greedy ====================== */
+  (function () {
+    const s = { eps: 0.1, dec: false, c: 5 }, T = 3000, Rn = 100, EG = [0, 0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5], mg = 0.1;
+    const ro = SC.readout('ro-eps');
+    let R0, cur, G, U, grid, decR;
+    const run = () => (s.dec ? simB('eps', MU5, T, Rn, SC.rng(R0 + 1), { c: s.c }) : simB('eps', MU5, T, Rn, SC.rng(R0 + 1), { eps: s.eps }));
+    function base() { G = simB('greedy', MU5, T, Rn, SC.rng(R0 + 2)); U = simB('ucb', MU5, T, Rn, SC.rng(R0 + 3)); grid = EG.map((e, i) => simB('eps', MU5, T, Rn, SC.rng(R0 + 10 + i), { eps: e }).reg[T - 1]); }
+    const up = () => { cur = run(); if (s.dec) decR = cur.reg[T - 1]; else decR = simB('eps', MU5, T, Rn, SC.rng(R0 + 4), { c: s.c }).reg[T - 1]; chC.update(); chG.update(); };
+    SC.slider('ctl-eps', { label: '$\\varepsilon$', min: 0, max: 0.5, step: 0.01, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; up(); } });
+    SC.checkbox('ctl-eps', { label: 'ε 衰减：$\\varepsilon_t=\\min(1,cK/t)$', value: s.dec, onChange: v => { s.dec = v; up(); } });
+    SC.slider('ctl-eps', { label: '$c$', min: 1, max: 20, step: 1, value: s.c, onInput: v => { s.c = v; up(); } });
+    const seeder = SC.seedControl('ctl-eps', { seed: 113, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); base(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); base(); cur = run(); decR = simB('eps', MU5, T, Rn, SC.rng(R0 + 4), { c: s.c }).reg[T - 1];
+    const chC = SC.chart('ch-eps-c', P => { const a = sub(cur.reg, 15), g = sub(G.reg, 15), u = sub(U.reg, 15), lab = s.dec ? `衰减 ε（c=${s.c}）` : `ε=${s.eps.toFixed(2)}`;
+      const big = cur.finals.filter(v => v > 150).length / Rn;
+      ro.set(`${s.dec ? `衰减 $\\varepsilon_t=\\min(1,${s.c}K/t)$` : `$\\varepsilon=${F(s.eps, 2)}$`}：$R_{3000}=${F(cur.reg[T - 1], 1)}$${s.dec ? '' : `（纯探索下界 $\\varepsilon T\\cdot0.1=${F(s.eps * T * mg, 1)}$）`} &nbsp;·&nbsp; 贪心 $${F(G.reg[T - 1], 1)}$，UCB1 $${F(U.reg[T - 1], 1)}$ &nbsp;·&nbsp; 本设置下遗憾 $>150$ 的运行比例 $${F(big, 2)}$`);
+      const tr = [{ x: g.x, y: g.y, mode: 'lines', line: { color: P.ink2, width: 1.5 }, name: '贪心' }, { x: u.x, y: u.y, mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'UCB1' }, { x: a.x, y: a.y, mode: 'lines', line: { color: P.c[1], width: 3 }, name: lab }];
+      if (!s.dec) tr.push({ x: [0, T], y: [0, s.eps * T * mg], mode: 'lines', line: { color: P.c[1], dash: 'dot', width: 1.5 }, name: '探索下界' });
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '累积遗憾' } } } }; });
+    const chG = SC.chart('ch-eps-g', P => ({ data: [{ x: EG, y: grid, mode: 'lines+markers', marker: { size: 7, color: P.c[2] }, line: { color: P.c[2] }, name: '固定 ε', hovertemplate: 'ε=%{x}: %{y:.1f}<extra></extra>' }, { x: [0, 0.5], y: [decR, decR], mode: 'lines', line: { color: P.c[1], dash: 'dash' }, name: `衰减 ε（c=${s.c}）` }],
+      layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'ε' } }, yaxis: { title: { text: 'R(3000)' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 4：ETC ====================== */
+  (function () {
+    const s = { d: 0.2, T: 10000 };
+    const ro = SC.readout('ro-etc');
+    let R0;
+    SC.slider('ctl-etc', { label: '差距 $\\Delta$', min: 0.05, max: 1, step: 0.05, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; ch.update(); } });
+    SC.segmented('ctl-etc', { label: '$T$', options: [1000, 10000, 100000].map(v => ({ value: v, label: v.toLocaleString('en') })), value: s.T, onChange: v => { s.T = +v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-etc', { seed: 114, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const Rm = (m, d, T) => m * d + (T - 2 * m) * d * M.normCdf(-d * Math.sqrt(m / 2));
+    const ch = SC.chart('ch-etc', P => { const d = s.d, T = s.T, half = Math.floor(T / 2); let mo = 1, rmin = Infinity; for (let m = 1; m <= half; m++) { const r = Rm(m, d, T); if (r < rmin) { rmin = r; mo = m; } }
+      const ok = T * d * d / 4 > 1, ms = ok ? Math.min(half, Math.ceil(4 / (d * d) * Math.log(T * d * d / 4))) : null, xs = logIdx(half, 300);
+      const R = SC.rng(R0), mcM = [3, 10, 30, 100, 300, 1000, 3000, 10000].filter(m => m <= half), mc = mcM.map(m => { let w = 0; for (let i = 0; i < 2000; i++) if (R.normal() / Math.sqrt(m) > d + R.normal() / Math.sqrt(m)) w++; return m * d + (T - 2 * m) * d * w / 2000; });
+      ro.set(`精确最优 $m=${mo}$，$R_T=${F(rmin, 2)}$ &nbsp;·&nbsp; ${ok ? `公式 $m^*=\\frac4{\\Delta^2}\\ln\\frac{T\\Delta^2}4=${ms}$，$R_T(m^*)=${F(Rm(ms, d, T), 2)}$，上界 $\\frac4\\Delta(1+\\ln\\frac{T\\Delta^2}4)=${F(4 / d * (1 + Math.log(T * d * d / 4)), 1)}$` : '$T\\Delta^2\\le4$：公式不适用（探索不值得）'} &nbsp;·&nbsp; $m=50$：$${F(Rm(Math.min(50, half), d, T), 2)}$；$m=1000$：$${1000 <= half ? F(Rm(1000, d, T), 2) : '—'}$ &nbsp;·&nbsp; 不探索（随机选一个）：$${F(T * d / 2, 1)}$`);
+      const shapes = [{ type: 'line', x0: mo, x1: mo, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[2], dash: 'dash', width: 2 } }];
+      if (ok) shapes.push({ type: 'line', x0: ms, x1: ms, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], dash: 'dash', width: 2 } });
+      return { data: [{ x: xs, y: xs.map(m => Rm(m, d, T)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '精确 R_T(m)' }, { x: mcM, y: mc, mode: 'markers', marker: { size: 9, color: P.c[3] }, name: '蒙特卡洛' }, { x: [null], y: [null], mode: 'lines', line: { color: P.c[2], dash: 'dash' }, name: '精确最优 m' }, { x: [null], y: [null], mode: 'lines', line: { color: P.c[1], dash: 'dash' }, name: '公式 m*' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes, xaxis: { title: { text: '每臂探索次数 m（对数）' }, type: 'log' }, yaxis: { title: { text: '遗憾 R_T(m)' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 5：UCB 内部状态 ====================== */
+  (function () {
+    const s = { mode: 'ex', t: 200 }, T = 1000;
+    const ro = SC.readout('ro-ucb');
+    let snapN, snapS;
+    function runOnce(R) { const K = 5, N = new Float64Array(K), S = new Float64Array(K), idx = new Float64Array(K); snapN = [Array.from(N)]; snapS = [Array.from(S)];
+      for (let t = 1; t <= T; t++) { let a; if (t <= K) a = t - 1; else { for (let k = 0; k < K; k++) idx[k] = S[k] / N[k] + Math.sqrt(2 * Math.log(t) / N[k]); a = argmaxR(idx, R); }
+        N[a]++; S[a] += R.random() < MU5[a] ? 1 : 0; snapN.push(Array.from(N)); snapS.push(Array.from(S)); } }
+    const up = () => { chB.update(); chC.update(); };
+    const seg = SC.segmented('ctl-ucb', { label: '模式', options: [{ value: 'ex', label: '算例（3 个交易所，t = 11）' }, { value: 'run', label: '随机运行（5 个交易所）' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-ucb', { label: '轮次 $t$（随机运行）', min: 6, max: T, step: 1, value: s.t, onInput: v => { s.t = v; if (s.mode !== 'run') seg.set('run'); else up(); } });
+    const seeder = SC.seedControl('ctl-ucb', { seed: 115, fixed: false, onResample: R => { runOnce(R); if (s.mode !== 'run') seg.set('run'); else up(); } });
+    runOnce(seeder.rng());
+    function state() { if (s.mode === 'ex') return { t: 11, N: [4, 3, 3], S: [2, 2, 1], mu: null, lab: ['交易所 1', '交易所 2', '交易所 3'] };
+      return { t: s.t, N: snapN[s.t - 1], S: snapS[s.t - 1], mu: MU5, lab: MU5.map(m => 'μ=' + m.toFixed(2)) }; }
+    const chB = SC.chart('ch-ucb-b', P => { const st = state(), m = st.N.map((n, k) => st.S[k] / n), b = st.N.map(n => Math.sqrt(2 * Math.log(st.t) / n)), u = m.map((v, k) => v + b[k]), a = u.indexOf(Math.max(...u));
+      ro.set(`第 $t=${st.t}$ 轮：$N=(${st.N.join(',\\ ')})$ &nbsp;·&nbsp; $\\hat\\mu=(${m.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; 奖励项 $(${b.map(v => F(v, 4)).join(',\\ ')})$ &nbsp;·&nbsp; UCB 指数 $(${u.map(v => F(v, 4)).join(',\\ ')})$ → 选 ${st.lab[a]}`);
+      const tr = [{ type: 'bar', x: st.lab, y: m, marker: { color: st.lab.map((_, k) => (k === a ? P.c[1] : SC.alpha(P.c[0], 0.7))) }, error_y: { type: 'data', symmetric: false, array: b, arrayminus: b.map(() => 0), color: P.ink2, thickness: 1.5, width: 8 }, name: '样本均值 → UCB', hovertemplate: '%{x}: μ̂=%{y:.3f}<extra></extra>' }];
+      if (st.mu) tr.push({ x: st.lab, y: st.mu, mode: 'markers', marker: { symbol: 'diamond', size: 11, color: P.c[2] }, name: '真实均值' });
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '臂' } }, yaxis: { title: { text: '样本均值与 UCB 指数' }, range: [0, Math.max(2.1, ...u) * 1.05] } } }; });
+    const chC = SC.chart('ch-ucb-c', P => { const st = state(), nmax = Math.max(...st.N) * 1.15, ns = M.linspace(1, nmax, 200);
+      return { data: [{ x: ns, y: ns.map(n => Math.sqrt(2 * Math.log(st.t) / n)), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '√(2 ln t / n)' }, { x: st.N, y: st.N.map(n => Math.sqrt(2 * Math.log(st.t) / n)), mode: 'markers+text', text: st.lab, textposition: 'top right', marker: { size: 10, color: st.lab.map((_, k) => P.c[k]) }, name: '各臂', hovertemplate: 'n=%{x}: %{y:.3f}<extra></extra>' }],
+        layout: { showlegend: false, xaxis: { title: { text: '次数 n' }, type: 'log' }, yaxis: { title: { text: '奖励项' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 6：次优臂次数 ====================== */
+  (function () {
+    const s = { d: 0.2 }, T = 5000, Rn = 100, st = 25;
+    const ro = SC.readout('ro-ucbn');
+    let R0, O;
+    const comp = () => { const mu = [0.6, 0.6 - s.d]; O = ['ucb', 'klucb', 'ts'].map((p, i) => simB(p, mu, T, Rn, SC.rng(R0 + i), { trackEvery: st })); };
+    SC.slider('ctl-ucbn', { label: '差距 $\\Delta$', min: 0.04, max: 0.4, step: 0.02, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-ucbn', { seed: 116, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); comp();
+    const ch = SC.chart('ch-ucbn', P => { const ts = M.range(1, T / st + 1).map(i => i * st), kl = klB(0.6 - s.d, 0.6), names = ['UCB1', 'KL-UCB', 'Thompson'];
+      const slope = o => (o.Nt[1][T / st - 1] - o.Nt[1][T / st / 10 - 1]) / Math.log(10);
+      ro.set(`$\\Delta=${F(s.d, 2)}$，$\\mathrm{kl}(\\mu_2,\\mu^*)=${F(kl, 5)}$（$2\\Delta^2=${F(2 * s.d * s.d, 5)}$） &nbsp;·&nbsp; $t=5000$：${names.map((n, i) => `${n} $${F(O[i].N[1], 1)}$`).join('，')}；Auer 上界 $${F(8 * Math.log(T) / (s.d * s.d) + 1 + Math.PI ** 2 / 3, 0)}$，Lai–Robbins $${F(Math.log(T) / kl, 1)}$ &nbsp;·&nbsp; 斜率 $[N(5000)-N(500)]/\\ln10$：${names.map((n, i) => `${n} $${F(slope(O[i]), 1)}$`).join('，')}；$1/\\mathrm{kl}=${F(1 / kl, 1)}$，$8/\\Delta^2=${F(8 / (s.d * s.d), 0)}$`);
+      return { data: [...O.map((o, i) => ({ x: ts, y: Array.from(o.Nt[1]), mode: 'lines', line: { color: P.c[i], width: 2.5 }, name: names[i] })), { x: ts, y: ts.map(t => 8 * Math.log(t) / (s.d * s.d) + 1 + Math.PI ** 2 / 3), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'Auer 上界' }, { x: ts, y: ts.map(t => Math.log(t) / kl), mode: 'lines', line: { color: P.ink, dash: 'dot', width: 2 }, name: 'ln t / kl' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '轮次 t（对数）' }, type: 'log' }, yaxis: { title: { text: '次优臂的平均次数' }, range: [0, Math.min(T * 0.55, Math.max(...O.map(o => o.N[1])) * 2.2)] } } }; });
+  })();
+
+  /* ====================== 图 7：Thompson 采样 ====================== */
+  const betaDens = (a, b, xs) => xs.map(x => (x <= 0 || x >= 1 ? 0 : M.betaPdf(x, a, b)));
+  /* P(臂 a 最优)：网格上 ∫ p_a Π F_b，用累积梯形求 CDF */
+  function probBest(ab, G = 801) { const xs = M.linspace(0, 1, G), h = 1 / (G - 1), pd = ab.map(([a, b]) => xs.map(x => (x <= 0 || x >= 1 ? 0 : Math.exp((a - 1) * Math.log(x) + (b - 1) * Math.log(1 - x) - (M.lgamma(a) + M.lgamma(b) - M.lgamma(a + b))))));
+    const cd = pd.map(p => { const c = [0]; for (let i = 1; i < G; i++) c.push(c[i - 1] + 0.5 * h * (p[i] + p[i - 1])); const z = c[G - 1]; return c.map(v => v / z); });
+    const out = ab.map((_, a) => { let s = 0; for (let i = 0; i < G; i++) { let f = pd[a][i]; for (let b = 0; b < ab.length; b++) if (b !== a) f *= cd[b][i]; s += (i === 0 || i === G - 1 ? 0.5 : 1) * f * h; } return s; });
+    const z = M.sum(out); return out.map(v => v / z); }
+  (function () {
+    const s = { mode: 'ex', t: 300 }, T = 1000, MU3 = [0.45, 0.55, 0.60], ck = 10;
+    const ro = SC.readout('ro-ts');
+    let snapS, snapF, pb, freq;
+    function runOnce(R) { const K = 3, S = [0, 0, 0], Fl = [0, 0, 0]; snapS = [S.slice()]; snapF = [Fl.slice()];
+      for (let t = 1; t <= T; t++) { const v = S.map((x, k) => R.beta(x + 1, Fl[k] + 1)), a = argmaxR(v, R); if (R.random() < MU3[a]) S[a]++; else Fl[a]++; snapS.push(S.slice()); snapF.push(Fl.slice()); }
+      pb = M.range(0, T / ck + 1).map(j => probBest(M.range(0, K).map(k => [snapS[j * ck][k] + 1, snapF[j * ck][k] + 1]), 601));
+      const c = [0, 0]; for (let i = 0; i < 10000; i++) { if (R.beta(2, 2) > R.beta(4, 2)) c[1]++; else c[0]++; } freq = c.map(v => v / 10000); }
+    const up = () => { chD.update(); chP.update(); };
+    const seg = SC.segmented('ctl-ts', { label: '模式', options: [{ value: 'ex', label: '算例：A ~ Beta(4,2)，B ~ Beta(2,2)' }, { value: 'run', label: '随机运行（3 个策略）' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-ts', { label: '轮次 $t$（随机运行）', min: 0, max: T, step: 10, value: s.t, onInput: v => { s.t = v; if (s.mode !== 'run') seg.set('run'); else up(); } });
+    const seeder = SC.seedControl('ctl-ts', { seed: 117, fixed: false, onResample: R => { runOnce(R); up(); } });
+    runOnce(seeder.rng());
+    const xs = M.linspace(0, 1, 301);
+    const chD = SC.chart('ch-ts-d', P => { let tr;
+      if (s.mode === 'ex') tr = [[4, 2, 'A ~ Beta(4,2)'], [2, 2, 'B ~ Beta(2,2)']].map(([a, b, n], i) => ({ x: xs, y: betaDens(a, b, xs), mode: 'lines', line: { color: P.c[i], width: 2.5 }, name: n }));
+      else tr = MU3.map((m, k) => ({ x: xs, y: betaDens(snapS[s.t][k] + 1, snapF[s.t][k] + 1, xs), mode: 'lines', line: { color: P.c[k], width: 2.5 }, name: `胜率 ${m.toFixed(2)}：Beta(${snapS[s.t][k] + 1}, ${snapF[s.t][k] + 1})` }));
+      const sh = s.mode === 'ex' ? [] : MU3.map((m, k) => ({ type: 'line', x0: m, x1: m, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[k], dash: 'dot', width: 1 } }));
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.18, font: { size: 11 } }, shapes: sh, xaxis: { title: { text: '胜率 θ' }, range: [0, 1] }, yaxis: { title: { text: '后验密度' } } } }; });
+    const chP = SC.chart('ch-ts-p', P => {
+      if (s.mode === 'ex') { const an = [5 / 7, 2 / 7];
+        ro.set(`解析：$\\P(\\theta_B>\\theta_A)=\\int_0^1p_B(x)F_A(x)\\,\\d x=2/7=${F(2 / 7, 4)}$ &nbsp;·&nbsp; 10 000 次 Thompson 抽样中选 B 的频率 $${F(freq[1], 4)}$ &nbsp;·&nbsp; 网格积分 $${F(probBest([[4, 2], [2, 2]])[1], 4)}$`);
+        return { data: [{ type: 'bar', x: ['选 A', '选 B'], y: an, name: '解析（后验最优概率）', marker: { color: P.c[0] }, text: an.map(v => v.toFixed(4)), textposition: 'outside' }, { type: 'bar', x: ['选 A', '选 B'], y: freq, name: '抽样频率', marker: { color: P.c[1] }, text: freq.map(v => v.toFixed(4)), textposition: 'outside' }], layout: { barmode: 'group', legend: { orientation: 'h', y: 1.15 }, yaxis: { title: { text: '概率' }, range: [0, 1] } } }; }
+      const ts = M.range(0, T / ck + 1).map(j => j * ck), j = Math.round(s.t / ck), cur = pb[j], n = snapS[s.t].map((v, k) => v + snapF[s.t][k]);
+      ro.set(`第 $t=${s.t}$ 轮后：各策略次数 $(${n.join(',\\ ')})$ &nbsp;·&nbsp; 下一轮的选择概率 $\\P(a\\text{ 最优}\\mid H_t)=(${cur.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; 后验均值 $(${n.map((v, k) => F((snapS[s.t][k] + 1) / (v + 2), 3)).join(',\\ ')})$`);
+      return { data: MU3.map((m, k) => ({ x: ts, y: pb.map(p => p[k]), mode: 'lines', line: { color: P.c[k], width: 2 }, name: `胜率 ${m.toFixed(2)}` })), layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: s.t, x1: s.t, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '选择概率' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 8：算法对比与下界 ====================== */
+  (function () {
+    const PROB = { five: { mu: MU5, lab: '5 个交易所' }, easy: { mu: [0.3, 0.5, 0.7], lab: '容易（0.3, 0.5, 0.7）' }, hard: { mu: [0.50, 0.52, 0.54, 0.56, 0.58, 0.60, 0.62, 0.64], lab: '困难（8 臂，0.50–0.64）' } };
+    const s = { p: 'five', T: 2000 }, Rn = 80, algs = [['eps', 'ε-greedy（0.1）'], ['ucb', 'UCB1'], ['klucb', 'KL-UCB'], ['ts', 'Thompson']];
+    const ro = SC.readout('ro-cmp');
+    let R0, O;
+    const comp = () => { const mu = PROB[s.p].mu; O = algs.map(([p], i) => simB(p, mu, s.T, Rn, SC.rng(R0 + i), { eps: 0.1 })); };
+    const up = () => { comp(); chL.update(); chG.update(); };
+    SC.segmented('ctl-cmp', { label: '问题', options: Object.keys(PROB).map(k => ({ value: k, label: PROB[k].lab })), value: s.p, onChange: v => { s.p = v; up(); } });
+    SC.segmented('ctl-cmp', { label: '$T$', options: [1000, 2000, 4000].map(v => ({ value: v, label: String(v) })), value: s.T, onChange: v => { s.T = +v; up(); } });
+    const seeder = SC.seedControl('ctl-cmp', { seed: 118, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); comp();
+    const chL = SC.chart('ch-cmp-l', P => { const c = lrConst(PROB[s.p].mu), T = s.T, se = o => M.sd(o.finals) / Math.sqrt(Rn), sl = o => (o.reg[T - 1] - o.reg[T / 10 - 1]) / Math.log(10);
+      ro.set(`Lai–Robbins 常数 $c=\\sum_a\\Delta_a/\\mathrm{kl}(\\mu_a,\\mu^*)=${F(c, 2)}$，$c\\ln T=${F(c * Math.log(T), 1)}$ &nbsp;·&nbsp; $R_T$（± 标准误）：${algs.map(([, n], i) => `${n} $${F(O[i].reg[T - 1], 1)}\\pm${F(se(O[i]), 1)}$`).join('，')} &nbsp;·&nbsp; 斜率 $[R(T)-R(T/10)]/\\ln10$：${algs.map(([, n], i) => `${n} $${F(sl(O[i]), 1)}$`).join('，')}`);
+      return { data: O.map((o, i) => { const q = sub(o.reg, T / 200); return { x: q.x, y: q.y, mode: 'lines', line: { color: P.c[i], width: 2.2 }, name: algs[i][1] }; }), layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '累积遗憾' } } } }; });
+    const chG = SC.chart('ch-cmp-g', P => { const c = lrConst(PROB[s.p].mu), xs = logIdx(s.T, 120);
+      return { data: [...O.map((o, i) => ({ x: xs, y: xs.map(t => o.reg[t - 1]), mode: 'lines', line: { color: P.c[i], width: 2.2 }, name: algs[i][1], showlegend: false })), { x: xs, y: xs.map(t => c * Math.log(t)), mode: 'lines', line: { color: P.ink, dash: 'dot', width: 2 }, name: 'c · ln t' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t（对数）' }, type: 'log' }, yaxis: { title: { text: '累积遗憾' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 9：非平稳 ====================== */
+  (function () {
+    const s = { g: 0.99, P: 2000 }, T = 6000, Rn = 60, base = [0.55, 0.50, 0.45], K = 3;
+    const ro = SC.readout('ro-ns');
+    let R0, O1, Og;
+    const muAt = (t, per) => { const sh = Math.floor(t / per) % 3; return [0, 1, 2].map(k => base[(k - sh + 3) % 3]); };
+    function simNS(g, R) { const reg = new Float64Array(T), share = M.range(0, K).map(() => new Float64Array(T)), v = new Float64Array(K);
+      for (let r = 0; r < Rn; r++) { const S = new Float64Array(K), Fl = new Float64Array(K);
+        for (let t = 0; t < T; t++) { const mu = muAt(t, s.P); for (let k = 0; k < K; k++) v[k] = R.beta(S[k] + 1, Fl[k] + 1); const a = argmaxR(v, R), x = R.random() < mu[a] ? 1 : 0;
+          if (g < 1) for (let k = 0; k < K; k++) { S[k] *= g; Fl[k] *= g; }
+          S[a] += x; Fl[a] += 1 - x; reg[t] += Math.max(...mu) - mu[a]; share[a][t] += 1; } }
+      let c = 0; const cum = Array.from(reg).map(v => (c += v / Rn)); return { reg: cum, share: share.map(a => Array.from(a).map(v => v / Rn)) }; }
+    const smooth = (a, w) => { const o = []; let s0 = 0; for (let i = 0; i < a.length; i++) { s0 += a[i]; if (i >= w) s0 -= a[i - w]; o.push(i >= w - 1 ? s0 / w : null); } return o; };
+    const up = (both) => { if (both) O1 = simNS(1, SC.rng(R0)); Og = simNS(s.g, SC.rng(R0 + 1)); chS.update(); chR.update(); };
+    SC.slider('ctl-ns', { label: '折扣 $\\gamma$', min: 0.95, max: 1, step: 0.001, value: s.g, fmt: v => v.toFixed(3), onInput: v => { s.g = v; up(false); } });
+    SC.segmented('ctl-ns', { label: '轮换周期', options: [500, 1000, 2000].map(v => ({ value: v, label: String(v) })), value: s.P, onChange: v => { s.P = +v; up(true); } });
+    const seeder = SC.seedControl('ctl-ns', { seed: 119, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(true); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); O1 = simNS(1, SC.rng(R0)); Og = simNS(s.g, SC.rng(R0 + 1));
+    const ts = M.range(1, T + 1);
+    const chS = SC.chart('ch-ns-s', P => { const tr = []; for (let k = 0; k < K; k++) { tr.push({ x: ts, y: ts.map(t => muAt(t - 1, s.P)[k]), mode: 'lines', line: { color: P.c[k], dash: 'dash', width: 1.2 }, name: `策略 ${k + 1} 真实胜率`, showlegend: false }); tr.push({ x: ts.filter((_, i) => i % 5 === 0), y: smooth(Og.share[k], 50).filter((_, i) => i % 5 === 0), mode: 'lines', line: { color: P.c[k], width: 2 }, name: `策略 ${k + 1}` }); }
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '选择比例 / 真实胜率' }, range: [0, 1.02] } } }; });
+    const chR = SC.chart('ch-ns-r', P => { const rnd = ts.map(t => t * 0.05);
+      ro.set(`$R_{6000}$：不遗忘 Thompson $${F(O1.reg[T - 1], 1)}$，折扣 Thompson（$\\gamma=${F(s.g, 3)}$，记忆约 $${s.g < 1 ? F(1 / (1 - s.g), 0) : '\\infty'}$ 步）$${F(Og.reg[T - 1], 1)}$，均匀随机 $${F(T * 0.05, 0)}$ &nbsp;·&nbsp; 轮换周期 ${s.P} 步`);
+      return { data: [{ x: ts.filter((_, i) => i % 10 === 0), y: O1.reg.filter((_, i) => i % 10 === 0), mode: 'lines', line: { color: P.ink2, width: 2 }, name: 'γ = 1' }, { x: ts.filter((_, i) => i % 10 === 0), y: Og.reg.filter((_, i) => i % 10 === 0), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: `γ = ${s.g.toFixed(3)}` }, { x: [0, T], y: [0, T * 0.05], mode: 'lines', line: { color: P.ink2, dash: 'dot' }, name: '均匀随机' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '累积遗憾' } } } }; });
+  })();
+
+  /* ====================== 图 10：LinUCB ====================== */
+  /* 3×3 小矩阵工具 */
+  const mv = (A, x) => A.map(r => r[0] * x[0] + r[1] * x[1] + r[2] * x[2]);
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  function smUpdate(Ai, x) { const Ax = mv(Ai, x), den = 1 + dot(x, Ax); for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) Ai[i][j] -= Ax[i] * Ax[j] / den; }
+  const eye3 = () => [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  function linSim(kind, TH, T, Rn, R, alpha, sig) { const K = TH.length, reg = new Float64Array(T); let lastTh = null;
+    for (let r = 0; r < Rn; r++) { const Ai = M.range(0, K).map(eye3), b = M.range(0, K).map(() => [0, 0, 0]), N = new Float64Array(K), S = new Float64Array(K);
+      for (let t = 0; t < T; t++) { const x = [1, R.normal(), R.normal()], ex = TH.map(th => dot(th, x)); let a;
+        if (kind === 'lin' || kind === 'eps') { const th = Ai.map((A, k) => mv(A, b[k])), mean = th.map(v => dot(v, x));
+          if (kind === 'lin') a = argmaxR(mean.map((m, k) => m + alpha * Math.sqrt(Math.max(0, dot(x, mv(Ai[k], x))))), R);
+          else a = R.random() < 0.1 ? Math.floor(R.random() * K) : argmaxR(mean, R); }
+        else a = t < K ? t : argmaxR(M.range(0, K).map(k => S[k] / N[k] + Math.sqrt(2 * Math.log(t + 1) / N[k])), R);
+        const y = ex[a] + sig * R.normal(); smUpdate(Ai[a], x); for (let i = 0; i < 3; i++) b[a][i] += y * x[i]; N[a]++; S[a] += y; reg[t] += Math.max(...ex) - ex[a]; }
+      if (r === 0) lastTh = Ai.map((A, k) => mv(A, b[k])); }
+    let c = 0; return { reg: Array.from(reg).map(v => (c += v / Rn)), th: lastTh }; }
+  (function () {
+    const s = { alpha: 1 }, T = 1500, Rn = 30, sig = 0.5;
+    const ro = SC.readout('ro-lin');
+    let R0, TH, OL, OE, OU;
+    const newTH = R => M.range(0, 3).map(() => [0, 0, 0].map(() => R.normal() / Math.sqrt(3)));
+    const base = () => { OE = linSim('eps', TH, T, Rn, SC.rng(R0 + 1), 0, sig); OU = linSim('ucb', TH, T, Rn, SC.rng(R0 + 2), 0, sig); };
+    const up = () => { OL = linSim('lin', TH, T, Rn, SC.rng(R0 + 3), s.alpha, sig); chR.update(); chM.update(); };
+    SC.slider('ctl-lin', { label: 'LinUCB 的 $\\alpha$', min: 0, max: 3, step: 0.1, value: s.alpha, fmt: v => v.toFixed(1), onInput: v => { s.alpha = v; up(); } });
+    const seeder = SC.seedControl('ctl-lin', { seed: 120, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); TH = newTH(R); base(); up(); } });
+    { const R = seeder.rng(); R0 = Math.floor(R.random() * 1e9); TH = newTH(R); } base(); OL = linSim('lin', TH, T, Rn, SC.rng(R0 + 3), s.alpha, sig);
+    const g = M.linspace(-2.5, 2.5, 41);
+    const chR = SC.chart('ch-lin-r', P => { const q = a => sub(a, 10);
+      ro.set(`$R_{1500}$：LinUCB（$\\alpha=${F(s.alpha, 1)}$）$${F(OL.reg[T - 1], 1)}$，线性 ε-greedy（$\\varepsilon=0.1$）$${F(OE.reg[T - 1], 1)}$，忽略特征的 UCB1 $${F(OU.reg[T - 1], 1)}$ &nbsp;·&nbsp; $R_{300}$：LinUCB $${F(OL.reg[299], 1)}$ &nbsp;·&nbsp; 第一次运行的 $\\hat{\\bm\\theta}$ 与真值的最大误差 $${F(Math.max(...OL.th.map((th, k) => Math.max(...th.map((v, i) => Math.abs(v - TH[k][i]))))), 3)}$`);
+      return { data: [[OL, `LinUCB α=${s.alpha.toFixed(1)}`, 1], [OE, '线性 ε-greedy', 0], [OU, 'UCB1（忽略特征）', 3]].map(([o, n, c]) => { const v = q(o.reg); return { x: v.x, y: v.y, mode: 'lines', line: { color: P.c[c], width: 2.3 }, name: n }; }), layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '累积遗憾' } } } }; });
+    const chM = SC.chart('ch-lin-m', P => { const Z = g.map(y => g.map(x => { const v = [1, x, y]; const e = TH.map(th => dot(th, v)); return e.indexOf(Math.max(...e)); }));
+      const wx = [], wy = []; g.forEach((y, i) => g.forEach((x, j) => { const v = [1, x, y], e = OL.th.map(th => dot(th, v)); if (e.indexOf(Math.max(...e)) !== Z[i][j]) { wx.push(x); wy.push(y); } }));
+      const cs = [[0, SC.alpha(P.c[0], 0.35)], [0.333, SC.alpha(P.c[0], 0.35)], [0.334, SC.alpha(P.c[1], 0.35)], [0.666, SC.alpha(P.c[1], 0.35)], [0.667, SC.alpha(P.c[2], 0.35)], [1, SC.alpha(P.c[2], 0.35)]];
+      return { data: [{ type: 'heatmap', x: g, y: g, z: Z, zmin: 0, zmax: 2, colorscale: cs, showscale: false, hovertemplate: 'x₁=%{x:.2f}, x₂=%{y:.2f}: 最优场所 %{z}<extra></extra>' }, { x: wx, y: wy, mode: 'markers', marker: { symbol: 'x', size: 7, color: P.ink }, showlegend: true, name: `估计选错（${wx.length} / ${g.length * g.length} 格）` }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x₁（波动率，标准化）' }, range: [-2.5, 2.5] }, yaxis: { title: { text: 'x₂（价差，标准化）' }, range: [-2.5, 2.5] } } }; });
+  })();
+
+  /* ====================== 图 11：A/B vs 老虎机 ====================== */
+  (function () {
+    const s = { d: 0.02 }, T = 10000, Rn = 150, p0 = 0.10;
+    const ro = SC.readout('ro-ab');
+    let R0, D;
+    const nAB = d => Math.ceil((1.959964 + 0.841621) ** 2 * (p0 * (1 - p0) + (p0 + d) * (1 - p0 - d)) / (d * d));
+    function comp() { const R = SC.rng(R0), d = s.d, mu = [p0, p0 + d], half = T / 2, n = Math.min(half, nAB(d));
+      const dAB = [], dTS = [], biasA = [], regTS = new Float64Array(T); let etcWrong = 0, tsRight = 0, shareW = 0;
+      for (let r = 0; r < Rn; r++) {
+        const a = R.binomial(half, mu[0]), b = R.binomial(half, mu[1]); dAB.push((b - a) / half);
+        const ea = R.binomial(n, mu[0]), eb = R.binomial(n, mu[1]); if (ea > eb || (ea === eb && R.random() < 0.5)) etcWrong++;
+        const N = [0, 0], S = [0, 0];
+        for (let t = 0; t < T; t++) { const v = [R.beta(S[0] + 1, N[0] - S[0] + 1), R.beta(S[1] + 1, N[1] - S[1] + 1)], k = v[1] > v[0] ? 1 : 0; N[k]++; S[k] += R.random() < mu[k] ? 1 : 0; regTS[t] += k === 0 ? d : 0; }
+        dTS.push(S[1] / Math.max(1, N[1]) - S[0] / Math.max(1, N[0])); if (N[0] > 0) biasA.push(S[0] / N[0] - mu[0]); if (N[1] > N[0]) tsRight++; shareW += N[0] / T; }
+      let c = 0; const cumTS = Array.from(regTS).map(v => (c += v / Rn));
+      const pw = etcWrong / Rn, etc = t => (t <= 2 * n ? d * t / 2 : d * n + d * (t - 2 * n) * pw);
+      D = { n, dAB, dTS, cumTS, etc, pw, tsRight: tsRight / Rn, shareW: shareW / Rn, biasA: M.mean(biasA) }; }
+    SC.slider('ctl-ab', { label: '提升 $\\delta$', min: 0.005, max: 0.05, step: 0.005, value: s.d, fmt: v => v.toFixed(3), onInput: v => { s.d = v; comp(); chR.update(); chH.update(); } });
+    const seeder = SC.seedControl('ctl-ab', { seed: 121, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); chR.update(); chH.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9); comp();
+    const chR = SC.chart('ch-ab-r', P => { const ts = M.range(0, 101).map(i => i * T / 100);
+      ro.set(`C03 样本量 $n=${D.n === T / 2 ? `${nAB(s.d)}>T/2` : D.n}$ / 组 &nbsp;·&nbsp; 遗憾：A/B $${F(s.d * T / 2, 1)}$，ETC $${F(D.etc(T), 1)}$（选错比例 $${F(D.pw, 3)}$），Thompson $${F(D.cumTS[T - 1], 1)}$（较差版本流量占比 $${F(D.shareW, 3)}$） &nbsp;·&nbsp; $\\hat\\delta$ 均值 ± 标准差：A/B $${F(M.mean(D.dAB), 4)}\\pm${F(M.sd(D.dAB), 4)}$，Thompson $${F(M.mean(D.dTS), 4)}\\pm${F(M.sd(D.dTS), 4)}$ &nbsp;·&nbsp; Thompson 下 $\\hat\\mu_A$ 的平均偏差 $${F(D.biasA, 4)}$`);
+      return { data: [{ x: ts, y: ts.map(t => s.d * t / 2), mode: 'lines', line: { color: P.c[0], width: 2.3 }, name: 'A/B 50/50' }, { x: ts, y: ts.map(D.etc), mode: 'lines', line: { color: P.c[2], width: 2.3 }, name: 'ETC（功效样本量）' }, { x: ts.slice(1), y: ts.slice(1).map(t => D.cumTS[t - 1]), mode: 'lines', line: { color: P.c[1], width: 2.3 }, name: 'Thompson' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '轮次 t' } }, yaxis: { title: { text: '累积遗憾（少转化的人数）' } } } }; });
+    const chH = SC.chart('ch-ab-h', P => ({ data: [{ type: 'histogram', x: D.dAB, name: 'A/B', opacity: 0.6, marker: { color: P.c[0] }, xbins: { size: 0.002 } }, { type: 'histogram', x: D.dTS, name: 'Thompson', opacity: 0.6, marker: { color: P.c[1] }, xbins: { size: 0.002 } }],
+      layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: s.d, x1: s.d, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash', width: 2 } }], xaxis: { title: { text: '差异估计 δ̂ = μ̂(B) − μ̂(A)' } }, yaxis: { title: { text: '运行次数' } } } }));
+  })();
+
+  /* ====================== 图 12：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a06', label: 'A06 极限定理', x: 9, y: 12, chapter: 'A06', tip: 'Hoeffding 不等式 → UCB 的置信上界' },
+    { id: 'a13', label: 'A13 贝叶斯统计', x: 9, y: 38, chapter: 'A13', tip: 'Beta–Bernoulli 共轭 → Thompson 采样' },
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 64, chapter: 'A11', tip: 'σ²(XᵀX)⁻¹ 与岭回归 → LinUCB 的奖励项' },
+    { id: 'c03', label: 'C03 实验设计', x: 9, y: 90, chapter: 'C03', tip: 'A/B 测试是纯探索；老虎机边实验边优化；自适应采样使经典检验失效' },
+    { id: 'self', label: 'C11 多臂老虎机', x: 45, y: 50, self: true, tip: '遗憾、UCB、Thompson、Lai–Robbins、LinUCB' },
+    { id: 'b10', label: 'B10 高斯过程', x: 80, y: 15, chapter: 'B10', tip: 'GP-UCB：连续臂上的老虎机（贝叶斯优化）' },
+    { id: 'c05', label: 'C05 体制切换', x: 80, y: 38, chapter: 'C05', tip: '体制轮换 → 非平稳老虎机' },
+    { id: 'c12', label: 'C12 强化学习', x: 80, y: 62, chapter: 'C12', tip: '老虎机 = 只有一个状态的 MDP；探索策略在 Q-learning 中延续' },
+    { id: 'c14', label: 'C14 LLM 训练 II', x: 80, y: 86, chapter: 'C14', tip: 'RLHF：对模型输出的奖励优化，可看作巨大的上下文老虎机' },
+  ], [
+    { from: 'a06', to: 'self' }, { from: 'a13', to: 'self' }, { from: 'a11', to: 'self' }, { from: 'c03', to: 'self' },
+    { from: 'b10', to: 'self' }, { from: 'c05', to: 'self' }, { from: 'self', to: 'c12' }, { from: 'self', to: 'c14' },
+  ], { height: 330 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c11', () => {
+    const rows = [], R = SC.rng(1101);
+    { let ex = 0; for (let k = 10; k <= 20; k++) ex += M.binomPmf(k, 20, 0.3); rows.push({ name: 'Python [1]：$\\P(\\hat\\mu_{20}-0.3\\ge0.2)$ 模拟 0.0481 = 精确二项尾概率', analytic: ex, numeric: 0.0481, tol: 0.002 }); rows.push({ name: 'Hoeffding：精确尾概率 $\\le e^{-2\\cdot20\\cdot0.04}=0.2019$（记为 界 − 精确 ≥ 0）', analytic: 0, numeric: Math.min(0, Math.exp(-1.6) - ex), tol: 0 }); }
+    rows.push({ name: '$\\delta=t^{-4}$ 时 $\\sqrt{\\ln(1/\\delta)/(2n)}=\\sqrt{2\\ln t/n}$（$t=11,n=3$）', analytic: Math.sqrt(2 * Math.log(11) / 3), numeric: Math.sqrt(Math.log(11 ** 4) / 6), tol: 1e-12 });
+    rows.push({ name: '3.3 算例：交易所 2 的 UCB 指数 1.9310', analytic: 1.9310, numeric: 2 / 3 + Math.sqrt(2 * Math.log(11) / 3), tol: 1e-4 });
+    rows.push({ name: '3.3 算例：交易所 1、3 的指数 1.5950、1.5977（记为两者之和）', analytic: 1.5950 + 1.5977, numeric: 0.5 + Math.sqrt(2 * Math.log(11) / 4) + 1 / 3 + Math.sqrt(2 * Math.log(11) / 3), tol: 2e-4 });
+    rows.push({ name: '3.1 算例：$R_{100}=0.1\\times20+0.2\\times10=4$', analytic: 4, numeric: 100 * 0.6 - (70 * 0.6 + 20 * 0.5 + 10 * 0.4), tol: 1e-9 });
+    { const o = simB('eps', [0.6, 0.5, 0.4], 500, 200, R, { eps: 0.1 }); rows.push({ name: '遗憾分解：直接累加 = $\\sum_a\\Delta_a\\overline{N_a}$（ε-greedy，200 次）', analytic: o.reg[499], numeric: 0.1 * o.N[1] + 0.2 * o.N[2], tol: 1e-8 });
+      rows.push({ name: 'ε-greedy：$\\overline{N_3(T)}\\ge\\varepsilon T/K=16.7$（记为 均值 − 下界 ≥ 0）', analytic: 0, numeric: Math.min(0, o.N[2] - 0.1 * 500 / 3), tol: 0 }); }
+    { let L = 0; const B = 3000; for (let i = 0; i < B; i++) { const N = [1, 1], S = [R.random() < 0.55 ? 1 : 0, R.random() < 0.45 ? 1 : 0]; if (S[0] === 0 && S[1] === 1) L++; } rows.push({ name: '直觉：$m_0=1$ 时「好臂 0、差臂 1」的概率 $0.45\\times0.45=0.2025$', analytic: 0.2025, numeric: L / B, tol: 0.025 }); }
+    { const Rm = (m, d, T) => m * d + (T - 2 * m) * d * M.normCdf(-d * Math.sqrt(m / 2)); let mo = 1, rm = Infinity; for (let m = 1; m <= 5000; m++) { const r = Rm(m, 0.2, 10000); if (r < rm) { rm = r; mo = m; } }
+      rows.push({ name: 'ETC 公式 $m^*=\\frac4{\\Delta^2}\\ln\\frac{T\\Delta^2}4=461$（$\\Delta=0.2,T=10^4$）', analytic: 461, numeric: Math.ceil(100 * Math.log(100)), tol: 0 });
+      rows.push({ name: 'ETC 精确最优 $m=279$，$R=72.95$（Python [4]）', analytic: 72.95, numeric: rm + (mo === 279 ? 0 : 100), tol: 0.01 });
+      rows.push({ name: 'ETC：$R(461)=94.37$、$R(50)=324.14$（记为两者之和）', analytic: 94.37 + 324.14, numeric: Rm(461, 0.2, 10000) + Rm(50, 0.2, 10000), tol: 0.02 });
+      { let w = 0; const B = 20000; for (let i = 0; i < B; i++) if (R.normal() / Math.sqrt(300) > 0.2 + R.normal() / Math.sqrt(300)) w++; rows.push({ name: 'ETC 选错概率 $\\Phi(-\\Delta\\sqrt{m/2})$（$m=300$，模拟 20 000 次）', analytic: M.normCdf(-0.2 * Math.sqrt(150)), numeric: w / B, tol: 0.003 }); }
+      rows.push({ name: 'ETC 上界：$\\Phi(-x)\\le e^{-x^2/2}$（$x=3.04$，记为 界 − Φ ≥ 0）', analytic: 0, numeric: Math.min(0, Math.exp(-0.5 * 0.04 * 461 / 2) - M.normCdf(-0.2 * Math.sqrt(461 / 2))), tol: 0 }); }
+    rows.push({ name: 'Auer 上界 $8\\ln T/\\Delta^2+1+\\pi^2/3=1846.4$（$\\Delta=0.2$）', analytic: 1846.4, numeric: 8 * Math.log(10000) / 0.04 + 1 + Math.PI ** 2 / 3, tol: 0.05 });
+    rows.push({ name: '3.4：$\\ell\\ge8\\ln T/\\Delta^2$ 时 $2\\sqrt{2\\ln T/\\ell}\\le\\Delta$（记为 $\\Delta-2c$ ≥ 0）', analytic: 0, numeric: Math.min(0, 0.2 - 2 * Math.sqrt(2 * Math.log(10000) / Math.ceil(8 * Math.log(10000) / 0.04))), tol: 0 });
+    rows.push({ name: '$\\sum_{t\\ge1}2t^{-2}=\\pi^2/3$', analytic: Math.PI ** 2 / 3, numeric: M.sum(M.range(1, 200001).map(t => 2 / (t * t))), tol: 2e-5 });
+    rows.push({ name: '3.5 算例：$\\P(\\theta_B>\\theta_A)=\\int p_BF_A=2/7$', analytic: 2 / 7, numeric: M.integrate(x => M.betaPdf(x, 2, 2) * M.betaCdf(x, 4, 2), 0, 1), tol: 1e-6 });
+    rows.push({ name: '3.5 算例：$F_A(x)=5x^4-4x^5$（$x=0.7$）', analytic: 5 * 0.7 ** 4 - 4 * 0.7 ** 5, numeric: M.betaCdf(0.7, 4, 2), tol: 1e-8 });
+    rows.push({ name: '3.5：B 再赢一次后 $\\P=0.4048$', analytic: 0.4048, numeric: M.integrate(x => M.betaPdf(x, 3, 2) * M.betaCdf(x, 4, 2), 0, 1), tol: 1e-4 });
+    { let c = 0; const B = 40000; for (let i = 0; i < B; i++) if (R.beta(2, 2) > R.beta(4, 2)) c++; rows.push({ name: '概率匹配：Thompson 选 B 的频率 → 2/7（40 000 次）', analytic: 2 / 7, numeric: c / B, tol: 0.008 }); }
+    rows.push({ name: '网格积分的 $\\P(a\\text{ 最优})$（图 7 所用）= 2/7', analytic: 2 / 7, numeric: probBest([[4, 2], [2, 2]])[1], tol: 1e-4 });
+    rows.push({ name: '3.6 算例：$\\mathrm{kl}(0.55,0.60)=0.005146$', analytic: 0.005146, numeric: klB(0.55, 0.6), tol: 1e-6 });
+    rows.push({ name: 'Lai–Robbins 常数 $\\sum\\Delta_a/\\mathrm{kl}=20.36$（Python [5]）', analytic: 20.36, numeric: lrConst(MU5), tol: 0.006 });
+    rows.push({ name: 'Pinsker：$\\mathrm{kl}(p,q)\\ge2(p-q)^2$（$p=0.02,q=0.03$；记为差 ≥ 0）', analytic: 0, numeric: Math.min(0, klB(0.02, 0.03) - 2e-4), tol: 0 });
+    rows.push({ name: 'KL-UCB 指数满足 $N\\,\\mathrm{kl}(\\hat\\mu,q)=\\ln t$（$\\hat\\mu=0.5,N=20,t=100$）', analytic: Math.log(100), numeric: 20 * klB(0.5, klucbIdx(0.5, 20, 100)), tol: 0.01 });
+    { const A = [[3, 1], [1, 2]], det = 5, Ai = [[2 / det, -1 / det], [-1 / det, 3 / det]], b = [1.5, 0.5], th = [Ai[0][0] * b[0] + Ai[0][1] * b[1], Ai[1][0] * b[0] + Ai[1][1] * b[1]], x = [1, 1], w = Math.sqrt(x[0] * (Ai[0][0] * x[0] + Ai[0][1] * x[1]) + x[1] * (Ai[1][0] * x[0] + Ai[1][1] * x[1]));
+      rows.push({ name: '3.8 算例：$\\hat{\\bm\\theta}=(0.5,0)$（记为分量之和）', analytic: 0.5, numeric: th[0] + th[1], tol: 1e-12 });
+      rows.push({ name: '3.8 算例：$\\bm x=(1,1)$ 的 UCB $=0.5+\\sqrt{0.6}=1.2746$', analytic: 1.2746, numeric: th[0] + th[1] + w, tol: 1e-4 });
+      rows.push({ name: '3.8 算例：$AA^{-1}=I$（记为迹）', analytic: 2, numeric: A[0][0] * Ai[0][0] + A[0][1] * Ai[1][0] + A[1][0] * Ai[0][1] + A[1][1] * Ai[1][1], tol: 1e-12 }); }
+    { const Ai = eye3(), A = eye3(); for (let i = 0; i < 30; i++) { const x = [1, R.normal(), R.normal()]; smUpdate(Ai, x); for (let p = 0; p < 3; p++) for (let q = 0; q < 3; q++) A[p][q] += x[p] * x[q]; }
+      let err = 0; for (let p = 0; p < 3; p++) for (let q = 0; q < 3; q++) { let v = 0; for (let k = 0; k < 3; k++) v += A[p][k] * Ai[k][q]; err = Math.max(err, Math.abs(v - (p === q ? 1 : 0))); }
+      rows.push({ name: 'Sherman–Morrison：30 次秩一更新后 $AA^{-1}=I$（最大误差）', analytic: 0, numeric: err, tol: 1e-10 }); }
+    { /* Var(xᵀθ̂) = σ² xᵀA⁻¹XᵀXA⁻¹x ≤ σ² xᵀA⁻¹x：固定 X，重复抽噪声 */
+      const n = 25, X = M.range(0, n).map(() => [1, R.normal(), R.normal()]), A = eye3(), Ai = eye3(); X.forEach(x => { smUpdate(Ai, x); for (let p = 0; p < 3; p++) for (let q = 0; q < 3; q++) A[p][q] += x[p] * x[q]; });
+      const x0 = [1, 0.5, -1], th = [0.2, -0.3, 0.4], sg = 0.5, est = M.range(0, 6000).map(() => { const b = [0, 0, 0]; X.forEach(x => { const y = dot(th, x) + sg * R.normal(); for (let i = 0; i < 3; i++) b[i] += y * x[i]; }); return dot(x0, mv(Ai, b)); });
+      const Aix = mv(Ai, x0), exact = sg * sg * (dot(x0, Aix) - dot(Aix, Aix));
+      rows.push({ name: '3.8：$\\Var(\\bm x\\T\\hat{\\bm\\theta})=\\sigma^2(\\bm x\\T A^{-1}\\bm x-\\lambda\\|A^{-1}\\bm x\\|^2)$（6 000 次模拟）', analytic: exact, numeric: M.variance(est, 1), tol: 0.08 * exact });
+      rows.push({ name: '3.8：该方差 $\\le\\sigma^2\\bm x\\T A^{-1}\\bm x$（记为差 ≥ 0）', analytic: 0, numeric: Math.min(0, sg * sg * dot(x0, Aix) - exact), tol: 0 }); }
+    rows.push({ name: '自测 3.1–3.2 (a)：遗憾 12', analytic: 12, numeric: 0.05 * 100 + 0.1 * 40 + 0.3 * 10, tol: 1e-9 });
+    rows.push({ name: '自测 3.3–3.4 (b)：次优臂指数 0.802 > 最优臂 0.759（记为差）', analytic: 0.802 - 0.759, numeric: 0.3 + Math.sqrt(2 * Math.log(550) / 50) - 0.6 - Math.sqrt(2 * Math.log(550) / 500), tol: 1e-3 });
+    rows.push({ name: '习题 1：UCB 指数 1.237 与 1.504（记为差）', analytic: 1.504 - 1.237, numeric: 0.4 + Math.sqrt(2 * Math.log(21) / 5) - 0.6 - Math.sqrt(2 * Math.log(21) / 15), tol: 1e-3 });
+    rows.push({ name: '习题 3：$\\text{Beta}(2,1)$ vs $\\text{Beta}(1,1)$ 为 2/3，$\\text{Beta}(3,1)$ 为 3/4（记为和）', analytic: 2 / 3 + 3 / 4, numeric: M.integrate(x => M.betaPdf(x, 2, 1) * x, 0, 1) + M.integrate(x => M.betaPdf(x, 3, 1) * x, 0, 1), tol: 1e-6 });
+    rows.push({ name: '自测 3.5–3.6 (b)：$\\mathrm{kl}(0.02,0.03)=0.00194$', analytic: 0.00194, numeric: klB(0.02, 0.03), tol: 1e-5 });
+    rows.push({ name: '习题 6：$\\ln10^4/\\mathrm{kl}(0.5,0.6)=451$', analytic: 451, numeric: Math.log(1e4) / klB(0.5, 0.6), tol: 0.5 });
+    { let nn = 0; for (let t = 0; t < 5000; t++) nn = 0.999 * nn + 1; rows.push({ name: '习题 8：$n_{t+1}=\\gamma n_t+1\\to1/(1-\\gamma)$（$\\gamma=0.999$，5 000 步后 / 1 000）', analytic: 1 - Math.pow(0.999, 5000), numeric: nn / 1000, tol: 1e-9 }); }
+    rows.push({ name: 'C03 样本量：$(0.10,0.12)$ 时每组 3 839（Python [9]）', analytic: 3839, numeric: Math.ceil((1.959964 + 0.841621) ** 2 * (0.09 + 0.12 * 0.88) / 0.0004), tol: 0 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B17 可解释性 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B17">
+<main>
+
+<h1>B17 可解释性：特征重要性、PDP / ICE、SHAP、LIME</h1>
+<p class="subtitle">梯度提升树和神经网络预测得很准，却很难回答「为什么」。哪些特征重要？某个特征增大时，预测怎样变？这一笔预测为什么这么高？本章介绍四类回答这些问题的办法：置换特征重要性，部分依赖图（PDP）与个体条件期望（ICE），来自博弈论的 Shapley 值（SHAP），还有局部代理模型（LIME）。它们有两个共同点。一是<strong id="gl-1">事后</strong>（post-hoc）：模型先训练好，再回头去解释它。二是<strong id="gl-2">与模型无关</strong>（model-agnostic）：只需要能给模型输入、看它的输出，不管里面是树还是神经网络。页面里的梯度提升模型就在你的浏览器里训练，所有解释都从定义算起。你会看到每种方法怎样工作，也会看到它在什么情况下会误导人。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表列出本章的方法，按它们回答的问题来分。「全局」是说明整个模型的行为，「局部」是只说明某一笔预测。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>回答的问题</th><th>范围</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>不纯度 / 置换 / 删列重要性</td><td>哪些特征对模型的预测能力贡献大</td><td>全局</td><td>3.1</td></tr>
+<tr><td>PDP、ICE、ALE</td><td>一个特征变化时，预测怎样变：看平均，或者一个样本一个样本地看</td><td>全局 / 个体</td><td>3.2</td></tr>
+<tr><td>Shapley 值、SHAP</td><td>这一笔预测与平均预测的差，应当归功于哪些特征</td><td>局部（可汇总为全局）</td><td>3.3</td></tr>
+<tr><td>LIME</td><td>在这个点附近，模型近似是哪个线性函数</td><td>局部</td><td>3.4</td></tr>
+<tr><td>全局代理、内在可解释模型</td><td>能不能用简单模型来近似黑箱，或者干脆替代它</td><td>全局</td><td>3.5</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">边际分布与条件分布（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>两个变量放在一起时，有两种看法。只看其中一个、不管另一个取什么值，看到的是边际分布。先知道一个，再看另一个，看到的是条件分布。</p>
+  <p>例子：四个人的身高和体重是 (160, 50)、(165, 60)、(180, 75)、(185, 85)，单位是厘米和公斤。不管身高，平均体重是 67.5。已知身高至少 180，平均体重是 80。</p>
+  <p>这个区别在本章反复出现。固定身高 185，再从边际分布里随便抽一个体重，会抽到 50 公斤，拼出一个数据里没有的人。从条件分布里抽，就不会。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">加法效应与交互作用（<a href="A11-linear-regression.html">A11</a>、<a href="B06-decision-trees.html">B06</a>）</div>
+  <p>在 $f=2x_1+3x_2$ 里，$x_1$ 加 1，预测总是加 2，和 $x_2$ 是多少无关。每个特征各管各的，最后相加，这叫可加。</p>
+  <p>在 $f=x_3x_4$ 里就不同了。$x_4=2$ 时，$x_3$ 加 1，预测加 2；$x_4=-2$ 时，$x_3$ 加 1，预测反而减 2。一个特征的作用取决于另一个特征的值，这叫交互作用。这时问「$x_3$ 的作用有多大」，没有单一的答案。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">$R^2$ 与测试集（<a href="A11-linear-regression.html">A11</a>、<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>$R^2=1-\dfrac{\sum_i(y_i-\hat y_i)^2}{\sum_i(y_i-\bar y)^2}$，分母是全猜平均值的误差，分子是模型的误差。全部猜对时 $R^2=1$，和猜平均值一样好时是 0。预测比猜平均值还差，$R^2$ 就是负的，而且没有下限。测试集是训练时没用过的数据，在它上面算出的 $R^2$ 才说明模型真的有用。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">梯度提升树（<a href="B07-ensembles.html">B07</a>）</div>
+  <p>一棵一棵地加小树，每棵新树专门修正前面剩下的误差，最后的预测是所有小树之和。它的英文是 gradient boosting machine，本章简称 GBM。几百棵树加在一起，没有人能直接读懂，所以叫黑箱。每棵树在叶子里报一个常数，所以整个模型的预测是一级一级的台阶，不是光滑的曲线。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">加权最小二乘（<a href="A12-glm.html">A12</a>）</div>
+  <p>普通最小二乘找一条线，让误差的平方和最小。加权最小二乘给每个点一个权重 $w_i$，改成让 $\sum_iw_i(y_i-a-bx_i)^2$ 最小。权重大的点，线必须照顾；权重是 0 的点，等于删掉；权重是 2 的点，等于它出现了两次。3.3 的 KernelSHAP 和 3.4 的 LIME 都靠它。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>黑箱模型</td><td>black box</td><td>能给出预测，但人看不懂它怎样算出来的模型</td></tr>
+<tr><td>梯度提升（GBM）</td><td>gradient boosting machine</td><td>一棵一棵地加小树，每棵新树修正前面剩下的误差。本章用它当被解释的黑箱</td></tr>
+<tr><td>平均不纯度下降（MDI）</td><td>mean decrease in impurity</td><td>不纯度指一个节点里的结果有多杂。每切一刀，不纯度会降一点。每个特征在树的分裂里一共带来多少下降，就当作它的重要性</td></tr>
+<tr><td>置换重要性</td><td>permutation importance</td><td>把测试集里某一列的数值打乱，看模型变差多少</td></tr>
+<tr><td>删列重要性</td><td>drop-column importance</td><td>去掉某一列，重新训练，看模型变差多少</td></tr>
+<tr><td>个体条件期望（ICE）</td><td>individual conditional expectation</td><td>拿一个样本，只改一个特征的值，看预测怎样变。一个样本一条曲线</td></tr>
+<tr><td>部分依赖图（PDP）</td><td>partial dependence plot</td><td>把一个特征强行设成某个值，看所有样本的平均预测是多少。它就是所有 ICE 曲线的平均</td></tr>
+<tr><td>累积局部效应（ALE）</td><td>accumulated local effects</td><td>把一个特征的范围切成小段，每段只用本来就在这一段里的样本算预测的变化，再一段段累加</td></tr>
+<tr><td>外推</td><td>extrapolation</td><td>让模型在训练数据没有覆盖到的地方做预测。那里没有数据管着它，输出不可信</td></tr>
+<tr><td>边际贡献</td><td>marginal contribution</td><td>多知道一个特征之后，预测变了多少</td></tr>
+<tr><td>价值函数 $v(S)$</td><td>value function</td><td>只知道 $S$ 里这些特征时的预测。和强化学习里的价值函数（C12）是两回事</td></tr>
+<tr><td>Shapley 值</td><td>Shapley value</td><td>博弈论里公平分账的办法：把所有加入顺序下的边际贡献取平均</td></tr>
+<tr><td>SHAP</td><td>Shapley additive explanations</td><td>用 Shapley 值把一次预测拆成各个特征的贡献</td></tr>
+<tr><td>背景数据</td><td>background data</td><td>不知道某个特征时，用来填补它的一批样本。它决定了「平均预测」是多少</td></tr>
+<tr><td>KernelSHAP / TreeSHAP</td><td>—</td><td>两种算 Shapley 值的办法。前者适用于任何模型，只抽查一部分子集，结果是近似的；后者只用于树，又快又精确</td></tr>
+<tr><td>LIME</td><td>local interpretable model-agnostic explanations</td><td>在一个点附近随机造一些样本，用一个简单的线性模型去模仿黑箱</td></tr>
+<tr><td>核宽度 $w$</td><td>kernel width</td><td>LIME 里「附近」有多大</td></tr>
+<tr><td>有效样本量</td><td>effective sample size</td><td>一批权重有大有小的样本，抵得上多少个权重相等的样本</td></tr>
+<tr><td>全局代理 / 保真度</td><td>global surrogate / fidelity</td><td>用一个看得懂的模型去模仿黑箱；保真度是它模仿得有多像</td></tr>
+<tr><td>广义可加模型（GAM）</td><td>generalized additive model</td><td>每个特征一条曲线，再相加。每条曲线都可以画出来看</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B06 决策树、B07 梯度提升与随机森林</li>
+      <li>B02 训练 / 测试划分与评估指标</li>
+      <li>A11 线性回归的系数解释；A16 相关与多元分布</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>区分「模型用了什么」与「数据中什么重要」，选择合适的重要性度量</li>
+      <li>画出并正确解读 PDP、ICE、ALE，看出交互作用，也看出哪些地方是外推</li>
+      <li>手算小例子的 Shapley 值，说明它满足哪些性质、怎样计算</li>
+      <li>说出 LIME 的原理，它为什么不稳定，以及事后解释的局限</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：拿走一个特征会怎样</h2>
+<p>想弄懂一台看不见内部的机器，最朴素的办法是做实验：改一个输入，别的输入不动，看输出怎样变。本章的方法都是这个想法的变体，区别在于怎么「改」，又怎么「不动」。拿一个预测房价的模型来说：</p>
+<ul>
+  <li><strong>置换重要性</strong>：把所有房子的「面积」这一列随机打乱，让每套房子拿到别人的面积，看预测变差多少。变差很多，说明模型很依赖面积。</li>
+  <li><strong>PDP</strong>：把所有房子的面积都改成 60 平米，记下平均预测；再都改成 80 平米，再记一次。连起来就是一条「面积—平均房价」的曲线。</li>
+  <li><strong>Shapley 值</strong>：只看一套房子。先对它一无所知，再把面积、地段、楼层一个一个告诉模型，看每次预测变多少。告诉的顺序不同，变化也不同，所以把所有顺序都试一遍，取平均。</li>
+  <li><strong>LIME</strong>：也只看一套房子。在它附近造一批稍有不同的房子，问模型各值多少钱，再用一个简单的线性模型来概括这些回答。</li>
+</ul>
+<p>有两个警告贯穿全章。</p>
+<p>第一，特征之间<strong>相关</strong>时，「只改一个、别的不动」会造出训练数据里从未出现过的组合，比如身高 1.9 米、体重 40 公斤的人。模型没有见过这样的人，它在这里的输出没有数据支持，建立在这些输出上的解释也就靠不住。</p>
+<p>第二，这些方法解释的都是<strong>模型</strong>，不是现实世界的因果关系。模型很依赖某个特征，不等于在现实中改变这个特征就能改变结果。</p>
+
+<p>本章的例子都用同一套模拟数据。一共五个特征，结果 $y$ 由下面的式子生成：</p>
+$$y=2x_1+1.5\sin(2x_2)+x_3x_4+\varepsilon,\qquad \varepsilon\sim\N(0,0.3^2),$$
+<p>$x_1$ 到 $x_4$ 相互独立，都在 $[-2,2]$ 上均匀分布。$x_5$ 不在式子里，对 $y$ <em>没有</em>直接作用，但它和 $x_1$ 的相关系数是 $\rho$，可以调。$\rho=0$ 时，$x_5$ 也是一个独立的均匀分布；$\rho$ 接近 1 时，$x_5$ 几乎是 $x_1$ 的翻版。</p>
+<p>这样设计，是因为每一项都对应一个难点。$x_1$ 的作用是直线，最简单。$x_2$ 的作用是弯的。$x_3$ 和 $x_4$ 只有交互作用，单独看都没有效果。$x_5$ 没有用，却长得像有用的 $x_1$。我们知道真实答案，所以能判断每种方法说得对不对。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 特征重要性</h3>
+<p>先回答最粗的问题：哪些特征重要？想法很直接，把一个特征拿走，看模型差了多少。但「拿走」有几种做法，得到的答案也不同。下面的框列出三种。框里的 $\text{score}$ 是给模型打分的办法，分数越高越好，本章用 $R^2$。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">三种特征重要性</div>
+  <ul style="margin:0">
+    <li><strong>不纯度重要性</strong>（mean decrease in impurity, MDI）：树模型中，特征 $j$ 在所有分裂上带来的损失下降之和，按树平均，再归一化，让所有特征合计为 1。只能用于树，在训练集上计算。</li>
+    <li><strong>置换重要性</strong>（permutation importance；Breiman 2001，Fisher et al. 2019）：$I_j=\text{score}(f;X,\bm y)-\E_\pi\,\text{score}(f;X^{(j,\pi)},\bm y)$，其中 $X^{(j,\pi)}$ 把第 $j$ 列随机打乱。在<strong>测试集</strong>上计算，模型不重训。</li>
+    <li><strong>删列重要性</strong>（drop-column / leave-one-covariate-out）：去掉特征 $j$ 后<strong>重新训练</strong>，测试分数的下降。</li>
+  </ul>
+</div>
+<p>置换重要性的式子是「原来的分数」减去「打乱第 $j$ 列之后的分数」。$\pi$ 是一次随机的打乱方式。每次打乱的结果都不一样，所以前面有一个 $\E_\pi$，意思是多打乱几次取平均。$I_j$ 越大，说明模型越离不开这个特征；接近 0，说明打乱它也没关系。</p>
+
+<div class="box example">
+  <div class="box-title">4 个样本，手算置换重要性</div>
+  <p class="step"><b>第 1 步：原来的分数。</b>测试集有 4 个样本，$x=1,2,3,4$，$y=2,4,6,8$。模型是 $f(x)=2x$，全部猜对，$R^2=1$。先备好 $R^2$ 的分母：$y$ 的平均是 5，离平均的平方和是 $9+1+1+9=20$。</p>
+  <p class="step"><b>第 2 步：打乱一次。</b>把 $x$ 这一列打乱成 $2,1,4,3$，$y$ 不动。预测变成 $4,2,8,6$，每个都差 2，平方和是 $4\times4=16$。$R^2=1-16/20=0.2$，下降了 0.8。</p>
+  <p class="step"><b>第 3 步：换一种打乱。</b>打乱成 $4,3,2,1$，预测是 $8,6,4,2$，误差是 $6,2,-2,-6$，平方和是 80。$R^2=1-80/20=-3$，下降了 4。</p>
+  <p class="step"><b>第 4 步：取平均。</b>两次差得很多，所以要多打乱几次。把 24 种打乱方式全部算一遍，$R^2$ 平均下降 2。</p>
+</div>
+<p>这个例子也说明，置换重要性可以超过 1。模型照旧相信打乱后的 $x$，按错误的信息去预测，结果可能比猜平均值还差，$R^2$ 就成了负数。</p>
+
+<p>三种重要性回答的问题不同：</p>
+<ul>
+  <li><strong>置换重要性问的是：<em>这个模型</em>有多依赖特征 $j$？</strong>打乱后，$x_j$ 与 $y$ 的联系断了，与其他特征的联系也断了。</li>
+  <li><strong>删列重要性问的是：<em>特征 $j$ 带来的、其他特征无法替代的信息</em>有多少？</strong>如果 $x_5$ 与 $x_1$ 高度相关，去掉 $x_1$ 后，模型可以改用 $x_5$。这时删列重要性就很小，尽管 $x_1$ 才是真正起作用的特征。</li>
+  <li><strong>MDI 问的是：长树的时候，特征 $j$ 出了多少力？</strong>不纯度是说一个节点里的 $y$ 有多杂。本章预测的是连续数值，所以用节点里的平方误差来量。每切一刀，误差会降一点，这一点就记在被切的那个特征名下。把所有树里记在 $j$ 名下的下降加起来，再除以所有特征的总和，就是它的 MDI（B06）。</li>
+</ul>
+<p>置换重要性和删列重要性的大小也不能直接比。Python [1] 在 $\rho=0$ 时，$x_1$ 的置换重要性是 1.286，删列重要性是 0.696，差了将近一倍。原因可以用上面的 4 个样本来看。删掉 $x$ 重新训练，模型只能全猜平均值，$R^2$ 从 1 降到 0，下降 1。打乱 $x$，模型照旧相信错误的信息，平均下降 2。多出来的 1，来自错误的 $x$ 自己的波动：打乱后的 $x$ 还是原来那些数，波动和原来一样大，只是和 $y$ 对不上了。推广开来，特征相互独立、模型学得准的时候，置换重要性大约是删列重要性的 2 倍。</p>
+<p>MDI 有两个已知的偏差（Strobl et al. 2007）。第一，它在训练集上计算，会把拟合噪声的分裂也算作「重要」。第二，它偏向取值多的特征：可以切的位置越多，越容易碰巧切出一刀好看的。Python [1] 用随机森林做了试验，加进两个纯噪声特征。连续的那个 MDI 是 0.022，约为真正有用的 $x_4$（0.070）的三成；只有两种取值的那个是 0.0028。而两者在测试集上的置换重要性都接近 0，这才是对的。</p>
+
+<div class="viz" id="viz-imp">
+  <p class="viz-title"><span class="viz-no">图 1</span>三种重要性与相关特征</p>
+  <p class="viz-desc">这张图让你看到：两个特征相关时，三种重要性会给出不同的答案。左图横轴是特征，纵轴是重要性，每个特征三根柱子。MDI 原本合计为 1，这里放大到与置换重要性相同的总和，方便比较形状。右图是测试集里 $x_1$（横轴）与 $x_5$（纵轴）的散点，以及把 $x_5$ 那一列打乱之后的散点。模型是梯度提升树：120 棵深度 3 的树，学习率 0.15，用 600 个样本训练，在另外 600 个样本上测试。</p>
+  <div class="controls" id="ctl-imp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-imp-b"></div>
+    <div class="sc-chart" id="ch-imp-s"></div>
+  </div>
+  <div id="ro-imp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先让 $\rho=0$，比较三种重要性各把谁排在前面。</li>
+      <li>把滑块 $\rho(x_1,x_5)$ 拖到 0.95，看 $x_1$ 的「删列重训」那根柱子。</li>
+      <li>仍然是 $\rho=0.95$，看右图：「打乱 x₅ 之后」的点落在哪里？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\rho=0$ 时，三种方法都把 $x_1$ 排第一，$x_5$ 都接近 0。$x_3$ 与 $x_4$ 只通过交互作用影响 $y$，也得到了和 $x_2$ 差不多大的重要性。这是对的：打乱 $x_3$，乘积 $x_3x_4$ 就全错了。</li>
+      <li>$\rho=0.95$ 时，$x_1$ 的置换重要性仍然很大，默认设置下约 1.05，因为模型主要在用 $x_1$。删列重要性却从约 0.66 掉到约 0.05：去掉 $x_1$ 后重新训练，模型改用 $x_5$，也能预测得不错。两个数都没有算错，它们回答的是不同的问题。</li>
+      <li>真实的点挤在对角线附近，打乱后的点却填满了整个正方形。其中很多 $(x_1,x_5)$ 组合在真实数据里从不出现，比如 $x_1=2$ 而 $x_5=-2$。置换重要性正是在这些点上给模型打分的，所以特征高度相关时，要小心看待它。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 部分依赖、个体条件期望与累积局部效应</h3>
+<p>重要性只有一个数。它告诉你 $x_1$ 重要，却没说 $x_1$ 变大时预测是升是降，是直线还是曲线。要看形状，就得画图。最直接的画法是：拿一个样本，只改它的 $x_1$，从小改到大，每改一次问一次模型，把回答连成一条线。这就是 ICE 曲线。每个样本都这样画一条，再取平均，就是 PDP。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">PDP、ICE、ALE</div>
+  <p>记 $S$ 为关心的特征，$C$ 为其余特征。<strong>个体条件期望</strong>（ICE；Goldstein et al. 2015）是对第 $i$ 个样本只改变 $x_S$ 的曲线 $f(x_S,\bm x_C^{(i)})$；<strong>部分依赖</strong>（PDP；Friedman 2001）是它们的平均：</p>
+  $$\mathrm{PD}_S(x_S)=\E_{\bm X_C}\big[f(x_S,\bm X_C)\big]\approx\frac1n\sum_{i=1}^nf\big(x_S,\bm x_C^{(i)}\big).$$
+  <p><strong>累积局部效应</strong>（ALE；Apley &amp; Zhu 2020）把 $x_S$ 的取值范围分成小区间 $[z_{k-1},z_k]$，只用<em>落在该区间内</em>的样本计算预测的变化，再累加：</p>
+  $$\mathrm{ALE}_S(x)=\sum_{k:\,z_k\le x}\frac{1}{n_k}\sum_{i:\,x_S^{(i)}\in(z_{k-1},z_k]}\big[f(z_k,\bm x_C^{(i)})-f(z_{k-1},\bm x_C^{(i)})\big]-\text{常数}$$
+  <p style="margin:0">其中 $n_k$ 是第 $k$ 个区间里的样本数。</p>
+</div>
+<p>PDP 的式子读作：把所有样本的 $x_S$ 都强行设成同一个值，别的特征保持各自原来的值，问模型 $n$ 次，取平均。上标 $(i)$ 表示第 $i$ 个样本。</p>
+<p>ALE 的式子从里往外读。方括号里，拿一个样本，把它的 $x_S$ 从区间左端挪到右端，看预测变了多少。内层的求和与 $\frac1{n_k}$，是对这个区间里的样本取平均。外层的求和，是把 $x$ 左边每一段的变化加起来。最后减去一个常数，让整条曲线的平均是 0，所以 ALE 只看形状，不看高低。</p>
+
+<p>什么时候 PDP 可靠，什么时候会误导？下面的推导分三段：先看特征各管各的，PDP 完全正确；再看交互作用，PDP 会把它平均掉；最后看特征相关时，PDP 问错了地方。</p>
+<div class="derive">
+$$
+\begin{aligned}
+f(\bm x) &= \textstyle\sum_jg_j(x_j) && \text{可加模型：每个特征一个函数 }g_j\text{，再相加} \\
+\mathrm{PD}_S(x_S) &= g_S(x_S)+\textstyle\sum_{j\ne S}\E[g_j(X_j)] && \text{求和里没有 }x_S\text{，所以是常数} \\
+f(\bm x) &= x_3x_4,\quad \E X_4=0 && \text{纯交互作用} \\
+\mathrm{PD}_3(x_3) &= x_3\E[X_4]=0,\qquad \mathrm{ICE}^{(i)}(x_3)=x_3x_4^{(i)} && \text{PDP 是平的；ICE 的斜率是 }x_4^{(i)} \\
+\mathrm{PD}_S(x_S) &= \textstyle\int f(x_S,\bm x_C)\,p(\bm x_C)\,\d\bm x_C\ \ne\ \int f(x_S,\bm x_C)\,p(\bm x_C\mid x_S)\,\d\bm x_C && \text{特征相关时，边际分布不等于条件分布}
+\end{aligned}
+$$
+</div>
+<p>第二行说的是好消息：模型可加时，PDP 把 $g_S$ 的形状原样还原，只差一个常数。</p>
+<p>第三、四行可以用两个样本来想。一个样本 $x_4=1$，它的 ICE 是向上的直线 $x_3$；另一个 $x_4=-1$，它的 ICE 是向下的直线 $-x_3$。两条线都很陡，平均起来却是一条水平线。所以 PDP 是平的，不代表 $x_3$ 没用，还要看单条的 ICE。</p>
+<p>最后一行说的是相关的麻烦。两个积分都是把预测按概率加权平均，差别只在权重：左边用 $p(\bm x_C)$，右边用 $p(\bm x_C\mid x_S)$。PDP 用的是左边的边际分布：不管 $x_S$ 设成多少，其余特征都从全体样本里取，于是造出 $x_1=2$、$x_5=-2$ 这样不存在的组合。</p>
+<p>那直接用右边的条件分布行不行？也有毛病。$x_1$ 变大时，相关的 $x_5$ 也跟着变大。如果 $x_5$ 自己有作用，这样算会把 $x_5$ 的功劳也记到 $x_1$ 头上。ALE 的办法是只取 $x_S$ 附近的样本，这一步用的是条件分布；然后在每个样本身上只动 $x_S$，算预测的<em>差</em>。$x_5$ 在相减的两项里是同一个值，所以它单独的作用被减掉了。</p>
+
+<div class="box example">
+  <div class="box-title">4 个样本，比较 PDP 与 ALE</div>
+  <p class="step"><b>数据和模型。</b>两个特征完全同步：$(x_1,x_5)=(1,1)$、$(2,2)$、$(3,3)$、$(4,4)$。为了看出差别，这里假设模型是 $f=x_1x_5$。</p>
+  <p class="step"><b>PDP。</b>$x_5$ 取遍 1、2、3、4，平均是 2.5，所以 $\mathrm{PD}(x_1)=2.5x_1$。在 $x_1=0$、2、4 处分别是 0、5、10，是一条直线。计算 $x_1=4$ 这一点时，用到了 $(4,1)$ 这种不存在的组合。</p>
+  <p class="step"><b>ALE，第一段。</b>把范围分成两段，端点是 0、2、4。第一段 $(0,2]$ 里有样本 1 和 2。把它们的 $x_1$ 从 0 挪到 2，预测分别增加 $2\times1=2$ 和 $2\times2=4$，平均是 3。</p>
+  <p class="step"><b>ALE，第二段。</b>$(2,4]$ 里有样本 3 和 4。$x_1$ 从 2 挪到 4，预测分别增加 $2\times3=6$ 和 $2\times4=8$，平均是 7。</p>
+  <p class="step"><b>累加。</b>没减常数之前，ALE 在 0、2、4 处是 0、3、10。曲线越走越陡：在 $x_1$ 大的地方，样本的 $x_5$ 也大，$x_1$ 的作用确实更强。PDP 看不到这一点。</p>
+</div>
+
+<div class="viz" id="viz-pdp">
+  <p class="viz-title"><span class="viz-no">图 2</span>ICE、PDP 与 ALE</p>
+  <p class="viz-desc">这张图把三种曲线叠在一起，你可以看它们什么时候一致，什么时候不一致。横轴是选中的特征，纵轴是预测减去 PDP 的平均值。细线是 60 个测试样本的 ICE，橙色表示 $x_4$ 为正，蓝色表示 $x_4$ 为负；选 $x_4$ 时，颜色改看 $x_3$。粗线是 PDP，虚线是 ALE。点线是真实效应，取自生成数据的公式，只含可加的部分，所以 $x_3$、$x_4$、$x_5$ 的真实效应画成 0。最底下的短线叫地毯，标出训练数据里这个特征实际取过哪些值。</p>
+  <div class="controls" id="ctl-pdp"></div>
+  <div class="sc-chart" id="ch-pdp" style="height:430px"></div>
+  <div id="ro-pdp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在下拉框「特征」里依次选 $x_1$、$x_2$，比较粗线（PDP）与点线（真实效应）。</li>
+      <li>选 $x_3$，先看粗线平不平，再勾选「中心化 ICE」。勾选后只剩 ICE，每条线都减去自己在左端的值，全部从 0 出发，斜率更容易比较。</li>
+      <li>取消勾选，把 $\rho(x_1,x_5)$ 拖到 0.95，选 $x_5$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$x_1$ 的 PDP 接近直线 $2x_1$，$x_2$ 的 PDP 接近正弦。这两个特征的作用是可加的，PDP 还原得对。曲线带小台阶，两端也略平，这是因为模型由树组成。</li>
+      <li>$x_3$ 的 PDP 起伏很小：默认设置下范围是 0.74，而 $x_1$ 的约是 7.4。勾选「中心化 ICE」后，单条的线却散成扇形，橙线（$x_4\gt0$）大多向上，蓝线（$x_4\lt0$）大多向下，平均时互相抵消了。只看 PDP，会以为 $x_3$ 不重要。读数里 ICE 斜率与 $x_4$ 的相关系数约 0.97，说明 $x_3$ 的作用几乎由 $x_4$ 决定。</li>
+      <li>还是看 $x_3$。虚线（ALE）中间一段也是平的，但在默认设置下，最左和最右两端明显往下掉，所以读数里它的范围有 1.16，比 PDP 还大。这不是 $x_3$ 真有这样的作用，而是 GBM 在边缘学得不准：边缘的点只有一侧有数据可以参照。点「重新采样」换一批数据，两端掉多少就变了。读这类曲线时，不要拿两端下结论。</li>
+      <li>$\rho=0.95$ 时，$x_5$ 的 PDP 和 ALE 都比较平，因为 $x_5$ 没有直接作用，模型主要用 $x_1$。但 PDP 是在许多不存在的 $(x_1,x_5)$ 组合上平均出来的，ALE 基本不是。两者会差多少，取决于模型怎样外推，事先无法知道。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 Shapley 值与 SHAP</h3>
+<p>前两节讲的是模型整体的行为。客户被拒贷时，他问的是另一种问题：为什么是<em>我</em>？把它变成数字就是：我的预测和平均预测差了这么多，这个差该怎样分摊到各个特征头上？</p>
+<p>最省事的办法是一个一个地告诉模型，记下每次变了多少。麻烦在于，告诉的顺序会改变答案。</p>
+
+<div class="box example">
+  <div class="box-title">两个特征，公平地分账</div>
+  <p class="step"><b>已知。</b>模型预测一位客户的违约概率，单位是百分点。什么都不知道时，预测是平均值 5。只知道他的收入，预测是 8。只知道他的负债，预测是 6。两个都知道，预测是 11。要分的账是 $11-5=6$。</p>
+  <p class="step"><b>先收入，后负债。</b>收入把 5 变成 8，贡献 3；负债把 8 变成 11，贡献 3。</p>
+  <p class="step"><b>先负债，后收入。</b>负债把 5 变成 6，贡献 1；收入把 6 变成 11，贡献 5。</p>
+  <p class="step"><b>两种顺序取平均。</b>收入得 $(3+5)/2=4$，负债得 $(3+1)/2=2$。加起来正好是 6，账分完了。</p>
+</div>
+<p>这个平均数就是 Shapley 值。它来自合作博弈：几个人一起赚了一笔钱，怎样按贡献分？这里的「人」是特征，「钱」是预测偏离平均的那部分。例子里的 5、8、6、11 就是下面框里的价值函数 $v$。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">Shapley 值（Shapley 1953；Štrumbelj &amp; Kononenko 2014；Lundberg &amp; Lee 2017）</div>
+  <p>把 $p$ 个特征看作合作博弈的玩家，<strong>价值函数</strong> $v(S)$ 表示只「知道」特征子集 $S$ 时的预测。特征 $j$ 的 Shapley 值是它在所有子集上的加权平均边际贡献：</p>
+  $$\phi_j=\sum_{S\subseteq\{1..p\}\setminus\{j\}}\frac{|S|!\,(p-|S|-1)!}{p!}\big[v(S\cup\{j\})-v(S)\big].$$
+  <p style="margin:0">等价地：把 $p$ 个特征随机排列，依次加入，$\phi_j$ 是 $j$ 加入时带来的增量的期望。SHAP 中常用的<strong>干预式</strong>价值函数 $v(S)=\E_{\bm X_{\bar S}}[f(\bm x_S,\bm X_{\bar S})]$ 用背景数据的边际分布填补未知特征（与 PDP 相同）；<strong>观测式</strong> $v(S)=\E[f(\bm X)\mid\bm X_S=\bm x_S]$ 用条件分布，更难估计。</p>
+</div>
+<p>先看公式。注意 $S$ 在这里换了意思。3.2 里，$S$ 是我们关心的那个特征。这里关心的特征叫 $j$，$S$ 是在 $j$ 之前已经知道的那些特征，$|S|$ 是它们的个数。方括号是边际贡献：在知道 $S$ 的基础上再告诉模型 $x_j$，预测变了多少。前面的分数，是「在随机排列里，排在 $j$ 前面的恰好是 $S$」的概率。$p$ 个特征一共有 $p!$ 种排法。$S$ 里的特征排在前面，有 $|S|!$ 种顺序；剩下的 $p-|S|-1$ 个排在 $j$ 后面，有 $(p-|S|-1)!$ 种顺序。两个数相乘，再除以 $p!$，就是这个概率。</p>
+<p>代回上面的例子，$p=2$。$S$ 是空集或另一个特征，权重都是 $\frac{0!\,1!}{2!}=\frac12$，正是两种顺序各占一半。</p>
+<p>再看 $v(S)$ 怎么算。模型要求五个特征都有值，不能只给两个。干预式的做法是：$S$ 里的特征用这笔样本自己的值，其余的特征（记作 $\bar S$）从一批背景数据里借，借一行算一次预测，最后取平均。这和 PDP 的做法一样，也有同样的毛病：特征相关时，会拼出不存在的组合。「干预」只是说强行设定模型的输入，不是在现实中改变这个特征，所以算出来的仍然不是因果效应。观测式只借那些与已知特征相符的样本，不会拼出怪样本。但这样的样本往往很少，条件分布很难估准。本章用的都是干预式。</p>
+
+<p>为什么要按 Shapley 的办法分，而不是别的办法？因为只要你同意下面四条要求，就没有第二种分法。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">定理（Shapley 公理）</div>
+  <p style="margin:0">Shapley 值是唯一同时满足以下性质的分配方式：<strong>有效性</strong> $\sum_j\phi_j=v(\{1..p\})-v(\varnothing)=f(\bm x)-\E f(\bm X)$；<strong>对称性</strong>（贡献相同的特征分到相同的值）；<strong>虚拟玩家</strong>（对任何子集都没有贡献的特征 $\phi_j=0$）；<strong>可加性</strong>（两个模型之和的 Shapley 值等于各自之和）。</p>
+</div>
+<p>四条用平常话说：账要分完，不多不少；贡献一样的，分得一样；什么都没做的，分到 0；两笔账分开算再相加，和合在一起算，结果一样。</p>
+
+<p>在两种简单的模型上，Shapley 值可以直接写出来。下面先算线性模型：找出 $x_j$ 的边际贡献，发现它不随 $S$ 变，加权平均也就是它自己。最后一行是纯交互作用。</p>
+<div class="derive">
+$$
+\begin{aligned}
+f(\bm x) &= \beta_0+\textstyle\sum_j\beta_jx_j,\quad v(S)=\beta_0+\sum_{k\in S}\beta_kx_k+\sum_{k\notin S}\beta_k\E X_k && \text{不知道的用平均值代替} \\
+v(S\cup\{j\})-v(S) &= \beta_j(x_j-\E X_j) && \text{只有第 }j\text{ 项变了，与 }S\text{ 无关} \\
+\phi_j &= \beta_j(x_j-\E X_j) && \text{权重之和为 1（习题 3）} \\
+f(\bm x) &= x_3x_4,\ \E X_3=\E X_4=0:\quad \phi_3=\phi_4=\tfrac12x_3x_4 && X_3,X_4\text{ 独立：平分（习题 2）}
+\end{aligned}
+$$
+</div>
+<p>线性模型的结果很好懂：系数，乘以这个样本偏离平均的程度。$x_j$ 正好等于平均值时，不管系数多大，它的贡献都是 0，因为它没有让这笔预测偏离平均。Python [3] 用定义算了一遍，与这个式子只差 $4.4\times10^{-16}$，是计算机的舍入误差。</p>
+<p>换成 GBM，用同一段程序拆一笔预测。Python [3] 里这个样本的预测是 2.209，平均预测是 −0.283，相差约 2.49。其中 $x_1$ 贡献 2.156，$x_2$ 贡献 1.45，$x_3$ 和 $x_4$ 都是负的，$x_5$ 几乎是 0。五个数相加，正好等于这个差。</p>
+<p>再看交互作用。这个样本的 $x_3=1.5$、$x_4=-1.2$，乘积是 −1.8。把同样的办法用在真实函数上，$x_3$ 与 $x_4$ 合计分到 −1.79，和乘积几乎一样；差的一点，是因为背景数据里 $x_3x_4$ 的平均不正好是 0。GBM 却只给出 −1.14。这不是 SHAP 算错了，而是 GBM 没有把交互作用学足。SHAP 如实报告了模型的想法，包括模型的错误。</p>
+
+<p>麻烦在于计算量。$p$ 个特征有 $2^p$ 个子集，每个子集还要在背景数据上求平均。5 个特征只有 32 个子集，20 个特征就超过一百万个。实际使用时有两条出路。</p>
+<p><strong>KernelSHAP</strong> 只抽查一部分子集。它的依据是，Shapley 值也是一个加权最小二乘问题的解。这个问题要拟合的是 $v(S)\approx\phi_0+\sum_{j\in S}\phi_j$：给每个特征一个固定的贡献，知道哪些特征，就把哪些贡献加上去。每个子集的权重是</p>
+$$\pi(S)=\frac{p-1}{\binom p{|S|}|S|(p-|S|)}$$
+<p>$\binom p{|S|}$ 是大小为 $|S|$ 的子集一共有几个。$p=5$ 时，只知道 1 个特征的子集有 5 个，每个的权重是 $\frac{4}{5\times1\times4}=0.2$。知道 2 个的有 10 个，每个的权重是 $\frac{4}{10\times2\times3}\approx0.067$。知道 4 个和知道 3 个的，分别与它们相同。</p>
+<p>注意，这和前面 Shapley 公式里的权重不是一回事。那个权重用来平均边际贡献，这个权重用在最小二乘里。选成这个样子，拟合出来的 $\phi_j$ 才恰好等于 Shapley 值。直观地看，差不多一无所知，或者差不多全知道的时候，最容易看清单个特征的作用，所以权重更大。空集和全集会让分母变成 0，权重无穷大，意思是这两处必须严格成立：$\phi_0=v(\varnothing)$，并且所有贡献加起来等于 $f(\bm x)-\E f$。</p>
+<p>有了这个拟合问题，就不必算完所有子集，随机抽一些来拟合就行。Python [3] 把抽样的结果和精确值相比，记下五个特征里差得最多的那一个。抽 10 个子集，平均差 0.669，比 $x_3$ 的贡献本身（−0.48）还大，这样的结果没法用。抽 300 个，降到 0.061。5 个特征一共只有 32 个子集，这里允许重复抽，抽到 300 个是为了演示误差怎样变小。实际中特征这么少，直接全算更省事；特征多的时候，抽样才划算。</p>
+<p><strong>TreeSHAP</strong>（Lundberg et al. 2020）只用于树模型。它利用树的结构，不必逐个枚举子集就能得到精确值，计算量随树的大小按多项式增长，而不是指数增长。它是树模型上的标准方法。「精确」是对选定的价值函数说的。给它一批背景数据，它算的是本章的干预式。不给背景数据，它改用训练样本落在树各分支上的比例来取平均，结果会有些不同。</p>
+
+<div class="viz" id="viz-shap">
+  <p class="viz-title"><span class="viz-no">图 3</span>一笔预测的 Shapley 分解</p>
+  <p class="viz-desc">这张图把一个测试样本的预测拆开给你看。左图是瀑布图：最左边是平均预测 $\E f$，每个特征的 $\phi_j$ 把它往上推或往下拉，最右边到达这笔预测 $f(\bm x)$。右图横轴是特征，纵轴是 Shapley 值，一共三组：两组柱子分别是模型的精确值，以及真实函数（无噪声）在同一点的精确值；菱形是 KernelSHAP 用 $M$ 个随机子集估计的模型 Shapley 值。精确值枚举了全部 32 个子集，背景是 60 个训练样本。</p>
+  <div class="controls" id="ctl-shap"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-shap-w"></div>
+    <div class="sc-chart" id="ch-shap-c"></div>
+  </div>
+  <div id="ro-shap"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点几次「重新采样」换样本，看读数里 $\sum_j\phi_j$ 与 $f(\bm x)-\E f$ 是否相等。</li>
+      <li>找一个 $x_3$ 与 $x_4$ 都远离 0 的样本，在右图比较 $\phi_3$ 与 $\phi_4$。</li>
+      <li>把「KernelSHAP 子集数 $M$」从 300 改成 10，再点几次「重新采样」，看菱形离蓝色柱子多远。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不管换哪个样本，所有 $\phi_j$ 之和都等于 $f(\bm x)-\E f$，读数里六位小数全部一样。这就是有效性：账总能分完。</li>
+      <li>$\phi_1\approx2(x_1-\bar x_1)$，$\bar x_1$ 是背景数据的平均。真实函数里 $x_1$ 这一项是直线，所以真实函数的 $\phi_1$ 恰好等于它。$x_3$ 与 $x_4$ 都远离 0 时，$\phi_3$ 与 $\phi_4$ 几乎总是同号，大小也常常相近，因为它们在平分 $x_3x_4$。$\phi_5$ 接近 0。</li>
+      <li>模型与真实函数的 Shapley 值方向大致相同，但大小可以差不少。默认样本里，真实的 $\phi_3$ 约是 −1.54，模型只给 −0.91。SHAP 解释的是模型，不是真相。</li>
+      <li>$M=10$ 时，菱形常常偏离柱子，每次「重新采样」偏得也不一样，因为抽到的子集太少。$M=300$ 时，菱形基本落在柱子顶端。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>Shapley 值每次只解释一笔预测。把很多笔放在一起，就能看到模型整体的样子。常用的全局指标是 $\overline{|\phi_j|}$：先取绝对值，再对所有样本平均，表示特征 $j$ 平均把预测推动了多少。取绝对值，是为了不让正负贡献抵消。</p>
+
+<div class="viz" id="viz-swarm">
+  <p class="viz-title"><span class="viz-no">图 4</span>SHAP 汇总图：从局部到全局</p>
+  <p class="viz-desc">这张图把 120 个测试样本的 Shapley 值画在一起。左图每行是一个特征，每个点是一个样本，横轴是它的 $\phi_j$：在 0 的右边，表示这个特征把预测推高了。颜色是这个样本的特征取值，蓝色低，橙色高。$\overline{|\phi_j|}$ 越大的特征排得越靠上。右图只看选中的一个特征，叫依赖图：横轴是特征值 $x_j$，纵轴是 $\phi_j$，颜色是 $x_4$ 的值；选 $x_4$ 时，颜色改为 $x_3$。</p>
+  <div class="controls" id="ctl-swarm"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sw-b" style="height:400px"></div>
+    <div class="sc-chart" id="ch-sw-d" style="height:400px"></div>
+  </div>
+  <div id="ro-swarm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>看左图 $x_1$ 那一行，颜色从左到右怎样变？再和 $x_3$、$x_4$ 两行比较。</li>
+      <li>在「依赖图的特征」里依次选 $x_1$、$x_2$、$x_3$，看右图的形状。</li>
+      <li>把读数里 $\overline{|\phi_j|}$ 的排序，和图 1 里 $\rho=0$ 时置换重要性的排序比一比。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$x_1$ 行从左到右由蓝变橙：$x_1$ 越大，贡献越大。$x_3$、$x_4$ 两行蓝橙混在一起：同样大的 $x_3$，有时推高预测，有时拉低预测，要看 $x_4$ 是正是负。</li>
+      <li>右图里 $x_1$ 接近一条直线，$x_2$ 是正弦形。$x_3$ 的点分成两个扇面，橙色一边向上，蓝色一边向下。同一个横坐标对应很不同的 $\phi$，而且能按另一个特征的颜色分开，这就是交互作用的标志。</li>
+      <li>两种排序都把 $x_1$ 排第一、$x_5$ 排最后，但中间不同。SHAP 把 $x_2$ 排在 $x_3$、$x_4$ 前面，默认设置下是 0.81 对 0.35 和 0.33；图 1 的置换重要性里，$x_2$ 反而略低。原因有两个。一是分账的方式：SHAP 把 $x_3x_4$ 平分给两个特征，各拿一半；而打乱 $x_3$ 会毁掉整个乘积，$x_3$ 和 $x_4$ 各自都按全额计算。二是尺子不同：$\overline{|\phi_j|}$ 是绝对值的平均，单位和预测值一样；置换重要性是 $R^2$ 的下降，按误差的平方算，偶尔出现的大乘积更占分量。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 LIME</h3>
+<p>Shapley 值回答「这笔预测的功劳归谁」。LIME 换了一个问题：在这个点附近，每个特征动一点点，预测会怎样变？它的想法是：黑箱的整体形状可能很复杂，但如果它比较光滑，只看一小块，往往接近一个平面。就像地球是圆的，脚下这一块看起来是平的。所以在这个点附近造一批样本，让黑箱给它们打分，再用一个线性模型去拟合这些分数。</p>
+<p>树模型要小心一点。它的预测是一级一级的台阶，不能看得太近：如果这一小块全在同一级台阶上，斜率就是 0。要盖住好几级台阶，才看得出坡度。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">LIME（local interpretable model-agnostic explanations；Ribeiro et al. 2016）</div>
+  $$\hat g=\argmin_{g\in\mathcal G}\ \sum_{k}\pi_{\bm x}(\bm z_k)\big(f(\bm z_k)-g(\bm z_k)\big)^2+\Omega(g),\qquad \pi_{\bm x}(\bm z)=\exp\!\big(-\|\bm z-\bm x\|^2/w^2\big).$$
+  <p style="margin:0">在 $\bm x$ 附近抽样扰动点 $\bm z_k$，用模型给它们打分，按与 $\bm x$ 的距离加权，拟合一个简单模型 $g$（通常是稀疏线性模型）；$g$ 的系数就是解释。</p>
+</div>
+<p>左边的式子是加权最小二乘。$f(\bm z_k)$ 是黑箱给扰动点的分数，$g(\bm z_k)$ 是简单模型的分数，两者要尽量接近。$\mathcal G$ 是允许使用的简单模型的集合。$\Omega(g)$ 惩罚复杂的 $g$，例如让大部分系数是 0，留下的几个才方便人看。</p>
+<p>右边的 $\pi_{\bm x}(\bm z)$ 是权重，离 $\bm x$ 越远越小。$w$ 叫核宽度，决定多远算远。取 $w=0.5$：距离 0.5 的点，权重是 $e^{-1}\approx0.37$；距离 1 的点，权重是 $e^{-4}\approx0.02$，几乎不起作用。取 $w=3$：距离 1 的点，权重是 $e^{-1/9}\approx0.89$，和近处的点差不多重要。</p>
+
+<p>LIME 的结果取决于核宽度 $w$、扰动点的分布和扰动点的个数。这三样都由你来定。本章的扰动点从正态分布里抽，中心就是要解释的点。图 5 里，每个方向的标准差是 1，所以大多数点离中心不到 2，少数更远。先看 $w$ 的影响：</p>
+<ul>
+  <li><strong>$w$ 很小</strong>：只看极小的一块，最接近「局部」的本意。但有效的点很少，换一批扰动点，系数就变，也就是方差大。</li>
+  <li><strong>$w$ 很大</strong>：远近的点几乎一视同仁，接近于在整片扰动范围上做一次普通的线性回归，不再是局部的解释。</li>
+</ul>
+<p>Python [4] 固定同一个点、同一个 GBM，只换随机种子，重复 20 次。$w=0.5$ 时，系数的标准差大多接近 0.3。$x_4$ 的系数平均只有 0.94，波动已经有它的三成；$x_2$ 和 $x_5$ 的系数接近 0，波动比系数本身还大，单看一次连正负号都不可信。$w=1$ 时，标准差降到约 0.1。没有一个「正确」的 $w$：它定义了「局部」的含义。</p>
+
+<div class="viz" id="viz-lime">
+  <p class="viz-title"><span class="viz-no">图 5</span>LIME：局部线性近似</p>
+  <p class="viz-desc">这张图让你亲手换解释的位置和核宽度，看 LIME 的系数怎样跟着变。为了看清楚，这里直接解释真实函数，只看 $x_1$、$x_2$ 两个特征：$f=2x_1+1.5\sin(2x_2)$（其他特征取 0）。左图是 $(x_1,x_2)$ 平面，横轴是 $x_1$，纵轴是 $x_2$，背景颜色越深，$f$ 越大。<b>点击</b>左图选择要解释的点，用十字标出；圆点是扰动样本，越大表示权重越大。右图的柱子是 LIME 系数，重复 20 次取平均，误差线是标准差；菱形是该点的真实梯度，也就是 $f$ 在这一点沿每个特征方向的斜率。</p>
+  <div class="controls" id="ctl-lime"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lime-m"></div>
+    <div class="sc-chart" id="ch-lime-c"></div>
+  </div>
+  <div id="ro-lime"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点击 $x_2\approx0$ 附近的点，这里正弦最陡；再点击 $x_2\approx0.8$，这里是正弦的峰顶。看右图 $x_2$ 的柱子。</li>
+      <li>回到 $x_2\approx0$，把「核宽度 $w$」从 0.2 拖到 3。</li>
+      <li>核宽度设成 0.2，扰动样本数设成 30，多点几次「重新采样」，看误差线，也看读数里的「有效样本量」。它的式子是 $(\sum w)^2/\sum w^2$，这里的 $w$ 是每个点的权重，不是核宽度。30 个点的权重都相等时，算出来正好是 30；只有一个点有权重时，算出来是 1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$x_1$ 的系数接近 2，走到哪里都一样，因为 $x_1$ 这一项是直线。$x_2$ 的系数会变：默认宽度 0.5 时，$x_2=0$ 处约 2.4，峰顶附近约 0。局部解释随位置变化，一个点的结论不能搬到另一个点。</li>
+      <li>在 $x_2=0$ 处，真实斜率是 3。宽度 0.2 时，LIME 给出约 2.8；宽度 3 时，只剩约 0.6。宽度越大，邻域里包进的正弦下降段越多，上升和下降互相抵消，斜率就变小了。</li>
+      <li>宽度 0.2、样本 30 个时，有效样本量往往只有 1 到 3 个，误差线很长，连 $x_1$ 的系数也明显低于 2。三个未知数（一个截距、两个斜率）靠这么几个点定不下来。为了能算出结果，程序加了一点点惩罚，点太少时，这点惩罚就把系数往 0 拉。</li>
+      <li>特征一多，这个问题更严重。Python [4] 有五个特征，扰动点落在五个方向上都很近的机会很小：$w=0.5$ 时，500 个扰动点大约只抵得上十来个。所以那里的系数波动大，主要原因是有效的点太少。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 全局代理与内在可解释模型</h3>
+<p>前面的方法每次只看一个侧面。还有两条更彻底的路：找一个看得懂的模型来模仿黑箱，或者一开始就不用黑箱。</p>
+<p><strong>全局代理</strong>走第一条路。用一个可解释的模型，比如浅树或线性模型，去拟合黑箱的<em>预测</em>，注意不是去拟合真实的 $y$。模仿得有多像，用保真度来量，也就是代理对黑箱预测的 $R^2$。保真度是 1，说明在这批数据上，代理和黑箱的预测完全一样，看懂代理就能说清黑箱在这里的行为。数据没有覆盖的地方，不能保证。保真度低，代理讲的就是另一个故事。Python [5] 中，深度 3 的树只有 0.76，深度加到 5 也只有 0.82。浅树每一刀都平行于坐标轴，几刀下来，很难概括正弦和交互作用。</p>
+<p><strong>内在可解释</strong>走第二条路：模型本身就看得懂，解释就是模型自己，不存在「解释和模型对不上」的问题。Rudin (2019) 主张，高风险决策应优先使用这类模型。常见的有三种：</p>
+<ul>
+  <li>稀疏线性模型：只有少数几个系数不是 0。</li>
+  <li>广义可加模型（generalized additive model，GAM，ISLR §7.7）：每个特征一条曲线，再相加。</li>
+  <li>可解释提升机（explainable boosting machine，EBM）：在 GAM 上再加少量两两交互项。</li>
+</ul>
+<p>在表格数据上，它们常常与黑箱差不多准。所以先试它们，再决定要不要用黑箱。</p>
+
+<details class="verify" id="verify-b17">
+  <summary>验证：Shapley 值的有效性与线性模型闭式、纯交互作用的平分、可加模型的 PDP、KernelSHAP 收敛、习题数值</summary>
+  <p class="verify-intro muted">页面内用定义计算的 Shapley 值、PDP 与解析结论及 Python 输出对照（固定种子）；Python 参考值来自 <code>code/B17_interpretability.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-6">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>置换重要性衡量模型有多依赖某个特征，删列重要性衡量这个特征有多少别人替代不了的信息。特征相关时，两者可以差得很远。没有谁对谁错，只是问题不同。</li>
+    <li>MDI 在训练集上计算，又偏向取值多（高基数）的特征，不宜用来比较特征。置换重要性应该在模型没见过的留出数据上计算。</li>
+    <li>可加模型中，PDP 还原每个特征的曲线，只差一个常数。有交互作用时，不同样本的反应不同，PDP 会把这种差异平均掉，需要看 ICE。</li>
+    <li>PDP、置换重要性、干预式 SHAP 都会拆散特征之间的联系。PDP 和干预式 SHAP 按边际分布取其余的特征，置换重要性把特征 $j$ 自己换成别的样本的值。特征相关性强时，它们都会让模型在没有数据的地方外推。</li>
+    <li>ALE 和观测式 SHAP 尽量只用与已知特征相符的样本，大大减少了外推，但解释的含义也变了。例如，观测式 SHAP 会把相关特征的一部分功劳记到这个特征头上：模型根本没有用到的特征，也可能分到贡献。</li>
+    <li>Shapley 值是唯一满足有效性、对称性、虚拟玩家与可加性的分配。线性模型下它等于 $\beta_j(x_j-\E X_j)$。两个特征独立、均值为 0 时，纯交互作用 $x_3x_4$ 被平分。</li>
+    <li>任何事后解释都只描述模型的行为，不能说明因果关系。在现实中改变特征 $x_j$ 会怎样，需要因果推断（C01）。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>先想清楚你要回答哪个问题，再按下表选方法。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>推荐</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>模型主要依赖哪些特征（模型调试、特征筛选）</td><td>测试集置换重要性；SHAP 的 $\overline{|\phi_j|}$</td><td>高度相关的特征放在一组，一起打乱；多打乱几次，看结果波动多大</td></tr>
+<tr><td>某个特征的效应是什么形状</td><td>PDP + ICE；特征相关时用 ALE</td><td>看图底部的地毯，只解读有数据的那一段</td></tr>
+<tr><td>单笔预测的原因（拒贷理由、交易信号归因）</td><td>SHAP（树模型用 TreeSHAP）</td><td>说明背景数据是怎么选的；它解释的是模型，不是因果</td></tr>
+<tr><td>快速的局部直觉；文本或图像（扰动的办法是随机删掉几个词，或者遮住图上的几块，看预测怎样变）</td><td>LIME</td><td>换几个核宽度、换几个随机种子，报告结果变了多少</td></tr>
+<tr><td>监管、高风险决策</td><td>内在可解释模型：稀疏线性、GAM / EBM，或者评分卡（每个条件对应几分，把分数加起来就是结果）</td><td>先试它们，确实不够好，再用黑箱加事后解释</td></tr>
+<tr><td>因子研究：「哪个因子驱动了收益」</td><td>SHAP 可以做归因，但要配合样本外检验与经济逻辑</td><td>因子高度相关时，归因不稳定；一个因子重要，不等于靠它能赚到超额收益（alpha）</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>线性模型</strong>：线性回归的系数（A11）和逻辑回归的几率比（B04，A12 叫优势比）是最早的「解释」。在线性模型上，Shapley 值就是 $\beta_j(x_j-\bar x_j)$，也就是系数乘以偏离平均的程度。</li>
+  <li><strong>树模型</strong>：MDI 来自 B06、B07。置换重要性最早用在随机森林（B07）的袋外样本上，也就是每棵树训练时没有抽到的那些样本。</li>
+  <li><strong>广义可加模型</strong>：可加模型的 PDP 就是它每个特征的那条曲线，只差一个常数（习题 4）。</li>
+  <li><strong>正则化与稀疏模型</strong>（B03）：把大部分系数压到 0，剩下的几个自然容易看懂。</li>
+  <li><strong id="gl-3">神经网络</strong>（B12–B15）：还有一类用梯度做的解释。显著图看输出对每个输入的梯度有多大。积分梯度从一个基准输入慢慢走到实际输入，把一路上的梯度取平均，再乘以实际输入与基准之差。这样各个特征的数加起来，正好等于两处输出之差。Transformer 里的注意力权重不能直接当作解释（B15）。</li>
+  <li><strong>金融中的使用</strong>（B18）：在回测期上反复「看重要性、改特征」，本身就是一种数据窥探。试的次数多了，总有一版碰巧好看，这是 A09 讲的多重检验问题。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 6</span>B17 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的章节，右边是与本章有关的后续话题。悬停节点看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B07」与「A11」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B07：MDI 与置换重要性起源于随机森林。A11：线性模型的 Shapley 值就是 $\beta_j(x_j-\bar x_j)$。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本分五部分，编号与输出里的 [1] 到 [5] 对应：</p>
+<ol>
+  <li>训练 sklearn 的梯度提升与随机森林，比较 MDI、置换重要性与删列重要性。置换重要性自己写一遍，再与 <code>sklearn.inspection.permutation_importance</code> 对照。</li>
+  <li>自己写 PDP / ICE，与 <code>sklearn.inspection.partial_dependence</code> 对照，并实现 ALE。</li>
+  <li>从定义算精确的 Shapley 值，检查有效性和线性模型的公式，再实现 KernelSHAP。</li>
+  <li>实现 LIME，看它有多不稳定。</li>
+  <li>用浅树做全局代理，算保真度。</li>
+</ol>
+<p>运行环境里没有 shap 和 lime 这两个库，所以 SHAP 与 LIME 都从定义写起（见 QUESTIONS.md）。完整脚本见 <a href="code/B17_interpretability.py"><code>code/B17_interpretability.py</code></a>。</p>
+<pre><code class="language-python" id="code-b17">"""B17 可解释性 —— 不纯度重要性（MDI）的偏差 vs 置换重要性 vs 删列重要性、相关特征如何分摊重要性、
+PDP / ICE / ALE（与 sklearn.inspection 对照）、精确 Shapley 值（枚举所有特征子集）与其性质、KernelSHAP、LIME 的不稳定性、全局代理模型。
+运行：python B17_interpretability.py   （Python 3.13+，numpy、scikit-learn；环境中没有 shap / lime 库，这里从定义出发实现，见 QUESTIONS.md）
+数据均为模拟，非真实数据。
+"""
+from itertools import combinations
+from math import factorial
+import numpy as np
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.inspection import partial_dependence, permutation_importance
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.metrics import r2_score
+from sklearn.tree import DecisionTreeRegressor
+
+rng = np.random.default_rng(117)
+NAMES = ["x1", "x2", "x3", "x4", "x5"]
+def make(r, n, rho=0.0):
+    """y = 2·x1 + 1.5·sin(2·x2) + x3·x4 + ε；x5 与 x1 的相关系数为 ρ，但对 y 没有直接作用"""
+    X = r.uniform(-2, 2, (n, 5)); X[:, 4] = rho * X[:, 0] + np.sqrt(1 - rho**2) * r.uniform(-2, 2, n)
+    return X, 2 * X[:, 0] + 1.5 * np.sin(2 * X[:, 1]) + X[:, 2] * X[:, 3] + 0.3 * r.normal(size=n)
+
+# ---------- 1. 三种特征重要性 ----------
+def perm_imp(model, X, y, r, reps=10):                                            # 置换重要性：打乱一列后 R² 的下降
+    base = r2_score(y, model.predict(X)); out = np.zeros((X.shape[1], reps))
+    for j in range(X.shape[1]):
+        for k in range(reps):
+            Xp = X.copy(); Xp[:, j] = r.permutation(Xp[:, j]); out[j, k] = base - r2_score(y, model.predict(Xp))
+    return out.mean(1)
+gbm = lambda: GradientBoostingRegressor(n_estimators=200, max_depth=3, learning_rate=0.1, random_state=0)
+print("[1] 特征重要性（GBM，训练 2 000 / 测试 2 000；真实模型 y = 2x1 + 1.5 sin(2x2) + x3·x4，x5 无直接作用）")
+for rho in [0.0, 0.95]:
+    Xtr, ytr = make(np.random.default_rng(1), 2000, rho); Xte, yte = make(np.random.default_rng(2), 2000, rho)
+    m = gbm().fit(Xtr, ytr); pi = perm_imp(m, Xte, yte, np.random.default_rng(3)); base = r2_score(yte, m.predict(Xte))
+    drop = [base - r2_score(yte, gbm().fit(np.delete(Xtr, j, 1), ytr).predict(np.delete(Xte, j, 1))) for j in range(5)]
+    sk = permutation_importance(m, Xte, yte, n_repeats=10, random_state=0, scoring="r2").importances_mean
+    print(f"    ρ(x1, x5) = {rho}：测试 R² {base:.3f}")
+    for nm, v in [("MDI（不纯度）", m.feature_importances_), ("置换（自写）", pi), ("置换（sklearn）", sk), ("删列重训", drop)]:
+        print(f"      {nm:&lt;12}" + "  ".join(f"{n_}={x:.3f}" for n_, x in zip(NAMES, v)))
+# MDI 偏向取值多的特征：加入两个纯噪声特征（一个连续、一个二值），用完全生长的随机森林
+r = np.random.default_rng(4); Xb, yb = make(r, 1000); Xb = np.c_[Xb, r.normal(size=1000), r.integers(0, 2, 1000)]
+Xbt, ybt = make(np.random.default_rng(5), 1000); Xbt = np.c_[Xbt, np.random.default_rng(6).normal(size=1000), np.random.default_rng(7).integers(0, 2, 1000)]
+rf = RandomForestRegressor(200, random_state=0, n_jobs=-1).fit(Xb, yb)
+pr = permutation_importance(rf, Xbt, ybt, n_repeats=10, random_state=0).importances_mean
+print(f"    噪声特征（连续 / 二值）：随机森林 MDI {rf.feature_importances_[5]:.3f} / {rf.feature_importances_[6]:.4f}，"
+      f"测试集置换重要性 {pr[5]:+.4f} / {pr[6]:+.4f}（真正有用的 x4：MDI {rf.feature_importances_[3]:.3f}，置换 {pr[3]:.3f}）")
+
+# ---------- 2. PDP、ICE、ALE ----------
+Xtr, ytr = make(np.random.default_rng(1), 2000, 0.0); m = gbm().fit(Xtr, ytr)
+grid = np.linspace(-1.8, 1.8, 13)
+def ice(model, X, j, grid):
+    out = np.empty((len(X), len(grid)))
+    for g, v in enumerate(grid):
+        Xg = X.copy(); Xg[:, j] = v; out[:, g] = model.predict(Xg)
+    return out
+pd_own = ice(m, Xtr, 2, grid).mean(0)
+pd_sk = partial_dependence(m, Xtr, [2], grid_resolution=13, custom_values={2: grid}, kind="average", method="brute")["average"][0]
+I3 = ice(m, Xtr, 2, grid); slope = (I3[:, -1] - I3[:, 0]) / (grid[-1] - grid[0])
+print(f"[2] x3 的 PDP：自写与 sklearn.inspection.partial_dependence 最大差 {np.abs(pd_own - pd_sk).max():.1e}；PDP 的范围 {np.ptp(pd_own):.2f}（近似平坦）")
+print(f"    但 ICE 斜率与 x4 的相关系数 {np.corrcoef(slope, Xtr[:, 3])[0, 1]:.3f}，ICE 斜率的标准差 {slope.std():.2f}：交互作用被平均掉了")
+for j, f_true in [(0, lambda v: 2 * v), (1, lambda v: 1.5 * np.sin(2 * v))]:
+    pdj = ice(m, Xtr, j, grid).mean(0)
+    print(f"    {NAMES[j]} 的 PDP（中心化）与真实函数（中心化）的最大差 {np.abs((pdj - pdj.mean()) - (f_true(grid) - f_true(grid).mean())).max():.3f}")
+def ale(model, X, j, K=12):
+    """累积局部效应：在 x_j 的分位数区间内，只对落在该区间的样本计算预测差，再累加并中心化"""
+    q = np.quantile(X[:, j], np.linspace(0, 1, K + 1)); eff = np.zeros(K); cnt = np.zeros(K)
+    b = np.clip(np.searchsorted(q, X[:, j], side="right") - 1, 0, K - 1)
+    for k in range(K):
+        S = X[b == k]
+        if len(S) == 0:
+            continue
+        Hi, Lo = S.copy(), S.copy(); Hi[:, j] = q[k + 1]; Lo[:, j] = q[k]; eff[k] = (model.predict(Hi) - model.predict(Lo)).mean(); cnt[k] = len(S)
+    acc = np.r_[0, np.cumsum(eff)]; mid = 0.5 * (acc[1:] + acc[:-1])
+    return q, acc - np.sum(mid * cnt) / cnt.sum()
+Xc, yc = make(np.random.default_rng(8), 3000, 0.95); mc = gbm().fit(Xc, yc)
+pd5 = ice(mc, Xc, 4, np.linspace(-1.8, 1.8, 13)).mean(0); q5, a5 = ale(mc, Xc, 4)
+pd1 = ice(mc, Xc, 0, np.linspace(-1.8, 1.8, 13)).mean(0); q1, a1 = ale(mc, Xc, 0)
+print(f"    ρ = 0.95 时（x5 对 y 无直接作用）：x5 的 PDP 范围 {np.ptp(pd5):.2f}，ALE 范围 {np.ptp(a5):.2f}；x1 的 PDP 范围 {np.ptp(pd1):.2f}，ALE 范围 {np.ptp(a1):.2f}（真实 2·x1 在 [−1.8, 1.8] 上的范围 7.2）")
+off = np.mean(np.abs(np.repeat(Xc[:, :1], 13, 1) - np.linspace(-1.8, 1.8, 13)[None]) &gt; 1.0)
+print(f"    PDP 在 x5 的网格上评估时，{100 * off:.0f}% 的（样本, 网格点）组合中 x1 与 x5 相差超过 1（训练数据中这种组合几乎不存在）")
+
+# ---------- 3. Shapley 值 ----------
+def shapley_exact(f, x, B):
+    """干预式（interventional）Shapley 值：v(S) = E_B[f(x_S, X_{S̄})]，枚举全部 2^p 个子集"""
+    p = len(x); v = {}
+    for k in range(p + 1):
+        for S in combinations(range(p), k):
+            Z = B.copy(); Z[:, list(S)] = x[list(S)]; v[S] = f(Z).mean()
+    phi = np.zeros(p)
+    for j in range(p):
+        for k in range(p):
+            for S in combinations([i for i in range(p) if i != j], k):
+                w = factorial(k) * factorial(p - k - 1) / factorial(p); phi[j] += w * (v[tuple(sorted(S + (j,)))] - v[S])
+    return phi, v[()], v[tuple(range(p))]
+B = Xtr[np.random.default_rng(9).choice(len(Xtr), 200, replace=False)]; x0 = np.array([1.0, 0.8, 1.5, -1.2, 0.3])
+phi, base, fx = shapley_exact(m.predict, x0, B)
+print(f"[3] x = {x0}：精确 Shapley 值 φ = {phi.round(3)}；基准 E f = {base:.3f}，f(x) = {fx:.3f}；Σφ = {phi.sum():.4f} = f(x) − E f = {fx - base:.4f}（有效性）")
+f_true = lambda Z: 2 * Z[:, 0] + 1.5 * np.sin(2 * Z[:, 1]) + Z[:, 2] * Z[:, 3]; pht, bt, ft = shapley_exact(f_true, x0, B)
+print(f"    对照：真实函数（无噪声）的 Shapley 值 {pht.round(3)}，f(x) − E f = {ft - bt:.3f}；交互项 x3·x4 = {x0[2] * x0[3]:.2f} 由 x3、x4 大致平分。"
+      f"GBM 在这个点上低估了交互作用（φ3 + φ4 = {phi[2] + phi[3]:.2f} 对 {pht[2] + pht[3]:.2f}）：SHAP 解释的是模型，不是真相")
+lin = LinearRegression().fit(Xtr, ytr); phl, _, _ = shapley_exact(lin.predict, x0, B)
+print(f"    线性模型：精确 Shapley 与闭式 β_j (x_j − E x_j) 的最大差 {np.abs(phl - lin.coef_ * (x0 - B.mean(0))).max():.1e}")
+def kernel_shap(f, x, B, M, r):
+    """KernelSHAP：随机抽取特征子集，用 Shapley 核加权最小二乘拟合 v(S) ≈ φ0 + Σ_{j∈S} φ_j，并约束 Σφ = f(x) − φ0"""
+    p = len(x); f0 = f(B).mean(); fx = f(x[None])[0]
+    ks = np.arange(1, p); pk = (p - 1) / (ks * (p - ks)); pk /= pk.sum()                # 子集大小的抽样分布 ∝ Shapley 核 × 组合数
+    Zs = np.zeros((M, p)); vs = np.zeros(M)
+    for i in range(M):
+        k = r.choice(ks, p=pk); S = r.choice(p, k, replace=False); Zs[i, S] = 1
+        Zb = B.copy(); Zb[:, S] = x[S]; vs[i] = f(Zb).mean() - f0
+    A = Zs[:, :-1] - Zs[:, [-1]]; t = vs - Zs[:, -1] * (fx - f0)                    # 消去最后一个 φ 以满足有效性约束
+    ph = np.linalg.lstsq(A, t, rcond=None)[0]; return np.r_[ph, fx - f0 - ph.sum()]
+for M in [10, 30, 100, 300]:
+    errs = [np.abs(kernel_shap(m.predict, x0, B, M, np.random.default_rng(s_)) - phi).max() for s_ in range(10)]
+    print(f"    KernelSHAP，{M:3d} 个子集样本：与精确值的最大绝对误差（10 次的平均）{np.mean(errs):.3f}")
+
+# ---------- 4. LIME ----------
+def lime(f, x, width, n, r, scale):
+    """在 x 附近高斯扰动，按 exp(−d²/width²) 加权，拟合加权岭回归；返回局部系数"""
+    Z = x + scale * r.normal(size=(n, len(x))); d = np.sqrt((((Z - x) / scale) ** 2).sum(1)); w = np.exp(-d**2 / width**2)
+    return Ridge(alpha=1e-3).fit(Z, f(Z), sample_weight=w).coef_
+sc = Xtr.std(0); true_grad = np.array([2, 3 * np.cos(2 * x0[1]), x0[3], x0[2], 0])
+print(f"[4] LIME 在 x 处的局部系数（真实梯度 {true_grad.round(2)}）：")
+for width in [0.5, 1.0, 3.0]:
+    C = np.array([lime(m.predict, x0, width, 500, np.random.default_rng(s_), sc) for s_ in range(20)])
+    print(f"    核宽度 {width}：20 次的均值 {C.mean(0).round(2)}，标准差 {C.std(0).round(2)}")
+
+# ---------- 5. 全局代理模型 ----------
+pred = m.predict(Xtr); Xte, yte = make(np.random.default_rng(2), 2000)
+for d in [2, 3, 5]:
+    sur = DecisionTreeRegressor(max_depth=d, random_state=0).fit(Xtr, pred)
+    print(f"[5] 深度 {d} 的决策树代理：对 GBM 预测的保真度 R² {r2_score(m.predict(Xte), sur.predict(Xte)):.3f}（GBM 自身对 y 的测试 R² {r2_score(yte, m.predict(Xte)):.3f}）")</code></pre>
+<div class="code-out" id="out-b17">[1] 特征重要性（GBM，训练 2 000 / 测试 2 000；真实模型 y = 2x1 + 1.5 sin(2x2) + x3·x4，x5 无直接作用）
+    ρ(x1, x5) = 0.0：测试 R² 0.953
+      MDI（不纯度）    x1=0.668  x2=0.143  x3=0.097  x4=0.089  x5=0.003
+      置换（自写）      x1=1.286  x2=0.222  x3=0.291  x4=0.291  x5=-0.000
+      置换（sklearn） x1=1.292  x2=0.221  x3=0.294  x4=0.292  x5=-0.000
+      删列重训        x1=0.696  x2=0.103  x3=0.202  x4=0.203  x5=0.000
+    ρ(x1, x5) = 0.95：测试 R² 0.947
+      MDI（不纯度）    x1=0.663  x2=0.145  x3=0.084  x4=0.096  x5=0.011
+      置换（自写）      x1=1.411  x2=0.224  x3=0.272  x4=0.272  x5=0.014
+      置换（sklearn） x1=1.418  x2=0.223  x3=0.275  x4=0.272  x5=0.014
+      删列重训        x1=0.060  x2=0.097  x3=0.197  x4=0.192  x5=-0.006
+    噪声特征（连续 / 二值）：随机森林 MDI 0.022 / 0.0028，测试集置换重要性 +0.0006 / -0.0002（真正有用的 x4：MDI 0.070，置换 0.096）
+[2] x3 的 PDP：自写与 sklearn.inspection.partial_dependence 最大差 1.2e-16；PDP 的范围 0.23（近似平坦）
+    但 ICE 斜率与 x4 的相关系数 0.984，ICE 斜率的标准差 0.76：交互作用被平均掉了
+    x1 的 PDP（中心化）与真实函数（中心化）的最大差 0.157
+    x2 的 PDP（中心化）与真实函数（中心化）的最大差 0.454
+    ρ = 0.95 时（x5 对 y 无直接作用）：x5 的 PDP 范围 0.17，ALE 范围 0.39；x1 的 PDP 范围 7.63，ALE 范围 7.74（真实 2·x1 在 [−1.8, 1.8] 上的范围 7.2）
+    PDP 在 x5 的网格上评估时，55% 的（样本, 网格点）组合中 x1 与 x5 相差超过 1（训练数据中这种组合几乎不存在）
+[3] x = [ 1.   0.8  1.5 -1.2  0.3]：精确 Shapley 值 φ = [ 2.156  1.45  -0.48  -0.661  0.028]；基准 E f = -0.283，f(x) = 2.209；Σφ = 2.4927 = f(x) − E f = 2.4927（有效性）
+    对照：真实函数（无噪声）的 Shapley 值 [ 2.21   1.554 -0.777 -1.017  0.   ]，f(x) − E f = 1.971；交互项 x3·x4 = -1.80 由 x3、x4 大致平分。GBM 在这个点上低估了交互作用（φ3 + φ4 = -1.14 对 -1.79）：SHAP 解释的是模型，不是真相
+    线性模型：精确 Shapley 与闭式 β_j (x_j − E x_j) 的最大差 4.4e-16
+    KernelSHAP， 10 个子集样本：与精确值的最大绝对误差（10 次的平均）0.669
+    KernelSHAP， 30 个子集样本：与精确值的最大绝对误差（10 次的平均）0.236
+    KernelSHAP，100 个子集样本：与精确值的最大绝对误差（10 次的平均）0.141
+    KernelSHAP，300 个子集样本：与精确值的最大绝对误差（10 次的平均）0.061
+[4] LIME 在 x 处的局部系数（真实梯度 [ 2.   -0.09 -1.2   1.5   0.  ]）：
+    核宽度 0.5：20 次的均值 [ 2.13 -0.04 -1.27  0.94 -0.03]，标准差 [0.29 0.26 0.16 0.28 0.29]
+    核宽度 1.0：20 次的均值 [ 1.97 -0.06 -1.04  1.11 -0.03]，标准差 [0.11 0.11 0.09 0.09 0.07]
+    核宽度 3.0：20 次的均值 [ 1.76 -0.06 -0.77  0.93 -0.02]，标准差 [0.06 0.05 0.06 0.04 0.06]
+[5] 深度 2 的决策树代理：对 GBM 预测的保真度 R² 0.707（GBM 自身对 y 的测试 R² 0.953）
+[5] 深度 3 的决策树代理：对 GBM 预测的保真度 R² 0.756（GBM 自身对 y 的测试 R² 0.953）
+[5] 深度 5 的决策树代理：对 GBM 预测的保真度 R² 0.821（GBM 自身对 y 的测试 R² 0.953）</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] 重要性。</strong>自己写的置换重要性与 sklearn 很接近，差别只来自随机打乱。$\rho$ 从 0 变到 0.95 时，$x_1$ 的置换重要性没有下降，删列重要性却从 0.70 降到 0.06，因为 $x_5$ 可以顶替它。连续的纯噪声特征有不可忽略的 MDI，置换重要性则接近 0。</li>
+  <li><strong>[2] PDP。</strong>自己写的 PDP 与 sklearn 相同。$x_3$ 的 PDP 近似平坦，但 ICE 的斜率与 $x_4$ 的相关系数达 0.98，说明作用是有的，只是被平均掉了。$x_1$ 的 PDP 与真实函数接近。$x_2$ 的误差大一些，最多差 0.454，而这条曲线本身的高低差约是 3。$\rho=0.95$ 时，PDP 问模型的点里有 55% 是数据里几乎不会出现的组合。</li>
+  <li><strong>[3] Shapley 值。</strong>满足有效性，在线性模型上与公式相同。GBM 的分解与真实函数的分解方向一致，但交互作用那两项偏小。KernelSHAP 抽的子集越多，越接近精确值。</li>
+  <li><strong>[4] LIME。</strong>解释的点是 $\bm x=(1,0.8,1.5,-1.2,0.3)$。真实斜率在 $x_1$ 方向是 2，在 $x_3$ 方向是 $x_4=-1.2$。核宽度 0.5 时，两个系数是 2.13 和 −1.27，离真实斜率不远，但每次的结果波动大。核宽度 3 时，变成 1.76 和 −0.77，都朝 0 的方向缩。原因是：宽度大时，很多落在 $[-2,2]$ 以外的扰动点也有了权重。树模型在训练数据的范围以外只会报常数，那里是平的，平均下来斜率就变小了。图 5 解释的是真实函数，没有这个问题，所以那里 $x_1$ 的系数在宽度 3 时仍接近 2。</li>
+  <li><strong>[5] 全局代理。</strong>浅层代理树的保真度有限，深度从 2 加到 5，只从 0.707 升到 0.821。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把重要性当作因果效应。</strong>重要性高，只说明模型依赖这个特征。它可能只是真正原因的替身，比如 $\rho$ 很大时的 $x_5$。想知道改变它会不会改变结果，要用因果推断的方法。</li>
+  <li><strong>用 MDI 做特征选择。</strong>它看的是训练集上的不纯度下降，偏向取值多的特征，也会奖励拟合噪声的分裂。改用测试集上的置换重要性。</li>
+  <li><strong>相关特征逐个解释。</strong>两个高度相关的特征带着差不多的信息，模型可以两个都用，也可以主要用其中一个。两个都用时，重要性和 Shapley 值会分摊，单独看，每一个都可能显得不重要。只用一个时，另一个的置换重要性接近 0，图 1 里 $\rho=0.95$ 时的 $x_5$ 就是这样。到底是哪一种，往往带有偶然性。应该把它们放在一组，一起打乱，一起解释。</li>
+  <li><strong>只看 PDP。</strong>平坦的 PDP 不代表特征无关，可能是有的样本往上、有的往下，互相抵消了。同时看 ICE。</li>
+  <li><strong>在数据稀少的区域解读曲线。</strong>曲线两端的样本很少，PDP 和 ALE 在那里都不可靠。特征相关时，PDP 和 ICE 还会用到数据里没有的「空白组合」，那只是模型的外推。先看地毯，再读曲线。</li>
+  <li><strong>认为 SHAP 值唯一确定。</strong>定理说的唯一，是在价值函数定下来之后。价值函数用干预式还是观测式，背景数据选哪一批，都由你决定。同一个模型换一批背景数据，解释就会变，所以要把这些选择写清楚。</li>
+  <li><strong>在测试集上反复「解释–修改」。</strong>根据测试集上的解释结果调整特征和模型，等于在测试集上做模型选择，测试分数会偏乐观。另外留一份数据，最后只用一次。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>价值函数 $v(S)$ 是只知道 $S$ 中的特征时模型的预测。现在有三个特征，$v(\varnothing)=0$，$v(\{1\})=4$，$v(\{2\})=2$，$v(\{3\})=0$，$v(\{1,2\})=8$，$v(\{1,3\})=4$，$v(\{2,3\})=4$，$v(\{1,2,3\})=10$。按「随机排列的平均边际贡献」计算三个 Shapley 值，并验证有效性，也就是三个值加起来等于 $v(\{1,2,3\})-v(\varnothing)$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：三个特征有 6 种加入顺序。对每种顺序，记下每个特征加入时 $v$ 增加了多少，最后取平均。三个增加量记作 $(\Delta_1,\Delta_2,\Delta_3)$。</p>
+    <p>以「1、2、3」为例。先加入 1，$v$ 从 0 到 4，增加 4。再加入 2，从 $v(\{1\})=4$ 到 $v(\{1,2\})=8$，增加 4。最后加入 3，从 8 到 10，增加 2。六种顺序都这样算：</p>
+    <div class="table-wrap"><table class="std">
+    <thead><tr><th>加入顺序</th><th>$\Delta_1$</th><th>$\Delta_2$</th><th>$\Delta_3$</th></tr></thead>
+    <tbody>
+    <tr><td>123</td><td>4</td><td>4</td><td>2</td></tr>
+    <tr><td>132</td><td>4</td><td>6</td><td>0</td></tr>
+    <tr><td>213</td><td>6</td><td>2</td><td>2</td></tr>
+    <tr><td>231</td><td>6</td><td>2</td><td>2</td></tr>
+    <tr><td>312</td><td>4</td><td>6</td><td>0</td></tr>
+    <tr><td>321</td><td>6</td><td>4</td><td>0</td></tr>
+    </tbody></table></div>
+    <p>平均得 $\phi_1=30/6=5$，$\phi_2=24/6=4$，$\phi_3=6/6=1$。和为 $10=v(\{1,2,3\})-v(\varnothing)$，账分完了。注意 $v(\{3\})=0$，特征 3 单独没有用，但它和特征 2 在一起时有贡献，所以仍分到 1。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>模型是 $f(\bm x)=x_1x_2$，特征 $X_1,X_2$ 独立，均值为 $\mu_1,\mu_2$。用干预式价值函数，也就是不知道的特征用背景分布取平均，求 $\phi_1,\phi_2$。$\mu_1=\mu_2=0$ 时，结果是什么？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先写出四个子集的 $v$，再把两种加入顺序的边际贡献取平均。</p>
+    $$
+    \begin{aligned}
+    v(\varnothing) &= \mu_1\mu_2,\quad v(\{1\})=x_1\mu_2,\quad v(\{2\})=\mu_1x_2,\quad v(\{1,2\})=x_1x_2 && \text{独立：}\E[X_1X_2]=\mu_1\mu_2 \\
+    \phi_1 &= \tfrac12\big[v(\{1\})-v(\varnothing)\big]+\tfrac12\big[v(\{1,2\})-v(\{2\})\big] && p=2\text{，两种顺序各占一半} \\
+    &= \tfrac12\big[(x_1-\mu_1)\mu_2+(x_1-\mu_1)x_2\big] && \text{代入上一行的四个 }v \\
+    &= \tfrac12(x_1-\mu_1)(x_2+\mu_2),\qquad \phi_2=\tfrac12(x_2-\mu_2)(x_1+\mu_1) && \text{提出公因子；}\phi_2\text{ 同理} \\
+    \mu_1=\mu_2=0:\quad \phi_1 &= \phi_2=\tfrac12x_1x_2 && \text{交互作用平分}
+    \end{aligned}
+    $$
+    <p>均值都是 0 时，两个特征缺了谁，乘积的平均都是 0，所以谁也不比谁功劳大，各拿一半。均值不是 0 时，两者一般不相等。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>有 $p=5$ 个特征。Shapley 公式里，特征 $j$ 加入之前已经知道的特征组成子集 $S$，权重是 $\frac{|S|!(p-|S|-1)!}{p!}$。$|S|=0,1,2,3,4$ 时，权重各是多少？验证对每个 $j$，所有子集的权重之和为 1。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先算每种大小的权重，再乘上这种大小的子集有几个。$5!=120$。</p>
+    <p>权重依次为 $\frac{0!4!}{120}=\frac15$，$\frac{1!3!}{120}=\frac1{20}$，$\frac{2!2!}{120}=\frac1{30}$，$\frac{3!1!}{120}=\frac1{20}$，$\frac{4!0!}{120}=\frac15$。</p>
+    <p>子集不能含 $j$，所以是从另外 4 个特征里挑。大小为 $k=0,1,2,3,4$ 的子集，个数依次是 $\binom4k=1,4,6,4,1$。加权和是 $\frac15+\frac4{20}+\frac6{30}+\frac4{20}+\frac15=1$。</p>
+    <p>每种大小合计都是 $\frac15$。含义是：在随机排列里，$j$ 排在第 1 到第 5 位的机会相同。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>可加模型是每个特征一个函数，再相加：$f(\bm x)=\sum_jg_j(x_j)$。证明：特征 $S$ 的 PDP 是 $\mathrm{PD}_S(x_S)=g_S(x_S)+c$，$c$ 是常数；干预式 Shapley 值是 $\phi_j=g_j(x_j)-\E g_j(X_j)$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：两个量都是期望。和的期望等于期望的和，所以可以一项一项地看，哪些项与关心的特征无关，就是常数。</p>
+    $$
+    \begin{aligned}
+    \mathrm{PD}_S(x_S) &= \E\Big[g_S(x_S)+\textstyle\sum_{j\ne S}g_j(X_j)\Big]=g_S(x_S)+\underbrace{\textstyle\sum_{j\ne S}\E g_j(X_j)}_{c} && x_S\text{ 固定，其余特征取平均} \\
+    v(S) &= \textstyle\sum_{k\in S}g_k(x_k)+\sum_{k\notin S}\E g_k(X_k) && \text{知道的代入 }x_k\text{，不知道的取平均} \\
+    v(S\cup\{j\})-v(S) &= g_j(x_j)-\E g_j(X_j) && \text{只有第 }j\text{ 项变了，与 }S\text{ 无关}
+    \end{aligned}
+    $$
+    <p>边际贡献对每个 $S$ 都一样，而权重之和为 1（习题 3），所以加权平均 $\phi_j$ 就等于它。这也说明，在可加模型上，$\phi_j$ 就是 PDP 曲线减去自己的平均值，两种方法讲的是同一件事。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 5</div>
+  <p>一个信用模型中，「月收入」与「信用卡额度」高度相关。你计算了置换重要性，发现两者都只有中等重要性；删去「月收入」重训后，模型表现几乎不变。能否得出「收入对违约不重要」？怎样更好地评估？</p>
+  <details><summary>查看答案</summary>
+    <p>不能。两个特征携带的信息高度重叠，两种重要性都会因此变小：</p>
+    <ul>
+      <li>置换重要性：如果模型同时用了两个特征，打乱其中一个，另一个还在，仍能提供大部分信息。而且打乱会造出「高收入、极低额度」这类不现实的组合，分数本身也不太可信。</li>
+      <li>删列重要性：去掉收入重新训练，模型改用额度来代替。</li>
+    </ul>
+    <p>所以结果说明的是「收入的信息可以被额度替代」，而不是「收入与违约无关」。</p>
+    <p>更好的做法有三种。把两个特征放在一组，一起打乱或一起删除。或者用条件置换，只在额度相近的客户之间交换收入，不造出怪组合；想看效应的形状，用 ALE。最后，额度本身部分由收入决定，要回答「收入是否影响违约」，需要因果分析。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>LIME 与 SHAP 都给出「每个特征的贡献」。说出两者在定义上的关键区别，以及在什么情况下两者的结果会明显不同。</p>
+  <details><summary>查看答案</summary>
+    <p>两者回答的问题不同，单位也不同。</p>
+    <ul>
+      <li>LIME 的系数是<em>斜率</em>：在 $\bm x$ 附近，特征增加一个单位，预测变多少。它来自加权线性回归，依赖核宽度与扰动分布，不满足有效性，各个系数加起来没有特别的含义。</li>
+      <li>SHAP 是<em>贡献量</em>：把 $f(\bm x)-\E f$ 分给各个特征，每个特征分到多少。单位与预测值相同，依赖背景分布，满足有效性。</li>
+    </ul>
+    <p>例如 $f=2x_1$，样本正好在 $x_1=\E X_1$ 处。LIME 系数为 2，因为往旁边挪一点，预测就按 2 倍变化。而 $\phi_1=0$，因为这个点上 $x_1$ 没有让预测偏离平均。</p>
+    <p>要比较两者，可以把 LIME 系数乘以 $x_j-\E X_j$，换算成贡献量。线性模型上，这样换算后两者相同。模型非线性强、$\bm x$ 又离背景数据的中心远时，局部斜率代表不了从中心到 $\bm x$ 的整段变化，两者差别就大了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>线性模型 $f=1+2x_1-3x_2$，背景数据中两个特征的平均值是 $\bar x_1=0.5,\bar x_2=1$。对 $\bm x=(2,0)$ 求 Shapley 值、平均预测 $\E f$ 与这一点的预测 $f(\bm x)$，验证有效性。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：线性模型的 Shapley 值是系数乘以偏离平均的程度，也就是 $\phi_j=\beta_j(x_j-\bar x_j)$。</p>
+    <ul>
+      <li>$\phi_1=2(2-0.5)=3$，$\phi_2=-3(0-1)=3$。</li>
+      <li>$\E f=1+2(0.5)-3(1)=-1$，$f(\bm x)=1+4-0=5$。</li>
+      <li>有效性：$\phi_1+\phi_2=6=5-(-1)$。</li>
+    </ul>
+    <p>注意 $\phi_2$ 为正。$x_2$ 的系数是负的，而 $x_2=0$ 低于平均值，两个负号相乘，结果是把预测推高了。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§8.2.1–8.2.2 装袋与随机森林中的变量重要性（基于 RSS / Gini 下降），§3.3 线性模型系数的解释与交互项，§7.7 广义可加模型。</li>
+  <li><strong>ESL</strong>（2nd ed.）§10.13 梯度提升的解释：§10.13.1 相对重要性、§10.13.2 部分依赖图（Friedman 的原始定义，含加性与交互作用的讨论）；§15.3.2 随机森林的变量重要性（含置换重要性）；§9.1 广义可加模型。</li>
+  <li><strong>Murphy PML</strong>（2022）§18.6 树集成的解释（§18.6.1 特征重要性、§18.6.2 部分依赖图）；第 2 卷（<em>Advanced Topics</em>, 2023）第 33 章 可解释性（§33.2 可解释机器学习的方法，其中 §33.2.3 讲事后解释；§33.3 解释的性质；§33.4 怎样评估解释）。</li>
+  <li>补充：Molnar, <em>Interpretable Machine Learning</em>（在线书，覆盖本章全部方法）；Friedman (2001)；Goldstein et al. (2015) ICE；Apley &amp; Zhu (2020) ALE；Ribeiro, Singh &amp; Guestrin (2016) LIME；Lundberg &amp; Lee (2017) SHAP 与 Lundberg et al. (2020) TreeSHAP；Strobl et al. (2007) 不纯度重要性的偏差；Hooker, Mentch &amp; Zhou (2021) 置换重要性的外推问题；Rudin (2019) <em>Stop Explaining Black Box Machine Learning Models for High Stakes Decisions</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex, NAMES = ['x₁', 'x₂', 'x₃', 'x₄', 'x₅'], TN = ['x_1', 'x_2', 'x_3', 'x_4', 'x_5'];
+  /* ---------- 数据生成：y = 2x1 + 1.5 sin(2x2) + x3·x4 + ε，x5 与 x1 相关 ---------- */
+  const fTrue = x => 2 * x[0] + 1.5 * Math.sin(2 * x[1]) + x[2] * x[3];
+  function make(R, n, rho) { const X = [], y = []; for (let i = 0; i < n; i++) { const x = M.range(0, 5).map(() => -2 + 4 * R.random()); x[4] = rho * x[0] + Math.sqrt(1 - rho * rho) * (-2 + 4 * R.random()); X.push(x); y.push(fTrue(x) + 0.3 * R.normal()); } return { X, y }; }
+  /* ---------- 梯度提升回归树（平方损失，深度 d） ---------- */
+  function fitGBM(X, y, opt = {}) {
+    const nT = opt.nTrees ?? 120, depth = opt.depth ?? 3, lr = opt.lr ?? 0.15, minLeaf = opt.minLeaf ?? 8, n = X.length, p = X[0].length;
+    const order = M.range(0, p).map(j => M.range(0, n).sort((a, b) => X[a][j] - X[b][j]));
+    const f0 = M.mean(y), pred = new Float64Array(n).fill(f0), trees = [], gain = new Float64Array(p), nodeOf = new Int32Array(n);
+    for (let t = 0; t < nT; t++) {
+      const r = y.map((v, i) => v - pred[i]), nodes = [{ id: 0, depth: 0 }]; nodeOf.fill(0); const tree = []; let nid = 1;
+      const build = node => { const idx = []; for (let i = 0; i < n; i++) if (nodeOf[i] === node.id) idx.push(i);
+        let S = 0; idx.forEach(i => (S += r[i])); const cnt = idx.length, mean = S / cnt;
+        if (node.depth >= depth || cnt < 2 * minLeaf) return { leaf: true, v: lr * mean, idx };
+        let best = { g: 1e-12 };
+        for (let j = 0; j < p; j++) { let sl = 0, nl = 0; const ord = order[j]; for (let k = 0; k < n; k++) { const i = ord[k]; if (nodeOf[i] !== node.id) continue; sl += r[i]; nl++; if (nl < minLeaf || cnt - nl < minLeaf) continue; let k2 = k + 1; while (k2 < n && nodeOf[ord[k2]] !== node.id) k2++; if (k2 >= n || X[ord[k2]][j] === X[i][j]) continue; const sr = S - sl, g = (sl * sl) / nl + (sr * sr) / (cnt - nl) - (S * S) / cnt; if (g > best.g) best = { g, j, th: (X[i][j] + X[ord[k2]][j]) / 2 }; } }
+        if (best.j === undefined) return { leaf: true, v: lr * mean, idx };
+        gain[best.j] += best.g; const L = nid++, Rr = nid++; idx.forEach(i => (nodeOf[i] = X[i][best.j] <= best.th ? L : Rr));
+        return { leaf: false, j: best.j, th: best.th, l: build({ id: L, depth: node.depth + 1 }), r: build({ id: Rr, depth: node.depth + 1 }) }; };
+      const root = build(nodes[0]); const walk = nd => { if (nd.leaf) { nd.idx.forEach(i => (pred[i] += nd.v)); delete nd.idx; } else { walk(nd.l); walk(nd.r); } }; walk(root); trees.push(root);
+    }
+    const one = x => { let s = f0; for (const tr of trees) { let nd = tr; while (!nd.leaf) nd = x[nd.j] <= nd.th ? nd.l : nd.r; s += nd.v; } return s; };
+    return { predict: Xs => Xs.map(one), one, gain: Array.from(gain) };
+  }
+  const r2 = (y, p) => { const m = M.mean(y); let a = 0, b = 0; y.forEach((v, i) => { a += (v - p[i]) ** 2; b += (v - m) ** 2; }); return 1 - a / b; };
+  const shuffle = (R, a) => { const b = a.slice(); for (let i = b.length - 1; i > 0; i--) { const k = Math.floor(R.random() * (i + 1)); [b[i], b[k]] = [b[k], b[i]]; } return b; };
+  /* 干预式 Shapley 值：枚举 2^p 个子集，背景数据 B */
+  const FACT = [1, 1, 2, 6, 24, 120];
+  function shapley(f1, x, B) { const p = x.length, v = new Float64Array(1 << p);
+    for (let S = 0; S < 1 << p; S++) { let s = 0; for (const b of B) { const z = b.map((bv, j) => ((S >> j) & 1 ? x[j] : bv)); s += f1(z); } v[S] = s / B.length; }
+    const phi = new Array(p).fill(0); for (let j = 0; j < p; j++) for (let S = 0; S < 1 << p; S++) { if ((S >> j) & 1) continue; let k = 0; for (let t = S; t; t >>= 1) k += t & 1; phi[j] += (FACT[k] * FACT[p - k - 1]) / FACT[p] * (v[S | (1 << j)] - v[S]); }
+    return { phi, base: v[0], fx: v[(1 << p) - 1] }; }
+  function kernelShap(f1, x, B, Mn, R) { const p = x.length, avg = S => { let s = 0; for (const b of B) s += f1(b.map((bv, j) => ((S >> j) & 1 ? x[j] : bv))); return s / B.length; }, f0 = avg(0), fx = avg((1 << p) - 1);
+    const ks = M.range(1, p), pk = ks.map(k => (p - 1) / (k * (p - k))), tot = pk.reduce((a, b) => a + b, 0), A = [], t = [];
+    for (let m = 0; m < Mn; m++) { let u = R.random() * tot, k = 0; while (u > pk[k]) { u -= pk[k]; k++; } const perm = shuffle(R, M.range(0, p)).slice(0, ks[k]); let S = 0; perm.forEach(j => (S |= 1 << j)); const z = M.range(0, p).map(j => (S >> j) & 1); A.push(z.slice(0, p - 1).map(v => v - z[p - 1])); t.push(avg(S) - f0 - z[p - 1] * (fx - f0)); }
+    const q = p - 1, AtA = M.range(0, q).map(a => M.range(0, q).map(b => A.reduce((s, r) => s + r[a] * r[b], 0) + (a === b ? 1e-9 : 0))), Atb = M.range(0, q).map(a => A.reduce((s, r, i) => s + r[a] * t[i], 0));
+    const Mx = AtA.map((r, i) => [...r, Atb[i]]); for (let c = 0; c < q; c++) { let pv = c; for (let rr = c + 1; rr < q; rr++) if (Math.abs(Mx[rr][c]) > Math.abs(Mx[pv][c])) pv = rr; [Mx[c], Mx[pv]] = [Mx[pv], Mx[c]]; for (let rr = 0; rr < q; rr++) if (rr !== c) { const fct = Mx[rr][c] / Mx[c][c]; for (let k = c; k <= q; k++) Mx[rr][k] -= fct * Mx[c][k]; } }
+    const ph = Mx.map((r, i) => r[q] / r[i]); return [...ph, fx - f0 - ph.reduce((a, b) => a + b, 0)]; }
+  const seqCS = P => [[0, SC.alpha(P.c[0], 0.25)], [1, P.c[0]]], divCS = P => [[0, P.c[0]], [0.5, P.ink2], [1, P.c[1]]];
+
+  /* ====================== 图 1：三种重要性 ====================== */
+  (function () {
+    const s = { rho: 0 };
+    const ro = SC.readout('ro-imp');
+    let D;
+    function compute(seed) { const R = SC.rng(seed), tr = make(R, 600, s.rho), te = make(R, 600, s.rho), m = fitGBM(tr.X, tr.y), base = r2(te.y, m.predict(te.X));
+      const perm = M.range(0, 5).map(j => M.mean(M.range(0, 5).map(() => { const col = shuffle(R, te.X.map(x => x[j])); return base - r2(te.y, m.predict(te.X.map((x, i) => x.map((v, k) => (k === j ? col[i] : v))))); })));
+      const drop = M.range(0, 5).map(j => { const strip = X => X.map(x => x.filter((_, k) => k !== j)), mj = fitGBM(strip(tr.X), tr.y, { nTrees: 120 }); return base - r2(te.y, mj.predict(strip(te.X))); });
+      const gs = m.gain.reduce((a, b) => a + b, 0), ps = perm.reduce((a, b) => a + Math.max(b, 0), 0), mdi = m.gain.map(g => (g / gs) * ps);
+      const col5 = shuffle(R, te.X.map(x => x[4])); D = { base, perm, drop, mdi, te, col5 }; }
+    SC.slider('ctl-imp', { label: '$\\rho(x_1,x_5)$', min: 0, max: 0.99, step: 0.01, value: s.rho, onInput: v => { s.rho = v; compute(seeder.seed()); up(); } });
+    const seeder = SC.seedControl('ctl-imp', { seed: 171, fixed: false, onResample: () => { compute(seeder.seed()); up(); } });
+    compute(seeder.seed());
+    function up() { chB.update(); chS.update(); }
+    const chB = SC.chart('ch-imp-b', P => { const nm = ['MDI（缩放）', '置换（测试集）', '删列重训'];
+      ro.set(`$\\rho=${F(s.rho, 2)}$，测试 $R^2=${F(D.base, 3)}$ &nbsp;·&nbsp; $x_1$：置换 $${F(D.perm[0], 3)}$，删列 $${F(D.drop[0], 3)}$ &nbsp;·&nbsp; $x_5$：置换 $${F(D.perm[4], 3)}$，删列 $${F(D.drop[4], 3)}$`);
+      return { data: [D.mdi, D.perm, D.drop].map((v, k) => ({ type: 'bar', x: NAMES, y: v, name: nm[k], marker: { color: P.c[k] }, hovertemplate: `${nm[k]}<br>%{x}: %{y:.3f}<extra></extra>` })), layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '特征' } }, yaxis: { title: { text: '重要性（测试 R² 的下降）' } } } }; });
+    const chS = SC.chart('ch-imp-s', P => ({ data: [{ x: D.te.X.map(x => x[0]), y: D.te.X.map(x => x[4]), mode: 'markers', marker: { size: 5, color: SC.alpha(P.c[0], 0.7) }, name: '测试数据', hovertemplate: '(%{x:.2f}, %{y:.2f})<extra></extra>' }, { x: D.te.X.map(x => x[0]), y: D.col5, mode: 'markers', marker: { size: 5, symbol: 'x', color: SC.alpha(P.c[1], 0.6) }, name: '打乱 x₅ 之后', hovertemplate: '(%{x:.2f}, %{y:.2f})<extra></extra>' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x₁' }, range: [-2.1, 2.1] }, yaxis: { title: { text: 'x₅' }, range: [-2.1, 2.1] } } }));
+  })();
+
+  /* ====================== 图 2：ICE / PDP / ALE ====================== */
+  (function () {
+    const s = { j: 2, center: false, rho: 0 }, G = M.linspace(-1.9, 1.9, 20);
+    const ro = SC.readout('ro-pdp');
+    let D;
+    function compute(seed) { const R = SC.rng(seed), tr = make(R, 600, s.rho), te = make(R, 600, s.rho); D = { tr, te, m: fitGBM(tr.X, tr.y), ice: te.X.slice(0, 60) }; }
+    SC.select('ctl-pdp', { label: '特征', options: NAMES.map((n, j) => ({ value: String(j), label: n })), value: String(s.j), onChange: v => { s.j = +v; ch.update(); } });
+    SC.checkbox('ctl-pdp', { label: '中心化 ICE', value: s.center, onChange: v => { s.center = v; ch.update(); } });
+    SC.slider('ctl-pdp', { label: '$\\rho(x_1,x_5)$', min: 0, max: 0.99, step: 0.01, value: s.rho, onInput: v => { s.rho = v; compute(seeder.seed()); ch.update(); } });
+    const seeder = SC.seedControl('ctl-pdp', { seed: 172, fixed: false, onResample: () => { compute(seeder.seed()); ch.update(); } });
+    compute(seeder.seed());
+    function ale(j, K = 12) { const X = D.tr.X, xs = X.map(x => x[j]).sort((a, b) => a - b), q = M.range(0, K + 1).map(k => xs[Math.min(xs.length - 1, Math.round((k / K) * (xs.length - 1)))]), eff = new Array(K).fill(0), cnt = new Array(K).fill(0);
+      X.forEach(x => { let k = 0; while (k < K - 1 && x[j] > q[k + 1]) k++; const hi = x.slice(), lo = x.slice(); hi[j] = q[k + 1]; lo[j] = q[k]; eff[k] += D.m.one(hi) - D.m.one(lo); cnt[k]++; });
+      const acc = [0]; eff.forEach((e, k) => acc.push(acc[k] + (cnt[k] ? e / cnt[k] : 0))); const mid = M.range(0, K).map(k => (acc[k] + acc[k + 1]) / 2), c = mid.reduce((t, v, k) => t + v * cnt[k], 0) / X.length; return { q, a: acc.map(v => v - c) }; }
+    const ch = SC.chart('ch-pdp', P => { const j = s.j, other = j === 3 ? 2 : 3, ice = D.ice.map(x => G.map(g => { const z = x.slice(); z[j] = g; return D.m.one(z); })), pdp = G.map((g, k) => M.mean(D.tr.X.slice(0, 300).map(x => { const z = x.slice(); z[j] = g; return D.m.one(z); }))), pm = M.mean(pdp), al = ale(j);
+      const truth = [g => 2 * g, g => 1.5 * Math.sin(2 * g), g => 0, g => 0, g => 0][j], tv = G.map(truth), tm = M.mean(tv);
+      const slope = ice.map(c => (c[c.length - 1] - c[0]) / (G[G.length - 1] - G[0])), cv = D.ice.map(x => x[other]), cor = (() => { const a = slope, b = cv, ma = M.mean(a), mb = M.mean(b); let sab = 0, saa = 0, sbb = 0; a.forEach((v, i) => { sab += (v - ma) * (b[i] - mb); saa += (v - ma) ** 2; sbb += (b[i] - mb) ** 2; }); return sab / Math.sqrt(saa * sbb); })();
+      ro.set(`特征 $${TN[j]}$，$\\rho=${F(s.rho, 2)}$ &nbsp;·&nbsp; PDP 的范围 $${F(Math.max(...pdp) - Math.min(...pdp), 2)}$，ALE 的范围 $${F(Math.max(...al.a) - Math.min(...al.a), 2)}$ &nbsp;·&nbsp; ICE 斜率的标准差 $${F(M.sd(slope), 2)}$，与 $${TN[other]}$ 的相关系数 $${F(cor, 3)}$`);
+      const data = ice.map((c, i) => { const off = s.center ? c[0] : pm; return { x: G, y: c.map(v => v - off), mode: 'lines', line: { width: 1, color: SC.alpha(cv[i] > 0 ? P.c[1] : P.c[0], 0.45) }, showlegend: i === 0, name: `ICE（颜色：${NAMES[other]} 正 / 负）`, legendgroup: 'ice', hoverinfo: 'skip' }; });
+      if (!s.center) data.push({ x: G, y: pdp.map(v => v - pm), mode: 'lines', line: { color: P.ink, width: 4 }, name: 'PDP（中心化）', hovertemplate: 'PDP %{y:.2f}<extra></extra>' }, { x: al.q, y: al.a, mode: 'lines', line: { color: P.c[2], width: 3, dash: 'dash' }, name: 'ALE', hovertemplate: 'ALE %{y:.2f}<extra></extra>' }, { x: G, y: tv.map(v => v - tm), mode: 'lines', line: { color: P.c[3], width: 2.5, dash: 'dot' }, name: '真实效应', hoverinfo: 'skip' });
+      data.push({ x: D.tr.X.slice(0, 200).map(x => x[j]), y: D.tr.X.slice(0, 200).map(() => 0), mode: 'markers', marker: { symbol: 'line-ns-open', size: 8, color: P.ink2 }, yaxis: 'y2', name: '数据（地毯）', hoverinfo: 'skip', showlegend: false });
+      return { data, layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: NAMES[j] }, anchor: 'y2' }, yaxis: { title: { text: s.center ? '中心化 ICE：f − f(左端)' : '预测（减去 PDP 均值）' }, domain: [0.08, 1] }, yaxis2: { domain: [0, 0.05], showticklabels: false, showgrid: false, zeroline: false, range: [-1, 1] } } }; });
+  })();
+
+  /* ====================== 图 3：单个样本的 Shapley 分解 ====================== */
+  (function () {
+    const s = { M: 300 };
+    const ro = SC.readout('ro-shap');
+    let D, x, sh, st, ks = [];
+    const R0 = SC.rng(173), tr = make(R0, 600, 0), te = make(R0, 300, 0), m = fitGBM(tr.X, tr.y), B = tr.X.slice(0, 60);
+    function pick(R) { x = te.X[Math.floor(R.random() * te.X.length)]; sh = shapley(m.one, x, B); st = shapley(fTrue, x, B); ks = kernelShap(m.one, x, B, s.M, R); }
+    SC.segmented('ctl-shap', { label: 'KernelSHAP 子集数 $M$', options: ['10', '30', '100', '300'].map(v => ({ value: v, label: v })), value: '300', onChange: v => { s.M = +v; ks = kernelShap(m.one, x, B, s.M, SC.rng(s.M + seeder.seed())); up(); } });
+    const seeder = SC.seedControl('ctl-shap', { seed: 174, fixed: false, onResample: R => { pick(R); up(); } });
+    pick(seeder.rng());
+    function up() { chW.update(); chC.update(); }
+    const chW = SC.chart('ch-shap-w', P => { const ph = sh.phi, cum = [sh.base]; ph.forEach(v => cum.push(cum[cum.length - 1] + v));
+      ro.set(`$\\bm x=(${x.map(v => F(v, 2)).join(',')})$ &nbsp;·&nbsp; $\\E f=${F(sh.base, 3)}$，$f(\\bm x)=${F(sh.fx, 3)}$ &nbsp;·&nbsp; $\\sum_j\\phi_j=${F(ph.reduce((a, b) => a + b, 0), 6)}$，$f(\\bm x)-\\E f=${F(sh.fx - sh.base, 6)}$ &nbsp;·&nbsp; KernelSHAP 与精确值的最大差 $${F(Math.max(...ks.map((v, j) => Math.abs(v - ph[j]))), 3)}$`);
+      const wf = [{ type: 'waterfall', orientation: 'v', x: ['E f', ...NAMES, 'f(x)'], measure: ['absolute', ...ph.map(() => 'relative'), 'total'], y: [sh.base, ...ph, 0], text: [F(sh.base, 2), ...ph.map(v => (v >= 0 ? '+' : '') + v.toFixed(2)), F(sh.fx, 2)], textposition: 'outside', textfont: { color: P.ink }, increasing: { marker: { color: P.c[1] } }, decreasing: { marker: { color: P.c[0] } }, totals: { marker: { color: P.ink2 } }, connector: { line: { color: P.axis } }, hovertemplate: '%{x}: %{y:.3f}<extra></extra>' }];
+        const lo = Math.min(0, ...cum), hi = Math.max(0, ...cum), pad = 0.15 * (hi - lo + 0.1);
+      return { data: wf, layout: { showlegend: false, xaxis: { title: { text: '从平均预测到这笔预测' } }, yaxis: { title: { text: '预测值' }, range: [lo - pad, hi + pad] } } }; });
+    const chC = SC.chart('ch-shap-c', P => ({ data: [{ type: 'bar', x: NAMES, y: sh.phi, name: '模型（精确）', marker: { color: P.c[0] }, hovertemplate: '模型 %{x}: %{y:.3f}<extra></extra>' }, { type: 'bar', x: NAMES, y: st.phi, name: '真实函数（精确）', marker: { color: P.c[2] }, hovertemplate: '真实 %{x}: %{y:.3f}<extra></extra>' }, { x: NAMES, y: ks, mode: 'markers', marker: { symbol: 'diamond', size: 12, color: P.c[1], line: { color: P.surface, width: 1.5 } }, name: `KernelSHAP（M=${s.M}）`, hovertemplate: 'KernelSHAP %{x}: %{y:.3f}<extra></extra>' }],
+      layout: { barmode: 'group', legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '特征' } }, yaxis: { title: { text: 'Shapley 值 φⱼ' } } } }));
+  })();
+
+  /* ====================== 图 4：SHAP 汇总图 ====================== */
+  (function () {
+    const s = { j: 2 };
+    const ro = SC.readout('ro-swarm');
+    let D;
+    function compute(seed) { const R = SC.rng(seed), tr = make(R, 600, 0), te = make(R, 120, 0), m = fitGBM(tr.X, tr.y), B = tr.X.slice(0, 30), PH = te.X.map(x => shapley(m.one, x, B).phi), mabs = M.range(0, 5).map(j => M.mean(PH.map(p => Math.abs(p[j])))); D = { X: te.X, PH, mabs, jit: te.X.map(() => (R.random() - 0.5) * 0.5) }; }
+    SC.select('ctl-swarm', { label: '依赖图的特征', options: NAMES.map((n, j) => ({ value: String(j), label: n })), value: String(s.j), onChange: v => { s.j = +v; chD.update(); } });
+    const seeder = SC.seedControl('ctl-swarm', { seed: 175, fixed: false, onResample: () => { compute(seeder.seed()); chB.update(); chD.update(); } });
+    compute(seeder.seed());
+    const chB = SC.chart('ch-sw-b', P => { const ord = M.range(0, 5).sort((a, b) => D.mabs[a] - D.mabs[b]);
+      ro.set(`$\\overline{|\\phi_j|}$：${ord.slice().reverse().map(j => `$${TN[j]}$ ${F(D.mabs[j], 3)}`).join('，')}（按大小排序）`);
+      return { data: [{ x: ord.flatMap(j => D.PH.map(p => p[j])), y: ord.flatMap((j, r) => D.PH.map((_, i) => r + D.jit[i])), mode: 'markers', marker: { size: 6, color: ord.flatMap(j => D.X.map(x => x[j])), colorscale: divCS(P), cmin: -2, cmax: 2, colorbar: { title: { text: '特征值', side: 'right' }, thickness: 10, len: 0.8 } }, hovertemplate: 'φ = %{x:.3f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.axis } }], xaxis: { title: { text: 'Shapley 值 φⱼ（对预测的贡献）' } }, yaxis: { title: { text: '' }, tickvals: [0, 1, 2, 3, 4], ticktext: ord.map(j => NAMES[j]), range: [-0.6, 4.6] } } }; });
+    const chD = SC.chart('ch-sw-d', P => { const j = s.j, other = j === 3 ? 2 : 3;
+      return { data: [{ x: D.X.map(x => x[j]), y: D.PH.map(p => p[j]), mode: 'markers', marker: { size: 7, color: D.X.map(x => x[other]), colorscale: divCS(P), cmin: -2, cmax: 2, colorbar: { title: { text: NAMES[other], side: 'right' }, thickness: 10, len: 0.8 }, line: { color: P.surface, width: 0.5 } }, hovertemplate: `${NAMES[j]}=%{x:.2f}<br>φ=%{y:.3f}<extra></extra>` }],
+        layout: { showlegend: false, xaxis: { title: { text: NAMES[j] } }, yaxis: { title: { text: `φ（${NAMES[j]}）` } } } }; });
+  })();
+
+  /* ====================== 图 5：LIME ====================== */
+  (function () {
+    const s = { x: [0.5, 0.0], w: 0.5, n: 200 }, f = (a, b) => 2 * a + 1.5 * Math.sin(2 * b);
+    const ro = SC.readout('ro-lime');
+    let seed0;
+    function lime(R) { const Z = M.range(0, s.n).map(() => [s.x[0] + R.normal(), s.x[1] + R.normal()]), w = Z.map(z => Math.exp(-((z[0] - s.x[0]) ** 2 + (z[1] - s.x[1]) ** 2) / s.w ** 2)), y = Z.map(z => f(z[0], z[1]));
+      const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], b = [0, 0, 0]; Z.forEach((z, i) => { const r = [1, z[0] - s.x[0], z[1] - s.x[1]]; for (let a = 0; a < 3; a++) { b[a] += w[i] * r[a] * y[i]; for (let c = 0; c < 3; c++) A[a][c] += w[i] * r[a] * r[c]; } }); for (let a = 1; a < 3; a++) A[a][a] += 1e-3;
+      const Mx = A.map((r, i) => [...r, b[i]]); for (let c = 0; c < 3; c++) { let pv = c; for (let rr = c + 1; rr < 3; rr++) if (Math.abs(Mx[rr][c]) > Math.abs(Mx[pv][c])) pv = rr; [Mx[c], Mx[pv]] = [Mx[pv], Mx[c]]; for (let rr = 0; rr < 3; rr++) if (rr !== c) { const fc = Mx[rr][c] / Mx[c][c]; for (let k = c; k < 4; k++) Mx[rr][k] -= fc * Mx[c][k]; } }
+      return { coef: [Mx[1][3] / Mx[1][1], Mx[2][3] / Mx[2][2]], Z, w }; }
+    SC.slider('ctl-lime', { label: '核宽度 $w$', min: 0.1, max: 3, step: 0.05, value: s.w, onInput: v => { s.w = v; up(); } });
+    SC.slider('ctl-lime', { label: '扰动样本数', min: 20, max: 1000, step: 10, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-lime', { seed: 176, fixed: false, onResample: R => { seed0 = Math.floor(R.random() * 1e9); up(); } });
+    seed0 = Math.floor(seeder.rng().random() * 1e9);
+    function up() { chM.update(); chC.update(); }
+    let reps;
+    const chM = SC.chart('ch-lime-m', P => { const g = M.linspace(-2, 2, 60), L = lime(SC.rng(seed0)); reps = M.range(0, 20).map(k => lime(SC.rng(seed0 + 1 + k)).coef);
+      const tg = [2, 3 * Math.cos(2 * s.x[1])], mc = [0, 1].map(k => M.mean(reps.map(c => c[k]))), sdc = [0, 1].map(k => M.sd(reps.map(c => c[k])));
+      ro.set(`点 $(${F(s.x[0], 2)},${F(s.x[1], 2)})$ &nbsp;·&nbsp; 真实梯度 $(${F(tg[0], 2)},${F(tg[1], 2)})$ &nbsp;·&nbsp; LIME 系数（20 次）$x_1$：$${F(mc[0], 2)}\\pm${F(sdc[0], 2)}$，$x_2$：$${F(mc[1], 2)}\\pm${F(sdc[1], 2)}$ &nbsp;·&nbsp; 有效样本量 $(\\sum w)^2/\\sum w^2=${F(L.w.reduce((a, b) => a + b, 0) ** 2 / L.w.reduce((a, b) => a + b * b, 0), 1)}$`);
+      const wm = Math.max(...L.w);
+      return { data: [{ type: 'heatmap', x: g, y: g, z: g.map(b => g.map(a => f(a, b))), colorscale: [[0, P.surface], [1, SC.alpha(P.c[0], 0.55)]], showscale: false, hovertemplate: 'f(%{x:.2f}, %{y:.2f}) = %{z:.2f}<extra></extra>' }, { x: L.Z.map(z => z[0]), y: L.Z.map(z => z[1]), mode: 'markers', marker: { size: L.w.map(w => 3 + 12 * w / wm), color: SC.alpha(P.c[1], 0.7), line: { color: P.surface, width: 0.5 } }, name: '扰动样本', hoverinfo: 'skip' }, { x: [s.x[0]], y: [s.x[1]], mode: 'markers', marker: { symbol: 'cross-thin', size: 18, line: { color: P.ink, width: 3 } }, name: '解释的点', hoverinfo: 'skip' }],
+        layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-2, 2], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-2, 2], scaleanchor: 'x' } } }; });
+    chM.el.on('plotly_click', ev => { const fl = chM.el._fullLayout, xa = fl.xaxis, ya = fl.yaxis, bb = chM.el.getBoundingClientRect(), e = ev.event; s.x = [Math.max(-2, Math.min(2, xa.p2l(e.clientX - bb.left - xa._offset))), Math.max(-2, Math.min(2, ya.p2l(e.clientY - bb.top - ya._offset)))]; up(); });
+    const chC = SC.chart('ch-lime-c', P => { const tg = [2, 3 * Math.cos(2 * s.x[1])], mc = [0, 1].map(k => M.mean(reps.map(c => c[k]))), sdc = [0, 1].map(k => M.sd(reps.map(c => c[k])));
+      return { data: [{ type: 'bar', x: ['x₁', 'x₂'], y: mc, error_y: { type: 'data', array: sdc, color: P.ink }, name: 'LIME 系数（均值 ± 标准差）', marker: { color: P.c[1] }, hovertemplate: '%{x}: %{y:.3f}<extra></extra>' }, { x: ['x₁', 'x₂'], y: tg, mode: 'markers', marker: { symbol: 'diamond', size: 14, color: P.ink }, name: '真实梯度', hovertemplate: '真实 %{x}: %{y:.3f}<extra></extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '特征' } }, yaxis: { title: { text: '局部斜率' }, range: [-4, 4] } } }; });
+  })();
+
+  /* ====================== 图 6：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 15, chapter: 'A11', tip: '线性模型的 Shapley 值 = βⱼ(xⱼ − x̄ⱼ)' },
+    { id: 'b07', label: 'B07 集成学习', x: 9, y: 50, chapter: 'B07', tip: 'MDI 与置换重要性起源于随机森林' },
+    { id: 'b06', label: 'B06 决策树', x: 9, y: 85, chapter: 'B06', tip: 'MDI 即树分裂带来的不纯度下降之和' },
+    { id: 'self', label: 'B17 可解释性', x: 40, y: 50, self: true, tip: '重要性、PDP / ICE、SHAP、LIME' },
+    { id: 'b15', label: 'B15 Transformer', x: 72, y: 15, chapter: 'B15', tip: '注意力权重 ≠ 解释' },
+    { id: 'a09', label: 'A09 多重检验', x: 72, y: 50, chapter: 'A09', tip: '反复「解释–修改」是数据窥探' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 72, y: 85, chapter: 'B18', tip: '因子归因与回测中的可解释性' },
+  ], [
+    { from: 'a11', to: 'self' }, { from: 'b07', to: 'self' }, { from: 'b06', to: 'self' },
+    { from: 'self', to: 'b15' }, { from: 'self', to: 'a09' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b17', () => {
+    const rows = [], R = SC.rng(1701), B = M.range(0, 50).map(() => M.range(0, 5).map(() => -2 + 4 * R.random())), x = [1, 0.8, 1.5, -1.2, 0.3];
+    const beta = [0.7, -1.2, 0.4, 2, 0.1], lin = z => 0.5 + z.reduce((t, v, j) => t + beta[j] * v, 0), sl = shapley(lin, x, B), mB = M.range(0, 5).map(j => M.mean(B.map(b => b[j])));
+    rows.push({ name: 'Python [3]：线性模型 Shapley = $\\beta_j(x_j-\\bar x_j)$（最大差）', analytic: 0, numeric: Math.max(...sl.phi.map((v, j) => Math.abs(v - beta[j] * (x[j] - mB[j])))), tol: 1e-12 });
+    const st = shapley(fTrue, x, B); rows.push({ name: '有效性：$\\sum_j\\phi_j=f(\\bm x)-\\E f$（真实函数，差）', analytic: 0, numeric: st.phi.reduce((a, b) => a + b, 0) - (st.fx - st.base), tol: 1e-12 });
+    rows.push({ name: '虚拟玩家：$x_5$ 不进入真实函数，$\\phi_5=0$', analytic: 0, numeric: st.phi[4], tol: 1e-12 });
+    { const Bc = [[-1, -0.5], [-1, 0.5], [1, -0.5], [1, 0.5]], sx = shapley(z => z[0] * z[1], [1.5, -1.2], Bc); /* 背景为乘积网格：两个坐标经验上独立、均值为 0 */ rows.push({ name: '习题 2：$f=x_1x_2$、背景均值为 0 时 $\\phi_1=\\phi_2=x_1x_2/2=-0.9$', analytic: -0.9, numeric: sx.phi[0], tol: 1e-12 }); rows.push({ name: '习题 2：$\\phi_2$', analytic: -0.9, numeric: sx.phi[1], tol: 1e-12 }); }
+    { const v = { 0: 0, 1: 4, 2: 2, 4: 0, 3: 8, 5: 4, 6: 4, 7: 10 }, phi = [0, 1, 2].map(j => { let t = 0; for (let S = 0; S < 8; S++) { if ((S >> j) & 1) continue; let k = 0; for (let u = S; u; u >>= 1) k += u & 1; t += (FACT[k] * FACT[2 - k]) / 6 * (v[S | (1 << j)] - v[S]); } return t; }); rows.push({ name: '习题 1：$(\\phi_1,\\phi_2,\\phi_3)=(5,4,1)$（$\\phi_1$）', analytic: 5, numeric: phi[0], tol: 1e-12 }); rows.push({ name: '习题 1：$\\phi_2$', analytic: 4, numeric: phi[1], tol: 1e-12 }); rows.push({ name: '习题 1：$\\phi_3$', analytic: 1, numeric: phi[2], tol: 1e-12 }); }
+    rows.push({ name: '习题 3：$p=5$ 时所有子集权重之和', analytic: 1, numeric: [1, 4, 6, 4, 1].reduce((t, c, k) => t + c * FACT[k] * FACT[4 - k] / FACT[5], 0), tol: 1e-12 });
+    { const ks = kernelShap(fTrue, x, B, 400, SC.rng(1702)); rows.push({ name: 'KernelSHAP（400 个子集）与精确 Shapley 的最大差（真实函数）', analytic: 0, numeric: Math.max(...ks.map((v, j) => Math.abs(v - st.phi[j]))), tol: 0.15 }); }
+    { const add = z => 2 * z[0] + 1.5 * Math.sin(2 * z[1]), pd = g => M.mean(B.map(b => add([b[0], g, ...b.slice(2)]))); rows.push({ name: '习题 4：可加模型的 PDP 差 $\\mathrm{PD}_2(1)-\\mathrm{PD}_2(0)=1.5\\sin2$', analytic: 1.5 * Math.sin(2), numeric: pd(1) - pd(0), tol: 1e-12 }); }
+    { const phi = [2 * (2 - 0.5), -3 * (0 - 1)]; rows.push({ name: '习题 7：$\\phi_1+\\phi_2=f(\\bm x)-\\E f=6$', analytic: 6, numeric: phi[0] + phi[1], tol: 1e-12 }); }
+    { const Rg = SC.rng(1703), tr = make(Rg, 600, 0), te = make(Rg, 600, 0), m = fitGBM(tr.X, tr.y); rows.push({ name: '浏览器中的 GBM 测试 $R^2$（600 个训练样本；Python 中 sklearn 用 2 000 个样本为 0.953）', analytic: 0.93, numeric: r2(te.y, m.predict(te.X)), tol: 0.03 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

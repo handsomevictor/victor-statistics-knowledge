@@ -1,0 +1,1950 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D10 变点检测与序贯蒙特卡洛 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="D10">
+<main><h1>D10 变点检测与序贯蒙特卡洛：世界变了，多久才能知道？</h1>
+<p class="subtitle">一个跑了两年的做市策略最近三周都在亏钱：是运气不好，还是它已经失效？BTC 的日波动从 2.5% 跳到 6%：是一次性的冲击，还是市场换了一种状态？某交易所的行情推送延迟突然变大：是网络抖动，还是撮合引擎出了故障？这三个问题问的是同一件事：产生数据的规律，有没有在某个时刻突然变了。这个时刻叫变点（changepoint）。报警太早，会被噪声骗得团团转；报警太晚，损失已经发生。本章分三步讲。第一步，数据都在手上，事后找断点。第二步，数据一天天到来，边看边判断要不要报警。第三步，要跟踪的东西看不见，而且每天都在变。如果模型不是线性的，或者噪声不是正态的，C04 的卡尔曼滤波就用不上，这时派一大群带权重的「猜测」去跟踪它。这个办法叫粒子滤波，也叫序贯蒙特卡洛：「序贯」是说数据来一个处理一个，「蒙特卡洛」是说用大量随机抽样代替算不出来的积分。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>事后看，这段收益里有没有断点？断在哪里？</td><td>似然比扫描统计量、模拟临界值</td><td>3.1–3.2</td></tr>
+<tr><td>断点不止一个怎么办？</td><td>二分分割、最优分割、PELT</td><td>3.3</td></tr>
+<tr><td>数据一天一天到来，怎样尽快报警又少误报？</td><td>CUSUM / Page 检验、ARL₀ 与 ARL₁、Lorden 最优性</td><td>3.4</td></tr>
+<tr><td>还有哪些控制图？各自擅长什么？</td><td>EWMA、Shiryaev–Roberts</td><td>3.5</td></tr>
+<tr><td>能不能直接给出「市场已经换了状态」的概率？</td><td>贝叶斯在线变点检测（BOCPD）、运行长度、危险函数</td><td>3.6</td></tr>
+<tr><td>波动率的突变与 GARCH 的平滑变化有什么不同？</td><td>方差变点、Gamma–精度共轭、GARCH 对照</td><td>3.7</td></tr>
+<tr><td>状态方程非线性、非高斯，卡尔曼用不了怎么办？</td><td>序贯重要性采样、重采样、有效样本量、bootstrap 粒子滤波、粒子似然</td><td>3.8</td></tr>
+<tr><td>上线监控时怎样定阈值？多条数据流怎么办？报警之后怎么办？</td><td>成本权衡、多重检验、重新估计与降仓</td><td>3.9</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">似然比与 Neyman–Pearson、Wilks 定理（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>两种说法，数据更支持哪一种？似然比的办法是：同一批数据，算它在两种说法下出现的可能性，再相除。例如只看到一个数 $x=1.5$。$H_0$ 说它来自 $\N(0,1)$，$H_1$ 说它来自 $\N(1,1)$。似然比是 $e^{x-0.5}=e^1\approx2.72$，也就是这个数在 $H_1$ 下出现的可能性是在 $H_0$ 下的 2.72 倍，数据更支持 $H_1$。</p>
+  <p>有 $n$ 个数据时，把每个数据的似然比乘起来：$L_1/L_0=\prod_i f_1(x_i)/f_0(x_i)$。如果两边的分布都完全写定，也就是 $H_0:f_0$ 对 $H_1:f_1$，Neyman–Pearson 引理说：误报率固定为 $\alpha$ 时，按似然比的大小决定拒不拒绝，查出真变化的概率最大。</p>
+  <p>如果分布里还有未知参数，就两边各自先估出最好的参数再比，这叫广义似然比（generalized likelihood ratio，GLR）：$2\big(\ell(\hat\theta_1)-\ell(\hat\theta_0)\big)$，$\ell$ 是对数似然。Wilks 定理说，在正则条件下它近似服从 $\chi^2_{\Delta p}$，$\Delta p$ 是 $H_1$ 比 $H_0$ 多出的参数个数。3.2 节会遇到正则条件不成立的情况。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">SPRT、鞅与 Ville 不等式（<a href="C03-experiment-design.html">C03</a>）</div>
+  <p>数据一个一个来，能不能看够了就停？序贯概率比检验（sequential probability ratio test，SPRT）的做法是：每来一个数据，就更新一次累计似然比 $\Lambda_n=\prod_{i=1}^n f_1(x_i)/f_0(x_i)$。高过上线就拒绝 $H_0$，低过下线就接受 $H_0$，在两条线之间就继续收数据。</p>
+  <p>反复看会不会误报太多？关键在于 $H_0$ 成立时，$\Lambda_n$ 是一场公平赌局：根据目前知道的一切，下一步的平均值就等于现在的值。这种过程叫<strong>鞅</strong>（martingale）。算一下就能看到：$\E_{f_0}[\Lambda_{n+1}\mid x_{1:n}]=\Lambda_n\int\frac{f_1}{f_0}f_0\,dx=\Lambda_n$，因为密度 $f_1$ 的积分是 1。</p>
+  <p>从 1 块钱开始的公平赌局，很难赢到很多钱。Ville 不等式把这句话写成公式：$\P_{f_0}(\exists n:\Lambda_n\ge c)\le1/c$。例如，不管玩多久，本金曾经涨到 100 倍的概率不超过 1%。3.4 节的 CUSUM 就是「在每一个可能的变化时刻都启动一个 SPRT」，它的误报保证来自这个不等式。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">正态共轭与后验预测（<a href="A13-bayesian.html">A13</a>）</div>
+  <p>均值 $\mu$ 未知，看了几个数据之后，对它的判断该怎么更新？设方差 $\sigma^2$ 已知，看数据之前的判断（先验）是 $\mu\sim\N(m_0,\tau_0^2)$。看到 $n$ 个观测、它们的和为 $s$ 之后，判断变成 $\mu\mid x\sim\N(m_n,\tau_n^2)$：</p>
+  $$\frac1{\tau_n^2}=\frac1{\tau_0^2}+\frac n{\sigma^2},\qquad m_n=\tau_n^2\Big(\frac{m_0}{\tau_0^2}+\frac s{\sigma^2}\Big).$$
+  <p>方差的倒数叫精度，精度越大，判断越有把握。第一个式子说：精度直接相加，每个观测都贡献一份 $1/\sigma^2$。第二个式子说：新的均值是先验均值和数据的加权平均，谁的精度大就更听谁的。</p>
+  <p>再问下一个观测会是多少，答案是后验预测分布 $\N(m_n,\tau_n^2+\sigma^2)$。它的方差有两份：我们对 $\mu$ 还不确定，再加上观测本身的噪声。均值与方差都未知时，用正态–逆伽马共轭，预测分布变成 Student $t$。3.6 节的方法会反复做这种更新。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">卡尔曼滤波与预测误差分解（<a href="C04-state-space-kalman.html">C04</a>）</div>
+  <p>真正关心的状态 $x_t$ 看不见，只能看到带噪声的观测 $y_t$。状态空间模型用两个式子描述它们：状态怎么走，$x_t=Fx_{t-1}+w_t$；观测怎么来，$y_t=Hx_t+v_t$。如果两个式子都是线性的，噪声 $w_t,v_t$ 都是正态的，那么看完 $y_{1:t}$ 之后对状态的判断 $p(x_t\mid y_{1:t})$ 始终是正态。这个判断叫滤波分布，只要记住它的均值 $m_t$ 和方差 $P_t$。</p>
+  <p>每天做两步。预测：先按状态方程推一步，$m_t^-=Fm_{t-1}$、$P_t^-=FP_{t-1}F\T+Q$，$Q$ 是 $w_t$ 的方差。更新：再按今天的预测误差修正，$m_t=m_t^-+K_t(y_t-Hm_t^-)$，$K_t$ 决定修正多少。</p>
+  <p>似然也能顺便算出来：$\log p(y_{1:T})=\sum_t\log p(y_t\mid y_{1:t-1})$，把每天「预测得有多准」加起来，这叫预测误差分解。C04 的 3.9 节已经指出，观测方程非线性时这套公式不能直接用，要换成扩展卡尔曼、无迹卡尔曼或粒子滤波。3.8 节讲粒子滤波。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">隐马尔可夫模型的前向算法与几何持续时间（<a href="C05-hmm-regimes.html">C05</a>、<a href="A02-discrete-distributions.html">A02</a>）</div>
+  <p>市场有几种看不见的状态，例如平静和动荡，每天可能切换。到今天为止，它处在状态 $j$ 的可能性有多大？隐马尔可夫模型（hidden Markov model，HMM）的前向算法每天做同样的两步：</p>
+  $$\alpha_t(j)=\Big[\sum_i\alpha_{t-1}(i)A_{ij}\Big]p_j(y_t).$$
+  <p>方括号里是「预测」：昨天在状态 $i$ 的概率，乘以从 $i$ 转到 $j$ 的概率 $A_{ij}$，全部加起来。外面乘的 $p_j(y_t)$ 是「更新」：今天的数据在状态 $j$ 下有多可能出现。最后除以总和 $c_t=p(y_t\mid y_{1:t-1})$，让概率加起来等于 1。把各天的 $\log c_t$ 加起来，就是整段数据的对数似然。</p>
+  <p>一个状态会持续多久？如果每天都以同样的概率 $a$ 离开，停留天数 $D$ 服从几何分布：$\P(D=d)=(1-a)^{d-1}a$，平均停留 $1/a$ 天。例如 $a=0.2$，平均停留 5 天。3.6 节会用到这个假设。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">重要性权重（<a href="C12-reinforcement-learning.html">C12</a>）</div>
+  <p>想知道分布 $p$ 下的平均值，手上却只有从另一个分布 $q$ 抽来的样本，怎么办？给每个样本配一个权重 $w=p/q$，在 $q$ 里抽多了的打折，抽少了的加倍：$\E_p[\varphi(X)]=\E_q\big[\varphi(X)\,p(X)/q(X)\big]$。</p>
+  <p>例如想知道公平硬币的结果，手上却是一枚正面概率 0.8 的硬币。正面的权重是 $0.5/0.8=0.625$，反面的权重是 $0.5/0.2=2.5$。加权之后，正面的比例是 $0.8\times0.625=0.5$，对了。代价是：权重越悬殊，结果越被少数几个样本左右，估计的方差越大。C12 中强化学习算法 PPO 的重要性比率 $\pi_\theta/\pi_{\text{old}}$ 是同一个想法。粒子滤波就是把重要性采样一步一步地做下去。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">多重检验与「最大值」的分布（<a href="A09-multiple-testing.html">A09</a>）、GARCH（<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>多重检验：检验做得越多，碰巧显著的机会越大。同时做 $m$ 个水平为 $\alpha$ 的独立检验，至少一个假阳性的概率是 $1-(1-\alpha)^m$。例如 20 个 5% 的检验，这个概率是 0.64。Bonferroni 的办法是把每个检验的水平降到 $\alpha/m$。从许多回测里挑出最好的一个也是同样的问题：挑出来的是「最大值」，候选越多，它平均就越大，哪怕每个策略都毫无优势。</p>
+  <p>GARCH(1,1) 是预测波动率的常用模型：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$。今天的方差由三份加起来：保底的常数，对昨天涨跌的反应，对昨天方差的记忆。所以波动是一步步平滑调整的。$\alpha+\beta$ 衡量持续性，越接近 1，一次冲击的影响消退得越慢。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>变点</td><td>changepoint</td><td>数据的分布（均值、方差等）突然改变的时刻 $\tau$</td></tr>
+<tr><td>离线 / 在线检测</td><td>offline / online detection</td><td>拿到全部数据后找断点 / 数据逐个到来时尽快报警</td></tr>
+<tr><td>扫描统计量</td><td>scan statistic</td><td>对每个候选变点位置算一次检验统计量，再取最大值</td></tr>
+<tr><td>PELT</td><td>Pruned Exact Linear Time</td><td>找多个变点的算法：逐步算出最优的切法，途中扔掉不可能再胜出的候选，所以又准又快</td></tr>
+<tr><td>停时</td><td>stopping time</td><td>一个「什么时候停」的规则。停不停只能看到目前为止的数据，不能偷看未来</td></tr>
+<tr><td>CUSUM / Page 检验</td><td>cumulative sum</td><td>把每天「已经变化」的证据累加起来，低于 0 就归零重来，累到阈值 $h$ 就报警：$S_t=\max(0,S_{t-1}+\ell_t)$</td></tr>
+<tr><td>平均运行长度</td><td>average run length (ARL)</td><td>从启动到报警平均要等多少步。没有变化时记作 ARL₀，是误报间隔，越长越好；有变化时记作 ARL₁，是检测延迟，越短越好</td></tr>
+<tr><td>Kullback–Leibler 散度</td><td>KL divergence</td><td>$I=\E_{f_1}[\log f_1/f_0]$：变化之后，数据来自 $f_1$，每个观测平均提供多少「已经变了」的证据</td></tr>
+<tr><td>EWMA 控制图</td><td>exponentially weighted moving average chart</td><td>指数加权移动平均：越近的数据权重越大。对 $Z_t=\lambda x_t+(1-\lambda)Z_{t-1}$ 设阈值</td></tr>
+<tr><td>Shiryaev–Roberts 统计量</td><td>Shiryaev–Roberts statistic</td><td>$R_t=(1+R_{t-1})\Lambda_t$：把所有候选变化时刻的似然比加起来，而不是只取最大的</td></tr>
+<tr><td>BOCPD</td><td>Bayesian online changepoint detection</td><td>贝叶斯在线变点检测：每天更新「当前这一段已经持续了多久」的概率</td></tr>
+<tr><td>运行长度</td><td>run length</td><td>$r_t$：当前观测之前、与它同属一段的观测个数</td></tr>
+<tr><td>危险函数</td><td>hazard function</td><td>$H(r)$：已持续 $r$ 步的段在下一步结束的概率</td></tr>
+<tr><td>随机波动率模型</td><td>stochastic volatility (SV) model</td><td>波动率自己也在随机地变，但看不见；能看到的只有收益 $y_t=e^{x_t/2}\varepsilon_t$，$x_t$ 是对数方差</td></tr>
+<tr><td>序贯重要性采样</td><td>sequential importance sampling (SIS)</td><td>让每个粒子一天天往前走，每天按数据把它的权重乘上一个新的倍数</td></tr>
+<tr><td>权重退化</td><td>weight degeneracy</td><td>步数一多，权重越来越集中，最后几乎全在一个粒子上</td></tr>
+<tr><td>有效样本量</td><td>effective sample size (ESS)</td><td>$1/\sum_iW_i^2$：权重不均的样本，抵得上多少个等权样本</td></tr>
+<tr><td>重采样</td><td>resampling</td><td>按权重复制好的粒子、淘汰差的粒子，然后让权重重新相等</td></tr>
+<tr><td>bootstrap 粒子滤波</td><td>bootstrap particle filter</td><td>最基本的粒子滤波：粒子按状态方程往前走，按似然加权，再重采样。与自助法（A10）只是名字相同</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A08：似然比检验、Neyman–Pearson、Wilks</li>
+      <li>A09：多重检验、最大值的分布</li>
+      <li>A13：正态共轭、后验预测</li>
+      <li>C03：SPRT、偷看问题；C04：卡尔曼滤波；C05：前向算法</li>
+      <li>A15：GARCH；C12：重要性权重</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>推导均值变点的似然比扫描统计量，用模拟得到正确的临界值</li>
+      <li>从 SPRT 推出 CUSUM 递推，手算 CUSUM，并按 ARL₀ / ARL₁ 选阈值</li>
+      <li>比较 CUSUM、EWMA、Shiryaev–Roberts 的检测延迟</li>
+      <li>手算 BOCPD 的运行长度后验，说明它与 HMM 前向算法的关系</li>
+      <li>写出 bootstrap 粒子滤波，诊断权重退化，用粒子似然估计随机波动率模型的参数</li>
+      <li>为多个策略 / 数据流设计监控阈值，并决定报警后的动作</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：每天都检验一次，为什么不行</h2>
+<p>设想你负责监控一个加密货币做市策略。过去两年，它的日收益平均约 0.10%，日波动约 1%，年化夏普比率约 $0.1\sqrt{365}/1\approx1.9$。最直接的监控办法是：每天收盘后，看最近 30 天的平均收益。如果它低到「运气正常时只有 5% 的机会这么低」，就判定策略失效。这就是水平 5% 的单侧 $z$ 检验。</p>
+<p>问题在于，这个检验每天都在做。Python [1] 模拟了一个从未失效的策略，用这个办法监控一年。一年内<em>至少一次</em>误报的概率是 0.901。在误报过的那些模拟里，第一次误报的中位时间是第 89 天，还不到三个月。平均下来，一年里有 18.5 天会喊「失效」。5% 只是每一次检验的错误率，不是整个监控过程的错误率。C03 的「偷看问题」讲的是同一件事：每看一次，就多一次碰巧显著的机会。</p>
+<p>反过来，把阈值收紧，误报少了，真正失效时又会迟迟不报警。所以监控要在两件事之间权衡：<strong>误报间隔要长，检测延迟要短</strong>。本章的在线方法先规定平均多久允许误报一次，再想办法让真变化被发现得尽可能快。离线方法回答的则是事后的问题：回头看，这段数据是在哪里断开的。</p>
+<p>三个场景贯穿全章：</p>
+<ul>
+  <li><strong>策略失效</strong>：日收益的均值下降，见 3.2、3.4、3.9 节。难在收益的噪声太大：每天平均只赚 0.10%，上下波动却有 1%。</li>
+  <li><strong>波动率换挡</strong>：BTC 日收益的波动幅度突然变大，见 3.7 节，那里会和 GARCH 的平滑变化对比。3.8 节换一种看法：波动率每天都在变，只是我们看不见，要去跟踪它。</li>
+  <li><strong>数据流故障</strong>：交易所行情推送延迟、报价更新频率等运营指标的均值突变，见 3.4–3.6 节。这类数据量大、噪声相对小，最适合用本章的监控图。</li>
+</ul>
+<p>加密市场比传统市场更需要这些方法。它 7×24 小时交易，没有收盘与周末，监控必须真正「在线」。交易所宕机、链上拥堵、监管消息，常常让市场突然换一种状态。数据又来自几十家交易所，同时监控这么多条数据流，误报会成倍增加，3.9 节专门讲怎么办。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 问题设定：离线与在线</h3>
+<p>先把「规律突然变了」写成模型。观测依次是 $x_1,x_2,\dots$。<strong>单变点模型</strong>假设有一个未知的时刻 $\tau$（$0\le\tau\lt n$）。到 $\tau$ 为止的数据来自旧分布 $f_0$，之后的数据来自新分布 $f_1$，各个数据互相独立：$x_1,\dots,x_\tau\iid f_0$，$x_{\tau+1},x_{\tau+2},\dots\iid f_1$。所以 $\tau$ 是最后一个「旧」观测的编号。如果从未变化，就记 $\tau=\infty$。</p>
+<p>按数据是一次拿到还是逐个到来，问题分成两类：</p>
+<ul>
+  <li><strong>离线</strong>（回顾性）问题：全部 $n$ 个观测都在手上。要检验 $H_0$：没有变点；如果有，再估计 $\tau$ 在哪里。关心的是误报率，以及位置找得准不准。</li>
+  <li><strong>在线</strong>（序贯）问题：观测逐个到来，在时刻 $t$ 只能用已经看到的 $x_{1:t}$ 决定要不要报警。报警时刻 $T$ 是一个<strong>停时</strong>（stopping time）：停不停只看目前为止的数据，不能偷看未来。</li>
+</ul>
+<p>在线规则好不好，要看两个平均等待时间：没有变化时，多久会误报一次；有变化时，多久能发现。它们都叫平均运行长度（average run length，ARL），用下标 0 和 1 区分。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">在线检测的两个性能指标</div>
+  $$\text{ARL}_0=\E_\infty[T],\qquad \text{ARL}_1=\E_0[T].$$
+  <p>$\E_\infty$ 表示「从不变化」时的平均，所以 $\text{ARL}_0$ 是平均误报间隔，越大越好。$\E_0$ 表示「一开始（$\tau=0$）就已变化」时的平均，所以 $\text{ARL}_1$ 是平均检测延迟，越小越好。计算 $\text{ARL}_1$ 时，监控统计量从 0 开始。</p>
+  <p>变化也可能发生在监控进行到一半的时候，那时统计量未必在 0，延迟可能更长。Lorden 指标考虑的是最坏的情况：
+  $$\bar D(T)=\sup_{\tau}\operatorname{ess\,sup}\E_\tau\big[(T-\tau)^+\mid x_{1:\tau}\big].$$</p>
+  <p>从里往外读。$(T-\tau)^+$ 是变化之后又等了多少步才报警，如果报警在变化之前就取 0。$\E_\tau[\,\cdot\mid x_{1:\tau}]$ 是给定变化前的历史，平均要等多久。$\operatorname{ess\,sup}$ 是挑最不利的一段历史，概率为 0 的例外不算。最外面的 $\sup_\tau$ 是再挑最不利的变化时刻。</p>
+</div>
+<p>注意 $\text{ARL}_0$ 不是概率。$\text{ARL}_0=500$ 的意思是平均 500 天误报一次，可以近似想成每天有 1/500 的机会误报。那么 500 天都不误报的概率约是 $(1-1/500)^{500}\approx0.37$，至少误报一次的概率约是 $1-e^{-1}\approx0.63$。3.9 节选阈值时要用到这一点。</p>
+
+<h3>3.2 单个变点的似然比检验：扫描统计量</h3>
+<p>先看离线问题里最简单的情形。数据是正态的，方差 $\sigma^2$ 已知，均值可能在某个位置之后改变，但不知道是哪个位置。</p>
+<p>如果有人告诉你候选位置是 $k$，事情就简单了：比较前 $k$ 个数和后 $n-k$ 个数的均值，差得够多就说明变了。现在不知道 $k$，自然的办法是把每个位置（$1\le k\le n-1$）都试一遍，各算一次似然比，取最大的那个。</p>
+<p>下面推导每个位置上的似然比。思路是：先写出「没有变点」时的最大对数似然 $\ell_0$，再写出「在 $k$ 处切一刀」时的 $\ell_1(k)$，最后看两者差多少。</p>
+<div class="derive">
+$$
+\begin{aligned}
+H_0:&\ x_i\iid\N(\mu,\sigma^2);\qquad H_1(k):\ x_{1:k}\sim\N(\mu_1,\sigma^2),\ x_{k+1:n}\sim\N(\mu_2,\sigma^2) && \text{$k$ 为候选变点位置} \\
+\ell_0 &= \text{常数}-\frac1{2\sigma^2}\sum_{i=1}^n(x_i-\bar x)^2 && \text{$H_0$ 下 $\mu$ 的最佳估计是 $\bar x$} \\
+\ell_1(k) &= \text{常数}-\frac1{2\sigma^2}\Big[\sum_{i\le k}(x_i-\bar x_1)^2+\sum_{i\gt k}(x_i-\bar x_2)^2\Big] && \text{两段各用自己的样本均值 $\bar x_1,\bar x_2$} \\
+2\big(\ell_1(k)-\ell_0\big) &= \frac1{\sigma^2}\Big[k(\bar x_1-\bar x)^2+(n-k)(\bar x_2-\bar x)^2\Big] && \text{总平方和 = 段内 + 段间，段内抵消} \\
+\bar x_1-\bar x &= \tfrac{n-k}{n}(\bar x_1-\bar x_2),\quad \bar x_2-\bar x=-\tfrac kn(\bar x_1-\bar x_2) && \text{代入 }\bar x=\tfrac{k\bar x_1+(n-k)\bar x_2}{n} \\
+\Rightarrow\ 2\big(\ell_1(k)-\ell_0\big) &= \frac{k(n-k)}{n}\,\frac{(\bar x_1-\bar x_2)^2}{\sigma^2}\equiv Z_k^2 && k\tfrac{(n-k)^2}{n^2}+(n-k)\tfrac{k^2}{n^2}=\tfrac{k(n-k)}n
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，似然比只取决于两样东西：两段均值差多少，以及切的位置。前面的系数 $\frac{k(n-k)}n$ 在正中间最大，在两端最小，因为一段只有几个数时，它的均值很不可靠。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">均值变点的似然比扫描统计量（方差已知）</div>
+  $$Z_k=\sqrt{\frac{k(n-k)}{n}}\,\frac{\bar x_{1:k}-\bar x_{k+1:n}}{\sigma}=\sqrt{\frac{n}{k(n-k)}}\,\frac{P_k-\frac knP_n}{\sigma},\qquad 2\log\Lambda=\max_{1\le k\lt n}Z_k^2,\qquad \hat\tau=\argmax_kZ_k^2,$$
+  <p>其中 $P_k=\sum_{i\le k}x_i$ 是前 $k$ 个数的和，叫部分和；$\Lambda$ 是最大似然比，也就是在所有切点里取最大的那个似然比。$Z_k$ 的第二种写法换了个角度看同一个量。如果均值从没变过，累加到第 $k$ 个数时，$P_k$ 应该在 $\frac knP_n$ 附近，也就是一条直线上。$Z_k$ 量的就是它偏离这条直线多远。「累积和（cumulative sum，CUSUM）」这个名字就是这么来的：离线 CUSUM 图画的是 $P_k-\frac knP_n$。</p>
+</div>
+<p>算一个最小的例子。四个数是 1、1、3、3，$\sigma=1$。在 $k=2$ 处切开，两段均值是 1 和 3，$Z_2^2=\frac{2\times2}4\times(1-3)^2=4$。在 $k=1$ 处切开，两段均值是 1 和 $7/3$，$Z_1^2=\frac{1\times3}4\times(4/3)^2\approx1.33$；$k=3$ 也是 1.33。最大值是 4，出现在 $k=2$，所以 $\hat\tau=2$。</p>
+<p>最大值要多大才算显著？如果 $k$ 是<em>事先固定</em>的，没有变点时 $Z_k\sim\N(0,1)$，于是 $Z_k^2\sim\chi^2_1$，5% 水平的临界值是 3.84。但我们是挑了最大的一个，$\max_kZ_k^2$ 通常比 $\chi^2_1$ 大得多。原因有两个：</p>
+<ol>
+  <li><strong>多重比较</strong>：这是 $n-1$ 个检验统计量里最大的一个，它们彼此相关。和 A09 中「从许多回测中挑最好的一个」是同一个问题。</li>
+  <li><strong>Wilks 定理在这里不能用</strong>。Wilks 定理要求：$H_0$ 成立时，模型里的每个参数仍然有意义。但没有变点时，「变点在哪里」这个问题根本没有答案，数据无法确定 $k$。这种情形叫 Davies 问题。</li>
+</ol>
+<p>第二条还带来一个后果：样本越多，临界值越高。把位置写成比例 $u=k/n$。样本很大时，$Z_{\lfloor nu\rfloor}$ 这条曲线近似于 $B(u)/\sqrt{u(1-u)}$。$B(u)$ 叫布朗桥，是一条两端都被钉在 0 的随机曲线；除以 $\sqrt{u(1-u)}$，是让每个位置的方差都等于 1。麻烦出在两端：$u$ 靠近 0 或 1 时分母趋于 0，曲线剧烈抖动，在 $(0,1)$ 上没有上界。样本越大，能取到的位置越靠近两端，最大值就越大。好在涨得很慢，大约是 $2\log\log n$ 的量级，这是 Darling–Erdős 定理的结论。</p>
+<p>实务上有三种办法得到正确的临界值：</p>
+<ul>
+  <li>(a) 直接模拟：生成许多组没有变点的数据，看最大值平时有多大。本节用的就是它。</li>
+  <li>(b) 置换检验（A10）：把数据的先后顺序随机打乱很多次。打乱后变点就不存在了，但数值还是那些数值，正好可以当「没有变点」的对照。</li>
+  <li>(c) 截掉两端，只在 $k\in[\varepsilon n,(1-\varepsilon)n]$ 上取最大值，再查 Andrews（1993）的 sup-F 临界值表。这是计量经济学检验结构突变的标准做法。</li>
+</ul>
+<p>方差未知时，用两段合并估计的方差代替 $\sigma^2$，统计量变成 $t$ 或 $F$ 的形式，上面的结论不变。</p>
+<p>Python [2] 模拟了 250 天的策略收益，第 150 天之后均值下降 $0.5\sigma$。扫描的最大值是 $\max Z_k^2=20.94$，位置 $\hat\tau=157$，比真值晚 7 天。直接计算 $2(\ell_1-\ell_0)$ 也得到 20.94，和推导一致。</p>
+<p>临界值该取多少？模拟没有变点的数据，$n=250$ 时，最大值的 95% 分位数是 10.00，远高于 3.84。如果误用 3.84，误报率不是 5%，而是 0.628。样本更多，情况更糟，$n=1000$ 时误报率是 0.735。</p>
+<p>用错分布还会夸大证据。本例的模拟 $p$ 值约 0.0003，误用 $\chi^2_1$ 得到的是 $p=4.7\times10^{-6}$，小了几十倍。本例两种算法都判为显著，但证据弱一些时，结论可能相反。</p>
+
+<div class="viz" id="viz-scan">
+  <p class="viz-title"><span class="viz-no">图 1</span>均值变点的数据与扫描统计量</p>
+  <p class="viz-desc">这张图看两件事：扫描能不能找到变点，以及最大值该和哪条线比。数据是 250 天的策略日收益（%），变化前均值 0.10%、日波动 1%，第 $\tau$ 天之后均值下降 $\delta\sigma$。左图：点是每天的收益，橙线是在 $\hat\tau$ 处分段后两段各自的均值，竖虚线是真实的 $\tau$。右图：横轴是候选位置 $k$，纵轴是 $Z_k^2$；灰色横虚线是 $\chi^2_1$ 的 95% 临界值 3.84，红虚线是模拟得到的 $\max_kZ_k^2$ 的 95% 临界值，来自 $n=250$ 的 1 000 次无变点模拟；竖点线是真实的 $\tau$，可以看峰值离它多远。</p>
+  <div class="controls" id="ctl-scan"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-scan-x"></div>
+    <div class="sc-chart" id="ch-scan-z"></div>
+  </div>
+  <div id="ro-scan"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「均值下降 $\delta$」拖到 0，也就是没有变点，多次重新采样。数一数右图曲线有几次越过 3.84，有几次越过红虚线。</li>
+      <li>$\delta=0.5$，把「真实变点 $\tau$」从 150 拖到 30 或 230，看右图的峰有多高、在哪里。</li>
+      <li>$\delta=0.2$，多次重新采样，看读数里是否显著。这相当于年化夏普从 1.9 降到 −1.9。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\delta=0$ 时，明明没有变点，曲线的峰值却经常超过 3.84，大约每 3 次中有 2 次，与 Python [2] 的 0.628 一致。它很少超过约 10 的模拟临界值。这说明最大值要用它自己的临界值。</li>
+      <li>$\delta=0.5$、$\tau$ 在中间时，峰值清楚地出现在真实 $\tau$ 附近。$\tau$ 靠近两端时，峰值变低，位置也找得更不准。原因是短的那一段数据太少，公式里的 $k(n-k)/n$ 也就小。</li>
+      <li>$\delta=0.2$ 时多数情况下不显著。夏普比率已经由正变负，用 250 天的日收益事后回看，还是常常确认不了。单看收益，本来就很难发现策略失效。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-null">
+  <p class="viz-title"><span class="viz-no">图 2</span>扫描统计量最大值的零分布 vs $\chi^2_1$</p>
+  <p class="viz-desc">这张图看没有变点时最大值平时有多大。生成 $n$ 个没有变点的标准正态观测，算出 $\max_kZ_k^2$，重复 2 000 次。柱状图是这 2 000 个最大值的分布，曲线是 $\chi^2_1$ 的密度。灰虚线是 3.84，红虚线是模拟的 95% 分位数，也就是正确的临界值。</p>
+  <div class="controls" id="ctl-null"></div>
+  <div class="sc-chart" id="ch-null" style="height:320px"></div>
+  <div id="ro-null"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $n$ 从 20 拖到 1 000，留意红虚线的位置。</li>
+      <li>多次重新采样，看读数中「用 3.84 作临界值的误报率」变动多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>模拟分布整体在 $\chi^2_1$ 的右边，几乎没有接近 0 的值。试了几百个位置，不太可能每一个都很小，所以最大值不会小。</li>
+      <li>红虚线随 $n$ 缓慢右移：$n=50$ 约 8.7–8.8，$n=250$ 约 9.7–10.1，$n=1000$ 约 10.8。样本多了 20 倍，临界值只涨了约 2，这就是 $\log\log n$ 的慢。</li>
+      <li>用 3.84 的误报率则从 $n=20$ 的约 0.35 升到 $n=1000$ 的约 0.75。样本越多，用错临界值的后果越严重。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) $n=100$，$k=20$，$\bar x_1-\bar x_2=0.6$，$\sigma=1$，$Z_k^2$ 是多少？若与 3.84 比较会得出什么结论，为什么不可靠？(b) 为什么变点靠近序列两端时难以检测？(c) $\text{ARL}_0=200$ 的规则在 200 天内误报的概率大约是多少？</p>
+  <p><strong>答</strong>：(a) $Z_k^2=\frac{20\times80}{100}\times0.36=5.76\gt3.84$，看起来显著。但如果 $k=20$ 是扫描所有位置之后挑出来的，它就是一个最大值，应该和最大值的模拟临界值比，$n=100$ 时约 9.4。5.76 没有超过它，不显著。(b) $k(n-k)/n$ 在两端很小：较短的一段只有几个数，样本均值的方差大。(c) 约 $1-e^{-1}=0.63$，和 200 这个数本身无关。</p>
+</details>
+
+<h3>3.3 多个变点：二分分割、最优分割与 PELT</h3>
+<p>真实数据中，变点常常不止一个，而且不知道有几个。切得越多，每段拟合得越好；切到每个点自成一段，误差就是 0，但那毫无意义。所以规定每切一刀要付一笔固定的费用 $\beta$，叫罚项，只有切了真的划算才切。</p>
+<p>把这个想法写成公式。序列分成 $m+1$ 段，分点是 $0=\tau_0\lt\tau_1\lt\cdots\lt\tau_m\lt\tau_{m+1}=n$，要最小化<strong>带罚项的代价</strong>：</p>
+$$\min_{m,\ \tau_{1:m}}\ \sum_{j=0}^{m}\mathcal C\big(x_{\tau_j+1:\tau_{j+1}}\big)+\beta m,\qquad \mathcal C(x_{a:b})=\frac1{\sigma^2}\sum_{i=a}^b(x_i-\bar x_{a:b})^2=-2\max_\mu\ell+\text{常数}.$$
+<p>$\mathcal C$ 是一段的代价：这一段的数离本段均值有多远，用平方和来量。$\beta m$ 是 $m$ 刀的费用。费用取多少？每个新变点带来两个新参数，一个均值，一个位置。模仿贝叶斯信息准则（BIC）对每个参数罚 $\log n$，得到 $\beta\approx2\log n$。</p>
+<p>还用 1、1、3、3 这四个数。不切，代价是 $1+1+1+1=4$。在中间切一刀，两段内部都没有误差，代价是 0，再加费用 $2\log4\approx2.77$。2.77 比 4 小，所以该切。</p>
+<p>位置那么多，不可能把所有切法都试一遍。有三种算法：</p>
+<ul>
+  <li><strong>二分分割</strong>（binary segmentation）：先在整段上算 $\max_kZ_k^2$，超过 $\beta$ 就在 $\hat k$ 处切开，再对左右两段重复同样的事，直到没有哪段值得切。由 3.2 节，在 $\hat k$ 处切开恰好让代价减少 $Z_{\hat k}^2$，所以每一刀都是当时最划算的一刀。它很快，计算量约 $O(n\log n)$。缺点是只看眼前，可能漏掉两个靠得很近、方向相反的变点。例如均值短暂升高又马上回来：无论在哪里切一刀，两边的平均都差不多，于是第一刀就切不下去。</li>
+  <li><strong>最优分割</strong>（optimal partitioning）：用动态规划找出真正最优的切法，也就是先解决短的问题，再用它的答案解决长的问题。记 $F(t)$ 为只看前 $t$ 个观测时的最小总代价：
+  $$F(t)=\min_{0\le s\lt t}\big[F(s)+\mathcal C(x_{s+1:t})+\beta\big].$$
+  这个式子说：最优切法里总有「最后一刀」，设它在 $s$。那么总代价等于前 $s$ 个观测的最优代价，加上最后一段的代价，再加一刀的费用。把每个 $s$ 都试一遍，取最小。起点取 $F(0)=-\beta$，因为第一段前面没有切刀，要把多收的一笔费用退掉。结果精确，但每个 $t$ 都要试所有的 $s$，计算量是 $O(n^2)$。</li>
+  <li><strong>PELT</strong>（Killick、Fearnhead 与 Eckley 2012）：结果和最优分割相同，但中途扔掉没有希望的候选，这叫剪枝。规则是：若某个 $s$ 满足 $F(s)+\mathcal C(x_{s+1:t})\gt F(t)$，以后就再也不用考虑它。</li>
+</ul>
+<p>为什么可以永远扔掉？那个不等式说：把 $s$ 当最后一刀，哪怕不算这一刀的费用，到 $t$ 为止也已经输给最优方案。以后在 $t$ 处补切一刀，总会比继续用 $s$ 划算。下面对任意 $t'\gt t$ 证明这一点。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal C(x_{s+1:t'}) &\ge \mathcal C(x_{s+1:t})+\mathcal C(x_{t+1:t'}) && \text{多切一刀，各段用自己的均值，平方和不会变大} \\
+F(s)+\mathcal C(x_{s+1:t'})+\beta &\ge F(s)+\mathcal C(x_{s+1:t})+\mathcal C(x_{t+1:t'})+\beta && \text{两边都加上 $F(s)+\beta$} \\
+&\gt F(t)+\mathcal C(x_{t+1:t'})+\beta && \text{用剪枝条件 }F(s)+\mathcal C(x_{s+1:t})\gt F(t) \\
+&\Rightarrow\ \text{以 $t$ 为最后变点总比以 $s$ 更好} && \text{所以 $s$ 可以删掉}
+\end{aligned}
+$$
+</div>
+<p>如果变点个数随 $n$ 成比例增加，旧的候选会不断被扔掉，PELT 的平均计算量只有 $O(n)$。</p>
+<p>Python [3] 用 600 个观测比较了三种算法。真实变点在 150、300、450，四段的均值是 0、1、−0.5、0.5，费用 $\beta=2\log600$。三种算法找到的位置都是 $[153,298,448]$，离真值只差两三天。最优分割与 PELT 的总代价完全相同，都是 594.109，说明剪枝没有损失精度。计算量却差很多：最优分割算了 180 300 次代价，PELT 只算了 50 062 次，少 72%。</p>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 为什么二分分割用「$\max Z_k^2\gt\beta$」作为切分条件，与带罚目标函数是一致的？(b) PELT 剪枝需要代价函数满足什么性质？</p>
+  <p><strong>答</strong>：(a) 已知方差时，在 $k$ 处把一段切成两段，代价恰好减少 $Z_k^2$；省下的代价超过费用 $\beta$ 才值得切。(b) 切开之后代价不能变大。一般的写法是：存在常数 $K$ 使 $\mathcal C(a{:}b)+\mathcal C(b{+}1{:}c)+K\le\mathcal C(a{:}c)$。对正态残差平方和，$K=0$。剪枝条件相应变为 $F(s)+\mathcal C+K\gt F(t)$。</p>
+</details>
+
+<h3>3.4 CUSUM 与 Page 检验：从 SPRT 出发</h3>
+<p>现在转到在线问题：数据一天天来，要当场决定报不报警。假如有人告诉我们，变化就从第 $k$ 个观测开始，那么 C03 的 SPRT 就够用了。从第 $k$ 天起，把每天的证据累加起来：$\sum_{i=k}^t\ell_i$。每天的证据是对数似然比</p>
+$$\ell_i=\log\frac{f_1(x_i)}{f_0(x_i)}\quad\text{（第 $i$ 个观测的对数似然比）}.$$
+<p>$\ell_i$ 为正，说明今天的数据更像「已经变了」；为负，说明更像「还没变」。</p>
+<p>难处在于没人告诉我们 $k$。Page（1954）的想法是：对每个候选起点 $k$ 都启动一个 SPRT，取累计证据最大的那一个。听起来每天要算 $t$ 个和，其实一行递推就够了。推导的思路是：先写出「对所有起点取最大」，再把今天的 $\ell_t$ 提出来，剩下的正好是昨天的答案。</p>
+<div class="derive">
+$$
+\begin{aligned}
+S_t &= \max_{1\le k\le t+1}\ \sum_{i=k}^t\ell_i && \text{对所有候选起点取最大；$k=t+1$ 表示还没变，和为 0} \\
+&= \max\Big(0,\ \max_{1\le k\le t}\sum_{i=k}^t\ell_i\Big) && \text{把 $k=t+1$ 单独拿出来，就是那个 0} \\
+&= \max\Big(0,\ \ell_t+\max_{1\le k\le t}\sum_{i=k}^{t-1}\ell_i\Big) && \text{剩下的每个和都含今天的 $\ell_t$，提到外面} \\
+&= \max\big(0,\ \ell_t+S_{t-1}\big) && \text{里面的最大值正是昨天的 $S_{t-1}$（$k=t$ 时和为 0）}
+\end{aligned}
+$$
+</div>
+<p>所以每天只要记住一个数 $S$：加上今天的证据，如果小于 0 就改成 0，累到阈值就报警。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">CUSUM（Page 检验）</div>
+  $$S_0=0,\qquad S_t=\max\big(0,\ S_{t-1}+\ell_t\big),\qquad T=\inf\{t:S_t\ge h\}.$$
+  <p>最后一个式子说，报警时刻 $T$ 是 $S_t$ 第一次达到阈值 $h$ 的时刻。</p>
+  <p>正态均值从 $\mu_0$ 变到 $\mu_1$（方差 $\sigma^2$ 不变）时，两个正态密度相除再取对数，前面的常数约掉，剩下 $\ell_t=\frac{(x_t-\mu_0)^2-(x_t-\mu_1)^2}{2\sigma^2}$。把平方展开，$x_t^2$ 抵消，整理得 $\ell_t=\frac{\mu_1-\mu_0}{\sigma^2}\big(x_t-\frac{\mu_0+\mu_1}2\big)$。也就是看今天的数据在新旧均值的中点哪一边。以均值上升为例，超过中点是正的证据，低于中点是负的证据。</p>
+  <p>通常先把数据标准化，$z_t=(x_t-\mu_0)/\sigma$，再把想抓住的变化写成标准差的倍数，$\delta=(\mu_1-\mu_0)/\sigma$，叫设计变化。这时 $\ell_t=\delta(z_t-\delta/2)$。要抓均值下降，这个式子里的 $\delta$ 取负数就行。</p>
+  <p>许多教科书把 $\delta$ 除掉。以均值上升（$\delta\gt0$）为例，写成 $C_t=\max(0,C_{t-1}+z_t-k)$，参考值 $k=\delta/2$，阈值相应变成 $h/\delta$，和上面的写法等价。这里的 $k$ 是参考值，不是上面的候选起点。用这种写法抓均值下降时，先把 $z_t$ 换成 $-z_t$，$\delta$ 仍取正数。</p>
+</div>
+<p>还可以把 CUSUM 看成一串首尾相接的 SPRT。每一轮从 0 出发，上线是 $h$，下线是 0。碰到 0 就相当于接受「没有变化」，丢掉全部旧证据，从头再来。由此还知道，$S=0$ 离阈值最远，是变化发生时最不利的状态。所以从 0 出发算出的 $\text{ARL}_1$，就是 CUSUM 在最坏情形下的延迟。</p>
+<p><strong>$S_t$ 平均往哪边走？</strong>变化前，每天的证据平均是负的：$\E_{f_0}[\ell]=-\E_{f_0}[\log f_0/f_1]=-I(f_0\|f_1)\lt0$。变化后平均是正的：$\E_{f_1}[\ell]=I(f_1\|f_0)\gt0$。这里的 $I$ 是 Kullback–Leibler（KL）散度，表示平均每个观测能提供多少区分两个分布的证据。正态均值变化时，用 $\ell_t=\delta(z_t-\delta/2)$ 一算就知道：变化前 $z_t$ 平均是 0，$\ell_t$ 平均是 $-\delta^2/2$；变化后 $z_t$ 平均是 $\delta$，$\ell_t$ 平均是 $+\delta^2/2$。所以两个 $I$ 大小相同，都等于 $\delta^2/2$。</p>
+<p>变化前，$S_t$ 每步平均下降 $\delta^2/2$，又不能低于 0，所以大多贴着 0，偶尔被噪声推到 $h$，那就是误报。变化后，它每步平均上升 $\delta^2/2$，大约 $h/(\delta^2/2)$ 步到达 $h$。例如 $\delta=1$、$h=5$，每天平均积累 0.5 的证据，约 10 天报警。</p>
+
+<div class="box example">
+  <div class="box-title">手算 CUSUM：6 个观测</div>
+  <p>某交易所行情推送延迟的标准化值 $z_t$（变化前均值 0、标准差 1），设计变化 $\delta=1$，所以 $\ell_t=z_t-0.5$；阈值 $h=2$。观测：0.2，−0.4，1.3，0.9，1.6，0.7。</p>
+  <p class="step"><b>第 1 步</b>$t=1$：$\ell_1=0.2-0.5=-0.3$，$S_1=\max(0,0-0.3)=0$。</p>
+  <p class="step"><b>第 2 步</b>$t=2$：$\ell_2=-0.4-0.5=-0.9$，$S_2=\max(0,0-0.9)=0$。负的证据不会累积成「负债」，这正是 $\max(0,\cdot)$ 的作用。</p>
+  <p class="step"><b>第 3 步</b>$t=3$：$\ell_3=1.3-0.5=0.8$，$S_3=0+0.8=0.8$；$t=4$：$\ell_4=0.9-0.5=0.4$，$S_4=0.8+0.4=1.2$。</p>
+  <p class="step"><b>第 4 步</b>$t=5$：$\ell_5=1.6-0.5=1.1$，$S_5=1.2+1.1=2.3\ge2$，<strong>报警</strong>。这 2.3 是从第 3 个观测开始攒起来的，也就是说，让 $\sum_{i=k}^5\ell_i$ 最大的起点是 $k=3$。CUSUM 顺便估计了变化开始的时间。</p>
+  <p class="step"><b>第 5 步</b>对比：单看每一天，$z_t$ 最大也只有 1.6，「单日超过 2σ 就报警」的规则不会报警。CUSUM 把连续几天的小证据累加起来，才看出问题。Python [4] 打印了同样的递推，图 3 的「算例」模式可以复现。</p>
+</div>
+
+<div class="viz" id="viz-cusum">
+  <p class="viz-title"><span class="viz-no">图 3</span>CUSUM 递推路径与阈值报警</p>
+  <p class="viz-desc">这张图看 $S_t$ 在变化前后怎么走，以及阈值高低的影响。左图是每天的观测，右图是 $S_t$，红虚线是阈值 $h$，红叉是报警。「模拟」模式是 400 天的标准化延迟，第 200 天后均值上移 $\delta_{\text{真}}$，两张图里的竖虚线标出这个时刻；CUSUM 按 $\delta=1$ 设计，报警后归零重新开始。「算例」模式是上面的 6 个观测，切换时阈值自动设为 2；为了和手算对照，报警后不归零。</p>
+  <div class="controls" id="ctl-cusum"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cusum-x"></div>
+    <div class="sc-chart" id="ch-cusum-s"></div>
+  </div>
+  <div id="ro-cusum"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例（6 点）」，对照手算的 $S_t$；再把阈值 $h$ 拖到 2.4，看报警推迟到第几步。</li>
+      <li>选「模拟」，$\delta_{\text{真}}=1$，$h$ 分别取 2、5、8，各重新采样几次，数一数变化前的误报和变化后的检测延迟。</li>
+      <li>保持 $h=5$，把 $\delta_{\text{真}}$ 改成 0.3 和 2，各重新采样几次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例中 $S=0,0,0.8,1.2,2.3,2.5$，第 5 步报警；$h=2.4$ 时推迟到第 6 步，因为 $S_6=2.5$ 才越过。</li>
+      <li>变化前 $S_t$ 大部分时间贴在 0 附近，偶尔冒起又落回。$h=2$ 时，前 200 天常有数次误报。$h=5$ 时多数样本一次也没有，因为平均约 931 天才误报一次。$h=8$ 时误报几乎消失，但检测延迟从几天拉长到十几天。</li>
+      <li>变化后 $S_t$ 近似直线上升，碰到 $h$ 报警、归零，再重新爬。上升的斜率约 $\delta_{\text{真}}-\tfrac12$，因为按 $\delta=1$ 设计时，每天的平均证据是 $\E[\ell]=\delta_{\text{真}}-0.5$。$\delta_{\text{真}}=2$ 时爬得很快，通常 2–6 天就报警。</li>
+      <li>$\delta_{\text{真}}=0.3$ 时，每天的平均证据是负的，$\E[\ell]=-0.2$，所以 $S_t$ 不会稳定上升，只能靠噪声偶然推上去。延迟从十几天到一百多天不等，也可能 200 天内都不报警。按 1 设计的 CUSUM 对小于 0.5 的变化很不敏感。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>阈值 $h$ 和误报间隔是什么关系？</strong>有一个简单的保证：$\text{ARL}_0\ge e^h$。证明的思路是：把 CUSUM 看成一轮一轮的 SPRT，先算一轮误报的概率有多小，再算平均要多少轮才误报一次。「轮数」指到第一次误报为止一共走了几轮，误报的那一轮也算在内。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{把 CUSUM 切成「轮」：每一轮从 $S=0$ 出发，直到回到 0 或越过 $h$} && \text{就是前面说的一串 SPRT} \\
+&\P_\infty(\text{一轮越过 }h)\le\P_\infty\Big(\exists n:\textstyle\prod_{i\le n}e^{\ell_i}\ge e^h\Big)\le e^{-h} && \text{$\prod e^{\ell_i}=\prod f_1/f_0$ 是均值 1 的鞅，Ville 不等式} \\
+&\text{轮数}\sim\text{几何分布，每轮误报概率 }p\le e^{-h}\ \Rightarrow\ \E[\text{轮数}]=1/p\ge e^h && \text{各轮独立，因为每轮都从 0 重新开始} \\
+&\text{ARL}_0\ge\E[\text{轮数}]\times1\ge e^h && \text{每一轮至少 1 步}
+\end{aligned}
+$$
+</div>
+<p>这个下界很松：$h=5$ 时 $e^5=148$，实际约 931。但它说清了最重要的关系：<strong>误报间隔随 $h$ 指数增长，检测延迟随 $h$ 线性增长</strong>。看 Python [5] 的表，$h$ 从 4 加到 5，检测延迟只多了 2 天，从 8.4 天到 10.4 天；误报间隔却从约 335 天拉长到 931 天。多等两天，误报就少了将近三分之二。</p>
+<p>要得到 ARL 的准确数值，有三种算法：</p>
+<ul>
+  <li><strong>模拟</strong>：直接跑很多条路径，数平均多少步报警。Python [5] 用了 2 000–4 000 条。</li>
+  <li><strong>Markov 链近似</strong>（Brook–Evans 1972）：把 $[0,h)$ 切成 $m$ 个小格子，$S_t$ 就近似成在这些格子之间跳的 Markov 链。$Q$ 是格子之间的转移概率矩阵，由 $\ell$ 的分布算出。从某个格子出发的平均步数，等于走掉的 1 步，加上到达新格子后的平均步数：$\text{ARL}=\mathbf 1+Q\,\text{ARL}$。解出来就是 $\text{ARL}=(I-Q)^{-1}\mathbf 1$。这里的 $I$ 是单位矩阵，$\mathbf 1$ 是全为 1 的向量。</li>
+  <li><strong>Siegmund 近似</strong>：用一个现成的公式。采用教科书形式，参考值是 $k$，阈值是 $h'$，观测均值是 $\mu$。记 $\Delta=\mu-k$，它是统计量每步平均走多远；记 $b=h'+1.166$。加 1.166 是因为报警时统计量往往会冲过阈值一点，不会正好停在线上，这叫「超调」修正。公式是
+  $$\text{ARL}\approx\frac{e^{-2\Delta b}+2\Delta b-1}{2\Delta^2}\quad(\Delta\ne0),\qquad \text{ARL}\approx b^2\quad(\Delta=0).$$</li>
+</ul>
+<p>代一次数。$\delta=1$、$h=5$，所以 $k=0.5$，$h'=5$，$b=6.166$。没有变化时 $\mu=0$，$\Delta=-0.5$，得到 $(e^{6.166}-6.166-1)/0.5\approx938$ 天。变化后 $\mu=1$，$\Delta=0.5$，指数项几乎是 0，得到 $(6.166-1)/0.5\approx10.3$ 天。Python [5] 的另外两种算法给出的结果很接近：Markov 链是 930.7 天和 10.38 天，模拟是 919.6 天和 10.38 天。</p>
+<p>这两个数对日度数据意味着：$h=5$ 时，约 2.5 年误报一次；真的发生了 $1\sigma$ 的变化，约 10 天能发现。</p>
+<p>误报间隔同样长，变化前后的分布也写对了，还有没有比 CUSUM 更快的规则？按「最坏情形」的标准，没有。</p>
+
+<div class="box thm" id="fx-4">
+  <div class="box-title">Lorden 最优性（只陈述）</div>
+  <p>只看满足 $\text{ARL}_0\ge\gamma$ 的停时，也就是平均误报间隔不短于 $\gamma$ 的所有规则。把 CUSUM 的阈值调到正好 $\text{ARL}_0=\gamma$。那么当 $\gamma\to\infty$ 时，它渐近地让 Lorden 最坏情形延迟 $\bar D(T)$ 最小，而且（Lorden 1971）</p>
+  $$\bar D(T_{\text{CUSUM}})\sim\frac{\log\gamma}{I(f_1\|f_0)}.$$
+  <p>Moustakides（1986）进一步证明，对任意 $\gamma$，CUSUM 都精确最优，不需要 $\gamma$ 很大。</p>
+  <p>这个公式可以这样理解：要把误报间隔做到 $\gamma$，阈值需要 $h\approx\log\gamma$；变化后每个观测平均贡献 $I$ 的证据，所以要等 $\log\gamma/I$ 步。</p>
+</div>
+
+<div class="viz" id="viz-arl">
+  <p class="viz-title"><span class="viz-no">图 4</span>ARL₀ / ARL₁ 权衡曲线</p>
+  <p class="viz-desc">这张图看为了少误报，要多等多少天。CUSUM 的设计变化就等于真实变化 $\delta$，阈值 $h$ 从 0.5 变到 8，菱形标出当前的 $h$。左图：横轴是误报间隔 $\text{ARL}_0$（对数），纵轴是检测延迟 $\text{ARL}_1$；实线是 Markov 链近似（100 格），虚线是 Siegmund 近似，点是模拟，每个 $h$ 跑 200 条路径。右图：横轴是 $h$，纵轴是 $\text{ARL}_1$，点线是 Lorden 公式给出的 $h/(\delta^2/2)$。</p>
+  <div class="controls" id="ctl-arl"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-arl-t"></div>
+    <div class="sc-chart" id="ch-arl-h"></div>
+  </div>
+  <div id="ro-arl"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\delta=1$，把「当前阈值 $h$」从 2 拖到 6，对照 Python [5] 的表。</li>
+      <li>把「变化幅度 $\delta$」改成 0.25，再改成 2，看纵轴的天数怎么变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图在对数横轴上近似一条直线：误报间隔每增大 10 倍，检测延迟只增加一个固定的天数，约 $\log10/I$。$\delta=1$ 时，这个数约 4.6 天。三种算法几乎重合，模拟点在曲线附近波动。读数中的 $e^h$ 总是小于 $\text{ARL}_0$，和前面的下界一致。</li>
+      <li>右图中 $\text{ARL}_1$ 与 $h$ 近似线性，但不正好落在 $h/I$ 上。$\delta=1$ 时略高；$\delta=0.25$ 时反而低，例如 $h=5$ 时是 137 天，而 $h/I$ 是 160 天。原因是 $h/I$ 只是主要的一项，还差一个不随 $h$ 变的修正；$h\to\infty$ 时，这个修正占的比例才小到可以不管。忽略 Siegmund 公式里很小的指数项，$\text{ARL}_1\approx(h+1.166\,\delta-1)/I$：多出来的 $1.166\,\delta$ 来自超调，减去的 1 来自「不能低于 0」。$\delta=1$ 时 $1.166\,\delta$ 比 1 大，所以略高于 $h/I$；$\delta=0.25$ 时它只有约 0.29，比 1 小，所以低于 $h/I$。</li>
+      <li>变化越小，发现得越慢。同样要求 $\text{ARL}_0\approx930$，$\delta=1$ 只要 10.4 天，$\delta=0.25$ 要 80 多天，是 8 倍左右。$\delta=0.25$ 时每天的证据 $I$ 小 16 倍，但达到同样误报间隔所需的 $h$ 也更低，所以没有慢到 16 倍。$\delta=2$ 时 3–4 天就能检测。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么 CUSUM 的递推里要取 $\max(0,\cdot)$？去掉它会怎样？(b) $\delta=1$、$h=5$ 时 $\text{ARL}_1\approx10.4$；若设计变化改为 $\delta=0.5$ 且要求同样的 $\text{ARL}_0$，延迟大约变为多少倍？</p>
+  <p><strong>答</strong>：(a) 那个 0 对应「候选起点 $k=t+1$」，也就是变化还没开始。去掉它，$S_t$ 就是从第 1 天起一直累加的 SPRT。变化前会攒下很多负的证据，变化后要先把它们抵消掉，报警会大大推迟。(b) $I=\delta^2/2$ 从 0.5 变为 0.125，按 Lorden 的 $\log\gamma/I$ 估计是 4 倍。但 $h$ 不大时修正项很可观。把 $\delta=0.5$ 的 CUSUM 校准到同样的 $\text{ARL}_0=930.7$，得到 $h=4.224$、$\text{ARL}_1=30.5$，实际约 3 倍（30.5 vs 10.4 天）。</p>
+</details>
+
+<h3>3.5 其他控制图：EWMA 与 Shiryaev–Roberts</h3>
+<p>像 CUSUM 这样，每天画一个统计量、越线就报警的工具，统称控制图。CUSUM 要先写定「想抓多大的变化」。不想写定怎么办？<strong>EWMA 控制图</strong>（Roberts 1959）的办法很直接：对数据做指数加权移动平均（exponentially weighted moving average，EWMA），平均值太高就报警。</p>
+<p>要设报警线，得知道没有变化时这个平均值会波动多大。下面先把递推展开，再算方差，最后定线。$z_t$ 仍是标准化之后的数据。</p>
+<div class="derive">
+$$
+\begin{aligned}
+Z_t &= \lambda z_t+(1-\lambda)Z_{t-1},\quad Z_0=0,\ 0\lt\lambda\le1 && \text{今天占 $\lambda$，旧的平均占 $1-\lambda$} \\
+Z_t &= \lambda\sum_{j=0}^{t-1}(1-\lambda)^jz_{t-j} && \text{把 $Z_{t-1}$、$Z_{t-2}$……逐次代入} \\
+\Var_\infty(Z_t) &= \lambda^2\sum_{j=0}^{t-1}(1-\lambda)^{2j}\ \to\ \frac{\lambda^2}{1-(1-\lambda)^2}=\frac{\lambda}{2-\lambda} && \text{各 $z$ 独立、方差 1；几何级数求和} \\
+T &= \inf\Big\{t:Z_t\gt L\sqrt{\lambda/(2-\lambda)}\Big\} && \text{超过 $L$ 个标准差就报警，$L$ 由目标 ARL₀ 决定}
+\end{aligned}
+$$
+</div>
+<p>第二行说明了「指数加权」的意思。以 $\lambda=0.2$ 为例，今天的权重是 0.2，昨天是 0.16，前天是 0.128，每往前一天就打八折。$\lambda$ 越小，记忆越长，越能察觉小而持久的变化。$\lambda=1$ 时只看当天，那就是最老的 Shewhart 图。C04 的局部水平模型用卡尔曼滤波跑到稳定之后，得到的就是同样的公式，$\lambda$ 对应那里的稳态增益。</p>
+<p>EWMA 的弱点是「惯性」。它没有「低于 0 就归零」这一条。如果变化发生时 $Z$ 恰好偏低，就得先爬回来，报警就晚了。</p>
+<p><strong>Shiryaev–Roberts 统计量</strong>换的是另一个地方。CUSUM 在所有候选起点里取似然比最大的一个；Shiryaev–Roberts 把它们全部加起来。下面先推出递推式，再用鞅算出误报间隔至少是多少。注意这里的 $\Lambda_i$ 只是第 $i$ 天这一个观测的似然比，不是第 1 节回顾里从头累计的 $\Lambda_n$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+R_t &= \sum_{k=1}^t\prod_{i=k}^t\Lambda_i,\qquad \Lambda_i=e^{\ell_i} && \text{对所有候选起点 $k$ 的似然比求和} \\
+&= \Lambda_t\Big(1+\sum_{k=1}^{t-1}\prod_{i=k}^{t-1}\Lambda_i\Big)=(1+R_{t-1})\Lambda_t && \text{每一项都含 $\Lambda_t$，提出来；1 来自 $k=t$} \\
+\E_\infty[R_t\mid x_{1:t-1}] &= (1+R_{t-1})\,\E_\infty[\Lambda_t]=1+R_{t-1} && \E_\infty[\Lambda]=\int f_1=1 \\
+\Rightarrow\ R_t-t &\ \text{是 $\P_\infty$ 下均值 0 的鞅} && \text{没有变化时 $R$ 平均每步加 1；$R_0=0$} \\
+\E_\infty[T_A] &= \E_\infty[R_{T_A}]\ge A && \text{可选停止定理：停下来那一刻平均仍为 0；报警时 $R\ge A$}
+\end{aligned}
+$$
+</div>
+<p>结论很好用。规则是 $R_t$ 达到阈值 $A$ 就报警，报警时刻记作 $T_A$。没有变化时，$R_t$ 平均每天只涨 1，所以平均至少要 $A$ 天才能涨到 $A$。想让误报间隔不短于 300 天，取 $A=300$ 就够了。</p>
+<p>这个统计量是从贝叶斯的想法来的。Shiryaev 规则假设变化时刻服从几何分布，然后让「平均延迟加误报惩罚」最小。让几何分布的参数趋于 0，也就是假设变化极少发生，得到的极限就是 Shiryaev–Roberts。它在另一种标准下精确最优。设想监控一直开着，每次误报后都从头重启；变化发生在很久以后，那时已经重启过很多次。比的是这种情形下的平均延迟（Pollak 与 Tartakovsky 2009）。Pollak 1985 年证明的，是它的一个变体的渐近最优。这个变体叫 SR–P，区别是起点不取 0，而是按一个特定的分布随机抽取。</p>
+<p>几种方法谁更快？公平的比法是先让误报间隔一样长。Python [6] 把 CUSUM 和 EWMA 都校准到 $\text{ARL}_0=500$，再看检测延迟。CUSUM 按 $\delta^*=1$ 设计，EWMA 试了 $\lambda=0.05,0.2,0.5$。没有哪种方法处处最快：</p>
+<ul>
+  <li>变化很小，$\delta=0.25$ 时：EWMA(0.05) 要 59.4 天，CUSUM 要 98.2 天。记忆长的占优。</li>
+  <li>变化中等，$\delta=1$ 时：EWMA(0.2)、CUSUM、EWMA(0.05) 差不多，分别是 8.9、9.2、9.7 天。只有记忆很短的 EWMA(0.5) 落后，要 12.8 天。</li>
+  <li>变化很大，$\delta=3$ 时：EWMA(0.5) 最快，1.8 天。记忆短的占优。</li>
+</ul>
+<p>$\delta=1$ 时 EWMA(0.2) 比 CUSUM 还快一点，这和「CUSUM 最优」矛盾吗？不矛盾。上面的比较让两者都从 0 出发，而 Lorden 的标准看的是最坏情形。设 $\sigma_Z$ 是 $Z$ 的标准差。如果变化发生时 $Z$ 恰好在 $-2\sigma_Z$，EWMA(0.2) 的延迟就从 8.9 天升到 11.0 天，EWMA(0.05) 从 9.7 天升到 15.1 天。CUSUM 的 9.2 天已经是它自己的最坏情形。</p>
+<p>Shiryaev–Roberts 取 $A=300$ 时，模拟的 $\text{ARL}_0=551\ge A$，和推导一致；$\delta=1$ 时 $\text{ARL}_1=9.81$，与 CUSUM 相近。</p>
+
+<div class="viz" id="viz-ewma">
+  <p class="viz-title"><span class="viz-no">图 5</span>EWMA vs CUSUM：同样的误报间隔，谁更快？</p>
+  <p class="viz-desc">这张图比较两种方法在不同大小的变化下各要多少天报警。两者都用 Markov 链近似校准到 $\text{ARL}_0=500$。横轴是真实变化 $\delta$，纵轴是检测延迟 $\text{ARL}_1$（对数），越低越好。蓝线是 CUSUM，按 $\delta^*$ 设计；橙实线是从 $Z_0=0$ 出发的 EWMA；橙虚线是变化发生时 $Z=-2\sigma_Z$ 的 EWMA，也就是不利起点。这张图没有随机性。</p>
+  <div class="controls" id="ctl-ewma"></div>
+  <div class="sc-chart" id="ch-ewma" style="height:340px"></div>
+  <div id="ro-ewma"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「EWMA 的 $\lambda$」依次拖到 0.05、$0.2$、$0.5$，对照 Python [6] 的表。</li>
+      <li>把「CUSUM 的设计变化 $\delta^*$」从 1 改为 0.5 或 2，看蓝线在哪一段变低、哪一段变高。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\lambda$ 小的 EWMA 在左边低、右边高：记忆长，能把小变化攒出来，但对大变化反应慢。$\lambda$ 大的相反。</li>
+      <li>CUSUM 在 $\delta\approx\delta^*$ 附近最好或接近最好。$\delta^*=1$ 时从 0 出发的 EWMA(0.2) 略快，8.9 vs 9.2。真实变化离设计越远，CUSUM 越吃亏。例如按 $\delta^*=2$ 设计，真实变化却只有 0.25，延迟约 157 天，EWMA(0.2) 约 93 天。</li>
+      <li>橙虚线总在橙实线之上，$\lambda$ 越小差距越大，因为记忆越长，爬回来越慢。这就是「惯性」。CUSUM 最低只到 0，没有这个问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) $\lambda=0.2$ 时 EWMA 的稳态标准差是多少？(b) 为什么说 CUSUM 的零起点 $\text{ARL}_1$ 就是它的最坏情形延迟，而 EWMA 不是？</p>
+  <p><strong>答</strong>：(a) $\sqrt{\lambda/(2-\lambda)}=\sqrt{0.2/1.8}=0.333$。(b) CUSUM 的 $S\ge0$，从 0 出发是离阈值最远的状态；EWMA 的 $Z$ 可以为负，变化时 $Z$ 越低离阈值越远。</p>
+</details>
+
+<h3>3.6 贝叶斯在线变点检测（BOCPD）</h3>
+<p>CUSUM 只回答要不要报警，不给出概率，而且要事先写定变化后的分布。贝叶斯在线变点检测（Bayesian online changepoint detection，BOCPD；Adams 与 MacKay 2007）换了一个问题：<strong>当前这一段已经持续了多久？</strong>每天都给出这个问题的完整答案，也就是一个概率分布。例如「有 80% 的可能已经持续了 100 天左右，有 20% 的可能是昨天刚开始的」。</p>
+<p><strong>模型。</strong>数据被未知的变点切成若干段。段内的观测独立同分布，$\iid p(x\mid\theta)$。每开始一段，参数 $\theta$ 就从先验 $\pi(\theta)$ 里重新抽一个，所以不需要事先知道变化后的参数是多少。</p>
+<p>「持续了多久」用<strong>运行长度</strong>（run length）$r_t\in\{0,1,\dots,t-1\}$ 表示：在 $x_t$ 之前、与 $x_t$ 同属一段的观测有几个。$r_t=0$ 表示 $x_t$ 开启了新的一段。这 $r_t$ 个观测记作 $x^{(r)}_t=x_{t-r:t-1}$。查文献时留意，不同作者对 $r_t$ 的定义可能差一位。</p>
+<p>运行长度每天只有两种走法：这一段继续，$r$ 加 1；或者新的一段开始，$r$ 回到 0。回到 0 的概率由<strong>危险函数</strong>（hazard function）$H(\cdot)$ 给出：</p>
+$$\P(r_t=0\mid r_{t-1})=H(r_{t-1}+1),\qquad \P(r_t=r_{t-1}+1\mid r_{t-1})=1-H(r_{t-1}+1).$$
+<p>括号里是 $r_{t-1}+1$，因为到昨天为止，这一段一共有 $r_{t-1}+1$ 个观测：$x_{t-1}$ 自己，加上它前面的 $r_{t-1}$ 个。最简单的选择是常数危险，$H(\cdot)\equiv H$：每天都有同样的概率 $H$ 结束，和已经持续多久无关。这时段长服从均值 $1/H$ 的几何分布，和 C05 的停留天数一样。</p>
+<p>接下来推导每天怎样更新。思路是：先用昨天的概率推出「看到今天数据之前」的概率，再乘以今天数据在每种假设下出现的可能性，最后归一化。</p>
+<div class="derive">
+$$
+\begin{aligned}
+P(r_t,x_{1:t}) &= \sum_{r_{t-1}}P(r_t,r_{t-1},x_t,x_{1:t-1}) && \text{全概率：对昨天的运行长度求和} \\
+&= \sum_{r_{t-1}}p\big(x_t\mid r_t,x^{(r_t)}_t\big)\,\P(r_t\mid r_{t-1})\,P(r_{t-1},x_{1:t-1}) && \text{$x_t$ 只依赖同段；变不变与数据无关} \\
+&= \underbrace{p\big(x_t\mid x^{(r_t)}_t\big)}_{\text{预测似然}}\ \underbrace{\sum_{r_{t-1}}\P(r_t\mid r_{t-1})P(r_{t-1},x_{1:t-1})}_{\text{转移（预测）}} && \text{第一项不依赖 $r_{t-1}$，提到求和外} \\
+\text{增长：}\ P(r_t=r+1,x_{1:t}) &= p\big(x_t\mid x^{(r+1)}_t\big)\,(1-H)\,P(r_{t-1}=r,x_{1:t-1}) && \text{只有 $r_{t-1}=r$ 能长到 $r+1$} \\
+\text{变点：}\ P(r_t=0,x_{1:t}) &= p_0(x_t)\,H\sum_rP(r_{t-1}=r,x_{1:t-1})=p_0(x_t)\,H\,p(x_{1:t-1}) && \text{$p_0$：只靠先验的预测分布} \\
+P(r_t\mid x_{1:t}) &= P(r_t,x_{1:t})\big/p(x_{1:t}),\qquad p(x_{1:t})=\sum_{r}P(r_t=r,x_{1:t}) && \text{除以总和，让概率加起来等于 1}
+\end{aligned}
+$$
+</div>
+<p>每天要做的就是两句话。每条「这一段继续」的假设，概率乘以 $(1-H)$，再乘以它对今天数据的预测密度。另外新开一条「今天刚开始」的假设，概率是 $H$，乘以只靠先验的预测密度。预测得准的假设，概率就上升。最后的总和 $p(x_{1:t})$ 是整段数据的似然，可以用来比较不同的 $H$。</p>
+<p>这和 C05 的前向算法是同一套动作，$r_t$ 就是隐藏状态。「预测」一步把所有概率往右移一格，同时从每一处抽走比例 $H$，汇入 $r=0$。「更新」一步乘以预测似然再归一化。不同之处有两点。第一，$x_t$ 的分布依赖同一段里的历史观测，而普通隐马尔可夫模型只依赖当前状态；这种结构叫「段模型」或乘积划分模型。第二，每段的参数都是新抽的，不会像 C05 那样回到以前见过的状态。</p>
+<p><strong>预测似然怎么算？</strong>选共轭先验，就有现成的公式。以方差已知、均值未知的正态模型为例，这正是第 1 节回顾过的更新。先验是 $\N(\mu_0,\tau_0^2)$，运行长度为 $r$ 时段内有 $r$ 个观测，和为 $s_r$：</p>
+$$\frac1{v_r}=\frac1{\tau_0^2}+\frac r{\sigma^2},\qquad m_r=v_r\Big(\frac{\mu_0}{\tau_0^2}+\frac{s_r}{\sigma^2}\Big),\qquad p\big(x_t\mid x^{(r)}_t\big)=\N\big(x_t;\ m_r,\ v_r+\sigma^2\big).$$
+<p>$m_r$ 和 $v_r$ 是看完这 $r$ 个观测后，对本段均值的估计和它的方差。预测下一个观测时，方差再加上一份观测噪声 $\sigma^2$。</p>
+<p>所以每条假设只需保存两个数 $(r,s_r)$。看到 $x_t$ 后更新成 $(r,s)\to(r+1,s+x_t)$，新开的 $r=0$ 一支从 $(0,0)$ 开始。假设的条数每天多一条，第 $t$ 天的计算量是 $O(t)$。实际使用时，把概率小于 $10^{-6}$ 的假设删掉，或只保留概率最大的若干条，计算量就不会一直增长。</p>
+
+<div class="box example">
+  <div class="box-title">手算 BOCPD：前 3 步</div>
+  <p>$\sigma=1$ 已知，先验 $\mu\sim\N(0,1)$，常数危险 $H=0.2$（平均段长 5）；观测 $x=0.2,\ 0.4,\ 3.0$。</p>
+  <p class="step"><b>$t=1$</b>第一个观测必然开启一段：$\P(r_1=0)=1$。看到 $x_1$ 后更新均值的判断：精度 $1+1=2$，均值 $0.2/2=0.1$，也就是 $\N(0.1,0.5)$。</p>
+  <p class="step"><b>$t=2$ 预测</b>还没看 $x_2$ 时，$\P(r_2=1)=0.8$（继续），$\P(r_2=0)=0.2$（新段）。</p>
+  <p class="step"><b>$t=2$ 更新</b>看 $x_2=0.4$ 在两种假设下的预测密度。$r=0$ 只靠先验预测，$\N(0.4;\ 0,\ 1+1)=0.2710$；$r=1$ 用看过 $x_1$ 之后的预测，$\N(0.4;\ 0.1,\ 0.5+1)=0.3161$。</p>
+  <p>乘上各自的概率：$0.2\times0.2710=0.0542$，$0.8\times0.3161=0.2529$。除以两者之和，得 $\P(r_2=0)=0.1765$，$\P(r_2=1)=0.8235$。$x_2$ 与 $x_1$ 相近，「同一段」更可信。</p>
+  <p class="step"><b>$t=3$ 预测</b>$\P(r_3=0)=0.2$；$\P(r_3=1)=0.8\times0.1765=0.1412$（$x_2$ 开启的段继续）；$\P(r_3=2)=0.8\times0.8235=0.6588$（$x_1$ 开启的段继续）。</p>
+  <p class="step"><b>$t=3$ 更新</b>看 $x_3=3$ 在三条假设下的预测密度。$r=0$：只靠先验，$\N(3;\ 0,\ 2)=0.02973$。$r=1$：段内只有 $x_2$，对均值的判断是 $\N(0.2,0.5)$，所以 $\N(3;\ 0.2,\ 1.5)=0.02387$。$r=2$：段内有 $x_1,x_2$，精度 3、均值 $0.6/3=0.2$，所以 $\N(3;\ 0.2,\ 4/3)=0.01826$。</p>
+  <p>乘上各自的概率，得 $0.00595,\ 0.00337,\ 0.01203$。归一化得 $\P(r_3=0,1,2)=0.2785,\ 0.1579,\ 0.5636$。</p>
+  <p class="step"><b>解读</b>看到 3.0 之后，「刚刚开启新段」的概率从 0.2 提高到 0.28。「最近两步内有变点」的概率是 $0.2785+0.1579=0.44$。但最可能的仍是「没有变化」：只有一个离群值，还不足以下结论。如果第 4、第 5 个观测也都是 3，「第 3 天开启新段」这一支的概率会升到 0.43、0.55，超过其他各支。Python [7] 打印了前 3 步的数字，图 6 的「算例」模式可以复现。</p>
+</div>
+
+<p><strong>确认规则。</strong>运行长度的后验只是一组概率，本身不报警，还要约定什么时候算「发现了」。本章的模拟里知道真实变点 $\tau$ 在哪，所以用一条评分规则来量检测的快慢：若 $\P(r_t\lt t-\tau+10\mid x_{1:t})\gt0.5$，就说变点 $\tau$ 在时刻 $t$ 被「确认」。当前段的起点是 $t-r_t$，所以这个条件的意思是：有一半以上的把握认为，当前段开始于 $\tau-10$ 之后。也就是允许位置有 10 天的误差。</p>
+<p>这条规则只能用来事后评价，因为实际监控时并不知道 $\tau$。上线要换成不含 $\tau$ 的规则。例如，当前段开始于最近 30 天内的概率 $\P(r_t\lt30\mid x_{1:t})$ 超过某个门槛就报警，图 7 右图画的就是这个概率。</p>
+
+<div class="viz" id="viz-bocpd">
+  <p class="viz-title"><span class="viz-no">图 6</span>BOCPD 运行长度后验热力图</p>
+  <p class="viz-desc">这张图看「当前段持续了多久」的概率怎样随时间变化。「模拟」模式：300 天的标准化行情延迟，第 100、200 天后均值 0 → 1.5 → 0.5。模型设 $\sigma=1$ 已知，先验 $\mu\sim\N(0,2^2)$，常数危险 $H=1/\text{平均段长}$。左图：观测与真实的分段均值。右图：横轴是天，纵轴是运行长度，颜色是 $\log_{10}\P(r_t\mid x_{1:t})$，也就是概率的对数；橙点标出每天概率最大的运行长度，也就是最大后验（MAP）运行长度。「算例」模式是上面 3 个观测，切换时自动设 $H=0.2$。</p>
+  <div class="controls" id="ctl-bocpd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bocpd-x"></div>
+    <div class="sc-chart" id="ch-bocpd-r" style="height:360px"></div>
+  </div>
+  <div id="ro-bocpd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例（3 点）」，对照手算的 $\P(r_3=0,1,2)$。</li>
+      <li>选「模拟」，平均段长取 100，多次重新采样，看读数中两个变点各延迟几天确认。</li>
+      <li>把「平均段长 $1/H$」改为 10，再改为 1 000，看橙点有多乱。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>没有变点时，橙点沿一条斜率为 1 的对角线上升，因为运行长度每天加 1。变点之后几天，橙点「跳」到底部，重新开始一条对角线。</li>
+      <li>变化越大，确认越快。0 → 1.5 的变化通常在 10 天内被确认，Python [7] 重复 100 次，延迟的中位数是 5 天，中间一半落在 4–7 天。1.5 → 0.5 的变化较小，常要一两周，偶尔超过 30 天。</li>
+      <li>平均段长设为 10，等于事先就认为变化很频繁。读数里的延迟更小，但相当一部分是先验的功劳：即使没有变点，这条确认规则也常在几天内触发。橙点也经常被噪声打断，每条路径大幅回落 16–38 次，而真实变点只有 2 个。</li>
+      <li>设为 1 000 时更保守，确认稍慢，橙点的大幅回落减少到 2–8 次。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 常数危险 $H=0.01$ 意味着什么样的段长先验？(b) 若某时刻所有运行长度的预测密度都相同，后验会怎样变化？(c) BOCPD 与 C05 的两状态 HMM 对「状态」的理解有什么不同？</p>
+  <p><strong>答</strong>：(a) 段长服从均值 100 的几何分布，而且无记忆：已经持续多久，不影响明天结束的概率。(b) 每条假设都乘以同一个数，相对大小不变，所以今天的数据没有提供信息。后验就是预测步的结果：概率右移一格，并以比例 $H$ 汇入 0。(c) HMM 的状态个数固定，可以反复回到同一个状态。BOCPD 每段的参数重新抽取，不假设会回到旧状态，也无需事先指定有几种状态。</p>
+</details>
+
+<h3>3.7 波动率变点：突变 vs GARCH 的平滑变化</h3>
+<p>前面的变点都是均值变了。波动幅度也会突然改变。BTC 的年化波动率大约在 40%–80% 之间，除以 $\sqrt{365}$，折合日波动约 2.1%–4.2%。在交易所倒闭、监管冲击之类的事件期间，日波动可以在几天内翻倍。</p>
+<p>3.6 节的递推可以原样使用，只要换掉「预测似然」：段内均值已知、方差未知。日收益的均值和波动相比小得可以忽略，所以均值取 0。未知的是方差 $\sigma^2$。为了有现成的公式，改用它的倒数，也就是精度，并给它一个 Gamma 先验：$\lambda=1/\sigma^2\sim\text{Gamma}(\alpha_0,\beta_0)$，$\beta$ 是率参数。这里的 $\lambda$ 是精度，不是 EWMA 的权重；$\alpha,\beta$ 是 Gamma 分布的参数，不是 GARCH 的系数。</p>
+<p>推导分两步：先看 $r$ 个收益之后，对 $\lambda$ 的判断怎么更新；再把 $\lambda$ 的各种可能平均掉，得到下一个收益的预测分布。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\lambda\mid x_{1:r} &\sim \text{Gamma}\Big(\alpha_0+\frac r2,\ \beta_0+\frac12\sum_{i=1}^rx_i^2\Big) && \text{似然 $\propto\lambda^{1/2}e^{-\lambda x^2/2}$ 与 Gamma 相乘，指数分别相加} \\
+p(x\mid\alpha,\beta) &= \int_0^\infty\sqrt{\frac{\lambda}{2\pi}}e^{-\lambda x^2/2}\,\frac{\beta^\alpha}{\Gamma(\alpha)}\lambda^{\alpha-1}e^{-\beta\lambda}\,d\lambda && \text{正态密度 × Gamma 密度，对 $\lambda$ 积分} \\
+&= \frac{\beta^\alpha}{\Gamma(\alpha)\sqrt{2\pi}}\cdot\frac{\Gamma(\alpha+\frac12)}{(\beta+x^2/2)^{\alpha+1/2}} && \text{用 $\int\lambda^{a-1}e^{-b\lambda}d\lambda=\Gamma(a)/b^a$，$a=\alpha+\frac12$，$b=\beta+\frac{x^2}2$} \\
+&= t_{2\alpha}\Big(x;\ 0,\ \sqrt{\beta/\alpha}\Big) && \text{整理成 Student $t$ 密度（自由度 $2\alpha$，尺度 $\sqrt{\beta/\alpha}$）}
+\end{aligned}
+$$
+</div>
+<p>第一行说明更新有多简单：每看到一个收益 $x$，$\alpha$ 加 $\frac12$，$\beta$ 加 $x^2/2$。收益越大，$\beta$ 涨得越多，估计的波动就越高。最后一行说，预测分布是尾巴比正态厚的 $t$ 分布，因为我们对波动本身还不确定。数据越多，自由度 $2\alpha$ 越大，$t$ 分布就越接近正态。</p>
+<p>把这个预测分布代入 3.6 节的递推，就得到波动率的 BOCPD。</p>
+<p>另一种常见做法是取对数，把乘法变成加法：$\log x_t^2=\log\sigma_t^2+\log\varepsilon_t^2$。方差的变点就变成了均值的变点，可以用前面任何一种均值方法。代价是噪声 $\log\varepsilon^2$ 不再是正态，它服从 $\log\chi^2_1$ 分布，均值约 −1.27，方差 $\pi^2/2\approx4.93$，噪声不小。3.8 节还会遇到这个变换。</p>
+<p><strong>与 GARCH 的对比。</strong>A15 的 GARCH(1,1) 认为波动率每天都在<em>平滑地</em>调整：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$。这里的 $r_{t-1}$ 是昨天的收益，不是运行长度。任何冲击过了 $m$ 天，影响都缩小到 $(\alpha+\beta)^m$ 倍。变点模型的看法正相反：波动率在段内<em>恒定</em>，在变点处<em>突变</em>。</p>
+<p>现实大概介于两者之间。但如果真的发生了突变，却用 GARCH 去拟合，会出现三个问题。Python [8] 用模拟数据演示：前 400 天日波动 2.5%，后 200 天日波动 6%，每段之内的收益都是独立正态，没有任何波动聚集，所以真正的 $\alpha=0$。</p>
+<ul>
+  <li><strong>虚高的持续性</strong>：Lamoureux 与 Lastrapes（1990）、Mikosch 与 Stărică（2004）指出，数据里有突变时，GARCH 的 $\hat\alpha+\hat\beta$ 会被推向 1。这里全样本估出 $\hat\alpha=0.048$、$\hat\beta=0.952$，加起来正好落在 1 的边界上，这种情形叫 IGARCH，意思是冲击的影响永不消退。把两段分开拟合，$\hat\alpha$ 都是 0.000，「持续性」就不见了。GARCH 把一次突变误读成了极其持久的波动聚集。</li>
+  <li><strong>更嘈杂的波动估计</strong>：变点前真实波动恒为 2.5%，GARCH 却跟着每天的收益平方 $r^2$ 抖动，估计值在 2.34%–3.33% 之间游走。BOCPD 的估计稳得多。它对每种运行长度 $r$ 各算一个方差估计 $\E[\sigma^2\mid r]=\beta_r/(\alpha_r-1)$，再按后验概率加权平均。变点前的均方根误差（root mean squared error，RMSE），BOCPD 是 0.085，GARCH 是 0.337；变点 30 天之后，两者是 0.490 与 0.824。</li>
+  <li><strong>反应更慢</strong>：在这条路径上，BOCPD 4 天后确认变点，规则同 3.6 节。GARCH 的条件波动 14 天后才越过新旧两档的中点 4.25%。而且这里的 GARCH 参数是用全部数据估计的，包括变点之后的。实时监控时看不到未来，只会更差。</li>
+</ul>
+<p>反过来，如果真实波动率是平滑变化的，就像 3.8 节的随机波动率模型，那么 BOCPD 会把它切成许多小段，GARCH 或随机波动率模型更合适。也可以两者结合：段内用 GARCH，段与段之间允许突变。如果再假设市场只在固定的几套 GARCH 参数之间来回切换，切换方式和 C05 的隐马尔可夫模型一样，就叫马尔可夫切换 GARCH。</p>
+
+<div class="viz" id="viz-vol">
+  <p class="viz-title"><span class="viz-no">图 7</span>BOCPD 在波动率突变上的表现</p>
+  <p class="viz-desc">这张图比较波动突变之后，BOCPD 和 GARCH 谁跟得快、跟得稳。数据是 600 天的 BTC 日收益（%），前 400 天日波动 2.5%，之后跳到 $\sigma_2$。左图：灰色竖条是收益的绝对值，黑线是真实波动，橙线是 BOCPD 的估计，蓝线是 GARCH(1,1) 的条件波动，参数用全样本最大似然估计。右图：橙线是「当前段开始于最近 30 天内」的概率 $\P(r_t\lt30\mid x_{1:t})$；前 30 天它恒为 1，因为那时 $r_t$ 必然小于 30。先验取 $\alpha_0=2$、$\beta_0=9$。精度服从 Gamma 分布时，方差的平均是 $\beta/(\alpha-1)$，这里是 $9/(2-1)$，所以相当于事先认为 $\E[\sigma^2]=9$，日波动约 3%。</p>
+  <div class="controls" id="ctl-vol"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-vol-x"></div>
+    <div class="sc-chart" id="ch-vol-p"></div>
+  </div>
+  <div id="ro-vol"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「变点后日波动 $\sigma_2$」取 6，多次重新采样，比较读数中两者的延迟与 RMSE，再看 GARCH 的 $\hat\alpha+\hat\beta$。</li>
+      <li>$\sigma_2=3.5$（温和的变化）与 $\sigma_2=1.5$（波动下降），比较延迟。</li>
+      <li>$\sigma_2=2.5$，也就是没有变化，看右图的概率会不会误报。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\sigma_2=6$ 时，橙线在变点后几天到两周内跳到新水平，之后小幅波动。蓝线一路追着每天的大收益起伏，变点前也在 2.5% 上下游走。多数样本中，BOCPD 的延迟与两段 RMSE 都小于 GARCH。全样本 $\hat\alpha+\hat\beta$ 几乎总在 0.99 以上，这就是虚高的持续性。</li>
+      <li>$\sigma_2=3.5$ 时变化小，两者都要更久，常见 10–40 天。BOCPD 不一定更快，有时 200 天内都不确认。</li>
+      <li>$\sigma_2=1.5$ 的延迟多在 15–45 天，偶尔超过 100 天或不确认，远慢于上升到 6%。倍数相同时，波动下降也比上升更难察觉。从 2.5% 降到 1.5%，方差变成原来的 $1.5^2/2.5^2=0.36$ 倍。这时每天能积累的证据，也就是 3.4 节的 KL 散度 $I$，约是 0.19。反过来，方差上升到 1/0.36 倍时约是 0.38，多一倍，发现得就更快。原因是波动大的时候也常有收益很小的日子，几个小收益说明不了什么；波动小的时候却很少出现大收益，来一个就很可疑。</li>
+      <li>没有变化时，右图的概率在大部分日子低于 0.2，偶尔被几个大收益短暂抬到 0.5 以上，那是假警报。GARCH 常估出 $\hat\alpha\approx0$，这时 $\beta$ 取什么值拟合得都一样好，它的估计值没有意义。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 先验 $\text{Gamma}(2,9)$ 下，看到一个 $x=6$ 后，预测分布的自由度和尺度各是多少？(b) 为什么含突变的序列拟合 GARCH 会得到 $\alpha+\beta\approx1$？</p>
+  <p><strong>答</strong>：(a) $\alpha=2+0.5=2.5$，$\beta=9+6^2/2=9+18=27$。自由度 $2\alpha=5$，尺度 $\sqrt{27/2.5}=3.29$。(b) 突变之后，高波动会一直保持下去。GARCH 没有「换了一档」这个选项，只能把它解释成昨天的高波动几乎原样传到今天，所以 $\alpha+\beta$ 必须接近 1。</p>
+</details>
+
+<h3>3.8 序贯蒙特卡洛：粒子滤波</h3>
+<p>3.7 节假设波动率一段一段地恒定。现在换一种看法：波动率每天都在随机地变，但我们看不见，只能从收益去猜。这就是<strong>随机波动率模型</strong>（stochastic volatility，SV；Taylor 1986；Kim、Shephard 与 Chib 1998）：</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">随机波动率（SV）模型</div>
+  $$x_t=\mu+\phi(x_{t-1}-\mu)+\sigma_\eta\eta_t,\qquad y_t=e^{x_t/2}\varepsilon_t,\qquad \eta_t,\varepsilon_t\iid\N(0,1).$$
+  <p>第一个式子描述看不见的状态。$x_t$ 是第 $t$ 天的对数方差，方差的单位是 $\%^2$。$\mu$ 是它的长期平均。$\phi$ 是持续性，$|\phi|\lt1$，越接近 1，波动率偏离平均之后回来得越慢。$\sigma_\eta\gt0$ 是「波动率的波动」，决定波动率每天自己变多少。</p>
+  <p>第二个式子描述看得见的收益。$y_t$ 是日收益（%），等于当天的波动 $e^{x_t/2}$ 乘以一个标准正态的随机数。</p>
+  <p>文献里也常把 $\mu$ 挪到第二个式子，写成 $x_t=\phi x_{t-1}+\sigma_\eta\eta_t$、$y_t=c\,e^{x_t/2}\varepsilon_t$，其中 $c$ 就是 $e^{\mu/2}$。两种写法等价。</p>
+</div>
+<p>用对数方差而不用方差，是因为对数可以取任何值，再取指数就一定是正数。本节的例子取 $\mu=\log9$，典型的日波动（中位数）就是 $e^{\mu/2}=3\%$；$\phi=0.97$ 意味着一次偏离约 23 天才消掉一半。和 GARCH 的区别在于：GARCH 的今日波动由过去的收益完全决定，这里波动率还有自己的随机冲击 $\eta_t$。</p>
+<p>要做的事和 C04、C05 一样：根据到今天为止的收益，推断今天的状态 $x_t$。步骤也一样，先预测，再更新：</p>
+$$p(x_t\mid y_{1:t-1})=\int f(x_t\mid x_{t-1})\,p(x_{t-1}\mid y_{1:t-1})\,dx_{t-1},\qquad p(x_t\mid y_{1:t})=\frac{g(y_t\mid x_t)\,p(x_t\mid y_{1:t-1})}{p(y_t\mid y_{1:t-1})}.$$
+<p>$f$ 是状态从昨天到今天的转移密度，$g$ 是给定状态时收益的密度。左式把昨天的每一种可能往前推一步，再全部加起来；右式按今天的收益重新加权。</p>
+<p>困难在积分。这里 $g(y\mid x)=\N(y;0,e^x)$，状态藏在方差里，不是线性关系。滤波分布不再是正态，积分没有现成的公式，卡尔曼滤波不能直接用。可以像 3.7 节那样，对 $\log y_t^2$ 做线性化，再硬套卡尔曼滤波，这叫准极大似然（Harvey、Ruiz 与 Shephard 1994）。但 $\log\chi^2_1$ 噪声严重偏斜，当成正态会损失效率。</p>
+<p><strong>粒子滤波的想法</strong>是不求公式，改用一大群「猜测」来代表这个分布。每个猜测叫一个粒子，$x_t^{(i)}$ 是第 $i$ 个粒子猜的状态值，$W_t^{(i)}$ 是它的权重，猜得越靠谱权重越大。$N$ 个粒子合起来，$\{x_t^{(i)},W_t^{(i)}\}$ 就近似了滤波分布：$p(x_t\mid y_{1:t})\approx\sum_iW_t^{(i)}\delta_{x_t^{(i)}}$。$\delta_{x}$ 表示全部概率压在 $x$ 这一个点上。用起来很简单：想求什么的平均，就把各粒子的值按权重平均。</p>
+
+<p><strong>第一步：让粒子往前走，按数据加权。</strong>这就是第 1 节回顾过的重要性采样，只不过对象是整条路径 $x_{0:t}$。目标分布是看过数据之后的路径分布 $p$。我们没法直接从它抽样，就从一个容易抽的提议分布 $q$ 抽，再用权重 $p/q$ 修正。最省事的提议是不看数据，直接按状态方程往前模拟：</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(x_{0:t}\mid y_{1:t}) &\propto p(x_0)\prod_{s=1}^tf(x_s\mid x_{s-1})\,g(y_s\mid x_s) && \text{目标：每天走一步 $f$，再对上当天数据 $g$} \\
+q(x_{0:t}) &= p(x_0)\prod_{s=1}^tf(x_s\mid x_{s-1}) && \text{提议：只按状态方程往前模拟} \\
+w_t &= \frac{p(x_{0:t}\mid y_{1:t})}{q(x_{0:t})}\propto\prod_{s=1}^tg(y_s\mid x_s)=w_{t-1}\cdot g(y_t\mid x_t) && \text{$p(x_0)$ 和 $f$ 上下约掉，只剩似然} \\
+W_t^{(i)} &= w_t^{(i)}\Big/\sum_jw_t^{(j)} && \text{目标只知道到常数倍，除以总和就不用管常数}
+\end{aligned}
+$$
+</div>
+<p>结果很干净：每天把旧权重乘以今天的似然 $g(y_t\mid x_t)$ 就行。猜的波动和今天的收益对得上，权重就升；对不上，权重就降。这个做法叫序贯重要性采样（sequential importance sampling，SIS）。</p>
+<p><strong>问题：权重退化。</strong>权重是一天天乘起来的，小差距会越滚越大。假设粒子 A 每天的似然都只比粒子 B 高 10%，50 天之后，A 的权重就是 B 的 $1.1^{50}\approx117$ 倍。取对数看，$\log w_t=\sum_{s\le t}\log g(y_s\mid x_s)$ 是 $t$ 项之和，它在不同粒子之间的方差大致随 $t$ 线性增长，还原成权重之后，悬殊程度就指数增长。Kong、Liu 与 Wong（1994）证明了：把权重写成平均恰好为 1 的 $p/q$，并把观测也当作随机量一起平均，它的方差随时间只增不减。也就是说，只加权、不做别的处理，权重平均而言只会越来越悬殊。步数一多，权重就集中到少数几个粒子上，最后几乎全在一个粒子上，其余 $N-1$ 个粒子白算。粒子越多，撑得越久，但迟早会这样。</p>
+<p>退化有多严重，用<strong>有效样本量</strong>（effective sample size，ESS）来量，也就是这群权重不均的粒子抵得上多少个等权的粒子：</p>
+$$\text{ESS}=\frac{1}{\sum_iW_i^2}=\frac{\big(\sum_iw_i\big)^2}{\sum_iw_i^2}\in[1,N].$$
+<p>$N$ 个粒子等权时 $\text{ESS}=N$，一个粒子独占时 $\text{ESS}=1$。介于中间的例子：两个粒子的权重是 0.9 和 0.1，$\text{ESS}=1/(0.81+0.01)\approx1.22$，名义上有两个，实际只比一个强一点。它的用处来自 Kish 的近似：加权平均的方差约为 $\Var_p(\varphi)/\text{ESS}$，就像只有 ESS 个独立样本。</p>
+<p>Python [11] 在随机波动率模型上用了 $N=1000$ 个粒子，只加权、不做别的处理。第 10 天 ESS 还有 485.7，第 50 天剩 90.79，第 200 天只剩 2.26。</p>
+<p><strong>第二步：重采样</strong>（resampling）。这是 Gordon、Salmond 与 Smith（1993）的关键一步。按权重 $W^{(i)}$ 从当前粒子中有放回地抽 $N$ 个，然后把权重都重设为 $1/N$。权重大的粒子会被复制好几份，权重小的多半被淘汰。这样，计算资源就集中到了更可能的区域。两种常用的抽法：</p>
+<ul>
+  <li><strong>多项式重采样</strong>：抽 $N$ 个互相独立的随机数 $U_k\sim U(0,1)$。把各粒子的权重首尾相接，铺满 $[0,1]$，随机数落在谁的那一段，就选中谁。</li>
+  <li><strong>系统重采样</strong>：只抽一个 $U\sim U(0,1)$，然后取等间隔的 $N$ 个位置 $(U+k)/N$，$k=0,\dots,N-1$，同样看落在谁的那一段。这样，每个粒子被复制的次数只能是 $NW^{(i)}$ 向下或向上取整，$\lfloor NW^{(i)}\rfloor$ 或 $\lceil NW^{(i)}\rceil$。例如权重 0.3、$N=10$，不管 $U$ 是多少，都正好复制 3 份。两种抽法复制次数的平均都等于 $NW^{(i)}$，所以都是无偏的，但系统重采样额外带来的随机性小得多。</li>
+</ul>
+<p>重采样也有代价。它本身会引入噪声；反复复制之后，很多粒子的历史会追溯到同一个祖先，路径的多样性就丢了。所以常用<strong>自适应重采样</strong>：只在 $\text{ESS}\lt N/2$ 时才做。Python [11] 比较了三种做法，各重复 20 次，$N=500$，看对数似然估计的标准差，越小越好。每步做多项式重采样是 0.854，每步做系统重采样是 0.563，只在需要时做系统重采样是 0.370。</p>
+<p>把上面几步合起来，就是最基本的粒子滤波：</p>
+
+<div class="box thm" id="fx-6">
+  <div class="box-title">bootstrap 粒子滤波（Gordon、Salmond 与 Smith 1993）</div>
+  <p>初始化：$x_0^{(i)}\sim p(x_0)$，$W_0^{(i)}=1/N$。对 $t=1,2,\dots$：</p>
+  <ol style="margin:0">
+    <li><b>预测</b>：$x_t^{(i)}\sim f(x_t\mid x_{t-1}^{(i)})$，每个粒子按状态方程往前走一步。</li>
+    <li><b>加权</b>：$\tilde w_t^{(i)}=W_{t-1}^{(i)}\,g(y_t\mid x_t^{(i)})$。它们的和是今天数据的似然的估计，$\hat p(y_t\mid y_{1:t-1})=\sum_i\tilde w_t^{(i)}$。再归一化：$W_t^{(i)}=\tilde w_t^{(i)}/\sum_j\tilde w_t^{(j)}$。</li>
+    <li><b>估计</b>：任何函数 $\varphi$ 的平均用加权平均代替，$\E[\varphi(x_t)\mid y_{1:t}]\approx\sum_iW_t^{(i)}\varphi(x_t^{(i)})$。同时算 $\text{ESS}_t=1/\sum_i(W_t^{(i)})^2$。</li>
+    <li><b>重采样</b>（每步，或 $\text{ESS}_t\lt N/2$ 时）：按 $W_t$ 给每个新粒子抽一个祖先编号 $a^{(i)}$，令 $x_t^{(i)}\leftarrow x_t^{(a^{(i)})}$，$W_t^{(i)}\leftarrow1/N$。</li>
+  </ol>
+  <p>把每天的似然估计乘起来，得到整段数据的似然估计 $\hat p(y_{1:T})=\prod_t\hat p(y_t\mid y_{1:t-1})$。它对任意 $N$ 都是<strong>无偏</strong>的（Del Moral 2004）。取对数之后则平均偏低，偏差约为 $-\tfrac12\Var(\log\hat p)$。</p>
+</div>
+<p>「加权」这一步里，权重加起来为什么就是似然？今天收益的似然，是 $g$ 在「预测」分布下的平均：$p(y_t\mid y_{1:t-1})=\int g(y_t\mid x_t)\,p(x_t\mid y_{1:t-1})\,dx_t$。走完预测这一步，新位置的粒子配上旧权重 $W_{t-1}^{(i)}$，代表的正是预测分布。所以这个平均就用 $\sum_iW_{t-1}^{(i)}g(y_t\mid x_t^{(i)})$ 来估计，也就是 $\sum_i\tilde w_t^{(i)}$。</p>
+<p>为什么无偏，取了对数却偏低？看一个极简的例子。真值是 1，估计值一半机会是 0.5，一半机会是 1.5，平均正好是 1，无偏。取对数后是 −0.69 和 0.41，平均是 −0.14，低于 $\log1=0$。对数把偏低的那一次拉得更低，却没有把偏高的那一次抬得同样高。这就是 Jensen 不等式。至于偏多少，假设 $\log\hat p$ 近似正态，均值为 $m$、方差为 $s^2$，那么 $\hat p$ 的平均是 $e^{m+s^2/2}$。无偏要求它等于 $p$，所以 $m=\log p-s^2/2$，正好低了方差的一半。</p>
+
+<div class="box example">
+  <div class="box-title">手算：3 个粒子的一步</div>
+  <p>预测步之后，3 个粒子的对数方差为 $x^{(1,2,3)}=1.5,\ 2.2,\ 3.0$，对应日波动 $e^{x/2}=2.117\%,\ 3.004\%,\ 4.482\%$；权重原本相等。今天的收益 $y=6\%$。</p>
+  <p class="step"><b>第 1 步</b>算似然，也就是每个粒子猜的波动下，6% 这个收益有多可能出现。公式是正态密度 $g(y\mid x)=\frac1{\sqrt{2\pi e^x}}\exp\big(-\frac{y^2}{2e^x}\big)$。代入 $y^2=36$，$e^x=4.482,\ 9.025,\ 20.09$，得 $g=0.0034,\ 0.0181,\ 0.0363$。</p>
+  <p class="step"><b>第 2 步</b>归一化：总和 0.0578，$W=0.0587,\ 0.3127,\ 0.6286$。一个 6% 的收益让「低波动」粒子几乎出局。</p>
+  <p class="step"><b>第 3 步</b>$\text{ESS}=1/(0.0587^2+0.3127^2+0.6286^2)=1/0.4963=2.015$：3 个粒子只相当于约 2 个等权样本。</p>
+  <p class="step"><b>第 4 步</b>系统重采样，$U=0.3$。三个位置是 $(0.3+k)/3=0.1,\ 0.433,\ 0.767$。累积权重 $0.0587,\ 0.3714,\ 1$ 把 $[0,1]$ 切成三段。0.1 落在第 2 段，0.433 与 0.767 都落在第 3 段，所以选中粒子 $(2,3,3)$：低波动粒子被淘汰，高波动粒子复制两份。</p>
+  <p class="step"><b>第 5 步</b>滤波估计：$\E[x\mid y]\approx\sum W x=2.662$，对应日波动约 $e^{1.331}=3.78\%$。这一步用的是重采样之前的权重。Python [9] 与图 8 给出同样的数字。</p>
+</div>
+
+<div class="viz" id="viz-pf3">
+  <p class="viz-title"><span class="viz-no">图 8</span>一步的解剖：3 个粒子的加权与重采样</p>
+  <p class="viz-desc">这张图把上面的手算画出来。左图：横轴是粒子的位置，也就是对数方差，柱高是归一化权重；灰虚线是似然 $g(y\mid x)$ 随 $x$ 的变化，已缩放到同样的高度。右图：三个粒子的权重首尾相接，把 $[0,1]$ 切成 3 段；红色竖线是系统重采样的 3 个位置 $(U+k)/3$，落在哪一段就选中哪个粒子。这张图没有随机性。</p>
+  <div class="controls" id="ctl-pf3"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pf3-w"></div>
+    <div class="sc-chart" id="ch-pf3-r"></div>
+  </div>
+  <div id="ro-pf3"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$y=6$、$U=0.3$，对照手算。</li>
+      <li>把「今天的收益 $y$」拖到 0.5（很平静的一天）和 12（极端行情），看左图的柱子和读数里的 ESS。</li>
+      <li>拖动 $U$，看右图三条红线一起移动，选中的粒子何时改变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$y=6$ 时 $W=(0.059,0.313,0.629)$，ESS 2.015，选中 $(2,3,3)$。</li>
+      <li>$y$ 很小时低波动粒子权重最大。$y$ 很大时，权重几乎全部压到第 3 个粒子上，ESS 接近 1，因为只有它猜的波动勉强配得上这么大的收益。收益越「出乎意料」，权重退化越严重。$y$ 在 3 附近时，三个粒子都说得通，权重最均匀，ESS 最大，约 2.99。</li>
+      <li>每个粒子被复制的次数总是 $\lfloor3W_i\rfloor$ 或 $\lceil3W_i\rceil$；改变 $U$ 只在这两者之间切换。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-ess">
+  <p class="viz-title"><span class="viz-no">图 9</span>权重退化、ESS 与重采样的作用</p>
+  <p class="viz-desc">这张图看不重采样会怎样。左图：横轴是天，纵轴是 $\text{ESS}_t/N$（对数），1 表示全部粒子都有用。右图：橙线是滤波得到的日波动，黑线是真实日波动。数据来自随机波动率模型（$\phi=0.97$，$\sigma_\eta=0.2$，$\mu=\log9$），共 300 天。读数中的「$\log\hat p(y)$ 标准差」，来自同一份数据上 10 次独立运行。</p>
+  <div class="controls" id="ctl-ess"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ess-e"></div>
+    <div class="sc-chart" id="ch-ess-v"></div>
+  </div>
+  <div id="ro-ess"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「不重采样（SIS）」，再选「每步重采样」，对比两张图。</li>
+      <li>在「每步重采样」下切换「多项式」和「系统」，看读数中 $\log\hat p(y)$ 的标准差。</li>
+      <li>选「ESS &lt; N/2 时」，再看这个标准差和重采样的次数。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不重采样时 ESS 一路下滑：$N=1000$ 时第 30 天只剩约 5%–15%，第 100 天只剩几个，第 300 天约为 1。此后橙线实际上只是一两条按状态方程随机走的路径，数据再也纠正不了它，所以会偏离黑线。</li>
+      <li>每步重采样时，ESS 大多稳定在 $N$ 的 75%–100%，只在大收益的日子短暂下探，最低可到百分之几。橙线紧跟真实波动，因为差的粒子每天都被换掉。</li>
+      <li>$\log\hat p(y)$ 的标准差，系统重采样通常小于多项式，「ESS &lt; N/2 时」通常更小，和 Python [11] 的顺序一致。只用 10 次运行算出的标准差本身也有噪声，单次比较可能颠倒。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-cloud">
+  <p class="viz-title"><span class="viz-no">图 10</span>粒子云与随机波动率模型的滤波波动</p>
+  <p class="viz-desc">这张图看粒子滤波能把看不见的波动率跟到多准。同一个随机波动率模型，300 天，每步做系统重采样。左图：每个橙点是一个粒子猜的日波动 $e^{x/2}$，每天随机显示至多 40 个；黑线是真实日波动。右图：橙线是粒子滤波的估计，阴影是 90% 区间，黑线是真实日波动，蓝虚线是最简单的办法，20 日滚动标准差。</p>
+  <div class="controls" id="ctl-cloud"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cloud-p"></div>
+    <div class="sc-chart" id="ch-cloud-v"></div>
+  </div>
+  <div id="ro-cloud"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「粒子数 $N$」从 10 增加到 3 000，看橙线从什么时候起不再变化。</li>
+      <li>多次重新采样，比较读数中粒子滤波与 20 日滚动标准差的 RMSE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N=10$ 时粒子云稀疏、跳跃，橙线抖动明显。$N\ge300$ 后橙线基本稳定，再增加粒子只让云更密，不再明显改变估计。这时剩下的误差来自数据本身，不是粒子不够。</li>
+      <li>粒子滤波的对数波动 RMSE 通常略低于 20 日滚动标准差，Python [11] 中是 0.264 对 0.295。波动快速上升时，它反应也更快。</li>
+      <li>90% 区间很宽。一天只有一个收益，而小收益在高波动的日子也很常见，所以单日收益里关于当日波动的信息本来就很少。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>怎么知道粒子滤波算得对？</strong>找一个有标准答案的问题来考它。线性高斯模型就是：卡尔曼滤波能给出精确的滤波分布。Python [10] 用 $\phi=0.9$ 的 AR(1) 状态加观测噪声，两种噪声的方差都是 1（$q=r=1$），$T=200$，看粒子滤波的均值离卡尔曼的均值多远。</p>
+<ul>
+  <li>误差按 $1/\sqrt N$ 下降，粒子数每乘以 4，误差约减半。粒子从 50 个增加到 200 个，RMSE 从 0.1625 降到 0.0790；增加到 5 000 个，只剩 0.0160。</li>
+  <li>对数似然的估计也越来越准。$N=50$ 时平均是 $-369.36$，比精确值 $-365.80$ 低约 3.6，标准差 2.31。$N=5000$ 时标准差降到 0.16，均值也几乎等于精确值。小 $N$ 时偏低，正是前面说的取对数带来的偏差。</li>
+</ul>
+
+<div class="viz" id="viz-pfkf">
+  <p class="viz-title"><span class="viz-no">图 11</span>粒子滤波 vs 卡尔曼（线性高斯模型）</p>
+  <p class="viz-desc">这张图用卡尔曼的精确答案检验粒子滤波。模型是 $x_t=0.9x_{t-1}+w_t$，$y_t=x_t+v_t$，$q=r=1$，$T=200$。左图：前 80 天，灰点是观测，黑线是卡尔曼的滤波均值，橙线是当前 $N$ 下粒子滤波的均值。右图：横轴是粒子数 $N$，纵轴是两个均值之间的 RMSE，两轴都是对数；每个点是 5 次运行的平均，点线是斜率 $-1/2$ 的参考线，代表误差按 $1/\sqrt N$ 下降。</p>
+  <div class="controls" id="ctl-pfkf"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pfkf-p"></div>
+    <div class="sc-chart" id="ch-pfkf-r"></div>
+  </div>
+  <div id="ro-pfkf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「粒子数 $N$」取 10、100、2 000，看左图橙线和黑线差多少。</li>
+      <li>重新采样，看右图斜率是否稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N=10$ 时橙线明显偏离黑线；$N\ge500$ 时几乎重合。</li>
+      <li>右图的点大致平行于斜率 $-1/2$ 的参考线：粒子数每乘以 100，误差约缩小 10 倍。</li>
+      <li>读数中，粒子的对数似然随 $N$ 增大靠近卡尔曼的精确值，小 $N$ 时多半偏低。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>用粒子似然估计参数。</strong>到目前为止，$\phi$、$\sigma_\eta$、$\mu$ 都当作已知。实际上要从数据里估，办法是最大似然：哪个参数让数据最可能出现，就选哪个。粒子滤波运行时顺便给出的 $\hat p(y_{1:T})$，正好就是需要的似然，和 C04 里卡尔曼滤波的预测误差分解起同样的作用。</p>
+<p>区别是它带噪声：同一个参数跑两次，会得到不同的值。好在它无偏。Python [10] 在 $T=20$、$N=50$ 下跑了 4 000 次，$\E[\hat p/p]=1.0035\pm0.0341$，和 1 没有可见的差别；取对数后 $\E[\log\hat p-\log p]=-0.485$，确实偏低。</p>
+<p>只有一个未知参数时，在网格上逐个试就够了。Python [11] 把 $\sigma_\eta$、$\mu$ 固定为真值，对每个候选 $\phi$ 跑 5 次、$N=500$。平均对数似然在 $\phi=0.97$ 处最大，正是真值，比左右两个网格点高出约 1.8 和 0.9 个对数单位。同一个 $\phi$ 重复跑，单次结果的标准差是 0.3–0.6，5 次取平均之后更小，所以噪声还不至于改变结论。</p>
+<p>参数有好几个时，网格试不过来，而噪声又会让数值优化器失灵：它以为目标变好了，其实只是运气。标准做法是粒子边际 Metropolis–Hastings（particle marginal Metropolis–Hastings，PMMH；Andrieu、Doucet 与 Holenstein 2010）。它还是 A13 的 Metropolis–Hastings 抽样：每一步比较新旧参数的「似然 × 先验」，提议分布不对称时再加一个修正，决定是否接受新参数。唯一的不同，是把算不出来的精确似然换成 $\hat p$。因为 $\hat p$ 无偏，这条链最后的平稳分布恰好是精确的后验，不是近似。</p>
+
+<div class="viz" id="viz-plik">
+  <p class="viz-title"><span class="viz-no">图 12</span>粒子似然 vs $\phi$</p>
+  <p class="viz-desc">这张图看带噪声的似然能不能找回真实的 $\phi$。先用真实 $\phi$ 模拟 400 天的随机波动率数据，$\sigma_\eta=0.2$、$\mu=\log9$ 当作已知；再对网格上的每个 $\phi$ 各跑 3 次粒子滤波。横轴是候选的 $\phi$，纵轴是 $\log\hat p(y)$ 减去网格上的最大均值，所以均值线的最高点是 0，单次的点可以比 0 高。点是单次结果，线是 3 次的均值，虚线是真实 $\phi$。</p>
+  <div class="controls" id="ctl-plik"></div>
+  <div class="sc-chart" id="ch-plik" style="height:330px"></div>
+  <div id="ro-plik"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「粒子数 $N$」分别取 30 与 1 000，比较同一个 $\phi$ 上 3 个点散得多开。</li>
+      <li>把「真实 $\phi$」改为 0.9 和 0.99，多次重新采样，看曲线的尖平和最高点的位置。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N=30$ 时，同一 $\phi$ 的 3 个点上下相差可达几个对数单位，最高点可能因此跳到相邻网格。$N=1000$ 时散布缩小到零点几。粒子越多，似然的噪声越小。</li>
+      <li>似然曲线在真实 $\phi$ 附近最高，但相当平坦。真值 0.97 时，换一份数据，$\hat\phi$ 会在 0.95–0.99 之间变动。这是数据只有 400 天造成的，加粒子也没用。</li>
+      <li>真值越接近 1，曲线越尖。真值 0.99 时，$\phi=0.9$ 处通常低几十个以上对数单位，个别样本只差几个。真值 0.9 时，0.8–0.95 之间只差几个单位，$\hat\phi$ 可能落在 0.8–0.93。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>局限。</strong>粒子滤波怕状态的维数高。维数越高、观测的信息越多，随便猜一个粒子就越难每一维都猜对，走一步权重就退化得很厉害。所需粒子数随维数指数增长（Bengtsson、Bickel 与 Li 2008）。有两条出路。状态有几十维以上时，常改用集合卡尔曼滤波，它用一群样本来估计卡尔曼公式里的协方差。另一条是改进提议分布，让粒子往前走时就参考今天的 $y_t$，而不是闭着眼走；「引导式」粒子滤波和辅助粒子滤波属于这一类。</p>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 4 个粒子的未归一化权重为 1、1、1、5，ESS 是多少？(b) 为什么 bootstrap 粒子滤波的权重只剩似然？(c) $\hat p(y_{1:T})$ 无偏，为什么 $\log\hat p$ 平均偏低？</p>
+  <p><strong>答</strong>：(a) 总和是 8，$W=(0.125,0.125,0.125,0.625)$，$\sum W^2=0.4375$，ESS $=2.29$。(b) 提议分布就是状态转移密度，在目标与提议之比中约掉了。(c) $\log$ 是凹函数，Jensen 不等式给出 $\E[\log\hat p]\le\log\E[\hat p]=\log p$；$\log\hat p$ 近似正态时，偏差约为 $-\Var(\log\hat p)/2$。</p>
+</details>
+
+<h3>3.9 实务：阈值、多数据流与报警之后</h3>
+<p><strong>误报的代价 vs 迟报的代价。</strong>阈值不该凭感觉定，要看两种错误各花多少钱。Python [5] 做了一个示意的计算。设每次误报的成本为 1，包括一次不必要的降仓与人工排查；失效后每多运行一天，成本 0.5；真实失效平均 500 天一次。那么每 1 000 天里约有 $1000/\text{ARL}_0$ 次误报，约有 2 次真实失效，每次拖 $\text{ARL}_1$ 天。期望成本约为 $1000/\text{ARL}_0+2\times0.5\times\text{ARL}_1$。</p>
+<p>$\delta=1$ 时，$h=2$ 的成本是 30.39，其中 25.94 花在误报上，占 85%。$h=4$ 降到 11.37，$h=5$ 是 11.45，$h=6$ 又升到 12.77，因为发现得太晚。网格上的最优是 $h=4.5$。成本在最优点附近很平坦，所以 $h$ 差零点几无所谓，但不能差一大截。</p>
+<p><strong>策略失效本来就难以及时发现。</strong>日收益均值从 +0.10% 降到 −0.10%，年化夏普从 +1.9 变到 −1.9，听起来是天壤之别。但每天的波动有 1%，按标准差算，变化只有 $\delta=0.2$。按这个变化设计、$\text{ARL}_0=500$ 的 CUSUM，平均要 84 天才能报警（Python [5]）。所以监控策略时，不要只盯着盈亏，应优先监控噪声更小的<em>中间量</em>：成交率、滑点、库存周转、与对手方的价差，以及逆向选择，也就是成交后几秒内价格往不利方向走了多少。</p>
+<p><strong>独立性假设。</strong>CUSUM 的 ARL 公式假设各天的观测独立。如果噪声有正的自相关，一次偏高之后往往接着偏高，$S_t$ 就更容易被连续推上去，误报会大幅增加。Python [5] 换成自相关系数 $\rho=0.3$ 的 AR(1) 噪声，边际方差仍为 1，$h=5$ 的 $\text{ARL}_0$ 就从名义的 931 降到 193。负的自相关相反，误报会变少，但算好的 ARL 同样不准。对策是先用 AR / ARMA 模型（A14）减去可预测的部分；波动有聚集时，再除以 GARCH（A15）估计的当天波动。然后监控这样标准化之后的残差。</p>
+<p><strong>多个数据流同时监控。</strong>同时监控 $K$ 个交易所的行情流或 $K$ 个策略，就是 A09 的多重检验。每条流的 $\text{ARL}_0$ 都是 931 时，整体的误报间隔大约只有 $931/K$。Python [12] 算了 250 天内至少一次误报的概率：监控 1 条流是 0.234，10 条是 0.928，50 条是 1.000，也就是几乎必然误报。</p>
+<p>修正的办法和 Bonferroni 类似：让每条流的 $\text{ARL}_0$ 乘以 $K$。$\text{ARL}_0$ 近似随 $e^h$ 增长，所以要乘以 $K$，阈值只需增加约 $\log K$。监控 10 条流时，$h=5+\log10=7.30$，误报概率回到 0.221；50 条流时，$h=5+\log50=8.91$，误报概率 0.200。代价是检测延迟从 10.4 天增加到 15.0 天和 18.2 天。</p>
+<p>如果能接受「报警中有一定比例是误报」，可以改为控制错误发现率（FDR）：把各条流的统计量换算成 $p$ 值，再用 A09 的 BH 方法决定哪些报警需要人工处理。</p>
+<p><strong>报警之后怎么办？</strong></p>
+<ul>
+  <li><strong>先确认，再行动</strong>：报警只说明证据足够强，不说明一定变了。对数据流故障，第一步是检查数据源，例如某个交易所的 API 有没有改字段、时区或精度。对策略，检查有没有结构性原因，例如费率调整、对手方变化、市场结构变化。</li>
+  <li><strong>只用变点之后的数据重新估计</strong>：CUSUM 在报警时顺便估计了变化的起点，就是让累计证据最大的那个起点，$\argmax_k\sum_{i=k}^T\ell_i$。BOCPD 直接给出运行长度后验。用 $\hat\tau$ 之后的数据重新估计波动率、相关性与策略参数。BOCPD 的预测分布更省事：它把各种运行长度下的预测按 $\P(r_t\mid x_{1:t})$ 加权平均，换了一段之后，旧数据的权重自然就小了。</li>
+  <li><strong>按后验概率连续地调整仓位</strong>，而不是一刀切。例如仓位乘以 $1-\P(\text{最近 30 天内有变点})$。又如波动目标策略，设 $\sigma^*$ 是想要的波动水平，用 BOCPD 或粒子滤波估出当前波动 $\hat\sigma_t$，把仓位设为 $\sigma^*/\hat\sigma_t$。</li>
+  <li><strong>重置监控</strong>：重新估计后，以新的基准重新启动 CUSUM，从 $S=0$ 开始。否则它还在和旧基准比，会不断报警。</li>
+</ul>
+
+<details class="quiz"><summary>自测 3.9</summary>
+  <p>(a) 20 个策略各用 $\text{ARL}_0\approx931$ 的 CUSUM 监控，一年（365 天）里平均会有多少次误报？(b) 为什么监控成交滑点往往比监控盈亏更快发现策略问题？</p>
+  <p><strong>答</strong>：(a) 约 $20\times365/931\approx7.8$ 次。(b) 盈亏的噪声极大，失效引起的均值变化除以噪声之后很小，也就是 $\delta$ 小，每天的证据 $I=\delta^2/2$ 更小。滑点等中间量噪声小，同一个问题造成的标准化变化更大，而检测延迟大致按 $1/\delta^2$ 缩短。</p>
+</details>
+
+<details class="verify" id="verify-d10">
+  <summary>验证：扫描统计量恒等式与零分布、CUSUM 算例与 ARL（Markov 链 / Siegmund / 模拟 / $e^h$ 下界 / Lorden）、EWMA 方差、Shiryaev–Roberts 鞅、BOCPD 算例与共轭预测分布、粒子滤波算例、ESS、与卡尔曼对照、似然无偏性</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛行使用固定种子）；Python 参考值来自 <code>code/D10_changepoint.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-7">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>均值变点（方差已知）的似然比统计量是 $\max_kZ_k^2$，其中 $Z_k^2=\frac{k(n-k)}n(\bar x_1-\bar x_2)^2/\sigma^2$。它的零分布不是 $\chi^2_1$，临界值随 $n$ 缓慢增长，应模拟、置换或查 sup-F 表。</li>
+    <li>变点不止一个时，最小化「各段代价 + 每切一刀的罚项」。最优分割给出精确解；PELT 用剪枝得到同样的解，计算量通常降到线性。</li>
+    <li>CUSUM $S_t=\max(0,S_{t-1}+\ell_t)$ 是对所有候选变化时刻取最大的似然比。误报间隔 $\text{ARL}_0\ge e^h$，检测延迟约 $h/I$。变化前后的分布写对时，它在 Lorden 的最坏情形标准下是最优的。</li>
+    <li>EWMA 不需要指定变化幅度，$\lambda$ 决定它对小变化还是大变化更敏感，弱点是「惯性」。Shiryaev–Roberts 对候选时刻求和，$R_t-t$ 是鞅，所以 $\text{ARL}_0\ge A$。</li>
+    <li>贝叶斯在线变点检测（BOCPD）把运行长度当作隐藏状态，递推和 HMM 前向算法相同。常数危险等于假设段长服从几何分布；用共轭模型，每一步都有现成的公式。</li>
+    <li>波动率发生突变，却用 GARCH 拟合，会得到 $\alpha+\beta\approx1$ 的虚假持续性。</li>
+    <li>粒子滤波就是一步步做重要性采样，再加上重采样。有效样本量（ESS）用来诊断权重退化。误差 $\propto1/\sqrt N$。似然估计无偏，取对数后有偏，可用于网格搜索或粒子边际 MH（PMMH）。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>似然比扫描（单变点）</td><td>事后检验一段数据是否断开</td><td>独立；分布的类型已知</td><td>误用 $\chi^2_1$ 临界值；变点在两端；数据自相关</td><td>置换检验、sup-F、多变点方法</td></tr>
+<tr><td>二分分割 / PELT</td><td>离线找多个变点</td><td>段内独立同分布；总代价是各段代价之和</td><td>罚项太小，切得太碎；变化是渐变的</td><td>趋势滤波、平滑模型</td></tr>
+<tr><td>CUSUM</td><td>在线监控，大致知道要抓多大的变化</td><td>变化前后的分布已知；独立</td><td>真实变化远小于设计变化；自相关；正常水平自己在漂移</td><td>EWMA、GLR-CUSUM（对变化幅度也取最大）</td></tr>
+<tr><td>EWMA</td><td>变化幅度未知、偏小</td><td>独立</td><td>变化发生时统计量恰好偏低（惯性）</td><td>CUSUM、几个不同的 $\lambda$ 一起用</td></tr>
+<tr><td>BOCPD</td><td>想要概率，而不只是报警；每段的参数各不相同</td><td>段内独立同分布；共轭先验；危险函数</td><td>平滑漂移被切成碎段；危险率或先验设得不合适</td><td>HMM（C05）、随机波动率模型</td></tr>
+<tr><td>GARCH</td><td>波动率平滑变化、有聚集</td><td>参数稳定</td><td>结构突变，造成虚假持续性</td><td>变点 + GARCH、马尔可夫切换 GARCH</td></tr>
+<tr><td>卡尔曼滤波</td><td>线性高斯状态空间</td><td>线性、正态</td><td>非线性观测，如随机波动率；厚尾</td><td>扩展 / 无迹卡尔曼（EKF / UKF）、粒子滤波</td></tr>
+<tr><td>粒子滤波</td><td>状态维数低，非线性或非高斯</td><td>能从状态方程抽样，能算似然</td><td>高维状态；不重采样；极端观测</td><td>引导式 / 辅助粒子滤波、集合卡尔曼</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章把前面几条线索连在了一起：</p>
+<ul>
+  <li><strong>检验这条线</strong>：CUSUM 来自 C03 的 SPRT，误报间隔的下界来自 Ville 不等式。扫描统计量是 A08 的似然比检验，它的临界值之所以特殊，是因为遇上了 A09 的多重检验。</li>
+  <li><strong>隐藏状态这条线</strong>：BOCPD 用的是 C05 前向算法的同一套「预测、更新」，只是隐藏状态换成了「运行长度」，而且今天数据的分布还依赖同一段里的历史观测。每一步的预测分布来自 A13 的共轭更新。粒子滤波把 C04 的卡尔曼递推推广到非线性、非高斯模型，权重就是 C12 中见过的重要性权重；在线性高斯模型上，粒子越多，它越接近卡尔曼滤波。</li>
+  <li><strong>波动率这条线</strong>：变点模型认为波动率是突变，A15 的 GARCH 认为是平滑变化。用错模型，会得到虚假的持续性。D03 讲过 OU 过程，也就是带弹簧、会被拉回均值的随机游走。让对数方差服从 OU 过程，再按天离散化，就是本章的随机波动率模型。</li>
+  <li><strong>应用</strong>：D08 的配对交易需要监控两个价格之间的协整关系是否断裂，CUSUM 与 BOCPD 正是这里的工具。B18 讨论的非平稳性，说的也是「产生数据的规律会变」。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>D10 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C03」「C05」与「C04」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C03：CUSUM 就是一串 SPRT；C05：BOCPD 就是运行长度上的前向算法；C04：粒子滤波是卡尔曼的非线性推广。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>[1]–[12] 依次对应：滚动检验的误报、扫描统计量、分割算法、CUSUM 算例与 ARL、EWMA / Shiryaev–Roberts、BOCPD、波动率变点 vs GARCH、粒子滤波（算例、卡尔曼对照、随机波动率模型、$\phi$ 网格）、多数据流。只用 numpy / scipy。完整脚本见 <a href="code/D10_changepoint.py"><code>code/D10_changepoint.py</code></a>。</p>
+<pre><code class="language-python" id="code-d10">"""D10 变点检测与序贯蒙特卡洛 —— 朴素滚动检验的误报、似然比扫描统计量与其零分布、二分分割与 PELT、
+CUSUM（手算算例、Markov 链 ARL、Siegmund 近似、模拟）、EWMA 与 Shiryaev–Roberts、贝叶斯在线变点检测（BOCPD）、
+波动率变点 vs GARCH、粒子滤波（3 粒子算例、与卡尔曼对照、似然无偏性、随机波动率模型、φ 的网格似然）、多数据流监控。
+场景：监控交易策略收益是否失效、BTC 波动率体制是否切换、交易所行情流是否出故障。
+运行：python D10_changepoint.py   （Python 3.13+，numpy、scipy）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from scipy import stats, optimize
+
+rng = np.random.default_rng(1010)
+np.set_printoptions(precision=4, suppress=True)
+
+
+# ---------------------------------------------------------------- 工具函数
+def scan_stat(x, sigma=1.0):
+    """单个均值变点（方差已知）：Z_k² = k(n−k)/n · (x̄_{1:k} − x̄_{k+1:n})² / σ²，k = 1..n−1。"""
+    x = np.asarray(x, float); n = len(x); k = np.arange(1, n)
+    c = np.cumsum(x)[:-1]
+    m1, m2 = c / k, (x.sum() - c) / (n - k)
+    return k, k * (n - k) / n * (m1 - m2) ** 2 / sigma ** 2
+
+
+def cusum(x, delta, h):
+    """CUSUM：S_t = max(0, S_{t−1} + δ(x_t − δ/2))；报警后归零重新开始。"""
+    S, out, alarms = 0.0, [], []
+    for t, xt in enumerate(x, 1):
+        S = max(0.0, S + delta * (xt - delta / 2))
+        out.append(S)
+        if S &gt;= h:
+            alarms.append(t); S = 0.0
+    return np.array(out), alarms
+
+
+def cusum_arl_mc(h, delta, mu, m=200):
+    """Brook–Evans Markov 链近似：把 [0, h) 切成 m 个格子，ARL = (I − Q)^{-1} 1 在状态 0 处的值。
+    增量 ℓ = δx − δ²/2，x ~ N(μ, 1) ⇒ ℓ ~ N(δμ − δ²/2, δ²)。"""
+    w = 2 * h / (2 * m - 1); c = np.arange(m) * w
+    mean, sd = delta * mu - delta ** 2 / 2, delta
+    up = (c[None, :] + w / 2 - c[:, None] - mean) / sd       # 从 i 到 j 的上界（标准化）
+    lo = (c[None, :] - w / 2 - c[:, None] - mean) / sd
+    Q = stats.norm.cdf(up) - stats.norm.cdf(lo)
+    Q[:, 0] = stats.norm.cdf((w / 2 - c - mean) / sd)          # 落到 0 以下也归入状态 0
+    return np.linalg.solve(np.eye(m) - Q, np.ones(m))[0]
+
+
+def siegmund(h, delta, mu):
+    """Siegmund 近似：把 CUSUM 写成标准形式 S/δ，阈值 h/δ，参考值 k = δ/2，漂移 Δ = μ − δ/2，b = h/δ + 1.166。"""
+    b, D = h / delta + 1.166, mu - delta / 2
+    return b * b if abs(D) &lt; 1e-12 else (np.exp(-2 * D * b) + 2 * D * b - 1) / (2 * D * D)
+
+
+def run_length_sim(stat_step, reps, rng, max_t=200000):
+    """并行模拟 reps 条链直到全部报警，返回各自的报警时刻。stat_step(S, rng) → (新 S, 是否报警)。"""
+    S = np.zeros(reps); T = np.zeros(reps, int); alive = np.ones(reps, bool); t = 0
+    while alive.any() and t &lt; max_t:
+        t += 1
+        S_new, hit = stat_step(S, rng)
+        S = np.where(alive, S_new, S)
+        newly = alive &amp; hit
+        T[newly] = t; alive &amp;= ~hit
+    return T
+
+
+def ewma_arl_mc(L, lam, mu, m=151, z0=0.0):
+    """单侧（上侧）EWMA：Z_t = (1−λ)Z_{t−1} + λx_t，Z_t &gt; L·σ_Z 报警，σ_Z = √(λ/(2−λ))。Markov 链近似，下界截断在 −6σ_Z。"""
+    sz = np.sqrt(lam / (2 - lam)); ucl, lcl = L * sz, -6 * sz
+    edges = np.linspace(lcl, ucl, m + 1); c = (edges[:-1] + edges[1:]) / 2
+    mean = (1 - lam) * c[:, None] + lam * mu
+    cdf = stats.norm.cdf((edges[None, :] - mean) / lam)
+    Q = np.diff(cdf, axis=1); Q[:, 0] += cdf[:, 0]               # 低于下界的质量并入最低格
+    i0 = np.argmin(np.abs(c - z0 * sz))                        # 起点 Z_0 = z0·σ_Z（默认 0）
+    return np.linalg.solve(np.eye(m) - Q, np.ones(m))[i0]
+
+
+def calibrate(f, target, lo, hi):
+    """二分法：找 θ 使 f(θ) = target（f 单调增）。"""
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if f(mid) &lt; target else (lo, mid)
+    return (lo + hi) / 2
+
+
+def bocpd(x, hazard, pred_logpdf, init_stats, update_stats, rmax=None):
+    """贝叶斯在线变点检测。r_t = x_t 所在段内、x_t 之前的观测个数（r_t = 0 表示 x_t 开启新段）。
+    递推：P(r_t, x_{1:t}) = p(x_t | r_t 对应的段内历史) · Σ P(r_t | r_{t−1}) P(r_{t−1}, x_{1:t−1})。
+    返回 R[t, r] = P(r_t = r | x_{1:t})。"""
+    n = len(x); R = np.zeros((n, n))
+    logp = np.array([0.0]); st = init_stats(1)                   # t = 1：r_1 = 0 的概率为 1
+    for t in range(n):
+        if t &gt; 0:                                                  # 预测（转移）步
+            grow = logp + np.log(1 - hazard)
+            cp = np.logaddexp.reduce(logp) + np.log(hazard)
+            logp = np.r_[cp, grow]
+            st = [np.r_[a0, a] for a0, a in zip(init_stats(1), st)]
+        logp = logp + pred_logpdf(x[t], st)                        # 乘以预测似然
+        logp -= np.logaddexp.reduce(logp)
+        R[t, :len(logp)] = np.exp(logp)
+        st = update_stats(st, x[t])
+    return R
+
+
+# 已知方差的正态均值模型：先验 μ ~ N(m0, τ0²)，充分统计量 (段内样本数 n, 段内和 s)
+def normal_mean_model(m0, tau0, sigma):
+    def init(k): return [np.zeros(k), np.zeros(k)]
+    def pred(xt, st):
+        n, s = st; prec = 1 / tau0 ** 2 + n / sigma ** 2
+        mean = (m0 / tau0 ** 2 + s / sigma ** 2) / prec
+        return stats.norm.logpdf(xt, mean, np.sqrt(1 / prec + sigma ** 2))
+    def upd(st, xt): return [st[0] + 1, st[1] + xt]
+    return init, pred, upd
+
+
+# 均值为 0、方差未知的正态：精度 ~ Gamma(α0, β0)（β 为率参数），预测分布 t_{2α}(0, √(β/α))
+def normal_var_model(a0, b0):
+    def init(k): return [np.full(k, a0), np.full(k, b0)]
+    def pred(xt, st):
+        a, b = st
+        return stats.t.logpdf(xt, 2 * a, 0, np.sqrt(b / a))
+    def upd(st, xt): return [st[0] + 0.5, st[1] + xt * xt / 2]
+    return init, pred, upd
+
+
+def bocpd_detect(R, tau, tol=10):
+    """检测时刻（0 起的下标）：t ≥ τ 中第一个使 P(r_t &lt; t − τ + tol | x_{1:t}) &gt; 0.5 的 t，
+    即「后验认为当前段开始于 τ − tol 之后」（允许变点位置估计有 tol 天的误差）。"""
+    for t in range(tau, R.shape[0]):
+        if R[t, :t - tau + tol].sum() &gt; 0.5: return t
+    return R.shape[0] - 1
+
+
+def garch_filter(r, omega, alpha, beta, s0):
+    s2 = np.empty(len(r)); s2[0] = s0
+    for t in range(1, len(r)):
+        s2[t] = omega + alpha * r[t - 1] ** 2 + beta * s2[t - 1]
+    return s2
+
+
+def garch_fit(r):
+    def nll(th):
+        th = np.clip(th, -30, 30)
+        om, a, b = np.exp(th[0]), 1 / (1 + np.exp(-th[1])), 1 / (1 + np.exp(-th[2]))
+        b = b * (1 - a)                                            # 保证 α + β &lt; 1
+        s2 = garch_filter(r, om, a, b, r.var())
+        return 0.5 * np.sum(np.log(2 * np.pi * s2) + r * r / s2)
+    th = optimize.minimize(nll, [np.log(r.var() * 0.05), -2.0, 2.0], method="Nelder-Mead",
+                           options={"maxiter": 4000, "xatol": 1e-8, "fatol": 1e-8}).x
+    th = np.clip(th, -30, 30)
+    a = 1 / (1 + np.exp(-th[1])); b = (1 - a) / (1 + np.exp(-th[2]))
+    return np.exp(th[0]), a, b
+
+
+def systematic_resample(w, u):
+    """系统重采样：位置 (u + k)/N，k = 0..N−1，u ∈ [0, 1)。返回被选中的粒子编号。"""
+    N = len(w); pos = (u + np.arange(N)) / N
+    return np.minimum(np.searchsorted(np.cumsum(w), pos), N - 1)
+
+
+def pf_bootstrap(y, N, x0_sampler, propagate, loglik_obs, rng, resample=True, ess_frac=1.0, method="sys"):
+    """bootstrap 粒子滤波。返回滤波均值、ESS 序列、对数似然估计、（可选）粒子。"""
+    x = x0_sampler(N, rng); logw = np.zeros(N); T = len(y)
+    mean, ess, ll = np.empty(T), np.empty(T), 0.0
+    for t in range(T):
+        x = propagate(x, rng)                                      # 预测：从状态方程抽样
+        lw_inc = loglik_obs(y[t], x)                               # 权重 × 观测似然
+        lw = logw + lw_inc
+        c = np.max(lw); w_un = np.exp(lw - c)
+        ll += c + np.log(w_un.sum()) - (np.log(np.exp(logw - logw.max()).sum()) + logw.max())   # log Σ W_{t−1} g_t
+        w = w_un / w_un.sum()
+        mean[t] = np.sum(w * x); ess[t] = 1 / np.sum(w * w)
+        if resample and ess[t] &lt; ess_frac * N + 1e-9:
+            ii = systematic_resample(w, rng.random()) if method == "sys" else rng.choice(N, N, p=w)   # 系统 / 多项式重采样
+            x = x[ii]; logw = np.zeros(N)
+        else:
+            logw = np.log(w + 1e-300)
+    return mean, ess, ll
+
+
+def kalman_ar1(y, phi, q, r, m0, P0):
+    m, P, ll = m0, P0, 0.0; out = np.empty(len(y))
+    for t, yt in enumerate(y):
+        m, P = phi * m, phi * phi * P + q
+        S = P + r; v = yt - m
+        ll += -0.5 * (np.log(2 * np.pi * S) + v * v / S)
+        K = P / S; m, P = m + K * v, (1 - K) * P
+        out[t] = m
+    return out, ll
+
+
+# ---------------------------------------------------------------- [1]
+print("[1] 朴素做法：每天对最近 30 天的平均收益做单侧 z 检验（5%），策略其实从未失效")
+mu0, sig = 0.10, 1.0                      # 日收益均值 0.10%，日波动 1%（年化夏普约 1.9）
+reps, days, win = 4000, 365, 30
+X = rng.normal(mu0, sig, (reps, days + win))
+cs = np.cumsum(X, 1); roll = (cs[:, win:] - cs[:, :-win]) / win          # 第 t 天的 30 日均值
+z = (roll - mu0) / (sig / np.sqrt(win))
+fa = (z &lt; -1.645).any(1)
+first = np.where(fa, np.argmax(z &lt; -1.645, 1) + 1, np.nan)
+print(f"    一年内至少一次「失效」误报的概率 = {fa.mean():.3f}（单次检验只有 5%）；首次误报的中位时间 {np.nanmedian(first):.0f} 天")
+print(f"    每天单独检验时，一年内的期望误报次数 = {(z &lt; -1.645).sum(1).mean():.1f}")
+
+# ---------------------------------------------------------------- [2]
+print("\n[2] 似然比扫描统计量：n = 250 天，第 150 天后均值下降 0.5σ")
+n, tau, dlt = 250, 150, 0.5
+x = rng.normal(0, 1, n); x[tau:] -= dlt
+k, Z2 = scan_stat(x)
+kh = k[np.argmax(Z2)]
+print(f"    max_k Z_k² = {Z2.max():.3f}，位置 k̂ = {kh}（真值 150）")
+# 验证：Z_k² = 2·[ℓ₁(k) − ℓ₀]，ℓ₀ 是不分段、ℓ₁ 是在 k 处分两段的对数似然（方差已知）
+ll0 = -0.5 * np.sum((x - x.mean()) ** 2)
+ll1 = -0.5 * (np.sum((x[:kh] - x[:kh].mean()) ** 2) + np.sum((x[kh:] - x[kh:].mean()) ** 2))
+print(f"    2(ℓ₁ − ℓ₀) = {2 * (ll1 - ll0):.3f}，与 Z_k̂² 相同")
+null = {}
+for nn in [50, 250, 1000]:
+    m_ = np.array([scan_stat(rng.normal(0, 1, nn))[1].max() for _ in range(4000)])
+    null[nn] = m_
+    print(f"    零假设下 max Z² 的 95% 分位数（n = {nn:4d}，4000 次模拟）= {np.quantile(m_, 0.95):.2f}；"
+          f"用 χ²₁ 临界值 3.84 的误报率 = {(m_ &gt; 3.841).mean():.3f}")
+crit250 = np.quantile(null[250], 0.95)
+pv = (null[250] &gt;= Z2.max()).mean()
+print(f"    本例：模拟 p 值 = {pv:.4f}（若错用 χ²₁：p = {stats.chi2.sf(Z2.max(), 1):.2e}）")
+
+# ---------------------------------------------------------------- [3]
+print("\n[3] 多个变点：二分分割 vs 最优分割（PELT），罚项 β = 2 log n")
+segs = [(0, 150, 0.0), (150, 300, 1.0), (300, 450, -0.5), (450, 600, 0.5)]
+y = np.concatenate([rng.normal(m_, 1, b - a) for a, b, m_ in segs]); n = len(y)
+beta = 2 * np.log(n)
+
+def binseg(y, a, b, thr, out):
+    if b - a &lt; 4: return
+    k_, z_ = scan_stat(y[a:b])
+    j = np.argmax(z_)
+    if z_[j] &gt; thr:
+        out.append(a + k_[j]); binseg(y, a, a + k_[j], thr, out); binseg(y, a + k_[j], b, thr, out)
+bs = []; binseg(y, 0, n, beta, bs); bs = sorted(int(v) for v in bs)
+cs1 = np.r_[0, np.cumsum(y)]; cs2 = np.r_[0, np.cumsum(y * y)]
+def cost(s, t): return cs2[t] - cs2[s] - (cs1[t] - cs1[s]) ** 2 / (t - s)   # 段 (s, t] 的残差平方和 = −2ℓ + 常数
+def pelt(prune=True):
+    F = np.full(n + 1, np.inf); F[0] = -beta; last = np.zeros(n + 1, int); cand = [0]; evals = 0
+    for t in range(1, n + 1):
+        vals = [F[s] + cost(s, t) + beta for s in cand]; evals += len(cand)
+        j = int(np.argmin(vals)); F[t] = vals[j]; last[t] = cand[j]
+        if prune: cand = [s for s, v in zip(cand, vals) if v - beta &lt;= F[t]]   # F(s)+C(s,t) &gt; F(t) 的 s 永远不会最优
+        cand.append(t)
+    cps, t = [], n
+    while t &gt; 0: t = last[t]; cps.append(t)
+    return sorted(int(v) for v in cps)[1:], F[n], evals
+cp_op, F_op, ev_op = pelt(False); cp_pe, F_pe, ev_pe = pelt(True)
+print(f"    真实变点 [150, 300, 450]；二分分割 {bs}；最优分割 {cp_op}；PELT {cp_pe}")
+print(f"    目标函数值：最优分割 {F_op:.3f}，PELT {F_pe:.3f}（相同）；代价计算次数 {ev_op} vs {ev_pe}（剪枝省去 {1 - ev_pe / ev_op:.1%}）")
+
+# ---------------------------------------------------------------- [4]
+print("\n[4] 手算 CUSUM：标准化观测，设计变化 δ = 1，log LR_t = x_t − 0.5，阈值 h = 2")
+xe = np.array([0.2, -0.4, 1.3, 0.9, 1.6, 0.7])
+S = 0.0
+for t, xt in enumerate(xe, 1):
+    S_new = max(0.0, S + (xt - 0.5))
+    print(f"    t={t}: x={xt:+.1f}, log LR = {xt - 0.5:+.1f}, S = max(0, {S:.1f} {xt - 0.5:+.1f}) = {S_new:.1f}" + ("  ← 报警 (S ≥ 2)" if S_new &gt;= 2 and S &lt; 2 else ""))
+    S = S_new
+
+# ---------------------------------------------------------------- [5]
+print("\n[5] 平均运行长度：δ = 1 的 CUSUM。ARL₀ = 无变化时的平均误报间隔；ARL₁ = 一开始就变化时的平均检测时间")
+print("     h    ARL₀(Markov链)  ARL₀(Siegmund)  ARL₀(模拟)   e^h     ARL₁(Markov链)  ARL₁(Siegmund)  ARL₁(模拟)  h/KL")
+for h in [2.0, 3.0, 4.0, 5.0, 6.0]:
+    a0, a1 = cusum_arl_mc(h, 1.0, 0.0), cusum_arl_mc(h, 1.0, 1.0)
+    def step0(S, r, h=h): S = np.maximum(0, S + r.normal(0, 1, S.shape) - 0.5); return S, S &gt;= h
+    def step1(S, r, h=h): S = np.maximum(0, S + r.normal(1, 1, S.shape) - 0.5); return S, S &gt;= h
+    T0 = run_length_sim(step0, 2000, rng); T1 = run_length_sim(step1, 4000, rng)
+    print(f"    {h:.0f}   {a0:9.1f}      {siegmund(h, 1, 0):9.1f}     {T0.mean():8.1f}   {np.exp(h):7.1f}   {a1:9.2f}       {siegmund(h, 1, 1):9.2f}      {T1.mean():7.2f}   {h / 0.5:5.1f}")
+h5 = 5.0
+print(f"    h = 5：ARL₀ ≈ {cusum_arl_mc(h5, 1, 0):.0f} 天（约 {cusum_arl_mc(h5, 1, 0) / 365:.1f} 年一次误报），ARL₁ ≈ {cusum_arl_mc(h5, 1, 1):.1f} 天")
+print("    成本权衡（示意）：每次误报成本 1，未发现失效每天成本 0.5，真实变化平均 500 天一次；每 1000 天的期望成本 ≈ 1000/ARL₀ + 2·0.5·ARL₁")
+hg = np.arange(1.0, 8.01, 0.25)
+cost = [1000 / cusum_arl_mc(h, 1, 0) + 2 * 0.5 * cusum_arl_mc(h, 1, 1) for h in hg]
+for h in [2.0, 3.0, 4.0, 5.0, 6.0]:
+    print(f"      h = {h:.0f}：误报项 {1000 / cusum_arl_mc(h, 1, 0):6.2f}，延迟项 {cusum_arl_mc(h, 1, 1):5.2f}，合计 {1000 / cusum_arl_mc(h, 1, 0) + cusum_arl_mc(h, 1, 1):6.2f}")
+print(f"      网格（步长 0.25）上的最优 h = {hg[int(np.argmin(cost))]:.2f}，成本 {min(cost):.2f}")
+h02 = calibrate(lambda h: cusum_arl_mc(h, 0.2, 0.0), 500, 0.05, 5)
+print(f"    策略失效：日均收益从 +0.10% 降到 −0.10%（σ = 1%，δ = 0.2σ），按 δ = 0.2 设计、ARL₀ = 500：h = {h02:.3f}，ARL₁ = {cusum_arl_mc(h02, 0.2, 0.2):.0f} 天")
+# 自相关的影响：AR(1) 噪声（边际方差 1）
+for rho in [0.3]:
+    def step_ar(S, r, rho=rho):
+        e = step_ar.e = rho * step_ar.e + np.sqrt(1 - rho ** 2) * r.normal(0, 1, S.shape)
+        S = np.maximum(0, S + e - 0.5); return S, S &gt;= 5.0
+    step_ar.e = rng.normal(0, 1, 2000)
+    Tar = run_length_sim(step_ar, 2000, rng)
+    print(f"    若噪声其实是 AR(1)，ρ = {rho}（边际方差仍为 1），h = 5 的 ARL₀（模拟）= {Tar.mean():.0f}，名义值 931")
+
+# ---------------------------------------------------------------- [6]
+print("\n[6] EWMA vs CUSUM vs Shiryaev–Roberts：都校准到 ARL₀ = 500，比较不同真实变化 δ 下的 ARL₁")
+hc = calibrate(lambda h: cusum_arl_mc(h, 1.0, 0.0), 500, 1, 8)
+cfg = {"CUSUM(δ*=1)": lambda mu: cusum_arl_mc(hc, 1.0, mu)}
+for lam in [0.05, 0.2, 0.5]:
+    Lc = calibrate(lambda L: ewma_arl_mc(L, lam, 0.0), 500, 1, 5)
+    cfg[f"EWMA(λ={lam})"] = (lambda mu, L=Lc, l=lam: ewma_arl_mc(L, l, mu))
+    print(f"    EWMA λ = {lam}：L = {Lc:.3f}")
+print(f"    CUSUM δ* = 1：h = {hc:.3f}")
+shifts = [0.25, 0.5, 1.0, 1.5, 2.0, 3.0]
+for lam in [0.05, 0.2]:
+    Lc = calibrate(lambda L: ewma_arl_mc(L, lam, 0.0), 500, 1, 5)
+    print(f"    EWMA λ = {lam} 若变化发生时 Z 恰在 −2σ_Z（不利起点）：δ = 1 的 ARL₁ = {ewma_arl_mc(Lc, lam, 1.0, z0=-2.0):.1f}（从 0 出发 {ewma_arl_mc(Lc, lam, 1.0):.1f}）；CUSUM 的最坏起点就是 S = 0：{cusum_arl_mc(hc, 1.0, 1.0):.1f}")
+print("    真实 δ:      " + "".join(f"{s_:&gt;8.2f}" for s_ in shifts))
+for nm, f in cfg.items():
+    print(f"    {nm:&lt;13}" + "".join(f"{f(s_):8.1f}" for s_ in shifts))
+# Shiryaev–Roberts：R_t = (1 + R_{t−1})·LR_t；R_t − t 在无变化时是鞅 ⇒ ARL₀ ≥ A
+def sr_step(A, mu):
+    def f(R, r): R = (1 + R) * np.exp(r.normal(mu, 1, R.shape) - 0.5); return R, R &gt;= A
+    return f
+for A in [300.0, 400.0]:
+    T0 = run_length_sim(sr_step(A, 0.0), 3000, rng); T1 = run_length_sim(sr_step(A, 1.0), 3000, rng)
+    print(f"    Shiryaev–Roberts A = {A:.0f}：ARL₀(模拟) = {T0.mean():.0f}（≥ A），ARL₁ = {T1.mean():.2f}")
+
+# ---------------------------------------------------------------- [7]
+print("\n[7] BOCPD 手算算例：σ = 1 已知，先验 μ ~ N(0, 1)，常数危险 H = 0.2，数据 0.2, 0.4, 3.0")
+init, pred, upd = normal_mean_model(0.0, 1.0, 1.0)
+xe = np.array([0.2, 0.4, 3.0])
+Re = bocpd(xe, 0.2, pred, init, upd)
+for t in range(3):
+    print(f"    t={t + 1}: P(r_t = 0, 1, 2 | x_1:t) = {Re[t, :3]}")
+# 逐步打印第 2、3 步的中间量
+p0 = stats.norm.pdf(0.4, 0, np.sqrt(2)); p1 = stats.norm.pdf(0.4, 0.1, np.sqrt(1.5))
+print(f"    t=2：预测密度 r=0：N(0.4; 0, 2) = {p0:.4f}；r=1：N(0.4; 0.1, 1.5) = {p1:.4f}；"
+      f"未归一化 0.2×{p0:.4f} = {0.2 * p0:.4f}，0.8×{p1:.4f} = {0.8 * p1:.4f}")
+q0 = stats.norm.pdf(3.0, 0, np.sqrt(2)); q1 = stats.norm.pdf(3.0, 0.2, np.sqrt(1.5)); q2 = stats.norm.pdf(3.0, 0.2, np.sqrt(4 / 3))
+print(f"    t=3：预测密度 r=0：N(3; 0, 2) = {q0:.5f}，r=1（只用 x₂）：N(3; 0.2, 1.5) = {q1:.5f}，r=2（用 x₁,x₂）：N(3; 0.2, 4/3) = {q2:.5f}")
+pri = np.array([0.2, 0.8 * Re[1, 0], 0.8 * Re[1, 1]]); un = pri * np.array([q0, q1, q2])
+print(f"         先验（转移后）{pri}；乘以预测密度 {un}；归一化 {un / un.sum()}")
+
+print("\n    完整序列：行情延迟（标准化）在第 100、200 天变化，均值 0 → 1.5 → 0.5，H = 1/100")
+n = 300; xl = np.r_[rng.normal(0, 1, 100), rng.normal(1.5, 1, 100), rng.normal(0.5, 1, 100)]
+init, pred, upd = normal_mean_model(0.0, 2.0, 1.0)
+R = bocpd(xl, 1 / 100, pred, init, upd)
+rmap = R.argmax(1)
+drops = [t + 1 for t in range(1, n) if rmap[t] &lt; rmap[t - 1] - 5]
+print(f"    MAP 运行长度出现大幅回落的时刻（t，1 起）：{drops}")
+for tc in [100, 200]:
+    det = bocpd_detect(R, tc)
+    print(f"    变点 {tc}：P(r_t &lt; t − {tc} + 10) 首次超过 0.5 的时刻 t = {det + 1}，延迟 {det + 1 - tc} 天")
+
+# ---------------------------------------------------------------- [8]
+dl = []
+for _ in range(100):
+    xm = np.r_[rng.normal(0, 1, 100), rng.normal(1.5, 1, 100)]
+    Rm = bocpd(xm, 1 / 100, pred, init, upd)
+    dl.append(bocpd_detect(Rm, 100) + 1 - 100)
+print(f"    100 次重复（均值 0 → 1.5）：延迟中位数 {np.median(dl):.0f} 天，四分位数 [{np.quantile(dl, 0.25):.0f}, {np.quantile(dl, 0.75):.0f}]")
+print("\n[8] 波动率变点：BTC 日收益（%），第 400 天日波动从 2.5% 跳到 6%；BOCPD（精度 ~ Gamma）vs GARCH(1,1)")
+r = np.r_[rng.normal(0, 2.5, 400), rng.normal(0, 6.0, 200)]
+init, pred, upd = normal_var_model(2.0, 9.0)   # α₀ = 2，β₀ = 9：先验 E[σ²] = β₀/(α₀−1) = 9
+R = bocpd(r, 1 / 250, pred, init, upd)
+det = bocpd_detect(R, 400)
+om, a, b = garch_fit(r)
+s2 = garch_filter(r, om, a, b, r[:50].var())
+mid = (2.5 + 6.0) / 2
+gdet = next(t for t in range(400, 600) if np.sqrt(s2[t]) &gt; mid)
+print(f"    BOCPD：P(r_t &lt; t − 400 + 10) 首次 &gt; 0.5 在 t = {det + 1}，延迟 {det + 1 - 400} 天")
+print(f"    GARCH(1,1) 全样本 MLE：ω = {om:.3f}，α = {a:.3f}，β = {b:.3f}，α+β = {a + b:.4f}（数据其实是两段独立同分布：真 α = 0）")
+print(f"    GARCH 条件波动首次超过中点 {mid:.2f}% 在 t = {gdet + 1}，延迟 {gdet + 1 - 400} 天；变点前 GARCH 波动的范围 [{np.sqrt(s2[50:400]).min():.2f}, {np.sqrt(s2[50:400]).max():.2f}]%")
+# BOCPD 的波动估计：按运行长度后验混合 E[σ² | r] = β_r/(α_r − 1)
+ev = np.zeros(len(r))
+for t in range(len(r)):
+    rr_ = np.arange(t + 1); cs_ = np.r_[0, np.cumsum(r[:t + 1] ** 2)]
+    a_r = 2.0 + (rr_ + 1) / 2; b_r = 9.0 + (cs_[t + 1] - cs_[t - rr_]) / 2      # 含 x_t 在内的段内统计量
+    ev[t] = np.sum(R[t, :t + 1] * b_r / (a_r - 1))
+truev = np.r_[np.full(400, 2.5), np.full(200, 6.0)]
+for nm_, est in [("BOCPD", np.sqrt(ev)), ("GARCH", np.sqrt(s2))]:
+    print(f"    {nm_} 波动估计的 RMSE：变点前（t = 51–400）{np.sqrt(np.mean((est[50:400] - 2.5) ** 2)):.3f}，变点后 30 天起（t = 431–600）{np.sqrt(np.mean((est[430:] - 6.0) ** 2)):.3f}")
+oa = [garch_fit(seg) for seg in (r[:400], r[400:])]
+print(f"    分段拟合：前段 α̂ = {oa[0][1]:.3f}，后段 α̂ = {oa[1][1]:.3f}（≈ 0：段内条件方差几乎是常数，「持续性」消失）")
+print(f"    全样本 GARCH 的冲击半衰期 log 0.5 / log(α+β) = " + (f"{np.log(0.5) / np.log(a + b):.0f} 天" if a + b &lt; 0.99999 else "∞（α+β 落在 1 的边界上，IGARCH）")
+      + "：一次结构突变被解释成「极其持久的波动聚集」")
+
+
+# ---------------------------------------------------------------- [9]
+print("\n[9] 粒子滤波手算：3 个粒子（对数方差 x，单位 %²），观测日收益 y = 6%")
+xp = np.array([1.5, 2.2, 3.0])
+lw = stats.norm.logpdf(6.0, 0, np.exp(xp / 2))
+w = np.exp(lw - lw.max()); w /= w.sum()
+print(f"    σ = e^(x/2) = {np.exp(xp / 2)}；似然 g = {np.exp(lw)}")
+print(f"    归一化权重 = {w}；ESS = 1/Σw² = {1 / np.sum(w * w):.3f}")
+idx = systematic_resample(w, 0.3)
+print(f"    系统重采样 u = 0.3：位置 {(0.3 + np.arange(3)) / 3}，累积权重 {np.cumsum(w)} → 选中粒子 {idx + 1}（1 起）")
+print(f"    加权均值 E[x | y] ≈ Σ w x = {np.sum(w * xp):.4f}，对应波动 ≈ {np.exp(np.sum(w * xp) / 2):.3f}%")
+
+# ---------------------------------------------------------------- [10]
+print("\n[10] 线性高斯模型上的粒子滤波 vs 卡尔曼：x_t = 0.9x_{t−1} + w（q = 1），y_t = x_t + v（r = 1），T = 200")
+phi, q, rr, T = 0.9, 1.0, 1.0, 200
+xs = np.zeros(T); xprev = rng.normal(0, np.sqrt(q / (1 - phi ** 2)))
+for t in range(T): xprev = phi * xprev + rng.normal(0, 1); xs[t] = xprev
+ys = xs + rng.normal(0, 1, T)
+km, kll = kalman_ar1(ys, phi, q, rr, 0.0, q / (1 - phi ** 2))
+P0 = q / (1 - phi ** 2)
+x0s = lambda N, g: g.normal(0, np.sqrt((P0 - q) / phi ** 2), N)      # φ²·Var + q = P0：propagate 后为平稳分布
+prop = lambda x, g: phi * x + g.normal(0, np.sqrt(q), len(x))
+obs = lambda yt, x: stats.norm.logpdf(yt, x, 1.0)
+print(f"    卡尔曼精确对数似然 = {kll:.3f}")
+for N in [50, 200, 1000, 5000]:
+    errs, lls = [], []
+    for _ in range(20):
+        pm, _, pll = pf_bootstrap(ys, N, x0s, prop, obs, rng)
+        errs.append(np.sqrt(np.mean((pm - km) ** 2))); lls.append(pll)
+    print(f"    N = {N:5d}：滤波均值与卡尔曼的 RMSE = {np.mean(errs):.4f}；对数似然估计 均值 {np.mean(lls):.3f}，标准差 {np.std(lls):.3f}")
+
+print("    似然估计的无偏性（T = 20，N = 50，4000 次）：")
+T2 = 20; ys2 = ys[:T2]; _, kll2 = kalman_ar1(ys2, phi, q, rr, 0.0, P0)
+reps2, N2 = 4000, 50
+xx = rng.normal(0, np.sqrt((P0 - q) / phi ** 2), (reps2, N2)); llhat = np.zeros(reps2)
+for t in range(T2):
+    xx = phi * xx + rng.normal(0, 1, xx.shape)
+    lw = stats.norm.logpdf(ys2[t], xx, 1.0); c = lw.max(1, keepdims=True); ww = np.exp(lw - c)
+    llhat += c[:, 0] + np.log(ww.mean(1)); ww /= ww.sum(1, keepdims=True)
+    pos = (rng.random((reps2, 1)) + np.arange(N2)) / N2
+    ii = np.minimum((np.cumsum(ww, 1)[:, None, :] &lt; pos[:, :, None]).sum(-1), N2 - 1)
+    xx = np.take_along_axis(xx, ii, 1)
+ratio = np.exp(llhat - kll2)
+print(f"    E[p̂(y)/p(y)] = {ratio.mean():.4f} ± {1.96 * ratio.std() / np.sqrt(reps2):.4f}（无偏 ⇒ 1）；"
+      f"E[log p̂ − log p] = {np.mean(llhat - kll2):.4f}（对数是有偏的，约为 −Var/2 = {-np.var(llhat - kll2) / 2:.4f}）")
+
+# ---------------------------------------------------------------- [11]
+print("\n[11] 随机波动率模型：x_t = μ + φ(x_{t−1} − μ) + σ_η η_t，y_t = e^{x_t/2} ε_t；μ = log 9（日波动约 3%），φ = 0.97，σ_η = 0.2")
+mu_x, phi_s, se = np.log(9.0), 0.97, 0.2
+T = 500; xv = np.empty(T); xprev = mu_x + rng.normal(0, se / np.sqrt(1 - phi_s ** 2))
+for t in range(T): xprev = mu_x + phi_s * (xprev - mu_x) + rng.normal(0, se); xv[t] = xprev
+yv = np.exp(xv / 2) * rng.normal(0, 1, T)
+sd_stat = se / np.sqrt(1 - phi_s ** 2)
+def sv_parts(ph):
+    sd0 = se / np.sqrt(1 - ph ** 2)
+    x0 = lambda N, g: mu_x + g.normal(0, sd0, N)
+    pr = lambda x, g: mu_x + ph * (x - mu_x) + g.normal(0, se, len(x))
+    ob = lambda yt, x: -0.5 * (np.log(2 * np.pi) + x + yt * yt * np.exp(-x))
+    return x0, pr, ob
+x0, pr, ob = sv_parts(phi_s)
+print(f"    x 的平稳标准差 = {sd_stat:.3f}；真实日波动 e^(x/2) 的 5%–95% 区间 [{np.exp(np.quantile(xv, 0.05) / 2):.2f}, {np.exp(np.quantile(xv, 0.95) / 2):.2f}]%")
+pm, ess, ll = pf_bootstrap(yv, 1000, x0, pr, ob, rng)
+roll = np.array([np.sqrt(np.mean(yv[max(0, t - 19):t + 1] ** 2)) for t in range(T)])
+print(f"    N = 1000：log 波动 RMSE（粒子滤波）= {np.sqrt(np.mean((pm / 2 - xv / 2) ** 2)):.3f}；20 日滚动标准差 = {np.sqrt(np.mean((np.log(roll) - xv / 2)[20:] ** 2)):.3f}")
+print(f"    滤波波动与真实波动的相关 = {np.corrcoef(np.exp(pm / 2), np.exp(xv / 2))[0, 1]:.3f}；平均 ESS / N = {ess.mean() / 1000:.3f}")
+_, ess_nr, _ = pf_bootstrap(yv, 1000, x0, pr, ob, rng, resample=False)
+print(f"    不重采样（序贯重要性采样）：ESS 在 t = 10, 50, 200 时 = {ess_nr[9]:.1f}, {ess_nr[49]:.2f}, {ess_nr[199]:.2f}（N = 1000）")
+for meth, nm_ in [("multi", "多项式"), ("sys", "系统")]:
+    lls = [pf_bootstrap(yv, 500, x0, pr, ob, rng, method=meth)[2] for _ in range(20)]
+    print(f"    {nm_}重采样（每步，N = 500，20 次）：log p̂(y) 的标准差 = {np.std(lls):.3f}")
+lls = [pf_bootstrap(yv, 500, x0, pr, ob, rng, ess_frac=0.5)[2] for _ in range(20)]
+print(f"    系统重采样、仅在 ESS &lt; N/2 时（N = 500，20 次）：log p̂(y) 的标准差 = {np.std(lls):.3f}")
+print("    φ 的网格似然（σ_η、μ 固定为真值，N = 500，每个 φ 5 次）：")
+grid = [0.85, 0.90, 0.93, 0.95, 0.97, 0.98, 0.99, 0.995]
+res = []
+for ph in grid:
+    x0g, prg, obg = sv_parts(ph)
+    lls = [pf_bootstrap(yv, 500, x0g, prg, obg, rng)[2] for _ in range(5)]
+    res.append((ph, np.mean(lls), np.std(lls)))
+    print(f"      φ = {ph:.3f}：log p̂(y) 均值 {np.mean(lls):9.2f}，标准差 {np.std(lls):.2f}")
+print(f"    网格上的最大值点 φ̂ = {max(res, key=lambda z: z[1])[0]}（真值 0.97）")
+
+# ---------------------------------------------------------------- [12]
+print("\n[12] 同时监控 K 条数据流（K 个交易所行情 / 策略）：每条一个 δ = 1 的 CUSUM，250 天内至少一次误报的概率")
+for K in [1, 10, 50]:
+    for hK in sorted({5.0, 5.0 + np.log(K)}):
+        hit = np.zeros(2000, bool); S = np.zeros((2000, K))
+        for t in range(250):
+            S = np.maximum(0, S + rng.normal(0, 1, S.shape) - 0.5); hit |= (S &gt;= hK).any(1)
+        print(f"    K = {K:2d}，h = {hK:.2f}：P(误报) = {hit.mean():.3f}；单条 ARL₀ = {cusum_arl_mc(hK, 1, 0):7.0f}，ARL₁ = {cusum_arl_mc(hK, 1, 1):.1f}")</code></pre>
+<div class="code-out" id="out-d10">[1] 朴素做法：每天对最近 30 天的平均收益做单侧 z 检验（5%），策略其实从未失效
+    一年内至少一次「失效」误报的概率 = 0.901（单次检验只有 5%）；首次误报的中位时间 89 天
+    每天单独检验时，一年内的期望误报次数 = 18.5
+
+[2] 似然比扫描统计量：n = 250 天，第 150 天后均值下降 0.5σ
+    max_k Z_k² = 20.940，位置 k̂ = 157（真值 150）
+    2(ℓ₁ − ℓ₀) = 20.940，与 Z_k̂² 相同
+    零假设下 max Z² 的 95% 分位数（n =   50，4000 次模拟）= 8.77；用 χ²₁ 临界值 3.84 的误报率 = 0.480
+    零假设下 max Z² 的 95% 分位数（n =  250，4000 次模拟）= 10.00；用 χ²₁ 临界值 3.84 的误报率 = 0.628
+    零假设下 max Z² 的 95% 分位数（n = 1000，4000 次模拟）= 10.76；用 χ²₁ 临界值 3.84 的误报率 = 0.735
+    本例：模拟 p 值 = 0.0003（若错用 χ²₁：p = 4.74e-06）
+
+[3] 多个变点：二分分割 vs 最优分割（PELT），罚项 β = 2 log n
+    真实变点 [150, 300, 450]；二分分割 [153, 298, 448]；最优分割 [153, 298, 448]；PELT [153, 298, 448]
+    目标函数值：最优分割 594.109，PELT 594.109（相同）；代价计算次数 180300 vs 50062（剪枝省去 72.2%）
+
+[4] 手算 CUSUM：标准化观测，设计变化 δ = 1，log LR_t = x_t − 0.5，阈值 h = 2
+    t=1: x=+0.2, log LR = -0.3, S = max(0, 0.0 -0.3) = 0.0
+    t=2: x=-0.4, log LR = -0.9, S = max(0, 0.0 -0.9) = 0.0
+    t=3: x=+1.3, log LR = +0.8, S = max(0, 0.0 +0.8) = 0.8
+    t=4: x=+0.9, log LR = +0.4, S = max(0, 0.8 +0.4) = 1.2
+    t=5: x=+1.6, log LR = +1.1, S = max(0, 1.2 +1.1) = 2.3  ← 报警 (S ≥ 2)
+    t=6: x=+0.7, log LR = +0.2, S = max(0, 2.3 +0.2) = 2.5
+
+[5] 平均运行长度：δ = 1 的 CUSUM。ARL₀ = 无变化时的平均误报间隔；ARL₁ = 一开始就变化时的平均检测时间
+     h    ARL₀(Markov链)  ARL₀(Siegmund)  ARL₀(模拟)   e^h     ARL₁(Markov链)  ARL₁(Siegmund)  ARL₁(模拟)  h/KL
+    2        38.5           39.1         36.8       7.4        4.45            4.42         4.43     4.0
+    3       117.6          118.6        118.1      20.1        6.40            6.36         6.43     6.0
+    4       335.3          338.1        330.8      54.6        8.38            8.34         8.56     8.0
+    5       930.7          938.2        919.6     148.4       10.38           10.34        10.38    10.0
+    6      2552.4         2573.0       2616.4     403.4       12.37           12.33        12.21    12.0
+    h = 5：ARL₀ ≈ 931 天（约 2.5 年一次误报），ARL₁ ≈ 10.4 天
+    成本权衡（示意）：每次误报成本 1，未发现失效每天成本 0.5，真实变化平均 500 天一次；每 1000 天的期望成本 ≈ 1000/ARL₀ + 2·0.5·ARL₁
+      h = 2：误报项  25.94，延迟项  4.45，合计  30.39
+      h = 3：误报项   8.50，延迟项  6.40，合计  14.91
+      h = 4：误报项   2.98，延迟项  8.38，合计  11.37
+      h = 5：误报项   1.07，延迟项 10.38，合计  11.45
+      h = 6：误报项   0.39，延迟项 12.37，合计  12.77
+      网格（步长 0.25）上的最优 h = 4.50，成本 11.16
+    策略失效：日均收益从 +0.10% 降到 −0.10%（σ = 1%，δ = 0.2σ），按 δ = 0.2 设计、ARL₀ = 500：h = 2.378，ARL₁ = 84 天
+    若噪声其实是 AR(1)，ρ = 0.3（边际方差仍为 1），h = 5 的 ARL₀（模拟）= 193，名义值 931
+
+[6] EWMA vs CUSUM vs Shiryaev–Roberts：都校准到 ARL₀ = 500，比较不同真实变化 δ 下的 ARL₁
+    EWMA λ = 0.05：L = 2.291
+    EWMA λ = 0.2：L = 2.713
+    EWMA λ = 0.5：L = 2.850
+    CUSUM δ* = 1：h = 4.389
+    EWMA λ = 0.05 若变化发生时 Z 恰在 −2σ_Z（不利起点）：δ = 1 的 ARL₁ = 15.1（从 0 出发 9.7）；CUSUM 的最坏起点就是 S = 0：9.2
+    EWMA λ = 0.2 若变化发生时 Z 恰在 −2σ_Z（不利起点）：δ = 1 的 ARL₁ = 11.0（从 0 出发 8.9）；CUSUM 的最坏起点就是 S = 0：9.2
+    真实 δ:          0.25    0.50    1.00    1.50    2.00    3.00
+    CUSUM(δ*=1)      98.2    30.9     9.2     5.1     3.6     2.3
+    EWMA(λ=0.05)     59.4    23.1     9.7     6.2     4.6     3.1
+    EWMA(λ=0.2)      92.5    29.9     8.9     4.9     3.4     2.2
+    EWMA(λ=0.5)     149.2    54.4    12.8     5.3     3.2     1.8
+    Shiryaev–Roberts A = 300：ARL₀(模拟) = 551（≥ A），ARL₁ = 9.81
+    Shiryaev–Roberts A = 400：ARL₀(模拟) = 724（≥ A），ARL₁ = 10.48
+
+[7] BOCPD 手算算例：σ = 1 已知，先验 μ ~ N(0, 1)，常数危险 H = 0.2，数据 0.2, 0.4, 3.0
+    t=1: P(r_t = 0, 1, 2 | x_1:t) = [1. 0. 0.]
+    t=2: P(r_t = 0, 1, 2 | x_1:t) = [0.1765 0.8235 0.    ]
+    t=3: P(r_t = 0, 1, 2 | x_1:t) = [0.2785 0.1579 0.5636]
+    t=2：预测密度 r=0：N(0.4; 0, 2) = 0.2710；r=1：N(0.4; 0.1, 1.5) = 0.3161；未归一化 0.2×0.2710 = 0.0542，0.8×0.3161 = 0.2529
+    t=3：预测密度 r=0：N(3; 0, 2) = 0.02973，r=1（只用 x₂）：N(3; 0.2, 1.5) = 0.02387，r=2（用 x₁,x₂）：N(3; 0.2, 4/3) = 0.01826
+         先验（转移后）[0.2    0.1412 0.6588]；乘以预测密度 [0.0059 0.0034 0.012 ]；归一化 [0.2785 0.1579 0.5636]
+
+    完整序列：行情延迟（标准化）在第 100、200 天变化，均值 0 → 1.5 → 0.5，H = 1/100
+    MAP 运行长度出现大幅回落的时刻（t，1 起）：[105, 142, 198, 211, 213, 219, 231, 248, 259, 261]
+    变点 100：P(r_t &lt; t − 100 + 10) 首次超过 0.5 的时刻 t = 105，延迟 5 天
+    变点 200：P(r_t &lt; t − 200 + 10) 首次超过 0.5 的时刻 t = 211，延迟 11 天
+    100 次重复（均值 0 → 1.5）：延迟中位数 5 天，四分位数 [4, 7]
+
+[8] 波动率变点：BTC 日收益（%），第 400 天日波动从 2.5% 跳到 6%；BOCPD（精度 ~ Gamma）vs GARCH(1,1)
+    BOCPD：P(r_t &lt; t − 400 + 10) 首次 &gt; 0.5 在 t = 404，延迟 4 天
+    GARCH(1,1) 全样本 MLE：ω = 0.054，α = 0.048，β = 0.952，α+β = 1.0000（数据其实是两段独立同分布：真 α = 0）
+    GARCH 条件波动首次超过中点 4.25% 在 t = 414，延迟 14 天；变点前 GARCH 波动的范围 [2.34, 3.33]%
+    BOCPD 波动估计的 RMSE：变点前（t = 51–400）0.085，变点后 30 天起（t = 431–600）0.490
+    GARCH 波动估计的 RMSE：变点前（t = 51–400）0.337，变点后 30 天起（t = 431–600）0.824
+    分段拟合：前段 α̂ = 0.000，后段 α̂ = 0.000（≈ 0：段内条件方差几乎是常数，「持续性」消失）
+    全样本 GARCH 的冲击半衰期 log 0.5 / log(α+β) = ∞（α+β 落在 1 的边界上，IGARCH）：一次结构突变被解释成「极其持久的波动聚集」
+
+[9] 粒子滤波手算：3 个粒子（对数方差 x，单位 %²），观测日收益 y = 6%
+    σ = e^(x/2) = [2.117  3.0042 4.4817]；似然 g = [0.0034 0.0181 0.0363]
+    归一化权重 = [0.0587 0.3127 0.6286]；ESS = 1/Σw² = 2.015
+    系统重采样 u = 0.3：位置 [0.1    0.4333 0.7667]，累积权重 [0.0587 0.3714 1.    ] → 选中粒子 [2 3 3]（1 起）
+    加权均值 E[x | y] ≈ Σ w x = 2.6617，对应波动 ≈ 3.784%
+
+[10] 线性高斯模型上的粒子滤波 vs 卡尔曼：x_t = 0.9x_{t−1} + w（q = 1），y_t = x_t + v（r = 1），T = 200
+    卡尔曼精确对数似然 = -365.803
+    N =    50：滤波均值与卡尔曼的 RMSE = 0.1625；对数似然估计 均值 -369.357，标准差 2.308
+    N =   200：滤波均值与卡尔曼的 RMSE = 0.0790；对数似然估计 均值 -366.630，标准差 0.814
+    N =  1000：滤波均值与卡尔曼的 RMSE = 0.0344；对数似然估计 均值 -366.107，标准差 0.350
+    N =  5000：滤波均值与卡尔曼的 RMSE = 0.0160；对数似然估计 均值 -365.839，标准差 0.156
+    似然估计的无偏性（T = 20，N = 50，4000 次）：
+    E[p̂(y)/p(y)] = 1.0035 ± 0.0341（无偏 ⇒ 1）；E[log p̂ − log p] = -0.4852（对数是有偏的，约为 −Var/2 = -0.5610）
+
+[11] 随机波动率模型：x_t = μ + φ(x_{t−1} − μ) + σ_η η_t，y_t = e^{x_t/2} ε_t；μ = log 9（日波动约 3%），φ = 0.97，σ_η = 0.2
+    x 的平稳标准差 = 0.823；真实日波动 e^(x/2) 的 5%–95% 区间 [1.18, 4.09]%
+    N = 1000：log 波动 RMSE（粒子滤波）= 0.264；20 日滚动标准差 = 0.295
+    滤波波动与真实波动的相关 = 0.633；平均 ESS / N = 0.930
+    不重采样（序贯重要性采样）：ESS 在 t = 10, 50, 200 时 = 485.7, 90.79, 2.26（N = 1000）
+    多项式重采样（每步，N = 500，20 次）：log p̂(y) 的标准差 = 0.854
+    系统重采样（每步，N = 500，20 次）：log p̂(y) 的标准差 = 0.563
+    系统重采样、仅在 ESS &lt; N/2 时（N = 500，20 次）：log p̂(y) 的标准差 = 0.370
+    φ 的网格似然（σ_η、μ 固定为真值，N = 500，每个 φ 5 次）：
+      φ = 0.850：log p̂(y) 均值  -1194.19，标准差 0.42
+      φ = 0.900：log p̂(y) 均值  -1187.56，标准差 0.32
+      φ = 0.930：log p̂(y) 均值  -1182.36，标准差 0.53
+      φ = 0.950：log p̂(y) 均值  -1180.34，标准差 0.56
+      φ = 0.970：log p̂(y) 均值  -1178.58，标准差 0.28
+      φ = 0.980：log p̂(y) 均值  -1179.45，标准差 0.60
+      φ = 0.990：log p̂(y) 均值  -1181.03，标准差 0.55
+      φ = 0.995：log p̂(y) 均值  -1181.98，标准差 0.59
+    网格上的最大值点 φ̂ = 0.97（真值 0.97）
+
+[12] 同时监控 K 条数据流（K 个交易所行情 / 策略）：每条一个 δ = 1 的 CUSUM，250 天内至少一次误报的概率
+    K =  1，h = 5.00：P(误报) = 0.234；单条 ARL₀ =     931，ARL₁ = 10.4
+    K = 10，h = 5.00：P(误报) = 0.928；单条 ARL₀ =     931，ARL₁ = 10.4
+    K = 10，h = 7.30：P(误报) = 0.221；单条 ARL₀ =    9428，ARL₁ = 15.0
+    K = 50，h = 5.00：P(误报) = 1.000；单条 ARL₀ =     931，ARL₁ = 10.4
+    K = 50，h = 8.91：P(误报) = 0.200；单条 ARL₀ =   47188，ARL₁ = 18.2</div>
+<p>读输出时抓住这几点：</p>
+<ul>
+  <li>[1] 每天做一次滚动检验：一年内误报的概率是 0.901。</li>
+  <li>[2]–[3] 离线：$\max Z^2$ 的临界值远高于 3.84；PELT 省去 72% 的计算，结果不变。</li>
+  <li>[4]–[6] 在线：三种 ARL 算法吻合，$e^h$ 是很松的下界；噪声有正的自相关时，$\text{ARL}_0$ 从 931 降到 193。</li>
+  <li>[7]–[8] BOCPD：均值从 0 变到 1.5 时，确认延迟的中位数是 5 天；波动率突变让 GARCH 的 $\hat\alpha+\hat\beta$ 落在 1。</li>
+  <li>[9]–[11] 粒子滤波：误差按 $1/\sqrt N$ 下降，$\E[\hat p/p]\approx1$，$\phi$ 网格的最大值在 0.97。</li>
+  <li>[12] 多数据流：流越多，误报越多；把 $h$ 加上 $\log K$ 就能压回来。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用 $\chi^2_1$ 的临界值检验「扫描后的最大值」。</strong>3.84 只适合位置事先固定的情形。挑出最大值再和它比，$n=250$ 时误报率是 0.63，不是 0.05。应该用最大值自己的零分布，靠模拟或置换得到。</li>
+  <li><strong>把 ARL₀ 当作误报概率。</strong>它是平均等待时间。$\text{ARL}_0=500$ 的规则在 500 天内误报的概率约为 63%，不是「每 500 天一定一次」，更不是 1/500。要控制某段时间内的误报概率，应直接算这个概率，像 Python [12] 那样。</li>
+  <li><strong>每天对滚动窗口做一次显著性检验。</strong>5% 是单次的错误率，天天检验就成了 C03 的偷看问题，一年内误报的概率高达 90%（Python [1]）。在线监控要用专门为反复查看设计的统计量，例如 CUSUM。</li>
+  <li><strong>忽略自相关与基准漂移。</strong>CUSUM 的 ARL 建立在独立性之上，$\rho=0.3$ 就让误报间隔缩短到约五分之一。正常水平自己慢慢漂移，也会被当成变化。应先用 A14 的 AR 模型去掉自相关（叫预白化），并定期更新基准，再监控残差。</li>
+  <li><strong>把结构突变当作长记忆的波动聚集。</strong>GARCH 估出 $\alpha+\beta\approx1$，不一定说明冲击真的持久，可能只是样本里有变点。应先检验变点，或分段估计。</li>
+  <li><strong>粒子滤波不重采样，或每步都用多项式重采样。</strong>不重采样，权重会越来越集中到几个粒子上；每步都用多项式重采样，会引入不必要的噪声。应该用系统重采样，并按 ESS 决定何时重采样。</li>
+  <li><strong>用数值优化器直接最大化含噪的粒子似然。</strong>优化器靠比较大小和估计梯度来走，两者都会被蒙特卡洛噪声带偏。只有一个参数时用网格，并让每个网格点用同一组随机数，这样比较时大部分噪声会互相抵消；多个参数时用粒子边际 MH（PMMH）。</li>
+  <li><strong>在历史数据上反复调阈值，直到「每次危机都及时报警」。</strong>这是回测过拟合（B18）：阈值记住了过去那几次危机，对下一次没有保证。阈值应由 ARL 与成本决定，再用样本外数据检验。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>CUSUM 按设计变化 $\delta=0.5$ 设计，$z_t$ 是标准化观测，每天的证据是 $\ell_t=0.5(z_t-0.25)$，$S_t=\max(0,S_{t-1}+\ell_t)$，阈值 $h=0.6$。观测 $z=0.1,\ 0.9,\ 1.2,\ -0.3,\ 1.5$。写出 $S_1,\dots,S_3$ 并给出报警时刻。</p>
+  <details><summary>查看答案</summary>
+    <p>逐日算 $\ell_t$，加到昨天的 $S$ 上，小于 0 就取 0。$\ell_1=0.5\times(-0.15)=-0.075$，$S_1=0$；$\ell_2=0.5\times0.65=0.325$，$S_2=0.325$；$\ell_3=0.5\times0.95=0.475$，$S_3=0.800\ge0.6$，在 $t=3$ 报警。证据是从第 2 个观测开始攒起来的，所以最可能的变化起点是 $k=2$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>贝叶斯在线变点检测：观测的标准差 $\sigma=1$ 已知，段内均值的先验 $\mu\sim\N(0,1)$，每步以常数概率 $H=0.1$ 开始新段，观测 $x_1=0$、$x_2=2$。求「$x_2$ 开启了新段」的概率 $\P(r_2=0\mid x_{1:2})$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：分别算 $x_2=2$ 在「新段」和「同一段」下的预测密度，乘上各自的先验概率，再归一化。</p>
+    <p>新段 $r=0$：只靠先验，$\N(2;0,2)=e^{-1}/\sqrt{4\pi}=0.1038$。同一段 $r=1$：看到 $x_1$ 后 $\mu\sim\N(0,0.5)$，预测密度是 $\N(2;0,1.5)=e^{-4/3}/\sqrt{3\pi}=0.0859$。</p>
+    <p>未归一化的概率是 $0.1\times0.1038=0.01038$ 和 $0.9\times0.0859=0.0773$，所以 $\P(r_2=0)=0.01038/0.08766=0.118$。$x_2=2$ 只让新段的概率从 0.1 升到 0.118：一个 2 还算不上反常。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>$n$ 个观测在第 $k$ 个之后切开，$\bar x_1,\bar x_2$ 是前后两段的均值，$P_k=\sum_{i\le k}x_i$ 是部分和。证明 3.2 节中 $Z_k=\sqrt{\frac{k(n-k)}n}\frac{\bar x_1-\bar x_2}\sigma=\sqrt{\frac n{k(n-k)}}\frac{P_k-\frac knP_n}\sigma$，并说明 $H_0$（没有变点）下 $\Var(Z_k)=1$。</p>
+  <details><summary>查看答案</summary>
+    <p>先把两段均值都用部分和表示：$\bar x_1=P_k/k$，$\bar x_2=(P_n-P_k)/(n-k)$。相减并通分：</p>
+    <p>$\bar x_1-\bar x_2=\frac{(n-k)P_k-k(P_n-P_k)}{k(n-k)}=\frac{nP_k-kP_n}{k(n-k)}=\frac{n}{k(n-k)}\big(P_k-\frac knP_n\big)$。</p>
+    <p>两边乘以 $\sqrt{k(n-k)/n}$，再除以 $\sigma$，就得到第二种写法。</p>
+    <p>再看方差。$H_0$ 下两段独立，$\Var(\bar x_1-\bar x_2)=\sigma^2(\frac1k+\frac1{n-k})=\sigma^2\frac n{k(n-k)}$。$Z_k$ 前面的系数平方后是 $\frac{k(n-k)}{n\sigma^2}$，正好和它抵消，所以 $\Var(Z_k)=1$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>Shiryaev–Roberts 统计量是 $R_t=(1+R_{t-1})\Lambda_t$，$R_0=0$，$\Lambda_t$ 是第 $t$ 个观测的似然比；第一次 $R_t\ge A$ 时报警，记作 $T_A$。证明 $\text{ARL}_0\ge A$。需要哪些条件？</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：先证明 $R_t-t$ 是鞅，再用可选停止定理，它说公平赌局在合适的时刻停下，平均仍等于起点。</p>
+    <p>没有变化时，$\E_\infty[R_t\mid x_{1:t-1}]=(1+R_{t-1})\E_\infty[\Lambda_t]=1+R_{t-1}$，最后一步用了 $\E_\infty[\Lambda_t]=1$。也就是说，$R_t$ 平均每步加 1，所以 $M_t=R_t-t$ 是 $\P_\infty$ 鞅，$M_0=0$。</p>
+    <p>可选停止定理给出 $\E_\infty[M_{T_A}]=0$，也就是 $\E_\infty[R_{T_A}]=\E_\infty[T_A]$。报警时 $R_{T_A}\ge A$，所以 $\E_\infty[T_A]\ge A$。</p>
+    <p>可选停止定理需要两个条件：$\E_\infty[T_A]\lt\infty$，并且鞅的增量满足可积条件。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>4 个粒子的未归一化权重 1、2、3、4。求归一化权重、ESS，以及 $U=0.5$ 时系统重采样选中的粒子。</p>
+  <details><summary>查看答案</summary>
+    <p>总和是 10，$W=(0.1,0.2,0.3,0.4)$，$\sum W^2=0.30$，ESS $=1/0.30=3.33$。</p>
+    <p>四个位置 $(0.5+k)/4$ 是 $0.125,0.375,0.625,0.875$，累积权重是 $0.1,0.3,0.6,1.0$。逐个看落在哪一段，选中 $(2,3,4,4)$。</p>
+    <p>检查一下：期望复制次数 $4W=(0.4,0.8,1.2,1.6)$，实际次数 $(0,1,1,2)$ 都是它向下或向上取整。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>一位研究员在 5 年的 BTC 日收益上对每个可能的日期做 Chow 检验（两段均值相等的 $F$ 检验），报告「最显著的日期 $p=0.001$，确认该日为结构突变点」。这个结论有什么问题？应该怎样做？</p>
+  <details><summary>查看答案</summary>
+    <p>$p=0.001$ 只有在日期事先指定时才成立。这里的日期是从约 1 800 个候选中挑出来的最大值，它的零分布是最大值的分布，而且 Wilks 定理的正则条件不成立。</p>
+    <p>应该模拟或置换得到 $\max F$ 的零分布，或者截掉两端各 15%，查 Andrews 的 sup-F 临界值。</p>
+    <p>此外，日收益有波动聚集，均值检验里的方差会估不准，应使用稳健标准误，或先标准化。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>EWMA 统计量是 $Z_t=\lambda z_t+(1-\lambda)Z_{t-1}$，$Z_0=0$，$z_t$ 是标准化观测。推导它在无变化时的精确方差 $\Var(Z_t)=\frac{\lambda}{2-\lambda}\big[1-(1-\lambda)^{2t}\big]$，并说明为何很多实现在早期使用这个精确值作控制限。</p>
+  <details><summary>查看答案</summary>
+    <p>先把递推展开成加权和：$Z_t=\lambda\sum_{j=0}^{t-1}(1-\lambda)^jz_{t-j}$。各 $z$ 独立、方差 1，所以方差等于权重的平方和，再用等比数列求和：</p>
+    <p>$\Var=\lambda^2\sum_{j=0}^{t-1}(1-\lambda)^{2j}=\lambda^2\frac{1-(1-\lambda)^{2t}}{1-(1-\lambda)^2}=\frac{\lambda}{2-\lambda}[1-(1-\lambda)^{2t}]$。</p>
+    <p>刚启动时 $t$ 小，方括号里远小于 1，$Z_t$ 的实际波动比稳态小。这时还用稳态控制限，线就画得太高，早期会过于迟钝。改用精确值，可以更快发现「一开始就存在」的变化。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 8</div>
+  <p>20 个策略各用 $\delta=1$、$h=5$ 的 CUSUM 监控（单条 $\text{ARL}_0\approx931$ 天）。(a) 一年平均误报多少次？(b) 为使总体误报间隔回到约 931 天，阈值应取多少？用 3.4 节的 Siegmund 近似估计新的 $\text{ARL}_1$。</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 每条平均 931 天误报一次，20 条一年共 $20\times365/931\approx7.8$ 次。</p>
+    <p>(b) 单条的 $\text{ARL}_0$ 需乘以 20。它近似随 $e^h$ 增长，所以 $h\approx5+\log20=8.0$。代入 Siegmund 公式：教科书形式的阈值是 $h/\delta=8$，$b=8+1.166=9.166$，$\Delta=0.5$，$\text{ARL}_1\approx(e^{-9.166}+9.166-1)/0.5=16.33$ 天。比原来的 10.4 天多约 6 天，这就是同时监控 20 条的代价。</p>
+  </details>
+</div>
+
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR / ESL</strong> 不涉及变点检测与粒子滤波。<strong>Murphy PML</strong> 第 2 卷（Advanced Topics）有序贯蒙特卡洛与状态空间模型的专章，适合作为本章 3.8 节的延伸。</li>
+  <li>Basseville &amp; Nikiforov (1993) <em>Detection of Abrupt Changes: Theory and Application</em>：CUSUM、GLR 与 ARL 的系统论述。</li>
+  <li>Tartakovsky, Nikiforov &amp; Basseville (2014) <em>Sequential Analysis: Hypothesis Testing and Changepoint Detection</em>：Lorden、Pollak、Shiryaev 意义下的最优性理论。</li>
+  <li>Siegmund (1985) <em>Sequential Analysis: Tests and Confidence Intervals</em>：ARL 近似与超调修正。</li>
+  <li>Page (1954) Continuous Inspection Schemes，<em>Biometrika</em>；Lorden (1971) Procedures for Reacting to a Change in Distribution，<em>Annals of Mathematical Statistics</em>；Moustakides (1986) Optimal Stopping Times for Detecting Changes in Distributions，<em>Annals of Statistics</em>；Brook &amp; Evans (1972) An Approach to the Probability Distribution of CUSUM Run Length，<em>Biometrika</em>；Lucas &amp; Saccucci (1990) Exponentially Weighted Moving Average Control Schemes，<em>Technometrics</em>。</li>
+  <li>Andrews (1993) Tests for Parameter Instability and Structural Change with Unknown Change Point，<em>Econometrica</em>；Killick, Fearnhead &amp; Eckley (2012) Optimal Detection of Changepoints with a Linear Computational Cost，<em>JASA</em>。</li>
+  <li>Adams &amp; MacKay (2007) Bayesian Online Changepoint Detection，arXiv:0710.3742；Fearnhead &amp; Liu (2007) On-line Inference for Multiple Changepoint Problems，<em>JRSS-B</em>。</li>
+  <li>Lamoureux &amp; Lastrapes (1990) Persistence in Variance, Structural Change, and the GARCH Model，<em>Journal of Business &amp; Economic Statistics</em>。</li>
+  <li>Gordon, Salmond &amp; Smith (1993) Novel Approach to Nonlinear/Non-Gaussian Bayesian State Estimation，<em>IEE Proceedings F</em>；Kong, Liu &amp; Wong (1994) Sequential Imputations and Bayesian Missing Data Problems，<em>JASA</em>；Doucet &amp; Johansen (2011) A Tutorial on Particle Filtering and Smoothing: Fifteen Years Later（收于 <em>The Oxford Handbook of Nonlinear Filtering</em>）；Chopin &amp; Papaspiliopoulos (2020) <em>An Introduction to Sequential Monte Carlo</em>。</li>
+  <li>Kim, Shephard &amp; Chib (1998) Stochastic Volatility: Likelihood Inference and Comparison with ARCH Models，<em>Review of Economic Studies</em>；Andrieu, Doucet &amp; Holenstein (2010) Particle Markov Chain Monte Carlo Methods，<em>JRSS-B</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const NC = (x) => M.normCdf(x);
+  const LN2PI = Math.log(2 * Math.PI);
+  const normLog = (x, m, v) => -0.5 * (LN2PI + Math.log(v) + (x - m) * (x - m) / v);
+  const tLog = (x, nu, sc) => { const z = x / sc; return M.lgamma((nu + 1) / 2) - M.lgamma(nu / 2) - 0.5 * Math.log(nu * Math.PI) - Math.log(sc) - (nu + 1) / 2 * Math.log1p(z * z / nu); };
+  const lse = (a) => { let m = -Infinity; for (const v of a) if (v > m) m = v; let s = 0; for (const v of a) s += Math.exp(v - m); return m + Math.log(s); };
+  const newSeed = (sd) => Math.floor(sd.rng().random() * 1e9);
+  const LOGOPTS = [3, 5, 10, 20, 50, 100, 200, 250, 500, 1000];
+
+  /* ---------------- 扫描统计量 ---------------- */
+  function scanZ2(x) { const n = x.length; let tot = 0; for (const v of x) tot += v; const out = new Float64Array(n - 1); let c = 0; for (let k = 1; k < n; k++) { c += x[k - 1]; const m1 = c / k, m2 = (tot - c) / (n - k); out[k - 1] = k * (n - k) / n * (m1 - m2) * (m1 - m2); } return out; }
+  function argmax(a) { let m = -Infinity, j = 0; for (let i = 0; i < a.length; i++) if (a[i] > m) { m = a[i]; j = i; } return [m, j]; }
+  function nullMax(R, n, reps) { const out = []; for (let r = 0; r < reps; r++) { const x = new Float64Array(n); for (let i = 0; i < n; i++) x[i] = R.normal(); out.push(argmax(scanZ2(x))[0]); } return out; }
+
+  /* ---------------- 稠密线性方程组（高斯消元） ---------------- */
+  function solve(A, b) { const n = b.length; for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r; if (p !== c) { [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]]; }
+      const piv = A[c][c]; for (let r = c + 1; r < n; r++) { const f = A[r][c] / piv; if (f === 0) continue; const Ar = A[r], Ac = A[c]; for (let k = c; k < n; k++) Ar[k] -= f * Ac[k]; b[r] -= f * b[c]; } }
+    const x = new Float64Array(n); for (let r = n - 1; r >= 0; r--) { let s = b[r]; for (let k = r + 1; k < n; k++) s -= A[r][k] * x[k]; x[r] = s / A[r][r]; } return x; }
+
+  /* ---------------- CUSUM / EWMA 的 ARL ---------------- */
+  function cusumArl(h, d, mu, m = 100) {   // Brook–Evans：ℓ ~ N(dμ − d²/2, d²)
+    const w = 2 * h / (2 * m - 1), mean = d * mu - d * d / 2, sd = d, A = [];
+    for (let i = 0; i < m; i++) { const row = new Float64Array(m), ci = i * w; let prev = NC((w / 2 - ci - mean) / sd); row[0] = -prev;
+      for (let j = 1; j < m; j++) { const up = NC((j * w + w / 2 - ci - mean) / sd); row[j] = -(up - prev); prev = up; } row[i] += 1; A.push(row); }
+    return solve(A, new Float64Array(m).fill(1))[0]; }
+  function siegmund(h, d, mu) { const b = h / d + 1.166, D = mu - d / 2; return Math.abs(D) < 1e-12 ? b * b : (Math.exp(-2 * D * b) + 2 * D * b - 1) / (2 * D * D); }
+  function ewmaArl(L, lam, mu, m = 151) {   // 返回 {a0: 从 Z=0 出发, am2: 从 Z=−2σ_Z 出发}
+    const sz = Math.sqrt(lam / (2 - lam)), ucl = L * sz, lcl = -6 * sz, e = M.linspace(lcl, ucl, m + 1), c = e.slice(1).map((v, i) => (v + e[i]) / 2), A = [];
+    for (let i = 0; i < m; i++) { const row = new Float64Array(m), mean = (1 - lam) * c[i] + lam * mu; let prev = NC((e[0] - mean) / lam); const low = prev;
+      for (let j = 0; j < m; j++) { const up = NC((e[j + 1] - mean) / lam); row[j] = -(up - prev); prev = up; } row[0] -= low; row[i] += 1; A.push(row); }
+    const a = solve(A, new Float64Array(m).fill(1)); let i0 = 0, i2 = 0; c.forEach((v, i) => { if (Math.abs(v) < Math.abs(c[i0])) i0 = i; if (Math.abs(v + 2 * sz) < Math.abs(c[i2] + 2 * sz)) i2 = i; });
+    return { a0: a[i0], am2: a[i2] }; }
+  function bisect(f, target, lo, hi, it = 40) { for (let k = 0; k < it; k++) { const mid = (lo + hi) / 2; if (f(mid) < target) lo = mid; else hi = mid; } return (lo + hi) / 2; }
+  function cusumPath(x, d, h, noReset) { let S = 0; const out = [], al = []; x.forEach((v, t) => { S = Math.max(0, S + d * (v - d / 2)); out.push(S); if (S >= h && !(noReset && al.length)) { al.push(t); if (!noReset) S = 0; } }); return { S: out, al }; }
+  function runLen(R, d, mu, h, cap) { let S = 0, t = 0; while (t < cap) { t++; S = Math.max(0, S + d * (R.normal(mu, 1) - d / 2)); if (S >= h) return t; } return cap; }
+
+  /* ---------------- BOCPD ---------------- */
+  function bocpd(x, H, mod) { const n = x.length, R = []; let lp = [0], st = [mod.init()]; const lH = Math.log(H), l1H = Math.log(1 - H);
+    for (let t = 0; t < n; t++) { if (t > 0) { const cp = lse(lp) + lH; lp = [cp].concat(lp.map(v => v + l1H)); st = [mod.init()].concat(st); }
+      lp = lp.map((v, r) => v + mod.pred(x[t], st[r])); const z = lse(lp); lp = lp.map(v => v - z); R.push(lp.map(Math.exp)); st = st.map(s => mod.upd(s, x[t])); }
+    return R; }
+  const meanModel = (m0, t0, sg) => ({ init: () => [0, 0], pred: (x, s) => { const pr = 1 / (t0 * t0) + s[0] / (sg * sg), mu = (m0 / (t0 * t0) + s[1] / (sg * sg)) / pr; return normLog(x, mu, 1 / pr + sg * sg); }, upd: (s, x) => [s[0] + 1, s[1] + x] });
+  const varModel = (a0, b0) => ({ init: () => [a0, b0], pred: (x, s) => tLog(x, 2 * s[0], Math.sqrt(s[1] / s[0])), upd: (s, x) => [s[0] + 0.5, s[1] + x * x / 2] });
+  function detect(R, tau, tol = 10) { for (let t = tau; t < R.length; t++) { let s = 0; for (let r = 0; r < Math.min(R[t].length, t - tau + tol); r++) s += R[t][r]; if (s > 0.5) return t; } return null; }
+
+  /* ---------------- GARCH(1,1) ---------------- */
+  function nm(f, x0, steps, iters) { const n = x0.length; let S = [x0.slice()]; for (let i = 0; i < n; i++) { const x = x0.slice(); x[i] += steps[i]; S.push(x); } let fv = S.map(f);
+    for (let it = 0; it < (iters || 400); it++) { const o = M.range(0, n + 1).sort((a, b) => fv[a] - fv[b]); S = o.map(i => S[i]); fv = o.map(i => fv[i]); if (Math.abs(fv[n] - fv[0]) < 1e-10) break;
+      const c = M.range(0, n).map(j => M.mean(S.slice(0, n).map(x => x[j]))), pt = a => c.map((v, j) => v + a * (S[n][j] - v));
+      const xr = pt(-1), fr = f(xr); if (fr < fv[0]) { const xe = pt(-2), fe = f(xe); if (fe < fr) { S[n] = xe; fv[n] = fe; } else { S[n] = xr; fv[n] = fr; } }
+      else if (fr < fv[n - 1]) { S[n] = xr; fv[n] = fr; }
+      else { const xc = pt(0.5), fc = f(xc); if (fc < fv[n]) { S[n] = xc; fv[n] = fc; } else { for (let i = 1; i <= n; i++) { S[i] = S[i].map((v, j) => S[0][j] + 0.5 * (v - S[0][j])); fv[i] = f(S[i]); } } } }
+    const b = fv.indexOf(Math.min(...fv)); return { x: S[b], f: fv[b] }; }
+  function garchFilter(r, om, a, b, s0) { const s2 = new Float64Array(r.length); s2[0] = s0; for (let t = 1; t < r.length; t++) s2[t] = om + a * r[t - 1] * r[t - 1] + b * s2[t - 1]; return s2; }
+  function garchFit(r) { const v = M.variance(r, 0), sig = z => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+    const par = th => { const a = sig(th[1]); return [Math.exp(Math.max(-30, Math.min(30, th[0]))), a, (1 - a) * sig(th[2])]; };
+    const nll = th => { const [om, a, b] = par(th), s2 = garchFilter(r, om, a, b, v); let s = 0; for (let t = 0; t < r.length; t++) s += Math.log(s2[t]) + r[t] * r[t] / s2[t]; return 0.5 * s; };
+    let best = nm(nll, [Math.log(v * 0.05), -2, 2], [0.5, 0.5, 0.5], 800); best = nm(nll, best.x, [0.2, 0.2, 0.2], 800);
+    const [om, a, b] = par(best.x); return { om, a, b, s2: garchFilter(r, om, a, b, v) }; }
+
+  /* ---------------- 粒子滤波 ---------------- */
+  function sysRes(W, u, N) { const idx = new Int32Array(N); let c = W[0], j = 0; for (let k = 0; k < N; k++) { const pos = (u + k) / N; while (pos > c && j < N - 1) { j++; c += W[j]; } idx[k] = j; } return idx; }
+  function multiRes(W, R, N) { const u = new Float64Array(N); for (let k = 0; k < N; k++) u[k] = R.random(); u.sort(); const idx = new Int32Array(N); let c = W[0], j = 0; for (let k = 0; k < N; k++) { while (u[k] > c && j < N - 1) { j++; c += W[j]; } idx[k] = j; } return idx; }
+  /* 通用 bootstrap 粒子滤波。mdl: {x0(R) 抽初始, prop(x, R) 一步转移, logg(y, x)}；opt: {scheme: 'always'|'never'|'ess', method: 'sys'|'multi', band, cloud} */
+  function pf(y, N, R, mdl, opt = {}) { const T = y.length, scheme = opt.scheme || 'always', method = opt.method || 'sys';
+    let x = new Float64Array(N), lw = new Float64Array(N); for (let i = 0; i < N; i++) x[i] = mdl.x0(R);
+    const mean = new Float64Array(T), ess = new Float64Array(T), lo = opt.band ? new Float64Array(T) : null, hi = opt.band ? new Float64Array(T) : null, cloud = opt.cloud ? [] : null; let ll = 0, nres = 0;
+    for (let t = 0; t < T; t++) { for (let i = 0; i < N; i++) x[i] = mdl.prop(x[i], R);
+      let m0 = -Infinity; for (let i = 0; i < N; i++) if (lw[i] > m0) m0 = lw[i]; let s0 = 0; for (let i = 0; i < N; i++) s0 += Math.exp(lw[i] - m0);
+      const nl = new Float64Array(N); let m1 = -Infinity; for (let i = 0; i < N; i++) { nl[i] = lw[i] + mdl.logg(y[t], x[i]); if (nl[i] > m1) m1 = nl[i]; }
+      const W = new Float64Array(N); let s1 = 0; for (let i = 0; i < N; i++) { W[i] = Math.exp(nl[i] - m1); s1 += W[i]; }
+      ll += m1 + Math.log(s1) - (m0 + Math.log(s0));
+      let mu = 0, s2 = 0; for (let i = 0; i < N; i++) { W[i] /= s1; mu += W[i] * x[i]; s2 += W[i] * W[i]; } mean[t] = mu; ess[t] = 1 / s2;
+      if (opt.band) { const o = Array.from({ length: N }, (_, i) => i).sort((a, b) => x[a] - x[b]); let c = 0; lo[t] = x[o[0]]; hi[t] = x[o[N - 1]]; let gotLo = false; for (const i of o) { c += W[i]; if (!gotLo && c >= 0.05) { lo[t] = x[i]; gotLo = true; } if (c >= 0.95) { hi[t] = x[i]; break; } } }
+      const doRes = scheme === 'always' || (scheme === 'ess' && ess[t] < N / 2);
+      if (doRes) { const idx = method === 'sys' ? sysRes(W, R.random(), N) : multiRes(W, R, N); const nx = new Float64Array(N); for (let i = 0; i < N; i++) nx[i] = x[idx[i]]; x = nx; lw = new Float64Array(N); nres++; }
+      else { for (let i = 0; i < N; i++) lw[i] = Math.log(W[i] + 1e-300); }
+      if (cloud) { const k = Math.min(N, 40); for (let j = 0; j < k; j++) { const i = Math.floor(R.random() * N); cloud.push([t + 1, x[i]]); } } }
+    return { mean, ess, ll, lo, hi, cloud, nres }; }
+  const svModel = (mu, ph, se) => ({ x0: R => mu + R.normal() * se / Math.sqrt(1 - ph * ph), prop: (x, R) => mu + ph * (x - mu) + se * R.normal(), logg: (y, x) => -0.5 * (LN2PI + x + y * y * Math.exp(-x)) });
+  function simSV(R, T, mu, ph, se) { const x = new Float64Array(T), y = new Float64Array(T); let xp = mu + R.normal() * se / Math.sqrt(1 - ph * ph); for (let t = 0; t < T; t++) { xp = mu + ph * (xp - mu) + se * R.normal(); x[t] = xp; y[t] = Math.exp(xp / 2) * R.normal(); } return { x, y }; }
+  function kalmanAR1(y, ph, q, r, m0, P0) { let m = m0, P = P0, ll = 0; const out = new Float64Array(y.length); y.forEach((yt, t) => { m = ph * m; P = ph * ph * P + q; const S = P + r, v = yt - m; ll += -0.5 * (LN2PI + Math.log(S) + v * v / S); const K = P / S; m += K * v; P = (1 - K) * P; out[t] = m; }); return { m: out, ll }; }
+  const MU_SV = Math.log(9), PHI_SV = 0.97, SE_SV = 0.2;
+  const rollSd = (y, w) => Array.from(y, (_, t) => { let s = 0, c = 0; for (let k = Math.max(0, t - w + 1); k <= t; k++) { s += y[k] * y[k]; c++; } return Math.sqrt(s / c); });
+
+  /* ====================== 图 1：扫描统计量 ====================== */
+  (function () {
+    const s = { d: 0.5, tau: 150 }, n = 250, ro = SC.readout('ro-scan');
+    const NULL = nullMax(SC.rng(2501), n, 1000).sort((a, b) => a - b), crit = M.quantile(NULL, 0.95);
+    let R0, D;
+    SC.slider('ctl-scan', { label: '均值下降 $\\delta$（σ 的倍数）', min: 0, max: 1.5, step: 0.05, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; up(); } });
+    SC.slider('ctl-scan', { label: '真实变点 $\\tau$', min: 20, max: 230, step: 5, value: s.tau, onInput: v => { s.tau = v; up(); } });
+    const sd = SC.seedControl('ctl-scan', { seed: 101, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    function comp() { const R = SC.rng(R0), e = Array.from({ length: n }, () => R.normal()), x = e.map((v, i) => 0.1 + v - (i >= s.tau ? s.d : 0)), z = scanZ2(x.map(v => v)), [mx, j] = argmax(z), k = j + 1;
+      const m1 = M.mean(x.slice(0, k)), m2 = M.mean(x.slice(k)); let c = 0; for (const v of NULL) if (v >= mx) c++; D = { x, z, mx, k, m1, m2, p: (c + 1) / (NULL.length + 1) }; }
+    function up() { comp(); cx.update(); cz.update(); }
+    comp();
+    const cx = SC.chart('ch-scan-x', P => ({ data: [{ x: M.range(1, n + 1), y: D.x, mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.55) }, name: '日收益', hovertemplate: '第 %{x} 天：%{y:.2f}%<extra></extra>' },
+      { x: [1, D.k, D.k, n], y: [D.m1, D.m1, D.m2, D.m2], mode: 'lines', line: { color: P.c[1], width: 3 }, name: '在 τ̂ 处分段的均值' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.tau, x1: s.tau, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '天' } }, yaxis: { title: { text: '日收益（%）' } } } }));
+    const cz = SC.chart('ch-scan-z', P => { ro.set(`$\\max_kZ_k^2=${F(D.mx, 2)}$，$\\hat\\tau=${D.k}$（真值 ${s.tau}） &nbsp;·&nbsp; 模拟临界值 $${F(crit, 2)}$，模拟 $p\\approx${F(D.p, 4)}$ &nbsp;·&nbsp; 误用 $\\chi^2_1$：$p=${(1 - M.chi2Cdf(D.mx, 1)).toExponential(1)}$ &nbsp;·&nbsp; ${D.mx > crit ? '在 5% 水平显著' : '不显著'}`);
+      return { data: [{ x: M.range(1, n), y: Array.from(D.z), mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'Z²ₖ' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 3.841, y1: 3.841, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: crit, y1: crit, line: { color: P.c[7], dash: 'dash' } }, { type: 'line', x0: s.tau, x1: s.tau, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }],
+          annotations: [{ xref: 'paper', x: 1, y: 3.841, text: 'χ²₁ 3.84', showarrow: false, xanchor: 'right', yanchor: 'bottom', font: { color: P.ink2, size: 11 } }, { xref: 'paper', x: 1, y: crit, text: `max 的 95%：${crit.toFixed(2)}`, showarrow: false, xanchor: 'right', yanchor: 'bottom', font: { color: P.c[7], size: 11 } }],
+          xaxis: { title: { text: '候选变点 k' } }, yaxis: { title: { text: 'Z²ₖ = 2(ℓ₁ − ℓ₀)' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 2：最大值的零分布 ====================== */
+  (function () {
+    const s = { n: 250 }, ro = SC.readout('ro-null'); let R0;
+    SC.slider('ctl-null', { label: '样本量 $n$', min: 20, max: 1000, step: 10, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    const sd = SC.seedControl('ctl-null', { seed: 102, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } }); R0 = newSeed(sd);
+    const ch = SC.chart('ch-null', P => { const m = nullMax(SC.rng(R0 + s.n), s.n, 2000), q = M.quantile(m, 0.95), fa = M.mean(m.map(v => (v > 3.841 ? 1 : 0))), xs = M.linspace(0.05, 20, 200);
+      ro.set(`$n=${s.n}$：$\\max_kZ_k^2$ 的模拟 95% 分位数 $${F(q, 2)}$（$\\chi^2_1$：3.84） &nbsp;·&nbsp; 用 3.84 作临界值的误报率 $${F(fa, 3)}$ &nbsp;·&nbsp; 模拟均值 $${F(M.mean(m), 2)}$（$\\chi^2_1$ 均值 1）`);
+      return { data: [{ type: 'histogram', x: m, histnorm: 'probability density', xbins: { start: 0, end: 25, size: 0.5 }, marker: { color: SC.alpha(P.c[0], 0.6) }, name: 'max Z² 的模拟分布' }, { x: xs, y: xs.map(v => Math.exp(-v / 2) / Math.sqrt(2 * Math.PI * v)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'χ²₁ 密度' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 3.841, x1: 3.841, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: q, x1: q, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], dash: 'dash' } }], xaxis: { title: { text: 'max Z²ₖ' }, range: [0, 22] }, yaxis: { title: { text: '密度' }, range: [0, 0.5] } } }; });
+  })();
+
+  /* ====================== 图 3：CUSUM 路径 ====================== */
+  const EX_X = [0.2, -0.4, 1.3, 0.9, 1.6, 0.7];
+  (function () {
+    const s = { mode: 'sim', h: 5, d: 1 }, n = 400, tau = 200, ro = SC.readout('ro-cusum'); let R0, hS;
+    SC.segmented('ctl-cusum', { label: '数据', options: [{ value: 'sim', label: '模拟' }, { value: 'ex', label: '算例（6 点）' }], value: s.mode, onChange: v => { s.mode = v; hS.set(v === 'ex' ? 2 : 5, false); s.h = v === 'ex' ? 2 : 5; up(); } });
+    hS = SC.slider('ctl-cusum', { label: '阈值 $h$', min: 0.5, max: 10, step: 0.1, value: s.h, fmt: v => v.toFixed(1), onInput: v => { s.h = v; up(); } });
+    SC.slider('ctl-cusum', { label: '真实变化 $\\delta_{\\text{真}}$', min: 0, max: 2.5, step: 0.05, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; up(); } });
+    const sd = SC.seedControl('ctl-cusum', { seed: 103, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    let D;
+    function comp() { const x = s.mode === 'ex' ? EX_X : (() => { const R = SC.rng(R0); return M.range(0, n).map(i => R.normal() + (i >= tau ? s.d : 0)); })(); D = { x, ...cusumPath(x, 1, s.h, s.mode === 'ex') }; }
+    function up() { comp(); cx.update(); cs.update(); }
+    comp();
+    const cx = SC.chart('ch-cusum-x', P => { const N = D.x.length;
+      return { data: [{ x: M.range(1, N + 1), y: D.x, mode: s.mode === 'ex' ? 'markers+lines' : 'markers', marker: { size: s.mode === 'ex' ? 9 : 4, color: SC.alpha(P.c[0], s.mode === 'ex' ? 1 : 0.55) }, line: { color: SC.alpha(P.c[0], 0.4) }, name: 'z', hovertemplate: 't=%{x}：%{y:.2f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: s.mode === 'ex' ? [] : [{ type: 'line', x0: tau + 0.5, x1: tau + 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: s.mode === 'ex' ? 't' : '天' } }, yaxis: { title: { text: '标准化延迟 z' } } } }; });
+    const cs = SC.chart('ch-cusum-s', P => { const N = D.x.length, al = D.al;
+      if (s.mode === 'ex') ro.set(`$S_t$：${D.S.map(v => F(v, 1)).join('，')} &nbsp;·&nbsp; ` + (al.length ? `第 ${al[0] + 1} 步报警（$S=${F(D.S[al[0]], 1)}\\ge h=${F(s.h, 1)}$）` : `未报警（$h=${F(s.h, 1)}$）`));
+      else { const fa = al.filter(t => t < tau).length, det = al.find(t => t >= tau); ro.set(`变化前（前 ${tau} 天）误报 ${fa} 次 &nbsp;·&nbsp; ` + (det !== undefined ? `变化后第一次报警在第 ${det + 1} 天，延迟 ${det + 1 - tau} 天` : '变化后 200 天内未报警') + ` &nbsp;·&nbsp; 理论 $\\text{ARL}_0\\approx${F(cusumArl(s.h, 1, 0, 60), 0)}$，$\\text{ARL}_1\\approx${F(s.d > 0 ? siegmund(s.h, 1, s.d) : NaN, 1)}$（Siegmund）`); }
+      return { data: [{ x: M.range(1, N + 1), y: D.S, mode: s.mode === 'ex' ? 'lines+markers' : 'lines', line: { color: P.c[1], width: 2 }, marker: { size: 8 }, name: 'S_t' }, { x: al.map(t => t + 1), y: al.map(t => D.S[t]), mode: 'markers', marker: { size: 11, color: P.c[7], symbol: 'x' }, name: '报警' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: s.h, y1: s.h, line: { color: P.c[7], dash: 'dash' } }].concat(s.mode === 'ex' ? [] : [{ type: 'line', x0: tau + 0.5, x1: tau + 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }]), xaxis: { title: { text: s.mode === 'ex' ? 't' : '天' } }, yaxis: { title: { text: 'CUSUM 统计量 S_t' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 4：ARL 权衡 ====================== */
+  (function () {
+    const s = { d: 1, h: 5 }, ro = SC.readout('ro-arl'); let R0, C;
+    SC.slider('ctl-arl', { label: '变化幅度 $\\delta$（设计 = 真实）', min: 0.25, max: 2, step: 0.25, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; up(true); } });
+    SC.slider('ctl-arl', { label: '当前阈值 $h$', min: 1, max: 8, step: 0.1, value: s.h, fmt: v => v.toFixed(1), onInput: v => { s.h = v; up(false); } });
+    const sd = SC.seedControl('ctl-arl', { seed: 104, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(true); } }); R0 = newSeed(sd);
+    function comp() { const hs = M.range(0.5, 8.01, 0.25), R = SC.rng(R0);
+      C = { hs, a0: hs.map(h => cusumArl(h, s.d, 0)), a1: hs.map(h => cusumArl(h, s.d, s.d)), s0: hs.map(h => siegmund(h, s.d, 0)), s1: hs.map(h => siegmund(h, s.d, s.d)), sim: [] };
+      [1, 2, 3, 4, 5, 6].forEach(h => { if (siegmund(h, s.d, 0) > 20000) return; const r0 = M.range(0, 200).map(() => runLen(R, s.d, 0, h, 1e6)), r1 = M.range(0, 200).map(() => runLen(R, s.d, s.d, h, 1e6)); C.sim.push({ h, a0: M.mean(r0), a1: M.mean(r1) }); }); }
+    function up(full) { if (full) comp(); ct.update(); chh.update(); }
+    comp();
+    const ct = SC.chart('ch-arl-t', P => { const a0 = cusumArl(s.h, s.d, 0), a1 = cusumArl(s.h, s.d, s.d), I = s.d * s.d / 2;
+      ro.set(`$\\delta=${s.d}$，$h=${F(s.h, 1)}$：$\\text{ARL}_0$ Markov 链 $${F(a0, 1)}$ / Siegmund $${F(siegmund(s.h, s.d, 0), 1)}$ &nbsp;（下界 $e^h=${F(Math.exp(s.h), 1)}$） &nbsp;·&nbsp; $\\text{ARL}_1$ Markov 链 $${F(a1, 2)}$ / Siegmund $${F(siegmund(s.h, s.d, s.d), 2)}$ &nbsp;·&nbsp; Lorden $h/I=${F(s.h / I, 2)}$（$I=\\delta^2/2=${F(I, 4)}$）`);
+      return { data: [{ x: C.a0, y: C.a1, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'Markov 链' }, { x: C.s0, y: C.s1, mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dash' }, name: 'Siegmund' }, { x: C.sim.map(o => o.a0), y: C.sim.map(o => o.a1), mode: 'markers', marker: { size: 8, color: P.c[1] }, name: '模拟（200 条）', text: C.sim.map(o => 'h=' + o.h), hovertemplate: '%{text}<br>ARL₀ %{x:.0f}<br>ARL₁ %{y:.2f}<extra></extra>' }, { x: [a0], y: [a1], mode: 'markers', marker: { size: 13, symbol: 'diamond', color: P.c[7] }, name: '当前 h' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'ARL₀（平均误报间隔，对数）' }, type: 'log' }, yaxis: { title: { text: 'ARL₁（检测延迟）' }, rangemode: 'tozero' } } }; });
+    const chh = SC.chart('ch-arl-h', P => { const I = s.d * s.d / 2;
+      return { data: [{ x: C.hs, y: C.a1, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'ARL₁（Markov 链）' }, { x: C.hs, y: C.hs.map(h => h / I), mode: 'lines', line: { color: P.ink2, dash: 'dot' }, name: 'h / I' }, { x: C.sim.map(o => o.h), y: C.sim.map(o => o.a1), mode: 'markers', marker: { size: 8, color: P.c[1] }, name: '模拟' }, { x: [s.h], y: [cusumArl(s.h, s.d, s.d)], mode: 'markers', marker: { size: 13, symbol: 'diamond', color: P.c[7] }, name: '当前 h' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '阈值 h' } }, yaxis: { title: { text: 'ARL₁' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 5：EWMA vs CUSUM ====================== */
+  (function () {
+    const s = { lam: 0.2, dd: 1 }, ro = SC.readout('ro-ewma'), ds = [0.25, 0.375, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3];
+    SC.slider('ctl-ewma', { label: 'EWMA 的 $\\lambda$', min: 0.05, max: 1, step: 0.05, value: s.lam, fmt: v => v.toFixed(2), onInput: v => { s.lam = v; ch.update(); } });
+    SC.slider('ctl-ewma', { label: 'CUSUM 的设计变化 $\\delta^*$', min: 0.25, max: 2, step: 0.25, value: s.dd, fmt: v => v.toFixed(2), onInput: v => { s.dd = v; ch.update(); } });
+    const ch = SC.chart('ch-ewma', P => { const h = bisect(x => cusumArl(x, s.dd, 0), 500, 0.2, 12, 34), L = bisect(x => ewmaArl(x, s.lam, 0).a0, 500, 1, 4.5, 34);
+      const cu = ds.map(d => cusumArl(h, s.dd, d)), ew = ds.map(d => ewmaArl(L, s.lam, d)), at = d => ds.indexOf(d);
+      ro.set(`CUSUM $h=${F(h, 3)}$，EWMA $L=${F(L, 3)}$（都使 $\\text{ARL}_0=500$） &nbsp;·&nbsp; $\\text{ARL}_1$ 在 $\\delta=0.25 / 0.5 / 1 / 2$：CUSUM ${[0.25, 0.5, 1, 2].map(d => F(cu[at(d)], 1)).join(' / ')}；EWMA ${[0.25, 0.5, 1, 2].map(d => F(ew[at(d)].a0, 1)).join(' / ')}；EWMA 不利起点 ${[0.25, 0.5, 1, 2].map(d => F(ew[at(d)].am2, 1)).join(' / ')}`);
+      return { data: [{ x: ds, y: cu, mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: `CUSUM（δ*=${s.dd}）` }, { x: ds, y: ew.map(o => o.a0), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: `EWMA（λ=${s.lam}）` }, { x: ds, y: ew.map(o => o.am2), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: 'EWMA，Z₀ = −2σ_Z' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '真实变化 δ（σ 的倍数）' } }, yaxis: { title: { text: 'ARL₁（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 6：BOCPD 热力图 ====================== */
+  const EX_B = [0.2, 0.4, 3.0];
+  (function () {
+    const s = { mode: 'sim', li: 5 }, n = 300, ro = SC.readout('ro-bocpd'); let R0, hS, D;
+    SC.segmented('ctl-bocpd', { label: '数据', options: [{ value: 'sim', label: '模拟' }, { value: 'ex', label: '算例（3 点）' }], value: s.mode, onChange: v => { s.mode = v; s.li = v === 'ex' ? 1 : 5; hS.set(s.li, false); up(); } });
+    hS = SC.slider('ctl-bocpd', { label: '平均段长 $1/H$', min: 0, max: LOGOPTS.length - 1, step: 1, value: s.li, fmt: v => String(LOGOPTS[v]), onInput: v => { s.li = v; up(); } });
+    const sd = SC.seedControl('ctl-bocpd', { seed: 106, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    function comp() { const H = 1 / LOGOPTS[s.li];
+      if (s.mode === 'ex') { D = { x: EX_B, R: bocpd(EX_B, H, meanModel(0, 1, 1)), mu: null }; return; }
+      const R = SC.rng(R0), mu = M.range(0, n).map(i => (i < 100 ? 0 : i < 200 ? 1.5 : 0.5)), x = mu.map(m => m + R.normal()); D = { x, mu, R: bocpd(x, H, meanModel(0, 2, 1)) }; }
+    function up() { comp(); cx.update(); cr.update(); }
+    comp();
+    const cx = SC.chart('ch-bocpd-x', P => { const N = D.x.length;
+      return { data: [{ x: M.range(1, N + 1), y: D.x, mode: s.mode === 'ex' ? 'markers+lines' : 'markers', marker: { size: s.mode === 'ex' ? 10 : 4, color: SC.alpha(P.c[0], s.mode === 'ex' ? 1 : 0.6) }, name: '观测' }].concat(D.mu ? [{ x: M.range(1, N + 1), y: D.mu, mode: 'lines', line: { color: P.ink, width: 2, shape: 'hv' }, name: '真实均值' }] : []),
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: s.mode === 'ex' ? 't' : '天' } }, yaxis: { title: { text: '标准化延迟' } } } }; });
+    const cr = SC.chart('ch-bocpd-r', P => { const N = D.x.length, rmax = N, z = M.range(0, rmax).map(r => M.range(0, N).map(t => { const p = D.R[t][r]; return p === undefined ? null : Math.max(-6, Math.log10(Math.max(p, 1e-12))); })), map = D.R.map(row => argmax(row)[1]);
+      if (s.mode === 'ex') ro.set(D.R.map((row, t) => `$t=${t + 1}$：` + row.map((p, r) => `$\\P(r_${t + 1}=${r})=${F(p, 4)}$`).join('，')).join(' &nbsp;·&nbsp; '));
+      else { const d1 = detect(D.R, 100), d2 = detect(D.R, 200); ro.set(`$H=1/${LOGOPTS[s.li]}$ &nbsp;·&nbsp; 变点 100（0 → 1.5）：` + (d1 !== null ? `第 ${d1 + 1} 天确认，延迟 ${d1 + 1 - 100} 天` : '未确认') + ` &nbsp;·&nbsp; 变点 200（1.5 → 0.5）：` + (d2 !== null ? `第 ${d2 + 1} 天确认，延迟 ${d2 + 1 - 200} 天` : '未确认') + ' &nbsp;·&nbsp; 「确认」：$\\P(r_t\\lt t-\\tau+10)\\gt0.5$'); }
+      return { data: [{ type: 'heatmap', x: M.range(1, N + 1), y: M.range(0, rmax), z, zmin: -6, zmax: 0, colorscale: SC.sequentialScale(P), colorbar: { title: { text: 'log₁₀ P', side: 'right' }, thickness: 12 }, hovertemplate: 't=%{x}，r=%{y}<br>log₁₀P=%{z:.2f}<extra></extra>' },
+        { x: M.range(1, N + 1), y: map, mode: 'markers', marker: { size: s.mode === 'ex' ? 9 : 3, color: P.c[1] }, name: 'MAP 运行长度', hovertemplate: 't=%{x}：MAP r=%{y}<extra></extra>' }],
+        layout: { showlegend: false, xaxis: { title: { text: s.mode === 'ex' ? 't' : '天' } }, yaxis: { title: { text: '运行长度 r' }, range: [-0.5, s.mode === 'ex' ? 2.5 : rmax] } } }; });
+  })();
+
+  /* ====================== 图 7：波动率变点 vs GARCH ====================== */
+  (function () {
+    const s = { s2: 6, li: 7 }, n = 600, tau = 400, ro = SC.readout('ro-vol'); let R0, D;
+    SC.slider('ctl-vol', { label: '变点后日波动 $\\sigma_2$（%）', min: 1, max: 10, step: 0.5, value: s.s2, fmt: v => v.toFixed(1), onInput: v => { s.s2 = v; up(); } });
+    SC.slider('ctl-vol', { label: '平均段长 $1/H$', min: 0, max: LOGOPTS.length - 1, step: 1, value: s.li, fmt: v => String(LOGOPTS[v]), onInput: v => { s.li = v; up(); } });
+    const sd = SC.seedControl('ctl-vol', { seed: 107, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    function comp() { const R = SC.rng(R0), sv = M.range(0, n).map(i => (i < tau ? 2.5 : s.s2)), r = sv.map(v => v * R.normal()), Rm = bocpd(r, 1 / LOGOPTS[s.li], varModel(2, 9));
+      const cs = [0]; r.forEach(v => cs.push(cs[cs.length - 1] + v * v));
+      const ev = Rm.map((row, t) => { let e = 0; row.forEach((p, rr) => { const a = 2 + (rr + 1) / 2, b = 9 + (cs[t + 1] - cs[t - rr]) / 2; e += p * b / (a - 1); }); return Math.sqrt(e); });
+      const g = garchFit(r), gv = Array.from(g.s2, Math.sqrt), p30 = Rm.map(row => { let q = 0; for (let k = 0; k < Math.min(30, row.length); k++) q += row[k]; return q; });
+      const rm = (est, a, b, tv) => Math.sqrt(M.mean(est.slice(a, b).map((v, i) => (v - tv[a + i]) ** 2)));
+      const mid = (2.5 + s.s2) / 2, gd = s.s2 === 2.5 ? null : M.range(tau, n).find(t => (s.s2 > 2.5 ? gv[t] > mid : gv[t] < mid));
+      D = { r, sv, ev, gv, g, p30, det: s.s2 === 2.5 ? null : detect(Rm, tau), gd, rmB: [rm(ev, 50, tau, sv), rm(ev, tau + 30, n, sv)], rmG: [rm(gv, 50, tau, sv), rm(gv, tau + 30, n, sv)] }; }
+    function up() { comp(); cx.update(); cp.update(); }
+    comp();
+    const cx = SC.chart('ch-vol-x', P => { const t = M.range(1, n + 1);
+      ro.set(`BOCPD：` + (D.det !== null && D.det !== undefined ? `延迟 ${D.det + 1 - tau} 天` : (s.s2 === 2.5 ? '无变点' : '未确认')) + `，波动 RMSE 变点前 $${F(D.rmB[0], 3)}$ / 变点 30 天后 $${F(D.rmB[1], 3)}$ &nbsp;·&nbsp; GARCH：` + (D.gd !== null && D.gd !== undefined ? `越过中点延迟 ${D.gd + 1 - tau} 天` : (s.s2 === 2.5 ? '无变点' : '未越过中点')) + `，RMSE $${F(D.rmG[0], 3)}$ / $${F(D.rmG[1], 3)}$ &nbsp;·&nbsp; 全样本 GARCH ` + (D.g.a < 1e-3 ? `$\\hat\\alpha\\approx0$（$\\beta$ 不可识别）` : `$\\hat\\alpha=${F(D.g.a, 3)}$，$\\hat\\beta=${F(D.g.b, 3)}$，$\\hat\\alpha+\\hat\\beta=${F(D.g.a + D.g.b, 4)}$`));
+      return { data: [{ x: t, y: D.r.map(Math.abs), type: 'bar', marker: { color: SC.alpha(P.ink2, 0.35) }, name: '|收益|', hoverinfo: 'skip' }, { x: t, y: D.sv, mode: 'lines', line: { color: P.ink, width: 2, shape: 'hv' }, name: '真实波动' }, { x: t, y: D.gv, mode: 'lines', line: { color: P.c[0], width: 1.5 }, name: 'GARCH' }, { x: t, y: D.ev, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'BOCPD' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0, xaxis: { title: { text: '天' } }, yaxis: { title: { text: '日波动 / |收益|（%）' }, range: [0, Math.max(12, s.s2 * 2.2)] } } }; });
+    const cp = SC.chart('ch-vol-p', P => ({ data: [{ x: M.range(1, n + 1), y: D.p30, mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'P(r_t < 30)' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', x0: tau + 0.5, x1: tau + 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.5, y1: 0.5, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '天' } }, yaxis: { title: { text: 'P(当前段始于最近 30 天内)' }, range: [0, 1.02] } } }));
+  })();
+
+  /* ====================== 图 8：3 个粒子 ====================== */
+  const EX_P = [1.5, 2.2, 3.0];
+  function pf3(y, u) { const lg = EX_P.map(x => -0.5 * (LN2PI + x + y * y * Math.exp(-x))), m = Math.max(...lg), w = lg.map(v => Math.exp(v - m)), sw = M.sum(w), W = w.map(v => v / sw); return { g: lg.map(Math.exp), W, ess: 1 / M.sum(W.map(v => v * v)), idx: Array.from(sysRes(W, u, 3)), mx: M.sum(W.map((v, i) => v * EX_P[i])) }; }
+  (function () {
+    const s = { y: 6, u: 0.3 }, ro = SC.readout('ro-pf3');
+    SC.slider('ctl-pf3', { label: '今天的收益 $y$（%）', min: 0.2, max: 12, step: 0.1, value: s.y, fmt: v => v.toFixed(1), onInput: v => { s.y = v; cw.update(); cr.update(); } });
+    SC.slider('ctl-pf3', { label: '系统重采样的 $U$', min: 0, max: 0.99, step: 0.01, value: s.u, fmt: v => v.toFixed(2), onInput: v => { s.u = v; cr.update(); } });
+    const cw = SC.chart('ch-pf3-w', P => { const o = pf3(s.y, s.u), xs = M.linspace(0.5, 4, 200), gl = xs.map(x => Math.exp(-0.5 * (LN2PI + x + s.y * s.y * Math.exp(-x)))), gm = Math.max(...gl);
+      return { data: [...[0, 1, 2].map(i => ({ type: 'bar', x: [EX_P[i]], y: [o.W[i]], width: 0.12, marker: { color: [P.c[0], P.c[2], P.c[1]][i] }, text: [o.W[i].toFixed(3)], textposition: 'outside', constraintext: 'none', textfont: { size: 13 }, cliponaxis: false, name: `粒子 ${i + 1} 的权重` })), { x: xs, y: gl.map(v => v / gm * Math.max(...o.W)), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'g(y | x)（缩放）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '粒子位置 x（对数方差）' }, range: [0.5, 4] }, yaxis: { title: { text: '权重 W' }, range: [0, 1.15] } } }; });
+    const cr = SC.chart('ch-pf3-r', P => { const o = pf3(s.y, s.u), cum = M.cumsum(o.W), pos = [0, 1, 2].map(k => (s.u + k) / 3);
+      ro.set(`似然 $g=${o.g.map(v => F(v, 4)).join(',\\ ')}$ &nbsp;·&nbsp; $W=${o.W.map(v => F(v, 4)).join(',\\ ')}$ &nbsp;·&nbsp; $\\text{ESS}=${F(o.ess, 3)}$ &nbsp;·&nbsp; 位置 ${pos.map(v => F(v, 3)).join('，')} → 选中粒子 $(${o.idx.map(i => i + 1).join(',')})$ &nbsp;·&nbsp; $\\sum Wx=${F(o.mx, 4)}$，日波动 $${F(Math.exp(o.mx / 2), 3)}\\%$`);
+      return { data: [0, 1, 2].map(i => ({ type: 'bar', orientation: 'h', y: ['累积权重'], x: [o.W[i]], name: `粒子 ${i + 1}`, marker: { color: [P.c[0], P.c[2], P.c[1]][i] }, text: [`${i + 1}`], textposition: 'inside', hovertemplate: `粒子 ${i + 1}：W=%{x:.4f}<extra></extra>` })),
+        layout: { barmode: 'stack', legend: { orientation: 'h', y: 1.12, traceorder: 'normal' }, shapes: pos.map(p => ({ type: 'line', x0: p, x1: p, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], width: 3 } })), xaxis: { title: { text: '[0, 1] 上的累积权重；红线 = (U + k)/3' }, range: [0, 1] }, yaxis: { showticklabels: false } } }; });
+  })();
+
+  /* ====================== 图 9：权重退化与重采样 ====================== */
+  (function () {
+    const s = { sch: 'always', meth: 'sys', ni: 2 }, NS = [100, 300, 1000], T = 300, ro = SC.readout('ro-ess'); let R0, D;
+    SC.segmented('ctl-ess', { label: '方案', options: [{ value: 'never', label: '不重采样（SIS）' }, { value: 'always', label: '每步重采样' }, { value: 'ess', label: 'ESS < N/2 时' }], value: s.sch, onChange: v => { s.sch = v; up(); } });
+    SC.segmented('ctl-ess', { label: '方法', options: [{ value: 'sys', label: '系统' }, { value: 'multi', label: '多项式' }], value: s.meth, onChange: v => { s.meth = v; up(); } });
+    SC.slider('ctl-ess', { label: '粒子数 $N$', min: 0, max: NS.length - 1, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; up(); } });
+    const sd = SC.seedControl('ctl-ess', { seed: 109, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    function comp() { const R = SC.rng(R0), dat = simSV(R, T, MU_SV, PHI_SV, SE_SV), N = NS[s.ni], mdl = svModel(MU_SV, PHI_SV, SE_SV), o = pf(dat.y, N, R, mdl, { scheme: s.sch, method: s.meth });
+      const lls = M.range(0, 10).map(() => pf(dat.y, N, R, mdl, { scheme: s.sch, method: s.meth }).ll);
+      D = { dat, o, N, sdll: M.sd(lls), rmse: Math.sqrt(M.mean(Array.from(o.mean, (m, t) => ((m - dat.x[t]) / 2) ** 2))) }; }
+    function up() { comp(); ce.update(); cv.update(); }
+    comp();
+    const ce = SC.chart('ch-ess-e', P => { const e = Array.from(D.o.ess, v => v / D.N);
+      ro.set(`$N=${D.N}$：平均 $\\text{ESS}/N=${F(M.mean(e), 3)}$，最后一天 $\\text{ESS}=${F(D.o.ess[T - 1], 1)}$ &nbsp;·&nbsp; 重采样 ${D.o.nres} 次 &nbsp;·&nbsp; 对数波动 RMSE $${F(D.rmse, 3)}$ &nbsp;·&nbsp; 10 次运行的 $\\log\\hat p(y)$ 标准差 $${F(D.sdll, 3)}$`);
+      return { data: [{ x: M.range(1, T + 1), y: e, mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'ESS/N' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.5, y1: 0.5, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '天' } }, yaxis: { title: { text: 'ESS / N（对数）' }, type: 'log', range: [Math.log10(1 / D.N) - 0.1, 0.05] } } }; });
+    const cv = SC.chart('ch-ess-v', P => ({ data: [{ x: M.range(1, T + 1), y: Array.from(D.dat.x, v => Math.exp(v / 2)), mode: 'lines', line: { color: P.ink, width: 1.5 }, name: '真实日波动' }, { x: M.range(1, T + 1), y: Array.from(D.o.mean, v => Math.exp(v / 2)), mode: 'lines', line: { color: P.c[1], width: 2 }, name: '滤波' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '天' } }, yaxis: { title: { text: '日波动（%）' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 10：粒子云 ====================== */
+  (function () {
+    const s = { ni: 3 }, NS = [10, 30, 100, 300, 1000, 3000], T = 300, ro = SC.readout('ro-cloud'); let R0, D;
+    SC.slider('ctl-cloud', { label: '粒子数 $N$', min: 0, max: NS.length - 1, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; up(); } });
+    const sd = SC.seedControl('ctl-cloud', { seed: 110, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    function comp() { const dat = simSV(SC.rng(R0), T, MU_SV, PHI_SV, SE_SV), N = NS[s.ni], o = pf(dat.y, N, SC.rng(R0 + 7), svModel(MU_SV, PHI_SV, SE_SV), { band: true, cloud: true }), rs = rollSd(dat.y, 20);
+      const lv = Array.from(dat.x, v => v / 2), r1 = Math.sqrt(M.mean(Array.from(o.mean, (m, t) => (m / 2 - lv[t]) ** 2).slice(19))), r2 = Math.sqrt(M.mean(rs.map((v, t) => (Math.log(v) - lv[t]) ** 2).slice(19)));
+      D = { dat, o, N, rs, r1, r2 }; }
+    function up() { comp(); cpl.update(); cv.update(); }
+    comp();
+    const cpl = SC.chart('ch-cloud-p', P => ({ data: [{ x: D.o.cloud.map(c => c[0]), y: D.o.cloud.map(c => Math.exp(c[1] / 2)), mode: 'markers', marker: { size: 3, color: SC.alpha(P.c[1], 0.25) }, name: '粒子', hoverinfo: 'skip' }, { x: M.range(1, T + 1), y: Array.from(D.dat.x, v => Math.exp(v / 2)), mode: 'lines', line: { color: P.ink, width: 2 }, name: '真实日波动' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '天' } }, yaxis: { title: { text: '日波动 e^(x/2)（%）' }, rangemode: 'tozero' } } }));
+    const cv = SC.chart('ch-cloud-v', P => { const t = M.range(1, T + 1);
+      ro.set(`$N=${D.N}$：对数波动 RMSE（第 20 天起）粒子滤波 $${F(D.r1, 3)}$，20 日滚动标准差 $${F(D.r2, 3)}$ &nbsp;·&nbsp; 平均 $\\text{ESS}/N=${F(M.mean(Array.from(D.o.ess)) / D.N, 3)}$ &nbsp;·&nbsp; 对数似然 $${F(D.o.ll, 2)}$`);
+      return { data: [{ x: t.concat(t.slice().reverse()), y: Array.from(D.o.hi, v => Math.exp(v / 2)).concat(Array.from(D.o.lo, v => Math.exp(v / 2)).reverse()), mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.15), line: { width: 0 }, name: '90% 区间', hoverinfo: 'skip' },
+        { x: t, y: Array.from(D.dat.x, v => Math.exp(v / 2)), mode: 'lines', line: { color: P.ink, width: 2 }, name: '真实' }, { x: t, y: D.rs, mode: 'lines', line: { color: P.c[0], width: 1.5, dash: 'dash' }, name: '20 日滚动标准差' }, { x: t, y: Array.from(D.o.mean, v => Math.exp(v / 2)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '粒子滤波' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '天' } }, yaxis: { title: { text: '日波动（%）' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 11：粒子滤波 vs 卡尔曼 ====================== */
+  const LG = { ph: 0.9, q: 1, r: 1 }; LG.P0 = LG.q / (1 - LG.ph * LG.ph);
+  const lgModel = { x0: R => R.normal() * Math.sqrt((LG.P0 - LG.q) / (LG.ph * LG.ph)), prop: (x, R) => LG.ph * x + R.normal() * Math.sqrt(LG.q), logg: (y, x) => normLog(y, x, LG.r) };
+  function simLG(R, T) { const x = new Float64Array(T), y = new Float64Array(T); let xp = R.normal() * Math.sqrt(LG.P0); for (let t = 0; t < T; t++) { xp = LG.ph * xp + R.normal(); x[t] = xp; y[t] = xp + R.normal(); } return { x, y }; }
+  (function () {
+    const s = { ni: 3 }, NS = [10, 30, 100, 300, 1000, 2000], T = 200, ro = SC.readout('ro-pfkf'); let R0, D, G;
+    SC.slider('ctl-pfkf', { label: '粒子数 $N$', min: 0, max: NS.length - 1, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; up(false); } });
+    const sd = SC.seedControl('ctl-pfkf', { seed: 111, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(true); } }); R0 = newSeed(sd);
+    function grid() { const dat = simLG(SC.rng(R0), T), kf = kalmanAR1(dat.y, LG.ph, LG.q, LG.r, 0, LG.P0), R = SC.rng(R0 + 3), Ns = [20, 50, 100, 200, 500, 1000, 2000];
+      G = { dat, kf, Ns, err: Ns.map(N => M.mean(M.range(0, 5).map(() => { const o = pf(dat.y, N, R, lgModel); return Math.sqrt(M.mean(Array.from(o.mean, (m, t) => (m - kf.m[t]) ** 2))); }))) }; }
+    function comp() { const o = pf(G.dat.y, NS[s.ni], SC.rng(R0 + 11 + s.ni), lgModel); D = { o, rmse: Math.sqrt(M.mean(Array.from(o.mean, (m, t) => (m - G.kf.m[t]) ** 2))) }; }
+    function up(full) { if (full) grid(); comp(); cp.update(); cr.update(); }
+    grid(); comp();
+    const cp = SC.chart('ch-pfkf-p', P => { const t = M.range(1, 81);
+      ro.set(`$N=${NS[s.ni]}$：粒子滤波均值与卡尔曼均值的 RMSE $${F(D.rmse, 4)}$ &nbsp;·&nbsp; 对数似然：卡尔曼（精确）$${F(G.kf.ll, 3)}$，粒子 $${F(D.o.ll, 3)}$`);
+      return { data: [{ x: t, y: Array.from(G.dat.y).slice(0, 80), mode: 'markers', marker: { size: 5, color: SC.alpha(P.ink2, 0.5) }, name: '观测 y' }, { x: t, y: Array.from(G.kf.m).slice(0, 80), mode: 'lines', line: { color: P.ink, width: 2.5 }, name: '卡尔曼' }, { x: t, y: Array.from(D.o.mean).slice(0, 80), mode: 'lines', line: { color: P.c[1], width: 2 }, name: `粒子（N=${NS[s.ni]}）` }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 't' } }, yaxis: { title: { text: '状态 x 的滤波均值' } } } }; });
+    const cr = SC.chart('ch-pfkf-r', P => { const c = G.err[3] * Math.sqrt(G.Ns[3]);
+      return { data: [{ x: G.Ns, y: G.err, mode: 'markers+lines', marker: { size: 9, color: P.c[1] }, line: { color: P.c[1] }, name: 'RMSE（5 次平均）' }, { x: G.Ns, y: G.Ns.map(N => c / Math.sqrt(N)), mode: 'lines', line: { color: P.ink2, dash: 'dot' }, name: '∝ 1/√N' }, { x: [NS[s.ni]], y: [D.rmse], mode: 'markers', marker: { size: 13, symbol: 'diamond', color: P.c[7] }, name: '当前 N（单次）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '粒子数 N（对数）' }, type: 'log' }, yaxis: { title: { text: '与卡尔曼的 RMSE（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 12：粒子似然 vs φ ====================== */
+  (function () {
+    const s = { ph: 0.97, ni: 2 }, NS = [30, 100, 300, 1000], T = 400, grid = [0.8, 0.85, 0.9, 0.93, 0.95, 0.97, 0.98, 0.99, 0.995], ro = SC.readout('ro-plik'); let R0, D;
+    SC.slider('ctl-plik', { label: '真实 $\\phi$', min: 0.85, max: 0.99, step: 0.01, value: s.ph, fmt: v => v.toFixed(2), onInput: v => { s.ph = v; up(); } });
+    SC.slider('ctl-plik', { label: '粒子数 $N$', min: 0, max: NS.length - 1, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; up(); } });
+    const sd = SC.seedControl('ctl-plik', { seed: 112, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } }); R0 = newSeed(sd);
+    function comp() { const dat = simSV(SC.rng(R0), T, MU_SV, s.ph, SE_SV), R = SC.rng(R0 + 5), N = NS[s.ni], ll = grid.map(ph => M.range(0, 3).map(() => pf(dat.y, N, R, svModel(MU_SV, ph, SE_SV)).ll)), mn = ll.map(v => M.mean(v)), mx = Math.max(...mn);
+      D = { ll, mn, mx, best: grid[mn.indexOf(mx)], sdv: M.mean(ll.map(v => M.sd(v))) }; }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-plik', P => { ro.set(`$N=${NS[s.ni]}$：网格上平均对数似然最大的 $\\hat\\phi=${D.best}$（真值 ${s.ph.toFixed(2)}） &nbsp;·&nbsp; 同一 $\\phi$ 三次运行的平均标准差 $${F(D.sdv, 3)}$`);
+      const px = [], py = []; grid.forEach((g, i) => D.ll[i].forEach(v => { px.push(g); py.push(v - D.mx); }));
+      return { data: [{ x: px, y: py, mode: 'markers', marker: { size: 7, color: SC.alpha(P.c[0], 0.6) }, name: '单次 log p̂' }, { x: grid, y: D.mn.map(v => v - D.mx), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '3 次均值' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.ph, x1: s.ph, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'φ' } }, yaxis: { title: { text: 'log p̂(y) − 最大均值' } } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 10, chapter: 'A08', tip: '似然比、Wilks；扫描统计量的出发点' },
+    { id: 'a09', label: 'A09 多重检验', x: 9, y: 32, chapter: 'A09', tip: '扫描最大值、多数据流监控的多重检验' },
+    { id: 'a13', label: 'A13 贝叶斯', x: 9, y: 54, chapter: 'A13', tip: '共轭更新与后验预测：BOCPD 的每一条运行长度' },
+    { id: 'c03', label: 'C03 实验设计', x: 9, y: 76, chapter: 'C03', tip: 'SPRT 与 Ville 不等式：CUSUM = 一串 SPRT' },
+    { id: 'c12', label: 'C12 强化学习', x: 30, y: 94, chapter: 'C12', tip: '重要性权重：粒子滤波的权重' },
+    { id: 'self', label: 'D10 变点与 SMC', x: 50, y: 50, self: true, tip: 'CUSUM、BOCPD、粒子滤波' },
+    { id: 'c04', label: 'C04 卡尔曼滤波', x: 88, y: 10, chapter: 'C04', tip: '粒子滤波是卡尔曼的非线性推广；线性高斯时收敛到卡尔曼' },
+    { id: 'c05', label: 'C05 HMM', x: 88, y: 32, chapter: 'C05', tip: 'BOCPD = 运行长度上的前向算法；几何持续时间' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 88, y: 54, chapter: 'A15', tip: 'GARCH 的平滑变化 vs 波动率突变' },
+    { id: 'd03', label: 'D03 随机微积分', x: 88, y: 76, chapter: 'D03', tip: '布朗运动与 OU 过程；对数方差为 OU 的连续时间 SV 离散化即本章模型' },
+    { id: 'd08', label: 'D08 统计套利', x: 70, y: 94, chapter: 'D08', tip: '监控价差协整关系是否断裂' },
+  ], [
+    { from: 'a08', to: 'self' }, { from: 'a09', to: 'self' }, { from: 'a13', to: 'self' }, { from: 'c03', to: 'self' }, { from: 'c12', to: 'self' },
+    { from: 'c04', to: 'self' }, { from: 'c05', to: 'self' }, { from: 'a15', to: 'self' }, { from: 'd03', to: 'self' }, { from: 'self', to: 'd08' },
+  ], { height: 380 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-d10', () => {
+    const rows = [], R = SC.rng(1001);
+    { const p = cusumPath(EX_X, 1, 2); rows.push({ name: 'CUSUM 算例：$S_5=2.3$', analytic: 2.3, numeric: p.S[4], tol: 1e-12 }); rows.push({ name: 'CUSUM 算例：第 5 步报警', analytic: 5, numeric: p.al[0] + 1, tol: 0 });
+      rows.push({ name: '习题 1：$\\delta=0.5$、$h=0.6$ 时 $S_3=0.8$', analytic: 0.8, numeric: cusumPath([0.1, 0.9, 1.2, -0.3, 1.5], 0.5, 0.6).S[2], tol: 1e-12 }); }
+    { const x = M.range(0, 120).map(i => R.normal() + (i > 70 ? 0.6 : 0)), z = scanZ2(x), [mx, j] = argmax(z), k = j + 1, ss = a => { const m = M.mean(a); return M.sum(a.map(v => (v - m) ** 2)); };
+      rows.push({ name: '扫描统计量：$Z_{\\hat k}^2=2(\\ell_1-\\ell_0)$（平方和分解）', analytic: ss(x) - ss(x.slice(0, k)) - ss(x.slice(k)), numeric: mx, tol: 1e-9 });
+      const Pk = M.sum(x.slice(0, k)), Pn = M.sum(x), n = x.length; rows.push({ name: '习题 3：$Z_k=\\sqrt{n/(k(n-k))}\\,(P_k-\\frac knP_n)$', analytic: Math.sqrt(z[j]), numeric: Math.abs(Math.sqrt(n / (k * (n - k))) * (Pk - k / n * Pn)), tol: 1e-9 }); }
+    { const m = nullMax(SC.rng(2502), 250, 3000); rows.push({ name: '零分布：$n=250$ 时 $\\max Z^2$ 的 95% 分位数 ≈ 10.00（Python [2]）', analytic: 10.0, numeric: M.quantile(m, 0.95), tol: 0.5 }); rows.push({ name: '零分布：用 3.84 的误报率 ≈ 0.628（Python [2]）', analytic: 0.628, numeric: M.mean(m.map(v => (v > 3.841 ? 1 : 0))), tol: 0.03 }); }
+    rows.push({ name: 'ARL₀（$h=5,\\delta=1$）：Markov 链 vs Siegmund', analytic: siegmund(5, 1, 0), numeric: cusumArl(5, 1, 0, 200), tol: 0.02, relative: true });
+    rows.push({ name: 'ARL₁（$h=5,\\delta=1$）：Markov 链 vs Siegmund', analytic: siegmund(5, 1, 1), numeric: cusumArl(5, 1, 1, 200), tol: 0.01, relative: true });
+    rows.push({ name: 'ARL₀ Markov 链 = Python [5] 的 930.7', analytic: 930.7, numeric: cusumArl(5, 1, 0, 200), tol: 0.5 });
+    { const Rs = SC.rng(1002), r0 = M.range(0, 600).map(() => runLen(Rs, 1, 0, 3, 1e6)); rows.push({ name: 'ARL₀（$h=3$）模拟 vs Markov 链（600 条路径）', analytic: cusumArl(3, 1, 0, 200), numeric: M.mean(r0), tol: 0.12, relative: true });
+      const r1 = M.range(0, 2000).map(() => runLen(Rs, 1, 1, 5, 1e6)); rows.push({ name: 'ARL₁（$h=5$）模拟 vs Markov 链（2000 条路径）', analytic: cusumArl(5, 1, 1, 200), numeric: M.mean(r1), tol: 0.05, relative: true }); }
+    rows.push({ name: '下界 $\\text{ARL}_0\\ge e^h$（$h=1,\\dots,8$ 全部成立 ⇒ 1）', analytic: 1, numeric: [1, 2, 3, 4, 5, 6, 7, 8].every(h => cusumArl(h, 1, 0, 150) >= Math.exp(h)) ? 1 : 0, tol: 0 });
+    rows.push({ name: 'Lorden：$h=20$ 时 $\\text{ARL}_1/(h/I)\\to1$', analytic: 1, numeric: siegmund(20, 1, 1) / 40, tol: 0.02 });
+    rows.push({ name: 'KL：$\\E_1[\\ell]=\\int\\phi(z-1)(z-\\frac12)dz=\\delta^2/2$', analytic: 0.5, numeric: M.integrate(z => M.normPdf(z, 1, 1) * (z - 0.5), -12, 14), tol: 1e-6 });
+    rows.push({ name: '漂移：$\\E_{f_0}[\\ell]=-\\delta^2/2$', analytic: -0.5, numeric: M.integrate(z => M.normPdf(z, 0, 1) * (z - 0.5), -13, 13), tol: 1e-6 });
+    { const lam = 0.2, Rs = SC.rng(1003); let acc = 0; const reps = 20000, t = 60; for (let r = 0; r < reps; r++) { let Z = 0; for (let k = 0; k < t; k++) Z = lam * Rs.normal() + (1 - lam) * Z; acc += Z * Z; }
+      rows.push({ name: 'EWMA：$\\Var(Z_t)\\to\\lambda/(2-\\lambda)=0.1111$（模拟）', analytic: lam / (2 - lam), numeric: acc / reps, tol: 0.004 });
+      rows.push({ name: '习题 7：$\\Var(Z_3)=\\frac{\\lambda}{2-\\lambda}[1-(1-\\lambda)^6]$ = 直接求和', analytic: lam / (2 - lam) * (1 - Math.pow(1 - lam, 6)), numeric: lam * lam * (1 + 0.64 + 0.4096), tol: 1e-12 }); }
+    { const L = bisect(x => ewmaArl(x, 0.2, 0).a0, 500, 1, 4.5, 40); rows.push({ name: 'EWMA $\\lambda=0.2$：校准后的 $L$ ≈ Python [6] 的 2.713', analytic: 2.713, numeric: L, tol: 0.01 }); }
+    { const Rs = SC.rng(1004), reps = 20000, t = 20, d = 0.5; let acc = 0; for (let r = 0; r < reps; r++) { let Rt = 0; for (let k = 0; k < t; k++) Rt = (1 + Rt) * Math.exp(d * (Rs.normal() - d / 2)); acc += Rt; }
+      rows.push({ name: 'Shiryaev–Roberts：$\\E_\\infty[R_t]=t$（$t=20$，鞅性质）', analytic: 20, numeric: acc / reps, tol: 0.05, relative: true }); }
+    { const Rb = bocpd(EX_B, 0.2, meanModel(0, 1, 1)); rows.push({ name: 'BOCPD 算例：$\\P(r_2=0)=0.1765$', analytic: 0.0542 / (0.0542 + 0.2529), numeric: Rb[1][0], tol: 2e-4 }); rows.push({ name: 'BOCPD 算例：$\\P(r_3=0)=0.2785$', analytic: 0.2785, numeric: Rb[2][0], tol: 1e-4 }); rows.push({ name: 'BOCPD 算例：$\\P(r_3=2)=0.5636$', analytic: 0.5636, numeric: Rb[2][2], tol: 1e-4 }); }
+    { const Rb = bocpd([0, 2], 0.1, meanModel(0, 1, 1)); rows.push({ name: '习题 2：$\\P(r_2=0)=0.118$', analytic: 0.1 * M.normPdf(2, 0, Math.sqrt(2)) / (0.1 * M.normPdf(2, 0, Math.sqrt(2)) + 0.9 * M.normPdf(2, 0, Math.sqrt(1.5))), numeric: Rb[1][0], tol: 1e-12 }); }
+    { const flat = { init: () => [0], pred: () => 0, upd: s => s }, Rb = bocpd([0, 0, 0, 0, 0, 0], 0.3, flat); rows.push({ name: '无信息时运行长度后验 = 几何先验：$\\P(r_6=2)=H(1-H)^2$', analytic: 0.3 * 0.49, numeric: Rb[5][2], tol: 1e-12 }); rows.push({ name: '无信息时：$\\P(r_6=5)=(1-H)^5$', analytic: Math.pow(0.7, 5), numeric: Rb[5][5], tol: 1e-12 }); }
+    { const mn = 0.3, vn = 0.4, x = 1.7; rows.push({ name: '正态后验预测：$\\int\\N(x;\\mu,1)\\N(\\mu;m,v)d\\mu=\\N(x;m,v+1)$', analytic: M.normPdf(x, mn, Math.sqrt(vn + 1)), numeric: M.integrate(mu => M.normPdf(x, mu, 1) * M.normPdf(mu, mn, Math.sqrt(vn)), -10, 10), tol: 1e-8 }); }
+    { const a = 2.5, b = 27, x = 4; rows.push({ name: 'Gamma–精度预测：$\\int\\N(x;0,1/\\lambda)\\text{Gamma}(\\lambda;\\alpha,\\beta)d\\lambda=t_{2\\alpha}(0,\\sqrt{\\beta/\\alpha})$', analytic: Math.exp(tLog(x, 2 * a, Math.sqrt(b / a))), numeric: M.integrate(l => M.normPdf(x, 0, 1 / Math.sqrt(l)) * M.gammaPdf(l, a, 1 / b), 1e-9, 3), tol: 1e-7 }); }
+    { const o = pf3(6, 0.3); rows.push({ name: '3 粒子算例：$W_3=0.6286$', analytic: 0.6286, numeric: o.W[2], tol: 1e-4 }); rows.push({ name: '3 粒子算例：ESS = 2.015', analytic: 2.015, numeric: o.ess, tol: 1e-3 }); rows.push({ name: '3 粒子算例：系统重采样选中 (2,3,3)（编码为 233）', analytic: 233, numeric: o.idx.reduce((s2, i) => s2 * 10 + i + 1, 0), tol: 0 }); }
+    { const W = [0.1, 0.2, 0.3, 0.4]; rows.push({ name: '习题 5：ESS = 3.333，选中 (2,3,4,4)（编码 2344）', analytic: 3.3333 + 2344, numeric: 1 / M.sum(W.map(v => v * v)) + Array.from(sysRes(W, 0.5, 4)).reduce((s2, i) => s2 * 10 + i + 1, 0), tol: 1e-3 }); }
+    rows.push({ name: 'ESS 边界：等权 = N、独占 = 1（$N=7$，两者之和 8）', analytic: 8, numeric: 1 / M.sum(M.range(0, 7).map(() => 1 / 49)) + 1 / M.sum([1, 0, 0, 0, 0, 0, 0].map(v => v * v)), tol: 1e-9 });
+    { const Rs = SC.rng(1005), dat = simLG(Rs, 100), kf = kalmanAR1(dat.y, LG.ph, LG.q, LG.r, 0, LG.P0), o = pf(dat.y, 3000, Rs, lgModel);
+      rows.push({ name: '粒子滤波 vs 卡尔曼：滤波均值 RMSE（$N=3000$）≈ 0', analytic: 0, numeric: Math.sqrt(M.mean(Array.from(o.mean, (m, t) => (m - kf.m[t]) ** 2))), tol: 0.04 });
+      rows.push({ name: '粒子对数似然 ≈ 卡尔曼精确对数似然（$N=3000$，$T=100$）', analytic: kf.ll, numeric: o.ll, tol: 0.6 });
+      const dat2 = simLG(Rs, 10), kf2 = kalmanAR1(dat2.y, LG.ph, LG.q, LG.r, 0, LG.P0), rat = M.range(0, 1500).map(() => Math.exp(pf(dat2.y, 20, Rs, lgModel).ll - kf2.ll));
+      rows.push({ name: '似然无偏：$\\E[\\hat p/p]=1$（$T=10$，$N=20$，1500 次）', analytic: 1, numeric: M.mean(rat), tol: 0.05 }); }
+    rows.push({ name: '习题 8：$h=8$ 时 Siegmund $\\text{ARL}_1=16.33$', analytic: 16.33, numeric: siegmund(8, 1, 1), tol: 0.005 });
+    rows.push({ name: '自测 3.8 (a)：权重 1,1,1,5 的 ESS = 2.286', analytic: 2.2857, numeric: 1 / M.sum([1, 1, 1, 5].map(v => (v / 8) ** 2)), tol: 1e-4 });
+    { const Rs = SC.rng(1006), reps = 2000; let hit = 0; for (let r = 0; r < reps; r++) { const x = M.range(0, 395).map(() => Rs.normal()); let c = 0; for (let k = 0; k < 30; k++) c += x[k]; let any = false; for (let t = 30; t < 395; t++) { c += x[t] - x[t - 30]; if (c / 30 / Math.sqrt(1 / 30) < -1.645) { any = true; break; } } if (any) hit++; }
+      rows.push({ name: '朴素滚动检验：一年内误报概率 ≈ 0.901（Python [1]）', analytic: 0.901, numeric: hit / reps, tol: 0.025 }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>
