@@ -1,5 +1,7 @@
 # 维护指南
 
+第一次接手，先读 [项目背景](CONTEXT.md)。
+
 ## 准备环境
 
 ```bash
@@ -23,7 +25,13 @@ python tools/check_page.py course/A11-linear-regression.html   # 打开页面，
 python tools/audit_site.py                                     # 全站编号、交叉引用、链接
 ```
 
-两个都通过再提交。`check_page.py` 会把截图存到 `screenshots/`，这个目录不入库。
+改了 `common.js` 或 `style.css` 时，再查手机宽度：
+
+```bash
+python tools/check_mobile.py                                   # 全部页面，宽 390 和 360 像素，不能有溢出
+```
+
+都通过再提交。`check_page.py` 会把截图存到 `screenshots/`，这个目录不入库。
 
 ## 改 Python 代码
 
@@ -69,6 +77,12 @@ git config user.email "你的编号+你的用户名@users.noreply.github.com"
 ```bash
 git commit -m "A11：说明改了什么"
 git push
+```
+
+生效后检查一下线上：
+
+```bash
+python tools/check_live.py
 ```
 
 根目录的 `index.html` 就是网站首页，由 `course/index.html` 自动生成，不要手改。`.nojekyll` 让 GitHub 原样发布文件，不要删。

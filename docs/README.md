@@ -1,5 +1,7 @@
 # 文档目录
 
+**接手项目先读** [CONTEXT.md](CONTEXT.md)：背景、现状、定下来的原则、常见的坑
+
 **学习用**
 - [study-guide.md](study-guide.md)：学习指南
 

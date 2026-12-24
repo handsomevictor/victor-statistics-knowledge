@@ -61,3 +61,5 @@ Z6 Part E 收尾 ✓（Z1 金融问题扩到 13 类并接入 E10/E12；Z2 扩到
 - 窄屏适配：360 与 390 像素宽度下全部页面不再左右晃动；太宽的公式自己横向滚动（`SC.fitTex`）。
 - 仓库迁到 GitHub `victor-statistics-knowledge`，用 GitHub Pages 从 `main` 根目录发布。
 - 检查：96 章完整 check_page 通过，共用样式改动后 99 页快速检查再次通过，audit 0 问题。
+- 根目录 `index.html` 从跳转页改成完整首页，由 `tools/build_home.py` 生成；去掉左侧目录里的进度线。
+- 新增 `docs/CONTEXT.md`（项目背景），以及 `tools/check_mobile.py`、`tools/check_live.py`。原来的本地制作文件夹停用，此后只在这个仓库里改。

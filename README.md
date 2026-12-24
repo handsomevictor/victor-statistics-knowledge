@@ -72,6 +72,7 @@ requirements.txt      运行代码和检查工具需要的 Python 库
 
 ## 文档
 
+- [项目背景](docs/CONTEXT.md)：为什么这样做、现在到哪一步，接着改之前先读
 - [学习指南](docs/study-guide.md)：学习顺序、每章怎么读、在几台电脑之间切换
 - [维护指南](docs/maintenance.md)：怎么改内容、怎么检查、怎么发布
 - [全部文档](docs/README.md)
