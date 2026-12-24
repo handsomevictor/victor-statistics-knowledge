@@ -13,7 +13,7 @@
 - **想系统学一遍**：从 [A01 概率基础](https://handsomevictor.github.io/victor-statistics-knowledge/course/A01-probability.html) 开始，按 Part A 的顺序往下读。
 - **手上有一个具体问题**：去 [Z1 模型选择总览](https://handsomevictor.github.io/victor-statistics-knowledge/course/Z1-model-selection.html)，按「你的问题 → 看哪几章」查。
 - **忘了某个词或某条公式**：查 [Z3 术语表](https://handsomevictor.github.io/victor-statistics-knowledge/course/Z3-glossary.html) 或 [Z2 公式速查表](https://handsomevictor.github.io/victor-statistics-knowledge/course/Z2-formula-sheet.html)，都可以搜索，也能跳回原文。
-- **想按兴趣挑着学**：[首页](https://handsomevictor.github.io/victor-statistics-knowledge/course/index.html#paths) 有二十多条学习路线。
+- **想按兴趣挑着学**：[首页](https://handsomevictor.github.io/victor-statistics-knowledge/#paths) 有二十多条学习路线。
 
 更详细的用法见 [学习指南](docs/study-guide.md)。
 
@@ -60,7 +60,7 @@ python course/code/A11_linear_regression.py
 ## 仓库结构
 
 ```
-index.html            打开网站时跳转到课程首页
+index.html            网站首页，由 course/index.html 自动生成
 course/               课程网页，每章一个 HTML
   index.html          课程首页：结构、章节地图、学习路线
   assets/             全站共用的样式和脚本

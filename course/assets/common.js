@@ -925,7 +925,6 @@
     host.setAttribute('aria-label', '本章目录');
     host.innerHTML = `<div class="toc-head"><span class="toc-label">本章目录</span><button class="toc-toggle" type="button">收起</button></div>
       ${cur ? `<div class="toc-chapter"><span class="toc-cid">${cur.id}</span>${esc(cur.title)}</div>` : ''}
-      <div class="toc-progress"><span></span></div>
       <ol>${hs.map((h, i) => `<li><a href="#${h.id}" data-i="${i}"><span class="toc-no">${secNo(h, i)}</span><span>${label(h)}</span></a>${
         subOf[i].length ? `<ol class="toc-sub">${subOf[i].map((s) => `<li><a href="#${s.id}">${esc(s.textContent.trim())}</a></li>`).join('')}</ol>` : ''}</li>`).join('')}</ol>`;
     // 宽屏时由 CSS 固定在左侧（position: fixed），窄屏留在原位作为卡片
@@ -937,7 +936,6 @@
     tg.addEventListener('click', () => { const c = host.classList.toggle('collapsed'); tg.textContent = c ? '展开' : '收起'; });
     const items = Array.from(host.querySelectorAll(':scope > ol > li'));
     const topLinks = items.map((li) => li.querySelector(':scope > a'));
-    const bar = host.querySelector('.toc-progress > span');
     const onScroll = () => {
       let active = 0;
       hs.forEach((h, i) => { if (h.getBoundingClientRect().top < 120) active = i; });
@@ -945,8 +943,6 @@
       let subActive = -1;
       subOf[active].forEach((s, j) => { if (s.getBoundingClientRect().top < 120) subActive = j; });
       items[active].querySelectorAll('.toc-sub a').forEach((a, j) => a.classList.toggle('active', j === subActive));
-      const docH = document.documentElement.scrollHeight - window.innerHeight;
-      if (bar) bar.style.width = `${docH > 0 ? Math.min(100, (100 * window.scrollY) / docH) : 0}%`;
       // 让当前项保持在侧栏可见范围内
       const a = topLinks[active];
       if (getComputedStyle(host).position === 'fixed' && a) {

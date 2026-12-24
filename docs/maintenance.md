@@ -41,7 +41,8 @@ python tools/embed_code.py course/A11-linear-regression.html course/code/A11_lin
 |---|---|---|
 | 定义框、定理框、性质框 | `python tools/build_formula_sheet.py` | Z2 公式速查表 |
 | 任何一章的术语表 | `python tools/build_glossary.py` | Z3 术语表 |
-| 第 6 节的关系图 | `python tools/build_overview.py` | 首页的课程地图 |
+| 第 6 节的关系图 | `python tools/build_overview.py`，再运行 `python tools/build_home.py` | 首页的课程地图 |
+| 课程首页 `course/index.html` | `python tools/build_home.py` | 网站根目录的首页 |
 
 ## 大段改写时防止误改
 
@@ -70,7 +71,7 @@ git commit -m "A11：说明改了什么"
 git push
 ```
 
-根目录的 `index.html` 只负责跳转到 `course/index.html`。`.nojekyll` 让 GitHub 原样发布文件，不要删。
+根目录的 `index.html` 就是网站首页，由 `course/index.html` 自动生成，不要手改。`.nojekyll` 让 GitHub 原样发布文件，不要删。
 
 ## 在另一台电脑上接着改
 
