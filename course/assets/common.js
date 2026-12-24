@@ -559,6 +559,17 @@
       if (pv && pv.nodeType === 3 && (m = LEAD.exec(pv.data))) { wrap(bases[0]).prepend(punct(m[0])); pv.data = pv.data.slice(0, -m[0].length); }
     });
   };
+  /** 窄屏：找出比所在段落还宽的公式块，让它自己横向滚动，不把整页撑宽 */
+  SC.fitTex = function (root) {
+    if (!root) return;
+    const wide = [];
+    root.querySelectorAll('.katex-html .base').forEach((b) => {
+      if (b.closest('.katex-display')) return;
+      const box = b.closest('p, li, td, th, h2, h3, h4, summary, .box-title, .readout, div');
+      if (box && box.clientWidth) wide.push([b, b.scrollWidth > box.clientWidth - 14]);
+    });
+    wide.forEach(([b, w]) => b.classList.toggle('tex-wide', w));
+  };
   /** 把一段 TeX 字符串渲染成 HTML（用于动态 readout） */
   SC.katex = function (tex, display = false) {
     if (!window.katex) return tex;
@@ -985,6 +996,11 @@
     SC.gluePunct(document.querySelector('main'));
     for (const fn of readyFns) { try { fn(); } catch (e) { console.error(e); } }
     // 动态生成的 TeX（例如验证表、readout）已在各自函数中渲染；这里再补一遍静态内容
+    const main = document.querySelector('main');
+    const fit = () => { if (window.innerWidth <= 900) SC.fitTex(main); };
+    fit();
+    let fitTimer; window.addEventListener('resize', () => { clearTimeout(fitTimer); fitTimer = setTimeout(fit, 200); });
+    document.addEventListener('toggle', (e) => { if (e.target.open && window.innerWidth <= 900) SC.fitTex(e.target); }, true);
     SC.READY = true;
     document.dispatchEvent(new Event('sc:ready'));
   }
