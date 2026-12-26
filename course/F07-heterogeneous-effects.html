@@ -1,0 +1,2006 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F07 异质处理效应与策略学习 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="F07">
+<main><h1>F07 异质处理效应与策略学习：效应因人而异时，该给谁发奖励</h1>
+<p class="subtitle">一次返还活动的 A/B 测试给出了平均效应 0.2：正的，但不大。这个平均数背后，可能是中等用户大幅受益；小用户领了奖励就走；大户本来就会交易，返还对他们只是白白增加成本。C01–C02 教你估计「平均」因果效应。本章往前走一步，估计某一类人的平均效应，叫<strong>条件</strong>平均处理效应 $\tau(x)$（conditional average treatment effect，CATE）。围绕它有三个问题。第一，机器学习模型很灵活，但也会带来偏差，怎样用它们估计 $\tau(x)$ 而不被误导？第二，估出来的差别是真的，还是噪声？第三，怎样把估计变成决策：规则要让人看得懂，预算又有限，到底给谁发？贯穿全章的原则只有一个：<em>预测结局与预测效应是两件不同的事</em>。一个人这个月贡献了多少收入，事后能看到，可以拿来核对预测；返还让他多贡献了多少，永远看不到。</p>
+
+<div id="toc"></div>
+
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>本章先讲怎样估计效应（3.1–3.7），再讲怎样验证（3.8–3.9），最后讲怎样决策（3.10–3.11）。表里的方法名不必现在就懂，后面的回顾框、术语表和各小节都会解释。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>「对谁有效」怎样定义？什么条件下能从数据里算出来？</td><td>CATE、识别条件、误差指标 PEHE</td><td>3.1</td></tr>
+<tr><td>能不能直接拿两个预测模型相减？</td><td>S 学习器与 T 学习器，以及它们的偏差来源</td><td>3.2</td></tr>
+<tr><td>处理组很小（只给 5–10% 的用户发了奖励）怎么办？</td><td>X 学习器</td><td>3.3</td></tr>
+<tr><td>中间要先估几个辅助函数，它们估不准怎么办？怎样让这些误差几乎不影响结果？</td><td>Robinson 分解、R 损失、DR 伪结局</td><td>3.4–3.5</td></tr>
+<tr><td>树和森林怎样直接为「效应」而分裂？</td><td>因果树、诚实估计、因果森林与局部矩方程</td><td>3.6–3.7</td></tr>
+<tr><td>估出来的差别是真的吗？数值大小可信吗？</td><td>BLP、GATES、校准图；Qini / uplift 曲线</td><td>3.8–3.9</td></tr>
+<tr><td>怎样把估计变成「给谁发」的规则？预算有限时呢？</td><td>双稳健策略价值、经验福利最大化、遗憾界、分数背包</td><td>3.10–3.11</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">潜在结果、ATE 与识别条件（<a href="C01-causal-inference-1.html">C01</a>）</div>
+  <p>要问「返还有没有用」，就要比较同一个用户的两种情况：收到返还时的结果 $Y(1)$，没收到时的结果 $Y(0)$。它们叫潜在结果。麻烦在于只能看到其中一个。$T=1$ 表示收到，$T=0$ 表示没收到，看到的结果是 $Y=TY(1)+(1-T)Y(0)$。这条关系叫一致性。写下它的时候，已经默认了稳定单位处理值假设（stable unit treatment value assumption，SUTVA）：一个人的结果不受别人是否被处理影响，而且处理只有一种版本。</p>
+  <p>平均处理效应是 $\text{ATE}=\E[Y(1)-Y(0)]$。个人的差看不到，平均的差却可以算。随机分组让两组人在处理之前没有系统差别，记作 $(Y(1),Y(0))\perp T$，读作「潜在结果与分组独立」。这时两组的均值差就是答案：$\text{ATE}=\E[Y\mid T=1]-\E[Y\mid T=0]$。这个差值的方差用 $S_1^2/n_1+S_0^2/n_0$ 估计，叫 Neyman 方差；$S_t^2$ 是第 $t$ 组结局的方差，$n_t$ 是这组的人数。</p>
+  <p>没有随机分组时，数据叫观测数据。这时需要<strong>条件可交换</strong> $(Y(1),Y(0))\perp T\mid X$：特征 $X$ 相同的人里，谁被处理和潜在结果无关。条件成立时，先在每一类人内部求平均，再按各类人的比例合起来，这叫调整公式：$\E[Y(t)]=\E_X\big[\E[Y\mid X,T=t]\big]$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">倾向得分、重叠与 AIPW（<a href="C02-causal-inference-2.html">C02</a>）</div>
+  <p>倾向得分 $e(x)=\P(T=1\mid X=x)$ 是特征为 $x$ 的人被处理的概率。重叠要求 $0\lt e(x)\lt1$：每一类人里，收到的和没收到的都有，才有得比。</p>
+  <p>逆概率加权（inverse probability weighting，IPW）给每个人一个权重，等于「他进入实际那一组的概率」的倒数。ATE 的 IPW 估计是 $\frac{TY}{e(X)}-\frac{(1-T)Y}{1-e(X)}$ 的样本均值。只有 20% 机会收到返还的人真的收到了，他就代表 5 个同类的人。</p>
+  <p>AIPW（增广逆概率加权，augmented IPW）先用回归模型 $\hat\mu_1,\hat\mu_0$ 预测两种结果，再用 IPW 修正预测误差：</p>
+  $$\hat\tau_{\text{AIPW}}=\frac1n\sum_i\Big[\hat\mu_1(X_i)-\hat\mu_0(X_i)+\frac{T_i(Y_i-\hat\mu_1(X_i))}{\hat e(X_i)}-\frac{(1-T_i)(Y_i-\hat\mu_0(X_i))}{1-\hat e(X_i)}\Big]$$
+  <p>结果模型 $\hat\mu_t$ 和倾向模型 $\hat e$，只要有一个随样本增大而趋于真值，$\hat\tau_{\text{AIPW}}$ 就趋于真值。这叫双稳健（doubly robust，DR）。用灵活的模型时还要配合<strong>交叉拟合</strong>：在一部分数据上拟合模型，在另一部分上计算估计量，再轮换。本章 3.5 节会把方括号里的量单独拿出来，当作「伪结局」去回归。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Frisch–Waugh–Lovell：残差对残差回归（<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>这个定理以三位作者命名，简称 FWL 定理。它回答：多元回归里「控制了 $X_2$ 之后，$X_1$ 的系数」到底是怎么来的。在 $y=X_1\beta_1+X_2\beta_2+\varepsilon$ 中，分两步。先从 $y$ 和 $X_1$ 里，各自去掉 $X_2$ 能解释的部分。再用剩下的 $y$ 对剩下的 $X_1$ 回归，得到的系数就是 $\hat\beta_1$。</p>
+  <p>3.4 节的 Robinson 分解把这个思想推广到非参数，也就是不假设关系是直线。做法一样：先把 $Y$ 和 $T$ 中能被 $X$ 解释的部分减掉，再用剩下的部分估计效应。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">回归树与随机森林（<a href="B06-decision-trees.html">B06</a>、<a href="B07-ensembles.html">B07</a>）</div>
+  <p>回归树不断问「是或否」的问题，把人分成小组，每组（叶子）的预测就是组内均值。每一步该在哪里切？选让误差平方和下降最多的位置，也就是让下式最大：$\frac{(\sum_Ly)^2}{n_L}+\frac{(\sum_Ry)^2}{n_R}-\frac{(\sum y)^2}{n}$。$L$、$R$ 是切开后的左右两边，$n_L,n_R$ 是两边的人数。例如 4 个人的 $y$ 是 1、1、3、3，从中间切开，下降是 $\frac{2^2}{2}+\frac{6^2}{2}-\frac{8^2}{4}=4$，误差全部消掉。</p>
+  <p>单棵树换一批数据就可能变样，方差很大。随机森林让每棵树只看一部分随机抽出的样本，种很多棵再取平均，用平均压低方差。本章的因果树把「叶内均值」换成「叶内处理组与对照组均值之差」，切分的标准也要跟着换。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">校准曲线与 AUC（<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>评价一个预测，要分开问两件事。数值准不准？校准曲线把预测分箱，比较每箱的平均预测与实际发生率：说 30% 的那些事，是不是真有三成发生。排序对不对？AUC 是随机挑一个正例和一个负例，正例得分更高的概率，它只看先后，不看数值大小。</p>
+  <p>本章的 GATES 与校准图对应校准曲线，Qini 曲线对应 AUC，只是对象换成了「效应」。效应没有逐个用户的标签，所以都要靠随机分组，在一组人的层面上估计。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>条件平均处理效应</td><td>CATE</td><td>$\tau(x)=\E[Y(1)-Y(0)\mid X=x]$：特征为 $x$ 的那一类用户，平均多贡献多少</td></tr>
+<tr><td>个体处理效应</td><td>ITE</td><td>$Y_i(1)-Y_i(0)$：用户 $i$ 自己的效应，永远观测不到。只知道 $X$ 时，CATE 是对它最好的预测（均方误差最小）</td></tr>
+<tr><td>S / T / X 学习器</td><td>S-, T-, X-learner</td><td>S：一个模型，把处理当作普通特征。T：两组各一个模型，再相减。X：先给每个人补出缺失的那个结果，算出近似效应，再对效应回归并加权</td></tr>
+<tr><td>R 学习器</td><td>R-learner</td><td>先从结局和处理里去掉 $X$ 能解释的部分，再用残差对残差回归估计 CATE。它最小化的目标叫 R 损失</td></tr>
+<tr><td>DR 学习器</td><td>DR-learner</td><td>把 AIPW 里每个人贡献的那一项（伪结局）对 $X$ 回归。DR 是 doubly robust，双稳健</td></tr>
+<tr><td>伪结局</td><td>pseudo-outcome</td><td>一个能从数据算出来的量。单看一个人全是噪声，但在 $X=x$ 的人里平均，恰好等于 $\tau(x)$</td></tr>
+<tr><td>扰动函数</td><td>nuisance function</td><td>我们不关心、但必须先估出来的函数：$e(x)$、$\mu_t(x)$、$m(x)$</td></tr>
+<tr><td>Neyman 正交</td><td>Neyman orthogonality</td><td>一种设计：扰动函数错一点点，决定答案的那个方程几乎不动。于是扰动误差只以「两个小误差相乘」的形式进入结果</td></tr>
+<tr><td>PEHE</td><td>precision in estimating heterogeneous effects</td><td>$\sqrt{\E[(\hat\tau(X)-\tau(X))^2]}$：估计的效应离真实效应平均差多少。要知道真值，所以只能在模拟中计算</td></tr>
+<tr><td>诚实估计</td><td>honesty</td><td>用一半人决定怎么切，用另一半人估计每片叶子的效应，两件事不用同一批数据</td></tr>
+<tr><td>因果森林</td><td>causal forest / GRF</td><td>很多棵诚实因果树合起来。等价于：估计某一点的效应时，由森林决定每个用户占多大权重。GRF 是它的推广版本，广义随机森林（generalized random forest）</td></tr>
+<tr><td>BLP / GATES</td><td>best linear predictor / sorted group ATEs</td><td>两个检验工具。BLP（最佳线性预测）看得分每高 1，真实效应平均高多少；GATES 按得分把人分组，看各组的平均效应</td></tr>
+<tr><td>Qini 曲线</td><td>Qini / uplift curve</td><td>从得分最高的人开始发，一路发下去，累计多赚了多少的曲线。uplift 指「因为处理而多出来的部分」</td></tr>
+<tr><td>策略 / 策略价值</td><td>policy / policy value</td><td>策略是一条规则 $\pi:x\mapsto\{0,1\}$：看特征，决定发或不发。策略价值是照这条规则做，平均结果有多好：$V(\pi)=\E[Y(\pi(X))]$</td></tr>
+<tr><td>遗憾</td><td>regret</td><td>允许使用的规则里最好的那条，和你学到的这条，价值差多少</td></tr>
+<tr><td>经验福利最大化</td><td>EWM</td><td>经验福利最大化（empirical welfare maximization）：在允许使用的规则里，直接挑估计价值最高的那条</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>C01–C02：潜在结果、条件可交换、重叠、IPW、AIPW、交叉拟合</li>
+      <li>C03：随机实验的设计与分析</li>
+      <li>A11：最小二乘、FWL 定理、稳健标准误</li>
+      <li>B06–B07：回归树、随机森林；B02：校准与 AUC</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>写出 CATE 的识别条件，说明它与个体效应（ITE）的区别</li>
+      <li>说明五种元学习器的偏差来源并会选择</li>
+      <li>推导 Robinson 分解、R 损失与 DR 伪结局的无偏性</li>
+      <li>用诚实因果树与因果森林估计 CATE，理解诚实性为何保证覆盖率</li>
+      <li>在留出的随机实验数据上用 BLP / GATES / Qini 检验异质性</li>
+      <li>用双稳健分数学习可解释的策略，在预算约束下分配奖励</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：平均效应 0.2 背后的三类用户</h2>
+<p>某交易所想知道「30 天手续费返还」值不值得推广给所有人。它做了一次随机实验：符合条件的用户中，随机抽一半给返还。结局 $Y$ 是用户随后 30 天给交易所带来的<strong>净收入</strong>，返还本身的成本已经扣掉。为什么不用成交量做结局？因为有人会为了刷返还自己和自己对倒成交，用成交量就把这些也算成「效果」了。</p>
+<p>下面用一个模拟的例子，好处是真实答案由我们设定，可以对照。每个用户有一个特征 $x$，它是标准化后的对数历史交易量：$x$ 小是小户，$x$ 大是大户。设 $x\sim U(-3,3)$，也就是在 −3 到 3 之间均匀分布。不发返还时，平均收入是 $\mu_0(x)=1+0.8x+0.8\sin2x$：交易量越大收入越高，再叠加一点起伏。发返还带来的效应是</p>
+$$\tau(x)=0.2+h\,(0.9-0.3x^2),$$
+<p>这是一条倒 U 形曲线：中间的用户效应高，两头的用户效应低。$h\ge0$ 控制不同人之间差多少，$h=0$ 时所有人的效应都是 0.2。这种「效应因人而异」就叫异质性。</p>
+<p>有意思的是平均效应不随 $h$ 变。均匀分布下 $\E[X^2]=3$，所以平均效应（ATE）是 $0.2+h(0.9-0.9)=0.2$。所有数值都只是量级假设，单位是任意的收入单位。</p>
+<p>取 $h=1$，看两万名用户的实验（Python [1]）。估计的平均效应是 $0.239\pm0.047$，$\pm$ 后面是 95% 区间的半宽，真值 0.2 就在区间里。效应是正的，似乎可以推广。可是按交易量切成三组，看法就变了：</p>
+<ul>
+  <li>小户（$x\lt-1.5$）：收到返还的反而少贡献 0.445，差值是 $-0.445$。他们领了返还却很少交易，返还的成本高于带来的手续费。</li>
+  <li>中户：$+0.900$。他们对价格敏感，返还让他们明显更活跃。</li>
+  <li>大户：$-0.435$。他们本来就会交易，返还几乎全是让利。</li>
+</ul>
+<p>既然如此，只给效应为正的人发就好。$\tau(x)\gt0$ 对应 $|x|\lt1.915$，约占 64% 的用户。这样做，摊到每个用户头上的增益是 $0.468$，是「全发」（$0.2$）的 2.3 倍，领到返还的人还少了三分之一以上。</p>
+<p>问题是真实世界里没人告诉你 $\tau(x)$。三种容易想到的做法都会出错：</p>
+<ol>
+  <li><strong>按经验切分人群再比较</strong>。在哪里切、切几段，都是随手定的。切得越细，每组人越少，噪声越大。试过的切法越多，越容易「发现」不存在的差异，这就是 A09 讲的多重检验问题。</li>
+  <li><strong>预测谁的结局最高，就给谁发</strong>。大户的 $Y$ 最高，但他们的效应是负的。预测 $Y$ 时，每个人的 $Y$ 都能看到，可以当标签来学。预测 $\tau$ 不行：$\tau_i=Y_i(1)-Y_i(0)$ 是「收到」和「没收到」两种结果之差，对任何一个用户都只能看到一半。</li>
+  <li><strong>两组各拟合一个模型再相减</strong>。这已经是在估计 $\tau(x)$ 了，名字叫 T 学习器。但两个模型各自为了预测 $Y$ 而调整，它们的误差不会相互抵消。3.2 节会看到，收到返还的人很少时，相减得到的曲线里会冒出很多并不存在的「异质性」。</li>
+</ol>
+
+<div class="viz" id="viz-intro">
+  <p class="viz-title"><span class="viz-no">图 1</span>平均效应掩盖了什么</p>
+  <p class="viz-desc">这张图让你看到：平均效应不变，背后的差别可以很大。左图是 800 个用户的净收入，蓝点没收到返还，橙点收到了，两条线是真实的平均收入 $\mu_0(x)$ 与 $\mu_1(x)=\mu_0(x)+\tau(x)$，两条线之间的距离就是效应。右图直接画效应：实线是真实 $\tau(x)$；把 $x$ 等分成 12 个区间，每个点是一个区间内两组均值之差，竖线是 95% 区间；虚线是整体的 ATE 估计。模拟设置：随机实验，$n=4000$，一半用户收到返还。</p>
+  <div class="controls" id="ctl-intro"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-intro-l"></div>
+    <div class="sc-chart" id="ch-intro-r"></div>
+  </div>
+  <div id="ro-intro"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「异质性 $h$」从 1 拖到 0，再拖到 1.5，看右图的点和下方的读数。</li>
+      <li>多次点「重新采样」，看右图各个点上下跳多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>无论 $h$ 取多少，ATE 估计都在 0.2 附近。$h=0$ 时，各区间的差值围着 0.2 上下波动；$h$ 越大，这些点越清楚地排成倒 U 形。只看平均数，这两种情况分不出来。</li>
+      <li>「只给 $\tau\gt0$ 的人发」的增益随 $h$ 上升，$h=1$ 时 0.468，$h=1.5$ 时 0.639；「全发」始终是 0.2。人与人差得越多，挑人发就越值钱。</li>
+      <li>重新采样时，点会明显跳动。每个区间只有约 330 人，95% 区间向上向下各约 0.2–0.26，和 ATE 本身一样大。所以分箱能看出大致形状，精度却有限。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>与传统市场的异同。</strong>「给谁发奖励」在零售金融里叫 uplift 建模，例如信用卡分期优惠、佣金减免。uplift 指因为做了这件事而多出来的部分。交易所有四点特殊：</p>
+<ul>
+  <li><em>女巫账户</em>：一个人开很多账号领奖励。账号之间会互相影响，违反了「一个人的结果不受别人影响」这条假设（SUTVA）。</li>
+  <li><em>对倒刷量</em>：所以结局用净收入，不用成交量。</li>
+  <li><em>跨所替代</em>：多出来的交易可能只是从别的交易所搬来的。</li>
+  <li><em>体制依赖</em>：牛市里估计的 $\tau(x)$，熊市未必适用。</li>
+</ul>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 从 ATE 到 CATE</h3>
+<p>ATE 只有一个数，回答不了「对谁有效」。这一节把它换成一个函数 $\tau(x)$，再说明什么条件下能从数据里算出它。</p>
+<p>先定记号。$X\in\mathcal X$ 是协变量，也就是用户的特征。它必须在处理之前就确定，不能包含处理之后才产生的变量，例如「活动期间的登录次数」。$T\in\{0,1\}$ 是处理，$Y\in\R$ 是结局。</p>
+<p>还有几个函数，我们并不关心，却要先估出来才能得到 $\tau(x)$，所以叫扰动函数：</p>
+<ul>
+  <li>倾向得分 $e(x)=\P(T=1\mid X=x)\in(0,1)$：这类人收到返还的概率。</li>
+  <li>两组各自的条件均值 $\mu_t(x)=\E[Y\mid X=x,T=t]$：这类人里，收到的（$t=1$）和没收到的（$t=0$）平均收入各是多少。</li>
+  <li>不分组的条件均值 $m(x)=\E[Y\mid X=x]$：这类人不管收没收到，平均收入是多少。</li>
+</ul>
+<div class="box def" id="fx-1">
+  <div class="box-title">条件平均处理效应</div>
+  $$\tau(x)=\E\big[Y(1)-Y(0)\mid X=x\big],\qquad \text{ATE}=\E[\tau(X)].$$
+  <p>$\tau(x)$ 是个体效应 $Y_i(1)-Y_i(0)$ 在「协变量等于 $x$ 的人群」上的平均，再对所有人平均，就回到 ATE。只知道 $X$ 时，它也是对个体效应（individual treatment effect，ITE）最好的预测：对任何函数 $f$，$\E[(Y(1)-Y(0)-f(X))^2]\ge\E[(Y(1)-Y(0)-\tau(X))^2]$。</p>
+</div>
+<p>定义里用到了两个潜在结果，而数据里每个人只有一个。「可识别」就是说：在某些条件下，可以把这个看不到的量改写成看得到的量。需要三个条件：</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">CATE 的识别</div>
+  <p>若 (i) 一致性 / SUTVA：$Y=Y(T)$，且一个用户的潜在结果不受其他用户处理的影响；(ii) 条件可交换：$(Y(1),Y(0))\perp T\mid X$；(iii) 重叠：对 $X$ 支撑集中的 $x$（也就是 $X$ 可能取到的值），$0\lt e(x)\lt1$，则</p>
+  $$\tau(x)=\mu_1(x)-\mu_0(x)=\E[Y\mid X=x,T=1]-\E[Y\mid X=x,T=0].$$
+</div>
+<p>推导分三步：先把差拆成两项，再给每一项加上「属于哪一组」的条件，最后把潜在结果换成看到的结果。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\tau(x) &= \E[Y(1)\mid X=x]-\E[Y(0)\mid X=x] && \text{差的期望等于期望的差} \\
+&= \E[Y(1)\mid X=x,T=1]-\E[Y(0)\mid X=x,T=0] && \text{用条件 (ii) 和 (iii)} \\
+&= \E[Y\mid X=x,T=1]-\E[Y\mid X=x,T=0] && \text{用条件 (i)：}T=t\text{ 时 }Y=Y(t)
+\end{aligned}
+$$
+</div>
+<p>第二步是关键。条件 (ii) 说，给定 $X$ 后 $T$ 与潜在结果独立，所以加上 $T$ 的条件不改变平均。条件 (iii) 保证两组都有人，两个平均都算得出来。</p>
+<p>结论很直白：在特征相同的人里，拿收到的平均减去没收到的平均。还有三点要说明。</p>
+<p>第一，<strong>异质性是相对于 $X$ 而言的</strong>。我们只能估计「由 $X$ 解释的」那部分差别。特征相同的人，效应也可能不同，这部分差别的大小是 $\Var(Y(1)-Y(0)\mid X)$，它不可识别。原因是要算它，得知道同一个人的两个潜在结果怎样一起变化，而它们从不同时出现。</p>
+<p>第二，<em>可识别</em>不等于<em>好估计</em>。收入 $\mu_1,\mu_0$ 随特征的变化往往很复杂，效应 $\tau$ 却简单得多。两个复杂函数相减，会把各自的误差都带进 $\tau$。</p>
+<p>第三，怎样评价一个估计。在模拟中我们知道真值，可以直接量估计的曲线离真实曲线平均有多远。这个指标叫 PEHE（precision in estimating heterogeneous effects），越小越好：</p>
+$$\text{PEHE}=\sqrt{\E\big[(\hat\tau(X)-\tau(X))^2\big]}$$
+<p>真实数据里没有 $\tau$ 的标签，PEHE 算不出来。所以 3.8–3.9 节要专门讲怎样检验和评估。</p>
+
+<h3>3.2 S 学习器与 T 学习器</h3>
+<p>既然 $\tau(x)=\mu_1(x)-\mu_0(x)$，最省事的办法是用现成的预测模型估出 $\mu$，再相减。这类「借用普通预测模型来估计效应」的方法叫元学习器，被借用的模型叫基学习器。相减有两种做法。</p>
+<p><strong>S 学习器</strong>（single）只用一个模型。它把 $T$ 当作一个普通特征，拟合 $\hat\mu(x,t)\approx\E[Y\mid X=x,T=t]$，再把 $t$ 分别设成 1 和 0，看预测差多少：$\hat\tau_S(x)=\hat\mu(x,1)-\hat\mu(x,0)$。</p>
+<p><strong>T 学习器</strong>（two）用两个模型。在两组里各拟合一个，再相减：$\hat\tau_T(x)=\hat\mu_1(x)-\hat\mu_0(x)$。</p>
+<p>两种做法用的是同一个识别式，出错的方式却完全不同。</p>
+<p><strong>S 学习器的偏差：处理变量被当成不重要的特征。</strong>模型的目标是预测 $Y$，而 $Y$ 的变化主要来自 $x$，因为 $\mu_0$ 的起伏明显大于 $\tau$。树每一步都要选「切哪里能让误差下降最多」，只有按 $T$ 切比再按 $x$ 切一刀更划算时，它才会用到 $T$。如果一棵树从头到尾没有按 $T$ 切过，$\hat\mu(x,1)$ 与 $\hat\mu(x,0)$ 就完全相同，效应是 0。按 $T$ 切得越少，$\hat\tau_S$ 就越被压向 0。</p>
+<p>处理组越小，压得越厉害。一个节点里有 $n_1$ 个处理组用户、$n_0$ 个对照组用户，两组均值差是 $d$，按 $T$ 切开，误差平方和下降 $\frac{n_1n_0}{n_1+n_0}d^2$。同样是 100 个人，50 对 50 时下降 $25d^2$，10 对 90 时只有 $9d^2$。效应一样大，处理组小的时候却更难被树看见。带惩罚的线性模型同理：$T$ 和它的交互项的系数会被惩罚项压小。</p>
+<p>Python [2] 用随机森林作基学习器，看 $\hat\tau_S(x)$ 沿 $x$ 起伏多大，用标准差来量。真实 $\tau(x)$ 的标准差是 0.818。处理组占一半时，$\hat\tau_S$ 是 0.642，已经偏扁；处理组占 10% 时只剩 0.085，S 学习器几乎认为所有人的效应都一样。</p>
+<p><strong>T 学习器的偏差：两个模型的误差不抵消。</strong>先看单个模型错在哪里。树和其他平滑方法，都是拿 $x$ 附近一小段的平均当作 $x$ 处的预测。曲线在这里是山顶的话，附近的人都比山顶低，平均下来就偏低；在谷底则偏高。用左右各宽 $w$ 的窗口求平均，偏差约为 $\frac{w^2}{6}\mu''(x)$，$\mu''$ 是二阶导数，量的是弯曲程度，山顶处为负。所以偏差可以写成「平滑程度 × 弯曲程度」，记作 $b\cdot\mu''$，窗口越宽，$b$ 越大。再把两个模型的误差相减：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\tau_T(x)-\tau(x) &= \big[\hat\mu_1(x)-\mu_1(x)\big]-\big[\hat\mu_0(x)-\mu_0(x)\big] && \tau=\mu_1-\mu_0\text{，按组重新配对} \\
+&\approx b_1(x)\,\mu_1''(x)-b_0(x)\,\mu_0''(x)+\text{噪声} && \text{每个模型的偏差}\approx b\cdot\mu''
+\end{aligned}
+$$
+</div>
+<p>第二行只是近似，用来看偏差的方向，不是精确公式。$b_t(x)$ 是第 $t$ 组模型的平滑程度。组里的人越少，凑够一片叶子需要的 $x$ 范围越宽，$b_t$ 就越大。</p>
+<p>如果两组人数相同，$b_1\approx b_0$，那么 $\mu_1$ 与 $\mu_0$ 共同的弯曲（这里是 $0.8\sin2x$）在相减时大致抵消。如果处理组只有 10%，$b_1\gg b_0$，右边的偏差就以 $b_1\mu_1''$ 为主。$0.8\sin2x$ 求两次导是 $-3.2\sin2x$，于是差值里会混进一条形如 $-\sin2x$ 的起伏。它来自收入曲线的弯曲，和返还没有关系，却会被读成「某些人效应高、某些人效应低」。这就是伪异质性。</p>
+<p>还有方差的问题。$\hat\tau_T$ 的方差大约是两个模型方差之和，人少的那组说了算。两种误差合起来，处理组从占一半降到占 10%，T 学习器的 PEHE 从 0.339 升到 0.690（Python [2]）。</p>
+
+<div class="viz" id="viz-st">
+  <p class="viz-title"><span class="viz-no">图 2</span>S 学习器与 T 学习器</p>
+  <p class="viz-desc">这张图比较两种学习器在处理组变小时怎样出错。左图是真实 $\tau(x)$ 与两个学习器的估计。右图是 T 学习器的两个回归 $\hat\mu_0,\hat\mu_1$（线）与数据（点，只画 600 个），用来看左图的误差从哪里来。模拟设置：随机实验，处理组比例 $p$ 与样本量 $n$ 可调；基学习器是随机森林，30 棵树，每棵树抽一半样本，最小叶子 10 人。</p>
+  <div class="controls" id="ctl-st"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-st-l"></div>
+    <div class="sc-chart" id="ch-st-r"></div>
+  </div>
+  <div id="ro-st"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「处理组比例 $p$」从 0.5 降到 0.1，再降到 0.05，看左图两条曲线各自怎样变坏。</li>
+      <li>$p=0.1$ 时，把「样本量 $n$」从 1000 加到 3000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p=0.5$ 时，两条曲线都大致跟上了倒 U 形。默认设置下，S 的标准差是 0.76，T 是 0.88，真值是 0.818。这里的 S 没有 Python 里（0.642）那么扁，原因是抽样方式不同：页面的树不重复地抽一半用户，Python 的树有放回地抽，抽到的不同用户更少，压缩更重。</li>
+      <li>$p$ 降到 0.1，S 的曲线明显变平，标准差掉到 0.27；降到 0.05，只剩 0.06，几乎是一条水平线。原因就是处理组小了，按 $T$ 切很少划算。T 的曲线保留了大致形状，但抖动变大，PEHE 从 0.40 升到 0.58，再升到 0.79。</li>
+      <li>右图说明 T 为什么抖：处理组的点很稀疏，$\hat\mu_1$ 只是一条粗糙的阶梯，跟不上 $\mu_1$ 的正弦起伏。$\mu_0$ 里有同样的起伏，对照组人多，$\hat\mu_0$ 跟得上。两者相减，没抵消的部分就留在了 $\hat\tau_T$ 里。</li>
+      <li>把 $n$ 加到 3000，两种误差都下降。S 的标准差回升到约 0.5，仍然明显低于 0.818：压缩减轻了，没有消失。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 X 学习器：先插补个体效应，再回归</h3>
+<p>处理组只有 10% 时，对照组的模型 $\hat\mu_0$ 其实很准，差的是 $\hat\mu_1$。T 学习器把两个模型平等对待，浪费了这一点。</p>
+<p>Künzel 等（2019）的想法是让准的模型多出力。对每个<em>处理组</em>用户，用 $\hat\mu_0$ 补出「如果没发返还，他会贡献多少」，拿他的实际结果去减，就得到他的近似个体效应。对照组用户反过来，用 $\hat\mu_1$ 补。然后直接对这些近似效应做回归。这样一来，要学的东西从复杂的 $\mu_t$ 变成了通常简单得多的 $\tau$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{第 1 步：}\hat\mu_0,\hat\mu_1 && \text{同 T 学习器} \\
+&\text{第 2 步：}D_i^{1}=Y_i-\hat\mu_0(X_i)\ \ (T_i=1),\qquad D_i^{0}=\hat\mu_1(X_i)-Y_i\ \ (T_i=0) && \text{插补的个体效应} \\
+&\text{第 3 步：}\hat\tau_1(x)\approx\E[D^1\mid X=x],\qquad \hat\tau_0(x)\approx\E[D^0\mid X=x] && \text{分别在两组内回归} \\
+&\text{第 4 步：}\hat\tau_X(x)=g(x)\,\hat\tau_0(x)+\big(1-g(x)\big)\,\hat\tau_1(x),\quad g(x)\in[0,1] && \text{加权合成，常取 }g=\hat e
+\end{aligned}
+$$
+</div>
+<p>第 2 步里，$D^1$ 和 $D^0$ 都是「收到」减「没收到」，缺哪个结果就用模型补哪个，这叫插补。第 3 步得到两个版本的 $\tau$：$\hat\tau_1$ 从处理组学来，$\hat\tau_0$ 从对照组学来。</p>
+<p>为什么这样有效？假设 $\hat\mu_0=\mu_0$，那么对处理组有 $\E[D^1\mid X=x,T=1]=\mu_1(x)-\mu_0(x)=\tau(x)$，所以第 3 步只需学习 $\tau$。$\mu_0$ 的弯曲已经被大样本的 $\hat\mu_0$ 吸收掉了；剩下的 $\tau$ 如果平滑，少量样本也学得动。</p>
+<p>第 4 步的权重是在问：两个版本更信哪个？$\hat\tau_0$ 依赖小样本拟合的 $\hat\mu_1$，质量差；$\hat\tau_1$ 依赖大样本拟合的 $\hat\mu_0$，质量好。$\hat\tau_1$ 的权重是 $1-g$，取 $g=\hat e$ 时，处理组越小，$g=\hat e$ 越接近 0，权重就越集中在 $\hat\tau_1$ 上。随机实验中每个人被处理的概率相同，所以 $\hat e\equiv\hat p$，也就是处理组所占的比例。</p>
+<p>弱点是：$\hat\mu_0$ 错多少，$D^1$ 就跟着错多少。3.4–3.5 节的方法能把这种误差压小，X 学习器没有这个保证。</p>
+<p>效果如何？$p=0.1$ 时，X 学习器的 PEHE 是 0.513，T 学习器是 0.690，S 学习器是 0.795（Python [2]）。</p>
+
+<div class="viz" id="viz-x">
+  <p class="viz-title"><span class="viz-no">图 3</span>X 学习器逐步构建</p>
+  <p class="viz-desc">这张图把 X 学习器的四步拆开看，用「步骤」按钮切换：① 两个回归；② 插补的个体效应 $D^1$（橙点）与 $D^0$（蓝点）；③ 两个效应回归 $\hat\tau_1,\hat\tau_0$；④ 以 $g=\hat p$ 加权合成，并与 T 学习器比较。横轴是 $x$，从第 ② 步起纵轴是效应。模拟设置：随机实验，$n=1500$，处理组比例 $p$ 可调。</p>
+  <div class="controls" id="ctl-x"></div>
+  <div class="sc-chart" id="ch-x" style="height:380px"></div>
+  <div id="ro-x"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在 $p=0.1$ 下，从第 ① 步逐步走到第 ④ 步。</li>
+      <li>在第 ④ 步把「处理组比例 $p$」调到 0.5，再调到 0.05，看读数里两个 PEHE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>第 ② 步：少量橙点 $D^1$ 与大量蓝点 $D^0$ 都散布在真实 $\tau(x)$ 周围，上下散得很开。单个点里主要是这个人自己的噪声，所以要靠第 ③ 步的回归把它平均掉。</li>
+      <li>第 ④ 步，$p=0.1$：X 学习器比 T 学习器更贴近真值，默认设置下 PEHE 是 0.28 对 0.37。</li>
+      <li>$p=0.5$ 时两者相近，X 只略好一点。两组一样大，没有哪个模型特别准，可借的力就少了。</li>
+      <li>$p=0.05$ 时两者都变差，默认设置下 X 是 0.46，T 是 0.64。只有约 75 个人收到返还，X 仍然较好，但信息不够是补不回来的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.3</summary>
+  <p>(a) 为什么 CATE 可识别而「个体效应的方差」不可识别？(b) S 学习器在处理组比例很小时为什么更偏向 0？(c) X 学习器中，处理组只占 5% 时，应该更相信 $\hat\tau_1$ 还是 $\hat\tau_0$？$g(x)$ 应取多大？</p>
+  <p><strong>答</strong>：(a) CATE 只需要 $Y(1)$、$Y(0)$ 各自的条件均值，每一个都能在对应的组里观测到。个体效应的方差还需要 $\Cov(Y(1),Y(0)\mid X)$，也就是同一个人的两个结果怎样一起变化，而它们从不同时出现。(b) 树按 $T$ 切分带来的误差下降与 $\frac{n_1n_0}{n_1+n_0}$ 成正比。处理组小，这个数就小，$T$ 很少被选为分裂变量，两组的预测被「混在一起」。(c) 相信 $\hat\tau_1$，因为它用的是大样本拟合的 $\hat\mu_0$。$\hat\tau_1$ 的权重是 $1-g$，所以 $g$ 应接近 0，取 $g=\hat e\approx0.05$ 正好。</p>
+</details>
+
+<h3>3.4 R 学习器：Robinson 分解与 R 损失</h3>
+<p>S、T、X 学习器有一个共同的弱点：$\hat\mu$ 错多少，$\hat\tau$ 大致就错多少。这叫误差是<em>一阶</em>传递的。机器学习估出来的 $\hat\mu$ 总会有误差，能不能让它少传一点到 $\hat\tau$？这一节和下一节各给一个办法，把传过去的误差压成「两个小误差相乘」。0.1 乘 0.2 只有 0.02，比原来的误差小得多。</p>
+<p>这一节的办法来自 Robinson（1988）：先从 $Y$ 和 $T$ 里都去掉 $X$ 能解释的部分，再看剩下的部分怎样一起变。先把观测到的收入拆成三份：</p>
+$$Y=\mu_0(X)+T\tau(X)+\varepsilon$$
+<p>第一份是没有返还时的平均收入，第二份是返还的效应，收到的人才有，第三份 $\varepsilon=Y-\mu_T(X)$ 是个人的随机波动。$\mu_T(X)$ 就是「同一组、同样特征的人的平均」，减去平均之后，剩下的部分平均为 0，所以 $\E[\varepsilon\mid X,T]=0$。这里把 $\mu_1-\mu_0$ 写成 $\tau$，用到了 3.1 节的识别条件。</p>
+<p>推导的思路是：先求 $m(x)$，再用 $Y$ 减去它，让 $\mu_0$ 消掉，最后说明真实的 $\tau$ 使某个平方损失最小。</p>
+<div class="derive">
+$$
+\begin{aligned}
+m(x) &= \E[Y\mid X=x]=\mu_0(x)+e(x)\,\tau(x) && \text{对上式取平均：}\E[T\mid X=x]=e(x)\text{，}\varepsilon\text{ 平均为 0} \\
+Y-m(X) &= \mu_0(X)+T\tau(X)+\varepsilon-\mu_0(X)-e(X)\tau(X) && \text{两式相减，}\mu_0\text{ 消掉} \\
+&= \big(T-e(X)\big)\,\tau(X)+\varepsilon && \text{提出 }\tau(X)\text{；仍有 }\E[\varepsilon\mid X,T]=0 \\
+\tau(\cdot) &= \argmin_f\ \E\Big[\big\{(Y-m(X))-(T-e(X))f(X)\big\}^2\Big] && \text{对任何 }f\text{：交叉项 }\E[\varepsilon\,(T-e)(\tau-f)]=0
+\end{aligned}
+$$
+</div>
+<p>最后一行的理由是这样的。把 $Y-m=(T-e)\tau+\varepsilon$ 代入花括号，里面变成 $(T-e)(\tau-f)+\varepsilon$。平方后取期望，得到 $\E[(T-e)^2(\tau-f)^2]+\E[\varepsilon^2]$。交叉项消失，是因为给定 $X,T$ 后 $\varepsilon$ 平均为 0。第二项和 $f$ 无关，第一项在 $f=\tau$ 时等于 0，所以 $\tau$ 使损失最小。只要 $\E[(T-e)^2\mid X]=e(1-e)\gt0$，也就是满足重叠条件，偏离 $\tau$ 就一定要付出代价，最小点是唯一的。</p>
+<p>这就是 FWL 定理的非参数版本。用「$Y$ 中 $X$ 解释不了的部分」对「$T$ 中 $X$ 解释不了的部分」回归，系数就是效应，只不过这个系数现在是 $x$ 的函数。拿数据来算，就得到 R 学习器：</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">R 学习器（Nie &amp; Wager 2021）</div>
+  <p>用交叉拟合的 $\hat m^{(-k)},\hat e^{(-k)}$ 定义 R 损失并最小化。上标 $(-k)$ 表示：第 $k$ 折的样本，只用其余折拟合的模型。</p>
+  $$\hat\tau_R=\argmin_{f\in\mathcal F}\ \frac1n\sum_{i=1}^n\Big[\big(Y_i-\hat m^{(-k_i)}(X_i)\big)-\big(T_i-\hat e^{(-k_i)}(X_i)\big)f(X_i)\Big]^2+\Lambda(f).$$
+  <p>$\mathcal F$ 是允许使用的函数，例如所有的树；$\Lambda(f)$ 是惩罚项，防止 $f$ 太复杂。</p>
+  <p>等价写法：把方括号里的 $T_i-\hat e_i$ 提出来，每一项变成 $(T_i-\hat e_i)^2\Big[\frac{Y_i-\hat m_i}{T_i-\hat e_i}-f(X_i)\Big]^2$。这就是一个加权回归：响应是 $\tilde Y_i=\frac{Y_i-\hat m_i}{T_i-\hat e_i}$，权重是 $w_i=(T_i-\hat e_i)^2$。所以任何支持样本权重的回归模型都能拿来用。</p>
+  <p>$f$ 为常数时有闭式解 $\hat\tau=\frac{\sum_i(T_i-\hat e_i)(Y_i-\hat m_i)}{\sum_i(T_i-\hat e_i)^2}$。它就是部分线性模型的双重机器学习（double / debiased machine learning，DML）估计，F10 的 3.7 节专门讲它。部分线性模型假设 $Y=\tau T+g(X)+\varepsilon$：效应 $\tau$ 是一个常数，$X$ 的影响 $g$ 可以是任意形状。</p>
+</div>
+
+<p><strong>为什么扰动误差只以二阶出现。</strong>先用最简单的情形看清楚。固定一类用户 $x$，效应是 $\tau$。假设扰动函数估错了一点：$\hat m=m+\delta_m$，$\hat e=e+\delta_e$。那么 $T-\hat e=(T-e)-\delta_e$，$Y-\hat m=(T-e)\tau+\varepsilon-\delta_m$。残差对残差回归的系数，是「乘积的平均」除以「平方的平均」：</p>
+$$\frac{\E[(T-\hat e)(Y-\hat m)\mid x]}{\E[(T-\hat e)^2\mid x]}=\frac{e(1-e)\,\tau+\delta_e\delta_m}{e(1-e)+\delta_e^2}$$
+<p>把两个括号乘开，凡是只含一个 $\delta$ 的项都乘着 $T-e$ 或 $\varepsilon$，而它们平均为 0，全部消失。剩下的误差只有 $\delta_e\delta_m$ 和 $\delta_e^2$，都是两个小量相乘。</p>
+<p>代入数字。$e=0.5$，$\tau=1$，$\hat e$ 错了 0.1，$\hat m$ 错了 0.2，得到 $\frac{0.25+0.02}{0.25+0.01}=1.038$，只偏了 0.038。同样是 0.2 的错，发生在 T 学习器的 $\hat\mu_1$ 上，效应会直接偏 0.2。</p>
+<p>一般情形的说法叫 <strong>Neyman 正交</strong>：把扰动函数朝任意方向挪一点点，决定答案的方程在一阶上纹丝不动。把总体损失 $L(f;m,e)=\E[\{(Y-m)-(T-e)f\}^2]$ 看作由 $f$ 和扰动 $(m,e)$ 共同决定的量，$\delta_m(x),\delta_e(x)$ 是任意两个函数，代表扰动错的方向，$s$ 是错的幅度。对 $s$ 求导，看 $s=0$ 处的变化率。</p>
+<p>先看损失的值。在 $f=\tau$ 处，由 Robinson 分解，花括号里的 $(Y-m)-(T-e)\tau$ 就是 $\varepsilon$。所以扰动错一点，损失在一阶上不变，也就是在 $s=0$ 处的变化率为 0：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial}{\partial s}L(\tau;m+s\delta_m,e)\Big|_{s=0} &= -2\,\E\big[\{(Y-m)-(T-e)\tau\}\,\delta_m(X)\big]=-2\,\E[\varepsilon\,\delta_m(X)]=0 && \E[\varepsilon\mid X]=0 \\
+\frac{\partial}{\partial s}L(\tau;m,e+s\delta_e)\Big|_{s=0} &= 2\,\E\big[\varepsilon\,\tau(X)\,\delta_e(X)\big]=0 && \text{理由相同}
+\end{aligned}
+$$
+</div>
+<p>光是损失的值在一阶上不变还不够，我们要的是最低点的<em>位置</em>也这样。位置由「沿任何方向 $h(x)$ 改动 $f$，损失的变化率为 0」决定。把损失沿方向 $h$ 对 $f$ 求导，约去常数 $-2$，就得到方程 $\E[(T-e)\{(Y-m)-(T-e)f\}\,h(X)]=0$。</p>
+<p>现在取 $f=\tau$，看方程左边怎样随扰动变化。这时花括号里就是 $\varepsilon$。$m$ 只出现在花括号里。$e$ 出现在两处：一处是外面的 $T-e$，一处是花括号里的 $(T-e)\tau$，所以要分别求导，再加起来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{挪动 }m\text{：}\quad -\E\big[(T-e)\,\delta_m(X)\,h(X)\big]=0 && \E[T-e\mid X]=0 \\
+&\text{挪动 }e\text{：}\quad -\E\big[\varepsilon\,\delta_e(X)\,h(X)\big]+\E\big[(T-e)\,\delta_e(X)\,\tau(X)\,h(X)\big]=0 && e\text{ 出现在两处，各求一次导；两项平均都是 0}
+\end{aligned}
+$$
+</div>
+<p>所以一阶项为零，$\hat m-m$、$\hat e-e$ 只通过二阶项影响 $\hat\tau$，例如乘积 $(\hat m-m)(\hat e-e)$ 和平方 $(\hat e-e)^2$，和上面的数字例子一致。</p>
+<p>扰动函数要估得多准才够？Nie 与 Wager 证明了「准神谕」性质。神谕指一个事先知道真实 $m,e$ 的人。在一定条件下，$\hat\tau_R$ 收敛到真值的速度和神谕相同。主要条件有三个：</p>
+<ul>
+  <li>(a) 重叠：$\eta\le e(x)\le1-\eta$，$\eta$ 是一个大于 0 的常数。</li>
+  <li>(b) 扰动交叉拟合，误差缩小得比 $n^{-1/4}$ 快出一截：$\|\hat m-m\|_2$、$\|\hat e-e\|_2$ 都以 $n^{-\kappa}$ 的速度缩小，$\kappa\gt1/4$。这里 $\|\hat m-m\|_2=\sqrt{\E[(\hat m(X)-m(X))^2]}$，就是对所有用户算的均方根误差。$\hat e$ 还要在所有 $x$ 处同时接近 $e$，这叫一致收敛。</li>
+  <li>(c) 第二阶段用核岭回归来拟合，也就是 B05 的核方法加上岭惩罚。这时 $\mathcal F$ 是由核函数决定的那个函数空间，叫再生核希尔伯特空间，$\tau$ 要能被里面的函数足够好地逼近。结局还要有界。</li>
+</ul>
+<p>条件 (c) 是定理证明时用的设定。本章的第二阶段换成随机森林，定理没有直接覆盖，只能当作参考。条件 (b) 里的 $n^{-1/4}$ 是个宽松的要求。样本从 1 万增加到 16 万，也就是 16 倍，误差只需要减半；而参数模型的速度 $n^{-1/2}$ 会让误差变成四分之一。不少灵活模型在适当条件下都能达到。</p>
+<p>R 学习器有一件事<strong>做不到</strong>：如果条件可交换不成立，它纠正不了。假设运营人员凭直觉挑选「看起来会活跃」的用户发返还，而这份直觉没有记录在数据里。这就是一个未观测变量 $U$，它同时影响「是否收到返还」和收入。这时上面的代数仍然成立，但 $\mu_1-\mu_0$ 不再等于 $\tau$：两组人本来就不一样，R 学习器忠实地估出了 $\mu_1-\mu_0$，那却不是返还的效应。</p>
+<p>Python [3] 对比了两种情形。只有可观测混杂时，R 学习器的平均偏差是 +0.006，PEHE 是 0.308。加入未观测混杂后，平均偏差变成 +1.10，是平均效应 0.2 的五倍多；PEHE 变成 1.150，超过了效应的典型大小（真实 $\tau(x)$ 的均方根约 0.83）。T 学习器同样失败，偏差是 +1.12。只靠 $X$ 做调整的方法，换哪种学习器都消除不了未观测混杂。出路有三条：重新设计实验，也就是随机化；找到额外的信息，例如 C02 的工具变量或断点回归，它们各有自己的前提；或者用 C02 的敏感性分析，看结论经得起多强的混杂。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：6 个用户的 R 学习器（常数效应）</div>
+  <p>假设所有人的效应相同，手算一次残差对残差回归。交叉拟合已给出每个用户的 $\hat e_i$ 和 $\hat m_i$：</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>$i$</th><th>$T_i$</th><th>$\hat e_i$</th><th>$Y_i$</th><th>$\hat m_i$</th><th>$r_i=T_i-\hat e_i$</th><th>$\tilde y_i=Y_i-\hat m_i$</th><th>$r_i\tilde y_i$</th><th>$r_i^2$</th></tr></thead>
+  <tbody>
+  <tr><td>1</td><td>1</td><td>0.8</td><td>5.0</td><td>4.0</td><td>0.2</td><td>1.0</td><td>0.20</td><td>0.04</td></tr>
+  <tr><td>2</td><td>0</td><td>0.6</td><td>3.0</td><td>3.5</td><td>−0.6</td><td>−0.5</td><td>0.30</td><td>0.36</td></tr>
+  <tr><td>3</td><td>1</td><td>0.5</td><td>4.0</td><td>3.0</td><td>0.5</td><td>1.0</td><td>0.50</td><td>0.25</td></tr>
+  <tr><td>4</td><td>0</td><td>0.5</td><td>2.5</td><td>3.0</td><td>−0.5</td><td>−0.5</td><td>0.25</td><td>0.25</td></tr>
+  <tr><td>5</td><td>1</td><td>0.2</td><td>2.0</td><td>1.0</td><td>0.8</td><td>1.0</td><td>0.80</td><td>0.64</td></tr>
+  <tr><td>6</td><td>0</td><td>0.3</td><td>1.0</td><td>1.5</td><td>−0.3</td><td>−0.5</td><td>0.15</td><td>0.09</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 1 步</b>算残差 $r_i=T_i-\hat e_i$ 与 $\tilde y_i=Y_i-\hat m_i$，见表中第 6、7 列。小写的 $\tilde y_i$ 只是结局残差，还没有除以 $r_i$；定义框里大写的 $\tilde Y_i$ 等于 $\tilde y_i/r_i$，第 4 步会用到。用户 5 的 $\hat e=0.2$：按他的特征「本来不太会」收到返还，却收到了，所以他的 $r$ 最大。</p>
+  <p class="step"><b>第 2 步</b>$\sum r_i\tilde y_i=0.20+0.30+0.50+0.25+0.80+0.15=2.20$；$\sum r_i^2=0.04+0.36+0.25+0.25+0.64+0.09=1.63$。</p>
+  <p class="step"><b>第 3 步</b>$\hat\tau=2.20/1.63=1.3497$。它确实是 R 损失的最低点：$L(\tau)=\frac16\sum(\tilde y_i-\tau r_i)^2$ 是 $\tau$ 的二次函数，令导数 $-\frac26\sum r_i(\tilde y_i-\tau r_i)=0$，解出来是同一个数。</p>
+  <p class="step"><b>第 4 步</b>看每个人贡献多少。把式子改写成 $\hat\tau=\sum_i\frac{r_i^2}{\sum r^2}\cdot\frac{\tilde y_i}{r_i}$，它是各用户「单人效应估计」$\tilde y_i/r_i$ 的加权平均，权重 $\propto r_i^2$。用户 5 的权重是 $0.64/1.63=39\%$。用户 1 的 $\hat e=0.8$，「本来就会被选中」，权重只有 $2.5\%$。处理状态越出乎意料，提供的信息越多。</p>
+  <p class="step"><b>第 5 步</b>对比朴素差值：处理组均值 $3.667$ 减对照组均值 $2.167$，得 $1.5$，比 $1.3497$ 高。它没有扣除 $X$ 对 $Y$ 和 $T$ 的共同影响。</p>
+</div>
+
+<div class="viz" id="viz-r">
+  <p class="viz-title"><span class="viz-no">图 4</span>R 学习器：残差对残差</p>
+  <p class="viz-desc">这张图让你看到「斜率就是效应」。左图每个点是一个用户，坐标是 $(T-\hat e,\ Y-\hat m)$，按小 / 中 / 大户着色，只画 600 个；过原点的直线，斜率就是各组的 R 学习器估计。右图是各组的 R 损失 $L(\tau)$ 曲线，已减去最小值，最低点就是估计值；虚线是真实的组内 CATE。「算例」模式用上面 6 个用户。「模拟」模式是 $n=3000$ 的观测数据，倾向 $e(x)=\sigma(\gamma x)$，$\sigma$ 是把任意数压到 0 与 1 之间的 S 形函数，$\gamma$ 越大，大户越可能收到返还；$\hat m$ 用交叉拟合的随机森林，$\hat e$ 用逻辑回归。</p>
+  <div class="controls" id="ctl-r"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-r-l"></div>
+    <div class="sc-chart" id="ch-r-r"></div>
+  </div>
+  <div id="ro-r"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「算例 6 用户」模式下，核对斜率 1.3497 与损失曲线的最低点。</li>
+      <li>切到「模拟」，把「混杂强度 $\gamma$」从 0 拖到 2，看读数里 R 学习器和组内朴素差各离真值多远。</li>
+      <li>勾选「存在未观测混杂」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例：过原点直线的斜率与损失曲线最低点都在 1.3497。两张图在说同一件事。</li>
+      <li>$\gamma=0$：没有混杂，三组的斜率都接近真实组内 CATE，约为 −0.47、+0.88、−0.47。</li>
+      <li>中户组：读数里的「组内朴素差」是这一组里收到返还的平均收入减去没收到的，不做任何调整。$\gamma=1$ 和 $\gamma=2$ 时，R 学习器默认都是 0.86，和真值 0.875 很近，重新采样也大多在 0.8–1.1 之间；组内朴素差却是 1.82 和 2.30。原因是同在中户组里，$x$ 大的人既更容易收到返还、收入又更高。残差化去掉了这部分，朴素差没有。</li>
+      <li>小户、大户两组在 $\gamma\ge1$ 时，$T-\hat e$ 挤在 0 附近，损失曲线变平，估计不稳定，而且多数偏高。这不是程序出错。用户按 $r^2$ 加权，平均起来就是按 $e(1-e)$ 加权，权重集中在靠近中户的内侧边缘，那里重叠较好、效应也较高。所以它估计的是「重叠加权」的平均效应，不是组内均匀平均。</li>
+      <li>加入未观测混杂后，三组斜率整体上移约 1 或更多，偏离虚线。收到返还的人本来收入就高，R 损失无法知道这一点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 DR 学习器：把 AIPW 的每一项当作伪结局</h3>
+<p>R 学习器用残差化来压低误差。还有另一条路。如果每个人都有一个数，虽然噪声很大，但在同类人里平均起来恰好是 $\tau(x)$，那么把它当作标签去回归就行了。这样的数叫<strong>伪结局</strong>。C02 的 AIPW 估计量是 $n$ 个项的平均，它的每一项正好就是一个伪结局：</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">DR 伪结局与双稳健的条件无偏性</div>
+  $$\varphi_i=\hat\mu_1(X_i)-\hat\mu_0(X_i)+\frac{T_i\big(Y_i-\hat\mu_1(X_i)\big)}{\hat e(X_i)}-\frac{(1-T_i)\big(Y_i-\hat\mu_0(X_i)\big)}{1-\hat e(X_i)}.$$
+  <p>在 3.1 节的识别条件下，把 $\hat\mu_t,\hat e$ 视为固定函数（交叉拟合保证这一点），有</p>
+  $$\E[\varphi\mid X=x]-\tau(x)=\big(e(x)-\hat e(x)\big)\Big[\frac{\mu_1(x)-\hat\mu_1(x)}{\hat e(x)}+\frac{\mu_0(x)-\hat\mu_0(x)}{1-\hat e(x)}\Big].$$
+  <p>因此只要 $\hat e=e$ 或 $\hat\mu_t=\mu_t$（$t=0,1$）之一成立，$\E[\varphi\mid X]=\tau(X)$；两者都不准时，偏差是两个误差的<strong>乘积</strong>。DR 学习器（Kennedy 2023）：把 $\varphi_i$ 对 $X_i$ 回归，得到 $\hat\tau_{DR}$。</p>
+</div>
+<p>第一个式子分两部分。前面的 $\hat\mu_1-\hat\mu_0$ 是模型的预测。后面两项是修正：模型对这个人预测错了多少，就按逆概率加权补回去。每个人只属于一组，所以两项修正里总有一项是 0。</p>
+<p>第二个式子说偏差是「倾向错多少」乘以「结局错多少」。算一个例子。真实的 $e=0.5$、$\mu_1=2$、$\mu_0=1$，估计的 $\hat e=0.6$、$\hat\mu_1=1.8$、$\hat\mu_0=0.8$。偏差是 $-0.1\times\big(\frac{0.2}{0.6}+\frac{0.2}{0.4}\big)=-0.083$。把三个误差都减半，偏差变成 $-0.020$，约为原来的四分之一。误差减半、偏差减到四分之一，这就是「二阶」的含义。</p>
+<p>推导的思路是：先分别算两项修正的条件平均，再和 $\hat\mu_1-\hat\mu_0$ 合起来，减去 $\tau$，最后提出公因子。最后一步要留意符号：第二项里 $\hat e-e=-(e-\hat e)$，前面又有一个负号，负负得正，所以方括号里是加号。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\Big[\frac{T(Y-\hat\mu_1(X))}{\hat e(X)}\,\Big|\,X=x\Big] &= \frac{\P(T=1\mid x)\,\E[Y-\hat\mu_1(x)\mid x,T=1]}{\hat e(x)} && \text{只有 }T=1\text{ 的人不为 0} \\
+&= \frac{e(x)\,\big(\mu_1(x)-\hat\mu_1(x)\big)}{\hat e(x)} && \mu_1\text{ 的定义} \\
+\E\Big[\frac{(1-T)(Y-\hat\mu_0(X))}{1-\hat e(X)}\,\Big|\,X=x\Big] &= \frac{(1-e(x))\big(\mu_0(x)-\hat\mu_0(x)\big)}{1-\hat e(x)} && \text{同样算 }T=0\text{ 的人} \\
+\E[\varphi\mid x]-\tau(x) &= \Big[\hat\mu_1+\frac{e(\mu_1-\hat\mu_1)}{\hat e}-\mu_1\Big]-\Big[\hat\mu_0+\frac{(1-e)(\mu_0-\hat\mu_0)}{1-\hat e}-\mu_0\Big] && \text{代入，}\tau=\mu_1-\mu_0 \\
+&= (\mu_1-\hat\mu_1)\frac{e-\hat e}{\hat e}-(\mu_0-\hat\mu_0)\frac{\hat e-e}{1-\hat e} && \frac{e}{\hat e}-1=\frac{e-\hat e}{\hat e},\ \frac{1-e}{1-\hat e}-1=\frac{\hat e-e}{1-\hat e} \\
+&= (e-\hat e)\Big[\frac{\mu_1-\hat\mu_1}{\hat e}+\frac{\mu_0-\hat\mu_0}{1-\hat e}\Big] && \text{提取公因子}
+\end{aligned}
+$$
+</div>
+<p>DR 学习器还要做第二步回归，这一步会不会破坏上面的好处？Kennedy（2023）证明不会。把它和一位「神谕」比，神谕知道真实的扰动函数，直接对真实的伪结局回归。条件有三个：第二阶段的回归「稳定」，分箱均值、局部多项式等线性平滑器都满足；扰动在独立样本上估计；$\hat e$ 远离 0 与 1。这时在给定的 $x$ 处，$\hat\tau_{DR}(x)$ 与神谕之差，不超过常数乘 $\|\hat e-e\|\cdot(\|\hat\mu_1-\mu_1\|+\|\hat\mu_0-\mu_0\|)$，外加一个比神谕自身误差更小的量。这里的 $\|\cdot\|$ 也是均方根误差，但按第二阶段回归的权重来算，主要看 $x$ 附近错多少。又是两个误差相乘。</p>
+<p><strong>代价是方差，尤其在重叠差的地方。</strong>即使扰动全部已知，伪结局自己的方差也有</p>
+$$\Var(\varphi\mid X=x)=\frac{\sigma_1^2(x)}{e(x)}+\frac{\sigma_0^2(x)}{1-e(x)}$$
+<p>$\sigma_t^2$ 是第 $t$ 组结局的条件方差。第一项这样来：处理组用户的残差被放大 $1/e$ 倍，平方后是 $1/e^2$；这类人里只有 $e$ 的比例在处理组，两者相乘剩下 $1/e$。第二项同理。所以 $e(x)$ 接近 0 或 1 时，总有一项的分母很小，方差会爆炸。设两个 $\sigma^2$ 都是 1：$e=0.5$ 时方差是 4，$e=0.05$ 时是 21。Python [4] 让倾向随 $x$ 变化，$e(x)=\sigma(gx)$，斜率 $g$ 就是图 4、图 5 里的 $\gamma$，和 X 学习器的权重 $g(x)$ 无关。随机实验（$g=0$）时 $\varphi$ 的标准差是 2.16；$g=3$ 时 $e(x)$ 能小到 0.0001 量级，标准差涨到 31.9。</p>
+<p>所以 DR 学习器的第二阶段需要比普通回归更强的平滑，本章的森林用最小叶子 40。实践中还常把 $\hat e$ 截断到 $[0.01,0.99]$ 或 $[0.05,0.95]$，超出范围的一律按边界算，代价是带来一点偏差。也可以把分析限制在重叠良好的人群，这会改变估计目标：答案只适用于那部分人，报告时要说明。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：4 个用户的伪结局</div>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>$i$</th><th>$T$</th><th>$Y$</th><th>$\hat e$</th><th>$\hat\mu_1$</th><th>$\hat\mu_0$</th><th>$\hat\mu_1-\hat\mu_0$</th><th>修正项</th><th>$\varphi$</th></tr></thead>
+  <tbody>
+  <tr><td>1</td><td>1</td><td>3.0</td><td>0.8</td><td>2.5</td><td>2.0</td><td>0.5</td><td>$(3.0-2.5)/0.8=0.625$</td><td>1.125</td></tr>
+  <tr><td>2</td><td>0</td><td>2.0</td><td>0.4</td><td>2.8</td><td>2.2</td><td>0.6</td><td>$-(2.0-2.2)/0.6=0.333$</td><td>0.933</td></tr>
+  <tr><td>3</td><td>1</td><td>1.0</td><td>0.25</td><td>1.5</td><td>1.2</td><td>0.3</td><td>$(1.0-1.5)/0.25=-2.0$</td><td>−1.700</td></tr>
+  <tr><td>4</td><td>0</td><td>1.5</td><td>0.5</td><td>2.0</td><td>1.0</td><td>1.0</td><td>$-(1.5-1.0)/0.5=-1.0$</td><td>0.000</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 1 步</b>回归部分 $\hat\mu_1-\hat\mu_0$：0.5、0.6、0.3、1.0。</p>
+  <p class="step"><b>第 2 步</b>算修正项。它只用到看得到的那个结果的残差：处理组用户除以 $\hat e$；对照组用户除以 $1-\hat e$，并取负号。用户 3 的 $\hat e=0.25$，残差 $-0.5$ 被放大 4 倍，变成 $-2.0$。重叠差的地方，一个残差就能把伪结局拉得很远。</p>
+  <p class="step"><b>第 3 步</b>两部分相加，$\varphi=(1.125,\ 0.933,\ -1.700,\ 0)$，平均 $0.0896$。这个平均就是 AIPW 对 ATE 的估计。DR 学习器则把这 4 个数对 $X$ 回归，得到 $\hat\tau(x)$。</p>
+  <p class="step"><b>第 4 步</b>不要把单个 $\varphi_i$ 当成用户 $i$ 的效应。用户 3 的 $-1.7$ 与用户 4 的 $0$ 都只是带噪声的观测，对足够多的人平均之后才有意义。</p>
+</div>
+
+<div class="viz" id="viz-dr">
+  <p class="viz-title"><span class="viz-no">图 5</span>DR 伪结局：双稳健与重叠</p>
+  <p class="viz-desc">这张图检验两件事：两个模型错一个时还准不准；重叠变差时会怎样。左图是伪结局散点 $\varphi_i$ 和真实 $\tau(x)$，纵轴截断在 ±15。右图把 $x$ 分成 20 箱，点是箱内 $\varphi$ 的均值，竖线是 95% 区间，实线是真实 $\tau(x)$；点贴着线，说明没有偏差。这是「模拟」模式，$n=3000$，倾向 $e(x)=\sigma(\gamma x)$。「算例」模式用上面 4 个用户，右图换成把每个 $\varphi_i$ 拆成两截的柱子：「回归部分」是 $\hat\mu_1-\hat\mu_0$，「修正项」是按逆概率放大的残差。扰动函数「对」指认真拟合：$\hat\mu_t$ 用交叉拟合的随机森林，$\hat e$ 用逻辑回归，并截断到 [0.01, 0.99]。「错」指忽略 $x$，只用常数：$\hat\mu_t$ 取组均值，$\hat e$ 取处理比例。</p>
+  <div class="controls" id="ctl-dr"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dr-l"></div>
+    <div class="sc-chart" id="ch-dr-r"></div>
+  </div>
+  <div id="ro-dr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「算例 4 用户」模式：核对四个 $\varphi_i$ 与平均 0.0896。</li>
+      <li>「模拟」模式，$\gamma=1$：依次选择「都对」「$\hat\mu$ 错」「$\hat e$ 错」「都错」，看右图的点还贴不贴着线。</li>
+      <li>选「都对」，把「倾向斜率 $\gamma$」从 0 拖到 3，看左图的点散开多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>前三种情形，大部分点围着真实 $\tau(x)$，$\bar\varphi$ 离 0.2 不远。只有「都错」时大多数点被抬到线的上方，默认设置下 $\bar\varphi\approx1.7$，均方根偏差约 1.8。所以双稳健的意思是「两个里至少对一个」，不是「怎么错都行」。</li>
+      <li>「$\hat e$ 错」时要留意最左边的两个点和最右边的一个点，它们会高出线一截，默认设置下均方根偏差约 0.45。原因是图里的「$\hat\mu$ 对」只是认真拟合过，不等于真值。$x$ 的两端几乎只有一组人，另一组的 $\hat\mu$ 靠外推，本来就不准，而 $\hat e$ 又错了，没人替它纠正。</li>
+      <li>「$\hat\mu$ 错」时虽然没有系统偏差，点却散得厉害，$\varphi$ 的标准差约 7–8，是「都对」的两倍。原因是预测太差，修正项要补的残差就很大，再除以倾向得分，波动被放大。</li>
+      <li>「都对」下把 $\gamma$ 加大，$\varphi$ 的标准差从约 2.2 升到 4–12，$\bar\varphi$ 也不再稳定在 0.2 附近。这时 $x$ 的一端几乎只有一组人，$\hat\mu$ 只能靠外推，$\hat e$ 的截断又带来偏差。最外侧那几箱的区间有时很窄，但不能当真：区间只反映波动，不反映偏差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>到这里五种学习器都齐了。下表总结它们在学什么、错在哪里：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>学习器</th><th>学习的目标</th><th>主要偏差来源</th><th>何时占优</th></tr></thead>
+<tbody>
+<tr><td>S</td><td>$\mu(x,t)$</td><td>处理变量被惩罚或很少被用来切分，$\hat\tau$ 被压向 0</td><td>效应很小且接近常数时，偏向 0 反而减少了噪声</td></tr>
+<tr><td>T</td><td>$\mu_1,\mu_0$ 分别</td><td>两个模型的偏差不抵消，小组主导方差，产生伪异质性</td><td>两组都大、$\mu_t$ 不太复杂</td></tr>
+<tr><td>X</td><td>$\tau$，用插补的个体效应</td><td>大组 $\hat\mu$ 的误差会直接传给 $\hat\tau$</td><td>处理组 / 对照组严重不平衡，$\tau$ 比 $\mu$ 简单</td></tr>
+<tr><td>R</td><td>$\tau$，用 R 损失</td><td>扰动误差的二阶项；重叠差时权重 $(T-\hat e)^2$ 很小，有效的信息少</td><td>观测数据、扰动函数复杂、有可靠的 $\hat e$</td></tr>
+<tr><td>DR</td><td>$\tau$，用伪结局回归</td><td>扰动误差的乘积项；伪结局方差大</td><td>观测数据、想要双稳健、重叠良好</td></tr>
+</tbody></table></div>
+
+<div class="viz" id="viz-cmp">
+  <p class="viz-title"><span class="viz-no">图 6</span>五种学习器的对比与处理组比例的影响</p>
+  <p class="viz-desc">这张图让五种学习器在同一批数据上比赛。左图是第 1 次重复里各自估出的 $\hat\tau(x)$ 与真实 $\tau(x)$；右图是 3 次独立重复的平均 PEHE，柱子越矮越好。模拟设置：随机实验，$n=1000$，处理组比例 $p$ 可调。基学习器均为随机森林，R、DR 的第二阶段最小叶子 40，其余 10；R、DR 的扰动函数两折交叉拟合。</p>
+  <div class="controls" id="ctl-cmp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cmp-l"></div>
+    <div class="sc-chart" id="ch-cmp-r"></div>
+  </div>
+  <div id="ro-cmp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「处理组比例 $p$」分别设为 0.5 与 0.1，各重新采样几次，比较右图的柱子。</li>
+      <li>把 $p$ 降到 0.05。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p=0.5$ 时五根柱子差不多高，都在 0.3 上下。两组数据都充足，用哪种差别不大。</li>
+      <li>$p=0.1$ 时差距拉开。S 最差，曲线几乎是水平线，默认设置下 PEHE 是 0.75；T 次之，0.56；X（0.37）与 R（0.39）通常最好。X 靠的是大组的模型，R 靠的是先去掉 $X$ 的作用。DR 是 0.43，重新采样时跳得更厉害，因为处理组的残差要除以 0.1，被放大了 10 倍。</li>
+      <li>$p=0.05$ 时全都变差。平均只有 50 个人收到返还，没有一种方法能凭空造出处理组的信息。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4–3.5</summary>
+  <p>(a) R 学习器中，若某个用户的 $\hat e_i=0.5$ 且 $T_i=1$，另一个用户 $\hat e_j=0.95$ 且 $T_j=1$，谁在 R 损失中权重更大？(b) DR 伪结局在 $\hat\mu_t$ 完全正确时是否还需要 $\hat e$ 准确？(c) 为什么扰动函数要交叉拟合？</p>
+  <p><strong>答</strong>：(a) 权重是 $(T-\hat e)^2$：$i$ 为 0.25，$j$ 为 0.0025，$i$ 大 100 倍。$j$ 几乎必然被处理，没有「同类但没被处理」的人可比，他的结果几乎不包含关于效应的信息。(b) 不需要，因为偏差公式中 $\mu_t-\hat\mu_t=0$，乘什么都是 0。但 $\hat e$ 越极端，方差越大。(c) 若 $\hat\mu$ 在含样本 $i$ 的数据上拟合，它会部分「记住」$Y_i$，残差 $Y_i-\hat\mu(X_i)$ 的绝对值就系统性偏小，修正项补得不够。推导里「把扰动视为固定函数」这一步就不成立了。交叉拟合使每个样本的残差都来自没见过它的模型。</p>
+</details>
+
+<h3>3.6 因果树：为效应而分裂，并诚实地估计</h3>
+<p>前面的方法给出一条曲线 $\hat\tau(x)$。业务上常常想要更简单的东西：把用户分成几群，每群一个效应。回归树正好会分群，能不能直接拿来用？</p>
+<p>不能照搬。普通回归树为了预测 $Y$ 而切分，它会去追 $\mu_0(x)$ 的变化，切出来的是「收入高的人」和「收入低的人」，不是「效应高的人」和「效应低的人」。因果树（Athey &amp; Imbens 2016）改了两处。叶子里的预测，换成叶内两组均值之差 $\hat\tau_\ell=\bar y_{1\ell}-\bar y_{0\ell}$，$\ell$ 是叶子的编号，数据来自随机实验。切分的标准，换成「怎样的划分使效应估计的均方误差最小」。估计的方差按两组均值差的老公式算：$\hat V_\ell=s_{1\ell}^2/n_{1\ell}+s_{0\ell}^2/n_{0\ell}$，$s^2$ 是组内的样本方差，$n$ 是人数。</p>
+<p>下面推导这个标准。设划分 $\Pi$ 把用户空间 $\mathcal X$ 分成若干叶。$P_\ell=\P(X\in\ell)$ 是一个人落进叶 $\ell$ 的概率，$\bar\tau_\ell=\E[\tau(X)\mid X\in\ell]$ 是叶内真实的平均效应。再假设叶内估计 $\hat\tau_\ell$ 来自与划分<em>独立</em>的样本，这个做法叫「诚实」，所以 $\hat\tau_\ell$ 对 $\bar\tau_\ell$ 无偏。思路是：把平方展开，逐项按叶子求平均，再用「二阶矩 = 均值的平方 + 方差」整理。展开后会出现 $\tau(X)$ 与 $\hat\tau_\ell$ 的乘积。$X$ 是新来的用户，与估计用的样本独立，所以乘积的平均可以拆成平均的乘积。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{MSE}(\Pi) &= \E\big[(\tau(X)-\hat\tau_{\ell(X)})^2\big] && \ell(X)\text{：新来的用户 }X\text{ 所在的叶} \\
+&= \E[\tau(X)^2]-2\sum_\ell P_\ell\,\bar\tau_\ell\,\E[\hat\tau_\ell]+\sum_\ell P_\ell\,\E[\hat\tau_\ell^2] && \text{展开平方，按叶子求平均} \\
+&= \E[\tau(X)^2]-2\sum_\ell P_\ell\bar\tau_\ell^2+\sum_\ell P_\ell\big(\bar\tau_\ell^2+\Var\hat\tau_\ell\big) && \text{诚实：}\E[\hat\tau_\ell]=\bar\tau_\ell\text{；二阶矩 = 均值的平方 + 方差} \\
+&= \underbrace{\E[\tau(X)^2]}_{\text{与划分无关}}-\sum_\ell P_\ell\,\bar\tau_\ell^2+\sum_\ell P_\ell\,\Var\hat\tau_\ell && \text{合并两个 }\bar\tau_\ell^2\text{ 项}
+\end{aligned}
+$$
+</div>
+<p>要让误差小，就看后两项。第二项奖励「叶之间效应差别大」。不管怎么切，各叶效应按人数占比加权的平均都是 ATE，固定不变。平均固定时，各叶的效应拉得越开，平方的平均 $\sum P_\ell\bar\tau_\ell^2$ 就越大。例如两片叶各占一半，效应都是 0.2 时它是 0.04；效应是 −0.3 和 0.7 时，平均还是 0.2，它却是 0.29。第三项惩罚「叶太小、估计太不准」。一个好的划分要在两者之间取舍。</p>
+<p>$\bar\tau_\ell^2$ 不知道，要用数据代替。直接用 $\hat\tau_\ell^2$ 会偏高：噪声不管正负，平方后都是正的，所以 $\E[\hat\tau_\ell^2]=\bar\tau_\ell^2+V_\ell$，$V_\ell$ 是 $\hat\tau_\ell$ 的方差。减去多出来的部分，用 $\hat\tau_\ell^2-\hat V_\ell$ 估计 $\bar\tau_\ell^2$。第三项里的方差，在估计样本与分裂样本一样大时，也用同一个量估计：$\Var\hat\tau_\ell\approx\hat V_\ell$。</p>
+<p>现在把后两项合起来。让 $-\sum_\ell P_\ell\bar\tau_\ell^2+\sum_\ell P_\ell\Var\hat\tau_\ell$ 最小，整体变号，就是让 $\sum_\ell P_\ell\big(\bar\tau_\ell^2-\Var\hat\tau_\ell\big)$ 最大。代入上面两个估计，括号里是 $(\hat\tau_\ell^2-\hat V_\ell)-\hat V_\ell=\hat\tau_\ell^2-2\hat V_\ell$，所以方差减了两次。最后，$P_\ell$ 用叶里的人数占比 $n_\ell/n$ 估计。总人数 $n$ 对所有划分都一样，可以省去，只留 $n_\ell$：</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">因果树的分裂准则（Athey–Imbens 思想的简化形式）</div>
+  $$\max_\Pi\ \sum_{\ell\in\Pi}n_\ell\big(\hat\tau_\ell^2-2\hat V_\ell\big),\qquad \hat\tau_\ell=\bar y_{1\ell}-\bar y_{0\ell},\quad \hat V_\ell=\frac{s_{1\ell}^2}{n_{1\ell}}+\frac{s_{0\ell}^2}{n_{0\ell}}.$$
+  <p>$n_\ell$ 是叶 $\ell$ 的人数。做法是贪心地逐节点选择使该准则最大的切分，每个子节点至少要有若干个处理组与对照组样本。<strong>诚实</strong>：把样本随机分成两半，一半只用来决定切分，另一半只用来计算叶内的 $\hat\tau_\ell$ 与置信区间。</p>
+</div>
+<p>用一个小例子看准则怎样拿主意。一个节点有 400 人，两组各 200 人，$s^2=1$，效应估计是 0.2。不切时 $\hat V=\frac1{200}+\frac1{200}=0.01$，得分是 $400\times(0.2^2-2\times0.01)=8$。切成两片、每片 200 人时，$\hat V=0.02$。</p>
+<ul>
+  <li>两片的效应是 0.1 和 0.3：得分 $200\times(0.01-0.04)+200\times(0.09-0.04)=4$，低于 8，按准则不该切。差别这么小，不值得多承担噪声。</li>
+  <li>两片的效应是 −0.3 和 0.7：得分 $200\times(0.09-0.04)+200\times(0.49-0.04)=100$，远高于 8，切。</li>
+</ul>
+<p>本章的代码和图 7 为了简单，省掉了「和不切比较」这一步：只要没到设定的深度、人数也够，就在得分最高的位置切一刀。所以即使真实效应处处相同，图 7 的树也会切开。</p>
+<p><strong>为什么必须诚实。</strong>切分点是挑出来的，挑的就是「两侧差值看起来最大」的地方。这种地方的差值，一部分是真的，一部分是运气。如果再用同一份数据估计叶内效应，运气也被算了进去，估计就偏高或偏低，这是赢家诅咒（A09）。普通的 95% 区间 $\pm1.96\sqrt{\hat V_\ell}$ 不知道有过挑选，覆盖率就不够。换另一半没参与挑选的数据来估计，给定划分后就是普通的随机实验分析，区间重新有效。代价是只有一半数据用来估计。</p>
+<p>这样切分与估计都用全部数据的树，叫自适应树。Python [5] 做了对比，深度 3，重复 100 次。真实效应处处相同时，自适应树的 95% 区间实际覆盖率只有 0.571，诚实树是 0.959。效应在一个矩形区域内跳升时，分别是 0.661 与 0.928。</p>
+
+<div class="viz" id="viz-ctree">
+  <p class="viz-title"><span class="viz-no">图 7</span>因果树：划分与诚实</p>
+  <p class="viz-desc">这张图看两件事：树能不能找到效应高的人群；叶子上的区间可不可信。左图是树的划分，颜色与数字为叶效应估计，虚线框是真实的高效应区域。右图每片叶子一个点，误差棒是 95% 区间，菱形是叶内真实平均效应；误差棒盖住菱形才算覆盖。真实效应有两种：「矩形区域」是 $\tau=0.2+1\cdot\mathbb 1\{x_1\gt0.5,x_2\lt0.5\}$，$\mathbb 1\{\cdot\}$ 在条件成立时为 1、否则为 0，意思是交易较多的新账户反应强；「常数」是 $\tau=0.2$。模拟设置：随机实验，$n=2000$，两个协变量 $x_1$（交易量分位）、$x_2$（账户年龄分位）$\sim U(0,1)$，$\mu_0=1+2x_1$。读数中的覆盖率另做 40 次重复。</p>
+  <div class="controls" id="ctl-ctree"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ctree-l"></div>
+    <div class="sc-chart" id="ch-ctree-r"></div>
+  </div>
+  <div id="ro-ctree"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「矩形区域」，深度 2，多次重新采样：树是否找到了 $x_1=0.5$ 与 $x_2=0.5$ 这两条边？</li>
+      <li>切到「常数」，深度 3，取消勾选「诚实」，多次重新采样；再勾选「诚实」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>矩形区域：右下角那片叶子的估计通常明显高于其他叶子，树抓住了主要的差别。$x_2$ 的切点多半在 $x_2\approx0.5$ 处，$x_1$ 的切点却常常跑偏，默认设置下就切在 0.79。原因是诚实树只用 1000 人来决定切分，几个位置的得分相差不大，噪声就能让第一名换人。</li>
+      <li>常数效应、自适应：真值都是 0.2，叶估计却一高一低地散开，看上去像有好几类用户。读数中自适应的覆盖率只有约 0.55，这些「差别」是挑出来的噪声。</li>
+      <li>勾选「诚实」后，叶估计向 0.2 靠拢，覆盖率回到约 0.95。每片叶子的区间一般更宽，因为估计只用了一半数据，但它说的 95% 是真的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 因果森林：平均诚实树，等价于局部矩方程</h3>
+<p>单棵树给出的是阶梯，换一批数据就变样，B06 已经见过这个毛病。B07 的办法是种很多棵再平均。因果森林（Wager &amp; Athey 2018；Athey, Tibshirani &amp; Wager 2019 的广义随机森林 GRF）就是这样做的：每棵诚实因果树长在随机抽出的一部分样本上，最后合起来。</p>
+<p>怎么合？可以把森林看成一种<strong>找邻居的办法</strong>。想估计特征为 $x$ 的人的效应，就看每棵树里谁和 $x$ 落在同一片叶子。经常和 $x$ 同叶的人，与 $x$ 最像，权重就大。例如只有两棵树，$x$ 所在的叶子分别有 4 人和 2 人，那么两次都与 $x$ 同叶的人，权重是 $\frac12\big(\frac14+\frac12\big)=0.375$。</p>
+<p>写成公式，$L_b(x)$ 是第 $b$ 棵树中含 $x$ 的叶，只计估计样本；$|L_b(x)|$ 是叶里的人数。有了权重 $\alpha_i(x)$，再做一次 3.4 节的残差对残差回归，只是每个人按权重计入：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\alpha_i(x) &= \frac1B\sum_{b=1}^B\frac{\mathbb 1\{X_i\in L_b(x)\}}{|L_b(x)|} && \text{对 }B\text{ 棵树取平均；}\textstyle\sum_i\alpha_i(x)=1 \\
+0 &= \sum_i\alpha_i(x)\,\big(T_i-\hat e_i\big)\Big[\big(Y_i-\hat m_i\big)-\hat\tau(x)\big(T_i-\hat e_i\big)\Big] && \text{局部矩方程：加权 R 损失对 }\tau\text{ 求导，令其为 0} \\
+\hat\tau(x) &= \frac{\sum_i\alpha_i(x)\,(T_i-\hat e_i)(Y_i-\hat m_i)}{\sum_i\alpha_i(x)\,(T_i-\hat e_i)^2} && \text{把 }\hat\tau(x)\text{ 移到一边解出来}
+\end{aligned}
+$$
+</div>
+<p>和算例 1 的公式对照，只多了权重 $\alpha_i(x)$。所以因果森林就是「在 $x$ 的邻域内做常数效应的 R 学习器」。邻域有多宽由森林决定：在效应变化快的方向上，树切得细，邻域就窄；在无关的方向上几乎不切，邻域就宽。</p>
+<p>GRF 把这个办法推广到别的目标。只要目标 $\theta(x)$ 能写成「某个量的条件平均为 0」，也就是局部矩条件 $\E[\psi(Z;\theta(x))\mid X=x]=0$，就能用同样的权重求解，$Z$ 是一个人的全部数据。本章用的是简化实现：分裂用 3.6 节的准则，估计用上面的式子。</p>
+<p>森林的另一个好处是能给出区间。下面的定理说，在一定条件下，$\hat\tau(x)$ 的误差除以它的标准差，近似服从标准正态，所以可以照常用「估计值 ± 1.96 个标准误」：</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">因果森林的渐近正态性（Wager &amp; Athey 2018，条件概述）</div>
+  <p>若以下条件成立：</p>
+  <p>(i) 每棵树诚实。</p>
+  <p>(ii) 树在大小为 $s$ 的无放回子样本上生长，$s\to\infty$ 且 $s/n\to0$，具体为 $s\asymp n^{\beta}$，也就是 $s$ 与 $n^\beta$ 同样快地增长。$\beta\lt1$，且不低于一个由维数 $d$ 与 (iii) 中的平衡参数决定的下限。</p>
+  <p>(iii) 分裂「正则」：每次分裂两侧至少各保留父节点的一个固定比例 $\alpha$（和上面的权重 $\alpha_i(x)$ 无关），每个特征被选为分裂变量的概率有正下界，叶子大小有界。</p>
+  <p>(iv) $X$ 在 $[0,1]^d$ 上有上下有界的密度，$\mu_t$ 与 $\tau$ Lipschitz 连续（变化的快慢有上限），重叠成立，结局有界或有足够的矩。</p>
+  <p>则对固定的 $x$，</p>
+  $$\frac{\hat\tau(x)-\tau(x)}{\sqrt{\Var\hat\tau(x)}}\ \xrightarrow{d}\ \N(0,1),$$
+  <p>方差可以用无穷小刀切法（infinitesimal jackknife）或「半样本」组间差异估计。它是逐点的结论，不是整条曲线同时成立的置信带。</p>
+</div>
+<p>框里提到的两种方差估计思路相近：各棵树用的样本不同，看换掉一部分人之后预测变动多大，就能推算 $\hat\tau(x)$ 的方差。</p>
+<p>这些条件落到实践里是三条。诚实必须保留，否则又回到赢家诅咒。每棵树的子样本不能占太大比例，否则树与树太像，平均起来压不下多少方差。叶子也不能小到缺少某一组的人，否则均值差根本算不出来。</p>
+<p>该种多少棵树？Python [5] 的一维例子里，单棵诚实树的 PEHE 约 0.35–0.42，10 棵树的森林降到 0.238，100 棵是 0.239，没有再降。多种树只能消除树与树之间的随机性；每棵树都有的共同偏差，平均多少棵也不会消失。</p>
+
+<div class="viz" id="viz-cf">
+  <p class="viz-title"><span class="viz-no">图 8</span>因果森林：从阶梯到平滑</p>
+  <p class="viz-desc">这张图看平均怎样把阶梯变成平滑曲线。横轴 $x$，纵轴是效应。灰线是真实 $\tau(x)$；浅色阶梯是第 1 棵树单独的估计；粗线是森林按局部矩方程得到的 $\hat\tau(x)$；虚线是 T 学习器（随机森林），作参照。模拟设置：随机实验，$n=2000$，一维 $x$。每棵树在一半样本上生长，其中一半（$n/4$）决定切分，另一半（$n/4$）给出叶内权重；$\hat m$ 用交叉拟合的回归森林，$\hat e=\hat p$。</p>
+  <div class="controls" id="ctl-cf"></div>
+  <div class="sc-chart" id="ch-cf" style="height:360px"></div>
+  <div id="ro-cf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「树的数目 $B$」从 1 逐步加到 200。</li>
+      <li>在 100 棵树时，把「最小叶子（每组）」从 20 降到 5，再升到 80。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>1 棵树时，森林就是那条阶梯。加到 20 棵左右，曲线已经平滑，默认设置下 PEHE 从 0.34 降到 0.20；再加到 200 棵，只降到 0.17。原因是各棵树的台阶位置不同，一平均就磨平了，但能磨掉的部分很快就磨完了。</li>
+      <li>最小叶子降到 5，单棵树明显更抖，森林的 PEHE 却只变成约 0.21，没有差多少。单棵树的抖动是随机的，正好能被平均掉。</li>
+      <li>最小叶子升到 80，曲线几乎被抹平，两端的负效应几乎消失，PEHE 升到约 0.7。每棵树只有 500 人用来决定切分，叶子又要求每组至少 80 人，大多数树只能切一刀，最多两刀，棵棵都很粗糙。这种共同的偏差平均不掉。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6–3.7</summary>
+  <p>(a) 在因果树的准则中，为什么要减去 $2\hat V_\ell$ 而不是直接最大化 $\sum n_\ell\hat\tau_\ell^2$？(b) 「诚实」损失了一半的数据，为什么仍然值得？(c) 因果森林的权重 $\alpha_i(x)$ 与核回归的核权重有何异同？</p>
+  <p><strong>答</strong>：(a) 第一个 $\hat V_\ell$ 是修正：$\hat\tau_\ell^2$ 平均比 $\bar\tau_\ell^2$ 多出 $V_\ell$，叶越小多得越多。不减去它，准则会偏爱很小的叶子，即使效应并无差异。第二个 $\hat V_\ell$ 是代价：叶内效应本身估不准。(b) 不诚实时，赢家诅咒带来的偏差和标准误是同一个量级，样本再多，覆盖率也不会自动恢复到 95%。诚实只是让同一片叶子的方差变成两倍左右，而方差可以用更多数据或森林平均来降低。(c) 相同点：都是非负、和为 1 的局部权重，越像 $x$ 的人权重越大。不同点：核权重只依赖距离 $|X_i-x|$ 和固定带宽，也就是事先定好的窗口宽度；森林权重由数据决定，在效应变化的方向上窄，在无关方向上宽，所以特征多时更好用。</p>
+</details>
+
+<h3>3.8 异质性是真的吗：BLP、GATES 与校准图</h3>
+<p>任何 CATE 学习器都会输出一条起伏的曲线。即使真实效应处处相同，噪声也会被学成「异质性」。所以估完之后必须问一句：这是真的吗？</p>
+<p>单个用户的 $\tau$ 看不到，没法逐个核对，只能<strong>一组一组地</strong>、借助随机分组来验证。Chernozhukov、Demirer、Duflo 与 Fernández-Val（下面简称 CDDF）提出的做法很务实。它不要求学习器估得准，只把学习器的输出当作一个「代理得分」$S(x)$，然后问：这个得分有没有抓住真实的异质性？</p>
+<p>数据要分成两份。得分 $S$ 和一个任意的函数 $f$ 都在<em>辅助样本</em>上训练；检验在<em>主样本</em>上做，这时 $S$ 和 $f$ 已经固定。设随机实验的处理概率 $p$ 已知。先给主样本里的每个人造一个量，叫变换结局：</p>
+$$H=\big(Y-f(X)\big)\frac{T-p}{p(1-p)}$$
+<p>$p=0.5$ 时它很简单：收到返还的人是 $2(Y-f)$，没收到的人是 $-2(Y-f)$。它和 3.5 节的伪结局作用相同，单个人的 $H$ 噪声很大，在同类人里平均恰好是 $\tau$。验证如下：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[H\mid X] &= \frac{\E[Y(T-p)\mid X]-f(X)\,\E[T-p\mid X]}{p(1-p)} && f(X)\text{ 给定 }X\text{ 为常数} \\
+&= \frac{p\,(1-p)\,\mu_1(X)-(1-p)\,p\,\mu_0(X)-0}{p(1-p)} && \text{按 }T=1\text{、}T=0\text{ 分开算} \\
+&= \mu_1(X)-\mu_0(X)=\tau(X) && \text{约去 }p(1-p)\text{；对任何 }f\text{ 成立}
+\end{aligned}
+$$
+</div>
+<p>第二行分两种人算。$T=1$ 的概率是 $p$，这时 $T-p=1-p$；$T=0$ 的概率是 $1-p$，这时 $T-p=-p$。带 $f$ 的那一项消失，是因为随机化使 $\E[T\mid X]=p$。所以 $f$ 取什么都不影响平均，只影响方差，习题 5 会求最好的 $f$。</p>
+<p>有了 $H$，就可以把它当作 $\tau$ 的替身，和得分 $S$ 做回归：</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">最佳线性预测（BLP）与分组平均效应（GATES）</div>
+  <p><strong>BLP</strong>：用 $(1,\ S(X)-\bar S)$ 对 $\tau(X)$ 做最佳线性预测：$\tau(X)\approx\beta_1+\beta_2\big(S(X)-\E S\big)$，其中</p>
+  $$\beta_1=\E[\tau(X)]=\text{ATE},\qquad \beta_2=\frac{\Cov\big(\tau(X),S(X)\big)}{\Var\big(S(X)\big)}.$$
+  <p>因为 $\E[H\mid X]=\tau(X)$，把 $H$ 对 $(1,S-\bar S)$ 做 OLS（最小二乘）就能估计 $(\beta_1,\beta_2)$，样本越多越准。标准误要用异方差稳健的版本。</p>
+  <p><strong>GATES</strong>：按 $S$ 的五分位把人分成五组 $G_1,\dots,G_5$，每组的平均效应 $\gamma_k=\E[\tau(X)\mid G_k]$ 用组内 $H$ 的均值估计。</p>
+</div>
+<p>$\beta_2$ 就是回归的斜率：得分每高 1，真实效应平均高多少。</p>
+<ul>
+  <li>$\beta_2=0$：得分与真实效应没有线性关系，高分的人效应平均并不更高。</li>
+  <li>拒绝 $H_0:\beta_2=0$ 且 $\hat\beta_2$ 为正：说明<strong>存在异质性且 $S$ 抓住了它</strong>。</li>
+  <li>$\beta_2=1$：得分的「尺度」也对，差 1 分平均就是差 1 个单位的效应。$S=\tau$ 时恰为 1。</li>
+</ul>
+<p>例如一半用户的真实效应是 −1，另一半是 1，得分给的却是 −2 和 2。排序全对，差距夸大了一倍，这时 $\beta_2=0.5$。</p>
+<p>解读时有四点要注意：</p>
+<ol>
+  <li>不拒绝 $\beta_2=0$，不等于效应同质。可能只是 $S$ 太差，或者样本太小。</li>
+  <li>GATES 从低分组到高分组逐级上升、最高组与最低组之差显著，是异质性的直观证据。五组人数相等，所以把五组的效应加起来除以 5，就是 ATE。</li>
+  <li><strong>校准图</strong>把人分成 10 组，横轴是组内平均得分，纵轴是组内估计效应，与 45° 线比较。点落在线上，说明得分的数值可信。它是 B02 校准曲线的效应版。</li>
+  <li>辅助样本与主样本必须分开。一次随机分割有运气成分，CDDF 建议重复分割多次，报告中位数。</li>
+</ol>
+<p>第 4 点，也就是两份样本必须分开，最容易被违反，后果也最严重。若在同一份数据上训练得分再做 BLP，过拟合的得分已经记住了这些人的噪声，而 $H$ 里正好有同样的噪声，两者自然相关，$\beta_2$ 会虚假地显著。Python [6] 设真实效应处处相同（$h=0$），做了 20 次。在同一样本上训练并检验，$\beta_2$ 的 $t$ 统计量中位数是 13.97，20 次全部 $|t|\gt1.96$，也就是全部「显著」。换成独立样本，中位数是 0.36，20 次里只有 1 次显著，和 5% 的误报率相符。</p>
+<p>真有异质性（$h=1$）时，检验也能认出来：用真值作得分，$\hat\beta_2=1.04$；用 T 学习器，$0.975$；用纯噪声，$-0.03$，$t=-0.87$，不显著。</p>
+
+<div class="viz" id="viz-blp">
+  <p class="viz-title"><span class="viz-no">图 9</span>BLP、GATES 与校准图</p>
+  <p class="viz-desc">这张图让你比较好得分、坏得分和作弊的得分。左图是 GATES：五根柱子是按得分从低到高五组的估计效应，带 95% 区间，虚线为 $\hat\beta_1$，也就是 ATE。右图是 10 组校准图：横轴组内平均得分，纵轴组内估计效应，灰线为 45° 线。得分可选真值 $\tau(x)$、T 学习器、纯噪声。模拟设置：辅助样本 2000 人，用来训练得分（T 学习器，随机森林）与 $f=\hat m$；主样本 4000 人做推断，$p=0.5$ 已知。</p>
+  <div class="controls" id="ctl-blp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-blp-l"></div>
+    <div class="sc-chart" id="ch-blp-r"></div>
+  </div>
+  <div id="ro-blp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在 $h=1$ 下，依次选择三种得分。</li>
+      <li>把「异质性 $h$」拖到 0，选「T 学习器」，多次重新采样。再勾选「在同一样本上训练并检验」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>真值与 T 学习器：五根柱子从负到正逐级上升，$\hat\beta_2$ 接近 1，$t$ 在 20 以上，校准点大致沿 45° 线。纯噪声：五组都在 ATE 附近，$\hat\beta_2\approx0$，因为随便打的分和效应无关。偶尔会碰到 $|t|\gt2$，那是 5% 的假阳性。</li>
+      <li>$h=0$、独立样本：柱子大致一样高，多数时候 $\hat\beta_2$ 不显著。默认种子恰好是个例外，$t=2.44$。这也是假阳性，重新采样几次就会消失，所以不要只看一次分割。</li>
+      <li>勾选「同一样本」后，柱子变成陡峭的上升台阶，$t$ 超过 20，和 $h=1$ 时几乎一样漂亮。可是真实效应处处都是 0.2，这些台阶完全是过拟合制造的假象。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.9 uplift 评估：Qini 曲线</h3>
+<p>BLP 与 GATES 问「有没有异质性」。营销中的问题更直接：我有一个得分，按它从高到低发，发给前多少人最划算？换一个得分，会不会更好？Qini 曲线把答案画出来。</p>
+<p>数据要来自随机实验的测试集，也就是训练得分时没用过的人。把用户按得分从高到低排好，只看前 $k$ 个。其中处理组有 $N_T(k)$ 人，结局之和是 $Y_T(k)$；对照组有 $N_C(k)$ 人，结局之和是 $Y_C(k)$。</p>
+<div class="box def" id="fx-8">
+  <div class="box-title">Qini 曲线（Radcliffe 2007）</div>
+  $$Q(k)=Y_T(k)-Y_C(k)\,\frac{N_T(k)}{N_C(k)},\qquad k=0,1,\dots,n\quad(N_C(k)=0\text{ 时取 }Q(k)=Y_T(k)).$$
+  <p>$Y_C(k)\frac{N_T(k)}{N_C(k)}$ 是「前 $k$ 人中的处理组若没有被处理」的结局总和的估计。乘 $\frac{N_T(k)}{N_C(k)}$ 是因为两组人数不同，要把对照组折算成和处理组一样多的人。实际的总和减去它，$Q(k)$ 就是前 $k$ 人中处理组获得的增量总和。</p>
+  <p>终点是 $Q(n)=N_T(n)(\bar y_T-\bar y_C)$。它只看全体，和怎么排序无关。随机排序时，增量会均匀地积累，期望曲线近似是连接 $(0,0)$ 与 $(n,Q(n))$ 的直线。</p>
+  <p><strong>Qini 系数</strong>：把横轴缩放为 $k/n$、纵轴缩放为 $Q(k)/n$ 后，曲线与随机线之间的面积。排序越好，曲线在前段升得越高，面积越大。</p>
+</div>
+<p>这条曲线和「该给谁发」是同一件事。随机实验中，前 $k$ 个人里约有 $p$ 的比例在处理组，$N_T(k)\approx pk$，所以</p>
+$$Q(k)/n\approx p\cdot\frac kn\big(\bar y_T(k)-\bar y_C(k)\big)$$
+<p>括号里是前 $k$ 人的平均效应，乘上这些人的占比 $\frac kn$，就是「只处理前 $k/n$ 比例的用户」时，摊到每个用户的增益。所以 Qini 曲线就是按得分排序时的策略增益曲线，只多乘了一个 $p$。3.10 节会专门讲策略的增益。</p>
+<p>曲线的形状也能读。上升段的人效应为正；开始下降，说明再往后的用户效应为负，<em>不</em>该发。峰值的位置就是最佳发放比例的估计。</p>
+<p>Qini 系数之于 uplift 模型，就像 AUC 之于分类器：只看排序，不看数值准不准。它也有局限：单个测试集上的曲线有抽样噪声，比较两个模型要用自助法（bootstrap，反复重抽测试集，看差距稳不稳定）。</p>
+<p>Python [7] 给出一个参照。用真值排序，Qini 系数是 0.107，这是排序能做到的水平；T 学习器是 0.101，已经很接近；随机得分是 −0.006，约等于 0。真值曲线的峰值出现在前约 61% 的用户，理论最优比例是 63.8%。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：8 个测试用户的 Qini 曲线</div>
+  <p>按得分降序排列：处理 $T=(1,0,1,1,0,0,1,0)$，结局 $Y=(3,1,2,2,2,1,0,1)$。表中每一格是「人数, 结局之和」，从左往右累加。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>$k$</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>7</th><th>8</th></tr></thead>
+  <tbody>
+  <tr><td>$N_T,\ Y_T$</td><td>1, 3</td><td>1, 3</td><td>2, 5</td><td>3, 7</td><td>3, 7</td><td>3, 7</td><td>4, 7</td><td>4, 7</td></tr>
+  <tr><td>$N_C,\ Y_C$</td><td>0, 0</td><td>1, 1</td><td>1, 1</td><td>1, 1</td><td>2, 3</td><td>3, 4</td><td>3, 4</td><td>4, 5</td></tr>
+  <tr><td>$Q(k)$</td><td>3</td><td>2</td><td>3</td><td>4</td><td>2.5</td><td>3</td><td>1.667</td><td>2</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 1 步</b>$k=1$：只有一个处理组用户，$N_C=0$，按约定 $Q(1)=Y_T=3$。</p>
+  <p class="step"><b>第 2 步</b>$k=4$：处理组 3 人，总和 7；对照组 1 人，总和 1，折算成 3 人就是 3。$Q=7-1\times3/1=4$。</p>
+  <p class="step"><b>第 3 步</b>$k=7$：$Q=7-4\times4/3=1.667$；$k=8$：$Q=7-5\times4/4=2$。终点也可以用公式核对：$Q(8)=4\times(7/4-5/4)=2$。</p>
+  <p class="step"><b>第 4 步</b>前一半用户里处理组的增量是 4，全体的增量却只有 2，说明后一半用户拖了后腿。单看后 4 人：处理组 1 人，结局是 0；对照组 3 人，平均是 $4/3$，收到返还的反而更<em>低</em>。两者相差 $4/3$，不等于 $Q$ 下降的 2，因为 $Q(k)$ 每一步都用前 $k$ 人的对照组重新折算，两段的增量不能直接相加。峰值在 $k=4$，所以只给得分最高的一半人发最好。</p>
+  <p class="step"><b>第 5 步</b>算 Qini 系数。横轴用 $k/8$、纵轴用 $Q(k)/8$，把曲线下的面积切成 8 个小梯形，每个宽 $\frac18$。相加时，中间的点各算一次，起点和终点各算一半：$\frac18\times\frac{3+2+3+4+2.5+3+1.667+\frac12\times2}{8}=0.3151$。随机线下是一个三角形，面积 $\frac12\times\frac28=0.125$。相减得 $0.3151-0.125=0.1901$，Python [7] 给出同一个数。</p>
+</div>
+
+<div class="viz" id="viz-qini">
+  <p class="viz-title"><span class="viz-no">图 10</span>Qini 曲线</p>
+  <p class="viz-desc">这张图比较好排序、坏排序各能多赚多少。横轴是处理的比例 $k/n$，纵轴是 $Q(k)/n$，灰色虚线为随机排序的期望；曲线高出虚线越多，排序越有价值。「算例」模式用上面 8 个用户。「模拟」模式比较三种排序：按真值 $\tau(x)$、按 T 学习器、按随机得分。模拟设置：辅助样本 2000 人训练 T 学习器（随机森林），测试集 4000 人，随机实验，$p=0.5$。</p>
+  <div class="controls" id="ctl-qini"></div>
+  <div class="sc-chart" id="ch-qini" style="height:360px"></div>
+  <div id="ro-qini"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「算例 8 用户」模式下核对 $Q(4)=4$ 与 Qini 系数 0.1901。</li>
+      <li>「模拟」模式下把「异质性 $h$」从 1 拖到 0，再拖到 1.5，并多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$h=1$：真值与 T 学习器的曲线先升后降，远高于随机线，默认设置下真值曲线的峰值在横轴 0.64 处。先升，是因为排在前面的人效应为正；后降，是因为最后约三分之一的人效应为负，发了反而亏。随机得分的曲线贴着随机线抖动。</li>
+      <li>$h=0$：三条曲线都贴近随机线，Qini 系数都在 0 附近。每个人的效应都一样，先发给谁都没有区别。这时任何「好看」的起伏都只是噪声。</li>
+      <li>$h=1.5$：真值曲线的峰更高、下降更陡，Qini 系数从约 0.12 升到约 0.17。人与人差得越多，排序越值钱。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8–3.9</summary>
+  <p>(a) BLP 中 $\hat\beta_2=0.4$ 且显著，说明什么？(b) 为什么 $H=(Y-f(X))\frac{T-p}{p(1-p)}$ 中的 $f$ 可以随便取？取什么最好？(c) 两个模型的 Qini 系数为 0.10 与 0.09，能否断定前者更好？</p>
+  <p><strong>答</strong>：(a) 存在异质性，得分也抓住了一部分，但得分的差距夸大了：得分差 1，真实效应平均只差 0.4。直接用 $S$ 作效应估计会出错，要重新校准。把斜率写成 $\beta_2=\mathrm{corr}(\tau,S)\,\mathrm{sd}(\tau)/\mathrm{sd}(S)$ 可以看出，它小于 1，可能是因为得分散得太开，也可能是因为得分里掺了噪声。(b) 随机化下 $\E[T-p\mid X]=0$，$f(X)$ 那一项的条件期望为零，不影响无偏性。$f$ 只影响噪声大小：$p=0.5$ 时取 $\E[Y\mid X]$ 最好，一般取 $(1-p)\mu_1+p\mu_0$（习题 5）。(c) 不能。Qini 系数在单个测试集上有抽样误差，0.01 的差距可能只是运气。要用自助法或重复分割，看两者之差的分布。</p>
+</details>
+
+<h3>3.10 策略学习：从估计到决策</h3>
+<p>到现在为止都在估计。真正要做的是定一条规则：看到一个用户的特征，发还是不发。这样的规则叫策略，写成 $\pi:\mathcal X\to\{0,1\}$，1 是发，0 是不发。先要能给策略打分。策略的价值 $V(\pi)$ 是照它执行时的平均结果，增益 $A(\pi)$ 是比「一个都不发」多出来的部分：</p>
+<div class="derive">
+$$
+\begin{aligned}
+V(\pi) &= \E\big[Y(\pi(X))\big]=\E\big[\pi(X)Y(1)+(1-\pi(X))Y(0)\big] && \pi=1\text{ 的人得到 }Y(1)\text{，}\pi=0\text{ 的人得到 }Y(0) \\
+&= \E[Y(0)]+\E\big[\pi(X)\,\tau(X)\big] && \text{整理，再给定 }X\text{ 取条件期望} \\
+A(\pi) &:= V(\pi)-V(\pi\equiv0)=\E[\pi(X)\tau(X)] && \text{谁都不发时只剩 }\E[Y(0)]\text{，减掉它} \\
+\pi^*(x) &= \mathbb 1\{\tau(x)\gt0\} && \text{逐点最大化 }\pi(x)\tau(x)\text{：效应为正就取 1，为负就取 0}
+\end{aligned}
+$$
+</div>
+<p>结论很自然：增益就是「被选中的人的效应之和，摊到每个用户」，最优策略是效应为正就发。$\tau$ 不知道，怎么办？有两条路线。</p>
+<p><strong>插入法</strong>：先估出 $\hat\tau$，令 $\hat\pi=\mathbb 1\{\hat\tau\gt0\}$。简单，但规则背后可能是上千棵树的森林，没法向业务方解释，也没法审计。</p>
+<p><strong>直接策略学习</strong>：先选定一类看得懂的规则，叫策略类 $\Pi$。例如「交易量超过某个门槛就发」，「交易量在某个区间内就发」，或者只有两三层的决策树。再从这一类里直接挑估计增益最大的那条。</p>
+<p>第二条路需要估计任意一条规则的增益。3.5 节的伪结局正好能用。因为 $\E[\varphi\mid X]=\tau(X)$，对任何固定的 $\pi$，把被选中的人的伪结局加起来，再除以 $n$，就是增益的估计：</p>
+<div class="box thm" id="fx-9">
+  <div class="box-title">双稳健策略价值与经验福利最大化</div>
+  $$\hat A_{DR}(\pi)=\frac1n\sum_{i=1}^n\pi(X_i)\,\Gamma_i,\qquad \Gamma_i=\varphi_i\ \text{（交叉拟合的 DR 分数）},\qquad \hat\pi=\argmax_{\pi\in\Pi}\hat A_{DR}(\pi).$$
+  <p>$\E[\hat A_{DR}(\pi)]=A(\pi)$。扰动已知时精确成立，交叉拟合时差一个二阶项，大小是两个误差的乘积。把 $\Gamma_i$ 换成 $\frac{T_iY_i}{e(X_i)}-\frac{(1-T_i)Y_i}{1-e(X_i)}$ 即 IPW 版本，也就是 Kitagawa &amp; Tetenov（2018）在已知倾向下的经验福利最大化。</p>
+  <p>遗憾是「策略类里最好的规则」与「你学到的规则」的增益之差：$R(\hat\pi)=\max_{\pi\in\Pi}A(\pi)-A(\hat\pi)$。它满足</p>
+  $$R(\hat\pi)\le2\sup_{\pi\in\Pi}\big|\hat A(\pi)-A(\pi)\big|=O_p\Big(\sqrt{\tfrac{\text{VC}(\Pi)}{n}}\Big),$$
+  <p>条件：重叠 $\eta\le e\le1-\eta$，结局有界（或矩条件），$\Pi$ 的 VC 维有限；用 DR 分数时还要求扰动交叉拟合、$\|\hat e-e\|\cdot\|\hat\mu_t-\mu_t\|=o_p(n^{-1/2})$。Athey &amp; Wager（2021）证明：用 DR 分数时，遗憾上界里的常数由半参数效率方差决定。这是大样本下估计的方差能做到的最低水平（F10）。IPW 分数的方差一般更大，遗憾上界通常也更大。</p>
+</div>
+<p>第二个式子怎么读？$\sup$ 是上确界，可以当作最大值。中间那一项先不看系数 2，剩下的是「所有规则里，估计的增益与真实增益差得最远的那条差了多少」。右边的 $\text{VC}(\Pi)$ 是 VC 维，B01 讲过，量的是一类规则有多灵活：最多能找出几个点，不管怎样贴「发 / 不发」的标签，这类规则都做得到。区间规则的 VC 维是 2：两个点怎么贴都行；三个点要是依次贴成「发、不发、发」，一个区间就办不到。树越深，VC 维越大。所以样本越多，遗憾的上界越小；规则越灵活，上界越大。</p>
+<p>这个不等式怎么来的？思路是加减同样的两项，把遗憾拆成三段，再逐段放大。</p>
+<div class="derive">
+$$
+\begin{aligned}
+A(\pi^\star_\Pi)-A(\hat\pi) &= \big[A(\pi^\star_\Pi)-\hat A(\pi^\star_\Pi)\big]+\big[\hat A(\pi^\star_\Pi)-\hat A(\hat\pi)\big]+\big[\hat A(\hat\pi)-A(\hat\pi)\big] && \pi^\star_\Pi\text{：}\Pi\text{ 中的最优策略；加减同样的两项} \\
+&\le \big[A(\pi^\star_\Pi)-\hat A(\pi^\star_\Pi)\big]+0+\big[\hat A(\hat\pi)-A(\hat\pi)\big] && \hat\pi\text{ 使 }\hat A\text{ 最大，所以中间一段}\le0 \\
+&\le 2\sup_{\pi\in\Pi}\big|\hat A(\pi)-A(\pi)\big| && \text{两段各不超过上确界}
+\end{aligned}
+$$
+</div>
+<p>上确界是 $\sqrt{\text{VC}/n}$ 量级，这是经验过程理论的结果，这里直接引用。直观上，策略类越丰富，「碰巧看起来好」的策略越多。</p>
+<p>这也解释了为什么在同一批数据上给选中的策略打分会偏高。$\hat A(\hat\pi)$ 是许多带噪声的估计里最大的那个，运气好的更容易被挑中。「样本内估计 − 真实增益」叫<strong>样本内乐观偏差</strong>，它平均是正的。所选策略的价值必须在留出数据上重新估计。</p>
+<p>Python [8] 验证了三件事。第一，DR 分数更稳：对固定策略 $\mathbb 1\{|x|\lt1.5\}$，增益真值是 0.4375，300 次模拟中 IPW 估计的标准差是 0.094，DR 只有 0.048。第二，在区间策略类 $\{\mathbb 1\{a\le x\le b\}\}$ 上做经验福利最大化，遗憾随样本变多而下降：$n=250$ 时 IPW 是 0.046、DR 是 0.034，$n=4000$ 时分别降到 0.006 与 0.005。第三，DR 下的样本内乐观偏差也在缩小，从 $n=250$ 的 $+0.097$ 降到 $n=4000$ 的 $+0.021$。</p>
+
+<div class="viz" id="viz-pol">
+  <p class="viz-title"><span class="viz-no">图 11</span>经验福利最大化：区间策略的学习与遗憾</p>
+  <p class="viz-desc">这张图看从数据里学到的规则离最优规则有多远。规则只能是区间 $\pi(x)=\mathbb 1\{a\le x\le b\}$，最优区间是 $|x|\lt1.915$，增益 0.468。左图是真实 $\tau(x)$、分箱后的平均分数（点）、学到的区间（阴影）与最优区间（虚线）。右图是遗憾与乐观偏差随 $n$ 的变化；每个点是 20 次重复的平均，两轴都是对数坐标。模拟设置：随机实验，$p=0.5$ 已知；分数为 IPW 或 DR，$\hat\mu_t$ 用交叉拟合的 20 个分箱均值。</p>
+  <div class="controls" id="ctl-pol"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pol-l"></div>
+    <div class="sc-chart" id="ch-pol-r"></div>
+  </div>
+  <div id="ro-pol"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「样本量 $n$」为 250 时，在 IPW 与 DR 之间切换，各重新采样几次，看阴影怎样移动。</li>
+      <li>把 $n$ 加到 4000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$n=250$ 时，学到的区间在不同采样间跳动。IPW 的点比 DR 散得多，因为 IPW 直接把整个收入 $Y$ 放大，DR 只放大模型没预测到的残差。加到 4000，阴影基本贴住两条虚线。</li>
+      <li>多数采样下，读数中的乐观偏差为正：规则是按这批数据挑的，成绩自然偏好。默认种子恰好是负的（−0.141），多采几次就会看到正的占多数。留出样本上的估计时高时低，没有系统性的偏高。</li>
+      <li>右图：两条遗憾曲线都随 $n$ 下降，DR 在小样本时通常低于 IPW。乐观偏差总体也随 $n$ 缩小，但每点只重复 20 次，曲线会抖。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.11 预算约束下的最优分配</h3>
+<p>上一节的最优策略是「效应为正就发」。实际中营销预算常是硬约束：最多花 $B$，不够给所有正效应的人发。而且每个人的花费不同，返还按成交额计算，大户远多于小户。本节设成本 $c(x)=0.2e^{0.6(x+3)}$，$x=-3$ 的小户花 0.2，$x=3$ 的大户花 7.3，差 37 倍。钱该先花在谁身上？</p>
+<p>前面的 $\tau(x)$ 已经扣掉了返还成本。为演示，本节把同一 $\tau(x)$ 改读为不含返还成本的毛增益，成本单独记账。</p>
+<p>把问题写成优化：$\pi_i$ 是给第 $i$ 个用户发多少，允许取 0 到 1 之间的小数，好比给一群人里的一部分发。解法是拉格朗日乘子法：给预算标一个价格 $\lambda$，每花 1 元，就从增益里扣掉 $\lambda$，然后每个人单独算账。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\max_{\pi\in[0,1]^n}\ \sum_i\pi_i\,\tau_i\quad\text{s.t.}\quad\sum_i\pi_i\,c_i\le B && \text{总增益最大，总花费不超过 }B \\
+&\mathcal L(\pi,\lambda)=\sum_i\pi_i(\tau_i-\lambda c_i)+\lambda B,\quad\lambda\ge0 && \text{拉格朗日函数} \\
+&\pi_i^*=\mathbb 1\{\tau_i/c_i\gt\lambda^*\}\quad(c_i\gt0) && \text{净收益为正就全给} \\
+&\lambda^*\text{：使预算恰好用完的阈值（若 }\tau_i/c_i\gt0\text{ 的人全发也用不完，则 }\lambda^*=0) && \text{互补松弛}
+\end{aligned}
+$$
+</div>
+<p>第二行的 $\tau_i-\lambda c_i$ 是扣掉预算价格后的净收益。它为正，就给这个人发满；$\tau_i\gt\lambda^*c_i$ 两边除以 $c_i$，就是第三行。最后一行叫互补松弛：预算用不完时，多一元预算没有价值，所以价格为 0。</p>
+<p>所以要比的不是效应 $\tau_i$，而是 $\tau_i/c_i$，也就是每花 1 元能换来多少效应。$\lambda^*$ 是分界线，也有实际含义：预算再多 1 元，总增益能多出 $\lambda^*$。</p>
+<div class="box prop" id="fx-10">
+  <div class="box-title">按「效应 / 成本」排序（分数背包）</div>
+  <p>预算约束下的最优分配是：按 $\tau_i/c_i$ 从大到小发放，直到预算用完，跳过 $\tau_i\le0$ 的用户；临界的那一个（或一个细分人群）按比例发放。</p>
+  <p>如果每个人只能「发」或「不发」，不能发一部分，这一贪心解与最优解之差不超过一个用户的效应。</p>
+  <p>成本相同时，它退化为按 $\tau$ 排序，也就是 Qini 曲线的顺序。</p>
+</div>
+<p>实践中 $\tau_i$ 换成 $\hat\tau(X_i)$，要小心一个陷阱。成本很小的用户，估计误差除以一个很小的数，会被放大，容易误排到最前面。可以把 $\hat\tau$ 换成它的置信下界，再除以成本来排序：效应估得越没把握，下界越低，就越不容易误排到前面。排好之后，还要在留出数据上评估。</p>
+<p>忽略成本会损失多少？Python [9] 把预算设为全发成本的 10%。按真实 $\tau/c$ 排序，每用户增益是 0.218；按估计的 $\hat\tau/c$，0.193，损失来自估计误差；只按 $\hat\tau$ 排序、不看成本，0.157。</p>
+
+<div class="box example">
+  <div class="box-title">算例 4：5 个细分人群，预算 60</div>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>细分</th><th>人数 $N$</th><th>每人效应 $\tau$</th><th>每人成本 $c$</th><th>$\tau/c$</th><th>全发成本</th></tr></thead>
+  <tbody>
+  <tr><td>A</td><td>20</td><td>0.9</td><td>1.0</td><td>0.90</td><td>20</td></tr>
+  <tr><td>B</td><td>30</td><td>1.2</td><td>2.0</td><td>0.60</td><td>60</td></tr>
+  <tr><td>C</td><td>25</td><td>0.5</td><td>0.5</td><td>1.00</td><td>12.5</td></tr>
+  <tr><td>D</td><td>15</td><td>2.0</td><td>4.0</td><td>0.50</td><td>60</td></tr>
+  <tr><td>E</td><td>10</td><td>−0.3</td><td>1.0</td><td>−0.30</td><td>10</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 1 步</b>按 $\tau/c$ 排序：C (1.00) → A (0.90) → B (0.60) → D (0.50)。E 的效应为负，无论预算多少都不发。</p>
+  <p class="step"><b>第 2 步</b>C 全发：花 12.5，增益 $25\times0.5=12.5$。A 全发：再花 20，累计 32.5，增益 18。</p>
+  <p class="step"><b>第 3 步</b>剩余 27.5 给 B：可发 $27.5/2=13.75$ 人，增益 $13.75\times1.2=16.5$。总增益 $12.5+18+16.5=47.0$。钱在 B 这里用完，所以 $\lambda^*=0.6$，就是 B 的比值：预算再多 1 元，还是花在 B 上，多赚 0.6。</p>
+  <p class="step"><b>第 4 步</b>对比「按 $\tau$ 从大到小发」：D 的效应最大（2.0），先给 D 的 15 人，花掉全部 60，增益只有 30。效应最大的人在这里也最贵。预算有限时，要比的是「每单位预算的效应」。</p>
+</div>
+
+<div class="viz" id="viz-bud">
+  <p class="viz-title"><span class="viz-no">图 12</span>预算与增益：按 τ/c 还是按 τ 排序</p>
+  <p class="viz-desc">这张图比较同样的预算，按不同顺序花，能换来多少增益。「算例」模式用上面 5 个细分人群，横轴是预算 0–170，纵轴是总增益。「模拟」模式有 5000 名用户，成本 $c(x)=0.2e^{0.6(x+3)}$；横轴为预算占「全部发放」总成本的比例，纵轴为每用户的真实增益。四条曲线对应四种顺序：按真实 $\tau/c$、按估计 $\hat\tau/c$、只按 $\hat\tau$、随机发放。$\hat\tau$ 来自在另外 3000 人的随机实验上训练的 T 学习器。</p>
+  <div class="controls" id="ctl-bud"></div>
+  <div class="sc-chart" id="ch-bud" style="height:360px"></div>
+  <div id="ro-bud"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「算例 5 个细分」模式下，把「算例预算 $B$」设为 60，核对增益 47 与 30，再往右拖到底。</li>
+      <li>「模拟」模式下，把「模拟预算」从 5% 拖到 60%。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例：按 $\tau/c$ 的曲线由几段直线组成，斜率依次为 1.0、0.9、0.6、0.5，越来越平，因为最划算的人最先发。预算 60 处为 47，按 $\tau$ 的曲线只有 30。预算超过 152.5 后，所有正效应的人都发完了，两条曲线都停在最大值 96.5，E 永远不发。</li>
+      <li>模拟：预算小的时候，按 $\tau/c$ 排序（真实或估计）明显优于只按 $\hat\tau$ 排序。预算到了 60%，几乎所有正效应的用户都能覆盖，先后顺序不再重要，三条曲线靠拢。</li>
+      <li>随机发放远低于其他曲线。一是没有先挑划算的人，二是会把钱花在负效应用户身上。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.10–3.11</summary>
+  <p>(a) 为什么所选策略在训练数据上的估计价值会偏高？怎样纠正？(b) 策略类从「区间」扩大到「深度 3 的策略树」，遗憾界怎样变化？(c) 预算约束下，一个用户 $\hat\tau=0.05$、$c=0.01$，另一个 $\hat\tau=1.0$、$c=1.0$，先发谁？有什么风险？</p>
+  <p><strong>答</strong>：(a) $\hat\pi$ 是在许多候选策略中挑出估计值最大的，好运气被一起选了进来，这就是赢家诅咒。要在留出样本或交叉拟合的另一折上重新估计。(b) VC 维增大，$\sqrt{\text{VC}/n}$ 这一项增大，从数据里挑规则更容易挑错，这是估计误差。但策略类更丰富，$\max_\Pi A$ 也可能更接近 $A(\pi^*)$，也就是规则类本身离理想更近，这是近似误差变小。两者要权衡。(c) 比值分别为 5 与 1，先发前者。风险是 0.05 的效应估计可能只是噪声，它的标准误可能远大于 0.05，而除以 0.01 把这种噪声放大了 100 倍。应使用置信下界，或对小成本用户单独检验。</p>
+</details>
+
+<details class="verify" id="verify-f07">
+  <summary>验证：算例数值、Robinson 分解、DR 伪结局的双稳健性、变换结局的无偏性、因果树的 MSE 分解与方差公式、森林权重、BLP 的 β、Qini 与预算分配、策略价值与最优区间</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛使用固定种子）；Python 参考值来自 <code>code/F07_heterogeneous_effects.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-11">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>目标与识别</strong>：在一致性、条件可交换、重叠三个条件下，CATE $\tau(x)=\mu_1(x)-\mu_0(x)$ 可识别。它是给定 $X$ 时对个体效应的最佳预测；个体效应的方差不可识别。</li>
+    <li><strong>S / T / X 学习器</strong>：S 把效应压向 0；T 在组大小不平衡时制造伪异质性；X 借大组的模型插补小组的效应。</li>
+    <li><strong>R / DR 学习器</strong>：Robinson 分解 $Y-m(X)=(T-e(X))\tau(X)+\varepsilon$ 给出 R 损失；DR 伪结局满足 $\E[\varphi\mid X]-\tau=(e-\hat e)[\cdots]$。两者都只受扰动误差的二阶影响，也就是两个小误差的乘积或平方。扰动误差缩小得比 $n^{-1/4}$ 快即可，还需要交叉拟合与重叠。</li>
+    <li><strong>因果树与因果森林</strong>：树的准则来自效应估计的均方误差（MSE）分解。诚实估计让挑切分的数据与估效应的数据分开，保证叶内区间有效。因果森林 = 森林权重下的局部 Robinson 矩方程，在诚实、子采样、正则分裂等条件下逐点渐近正态。</li>
+    <li><strong>验证</strong>：CATE 没有逐样本标签。用随机实验中的变换结局 $H$（$\E[H\mid X]=\tau$），在独立的主样本上做 BLP（看 $\beta_2$）、GATES 和校准图；用 Qini 曲线评估排序。</li>
+    <li><strong>决策</strong>：最优策略是 $\mathbb 1\{\tau\gt0\}$。在受限策略类中，用 DR 分数做经验福利最大化，遗憾 $\le2\sup|\hat A-A|=O_p(\sqrt{\text{VC}/n})$。样本内价值估计偏高，须在留出数据上评估。</li>
+    <li><strong>预算</strong>：有预算约束时按 $\tau/c$ 排序（分数背包）；成本相同时退化为按 $\tau$ 排序。</li>
+  </ul>
+</div>
+
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>按你手上的问题找对应的行。前六行是估计方法，中间两行是验证工具，最后两行是决策方法。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>S 学习器</td><td>效应小、接近常数，想要稳定的基线</td><td>识别条件；基学习器能表达交互</td><td>处理组小、效应因人而异时，估计被压向 0</td><td>T / X / R</td></tr>
+<tr><td>T 学习器</td><td>两组都大，结局模型不太复杂</td><td>同上</td><td>组大小悬殊；$\mu_t$ 复杂而 $\tau$ 简单</td><td>X、R、DR</td></tr>
+<tr><td>X 学习器</td><td>处理组 / 对照组严重不平衡</td><td>大组的 $\hat\mu$ 足够准</td><td>两组都很小；$\hat\mu$ 有系统偏差</td><td>R、DR</td></tr>
+<tr><td>R 学习器</td><td>观测数据，扰动函数复杂</td><td>条件可交换；重叠；扰动交叉拟合</td><td>未观测混杂；$e(x)$ 接近 0 / 1</td><td>工具变量、断点回归（C02）</td></tr>
+<tr><td>DR 学习器</td><td>想要双稳健；想给某个 $x$ 处的效应配上区间</td><td>同上；第二阶段平滑足够</td><td>重叠差时，伪结局的方差爆炸</td><td>截断 $\hat e$、改变目标人群、R 学习器</td></tr>
+<tr><td>因果树 / 森林</td><td>想要分组解释（树）或逐点区间（森林）</td><td>诚实；子采样；叶子不太小</td><td>特征很多、只有少数几个影响效应；没有用诚实估计</td><td>DR + 可解释回归、贝叶斯加性树</td></tr>
+<tr><td>BLP / GATES / 校准图</td><td>验证任何 CATE 得分是否有用</td><td>随机实验，或倾向得分可靠；独立的主样本</td><td>同一样本训练并检验</td><td>重复分割取中位数</td></tr>
+<tr><td>Qini / uplift 曲线</td><td>比较模型的排序能力、选择发放比例</td><td>随机化的测试集</td><td>小测试集上的单点比较</td><td>自助法区间、策略价值估计</td></tr>
+<tr><td>DR 策略学习（EWM）</td><td>需要可解释、可审计的规则</td><td>重叠；策略类不太灵活（VC 维有限）</td><td>在训练集上报告价值；策略类过于丰富</td><td>插入法 $\mathbb 1\{\hat\tau\gt0\}$；上下文老虎机（C11）</td></tr>
+<tr><td>按 $\tau/c$ 分配</td><td>预算硬约束，成本因人而异</td><td>各人的效应与成本可以直接相加，互不影响</td><td>小成本用户的 $\hat\tau$ 噪声被比值放大</td><td>置信下界排序、整数规划</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章把前面几章的工具接到了一起，也通向后面几章。</p>
+<ul>
+  <li><strong>因果推断（C01、C02、F10）</strong>：识别条件与 C01 相同。DR 伪结局就是 C02 中 AIPW 的逐样本项。R 学习器的常数版本就是部分线性模型的双重机器学习。F10 会从影响函数的角度解释，这类估计量为什么「正交」，以及 AIPW 的方差为什么是效率界，也就是方差能做到的最低水平。</li>
+  <li><strong>树与森林（B06、B07）</strong>：它们是本章的基学习器。因果树把回归树的分裂准则换成效应的 MSE 分解；因果森林把随机森林看成一种由数据决定邻居的加权平均。</li>
+  <li><strong>模型评估（B02）</strong>：GATES 与校准图是效应版的校准曲线，Qini 系数是效应版的 AUC。</li>
+  <li><strong>在线决策（C11、C12）</strong>：C11 的上下文老虎机（LinUCB）解决的是同一个问题：根据特征选择动作。区别是老虎机边发边学，本章用已有的实验数据离线学习。C12 的强化学习进一步处理一连串前后相关的决策。</li>
+  <li><strong>高维推断（F03）</strong>：F03 的后双重选择与本章的 R 学习器思想相同，都是先把 $X$ 的作用从 $Y$ 和 $T$ 中去掉，再看剩下的部分。</li>
+  <li><strong>实验设计（C03）</strong>：C03 讲怎样为平均效应做随机实验。如果还想检验异质性，设计实验时就要预留一批随机化的用户，不参与训练，专门用来验证。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>F07 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C02」「B07」与「C11」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C02：DR 伪结局 = AIPW 的逐样本项；B07：因果森林 = 诚实树的平均 + 森林权重；C11：上下文老虎机是在线版的策略学习。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>五种元学习器、四个算例、手写因果树 / 森林、BLP / GATES、Qini、策略学习与预算分配（含 <code>scipy.optimize.linprog</code> 对照）。只用 numpy / scipy / scikit-learn。完整脚本见 <a href="code/F07_heterogeneous_effects.py"><code>code/F07_heterogeneous_effects.py</code></a>。</p>
+<pre><code class="language-python" id="code-f07">"""F07 异质处理效应与策略学习：S / T / X / R / DR 元学习器、因果树与因果森林（手写）、BLP / GATES、Qini 曲线、
+双稳健策略价值与经验福利最大化、预算约束下的分配。
+
+运行：python F07_heterogeneous_effects.py   （Python 3.13+，numpy、scipy、scikit-learn）
+场景：交易所给用户发放手续费返还（处理 T），结局 Y 为该用户随后 30 天给交易所带来的净收入（已扣除返还成本，单位任意）；
+协变量 x 为标准化的历史交易量（对数）。所有数据均为模拟，参数只是量级假设。
+"""
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+import numpy as np
+from scipy import integrate, optimize
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(7)
+sig = lambda z: 1 / (1 + np.exp(-z))
+mu0 = lambda x: 1 + 0.8 * x + 0.8 * np.sin(2 * x)          # 不发返还时的净收入：随交易量上升，带非线性
+tau = lambda x, h=1.0: 0.2 + h * (0.9 - 0.3 * x ** 2)      # CATE：中等用户为正，极小和极大用户为负；x~U(-3,3) 时 ATE 恒为 0.2
+
+
+def sim(n, p=0.5, h=1.0, g=0.0, sd=1.0, r=rng):
+    """x ~ U(-3,3)；倾向 e(x) = σ(logit p + g·x)；g = 0 即随机实验。"""
+    x = r.uniform(-3, 3, n)
+    e = sig(np.log(p / (1 - p)) + g * x)
+    t = (r.random(n) &lt; e).astype(float)
+    y = mu0(x) + t * tau(x, h) + sd * r.standard_normal(n)
+    return x, t, y, e
+
+
+def RF(x, y, w=None, leaf=10, B=40):
+    m = RandomForestRegressor(n_estimators=B, min_samples_leaf=leaf, max_samples=0.5, random_state=int(rng.integers(1 &lt;&lt; 30)), n_jobs=1)
+    m.fit(np.asarray(x).reshape(len(y), -1), y, sample_weight=None if w is None else w / np.mean(w))   # 权重归一到均值 1
+    return lambda z: m.predict(np.asarray(z).reshape(len(z), -1))
+
+
+def tau_pos_gain(h=1.0):
+    """E[τ(X)·1{τ(X)&gt;0}]，X ~ U(-3,3)：最优策略相对「都不发」的增益。"""
+    c = min(3.0, np.sqrt((0.2 + 0.9 * h) / (0.3 * h))) if h &gt; 0 else 3.0
+    return ((0.2 + 0.9 * h) * 2 * c - 0.1 * h * 2 * c ** 3) / 6, c
+
+
+# ---------------------------------------------------------------- [1]
+print("[1] 直觉：随机实验中的平均效应与分人群效应（n = 20000，一半用户收到返还）")
+x, t, y, _ = sim(20000)
+d = y[t == 1].mean() - y[t == 0].mean(); se = np.sqrt(y[t == 1].var(ddof=1) / (t == 1).sum() + y[t == 0].var(ddof=1) / (t == 0).sum())
+print(f"    ATE 估计 {d:.3f} ± {1.96 * se:.3f}（真值 0.2）")
+for nm, lo, hi in [("小户 x&lt;-1.5", -3, -1.5), ("中户 |x|≤1.5", -1.5, 1.5), ("大户 x&gt;1.5", 1.5, 3)]:
+    m = (x &gt;= lo) &amp; (x &lt; hi)
+    dd = y[m &amp; (t == 1)].mean() - y[m &amp; (t == 0)].mean()
+    tv = integrate.quad(lambda u: tau(u), lo, hi)[0] / (hi - lo)
+    print(f"    {nm}：差值 {dd:+.3f}，真实组内 CATE {tv:+.3f}")
+g, c = tau_pos_gain(1.0)
+print(f"    τ(x) &gt; 0 ⇔ |x| &lt; {c:.3f}，占用户 {c / 3:.3f}；只给这些人发：每用户增益 {g:.3f}；全发：0.200")
+
+# ---------------------------------------------------------------- [2]
+print("\n[2] 五种元学习器（基学习器：随机森林，min_samples_leaf=10；R / DR 第二阶段 leaf=40）；PEHE = √mean(τ̂−τ)²，5 次重复")
+grid = np.linspace(-3, 3, 121)
+
+
+def learners(x, t, y, grid, r=rng):
+    out = {}
+    S = RF(np.column_stack([x, t]), y)
+    out["S"] = S(np.column_stack([grid, np.ones_like(grid)])) - S(np.column_stack([grid, np.zeros_like(grid)]))
+    f1, f0 = RF(x[t == 1], y[t == 1]), RF(x[t == 0], y[t == 0])
+    out["T"] = f1(grid) - f0(grid)
+    p = t.mean()
+    t1 = RF(x[t == 1], y[t == 1] - f0(x[t == 1])); t0 = RF(x[t == 0], f1(x[t == 0]) - y[t == 0])
+    out["X"] = p * t0(grid) + (1 - p) * t1(grid)                      # g(x) = ê = p
+    n = len(y); fold = r.permutation(n) % 2
+    mh, m1h, m0h, eh = (np.zeros(n) for _ in range(4))
+    for k in range(2):                                                # 两折交叉拟合
+        tr, te = fold != k, fold == k
+        mh[te] = RF(x[tr], y[tr])(x[te]); eh[te] = t[tr].mean()
+        m1h[te] = RF(x[tr &amp; (t == 1)], y[tr &amp; (t == 1)])(x[te]); m0h[te] = RF(x[tr &amp; (t == 0)], y[tr &amp; (t == 0)])(x[te])
+    rr = t - eh
+    out["R"] = RF(x, (y - mh) / rr, w=rr ** 2, leaf=40)(grid)         # R 损失 = 以 (T−ê)² 为权的回归
+    phi = m1h - m0h + t * (y - m1h) / eh - (1 - t) * (y - m0h) / (1 - eh)
+    out["DR"] = RF(x, phi, leaf=40)(grid)
+    return out
+
+
+for p in [0.5, 0.1]:
+    acc = {k: [] for k in ["S", "T", "X", "R", "DR"]}; spread = {k: [] for k in acc}
+    for _ in range(5):
+        o = learners(*sim(1000, p)[:3], grid)
+        for k in acc:
+            acc[k].append(np.sqrt(np.mean((o[k] - tau(grid)) ** 2))); spread[k].append(np.std(o[k]))
+    print(f"    处理组比例 {p}：PEHE " + "，".join(f"{k} {np.mean(v):.3f}" for k, v in acc.items()))
+    print(f"                    τ̂(x) 的标准差（真值 {np.std(tau(grid)):.3f}）：" + "，".join(f"{k} {np.mean(v):.3f}" for k, v in spread.items()))
+
+# ---------------------------------------------------------------- [3]
+print("\n[3] 算例 1：R 学习器（常数 τ）= 残差对残差回归")
+T6 = np.array([1, 0, 1, 0, 1, 0.]); e6 = np.array([0.8, 0.6, 0.5, 0.5, 0.2, 0.3]); Y6 = np.array([5.0, 3.0, 4.0, 2.5, 2.0, 1.0]); m6 = np.array([4.0, 3.5, 3.0, 3.0, 1.0, 1.5])
+r6, yt6 = T6 - e6, Y6 - m6
+print(f"    T−ê = {r6}，Y−m̂ = {yt6}")
+print(f"    τ̂ = Σ(T−ê)(Y−m̂) / Σ(T−ê)² = {np.sum(r6 * yt6):.3f} / {np.sum(r6 ** 2):.3f} = {np.sum(r6 * yt6) / np.sum(r6 ** 2):.4f}")
+print(f"    数值最小化 R 损失：{optimize.minimize_scalar(lambda a: np.mean((yt6 - a * r6) ** 2)).x:.4f}")
+# Robinson 分解：E[Y − m(X) | X, T] = (T − e(X)) τ(X)
+x0 = 1.0; e0 = sig(0.8 * x0); xx = np.full(400000, x0); tt = (rng.random(400000) &lt; e0).astype(float)
+yy = mu0(xx) + tt * tau(xx) + rng.standard_normal(400000); m0 = mu0(x0) + e0 * tau(x0)
+print(f"    Robinson 分解（x = 1，e = {e0:.3f}）：m(x) = μ0 + e·τ = {m0:.4f}；"
+      f"E[Y−m | T=1] = {np.mean(yy[tt == 1] - m0):.4f}（理论 (1−e)τ = {(1 - e0) * tau(x0):.4f}），"
+      f"E[Y−m | T=0] = {np.mean(yy[tt == 0] - m0):.4f}（理论 −eτ = {-e0 * tau(x0):.4f}）")
+# 混杂下的 R 学习器，以及存在未观测混杂 U 时的失败
+for nm, gU in [("可观测混杂 g = 1", 0.0), ("另有未观测混杂 U", 1.0)]:
+    n = 4000; x = rng.uniform(-3, 3, n); U = rng.standard_normal(n)
+    t = (rng.random(n) &lt; sig(1.0 * x + gU * 1.5 * U)).astype(float)
+    y = mu0(x) + t * tau(x) + gU * 1.0 * U + rng.standard_normal(n)
+    fold = rng.permutation(n) % 2; mh = np.zeros(n); eh = np.zeros(n)
+    for k in range(2):
+        tr, te = fold != k, fold == k
+        mh[te] = RF(x[tr], y[tr], leaf=20)(x[te])
+        eh[te] = np.clip(LogisticRegression().fit(x[tr, None], t[tr]).predict_proba(x[te, None])[:, 1], 0.02, 0.98)
+    rr = t - eh
+    tR = RF(x, (y - mh) / rr, w=rr ** 2, leaf=60)(grid)
+    naive = RF(x[t == 1], y[t == 1], leaf=20)(grid) - RF(x[t == 0], y[t == 0], leaf=20)(grid)
+    print(f"    {nm}：R 学习器 PEHE {np.sqrt(np.mean((tR - tau(grid)) ** 2)):.3f}，平均偏差 {np.mean(tR - tau(grid)):+.3f}；"
+          f"T 学习器 PEHE {np.sqrt(np.mean((naive - tau(grid)) ** 2)):.3f}，平均偏差 {np.mean(naive - tau(grid)):+.3f}")
+
+# ---------------------------------------------------------------- [4]
+print("\n[4] 算例 2：DR 伪结局；双稳健性与重叠")
+T4 = np.array([1, 0, 1, 0.]); Y4 = np.array([3.0, 2.0, 1.0, 1.5]); e4 = np.array([0.8, 0.4, 0.25, 0.5])
+m14 = np.array([2.5, 2.8, 1.5, 2.0]); m04 = np.array([2.0, 2.2, 1.2, 1.0])
+phi4 = m14 - m04 + T4 * (Y4 - m14) / e4 - (1 - T4) * (Y4 - m04) / (1 - e4)
+print(f"    φ = {phi4}，平均（= AIPW 的 ATE 估计）{phi4.mean():.4f}")
+n = 200000; x, t, y, e = sim(n, 0.5, 1.0, g=1.0)
+cases = {"μ̂ 对、ê 对": (mu0(x), mu0(x) + tau(x), e), "μ̂ 错（取常数）、ê 对": (np.full(n, 1.0), np.full(n, 1.5), e),
+         "μ̂ 对、ê 错（取 0.5）": (mu0(x), mu0(x) + tau(x), np.full(n, 0.5)), "都错": (np.full(n, 1.0), np.full(n, 1.5), np.full(n, 0.5))}
+for nm, (a0, a1, ee) in cases.items():
+    ph = a1 - a0 + t * (y - a1) / ee - (1 - t) * (y - a0) / (1 - ee)
+    bins = np.digitize(x, np.linspace(-3, 3, 7)) - 1
+    err = [ph[bins == b].mean() - tau(x[bins == b]).mean() for b in range(6)]
+    print(f"    {nm}：E[φ] − ATE = {ph.mean() - 0.2:+.4f}；分箱最大偏差 {np.max(np.abs(err)):.3f}；φ 的标准差 {ph.std():.2f}")
+for gg in [0.0, 1.0, 2.0, 3.0]:
+    x, t, y, e = sim(n, 0.5, 1.0, g=gg)
+    ph = tau(x) + t * (y - mu0(x) - tau(x)) / e - (1 - t) * (y - mu0(x)) / (1 - e)
+    print(f"    倾向斜率 g = {gg}：e(x) 取值 [{e.min():.3f}, {e.max():.3f}]，φ 的标准差 {ph.std():.2f}（理论 {np.sqrt(np.mean(1 / e + 1 / (1 - e)) + tau(x).var()):.2f}）")
+
+# ---------------------------------------------------------------- [5]
+print("\n[5] 因果树（手写）：诚实 vs 自适应；因果森林")
+
+
+def ct_grow(X, t, y, idx, depth, max_depth, min_leaf):
+    """分裂准则：Σ_叶 n_ℓ (τ̂_ℓ² − 2 V̂_ℓ)，V̂ = s1²/n1 + s0²/n0。"""
+    node = {"leaf": True}
+    if depth &gt;= max_depth or len(idx) &lt; 4 * min_leaf:
+        return node
+    best = (-np.inf, None, None)
+    for j in range(X.shape[1]):
+        o = idx[np.argsort(X[idx, j], kind="stable")]
+        xs, tt, yy = X[o, j], t[o], y[o]
+        cs = lambda v: np.concatenate([[0.0], np.cumsum(v)])
+        n1, n0, s1, s0, q1, q0 = cs(tt), cs(1 - tt), cs(tt * yy), cs((1 - tt) * yy), cs(tt * yy * yy), cs((1 - tt) * yy * yy)
+
+        def part(a1, a0, b1, b0, c1, c0):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                m1, m0 = b1 / a1, b0 / a0
+                v = (c1 - b1 * m1) / (a1 - 1) / a1 + (c0 - b0 * m0) / (a0 - 1) / a0
+                return (a1 + a0) * ((m1 - m0) ** 2 - 2 * v)
+        k = np.arange(1, len(o))
+        L = part(n1[k], n0[k], s1[k], s0[k], q1[k], q0[k])
+        R = part(n1[-1] - n1[k], n0[-1] - n0[k], s1[-1] - s1[k], s0[-1] - s0[k], q1[-1] - q1[k], q0[-1] - q0[k])
+        ok = (n1[k] &gt;= min_leaf) &amp; (n0[k] &gt;= min_leaf) &amp; (n1[-1] - n1[k] &gt;= min_leaf) &amp; (n0[-1] - n0[k] &gt;= min_leaf) &amp; (xs[k - 1] &lt; xs[k])
+        if ok.any():
+            crit = np.where(ok, L + R, -np.inf); b = int(np.argmax(crit))
+            if crit[b] &gt; best[0]:
+                best = (crit[b], j, (xs[b] + xs[b + 1]) / 2)
+    if best[1] is None:
+        return node
+    j, thr = best[1], best[2]
+    return {"leaf": False, "j": j, "thr": thr,
+            "l": ct_grow(X, t, y, idx[X[idx, j] &lt;= thr], depth + 1, max_depth, min_leaf),
+            "r": ct_grow(X, t, y, idx[X[idx, j] &gt; thr], depth + 1, max_depth, min_leaf)}
+
+
+def ct_leaf(node, X):
+    """返回每行所在叶的编号（按先序遍历给叶编号）。"""
+    ids = np.zeros(len(X), int); cnt = [0]
+
+    def rec(nd, m):
+        if nd["leaf"]:
+            ids[m] = cnt[0]; cnt[0] += 1; return
+        rec(nd["l"], m &amp; (X[:, nd["j"]] &lt;= nd["thr"])); rec(nd["r"], m &amp; (X[:, nd["j"]] &gt; nd["thr"]))
+    rec(node, np.ones(len(X), bool))
+    return ids, cnt[0]
+
+
+def leaf_est(ids, K, t, y):
+    out = []
+    for k in range(K):
+        a, b = y[(ids == k) &amp; (t == 1)], y[(ids == k) &amp; (t == 0)]
+        out.append((a.mean() - b.mean(), np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b))) if len(a) &gt; 1 and len(b) &gt; 1 else (np.nan, np.nan))
+    return np.array(out)
+
+
+G2 = np.column_stack([g.ravel() for g in np.meshgrid((np.arange(100) + 0.5) / 100, (np.arange(100) + 0.5) / 100)])
+tau2 = lambda X, kind: 0.2 + (1.0 * ((X[:, 0] &gt; 0.5) &amp; (X[:, 1] &lt; 0.5)) if kind == "rect" else np.zeros(len(X)))
+for kind in ["const", "rect"]:
+    cov = {"自适应": [], "诚实": []}; spreadL = {"自适应": [], "诚实": []}
+    for rep in range(100):
+        n = 2000; X = rng.random((n, 2)); t = (rng.random(n) &lt; 0.5).astype(float)
+        y = 1 + 2 * X[:, 0] + t * tau2(X, kind) + rng.standard_normal(n)
+        half = rng.permutation(n) &lt; n // 2
+        for nm, (Ig, Je) in {"自适应": (np.arange(n), np.arange(n)), "诚实": (np.where(half)[0], np.where(~half)[0])}.items():
+            tree = ct_grow(X[Ig], t[Ig], y[Ig], np.arange(len(Ig)), 0, 3, 25)
+            ids, K = ct_leaf(tree, X[Je]); est = leaf_est(ids, K, t[Je], y[Je])
+            gid, _ = ct_leaf(tree, G2); tv = np.array([tau2(G2[gid == k], kind).mean() for k in range(K)])
+            ok = ~np.isnan(est[:, 0])
+            cov[nm] += list(np.abs(est[ok, 0] - tv[ok]) &lt;= 1.96 * est[ok, 1]); spreadL[nm] += list(est[ok, 0] - tv[ok])
+    print(f"    τ = {'常数 0.2' if kind == 'const' else '0.2 + 1·1{x1&gt;0.5, x2&lt;0.5}'}（深度 3，100 次重复）：覆盖率 自适应 {np.mean(cov['自适应']):.3f}，诚实 {np.mean(cov['诚实']):.3f}；"
+          f"叶估计误差的标准差 自适应 {np.std(spreadL['自适应']):.3f}，诚实 {np.std(spreadL['诚实']):.3f}")
+
+
+def cforest(x, t, y, xq, B, min_leaf, r=rng):
+    """一维因果森林：子样本一半用于分裂、一半用于估计；GRF 式权重 α_i(x) + 局部矩方程。"""
+    n = len(y); eh = t.mean()
+    fold = r.permutation(n) % 2; mh = np.zeros(n)
+    for k in range(2):
+        mh[fold == k] = RF(x[fold != k], y[fold != k], leaf=20)(x[fold == k])
+    alpha = np.zeros((len(xq), n)); X1 = x[:, None]; Q = xq[:, None]; first = None
+    for b in range(B):
+        sub = r.choice(n, n // 2, replace=False); I, J = sub[: n // 4], sub[n // 4:]
+        tree = ct_grow(X1[I], t[I], y[I], np.arange(len(I)), 0, 50, min_leaf)
+        idJ, K = ct_leaf(tree, X1[J]); idQ, _ = ct_leaf(tree, Q)
+        cnt = np.bincount(idJ, minlength=K)
+        for k in np.unique(idQ):
+            if cnt[k]:
+                alpha[np.ix_(idQ == k, J[idJ == k])] += 1.0 / cnt[k]
+        if b == 0:
+            first = leaf_est(idJ, K, t[J], y[J])[idQ, 0]
+    alpha /= B
+    rr, yt = t - eh, y - mh
+    return (alpha @ (rr * yt)) / (alpha @ (rr * rr)), first, alpha
+
+
+x, t, y, _ = sim(2000, 0.5)
+for B in [1, 10, 100]:
+    est, first, al = cforest(x, t, y, grid, B, 30)
+    print(f"    因果森林 B = {B:&gt;3}：PEHE {np.sqrt(np.mean((est - tau(grid)) ** 2)):.3f}（第一棵树单独 {np.sqrt(np.nanmean((first - tau(grid)) ** 2)):.3f}）；权重之和 {al.sum(1).min():.3f}–{al.sum(1).max():.3f}")
+
+# ---------------------------------------------------------------- [6]
+print("\n[6] 异质性的检验：BLP 与 GATES（辅助样本 2000 训练得分，主样本 4000 做推断，p = 0.5 已知）")
+
+
+def blp_gates(S, x, t, y, mh, p=0.5):
+    H = (y - mh) * (t - p) / (p * (1 - p))                             # E[H | X] = τ(X)，对任何 mh 成立
+    Z = np.column_stack([np.ones_like(S), S - S.mean()])
+    beta = np.linalg.lstsq(Z, H, rcond=None)[0]; res = H - Z @ beta
+    ZtZi = np.linalg.inv(Z.T @ Z); V = ZtZi @ (Z.T * res ** 2) @ Z @ ZtZi      # HC0 稳健协方差
+    q = np.quantile(S, [0.2, 0.4, 0.6, 0.8]); grp = np.searchsorted(q, S)
+    gates = [(H[grp == k].mean(), H[grp == k].std(ddof=1) / np.sqrt((grp == k).sum())) for k in range(5)]
+    return beta, np.sqrt(np.diag(V)), gates
+
+
+xa, ta, ya, _ = sim(2000, 0.5); xm, tm, ym, _ = sim(4000, 0.5)
+f1, f0, fm = RF(xa[ta == 1], ya[ta == 1], leaf=20), RF(xa[ta == 0], ya[ta == 0], leaf=20), RF(xa, ya, leaf=20)
+print(f"    主样本 ATE 的差值估计 {ym[tm == 1].mean() - ym[tm == 0].mean():.3f}（总体真值 0.2）")
+for nm, S in {"真值 τ(x)": tau(xm), "T 学习器（随机森林）": f1(xm) - f0(xm), "纯噪声得分": rng.standard_normal(4000)}.items():
+    beta, se, gates = blp_gates(S, xm, tm, ym, fm(xm))
+    print(f"    {nm}：β1 = {beta[0]:.3f} ± {1.96 * se[0]:.3f}（ATE），β2 = {beta[1]:.3f}（SE {se[1]:.3f}，t = {beta[1] / se[1]:.2f}）；"
+          "GATES = " + ", ".join(f"{g:+.2f}" for g, _ in gates))
+
+# 失败情形：没有异质性（h = 0），得分在同一份数据上训练再检验
+t_in, t_out = [], []
+for _ in range(20):
+    x, t, y, _ = sim(2000, 0.5, h=0.0); x2, t2, y2, _ = sim(2000, 0.5, h=0.0)
+    g1, g0, gm = RF(x[t == 1], y[t == 1], leaf=5), RF(x[t == 0], y[t == 0], leaf=5), RF(x, y, leaf=5)
+    b, s_, _ = blp_gates(g1(x) - g0(x), x, t, y, gm(x)); t_in.append(b[1] / s_[1])
+    b, s_, _ = blp_gates(g1(x2) - g0(x2), x2, t2, y2, gm(x2)); t_out.append(b[1] / s_[1])
+print(f"    h = 0（无异质性），20 次：同一样本：t 中位数 {np.median(t_in):.2f}、|t|&gt;1.96 的比例 {np.mean(np.abs(t_in) &gt; 1.96):.2f}；"
+      f"独立样本：中位数 {np.median(t_out):.2f}、比例 {np.mean(np.abs(t_out) &gt; 1.96):.2f}")
+
+# ---------------------------------------------------------------- [7]
+print("\n[7] 算例 3：Qini 曲线（8 个测试用户，按得分降序）")
+s8 = np.array([0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]); t8 = np.array([1, 0, 1, 1, 0, 0, 1, 0.]); y8 = np.array([3, 1, 2, 2, 2, 1, 0, 1.])
+
+
+def qini(score, t, y):
+    o = np.argsort(-score, kind="stable"); tt, yy = t[o], y[o]
+    NT, NC, YT, YC = np.cumsum(tt), np.cumsum(1 - tt), np.cumsum(tt * yy), np.cumsum((1 - tt) * yy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        Q = np.where(NC &gt; 0, YT - YC * NT / NC, YT)
+    return np.concatenate([[0.0], Q])
+
+
+Q8 = qini(s8, t8, y8)
+fr8 = np.arange(9) / 8
+print(f"    Q(k), k = 0..8：{np.round(Q8, 4)}；随机排序的终点 Q(8) = {Q8[-1]:.3f}")
+print(f"    每用户 Qini 曲线 Q(k)/8 与随机线之间的面积（Qini 系数）= {np.trapezoid(Q8 / 8 - fr8 * Q8[-1] / 8, fr8):.4f}")
+xa, ta, ya, _ = sim(2000, 0.5); xm, tm, ym, _ = sim(4000, 0.5)
+f1, f0 = RF(xa[ta == 1], ya[ta == 1], leaf=20), RF(xa[ta == 0], ya[ta == 0], leaf=20)
+for nm, S in {"真值 τ(x)": tau(xm), "T 学习器": f1(xm) - f0(xm), "随机得分": rng.random(4000)}.items():
+    Q = qini(S, tm, ym) / len(ym); fr = np.arange(len(Q)) / (len(Q) - 1)
+    coef = np.trapezoid(Q - fr * Q[-1], fr)
+    print(f"    {nm}：Qini 系数 {coef:.4f}；曲线峰值 {Q.max():.3f}，出现在前 {fr[np.argmax(Q)]:.2f} 的用户")
+
+# ---------------------------------------------------------------- [8]
+print("\n[8] 策略学习：双稳健策略价值、经验福利最大化（区间策略 π(x) = 1{a ≤ x ≤ b}）")
+
+
+def binned_mu(x, y, nb=20):
+    e = np.linspace(-3, 3, nb + 1); b = np.clip(np.digitize(x, e) - 1, 0, nb - 1)
+    mean = np.array([y[b == k].mean() if (b == k).any() else y.mean() for k in range(nb)])
+    return lambda z: mean[np.clip(np.digitize(z, e) - 1, 0, nb - 1)]
+
+
+def scores(x, t, y, p=0.5, r=rng):
+    n = len(y); fold = r.permutation(n) % 2; m1, m0 = np.zeros(n), np.zeros(n)
+    for k in range(2):
+        tr, te = fold != k, fold == k
+        m1[te] = binned_mu(x[tr &amp; (t == 1)], y[tr &amp; (t == 1)])(x[te]); m0[te] = binned_mu(x[tr &amp; (t == 0)], y[tr &amp; (t == 0)])(x[te])
+    ipw = t * y / p - (1 - t) * y / (1 - p)
+    dr = m1 - m0 + t * (y - m1) / p - (1 - t) * (y - m0) / (1 - p)
+    return ipw, dr
+
+
+def ewm_interval(x, s):
+    """最大化 Σ_{a≤x_i≤b} s_i：按 x 排序后的最大子段和（Kadane）。"""
+    o = np.argsort(x); v = s[o]; best, cur, bs, be, st = -np.inf, 0.0, 0, -1, 0
+    for i, z in enumerate(v):
+        if cur &lt;= 0:
+            cur, st = z, i
+        else:
+            cur += z
+        if cur &gt; best:
+            best, bs, be = cur, st, i
+    return (x[o][bs], x[o][be], best / len(x)) if best &gt; 0 else (0.0, 0.0, 0.0)
+
+
+true_gain = lambda a, b, h=1.0: ((0.2 + 0.9 * h) * (b - a) - 0.1 * h * (b ** 3 - a ** 3)) / 6
+opt, cstar = tau_pos_gain()
+pol = lambda z: (np.abs(z) &lt; 1.5).astype(float)                       # 一个固定策略：只给 |x|&lt;1.5 的用户
+vI, vD = [], []
+for _ in range(300):
+    x, t, y, _ = sim(1000, 0.5); ipw, dr = scores(x, t, y)
+    vI.append(np.mean(pol(x) * ipw)); vD.append(np.mean(pol(x) * dr))
+print(f"    固定策略 1{{|x|&lt;1.5}} 的增益：真值 {true_gain(-1.5, 1.5):.4f}；300 次模拟（n=1000）IPW 均值 {np.mean(vI):.4f}、标准差 {np.std(vI):.4f}；DR 均值 {np.mean(vD):.4f}、标准差 {np.std(vD):.4f}")
+print(f"    最优策略：|x| &lt; {cstar:.3f}，增益 {opt:.4f}")
+for n in [250, 1000, 4000]:
+    reg = {"IPW": [], "DR": []}; opti = []
+    for _ in range(40):
+        x, t, y, _ = sim(n, 0.5); ipw, dr = scores(x, t, y)
+        for nm, s in [("IPW", ipw), ("DR", dr)]:
+            a, b, v_in = ewm_interval(x, s); reg[nm].append(opt - true_gain(a, b))
+            if nm == "DR":
+                opti.append(v_in - true_gain(a, b))
+    print(f"    n = {n:&gt;4}：遗憾（40 次）IPW {np.mean(reg['IPW']):.4f}，DR {np.mean(reg['DR']):.4f}；DR 乐观偏差 {np.mean(opti):+.4f}")
+
+# ---------------------------------------------------------------- [9]
+print("\n[9] 算例 4：预算约束下的分配（分数背包）")
+N5 = np.array([20, 30, 25, 15, 10.]); tau5 = np.array([0.9, 1.2, 0.5, 2.0, -0.3]); c5 = np.array([1.0, 2.0, 0.5, 4.0, 1.0]); Bud = 60.0
+o = np.argsort(-tau5 / c5); left = Bud; val = 0.0
+for k in o:
+    if tau5[k] &lt;= 0 or left &lt;= 0:
+        continue
+    take = min(N5[k], left / c5[k]); val += take * tau5[k]; left -= take * c5[k]
+    print(f"    细分 {'ABCDE'[k]}：τ/c = {tau5[k] / c5[k]:.2f}，发 {take:.2f} 人，花费 {take * c5[k]:.2f}，增益 {take * tau5[k]:.2f}")
+lp = optimize.linprog(-tau5, A_ub=[c5], b_ub=[Bud], bounds=list(zip(np.zeros(5), N5)))
+print(f"    贪心总增益 {val:.3f}；线性规划（scipy linprog）{-lp.fun:.3f}；按 τ 从大到小发：先给 D 全部 15 人花光 60，增益 {15 * 2.0:.1f}")
+cost = lambda x: 0.2 * np.exp(0.6 * (x + 3))                    # 返还金额与交易量成正比；x 是对数交易量
+xa, ta, ya, _ = sim(3000, 0.5); xp = rng.uniform(-3, 3, 20000)
+f1, f0 = RF(xa[ta == 1], ya[ta == 1], leaf=20), RF(xa[ta == 0], ya[ta == 0], leaf=20); th = f1(xp) - f0(xp)
+for frac in [0.1, 0.3]:
+    Bp = frac * cost(xp).sum()
+    out = []
+    for key in [tau(xp) / cost(xp), th / cost(xp), th]:
+        o = np.argsort(-key); cc = np.cumsum(cost(xp)[o]); sel = o[(cc &lt;= Bp) &amp; (key[o] &gt; 0)]
+        out.append(tau(xp)[sel].sum() / len(xp))
+    print(f"    预算 = 全发成本的 {frac:.0%}：增益 按真 τ/c {out[0]:.4f}，按估计 τ̂/c {out[1]:.4f}，只按 τ̂ 排序 {out[2]:.4f}")</code></pre>
+<div class="code-out" id="out-f07">[1] 直觉：随机实验中的平均效应与分人群效应（n = 20000，一半用户收到返还）
+    ATE 估计 0.239 ± 0.047（真值 0.2）
+    小户 x&lt;-1.5：差值 -0.445，真实组内 CATE -0.475
+    中户 |x|≤1.5：差值 +0.900，真实组内 CATE +0.875
+    大户 x&gt;1.5：差值 -0.435，真实组内 CATE -0.475
+    τ(x) &gt; 0 ⇔ |x| &lt; 1.915，占用户 0.638；只给这些人发：每用户增益 0.468；全发：0.200
+
+[2] 五种元学习器（基学习器：随机森林，min_samples_leaf=10；R / DR 第二阶段 leaf=40）；PEHE = √mean(τ̂−τ)²，5 次重复
+    处理组比例 0.5：PEHE S 0.356，T 0.339，X 0.323，R 0.271，DR 0.301
+                    τ̂(x) 的标准差（真值 0.818）：S 0.642，T 0.808，X 0.812，R 0.805，DR 0.816
+    处理组比例 0.1：PEHE S 0.795，T 0.690，X 0.513，R 0.562，DR 0.610
+                    τ̂(x) 的标准差（真值 0.818）：S 0.085，T 0.662，X 0.529，R 0.594，DR 1.057
+
+[3] 算例 1：R 学习器（常数 τ）= 残差对残差回归
+    T−ê = [ 0.2 -0.6  0.5 -0.5  0.8 -0.3]，Y−m̂ = [ 1.  -0.5  1.  -0.5  1.  -0.5]
+    τ̂ = Σ(T−ê)(Y−m̂) / Σ(T−ê)² = 2.200 / 1.630 = 1.3497
+    数值最小化 R 损失：1.3497
+    Robinson 分解（x = 1，e = 0.690）：m(x) = μ0 + e·τ = 3.0794；E[Y−m | T=1] = 0.2463（理论 (1−e)τ = 0.2480），E[Y−m | T=0] = -0.5522（理论 −eτ = -0.5520）
+    可观测混杂 g = 1：R 学习器 PEHE 0.308，平均偏差 +0.006；T 学习器 PEHE 0.445，平均偏差 +0.029
+    另有未观测混杂 U：R 学习器 PEHE 1.150，平均偏差 +1.101；T 学习器 PEHE 1.220，平均偏差 +1.121
+
+[4] 算例 2：DR 伪结局；双稳健性与重叠
+    φ = [ 1.125       0.93333333 -1.7         0.        ]，平均（= AIPW 的 ATE 估计）0.0896
+    μ̂ 对、ê 对：E[φ] − ATE = -0.0138；分箱最大偏差 0.039；φ 的标准差 3.04
+    μ̂ 错（取常数）、ê 对：E[φ] − ATE = +0.0001；分箱最大偏差 0.023；φ 的标准差 6.30
+    μ̂ 对、ê 错（取 0.5）：E[φ] − ATE = -0.0086；分箱最大偏差 0.022；φ 的标准差 2.15
+    都错：E[φ] − ATE = +1.4924；分箱最大偏差 3.418；φ 的标准差 2.89
+    倾向斜率 g = 0.0：e(x) 取值 [0.500, 0.500]，φ 的标准差 2.16（理论 2.16）
+    倾向斜率 g = 1.0：e(x) 取值 [0.047, 0.953]，φ 的标准差 3.04（理论 3.05）
+    倾向斜率 g = 2.0：e(x) 取值 [0.002, 0.998]，φ 的标准差 8.43（理论 8.36）
+    倾向斜率 g = 3.0：e(x) 取值 [0.000, 1.000]，φ 的标准差 31.92（理论 30.11）
+
+[5] 因果树（手写）：诚实 vs 自适应；因果森林
+    τ = 常数 0.2（深度 3，100 次重复）：覆盖率 自适应 0.571，诚实 0.959；叶估计误差的标准差 自适应 0.428，诚实 0.205
+    τ = 0.2 + 1·1{x1&gt;0.5, x2&lt;0.5}（深度 3，100 次重复）：覆盖率 自适应 0.661，诚实 0.928；叶估计误差的标准差 自适应 0.352，诚实 0.216
+    因果森林 B =   1：PEHE 0.393（第一棵树单独 0.421）；权重之和 1.000–1.000
+    因果森林 B =  10：PEHE 0.238（第一棵树单独 0.386）；权重之和 1.000–1.000
+    因果森林 B = 100：PEHE 0.239（第一棵树单独 0.350）；权重之和 1.000–1.000
+
+[6] 异质性的检验：BLP 与 GATES（辅助样本 2000 训练得分，主样本 4000 做推断，p = 0.5 已知）
+    主样本 ATE 的差值估计 0.134（总体真值 0.2）
+    真值 τ(x)：β1 = 0.163 ± 0.063（ATE），β2 = 1.041（SE 0.042，t = 25.08）；GATES = -1.25, -0.20, +0.42, +0.81, +1.04
+    T 学习器（随机森林）：β1 = 0.163 ± 0.064（ATE），β2 = 0.975（SE 0.040，t = 24.27）；GATES = -1.24, -0.08, +0.39, +0.75, +1.00
+    纯噪声得分：β1 = 0.163 ± 0.069（ATE），β2 = -0.030（SE 0.035，t = -0.87）；GATES = +0.21, +0.19, +0.17, +0.08, +0.17
+    h = 0（无异质性），20 次：同一样本：t 中位数 13.97、|t|&gt;1.96 的比例 1.00；独立样本：中位数 0.36、比例 0.05
+
+[7] 算例 3：Qini 曲线（8 个测试用户，按得分降序）
+    Q(k), k = 0..8：[0.     3.     2.     3.     4.     2.5    3.     1.6667 2.    ]；随机排序的终点 Q(8) = 2.000
+    每用户 Qini 曲线 Q(k)/8 与随机线之间的面积（Qini 系数）= 0.1901
+    真值 τ(x)：Qini 系数 0.1072；曲线峰值 0.227，出现在前 0.61 的用户
+    T 学习器：Qini 系数 0.1007；曲线峰值 0.233，出现在前 0.63 的用户
+    随机得分：Qini 系数 -0.0056；曲线峰值 0.092，出现在前 0.98 的用户
+
+[8] 策略学习：双稳健策略价值、经验福利最大化（区间策略 π(x) = 1{a ≤ x ≤ b}）
+    固定策略 1{|x|&lt;1.5} 的增益：真值 0.4375；300 次模拟（n=1000）IPW 均值 0.4356、标准差 0.0944；DR 均值 0.4389、标准差 0.0482
+    最优策略：|x| &lt; 1.915，增益 0.4681
+    n =  250：遗憾（40 次）IPW 0.0460，DR 0.0336；DR 乐观偏差 +0.0965
+    n = 1000：遗憾（40 次）IPW 0.0242，DR 0.0097；DR 乐观偏差 +0.0411
+    n = 4000：遗憾（40 次）IPW 0.0059，DR 0.0045；DR 乐观偏差 +0.0212
+
+[9] 算例 4：预算约束下的分配（分数背包）
+    细分 C：τ/c = 1.00，发 25.00 人，花费 12.50，增益 12.50
+    细分 A：τ/c = 0.90，发 20.00 人，花费 20.00，增益 18.00
+    细分 B：τ/c = 0.60，发 13.75 人，花费 27.50，增益 16.50
+    贪心总增益 47.000；线性规划（scipy linprog）47.000；按 τ 从大到小发：先给 D 全部 15 人花光 60，增益 30.0
+    预算 = 全发成本的 10%：增益 按真 τ/c 0.2183，按估计 τ̂/c 0.1931，只按 τ̂ 排序 0.1570
+    预算 = 全发成本的 30%：增益 按真 τ/c 0.4291，按估计 τ̂/c 0.4211，只按 τ̂ 排序 0.4081</div>
+<p>读输出：</p>
+<ul>
+  <li>[1]–[2] 平均效应约 0.2，三组却是 −0.445、+0.900、−0.435，方向都不同。处理组只占 10% 时，S 学习器几乎是常数（标准差 0.085），X 学习器的 PEHE 最低（0.513）。</li>
+  <li>[3]–[4] 算例 1 得 1.3497。未观测混杂让 R、T 学习器都偏高约 1.1。$\hat\mu$、$\hat e$ 只要有一个正确，分箱偏差就不超过 0.04；都错时达到 3.4。重叠变差时，$\varphi$ 的标准差从 2.16 升到 31.9。</li>
+  <li>[5]–[6] 诚实树的覆盖率是 0.96 和 0.93，接近 95%；自适应树只有 0.57 和 0.66。没有异质性（$h=0$）时，在同一样本上训练并检验，$t$ 的中位数竟有 14。</li>
+  <li>[7]–[9] Qini 系数：按真值排序 0.107，按 T 学习器 0.101，按随机得分 −0.006。估计策略价值时，DR 的标准差约为 IPW 的一半。算例 4 的贪心解 47，与线性规划算出的最优解一致。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把「结局高」当成「效应大」。</strong>按预测收入挑用户，挑中的往往是大户，而他们的效应是负的。预测收入的模型回答「谁会贡献多」，uplift 模型回答「谁会因为返还而多贡献」。要给谁发，看后一个。</li>
+  <li><strong>把 $\hat\tau(X_i)$ 当作用户 $i$ 的个体效应。</strong>它是「像 $i$ 这样的用户」的平均效应的估计，而且误差很大。只有在组的层面上（GATES、策略价值）验证过的结论才可靠。单个 DR 伪结局 $\varphi_i$ 更不是个体效应。</li>
+  <li><strong>在训练数据上评估异质性或策略价值。</strong>过拟合会制造显著的 $\beta_2$、漂亮的 GATES 与偏高的策略价值（图 9、图 11）。评估必须用没参与训练的随机化样本。</li>
+  <li><strong>忽视重叠。</strong>假如观测数据中大户几乎都拿过 VIP 返还，$e(x)\approx1$，就找不到「没拿返还的大户」来比较，任何学习器给出的数都是外推。先画倾向得分的分布，必要时缩小目标人群。</li>
+  <li><strong>忽视溢出与女巫账户。</strong>邀请返利、做市商返还会影响其他用户，违反了 SUTVA。一人多号会让「用户层面」的随机化失效，还会让效应被重复计算。应先去掉重复账户，再把会互相影响的人整组随机化，这叫聚类随机化（C03）。</li>
+  <li><strong>把一个市场体制下的 CATE 搬到另一个体制。</strong>$\tau(x)$ 依赖实验期间的市场环境，而 $X$ 没有记录它。牛市的结论用到熊市之前，要重新做小规模实验来核对。</li>
+</ol>
+
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>一位同事用梯度提升树作 S 学习器：把是否返还 $T$ 当作一个普通特征，拟合一个模型，再比较 $T=1$ 与 $T=0$ 的预测，得到每个用户的效应估计 $\hat\tau$。他发现所有用户的 $\hat\tau$ 都在 0.18–0.22 之间，于是认为「返还效应没有异质性」。这个推理有什么问题？你会怎样检验？</p>
+  <details><summary>查看答案</summary>
+    <p>问题在于把估计方法的特点当成了数据的特点。树很少在 $T$ 上分裂，正则化也会收缩 $T$ 的作用，所以 S 学习器的 $\hat\tau$ 天然偏平。$\hat\tau$ 平坦不代表 $\tau$ 平坦。</p>
+    <p>检验分两步。先换用 T / X / R / DR 学习器或因果森林得到得分。再在独立的随机化样本上做 BLP，检验 $\beta_2=0$，并画 GATES 与 Qini 曲线。如果这些都平坦，才能说「在这些协变量上没有检测到异质性」。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>4 个用户的处理残差是 $r=T-\hat e=(0.5,-0.5,0.75,-0.25)$，结局残差是 $\tilde y=Y-\hat m=(1,-0.4,0.9,0.1)$，其中 $\hat e$ 是估计的倾向得分，$\hat m$ 是只用特征预测的结局。求常数效应的 R 学习器估计，并指出哪个用户权重最大。</p>
+  <details><summary>查看答案</summary>
+    <p>效应为常数时，估计值是「乘积之和」除以「处理残差的平方和」。$\sum r\tilde y=0.5+0.2+0.675-0.025=1.35$，$\sum r^2=0.25+0.25+0.5625+0.0625=1.125$，两者相除，$\hat\tau=1.2$。权重 $\propto r^2$，用户 3（$r=0.75$）最大，占 $0.5625/1.125=50\%$。他被处理的估计概率只有 0.25，却被处理了，所以信息最多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>记真实的倾向得分和两组条件均值为 $e,\mu_1,\mu_0$，估计为 $\hat e,\hat\mu_1,\hat\mu_0$，都是 $X$ 的函数；$\varphi$ 是 3.5 节的 DR 伪结局。证明它的条件偏差为 $\E[\varphi\mid X]-\tau(X)=(e-\hat e)\Big[\frac{\mu_1-\hat\mu_1}{\hat e}+\frac{\mu_0-\hat\mu_0}{1-\hat e}\Big]$，并据此说明：若 $\|\hat e-e\|_\infty=O(n^{-1/4})$、$\|\hat\mu_t-\mu_t\|_\infty=O(n^{-1/4})$，偏差是多少阶？$\|\cdot\|_\infty$ 指所有 $x$ 处误差绝对值的最大值。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是先算两项修正的条件期望，再合并，推导见 3.5 节。两项修正的条件期望分别为 $e(\mu_1-\hat\mu_1)/\hat e$ 与 $(1-e)(\mu_0-\hat\mu_0)/(1-\hat e)$，前者加上 $\hat\mu_1-\hat\mu_0$、减去后者、再减去 $\tau$，就得到乘积形式。</p>
+    <p>若 $\hat e$ 远离 0 与 1，方括号里的分母有下界，偏差 $\le C\cdot n^{-1/4}\cdot n^{-1/4}=O(n^{-1/2})$。两个慢速率相乘，达到了参数模型的速率 $n^{-1/2}$。</p>
+    <p>这正好是分界线：标准误也是 $n^{-1/2}$ 量级，偏差与它一样大时，区间仍会受影响。要让偏差可以忽略，乘积必须比 $n^{-1/2}$ 更快地趋于 0，例如两个误差都快于 $n^{-1/4}$。这就是「乘积速率条件」。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>6 个测试用户按得分降序排列，是否收到返还为 $T=(1,1,0,1,0,0)$，结局为 $Y=(2,1,0,1,1,0)$。用 $Q(k)=Y_T(k)-Y_C(k)\frac{N_T(k)}{N_C(k)}$ 求 $Q(1),\dots,Q(6)$，并说明发放给前几名最好。$N_T,Y_T$ 是前 $k$ 人中处理组的人数与结局之和，$N_C,Y_C$ 是对照组的；没有对照组用户时取 $Q=Y_T$。</p>
+  <details><summary>查看答案</summary>
+    <p>从第 1 名开始逐个累加两组的人数与结局之和，再代入公式。$Q(1)=2$（$N_C=0$），$Q(2)=3$，$Q(3)=3-0=3$，$Q(4)=4-0=4$，$Q(5)=4-1\times3/2=2.5$，$Q(6)=4-1\times3/3=3$。峰值在 $k=4$，所以发给前 4 名最好，再往后增量反而变小。核对终点：$Q(6)=3\times(4/3-1/3)=3$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>随机实验中处理概率 $p$ 已知，$T$ 是处理，$Y$ 是结局，$X$ 是特征，$\tau(X)$ 是条件平均处理效应。证明：对任意只依赖于 $X$ 的函数 $f$，$H=(Y-f(X))\frac{T-p}{p(1-p)}$ 满足 $\E[H\mid X]=\tau(X)$；并求 $f$ 取何值时 $\E[H^2\mid X]$ 最小。设两组的条件方差相同：$\Var(Y(t)\mid X)=\sigma^2$。</p>
+  <details><summary>查看答案</summary>
+    <p>第一部分见 3.8 节。因为 $H$ 的条件均值总是 $\tau$，与 $f$ 无关，所以 $\E[H^2\mid X]$ 最小就是方差最小。</p>
+    <p>第二部分按 $T=1$ 和 $T=0$ 分开算，两种情形的概率是 $p$ 和 $1-p$，再用「二阶矩 = 方差 + 均值的平方」：</p>
+    <p>$\E[H^2\mid X]=\frac{p(1-p)^2\E[(Y(1)-f)^2\mid X]+(1-p)p^2\E[(Y(0)-f)^2\mid X]}{p^2(1-p)^2}=\frac{\sigma^2+(\mu_1-f)^2}{p}+\frac{\sigma^2+(\mu_0-f)^2}{1-p}$。</p>
+    <p>对 $f$ 求导令其为零：$\frac{\mu_1-f}{p}+\frac{\mu_0-f}{1-p}=0$，$f^*=(1-p)\mu_1+p\mu_0$。</p>
+    <p>$p=0.5$ 时 $f^*=\frac{\mu_0+\mu_1}2=\E[Y\mid X]$；一般情形下 $f^*$ 不是 $\E[Y\mid X]=p\mu_1+(1-p)\mu_0$，而是把两组的权重对调。原因是 $H$ 的分母里有 $p$ 和 $1-p$：人少的那组，残差被放大得更多，$f$ 就要更贴近它的均值。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>三个细分人群各 10 人，$\tau$ 是每人效应，$c$ 是每人成本。P：$\tau=1.0$，$c=2$；Q：$\tau=0.6$，$c=0.5$；R：$\tau=1.5$，$c=5$。预算 20，最后一个人群可以只发一部分。求按 $\tau/c$ 排序与按 $\tau$ 排序的总增益。</p>
+  <details><summary>查看答案</summary>
+    <p>先算每单位成本的效应 $\tau/c$：Q 是 1.2，P 是 0.5，R 是 0.3。Q 全发，花 5，得 6。剩余 15 给 P，可发 7.5 人，得 7.5。合计 13.5。</p>
+    <p>按 $\tau$ 排序则 R 先发，每人花 5，20 只够 4 人，得 6。同样的钱，不看成本少赚了一半以上。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>$A(\pi)$ 是策略 $\pi$ 的真实增益，$\hat A(\pi)$ 是估计值，$\hat\pi$ 是策略类 $\Pi$ 中使 $\hat A$ 最大的策略，遗憾 $R(\hat\pi)$ 是 $\Pi$ 中最大的真实增益减去 $A(\hat\pi)$。证明 $R(\hat\pi)\le2\sup_{\pi\in\Pi}|\hat A(\pi)-A(\pi)|$。再假设策略类里只有 $K$ 个策略，估计值是样本均值 $\hat A(\pi)=\frac1n\sum_{i=1}^n\pi(X_i)\Gamma_i$。$\Gamma_i$ 是第 $i$ 个用户的分数（IPW 或 DR 分数），均值恰好对应真实增益，也就是 $\E[\pi(X_i)\Gamma_i]=A(\pi)$。各用户相互独立，且 $|\pi(X_i)\Gamma_i|\le M$，$M$ 是常数。用 Hoeffding 不等式与并集界，给出一个以至少 $1-\delta$ 的概率成立的遗憾上界。</p>
+  <details><summary>查看答案</summary>
+    <p>第一部分见 3.10 节的三项分解。</p>
+    <p>第二部分的思路是：先控制一个策略的误差，再推广到全部 $K$ 个。Hoeffding 不等式说，有界变量的样本均值偏离真值的概率随 $n$ 指数下降。对单个 $\pi$，$\P(|\hat A-A|\gt t)\le2e^{-nt^2/(2M^2)}$。并集界说，$K$ 件事里至少发生一件的概率，不超过各自概率之和，所以 $\P(\sup_\pi|\hat A-A|\gt t)\le2Ke^{-nt^2/(2M^2)}=\delta$，解出 $t=M\sqrt{2\log(2K/\delta)/n}$，所以遗憾 $\le2M\sqrt{2\log(2K/\delta)/n}$。</p>
+    <p>含义：候选策略越多，界越大，但只按 $\log K$ 增长，$\log K$ 扮演了 VC 维的角色。IPW 分数要除以倾向得分，倾向得分最小是 $\eta$ 时，$M$ 含 $1/\eta$，所以重叠越差界越松。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>某团队用全部数据训练因果森林，再在同一份数据上按估计效应 $\hat\tau$ 把用户五等分，算出各组的平均效应（GATES）。最高组与最低组相差 2.5 个单位，而且「高度显著」。他们据此建议只给最高组发奖励，预计每用户增益 1.2。指出至少三个问题。</p>
+  <details><summary>查看答案</summary>
+    <p>(1) 训练和检验用了同一份数据。得分已经记住了这些人的噪声，按它分组，组间差异被夸大，显著性无效（图 9 的「同一样本」模式）。</p>
+    <p>(2) 预计增益是选择之后的样本内估计，存在乐观偏差，需在留出样本上重新评估（3.10 节）。</p>
+    <p>(3) 只给最高组发不一定最优。没有预算约束时，最优是给所有 $\tau\gt0$ 的人发；有预算时，要按 $\tau/c$ 排序，$c$ 是每人成本。</p>
+    <p>(4) 若数据是观测数据，还需检查重叠与未观测混杂。</p>
+    <p>(5) 结论依赖于实验期间的市场体制，换一个市场环境未必成立。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>、<strong>ESL</strong> 不涉及异质处理效应。<strong>Murphy PML</strong> 第 2 卷 <em>Advanced Topics</em>（2023）第 36 章「Causality」讲因果推断的基础，可以用来复习倾向得分、双稳健估计与双重机器学习。</li>
+  <li>Wager (2024) <em>Causal Inference: A Statistical Learning Approach</em>：从潜在结果到 AIPW、R 学习器、因果森林与策略学习的系统讲义，与本章的路线最接近。</li>
+  <li>Chernozhukov, Hansen, Kallus, Spindler &amp; Syrgkanis, <em>Applied Causal Inference Powered by ML and AI</em>（在线教材）：DML、CATE 与 BLP / GATES 的实践。</li>
+  <li>Künzel, Sekhon, Bickel &amp; Yu (2019) Metalearners for Estimating Heterogeneous Treatment Effects Using Machine Learning，<em>PNAS</em>：S / T / X 学习器。</li>
+  <li>Nie &amp; Wager (2021) Quasi-Oracle Estimation of Heterogeneous Treatment Effects，<em>Biometrika</em>：R 学习器；Robinson (1988) Root-N-Consistent Semiparametric Regression，<em>Econometrica</em>。</li>
+  <li>Kennedy (2023) Towards Optimal Doubly Robust Estimation of Heterogeneous Causal Effects，<em>Electronic Journal of Statistics</em>：DR 学习器的误差界。</li>
+  <li>Athey &amp; Imbens (2016) Recursive Partitioning for Heterogeneous Causal Effects，<em>PNAS</em>；Wager &amp; Athey (2018) Estimation and Inference of Heterogeneous Treatment Effects Using Random Forests，<em>JASA</em>；Athey, Tibshirani &amp; Wager (2019) Generalized Random Forests，<em>Annals of Statistics</em>。</li>
+  <li>Chernozhukov, Demirer, Duflo &amp; Fernández-Val (2025) Generic Machine Learning Inference on Heterogeneous Treatment Effects in Randomized Experiments，<em>Econometrica</em> 93(4)（正式发表时题目前加了 Fisher–Schultz Lecture；此前是 2018 年起的 NBER 工作论文）：BLP、GATES、CLAN。</li>
+  <li>Radcliffe (2007) Using Control Groups to Target on Predicted Lift：Qini 曲线。</li>
+  <li>Kitagawa &amp; Tetenov (2018) Who Should Be Treated? Empirical Welfare Maximization Methods for Treatment Choice，<em>Econometrica</em>；Athey &amp; Wager (2021) Policy Learning with Observational Data，<em>Econometrica</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = z => 1 / (1 + Math.exp(-z));
+  const mu0 = x => 1 + 0.8 * x + 0.8 * Math.sin(2 * x);
+  const tauF = (x, h = 1) => 0.2 + h * (0.9 - 0.3 * x * x);
+  const GRID = M.linspace(-3, 3, 121);
+  const newSeed = R => Math.floor(R.random() * 1e9);
+  const pehe = (est, h = 1) => Math.sqrt(M.mean(est.map((v, i) => (v - tauF(GRID[i], h)) ** 2)));
+  const sdp = a => M.sd(a, 0);
+  /* 模拟：x~U(-3,3)，e(x)=σ(logit p + g x + 1.5 gU U)，Y = μ0 + T τ + gU U + ε */
+  function sim(R, n, o = {}) {
+    const p = o.p ?? 0.5, h = o.h ?? 1, g = o.g ?? 0, gU = o.gU ?? 0, a = Math.log(p / (1 - p));
+    const x = [], t = [], y = [], e = [];
+    for (let i = 0; i < n; i++) {
+      const xi = -3 + 6 * R.random(), u = gU ? R.normal() : 0, ei = sig(a + g * xi + 1.5 * gU * u), ti = R.random() < ei ? 1 : 0;
+      x.push(xi); e.push(ei); t.push(ti); y.push(mu0(xi) + ti * tauF(xi, h) + gU * u + R.normal());
+    }
+    return { x, t, y, e, n };
+  }
+  /* 组内真实 CATE：τ 在 [lo,hi] 上的平均 */
+  const tauBar = (lo, hi, h = 1) => 0.2 + h * (0.9 - 0.1 * (hi ** 3 - lo ** 3) / (hi - lo));
+  /* E[τ⁺]：最优策略的增益与临界点 */
+  function tauPosGain(h) { if (h <= 0) return { g: 0.2, c: 3 }; const c = Math.min(3, Math.sqrt((0.2 + 0.9 * h) / (0.3 * h))); return { g: ((0.2 + 0.9 * h) * 2 * c - 0.1 * h * 2 * c ** 3) / 6, c }; }
+  const trueGain = (a, b, h = 1) => ((0.2 + 0.9 * h) * (b - a) - 0.1 * h * (b ** 3 - a ** 3)) / 6;
+
+  /* ---------- 一维随机森林（预排序；可选二元特征 t，用于 S 学习器） ---------- */
+  function growTree(x, y, w, tb, idx, minLeaf) {
+    const m = idx.length; let W = 0, S = 0;
+    for (let k = 0; k < m; k++) { const i = idx[k]; W += w[i]; S += w[i] * y[i]; }
+    const node = { v: S / W };
+    if (m < 2 * minLeaf) return node;
+    const base = S * S / W; let best = 1e-12, bk = -1, bt = false, wl = 0, sl = 0;
+    for (let k = 0; k < m - 1; k++) {
+      const i = idx[k]; wl += w[i]; sl += w[i] * y[i];
+      if (k + 1 < minLeaf || m - k - 1 < minLeaf || x[i] === x[idx[k + 1]]) continue;
+      const g = sl * sl / wl + (S - sl) * (S - sl) / (W - wl) - base; if (g > best) { best = g; bk = k; }
+    }
+    if (tb) {
+      let w1 = 0, s1 = 0, c1 = 0; for (let k = 0; k < m; k++) { const i = idx[k]; if (tb[i]) { w1 += w[i]; s1 += w[i] * y[i]; c1++; } }
+      if (c1 >= minLeaf && m - c1 >= minLeaf) { const g = s1 * s1 / w1 + (S - s1) * (S - s1) / (W - w1) - base; if (g > best) { best = g; bt = true; } }
+    }
+    if (bt) { const L = [], Rr = []; for (const i of idx) (tb[i] ? Rr : L).push(i); return { t: 1, l: growTree(x, y, w, tb, L, minLeaf), r: growTree(x, y, w, tb, Rr, minLeaf) }; }
+    if (bk < 0) return node;
+    return { thr: (x[idx[bk]] + x[idx[bk + 1]]) / 2, l: growTree(x, y, w, tb, idx.slice(0, bk + 1), minLeaf), r: growTree(x, y, w, tb, idx.slice(bk + 1), minLeaf) };
+  }
+  function predTree(nd, xq, tq) { while (nd.l) nd = nd.t ? (tq ? nd.r : nd.l) : (xq <= nd.thr ? nd.l : nd.r); return nd.v; }
+  function forest(R, x, y, o = {}) {
+    const n = x.length, B = o.B || 30, leaf = o.leaf || 10, w = o.w || new Array(n).fill(1), tb = o.t || null;
+    const ord = M.range(0, n).sort((a, b) => x[a] - x[b]), trees = [];
+    for (let b = 0; b < B; b++) { const idx = ord.filter(() => R.random() < 0.5); trees.push(growTree(x, y, w, tb, idx, leaf)); }
+    return (xq, tq) => { let s = 0; for (const tr of trees) s += predTree(tr, xq, tq); return s / trees.length; };
+  }
+  const pick = (a, ii) => ii.map(i => a[i]);
+  function fitT(R, D, leaf = 10) {
+    const i1 = M.range(0, D.n).filter(i => D.t[i] === 1), i0 = M.range(0, D.n).filter(i => D.t[i] === 0);
+    return { f1: forest(R, pick(D.x, i1), pick(D.y, i1), { leaf }), f0: forest(R, pick(D.x, i0), pick(D.y, i0), { leaf }), i1, i0 };
+  }
+  function logitFit(x, t) { let b0 = 0, b1 = 0; for (let it = 0; it < 25; it++) { let g0 = 0, g1 = 0, h00 = 1e-6, h01 = 0, h11 = 1e-6; for (let i = 0; i < x.length; i++) { const p = sig(b0 + b1 * x[i]), w = p * (1 - p), r = t[i] - p; g0 += r; g1 += r * x[i]; h00 += w; h01 += w * x[i]; h11 += w * x[i] * x[i]; } const det = h00 * h11 - h01 * h01; b0 += (h11 * g0 - h01 * g1) / det; b1 += (h00 * g1 - h01 * g0) / det; } return z => sig(b0 + b1 * z); }
+  /* 交叉拟合的扰动：m̂、μ̂1、μ̂0（森林）与 ê（常数或逻辑回归） */
+  function crossFit(R, D, o = {}) {
+    const n = D.n, fold = D.x.map(() => (R.random() < 0.5 ? 1 : 0)), mh = new Array(n), m1 = new Array(n), m0 = new Array(n), eh = new Array(n), leaf = o.leaf || 10, clip = o.clip || 0.01;
+    for (let k = 0; k < 2; k++) {
+      const tr = M.range(0, n).filter(i => fold[i] !== k), te = M.range(0, n).filter(i => fold[i] === k);
+      const tr1 = tr.filter(i => D.t[i] === 1), tr0 = tr.filter(i => D.t[i] === 0);
+      const fm = o.noM ? null : forest(R, pick(D.x, tr), pick(D.y, tr), { leaf, B: o.B || 30 });
+      const f1 = o.noMu ? null : forest(R, pick(D.x, tr1), pick(D.y, tr1), { leaf, B: o.B || 30 }), f0 = o.noMu ? null : forest(R, pick(D.x, tr0), pick(D.y, tr0), { leaf, B: o.B || 30 });
+      const ef = o.logit ? logitFit(pick(D.x, tr), pick(D.t, tr)) : null, pbar = M.mean(pick(D.t, tr));
+      for (const i of te) { if (fm) mh[i] = fm(D.x[i]); if (f1) { m1[i] = f1(D.x[i]); m0[i] = f0(D.x[i]); } eh[i] = Math.min(1 - clip, Math.max(clip, ef ? ef(D.x[i]) : pbar)); }
+    }
+    return { mh, m1, m0, eh };
+  }
+  /* 五种元学习器 */
+  function learners(R, D, which = 'STXRD') {
+    const out = {};
+    if (which.includes('S')) { const f = forest(R, D.x, D.y, { t: D.t, leaf: 10 }); out.S = GRID.map(q => f(q, 1) - f(q, 0)); }
+    let T = null;
+    if (/[TX]/.test(which)) { T = fitT(R, D); out.T = GRID.map(q => T.f1(q) - T.f0(q)); out._T = T; }
+    if (which.includes('X')) {
+      const p = M.mean(D.t), D1 = T.i1.map(i => D.y[i] - T.f0(D.x[i])), D0 = T.i0.map(i => T.f1(D.x[i]) - D.y[i]);
+      const t1 = forest(R, pick(D.x, T.i1), D1, { leaf: 10 }), t0 = forest(R, pick(D.x, T.i0), D0, { leaf: 10 });
+      out.X = GRID.map(q => p * t0(q) + (1 - p) * t1(q)); out._X = { p, D1, D0, t1, t0 };
+    }
+    if (/[RD]/.test(which)) {
+      const c = crossFit(R, D, { noM: !which.includes('R'), noMu: !which.includes('D') });
+      if (which.includes('R')) { const r = D.t.map((v, i) => v - c.eh[i]), z = D.y.map((v, i) => (v - c.mh[i]) / r[i]), f = forest(R, D.x, z, { w: r.map(v => v * v), leaf: 40 }); out.R = GRID.map(q => f(q)); }
+      if (which.includes('D')) { const phi = D.y.map((y, i) => c.m1[i] - c.m0[i] + D.t[i] * (y - c.m1[i]) / c.eh[i] - (1 - D.t[i]) * (y - c.m0[i]) / (1 - c.eh[i])), f = forest(R, D.x, phi, { leaf: 40 }); out.D = GRID.map(q => f(q)); }
+    }
+    return out;
+  }
+  const LCOL = P => ({ S: P.c[4], T: P.c[0], X: P.c[2], R: P.c[6], D: P.c[1] });
+  const LNAME = { S: 'S', T: 'T', X: 'X', R: 'R', D: 'DR' };
+  const truthTrace = (P, h = 1) => ({ x: GRID, y: GRID.map(q => tauF(q, h)), mode: 'lines', line: { color: P.ink2, width: 3 }, name: '真实 τ(x)' });
+  const sub = (R, n, k) => R.shuffle(M.range(0, n)).slice(0, Math.min(n, k));
+
+  /* ====================== 图 1：直觉 ====================== */
+  (function () {
+    const s = { h: 1 }, ro = SC.readout('ro-intro'); let R0, D, bins;
+    SC.slider('ctl-intro', { label: '异质性 $h$', min: 0, max: 1.5, step: 0.1, value: s.h, fmt: v => v.toFixed(1), onInput: v => { s.h = v; up(); } });
+    const sd = SC.seedControl('ctl-intro', { seed: 701, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() {
+      D = sim(SC.rng(R0), 4000, { h: s.h }); bins = [];
+      for (let b = 0; b < 12; b++) { const lo = -3 + 0.5 * b, hi = lo + 0.5, a = [], c = []; D.x.forEach((x, i) => { if (x >= lo && x < hi) (D.t[i] ? a : c).push(D.y[i]); }); bins.push({ x: lo + 0.25, d: M.mean(a) - M.mean(c), se: Math.sqrt(M.variance(a) / a.length + M.variance(c) / c.length) }); }
+    }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-intro-l', P => { const R = SC.rng(R0 + 1), ii = sub(R, D.n, 800), cs = [0, 1].map(k => ii.filter(i => D.t[i] === k));
+      return { data: [0, 1].map(k => ({ x: pick(D.x, cs[k]), y: pick(D.y, cs[k]), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[k], 0.45) }, name: k ? '收到返还' : '未收到', hoverinfo: 'skip' })).concat([
+        { x: GRID, y: GRID.map(mu0), mode: 'lines', line: { color: P.c[0], width: 3 }, name: 'μ0(x)' }, { x: GRID, y: GRID.map(q => mu0(q) + tauF(q, s.h)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'μ1(x)' }]),
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x（标准化对数历史交易量）' } }, yaxis: { title: { text: '30 天净收入 Y' } } } }; });
+    const chR = SC.chart('ch-intro-r', P => { const ate = M.mean(D.y.filter((_, i) => D.t[i])) - M.mean(D.y.filter((_, i) => !D.t[i])), tg = tauPosGain(s.h);
+      ro.set(`ATE 估计 $${F(ate, 3)}$（真值 0.2） &nbsp;·&nbsp; $\\tau(x)\\gt0$ 的用户占 $${F(tg.c / 3, 3)}$ &nbsp;·&nbsp; 每用户真实增益：全发 $0.2$，只给 $\\tau\\gt0$ 的人发 $${F(tg.g, 3)}$`);
+      return { data: [truthTrace(P, s.h), { x: bins.map(b => b.x), y: bins.map(b => b.d), mode: 'markers', marker: { size: 9, color: P.c[1] }, error_y: { type: 'data', array: bins.map(b => 1.96 * b.se), color: P.c[1] }, name: '分箱差值 ± 95%' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: ate, y1: ate, line: { color: P.c[2], dash: 'dash' } }], xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '处理效应' }, range: [-3.5, 2.5] } } }; });
+  })();
+
+  /* ====================== 图 2：S 与 T ====================== */
+  (function () {
+    const s = { p: 0.5, n: 1000 }, ro = SC.readout('ro-st'); let R0, D, L;
+    SC.slider('ctl-st', { label: '处理组比例 $p$', min: 0.05, max: 0.5, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: v => { s.p = v; up(); } });
+    SC.slider('ctl-st', { label: '样本量 $n$', min: 400, max: 3000, step: 100, value: s.n, onInput: v => { s.n = v; up(); } });
+    const sd = SC.seedControl('ctl-st', { seed: 702, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() { const R = SC.rng(R0); D = sim(R, s.n, { p: s.p }); L = learners(R, D, 'ST'); }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-st-l', P => { const C = LCOL(P);
+      ro.set(`处理组 $${M.sum(D.t)}$ 人 &nbsp;·&nbsp; PEHE：S $${F(pehe(L.S), 3)}$，T $${F(pehe(L.T), 3)}$ &nbsp;·&nbsp; $\\hat\\tau(x)$ 的标准差：S $${F(sdp(L.S), 3)}$，T $${F(sdp(L.T), 3)}$（真值 $${F(sdp(GRID.map(q => tauF(q))), 3)}$）`);
+      return { data: [truthTrace(P), { x: GRID, y: L.S, mode: 'lines', line: { color: C.S, width: 2.5 }, name: 'S 学习器' }, { x: GRID, y: L.T, mode: 'lines', line: { color: C.T, width: 2.5 }, name: 'T 学习器' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'τ̂(x)' }, range: [-3, 2.5] } } }; });
+    const chR = SC.chart('ch-st-r', P => { const ii = sub(SC.rng(R0 + 2), D.n, 600), cs = [0, 1].map(k => ii.filter(i => D.t[i] === k));
+      return { data: [0, 1].map(k => ({ x: pick(D.x, cs[k]), y: pick(D.y, cs[k]), mode: 'markers', marker: { size: k ? 6 : 4, color: SC.alpha(P.c[k], k ? 0.8 : 0.35) }, name: k ? '处理组' : '对照组', hoverinfo: 'skip' })).concat([
+        { x: GRID, y: GRID.map(q => L._T.f0(q)), mode: 'lines', line: { color: P.c[0], width: 3 }, name: 'μ0 拟合' }, { x: GRID, y: GRID.map(q => L._T.f1(q)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'μ1 拟合' }]),
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'Y' } } } }; });
+  })();
+
+  /* ====================== 图 3：X 学习器 ====================== */
+  (function () {
+    const s = { p: 0.1, step: '4' }, ro = SC.readout('ro-x'); let R0, D, L;
+    SC.segmented('ctl-x', { label: '步骤', options: [{ value: '1', label: '① 两个回归' }, { value: '2', label: '② 插补效应' }, { value: '3', label: '③ 效应回归' }, { value: '4', label: '④ 加权合成' }], value: s.step, onChange: v => { s.step = v; ch.update(); } });
+    SC.slider('ctl-x', { label: '处理组比例 $p$', min: 0.05, max: 0.5, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: v => { s.p = v; up(); } });
+    const sd = SC.seedControl('ctl-x', { seed: 703, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() { const R = SC.rng(R0); D = sim(R, 1500, { p: s.p }); L = learners(R, D, 'TX'); }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-x', P => { const T = L._T, X = L._X, st = s.step, R = SC.rng(R0 + 3), tr = [];
+      ro.set(`处理组 $${T.i1.length}$ 人，$g=\\hat p=${F(X.p, 3)}$ &nbsp;·&nbsp; PEHE：T 学习器 $${F(pehe(L.T), 3)}$，X 学习器 $${F(pehe(L.X), 3)}$`);
+      if (st === '1') {
+        const ii = sub(R, D.n, 600), cs = [0, 1].map(k => ii.filter(i => D.t[i] === k));
+        [0, 1].forEach(k => tr.push({ x: pick(D.x, cs[k]), y: pick(D.y, cs[k]), mode: 'markers', marker: { size: k ? 6 : 4, color: SC.alpha(P.c[k], k ? 0.8 : 0.35) }, name: k ? '处理组' : '对照组', hoverinfo: 'skip' }));
+        tr.push({ x: GRID, y: GRID.map(q => T.f0(q)), mode: 'lines', line: { color: P.c[0], width: 3 }, name: 'μ0 拟合' }, { x: GRID, y: GRID.map(q => T.f1(q)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'μ1 拟合' });
+        return { data: tr, layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'Y' } } } };
+      }
+      const j0 = sub(R, T.i0.length, 600);
+      const pts = [{ x: pick(pick(D.x, T.i0), j0), y: pick(X.D0, j0), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], st === '2' ? 0.4 : 0.15) }, name: 'D⁰（对照组）', hoverinfo: 'skip' },
+        { x: pick(D.x, T.i1), y: X.D1, mode: 'markers', marker: { size: 6, color: SC.alpha(P.c[1], st === '2' ? 0.85 : 0.3) }, name: 'D¹（处理组）', hoverinfo: 'skip' }];
+      tr.push(...pts, truthTrace(P));
+      if (st === '3') tr.push({ x: GRID, y: GRID.map(q => X.t1(q)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'τ̂1' }, { x: GRID, y: GRID.map(q => X.t0(q)), mode: 'lines', line: { color: P.c[0], width: 3 }, name: 'τ̂0' });
+      if (st === '4') tr.push({ x: GRID, y: L.X, mode: 'lines', line: { color: P.c[2], width: 3.5 }, name: 'X 学习器' }, { x: GRID, y: L.T, mode: 'lines', line: { color: P.c[0], width: 2.5, dash: 'dash' }, name: 'T 学习器' });
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '效应' }, range: [-4.5, 4] } } }; });
+  })();
+
+  /* ====================== 图 4：R 学习器 ====================== */
+  const EX1 = { T: [1, 0, 1, 0, 1, 0], e: [0.8, 0.6, 0.5, 0.5, 0.2, 0.3], Y: [5, 3, 4, 2.5, 2, 1], m: [4, 3.5, 3, 3, 1, 1.5] };
+  EX1.r = EX1.T.map((v, i) => v - EX1.e[i]); EX1.yt = EX1.Y.map((v, i) => v - EX1.m[i]);
+  const rSlope = (r, yt) => M.sum(r.map((v, i) => v * yt[i])) / M.sum(r.map(v => v * v));
+  (function () {
+    const s = { mode: 'sim', g: 1, U: false }, ro = SC.readout('ro-r'); let R0, D;
+    SC.segmented('ctl-r', { label: '数据', options: [{ value: 'ex', label: '算例 6 用户' }, { value: 'sim', label: '模拟' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-r', { label: '混杂强度 $\\gamma$', min: 0, max: 2, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; up(); } });
+    SC.checkbox('ctl-r', { label: '存在未观测混杂', value: s.U, onChange: v => { s.U = v; up(); } });
+    const sd = SC.seedControl('ctl-r', { seed: 704, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    const GR = [[-3, -1.5, '小户'], [-1.5, 1.5, '中户'], [1.5, 3, '大户']];
+    function comp() {
+      if (s.mode === 'ex') { D = null; return; }
+      const R = SC.rng(R0), S = sim(R, 3000, { g: s.g, gU: s.U ? 1 : 0 }), c = crossFit(R, S, { leaf: 20, noMu: true, logit: true, clip: 0.02 });
+      const r = S.t.map((v, i) => v - c.eh[i]), yt = S.y.map((v, i) => v - c.mh[i]), grp = S.x.map(x => (x < -1.5 ? 0 : x <= 1.5 ? 1 : 2));
+      const gs = [0, 1, 2].map(k => { const ii = M.range(0, S.n).filter(i => grp[i] === k), rr = pick(r, ii), yy = pick(yt, ii), a = ii.filter(i => S.t[i]), b = ii.filter(i => !S.t[i]);
+        return { rr, yy, tau: rSlope(rr, yy), naive: M.mean(pick(S.y, a)) - M.mean(pick(S.y, b)), truth: tauBar(GR[k][0], GR[k][1]) }; });
+      D = { S, r, yt, grp, gs };
+    }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-r-l', P => {
+      if (s.mode === 'ex') { const b = rSlope(EX1.r, EX1.yt);
+        ro.set(`$\\sum r\\tilde y=${F(M.sum(EX1.r.map((v, i) => v * EX1.yt[i])), 3)}$，$\\sum r^2=${F(M.sum(EX1.r.map(v => v * v)), 3)}$，$\\hat\\tau=${F(b, 4)}$ &nbsp;·&nbsp; 用户 5 的权重 $${F(0.64 / 1.63, 3)}$`);
+        return { data: [{ x: EX1.r, y: EX1.yt, mode: 'markers+text', text: EX1.r.map((_, i) => '用户 ' + (i + 1)), textposition: 'top center', marker: { size: 11, color: EX1.T.map(t => P.c[t]) }, name: '用户' }, { x: [-1, 1], y: [-b, b], mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: `斜率 ${b.toFixed(4)}` }],
+          layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'T − ê' }, range: [-1, 1] }, yaxis: { title: { text: 'Y − m̂' }, range: [-1.5, 1.6] } } }; }
+      const R = SC.rng(R0 + 4), ii = sub(R, D.S.n, 600), tr = [];
+      [0, 1, 2].forEach(k => { const jj = ii.filter(i => D.grp[i] === k); tr.push({ x: pick(D.r, jj), y: pick(D.yt, jj), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[[0, 2, 1][k]], 0.4) }, name: GR[k][2], hoverinfo: 'skip' }); });
+      [0, 1, 2].forEach(k => tr.push({ x: [-1, 1], y: [-D.gs[k].tau, D.gs[k].tau], mode: 'lines', line: { color: P.c[[0, 2, 1][k]], width: 3 }, showlegend: false }));
+      ro.set(GR.map((g, k) => `${g[2]}：R 学习器 $${F(D.gs[k].tau, 3)}$，组内朴素差 $${F(D.gs[k].naive, 3)}$，真值 $${F(D.gs[k].truth, 3)}$`).join(' &nbsp;·&nbsp; '));
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'T − ê' }, range: [-1, 1] }, yaxis: { title: { text: 'Y − m̂' }, range: [-5, 5] } } }; });
+    const chR = SC.chart('ch-r-r', P => { const ts = M.linspace(-2.5, 2.5, 201), loss = (rr, yy) => { const L = ts.map(a => M.mean(rr.map((v, i) => (yy[i] - a * v) ** 2))), mn = Math.min(...L); return L.map(v => v - mn); };
+      if (s.mode === 'ex') { const b = rSlope(EX1.r, EX1.yt); return { data: [{ x: ts, y: loss(EX1.r, EX1.yt), mode: 'lines', line: { color: P.c[2], width: 3 }, name: 'L(τ) − min' }], layout: { showlegend: false, shapes: [{ type: 'line', x0: b, x1: b, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: 'τ' } }, yaxis: { title: { text: 'R 损失（减去最小值）' } } } }; }
+      return { data: [0, 1, 2].map(k => ({ x: ts, y: loss(D.gs[k].rr, D.gs[k].yy), mode: 'lines', line: { color: P.c[[0, 2, 1][k]], width: 3 }, name: GR[k][2] })),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [0, 1, 2].map(k => ({ type: 'line', x0: D.gs[k].truth, x1: D.gs[k].truth, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[[0, 2, 1][k]], dash: 'dash' } })), xaxis: { title: { text: 'τ' } }, yaxis: { title: { text: 'R 损失（减去最小值）' }, range: [0, 0.6] } } }; });
+  })();
+
+  /* ====================== 图 5：DR 伪结局 ====================== */
+  const EX2 = { T: [1, 0, 1, 0], Y: [3, 2, 1, 1.5], e: [0.8, 0.4, 0.25, 0.5], m1: [2.5, 2.8, 1.5, 2], m0: [2, 2.2, 1.2, 1] };
+  EX2.reg = EX2.m1.map((v, i) => v - EX2.m0[i]); EX2.cor = EX2.T.map((t, i) => t ? (EX2.Y[i] - EX2.m1[i]) / EX2.e[i] : -(EX2.Y[i] - EX2.m0[i]) / (1 - EX2.e[i])); EX2.phi = EX2.reg.map((v, i) => v + EX2.cor[i]);
+  (function () {
+    const s = { mode: 'sim', g: 1, nu: 'ok' }, ro = SC.readout('ro-dr'); let R0, D;
+    SC.segmented('ctl-dr', { label: '数据', options: [{ value: 'ex', label: '算例 4 用户' }, { value: 'sim', label: '模拟' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.segmented('ctl-dr', { label: '扰动函数', options: [{ value: 'ok', label: '都对' }, { value: 'mu', label: 'μ̂ 错' }, { value: 'e', label: 'ê 错' }, { value: 'both', label: '都错' }], value: s.nu, onChange: v => { s.nu = v; up(); } });
+    SC.slider('ctl-dr', { label: '倾向斜率 $\\gamma$（重叠）', min: 0, max: 3, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; up(); } });
+    const sd = SC.seedControl('ctl-dr', { seed: 705, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() {
+      if (s.mode === 'ex') return;
+      const R = SC.rng(R0), S = sim(R, 3000, { g: s.g }), muBad = s.nu === 'mu' || s.nu === 'both', eBad = s.nu === 'e' || s.nu === 'both';
+      const c = crossFit(R, S, { leaf: 20, noM: true, noMu: muBad, logit: !eBad });
+      if (muBad) { const a = M.mean(S.y.filter((_, i) => S.t[i])), b = M.mean(S.y.filter((_, i) => !S.t[i])); for (let i = 0; i < S.n; i++) { c.m1[i] = a; c.m0[i] = b; } }
+      const phi = S.y.map((y, i) => c.m1[i] - c.m0[i] + S.t[i] * (y - c.m1[i]) / c.eh[i] - (1 - S.t[i]) * (y - c.m0[i]) / (1 - c.eh[i]));
+      const bins = M.range(0, 20).map(b => { const lo = -3 + 0.3 * b, ii = M.range(0, S.n).filter(i => S.x[i] >= lo && S.x[i] < lo + 0.3), v = pick(phi, ii); return { x: lo + 0.15, m: M.mean(v), se: M.sd(v) / Math.sqrt(v.length), tr: tauBar(lo, lo + 0.3) }; });
+      D = { S, phi, bins };
+    }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-dr-l', P => {
+      if (s.mode === 'ex') { ro.set(`$\\varphi=(${EX2.phi.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; 平均（AIPW 的 ATE 估计）$${F(M.mean(EX2.phi), 4)}$`);
+        return { data: [{ x: [1, 2, 3, 4], y: EX2.phi, mode: 'markers+text', text: EX2.phi.map(v => v.toFixed(3)), textposition: 'top center', marker: { size: 12, color: EX2.T.map(t => P.c[t]) }, name: 'φ' }],
+          layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: M.mean(EX2.phi), y1: M.mean(EX2.phi), line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '用户' }, dtick: 1, range: [0.5, 4.5] }, yaxis: { title: { text: 'φᵢ' }, range: [-2.3, 1.8] } } }; }
+      const R = SC.rng(R0 + 5), ii = sub(R, D.S.n, 800), es = D.S.e;
+      ro.set(`$\\bar\\varphi=${F(M.mean(D.phi), 3)}$（ATE 真值 0.2） &nbsp;·&nbsp; $\\varphi$ 的标准差 $${F(M.sd(D.phi), 2)}$ &nbsp;·&nbsp; 真实 $e(x)\\in[${F(Math.min(...es), 3)},\\ ${F(Math.max(...es), 3)}]$ &nbsp;·&nbsp; 分箱均值与真值的均方根偏差 $${F(Math.sqrt(M.mean(D.bins.map(b => (b.m - b.tr) ** 2))), 3)}$`);
+      return { data: [{ x: pick(D.S.x, ii), y: pick(D.phi, ii).map(v => Math.max(-15, Math.min(15, v))), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.35) }, name: 'φᵢ', hoverinfo: 'skip' }, truthTrace(P)],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '伪结局 φ' }, range: [-15.5, 15.5] } } }; });
+    const chR = SC.chart('ch-dr-r', P => {
+      if (s.mode === 'ex') return { data: [{ type: 'bar', x: [1, 2, 3, 4], y: EX2.reg, name: '回归部分', marker: { color: P.c[2] } }, { type: 'bar', x: [1, 2, 3, 4], y: EX2.cor, name: '修正项', marker: { color: P.c[1] } }], layout: { barmode: 'relative', legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '用户' }, dtick: 1 }, yaxis: { title: { text: 'φ 的两部分' } } } };
+      return { data: [truthTrace(P), { x: D.bins.map(b => b.x), y: D.bins.map(b => b.m), mode: 'markers', marker: { size: 8, color: P.c[1] }, error_y: { type: 'data', array: D.bins.map(b => 1.96 * b.se), color: P.c[1] }, name: '分箱均值 ± 95%' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'E[φ | x]' }, range: [-5, 5] } } }; });
+  })();
+
+  /* ====================== 图 6：五种学习器对比 ====================== */
+  (function () {
+    const s = { p: 0.1 }, ro = SC.readout('ro-cmp'); let R0, Ls, PE;
+    SC.slider('ctl-cmp', { label: '处理组比例 $p$', min: 0.05, max: 0.5, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: v => { s.p = v; up(); } });
+    const sd = SC.seedControl('ctl-cmp', { seed: 706, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    const K = ['S', 'T', 'X', 'R', 'D'];
+    function comp() { const R = SC.rng(R0); Ls = []; for (let r = 0; r < 3; r++) Ls.push(learners(R, sim(R, 1000, { p: s.p }))); PE = K.map(k => M.mean(Ls.map(L => pehe(L[k])))); }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-cmp-l', P => { const C = LCOL(P);
+      ro.set('3 次重复的平均 PEHE：' + K.map((k, j) => `${LNAME[k]} $${F(PE[j], 3)}$`).join('，') + ` &nbsp;·&nbsp; 第 1 次中 S 学习器 $\\hat\\tau$ 的标准差 $${F(sdp(Ls[0].S), 3)}$`);
+      return { data: [truthTrace(P)].concat(K.map(k => ({ x: GRID, y: Ls[0][k], mode: 'lines', line: { color: C[k], width: 2.2 }, name: LNAME[k] }))), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'τ̂(x)' }, range: [-3.5, 3] } } }; });
+    const chR = SC.chart('ch-cmp-r', P => { const C = LCOL(P); return { data: [{ type: 'bar', x: K.map(k => LNAME[k]), y: PE, marker: { color: K.map(k => C[k]) }, text: PE.map(v => v.toFixed(3)), textposition: 'outside' }], layout: { showlegend: false, xaxis: { title: { text: '学习器' } }, yaxis: { title: { text: '平均 PEHE' }, range: [0, Math.max(1.2, 1.15 * Math.max(...PE))] } } }; });
+  })();
+
+  /* ---------- 因果树（任意维，分裂准则 Σ n(τ̂² − 2V̂)） ---------- */
+  function ctPart(a1, a0, b1, b0, c1, c0) { const m1 = b1 / a1, m0 = b0 / a0, v = (c1 - b1 * m1) / (a1 - 1) / a1 + (c0 - b0 * m0) / (a0 - 1) / a0; return (a1 + a0) * ((m1 - m0) ** 2 - 2 * v); }
+  function ctGrow(X, t, y, idx, depth, maxDepth, minLeaf, box) {
+    const node = { leaf: true, box };
+    if (depth >= maxDepth || idx.length < 4 * minLeaf) return node;
+    const d = X[idx[0]].length; let best = -Infinity, bj = -1, bthr = 0;
+    for (let j = 0; j < d; j++) {
+      const o = idx.slice().sort((a, b) => X[a][j] - X[b][j]);
+      let N1 = 0, N0 = 0, S1 = 0, S0 = 0, Q1 = 0, Q0 = 0;
+      for (const i of o) { if (t[i]) { N1++; S1 += y[i]; Q1 += y[i] * y[i]; } else { N0++; S0 += y[i]; Q0 += y[i] * y[i]; } }
+      let n1 = 0, n0 = 0, s1 = 0, s0 = 0, q1 = 0, q0 = 0;
+      for (let k = 0; k < o.length - 1; k++) {
+        const i = o[k]; if (t[i]) { n1++; s1 += y[i]; q1 += y[i] * y[i]; } else { n0++; s0 += y[i]; q0 += y[i] * y[i]; }
+        if (n1 < minLeaf || n0 < minLeaf || N1 - n1 < minLeaf || N0 - n0 < minLeaf) continue;
+        const xa = X[i][j], xb = X[o[k + 1]][j]; if (xa === xb) continue;
+        const c = ctPart(n1, n0, s1, s0, q1, q0) + ctPart(N1 - n1, N0 - n0, S1 - s1, S0 - s0, Q1 - q1, Q0 - q0);
+        if (c > best) { best = c; bj = j; bthr = (xa + xb) / 2; }
+      }
+    }
+    if (bj < 0) return node;
+    const L = [], Rr = []; for (const i of idx) (X[i][bj] <= bthr ? L : Rr).push(i);
+    let bl = null, br = null; if (box) { bl = box.slice(); br = box.slice(); bl[2 * bj + 1] = bthr; br[2 * bj] = bthr; }
+    return { leaf: false, j: bj, thr: bthr, l: ctGrow(X, t, y, L, depth + 1, maxDepth, minLeaf, bl), r: ctGrow(X, t, y, Rr, depth + 1, maxDepth, minLeaf, br) };
+  }
+  function ctLeaves(nd, out = []) { if (nd.leaf) { nd.id = out.length; out.push(nd); } else { ctLeaves(nd.l, out); ctLeaves(nd.r, out); } return out; }
+  function ctFind(nd, xr) { while (!nd.leaf) nd = xr[nd.j] <= nd.thr ? nd.l : nd.r; return nd; }
+
+  /* ====================== 图 7：因果树 ====================== */
+  (function () {
+    const s = { kind: 'rect', depth: 2, honest: true }, ro = SC.readout('ro-ctree'); let R0, T, cov;
+    SC.segmented('ctl-ctree', { label: '真实效应', options: [{ value: 'rect', label: '矩形区域' }, { value: 'const', label: '常数' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.slider('ctl-ctree', { label: '深度', min: 1, max: 4, step: 1, value: s.depth, onInput: v => { s.depth = v; up(); } });
+    SC.checkbox('ctl-ctree', { label: '诚实（一半分裂、一半估计）', value: s.honest, onChange: v => { s.honest = v; up(); } });
+    const sd = SC.seedControl('ctl-ctree', { seed: 707, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    const tau2 = (x, kind) => 0.2 + (kind === 'rect' && x[0] > 0.5 && x[1] < 0.5 ? 1 : 0);
+    const leafTruth = (b, kind) => { if (kind !== 'rect') return 0.2; const ov = Math.max(0, Math.min(b[1], 1) - Math.max(b[0], 0.5)) * Math.max(0, Math.min(b[3], 0.5) - Math.max(b[2], 0)); return 0.2 + ov / ((b[1] - b[0]) * (b[3] - b[2])); };
+    function oneTree(R, kind, depth, honest) {
+      const n = 2000, X = [], t = [], y = [];
+      for (let i = 0; i < n; i++) { const x = [R.random(), R.random()], ti = R.random() < 0.5 ? 1 : 0; X.push(x); t.push(ti); y.push(1 + 2 * x[0] + ti * tau2(x, kind) + R.normal()); }
+      const perm = R.shuffle(M.range(0, n)), I = honest ? perm.slice(0, n / 2) : perm, J = honest ? perm.slice(n / 2) : perm;
+      const root = ctGrow(X, t, y, I, 0, depth, 25, [0, 1, 0, 1]), leaves = ctLeaves(root), acc = leaves.map(() => ({ a: [], b: [] }));
+      for (const i of J) (t[i] ? acc[ctFind(root, X[i]).id].a : acc[ctFind(root, X[i]).id].b).push(y[i]);
+      const est = leaves.map((lf, k) => { const { a, b } = acc[k]; return a.length > 1 && b.length > 1 ? { box: lf.box, tau: M.mean(a) - M.mean(b), se: Math.sqrt(M.variance(a) / a.length + M.variance(b) / b.length), truth: leafTruth(lf.box, kind) } : null; }).filter(v => v);
+      return est;
+    }
+    function comp() {
+      T = oneTree(SC.rng(R0), s.kind, s.depth, s.honest);
+      const R = SC.rng(R0 + 7); cov = {};
+      for (const hon of [false, true]) { let c = 0, k = 0; for (let r = 0; r < 40; r++) for (const e of oneTree(R, s.kind, s.depth, hon)) { k++; c += Math.abs(e.tau - e.truth) <= 1.96 * e.se ? 1 : 0; } cov[hon] = c / k; }
+    }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    function colorOf(P, v) { const u = Math.max(0, Math.min(1, (v + 0.6) / 2.2)), h2r = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)), a = h2r(P.divNeg), m = h2r(P.divMid), b = h2r(P.divPos), mix = (p, q, w) => p.map((z, i) => Math.round(z + (q[i] - z) * w)); const c = u < 0.5 ? mix(a, m, u * 2) : mix(m, b, (u - 0.5) * 2); return `rgba(${c.join(',')},0.75)`; }
+    const chL = SC.chart('ch-ctree-l', P => { const shapes = T.map(e => ({ type: 'rect', x0: e.box[0], x1: e.box[1], y0: e.box[2], y1: e.box[3], fillcolor: colorOf(P, e.tau), line: { color: P.surface, width: 2 } }));
+      if (s.kind === 'rect') shapes.push({ type: 'rect', x0: 0.5, x1: 1, y0: 0, y1: 0.5, line: { color: P.ink, width: 2.5, dash: 'dash' } });
+      const inn = T.filter(e => Math.abs(e.tau - e.truth) <= 1.96 * e.se).length;
+      ro.set(`本棵树 $${T.length}$ 片叶，区间覆盖叶内真值 $${inn}/${T.length}$ &nbsp;·&nbsp; 40 次重复的覆盖率：自适应 $${F(cov[false], 3)}$，诚实 $${F(cov[true], 3)}$（当前：${s.honest ? '诚实' : '自适应'}）`);
+      return { data: [{ x: T.map(e => (e.box[0] + e.box[1]) / 2), y: T.map(e => (e.box[2] + e.box[3]) / 2), mode: 'text', text: T.map(e => e.tau.toFixed(2)), textfont: { color: P.ink, size: 13 }, hoverinfo: 'skip', showlegend: false }],
+        layout: { shapes, xaxis: { title: { text: 'x1（交易量分位）' }, range: [0, 1] }, yaxis: { title: { text: 'x2（账户年龄分位）' }, range: [0, 1] } } }; });
+    const chR = SC.chart('ch-ctree-r', P => ({ data: [{ x: T.map((_, k) => k + 1), y: T.map(e => e.tau), mode: 'markers', marker: { size: 9, color: P.c[1] }, error_y: { type: 'data', array: T.map(e => 1.96 * e.se), color: P.c[1] }, name: '叶估计 ± 95%' }, { x: T.map((_, k) => k + 1), y: T.map(e => e.truth), mode: 'markers', marker: { size: 11, symbol: 'diamond', color: P.ink2 }, name: '叶内真实平均效应' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '叶编号' }, dtick: 1 }, yaxis: { title: { text: '效应' }, range: [-1.2, 2.4] } } }));
+  })();
+
+  /* ====================== 图 8：因果森林 ====================== */
+  const BS = [1, 2, 5, 10, 20, 50, 100, 200];
+  function cforestBuild(R, D, minLeaf, Bmax) {
+    const n = D.n, X1 = D.x.map(v => [v]), eh = M.mean(D.t), c = crossFit(R, D, { leaf: 20, noMu: true }), r = D.t.map(v => v - eh), yt = D.y.map((v, i) => v - c.mh[i]), A = [], C = [];
+    for (let b = 0; b < Bmax; b++) {
+      const perm = R.shuffle(M.range(0, n)), I = perm.slice(0, n / 4), J = perm.slice(n / 4, n / 2), root = ctGrow(X1, D.t, D.y, I, 0, 50, minLeaf), lv = ctLeaves(root), s1 = lv.map(() => 0), s2 = lv.map(() => 0), ct = lv.map(() => 0);
+      for (const i of J) { const k = ctFind(root, X1[i]).id; s1[k] += r[i] * yt[i]; s2[k] += r[i] * r[i]; ct[k]++; }
+      const a = [], cc = []; for (const q of GRID) { const k = ctFind(root, [q]).id; a.push(ct[k] ? s1[k] / ct[k] : 0); cc.push(ct[k] ? s2[k] / ct[k] : 0); }
+      A.push(a); C.push(cc);
+    }
+    return { A, C, est: B => GRID.map((_, q) => { let s = 0, w = 0; for (let b = 0; b < B; b++) { s += A[b][q]; w += C[b][q]; } return s / w; }) };
+  }
+  (function () {
+    const s = { bi: 5, leaf: 20 }, ro = SC.readout('ro-cf'); let R0, FR, Tl;
+    SC.slider('ctl-cf', { label: '树的数目 $B$', min: 0, max: 7, step: 1, value: s.bi, fmt: v => String(BS[v]), onInput: v => { s.bi = v; ch.update(); } });
+    SC.slider('ctl-cf', { label: '最小叶子（每组）', min: 5, max: 80, step: 5, value: s.leaf, onInput: v => { s.leaf = v; up(); } });
+    const sd = SC.seedControl('ctl-cf', { seed: 708, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() { const R = SC.rng(R0), D = sim(R, 2000); FR = cforestBuild(R, D, s.leaf, 200); const T = fitT(R, D, 20); Tl = GRID.map(q => T.f1(q) - T.f0(q)); }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-cf', P => { const B = BS[s.bi], f = FR.est(B), one = FR.est(1);
+      ro.set(`PEHE：第 1 棵树 $${F(pehe(one), 3)}$，森林（$B=${B}$）$${F(pehe(f), 3)}$，T 学习器 $${F(pehe(Tl), 3)}$`);
+      return { data: [truthTrace(P), { x: GRID, y: one, mode: 'lines', line: { color: SC.alpha(P.c[0], 0.6), width: 1.5, shape: 'hv' }, name: '第 1 棵树' }, { x: GRID, y: f, mode: 'lines', line: { color: P.c[1], width: 3.5 }, name: '因果森林' }, { x: GRID, y: Tl, mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dash' }, name: 'T 学习器' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'τ̂(x)' }, range: [-3, 2.5] } } }; });
+  })();
+
+  /* ---------- BLP / GATES ---------- */
+  function blp(S, H) {
+    const n = S.length, sb = M.mean(S), z = S.map(v => v - sb), szz = M.sum(z.map(v => v * v)), b2 = M.sum(z.map((v, i) => v * H[i])) / szz, b1 = M.mean(H), res = H.map((h, i) => h - b1 - b2 * z[i]);
+    return { b1, b2, se1: Math.sqrt(M.sum(res.map(r => r * r))) / n, se2: Math.sqrt(M.sum(res.map((r, i) => (r * z[i]) ** 2))) / szz };
+  }
+  function groups(S, H, k) { const o = M.range(0, S.length).sort((a, b) => S[a] - S[b]), out = []; for (let g = 0; g < k; g++) { const ii = o.slice(Math.floor(g * S.length / k), Math.floor((g + 1) * S.length / k)), h = pick(H, ii); out.push({ s: M.mean(pick(S, ii)), m: M.mean(h), se: M.sd(h) / Math.sqrt(h.length) }); } return out; }
+  function scoreSet(R, h, kind, insample) {
+    const A = sim(R, 2000, { h }), Mn = sim(R, 4000, { h }), tr = insample ? Mn : A, leaf = insample ? 5 : 20;
+    const T = kind === 'T' ? fitT(R, tr, leaf) : null, fm = forest(R, tr.x, tr.y, { leaf });
+    const S = Mn.x.map(x => (kind === 'oracle' ? tauF(x, h) : kind === 'T' ? T.f1(x) - T.f0(x) : R.normal()));
+    const H = Mn.y.map((y, i) => (y - fm(Mn.x[i])) * (Mn.t[i] - 0.5) / 0.25);
+    return { Mn, S, H };
+  }
+  /* ====================== 图 9：BLP / GATES ====================== */
+  (function () {
+    const s = { h: 1, kind: 'T', ins: false }, ro = SC.readout('ro-blp'); let R0, D;
+    SC.slider('ctl-blp', { label: '异质性 $h$', min: 0, max: 1.5, step: 0.1, value: s.h, fmt: v => v.toFixed(1), onInput: v => { s.h = v; up(); } });
+    SC.segmented('ctl-blp', { label: '得分', options: [{ value: 'oracle', label: '真值 τ(x)' }, { value: 'T', label: 'T 学习器' }, { value: 'noise', label: '纯噪声' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.checkbox('ctl-blp', { label: '在同一样本上训练并检验（错误做法）', value: s.ins, onChange: v => { s.ins = v; up(); } });
+    const sd = SC.seedControl('ctl-blp', { seed: 709, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() { const Z = scoreSet(SC.rng(R0), s.h, s.kind, s.ins); D = { b: blp(Z.S, Z.H), g5: groups(Z.S, Z.H, 5), g10: groups(Z.S, Z.H, 10) }; }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-blp-l', P => { const b = D.b, t2 = b.b2 / b.se2, pv = 2 * (1 - M.normCdf(Math.abs(t2)));
+      ro.set(`$\\hat\\beta_1=${F(b.b1, 3)}\\pm${F(1.96 * b.se1, 3)}$（ATE） &nbsp;·&nbsp; $\\hat\\beta_2=${F(b.b2, 3)}$，SE $${F(b.se2, 3)}$，$t=${F(t2, 2)}$，$p=${pv < 1e-4 ? '\\lt10^{-4}' : F(pv, 4)}$ &nbsp;·&nbsp; GATES 最高组 − 最低组 $${F(D.g5[4].m - D.g5[0].m, 3)}$`);
+      return { data: [{ type: 'bar', x: ['G1', 'G2', 'G3', 'G4', 'G5'], y: D.g5.map(g => g.m), marker: { color: P.c[0] }, error_y: { type: 'data', array: D.g5.map(g => 1.96 * g.se), color: P.ink2 } }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: b.b1, y1: b.b1, line: { color: P.c[1], dash: 'dash' } }], xaxis: { title: { text: '按得分的五分位组（低 → 高）' } }, yaxis: { title: { text: '组内估计效应' }, range: [-2.5, 2.5] } } }; });
+    const chR = SC.chart('ch-blp-r', P => { const g = D.g10, lo = Math.min(-2, ...g.map(v => v.s)), hi = Math.max(1.5, ...g.map(v => v.s));
+      return { data: [{ x: [lo, hi], y: [lo, hi], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '45°' }, { x: g.map(v => v.s), y: g.map(v => v.m), mode: 'markers', marker: { size: 9, color: P.c[1] }, error_y: { type: 'data', array: g.map(v => 1.96 * v.se), color: P.c[1] }, name: '10 组' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '组内平均得分 S' } }, yaxis: { title: { text: '组内估计效应' }, range: [-3, 2.5] } } }; });
+  })();
+
+  /* ---------- Qini ---------- */
+  function qini(score, t, y) { const o = M.range(0, score.length).sort((a, b) => score[b] - score[a]); let NT = 0, NC = 0, YT = 0, YC = 0; const Q = [0]; for (const i of o) { if (t[i]) { NT++; YT += y[i]; } else { NC++; YC += y[i]; } Q.push(NC > 0 ? YT - YC * NT / NC : YT); } return Q; }
+  function qiniCoef(Q) { const n = Q.length - 1, end = Q[n] / n; let a = 0; for (let k = 1; k <= n; k++) { const f0 = (k - 1) / n, f1 = k / n; a += ((Q[k - 1] / n - f0 * end) + (Q[k] / n - f1 * end)) / 2 / n; } return a; }
+  const EX3 = { t: [1, 0, 1, 1, 0, 0, 1, 0], y: [3, 1, 2, 2, 2, 1, 0, 1], s: [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2] };
+  /* ====================== 图 10：Qini ====================== */
+  (function () {
+    const s = { mode: 'sim', h: 1 }, ro = SC.readout('ro-qini'); let R0, D;
+    SC.segmented('ctl-qini', { label: '数据', options: [{ value: 'ex', label: '算例 8 用户' }, { value: 'sim', label: '模拟' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-qini', { label: '异质性 $h$', min: 0, max: 1.5, step: 0.1, value: s.h, fmt: v => v.toFixed(1), onInput: v => { s.h = v; up(); } });
+    const sd = SC.seedControl('ctl-qini', { seed: 710, onResample: R => { R0 = newSeed(R); up(); } }); R0 = newSeed(sd.rng());
+    function comp() { if (s.mode === 'ex') return; const R = SC.rng(R0), A = sim(R, 2000, { h: s.h }), Te = sim(R, 4000, { h: s.h }), T = fitT(R, A, 20);
+      D = [['真值 τ(x)', Te.x.map(x => tauF(x, s.h))], ['T 学习器', Te.x.map(x => T.f1(x) - T.f0(x))], ['随机得分', Te.x.map(() => R.random())]].map(([nm, S]) => { const Q = qini(S, Te.t, Te.y); return { nm, Q, c: qiniCoef(Q) }; }); }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-qini', P => {
+      if (s.mode === 'ex') { const Q = qini(EX3.s, EX3.t, EX3.y), fr = Q.map((_, k) => k / 8);
+        ro.set(`$Q(k)=(${Q.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; Qini 系数 $${F(qiniCoef(Q), 4)}$ &nbsp;·&nbsp; 峰值 $Q(4)=4$`);
+        return { data: [{ x: fr, y: Q.map(v => v / 8), mode: 'lines+markers+text', text: Q.map(v => (+v.toFixed(3)).toString()), textposition: 'top center', line: { color: P.c[1], width: 3 }, marker: { size: 9 }, name: 'Q(k)/n' }, { x: [0, 1], y: [0, Q[8] / 8], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '随机' }],
+          layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '处理的比例 k/n' } }, yaxis: { title: { text: 'Q(k)/n' }, range: [-0.05, 0.65] } } }; }
+      const n = D[0].Q.length - 1, step = 10, ks = M.range(0, n + 1, step).concat(n % step ? [n] : []);
+      ro.set(D.map(d => `${d.nm}：Qini 系数 $${F(d.c, 4)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 真值曲线峰值位置 $${F(D[0].Q.indexOf(Math.max(...D[0].Q)) / n, 2)}$`);
+      return { data: D.map((d, j) => ({ x: ks.map(k => k / n), y: ks.map(k => d.Q[k] / n), mode: 'lines', line: { color: [P.ink2, P.c[1], P.c[0]][j], width: j === 1 ? 3 : 2.2 }, name: d.nm })).concat([{ x: [0, 1], y: [0, D[0].Q[n] / n], mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 1.5 }, name: '随机期望' }]),
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '处理的比例 k/n' } }, yaxis: { title: { text: 'Q(k)/n' } } } }; });
+  })();
+
+  /* ---------- 策略学习 ---------- */
+  function binnedMu(x, y) { const nb = 20, s = new Array(nb).fill(0), c = new Array(nb).fill(0), bi = v => Math.max(0, Math.min(nb - 1, Math.floor((v + 3) / 6 * nb))); x.forEach((v, i) => { s[bi(v)] += y[i]; c[bi(v)]++; }); const all = M.mean(y); return v => (c[bi(v)] ? s[bi(v)] / c[bi(v)] : all); }
+  function policyScores(R, D, p = 0.5) {
+    const n = D.n, fold = D.x.map(() => (R.random() < 0.5 ? 1 : 0)), m1 = new Array(n), m0 = new Array(n);
+    for (let k = 0; k < 2; k++) { const tr = M.range(0, n).filter(i => fold[i] !== k), a = tr.filter(i => D.t[i]), b = tr.filter(i => !D.t[i]), f1 = binnedMu(pick(D.x, a), pick(D.y, a)), f0 = binnedMu(pick(D.x, b), pick(D.y, b)); for (let i = 0; i < n; i++) if (fold[i] === k) { m1[i] = f1(D.x[i]); m0[i] = f0(D.x[i]); } }
+    return { ipw: D.y.map((y, i) => D.t[i] ? y / p : -y / (1 - p)), dr: D.y.map((y, i) => m1[i] - m0[i] + D.t[i] * (y - m1[i]) / p - (1 - D.t[i]) * (y - m0[i]) / (1 - p)) };
+  }
+  function kadane(x, s) { const o = M.range(0, x.length).sort((a, b) => x[a] - x[b]); let best = -Infinity, cur = 0, bs = 0, be = -1, st = 0; o.forEach((i, k) => { if (cur <= 0) { cur = s[i]; st = k; } else cur += s[i]; if (cur > best) { best = cur; bs = st; be = k; } }); return best > 0 ? { a: x[o[bs]], b: x[o[be]], v: best / x.length } : { a: 0, b: 0, v: 0 }; }
+  const NS = [250, 500, 1000, 2000, 4000], OPT = tauPosGain(1);
+  /* ====================== 图 11：策略学习 ====================== */
+  (function () {
+    const s = { ni: 0, sc: 'dr' }, ro = SC.readout('ro-pol'); let R0, D, curve;
+    SC.slider('ctl-pol', { label: '样本量 $n$', min: 0, max: 4, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; comp(); chL.update(); } });
+    SC.segmented('ctl-pol', { label: '分数', options: [{ value: 'dr', label: 'DR' }, { value: 'ipw', label: 'IPW' }], value: s.sc, onChange: v => { s.sc = v; comp(); chL.update(); } });
+    const sd = SC.seedControl('ctl-pol', { seed: 711, onResample: R => { R0 = newSeed(R); comp(); compCurve(); chL.update(); chR.update(); } }); R0 = newSeed(sd.rng());
+    function comp() { const R = SC.rng(R0 + s.ni), S = sim(R, NS[s.ni]), sc = policyScores(R, S)[s.sc], k = kadane(S.x, sc), H = sim(R, NS[s.ni]), hs = policyScores(R, H).dr;
+      const bins = M.range(0, 20).map(b => { const lo = -3 + 0.3 * b, v = sc.filter((_, i) => S.x[i] >= lo && S.x[i] < lo + 0.3); return { x: lo + 0.15, m: v.length ? M.mean(v) : null }; });
+      D = { k, bins, tg: trueGain(k.a, k.b), ho: M.mean(hs.map((v, i) => (H.x[i] >= k.a && H.x[i] <= k.b ? v : 0))) }; }
+    function compCurve() { const R = SC.rng(R0 + 99); curve = NS.map(n => { const rg = { ipw: [], dr: [] }, op = []; for (let r = 0; r < 20; r++) { const S = sim(R, n), sc = policyScores(R, S); for (const key of ['ipw', 'dr']) { const k = kadane(S.x, sc[key]), tg = trueGain(k.a, k.b); rg[key].push(OPT.g - tg); if (key === 'dr') op.push(k.v - tg); } } return { ipw: M.mean(rg.ipw), dr: M.mean(rg.dr), op: M.mean(op) }; }); }
+    comp(); compCurve();
+    const chL = SC.chart('ch-pol-l', P => { const k = D.k;
+      ro.set(`学到的区间 $[${F(k.a, 2)},\\ ${F(k.b, 2)}]$（最优 $[-1.915,\\ 1.915]$） &nbsp;·&nbsp; 样本内估计增益 $${F(k.v, 3)}$，真实增益 $${F(D.tg, 3)}$，乐观偏差 $${F(k.v - D.tg, 3)}$ &nbsp;·&nbsp; 留出样本 DR 估计 $${F(D.ho, 3)}$ &nbsp;·&nbsp; 遗憾 $${F(OPT.g - D.tg, 4)}$`);
+      return { data: [truthTrace(P), { x: D.bins.map(b => b.x), y: D.bins.map(b => b.m), mode: 'markers', marker: { size: 8, color: P.c[s.sc === 'dr' ? 1 : 0] }, name: '分箱平均分数' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'rect', x0: k.a, x1: k.b, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.c[2], 0.15), line: { width: 0 } }, ...[-OPT.c, OPT.c].map(c => ({ type: 'line', x0: c, x1: c, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }))], xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'τ(x) 与分数' }, range: [-8, 8] } } }; });
+    const chR = SC.chart('ch-pol-r', P => { const ref = curve[0].op * Math.sqrt(NS[0]);
+      return { data: [{ x: NS, y: curve.map(c => c.ipw), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: '遗憾（IPW）' }, { x: NS, y: curve.map(c => c.dr), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '遗憾（DR）' }, { x: NS, y: curve.map(c => Math.max(1e-4, c.op)), mode: 'lines+markers', line: { color: P.c[2], width: 2.5, dash: 'dot' }, name: '乐观偏差（DR）' }, { x: NS, y: NS.map(n => ref / Math.sqrt(n)), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '∝ n^(-1/2)' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'n（对数）' }, type: 'log' }, yaxis: { title: { text: '每用户增益（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ---------- 预算分配 ---------- */
+  const EX4 = { N: [20, 30, 25, 15, 10], tau: [0.9, 1.2, 0.5, 2.0, -0.3], c: [1, 2, 0.5, 4, 1] };
+  function knap(N, tau, c, B, key) { const o = N.map((_, k) => k).sort((a, b) => key[b] - key[a]); let left = B, v = 0; for (const k of o) { if (tau[k] <= 0 || left <= 0) continue; const take = Math.min(N[k], left / c[k]); v += take * tau[k]; left -= take * c[k]; } return v; }
+  function segValue(B, key) { return knap(EX4.N, EX4.tau, EX4.c, B, key); }
+  const ratioKey = EX4.tau.map((t, i) => t / EX4.c[i]);
+  /* ====================== 图 12：预算 ====================== */
+  (function () {
+    const s = { mode: 'ex', B: 60, f: 0.1 }, ro = SC.readout('ro-bud'); let R0, D;
+    SC.segmented('ctl-bud', { label: '数据', options: [{ value: 'ex', label: '算例 5 个细分' }, { value: 'sim', label: '模拟' }], value: s.mode, onChange: v => { s.mode = v; ch.update(); } });
+    SC.slider('ctl-bud', { label: '算例预算 $B$', min: 0, max: 170, step: 2.5, value: s.B, onInput: v => { s.B = v; ch.update(); } });
+    SC.slider('ctl-bud', { label: '模拟预算（占全发成本）', min: 0.01, max: 1, step: 0.01, value: s.f, fmt: v => (100 * v).toFixed(0) + '%', onInput: v => { s.f = v; ch.update(); } });
+    const sd = SC.seedControl('ctl-bud', { seed: 712, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } }); R0 = newSeed(sd.rng());
+    const cost = x => 0.2 * Math.exp(0.6 * (x + 3));
+    function comp() { const R = SC.rng(R0), A = sim(R, 3000), T = fitT(R, A, 20), xp = M.range(0, 5000).map(() => -3 + 6 * R.random()), tr = xp.map(x => tauF(x)), th = xp.map(x => T.f1(x) - T.f0(x)), c = xp.map(cost), tot = M.sum(c);
+      const rule = (key, all) => { const o = M.range(0, xp.length).sort((a, b) => key[b] - key[a]).filter(i => all || key[i] > 0), cc = [], vv = []; let a = 0, v = 0; for (const i of o) { a += c[i]; v += tr[i]; cc.push(a); vv.push(v); } return f => { let lo = 0, hi = cc.length; while (lo < hi) { const m = (lo + hi) >> 1; if (cc[m] <= f * tot) lo = m + 1; else hi = m; } return lo ? vv[lo - 1] / xp.length : 0; }; };
+      const rnd = M.range(0, xp.length).map(() => R.random());
+      D = [['按真实 τ/c', rule(tr.map((v, i) => v / c[i]))], ['按估计 τ̂/c', rule(th.map((v, i) => v / c[i]))], ['只按 τ̂', rule(th)], ['随机发放', rule(rnd, true)]]; }
+    comp();
+    const ch = SC.chart('ch-bud', P => { const cols = [P.ink2, P.c[1], P.c[0], P.c[4]];
+      const simTxt = `模拟（预算 ${(100 * s.f).toFixed(0)}%）：` + D.map(([nm, f]) => `${nm} $${F(f(s.f), 4)}$`).join('，');
+      if (s.mode === 'ex') { const bs = M.linspace(0, 170, 341);
+        ro.set(`算例（$B=${s.B}$）：按 $\\tau/c$ 增益 $${F(segValue(s.B, ratioKey), 3)}$，按 $\\tau$ 增益 $${F(segValue(s.B, EX4.tau), 3)}$ &nbsp;·&nbsp; ` + simTxt);
+        return { data: [{ x: bs, y: bs.map(b => segValue(b, ratioKey)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: '按 τ/c' }, { x: bs, y: bs.map(b => segValue(b, EX4.tau)), mode: 'lines', line: { color: P.c[0], width: 3, dash: 'dash' }, name: '按 τ' }],
+          layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', x0: s.B, x1: s.B, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '预算 B' } }, yaxis: { title: { text: '总增益' } } } }; }
+      const fs = M.linspace(0, 1, 101);
+      ro.set(simTxt + ` &nbsp;·&nbsp; 算例 $B=${s.B}$：按 $\\tau/c$ $${F(segValue(s.B, ratioKey), 3)}$`);
+      return { data: D.map(([nm, f], j) => ({ x: fs, y: fs.map(f), mode: 'lines', line: { color: cols[j], width: j === 1 ? 3 : 2.2, dash: j === 3 ? 'dot' : 'solid' }, name: nm })),
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', x0: s.f, x1: s.f, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '预算 / 全发总成本' } }, yaxis: { title: { text: '每用户真实增益' } } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'c01', label: 'C01 因果推断 I', x: 10, y: 10, chapter: 'C01', tip: '潜在结果与 CATE 的识别条件' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 10, y: 36, chapter: 'C02', tip: 'DR 伪结局 = AIPW 的逐样本项；R 学习器的常数版 = DML' },
+    { id: 'a11', label: 'A11 线性回归', x: 10, y: 62, chapter: 'A11', tip: 'FWL：残差对残差 → Robinson 分解' },
+    { id: 'b07', label: 'B07 集成学习', x: 10, y: 88, chapter: 'B07', tip: '因果森林 = 诚实树的平均 + 森林权重' },
+    { id: 'self', label: 'F07 异质效应', x: 46, y: 50, self: true, tip: '元学习器、因果森林、BLP/GATES、Qini、策略学习' },
+    { id: 'b02', label: 'B02 模型评估', x: 82, y: 10, chapter: 'B02', tip: '校准图 / Qini 是效应版的校准曲线 / AUC' },
+    { id: 'c03', label: 'C03 实验设计', x: 82, y: 32, chapter: 'C03', tip: '检验异质性需要随机化的留出样本' },
+    { id: 'c11', label: 'C11 老虎机', x: 82, y: 54, chapter: 'C11', tip: '上下文老虎机：在线版的策略学习' },
+    { id: 'f10', label: 'F10 影响函数', x: 82, y: 76, chapter: 'F10', tip: '为什么 DR / R 损失是 Neyman 正交的；效率界' },
+    { id: 'f03', label: 'F03 高维推断 I', x: 46, y: 92, chapter: 'F03', tip: '后双重选择：同样先去掉 X 对 Y 与 T 的作用' },
+  ], [
+    { from: 'c01', to: 'self' }, { from: 'c02', to: 'self' }, { from: 'a11', to: 'self' }, { from: 'b07', to: 'self' },
+    { from: 'self', to: 'b02' }, { from: 'c03', to: 'self' }, { from: 'self', to: 'c11' }, { from: 'self', to: 'f10' }, { from: 'f03', to: 'self' },
+  ], { height: 360 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-f07', () => {
+    const rows = [], R = SC.rng(7007);
+    rows.push({ name: '算例 1：$\\hat\\tau=\\sum r\\tilde y/\\sum r^2=2.2/1.63$', analytic: 2.2 / 1.63, numeric: rSlope(EX1.r, EX1.yt), tol: 1e-12 });
+    { let lo = -5, hi = 5; const L = a => M.sum(EX1.r.map((v, i) => (EX1.yt[i] - a * v) ** 2)); for (let k = 0; k < 200; k++) { const m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3; if (L(m1) < L(m2)) hi = m2; else lo = m1; } rows.push({ name: '算例 1：三分法最小化 R 损失 = 闭式解 1.3497', analytic: 1.3497, numeric: (lo + hi) / 2, tol: 1e-4 }); }
+    rows.push({ name: '算例 1：用户 5 的权重 $0.64/1.63=0.393$', analytic: 0.393, numeric: 0.64 / 1.63, tol: 1e-3 });
+    { const x0 = 1, e0 = sig(0.8 * x0), m = mu0(x0) + e0 * tauF(x0); let a = 0, na = 0, b = 0, nb = 0; for (let i = 0; i < 200000; i++) { const t = R.random() < e0 ? 1 : 0, y = mu0(x0) + t * tauF(x0) + R.normal(); if (t) { a += y - m; na++; } else { b += y - m; nb++; } }
+      rows.push({ name: 'Robinson：$\\E[Y-m\\mid T=1]=(1-e)\\tau$（$x=1$，MC $2\\times10^5$）', analytic: (1 - e0) * tauF(x0), numeric: a / na, tol: 0.015 });
+      rows.push({ name: 'Robinson：$\\E[Y-m\\mid T=0]=-e\\tau$', analytic: -e0 * tauF(x0), numeric: b / nb, tol: 0.015 }); }
+    rows.push({ name: '算例 2：$\\bar\\varphi=0.0896$', analytic: 0.0896, numeric: M.mean(EX2.phi), tol: 1e-4 });
+    rows.push({ name: '算例 2：$\\varphi_3=0.3+(1-1.5)/0.25=-1.7$', analytic: -1.7, numeric: EX2.phi[2], tol: 1e-12 });
+    { const e = 0.3, eh = 0.45, m1 = 2.0, m0 = 0.7, h1 = 1.6, h0 = 1.1, direct = h1 - h0 + e * (m1 - h1) / eh - (1 - e) * (m0 - h0) / (1 - eh), formula = (m1 - m0) + (e - eh) * ((m1 - h1) / eh + (m0 - h0) / (1 - eh));
+      rows.push({ name: 'DR 偏差公式：$\\E[\\varphi\\mid x]=\\tau+(e-\\hat e)[\\cdots]$（任取一组数）', analytic: formula, numeric: direct, tol: 1e-12 }); }
+    { const n = 200000; let s1 = 0, s2 = 0; const S = sim(R, n, { g: 1 }); for (let i = 0; i < n; i++) { const { x, t, y, e } = { x: S.x[i], t: S.t[i], y: S.y[i], e: S.e[i] }; s1 += 1.5 - 1.0 + t * (y - 1.5) / e - (1 - t) * (y - 1.0) / (1 - e); s2 += tauF(x) + t * (y - mu0(x) - tauF(x)) / 0.5 - (1 - t) * (y - mu0(x)) / 0.5; }
+      rows.push({ name: 'DR：$\\hat\\mu$ 错（常数）、$\\hat e$ 对，$\\E\\varphi\\approx$ ATE 0.2', analytic: 0.2, numeric: s1 / n, tol: 0.06 });
+      rows.push({ name: 'DR：$\\hat\\mu$ 对、$\\hat e$ 错（0.5），$\\E\\varphi\\approx0.2$', analytic: 0.2, numeric: s2 / n, tol: 0.04 }); }
+    { const n = 100000, S = sim(R, n), ph = S.x.map((x, i) => tauF(x) + S.t[i] * (S.y[i] - mu0(x) - tauF(x)) / 0.5 - (1 - S.t[i]) * (S.y[i] - mu0(x)) / 0.5);
+      rows.push({ name: '随机实验中 $\\mathrm{sd}(\\varphi)=\\sqrt{E[1/e+1/(1-e)]+\\Var\\tau}=\\sqrt{4.648}$', analytic: Math.sqrt(4 + 0.648), numeric: M.sd(ph), tol: 0.03 }); }
+    rows.push({ name: 'ATE 与 $h$ 无关：$\\frac16\\int_{-3}^3\\tau(x;h=1.3)dx=0.2$', analytic: 0.2, numeric: M.integrate(x => tauF(x, 1.3), -3, 3) / 6, tol: 1e-8 });
+    rows.push({ name: '最优增益 $\\E[\\tau^+]=0.4681$（数值积分）', analytic: tauPosGain(1).g, numeric: M.integrate(x => Math.max(0, tauF(x)), -3, 3, 1e-10) / 6, tol: 1e-5 });
+    rows.push({ name: '小户组真实 CATE $=-0.475$', analytic: -0.475, numeric: M.integrate(x => tauF(x), -3, -1.5) / 1.5, tol: 1e-8 });
+    { const x0 = 0.5, f = 5; let s = 0; const n = 200000; for (let i = 0; i < n; i++) { const t = R.random() < 0.5 ? 1 : 0, y = mu0(x0) + t * tauF(x0) + R.normal(); s += (y - f) * (t - 0.5) / 0.25; } rows.push({ name: '变换结局：$\\E[H\\mid x]=\\tau(x)$，$f\\equiv5$（任意）', analytic: tauF(x0), numeric: s / n, tol: 0.04 }); }
+    { const v = 0.01; let s = 0; const n = 200000; for (let i = 0; i < n; i++) { const x = R.random(), tb = x < 0.5 ? 0.5 : 1.5, th = tb + Math.sqrt(v) * R.normal(); s += (2 * x - th) ** 2; } rows.push({ name: '因果树 MSE 分解：$\\E\\tau^2-\\sum P\\bar\\tau^2+\\sum P\\Var\\hat\\tau$（$\\tau=2x$，两片叶）', analytic: 4 / 3 - (0.5 * 0.25 + 0.5 * 2.25) + v, numeric: s / n, tol: 0.003 }); }
+    { const ds = []; for (let r = 0; r < 4000; r++) { let a = 0, b = 0; for (let i = 0; i < 50; i++) { a += R.normal(); b += R.normal(); } ds.push(a / 50 - b / 50); } rows.push({ name: '叶内方差 $V=\\sigma^2/n_1+\\sigma^2/n_0=0.04$（MC）', analytic: 0.04, numeric: M.variance(ds), tol: 0.004 }); }
+    { const D = sim(R, 800), X1 = D.x.map(v => [v]), perm = R.shuffle(M.range(0, 800)), I = perm.slice(0, 200), J = perm.slice(200, 400); let wsum = 0; const al = new Array(800).fill(0), q = 0.3;
+      for (let b = 0; b < 5; b++) { const root = ctGrow(X1, D.t, D.y, R.shuffle(I).slice(0, 150), 0, 50, 10); ctLeaves(root); const L = ctFind(root, [q]), mem = J.filter(i => ctFind(root, X1[i]) === L); mem.forEach(i => (al[i] += 1 / mem.length / 5)); }
+      wsum = M.sum(al); rows.push({ name: '森林权重 $\\sum_i\\alpha_i(x)=1$', analytic: 1, numeric: wsum, tol: 1e-9 });
+      const r = D.t.map(t => t - 0.5), th = M.sum(al.map((a, i) => a * r[i] * D.y[i])) / M.sum(al.map((a, i) => a * r[i] * r[i])); rows.push({ name: '局部矩方程在 $\\hat\\tau(x)$ 处为 0', analytic: 0, numeric: M.sum(al.map((a, i) => a * r[i] * (D.y[i] - th * r[i]))), tol: 1e-9 }); }
+    { const n = 40000, S = sim(R, n), H = S.y.map((y, i) => (y - mu0(S.x[i])) * (S.t[i] - 0.5) / 0.25), b = blp(S.x.map(x => tauF(x)), H), bn = blp(S.x.map(() => R.normal()), H);
+      rows.push({ name: 'BLP：得分 = 真值时 $\\beta_2=1$（$n=40000$）', analytic: 1, numeric: b.b2, tol: 0.06 });
+      rows.push({ name: 'BLP：$\\beta_1=$ ATE 0.2', analytic: 0.2, numeric: b.b1, tol: 0.06 });
+      rows.push({ name: 'BLP：纯噪声得分 $\\beta_2=0$', analytic: 0, numeric: bn.b2, tol: 0.06 });
+      const g = groups(S.x.map(x => tauF(x)), H, 5); rows.push({ name: 'GATES 的平均 = $H$ 的均值（等分组，恒等式）', analytic: M.mean(H), numeric: M.mean(g.map(v => v.m)), tol: 1e-12 }); }
+    { const Q = qini(EX3.s, EX3.t, EX3.y); rows.push({ name: '算例 3：$Q(4)=4$', analytic: 4, numeric: Q[4], tol: 1e-12 }); rows.push({ name: '算例 3：$Q(7)=7-4\\cdot4/3$', analytic: 7 - 16 / 3, numeric: Q[7], tol: 1e-12 });
+      rows.push({ name: '算例 3：Qini 系数 0.1901', analytic: 0.1901, numeric: qiniCoef(Q), tol: 1e-4 }); rows.push({ name: '$Q(n)=N_T(\\bar y_T-\\bar y_C)=4(7/4-5/4)$', analytic: 2, numeric: Q[8], tol: 1e-12 }); }
+    rows.push({ name: '习题 4：$Q(5)=2.5$', analytic: 2.5, numeric: qini([6, 5, 4, 3, 2, 1], [1, 1, 0, 1, 0, 0], [2, 1, 0, 1, 1, 0])[5], tol: 1e-12 });
+    rows.push({ name: '习题 2：$\\hat\\tau=1.35/1.125=1.2$', analytic: 1.2, numeric: rSlope([0.5, -0.5, 0.75, -0.25], [1, -0.4, 0.9, 0.1]), tol: 1e-12 });
+    rows.push({ name: '算例 4：按 $\\tau/c$，$B=60$ 增益 47', analytic: 47, numeric: segValue(60, ratioKey), tol: 1e-9 });
+    rows.push({ name: '算例 4：按 $\\tau$，$B=60$ 增益 30', analytic: 30, numeric: segValue(60, EX4.tau), tol: 1e-9 });
+    { let best = 0; for (let m = 0; m < 32; m++) { let c = 0, v = 0; for (let k = 0; k < 5; k++) if (m >> k & 1) { c += EX4.N[k] * EX4.c[k]; v += EX4.N[k] * EX4.tau[k]; } if (c <= 60) best = Math.max(best, v); } rows.push({ name: '算例 4：整段发放（穷举 32 种）的最优 = 36（只发 B），低于分数背包 47', analytic: 36, numeric: best, tol: 1e-9 }); }
+    rows.push({ name: '算例 4：所有正效应细分全发的增益 96.5', analytic: 96.5, numeric: segValue(1000, ratioKey), tol: 1e-9 });
+    { const n = 200000, S = sim(R, n); let si = 0, sd = 0; for (let i = 0; i < n; i++) { const pi = Math.abs(S.x[i]) < 1.5 ? 1 : 0; si += pi * (S.t[i] ? S.y[i] / 0.5 : -S.y[i] / 0.5); sd += pi * (tauF(S.x[i]) + (S.t[i] ? (S.y[i] - mu0(S.x[i]) - tauF(S.x[i])) / 0.5 : -(S.y[i] - mu0(S.x[i])) / 0.5)); }
+      rows.push({ name: '策略 $\\mathbb 1\\{|x|\\lt1.5\\}$ 的增益 0.4375：IPW 估计（MC）', analytic: trueGain(-1.5, 1.5), numeric: si / n, tol: 0.03 });
+      rows.push({ name: '同一策略：DR 估计（真扰动，MC）', analytic: trueGain(-1.5, 1.5), numeric: sd / n, tol: 0.02 }); }
+    rows.push({ name: '最优区间端点 $\\sqrt{1.1/0.3}=1.915$', analytic: 1.915, numeric: tauPosGain(1).c, tol: 1e-3 });
+    rows.push({ name: '习题 6：按 $\\tau/c$ 总增益 13.5', analytic: 13.5, numeric: knap([10, 10, 10], [1, 0.6, 1.5], [2, 0.5, 5], 20, [0.5, 1.2, 0.3]), tol: 1e-12 });
+    rows.push({ name: '习题 6：按 $\\tau$ 总增益 6', analytic: 6, numeric: knap([10, 10, 10], [1, 0.6, 1.5], [2, 0.5, 5], 20, [1, 0.6, 1.5]), tol: 1e-12 });
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

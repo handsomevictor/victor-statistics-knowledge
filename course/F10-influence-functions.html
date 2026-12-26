@@ -1,0 +1,1811 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F10 影响函数与半参数效率 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="F10">
+<main>
+
+<h1>F10 影响函数与半参数效率：每个数据点投了多少票</h1>
+<p class="subtitle">先看两个问题。第一个：手上有两年的日收益，算出了策略的夏普比率和 5% 期望损失（expected shortfall，ES），还要给它们各报一个标准误。第二个：用随机森林调整了用户特征，要给「手续费返还对成交额的平均效应」报一个置信区间。两个问题看起来毫不相干，答案却来自同一个工具：影响函数。它回答的是「往数据里多放一个点，估计值会移动多少」。把所有点的影响加起来取平均，就近似等于估计误差，标准误由此而来。影响函数还能做两件事。一是算出一个量最多能估得多准，这个极限叫效率界。二是修正机器学习带来的偏差，让置信区间重新可信。C02 里的双稳健估计（AIPW）和双重机器学习，都可以从这一章的结果推出来。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>表里有些词还没讲过。先看左边的问题就行，词的意思可以查本节末尾的术语表。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>夏普、ES、相关系数长得都不一样，有没有统一的写法？</td><td>统计泛函与插件估计</td><td>3.1</td></tr>
+<tr><td>多放一个数据点，估计值会变多少？</td><td>Gateaux 导数、影响函数（均值、方差、分位数、相关、夏普、ES）</td><td>3.2</td></tr>
+<tr><td>怎样不做 Bootstrap 也能给出标准误？什么时候会失败？</td><td>von Mises 展开、广义 delta 方法、影响函数标准误</td><td>3.3</td></tr>
+<tr><td>一个量最多能估得多准？</td><td>参数子模型、切空间、有效影响函数、半参数效率界</td><td>3.4</td></tr>
+<tr><td>数据有缺失、处理不是随机分配时，这个极限是多少？谁能达到？</td><td>缺失数据均值与平均处理效应的有效影响函数；AIPW</td><td>3.5</td></tr>
+<tr><td>用机器学习估计了中间的函数，再直接代入，为什么会偏？怎么修？</td><td>一阶偏差、单步估计、估计方程、TMLE</td><td>3.6</td></tr>
+<tr><td>双重机器学习为什么要「正交」和「交叉拟合」？</td><td>Neyman 正交、样本分割与交叉拟合</td><td>3.7</td></tr>
+<tr><td>中间的函数要估得多准才够？</td><td>二阶余项与乘积速率条件 $\|\hat\mu-\mu\|\cdot\|\hat\pi-\pi\|=o_p(n^{-1/2})$</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">影响函数与 von Mises 展开（<a href="D09-robust-quantile.html">D09</a> 3.1）</div>
+  <p>影响函数（influence function，IF）量的是：往数据里掺进一点点数值 $x$，估计值会变多少。</p>
+  <p>写成公式要两样东西。$T(F)$ 表示「输入一个分布 $F$，输出一个数」，例如均值。$\delta_x$ 表示全部概率都堆在 $x$ 这一点上的分布，叫点质量。把 $F$ 的 $1-\varepsilon$ 份和 $\delta_x$ 的 $\varepsilon$ 份混在一起，看 $T$ 随 $\varepsilon$ 变得多快：</p>
+  $$\text{IF}(x;T,F)=\frac{d}{d\varepsilon}T\big((1-\varepsilon)F+\varepsilon\delta_x\big)\big|_{\varepsilon=0}$$
+  <p>D09 推导了两个例子：</p>
+  <ul>
+    <li>均值：$\text{IF}(x)=x-\mu$。点离均值越远，影响越大，没有上限。</li>
+    <li>$\tau$ 分位数：$\text{IF}(x)=\frac{\tau-\ind\{x\le q\}}{f(q)}$。$q$ 是分位数，$f(q)$ 是那里的密度，$\ind\{\cdot\}$ 在条件成立时取 1、否则取 0。它只看点在 $q$ 的哪一侧，所以只有两个取值，影响有上限。</li>
+  </ul>
+  <p>D09 还给出了 von Mises 展开。$\hat F_n$ 是经验分布，也就是给每个观测 $1/n$ 的概率。样本算出来的值，约等于真值加上所有点影响的平均：</p>
+  $$T(\hat F_n)\approx T(F)+\frac1n\sum_i\text{IF}(X_i)$$
+  <p>平均值服从中心极限定理，所以 $\sqrt n(T(\hat F_n)-T(F))\to\N(0,\E[\text{IF}^2])$。D09 关心的是 IF 的<em>形状</em>：有没有上限，决定了估计怕不怕极端值。本章关心两件别的事：IF 的<em>平方均值</em>，它决定方差；以及 IF 的<em>修正作用</em>，它能去掉偏差。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Delta 方法与夏普比率的标准误（<a href="A06-limit-theorems.html">A06</a> 3.4）</div>
+  <p>知道样本均值 $\bar X_n$ 的波动，怎么求 $g(\bar X_n)$ 的波动？Delta 方法说：在 $\mu$ 附近把 $g$ 当成直线，斜率是梯度 $\nabla g$。若 $\sqrt n(\bar X_n-\mu)\to\N(0,\Sigma)$ 且 $g$ 在 $\mu$ 处可微，则</p>
+  $$\sqrt n\big(g(\bar X_n)-g(\mu)\big)\to\N\big(0,\nabla g^\top\Sigma\nabla g\big)$$
+  <p>A06 用它推出：收益服从正态时，$\Var(\widehat{SR})\approx\frac1n(1+\frac{SR^2}2)$。收益不是正态时，要用 Mertens 修正 $\frac1n\big(1+\frac{SR^2}{2}-\gamma_1SR+\frac{\gamma_2}{4}SR^2\big)$。这里 $\gamma_1$ 是偏度，$\gamma_2$ 是超额峰度，也就是峰度减 3。本章 3.3 会看到，这条公式就是夏普比率影响函数的平方均值。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">得分、Fisher 信息与 Cramér–Rao 下界（<a href="A07-point-estimation.html">A07</a> 3.3、3.5）</div>
+  <p>估计的方差能不能一直降下去？不能，有一个底。设分布 $p(x;t)$ 由一个参数 $t$ 决定。对数密度对参数的导数 $s(x)=\partial_t\log p(x;t)$ 叫得分，它满足 $\E[s]=0$。Fisher 信息 $I=\E[s^2]$ 量的是数据对参数有多敏感：$I$ 越大，$t$ 越容易估准。</p>
+  <p>Cramér–Rao 下界说：对 $\psi(t)$ 的任意无偏估计，$\Var\ge\psi'(t)^2/(nI)$。最大似然估计（MLE）在正则条件下、样本很大时达到这个底。这条结果只管一个参数。3.4 节把它推广到「模型有无穷多个参数」的情形，办法是逐条检查所有一维的路径，取其中最大的那个底。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">插件原理与 Bootstrap（<a href="A10-resampling.html">A10</a> 3.1）</div>
+  <p>插件原理：要估计 $T(F)$，又不知道 $F$，就用经验分布 $\hat F_n$ 代替，算 $T(\hat F_n)$。样本均值就是这样来的。</p>
+  <p>Bootstrap 标准误：从手上的样本里有放回地重抽 $B$ 次，每次重算一遍 $T$，看这 $B$ 个结果的标准差。它不需要公式，代价是估计量要重算 $B$ 次。本章的影响函数标准误只需要算一次。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">MAR、IPW 与 AIPW（<a href="C09-missing-data.html">C09</a> 3.1、3.3；<a href="C02-causal-inference-2.html">C02</a> 3.2、3.4）</div>
+  <p>有些 $Y$ 没被记录下来，还想估计 $\E[Y]$。$R\in\{0,1\}$ 表示有没有记录到，$X$ 是总能看到的特征。随机缺失（missing at random，MAR）指「谁缺只和已经看到的 $X$ 有关」，写成 $R\perp Y\mid X$。$\pi(X)=\P(R=1\mid X)$ 是观测概率。</p>
+  <p>逆概率加权（IPW）给每个记录到的 $Y$ 乘上 $1/\pi(X)$，没记录到的算 0，加起来再除以总个数 $n$，也就是用 $RY/\pi(X)$ 的均值估计 $\E[Y]$。记录概率是 0.5 的那类数据只留下一半，所以每个算两份。</p>
+  <p>因果推断是同一个问题：每个人只看得到「接受处理」或「不接受」中的一种结果，另一种缺失。处理 $T$ 扮演 $R$ 的角色，$e(X)=\P(T=1\mid X)$ 叫倾向得分。C02 给出了增广逆概率加权（AIPW），也叫双稳健估计：先用回归模型 $\hat\mu_1,\hat\mu_0$ 预测两种结果，再用加权的残差修正：</p>
+  $$\hat\tau_{\text{AIPW}}=\frac1n\sum_i\Big[\hat\mu_1(X_i)-\hat\mu_0(X_i)+\frac{T_i(Y_i-\hat\mu_1(X_i))}{\hat e(X_i)}-\frac{(1-T_i)(Y_i-\hat\mu_0(X_i))}{1-\hat e(X_i)}\Big],$$
+  <p>$\hat e$ 和 $\hat\mu$ 只要有一个估对，样本足够多时 $\hat\tau_{\text{AIPW}}$ 就会靠近真值，所以叫双稳健。C02 还提到，双重机器学习用交叉拟合避免过拟合。</p>
+  <p>C02 留下了三个问题：<em>这个公式从哪里来？</em>为什么两个模型都对时它的方差最小？为什么换成机器学习之后，它的误差仍按 $1/\sqrt n$ 缩小，而直接代入回归预测做不到？本章 3.5–3.8 逐个回答。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>统计泛函</td><td>statistical functional</td><td>输入一整个分布、输出一个数的函数，记作 $T(F)$。均值、分位数、夏普、ES 都是</td></tr>
+<tr><td>插件估计</td><td>plug-in estimator</td><td>不知道真实分布，就把样本的经验分布代进去：$T(\hat F_n)$</td></tr>
+<tr><td>Gateaux 导数</td><td>Gateaux derivative</td><td>把分布往某个方向挪一点点，泛函变得多快：$\frac{d}{d\varepsilon}T(F+\varepsilon H)\big|_0$</td></tr>
+<tr><td>影响函数</td><td>influence function (IF)</td><td>往数据里掺进一点点数值 $x$，估计值会变多少，按掺进去的比例折算</td></tr>
+<tr><td>von Mises 展开</td><td>von Mises expansion</td><td>泛函的一阶泰勒展开：$T(G)-T(F)\approx\int\text{IF}\,d(G-F)$。用在样本上，就是「误差 ≈ 平均影响」</td></tr>
+<tr><td>$\sqrt n$ 速率</td><td>root-n rate</td><td>误差大约按 $1/\sqrt n$ 缩小：数据变成 4 倍，误差减半。普通的样本均值就是这样</td></tr>
+<tr><td>$o_p(n^{-1/2})$</td><td>little o in probability</td><td>随机，但比 $1/\sqrt n$ 更快地趋于 0。标准误是 $1/\sqrt n$ 量级，所以这样的误差可以忽略</td></tr>
+<tr><td>渐近线性</td><td>asymptotically linear</td><td>估计误差等于某个函数的样本平均，外加可忽略的零头：$\hat\theta-\theta=\frac1n\sum\varphi(X_i)+o_p(n^{-1/2})$。这个 $\varphi$ 就是该估计量的影响函数</td></tr>
+<tr><td>半参数模型</td><td>semiparametric model</td><td>只关心一两个数，其余部分是形状任意的未知函数，不假设公式</td></tr>
+<tr><td>扰动参数</td><td>nuisance parameter</td><td>不关心、但不估计它就算不出目标的量，如 $\pi(x)$、$\mu(x)$。正文里直接写 nuisance</td></tr>
+<tr><td>参数子模型</td><td>parametric submodel</td><td>从真实分布出发，只用一个数 $t$ 控制的一小段变化路径 $\{P_t\}$，它的得分记作 $s$</td></tr>
+<tr><td>切空间</td><td>tangent space</td><td>模型允许分布往哪些方向变：所有子模型的得分合起来构成的空间</td></tr>
+<tr><td>有效影响函数</td><td>efficient influence function (EIF)</td><td>能描述目标怎样变化、又完全落在切空间里的那个函数。它的方差就是效率界</td></tr>
+<tr><td>效率界</td><td>efficiency bound</td><td>方差的底：行为正常的估计量，样本再大，$n\times$ 方差也不会比它小</td></tr>
+<tr><td>单步估计</td><td>one-step estimator</td><td>先直接代入，再加上影响函数的样本平均作为修正</td></tr>
+<tr><td>TMLE</td><td>targeted maximum likelihood estimation</td><td>目标最大似然估计：不改最后的答案，而是微调中间的预测函数，让直接代入就等于修正过</td></tr>
+<tr><td>Neyman 正交</td><td>Neyman orthogonality</td><td>方程对 nuisance 的小误差不敏感：误差是 0.1，传到答案里的只有 0.01 那个量级</td></tr>
+<tr><td>交叉拟合</td><td>cross-fitting</td><td>数据分成 $K$ 份，用 $K-1$ 份学 nuisance，在剩下一份上计算，再轮换</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>D09：影响函数的定义、均值与分位数的 IF</li>
+      <li>A06：中心极限定理、Delta 方法；A07：得分、Fisher 信息、Cramér–Rao</li>
+      <li>A10：插件原理、Bootstrap</li>
+      <li>C09：随机缺失；C02：IPW、AIPW、双稳健</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手算夏普、ES、相关系数这类光滑泛函的影响函数，并据此写出标准误</li>
+      <li>判断影响函数标准误何时可信：看尾部厚度，看需要几阶矩</li>
+      <li>说清「效率界」是什么，推导缺失数据均值与平均处理效应的有效影响函数</li>
+      <li>解释直接代入机器学习预测为什么有一阶偏差，并用单步估计或 TMLE 修正</li>
+      <li>说清 Neyman 正交、交叉拟合与乘积速率条件各自解决什么问题</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一个数据点投了多少票</h2>
+<p>先看一个日常问题。你的策略跑了两年。加密市场全年无休，所以有 $n=730$ 个日收益。日均收益约 0.2%，日波动约 4%，年化波动约 $4\%\times\sqrt{365}\approx76\%$，和 BTC 差不多。真实的日夏普是 $0.2/4=0.05$，年化 $0.05\times\sqrt{365}=0.955$。你算出了样本夏普和 5% ES，也就是最差的 5% 日子里平均亏多少。老板问：「误差有多大？」</p>
+<p>有三种做法：</p>
+<ol>
+  <li><strong>Delta 方法。</strong>把估计量写成样本均值、样本方差的函数，再求梯度。夏普还行。ES 没法写成均值和方差的函数，不知道该对什么求梯度。</li>
+  <li><strong>Bootstrap 2000 次。</strong>可行。但每次都要重算 2000 遍，放进每天跑的监控任务里就嫌慢，而且你不知道它什么时候会失效。</li>
+  <li><strong>影响函数。</strong>给每一天算一个数 $\hat\varphi_i$，表示「这一天把估计值推动了多少」，然后标准误 $=\sqrt{\frac1{n^2}\sum_i\hat\varphi_i^2}$。只算一遍。</li>
+</ol>
+<p>第 3 种做法准不准？Python [1] 模拟了 730 天的厚尾收益。夏普的标准误，影响函数给出 0.0369，自写的 Bootstrap 给出 0.0374，<code>scipy.stats.bootstrap</code> 给出 0.0366，而反复模拟得到的真值是 0.0375。几种算法一致。</p>
+<p>用这个标准误算出的年化夏普区间是 −1.87 到 0.90，没有套住真值 0.955。95% 区间本来就有 5% 的机会漏掉，这次恰好碰上。它也提醒我们，两年数据能说明的东西很少：真实年化夏普 0.955 的策略，样本夏普可以是 −0.49。</p>
+<p>ES 就没这么顺利。影响函数给出 0.572，Bootstrap 给出 0.561，真值是 0.688，两种方法都低估了 17% 左右。尾部的数据太少，这个困难 3.3 节会专门讨论。</p>
+<p><strong>为什么叫「投票」。</strong>用四天的收益看最清楚：1%、2%、3%、6%，平均 3%。第五天跌了 7%，五天的平均变成 $(12-7)/5=1$%，掉了 2 个百分点。这个 2 可以直接算：第五天离原来的平均差 $-7-3=-10$，除以 5 天，就是 −2。所以在均值这里，每个点的「票」就是它离均值多远，$X_i-\mu$；票除以天数，就是它推动估计值的幅度。</p>
+<p>别的估计量也有自己的票。中位数的票只有「在上面」和「在下面」两种，不管离得多远。夏普比率的票是标准化收益减去一个波动率修正。不管哪一种，估计误差都近似等于所有票的平均：</p>
+$$\hat\theta-\theta\approx\frac1n\sum_i\varphi(X_i)$$
+<p>独立的数取平均，结果近似正态，方差是 $\E[\varphi^2]/n$。3.3 节就是把这句话说严格。</p>
+<p><strong>第二个场景：机器学习的偏差。</strong>交易所想知道「手续费返还」对用户 30 天成交额的平均效应。返还不是随机发放的，活跃用户更可能拿到，所以要调整几十个用户特征。你用随机森林学出两个预测函数：$\hat\mu_1(x)$ 是特征为 $x$ 的用户拿到返还时的成交额，$\hat\mu_0(x)$ 是没拿到时的。然后把每个人的预测差取平均：$\frac1n\sum_i[\hat\mu_1(X_i)-\hat\mu_0(X_i)]$。</p>
+<p>问题出在随机森林身上。为了让预测更稳，它会把预测往附近数据的平均值拉，这叫正则化，代价是有一点偏差。这个偏差会<em>一阶地</em>传进答案，也就是大致一比一地传进去。偏差随样本缩小得比 $n^{-1/2}$ 慢，而区间宽度按 $n^{-1/2}$ 缩小。于是样本越多，区间缩得很快，偏差却跟不上。区间套住真值的比例叫覆盖率，它本来应该是 95%，这时反而越来越低。</p>
+<p>修正的办法还是影响函数：把「估计出来的影响函数的平均」加回去，正好抵消这份一阶偏差。这叫单步估计。修正时还要多估一个函数：特征为 $x$ 的用户拿到返还的概率 $\hat e(x)$，也就是倾向得分。修正之后，剩下的误差大致是「成交额预测的误差」<em>乘以</em>「这个概率的误差」，两个小数相乘就更小了。C02 的 AIPW 就是这样来的。Python [8] 用一个有缺失的数据集试过：随机森林直接代入，偏差约为标准差的 0.64 倍；单步修正后降到 0.22 倍。</p>
+<p><strong>第三个场景：最好能做到多好。</strong>假设交易所的 API 在剧烈行情时更容易断档，而你想估计全时段的平均价差。丢掉的数据找不回来，所以无论用什么方法，方差都有一个底。这个底由数据怎样缺失决定，和方法多聪明无关。3.5 节会把它算出来。在 Python [6] 的例子里，这个底是 17.90，而 IPW 的方差是它的两倍多，哪怕 IPW 用的是真实的观测概率。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 统计泛函与插件估计</h3>
+<p>均值、夏普、ES 的公式各不相同，如果每个都单独推标准误，要推很多遍。换个角度，它们都是同一类东西：给我一个收益分布，还你一个数。</p>
+<p>设数据 $X_1,\dots,X_n\iid F$，也就是独立地来自同一个分布 $F$。$F$ 属于某个分布集合 $\mathcal F$，这个集合叫模型。我们关心的量写成 $T:\mathcal F\to\R$，读作「把 $\mathcal F$ 里的一个分布变成一个实数」。这样的 $T$ 叫泛函。</p>
+<p>真实的 $F$ 不知道，但样本本身也能当成一个分布：给每个观测 $1/n$ 的概率。它就是经验分布，写成 $\hat F_n=\frac1n\sum_i\delta_{X_i}$，其中 $\delta_x$ 是全部概率堆在 $x$ 处的点质量。把它代进 $T$，得到的 $T(\hat F_n)$ 就是一个估计量。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">统计泛函与插件估计</div>
+  <p>统计泛函 $T:\mathcal F\to\R$ 把分布映到一个数；插件估计 $\hat\theta=T(\hat F_n)$。本章的例子（$X$ 为日收益，单位 %）：</p>
+  $$\begin{aligned}
+  &\text{均值 } \mu(F)=\textstyle\int x\,dF,\quad \text{方差 } \sigma^2(F)=\textstyle\int(x-\mu)^2dF,\quad \text{夏普 } SR(F)=\mu(F)/\sigma(F),\\
+  &\text{分位数 } q_\alpha(F)=F^{-1}(\alpha),\quad \text{ES}_\alpha(F)=-\tfrac1\alpha\textstyle\int_0^\alpha F^{-1}(u)\,du\ \ (\text{损失取正}),\quad \rho(F)=\dfrac{\Cov_F(X,Y)}{\sigma_X\sigma_Y}.
+  \end{aligned}$$
+</div>
+<p>$\int h(x)\,dF$ 就是「按分布 $F$ 对 $h(x)$ 取平均」。换成经验分布，它变成样本平均 $\frac1n\sum_ih(X_i)$。ES 的公式是把最低的 $\alpha$ 那部分分位数取平均，再加个负号，让亏损显示为正数。</p>
+<p>插件估计不一定是你最熟悉的那个版本。样本方差 $\frac1n\sum(X_i-\bar X)^2$ 是插件，除以 $n-1$ 的版本（系数 $\frac1{n-1}$）不是。两者只差 $O(1/n)$ 的量级，样本大时没有区别。</p>
+<p>ES 的插件要小心零头。比如 50 天数据，最差的 5% 是 2.5 天，那第三差的一天只能算半天。设最差的三天是 −10%、−8%、−6%，ES 就是 $(10+8+0.5\times6)/2.5=8.4$%。一般的规则是：最小的 $\lfloor n\alpha\rfloor$ 个观测全额计入，第 $\lfloor n\alpha\rfloor+1$ 个按零头 $n\alpha-\lfloor n\alpha\rfloor$ 计入，再除以 $n\alpha$。$\lfloor\cdot\rfloor$ 表示向下取整。</p>
+<p>这样算，数据变一点，ES 也只变一点，不会突然跳动。如果图省事，只取「最小的 $\lfloor n\alpha\rfloor$ 个的平均」，$n\alpha$ 跨过整数时结果会跳一下。本章的代码起初就是这样写的，结果 3.2 节的经验影响函数完全对不上理论。</p>
+<p>把估计量看成泛函，好处在这里：样本足够大时，$\hat F_n$ 和 $F$ 只差一点点，$\hat F_n-F$ 是一个「小扰动」。只要知道 $T$ 在 $F$ 附近变得多快，也就是它的导数，就知道 $T(\hat F_n)$ 会在 $T(F)$ 附近怎样波动。</p>
+<p>「只差一点点」有两条定理保证。Glivenko–Cantelli 定理（<a href="C10-nonparametric.html">C10</a>）说，样本越来越多时，经验分布函数的整条曲线都贴近真正的分布函数。Donsker 定理说，贴近的速度是 $n^{-1/2}$，和样本均值一样快。</p>
+<p>这和 A06 的 delta 方法是同一个想法。差别只在自变量：A06 里是几个样本矩，这里是整个分布。</p>
+<h3>3.2 Gateaux 导数与影响函数</h3>
+<p>普通函数的导数问的是：自变量挪一点点，结果变多少。现在自变量是一整个分布，「挪一点点」要先说清楚往哪里挪。最简单的办法是选定另一个分布 $G$ 当方向，从 $F$ 朝 $G$ 走一小步：把 $F$ 的 $1-\varepsilon$ 份和 $G$ 的 $\varepsilon$ 份混在一起。混合之后仍然是一个分布，可以照样代进 $T$。这样得到的方向导数叫 Gateaux 导数。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">Gateaux 导数与影响函数</div>
+  <p>$T$ 在 $F$ 处沿方向 $G-F$ 的 Gateaux 导数为</p>
+  $$T'_F(G-F)=\lim_{\varepsilon\to0^+}\frac{T(F+\varepsilon(G-F))-T(F)}{\varepsilon},$$
+  <p>其中 $\varepsilon\in[0,1]$，$F+\varepsilon(G-F)=(1-\varepsilon)F+\varepsilon G$ 仍是一个分布。若它关于 $G$ 是线性的，可写成 $T'_F(G-F)=\int\text{IF}(x)\,d(G-F)(x)$，其中</p>
+  $$\text{IF}(x;T,F)=T'_F(\delta_x-F)=\frac{d}{d\varepsilon}T\big((1-\varepsilon)F+\varepsilon\delta_x\big)\Big|_{\varepsilon=0},\qquad \E_F[\text{IF}(X)]=0.$$
+</div>
+<p>影响函数就是把方向 $G$ 选成点质量 $\delta_x$ 时的导数：往分布里掺进一点点数值 $x$，$T$ 变得多快。$n$ 个样本里加一个点，相当于 $\varepsilon\approx1/n$，所以估计值大约变动 $\text{IF}(x)/n$。</p>
+<p>框里的「线性」是说：沿几个方向混合着走，结果等于各个方向的结果按同样比例加起来。所以只要知道每一个点质量方向的导数，任何方向的导数都能拼出来。</p>
+<p>框里还有一条：影响函数的平均是 0，$\E_F[\text{IF}]=0$。原因也是线性。按 $F$ 的比例把所有点质量混在一起，得到的正好是 $F$ 自己，等于没挪动：</p>
+$$\int\text{IF}(x)\,dF(x)=\int T'_F(\delta_x-F)\,dF(x)=T'_F\big(\int\delta_x\,dF(x)-F\big)=T'_F(0)=0$$
+<p>手算影响函数只需要两条规则：</p>
+<ul>
+  <li><strong>(i) 均值型泛函。</strong>$T(F)=\int h\,dF$ 的 IF 是 $h(x)-T(F)$。掺进比例 $\varepsilon$ 的 $x$ 之后，平均值是 $(1-\varepsilon)T(F)+\varepsilon h(x)$，对 $\varepsilon$ 求导就得到它。</li>
+  <li><strong>(ii) 链式法则。</strong>若 $T=g(T_1,\dots,T_k)$，则 $\text{IF}_T=\sum_j\partial_jg\cdot\text{IF}_{T_j}$。这就是对 $\varepsilon$ 求导时的普通链式法则：每个零件变多少，乘以结果对这个零件有多敏感，再加起来。</li>
+</ul>
+<p>下面用这两条规则，依次算方差、夏普、相关系数和 ES。</p>
+
+<p><strong>方差。</strong>把方差拆成两个零件：$\sigma^2(F)=\int x^2dF-\mu(F)^2$，也就是「平方的平均减去平均的平方」。分别算出两个零件的 IF，再相减：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{IF}_{\int x^2dF}(x) &= x^2-\E[X^2] && \text{规则 (i)，取 }h(x)=x^2 \\
+\text{IF}_{\mu^2}(x) &= 2\mu\,(x-\mu) && \text{规则 (ii)，}g(\mu)=\mu^2\text{ 的导数是 }2\mu \\
+\text{IF}_{\sigma^2}(x) &= x^2-\E[X^2]-2\mu(x-\mu)=(x-\mu)^2-\sigma^2 && \text{相减并配方：}x^2-2\mu x+\mu^2-(\E X^2-\mu^2)
+\end{aligned}
+$$
+</div>
+<p>读法很直接：离均值的距离平方，超过方差的那部分，就是这个点的影响。离均值很远时，距离再翻倍，影响大约变成 4 倍，所以方差很怕极端值。</p>
+<p>用这个 IF 可以算出样本方差的波动。$n\times$ 方差趋于 IF 的平方均值：$\E[\text{IF}^2]=\E[(X-\mu)^4]-\sigma^4=\sigma^4(\kappa-1)$，其中 $\kappa=\E[(X-\mu)^4]/\sigma^4$ 是峰度，正态为 3。尾巴越厚，峰度越大，方差就越难估。式子里有四次方的平均，所以<strong>需要四阶矩有限</strong>。加密资产的收益不一定满足这一点，3.3 节会实测。</p>
+
+<p><strong>夏普比率。</strong>$SR=\mu/\sigma$。均值的 IF 已经知道，还差标准差的。标准差是方差开根号，$\sigma=\sqrt{\sigma^2}$，用链式法则一步就能得到。然后再对 $\mu/\sigma$ 用一次链式法则：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{IF}_\sigma(x) &= \frac{1}{2\sigma}\text{IF}_{\sigma^2}(x)=\frac{(x-\mu)^2-\sigma^2}{2\sigma} && \text{链式法则，}\tfrac{d}{dv}\sqrt v=\tfrac1{2\sqrt v} \\
+\text{IF}_{SR}(x) &= \frac{1}{\sigma}\text{IF}_\mu(x)-\frac{\mu}{\sigma^2}\text{IF}_\sigma(x) && \partial_\mu(\mu/\sigma)=1/\sigma,\ \partial_\sigma(\mu/\sigma)=-\mu/\sigma^2 \\
+&= z-\frac{SR}{2}\,(z^2-1),\qquad z=\frac{x-\mu}{\sigma} && \text{代入两个 IF，并用 }SR=\mu/\sigma
+\end{aligned}
+$$
+</div>
+<p>$z$ 是标准化收益，也就是离均值几个标准差。第一项 $z$ 说：赚钱的日子提高夏普。第二项是波动修正：离均值超过一个标准差的日子，不论涨跌，都会推高波动率，夏普因此下降，力度是 $SR/2$。</p>
+<p>日频的 $SR$ 很小，这里是 0.05，所以第二项几乎看不见，IF 差不多就是 $z$，平方均值约等于 1。A06 说「年化夏普的标准误约为 $1/\sqrt{\text{年数}}$」，原因就在这里。</p>
+
+<p><strong>相关系数。</strong>先把两个收益都标准化：$u=(x-\mu_X)/\sigma_X$，$v=(y-\mu_Y)/\sigma_Y$。相关系数 $\rho=\sigma_{XY}/(\sigma_X\sigma_Y)$ 由协方差和两个方差这三个零件组成，它们的 IF 分别是 $\sigma_X\sigma_Y(uv-\rho)$、$\sigma_X^2(u^2-1)$、$\sigma_Y^2(v^2-1)$。协方差的推导和方差一样，把 $x^2$ 换成 $xy$ 即可。乘除法取对数会变成加减法，求导更省事：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{IF}_\rho &= \frac{\text{IF}_{\sigma_{XY}}}{\sigma_X\sigma_Y}-\frac{\rho}{2}\frac{\text{IF}_{\sigma_X^2}}{\sigma_X^2}-\frac{\rho}{2}\frac{\text{IF}_{\sigma_Y^2}}{\sigma_Y^2} && \log\rho=\log\sigma_{XY}-\tfrac12\log\sigma_X^2-\tfrac12\log\sigma_Y^2\text{ 求导，两边再乘 }\rho \\
+&= (uv-\rho)-\frac\rho2(u^2-1)-\frac\rho2(v^2-1)=uv-\frac{\rho}{2}(u^2+v^2) && \text{代入三个 IF；}-\rho\text{ 与两个 }+\tfrac\rho2\text{ 抵消}
+\end{aligned}
+$$
+</div>
+<p>算一个例子。两个交易所的 BTC 分钟收益相关系数是 $\rho=0.5$。某一分钟 A 所出现一个坏报价，标准化后 $(u,v)=(3,-3)$：A 所涨了 3 个标准差，B 所跌了 3 个。代入公式，$\text{IF}=-9-0.25\times18=-13.5$。如果一共有 $n=500$ 分钟的数据，这一个点就让 $\hat\rho$ 下降约 $13.5/500=0.027$（Python [2]）。图 2 画出了 IF 在整个平面上的形状：沿 $u=v$ 方向，也就是同涨同跌的极端点，把相关系数往上推；沿 $u=-v$ 方向，一涨一跌的极端点往下拉。两边都随距离的平方增长。</p>
+
+<p><strong>ES。</strong>先算最低的 $\alpha$ 那部分收益的平均值 $L$，它叫下尾均值。分布连续时，$L(F)=\frac1\alpha\int_0^\alpha F^{-1}(u)du=\E[X\mid X\le q]$，而 $\text{ES}=-L$。$q$ 是 $\alpha$ 分位数。把 $L$ 写成 $\frac1\alpha\int x\,\ind\{x\le q(F)\}\,dF(x)$，会看到 $F$ 出现在两个地方：取平均用的权重，和界线 $q(F)$ 的位置。掺进一个点，两处都会动。所以求导也有两份：先固定界线，只动权重；再固定权重，只动界线。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{d}{d\varepsilon}L(F_\varepsilon)\Big|_0 &= \frac1\alpha\Big[x\,\ind\{x\le q\}-\alpha L\Big]+\frac1\alpha\,q\,f(q)\cdot\text{IF}_q(x) && \text{前一份动权重，用规则 (i)；后一份动界线 }q \\
+&= \frac1\alpha\big[x\ind\{x\le q\}-\alpha L\big]+\frac{q}{\alpha}\big(\alpha-\ind\{x\le q\}\big) && \text{D09：}\text{IF}_q=\tfrac{\alpha-\ind\{x\le q\}}{f(q)}\text{，}f(q)\text{ 约掉} \\
+\Rightarrow\ \text{IF}_L(x) &= \frac{(x-q)\,\ind\{x\le q\}}{\alpha}+q-L,\qquad \text{IF}_{\text{ES}}=-\text{IF}_L && \text{把含 }\ind\{x\le q\}\text{ 的两项合并}
+\end{aligned}
+$$
+</div>
+<p>第一行后一份里的 $q\,f(q)$ 是这样来的：界线往右挪一点点 $dq$，多圈进来的概率是 $f(q)\,dq$，这些点的数值都约等于 $q$。</p>
+<p>把 ES 和风险价值（Value at Risk，VaR）比一比，有两点不同。VaR 就是分位数，只是亏损取正。</p>
+<ul>
+  <li><strong>标准误谁好算。</strong>VaR 的 IF 含 $1/f(q)$，要算它的标准误，先得估计尾部的密度，而尾部数据很少。<strong>ES 的 IF 中密度约掉了</strong>，标准误直接从样本就能算。</li>
+  <li><strong>谁怕极端值。</strong>分位数的 IF 有上限：一个极端值和一个刚过线的值，影响一样大。<strong>ES 的 IF 在尾部线性增长，没有上限</strong>，所以 ES 对极端值敏感，不稳健。</li>
+</ul>
+<p>监管从 VaR 转向 ES 时，权衡的正是这两面。ES 能看到尾部有多深，而且是一致性风险度量：合并两个组合，算出的风险不会超过各自风险之和。代价是估计更依赖少数几个极端日子。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：暴跌日对方差与夏普的影响</div>
+  <p>设日收益 $F=\N(\mu,\sigma^2)$，$\mu=0.2\%$，$\sigma=4\%$，$SR=0.05$。某天跌了 $x=-10\%$。</p>
+  <p class="step"><b>第 1 步</b>标准化：$z=(x-\mu)/\sigma=(-10-0.2)/4=-2.55$。均值的 IF：$x-\mu=-10.2$（%）。</p>
+  <p class="step"><b>第 2 步</b>方差的 IF：$(x-\mu)^2-\sigma^2=104.04-16=88.04$（%²）。方差本身才 16，这一天投的票是它的 5.5 倍。</p>
+  <p class="step"><b>第 3 步</b>夏普的 IF：$z-\frac{SR}2(z^2-1)=-2.55-0.025\times5.5025=-2.55-0.1376=-2.6876$。几乎全部来自第一项，波动修正只有 0.14。</p>
+  <p class="step"><b>第 4 步</b>这一天让一年的夏普掉了多少？$n=365$ 时 $\Delta\widehat{SR}\approx\text{IF}/n=-0.00736$，这是日频的数。年化要乘 $\sqrt{365}$，得 $-0.141$。一个暴跌日就让年化夏普少了约 0.14。</p>
+  <p class="step"><b>第 5 步</b>用模拟核对。Python [3] 在 4999 个正态样本里加入 $x=-10$，把估计值的变化乘以 $n$，也就是 $n\cdot\Delta T$：方差得 87.19，夏普得 −2.649，和理论值 88.04、−2.688 很接近。在图 1 中选「夏普」「正态」，把 $x$ 拖到 −10，读数里的理论值就是 −2.6876。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">算例 2：VaR 与 ES 的影响函数</div>
+  <p>同一个正态分布，$\alpha=5\%$。$\Phi^{-1}$ 是由概率反查数值，$\varphi(\cdot)$ 在这里是标准正态的密度。</p>
+  <p class="step"><b>第 1 步</b>找分位数：$z_\alpha=\Phi^{-1}(0.05)=-1.6449$，$q=\mu+\sigma z_\alpha=0.2-6.5794=-6.3794\%$。那里的密度 $f(q)=\varphi(z_\alpha)/\sigma=0.10314/4=0.025784$（每 %）。</p>
+  <p class="step"><b>第 2 步</b>下尾均值：$L=\mu-\sigma\varphi(z_\alpha)/\alpha=0.2-4\times2.0627=-8.0509\%$，所以 $\text{ES}=8.0509\%$。</p>
+  <p class="step"><b>第 3 步</b>暴跌日 $x=-10$：分位数 IF $=(0.05-1)/0.025784=-36.845$；ES 的 IF $=-\big[\frac{-10+6.3794}{0.05}+(-6.3794)+8.0509\big]=-[-72.412+1.6715]=70.740$。</p>
+  <p class="step"><b>第 4 步</b>换成 $x=-7$，刚过线一点：分位数 IF 仍是 $-36.845$，因为它只看点在 $q$ 的哪一侧。ES 的 IF 变为 $-\big[\frac{-0.6206}{0.05}+1.6715\big]=10.740$，小了很多。再换成 $x=-2$，在线的另一边：分位数 IF $=0.05/0.025784=1.939$，ES 的 IF $=-1.6715$，一个普通的日子让 ES 略微下降。</p>
+  <p class="step"><b>第 5 步</b>谁更难估？看 IF 的平方均值，以 $\sigma^2$ 为单位。分位数是 $\alpha(1-\alpha)/\varphi(z_\alpha)^2=4.466$；ES 用数值积分得 $\E[\text{IF}_L^2]/\sigma^2=6.079$。正态分布下，ES 的估计方差比 VaR 大约 36%。Python [2] 输出同样的数；图 1 选「5% ES」「正态」，$x=-10$ 时理论值读数为 70.74。</p>
+</div>
+
+<div class="viz" id="viz-eif">
+  <p class="viz-title"><span class="viz-no">图 1</span>理论影响函数 vs 经验影响函数（敏感度曲线）</p>
+  <p class="viz-desc">这张图核对一件事：手算的影响函数，和「真的往数据里加一个点」的结果对不对得上。横轴是加入的日收益 $x$，纵轴是它的影响。曲线是理论 IF。圆点是经验影响函数 $n\,[T(x_1,\dots,x_{n-1},x)-T(x_1,\dots,x_{n-1})]$：在 $n-1$ 个模拟样本中加入一个 $x$，看估计量变了多少，再乘以 $n$。竖虚线为当前的 $x$。日收益 $F$ 的均值是 0.2%、标准差是 4%，形状可选正态，或尾巴更厚的 $t_5$，两者标准差相同。</p>
+  <div class="controls" id="ctl-eif"></div>
+  <div class="sc-chart" id="ch-eif" style="height:380px"></div>
+  <div id="ro-eif"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「夏普」「正态」，把 $x$ 拖到 −10，对照算例 1。再依次选「5% ES」和「5% 分位数」，对照算例 2。</li>
+      <li>把样本量先拉到 5000，再降到 200，多次点「重新采样」，看圆点散开多少。</li>
+      <li>分布切换到 $t_5$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>五种曲线形状不同。均值是直线，方差是抛物线。夏普几乎是直线，因为二次项系数只有 $SR/2=0.025$。分位数是在 $q$ 处跳跃的台阶。ES 在 $q$ 左侧是斜率 $-1/\alpha=-20$ 的直线，右侧是常数：过线之后，每多跌 1 个百分点，IF 就大 20。</li>
+      <li>默认 $n=2000$ 以及 $n=5000$ 时，均值、方差、夏普、ES 的点与曲线基本重合，说明推导是对的。只有分位数例外，见下一条。</li>
+      <li>分位数的点不贴曲线：左侧的圆点总是 0，右侧的圆点落在一个随样本大幅跳动的高度上。样本分位数就是排好序的某一个观测。多加一个点，它要么不动，要么挪到相邻的那个观测，挪多远全看这两个观测碰巧隔得多远。这张图里 $n\alpha$ 总是整数，左侧加点时它恰好不动，右侧加点时才挪一格。左右两侧的落差平均约为 $1/f(q)\approx38.8$，和理论台阶一样高；但单个样本的落差很不稳定，$n$ 变大也不会稳定下来。所以算例 2 的 −36.8 要看读数里的理论 IF，不要和圆点比。D09 图里中位数的散点也这样跳动。</li>
+      <li>$n=200$ 时点更散，尾部的量尤其明显。ES 在 $x=-10$ 处的经验值大约在 45–95 之间波动，而理论值是 70.7。原因是最差的 5% 只有 10 天，分位数 $q$ 的位置估不准，稍差一点，影响就被放大约 20 倍。均值、方差、夏普用到全部数据，仍贴着曲线。</li>
+      <li>换成 $t_5$ 后，$q$ 反而略微靠右，从 −6.38% 变成 −6.04%。两种分布的标准差相同，$t_5$ 有一部分波动集中在少数极端值上，5% 这条线就没那么远。但线外的亏损更深，所以 ES 更大，从 8.05% 变成 8.75%。读数里分位数和 ES 的渐近标准差都变大：尾巴越厚，尾部的量越难估。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-corr">
+  <p class="viz-title"><span class="viz-no">图 2</span>相关系数的影响函数：哪里的点最危险</p>
+  <p class="viz-desc">这张图让你看清，坏报价落在哪里对相关系数的破坏最大。横轴、纵轴是两个交易所的标准化收益 $(u,v)$，真实相关系数是 $\rho$。底色为 $\text{IF}_\rho(u,v)=uv-\frac\rho2(u^2+v^2)$，超出 ±15 的按 ±15 上色。灰点为 $n=500$ 个模拟样本，橙色菱形是你放入的一个额外点。读数比较理论 IF 与「放入这个点后 $\hat\rho$ 的变化 × 501」，两者应该接近。</p>
+  <div class="controls" id="ctl-corr"></div>
+  <div class="sc-chart" id="ch-corr" style="height:420px"></div>
+  <div id="ro-corr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\rho=0.5$，把点放到 $(3,-3)$：一个「A 所暴涨、B 所暴跌」的坏报价。</li>
+      <li>把点放到 $(3,3)$，再放到 $(3,0)$。</li>
+      <li>把 $\rho$ 调到 0.9，再看 $(3,3)$ 与 $(3,-3)$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$(3,-3)$ 处 IF $=-13.5$，$\hat\rho$ 下降 0.025–0.027。三次重抽得到的经验值是 −12.7 到 −13.3，与理论值相差不到 1。差异来自样本 $\hat\rho$ 本身不等于 $\rho$。</li>
+      <li>$\rho=0.5$ 时，$(3,3)$ 的 IF $=+4.5$。它和主趋势一致，但走得比主趋势还极端，所以仍会推高 $\hat\rho$，只是幅度小得多。$(3,0)$ 的 IF 为 $-2.25$：只有一边在动，说明两边没有联动，相关系数被拉低。</li>
+      <li>$\rho=0.9$ 时，IF 等于 0 的界线贴近对角线：$(3,3)$ 的 IF 降到 $+0.9$，$(3,-3)$ 变成 $-17.1$。相关系数已经很高时，再来一个同步的点加不了多少分，而偏离对角线稍多，就开始扣分：$u=3$ 时，$v$ 低于约 1.9 或高于约 4.8，IF 就是负的。$\rho=0.5$ 时宽松得多，$v$ 低于约 0.8 才扣分。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) 偏度 $\gamma_1=\E[(X-\mu)^3]/\sigma^3$ 的影响函数是什么（给出思路即可）？(b) 为什么所有影响函数都满足 $\E_F[\text{IF}(X)]=0$？(c) 为什么说 ES 的标准误比 VaR 的「好估计」，但 ES 本身不稳健？</p>
+  <p><strong>答</strong>：(a) 偏度由三个零件组成：$m_3=\E(X-\mu)^3$、$\mu$、$\sigma^2$。先算 $m_3$ 的：$\text{IF}_{m_3}=(x-\mu)^3-m_3-3\sigma^2(x-\mu)$，最后一项来自 $\mu$ 自己也在变，$\partial m_3/\partial\mu=-3\sigma^2$。再对 $\gamma_1=m_3\sigma^{-3}$ 用链式法则：$\text{IF}_{\gamma_1}=\text{IF}_{m_3}/\sigma^3-\frac32\gamma_1\text{IF}_{\sigma^2}/\sigma^2$。它按三次方增长，要算平方均值就需要六阶矩有限。</p>
+  <p>(b) 由 $T'_F$ 的线性：$\int\text{IF}(x)\,dF(x)=T'_F\big(\int\delta_x\,dF(x)-F\big)=T'_F(F-F)=T'_F(0)=0$。所有点按 $F$ 的比例掺进去，等于什么都没变。</p>
+  <p>(c) ES 的 IF 不含 $1/f(q)$，标准误不用估计密度，直接由样本算出。但 ES 的 IF 在尾部随 $x$ 线性增长，没有上限，一个极端的坏报价能把 ES 拉到任意大。</p>
+</details>
+
+<h3>3.3 von Mises 展开、广义 delta 方法与标准误</h3>
+<p>有了影响函数，怎样得到标准误？办法和普通的泰勒展开一样：在 $F$ 附近用一阶导数近似 $T$ 的变化，方向取 $G=\hat F_n$。思路分三步：先把误差写成「一阶项 + 余项」，再说明一阶项就是所有点影响的平均，最后对这个平均用中心极限定理。</p>
+<div class="derive">
+$$
+\begin{aligned}
+T(\hat F_n)-T(F) &= T'_F(\hat F_n-F)+R_n && \text{一阶展开，}R_n\text{ 为余项} \\
+&= \int\text{IF}(x)\,d\hat F_n(x)-\int\text{IF}(x)\,dF(x)+R_n && T'_F\text{ 关于方向线性，用 3.2 的积分写法} \\
+&= \frac1n\sum_{i=1}^n\text{IF}(X_i)+R_n && \int\text{IF}\,d\hat F_n=\tfrac1n\textstyle\sum_i\text{IF}(X_i)\text{；}\int\text{IF}\,dF=0 \\
+\sqrt n\big(T(\hat F_n)-T(F)\big) &= \frac1{\sqrt n}\sum_{i=1}^n\text{IF}(X_i)+\sqrt nR_n\ \xrightarrow{d}\ \N\big(0,\E[\text{IF}^2]\big) && \text{CLT（需 }\E[\text{IF}^2]\lt\infty\text{）+ Slutsky（需 }\sqrt nR_n\to_p0\text{）}
+\end{aligned}
+$$
+</div>
+<p>最后一行用了两条定理。中心极限定理（CLT）说，独立同分布的数取平均，结果近似正态，前提是方差有限。Slutsky 定理说，如果余项乘上 $\sqrt n$ 之后仍然趋于 0，它就不影响最后的分布。</p>
+<p>余项到底长什么样？方差的余项能直接写出来：样本方差减去真实方差，恰好等于平均影响减去 $(\bar x-\mu)^2$。取两个数 1 和 3，设真实的 $\mu=0$、$\sigma^2=4$。样本方差是 1，误差是 $1-4=-3$。平均影响是 $(1+9)/2-4=1$，余项是 $-2^2=-4$，加起来正好 −3。样本这么小，余项当然很大。但 $\bar x-\mu$ 约按 $1/\sqrt n$ 缩小，平方之后按 $1/n$ 缩小，很快就可以忽略。</p>
+<p>把条件写全，就是下面的定理。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">泛函 delta 方法（von Mises 展开）</div>
+  <p>设 (1) $T$ 在 $F$ 处 <strong>Hadamard 可微</strong>，(2) $\E_F[\text{IF}(X)^2]\lt\infty$，(3) 样本独立同分布。则 $\sqrt nR_n\to_p0$，且</p>
+  $$\sqrt n\big(T(\hat F_n)-T(F)\big)\xrightarrow{d}\N\big(0,\ \E_F[\text{IF}(X;T,F)^2]\big).$$
+  <p>方差的一致估计为 $\hat V=\frac1n\sum_i\hat\varphi_i^2$，$\hat\varphi_i=\text{IF}(X_i;T,\hat F_n)$，也就是把 IF 中的未知量换成插件估计。标准误 $\widehat{\text{SE}}=\sqrt{\hat V/n}$。</p>
+  <p>关于条件 (1)：Hadamard 可微比 Gateaux 可微强，要求沿一族收敛的方向一致地可微。分位数需要 $F$ 在 $q$ 处可导且 $f(q)\gt0$。可微性还要看用什么范数量两个分布的距离。矩泛函在 sup 范数，也就是两条分布函数曲线的最大差距下，不 Hadamard 可微。这时可以直接用多元 CLT 加普通 delta 方法，得到同样的结论。</p>
+</div>
+<p>用起来只有三步：写出 IF，把样本的均值、标准差之类代进去，得到每个观测的 $\hat\varphi_i$；求它们的平方均值；除以 $n$ 再开根号。框里的「一致估计」是说，样本越多，$\hat V$ 越靠近真正的 $\E[\text{IF}^2]$。</p>
+<p>条件 (1) 为什么要比 Gateaux 可微更强？Gateaux 导数只看「沿一条固定的直线走」。真实的 $\hat F_n$ 每次朝不同的方向偏离 $F$，所以需要各个方向的近似同时都好。有些病态的泛函 Gateaux 可微，$\sqrt nR_n$ 却不趋于 0。</p>
+<p>实践中更常见的是条件 (2) 不成立。方差的 IF 是 $(x-\mu)^2-\sigma^2$，平方之后有四次方。如果收益没有有限的四阶矩，例如 $t$ 分布的自由度 $\nu\le4$，就有 $\E[\text{IF}^2]=\infty$，标准误公式本身就没有意义。</p>
+<p>这不是少见的情况。尾部指数量的是尾巴有多厚：指数是 3，就说明三阶和更高阶的矩都是无穷大。加密资产日收益的尾部指数，常见估计在 2.5–4 之间，股票约 3–5。C06 的 Hill 估计量就是用来估计它的。所以给「波动率」报标准误时要小心。</p>
+
+<div class="box prop" id="fx-4">
+  <div class="box-title">链式法则 = 广义 delta 方法</div>
+  <p>若 $\theta=g(T_1(F),\dots,T_k(F))$，$g$ 可微，则 $\text{IF}_\theta=\nabla g^\top(\text{IF}_{T_1},\dots,\text{IF}_{T_k})^\top$，于是</p>
+  $$\Var_{\text{渐近}}(\hat\theta)=\frac1n\E\big[(\nabla g^\top\text{IF}_{\bm T})^2\big]=\frac1n\nabla g^\top\,\Cov(\text{IF}_{\bm T})\,\nabla g.$$
+  <p>$T_j$ 是样本矩时，$\Cov(\text{IF}_{\bm T})$ 正是 A06 delta 方法中的 $\Sigma$。影响函数版本的好处是：$T_j$ 可以是分位数、ES、相关系数等任何可微泛函，不必是样本均值。</p>
+</div>
+<p>例如想知道「平均收益 ÷ ES」的标准误：先各写出 IF，按梯度加权相加，得到每个观测的一个数，再求平方均值就行。第 2 节里 delta 方法遇到 ES 就卡住的问题，这样就解决了。</p>
+<p><strong>例：夏普比率的标准误（A06 的 Mertens 公式）。</strong>3.2 节已经算出 $\text{IF}_{SR}=z-\frac{SR}2(z^2-1)$。要得到方差，只需把它平方再取平均。展开后每一项都是 $z$ 的某次方的平均，正好对应偏度和峰度：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\text{IF}_{SR}^2] &= \E\Big[\big(z-\tfrac{SR}2(z^2-1)\big)^2\Big] && \text{代入 3.2 节的 IF} \\
+&= \E[z^2]-SR\,\E[z^3-z]+\tfrac{SR^2}{4}\E[(z^2-1)^2] && \text{展开平方，逐项取平均} \\
+&= 1-SR\cdot\gamma_1+\tfrac{SR^2}4(\kappa-1) && \E z^2=1,\ \E z=0,\ \E z^3=\gamma_1,\ \E(z^2-1)^2=\kappa-1 \\
+&= 1+\tfrac{SR^2}2-\gamma_1SR+\tfrac{\gamma_2}{4}SR^2 && \text{峰度 }\kappa=3+\gamma_2
+\end{aligned}
+$$
+</div>
+<p>这和 A06 引用的 Mertens 公式逐项相同。正态时 $\gamma_1=\gamma_2=0$，回到 $1+SR^2/2$。负偏度让 $-\gamma_1SR$ 变成正数：偶尔暴跌的正夏普策略，夏普更难估准。</p>
+<p>实际计算时不必单独估计偏度和峰度。直接算 $\hat\varphi_i=\hat z_i-\frac{\widehat{SR}}2(\hat z_i^2-1)$ 再取平方均值，数值上和代入样本偏度、样本峰度完全一样。</p>
+<p><strong>与 Bootstrap 的关系。</strong>Bootstrap 把样本当成总体，反复重抽、重算。带星号的 $\hat F_n^*$ 是重抽样本的经验分布。它有效的理由也是 Hadamard 可微：$\sqrt n(T(\hat F_n^*)-T(\hat F_n))$ 与 $\sqrt n(T(\hat F_n)-T(F))$ 有同样的线性近似，所以分布也差不多。</p>
+<p>理由相同，表现也就相近。Python [1] 中夏普的标准误，一个是 0.0369，一个是 0.0374。失败也一起失败：厚尾的 ES，两种方法都低估约 17%。影响函数的优势是算得快，还能逐点看「哪几天贡献了最多的方差」。Bootstrap 的优势是不用推导 IF，还能捕捉一些二阶效应，例如估计量的偏斜和偏差。</p>
+
+<div class="viz" id="viz-vm">
+  <p class="viz-title"><span class="viz-no">图 3</span>von Mises 线性化：估计误差 ≈ 平均影响</p>
+  <p class="viz-desc">这张图检查「误差 ≈ 平均影响」这个近似有多好。每个点是一次模拟。横轴是近似值，也就是线性项 $\sqrt n\cdot\frac1n\sum_i\text{IF}(X_i)$，用真实 $F$ 的 IF 来算；纵轴是真实误差 $\sqrt n\,(T(\hat F_n)-T(F))$。虚线为 $y=x$。点离虚线的竖直距离就是余项 $\sqrt nR_n$。共 300 次模拟，每次 $n$ 个正态日收益；「相关系数」用 $\rho=0.5$ 的二元正态。</p>
+  <div class="controls" id="ctl-vm"></div>
+  <div class="sc-chart" id="ch-vm" style="height:380px"></div>
+  <div id="ro-vm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「方差」，把样本量 $n$ 从 20 拖到 2000，看点怎样靠近虚线。</li>
+      <li>换成「5% ES」，同样拖动 $n$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>方差：$n=20$ 时点云明显低于虚线，因为余项 $-(\bar x-\mu)^2\le0$，只会往下偏。平均偏多少可以算出来：$(\bar x-\mu)^2$ 的平均是 $\sigma^2/n$，这里 $\sigma^2=16$，再乘 $\sqrt n$，所以 $\sqrt n R_n$ 的均值约 $-16/\sqrt{20}=-3.6$。$n=2000$ 时点几乎全在虚线上，相关系数接近 1。</li>
+      <li>ES：$n=20$ 时点云散得多。这时 $n\alpha=1$，ES 只由最小的一个观测决定，用平均影响去近似很粗糙。多次重抽，横纵两个量的相关系数是 0.84–0.91，方差则有 0.965–0.98。</li>
+      <li>$n=2000$ 时 ES 的相关系数升到 0.997 以上。余项的均值约 −0.4，和方差的差不多大。但 ES 误差本身的标准差只有方差的四成左右，所以余项占的比例更大。尾部的量需要更大的样本，近似才可靠。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-se">
+  <p class="viz-title"><span class="viz-no">图 4</span>影响函数标准误 vs Bootstrap vs 真值：尾部越厚越危险</p>
+  <p class="viz-desc">这张图看尾巴变厚时，标准误还靠不靠得住。左图把每次的误差除以当次的标准误，画 $(\hat\theta-\theta)/\widehat{\text{SE}}_{\text{IF}}$ 的直方图；标准误可信时，它应该贴着 $\N(0,1)$ 曲线。右图三根柱子：真实标准差、影响函数标准误的中位数（竖线是中间一半模拟的范围，叫四分位距）、Bootstrap 标准误的平均。日收益 = 0.2% + 4% × 单位方差 $t_\nu$，$\nu$ 越小尾巴越厚。共 300 次模拟，真实标准差由这些模拟得到；Bootstrap 只在前 10 次上做，每次重抽 $B=150$ 遍。</p>
+  <div class="controls" id="ctl-se"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-se-z"></div>
+    <div class="sc-chart" id="ch-se-b"></div>
+  </div>
+  <div id="ro-se"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「方差」，把尾部自由度 $\nu$ 从 30 降到 3，看读数里的覆盖率。</li>
+      <li>选「夏普」，同样降低 $\nu$。</li>
+      <li>选「5% ES」，固定 $\nu=4$，把 $n$ 从 200 增加到 2000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>方差，$\nu=30$：直方图接近 $\N(0,1)$，$n=500$ 时覆盖率约 0.91–0.96。每次只有 300 次模拟，读数自己就会晃约 ±0.025（两个标准误）。另外，样本方差的分布是偏斜的，$n=500$ 时覆盖率本来也略低于 0.95：Python [5] 用 2000 次模拟得到 0.943。</li>
+      <li>方差，$\nu\le4$：四阶矩不存在，标准误失灵。右图中影响函数标准误的四分位距变得很宽，中位数明显低于真实标准差。原因是多数样本没碰上极端值，方差估小了，标准误也跟着估小，左图的左尾就拖得很长。覆盖率在 $\nu=4$ 时为 0.84–0.90，$\nu=3$ 时只有 0.66–0.78；Python [5] 用更多模拟，得到 0.75。</li>
+      <li>夏普：即使 $\nu=3$，覆盖率也在 0.91–0.96。严格说它的 IF 含 $z^2$ 项，也需要四阶矩。但那一项的系数只有 $SR/2=0.025$，样本有限时几乎看不到。</li>
+      <li>ES，$\nu=30$：$n=200$ 时覆盖率也只有 0.85–0.92，因为尾部只有 10 个观测。</li>
+      <li>ES，$\nu=4$：$n=200$ 时覆盖率为 0.82–0.87，$n=2000$ 时升到 0.91–0.93，有改善，但很慢。影响函数标准误的中位数稳定地低于真实标准差。Bootstrap 和它差不多大，时高时低，因为每个设置只算了 10 次，噪声大。Bootstrap 并不能「救」尾部估计。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 一个回测给出 3 年日收益（$n=1095$）的年化夏普 1.5，假设正态。用影响函数估计年化夏普的标准误。(b) 为什么方差的影响函数标准误需要四阶矩，而均值的只需要二阶矩？(c) 若 Bootstrap 与影响函数标准误差别很大，可能说明什么？</p>
+  <p><strong>答</strong>：(a) 先换成日频：$SR=1.5/\sqrt{365}=0.0785$。再算平方均值：$\E[\text{IF}^2]=1+0.0785^2/2=1.0031$。日频标准误 $=\sqrt{1.0031/1095}=0.0303$，年化 $\times\sqrt{365}=0.578$。它和 A06 的 $1/\sqrt{\text{年数}}=1/\sqrt3=0.577$ 几乎一样。</p>
+  <p>(b) 标准误要用 IF 的平方均值。方差的 IF 是 $(x-\mu)^2-\sigma^2$，平方之后出现 $\E(X-\mu)^4$；均值的 IF 是 $x-\mu$，平方均值就是 $\sigma^2$。</p>
+  <p>(c) 一种可能是余项不可忽略：样本太小、泛函不够光滑，或者尾部太厚。另一种可能是 IF 推导错了。两种方法依赖同一个线性近似，差别很大就说明这个近似本身可疑。</p>
+</details>
+<h3>3.4 半参数模型、切空间与效率界</h3>
+<p>到目前为止，模型 $\mathcal F$ 是「所有分布」，也就是对 $F$ 什么都不假设，这叫非参数模型。这时插件估计是唯一自然的选择。但实践中我们往往<em>知道一些东西</em>：谁缺失只和看得到的特征有关，处理在同类用户里是随机分配的，收益分布关于均值对称。多知道一些，能不能估得更准？最准能到哪里？半参数效率理论回答的就是这个问题。</p>
+<p>思路分三步。第一步，只看一条一维的路径，这时 A07 的 Cramér–Rao 下界能直接用。第二步，真实的模型包含很多条路径，取其中最难的那条。第三步，找出最难的路径是哪条，它正好由影响函数给出。</p>
+<p><strong>第一步：参数子模型。</strong>在模型 $\mathcal M$ 中取一条穿过真实分布 $P$ 的光滑路径 $\{P_t:t\in(-\epsilon,\epsilon)\}$，$P_0=P$。分布随 $t$ 连续变化，$t=0$ 时就是真实分布。常用的造法是 $dP_t=(1+t\,s(x))\,dP$：在 $s(x)$ 为正的地方把概率调高一点，为负的地方调低一点。要求 $s$ 有界且 $\E_P[s]=0$，这样调完之后总概率还是 1，$|t|$ 小时概率也不会变成负数。</p>
+<p>这条路径的得分是 $\partial_t\log p_t\big|_{t=0}=s$，所以 $s$ 就代表路径的方向，Fisher 信息是 $\E[s^2]$。在这个一维模型里，Cramér–Rao 下界说：估计 $\psi(P_t)$ 时，$t=0$ 处的渐近方差，也就是样本很大时的方差，乘以 $n$ 之后至少是</p>
+$$\text{CR}(s)=\frac{\big(\frac{d}{dt}\psi(P_t)\big|_{t=0}\big)^2}{\E[s^2]}.$$
+<p>分子是目标沿这条路径变得多快，变得越快，误差越大。分母是数据对 $t$ 有多敏感，越敏感，误差越小。下面把它简称为 CR 界。</p>
+<p>拿抛硬币试一次。真实的硬币是公平的，$X$ 取 1 或 0，目标是 $\psi=\P(X=1)$。取 $s=+1$（$X=1$ 时）和 $s=-1$（$X=0$ 时）。$t=0.1$ 时正面的概率是 $0.5\times1.1=0.55$，反面是 0.45。所以 $\psi$ 随 $t$ 变化的速度是 0.5，$\E[s^2]=1$，下界是 $0.5^2/1=0.25$。这正是抛一次公平硬币的方差 $0.5\times0.5$，样本比例恰好达到这个底。</p>
+<p><strong>第二步：取最难的路径。</strong>真实模型 $\mathcal M$ 包含所有这样的路径。知道真相在某一条路径上，不会让估计变难；不知道在哪条上，就至少和最难的那条一样难。所以方差的底至少是 $\sup_s\text{CR}(s)$，$\sup$ 可以当作最大值来读。</p>
+<p>要求出这个最大值，需要两个概念。一个描述「目标沿各个方向变多少」，一个描述「模型允许往哪些方向走」。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">路径可微、梯度与切空间</div>
+  <p>模型 $\mathcal M$ 在 $P$ 处的<strong>切空间</strong> $\mathcal T$ 是 $\mathcal M$ 内所有光滑子模型得分 $s$ 张成的闭线性子空间（$\mathcal T\subseteq L_2^0(P)=\{h:\E h=0,\E h^2\lt\infty\}$）。称 $\psi$ 在 $P$ 处<strong>路径可微</strong>，若存在 $\varphi\in L_2^0(P)$ 使对每条子模型</p>
+  $$\frac{d}{dt}\psi(P_t)\Big|_{t=0}=\E_P\big[\varphi(X)\,s(X)\big].$$
+  <p>这样的 $\varphi$ 称为梯度。梯度不唯一，可加上任意与 $\mathcal T$ 正交的函数。其中恰有一个落在 $\mathcal T$ 中，称为<strong>有效影响函数</strong> $\varphi^*$，它等于任一梯度在 $\mathcal T$ 上的正交投影。</p>
+</div>
+<p>可以借普通空间里的梯度来想。沿某个方向走，高度变多少，等于梯度和这个方向的内积。这里的「方向」是得分 $s$，「内积」是相乘再取平均，即 $\E[\varphi s]$；「正交」就是 $\E[\varphi s]=0$。$L_2^0(P)$ 是所有平均为 0、方差有限的函数。</p>
+<p>梯度为什么不唯一？假如你只能在地面上走，梯度里竖直的那一截对你没有任何作用，加多加少都不影响结果。把竖直部分去掉，剩下贴着地面的那一份就只有一个了。「地面」是切空间 $\mathcal T$，「去掉竖直部分」就是投影，剩下的就是有效影响函数 $\varphi^*$。</p>
+<p>3.2 节的影响函数和这里的梯度是什么关系？在非参数模型中取 $dP_t=(1+ts)dP$，$\psi$ 沿这个方向的导数就是 Gateaux 导数 $\int\text{IF}\,d(P_t-P)/t=\int\text{IF}\cdot s\,dP$，也就是 $\E[\text{IF}\cdot s]$。对照定义，IF 就是一个梯度。非参数模型允许往任何方向走，切空间是整个 $L_2^0$，没有「竖直部分」可去，所以 IF 本身就是有效影响函数。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">半参数效率界（Cauchy–Schwarz 证明）</div>
+  <p>设 $\psi$ 在模型 $\mathcal M$ 中路径可微，有效影响函数 $\varphi^*$。则</p>
+  $$\sup_{s\in\mathcal T}\text{CR}(s)=\E[\varphi^{*2}],$$
+  <p>且在正则条件下（Hájek–Le Cam 卷积定理），任何<strong>正则</strong>估计量的渐近方差至少为 $\E[\varphi^{*2}]/n$。「正则」指参数沿子模型做 $n^{-1/2}$ 量级的局部变动时，估计量的极限分布不变。渐近线性、影响函数为 $\varphi^*$ 的估计量达到这个界，称为（半参数）有效。</p>
+</div>
+<p><strong>第三步：为什么最大值是 $\E[\varphi^{*2}]$。</strong>证明只有四行。先把 $\text{CR}(s)$ 的分子换成内积，再把 $\varphi$ 换成 $\varphi^*$，然后用 Cauchy–Schwarz 不等式：两个函数内积的平方，不超过各自平方均值的乘积。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{CR}(s) &= \frac{\E[\varphi s]^2}{\E[s^2]} && \text{路径可微：分子是 }\psi\text{ 沿路径的导数} \\
+&= \frac{\E[\varphi^*s]^2}{\E[s^2]} && s\in\mathcal T\text{，而 }\varphi-\varphi^*\perp\mathcal T\text{，差的那部分内积为 0} \\
+&\le \frac{\E[\varphi^{*2}]\,\E[s^2]}{\E[s^2]}=\E[\varphi^{*2}] && \text{Cauchy–Schwarz，然后约掉 }\E[s^2] \\
+\text{等号} &\iff s\propto\varphi^* && \varphi^*\in\mathcal T\text{，所以上确界可以取到（或逼近）}
+\end{aligned}
+$$
+</div>
+<p>几何上看，$\text{CR}(s)$ 等于「$\varphi^*$ 在 $s$ 方向上投影长度的平方」。朝 $\varphi^*$ 自己的方向投影，长度最长，所以最难的子模型就是沿 $\varphi^*$ 走的那条。</p>
+<p>由此得到一个重要结论：<strong>模型变小，切空间跟着变小，$\varphi^*$ 只会变短或不变，所以效率界只会降低或不变</strong>。多一条假设，就少一些要防备的方向。去掉的方向如果会影响目标，估计就能更准；如果和目标无关，界就不变，3.5 节的「已知 $\pi$」就是这种情况。反过来，假设错了，真相根本不在模型里，估计就会有偏。</p>
+<p>定理里的「正则」也要说明一下。它排除的是只在某一点上特别好的估计量。Hodges 估计量是有名的例子：估计值离 0 很近时，就直接报 0。真值恰好是 0 时，它的方差可以低于界。但真值离 0 很近又不是 0 时，它常把估计值错误地截成 0，误差比标准误大得多。样本再多，也总有一些离 0 更近的真值会让它出这种错。效率界约束的，是在真值附近一小片范围内都表现良好的估计量。</p>
+<p><strong>例：正态模型中的中位数。</strong>假设已知 $F=\N(\mu,\sigma^2)$，只是不知道 $\mu$ 和 $\sigma$。正态分布的均值和中位数是同一个数，那该用样本中位数，还是样本均值？用效率界来判断：先写出中位数的 IF，再投影到切空间上。</p>
+<p>记 $z=(x-\mu)/\sigma$。模型只有两个参数，切空间由对应的两个得分张成。正态的对数密度是 $-\log\sigma-\frac{(x-\mu)^2}{2\sigma^2}$ 加一个常数，对 $\mu$ 求导得 $z/\sigma$，对 $\sigma$ 求导得 $(z^2-1)/\sigma$。前面的倍数不影响方向，所以切空间就是 $\text{span}\{z,\ z^2-1\}$。</p>
+<p>中位数是 $\tau=0.5$ 的分位数。把 D09 的分位数 IF 用上，那里的密度是 $f(q)=\varphi(0)/\sigma$，就得到中位数的非参数 IF：$\frac{\operatorname{sign}(z)}{2\varphi(0)}\sigma$。其中 $\varphi(0)=1/\sqrt{2\pi}$ 是标准正态密度在 0 处的值，不是影响函数。$\E[z(z^2-1)]=0$，两个方向互相正交，所以可以分别投影，再把结果相加：</p>
+<ul>
+  <li>投影到 $z$ 上，系数是 $\E[\text{IF}\cdot z]/\E[z^2]=\frac{\E|z|}{2\varphi(0)}\sigma=\frac{\sqrt{2/\pi}}{2/\sqrt{2\pi}}\sigma=\sigma$。用到了 $\operatorname{sign}(z)\cdot z=|z|$ 和 $\E|z|=\sqrt{2/\pi}$。</li>
+  <li>投影到 $z^2-1$ 上，系数为 0。因为 IF 左右两边正负相反，$z^2-1$ 左右对称，相乘再平均正好抵消。</li>
+</ul>
+<p>所以 $\varphi^*=\sigma z=x-\mu$，这就是样本均值的 IF。结论是：<em>正态模型下，估计中位数的有效方法是用样本均值</em>。效率界是 $\sigma^2$，而样本中位数的方差是 $\frac\pi2\sigma^2$，效率 $2/\pi=0.637$。也就是说，均值用 637 个数据能达到的精度，中位数要用 1000 个。</p>
+<p>5% 分位数也一样。正态模型下它的有效影响函数是 $z+\frac{z_\alpha}{2}(z^2-1)$，以 $\sigma$ 为单位。这正是 $\hat\mu+z_\alpha\hat\sigma$ 的 IF：先估均值和标准差，再按正态公式算分位数。效率界是 $1+z_\alpha^2/2=2.353$，样本分位数是 4.466，效率只有 0.527。图 5 用数值投影复现这些数，并展示 CR 界如何随子模型方向变化。</p>
+
+<div class="viz" id="viz-tan">
+  <p class="viz-title"><span class="viz-no">图 5</span>子模型的 Cramér–Rao 界与有效影响函数</p>
+  <p class="viz-desc">这张图让你看到两件事：模型变小时影响函数怎样被「投影」，以及哪个方向的子模型最难。左图横轴是 $z$，纵轴是函数值。灰线是插件估计的影响函数，橙线是它在切空间上的投影，也就是有效影响函数。蓝虚线是当前子模型的得分方向 $s_\theta$，为了方便比较，按 $\|\varphi^*\|$ 缩放，$\|\cdot\|$ 是平方均值再开根号。右图画这条子模型上的 CR 界 $\E[\text{IF}\cdot s_\theta]^2/\E[s_\theta^2]$ 随角度 $\theta$ 的变化。这里的 $\theta$ 只是角度：$s_\theta=\cos\theta\cdot\varphi^*/\|\varphi^*\|+\sin\theta\cdot u$，0° 就是沿 $\varphi^*$ 的方向，90° 是与它正交的单位方向 $u$。真实分布 $F=\N(0,1)$。</p>
+  <div class="controls" id="ctl-tan"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tan-f"></div>
+    <div class="sc-chart" id="ch-tan-c"></div>
+  </div>
+  <div id="ro-tan"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>目标「中位数」，模型「非参数」：拖动子模型方向 $\theta$，看右图的点怎样移动。</li>
+      <li>模型切换到「正态位置–尺度」，比较左图的灰线和橙线。</li>
+      <li>目标换成「5% 分位数」，在两种模型间切换。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>右图的 CR 界是 $\E[\varphi^{*2}]\cos^2\theta$。$\theta=0$ 时沿 $\varphi^*$ 走，界最大；$\theta=\pm90°$ 时为 0，因为往这个方向挪动分布，目标根本不变，也就没有东西难估。</li>
+      <li>中位数：非参数模型中橙线与灰线重合，$\varphi^*$ 就是 IF 本身，界为 $\pi/2=1.571$。换成正态模型，橙线从台阶变成直线 $\varphi^*=z$，界降到 1，样本中位数的效率是 0.637。</li>
+      <li>5% 分位数：非参数界 4.466，正态模型界 2.353。正态模型下的橙线是一条抛物线，不是台阶。原因是它通过 $\hat\mu,\hat\sigma$ 用上了全部数据，而样本分位数只看每个点「在 $q$ 哪一侧」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么在非参数模型中，插件估计（若渐近线性）自动是有效的？(b) 正态模型下用样本均值估计中位数效率更高，为什么实践中仍常用样本中位数？(c) 在切空间之外加一个正交项，得到的 $\varphi$ 还是梯度吗？对应什么样的估计量？</p>
+  <p><strong>答</strong>：(a) 正则、渐近线性的估计量，其 IF 必须是梯度。非参数模型的切空间是全部 $L_2^0$，梯度只有一个，所以大家的 IF 都一样，插件估计自然已经达到界。</p>
+  <p>(b) 多出来的效率要靠「真的是正态」这个假设。收益厚尾或有坏报价时，均值的 IF 没有上限，一个坏点就能把它带偏，正态假设下的「有效」估计会严重失准。中位数不需要正态，在大得多的模型里都能用。</p>
+  <p>(c) 仍是梯度，因为加上的部分与切空间内所有得分的内积都是 0，等式照样成立。它对应一个在该模型下也能估对、但浪费了信息的估计量。已知 $\pi$ 的 IPW 就是例子，见 3.5。</p>
+</details>
+
+<h3>3.5 例子：缺失数据下的均值与 ATE</h3>
+<p>现在把效率界用到一个真实的麻烦上。某交易所每 5 分钟记录一次价差 $Y$，单位是基点（bp）。API 在剧烈行情时更容易断档，而那时价差偏偏最大。我们想估计全时段的平均价差 $\psi=\E[Y]$。每个时段都知道行情状态 $X$，$R=1$ 表示 $Y$ 被记录到了。</p>
+<p>需要两个假设：</p>
+<ul>
+  <li>(A1) MAR，$R\perp Y\mid X$：行情状态相同时，有没有记录到和价差大小无关。</li>
+  <li>(A2) 正值性，$\pi(x)=\P(R=1\mid X=x)\ge\delta\gt0$：每一种行情都有一定机会被记录到，概率不低于某个正数 $\delta$。</li>
+</ul>
+<p>有了它们，看不到的 $\E[Y]$ 就能用看得到的数据表示。记 $\mu(x)=\E[Y\mid R=1,X=x]$，也就是「行情为 $x$ 时，记录到的那些价差的平均」。则</p>
+$$\psi=\E[Y]=\E\big[\E[Y\mid X]\big]=\E\big[\E[Y\mid R=1,X]\big]=\E[\mu(X)],\qquad\mu(x)=\E[Y\mid R=1,X=x].$$
+<p>第二个等号是先分行情求平均、再对行情求平均。第三个等号用了 MAR：同一种行情里，记录到的和没记录到的，平均价差一样。</p>
+<p><strong>求有效影响函数。</strong>手上的数据是 $O=(X,R,RY)$，$Y$ 只有 $R=1$ 时才看得到。设 $X$ 只取有限几个值。思路是：把 $\psi$ 拆成几个简单的平均数，每个用 3.2 节的规则 (i) 写出 IF，再用链式法则拼起来。需要三个平均数：</p>
+<ul>
+  <li>$p(x)=\P(X=x)$：行情 $x$ 占多大比例；</li>
+  <li>$B(x)=\E[R\ind\{X=x\}]$：行情是 $x$、而且记录到的比例；</li>
+  <li>$A(x)=\E[RY\ind\{X=x\}]$：在上面这部分里把 $Y$ 加起来，再按总数平均。</li>
+</ul>
+<p>于是 $\mu(x)=A(x)/B(x)$、$\pi(x)=B(x)/p(x)$，$\psi=\sum_xp(x)A(x)/B(x)$。$o$ 表示一个观测，链式法则给出：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{IF}_p(o;x) &= \ind\{X=x\}-p(x),\quad \text{IF}_B=R\ind\{X=x\}-B(x),\quad \text{IF}_A=RY\ind\{X=x\}-A(x) && \text{规则 (i)：三者都是均值} \\
+\text{IF}_\psi &= \sum_x\Big[\mu(x)\,\text{IF}_p+\frac{p(x)}{B(x)}\text{IF}_A-\frac{p(x)A(x)}{B(x)^2}\text{IF}_B\Big] && \text{规则 (ii)：对 }p\cdot A/B\text{ 求偏导} \\
+&= \sum_x\ind\{X=x\}\Big[\mu(x)+\frac{R\,(Y-\mu(x))}{\pi(x)}\Big]-\psi && p/B=1/\pi\text{；常数项 }-\textstyle\sum p\mu-\sum\frac{pA}{B}+\sum\frac{pA}{B}=-\psi \\
+\Rightarrow\ \varphi^*(O) &= \mu(X)+\frac{R}{\pi(X)}\big(Y-\mu(X)\big)-\psi && \text{非参数模型（MAR 对观测数据不施加约束），IF 即 EIF}
+\end{aligned}
+$$
+</div>
+<p>最后一行说，MAR 没有给观测数据的分布加任何限制：任何一个 $(X,R,RY)$ 的分布，都能配上一个满足 MAR 的解释。所以模型仍是非参数的，按 3.4 节，IF 就是有效影响函数（efficient influence function，EIF）。</p>
+<p>去掉末尾的 $-\psi$，剩下的 $\mu(X)+\frac{R}{\pi(X)}(Y-\mu(X))$ 正是 AIPW 里每个人贡献的那一项。「先用回归预测，再用加权的残差修正」不是拍脑袋的组合，而是从 $\psi$ 的有效影响函数里自己长出来的。</p>
+<p>看两个具体的时段。用下面算例 3 的数字：剧烈行情 $\mu=8$、$\pi=0.5$，平稳行情 $\mu=2$，总平均 $\psi=3.8$。</p>
+<ul>
+  <li>剧烈行情，记录到价差 10：预测 8，实际多 2。这类时段只记录到一半，所以残差算两份：$8+2/0.5=12$。它的票是 $12-3.8=8.2$。</li>
+  <li>平稳行情，没记录到：没有残差可修正，就用预测值 2。它的票是 $2-3.8=-1.8$。</li>
+</ul>
+<p><strong>求效率界。</strong>界是 $\varphi^*$ 的平方均值。把 $\varphi^*$ 看成两块：$\mu(X)-\psi$ 是「行情本身不同」，$\frac{R}{\pi}(Y-\mu)$ 是「残差修正」。平方展开后有两个平方项和一个交叉项，交叉项会消失：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\varphi^{*2}] &= \Var(\mu(X))+\E\Big[\frac{R}{\pi(X)^2}(Y-\mu(X))^2\Big]+2\E\Big[(\mu(X)-\psi)\frac{R(Y-\mu(X))}{\pi(X)}\Big] && \text{展开平方；}R\text{ 取 0 或 1，}R^2=R \\
+&= \Var(\mu(X))+\E\Big[\frac{\pi(X)\sigma^2(X)}{\pi(X)^2}\Big]+0 && \text{先固定 }X\text{ 求平均；MAR 下 }\E[R(Y-\mu)\mid X]=\pi\cdot0 \\
+&= \Var(\mu(X))+\E\Big[\frac{\sigma^2(X)}{\pi(X)}\Big] && \sigma^2(x)=\Var(Y\mid X=x)
+\end{aligned}
+$$
+</div>
+<p>和没有缺失时比一比。那时 $\Var(Y)=\Var(\mu(X))+\E[\sigma^2(X)]$，差别只在第二项多除了一个 $\pi(X)$。所以<strong>缺失的代价只落在「$X$ 解释不了的那部分方差」上</strong>，而且观测概率越低的地方，代价越大。如果 $X$ 能把 $Y$ 预测得很准，丢掉一些 $Y$ 就不要紧。</p>
+<div class="box example">
+  <div class="box-title">算例 3：API 断档下平均价差的效率界</div>
+  <p>只有两种行情，单位 bp。平稳 $X=0$：概率 0.7，平均价差 $\mu_0=2$，标准差 $\sigma_0=1$，观测率 $\pi_0=0.95$。剧烈 $X=1$：概率 0.3，$\mu_1=8$，$\sigma_1=4$，$\pi_1=0.5$。</p>
+  <p class="step"><b>第 1 步</b>目标：$\psi=0.7\times2+0.3\times8=3.8$。</p>
+  <p class="step"><b>第 2 步</b>两种行情之间的差别：$\Var(\mu(X))=0.7\times0.3\times(8-2)^2=7.56$。</p>
+  <p class="step"><b>第 3 步</b>行情内部的波动，除以观测率：$\E[\sigma^2/\pi]=0.7\times1/0.95+0.3\times16/0.5=0.7368+9.6=10.337$。效率界 $=7.56+10.337=17.897$。没有缺失时是 $7.56+0.7+4.8=13.06$。缺失让方差增加了 37%，几乎全部来自剧烈行情：那一项从 4.8 变成了 9.6。</p>
+  <p class="step"><b>第 4 步</b>如果不管缺失，只平均记录到的数据呢？这叫完整案例均值：$\E[Y\mid R=1]=\frac{0.7\times0.95\times2+0.3\times0.5\times8}{0.665+0.15}=\frac{2.53}{0.815}=3.104$，偏低 0.70 bp。剧烈行情丢得多，被少算了。</p>
+  <p class="step"><b>第 5 步</b>用真实的 $\pi$ 做 IPW。这个版本直接平均 $RY/\pi(X)$，叫 Horvitz–Thompson（HT）估计：$n\Var=\E[Y^2/\pi(X)]-\psi^2=0.7\times5/0.95+0.3\times80/0.5-14.44=3.684+48-14.44=37.24$，是效率界的 2.08 倍。其中 5 和 80 是两种行情下 $Y^2$ 的平均，即 $2^2+1$ 和 $8^2+16$。</p>
+  <p class="step"><b>第 6 步</b>和模拟对照。Python [6] 做了 4000 次：IPW 的 $n\Var$ 为 37.10，AIPW 为 17.91，AIPW 几乎正好在界上。完整案例均值 3.108，确实偏低。图 6 用默认滑块复现这些数。</p>
+</div>
+<p>这里有一个反直觉的事实：<strong>已知真实 $\pi$ 的 IPW，反而不如用估计的 $\hat\pi$</strong>。看 100 个剧烈时段，真实观测率 0.5，但这次碰巧记录到 60 个，平均价差 8。用真实的 0.5 去除，算出的平均是 $60\times8/0.5/100=9.6$，偏高了，因为它不知道这次多记录了 10 个。用实际的比例 0.6 去除，得到 $60\times8/0.6/100=8$，正好。</p>
+<p>在本例中，用各层观测比例 $\hat\pi(x)$ 代替真值，IPW 就变成按层加权平均，恰好等于 AIPW，达到效率界。</p>
+<p>理论上的解释分两步。第一步，知道 $\pi$ 为什么不能让界更低。只改变观测概率 $\pi$，不改变 $X$ 和 $Y$ 的分布，目标 $\psi=\E[Y]$ 不会动。目标沿这个方向的导数是 0，也就是说，这个方向的得分与 $\varphi^*$ 正交。所以把它从切空间里去掉，$\varphi^*$ 不变，界也不变。</p>
+<p>第二步，HT 为什么更差。它的 IF $RY/\pi-\psi$ 可以拆成两截，习题 5 会验证：</p>
+$$\frac{RY}{\pi(X)}-\psi=\varphi^*+\Big(\frac{R}{\pi(X)}-1\Big)\mu(X)$$
+<p>多出来的那一截，来自「这次碰巧多记录或少记录了几个」，正好落在改变 $\pi$ 的方向上。$\pi$ 已知时，这个方向不在切空间里，所以 HT 的 IF 是一个梯度，但不是有效的那个。用各层的实际比例估计 $\pi$，相当于投影回切空间，这一截就没了，只剩 $\varphi^*$。</p>
+<p><strong>平均处理效应（average treatment effect，ATE）。</strong>让所有人都接受处理，和都不接受，结果平均差多少？记 $Y(1)$、$Y(0)$ 是同一个人在两种情况下的结果，我们只看得到其中一个，所以这是两个缺失数据问题：对接受处理的结果，$T$ 扮演 $R$；对不接受的结果，$1-T$ 扮演 $R$。每一个都照上面推一遍，再相减，就得到 $\tau=\E[\mu_1(X)-\mu_0(X)]$ 的有效影响函数：</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">ATE 的有效影响函数与效率界（Hahn 1998）</div>
+  $$\varphi^*=\mu_1(X)-\mu_0(X)+\frac{T\,(Y-\mu_1(X))}{e(X)}-\frac{(1-T)(Y-\mu_0(X))}{1-e(X)}-\tau,\qquad \E[\varphi^{*2}]=\E\Big[\frac{\sigma_1^2(X)}{e(X)}+\frac{\sigma_0^2(X)}{1-e(X)}+\big(\tau(X)-\tau\big)^2\Big].$$
+  <p>$\mu_1,\mu_0$ 是两组的平均结果，$\sigma_1^2,\sigma_0^2$ 是两组的条件方差，$\tau(X)=\mu_1(X)-\mu_0(X)$ 是特征为 $X$ 的人的平均效应。</p>
+  <p>条件：条件可交换 $(Y(0),Y(1))\perp T\mid X$，即特征相同的人里，谁接受处理与结果无关；正值性 $\delta\le e(X)\le1-\delta$；SUTVA，即每个人的结果只和自己有没有被处理有关，处理也只有一个版本。AIPW 的被加项正是 $\varphi^*+\tau$，结果函数 $\mu_1,\mu_0$ 和倾向得分 $e$ 都是 nuisance，也就是自己不关心、但算目标时要用到的函数。它们都正确时，AIPW 达到效率界。</p>
+</div>
+<p>界的三项各有来源。前两项说，某一类人很少接受处理（或几乎都接受处理），那一组的结果就难估。第三项说，不同人的效应差别越大，平均效应也越难估。</p>
+<p>Python [7] 模拟了返佣对用户 30 天对数成交额的效应，每个人拿到返佣的概率和效应大小都不一样。算出的效率界是 8.70。用真实的 nuisance 时，AIPW 的 $n\Var=8.84$，和界只差不到 2%；IPW 是 36.9，是界的 4 倍多。C02 说「两者都对时方差最小」，「最小」的依据就是这条定理。</p>
+
+<div class="viz" id="viz-miss">
+  <p class="viz-title"><span class="viz-no">图 6</span>缺失数据下的均值：三种估计量与效率界</p>
+  <p class="viz-desc">这张图比较三种估计：准不准看左图，稳不稳看右图。左图是估计值的分布，竖虚线为真值 $\psi=3.8$。三条曲线分别是完整案例均值、IPW（用已知的 $\pi$）、AIPW（用层内均值和估计的 $\hat\pi$）。右图是 $n\Var$：柱子是模拟结果，短横线是理论值，AIPW 的理论值就是效率界。数据来自算例 3 的两种行情，平稳时观测率 $\pi_0$、剧烈时观测率 $\pi_1$ 可调，模拟 400 次。</p>
+  <div class="controls" id="ctl-miss"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-miss-h"></div>
+    <div class="sc-chart" id="ch-miss-v"></div>
+  </div>
+  <div id="ro-miss"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $\pi_0=0.95$、$\pi_1=0.5$，对照算例 3。</li>
+      <li>把 $\pi_1$ 降到 0.15，也就是剧烈行情时 API 几乎全断。</li>
+      <li>把 $\pi_0$ 和 $\pi_1$ 都设为 0.6。这时缺失和行情无关，叫完全随机缺失（missing completely at random，MCAR）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认设置：完整案例的分布中心在 3.1 附近，远离 3.8，因为剧烈行情丢得多。IPW 与 AIPW 都以 3.8 为中心，但 IPW 宽得多。多次重抽，IPW 的 $n\Var$ 约 35–42，AIPW 约 16–22，围着效率界 17.9 波动。波动来自只模拟了 400 次。</li>
+      <li>$\pi_1=0.15$：效率界升到 40.3，因为剧烈行情的数据变得很少。IPW 的理论 $n\Var$ 为 149，约为界的 3–4 倍；模拟值在 125–171 之间。AIPW 为 36–42，仍在界附近。</li>
+      <li>$\pi_0=\pi_1=0.6$：完整案例不再有偏，模拟均值 3.79–3.81。它的 $n\Var=\Var(Y)/0.6=21.8$，仍高于效率界 16.7，因为 AIPW 还知道没记录到的时段是什么行情，多用了一份信息。IPW 最差，为 29–37。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 若 $\pi(x)\equiv1$（无缺失），效率界变成什么？(b) 若 $\sigma^2(x)\equiv0$（$Y$ 完全由 $X$ 决定），缺失还有代价吗？(c) 为什么正值性条件 $\pi\ge\delta$ 不可或缺？</p>
+  <p><strong>答</strong>：(a) $\Var(\mu(X))+\E[\sigma^2(X)]=\Var(Y)$，就是普通样本均值的方差乘以 $n$。</p>
+  <p>(b) 没有。每种 $X$ 只要观测到一个 $Y$，就知道了 $\mu(x)$，没记录到的都能准确补上。界为 $\Var(\mu(X))$，只剩下 $X$ 自己的抽样波动。</p>
+  <p>(c) $\pi\to0$ 时 $\E[\sigma^2/\pi]$ 可以变成无穷大。某些 $X$ 几乎看不到 $Y$，任何方法都只能靠别处的数据外推，找不到误差按 $1/\sqrt n$ 缩小的正则估计量。</p>
+</details>
+
+<h3>3.6 插件偏差、单步估计、估计方程与 TMLE</h3>
+<p>3.5 的例子里 $X$ 只有两个取值，$\mu$ 和 $\pi$ 用分组平均就能估。现在换成几十个特征，$\mu$ 和 $\pi$ 只能用机器学习来估。最省事的做法是学一个 $\hat\mu$，对每个人做预测再平均：$\psi(\hat P)=\frac1n\sum_i\hat\mu(X_i)$。$\hat P$ 表示我们估计出来的整个分布，包含 $\hat\mu$、$\hat\pi$ 和 $X$ 的经验分布。这个做法错在哪里？</p>
+<p>3.3 节是从真实分布出发，展开到估计的分布。这里反过来，站在估计的分布 $\hat P$ 上，展开到真实的 $P$：$\psi(P)-\psi(\hat P)\approx\E_P[\varphi(O;\hat P)]$。我们要的误差是 $\psi(\hat P)-\psi(P)$，方向相反，所以下面第一行有个负号，$R_2$ 是近似留下的余项。这样做的好处是，影响函数 $\varphi(O;\hat P)$ 里全是已经估出来的量，可以真的算出来。$\E_P$ 表示把 $\hat\mu,\hat\pi$ 当成已经定好的函数，对来自真实分布的一个新观测取平均。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\psi(\hat P)-\psi(P) &= -\E_P\big[\varphi(O;\hat P)\big]+R_2(\hat P,P) && \text{在 }\hat P\text{ 处展开；}\E_{\hat P}[\varphi(O;\hat P)]=0 \\
+\E_P[\varphi(O;\hat P)] &= \E\big[\hat\mu(X)\big]-\psi(\hat P)+\E\Big[\frac{\pi(X)}{\hat\pi(X)}\big(\mu(X)-\hat\mu(X)\big)\Big] && \text{代入 3.5 的 EIF，固定 }X\text{ 对 }R,Y\text{ 取平均} \\
+R_2 &= \psi(\hat P)-\psi+\E_P[\varphi(O;\hat P)]=\E\Big[\big(\hat\mu-\mu\big)\Big(1-\frac{\pi}{\hat\pi}\Big)\Big] && \text{相加后 }\psi(\hat P)\text{ 消掉，再用 }\psi=\E[\mu(X)] \\
+&= \E\Big[\frac{(\hat\mu(X)-\mu(X))\,(\hat\pi(X)-\pi(X))}{\hat\pi(X)}\Big] && \text{通分：}1-\pi/\hat\pi=(\hat\pi-\pi)/\hat\pi
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，插件估计的误差分成两份：$-\E_P[\varphi(O;\hat P)]+R_2$。</p>
+<ul>
+  <li><strong>一阶偏差</strong> $-\E_P[\varphi(O;\hat P)]$。把第二行代进来，不计 $X$ 的抽样波动，它约等于 $\E\big[\frac{\pi}{\hat\pi}(\hat\mu-\mu)\big]$，也就是 $\hat\mu$ 的误差的加权平均。只要这些误差没有正负抵消，它的量级就和 $\|\hat\mu-\mu\|$ 一样，$\hat\mu$ 平均错多少，它大致就有多大。机器学习要正则化，特征又多，$\hat\mu$ 的误差缩小得比 $n^{-1/2}$ 慢。标准误是 $n^{-1/2}$ 量级的，所以 $\sqrt n\times$ 一阶偏差 $\to\infty$：样本越多，偏差相对标准误越大，置信区间迟早失效。</li>
+  <li><strong>二阶余项</strong> $R_2$，是两个误差的<em>乘积</em>。两个都是 0.1，乘起来就只有 0.01。</li>
+</ul>
+<p>麻烦全在第一份。它是一个平均值，被平均的函数又能算出来，那就用样本平均去估计它，再加回去：</p>
+<div class="box def" id="fx-8">
+  <div class="box-title">单步估计（one-step estimator）</div>
+  <p>用样本均值估计一阶偏差并加回去。$P_n f=\frac1n\sum_if(O_i)$ 表示样本均值，$P$ 表示真实分布下的均值。</p>
+  $$\hat\psi_{\text{1S}}=\psi(\hat P)+\frac1n\sum_{i=1}^n\varphi(O_i;\hat P),\qquad \hat\psi_{\text{1S}}-\psi=\underbrace{(P_n-P)\varphi(\cdot;P)}_{\text{CLT 项}}+\underbrace{(P_n-P)\big[\varphi(\cdot;\hat P)-\varphi(\cdot;P)\big]}_{\text{经验过程项}}+R_2.$$
+  <p>若经验过程项 $=o_p(n^{-1/2})$（交叉拟合可保证，见 3.7）且 $R_2=o_p(n^{-1/2})$（乘积速率，见 3.8），则 $\hat\psi_{\text{1S}}$ 渐近线性、影响函数为 $\varphi^*$，达到效率界。</p>
+</div>
+<p>框里的三份是这样来的。插件的误差是 $-P\varphi(\cdot;\hat P)+R_2$，单步估计又加上了 $P_n\varphi(\cdot;\hat P)$，合起来是 $(P_n-P)\varphi(\cdot;\hat P)+R_2$。再把 $\varphi(\cdot;\hat P)$ 写成「$\varphi(\cdot;P)$ 加上两者之差」，前一半就是 CLT 项，后一半就是经验过程项。各自的意思是：</p>
+<ul>
+  <li><strong>CLT 项</strong>是真实影响函数的平均，近似正态，正常的抽样误差就是它，标准误描述的也是它。</li>
+  <li><strong>经验过程项</strong>是用 $\hat P$ 代替 $P$ 带来的额外波动。</li>
+  <li><strong>$R_2$</strong> 是剩下的二阶偏差。</li>
+</ul>
+<p>$o_p(n^{-1/2})$ 的意思是比 $1/\sqrt n$ 更快地趋于 0。后两份只要做到这一点，就可以忽略。</p>
+<p>对缺失数据的均值，把 $\varphi$ 代进去，$\psi(\hat P)+P_n\varphi(\hat P)=\frac1n\sum_i\big[\hat\mu(X_i)+\frac{R_i(Y_i-\hat\mu(X_i))}{\hat\pi(X_i)}\big]$。单步估计就是 AIPW。</p>
+<p>用一组整数看它怎样纠偏。真实的 $\mu=8$，学出来的是 $\hat\mu=7$，插件估计就偏低 1。观测率 $\pi=0.5$。如果 $\hat\pi=0.5$ 估对了，残差平均是 1，有一半能看到，每个算两份，修正量是 $0.5\times1/0.5=1$，结果正好 8。如果 $\hat\pi=0.4$ 也估错了，修正量是 $0.5\times1/0.4=1.25$，结果是 8.25，只偏 0.25。用公式核对：$R_2=(-1)\times(-0.1)/0.4=0.25$。</p>
+<p><strong>估计方程。</strong>单步估计还有另一种看法。EIF 的平均应该是 0，那就把 $\psi$ 当未知数，解方程 $P_n\varphi(O;\psi,\hat\eta)=0$，其中 $\eta=(\mu,\pi)$ 是 nuisance。这里 $\varphi=\text{(与 }\psi\text{ 无关的部分)}-\psi$，$\psi$ 只以减号出现，解就等于前面那部分的样本平均，和单步估计完全相同。方程的写法更灵活，$\psi$ 不能这样单独分离出来时也能用，3.7 的部分线性模型就是例子。</p>
+<p><strong>TMLE（目标最大似然估计，targeted maximum likelihood estimation）。</strong>单步估计有一个小毛病。它是「插件 + 修正」，修正后的值不一定合理。如果 $Y$ 只取 0 或 1，$\psi$ 是一个概率。当某些人的 $\hat\pi$ 很小时，$1/\hat\pi$ 很大，修正量可能把结果推到 0 以下或 1 以上。</p>
+<p>TMLE 换一个思路：<em>不修正最后的答案，而是修正中间的 $\hat\mu$</em>，让修正后的 $\hat\mu^*$ 直接代入就满足 EIF 方程。做法是：给 $\hat\mu$ 加一个只有单个参数 $\varepsilon$ 的微调，用最大似然选出 $\varepsilon$，再对新的预测取平均。预测要保持在 0 和 1 之间，所以在 logit 尺度上调，$\text{logit}\,p=\log\frac{p}{1-p}$。</p>
+<p>下面的 $\text{Bern}(y;p)$ 是「取 1 的概率为 $p$ 的 0/1 结果，恰好等于 $y$」的概率：$y=1$ 时是 $p$，$y=0$ 时是 $1-p$。前面乘 $R_i$，是因为只有记录到 $Y$ 的人才能进入似然。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{logit}\,\hat\mu_\varepsilon(x) &= \text{logit}\,\hat\mu(x)+\varepsilon\,H(x),\qquad H(x)=\frac1{\hat\pi(x)} && \text{沿「聪明协变量」}H\text{ 的一维子模型} \\
+\frac{\partial}{\partial\varepsilon}\sum_iR_i\log\text{Bern}\big(Y_i;\hat\mu_\varepsilon(X_i)\big) &= \sum_iR_iH(X_i)\big(Y_i-\hat\mu_\varepsilon(X_i)\big) && \text{对数似然求导：逻辑回归的得分} \\
+\hat\varepsilon\text{ 处：}\ \frac1n\sum_i\frac{R_i\big(Y_i-\hat\mu^*(X_i)\big)}{\hat\pi(X_i)} &= 0,\quad \hat\mu^*=\hat\mu_{\hat\varepsilon} && \text{似然最大时导数为 0} \\
+\hat\psi_{\text{TMLE}}=\frac1n\sum_i\hat\mu^*(X_i)\ \Rightarrow\ P_n\varphi(O;\hat P^*) &= \frac1n\sum_i\Big[\hat\mu^*(X_i)-\hat\psi_{\text{TMLE}}+\frac{R_i(Y_i-\hat\mu^*(X_i))}{\hat\pi(X_i)}\Big]=0 && \text{前两项按定义抵消，残差项由上一行为 0}
+\end{aligned}
+$$
+</div>
+<p>这一步就是跑一个只有一个系数的逻辑回归：$\text{logit}\,\hat\mu$ 当作固定的起点，变量是 $H$，系数是 $\varepsilon$。为什么偏偏选 $H=1/\hat\pi$？因为这样一来，似然的导数正好等于 EIF 里的残差项。让导数为 0，就等于让残差修正为 0。$H$ 因此得名「聪明协变量」。</p>
+<p>更新之后，$P_n\varphi(\hat P^*)=0$：单步估计要加的那个修正量，在这里已经是 0，因为它被「吸收」进了 $\hat\mu^*$。所以 TMLE 和单步估计有同样的展开，同样消掉了一阶偏差。而 $\hat\mu^*\in(0,1)$，取平均之后 $\hat\psi_{\text{TMLE}}\in(0,1)$，结果一定是合理的概率。</p>
+<p>Python [8] 用随机森林试了这几种办法：$X$ 四维，$n=1000$，2 折交叉拟合，重复 60 次。直接代入的偏差是 $+0.0129$，是标准差 0.0202 的 0.64 倍。IPW 是 $+0.0084$。单步和 TMLE 都是 $+0.0043$，最小，单步区间的覆盖率是 0.933。TMLE 更新后，EIF 方程的残差是 $10^{-17}$ 量级，也就是计算机意义上的 0。这个例子里 TMLE 和单步几乎相同。它的优势要在 $\hat\pi$ 很小、结果又有上下限时才明显。</p>
+
+<div class="viz" id="viz-os">
+  <p class="viz-title"><span class="viz-no">图 7</span>插件估计的一阶偏差与单步修正</p>
+  <p class="viz-desc">这张图让你看到，两个模型的误差怎样传进最后的答案。结果模型就是 $\hat\mu$，倾向模型就是 $\hat\pi$。我们故意把两个都弄错，前者错 $\delta_\mu$，后者错 $\delta_\pi$，具体是 $\hat\mu=\mu+\delta_\mu(1+0.5x)$，$\hat\pi=\text{expit}(\text{logit}\,\pi+\delta_\pi)$。横轴是 $\delta_\mu$，纵轴是估计的偏差，真值 $\psi=0$。三条线是插件、IPW、单步估计的理论偏差，由数值积分算出。菱形是当前 $\delta_\mu$ 处 150 次模拟（$n=1000$）的平均，竖线是模拟误差的 95% 区间。数据：$X\sim\N(0,1)$，$\mu(x)=\sin x+x$，$\pi(x)=\text{expit}(0.5+x)$，$Y=\mu(X)+\N(0,1)$。$\text{expit}$ 是 logit 的反函数，把任意数变回 0 到 1 之间。</p>
+  <div class="controls" id="ctl-os"></div>
+  <div class="sc-chart" id="ch-os" style="height:380px"></div>
+  <div id="ro-os"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $\delta_\pi=0$，拖动 $\delta_\mu$：只有结果模型错。</li>
+      <li>设 $\delta_\pi=0.8$，再拖动 $\delta_\mu$：两个都错。</li>
+      <li>设 $\delta_\mu=0$，拖动 $\delta_\pi$：只有倾向模型错。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>插件估计的偏差是斜率为 1 的直线，因为 $\E[1+0.5X]=1$。结果模型错多少，答案就错多少，一点没打折。</li>
+      <li>$\delta_\pi=0$ 时，单步估计的偏差恒为 0：倾向模型对了，结果模型怎么错都不要紧，这就是双稳健。$\delta_\pi\ne0$ 时它变成一条斜线，斜率 $=\E[(1+0.5X)(\hat\pi-\pi)/\hat\pi]$。$\delta_\pi=0.8$ 时斜率约 0.16，结果模型的误差只有约六分之一传进来。所以偏差的量级是 $\delta_\mu\times\delta_\pi$，要两个都错才会出现。$\delta_\pi$ 取负值时斜线更陡，因为倾向被低估，权重 $1/\hat\pi$ 被放大了。</li>
+      <li>IPW 只用 $\hat\pi$，不用 $\hat\mu$，所以在图上是一条水平线。$\delta_\mu=0$ 时单步估计无偏，因为结果模型对了；而 IPW 的偏差随 $\delta_\pi$ 偏离 0 越来越大。各处的菱形都落在理论线上。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-tmle">
+  <p class="viz-title"><span class="viz-no">图 8</span>TMLE：沿聪明协变量微调结果模型</p>
+  <p class="viz-desc">这张图让你看到 TMLE 把预测曲线往哪里挪，以及挪完之后偏差是否消失。左图横轴是用户的活跃度得分 $X$，纵轴是概率，四条线是：真实留存率 $\mu$、初始估计 $\hat\mu$、TMLE 更新后的 $\hat\mu^*$，以及观测概率 $\hat\pi$。右图是 100 次模拟中插件、单步、TMLE 三种估计的误差分布，以 0 为中心才算无偏。数据：$Y\in\{0,1\}$ 表示用户 30 天后是否留存，$X\sim U(-2,2)$，真实 $\P(Y=1\mid X)=\text{expit}(-0.3+1.2x-0.9x^2)$。留存只对 $R=1$ 的用户可观测，$\pi(x)=\text{expit}(0.4+\kappa x)$，$\kappa$ 越大，活跃度低的用户越容易缺失。初始结果模型故意设错，只用含线性项的逻辑回归；$\hat\pi$ 用正确形式的逻辑回归。</p>
+  <div class="controls" id="ctl-tmle"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tmle-f"></div>
+    <div class="sc-chart" id="ch-tmle-h"></div>
+  </div>
+  <div id="ro-tmle"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $\kappa=1$，看左图中 $\hat\mu^*$ 相对 $\hat\mu$ 往哪里移动。</li>
+      <li>把 $\kappa$ 调到 2.5，这时左侧用户几乎都缺失。再把 $\kappa$ 调到 0，这时缺失与 $X$ 无关。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>真实的 $\mu$ 是倒 U 形，中间高、两头低。只含线性项的逻辑回归画不出这个形状，所以插件估计有明显偏差，右图中它的分布整体偏离 0。单步和 TMLE 的分布以 0 为中心，而且两者几乎重合。</li>
+      <li>在 $\hat\pi$ 小的区域，$\hat\mu^*$ 移动得更多，因为 $H=1/\hat\pi$ 在那里更大。那里的数据缺得最多，最需要修正。读数中的 $P_n\varphi$，更新前约为 $10^{-2}$ 量级，更新后为 0（机器精度）。</li>
+      <li>$\kappa=2.5$ 时，$1/\hat\pi$ 在左端最大约 100，少数几个观测的权重极大，单步与 TMLE 的分布都变宽。$\kappa=0$ 时三者差别很小：缺失完全随机，记录到的人和全体没有差别；而带截距的逻辑回归，在记录到的样本上平均预测正好等于平均结果，插件估计也就不偏了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 写出 ATE 的单步估计，并说明它就是 C02 的 AIPW。(b) TMLE 为什么能保证估计落在 $[0,1]$？单步估计为什么不能？(c) 若 $\hat\pi\equiv\pi$（已知倾向），$R_2$ 是多少？这说明什么？</p>
+  <p><strong>答</strong>：(a) 插件是 $\psi(\hat P)=\frac1n\sum[\hat\mu_1-\hat\mu_0]$。加上 $P_n\varphi(\hat P)$ 中的两个残差项，就是 AIPW。</p>
+  <p>(b) TMLE 的最终估计是 $\hat\mu^*(X_i)\in(0,1)$ 的平均，一定在 0 和 1 之间。单步估计是平均再加修正项，修正项含 $1/\hat\pi$，可以很大。</p>
+  <p>(c) $R_2=0$。倾向已知时，任何 $\hat\mu$ 都不引入偏差，哪怕很差，它只影响方差。这就是随机实验中回归调整「不引入偏差」的原因。不过太差的 $\hat\mu$ 会让方差变大：方差比效率界多出 $\E\big[\frac{1-\pi}{\pi}(\hat\mu-\mu)^2\big]$，推法和习题 5 一样。HT 相当于取 $\hat\mu=0$，所以如果 $\hat\mu$ 比「一律猜 0」错得还多，方差就会比 HT 还大。</p>
+</details>
+
+<h3>3.7 Neyman 正交与交叉拟合</h3>
+<p>3.6 的做法能不能推广到别的问题？关键是答案对 nuisance 的小误差不敏感。这一节先把「不敏感」写成一个可以检查的条件，再处理上一节留下的经验过程项。</p>
+<p>设参数 $\theta$ 由一个方程决定：$\E[\psi(O;\theta,\eta)]=0$。这种「某个平均等于 0」的方程叫矩条件，$\psi$ 在这里叫得分函数，$\eta$ 是 nuisance，可以是一整个函数。</p>
+<p>注意有两个词换了含义。$\psi$ 在 3.5、3.6 里是目标值，这里是方程里的函数，目标值改用 $\theta$ 表示。「得分」在 3.4 里是对数密度的导数，这里只是「平均应该等于 0 的那个函数」的名字，不需要对哪个密度求导。</p>
+<p>我们只有 $\hat\eta$，代进去之后方程就有误差 $\E[\psi(O;\theta_0,\hat\eta)]$，$\theta_0$ 是真值。这份误差会传给 $\hat\theta$，变成偏差。偏差的大小，约等于方程的误差除以「方程左边随 $\theta$ 变化的快慢」，这个快慢在后面的定理里记作 $J$。$J$ 是一个固定的数，所以方程的误差缩小多少，偏差就按同样的比例缩小多少。</p>
+<p>要看方程的误差有多大，就看它对 nuisance 误差 $\hat\eta-\eta_0$ 的导数。导数不为 0，nuisance 错一点，答案就按比例错一点，这是一阶影响。导数为 0，就像站在山谷最低点，往旁边挪一小步，高度几乎不变，只剩二阶影响。</p>
+<div class="box def" id="fx-9">
+  <div class="box-title">Neyman 正交（Chernozhukov et al. 2018）</div>
+  <p>得分 $\psi$ 在 $(\theta_0,\eta_0)$ 处 Neyman 正交，若对 nuisance 空间中的任意方向 $h$</p>
+  $$\frac{\partial}{\partial t}\E\big[\psi(O;\theta_0,\eta_0+t\,h)\big]\Big|_{t=0}=0.$$
+  <p>以有效影响函数为得分总是正交的，也就是取 $\psi=\varphi^*$。以 3.5 的缺失数据均值为例，得分是 $\mu(X)+\frac{R(Y-\mu(X))}{\pi(X)}-\theta$。把 $\theta$ 固定在真值，只把 $\mu,\pi$ 换成 $\hat\mu,\hat\pi$，得分的平均正好等于 3.6 的 $R_2=\E\big[\frac{(\hat\mu-\mu)(\hat\pi-\pi)}{\hat\pi}\big]$。它是两个误差的乘积，没有一阶项，所以导数为 0。</p>
+</div>
+<p>式子的意思是：让 nuisance 从真值 $\eta_0$ 出发，朝任意方向 $h$ 错出 $t$ 那么多，方程左边的平均在 $t=0$ 处变化率为 0。</p>
+<p><strong>部分线性模型。</strong>看一个具体的例子。$D$ 是交易对获得的做市返佣比例，$Y$ 是成交量的对数，$X$ 是波动率、市值、上线时长等特征。我们想知道返佣对成交量的影响 $\theta$：</p>
+$$Y=\theta D+g(X)+\varepsilon,\qquad D=m(X)+v$$
+<p>其中 $\E[\varepsilon\mid D,X]=0$，$\E[v\mid X]=0$。$g(X)$ 是特征对成交量的影响，形状不限。$m(X)$ 是给定特征时返佣的平均水平，$v$ 是剩下的随机部分。麻烦在于高波动的交易对既更容易拿到返佣，也天然成交更多，所以 $X$ 必须调整。</p>
+<p>有两种写方程的办法。第一种先估 $g$，从 $Y$ 里减掉，再对 $D$ 回归。第二种先算出 $\ell(X)=\E[Y\mid X]$ 和 $m(X)$，把 $Y$ 和 $D$ 里能被 $X$ 解释的部分都减掉，再用剩下的 $Y$ 对剩下的 $D$ 回归。分别检查导数：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{非正交：}\ \psi_a &= \big(Y-\theta D-g(X)\big)D, && \eta=g \\
+\partial_t\E\big[\psi_a(\theta_0,g+th)\big] &= -\E[h(X)D]=-\E[h(X)m(X)]\ \ne0 && \E[D\mid X]=m\text{；}h\text{ 与 }m\text{ 相关时不为零} \\
+\text{正交（Robinson 1988）：}\ \psi_b &= \big(Y-\ell(X)-\theta(D-m(X))\big)\big(D-m(X)\big), && \eta=(\ell,m),\ \ell=\E[Y\mid X]=\theta m+g \\
+\partial_t\E\big[\psi_b(\theta_0,\ell+th_1,m+th_2)\big] &= \E[-h_1(D-m)]+\E[\theta_0h_2(D-m)]+\E\big[(Y-\ell-\theta_0(D-m))(-h_2)\big] && \text{乘积法则：先动前一个因子，再动后一个} \\
+&= 0+0+0 && \E[D-m\mid X]=0,\ \E[Y-\ell-\theta_0(D-m)\mid X]=0
+\end{aligned}
+$$
+</div>
+<p>第一种方程里，$h$ 是 $\hat g$ 的偏差。只要 $h$ 与 $m(X)$ 有关系，偏差就一阶地进入 $\hat\theta$。而 $X$ 同时影响处理和结果，正是我们要调整它的原因，所以这种关系几乎总是存在。</p>
+<p>第二种方程里，三项都是「$X$ 的函数 × 平均为 0 的残差」，所以全是 0。它把 $X$ 从 $Y$ 和 $D$ 中各自剔除，再用残差对残差回归。A11 的 Frisch–Waugh 定理在线性回归里做的是同一件事，这里把它推广到了任意形状的 $g$ 和 $m$。解出来的估计就是残差回归的斜率：$\hat\theta=\sum_i(D_i-\hat m_i)(Y_i-\hat\ell_i)\big/\sum_i(D_i-\hat m_i)^2$。</p>
+<p>差别可以精确算出来。设 $m=\gamma\tanh$，$v$ 的方差是 1，让 nuisance 都朝 $h=\tanh(x)$ 的方向错 $t$，记 $H=\E[h^2]$：</p>
+<ul>
+  <li>正交得分，$\ell$ 与 $m$ 同时错：$\hat\theta$ 的偏差为 $\frac{t^2H(1-\theta)}{1+t^2H}$，$t$ 不大时跟 $t^2$ 走。推导见习题 6。</li>
+  <li>非正交得分，$g$ 错：偏差为 $-\frac{t\gamma H}{\gamma^2H+1}$，跟 $t$ 走。推导只要一步：把 $g+th$ 代进第一种方程，解出的 $\hat\theta$ 比真值多出 $-t\,\E[hD]/\E[D^2]$，其中 $\E[hD]=\gamma H$，$\E[D^2]=\gamma^2H+1$，这个 1 就是 $v$ 的方差。</li>
+</ul>
+<p>图 9 画出了这两条曲线。</p>
+
+<div class="viz" id="viz-orth">
+  <p class="viz-title"><span class="viz-no">图 9</span>正交 vs 非正交：nuisance 误差如何传给 $\hat\theta$</p>
+  <p class="viz-desc">这张图比较两种方程对 nuisance 误差的敏感程度。横轴是 nuisance 的误差 $t$，纵轴是 $\hat\theta-\theta$，也就是答案错多少。两条曲线分别是非正交和正交得分。这里直接用总体的平均来解方程，没有抽样误差，看到的全是偏差。设置：$X\sim\N(0,1)$，$m(x)=\gamma\tanh x$，$v,\varepsilon\sim\N(0,1)$。nuisance 沿方向 $h(x)=\tanh x$ 偏离真值 $t$：非正交是 $\hat g=g+th$，正交是 $\hat\ell=\ell+th$ 且 $\hat m=m+th$。</p>
+  <div class="controls" id="ctl-orth"></div>
+  <div class="sc-chart" id="ch-orth" style="height:360px"></div>
+  <div id="ro-orth"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖动「nuisance 误差 t」，比较两条曲线在 $t=0.1$ 与 $t=0.5$ 处的值。</li>
+      <li>把混杂强度 $\gamma$ 调到 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>非正交是一条穿过原点的斜线。正交那条在原点处与横轴相切，相切就是「导数为 0」的样子；$t$ 不大时它很像抛物线，$t$ 大了会比抛物线平一些。</li>
+      <li>$t=0.1$ 时（$\gamma=1$，$\theta=0.5$），非正交偏差约 −0.028，正交只有约 0.002。把误差从 0.2 减半到 0.1，非正交偏差减半，正交偏差减为约四分之一。</li>
+      <li>$\gamma=0$ 时 $D$ 与 $X$ 无关，相当于随机分配。这时非正交得分也变成正交的，斜线变平：没有混杂，$g$ 估错了也不会算到 $D$ 头上。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>交叉拟合。</strong>正交把 $R_2$ 压成了二阶，但 3.6 的展开里还有经验过程项 $(P_n-P)[\varphi(\hat\eta)-\varphi(\eta)]$。如果学 $\hat\eta$ 和取平均用的是同一批数据，这一项就可能出问题，因为灵活的模型会「记住」每个 $O_i$ 的噪声。</p>
+<p>极端的例子是只看最近一个邻居的预测，而最近的邻居就是自己：$\hat\mu(X_i)=Y_i$，残差全是 0，3.6 的修正量也就成了 0，等于没修正。随机森林的叶子里只有一两个点时，情形和这个很像。</p>
+<p>经典的解决办法是限制模型的复杂程度，要求 $\varphi(\hat\eta)$ 落在一个 Donsker 类里。Donsker 类是一族不太「花哨」的函数：把样本平均和真实平均之差放大 $\sqrt n$ 倍，中心极限定理对整族函数同时成立。这样，只要 $\varphi(\hat\eta)$ 靠近 $\varphi(\eta)$，经验过程项就比 $1/\sqrt n$ 更小。但深树、神经网络、高维 Lasso 都不满足。交叉拟合绕开了这个条件：</p>
+<ol>
+  <li>把样本随机分成 $K$ 折 $I_1,\dots,I_K$；</li>
+  <li>对每一折 $k$，只用其余 $K-1$ 折拟合 $\hat\eta^{(-k)}$，在第 $k$ 折上计算 $\psi(O_i;\theta,\hat\eta^{(-k)})$；</li>
+  <li>把所有折的得分合在一起解 $\frac1n\sum_k\sum_{i\in I_k}\psi(O_i;\theta,\hat\eta^{(-k)})=0$。</li>
+</ol>
+<p>为什么这样就行？$\hat\eta^{(-k)}$ 没见过第 $k$ 折的数据，对这一折来说，它就是一个事先定好的函数。独立样本的平均减去真实平均，均值当然是 0，方差 $\le\|\varphi(\hat\eta)-\varphi(\eta)\|^2/n\to0$。更关键的是，乘上 $\sqrt n$ 之后，方差仍不超过 $\|\varphi(\hat\eta)-\varphi(\eta)\|^2$。只要 $\hat\eta$ 随样本增多靠近真值，它就趋于 0，不需要任何复杂度条件。</p>
+<p>也可以只分一次：一半学 nuisance，一半估计 $\theta$。但这样有一半数据没参与估计 $\theta$。交叉拟合让两边轮换，每个观测都派上用场，不损失效率。</p>
+<p>把正交和交叉拟合放在一起，就是双重机器学习（double machine learning，DML）：</p>
+<div class="box thm" id="fx-10">
+  <div class="box-title">双重 / 去偏机器学习（DML）</div>
+  <p>设 (1) 得分 $\psi$ Neyman 正交，且 $J=\E[\partial_\theta\psi]\ne0$；(2) nuisance 估计一致且满足乘积速率条件，部分线性模型中是 $\|\hat m-m\|\cdot(\|\hat m-m\|+\|\hat\ell-\ell\|)=o_p(n^{-1/2})$；(3) 矩条件（$\E\psi^2\lt\infty$ 等）；(4) $K$ 折交叉拟合（$K$ 固定）。则</p>
+  $$\sqrt n(\hat\theta-\theta_0)\xrightarrow{d}\N\big(0,\ \E[\psi^2]/J^2\big),$$
+  <p>方差可用交叉拟合的得分直接估计：$\hat\sigma^2=\frac1n\sum_i\hat\psi_i^2\big/\big(\frac1n\sum_i\partial_\theta\hat\psi_i\big)^2$。</p>
+</div>
+<p>$J$ 是方程左边随 $\theta$ 变化的快慢。它可正可负，离 0 越远，方程左边穿过 0 时就越陡，零点越清楚，$\theta$ 估得越准，所以 $J^2$ 出现在分母里。部分线性模型中 $J=-\E[(D-m(X))^2]$：$D$ 里 $X$ 解释不了的波动越大，$\theta$ 越好估。用起来仍是本章的老办法：给每个观测算一个数，取平方均值，除以 $n$ 再开根号。</p>
+<p>Python [9] 用随机森林做了 60 次模拟，$X$ 三维，$n=1000$。非正交的偏差是 $+0.084$，是标准差 0.059 的 1.43 倍，比随机波动还大。它的 $\hat g$ 由学习器在一半数据上拟合 $Y-\tilde\theta D$ 得到，$\tilde\theta$ 是初步估计。正交加交叉拟合，偏差降到 $+0.023$，约 0.49 个标准差，覆盖率 0.900。</p>
+<p>正交但不交叉拟合的结果却没有变差：偏差 $-0.026$，覆盖率 0.950，尽管叶子大小设成 1，又用全样本拟合。原因是 $\hat\ell$ 与 $\hat m$ 同样地过拟合，在「残差对残差」中大致抵消。所以交叉拟合是理论上的保证，不是每个例子都看得到改进。另外，60 次模拟里 0.900 是 54 次套住，0.950 是 57 次，只差 3 次，不能说谁更好。</p>
+
+<div class="viz" id="viz-dml">
+  <p class="viz-title"><span class="viz-no">图 10</span>双重机器学习的模拟：kNN 作为 nuisance 学习器</p>
+  <p class="viz-desc">这张图让你看到 nuisance 学得太粗或太细时，三种估计各会怎样。横轴是估计值 $\hat\theta$，竖虚线为真值 $\theta=0.5$，三条曲线是 80 次模拟得到的分布：非正交（样本分割）；正交但不交叉拟合，用全样本，预测时邻居里包含自己；正交 + 2 折交叉拟合。nuisance 用 $k$ 近邻回归，取最近 $k$ 个点的平均。$k$ 越大越平滑，正则化偏差也越大。数据：一维 $X\sim\N(0,1)$，$m(x)=\tanh(1.5x)$，$g(x)=1.2\tanh(1.5x)+\cos 2x$，$D=m+0.7v$，$Y=0.5D+g+\varepsilon$。</p>
+  <div class="controls" id="ctl-dml"></div>
+  <div class="sc-chart" id="ch-dml" style="height:380px"></div>
+  <div id="ro-dml"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把近邻数 $k$ 从 10 增加到 150，这时平滑过度。</li>
+      <li>固定 $k=150$，把 $n$ 从 400 增加到 2000。</li>
+      <li>把 $k$ 降到 2。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k$ 增大时，非正交的分布整体右移。平滑过度的 $\hat g$ 没减干净，剩下的 $g$ 被算到了 $D$ 的系数上。$k=150$、$n=1000$ 时，偏差是标准差的 1.0–1.4 倍；两个正交版本好得多：不交叉拟合的基本留在 0.5 附近，偏差 / 标准差 $\le0.8$；交叉拟合的是 0.3–0.5。</li>
+      <li>$k=150$、$n=400$ 时，非正交的偏差超过标准差的 5 倍，交叉拟合版本也失灵了：约 6 倍，覆盖率为 0。原因是每折只有 200 个训练点，取其中 150 个平均，几乎等于全体平均。两个 nuisance 都很差，误差的乘积不再可以忽略。正交只消掉一阶偏差，不能代替 nuisance 的精度。</li>
+      <li>固定 $k=150$ 增大 $n$：非正交的偏差从 5 倍标准差以上，降到 $n=1000$ 的 1.0–1.4 倍、$n=2000$ 的 0.2–0.7 倍。邻居数不变，数据变密，平均的范围 $k/n$ 变窄，nuisance 本身变准了。</li>
+      <li>$k=2$：三者都近似无偏但更分散，两个正交版本差别很小。它们的覆盖率却只有 0.75–0.90（$n=1000$，多次重抽）。只平均 2 个点，噪声不随 $n$ 缩小，nuisance 不会靠近真值；相邻的观测又共用邻居，得分彼此相关，标准误被低估。这也是速率条件不成立的例子。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 正交得分 $\psi_b$ 中只有 $\hat\ell$ 有误差（$\hat m=m$）时，$\hat\theta$ 的偏差是多少？(b) 为什么交叉拟合比「一半估计 nuisance、一半估计 $\theta$」好？(c) DML 的「双重」指什么？</p>
+  <p><strong>答</strong>：(a) 0。设 $\hat\ell=\ell+th$。$Y-\hat\ell=\theta v+\varepsilon-th$，$D-m=v$，所以 $\E[(Y-\hat\ell)(D-m)]=\E[(\theta v+\varepsilon-th)v]=\theta\E v^2$，与 $t$ 无关。除以 $\E v^2$，解出的仍是 $\theta$。</p>
+  <p>(b) 简单分割只用一半样本估计 $\theta$，方差翻倍。交叉拟合轮换后每个样本都用于估计 $\theta$，渐近方差与使用全部样本相同。</p>
+  <p>(c) 做了两次机器学习：对 $Y$ 和对 $D$ 各做一次回归，各自剔除 $X$。</p>
+</details>
+
+<h3>3.8 双稳健的速率条件：乘积速率</h3>
+<p>正交之后只剩二阶余项 $R_2=\E[(\hat\mu-\mu)(\hat\pi-\pi)/\hat\pi]$。它要比标准误小，才能放心报置信区间。那 $\hat\mu$ 和 $\hat\pi$ 各要估得多准？思路是先给 $R_2$ 找一个上界，把它变成两个误差大小的乘积，再要求这个乘积比 $1/\sqrt n$ 更小。</p>
+<div class="derive">
+$$
+\begin{aligned}
+|R_2| &\le \frac1\delta\,\E\big[|\hat\mu-\mu|\cdot|\hat\pi-\pi|\big] && \text{正值性：}\hat\pi\ge\delta\text{，所以 }1/\hat\pi\le1/\delta \\
+&\le \frac1\delta\,\|\hat\mu-\mu\|_2\,\|\hat\pi-\pi\|_2 && \text{Cauchy–Schwarz，}\|f\|_2=\sqrt{\E f(X)^2} \\
+\sqrt n\,|R_2|\to0 &\Leftarrow \|\hat\mu-\mu\|_2\cdot\|\hat\pi-\pi\|_2=o_p(n^{-1/2}) && \text{乘积速率条件}
+\end{aligned}
+$$
+</div>
+<p>$\|f\|_2$ 是误差的均方根，可以读作「平均错多少」。拿 $n=10000$ 感受一下：$1/\sqrt n=0.01$。单独一个模型要达到 0.01 的误差很难。但两个模型各错 0.1，乘积就已经降到 0.01，和标准误同一个量级了。0.1 正是 $n^{-1/4}$，比 0.01 容易达到得多。所以只要两个误差都比 $n^{-1/4}$ 缩小得更快，样本增多时，乘积相对标准误就会越来越小，区间也就可信。</p>
+<div class="box thm" id="fx-11">
+  <div class="box-title">AIPW / 单步估计的渐近正态性</div>
+  <p>在 MAR（或条件可交换）、强正值性 $\hat\pi,\pi\ge\delta\gt0$、交叉拟合、$\|\hat\mu-\mu\|_2=o_p(1)$、$\|\hat\pi-\pi\|_2=o_p(1)$，以及<strong>乘积速率</strong> $\|\hat\mu-\mu\|_2\|\hat\pi-\pi\|_2=o_p(n^{-1/2})$ 下，</p>
+  $$\sqrt n(\hat\psi_{\text{1S}}-\psi)\xrightarrow{d}\N\big(0,\E[\varphi^{*2}]\big).$$
+  <p>例如两者的误差都比 $n^{-1/4}$ 更快地趋于 0，即都是 $o_p(n^{-1/4})$，就满足。或者一个以参数速率 $n^{-1/2}$ 收敛，另一个只需一致；随机实验中倾向已知，属于更好的情形。</p>
+</div>
+<p>$o_p(1)$ 就是「误差趋于 0」，不管多慢。</p>
+<p>这条定理和 C02 的双稳健说的不是一回事。C02 说的是一致性：两个模型对一个，样本足够多时估计就会靠近真值。这里说的是推断，也就是区间可不可信：两个模型都只需要「还不错」，乘起来就够小。$n^{-1/4}$ 比参数模型的 $n^{-1/2}$ 慢得多。真实函数比较光滑，或者只有少数特征有用时，很多机器学习方法能达到。</p>
+<p>但条件里的「$o_p$」是严格更小。如果乘积恰好是 $n^{-1/2}$ 量级，偏差与标准误就一起缩小，比例不变，覆盖率会停在一个低于 95% 的水平，加多少数据都没用。</p>
+<div class="box example">
+  <div class="box-title">算例 4：速率不够时覆盖率怎样掉</div>
+  <p>设两个误差分别按 $\|\hat\mu-\mu\|\asymp n^{-a}$、$\|\hat\pi-\pi\|\asymp n^{-b}$ 缩小，$\asymp$ 表示量级相同，$a$、$b$ 越大缩得越快。偏差约为 $n^{-(a+b)}$，标准误约为 $n^{-1/2}$，两者之比 $r$ = 偏差 / 标准误 $=k\,n^{1/2-(a+b)}$，$k$ 为常数。$\hat\psi$ 偏了 $r$ 个标准误时，95% 区间 $\hat\psi\pm1.96\,\text{SE}$ 的覆盖率为 $\Phi(1.96-r)-\Phi(-1.96-r)$。</p>
+  <p class="step"><b>第 1 步</b>$a=b=0.2$，$k=1$，$n=10^4$：$r=10^{4\times0.1}=10^{0.4}=2.512$，覆盖率 $\Phi(-0.552)-\Phi(-4.472)=0.2905-0.0000=0.290$。号称 95% 的区间，十次里只套住三次。</p>
+  <p class="step"><b>第 2 步</b>同样的速率，$n=10^6$：$r=10^{0.6}=3.981$，覆盖率 $\Phi(-2.021)=0.022$。样本越多，区间越窄，却越来越确信一个错误的值。</p>
+  <p class="step"><b>第 3 步</b>$a=b=0.25$，恰好 $a+b=1/2$：$r=k=1$，与 $n$ 无关，覆盖率 $\Phi(0.96)-\Phi(-2.96)=0.8315-0.0015=0.830$，永远停在 83%。</p>
+  <p class="step"><b>第 4 步</b>$a=0.3$，$b=0.25$，$n=10^4$：$r=10^{-0.2}=0.631$，覆盖率 $\Phi(1.329)-\Phi(-2.591)=0.9081-0.0048=0.903$。$n$ 越大，$r$ 越小，覆盖率越接近 0.95。前四步的数，图 11 左图的读数都能查到。</p>
+  <p class="step"><b>第 5 步</b>放到具体模型里看。Python [10] 人为给 nuisance 注入误差。$a=b=0.1$ 时，覆盖率从 $n=500$ 的 0.79 掉到 $n=50000$ 的 0.003。$a+b=0.5$ 时，三种 $n$ 下都在 0.94–0.97 之间，没有明显掉下来，因为这个模型里常数 $k$ 只有约 0.2，偏差本来就小。</p>
+</div>
+
+<div class="viz" id="viz-rate">
+  <p class="viz-title"><span class="viz-no">图 11</span>乘积速率条件：覆盖率地图</p>
+  <p class="viz-desc">这张图画出两个模型要估得多快，区间才可信。左图横轴 $a$ 是结果模型误差缩小的速度，纵轴 $b$ 是倾向模型的，颜色是理论覆盖率 $\Phi(1.96-r)-\Phi(-1.96-r)$，$r=k\,n^{1/2-(a+b)}$。白色虚线为 $a+b=1/2$，菱形为当前 $(a,b)$。右图用具体模型检验：在图 7 的模型中注入误差 $\hat\mu=\mu+n^{-a}$、$\hat\pi=\text{expit}(\text{logit}\,\pi-n^{-b})$，柱子是 200 次模拟的实际覆盖率，菱形点是该模型的理论覆盖率。</p>
+  <div class="controls" id="ctl-rate"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rate-m"></div>
+    <div class="sc-chart" id="ch-rate-s"></div>
+  </div>
+  <div id="ro-rate"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$k=1$，$a=b=0.2$，把 $\log_{10}n$ 从 2 拖到 6，对照算例 4。</li>
+      <li>把 $(a,b)$ 移到 $(0.4,0.2)$，再移到 $(0.1,0.1)$，看右图。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图：虚线右上方，$a+b\gt1/2$，偏差缩得比标准误快，$n$ 增大时覆盖率趋于 95%。左下方正相反，覆盖率趋于 0。虚线上两者一样快，覆盖率固定在 $\Phi(1.96-k)-\Phi(-1.96-k)$，不随 $n$ 变。</li>
+      <li>右图，$(0.4,0.2)$：三种 $n$ 的覆盖率都在 0.95 附近。只模拟 200 次，读数会晃约 ±0.03。</li>
+      <li>右图，$(0.1,0.1)$：两个模型都太慢，覆盖率随 $n$ 下降。多次重抽，$n=500$ 时为 0.74–0.79，$n=2000$ 时为 0.49–0.58，$n=8000$ 时只有 0.14–0.19。理论点是 0.76、0.51、0.17，和模拟吻合。读数的标准误约 0.03，$n=2000$ 时最大，约 0.035。所以差别多数在两个标准误以内，偶尔会超出一点。</li>
+      <li>这些理论点用的是精确的余项 $R_2$，除以注入误差后 $\varphi$ 的实际标准差，而不是效率界。nuisance 错得多时，两者不一样。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 随机实验中倾向已知，$\hat\mu$ 只需满足什么条件？(b) 若 $\hat\pi$ 是参数逻辑回归（设定错误），$\hat\mu$ 是随机森林，单步估计还有 $\sqrt n$ 推断吗？(c) 为什么正值性差会让乘积速率条件更难满足？</p>
+  <p><strong>答</strong>：(a) $\hat\pi-\pi=0$，所以 $R_2=0$，没有偏差。$\hat\mu$ 只要 $L_2$ 一致，也就是均方根误差趋于 0，就能达到效率界。即使不一致也无偏，只是方差大一些。</p>
+  <p>(b) 一般没有。$\hat\pi$ 收敛到错误的极限，$\|\hat\pi-\pi\|$ 不趋于 0。乘积要够小，就需要 $\|\hat\mu-\mu\|=o(n^{-1/2})$，非参数学习器做不到。估计仍一致，这是双稳健给的，但置信区间不可信。</p>
+  <p>(c) 余项的上界含 $1/\delta$。$\delta$ 小，常数就大。而且 $\hat\pi$ 很小时，它的一点误差会在 $1/\hat\pi$ 里被放大。</p>
+</details>
+
+<details class="verify" id="verify-f10">
+  <summary>验证：影响函数（数值 Gateaux 导数）、渐近方差公式、von Mises 余项、效率界与投影、EIF 链式法则、余项 $R_2$ 恒等式、正交偏差公式、TMLE 得分方程、覆盖率公式</summary>
+  <p class="verify-intro muted">页面内解析公式与数值微分、数值积分、蒙特卡洛的对照；Python 参考值来自 <code>code/F10_influence_functions.py</code>。蒙特卡洛项使用固定种子。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-12">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>影响函数是什么。</strong>往分布里掺进一点点 $x$ 时，泛函变得多快。它的平均总是 0：$\E[\text{IF}]=0$。手算靠两条：均值型泛函的 IF 是 $h(x)-T$，其余用链式法则拼。</li>
+    <li><strong>三个常用的 IF。</strong>夏普是 $z-\frac{SR}2(z^2-1)$，平方均值就是 Mertens 公式。相关系数是 $uv-\frac\rho2(u^2+v^2)$。ES 的 IF 不含密度，标准误好算，但在尾部没有上限。</li>
+    <li><strong>标准误。</strong>Hadamard 可微 + $\E[\text{IF}^2]\lt\infty$ ⇒ $\sqrt n(T(\hat F_n)-T(F))\to\N(0,\E[\text{IF}^2])$，所以标准误 $=\sqrt{\sum\hat\varphi_i^2}/n$。需要的矩不存在时，例如 $\nu\le4$ 的 $t$ 尾部下的方差，标准误不可信，Bootstrap 也一样。</li>
+    <li><strong>效率界。</strong>它有三个等价的说法：有效影响函数的方差；梯度投影到切空间之后的方差；所有一维子模型 Cramér–Rao（CR）界的上确界。模型变小，界只会降低或不变。</li>
+    <li><strong>缺失数据。</strong>MAR 下均值的有效影响函数（EIF）是 $\mu(X)+R(Y-\mu(X))/\pi(X)-\psi$，界为 $\Var(\mu(X))+\E[\sigma^2/\pi]$。ATE 的 EIF 加上 $\tau$，就是 AIPW 的被加项。用已知倾向的 IPW 达不到界。</li>
+    <li><strong>去偏。</strong>插件估计的误差 = 一阶偏差 $-P\varphi(\hat P)$ + 二阶余项 $R_2$。单步估计、估计方程、TMLE 都消掉一阶偏差，TMLE 还保证估计落在合理的范围内。</li>
+    <li><strong>用机器学习时的三道保险。</strong>Neyman 正交让 nuisance 误差只二阶地影响 $\hat\theta$。交叉拟合让经验过程项不需要 Donsker 条件。乘积速率 $\|\hat\mu-\mu\|\|\hat\pi-\pi\|=o_p(n^{-1/2})$ 保证剩下的偏差比标准误小。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>影响函数标准误</td><td>光滑泛函，样本中等以上，需要快速或逐日计算</td><td>Hadamard 可微；$\E[\text{IF}^2]\lt\infty$；独立同分布</td><td>厚尾下的方差和峰度；极端分位数，因为要估尾部密度；收益自相关，要改用允许前后相关的 HAC 标准误</td><td>Bootstrap；有自相关时用整段重抽的块 Bootstrap；子抽样，即每次只抽一小部分</td></tr>
+<tr><td>Bootstrap</td><td>IF 难推导，或想要左右不对称的区间</td><td>与上一行相同的可微性</td><td>同上；样本最大值、最小值；参数正好在取值范围的边界上</td><td>$m$-out-of-$n$ Bootstrap，即每次只重抽 $m\lt n$ 个；子抽样</td></tr>
+<tr><td>插件估计（回归填补、结果模型）</td><td>nuisance 是参数不多的模型，且设定正确</td><td>模型正确</td><td>nuisance 用机器学习：有一阶正则化偏差，覆盖率随 $n$ 变差</td><td>单步估计、TMLE、DML</td></tr>
+<tr><td>单步估计 / AIPW</td><td>缺失数据、因果效应，nuisance 用机器学习</td><td>MAR / 条件可交换；正值性；交叉拟合；乘积速率</td><td>正值性差，少数权重极大；两个 nuisance 都很差</td><td>TMLE；截断权重或重叠加权，但会改变估计的目标</td></tr>
+<tr><td>TMLE</td><td>结果有上下限，如概率、比例；正值性一般</td><td>同上</td><td>同上；微调用的子模型选错</td><td>单步估计</td></tr>
+<tr><td>DML（部分线性 / 交互模型）</td><td>混杂变量很多，处理连续或二元</td><td>正交得分；交叉拟合；nuisance 速率</td><td>有未观测的混杂，任何方法都救不了；各人效应差别很大，模型却假设 $\theta$ 是常数</td><td>F07 按人群估效应的方法；C02 的工具变量、双重差分</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章把好几章的结果放进了同一个框架。</p>
+<ul>
+  <li><strong>A06 的 delta 方法</strong>是泛函 delta 方法的特例，对应「泛函 = 样本矩的函数」。A06 的夏普标准误和 C06 的 ES，在 3.2–3.3 中用影响函数重新处理了一遍。</li>
+  <li><strong>A07 的 Cramér–Rao 下界</strong>是半参数效率界的特例：模型只有一个参数，切空间只有一个方向。Fisher 信息（A07、F02）和 F02 里 KL 散度的局部展开，是「子模型」思想的参数版本。</li>
+  <li><strong>A10 的 Bootstrap</strong> 与影响函数标准误依赖同一个线性近似，所以常常一起成功、一起失败。</li>
+  <li><strong>D09 的稳健统计</strong>研究 IF 的形状，看它有没有上限；本章研究 IF 的平方均值，也就是效率，以及 IF 的去偏作用。稳健和效率此消彼长，D09 的 Huber 估计量就是拿一点效率，换来有上限的 IF。</li>
+  <li><strong>C09 的 MAR 与 C02 的 IPW、AIPW</strong> 在 3.5 中由有效影响函数统一推出。C02 提到的双重机器学习，在 3.7 中有了理由。</li>
+  <li><strong>F03 的去偏 Lasso 和后双重选择</strong>，是高维线性模型中的正交化。去偏 Lasso 的一步修正就是本章的单步估计。</li>
+  <li><strong>F07 的 DR 学习器</strong>（DR-learner，双稳健学习器）给每个人算一个「伪结局」，它正是 $\varphi^*+\tau$，也就是还没减去平均效应的 ATE 有效影响函数。拿它对 $X$ 回归，就得到每类人的平均效应（CATE）。</li>
+  <li><strong>F04 的置信序列</strong>是一种可以边收数据边看的区间。F04 主讲的那一种，估计的是独立观测的均值，并且要求观测的标准差已知。ATE 的估计不是现成的平均，但影响函数把它的误差近似写成 $\varphi^*(O_i)$ 的平均，$\varphi^*$ 的标准差就相当于那里的 $\sigma$。这个标准差只能估计，所以套用之后，保证只在大样本下近似成立。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 12</span>F10 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「D09」与「C02」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>D09：IF 的形状决定稳健性，本章用它的平方均值；C02：AIPW 的被加项减去 $\tau$，就是 ATE 的有效影响函数；DML 是正交 + 交叉拟合。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码分十段，顺序和正文一致：</p>
+<ul>
+  <li>[1]–[5] 对应 3.1–3.3。夏普与 ES 的三种标准误（影响函数、自写 Bootstrap、<code>scipy.stats.bootstrap</code>）和蒙特卡洛真值对照；算例 1、2 的影响函数，以及它和「真的加一个点」的对照；方差的 von Mises 余项；覆盖率随尾部厚度的变化。</li>
+  <li>[6][7] 对应 3.5。算例 3 的效率界；ATE 的效率界与 AIPW、IPW 的方差。</li>
+  <li>[8]–[10] 对应 3.6–3.8。随机森林 nuisance 下的插件、IPW、单步、TMLE，学习器用 sklearn，交叉拟合与 TMLE 更新是手写的；部分线性模型的非正交、正交、交叉拟合；乘积速率的覆盖率实验。</li>
+</ul>
+<p>完整脚本见 <a href="code/F10_influence_functions.py"><code>code/F10_influence_functions.py</code></a>，单线程约 40 秒。</p>
+<pre><code class="language-python" id="code-f10">"""F10 影响函数与半参数效率：插件估计、影响函数手算、von Mises 展开与标准误、Bootstrap 对照、
+效率界（缺失数据均值、ATE）、单步估计与 TMLE、Neyman 正交与交叉拟合、乘积速率条件。
+
+只用 numpy / scipy / scikit-learn。收益单位：%（日收益），加密市场全年 365 天交易。
+"""
+import numpy as np
+from scipy import stats
+from scipy.special import expit, logit
+from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
+
+rng = np.random.default_rng(10)
+np.set_printoptions(precision=4, suppress=True)
+MU, SIG, ALPHA = 0.2, 4.0, 0.05            # 日均收益 0.2%，日波动 4%（年化约 76%），ES 水平 5%
+
+
+def std_t(n, nu, r):
+    """单位方差的 Student-t（nu &gt; 2）。"""
+    return r.standard_t(nu, n) * np.sqrt((nu - 2) / nu)
+
+
+def t_tail(nu, a=ALPHA):
+    """单位方差 t 分布的 a 分位数 q 与下尾均值 L = E[Z | Z &lt;= q]。"""
+    s = np.sqrt((nu - 2) / nu); ta = stats.t.ppf(a, nu)
+    L = -(nu + ta ** 2) / (nu - 1) * stats.t.pdf(ta, nu) / a
+    return s * ta, s * L
+
+
+def sharpe(x): return x.mean() / x.std()
+def es(x, a=ALPHA):
+    """插件 ES = −(1/a)∫₀ᵃ F̂⁻¹(u)du（损失取正）：最小的 ⌊na⌋ 个全额计入，第 ⌊na⌋+1 个按零头计入。"""
+    n = len(x); k = int(np.floor(n * a)); xs = np.sort(x)
+    return -(xs[:k].sum() + (n * a - k) * xs[k]) / (n * a)
+def if_sharpe(x):
+    m, s = x.mean(), x.std(); z = (x - m) / s; sr = m / s
+    return z - sr / 2 * (z ** 2 - 1)
+def if_es(x, a=ALPHA):
+    q = np.quantile(x, a); L = -es(x, a)
+    return -((x - q) * (x &lt;= q) / a + q - L)
+def if_se(phi): return np.sqrt(np.mean(phi ** 2) / len(phi))
+
+# ---------------------------------------------------------------
+print("[1] 直觉：两年日收益（n=730，t5 尾部）上的夏普与 5% ES，标准误三种算法")
+nu = 5; n = 730
+x = MU + SIG * std_t(n, nu, rng)
+sr, e5 = sharpe(x), es(x)
+se_sr, se_es = if_se(if_sharpe(x)), if_se(if_es(x))
+B = 2000; idx = rng.integers(0, n, (B, n)); xb = x[idx]
+bs_sr = (xb.mean(1) / xb.std(1)).std(); bs_es = np.array([es(r) for r in xb]).std()
+sp = stats.bootstrap((x,), sharpe, n_resamples=2000, method="percentile", random_state=1).standard_error
+R = 3000; xs = MU + SIG * std_t(R * n, nu, rng).reshape(R, n)
+mc_sr = (xs.mean(1) / xs.std(1)).std(); mc_es = np.array([es(r) for r in xs]).std()
+print(f"    日夏普 {sr:.4f}（年化 {sr * np.sqrt(365):.3f}），5% ES = {e5:.3f}%")
+print(f"    夏普标准误：影响函数 {se_sr:.4f}｜自写 bootstrap {bs_sr:.4f}｜scipy.stats.bootstrap {sp:.4f}｜蒙特卡洛真值 {mc_sr:.4f}")
+print(f"    ES 标准误：  影响函数 {se_es:.4f}｜自写 bootstrap {bs_es:.4f}｜蒙特卡洛真值 {mc_es:.4f}")
+print(f"    年化夏普的 95% 区间（影响函数）：{(sr - 1.96 * se_sr) * np.sqrt(365):.3f} 到 {(sr + 1.96 * se_sr) * np.sqrt(365):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 手算算例：正态 F（μ=0.2%，σ=4%），暴跌日 x=-10%")
+xx = -10.0; z = (xx - MU) / SIG; SR = MU / SIG
+print(f"    z = {z:.4f}；IF(均值) = {xx - MU:.2f}；IF(方差) = {(xx - MU) ** 2 - SIG ** 2:.2f}（%²）")
+print(f"    IF(夏普) = z − SR/2·(z²−1) = {z - SR / 2 * (z ** 2 - 1):.5f}；n=365 时一天的冲击 ≈ IF/n = {(z - SR / 2 * (z ** 2 - 1)) / 365:.5f}（年化 {(z - SR / 2 * (z ** 2 - 1)) / 365 * np.sqrt(365):.4f}）")
+za = stats.norm.ppf(ALPHA); q = MU + SIG * za; fq = stats.norm.pdf(za) / SIG
+L = MU - SIG * stats.norm.pdf(za) / ALPHA
+print(f"    5% 分位数 q = {q:.4f}%，f(q) = {fq:.6f}，ES = −L = {-L:.4f}%")
+for xv in [-10.0, -7.0, -2.0]:
+    ifq = (ALPHA - (xv &lt;= q)) / fq; ifL = (xv - q) * (xv &lt;= q) / ALPHA + q - L
+    print(f"    x = {xv:+.0f}%：IF(5% 分位数) = {ifq:+.3f}，IF(ES) = −IF(L) = {-ifL:+.3f}")
+Zg = np.linspace(-12, 12, 400001); w = stats.norm.pdf(Zg) * (Zg[1] - Zg[0])
+ifL_z = (Zg - za) * (Zg &lt;= za) / ALPHA + za - (-stats.norm.pdf(za) / ALPHA)
+print(f"    渐近方差（σ=1）：分位数 α(1−α)/φ(z_α)² = {ALPHA * (1 - ALPHA) / stats.norm.pdf(za) ** 2:.4f}；ES E[IF²] = {np.sum(ifL_z ** 2 * w):.4f}")
+rho = 0.5; u, v = 3.0, -3.0
+print(f"    相关系数 ρ=0.5，坏报价点 (u,v)=(3,−3)：IF = uv − ρ(u²+v²)/2 = {u * v - rho * (u * u + v * v) / 2:.2f}；n=500 时 Δρ̂ ≈ {(u * v - rho * (u * u + v * v) / 2) / 500:.4f}")
+
+# ---------------------------------------------------------------
+print("\n[3] 经验影响函数（敏感度曲线）vs 理论：n−1 = 4999 个正态样本加入一点 x")
+base = MU + SIG * rng.standard_normal(4999)
+def sens(T, xv): return 5000 * (T(np.r_[base, xv]) - T(base))
+for xv in [-10.0, -7.0, 5.0]:
+    zz = (xv - MU) / SIG
+    print(f"    x={xv:+.0f}：方差 {sens(np.var, xv):8.2f}（理论 {(xv - MU) ** 2 - SIG ** 2:8.2f}）｜夏普 {sens(sharpe, xv):+.4f}（理论 {zz - SR / 2 * (zz * zz - 1):+.4f}）"
+          f"｜ES {sens(es, xv):+8.3f}（理论 {-((xv - q) * (xv &lt;= q) / ALPHA + q - L):+8.3f}）")
+g2 = rng.multivariate_normal([0, 0], [[1, rho], [rho, 1]], 4999)
+r0 = np.corrcoef(g2.T)[0, 1]; r1 = np.corrcoef(np.r_[g2, [[u, v]]].T)[0, 1]
+print(f"    相关系数：5000·(ρ̂ 加点后 − 加点前) = {5000 * (r1 - r0):.3f}（理论 −13.5）")
+
+# ---------------------------------------------------------------
+print("\n[4] von Mises 展开的余项：方差的插件估计 T(F̂)−T(F) = 平均 IF + 余项，余项 = −(x̄−μ)²")
+for nn in [50, 500, 5000]:
+    xs4 = rng.standard_normal((4000, nn))
+    err = xs4.var(1) - 1; lin = np.mean(xs4 ** 2 - 1, 1); rem = err - lin
+    print(f"    n={nn:5d}：sd(√n·误差) {np.sqrt(nn) * err.std():.4f}，sd(√n·线性项) {np.sqrt(nn) * lin.std():.4f}，"
+          f"√n·余项均值 {np.sqrt(nn) * rem.mean():+.4f}（理论 −1/√n = {-1 / np.sqrt(nn):+.4f}），corr = {np.corrcoef(err, lin)[0, 1]:.5f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 影响函数区间的覆盖率随尾部厚度（n=500，2000 次）：条件是 E[IF²] 有限")
+for nu5 in [3, 4.5, 6, 30]:
+    xs5 = MU + SIG * std_t(2000 * 500, nu5, rng).reshape(2000, 500)
+    s = np.sqrt((nu5 - 2) / nu5); qz, Lz = t_tail(nu5)
+    sr_true = MU / SIG; es_true = -(MU + SIG * Lz)
+    cs = ce = cv = 0
+    for r in xs5:
+        a, b = sharpe(r), if_se(if_sharpe(r)); cs += abs(a - sr_true) &lt;= 1.96 * b
+        a, b = es(r), if_se(if_es(r)); ce += abs(a - es_true) &lt;= 1.96 * b
+        a, b = r.var(), if_se((r - r.mean()) ** 2 - r.var()); cv += abs(a - SIG ** 2) &lt;= 1.96 * b
+    print(f"    ν={nu5:&gt;4}：方差覆盖 {cv / 2000:.3f}｜夏普覆盖 {cs / 2000:.3f}｜5% ES 覆盖 {ce / 2000:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 缺失数据下的均值：两种行情（X=0 平稳 70%，X=1 剧烈 30%），剧烈时 API 更容易断档")
+p1, m0, m1, s0, s1 = 0.3, 2.0, 8.0, 1.0, 4.0
+pi0, pi1 = 0.95, 0.5
+psi = (1 - p1) * m0 + p1 * m1
+bound = p1 * (1 - p1) * (m1 - m0) ** 2 + (1 - p1) * s0 ** 2 / pi0 + p1 * s1 ** 2 / pi1
+v_ipw = (1 - p1) * (m0 ** 2 + s0 ** 2) / pi0 + p1 * (m1 ** 2 + s1 ** 2) / pi1 - psi ** 2
+cc_lim = ((1 - p1) * pi0 * m0 + p1 * pi1 * m1) / ((1 - p1) * pi0 + p1 * pi1)
+print(f"    ψ = E[Y] = {psi:.2f} bp；效率界 = Var(μ(X)) + E[σ²(X)/π(X)] = {p1 * (1 - p1) * (m1 - m0) ** 2:.2f} + {(1 - p1) * s0 ** 2 / pi0 + p1 * s1 ** 2 / pi1:.4f} = {bound:.4f}")
+print(f"    无缺失时 Var(Y) = {p1 * (1 - p1) * (m1 - m0) ** 2 + (1 - p1) * s0 ** 2 + p1 * s1 ** 2:.2f}；已知 π 的 IPW（HT）n·Var = {v_ipw:.4f}；完整案例的极限 {cc_lim:.4f}")
+n6, R6 = 1000, 4000
+Xm = (rng.random((R6, n6)) &lt; p1).astype(int)
+Ym = np.where(Xm == 1, m1 + s1 * rng.standard_normal((R6, n6)), m0 + s0 * rng.standard_normal((R6, n6)))
+Rm = rng.random((R6, n6)) &lt; np.where(Xm == 1, pi1, pi0)
+cc = np.array([Ym[r][Rm[r]].mean() for r in range(R6)])
+ipw = np.mean(Rm * Ym / np.where(Xm == 1, pi1, pi0), 1)
+def aipw2(X, Y, Rr):
+    mu = np.array([Y[(X == k) &amp; Rr].mean() for k in (0, 1)]); pih = np.array([Rr[X == k].mean() for k in (0, 1)])
+    phi = mu[X] + Rr * (Y - mu[X]) / pih[X]; return phi.mean(), phi.std() / np.sqrt(len(Y))
+aw = np.array([aipw2(Xm[r], Ym[r], Rm[r]) for r in range(R6)])
+print(f"    {R6} 次模拟：完整案例均值 {cc.mean():.4f}（偏差 {cc.mean() - psi:+.4f}）；IPW n·Var = {n6 * ipw.var():.3f}；AIPW n·Var = {n6 * aw[:, 0].var():.3f}（界 {bound:.3f}）；"
+      f"AIPW 区间覆盖 {np.mean(np.abs(aw[:, 0] - psi) &lt;= 1.96 * aw[:, 1]):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[7] ATE 的效率界 = AIPW（真 nuisance）的方差；返佣对用户 30 天成交额（对数）的效应")
+def ate_world(n, r):
+    X = r.standard_normal((n, 2)); e = expit(-0.3 + 0.9 * X[:, 0] - 0.5 * X[:, 1])
+    T = (r.random(n) &lt; e).astype(int)
+    mu0 = 1 + X[:, 0] + 0.5 * X[:, 1] ** 2; tau = 0.4 + 0.3 * X[:, 0]; sd = 1 + 0.5 * (X[:, 0] &gt; 0)
+    Y = mu0 + T * tau + sd * r.standard_normal(n)
+    return X, e, T, mu0, tau, sd, Y
+X, e, T, mu0, tau, sd, Y = ate_world(2_000_000, rng)
+b_ate = np.mean(sd ** 2 / e + sd ** 2 / (1 - e) + (tau - tau.mean()) ** 2)
+print(f"    ATE = {tau.mean():.4f}；效率界 E[σ₁²/e + σ₀²/(1−e) + (τ(X)−ATE)²] = {b_ate:.3f}（蒙特卡洛积分，200 万点）")
+est = []
+for r_ in range(2000):
+    X, e, T, mu0, tau, sd, Y = ate_world(1000, rng)
+    a = np.mean(mu0 + tau - mu0 + T * (Y - mu0 - tau) / e - (1 - T) * (Y - mu0) / (1 - e))
+    h = np.mean(T * Y / e - (1 - T) * Y / (1 - e)); est.append((a, h))
+est = np.array(est)
+print(f"    2000 次（n=1000，真 nuisance）：AIPW n·Var = {1000 * est[:, 0].var():.3f}；IPW n·Var = {1000 * est[:, 1].var():.3f}")
+
+# ---------------------------------------------------------------
+print("\n[8] 机器学习 nuisance：插件 / IPW / 单步（AIPW）/ TMLE，2 折交叉拟合，随机森林（60 次，n=1000）")
+def miss_world(n, r):
+    X = r.standard_normal((n, 4))
+    Q = expit(-0.3 + 0.9 * X[:, 0] - 0.6 * X[:, 1] ** 2 + 0.5 * X[:, 0] * X[:, 2])
+    pi = expit(0.6 + 1.0 * X[:, 0] - 0.7 * X[:, 1])
+    Y = (r.random(n) &lt; Q).astype(float); Rr = r.random(n) &lt; pi
+    return X, Y, Rr, Q, pi
+psi8 = miss_world(2_000_000, rng)[3].mean()
+def tmle_eps(Qh, H, Y):
+    eps = 0.0
+    for _ in range(50):
+        p = expit(logit(Qh) + eps * H); g = np.sum(H * (Y - p)); hss = np.sum(H * H * p * (1 - p))
+        st = g / hss; eps += st
+        if abs(st) &lt; 1e-10: break
+    return eps
+res8 = []
+for r_ in range(60):
+    X, Y, Rr, Q, pi = miss_world(1000, rng)
+    fold = rng.permutation(1000) % 2; Qh = np.zeros(1000); ph = np.zeros(1000)
+    for k in (0, 1):
+        tr, te = fold != k, fold == k
+        mq = RandomForestRegressor(40, min_samples_leaf=20, random_state=r_).fit(X[tr &amp; Rr], Y[tr &amp; Rr])
+        mp = RandomForestClassifier(40, min_samples_leaf=20, random_state=r_).fit(X[tr], Rr[tr])
+        Qh[te] = mq.predict(X[te]); ph[te] = mp.predict_proba(X[te])[:, 1]
+    Qh = np.clip(Qh, 0.005, 0.995); ph = np.clip(ph, 0.05, 1)
+    plug = Qh.mean(); ipw8 = np.mean(Rr * Y / ph)
+    phi = Qh + Rr * (Y - Qh) / ph; one = phi.mean(); se1 = phi.std() / np.sqrt(1000)
+    eps = tmle_eps(Qh[Rr], 1 / ph[Rr], Y[Rr]); Qs = expit(logit(Qh) + eps / ph); tm = Qs.mean()
+    sc_before = np.mean(Rr * (Y - Qh) / ph); sc_after = np.mean(Rr * (Y - Qs) / ph)
+    res8.append((plug, ipw8, one, tm, se1, sc_before, sc_after))
+res8 = np.array(res8)
+print(f"    真值 ψ = {psi8:.4f}")
+for j, nm in enumerate(["插件（回归）", "IPW（估计的 π）", "单步 / AIPW", "TMLE"]):
+    print(f"    {nm:&lt;14}偏差 {res8[:, j].mean() - psi8:+.4f}  标准差 {res8[:, j].std():.4f}  |偏差|/标准差 = {abs(res8[:, j].mean() - psi8) / res8[:, j].std():.2f}")
+print(f"    单步区间覆盖 {np.mean(np.abs(res8[:, 2] - psi8) &lt;= 1.96 * res8[:, 4]):.3f}；TMLE（用同一 SE）覆盖 {np.mean(np.abs(res8[:, 3] - psi8) &lt;= 1.96 * res8[:, 4]):.3f}")
+print(f"    有效影响函数方程 Pₙφ：初始 Q̂ 下平均 |·| = {np.abs(res8[:, 5]).mean():.4f}，TMLE 更新后 {np.abs(res8[:, 6]).max():.1e}")
+
+# ---------------------------------------------------------------
+print("\n[9] 部分线性模型 Y = θD + g(X) + ε：非正交 vs 正交（不交叉拟合 / 交叉拟合），随机森林，θ = 0.5，60 次，n=1000")
+def plr_world(n, r):
+    X = r.standard_normal((n, 3))
+    m = np.tanh(1.5 * X[:, 0]) + 0.5 * np.sin(2 * X[:, 1]); g = 1.2 * np.tanh(1.5 * X[:, 0]) + np.cos(2 * X[:, 1]) + 0.5 * X[:, 2] ** 2
+    D = m + 0.7 * r.standard_normal(n); Y = 0.5 * D + g + r.standard_normal(n)
+    return X, D, Y
+def rf(Xa, ya, Xb, s, leaf): return RandomForestRegressor(40, min_samples_leaf=leaf, max_features=0.5, random_state=s).fit(Xa, ya).predict(Xb)
+def orth(D, Y, mh, lh):
+    vd = D - mh; th = np.sum(vd * (Y - lh)) / np.sum(vd * vd)
+    psi_ = (Y - lh - th * vd) * vd; se = np.sqrt(np.mean(psi_ ** 2) / np.mean(vd * vd) ** 2 / len(D)); return th, se
+res9 = []
+for r_ in range(60):
+    X, D, Y = plr_world(1000, rng); fold = rng.permutation(1000) % 2
+    # 非正交：在一半数据上拟合 ĝ（学习 Y − θ̃D，θ̃ 用该半的正交估计），另一半上解 Σ D(Y − θD − ĝ) = 0
+    a, b = fold == 0, fold == 1
+    ma, la = rf(X[a], D[a], X[a], r_, 5), rf(X[a], Y[a], X[a], r_, 5)
+    th0 = orth(D[a], Y[a], ma, la)[0]
+    gh = rf(X[a], Y[a] - th0 * D[a], X[b], r_, 5)
+    th_n = np.sum(D[b] * (Y[b] - gh)) / np.sum(D[b] ** 2)
+    # 正交，不交叉拟合：全样本拟合、全样本代入（叶子 1：过拟合）
+    th_in, se_in = orth(D, Y, rf(X, D, X, r_, 1), rf(X, Y, X, r_, 1))
+    # 正交 + 2 折交叉拟合
+    mh = np.zeros(1000); lh = np.zeros(1000)
+    for k in (0, 1):
+        tr, te = fold != k, fold == k
+        mh[te] = rf(X[tr], D[tr], X[te], r_, 5); lh[te] = rf(X[tr], Y[tr], X[te], r_, 5)
+    th_cf, se_cf = orth(D, Y, mh, lh)
+    res9.append((th_n, th_in, se_in, th_cf, se_cf))
+res9 = np.array(res9)
+for j, nm in [(0, "非正交（样本分割）"), (1, "正交，不交叉拟合"), (3, "正交 + 交叉拟合")]:
+    print(f"    {nm:&lt;16}均值 {res9[:, j].mean():.4f}  偏差 {res9[:, j].mean() - 0.5:+.4f}  标准差 {res9[:, j].std():.4f}  偏差/标准差 {(res9[:, j].mean() - 0.5) / res9[:, j].std():+.2f}")
+print(f"    区间覆盖：正交不交叉拟合 {np.mean(np.abs(res9[:, 1] - 0.5) &lt;= 1.96 * res9[:, 2]):.3f}（SE 均值 {res9[:, 2].mean():.4f}）；"
+      f"交叉拟合 {np.mean(np.abs(res9[:, 3] - 0.5) &lt;= 1.96 * res9[:, 4]):.3f}（SE 均值 {res9[:, 4].mean():.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[10] 乘积速率：人为给 nuisance 注入 c·n^(−a) 与 c·n^(−b) 的误差，AIPW 95% 区间的覆盖率（1000 次）")
+def prod_cov(n, a, b, c=1.0, R=1000):
+    X = rng.standard_normal((R, n)); pi = expit(0.5 + X); mu = np.sin(X) + X
+    Y = mu + rng.standard_normal((R, n)); Rr = rng.random((R, n)) &lt; pi
+    muh = mu + c * n ** (-a); pih = expit(logit(pi) - c * n ** (-b))
+    phi = muh + Rr * (Y - muh) / pih; est_ = phi.mean(1); se_ = phi.std(1) / np.sqrt(n)
+    return np.mean(np.abs(est_ - 0) &lt;= 1.96 * se_), np.mean(est_), np.mean(se_)
+for a_, b_ in [(0.25, 0.25), (0.4, 0.2), (0.1, 0.1), (0.5, 0.0), (0.0, 0.5)]:
+    row = []
+    for nn in [500, 5000, 50000]:
+        cv, m_, s_ = prod_cov(nn, a_, b_, R=400 if nn == 50000 else 1000); row.append(f"n={nn}: {cv:.3f}（偏差/SE {m_ / s_:+.2f}）")
+    print(f"    a={a_:.2f}, b={b_:.2f}, a+b={a_ + b_:.2f}：" + "；".join(row))</code></pre>
+<div class="code-out" id="out-f10">[1] 直觉：两年日收益（n=730，t5 尾部）上的夏普与 5% ES，标准误三种算法
+    日夏普 -0.0254（年化 -0.486），5% ES = 8.790%
+    夏普标准误：影响函数 0.0369｜自写 bootstrap 0.0374｜scipy.stats.bootstrap 0.0366｜蒙特卡洛真值 0.0375
+    ES 标准误：  影响函数 0.5718｜自写 bootstrap 0.5610｜蒙特卡洛真值 0.6875
+    年化夏普的 95% 区间（影响函数）：-1.869 到 0.897
+
+[2] 手算算例：正态 F（μ=0.2%，σ=4%），暴跌日 x=-10%
+    z = -2.5500；IF(均值) = -10.20；IF(方差) = 88.04（%²）
+    IF(夏普) = z − SR/2·(z²−1) = -2.68756；n=365 时一天的冲击 ≈ IF/n = -0.00736（年化 -0.1407）
+    5% 分位数 q = -6.3794%，f(q) = 0.025784，ES = −L = 8.0509%
+    x = -10%：IF(5% 分位数) = -36.845，IF(ES) = −IF(L) = +70.740
+    x = -7%：IF(5% 分位数) = -36.845，IF(ES) = −IF(L) = +10.740
+    x = -2%：IF(5% 分位数) = +1.939，IF(ES) = −IF(L) = -1.671
+    渐近方差（σ=1）：分位数 α(1−α)/φ(z_α)² = 4.4656；ES E[IF²] = 6.0790
+    相关系数 ρ=0.5，坏报价点 (u,v)=(3,−3)：IF = uv − ρ(u²+v²)/2 = -13.50；n=500 时 Δρ̂ ≈ -0.0270
+
+[3] 经验影响函数（敏感度曲线）vs 理论：n−1 = 4999 个正态样本加入一点 x
+    x=-10：方差    87.19（理论    88.04）｜夏普 -2.6491（理论 -2.6876）｜ES  +73.167（理论  +70.740）
+    x=-7：方差    35.26（理论    35.84）｜夏普 -1.8350（理论 -1.8560）｜ES  +13.167（理论  +10.740）
+    x=+5：方差     7.50（理论     7.04）｜夏普 +1.2033（理论 +1.1890）｜ES   -1.730（理论   -1.671）
+    相关系数：5000·(ρ̂ 加点后 − 加点前) = -13.410（理论 −13.5）
+
+[4] von Mises 展开的余项：方差的插件估计 T(F̂)−T(F) = 平均 IF + 余项，余项 = −(x̄−μ)²
+    n=   50：sd(√n·误差) 1.4104，sd(√n·线性项) 1.4268，√n·余项均值 -0.1422（理论 −1/√n = -0.1414），corr = 0.99003
+    n=  500：sd(√n·误差) 1.4263，sd(√n·线性项) 1.4264，√n·余项均值 -0.0446（理论 −1/√n = -0.0447），corr = 0.99903
+    n= 5000：sd(√n·误差) 1.4302，sd(√n·线性项) 1.4304，√n·余项均值 -0.0143（理论 −1/√n = -0.0141），corr = 0.99990
+
+[5] 影响函数区间的覆盖率随尾部厚度（n=500，2000 次）：条件是 E[IF²] 有限
+    ν=   3：方差覆盖 0.750｜夏普覆盖 0.942｜5% ES 覆盖 0.880
+    ν= 4.5：方差覆盖 0.890｜夏普覆盖 0.943｜5% ES 覆盖 0.906
+    ν=   6：方差覆盖 0.921｜夏普覆盖 0.942｜5% ES 覆盖 0.918
+    ν=  30：方差覆盖 0.943｜夏普覆盖 0.951｜5% ES 覆盖 0.923
+
+[6] 缺失数据下的均值：两种行情（X=0 平稳 70%，X=1 剧烈 30%），剧烈时 API 更容易断档
+    ψ = E[Y] = 3.80 bp；效率界 = Var(μ(X)) + E[σ²(X)/π(X)] = 7.56 + 10.3368 = 17.8968
+    无缺失时 Var(Y) = 13.06；已知 π 的 IPW（HT）n·Var = 37.2442；完整案例的极限 3.1043
+    4000 次模拟：完整案例均值 3.1077（偏差 -0.6923）；IPW n·Var = 37.095；AIPW n·Var = 17.911（界 17.897）；AIPW 区间覆盖 0.946
+
+[7] ATE 的效率界 = AIPW（真 nuisance）的方差；返佣对用户 30 天成交额（对数）的效应
+    ATE = 0.3997；效率界 E[σ₁²/e + σ₀²/(1−e) + (τ(X)−ATE)²] = 8.703（蒙特卡洛积分，200 万点）
+    2000 次（n=1000，真 nuisance）：AIPW n·Var = 8.835；IPW n·Var = 36.879
+
+[8] 机器学习 nuisance：插件 / IPW / 单步（AIPW）/ TMLE，2 折交叉拟合，随机森林（60 次，n=1000）
+    真值 ψ = 0.3384
+    插件（回归）        偏差 +0.0129  标准差 0.0202  |偏差|/标准差 = 0.64
+    IPW（估计的 π）    偏差 +0.0084  标准差 0.0189  |偏差|/标准差 = 0.44
+    单步 / AIPW     偏差 +0.0043  标准差 0.0196  |偏差|/标准差 = 0.22
+    TMLE          偏差 +0.0043  标准差 0.0196  |偏差|/标准差 = 0.22
+    单步区间覆盖 0.933；TMLE（用同一 SE）覆盖 0.933
+    有效影响函数方程 Pₙφ：初始 Q̂ 下平均 |·| = 0.0091，TMLE 更新后 1.1e-17
+
+[9] 部分线性模型 Y = θD + g(X) + ε：非正交 vs 正交（不交叉拟合 / 交叉拟合），随机森林，θ = 0.5，60 次，n=1000
+    非正交（样本分割）       均值 0.5843  偏差 +0.0843  标准差 0.0588  偏差/标准差 +1.43
+    正交，不交叉拟合        均值 0.4740  偏差 -0.0260  标准差 0.0487  偏差/标准差 -0.53
+    正交 + 交叉拟合       均值 0.5231  偏差 +0.0231  标准差 0.0475  偏差/标准差 +0.49
+    区间覆盖：正交不交叉拟合 0.950（SE 均值 0.0505）；交叉拟合 0.900（SE 均值 0.0486）
+
+[10] 乘积速率：人为给 nuisance 注入 c·n^(−a) 与 c·n^(−b) 的误差，AIPW 95% 区间的覆盖率（1000 次）
+    a=0.25, b=0.25, a+b=0.50：n=500: 0.936（偏差/SE -0.25）；n=5000: 0.944（偏差/SE -0.20）；n=50000: 0.960（偏差/SE -0.17）
+    a=0.40, b=0.20, a+b=0.60：n=500: 0.948（偏差/SE -0.12）；n=5000: 0.961（偏差/SE -0.13）；n=50000: 0.968（偏差/SE -0.04）
+    a=0.10, b=0.10, a+b=0.20：n=500: 0.788（偏差/SE -1.26）；n=5000: 0.275（偏差/SE -2.52）；n=50000: 0.003（偏差/SE -5.03）
+    a=0.50, b=0.00, a+b=0.50：n=500: 0.947（偏差/SE -0.29）；n=5000: 0.953（偏差/SE -0.24）；n=50000: 0.955（偏差/SE -0.30）
+    a=0.00, b=0.50, a+b=0.50：n=500: 0.954（偏差/SE -0.14）；n=5000: 0.945（偏差/SE -0.22）；n=50000: 0.965（偏差/SE -0.13）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 夏普的三种标准误一致，也接近真值。ES 的影响函数与 Bootstrap 标准误都比真值低 17–18%，因为尾部厚，而两年里最差的 5% 只有 36 天左右。</li>
+  <li>[2][3] 是算例 1、2 的数字。在 $x=-10,-7$ 处，方差与夏普的经验影响函数和理论只差 1–2%。方差在 $x=+5$ 处差 6.5%，那里 IF 本身很小，相对误差就显得大。</li>
+  <li>[3] 中的 ES，在 $x=-10$ 和 $x=-7$ 处都比理论高 2.43，是一个固定的差值。原因是经验 IF 是在这批样本的 $\hat F$ 处求导，不是在 $F$ 处。这批样本的 5% 分位数比总体的高约 0.126，而 $q$ 在 ES 的 IF 里的系数是 $1/\alpha-1=19$，两者一乘就差了约 2.4。在 $x=-7$ 处，这相当于 23%。</li>
+  <li>[4] 方差的余项乘以 $\sqrt n$ 后，平均约为 $-1/\sqrt n$，样本越大越接近 0。这段代码取 $\sigma=1$，所以分子是 1；图 3 里 $\sigma=4$，分子是 16。线性项与真实误差的相关系数从 0.990 升到 0.9999：样本越大，「误差 ≈ 平均影响」越准。</li>
+  <li>[5] 尾部越厚，方差与 ES 区间的覆盖率越差；夏普几乎不受影响。</li>
+  <li>[6][7] AIPW 的 $n\Var$ 与效率界相差在 2% 以内：17.91 对 17.90，8.84 对 8.70。IPW 的方差分别是界的 2.1 倍和 4.2 倍。</li>
+  <li>[8] 插件估计偏差 0.64 个标准差，单步与 TMLE 只有 0.22 个。TMLE 精确解出 EIF 方程。</li>
+  <li>[9] 非正交估计偏差 1.43 个标准差，两个正交估计约 0.5 个。</li>
+  <li>[10] $a+b\lt1/2$ 时，覆盖率随 $n$ 崩溃。$a+b\gt1/2$ 时，保持在 95% 附近。$a+b=1/2$ 的几组也在 95% 附近，那是因为这个模型的常数 $k$ 只有约 0.2；$k=1$ 时会停在 83%，见算例 4。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「影响函数有界 = 估计量好」。</strong>有没有上限只说明怕不怕极端值，和估得准不准是两回事。正态数据下，中位数的 IF 有上限，效率却只有 0.637。反过来，ES 的 IF 没有上限，它的标准误却比 VaR 好算。选估计量时，两方面都要看。</li>
+  <li><strong>把影响函数标准误用在矩不存在的量上。</strong>加密资产日收益的四阶矩可能不存在，这时「波动率的标准误」没有定义。公式照样能算出一个数，Bootstrap 也一样，图 4 中两者都低估。报标准误之前，先看尾部有多厚。另外，本章假设独立同分布，收益有自相关时要改用 HAC 标准误或块 Bootstrap。</li>
+  <li><strong>「用随机森林或神经网络估计 nuisance，再代入就行」。</strong>插件估计会继承学习器的一阶正则化偏差，样本越大，覆盖率越差。必须用正交得分，或者做单步修正。</li>
+  <li><strong>「双稳健 = 两个模型随便错一个，都能做推断」。</strong>错一个时，估计值仍会靠近真值，但区间不一定可信。可信的区间需要乘积速率。一个模型收敛到错误的极限时，另一个的误差就必须比 $1/\sqrt n$ 还小，机器学习做不到。所以两个模型都要认真做。</li>
+  <li><strong>「已知倾向得分时，直接用 IPW 最好」。</strong>用真实倾向的 IPW 没有利用 $X$ 里的全部信息，算例 3 中它的方差是界的两倍。应该加上结果模型，也就是用 AIPW；随机实验中做回归调整也是同一个道理。像算例 3 那样只有几个组时，用各组的实际观测比例代替真实倾向，效果相同。但不要用机器学习估出倾向后直接做 IPW，那样又会带进一阶偏差：Python [8] 里它的偏差是标准差的 0.44 倍，单步估计只有 0.22 倍。</li>
+  <li><strong>忽视正值性。</strong>效率界含 $\E[\sigma^2/\pi]$。某些用户几乎从不被观测到，或几乎从不接受处理时，界趋于无穷，任何方法的区间都会很宽。先画出倾向得分的分布看一眼。如果截断权重，估计的目标就变了，要在报告里写明。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>同事说：「我们的 ES 估计在压力期跳得很厉害，应该换成 VaR，因为 VaR 的影响函数有界。」从影响函数的角度评价这个建议。</p>
+  <details><summary>查看答案</summary>
+    <p>同事说对了一半。VaR 的影响函数确实有上限，但这个好处有代价。</p>
+    <ul>
+      <li>VaR 的 IF 含 $1/f(q)$。尾部密度小，台阶就很高，算例 2 中是 $-36.8$，所以 VaR 也不好估。</li>
+      <li>VaR 的 IF 只取两个值，完全看不到尾部有多深。两个尾部形状截然不同的分布，可以有相同的 VaR。</li>
+      <li>ES 的 IF 在尾部线性增长，对极端值敏感。这正是它「看到尾部」的代价。</li>
+    </ul>
+    <p>合理的做法是保留 ES，同时报告它的影响函数标准误，并检查最大的几个 $\hat\varphi_i$，看是哪几天在推动 ES。如果发现是坏报价，就按 E09 的方法清洗数据，而不是换成一个看不到尾部的指标。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>变异系数 $CV=\sigma/\mu$ 是标准差除以均值。推导它的影响函数，并写出其渐近方差，用偏度 $\gamma_1$ 和峰度 $\kappa$ 表示。</p>
+  <details><summary>查看答案</summary>
+    <p>思路和夏普一样：先写出 $\mu$、$\sigma$ 的 IF，再用链式法则。记 $z=(x-\mu)/\sigma$，则 $\text{IF}_\sigma=\sigma(z^2-1)/2$、$\text{IF}_\mu=\sigma z$。代入得</p>
+    $$\text{IF}_{CV}=\frac{\text{IF}_\sigma}{\mu}-\frac{\sigma}{\mu^2}\text{IF}_\mu=\frac{\sigma(z^2-1)}{2\mu}-\frac{\sigma}{\mu^2}\,\sigma z=CV\big[\tfrac12(z^2-1)-CV\,z\big]$$
+    <p>再求平方均值。展开平方，用到 $\E(z^2-1)^2=\kappa-1$、$\E z(z^2-1)=\gamma_1$、$\E z^2=1$，得 $CV^2\big[\tfrac{\kappa-1}4-CV\gamma_1+CV^2\big]$。渐近方差就是它除以 $n$。正态时 $\kappa=3$、$\gamma_1=0$，化为 $CV^2(\frac12+CV^2)$。</p>
+    <p>$CV$ 越大，也就是均值相对波动越小，变异系数越难估，因为它要除以一个本身就不准的均值。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>两个交易所的分钟收益相关 $\rho=0.8$，样本 $n=1000$。某一分钟出现标准化坐标 $(4,-1)$ 的坏报价。估计 $\hat\rho$ 的变化，并求正态下 $\hat\rho$ 的渐近标准误（提示：二元正态时 $\E[\text{IF}_\rho^2]=(1-\rho^2)^2$）。</p>
+  <details><summary>查看答案</summary>
+    <p>把坐标代进 $uv-\frac\rho2(u^2+v^2)$：$\text{IF}=4\times(-1)-0.4\times(16+1)=-4-6.8=-10.8$。除以 $n$，得 $\Delta\hat\rho\approx-0.0108$。</p>
+    <p>标准误是 IF 的均方根除以 $\sqrt n$：$(1-0.64)/\sqrt{1000}=0.0114$。一个坏报价就让 $\hat\rho$ 移动了约一个标准误，和全部 1000 个数据的随机误差差不多大。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>在算例 3 中，若把剧烈行情的观测率从 0.5 提高到 0.8（例如加一个备用 API），效率界降低多少？等价于把样本量增加多少？</p>
+  <details><summary>查看答案</summary>
+    <p>效率界只有 $\E[\sigma^2/\pi]$ 这一项会变。新值是 $\E[\sigma^2/\pi]=0.7368+0.3\times16/0.8=0.7368+6=6.737$，界 $=7.56+6.737=14.297$，从 17.897 降了 3.60，约 20%。</p>
+    <p>方差等于界除以 $n$。界变小，相当于样本变多：在原来的观测率下，要把样本扩大到 $17.897/14.297=1.25$ 倍，才有同样的精度。反过来，如果标准误保持不变就够了，样本量可以减少到原来的 $14.297/17.897=0.80$。加一个备用 API，抵得上多收 25% 的数据。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>设 $Y$ 随机缺失（MAR），$R=1$ 表示观测到，$\pi(X)$ 是观测概率，$\mu(X)=\E[Y\mid R=1,X]$，$\psi=\E[Y]$。HT 估计量 $\frac1n\sum R_iY_i/\pi(X_i)$ 的影响函数是 $RY/\pi(X)-\psi$。证明它与有效影响函数（EIF）之差 $\big(\frac{R}{\pi(X)}-1\big)\mu(X)$ 与 EIF 不相关，并由此推出 $\Var(\text{HT 的 IF})=\text{效率界}+\E\big[\frac{1-\pi(X)}{\pi(X)}\mu(X)^2\big]$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把 HT 的 IF 拆成「EIF + 多余的一截」，证明两者协方差为 0，方差就能直接相加。</p>
+    <p><strong>拆开。</strong>EIF 是 $\varphi^*=\mu+\frac R\pi(Y-\mu)-\psi$，所以 $\frac{RY}{\pi}-\psi=\varphi^*+\big(\frac R\pi-1\big)\mu$。</p>
+    <p><strong>协方差为 0。</strong>要算 $\E\big[\varphi^*(\frac R\pi-1)\mu\big]$。先固定 $X$ 求平均，把 $\varphi^*$ 的两块分开看。</p>
+    <ul>
+      <li>$\mu-\psi$ 那一块：固定 $X$ 后它是常数，而 $\E[(\frac R\pi-1)\mid X]=0$，所以 $\E[(\mu-\psi)(\frac R\pi-1)\mid X]=0$。</li>
+      <li>残差那一块：$\frac R\pi(Y-\mu)$ 乘以 $\frac R\pi-1$，拆成两项。第一项 $\E[\frac R\pi\cdot\frac{R(Y-\mu)}{\pi}\mid X]=\frac1\pi\E[Y-\mu\mid R=1,X]=0$；第二项 $-\E[\frac{R(Y-\mu)}{\pi}\mid X]=0$，理由相同。</li>
+    </ul>
+    <p><strong>方差相加。</strong>多余那一截的方差是 $\E[(\frac R\pi-1)^2\mu^2]=\E[\frac{1-\pi}{\pi}\mu^2]$，因为固定 $X$ 时 $R/\pi$ 的方差是 $\pi(1-\pi)/\pi^2$。证毕。</p>
+    <p>用算例 3 核对：$0.7\times\frac{0.05}{0.95}\times4+0.3\times1\times64=0.147+19.2=19.35$，$17.90+19.35=37.24$ ✓。多出来的方差正比于 $\mu^2$：$Y$ 的平均水平离 0 越远，只用 IPW 越吃亏。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>部分线性模型 $Y=\theta D+g(X)+\varepsilon$，$D=m(X)+v$，其中 $v,\varepsilon$ 均值为 0、方差为 1，彼此独立，也与 $X$ 独立。$\ell(X)=\E[Y\mid X]$，$h$ 是 $X$ 的任意函数，$H=\E[h^2]$。把 $\ell$ 与 $m$ 都换成错的 $\ell+th$、$m+th$，证明正交得分解出的 $\theta_t$ 满足 $\theta_t-\theta=\frac{t^2H(1-\theta)}{1+t^2H}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把错的 nuisance 代进矩条件，逐项取平均，再解出 $\theta_t$。</p>
+    <p><strong>代入。</strong>因为 $Y-\ell=\theta v+\varepsilon$，$D-m=v$，矩条件为 $\E\big[(\theta v+\varepsilon-th-\theta_t(v-th))(v-th)\big]=0$。</p>
+    <p><strong>逐项取平均。</strong>$v,\varepsilon$ 与 $X$ 独立、均值为零，所以交叉的项都是 0：</p>
+    <ul>
+      <li>$\E[\theta v\cdot v]=\theta$，$\E[\theta v\cdot(-th)]=0$；</li>
+      <li>$\E[\varepsilon(\cdot)]=0$，即含 $\varepsilon$ 的项全部为 0；</li>
+      <li>$\E[(-th)v]=0$，$\E[(-th)(-th)]=t^2H$；</li>
+      <li>$-\theta_t\E[(v-th)^2]=-\theta_t(1+t^2H)$。</li>
+    </ul>
+    <p><strong>解方程。</strong>加起来得 $\theta+t^2H=\theta_t(1+t^2H)$，所以 $\theta_t-\theta=\frac{\theta+t^2H}{1+t^2H}-\theta=\frac{t^2H(1-\theta)}{1+t^2H}$。</p>
+    <p>偏差只含 $t^2$，没有 $t$ 的一次项，这就是正交。$\theta=1$ 时偏差恰好为 0，是因为 $\ell$ 和 $m$ 错得一模一样，在这个斜率上正好抵消。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>某用户激励研究 $n=40000$，用 AIPW 估计平均效应。倾向模型的 $L_2$ 误差（均方根误差）约 0.03，结果模型的 $L_2$ 误差约 0.2（结果变量的单位），倾向下界 $\delta=0.1$，EIF 的标准差约 3。估计二阶余项 $|R_2|$ 的上界与「偏差 / 标准误」的上界，区间可信吗？</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.8 的上界，两个误差相乘再除以 $\delta$：$|R_2|\le0.2\times0.03/0.1=0.06$。标准误是 $3/\sqrt{40000}=0.015$。比值的上界是 4，也就是偏差最多可能有 4 个标准误那么大。</p>
+    <p>这个上界很松，Cauchy–Schwarz 和 $1/\delta$ 都可能把它放大很多，实际偏差也许小得多。但它说明，不能因为用了 AIPW、样本有四万，就认为区间一定可信。应改进 nuisance，尤其是倾向模型；或者做敏感性检查，换学习器、换折数，看估计是否稳定。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>解释为什么「在随机实验中用机器学习做回归调整」不需要交叉拟合也基本安全，而观察性数据中的 DML 需要。</p>
+  <details><summary>查看答案</summary>
+    <p>看误差里还剩哪几份。</p>
+    <p>随机实验中倾向已知，$R_2=0$。用已知倾向构造的 AIPW 中，$\hat\mu$ 只出现在「均值为零」的修正里。即使过拟合，偏差也只来自经验过程项。学习器如果是线性平滑器，也就是预测值为训练结果的加权平均，样本又足够多，这一项通常很小。想要严格保证，仍建议交叉拟合。</p>
+    <p>观察性数据中两个 nuisance 都要估计。过拟合同时影响 $\hat\mu$ 与 $\hat\pi$，余项与经验过程项都可能不可忽略。只要两个 nuisance 随样本增多靠近真值，交叉拟合不需要限制模型的复杂度，就能让经验过程项可以忽略；余项则要靠两个模型都估得够准。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>、<strong>ESL</strong> 不涉及半参数效率与去偏推断；ESL 第 7 章的 Bootstrap 与交叉验证是交叉拟合的背景。<strong>Murphy PML</strong> 第 2 卷的因果推断部分介绍了双重机器学习。</li>
+  <li>van der Vaart (1998) <em>Asymptotic Statistics</em>：第 20 章泛函 delta 方法（Hadamard 可微、分位数），第 23 章 Bootstrap，第 25 章半参数模型（切空间、有效影响函数、卷积定理）。本章的标准参考。</li>
+  <li>Hampel, Ronchetti, Rousseeuw &amp; Stahel (1986) <em>Robust Statistics: The Approach Based on Influence Functions</em>：影响函数的经典来源。</li>
+  <li>Tsiatis (2006) <em>Semiparametric Theory and Missing Data</em>：缺失数据与因果推断中的 EIF 推导，最适合从「投影」角度学习。</li>
+  <li>Bickel, Klaassen, Ritov &amp; Wellner (1993) <em>Efficient and Adaptive Estimation for Semiparametric Models</em>。</li>
+  <li>Kennedy (2022) Semiparametric doubly robust targeted double machine learning: a review（arXiv）；Fisher &amp; Kennedy (2021) Visually communicating and teaching intuition for influence functions，<em>The American Statistician</em>。</li>
+  <li>Robins, Rotnitzky &amp; Zhao (1994) <em>JASA</em>；Hahn (1998) On the role of the propensity score in efficient semiparametric estimation of average treatment effects，<em>Econometrica</em>。</li>
+  <li>van der Laan &amp; Rubin (2006) Targeted maximum likelihood learning，<em>International Journal of Biostatistics</em>；van der Laan &amp; Rose (2011) <em>Targeted Learning</em>。</li>
+  <li>Chernozhukov, Chetverikov, Demirer, Duflo, Hansen, Newey &amp; Robins (2018) Double/debiased machine learning for treatment and structural parameters，<em>The Econometrics Journal</em>；Robinson (1988) Root-N-consistent semiparametric regression，<em>Econometrica</em>。</li>
+  <li>Lo (2002) The statistics of Sharpe ratios，<em>Financial Analysts Journal</em>；Mertens (2002) 关于非正态收益下夏普比率方差的工作笔记。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const MU = 0.2, SIG = 4, AL = 0.05, SR0 = MU / SIG;
+  const expit = z => 1 / (1 + Math.exp(-z)), logit = p => Math.log(p / (1 - p));
+  const avg = a => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s / a.length; };
+  const pvar = a => { const m = avg(a); let s = 0; for (let i = 0; i < a.length; i++) s += (a[i] - m) ** 2; return s / a.length; };
+  const sdv = a => Math.sqrt(pvar(a));
+  const sharpe = a => avg(a) / Math.sqrt(pvar(a));
+  function esPlug(a) { const n = a.length, s = Float64Array.from(a).sort(), na = n * AL, k = Math.floor(na); let t = 0; for (let i = 0; i < k; i++) t += s[i]; return -(t + (na - k) * s[k]) / na; }
+  function qPlug(a) { const s = Float64Array.from(a).sort(); return s[Math.floor(a.length * AL)]; }
+  const seedOf = sd => Math.floor(sd.rng().random() * 1e9);
+  const tstd = (R, nu) => (isFinite(nu) ? R.studentT(nu) * Math.sqrt((nu - 2) / nu) : R.normal());
+  const fx = (v, d) => (Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(1) : F(v, d));
+  /* 日收益分布（% 单位）的真值：nu = Infinity 表示正态 */
+  function distPar(nu) {
+    let q, L, fq, kap;
+    if (!isFinite(nu)) { const a = M.normInv(AL); q = a; L = -M.normPdf(a) / AL; fq = M.normPdf(a); kap = 3; }
+    else { const s = Math.sqrt((nu - 2) / nu), ta = M.tInv(AL, nu); q = s * ta; L = -s * (nu + ta * ta) / (nu - 1) * M.tPdf(ta, nu) / AL; fq = M.tPdf(ta, nu) / s; kap = nu > 4 ? 3 + 6 / (nu - 4) : Infinity; }
+    return { m: MU, s: SIG, q: MU + SIG * q, L: MU + SIG * L, fq: fq / SIG, kap, nu };
+  }
+  function dens(x, P) { const z = (x - P.m) / P.s; if (!isFinite(P.nu)) return M.normPdf(z) / P.s; const s = Math.sqrt((P.nu - 2) / P.nu); return M.tPdf(z / s, P.nu) / s / P.s; }
+  function ifv(kind, x, P) {
+    switch (kind) {
+      case 'mean': return x - P.m;
+      case 'var': return (x - P.m) ** 2 - P.s ** 2;
+      case 'sharpe': { const z = (x - P.m) / P.s, sr = P.m / P.s; return z - sr / 2 * (z * z - 1); }
+      case 'quant': return (AL - (x <= P.q ? 1 : 0)) / P.fq;
+      default: return -((x - P.q) * (x <= P.q ? 1 : 0) / AL + P.q - P.L);
+    }
+  }
+  const Tfun = { mean: avg, var: pvar, sharpe, quant: qPlug, es: esPlug };
+  const Ttrue = (kind, P) => ({ mean: P.m, var: P.s ** 2, sharpe: P.m / P.s, quant: P.q, es: -P.L })[kind];
+  function EIF2(kind, P) {
+    if (kind === 'mean') return P.s ** 2;
+    if (kind === 'var') return P.s ** 4 * (P.kap - 1);
+    if (kind === 'sharpe') { const sr = P.m / P.s; return 1 + sr * sr * (P.kap - 1) / 4; }
+    if (kind === 'quant') return AL * (1 - AL) / P.fq ** 2;
+    const f = x => ifv('es', x, P) ** 2 * dens(x, P); return M.integrate(f, P.m - 80 * P.s, P.q, 1e-8) + M.integrate(f, P.q, P.m + 80 * P.s, 1e-8);
+  }
+  const NAME = { mean: '均值', var: '方差', sharpe: '夏普', quant: '5% 分位数', es: '5% ES' };
+  const UNIT = { mean: 'IF（%）', var: 'IF（%²）', sharpe: 'IF（无量纲）', quant: 'IF（%）', es: 'IF（%）' };
+  /* 观测层面的影响函数标准误（插件） */
+  function ifSE(kind, x) {
+    const n = x.length, m = avg(x), v = pvar(x), s = Math.sqrt(v); let ss = 0;
+    if (kind === 'var') for (let i = 0; i < n; i++) ss += ((x[i] - m) ** 2 - v) ** 2;
+    else if (kind === 'sharpe') { const sr = m / s; for (let i = 0; i < n; i++) { const z = (x[i] - m) / s; ss += (z - sr / 2 * (z * z - 1)) ** 2; } }
+    else { const q = qPlug(x), L = -esPlug(x); for (let i = 0; i < n; i++) ss += ((x[i] - q) * (x[i] <= q ? 1 : 0) / AL + q - L) ** 2; }
+    return Math.sqrt(ss / n / n);
+  }
+  function hist(vals, lo, hi, nb) { const w = (hi - lo) / nb, c = new Array(nb).fill(0); vals.forEach(v => { const k = Math.floor((v - lo) / w); if (k >= 0 && k < nb) c[k]++; }); return { x: c.map((_, i) => lo + (i + 0.5) * w), y: c.map(v => v / (vals.length * w)) }; }
+  const vline = (x, P, dash) => ({ type: 'line', x0: x, x1: x, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: dash || 'dash' } });
+
+  /* ====================== 图 1：经验 vs 理论 IF ====================== */
+  (function () {
+    const s = { k: 'sharpe', d: 'norm', x: -10, n: 2000 };
+    const ro = SC.readout('ro-eif'); let R0, base;
+    SC.select('ctl-eif', { label: '泛函', options: ['mean', 'var', 'sharpe', 'quant', 'es'].map(v => ({ value: v, label: NAME[v] })), value: s.k, onChange: v => { s.k = v; ch.update(); } });
+    SC.segmented('ctl-eif', { label: '分布', options: [{ value: 'norm', label: '正态' }, { value: 't5', label: 't₅' }], value: s.d, onChange: v => { s.d = v; gen(); ch.update(); } });
+    SC.slider('ctl-eif', { label: '加入的点 x（%）', min: -20, max: 10, step: 0.1, value: s.x, fmt: v => v.toFixed(1), onInput: v => { s.x = v; ch.update(); } });
+    SC.slider('ctl-eif', { label: '样本量 n', min: 200, max: 5000, step: 100, value: s.n, onInput: v => { s.n = v; gen(); ch.update(); } });
+    const sd = SC.seedControl('ctl-eif', { seed: 101, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); gen(); ch.update(); } });
+    R0 = seedOf(sd);
+    const nuOf = () => (s.d === 'norm' ? Infinity : 5);
+    function gen() { const R = SC.rng(R0), nu = nuOf(); base = Array.from({ length: s.n - 1 }, () => MU + SIG * tstd(R, nu)); }
+    gen();
+    const ch = SC.chart('ch-eif', P => {
+      const D = distPar(nuOf()), T = Tfun[s.k], t0 = T(base), n = s.n, sens = x => n * (T(base.concat([x])) - t0);
+      const xs = M.linspace(-20, 12, 400), gx = M.linspace(-20, 12, 49), th = ifv(s.k, s.x, D), em = sens(s.x), v = EIF2(s.k, D);
+      ro.set(`${NAME[s.k]}（${s.d === 'norm' ? '正态' : '$t_5$'}）：真值 $T(F)=${F(Ttrue(s.k, D), 4)}$ &nbsp;·&nbsp; $x=${s.x.toFixed(1)}$：理论 IF $=${F(th, 4)}$，经验 $n\\,\\Delta T=${F(em, 4)}$ &nbsp;·&nbsp; $\\E[\\text{IF}^2]=${F(v, 4)}$，$n=${n}$ 时渐近标准差 $\\sqrt{\\E[\\text{IF}^2]/n}=${F(Math.sqrt(v / n), 4)}$`);
+      return { data: [{ x: xs, y: xs.map(x => ifv(s.k, x, D)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '理论 IF' }, { x: gx, y: gx.map(sens), mode: 'markers', marker: { size: 7, color: P.c[1] }, name: '经验 n·ΔT' }, { x: [s.x], y: [em], mode: 'markers', marker: { size: 13, symbol: 'diamond', color: P.c[2] }, name: '当前 x（经验）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [vline(s.x, P, 'dot')], xaxis: { title: { text: '加入的日收益 x（%）' } }, yaxis: { title: { text: UNIT[s.k] } } } };
+    });
+  })();
+
+  /* ====================== 图 2：相关系数 IF ====================== */
+  (function () {
+    const s = { rho: 0.5, u: 3, v: -3 }; const ro = SC.readout('ro-corr'); let R0;
+    SC.slider('ctl-corr', { label: '真实相关 ρ', min: -0.9, max: 0.9, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; ch.update(); } });
+    SC.slider('ctl-corr', { label: '点的 u', min: -4, max: 4, step: 0.1, value: s.u, fmt: v => v.toFixed(1), onInput: v => { s.u = v; ch.update(); } });
+    SC.slider('ctl-corr', { label: '点的 v', min: -4, max: 4, step: 0.1, value: s.v, fmt: v => v.toFixed(1), onInput: v => { s.v = v; ch.update(); } });
+    const sd = SC.seedControl('ctl-corr', { seed: 102, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = seedOf(sd);
+    const g = M.linspace(-4, 4, 81);
+    const ch = SC.chart('ch-corr', P => {
+      const R = SC.rng(R0), n = 500, X = [], Y = [], r = s.rho;
+      for (let i = 0; i < n; i++) { const a = R.normal(), b = R.normal(); X.push(a); Y.push(r * a + Math.sqrt(1 - r * r) * b); }
+      const r0 = M.corr(X, Y), r1 = M.corr(X.concat([s.u]), Y.concat([s.v])), th = s.u * s.v - r / 2 * (s.u * s.u + s.v * s.v);
+      ro.set(`$\\text{IF}_\\rho(${s.u.toFixed(1)},${s.v.toFixed(1)})=uv-\\tfrac\\rho2(u^2+v^2)=${F(th, 3)}$ &nbsp;·&nbsp; 经验 $501\\,(\\hat\\rho_{+}-\\hat\\rho)=${F(501 * (r1 - r0), 3)}$ &nbsp;·&nbsp; $\\hat\\rho$：$${F(r0, 4)}\\to${F(r1, 4)}$（变化 $${F(r1 - r0, 4)}$）`);
+      const z = g.map(v => g.map(u => M.clamp(u * v - r / 2 * (u * u + v * v), -15, 15)));
+      return { data: [{ type: 'heatmap', x: g, y: g, z, colorscale: SC.divergingScale(P), zmid: 0, zmin: -15, zmax: 15, colorbar: { title: { text: 'IF' }, thickness: 14 }, hovertemplate: 'u=%{x:.1f}, v=%{y:.1f}<br>IF=%{z:.2f}<extra></extra>' },
+        { x: X, y: Y, mode: 'markers', marker: { size: 3, color: SC.alpha(P.ink, 0.45) }, hoverinfo: 'skip', name: '样本' },
+        { x: [s.u], y: [s.v], mode: 'markers', marker: { size: 15, symbol: 'diamond', color: P.c[1], line: { color: '#ffffff', width: 1.5 } }, name: '加入的点' }],
+        layout: { showlegend: false, xaxis: { title: { text: 'u：交易所 A 标准化收益' }, range: [-4, 4], constrain: 'domain' }, yaxis: { title: { text: 'v：交易所 B 标准化收益' }, range: [-4, 4], scaleanchor: 'x', constrain: 'domain' } } };
+    });
+  })();
+
+  /* ====================== 图 3：von Mises 线性化 ====================== */
+  (function () {
+    const NS = [20, 50, 100, 200, 500, 1000, 2000], s = { k: 'var', ni: 0 }; const ro = SC.readout('ro-vm'); let R0;
+    SC.select('ctl-vm', { label: '泛函', options: [{ value: 'var', label: '方差' }, { value: 'sharpe', label: '夏普' }, { value: 'es', label: '5% ES' }, { value: 'corr', label: '相关系数' }], value: s.k, onChange: v => { s.k = v; ch.update(); } });
+    SC.slider('ctl-vm', { label: '样本量 n', min: 0, max: 6, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; ch.update(); } });
+    const sd = SC.seedControl('ctl-vm', { seed: 103, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = seedOf(sd);
+    const D = distPar(Infinity);
+    const ch = SC.chart('ch-vm', P => {
+      const R = SC.rng(R0), n = NS[s.ni], rt = Math.sqrt(n), lin = [], err = [];
+      for (let r = 0; r < 300; r++) {
+        if (s.k === 'corr') { const X = [], Y = []; let l = 0; for (let i = 0; i < n; i++) { const a = R.normal(), b = 0.5 * a + Math.sqrt(0.75) * R.normal(); X.push(a); Y.push(b); l += a * b - 0.25 * (a * a + b * b); } lin.push(rt * l / n); err.push(rt * (M.corr(X, Y) - 0.5)); }
+        else { const x = Array.from({ length: n }, () => MU + SIG * R.normal()); let l = 0; for (const v of x) l += ifv(s.k, v, D); lin.push(rt * l / n); err.push(rt * (Tfun[s.k](x) - Ttrue(s.k, D))); }
+      }
+      const rem = err.map((e, i) => e - lin[i]), lo = Math.min(...lin, ...err), hi = Math.max(...lin, ...err);
+      ro.set(`$n=${n}$，300 次 &nbsp;·&nbsp; corr(线性项, 真实误差) $=${F(M.corr(lin, err), 4)}$ &nbsp;·&nbsp; sd($\\sqrt n\\,$误差) $=${F(sdv(err), 3)}$，sd($\\sqrt n\\,$线性项) $=${F(sdv(lin), 3)}$ &nbsp;·&nbsp; $\\sqrt nR_n$：均值 $${F(avg(rem), 3)}$，标准差 $${F(sdv(rem), 3)}$` + (s.k === 'var' ? ` &nbsp;·&nbsp; 理论均值 $-\\sigma^2/\\sqrt n=${F(-16 / rt, 3)}$` : ''));
+      return { data: [{ x: [lo, hi], y: [lo, hi], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'y = x', hoverinfo: 'skip' }, { x: lin, y: err, mode: 'markers', marker: { size: 6, color: SC.alpha(P.c[0], 0.6) }, name: '模拟', hovertemplate: '线性项 %{x:.3f}<br>误差 %{y:.3f}<extra></extra>' }],
+        layout: { showlegend: false, xaxis: { title: { text: '√n × 平均 IF（线性项）' } }, yaxis: { title: { text: '√n × (T(F̂ₙ) − T(F))' } } } };
+    });
+  })();
+
+  /* ====================== 图 4：IF 标准误 vs Bootstrap ====================== */
+  (function () {
+    const s = { k: 'var', nu: 6, n: 500 }; const ro = SC.readout('ro-se'); let R0, D;
+    SC.select('ctl-se', { label: '泛函', options: [{ value: 'var', label: '方差' }, { value: 'sharpe', label: '夏普' }, { value: 'es', label: '5% ES' }], value: s.k, onChange: v => { s.k = v; up(); } });
+    SC.slider('ctl-se', { label: '尾部自由度 ν', min: 2.5, max: 30, step: 0.5, value: s.nu, fmt: v => v.toFixed(1), onInput: v => { s.nu = v; up(); } });
+    SC.slider('ctl-se', { label: '样本量 n', min: 100, max: 2000, step: 100, value: s.n, onInput: v => { s.n = v; up(); } });
+    const sd = SC.seedControl('ctl-se', { seed: 104, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = seedOf(sd);
+    function comp() {
+      const R = SC.rng(R0), P0 = distPar(s.nu), truth = Ttrue(s.k, P0), T = Tfun[s.k], est = [], se = [], bs = [];
+      for (let r = 0; r < 300; r++) {
+        const x = Array.from({ length: s.n }, () => MU + SIG * tstd(R, s.nu)); est.push(T(x)); se.push(ifSE(s.k, x));
+        if (r < 10) { const b = []; for (let j = 0; j < 150; j++) { const y = new Array(s.n); for (let i = 0; i < s.n; i++) y[i] = x[Math.floor(R.random() * s.n)]; b.push(T(y)); } bs.push(sdv(b)); }
+      }
+      const z = est.map((e, i) => (e - truth) / se[i]);
+      D = { truth, est, se, bs, z, cov: avg(z.map(v => (Math.abs(v) <= 1.96 ? 1 : 0))), mc: sdv(est), seMed: M.quantile(se, 0.5), seQ1: M.quantile(se, 0.25), seQ3: M.quantile(se, 0.75), bsMean: avg(bs) };
+    }
+    function up() { comp(); chZ.update(); chB.update(); }
+    comp();
+    const cond = () => (s.k === 'es' ? (s.nu > 2 ? '$\\E[\\text{IF}^2]\\lt\\infty$（需 $\\nu\\gt2$）' : '') : (s.nu > 4 ? '$\\E[\\text{IF}^2]\\lt\\infty$（需 $\\nu\\gt4$）' : '<b>$\\nu\\le4$：$\\E[\\text{IF}^2]=\\infty$，理论条件不成立</b>'));
+    const chZ = SC.chart('ch-se-z', P => {
+      ro.set(`${NAME[s.k]}，$\\nu=${s.nu}$，$n=${s.n}$ &nbsp;·&nbsp; 影响函数 95% 区间覆盖率 $${F(D.cov, 3)}$ &nbsp;·&nbsp; 真实标准差 $${fx(D.mc, 4)}$，IF 标准误中位数 $${fx(D.seMed, 4)}$（四分位 $${fx(D.seQ1, 4)}$–$${fx(D.seQ3, 4)}$），Bootstrap 平均 $${fx(D.bsMean, 4)}$ &nbsp;·&nbsp; ${cond()}`);
+      const h = hist(D.z.map(v => M.clamp(v, -5.99, 5.99)), -6, 6, 30), xs = M.linspace(-6, 6, 200);
+      return { data: [{ type: 'bar', x: h.x, y: h.y, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '模拟', width: 0.38 }, { x: xs, y: xs.map(v => M.normPdf(v)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'N(0,1)' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0, xaxis: { title: { text: '(θ̂ − θ) / SE_IF（截断在 ±6）' } }, yaxis: { title: { text: '密度' } } } };
+    });
+    const chB = SC.chart('ch-se-b', P => ({ data: [{ type: 'bar', x: ['真实标准差', 'IF 标准误', 'Bootstrap'], y: [D.mc, D.seMed, D.bsMean], marker: { color: [P.ink2, P.c[0], P.c[2]] }, error_y: { type: 'data', symmetric: false, array: [0, D.seQ3 - D.seMed, 0], arrayminus: [0, D.seMed - D.seQ1, 0], color: P.ink } }],
+      layout: { showlegend: false, yaxis: { title: { text: '标准差 / 标准误' } } } }));
+  })();
+
+  /* ====================== 图 5：子模型与效率界 ====================== */
+  (function () {
+    const s = { tg: 'median', md: 'np', th: 30 }; const ro = SC.readout('ro-tan');
+    SC.select('ctl-tan', { label: '目标', options: [{ value: 'mean', label: '均值' }, { value: 'median', label: '中位数' }, { value: 'q05', label: '5% 分位数' }], value: s.tg, onChange: v => { s.tg = v; up(); } });
+    SC.segmented('ctl-tan', { label: '模型', options: [{ value: 'np', label: '非参数' }, { value: 'par', label: '正态位置–尺度' }], value: s.md, onChange: v => { s.md = v; up(); } });
+    SC.slider('ctl-tan', { label: '子模型方向 θ（度）', min: -90, max: 90, step: 1, value: s.th, onInput: v => { s.th = v; up(); } });
+    const qa = M.normInv(AL);
+    function grid(anchor) { const dz = 0.002, i0 = Math.ceil((-8 - anchor) / dz), i1 = Math.floor((8 - anchor) / dz), z = [], w = []; for (let i = i0; i < i1; i++) { const v = anchor + (i + 0.5) * dz; z.push(v); w.push(M.normPdf(v) * dz); } return { z, w }; }
+    function comp() {
+      const G = grid(s.tg === 'q05' ? qa : 0), z = G.z, w = G.w, ip = (a, b) => { let t = 0; for (let i = 0; i < z.length; i++) t += a[i] * b[i] * w[i]; return t; };
+      let IF = z.map(v => (s.tg === 'mean' ? v : s.tg === 'median' ? Math.sign(v) / (2 * M.normPdf(0)) : (AL - (v <= qa ? 1 : 0)) / M.normPdf(qa)));
+      const one = z.map(() => 1), c0 = ip(IF, one); IF = IF.map(v => v - c0);
+      const b1 = z, b2 = z.map(v => (v * v - 1) / Math.SQRT2), a1 = ip(IF, b1), a2 = ip(IF, b2);
+      let E, u;
+      if (s.md === 'par') { E = z.map((_, i) => a1 * b1[i] + a2 * b2[i]); const nn = Math.hypot(a1, a2); u = z.map((_, i) => (-a2 * b1[i] + a1 * b2[i]) / nn); }
+      else { E = IF; const c = z.map(v => (v ** 3 - 3 * v) / Math.sqrt(6) + (v ** 4 - 6 * v * v + 3) / Math.sqrt(24)), ne = ip(E, E), pc = ip(c, E) / ne; u = c.map((v, i) => v - pc * E[i]); const nu = Math.sqrt(ip(u, u)); u = u.map(v => v / nu); }
+      const nE = Math.sqrt(ip(E, E)), e1 = E.map(v => v / nE);
+      const cr = th => { const t = th * Math.PI / 180, sv = e1.map((v, i) => Math.cos(t) * v + Math.sin(t) * u[i]); return ip(IF, sv) ** 2 / ip(sv, sv); };
+      const t = s.th * Math.PI / 180, sth = e1.map((v, i) => (Math.cos(t) * v + Math.sin(t) * u[i]) * nE);
+      return { z, IF, E, sth, vIF: ip(IF, IF), vE: nE * nE, cr, a1, a2 };
+    }
+    let D;
+    function up() { D = comp(); chF.update(); chC.update(); }
+    D = comp();
+    const chF = SC.chart('ch-tan-f', P => {
+      const idx = []; for (let i = 0; i < D.z.length; i += 10) if (Math.abs(D.z[i]) <= 4) idx.push(i);
+      const pick = a => idx.map(i => a[i]);
+      ro.set(`插件估计的方差（非参数界）$\\E[\\text{IF}^2]=${F(D.vIF, 4)}$ &nbsp;·&nbsp; 当前模型的效率界 $\\E[\\varphi^{*2}]=${F(D.vE, 4)}$ &nbsp;·&nbsp; 插件的效率 $${F(D.vE / D.vIF, 3)}$ &nbsp;·&nbsp; $\\theta=${s.th}°$ 子模型的 CR 界 $${F(D.cr(s.th), 4)}$`);
+      return { data: [{ x: pick(D.z), y: pick(D.IF), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '插件 IF' }, { x: pick(D.z), y: pick(D.E), mode: 'lines', line: { color: P.c[1], width: 3 }, name: '有效影响函数 φ*' }, { x: pick(D.z), y: pick(D.sth), mode: 'lines', line: { color: P.c[0], width: 2, dash: 'dash' }, name: '子模型得分 s_θ（缩放）' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'z' } }, yaxis: { title: { text: '函数值' }, range: [-10, 6] } } };
+    });
+    const chC = SC.chart('ch-tan-c', P => {
+      const ths = M.linspace(-90, 90, 91);
+      return { data: [{ x: ths, y: ths.map(D.cr), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'CR 界' }, { x: [s.th], y: [D.cr(s.th)], mode: 'markers', marker: { size: 12, color: P.c[1] }, name: '当前' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.vIF, y1: D.vIF, line: { color: P.ink2, dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.vE, y1: D.vE, line: { color: P.c[1], dash: 'dash' } }],
+          annotations: [{ xref: 'paper', x: 0.02, y: D.vIF, text: '插件方差', showarrow: false, yshift: 10, xanchor: 'left' }, { xref: 'paper', x: 0.98, y: D.vE, text: '效率界', showarrow: false, yshift: -12, xanchor: 'right' }],
+          xaxis: { title: { text: '子模型方向 θ（度）' } }, yaxis: { title: { text: '子模型 CR 界（×1/n）' }, range: [0, D.vIF * 1.15] } } };
+    });
+  })();
+
+  /* ====================== 图 6：缺失数据均值 ====================== */
+  const MS = { p1: 0.3, m0: 2, m1: 8, s0: 1, s1: 4 };
+  const missTheory = (pi0, pi1) => { const psi = 0.7 * 2 + 0.3 * 8, vm = 0.21 * 36; return { psi, bound: vm + 0.7 / pi0 + 0.3 * 16 / pi1, ipw: 0.7 * 5 / pi0 + 0.3 * 80 / pi1 - psi * psi, cc: (0.7 * pi0 * 2 + 0.3 * pi1 * 8) / (0.7 * pi0 + 0.3 * pi1), full: vm + 0.7 + 4.8 }; };
+  function missRep(R, n, pi0, pi1) {
+    let c = 0, cs = 0, ipw = 0; const sY = [0, 0], cR = [0, 0], cX = [0, 0], X = new Array(n), Y = new Array(n), Rr = new Array(n);
+    for (let i = 0; i < n; i++) { const x = R.random() < MS.p1 ? 1 : 0, y = x ? MS.m1 + MS.s1 * R.normal() : MS.m0 + MS.s0 * R.normal(), pi = x ? pi1 : pi0, r = R.random() < pi ? 1 : 0; X[i] = x; Y[i] = y; Rr[i] = r; cX[x]++; if (r) { cR[x]++; sY[x] += y; c++; cs += y; ipw += y / pi; } }
+    if (!cR[0] || !cR[1]) return null;
+    const mu = [sY[0] / cR[0], sY[1] / cR[1]], ph = [cR[0] / cX[0], cR[1] / cX[1]]; let a = 0, a2 = 0;
+    for (let i = 0; i < n; i++) { const f = mu[X[i]] + (Rr[i] ? (Y[i] - mu[X[i]]) / ph[X[i]] : 0); a += f; a2 += f * f; }
+    const am = a / n; return { cc: cs / c, ipw: ipw / n, aipw: am, se: Math.sqrt((a2 / n - am * am) / n) };
+  }
+  (function () {
+    const s = { pi0: 0.95, pi1: 0.5, n: 1000 }; const ro = SC.readout('ro-miss'); let R0, D;
+    SC.slider('ctl-miss', { label: '平稳时观测率 π₀', min: 0.2, max: 1, step: 0.05, value: s.pi0, fmt: v => v.toFixed(2), onInput: v => { s.pi0 = v; up(); } });
+    SC.slider('ctl-miss', { label: '剧烈时观测率 π₁', min: 0.1, max: 1, step: 0.05, value: s.pi1, fmt: v => v.toFixed(2), onInput: v => { s.pi1 = v; up(); } });
+    SC.slider('ctl-miss', { label: '样本量 n', min: 200, max: 3000, step: 100, value: s.n, onInput: v => { s.n = v; up(); } });
+    const sd = SC.seedControl('ctl-miss', { seed: 106, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = seedOf(sd);
+    function comp() { const R = SC.rng(R0), out = []; for (let r = 0; r < 400; r++) { const o = missRep(R, s.n, s.pi0, s.pi1); if (o) out.push(o); } const th = missTheory(s.pi0, s.pi1);
+      D = { out, th, vI: s.n * pvar(out.map(o => o.ipw)), vA: s.n * pvar(out.map(o => o.aipw)), cov: avg(out.map(o => (Math.abs(o.aipw - th.psi) <= 1.96 * o.se ? 1 : 0))), ccm: avg(out.map(o => o.cc)) }; }
+    function up() { comp(); chH.update(); chV.update(); }
+    comp();
+    const chH = SC.chart('ch-miss-h', P => {
+      const t = D.th;
+      ro.set(`$\\psi=3.8$ &nbsp;·&nbsp; 效率界 $=7.56+${F(0.7 / s.pi0 + 4.8 / s.pi1, 4)}=${F(t.bound, 4)}$（无缺失 13.06） &nbsp;·&nbsp; IPW 理论 $n\\Var=${F(t.ipw, 3)}$，完整案例极限 $${F(t.cc, 4)}$ &nbsp;·&nbsp; 模拟：完整案例均值 $${F(D.ccm, 4)}$，IPW $n\\Var=${F(D.vI, 3)}$，AIPW $n\\Var=${F(D.vA, 3)}$，AIPW 区间覆盖 $${F(D.cov, 3)}$`);
+      const all = D.out.flatMap(o => [o.cc, o.ipw, o.aipw]), lo = M.quantile(all, 0.005), hi = M.quantile(all, 0.995), keys = [['cc', '完整案例'], ['ipw', 'IPW（已知 π）'], ['aipw', 'AIPW']];
+      return { data: keys.map(([k, nm], j) => { const h = hist(D.out.map(o => o[k]), lo, hi, 45); return { x: h.x, y: h.y, mode: 'lines', line: { color: P.c[j], width: 2, shape: 'hvh' }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[j], 0.18), name: nm }; }),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [vline(3.8, P)], xaxis: { title: { text: '估计的平均价差（bp）' } }, yaxis: { title: { text: '密度' } } } };
+    });
+    const chV = SC.chart('ch-miss-v', P => ({ data: [{ type: 'bar', x: ['IPW（已知 π）', 'AIPW'], y: [D.vI, D.vA], marker: { color: [P.c[1], P.c[2]] }, name: '模拟 n·Var' }, { x: ['IPW（已知 π）', 'AIPW'], y: [D.th.ipw, D.th.bound], mode: 'markers', marker: { size: 14, symbol: 'line-ew-open', color: P.ink, line: { width: 3, color: P.ink } }, name: '理论（AIPW = 效率界）' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.th.full, y1: D.th.full, line: { color: P.ink2, dash: 'dot' } }], annotations: [{ xref: 'paper', x: 0.99, y: D.th.full, text: '无缺失 Var(Y)', showarrow: false, yshift: 10, xanchor: 'right' }], yaxis: { title: { text: 'n × 方差' } } } }));
+  })();
+
+  /* ====================== 图 7：一阶偏差与单步修正 ====================== */
+  const GX = (() => { const z = [], w = []; const dz = 0.004; for (let v = -8 + dz / 2; v < 8; v += dz) { z.push(v); w.push(M.normPdf(v) * dz); } return { z, w }; })();
+  const EX = f => { let t = 0; for (let i = 0; i < GX.z.length; i++) t += f(GX.z[i]) * GX.w[i]; return t; };
+  const OSM = { pi: x => expit(0.5 + x), mu: x => Math.sin(x) + x, h1: x => 1 + 0.5 * x };
+  const osBias = (dmu, dpi) => { const ph = x => expit(0.5 + x + dpi); return { plug: dmu * EX(OSM.h1), ipw: EX(x => OSM.mu(x) * (OSM.pi(x) / ph(x) - 1)), os: dmu * EX(x => OSM.h1(x) * (ph(x) - OSM.pi(x)) / ph(x)) }; };
+  (function () {
+    const s = { dmu: 0.5, dpi: 0.8 }; const ro = SC.readout('ro-os'); let R0;
+    SC.slider('ctl-os', { label: '结果模型误差 δμ', min: -1, max: 1, step: 0.05, value: s.dmu, fmt: v => v.toFixed(2), onInput: v => { s.dmu = v; ch.update(); } });
+    SC.slider('ctl-os', { label: '倾向模型误差 δπ（logit）', min: -1.5, max: 1.5, step: 0.1, value: s.dpi, fmt: v => v.toFixed(1), onInput: v => { s.dpi = v; ch.update(); } });
+    const sd = SC.seedControl('ctl-os', { seed: 107, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = seedOf(sd);
+    const ch = SC.chart('ch-os', P => {
+      const ds = M.linspace(-1, 1, 41), B = ds.map(d => osBias(d, s.dpi)), cur = osBias(s.dmu, s.dpi), R = SC.rng(R0), n = 1000, est = { plug: [], ipw: [], os: [] };
+      for (let r = 0; r < 150; r++) { let a = 0, b = 0, c = 0; for (let i = 0; i < n; i++) { const x = R.normal(), pi = OSM.pi(x), ph = expit(0.5 + x + s.dpi), mh = OSM.mu(x) + s.dmu * OSM.h1(x), rr = R.random() < pi, y = OSM.mu(x) + R.normal(); a += mh; if (rr) { b += y / ph; c += mh + (y - mh) / ph; } else c += mh; } est.plug.push(a / n); est.ipw.push(b / n); est.os.push(c / n); }
+      const ks = [['plug', '插件（回归）'], ['ipw', 'IPW'], ['os', '单步 / AIPW']], mc = {}; ks.forEach(([k]) => (mc[k] = { m: avg(est[k]), h: 1.96 * sdv(est[k]) / Math.sqrt(150) }));
+      ro.set(`$\\delta_\\mu=${s.dmu.toFixed(2)}$，$\\delta_\\pi=${s.dpi.toFixed(1)}$ &nbsp;·&nbsp; 理论偏差：插件 $${F(cur.plug, 4)}$，IPW $${F(cur.ipw, 4)}$，单步 $R_2=${F(cur.os, 4)}$ &nbsp;·&nbsp; 模拟（150 次，$n=1000$）：插件 $${F(mc.plug.m, 4)}$，IPW $${F(mc.ipw.m, 4)}$，单步 $${F(mc.os.m, 4)}$ &nbsp;·&nbsp; 单步偏差对 $\\delta_\\mu$ 的斜率 $${F(osBias(1, s.dpi).os, 4)}$`);
+      return { data: ks.map(([k, nm], j) => ({ x: ds, y: B.map(b => b[k]), mode: 'lines', line: { color: P.c[j], width: 2.5 }, name: nm })).concat(ks.map(([k, nm], j) => ({ x: [s.dmu], y: [mc[k].m], mode: 'markers', marker: { size: 10, color: P.c[j], symbol: 'diamond' }, error_y: { type: 'data', array: [mc[k].h], color: P.c[j] }, showlegend: false, name: nm + '（模拟）' }))),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [vline(s.dmu, P, 'dot')], xaxis: { title: { text: '结果模型误差 δμ' } }, yaxis: { title: { text: '偏差（ψ = 0）' } } } };
+    });
+  })();
+
+  /* ====================== 图 8：TMLE ====================== */
+  function logitFit(X1, y, off) { // 特征 [1, x]，可选偏移量；Newton
+    let b0 = 0, b1 = 0;
+    for (let it = 0; it < 50; it++) { let g0 = 0, g1 = 0, h00 = 0, h01 = 0, h11 = 0;
+      for (let i = 0; i < y.length; i++) { const p = expit(b0 + b1 * X1[i] + (off ? off[i] : 0)), w = p * (1 - p), e = y[i] - p; g0 += e; g1 += e * X1[i]; h00 += w; h01 += w * X1[i]; h11 += w * X1[i] * X1[i]; }
+      const det = h00 * h11 - h01 * h01, d0 = (h11 * g0 - h01 * g1) / det, d1 = (h00 * g1 - h01 * g0) / det; b0 += d0; b1 += d1; if (Math.abs(d0) + Math.abs(d1) < 1e-12) break; }
+    return [b0, b1];
+  }
+  const TQ = x => expit(-0.3 + 1.2 * x - 0.9 * x * x);
+  const tmPsi = M.integrate(x => TQ(x) / 4, -2, 2, 1e-12);
+  function tmleRep(R, n, kap) {
+    const X = [], Y = [], Rr = [];
+    for (let i = 0; i < n; i++) { const x = -2 + 4 * R.random(); X.push(x); Y.push(R.random() < TQ(x) ? 1 : 0); Rr.push(R.random() < expit(0.4 + kap * x) ? 1 : 0); }
+    const io = X.map((_, i) => i).filter(i => Rr[i]), bq = logitFit(io.map(i => X[i]), io.map(i => Y[i])), bp = logitFit(X, Rr);
+    const Qh = X.map(x => expit(bq[0] + bq[1] * x)), ph = X.map(x => Math.max(0.005, expit(bp[0] + bp[1] * x)));
+    let eps = 0;
+    for (let it = 0; it < 60; it++) { let g = 0, h = 0; for (const i of io) { const H = 1 / ph[i], p = expit(logit(Qh[i]) + eps * H); g += H * (Y[i] - p); h += H * H * p * (1 - p); } const st = g / h; eps += st; if (Math.abs(st) < 1e-13) break; }
+    const Qs = X.map((_, i) => expit(logit(Qh[i]) + eps / ph[i]));
+    const plug = avg(Qh), sc = Q => avg(X.map((_, i) => (Rr[i] ? (Y[i] - Q[i]) / ph[i] : 0)));
+    const scB = sc(Qh), tm = avg(Qs);
+    return { plug, os: plug + scB, tm, eps, scB, scA: avg(X.map((_, i) => Qs[i] - tm + (Rr[i] ? (Y[i] - Qs[i]) / ph[i] : 0))), bq, bp, miss: 1 - avg(Rr) };
+  }
+  (function () {
+    const s = { kap: 1, n: 1000 }; const ro = SC.readout('ro-tmle'); let R0, D, Rep;
+    SC.slider('ctl-tmle', { label: '缺失与 X 的关联 κ', min: 0, max: 2.5, step: 0.1, value: s.kap, fmt: v => v.toFixed(1), onInput: v => { s.kap = v; up(); } });
+    SC.slider('ctl-tmle', { label: '样本量 n', min: 200, max: 3000, step: 100, value: s.n, onInput: v => { s.n = v; up(); } });
+    const sd = SC.seedControl('ctl-tmle', { seed: 108, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = seedOf(sd);
+    function comp() { D = tmleRep(SC.rng(R0), s.n, s.kap); const R = SC.rng(R0 + 7); Rep = []; for (let r = 0; r < 100; r++) Rep.push(tmleRep(R, s.n, s.kap)); }
+    function up() { comp(); chF.update(); chH.update(); }
+    comp();
+    const chF = SC.chart('ch-tmle-f', P => {
+      const xs = M.linspace(-2, 2, 161), qh = x => expit(D.bq[0] + D.bq[1] * x), ph = x => Math.max(0.005, expit(D.bp[0] + D.bp[1] * x));
+      ro.set(`真值 $\\psi=${F(tmPsi, 4)}$ &nbsp;·&nbsp; 插件 $${F(D.plug, 4)}$，单步 $${F(D.os, 4)}$，TMLE $${F(D.tm, 4)}$ &nbsp;·&nbsp; $\\hat\\varepsilon=${F(D.eps, 4)}$ &nbsp;·&nbsp; EIF 方程 $P_n\\varphi$：更新前 $${fx(D.scB, 4)}$，更新后 $${D.scA.toExponential(1)}$ &nbsp;·&nbsp; 缺失比例 $${F(D.miss, 3)}$ &nbsp;·&nbsp; 100 次平均误差：插件 $${F(avg(Rep.map(o => o.plug)) - tmPsi, 4)}$，单步 $${F(avg(Rep.map(o => o.os)) - tmPsi, 4)}$，TMLE $${F(avg(Rep.map(o => o.tm)) - tmPsi, 4)}$`);
+      return { data: [{ x: xs, y: xs.map(TQ), mode: 'lines', line: { color: P.ink2, width: 2.5 }, name: '真实 μ' }, { x: xs, y: xs.map(qh), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '初始 μ̂（线性 logit）' }, { x: xs, y: xs.map(x => expit(logit(qh(x)) + D.eps / ph(x))), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'TMLE μ̂*' }, { x: xs, y: xs.map(ph), mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dot' }, name: 'π̂(x)' }],
+        layout: { legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: 'X：活跃度得分' } }, yaxis: { title: { text: '概率' }, range: [0, 1.02] } } };
+    });
+    const chH = SC.chart('ch-tmle-h', P => {
+      const ks = [['plug', '插件'], ['os', '单步'], ['tm', 'TMLE']], all = Rep.flatMap(o => ks.map(([k]) => o[k] - tmPsi)), lo = Math.min(...all), hi = Math.max(...all);
+      return { data: ks.map(([k, nm], j) => { const h = hist(Rep.map(o => o[k] - tmPsi), lo, hi + 1e-9, 25); return { x: h.x, y: h.y, mode: 'lines', line: { color: P.c[j], width: 2, shape: 'hvh' }, name: nm }; }),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [vline(0, P)], xaxis: { title: { text: '估计误差（100 次）' } }, yaxis: { title: { text: '密度' } } } };
+    });
+  })();
+
+  /* ====================== 图 9：正交 vs 非正交 ====================== */
+  const HT = EX(x => Math.tanh(x) ** 2);
+  const biasNon = (t, g) => -t * g * HT / (g * g * HT + 1), biasOrth = (t, th) => t * t * HT * (1 - th) / (1 + t * t * HT);
+  (function () {
+    const s = { g: 1, th: 0.5, t: 0.1 }; const ro = SC.readout('ro-orth');
+    SC.slider('ctl-orth', { label: '混杂强度 γ', min: 0, max: 2, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; ch.update(); } });
+    SC.slider('ctl-orth', { label: '真实 θ', min: -1, max: 1, step: 0.1, value: s.th, fmt: v => v.toFixed(1), onInput: v => { s.th = v; ch.update(); } });
+    SC.slider('ctl-orth', { label: 'nuisance 误差 t', min: -1, max: 1, step: 0.05, value: s.t, fmt: v => v.toFixed(2), onInput: v => { s.t = v; ch.update(); } });
+    const ch = SC.chart('ch-orth', P => {
+      const ts = M.linspace(-1, 1, 201);
+      ro.set(`$H=\\E[\\tanh^2X]=${F(HT, 4)}$ &nbsp;·&nbsp; $t=${s.t.toFixed(2)}$：非正交偏差 $${F(biasNon(s.t, s.g), 4)}$，正交偏差 $${fx(biasOrth(s.t, s.th), 4)}$ &nbsp;·&nbsp; $t=0$ 处的导数：非正交 $${F(-s.g * HT / (s.g * s.g * HT + 1), 4)}$，正交 0`);
+      return { data: [{ x: ts, y: ts.map(t => biasNon(t, s.g)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '非正交 ψₐ：ĝ = g + t·h' }, { x: ts, y: ts.map(t => biasOrth(t, s.th)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '正交 ψ_b：ℓ̂, m̂ 都偏 t·h' }, { x: [s.t, s.t], y: [biasNon(s.t, s.g), biasOrth(s.t, s.th)], mode: 'markers', marker: { size: 11, color: [P.c[0], P.c[1]] }, showlegend: false, hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [vline(s.t, P, 'dot')], xaxis: { title: { text: 'nuisance 误差 t' } }, yaxis: { title: { text: 'θ̂ − θ（总体层面）' } } } };
+    });
+  })();
+
+  /* ====================== 图 10：kNN 双重机器学习 ====================== */
+  function knnPred(xtr, ytr) {
+    const o = xtr.map((_, i) => i).sort((a, b) => xtr[a] - xtr[b]), xs = o.map(i => xtr[i]), ys = o.map(i => ytr[i]), N = xs.length;
+    return (xq, k) => { let lo = 0, hi = N; while (lo < hi) { const md = (lo + hi) >> 1; if (xs[md] < xq) lo = md + 1; else hi = md; } let l = lo - 1, r = lo, sum = 0; const kk = Math.min(k, N);
+      for (let c = 0; c < kk; c++) { if (l < 0 || (r < N && xs[r] - xq <= xq - xs[l])) { sum += ys[r]; r++; } else { sum += ys[l]; l--; } } return sum / kk; };
+  }
+  function orthEst(D, Y, mh, lh) { let a = 0, b = 0; const n = D.length; for (let i = 0; i < n; i++) { const vd = D[i] - mh[i]; a += vd * (Y[i] - lh[i]); b += vd * vd; } const th = a / b; let s2 = 0; for (let i = 0; i < n; i++) { const vd = D[i] - mh[i]; s2 += ((Y[i] - lh[i] - th * vd) * vd) ** 2; } return { th, se: Math.sqrt(s2 / n) / (b / n) / Math.sqrt(n) }; }
+  function dmlRep(R, n, k) {
+    const X = [], D = [], Y = [];
+    for (let i = 0; i < n; i++) { const x = R.normal(), m = Math.tanh(1.5 * x), d = m + 0.7 * R.normal(); X.push(x); D.push(d); Y.push(0.5 * d + 1.2 * Math.tanh(1.5 * x) + Math.cos(2 * x) + R.normal()); }
+    const A = [], B = []; for (let i = 0; i < n; i++) (i % 2 ? B : A).push(i);
+    const sub = (arr, id) => id.map(i => arr[i]);
+    const XA = sub(X, A), DA = sub(D, A), YA = sub(Y, A);
+    const pmA = knnPred(XA, DA), plA = knnPred(XA, YA), oA = orthEst(DA, YA, XA.map(x => pmA(x, k)), XA.map(x => plA(x, k)));
+    const pg = knnPred(XA, YA.map((y, i) => y - oA.th * DA[i])); let a = 0, b = 0; for (const i of B) { a += D[i] * (Y[i] - pg(X[i], k)); b += D[i] * D[i]; }
+    const pm = knnPred(X, D), pl = knnPred(X, Y), ins = orthEst(D, Y, X.map(x => pm(x, k)), X.map(x => pl(x, k)));
+    const mh = new Array(n), lh = new Array(n);
+    [[A, B], [B, A]].forEach(([tr, te]) => { const f1 = knnPred(sub(X, tr), sub(D, tr)), f2 = knnPred(sub(X, tr), sub(Y, tr)); te.forEach(i => { mh[i] = f1(X[i], k); lh[i] = f2(X[i], k); }); });
+    const cf = orthEst(D, Y, mh, lh);
+    return { non: a / b, ins: ins.th, insSe: ins.se, cf: cf.th, cfSe: cf.se };
+  }
+  (function () {
+    const s = { k: 30, n: 1000 }; const ro = SC.readout('ro-dml'); let R0;
+    SC.slider('ctl-dml', { label: '近邻数 k', min: 2, max: 200, step: 1, value: s.k, onInput: v => { s.k = v; ch.update(); } });
+    SC.slider('ctl-dml', { label: '样本量 n', min: 200, max: 2000, step: 100, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    const sd = SC.seedControl('ctl-dml', { seed: 110, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = seedOf(sd);
+    const ch = SC.chart('ch-dml', P => {
+      const R = SC.rng(R0), reps = []; for (let r = 0; r < 80; r++) reps.push(dmlRep(R, s.n, s.k));
+      const ks = [['non', '非正交（样本分割）'], ['ins', '正交，不交叉拟合'], ['cf', '正交 + 交叉拟合']], st = {};
+      ks.forEach(([k]) => { const v = reps.map(o => o[k]); st[k] = { m: avg(v), sd: sdv(v) }; });
+      const cov = (k, sk) => avg(reps.map(o => (Math.abs(o[k] - 0.5) <= 1.96 * o[sk] ? 1 : 0)));
+      ro.set(ks.map(([k, nm]) => `${nm}：偏差 $${F(st[k].m - 0.5, 4)}$，标准差 $${F(st[k].sd, 4)}$，偏差/标准差 $${F((st[k].m - 0.5) / st[k].sd, 2)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 区间覆盖：不交叉拟合 $${F(cov('ins', 'insSe'), 3)}$，交叉拟合 $${F(cov('cf', 'cfSe'), 3)}$`);
+      const all = reps.flatMap(o => [o.non, o.ins, o.cf]), lo = Math.min(...all), hi = Math.max(...all) + 1e-9;
+      return { data: ks.map(([k, nm], j) => { const h = hist(reps.map(o => o[k]), lo, hi, 30); return { x: h.x, y: h.y, mode: 'lines', line: { color: P.c[j], width: 2, shape: 'hvh' }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[j], 0.15), name: nm }; }),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [vline(0.5, P)], xaxis: { title: { text: 'θ̂（真值 0.5）' } }, yaxis: { title: { text: '密度' } } } };
+    });
+  })();
+
+  /* ====================== 图 11：乘积速率 ====================== */
+  const covR = r => M.normCdf(1.96 - r) - M.normCdf(-1.96 - r);
+  // 注入误差后 φ 的实际方差：E[π(1+d²)/π̂²] − E[(πd/π̂)²] + Var(μ̂ + πd/π̂)，d = μ − μ̂ = −n^(−a)
+  const rateV = (n, a, b) => { const e = Math.pow(n, -b), d = -Math.pow(n, -a), ph = x => expit(logit(OSM.pi(x)) - e), m = x => OSM.mu(x) - d + OSM.pi(x) * d / ph(x);
+    return EX(x => OSM.pi(x) * (1 + d * d) / ph(x) ** 2) - EX(x => (OSM.pi(x) * d / ph(x)) ** 2) + EX(x => m(x) ** 2) - EX(m) ** 2; };
+  const rateR = (n, a, b) => { const e = Math.pow(n, -b), bias = Math.pow(n, -a) * EX(x => { const pi = OSM.pi(x), ph = expit(logit(pi) - e); return (ph - pi) / ph; }); return Math.sqrt(n) * bias / Math.sqrt(rateV(n, a, b)); };
+  (function () {
+    const s = { ln: 4, k: 1, a: 0.2, b: 0.2 }; const ro = SC.readout('ro-rate'); let R0, MC;
+    SC.slider('ctl-rate', { label: 'log₁₀ n', min: 2, max: 6, step: 0.1, value: s.ln, fmt: v => v.toFixed(1), onInput: v => { s.ln = v; chM.update(); } });
+    SC.slider('ctl-rate', { label: '常数 k', min: 0.2, max: 3, step: 0.1, value: s.k, fmt: v => v.toFixed(1), onInput: v => { s.k = v; chM.update(); } });
+    SC.slider('ctl-rate', { label: '结果模型速率 a', min: 0, max: 0.6, step: 0.05, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-rate', { label: '倾向模型速率 b', min: 0, max: 0.6, step: 0.05, value: s.b, fmt: v => v.toFixed(2), onInput: v => { s.b = v; up(); } });
+    const sd = SC.seedControl('ctl-rate', { seed: 111, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = seedOf(sd);
+    const NS = [500, 2000, 8000];
+    function comp() { const R = SC.rng(R0); MC = NS.map(n => { let hit = 0; const ea = Math.pow(n, -s.a), eb = Math.pow(n, -s.b);
+      for (let r = 0; r < 200; r++) { let sm = 0, s2 = 0; for (let i = 0; i < n; i++) { const x = R.normal(), pi = OSM.pi(x), mu = OSM.mu(x), y = mu + R.normal(), rr = R.random() < pi, mh = mu + ea, ph = expit(logit(pi) - eb), f = mh + (rr ? (y - mh) / ph : 0); sm += f; s2 += f * f; } const m = sm / n, se = Math.sqrt((s2 / n - m * m) / n); if (Math.abs(m) <= 1.96 * se) hit++; }
+      return { n, cov: hit / 200, pred: covR(rateR(n, s.a, s.b)) }; }); }
+    function up() { comp(); chM.update(); chS.update(); }
+    comp();
+    const g = M.linspace(0, 0.6, 61);
+    const chM = SC.chart('ch-rate-m', P => {
+      const n = Math.pow(10, s.ln), r = s.k * Math.pow(n, 0.5 - s.a - s.b);
+      ro.set(`左图（$k=${s.k.toFixed(1)}$，$n=10^{${s.ln.toFixed(1)}}$）：$a=${s.a.toFixed(2)}$，$b=${s.b.toFixed(2)}$ 处偏差/标准误 $r=${F(r, 3)}$，覆盖率 $${F(covR(r), 4)}$ &nbsp;·&nbsp; 右图（具体模型，200 次）：` + MC.map(o => `$n=${o.n}$：实测 $${F(o.cov, 3)}$ / 理论 $${F(o.pred, 3)}$`).join('，'));
+      const z = g.map(b => g.map(a => covR(s.k * Math.pow(n, 0.5 - a - b))));
+      return { data: [{ type: 'heatmap', x: g, y: g, z, zmin: 0, zmax: 1, colorscale: SC.sequentialScale(P), colorbar: { title: { text: '覆盖率' }, thickness: 14 }, hovertemplate: 'a=%{x:.2f}, b=%{y:.2f}<br>覆盖率 %{z:.3f}<extra></extra>' }, { x: [s.a], y: [s.b], mode: 'markers', marker: { size: 14, symbol: 'diamond', color: P.c[1], line: { color: '#ffffff', width: 1.5 } }, hoverinfo: 'skip' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: 0, y0: 0.5, x1: 0.5, y1: 0, line: { color: '#ffffff', dash: 'dash', width: 2 } }], xaxis: { title: { text: 'a：‖μ̂ − μ‖ ≍ n^(−a)' }, range: [0, 0.6] }, yaxis: { title: { text: 'b：‖π̂ − π‖ ≍ n^(−b)' }, range: [0, 0.6] } } };
+    });
+    const chS = SC.chart('ch-rate-s', P => ({ data: [{ type: 'bar', x: MC.map(o => 'n=' + o.n), y: MC.map(o => o.cov), marker: { color: P.c[0] }, name: '实测覆盖率' }, { x: MC.map(o => 'n=' + o.n), y: MC.map(o => o.pred), mode: 'markers', marker: { size: 13, color: P.c[1], symbol: 'diamond' }, name: '理论' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '95% 区间覆盖率' }, range: [0, 1.05] } } }));
+  })();
+
+  /* ====================== 图 12：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'd09', label: 'D09 稳健统计', x: 10, y: 12, chapter: 'D09', tip: 'IF 的定义、均值与分位数的 IF；有界 IF = 稳健' },
+    { id: 'a06', label: 'A06 极限定理', x: 10, y: 37, chapter: 'A06', tip: 'Delta 方法、夏普比率的标准误' },
+    { id: 'a07', label: 'A07 点估计', x: 10, y: 62, chapter: 'A07', tip: 'Fisher 信息与 Cramér–Rao：一维子模型的界' },
+    { id: 'a10', label: 'A10 重抽样', x: 10, y: 88, chapter: 'A10', tip: '插件原理、Bootstrap 与同一个线性化' },
+    { id: 'self', label: 'F10 影响函数', x: 47, y: 50, self: true, tip: '影响函数、效率界、单步估计、TMLE、DML' },
+    { id: 'c09', label: 'C09 缺失数据', x: 47, y: 12, chapter: 'C09', tip: 'MAR：缺失数据均值的 EIF' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 47, y: 88, chapter: 'C02', tip: 'AIPW 的被加项减去 τ = ATE 的有效影响函数；DML = 正交 + 交叉拟合' },
+    { id: 'f03', label: 'F03 高维推断 I', x: 85, y: 18, chapter: 'F03', tip: '去偏 Lasso 是高维线性模型中的单步修正' },
+    { id: 'f07', label: 'F07 异质效应', x: 85, y: 50, chapter: 'F07', tip: 'DR-learner 的伪结局 = ATE 的 EIF（条件版本）' },
+    { id: 'c06', label: 'C06 极值理论', x: 85, y: 82, chapter: 'C06', tip: 'ES 的估计与尾部；本章给出其影响函数与标准误' },
+  ], [
+    { from: 'd09', to: 'self' }, { from: 'a06', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'c09', to: 'self' }, { from: 'c02', to: 'self' },
+    { from: 'self', to: 'f03' }, { from: 'self', to: 'f07' }, { from: 'c06', to: 'self' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-f10', () => {
+    const rows = [], R = SC.rng(1010), eps = 1e-7, N0 = distPar(Infinity), za = M.normInv(AL);
+    const mix = (x) => { const m = e => (1 - e) * MU + e * x, e2 = e => (1 - e) * (SIG * SIG + MU * MU) + e * x * x; return { m, v: e => e2(e) - m(e) ** 2 }; };
+    { const f = mix(-10); rows.push({ name: '算例 1：IF(方差, $x=-10$) $=88.04$（数值 Gateaux 导数）', analytic: 88.04, numeric: (f.v(eps) - f.v(0)) / eps, tol: 1e-3 });
+      const sr = e => f.m(e) / Math.sqrt(f.v(e)); rows.push({ name: '算例 1：IF(夏普, $x=-10$) $=-2.6876$', analytic: -2.6876, numeric: (sr(eps) - sr(0)) / eps, tol: 1e-4 }); }
+    { const r = 0.5, u = 3, v = -3, rho = e => { const mu = e * u, mv = e * v, cuv = (1 - e) * r + e * u * v - mu * mv, vu = (1 - e) + e * u * u - mu * mu, vv = (1 - e) + e * v * v - mv * mv; return cuv / Math.sqrt(vu * vv); };
+      rows.push({ name: '相关系数 IF：$(3,-3)$、$\\rho=0.5$ 处 $=-13.5$', analytic: -13.5, numeric: (rho(eps) - rho(0)) / eps, tol: 1e-4 }); }
+    const qOf = (e, x) => { let lo = -60, hi = 60; for (let i = 0; i < 200; i++) { const md = (lo + hi) / 2, c = (1 - e) * M.normCdf(md, MU, SIG) + e * (x <= md ? 1 : 0); if (c < AL) lo = md; else hi = md; } return (lo + hi) / 2; };
+    { const e = 1e-6, q0 = qOf(0, -10), q1 = qOf(e, -10); rows.push({ name: '算例 2：IF(5% 分位数, $x=-10$) $=-36.845$', analytic: -36.845, numeric: (q1 - q0) / e, tol: 0.01 });
+      const Lof = (e, x) => { const q = qOf(e, x), a = (q - MU) / SIG, part = MU * M.normCdf(a) - SIG * M.normPdf(a); return ((1 - e) * part + e * x * (x <= q ? 1 : 0)) / AL; };
+      rows.push({ name: '算例 2：IF(ES, $x=-10$) $=70.740$', analytic: 70.740, numeric: -(Lof(e, -10) - Lof(0, -10)) / e, tol: 0.01 });
+      rows.push({ name: '算例 2：IF(ES, $x=-7$) $=10.740$', analytic: 10.740, numeric: -(Lof(e, -7) - Lof(0, -7)) / e, tol: 0.01 }); }
+    rows.push({ name: 'ES 下尾均值 $L=\\mu-\\sigma\\varphi(z_\\alpha)/\\alpha=-8.0509$（数值积分）', analytic: -8.0509, numeric: M.integrate(x => x * M.normPdf(x, MU, SIG), -60, N0.q, 1e-12) / AL, tol: 1e-3 });
+    rows.push({ name: '$\\E_F[\\text{IF}_{\\text{ES}}]=0$', analytic: 0, numeric: M.integrate(x => ifv('es', x, N0) * M.normPdf(x, MU, SIG), -60, N0.q, 1e-11) + M.integrate(x => ifv('es', x, N0) * M.normPdf(x, MU, SIG), N0.q, 60, 1e-11), tol: 1e-6 });
+    { const a = za, al = AL, E1 = -M.normPdf(a) - a * al, E2 = al + a * M.normPdf(a) + a * a * al; rows.push({ name: 'ES 渐近方差（$\\sigma=1$）闭式 $=6.079$ vs 数值积分', analytic: (E2 - E1 * E1) / (al * al), numeric: EIF2('es', N0) / 16, tol: 1e-4 }); }
+    { const n = 1000, qs = []; for (let r = 0; r < 500; r++) qs.push(qPlug(Array.from({ length: n }, () => R.normal()))); rows.push({ name: '分位数渐近方差 $\\alpha(1-\\alpha)/\\varphi(z_\\alpha)^2=4.466$ vs 蒙特卡洛 $n\\Var$（$n=1000$，500 次）', analytic: AL * (1 - AL) / M.normPdf(za) ** 2, numeric: n * pvar(qs), tol: 0.15, relative: true }); }
+    rows.push({ name: '夏普（正态）$\\E[\\text{IF}^2]=1+SR^2/2$（数值积分）', analytic: 1 + SR0 * SR0 / 2, numeric: M.integrate(x => ifv('sharpe', x, N0) ** 2 * M.normPdf(x, MU, SIG), -60, 60, 1e-12), tol: 1e-6 });
+    { const T5 = distPar(5); rows.push({ name: '夏普（$t_5$）Mertens：$1+SR^2(\\kappa-1)/4$，$\\kappa=9$', analytic: 1 + SR0 * SR0 * 2, numeric: M.integrate(x => ifv('sharpe', x, T5) ** 2 * dens(x, T5), -2000, 2000, 1e-10), tol: 2e-4 }); }
+    { const n = 50, rem = []; for (let r = 0; r < 4000; r++) { const x = Array.from({ length: n }, () => R.normal()), m = avg(x); rem.push(Math.sqrt(n) * (-m * m)); } rows.push({ name: 'von Mises：方差余项 $\\E[\\sqrt nR_n]=-\\sigma^2/\\sqrt n$（$n=50$）', analytic: -1 / Math.sqrt(50), numeric: avg(rem), tol: 0.02 }); }
+    { const n = 400, rs = []; for (let r = 0; r < 800; r++) { const X = [], Y = []; for (let i = 0; i < n; i++) { const a = R.normal(); X.push(a); Y.push(0.5 * a + Math.sqrt(0.75) * R.normal()); } rs.push(M.corr(X, Y)); } rows.push({ name: '相关系数 $\\E[\\text{IF}_\\rho^2]=(1-\\rho^2)^2=0.5625$ vs $n\\Var(\\hat\\rho)$', analytic: 0.5625, numeric: n * pvar(rs), tol: 0.12, relative: true }); }
+    const th = missTheory(0.95, 0.5);
+    rows.push({ name: '算例 3：效率界 $7.56+0.7368+9.6=17.897$', analytic: 17.897, numeric: th.bound, tol: 1e-3 });
+    { const out = []; for (let r = 0; r < 1500; r++) { const o = missRep(R, 500, 0.95, 0.5); if (o) out.push(o); }
+      rows.push({ name: '算例 3：AIPW 的 $n\\Var$ ≈ 效率界（$n=500$，1500 次）', analytic: th.bound, numeric: 500 * pvar(out.map(o => o.aipw)), tol: 0.1, relative: true });
+      rows.push({ name: '算例 3：IPW（已知 π）$n\\Var=37.24$', analytic: th.ipw, numeric: 500 * pvar(out.map(o => o.ipw)), tol: 0.12, relative: true });
+      rows.push({ name: '算例 3：完整案例的极限 $3.104$', analytic: th.cc, numeric: avg(out.map(o => o.cc)), tol: 0.02 }); }
+    { const p = [0.7, 0.3], pi = [0.95, 0.5], mu = [2, 8], psiE = (e, o) => { let s = 0; for (let x = 0; x < 2; x++) { const ind = o.x === x ? 1 : 0, pe = (1 - e) * p[x] + e * ind, Be = (1 - e) * p[x] * pi[x] + e * ind * o.r, Ae = (1 - e) * p[x] * pi[x] * mu[x] + e * ind * o.r * o.y; s += pe * Ae / Be; } return s; };
+      const o1 = { x: 1, r: 1, y: 10 }, o2 = { x: 0, r: 0, y: 0 };
+      rows.push({ name: 'EIF 链式法则：$o=(X{=}1,R{=}1,Y{=}10)$，$\\mu(1)+\\frac{10-\\mu(1)}{\\pi(1)}-\\psi=8.2$', analytic: 8 + (10 - 8) / 0.5 - 3.8, numeric: (psiE(eps, o1) - psiE(0, o1)) / eps, tol: 1e-4 });
+      rows.push({ name: 'EIF 链式法则：$o=(X{=}0,R{=}0)$，$\\mu(0)-\\psi=-1.8$', analytic: -1.8, numeric: (psiE(eps, o2) - psiE(0, o2)) / eps, tol: 1e-4 }); }
+    { const G = []; const dz = 0.001; let a = 0, b = 0, c = 0, d = 0; for (let v = -8 + dz / 2; v < 8; v += dz) { const w = M.normPdf(v) * dz, IFm = Math.sign(v) / (2 * M.normPdf(0)); a += IFm * v * w; }
+      rows.push({ name: '正态模型：中位数 IF 在 $z$ 上的投影系数 $=1$', analytic: 1, numeric: a, tol: 1e-5 });
+      for (let i = -9000; i < 9000; i++) { const v = za + (i + 0.5) * dz; if (v < -8 || v > 8) continue; const w = M.normPdf(v) * dz, IFq = (AL - (v <= za ? 1 : 0)) / M.normPdf(za); b += IFq * v * w; c += IFq * (v * v - 1) * w; }
+      rows.push({ name: '正态模型：5% 分位数的效率界 $1+z_\\alpha^2/2=2.3528$（数值投影）', analytic: 1 + za * za / 2, numeric: b * b + c * c / 2, tol: 1e-3 }); void G; void d; }
+    { const dmu = 0.5, dpi = 0.8, ph = x => expit(0.5 + x + dpi), mh = x => OSM.mu(x) + dmu * OSM.h1(x), psiH = EX(mh), Ephi = EX(x => mh(x) - psiH + OSM.pi(x) / ph(x) * (OSM.mu(x) - mh(x)));
+      rows.push({ name: '余项恒等式：$\\psi(\\hat P)-\\psi+\\E_P\\varphi(\\hat P)=\\E[(\\hat\\mu-\\mu)(\\hat\\pi-\\pi)/\\hat\\pi]$', analytic: osBias(dmu, dpi).os, numeric: psiH - EX(OSM.mu) + Ephi, tol: 1e-10 });
+      const est = []; for (let r = 0; r < 300; r++) { let c = 0; const n = 2000; for (let i = 0; i < n; i++) { const x = R.normal(), m = mh(x), y = OSM.mu(x) + R.normal(); c += m + (R.random() < OSM.pi(x) ? (y - m) / ph(x) : 0); } est.push(c / n); }
+      rows.push({ name: '单步估计的偏差 = $R_2$（蒙特卡洛，300 次）', analytic: osBias(dmu, dpi).os, numeric: avg(est), tol: 3 * sdv(est) / Math.sqrt(300) + 1e-3 }); }
+    { const n = 200000, t = 0.5, g = 1, thv = 0.5; let a = 0, b = 0, c = 0, d = 0; for (let i = 0; i < n; i++) { const x = R.normal(), h = Math.tanh(x), m = g * h, v = R.normal(), D = m + v, gg = Math.cos(x) + x, Y = thv * D + gg + R.normal(), l = thv * m + gg;
+        const rY = Y - l - t * h, rD = D - m - t * h; a += rY * rD; b += rD * rD; c += D * (Y - gg - t * h); d += D * D; }
+      rows.push({ name: '正交得分：$t=0.5$ 时偏差 $\\frac{t^2H(1-\\theta)}{1+t^2H}$（$n=2\\times10^5$）', analytic: biasOrth(t, thv), numeric: a / b - thv, tol: 0.01 });
+      rows.push({ name: '非正交得分：$t=0.5$ 时偏差 $-\\frac{t\\gamma H}{\\gamma^2H+1}$', analytic: biasNon(t, g), numeric: c / d - thv, tol: 0.01 }); }
+    { const o = tmleRep(SC.rng(77), 1000, 1); rows.push({ name: 'TMLE：更新后 EIF 方程 $P_n\\varphi(\\hat P^*)=0$', analytic: 0, numeric: o.scA, tol: 1e-8 }); }
+    rows.push({ name: '算例 4：$a=b=0.2$，$n=10^4$ 覆盖率 $0.290$', analytic: 0.290, numeric: covR(Math.pow(1e4, 0.1)), tol: 1e-3 });
+    rows.push({ name: '算例 4：$a+b=1/2$，$k=1$ 覆盖率 $0.830$', analytic: 0.830, numeric: covR(1), tol: 1e-3 });
+    rows.push({ name: '算例 4：$a=0.3,b=0.25$，$n=10^4$ 覆盖率 $0.903$', analytic: 0.903, numeric: covR(Math.pow(1e4, -0.05)), tol: 1e-3 });
+    { const n = 20000, x = Array.from({ length: n - 1 }, () => MU + SIG * R.normal()); rows.push({ name: '算例 1 第 4 步：$n\\,\\Delta\\widehat{SR}\\approx\\text{IF}=-2.69$（$n=20000$）', analytic: -2.6876, numeric: n * (sharpe(x.concat([-10])) - sharpe(x)), tol: 0.1 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

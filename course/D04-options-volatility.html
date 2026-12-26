@@ -1,0 +1,1918 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D04 期权定价与波动率 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="D04">
+<main><h1>D04 期权定价与波动率：用复制代替预测</h1>
+<p class="subtitle">一张 30 天后到期、行权价等于现价的 BTC 看涨期权值多少钱？最先想到的答案是：估计它到期平均能赚多少。可是每个人对 BTC 涨跌的预期都不一样，市场上却只有一个价格。期权定价的核心发现是：只要不断买卖 BTC 和借贷现金，能<em>复制</em>出期权的收益，期权的价格就等于复制的成本，和你看涨还是看跌无关。唯一需要估计的是波动率。于是问题从「预测方向」变成了「估计波动」。本章前半部分讲怎样复制、怎样定价、怎样对冲；后半部分讲波动率：怎样从价格反推它，为什么不同行权价推出来的不一样，卖期权的人赚的是什么钱，怎样用历史数据估计它。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>期权的收益长什么样？看涨与看跌之间有什么必然关系？</td><td>收益图、看涨看跌平价</td><td>3.1–3.2</td></tr>
+<tr><td>为什么期权价格与「真实涨跌概率」无关？</td><td>单期二叉树、复制组合、风险中性概率</td><td>3.3</td></tr>
+<tr><td>怎样从「只涨跌一次」走到连续时间？能提前行权的美式期权怎么办？</td><td>多期二叉树（Cox–Ross–Rubinstein，CRR）、从到期日往回倒推、提前行权</td><td>3.4</td></tr>
+<tr><td>Black–Scholes 公式从哪里来？公式里的 $N(d_2)$ 是什么？</td><td>风险中性期望的积分、delta 对冲与偏微分方程</td><td>3.5</td></tr>
+<tr><td>价格对各个输入有多敏感？对冲的盈亏从哪来？</td><td>希腊字母、gamma–theta 关系</td><td>3.6</td></tr>
+<tr><td>隔一段时间才对冲一次，误差有多大？波动率估错了会怎样？</td><td>对冲误差的分布、已实现与隐含波动率之差、交易成本</td><td>3.7</td></tr>
+<tr><td>怎样从价格反解波动率？为什么不同行权价的波动率不同？</td><td>牛顿法 / 二分法、跳扩散与波动率微笑、隐含波动率曲面</td><td>3.8–3.9</td></tr>
+<tr><td>卖期权长期赚钱吗？代价是什么？</td><td>方差风险溢价、卖出跨式的收益分布</td><td>3.10</td></tr>
+<tr><td>怎样估计已实现波动率？</td><td>收盘价、Parkinson、Garman–Klass 估计量；用过去的涨跌预测波动的 EWMA / GARCH</td><td>3.11</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">正态分布与对数正态分布（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>标准正态分布均值 0、方差 1。它的密度是 $\varphi(z)=\frac1{\sqrt{2\pi}}e^{-z^2/2}$，分布函数是 $N(x)=\P(Z\le x)$，也就是「不超过 $x$」的概率。期权文献习惯写 $N(x)$，别的章写作 $\Phi(x)$，是同一个东西。左右对称，所以 $N(-x)=1-N(x)$。</p>
+  <p>价格不会变成负数，所以常假设价格的对数服从正态分布。若 $\ln X\sim\N(m,s^2)$，就说 $X$ 服从对数正态分布。它的中位数是 $e^{m}$，均值是 $\E[X]=e^{m+s^2/2}$，比中位数大：右边的长尾把平均值拉高了。例如 $m=0$、$s=0.6$ 时，中位数是 1，均值是 $e^{0.18}\approx1.20$。</p>
+  <p>多出的因子 $e^{s^2/2}$ 是「配方」算出来的：对 $Y\sim\N(m,s^2)$ 求 $\E[e^{Y}]=e^{m+s^2/2}$ 时，把指数上的二次式凑成完全平方，剩下的常数就是它。3.5 节推导 Black–Scholes 公式时会把同样的配方再做一次，只是积分的范围换成了 $X\gt K$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">中心极限定理（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>很多个独立的小随机量加起来，总和的分布接近正态，不管单个长什么样。对独立同分布、方差有限的 $X_i$：$\big(\sum_{i=1}^nX_i-n\mu\big)/(\sigma\sqrt n)\xrightarrow{d}\N(0,1)$，符号 $\xrightarrow{d}$ 表示分布越来越接近右边。</p>
+  <p>本章用它说明一件事：把 30 天切成 $N$ 步，每步对数价格上下走 $\pm\sigma\sqrt{\Delta t}$，步数很多时，总的对数涨跌就接近正态，二叉树算出的价格也接近 Black–Scholes 价格。这里每步的大小会随 $N$ 变，比 A06 的情形多一层变化，需要更一般的版本（三角阵列，满足 Lindeberg 条件），结论一样。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">几何布朗运动与 Itô 引理（<a href="D03-stochastic-calculus.html">D03</a>）</div>
+  <p>布朗运动 $W_t$ 是连续时间的随机游走：$W_0=0$，各段的变化互不影响，$W_{t+h}-W_t\sim\N(0,h)$，方差等于时长。切得很细时，每一小段变化的平方加起来正好是时间，简写成 $(\d W)^2=\d t$。</p>
+  <p>几何布朗运动（geometric Brownian motion，GBM）用它来描述价格：$\d S_t=\mu S_t\,\d t+\sigma S_t\,\d W_t$。第一项是趋势，$\mu$ 叫漂移，是平均每年涨多少；第二项是随机波动，$\sigma\gt0$ 是年化波动率。</p>
+  <p>期权的价格 $f(t,S)$ 随时间和现价变化。时间过一点点、价格动一点点，它变多少？Itô 引理给出答案，它是随机过程的链式法则：</p>
+  $$\d f=\Big(f_t+\mu Sf_S+\tfrac12\sigma^2S^2f_{SS}\Big)\d t+\sigma Sf_S\,\d W.$$
+  <p>下标表示对哪个变量求导。比普通链式法则多出来的是 $\frac12\sigma^2S^2f_{SS}$，来自 $(\d S)^2=\sigma^2S^2\,\d t$。3.6 节的 gamma–theta 关系，说的就是这一项。</p>
+  <p>取 $f=\ln S$，得 $\d\ln S=(\mu-\tfrac12\sigma^2)\d t+\sigma\,\d W$。从 0 加到 $T$：$\ln S_T\sim\N\big(\ln S_0+(\mu-\frac12\sigma^2)T,\ \sigma^2T\big)$，也就是说 $S_T$ 是对数正态的。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">GARCH 与 EWMA（<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>这两个模型用过去的涨跌预测今天的方差。GARCH 是「广义自回归条件异方差」的缩写，GARCH(1,1) 的式子是 $\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$：一个保底常数，加上对昨天涨跌的反应，加上昨天的方差。$\alpha+\beta\lt1$ 时，方差会慢慢回到长期水平 $\bar\sigma^2=\omega/(1-\alpha-\beta)$，$\alpha+\beta$ 越接近 1 回得越慢。</p>
+  <p>往后预测 $h$ 天：$\E_t[\sigma_{t+h}^2]=\bar\sigma^2+(\alpha+\beta)^{h}(\sigma_t^2-\bar\sigma^2)$。今天的方差离长期水平有一段距离，每过一天，这段距离平均乘以 $\alpha+\beta$。$\E_t$ 表示站在第 $t$ 天开始时做预测：$\sigma_t^2$ 已经算出来，当天的涨跌 $r_t$ 还不知道。</p>
+  <p>EWMA（exponentially weighted moving average，指数加权平均）是 $\omega=0$、$\alpha+\beta=1$ 的特例：$\sigma_t^2=\lambda\sigma_{t-1}^2+(1-\lambda)r_{t-1}^2$。它由风险管理系统 RiskMetrics 推广开来，日数据常用 $\lambda=0.94$。3.11 节用这两个模型预测未来的波动率，和市场给出的隐含波动率对照。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>看涨 / 看跌期权</td><td>call / put option</td><td>在到期日 $T$ 以事先约定的行权价 $K$ 买入 / 卖出标的的权利。是权利，不是义务：不划算就不用</td></tr>
+<tr><td>标的</td><td>underlying</td><td>期权约定买卖的那个资产，本章是 BTC 或 ETH</td></tr>
+<tr><td>多头 / 空头</td><td>long / short</td><td>买入并持有的一方 / 卖出的一方。卖空指先借来卖掉、以后再买回来还</td></tr>
+<tr><td>欧式 / 美式</td><td>European / American</td><td>只能在到期日行权 / 到期前任何时刻都能行权</td></tr>
+<tr><td>权利金</td><td>premium</td><td>买方今天为期权支付的价格</td></tr>
+<tr><td>实值 / 平值 / 虚值</td><td>in / at / out of the money (ITM / ATM / OTM)</td><td>立即行权有正收益 / 行权价约等于现价 / 立即行权无收益</td></tr>
+<tr><td>内在价值、时间价值</td><td>intrinsic value, time value</td><td>立即行权的收益，看涨是 $(S-K)^+$；期权价格减去内在价值，就是时间价值</td></tr>
+<tr><td>贴现</td><td>discounting</td><td>把将来的钱折算成今天的：$T$ 年后的 1 元，今天值 $e^{-rT}$ 元，$r$ 是利率</td></tr>
+<tr><td>无套利</td><td>no arbitrage</td><td>没有人能不出本钱、不担风险地赚到钱。到期结果完全一样的两个组合，今天的价格必须一样</td></tr>
+<tr><td>看涨看跌平价</td><td>put–call parity</td><td>$C-P=S-Ke^{-rT}$，由无套利决定，与模型无关</td></tr>
+<tr><td>复制组合</td><td>replicating portfolio</td><td>用标的与现金搭出来的组合，在每种情形下的收益都等于期权的收益</td></tr>
+<tr><td>风险中性测度</td><td>risk-neutral measure $\mathbb Q$</td><td>「测度」就是一套概率。这是调整过的一套：在它下面，所有资产的期望收益率都等于无风险利率。定价用它，不用真实概率 $\P$</td></tr>
+<tr><td>希腊字母</td><td>Greeks</td><td>某个输入变一点，期权价格变多少：对标的（delta、gamma）、波动率（vega）、时间（theta）、利率（rho）的导数</td></tr>
+<tr><td>delta 对冲</td><td>delta hedging</td><td>持有 $-\Delta$ 份标的，抵消期权对小幅涨跌的敏感度，让小幅涨跌基本不赚不亏</td></tr>
+<tr><td>隐含波动率</td><td>implied volatility (IV)</td><td>把期权的市场价代回 Black–Scholes 公式，反推出来的那个 $\sigma$</td></tr>
+<tr><td>已实现波动率</td><td>realized volatility (RV)</td><td>由实际价格路径算出的波动率，如 $\sqrt{(365/n)\sum r_i^2}$。不开根号的叫已实现方差，3.10 节的 RV 指的是它</td></tr>
+<tr><td>波动率点</td><td>volatility point</td><td>波动率的 1 个百分点。从 60% 到 65%，就是升了 5 个点</td></tr>
+<tr><td>波动率微笑 / 偏斜</td><td>volatility smile / skew</td><td>隐含波动率随行权价变化的形状：两边高中间低 / 一侧高</td></tr>
+<tr><td>跨式</td><td>straddle</td><td>同一行权价的看涨和看跌各一张。买方赌价格会大动，往哪边都行；卖方赌价格不怎么动</td></tr>
+<tr><td>方差风险溢价</td><td>variance risk premium (VRP)</td><td>隐含方差减去随后已实现的方差，取平均，通常为正</td></tr>
+<tr><td>币本位期权</td><td>inverse (coin-margined) option</td><td>以 BTC / ETH 计价和结算的期权，看涨的收益为 $(S_T-K)^+/S_T$ 个币</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A03：正态与对数正态分布；A06：中心极限定理</li>
+      <li>D03：布朗运动、Itô 引理、几何布朗运动（上面已回顾）</li>
+      <li>D02：期货基差、永续合约，用于理解加密市场的「利率」</li>
+      <li>A15：GARCH / EWMA；C06：在险价值 VaR 与期望损失 ES，用于描述卖方的尾部风险</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>画出由多张期权拼成的组合的盈亏图，用平价发现套利</li>
+      <li>用二叉树和 Black–Scholes 手算期权价格，并解释为什么与真实概率无关</li>
+      <li>计算希腊字母，算出一次 delta 对冲调整的盈亏</li>
+      <li>量化离散对冲误差、波动率估错与交易成本的影响</li>
+      <li>稳健地反解隐含波动率，解释微笑与偏斜的来源</li>
+      <li>评估卖出期权的方差风险溢价与尾部风险，比较已实现波动率估计量</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：保险的价格不由你的预期决定</h2>
+<p>设想一位持有 BTC 的矿工担心下个月价格大跌，想买一份「保险」：30 天后如果 BTC 跌破 55 000 USD，差价由对方补足。这就是一张看跌期权。卖方该收多少钱？</p>
+<p>朴素的做法是估计平均要赔多少。「我认为 BTC 一个月后有 30% 的概率跌破 55 000，跌破的话平均低 4 000」，于是平均要赔 $0.3\times4\,000$，约 1 200，再按利率折算到今天，就是价格。问题是每个人的估计都不同：乐观的人觉得该便宜些，悲观的人觉得该贵些，而市场上只有一个成交价。</p>
+<p>更关键的是，这个做法漏掉了一个事实：卖方可以<strong>一边卖期权，一边交易 BTC</strong>。BTC 下跌时，卖方欠的赔款变多。如果他事先卖空了适量的 BTC，卖空赚的钱就能大致抵掉这部分赔款。</p>
+<p>再往前推一步。假设有一种买卖 BTC 的策略，到期时的结果和期权的收益<em>一分不差</em>。那么期权的价格只能等于这个策略的初始成本。期权要是更贵，就卖期权、执行策略，白赚差价；要是更便宜，就反过来做。这种不出本钱、不担风险的赚钱机会叫套利，有人发现就会被抢光。</p>
+<p>复制的成本取决于什么？现价、行权价、期限和利率都是已知的。和未来有关、需要估计的只有一个量：价格波动的幅度 $\sigma$。漂移 $\mu$，也就是你对涨跌的看法，在复制中被抵消掉了。</p>
+<p>Python [4] 给出具体数字。现价和行权价 $S=K=60\,000$，年化波动率 $\sigma=60\%$，30 天到期的看涨期权，Black–Scholes 价格是 4 112 USD。如果相信 BTC 每年平均涨 $\mu=50\%$，直接算到期收益的平均，会得到 5 576 USD，高出约 36%。换一个 $\mu$，这个数又会变。</p>
+<p>本章前半部分解释为什么 4 112 是对的。后半部分处理一个更难的问题：$\sigma$ 不是已知的常数，需要估计。市场对它的报价叫隐含波动率，价格实际走出来的叫已实现波动率，两者之间存在系统性的差异。</p>
+<p><strong>加密期权市场的特点</strong>。下面是常识性的说明，合约细节以交易所规则为准：</p>
+<ul>
+  <li><strong>标的</strong>：主要是 BTC 与 ETH，大多是欧式、现金结算，也就是到期只结算差价，不会真的按行权价买卖 1 个币。差价用什么付，看下一条。</li>
+  <li><strong>两种计价</strong>：<em>币本位</em>的权利金与结算都用 BTC / ETH，到期收益是 $(S_T-K)^+/S_T$ 个币；另一类是 <em>USD / 稳定币本位</em>。</li>
+  <li><strong>交易时间</strong>：7×24 小时，年化按 365 天算；股票按约 252 个交易日算。</li>
+  <li><strong>到期</strong>：常设在 UTC 08:00，日、周、月、季度合约并存，周五到期最为集中。结算价通常取到期前一段时间指数价格的平均，防止最后一刻被人为拉动。</li>
+  <li><strong>利率</strong>：没有统一的「无风险利率」。稳定币借贷利率、期货基差（期货价减现货价，见 <a href="D02-crypto-trading-math.html">D02</a>）都可以作为参照。实务中常直接用同期限的期货价格 $F$ 代替 $Se^{rT}$，这样就不用单独估计 $r$。</li>
+  <li><strong>波动率</strong>：比股票高得多。BTC 年化约 40–80%，随时期变化很大；股票指数约 15–25%。把不同行权价的隐含波动率画成一条线，加密期权的形状往往比股指更左右对称，3.9 节会讲。</li>
+</ul>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 收益图：期权是一块块折线</h3>
+<p>给期权定价之前，先看清楚它到期时付多少钱。记标的的价格今天为 $S_0$，到期日 $T$ 为 $S_T$；标的是 BTC，用 USD 计价。行权价 $K\gt0$。时间以年计，30 天就是 $T=30/365$。</p>
+<p>看涨期权让你有权用 $K$ 买入标的。到期时 $S_T$ 高于 $K$，你就行权，赚到差价；低于 $K$，你就放弃，收益是 0，不会更差。看跌期权反过来，$S_T$ 低于 $K$ 时才有收益。欧式期权在到期时的这笔钱叫<strong>收益</strong>（payoff）：</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">欧式看涨 / 看跌期权的到期收益</div>
+  $$\text{看涨：}\ (S_T-K)^+=\max(S_T-K,0),\qquad \text{看跌：}\ (K-S_T)^+=\max(K-S_T,0).$$
+  <p><strong>盈亏</strong>（P&amp;L）= 收益 − 支付的权利金（忽略权利金的利息）。卖方（空头）的收益与盈亏是买方的相反数。</p>
+</div>
+<p>右上角的 $+$ 表示「负数就当 0」。算一次：花 4 112 USD 买一张 $K=60\,000$ 的看涨。到期 BTC 是 70 000，收益 10 000，盈亏是 $10\,000-4\,112=5\,888$。到期是 58 000，收益 0，亏掉全部权利金 4 112，但也只亏这么多。</p>
+<p>把到期收益当作 $S_T$ 的函数画出来，是一条折线。几张期权加上现货和现金合在一起，仍然是折线，也就是分段线性函数，转折点在各个行权价处。</p>
+<p>反过来，任何一条连续的折线，都能用期权搭出来。原因是：一张行权价为 $K$ 的看涨，在 $K$ 左边是平的，在 $K$ 右边斜率为 1。加上它，整条线在 $K$ 右边的斜率就加 1；卖出它，斜率就减 1。从左到右，在每个转折点放上合适的张数，最左边的高度和斜率用现金和现货来凑，就拼出想要的形状。「期权是积木」说的就是这件事。</p>
+<p>到期之前，期权还多值一点。期权价格 = <strong>内在价值</strong> $(S-K)^+$ + <strong>时间价值</strong>。内在价值是「现在就行权能拿多少」。时间价值来自「还有时间，也许会变得更好，而最差不过是 0」。标的不分红、利率不为负时，欧式看涨的时间价值不会是负数。它在平值处最大，随着到期临近衰减为零。3.6 节的 theta 就是衰减的速度。</p>
+
+<div class="viz" id="viz-pay">
+  <p class="viz-title"><span class="viz-no">图 1</span>组合构建器：多腿期权的收益与盈亏</p>
+  <p class="viz-desc">这张图把几张期权拼成一个组合，看它在什么价格赚、什么价格亏。组合里的每一张期权叫一条「腿」。横轴是 BTC 价格，纵轴是盈亏。实线是到期盈亏；虚线是过了若干天、还没到期时，按当时的市价算的盈亏，假定波动率不变。设定：$S_0=60\,000$，开仓时距到期 30 天，所有期权用同一个隐含波动率、按 3.5 节的 Black–Scholes 公式（简称 BS）定价，$r=0$。读数给出各条腿、净权利金与盈亏平衡点。</p>
+  <div class="controls" id="ctl-pay"></div>
+  <div class="sc-chart" id="ch-pay" style="height:380px"></div>
+  <div id="ro-pay"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「策略」里依次选「买入看涨」「备兑看涨」「牛市价差」，对比读数里的最大亏损与最大盈利。备兑看涨是持有 1 个 BTC、同时卖出看涨；牛市价差是买一张看涨、再卖一张行权价更高的看涨。</li>
+      <li>选「买入跨式」，把「已过天数」从 0 拖到 30。</li>
+      <li>选「合成远期」，改变「隐含波动率」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>每一条到期盈亏都是折线，转折点就是行权价。买入看涨最多亏权利金，盈利没有上限。备兑看涨收到了权利金，代价是 BTC 涨过行权价以后不再多赚。牛市价差两头都封住：亏得有限，赚得也有限。</li>
+      <li>跨式的虚线起初是一条光滑的 U 形，随时间推移逐渐贴近到期的 V 形。看 $S$ 不动的地方：虚线一天天往下掉。价格不动，时间价值就白白流失，这就是买方付出的 theta。</li>
+      <li>合成远期是买看涨、卖看跌，行权价相同。它的盈亏是一条直线，和隐含波动率无关：两张期权的价格都随波动率变，但变得一样多，相减就抵消了。这就是下一节的平价关系。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 看涨看跌平价：第一条无套利定理</h3>
+<p>同一个行权价、同一个到期日的看涨和看跌，价格能各定各的吗？不能。知道其中一个，另一个就定死了。这个关系不需要任何价格模型，只需要「没有免费的钱」。</p>
+<p>设 $r$ 为连续复利的无风险年利率（USD），$C$、$P$ 为同一标的、同一 $K$ 与 $T$ 的欧式看涨与看跌价格，标的在 $[0,T]$ 内没有分红。</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">看涨看跌平价（put–call parity）</div>
+  $$C-P=S_0-Ke^{-rT}\qquad\Big(\text{用期货价格表示：}\ C-P=e^{-rT}(F-K)\Big).$$
+</div>
+<p>$Ke^{-rT}$ 是「到期要付的 $K$」折算到今天的钱。括号里的写法用到期货价格 $F=S_0e^{rT}$（D02），把它代进去，就得到左边的式子。</p>
+<p>证明的思路是：搭两个组合，说明它们到期时的价值总是一样，所以今天的价格也必须一样。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{组合 A：买 1 张看涨 + 卖 1 张看跌，到期价值 }(S_T-K)^+-(K-S_T)^+ && \\
+&\qquad=S_T-K && S_T\ge K\text{ 时是 }(S_T-K)-0\text{；}S_T\lt K\text{ 时是 }0-(K-S_T) \\
+&\text{组合 B：买 1 份标的 + 借入 }Ke^{-rT}\text{ 现金，到期价值 }S_T-K && \text{借款到期连本带息还 }Ke^{-rT}e^{rT}=K \\
+&\text{两组合在任何 }S_T\text{ 下的到期价值都相同} && \\
+\Rightarrow\ &C-P=S_0-Ke^{-rT} && \text{左边是 A 今天的价格，右边是 B 的；不等就卖贵买便宜，今天锁定利润}
+\end{aligned}
+$$
+</div>
+<p>整个证明没有假设 $S_T$ 服从什么分布，不需要几何布朗运动，也不需要波动率。Python [1] 可以印证：$r=5\%$、$K=55\,000$ 时，无论 $\sigma=0.6$ 还是 $1.2$，$C$ 和 $P$ 各自差了几千，$C-P$ 却都等于 $5\,225.56$。</p>
+<p>如果市场报价不满足平价，怎么赚这笔钱？假设看跌报价偏高，也就是 $C-P\lt S_0-Ke^{-rT}$。做法是卖看跌、买看涨、卖空标的，再把 $Ke^{-rT}$ 存起来，这叫反向转换。用上面的数字算一次，$S_0=60\,000$，设看跌比合理价 1 858.02 贵 300：</p>
+<ul>
+  <li>今天：卖看跌收 2 158.02，买看涨付 7 083.59，卖空 1 BTC 收 60 000，存入 $55\,000e^{-rT}=54\,774.44$。净收入 300，去掉四舍五入，正好是偏离的那 300。</li>
+  <li>到期 $S_T\ge K$：存款变成 55 000，用看涨按 55 000 买回 1 BTC，还掉借来的币。对方不会行使看跌。剩 0。</li>
+  <li>到期 $S_T\lt K$：看涨作废。对方行使看跌，你用存款付 55 000 收下 1 BTC，还掉借来的币。剩 0。</li>
+</ul>
+<p>到期时各项恰好抵消，今天的 300 是白赚的。看跌报价偏低时，四笔交易全部反过来做，叫转换。</p>
+<p><strong>币本位期权。</strong>币本位看涨到期付 $(S_T-K)^+/S_T$ 个 BTC。例如 $K=60\,000$，到期 75 000，付 $15\,000/75\,000=0.2$ 个 BTC，按当时的价格换成 USD，正好是 15 000。所以它和 USD 本位的看涨是同一份收益，只是换了个计价单位。今天的 BTC 报价就是 USD 价格除以现价：$C_{\text{BTC}}=C_{\text{USD}}/S_0$。</p>
+<p>平价关系对币本位同样成立，只需把每一项都除以 $S_0$。</p>
+<p>Python [1] 用两种办法算同一张 30 天平值看涨。换算得到 $4\,112.36/60\,000=0.06854$ BTC；模拟 40 万条路径、直接对到期付的币数求平均，得到 0.06856，相差不到一个标准误。</p>
+<p>模拟的办法要用到 3.3 节的风险中性概率，第一次读可以跳过这一段。USD 价格是 $e^{-rT}(S_T-K)^+$ 在风险中性概率下的平均，除以 $S_0$ 就是 BTC 价格。把它改写成 $\frac{S_T}{S_0e^{rT}}\cdot\frac{(S_T-K)^+}{S_T}$ 的平均：后一个因子是到期付的币数；前一个因子平均是 1，可以看成重新给每个结果加的权重，$S_T$ 越高，权重越大。所以对币数求平均时，要按这套新的权重来算。</p>
+
+<div class="viz" id="viz-pcp">
+  <p class="viz-title"><span class="viz-no">图 2</span>看涨看跌平价与套利</p>
+  <p class="viz-desc">这张图验证 $C-P$ 与波动率无关，并演示报价偏离时怎样套利。左图横轴是今天的 BTC 价格 $S$，画出看涨价 $C$、看跌价 $P$、两者之差 $C-P$，都用 BS 公式计算；虚线为 $S-Ke^{-rT}$。右图横轴是到期价格，画出买看涨、卖看跌与二者之和的到期收益。「看跌报价偏离」模拟市场把看跌期权的价格定错了。</p>
+  <div class="controls" id="ctl-pcp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pcp-l"></div>
+    <div class="sc-chart" id="ch-pcp-r"></div>
+  </div>
+  <div id="ro-pcp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖动 $\sigma$ 从 0.2 到 1.5，观察左图里 $C$、$P$ 和 $C-P$ 三条线。</li>
+      <li>把「看跌报价偏离」拖到 +300，再拖到 −300，看读数。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\sigma$ 变大时 $C$ 和 $P$ 都大幅上升，$C-P$ 却始终压在虚线 $S-Ke^{-rT}$ 上：两者升得一样多。右图之和是一条斜率为 1 的直线，和持有标的、欠着 $K$ 完全一样，这就是平价成立的原因。</li>
+      <li>偏离不为零时，读数给出套利的四笔交易和今天的净收入。它恰好等于偏离量的绝对值，与到期价格无关。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) 牛市价差（买 $K_1$ 看涨、卖 $K_2\gt K_1$ 看涨）的最大盈利与最大亏损各是多少？(b) $S_0=60\,000$、$K=60\,000$、$r=0$ 时 $C$ 与 $P$ 有什么关系？(c) 为什么平价关系对美式期权只能写成不等式？</p>
+  <p><strong>答</strong>：(a) 到期价格低于 $K_1$，两张都作废，最大亏损 = 净权利金。高于 $K_2$，两张的收益相差固定的 $K_2-K_1$，最大盈利 = $K_2-K_1-$ 净权利金。(b) 右边是 $60\,000-60\,000=0$，所以 $C=P$。(c) 美式期权可能在到期前被行权。组合 A 会在中途被拆散，和组合 B 不再同时了结，「到期价值处处相同」这一步就不成立了。</p>
+</details>
+
+<h3>3.3 单期二叉树：复制与风险中性概率</h3>
+<p>平价只告诉我们 $C$ 与 $P$ 之差，没有告诉我们 $C$ 本身是多少。要算出 $C$，得对价格怎么变动做点假设。先用最简单的：过了一个时期 $\Delta t$，价格只有两种可能，要么涨到 $S_0u$，要么跌到 $S_0d$，其中 $0\lt d\lt u$。$u$ 和 $d$ 是价格乘上的倍数，例如 $u=1.2$ 就是涨 20%。</p>
+<p>期权在这两种状态下的收益分别记作 $C_u$、$C_d$。目标是用标的和现金搭一个组合，让它在两种状态下都和期权的收益一样。设买 $\Delta$ 份标的，再放 $B$ 元现金，利率是 $r$；$B\lt0$ 表示借钱。两种状态给出两个方程，正好解两个未知数。解出来之后，搭这个组合要花多少钱，期权就值多少钱：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Delta S_0u+Be^{r\Delta t} &= C_u,\qquad \Delta S_0d+Be^{r\Delta t}=C_d && \text{复制条件：两个方程、两个未知数} \\
+\Delta &= \frac{C_u-C_d}{S_0(u-d)} && \text{两式相减，}B\text{ 消去} \\
+B &= e^{-r\Delta t}\,\frac{uC_d-dC_u}{u-d} && \text{把 }\Delta\text{ 代回任一式，解出 }B \\
+C_0 &= \Delta S_0+B=e^{-r\Delta t}\Big[\frac{e^{r\Delta t}-d}{u-d}C_u+\frac{u-e^{r\Delta t}}{u-d}C_d\Big] && \text{无套利：期权价格 = 复制成本；再按 }C_u,C_d\text{ 合并} \\
+&= e^{-r\Delta t}\big[qC_u+(1-q)C_d\big],\qquad q=\frac{e^{r\Delta t}-d}{u-d} && \text{两个系数相加正好是 1，记成 }q\text{ 和 }1-q
+\end{aligned}
+$$
+</div>
+<p>最后一行的形式很特别：两种收益各乘一个权重，权重在 0 和 1 之间，加起来等于 1。这看起来就像在求期望，$q$ 就像「上涨的概率」。于是给它起个名字：</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">风险中性概率</div>
+  $$q=\frac{e^{r\Delta t}-d}{u-d},\qquad C_0=e^{-r\Delta t}\,\E_{\mathbb Q}[C_1],\qquad \E_{\mathbb Q}[S_1]=qS_0u+(1-q)S_0d=S_0e^{r\Delta t}.$$
+  <p>无套利要求 $d\lt e^{r\Delta t}\lt u$，等价于 $0\lt q\lt1$。在 $q$ 下，标的的期望收益率恰好是无风险利率——所以叫「风险中性」。</p>
+</div>
+<p>$\E_{\mathbb Q}$ 表示用 $q$ 这套概率求平均，$C_1$、$S_1$ 是一期之后期权和标的的价值。第三个式子说：在这套概率下，标的平均涨得和存款一样快。对风险毫不在意的人才会接受这样的报酬，名字就从这里来。为什么要求 $d\lt e^{r\Delta t}\lt u$？如果标的涨了都不如存款，就卖空标的、把钱存起来；如果标的跌了都比存款强，就借钱买标的。两种情况都稳赚不赔，也就是套利。</p>
+<p><strong>为什么真实概率 $p$ 不出现？</strong>回头看推导，从头到尾没有问过「上涨的概率是多少」。复制组合在<em>每一种</em>状态下都和期权收益相等，不管这种状态的概率是 0.1 还是 0.9。</p>
+<p>那么大家对涨跌的看法去哪里了？已经反映在今天的现价 $S_0$ 里：如果大家都认为 BTC 会涨，现价早就涨上去了。所以 $q$ 不是任何人的「信念」，它只是把复制成本写成期望的样子时，自然出现的权重。</p>
+<p>如果硬要用真实概率 $p$ 求期望，再按无风险利率 $r$ 贴现，错在哪里？这样做等于假设投资者不在乎风险。现实中承担风险要有补偿，所以在 $p$ 下，标的的期望收益率通常高于 $r$。看涨期权像是借了钱去买标的，风险更大，期望收益率也就更高。收益率高，就该用更高的折现率；仍用 $r$ 去贴现，会把价格算高。</p>
+
+<div class="box example">
+  <div class="box-title">手算一期二叉树：$S_0=100$，$u=1.2$，$d=0.9$，$r=0$，$K=100$</div>
+  <p class="step"><b>第 1 步</b>到期价格：上涨 $120$，下跌 $90$。看涨期权收益 $C_u=20$，$C_d=0$。</p>
+  <p class="step"><b>第 2 步</b>复制：$\Delta=\frac{20-0}{120-90}=\frac23=0.6667$ 份；$B=\frac{1.2\times0-0.9\times20}{1.2-0.9}=\frac{-18}{0.3}=-60$，也就是借 60。检验：上涨时 $0.6667\times120-60=20$ ✓，下跌时 $0.6667\times90-60=0$ ✓。</p>
+  <p class="step"><b>第 3 步</b>价格 $=\Delta S_0+B=66.67-60=6.667$。买标的要 66.67，借到 60，自己只需掏 6.667。</p>
+  <p class="step"><b>第 4 步</b>换一条路验证。风险中性概率 $q=\frac{1-0.9}{1.2-0.9}=\frac13$，$\E_{\mathbb Q}[C_1]=\frac13\times20=6.667$，与复制成本相同。</p>
+  <p class="step"><b>第 5 步</b>看看用真实概率会怎样。若 $p=0.5$，标的的期望收益率是 $0.5\times20\%-0.5\times10\%$，也就是 $+5\%$。期权到期平均能拿到 $0.5\times20+0.5\times0$，也就是 $10$，按 $r=0$ 贴现还是 10，不等于 6.667。这不是市场定错了价。以 6.667 买入期权，期望收益率是 $10/6.667-1=50\%$，是标的的 10 倍；第 3 步里自己掏 6.667 撑起了 66.67 的标的，杠杆也正好是 10 倍。高收益是高风险的补偿。</p>
+</div>
+
+<div class="viz" id="viz-bin1">
+  <p class="viz-title"><span class="viz-no">图 3</span>单期二叉树：复制组合与真实概率无关</p>
+  <p class="viz-desc">这张图让你改变真实概率，看期权价格变不变。左图是二叉树，节点标注价格与期权收益。右图横轴为真实上涨概率 $p$，纵轴是期权价值。橙线为「用 $p$ 求期望再贴现」，蓝线为复制成本，也就是无套利价格；两线交点处 $p=q$。默认参数即上面的算例。</p>
+  <div class="controls" id="ctl-bin1"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bin1-t"></div>
+    <div class="sc-chart" id="ch-bin1-p"></div>
+  </div>
+  <div id="ro-bin1"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖动「真实上涨概率 $p$」从 0.05 到 0.95，看右图两条线。</li>
+      <li>把「每期利率 $r\Delta t$」调到 0.1、$u$ 调到 1.08：读数会出现什么提示？</li>
+      <li>利率调回 0，$p$ 调回 0.5。先把 $u$ 从 1.2 往大调，看价格怎样变化；再把 $u$ 放回 1.2，把 $d$ 从 0.9 调到 0.8。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p$ 变化时，蓝线纹丝不动，默认参数下是 6.667。橙线上的点随 $p$ 沿直线升降，只在 $p=q=1/3$ 处与蓝线相交。复制时没有用到 $p$，价格自然不随它变。</li>
+      <li>当 $e^{r\Delta t}\ge u$ 时 $q\ge1$，读数提示存在套利。这里存款一期变成 $e^{0.1}\approx1.105$ 倍，标的最好也只有 1.08 倍，卖空标的、把钱存起来就稳赚。</li>
+      <li>$u$ 增大时期权价格上升：涨时赚得更多，跌时最差仍是 0。调低 $d$ 更能说明问题。标的跌得更深，$p=0.5$ 下它的期望收益率从 5% 降到 0，前景变差了，期权价格却从 6.667 升到 10。可见期权的价值来自涨跌之间的距离，不来自对方向的判断。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.4 多期二叉树（CRR）与美式期权</h3>
+<p>一个月里价格只变一次，太粗糙了。改进的办法是把 $[0,T]$ 分成 $N$ 步，每步长 $\Delta t=T/N$，每步都像单期二叉树那样涨或跌一次。步数多了，到期价格的可能取值就多了。</p>
+<p>每步涨跌多大？Cox、Ross 和 Rubinstein 的选择（简称 CRR）是让对数价格每步上下走 $\sigma\sqrt{\Delta t}$，这样每步的方差约为 $\sigma^2\Delta t$，$N$ 步加起来约为 $\sigma^2T$，和年化波动率 $\sigma$ 对得上：</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">CRR 二叉树</div>
+  $$u=e^{\sigma\sqrt{\Delta t}},\quad d=1/u,\quad q=\frac{e^{r\Delta t}-d}{u-d};\qquad S_{n,j}=S_0u^{n-j}d^{j}\ (j=0,\dots,n);$$
+  $$V_{N,j}=\text{收益}(S_{N,j}),\qquad V_{n,j}=e^{-r\Delta t}\big[qV_{n+1,j}+(1-q)V_{n+1,j+1}\big]\quad(n=N-1,\dots,0).$$
+  <p>美式期权在每个节点再与立即行权的收益比较：$V_{n,j}\leftarrow\max\big(V_{n,j},\ \text{收益}(S_{n,j})\big)$。</p>
+</div>
+<p>下标 $n$ 是第几步，$j$ 是到目前为止跌了几次。算法从最后一步开始：到期时期权值多少一目了然，就是收益。然后往回倒推，每个节点的价值等于后面两个节点的价值按 $q$ 加权平均，再贴现一步。一直推到第 0 步，得到的 $V_{0,0}$ 就是今天的价格。习题 2 是一个两步的手算例子。</p>
+<p>每往回推一步，都是一次 3.3 节的单期复制。所以整棵树对应一个「动态复制」策略：在每个节点按当时的 $\Delta_{n,j}=\frac{V_{n+1,j}-V_{n+1,j+1}}{S_{n,j}(u-d)}$ 调整标的的持仓。组合在这一步末的价值，正好够搭下一步的组合，中途不用再掏钱。</p>
+<p>步数越来越多时，价格会趋向哪里？思路是：先算出 $q$ 的近似值，再算每一步对数收益的均值和方差，最后把 $N$ 步加起来，用中心极限定理。这里的「对数收益」是价格的涨跌幅 $\ln(\text{新价格}/\text{旧价格})$，和上面框里期权付的「收益」不是一回事。每一步的对数收益是 $\pm\sigma\sqrt{\Delta t}$，在风险中性概率下，取正号的概率是 $q$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+q &= \frac{r\Delta t+\sigma\sqrt{\Delta t}-\frac12\sigma^2\Delta t+O(\Delta t^{3/2})}{2\sigma\sqrt{\Delta t}+O(\Delta t^{3/2})} && \text{用 }e^{x}=1+x+\tfrac12x^2+\cdots\text{ 展开 }e^{r\Delta t},u,d \\
+&= \frac12+\frac{(r-\frac12\sigma^2)\sqrt{\Delta t}}{2\sigma}+O(\Delta t) && \text{分子分母同除 }2\sigma\sqrt{\Delta t} \\
+\E_{\mathbb Q}[\text{每步对数收益}] &= (2q-1)\sigma\sqrt{\Delta t}=(r-\tfrac12\sigma^2)\Delta t+O(\Delta t^{3/2}) && q\cdot\sigma\sqrt{\Delta t}-(1-q)\cdot\sigma\sqrt{\Delta t}\text{，再代入上一行的 }q \\
+\Var_{\mathbb Q}[\text{每步对数收益}] &= \sigma^2\Delta t-\big[(2q-1)\sigma\sqrt{\Delta t}\big]^2=\sigma^2\Delta t+O(\Delta t^2) && \E[X^2]-(\E X)^2\text{；平方后总是 }\sigma^2\Delta t \\
+\ln\frac{S_T}{S_0} &\xrightarrow{d}\N\big((r-\tfrac12\sigma^2)T,\ \sigma^2T\big) && N\text{ 步独立相加，均值、方差各乘 }N\text{，}N\Delta t=T\text{，再用中心极限定理}
+\end{aligned}
+$$
+</div>
+<p>$O(\Delta t^{3/2})$ 这类记号表示剩下的零头有多小：步子越短，它比前面的项小得越多，加起来也可以忽略。最后一行是结论：在风险中性概率下，到期价格趋于对数正态分布，漂移是 $r$，不是 $\mu$。所以 $N\to\infty$ 时，二叉树价格趋于「对数正态下的风险中性期望」，3.5 节的路线 (a) 就从这里开始。</p>
+<p>收敛的过程不是稳步靠近，而是一高一低地来回跳。拿平值期权来说，步数是偶数时，涨跌次数可以相等，最后一层有一个节点正好落在行权价上；步数是奇数时，行权价夹在两个节点中间。两种情形的误差符号相反，幅度都按 $1/N$ 减小。Python [3] 的准确值是 4 112.36：$N=10$ 时得 4 011.00，低了 101.4；$N=11$ 时得 4 206.30，高了 93.9；$N=1000$ 时只差 1.03。每一次的 $N\times$误差都在 ±1 025 左右，这就是「按 $1/N$ 减小」的意思。</p>
+<p><strong>美式期权与提前行权。</strong>美式期权随时可以行权，会比欧式的贵吗？看涨和看跌的答案不同。</p>
+<p>标的不分红、利率不为负时，美式看涨永远不应提前行权。由平价和 $P\ge0$，持有的价值 $C\ge S-Ke^{-r(T-t)}\ge S-K$，而最右边就是立即行权的所得。道理也好懂：晚点行权，$K$ 就晚点付，还保留着「万一大跌就不买」的权利。真想离场，把期权卖掉比行权划算。</p>
+<p>看跌不同。假设标的已经跌得接近 0，立即行权能马上拿到 $K$ 并开始赚利息，继续等也多赚不了什么。所以 $r\gt0$ 时，提前行权有价值。Python [3] 算了一张 $K=66\,000$、$T=180$ 天、$r=5\%$ 的看跌：美式 12 927.05，欧式 12 717.56，贵了 209.49。这多出来的部分叫提前行权溢价。美式是用 2 000 步的树算的，如果欧式也用同样的树算，两边的离散误差互相抵消，溢价是 210.26。</p>
+<p>同样的合约，把利率改成 $r=0$，拿到 $K$ 也没有利息可赚，提前行权就没有好处。两者几乎相等：13 774.94 和 13 775.69，那一点差异是离散误差。主流的加密期权是欧式的，用不到这一段；不过它说明，利率在期权定价中不是可有可无的。</p>
+
+<div class="viz" id="viz-crr">
+  <p class="viz-title"><span class="viz-no">图 4</span>多期二叉树：倒推、提前行权与收敛到 BS</p>
+  <p class="viz-desc">左图让你看到倒推的每个节点，右图让你看到步数增加时价格怎样收敛。左图横轴是第几步，纵轴是 BTC 价格，只画前 $\min(N,8)$ 步；颜色深浅为期权价值，红圈为美式期权应提前行权的节点，悬停可看数值。右图横轴是步数 $N=1,\dots,300$，用对数刻度，纵轴是期权价格，虚线为欧式 BS 价格。固定 $S_0=60\,000$，$\sigma=0.6$。</p>
+  <div class="controls" id="ctl-crr"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-crr-t"></div>
+    <div class="sc-chart" id="ch-crr-c"></div>
+  </div>
+  <div id="ro-crr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认的平值看涨：把「步数 $N$」依次设为 10、11、50、51，看读数里的差。</li>
+      <li>切换到「美式看跌」，$K$ 调到 66 000、到期 180 天、$r=5\%$，$N$ 设为 8；再把 $r$ 调到 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>右图的价格像锯齿一样围绕 BS 价格振荡，奇偶步一高一低，振幅随 $N$ 减小。$N=10$ 与 $N=11$ 的读数与 Python [3] 一致。</li>
+      <li>美式看跌的左图在低价区出现红圈，$N=8$ 时有 11 个：价格跌得够低时，马上拿钱去赚利息比等着更好。右图的价格始终高于欧式 BS 线，$N\ge20$ 时高出 144–336，振荡着收敛到约 210。</li>
+      <li>$r=0$ 时红圈消失，读数中的提前行权溢价为 0，因为没有利息可赚了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 Black–Scholes 公式：两条推导路线</h3>
+<p>二叉树要算几百步才够准。让步数趋于无穷，能不能直接得到一个公式？可以，这就是 Black–Scholes 公式。它假设价格做几何布朗运动：在真实测度 $\P$ 下 $\d S=\mu S\,\d t+\sigma S\,\d W$。此外还假设利率 $r$ 是常数、没有交易成本、可以连续交易、可以卖空。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">Black–Scholes 公式</div>
+  $$C=S_0N(d_1)-Ke^{-rT}N(d_2),\qquad P=Ke^{-rT}N(-d_2)-S_0N(-d_1),$$
+  $$d_1=\frac{\ln(S_0/K)+(r+\frac12\sigma^2)T}{\sigma\sqrt T},\qquad d_2=d_1-\sigma\sqrt T.$$
+  <p>用期货价格 $F=S_0e^{rT}$ 写（Black-76）：$C=e^{-rT}[FN(d_1)-KN(d_2)]$，$d_{1,2}=\frac{\ln(F/K)\pm\frac12\sigma^2T}{\sigma\sqrt T}$。</p>
+</div>
+<p>先认符号：带括号的 $N(\cdot)$ 是标准正态的分布函数，和上一节的步数 $N$ 无关。看涨的公式是「拿到的减去付出的」：$S_0N(d_1)$ 是到期拿到标的这件事今天值多少，$Ke^{-rT}N(d_2)$ 是到期要付 $K$ 这件事今天值多少。$d_2$ 决定到期时有多大可能高于 $K$，它越大，可能性越大。</p>
+<p>$d_2$ 量的是：在风险中性概率下，到期对数价格的中心 $\ln S_0+(r-\frac12\sigma^2)T$ 比 $\ln K$ 高几个标准差，一个标准差是 $\sigma\sqrt T$。平值且 $r=0$ 时，$d_2$ 不是 0，而是略小于 0，因为这个中心比 $\ln S_0$ 低了 $\frac12\sigma^2T$。</p>
+<p>下面用两条路线推导，每条都从一个不同的角度说明为什么 $\mu$ 不出现。</p>
+
+<p><strong>路线 (a)：风险中性期望直接积分。</strong>二叉树的极限告诉我们：在 $\mathbb Q$ 下 $\ln S_T\sim\N\big(\ln S_0+(r-\frac12\sigma^2)T,\ \sigma^2T\big)$。用一个标准正态变量来写，就是 $S_T=S_0\exp\big[(r-\frac12\sigma^2)T+\sigma\sqrt TZ\big]$，$Z\sim\N(0,1)$。价格是到期收益的风险中性期望，再贴现。思路是：先找出 $Z$ 多大时期权才有收益，把积分限制在那一段；再拆成「拿到标的」和「付出 $K$」两项，$I_1$ 和 $I_2$；最后分别算出来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+C &= e^{-rT}\E_{\mathbb Q}\big[(S_T-K)^+\big]=e^{-rT}\int_{-\infty}^{\infty}\big(S_T(z)-K\big)^+\varphi(z)\,\d z && \text{期望 = 数值乘密度再积分} \\
+S_T(z)\gt K &\iff z\gt\frac{\ln(K/S_0)-(r-\frac12\sigma^2)T}{\sigma\sqrt T}=-d_2 && \text{两边取对数，解出 }z \\
+C &= \underbrace{e^{-rT}\int_{-d_2}^{\infty}S_0e^{(r-\frac12\sigma^2)T+\sigma\sqrt Tz}\varphi(z)\,\d z}_{I_1}-\underbrace{Ke^{-rT}\int_{-d_2}^{\infty}\varphi(z)\,\d z}_{I_2} && z\le-d_2\text{ 时收益为 0，只留右边一段，再拆成两项} \\
+I_2 &= Ke^{-rT}\,\P(Z\gt-d_2)=Ke^{-rT}N(d_2) && \text{左右对称：}\P(Z\gt-x)=N(x) \\
+I_1 &= S_0\int_{-d_2}^{\infty}\frac1{\sqrt{2\pi}}e^{-\frac12\sigma^2T+\sigma\sqrt Tz-\frac12z^2}\,\d z && e^{-rT}e^{rT}=1\text{，代入 }\varphi(z)\text{，指数合并} \\
+&= S_0\int_{-d_2}^{\infty}\frac1{\sqrt{2\pi}}e^{-\frac12(z-\sigma\sqrt T)^2}\,\d z && \text{配方：}-\tfrac12z^2+\sigma\sqrt Tz-\tfrac12\sigma^2T=-\tfrac12(z-\sigma\sqrt T)^2 \\
+&= S_0\,\P(Z\gt-d_2-\sigma\sqrt T)=S_0N(d_2+\sigma\sqrt T)=S_0N(d_1) && \text{换元 }w=z-\sigma\sqrt T\text{，}w\text{ 又是标准正态}
+\end{aligned}
+$$
+</div>
+<p>两项相减就是公式。整个计算从 $\mathbb Q$ 出发，所以 $\mu$ 从来没有进来过。</p>
+<p>每一项都有含义。$N(d_2)=\mathbb Q(S_T\gt K)$ 是<strong>风险中性下到期实值的概率</strong>，$Ke^{-rT}N(d_2)$ 是「到期若实值就付 $K$」的现值。$S_0N(d_1)$ 是「到期若实值就得到一份 BTC」的现值。</p>
+<p>为什么这里是 $N(d_1)$，不是实值的概率 $N(d_2)$？因为只有在 BTC 涨得高的时候才拿到它，这时的一份 BTC 比平均情形更值钱，所以现值大于 $S_0N(d_2)$。付出去的 $K$ 是固定金额，直接乘概率 $N(d_2)$ 就行。$N(d_1)$ 同时是 delta，也就是复制时该持有多少标的，3.6 节会证明。</p>
+<p>注意 $N(d_2)$ 不是真实的实值概率。Python [4] 中 $\mathbb Q(S_T\gt K)=0.4657$，而如果 BTC 真的每年平均涨 $\mu=50\%$，到期高于行权价的真实概率是 0.5607。</p>
+
+<div class="box example">
+  <div class="box-title">手算 BS：$S_0=K=60\,000$，$\sigma=0.6$，$T=30/365$，$r=0$</div>
+  <p class="step"><b>第 1 步</b>先算这 30 天的波动幅度。$T=0.082192$，$\sqrt T=0.286691$，$\sigma\sqrt T=0.6\times0.286691=0.172015$，约 17%。</p>
+  <p class="step"><b>第 2 步</b>$\ln(S_0/K)=0$，$r=0$，所以 $d_1=\frac{\frac12\sigma^2T}{\sigma\sqrt T}=\frac12\sigma\sqrt T=0.086007$，$d_2=d_1-\sigma\sqrt T=-0.086007$。</p>
+  <p class="step"><b>第 3 步</b>查表或用计算器：$N(0.086007)=0.534270$，$N(-0.086007)=0.465730$。</p>
+  <p class="step"><b>第 4 步</b>$C=60\,000\times(0.534270-0.465730)=60\,000\times0.068540=4\,112.36$ USD，约为现价的 6.854%；币本位报价 0.06854 BTC。由平价，$P=C=4\,112.36$。</p>
+  <p class="step"><b>第 5 步</b>平值期权有个速算法。$x$ 很小时，$N(x)-N(-x)$ 是一条宽 $2x$、高约 $\varphi(0)$ 的窄条的面积：$N(x)-N(-x)\approx2x\varphi(0)$，而 $\varphi(0)=1/\sqrt{2\pi}=0.3989$。代入 $x=\frac12\sigma\sqrt T$，得 $C\approx S_0\sigma\sqrt T/\sqrt{2\pi}=0.3989\times60\,000\times0.172015=4\,117.4$，和 4 112.36 很接近。记住这句话就够用：平值期权价格约为 $0.4\,S\sigma\sqrt T$，与 $\sigma$ 近似成正比。</p>
+</div>
+
+<div class="viz" id="viz-rn">
+  <p class="viz-title"><span class="viz-no">图 5</span>风险中性密度、$N(d_2)$ 与期权价格</p>
+  <p class="viz-desc">这张图把公式里的概率和价格画成面积。左图横轴是到期价格 $S_T$，纵轴是密度：蓝线是风险中性测度 $\mathbb Q$ 下的对数正态分布，漂移 $r=0$；橙虚线是真实测度 $\P$ 下的，漂移是 $\mu$。蓝色阴影面积 = $\mathbb Q(S_T\gt K)=N(d_2)$。右图把每个到期价格的收益乘上它的风险中性密度 $q(S_T)$，得到 $(S_T-K)^+q(S_T)$，曲线下的面积就是 $C$。默认参数即上面的算例。</p>
+  <div class="controls" id="ctl-rn"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rn-d"></div>
+    <div class="sc-chart" id="ch-rn-i"></div>
+  </div>
+  <div id="ro-rn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>不动其他参数，把「真实漂移 $\mu$」从 −100% 拖到 150%。</li>
+      <li>把 $\sigma$ 从 0.6 调到 1.2，看 BS 价格变成几倍。再把 $K$ 调到 80 000，让 $\sigma$ 在 0.6 和 1.2 之间来回切换，看这次变成几倍。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\mu$ 只移动橙色虚线。真实的实值概率、读数里「用 $\P$ 求的期望收益」都大幅变化，但 BS 价格、$N(d_2)$ 和右图完全不变，因为它们只用到蓝线。</li>
+      <li>$\sigma$ 增大时蓝线变宽、右尾变长，右图的面积变大，价格上升。$K=80\,000$ 时期权是虚值的，价格全部来自右尾，所以对 $\sigma$ 特别敏感：$\sigma$ 从 0.6 翻倍到 1.2，它的价格从约 232 涨到约 2 663，涨了十倍多；平值期权只翻了大约一倍。</li>
+      <li>读数中「数值积分」与 BS 公式相差小于 0.01：把曲线下的面积一条条加起来，和公式的结果一致。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>路线 (b)：delta 对冲与偏微分方程（概述）。</strong>第二条路不求期望，而是直接搭一个没有风险的组合。设期权价格是 $V(t,S)$。卖出 1 份期权、买入 $\Delta$ 份标的，组合价值 $\Pi=-V+\Delta S$。思路是：先用 Itô 引理写出期权价格怎么变，再选一个 $\Delta$，让随机的部分正好抵消。剩下的组合没有风险，只能赚无风险利率，由此得到 $V$ 必须满足的方程。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\d V &= \Big(V_t+\mu SV_S+\tfrac12\sigma^2S^2V_{SS}\Big)\d t+\sigma SV_S\,\d W && \text{Itô 引理（前置回顾，D03）} \\
+\d\Pi &= -\d V+\Delta\,\d S=-\Big(V_t+\tfrac12\sigma^2S^2V_{SS}\Big)\d t+(\Delta-V_S)\big(\mu S\,\d t+\sigma S\,\d W\big) && \text{代入 }\d S=\mu S\d t+\sigma S\d W\text{，把含 }\mu\text{ 和 }\d W\text{ 的项归到一起} \\
+\Delta &= V_S\ \Rightarrow\ \d\Pi=-\Big(V_t+\tfrac12\sigma^2S^2V_{SS}\Big)\d t && \text{后一个括号的系数变成 0，随机项与 }\mu\text{ 同时消失} \\
+\d\Pi &= r\Pi\,\d t=r(-V+SV_S)\,\d t && \text{没有风险的组合只能赚无风险利率，否则有套利} \\
+\Rightarrow\ &V_t+\tfrac12\sigma^2S^2V_{SS}+rSV_S-rV=0,\qquad V(T,S)=(S-K)^+ && \text{上面两个 }\d\Pi\text{ 相等，移项；到期时价值就是收益}
+\end{aligned}
+$$
+</div>
+<p>最后一行叫 Black–Scholes 偏微分方程。$\mu$ 在第三行和随机项一起消失，这就是「定价与真实漂移无关」在连续时间里的样子：买入 $V_S$ 份标的之后，涨跌都被抵消，涨得快慢也就无所谓了。</p>
+<p>这个方程和物理里描述热量扩散的方程是同一类，只是时间倒着走：从到期日的收益出发，往回推到今天，和二叉树的倒推一样。数学上的 Feynman–Kac 定理说，它的解恰好是 $e^{-r(T-t)}\E_{\mathbb Q}[V(T,S_T)\mid S_t=S]$，也就是路线 (a) 的贴现期望。两条路得到同一个答案。Python [5] 把 BS 公式代回方程检查，左边的结果在 $10^{-12}$ 量级，也就是计算机的舍入误差。</p>
+
+<details class="quiz"><summary>自测 3.3–3.5</summary>
+  <p>(a) 一期二叉树 $u=1.1$、$d=0.95$、$r=0$，$q$ 是多少？(b) $N=50$ 与 $N=51$ 的二叉树价格为什么在 BS 价格两侧？(c) $\sigma\to0$ 时平值看涨价格趋于多少？$\sigma\to\infty$ 呢？</p>
+  <p><strong>答</strong>：(a) $q=(1-0.95)/(1.1-0.95)=1/3$。(b) 偶数步时，平值行权价正好落在最后一层的一个节点上；奇数步时，它在两个节点中间。两种情形的离散误差符号相反。(c) $\sigma\to0$ 时价格不再波动，$C\to(S_0-Ke^{-rT})^+$，平值且 $r=0$ 时为 0。$\sigma\to\infty$ 时 $d_1\to\infty$、$d_2\to-\infty$，$N(d_1)\to1$、$N(d_2)\to0$，所以 $C\to S_0$。再大的波动，买入的权利也不会比标的本身更值钱。</p>
+</details>
+<h3>3.6 希腊字母与 gamma–theta 关系</h3>
+<p>卖出期权的人每天都要问：BTC 涨 1 000 USD，我亏多少？过一天呢？波动率升 1 个点呢？答案是 BS 价格对各个输入的导数。它们习惯用希腊字母称呼，合起来就叫「希腊字母」。</p>
+<ul>
+  <li><strong>delta（$\Delta$）</strong>：标的价格涨 1 USD，期权价格涨多少。也是对冲一张期权需要的标的数量。</li>
+  <li><strong>gamma（$\Gamma$）</strong>：标的价格涨 1 USD，delta 变多少，也就是价格曲线有多弯。gamma 越大，对冲越要频繁调整。</li>
+  <li><strong>vega</strong>：波动率上升，期权价格涨多少。</li>
+  <li><strong>theta（$\Theta$）</strong>：别的都不变，时间过去，期权价格变多少。买方通常是负的。</li>
+  <li><strong>rho（$\rho$）</strong>：利率上升，期权价格变多少。</li>
+</ul>
+<p>公式如下，记 $\tau=T-t$ 为剩余期限，$\varphi$ 为标准正态密度：</p>
+<div class="box prop" id="fx-6">
+  <div class="box-title">希腊字母（无分红；下标 C 为看涨，P 为看跌）</div>
+  $$\Delta_C=N(d_1),\quad \Delta_P=N(d_1)-1,\qquad \Gamma=\frac{\varphi(d_1)}{S\sigma\sqrt\tau},\qquad \text{vega}=S\varphi(d_1)\sqrt\tau,$$
+  $$\Theta_C=-\frac{S\varphi(d_1)\sigma}{2\sqrt\tau}-rKe^{-r\tau}N(d_2),\qquad \Theta_P=-\frac{S\varphi(d_1)\sigma}{2\sqrt\tau}+rKe^{-r\tau}N(-d_2),$$
+  $$\rho_C=K\tau e^{-r\tau}N(d_2),\qquad \rho_P=-K\tau e^{-r\tau}N(-d_2).$$
+  <p>gamma 与 vega 对看涨、看跌相同（平价中两者之差 $S-Ke^{-r\tau}$ 的二阶导与 $\sigma$ 导数都为零）。交易员单位：vega 除以 100（每个波动率点），theta 除以 365（每天），rho 除以 100（每 1% 利率）。</p>
+</div>
+<p>代入上面的平值算例（$S=K=60\,000$，$\sigma=0.6$，30 天，$r=0$），用交易员单位读一遍。delta 是 0.534：BTC 涨 100 USD，看涨涨约 53 USD。gamma 是每 1 000 USD 变 0.0385：BTC 涨 1 000，delta 从 0.534 升到约 0.57。theta 是每天 −68.4 USD：价格不动，过一天这张期权就少值 68.4。vega 是每个波动率点 68.4 USD：隐含波动率从 60% 升到 61%，看涨涨约 68 USD。vega 和 theta 的数字一样是碰巧，换个期限或波动率就不同了。</p>
+<p>看涨的 delta 为什么恰好是 $N(d_1)$？公式 $C=SN(d_1)-Ke^{-r\tau}N(d_2)$ 里，$S$ 出现在三个地方：最前面，还有 $d_1$、$d_2$ 里面。求导要分别算：</p>
+<p>$\partial C/\partial S=N(d_1)+S\varphi(d_1)\partial_Sd_1-Ke^{-r\tau}\varphi(d_2)\partial_Sd_2=N(d_1)$</p>
+<p>后两项正好抵消，用到了两件事。第一，$d_1$ 和 $d_2$ 只差一个与 $S$ 无关的 $\sigma\sqrt\tau$，所以 $\partial_Sd_1=\partial_Sd_2$。第二，有一个常用的恒等式 $S\varphi(d_1)=Ke^{-r\tau}\varphi(d_2)$。两边取对数，再用 $d_1^2-d_2^2=(d_1+d_2)(d_1-d_2)=2[\ln(S/K)+r\tau]$，就能验证它，习题 4 会一步步做。Python [5] 用有限差分核对了五个希腊字母：把输入稍微动一点，看价格变多少，和公式一致。</p>
+<p><strong>gamma–theta 关系。</strong>gamma 和 theta 不是两个独立的量。把希腊字母代回 BS 方程，$V_t$ 就是 theta，$V_{SS}$ 就是 gamma，$V_S$ 就是 delta：$\Theta+\frac12\sigma^2S^2\Gamma+rS\Delta-rV=0$。取 $r=0$，两个利率项都没有了，只剩两项：</p>
+$$\Theta=-\tfrac12\sigma^2S^2\Gamma.$$
+<p>也就是说，gamma 越大，每天流失的时间价值越多。利率不为 0 时，这个关系只是近似成立，但对短期限期权差得不多：上面的平值算例换成 $r=5\%$，theta 约为每天 −72 USD，其中利率只占约 4 USD。</p>
+<p>gamma 和 theta 为什么会绑在一起？看一个已经对冲好的期权多头：他持有期权，同时卖空 $\Delta$ 份标的，叫「delta 中性」。过了 $\d t$ 时间，价格变动了 $\Delta S$，他赚了多少？思路是：把期权价格的变化按泰勒展开写到二阶，减去对冲的部分，再用上面的关系把 theta 换成 gamma。注意 $\Delta$ 在这里有两个用法：单独出现时是 delta，写成 $\Delta S$ 时是价格的变动量。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\d(\text{P\&L}) &\approx \underbrace{\Delta\,\Delta S-\Delta\,\Delta S}_{\text{delta 已对冲}}+\tfrac12\Gamma(\Delta S)^2+\Theta\,\d t && \text{对 }V(t,S)\text{ 做二阶泰勒展开；一阶项被卖空的标的抵消} \\
+&= \tfrac12\Gamma S^2\Big[\Big(\frac{\Delta S}{S}\Big)^2-\sigma_{\text{imp}}^2\,\d t\Big] && \text{代入 }\Theta=-\tfrac12\sigma_{\text{imp}}^2S^2\Gamma\text{，提出公因子} \\
+&\equiv \tfrac12\Gamma S^2\big(\sigma_{\text{real}}^2-\sigma_{\text{imp}}^2\big)\d t && \text{定义这一步的已实现方差 }\sigma_{\text{real}}^2\d t=(\Delta S/S)^2
+\end{aligned}
+$$
+</div>
+<p>$\sigma_{\text{imp}}$ 是期权定价时用的波动率，也就是隐含波动率；$\sigma_{\text{real}}$ 是价格这一步实际走出来的波动率。这是整个期权交易的核心公式：<strong>对冲后的期权多头赚的是「已实现方差 − 隐含方差」</strong>，权重是 $\frac12\Gamma S^2$。本章把这个权重叫「美元 gamma」；别处的「美元 gamma」常指不带 $\frac12$ 的 $\Gamma S^2$，用别人的数字前先看清定义。价格往哪边走不重要，走了多远才重要。</p>
+<p>可以把 theta 看成 gamma 的租金。价格一动，多头就因为 gamma 而赚钱，不管涨跌；价格不动，每天照付 theta。价格恰好按隐含波动率波动时，两者抵消。盈亏平衡的单步价格变动是 $|\Delta S|=\sigma_{\text{imp}}S\sqrt{\d t}$，也就是隐含波动率换算到这段时间的一个标准差。</p>
+
+<div class="viz" id="viz-greek">
+  <p class="viz-title"><span class="viz-no">图 6</span>希腊字母随标的价格、波动率与期限的变化</p>
+  <p class="viz-desc">这张图让你看到每个希腊字母在哪里大、在哪里小。$K=60\,000$。左图横轴是 BTC 价格 $S$，纵轴是所选的希腊字母，实线看涨、虚线看跌，单位为交易员单位。右图固定平值（$S=K$），横轴是剩余天数，竖线为当前天数。</p>
+  <div class="controls" id="ctl-greek"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-greek-s"></div>
+    <div class="sc-chart" id="ch-greek-t"></div>
+  </div>
+  <div id="ro-greek"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选 gamma，把「剩余天数」从 90 拖到 2。</li>
+      <li>选 delta，把 $\sigma$ 从 0.3 拖到 1.2。</li>
+      <li>选 theta，对比左右两图。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>gamma 集中在行权价附近，临近到期时变得又高又窄。剩余 90 天时，平值 gamma 约为 0.022；剩余 2 天时，约为 0.150。右图横轴是剩余天数，要从右往左看：越靠近 0，gamma 按 $1/\sqrt\tau$ 升得越快。原因是快到期时，价格稍微越过行权价，期权就从「作废」变成「要付钱」，delta 几乎从 0 跳到 1。所以快到期的平值期权最难对冲。</li>
+      <li>波动率越高，delta 曲线越平缓：到期结果更不确定，现价高一点低一点，影响没那么大。看涨与看跌的 delta 处处相差 1。</li>
+      <li>theta 的形状大致是 gamma 上下翻转过来，因为 $r=0$ 时 $\Theta=-\frac12\sigma^2S^2\Gamma$。平值期权每天损失的时间价值在最后几天急剧加速。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="box example">
+  <div class="box-title">手算一次 delta 对冲调整</div>
+  <p>做市商以 4 112.36 USD 卖出 1 张上面算例中的平值看涨（$S_0=K=60\,000$，$\sigma=0.6$，30 天），并买入 $\Delta=N(d_1)=0.5343$ BTC 对冲。一天后 BTC 涨到 61 500（+2.5%），期权剩余 29 天、隐含波动率不变。他赚了还是亏了？</p>
+  <p class="step"><b>第 1 步</b>期权这边。新期权价格按 BS 算（$S=61\,500$，$T=29/365$）是 4 887.40。期权空头盈亏 $4\,112.36-4\,887.40=-775.04$。</p>
+  <p class="step"><b>第 2 步</b>现货这边。对冲盈亏 $0.5343\times1\,500=+801.40$，这里用的是没有四舍五入的 delta。合计 $+26.36$ USD。</p>
+  <p class="step"><b>第 3 步</b>用希腊字母近似，看看这 26 USD 从哪里来。$\Gamma=\frac{\varphi(0.0860)}{60\,000\times0.172015}=3.851\times10^{-5}$，$\Theta=-\frac12\sigma^2S^2\Gamma=-24\,955$/年 $=-68.37$/天。做市商是空头，两项的符号都反过来，盈亏 $\approx-\frac12\Gamma(\Delta S)^2-\Theta\,\d t=-\frac12\times3.851\times10^{-5}\times1\,500^2+68.37=-43.33+68.37=+25.05$。价格变动让他亏 43，时间过去让他赚 68。近似与精确值 26.36 相差 1.3，是泰勒展开里没有算的更高阶项。</p>
+  <p class="step"><b>第 4 步</b>盈亏平衡的单日波动 $\sigma S\sqrt{1/365}=0.6\times60\,000\times0.05234=1\,884$ USD，相当于 3.14%。这次只涨了 1 500，小于盈亏平衡幅度，所以卖方赚。如果当天涨跌超过 3.14%，卖方就亏。</p>
+  <p class="step"><b>第 5 步</b>再平衡。价格涨了，新 delta 变成 0.5912，需再买入 0.0569 BTC，约 3 500 USD。如果第二天又跌回来，这些要更便宜地卖出去。卖方总是在上涨后买、下跌后卖，这种「追涨杀跌」正是空头 gamma 的成本。</p>
+</div>
+
+<div class="viz" id="viz-step">
+  <p class="viz-title"><span class="viz-no">图 7</span>一步 delta 对冲：gamma 赚的与 theta 付的</p>
+  <p class="viz-desc">这张图把算例里的「61 500」换成任意价格，看对冲后的卖方在什么范围内赚钱。他卖出平值看涨并按 $\Delta_0=0.5343$ 对冲。横轴为经过 $\d t$ 后的 BTC 价格，纵轴为盈亏。实线：对冲后组合的精确盈亏，用 BS 公式重新定价；虚线：gamma–theta 近似 $-\frac12\Gamma(\Delta S)^2-\Theta\,\d t$；灰色点线：未对冲的期权空头盈亏，看右轴。两条竖虚线为盈亏平衡点 $S_0(1\pm\sigma\sqrt{\d t})$。</p>
+  <div class="controls" id="ctl-step"></div>
+  <div class="sc-chart" id="ch-step" style="height:360px"></div>
+  <div id="ro-step"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认是 1 天后涨到 61 500，对照手算算例。</li>
+      <li>把「经过 $\d t$ 后的价格」拖到 62 500 和 57 000。</li>
+      <li>把「经过天数」调到 5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认读数是 +26.36，近似值 +25.05，和算例一致。对冲后的盈亏像一条开口向下的抛物线，在约 58 150 与 61 910 处穿过零：中间赚，两边亏。近似公式给出 $60\,000\pm1\,884$，精确曲线因为更高阶的项略向右偏。</li>
+      <li>看右轴，未对冲的盈亏从赚几千到亏几千 USD，几乎全看涨跌方向。对冲把这部分去掉了，剩下的只有几百 USD。</li>
+      <li>价格变动超过盈亏平衡幅度时，例如 62 500 或 57 000，对冲后仍然亏损，而且亏损随变动的平方增长。</li>
+      <li>经过天数增大时，抛物线整体上移，因为多收了几天的 theta。盈亏平衡点按 $\sqrt{\d t}$ 向外移动。大幅变动时，近似与精确值的差距变大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 delta 对冲的统计学</h3>
+<p>BS 的复制要求每时每刻都在调整，现实中做不到，只能每隔 $\Delta t=T/N$ 调整一次。那么复制就不再精确，到期时会剩下一些随机的盈亏。这一节回答三个问题：这个误差有多大？波动率估错了会怎样？调整得越频繁越好吗？</p>
+<p><strong>误差有多大。</strong>考虑一个卖出期权、并按真实波动率 $\sigma$ 对冲的人。先假设隐含波动率等于已实现波动率，都是 $\sigma$，所以他平均不赚不亏。思路是：先写出第 $k$ 步剩下的盈亏 $\epsilon_k$，算出它的均值和方差，再把 $N$ 步加起来。$\epsilon_k$ 就是上一节的核心公式，因为是空头，前面加负号。$\mathcal F_k$ 表示第 $k$ 步开始时已经知道的全部信息，包括当时的价格和 gamma。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\epsilon_k &\approx -\tfrac12\Gamma_kS_k^2\Big[\Big(\frac{\Delta S_k}{S_k}\Big)^2-\sigma^2\Delta t\Big]=-\tfrac12\Gamma_kS_k^2\sigma^2\Delta t\,(Z_k^2-1) && \text{短时间内 }\Delta S_k/S_k\approx\sigma\sqrt{\Delta t}Z_k,\ Z_k\sim\N(0,1) \\
+\E[\epsilon_k\mid\mathcal F_k] &= 0,\qquad \Var[\epsilon_k\mid\mathcal F_k]=\tfrac14\Gamma_k^2S_k^4\sigma^4\Delta t^2\cdot2 && \E(Z^2)=1\text{，}\Var(Z^2)=3-1=2\text{；系数平方后提出来} \\
+\Var\Big[\sum_k\epsilon_k\Big] &= \sum_k\E\big[\Var(\epsilon_k\mid\mathcal F_k)\big]=\tfrac12\sigma^4\Delta t\sum_k\E\big[\Gamma_k^2S_k^4\big]\Delta t && \text{每一步在已知过去时平均为 0（鞅差序列），所以各步不相关，方差直接相加} \\
+&\approx \tfrac12\sigma^4\Delta t\int_0^T\E\big[\Gamma_t^2S_t^4\big]\d t\ \propto\ \frac TN && \text{求和近似成积分；积分与 }N\text{ 无关，前面剩一个 }\Delta t=T/N
+\end{aligned}
+$$
+</div>
+<p>方差和 $1/N$ 成正比，开根号，标准差就和 $1/\sqrt N$ 成正比：</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">离散对冲误差</div>
+  <p>对冲误差的均值约为零，标准差 $\propto1/\sqrt N$：对冲频率翻 4 倍，误差减半。对平值期权，常用近似 $\text{sd}\approx\sqrt{\pi/4}\cdot\text{vega}\cdot\sigma/\sqrt N$（常数来自对 $\E[\Gamma^2S^4]$ 沿路径积分）。</p>
+</div>
+<p>$\pi/4$ 是这样来的。要算的是 $\E[\Gamma_t^2S_t^4]$ 从 0 到 $T$ 的积分。思路是：先看平值期权的 $d_1$ 在 $t$ 时刻怎么分布，对它求平均，再对时间积分。$d_1$ 之所以随机，是因为到 $t$ 时，对数价格已经随机走了一段，方差是 $\sigma^2t$。下面忽略漂移 $\frac12\sigma^2$ 这类小修正。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Gamma_t^2S_t^4 &= \frac{S_t^2\,\varphi(d_1)^2}{\sigma^2(T-t)} && \text{代入 }\Gamma=\frac{\varphi(d_1)}{S\sigma\sqrt\tau}\text{，}\tau=T-t \\
+d_1 &\approx \frac{\ln(S_t/S_0)}{\sigma\sqrt{T-t}}\ \sim\ \N\Big(0,\ \frac t{T-t}\Big)\text{（近似）} && K=S_0\text{；方差是 }\sigma^2t\text{ 除以 }\sigma^2(T-t) \\
+\E\big[\varphi(d_1)^2\big] &\approx \frac1{2\pi}\sqrt{\frac{T-t}{T+t}} && X\sim\N(0,s^2)\text{ 时，}\E[e^{-X^2}]=\tfrac1{\sqrt{1+2s^2}} \\
+\E\big[\Gamma_t^2S_t^4\big] &\approx \frac{S_0^2}{2\pi\sigma^2\sqrt{T^2-t^2}} && \text{把 }S_t^2\text{ 近似成 }S_0^2\text{；}(T-t)(T+t)=T^2-t^2 \\
+\int_0^T\E\big[\Gamma_t^2S_t^4\big]\d t &\approx \frac{S_0^2}{4\sigma^2} && \int_0^T\frac{\d t}{\sqrt{T^2-t^2}}=\arcsin1=\frac\pi2
+\end{aligned}
+$$
+</div>
+<p>代回前一个推导的最后一行，方差是 $\frac{\sigma^2S_0^2T}{8N}$。平值时 $\text{vega}\approx S_0\sqrt T/\sqrt{2\pi}$，用它换掉 $S_0$，方差就写成 $\frac\pi4\,\text{vega}^2\sigma^2/N$，开根号就是框里的式子。</p>
+<p>这个近似可以这样读：$\text{vega}\cdot\sigma$ 大约就是平值期权的价格，因为平值价格与 $\sigma$ 近似成正比。所以误差约为 $0.89/\sqrt N$ 倍的权利金，$0.89$ 就是 $\sqrt{\pi/4}$。每天调一次、共 30 次，误差约为权利金的 16%。</p>
+<p>Python [7] 模拟了 20 000 条路径，卖出 30 天平值看涨。对冲 $N=7,30,120,480$ 次，盈亏的标准差依次是 1 282、642、325、163 USD，每次频率翻 4 倍左右，误差就减半左右。近似公式给出 1 374、664、332、166，次数越多越准。$\sqrt N\times$标准差稳定在 3 400–3 580，说明 $1/\sqrt N$ 的规律成立；$N=30$ 与 $N=120$ 的标准差之比是 1.976，理论值是 2。</p>
+<p>对冲次数少时，盈亏的分布还有负偏，也就是大亏比大赚多见。原因在 $Z^2-1$：它最低是 −1，往上却没有限制，偶尔一次大涨大跌就会很大；空头前面有负号，就成了偶尔的大亏。</p>
+<p><strong>已实现 ≠ 隐含。</strong>假设你按隐含波动率 $\sigma_i$ 卖出期权，而价格实际按 $\sigma_r$ 波动。由核心公式，对冲后的累计盈亏是 $\sum\frac12\Gamma S^2(\sigma_i^2-\sigma_r^2)\Delta t$ 加上离散误差。卖贵了，也就是 $\sigma_i\gt\sigma_r$，就赚钱。平均赚多少？大致是两个波动率对应的期权价格之差，$\text{BS}(\sigma_i)-\text{BS}(\sigma_r)$。但每一次的结果有多稳，取决于你用哪个 $\sigma$ 来算 delta：</p>
+<ul>
+  <li><strong>用隐含波动率算 delta</strong>。这是实务中的默认做法，因为 $\sigma_r$ 事先不知道。盈亏 $=\int\frac12\Gamma_iS^2(\sigma_i^2-\sigma_r^2)\d t$，$\Gamma_i$ 是用 $\sigma_i$ 算的 gamma。它依赖路径：价格一直在行权价附近徘徊，gamma 大，盈亏就大，卖贵了赚得多，卖便宜了亏得也多；早早走远了，gamma 接近零，盈亏都很小。</li>
+  <li><strong>用已实现波动率算 delta</strong>。假设事先知道 $\sigma_r$。价格真的按 $\sigma_r$ 波动，所以用 $\sigma_r$ 算 delta、连续调整，正好能复制出这张期权，花费是 $\text{BS}(\sigma_r)$。你卖出时收了 $\text{BS}(\sigma_i)$，所以盈亏是确定的 $\text{BS}(\sigma_i)-\text{BS}(\sigma_r)$，不管价格怎么走。</li>
+</ul>
+<p>Python [7] 用 $\sigma_i=60\%$、每小时对冲一次来比较。实际波动率是 $\sigma_r=45\%$ 时，两种做法平均都赚约 1 030，与理论值 $\text{BS}(\sigma_i)-\text{BS}(\sigma_r)=+1\,026$ 一致；标准差却是 343 和 101，差了三倍多。$\sigma_r=75\%$ 时反过来，平均都亏约 1 025，标准差 469 与 168。<em>对波动率的判断对了，用隐含波动率对冲，结果仍可能有相当大的起伏。</em></p>
+<p><strong>交易成本。</strong>既然调整得越频繁误差越小，为什么不一直调？因为每次调整都要付手续费和买卖价差。频率越高，对冲误差越小（$\propto1/\sqrt N$），累计成本却越高（调整量之和 $\propto\sqrt N$）：次数变成 4 倍，每次的调整量减半，合起来是 2 倍。两者只能折中。</p>
+<p>Leland（1985）的办法是把成本折算进波动率。设来回成本为价格的比例 $k$，也就是买进再卖出一共付 $k$，单边付 $k/2$；调整间隔为 $\Delta t$。卖方改用一个更高的波动率来定价：</p>
+$$\sigma_L^2=\sigma^2\Big[1+\sqrt{\tfrac2\pi}\,\frac{k}{\sigma\sqrt{\Delta t}}\Big]$$
+<p>方括号里多出来的那一项，是「一次来回的成本」除以「一步的典型波动 $\sigma\sqrt{\Delta t}$」。间隔越短，波动越小，成本就显得越重。$\sqrt{2/\pi}\approx0.80$ 是标准正态变量绝对值的平均：调整量与涨跌的绝对值成正比，算平均成本时就带出了它。</p>
+<p>多收的权利金 $\text{BS}(\sigma_L)-\text{BS}(\sigma)$，大致覆盖再平衡的成本。Python [7] 检查了三种情形，下表的 bp 是基点，1 bp 是万分之一：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>来回成本</th><th>对冲次数</th><th>再平衡平均成本（USD）</th><th>Leland 多收的权利金（USD）</th></tr></thead>
+<tbody>
+<tr><td>$k=10$ bp</td><td>$N=30$</td><td>54.5</td><td>51.8</td></tr>
+<tr><td>$k=10$ bp</td><td>$N=120$</td><td>100.0</td><td>102.9</td></tr>
+<tr><td>$k=40$ bp</td><td>$N=120$</td><td>415.8</td><td>397.5</td></tr>
+</tbody></table></div>
+<p>两列很接近。另外还有一笔建仓成本，16–64 USD，不在公式内。这里只做概述；实务中更常用带状对冲，也就是 delta 偏离超过某个阈值才调整。</p>
+
+<div class="viz" id="viz-hedge">
+  <p class="viz-title"><span class="viz-no">图 8</span>delta 对冲模拟：频率、波动率估错与交易成本</p>
+  <p class="viz-desc">这张图把上面三个问题放在一起试。模拟的人卖出 1 张 30 天平值 BTC 看涨（$S_0=K=60\,000$），按隐含波动率 $\sigma_i$ 收取权利金，在 $[0,T]$ 内等间隔对冲 $N$ 次；价格按几何布朗运动走，波动率是 $\sigma_r$，共 1 000 条路径。左图横轴是天数，画出 20 条路径的累计盈亏，每一步都按当时的市价计算。右图是 1 000 次到期盈亏的直方图。</p>
+  <div class="controls" id="ctl-hedge"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-hedge-p"></div>
+    <div class="sc-chart" id="ch-hedge-h"></div>
+  </div>
+  <div id="ro-hedge"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\sigma_r=\sigma_i=0.6$，把「对冲次数 $N$」从 7 拉到 720，看读数中的标准差与 $\sqrt N\times$标准差。</li>
+      <li>把「已实现波动率 $\sigma_r$」调到 0.45 和 0.75，「delta 用」在「隐含 σ」与「已实现 σ」之间切换。</li>
+      <li>把 $\sigma_r$ 调回 0.6，「来回成本」调到 20 bp，再改变对冲次数。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>标准差随 $N$ 约按 $1/\sqrt N$ 下降，$\sqrt N\times$标准差大致不变，并与近似公式同一量级。均值始终在 0 附近：对冲得少，只是更不稳，平均并不更亏。</li>
+      <li>$\sigma_r\ne\sigma_i$ 时，整个直方图平移约 $\text{BS}(\sigma_i)-\text{BS}(\sigma_r)$，$\sigma_r=0.45$ 时约 +1 030。换成用已实现 σ 算 delta，中心不变，直方图明显更窄，因为盈亏不再依赖路径。</li>
+      <li>有交易成本时，对冲越频繁，均值越负，因为付出去的成本越多。直方图起初随次数变窄，误差变小是用成本换来的。但 20 bp 时，到 240 次以后它就几乎不再变窄：每条路径付的成本有多有少，次数越多，这部分差异越大，抵掉了误差减小的好处。所以不是调得越勤越好。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6–3.7</summary>
+  <p>(a) 平值期权的 gamma 在临近到期时怎样变化？对做市商意味着什么？(b) 你以 50% 的隐含波动率买入期权并 delta 对冲，随后已实现波动率为 70%，大致赚还是亏？(c) 对冲频率从每天 1 次提高到每天 4 次，对冲误差的标准差变为原来的多少？</p>
+  <p><strong>答</strong>：(a) 按 $1/\sqrt\tau$ 增大。卖出了临近到期的平值期权，就要频繁、大幅地调整对冲，任何跳跃都会造成较大损失。(b) 赚。多头赚的是 $\frac12\Gamma S^2(\sigma_r^2-\sigma_i^2)$，按小时或按天累加，这里 70% 大于 50%。(c) 约一半（$1/\sqrt4$）。</p>
+</details>
+<h3>3.8 隐含波动率：从价格反解 σ</h3>
+<p>到现在为止都是「给定 $\sigma$，算价格」。实际用的时候常常反过来。BS 公式的输入里，只有 $\sigma$ 不能直接看到，而期权的价格市场天天在报。于是把市场价代进去，反推 $\sigma$，得到的就是隐含波动率 $\sigma_{\text{imp}}$，它满足 $\text{BS}(\sigma_{\text{imp}})=C_{\text{mkt}}$，$C_{\text{mkt}}$ 是市场价。加密期权交易所通常把它和价格一起显示，标为「IV」。</p>
+<p>一定解得出来吗？vega $\gt0$，波动率越高价格越高，所以 $C(\sigma)$ 严格递增。它的范围是 $\big((S-Ke^{-rT})^+,\ S\big)$：左端对应 $\sigma\to0$，右端对应 $\sigma\to\infty$。市场价落在这个区间内，就有唯一解；落在外面，说明报价本身违反无套利，就无解。</p>
+<p>没有现成的公式能直接写出 $\sigma$，要用数值办法一步步逼近。最常用的是两种：</p>
+<ul>
+  <li><strong>二分法</strong>：先取一个肯定包含答案的区间 $[\sigma_{\text{lo}},\sigma_{\text{hi}}]$，算中点的价格。高了就保留左半边，低了就保留右半边。每步误差减半，必然收敛，只是慢。Python [8] 要达到 $10^{-10}$ 的精度，需 36 步。</li>
+  <li><strong>牛顿法</strong>：在当前的点画一条切线，看切线在哪里达到目标价格，就跳到那里：$\sigma_{n+1}=\sigma_n-\frac{C(\sigma_n)-C_{\text{mkt}}}{\text{vega}(\sigma_n)}$，vega 就是切线的斜率。靠近答案以后，每走一步，正确的位数大约翻倍，几步就够。</li>
+</ul>
+<p>牛顿法的危险在起点。深度虚值、短期限的期权，$\sigma$ 很小时几乎不值钱，$C(\sigma)$ 在那里近乎水平，vega 极小。公式里除以一个极小的数，一步就可能跳到 $\pm\infty$。</p>
+<p>怎样选一个不会出事的起点？看 $C(\sigma)$ 的形状。vega 本身随 $\sigma$ 的变化率是 $\partial\,\text{vega}/\partial\sigma=\text{vega}\cdot d_1d_2/\sigma$，这个量叫 vomma。所以 $d_1d_2\gt0$ 时，曲线越来越陡，是凸的；$d_1d_2\lt0$ 时，曲线越来越平，是凹的。只要不是平值，整条曲线就像一个拉长的 S，最陡的地方是拐点。令 $d_1d_2=0$，解得拐点在</p>
+$$\sigma^*=\sqrt{\frac{2\,|\ln(S/K)+rT|}{T}}.$$
+<p>从最陡的 $\sigma^*$ 出发，第一步的分母最大，不会一下子飞出去。后面几步 vega 可能变小，也不要紧，因为从这里出发不会冲过头。分两种情形看：</p>
+<ul>
+  <li>答案在右侧，也就是凹的一段。切线在曲线上方，会比曲线更早达到目标价格，所以每次都停在答案左边一点，从左边单调逼近。</li>
+  <li>答案在左侧，也就是凸的一段。切线在曲线下方，往左走时更早降到目标价格，所以每次都停在答案右边一点，从右边单调逼近。</li>
+</ul>
+<p>平值且 $r=0$ 时 $\sigma^*=0$，曲线从头到尾都是凹的，属于第一种情形。取一个很小的正数当起点就行，Python [8] 取的是 0.05。起点这么小也不危险：$\sigma$ 很小时曲线近乎水平，是行权价离现价远的期权才有的毛病；平值期权的 vega 这时仍有约 $0.4S\sqrt T$，曲线一开始就是陡的。</p>
+<p>这个起点由 Manaster 和 Koehler 提出。Python [8] 用 $K=75\,000$ 的 30 天看涨比较，真值是 0.7。从平值近似 $\sqrt{2\pi/T}\,C/S=0.131$ 出发，第 2 步就发散到 $-\infty$：那个近似只对平值期权有效，用在虚值期权上，起点落到了平坦的地方。从拐点 2.33 出发，6 步收敛到 0.7。更极端的一张，7 天、$K=90\,000$，价格只有 0.25 USD，从拐点 6.50 出发也能在 13 步内收敛。</p>
+<p>实际的系统通常用牛顿法加区间保护：一旦跳出区间，就退回去做一步二分。也有专门的算法，例如 Jäckel 的「Let's be rational」。</p>
+
+<div class="viz" id="viz-iv">
+  <p class="viz-title"><span class="viz-no">图 9</span>隐含波动率反解的迭代过程</p>
+  <p class="viz-desc">这张图把每一步迭代画出来，看牛顿法什么时候几步就到，什么时候会飞出去。先用「真实 σ」算出一个 BS 价格，画成水平虚线，再假装不知道 σ，从这个价格反解。横轴是 $\sigma$，纵轴是看涨价格，曲线为 $C(\sigma)$。点与线段为牛顿法的切线迭代，或二分法的区间中点；三角形标出拐点 $\sigma^*$。读数列出前几步。</p>
+  <div class="controls" id="ctl-iv"></div>
+  <div class="sc-chart" id="ch-iv" style="height:360px"></div>
+  <div id="ro-iv"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认是 $K=75\,000$、「牛顿（自定起点）」、起点 0.13：看读数里第 1 步跳到哪里。</li>
+      <li>切换到「牛顿（拐点起点）」与「二分」，比较步数。</li>
+      <li>把 $K$ 调回 60 000，也就是平值，再用起点 0.13 的牛顿法。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>起点 0.13 处曲线几乎水平，切线要到极远的地方才碰到目标价格。第 1 步就跳到 $\sigma\approx7\times10^6$，越界失败。</li>
+      <li>从拐点出发，切线迭代从一侧单调地逼近答案，6 步左右达到 $10^{-10}$ 精度。二分法需要 30 多步，但只要答案在初始区间里，就不会失败。</li>
+      <li>平值时 $C(\sigma)$ 近似一条直线（$C\approx0.4S\sigma\sqrt T$），切线几乎就是曲线本身，任何合理起点 3–4 步就收敛。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.9 波动率微笑与偏斜：厚尾的痕迹</h3>
+<p>同一天到期的期权，标的是同一个，未来的波动也只有一个。如果市场真的按 BS 模型定价，不同行权价反解出的隐含波动率都应该相同。实际上不是，IV 随行权价变化，画出来有两种典型形状：</p>
+<ul>
+  <li>股指期权通常是左高右低的<strong>偏斜</strong>。低行权价的看跌是崩盘保险，投资者愿意为它多付钱。</li>
+  <li>BTC / ETH 期权的<strong>微笑</strong>往往更对称，两边都高。上涨行情中，虚值看涨也会被大量买入。</li>
+</ul>
+<p>IV 还随期限变化。通常长期限的更高；剧烈行情中，短期限的常常反过来高于长期限，这叫期限结构倒挂。这些都是定性特征，随市场状态变化很大。</p>
+<p>微笑说明了什么？说明<em>市场使用的风险中性分布不是对数正态</em>。最直接的证据是 Breeden–Litzenberger 关系：$\frac{\partial^2C}{\partial K^2}=e^{-rT}q(K)$。左边是看涨价格对行权价求两次导，也就是价格曲线有多弯；右边的 $q(K)$ 是到期价格的风险中性密度，不是 3.3 节那个上涨概率 $q$。所以只要有各个行权价的报价，就能把市场心里的那条密度曲线读出来，不用假设任何模型。习题 6 会推导它。</p>
+<p>如果 $q$ 的尾部比对数正态厚，意思是大涨大跌的可能性更高。虚值期权正是靠大涨大跌才有收益，所以会比「BS 用平值 IV 算出的价格」更贵。价格更贵，反解出的 IV 就更高，两边就翘起来了。</p>
+<p>厚尾从哪里来？一种来源是跳跃。D03 讲过 Merton（1976）的跳扩散：平时按几何布朗运动小幅波动，偶尔突然跳一下。我们假装它就是真实世界，算出各个行权价的期权价格，再用 BS 公式反解 IV，看看是什么形状：</p>
+<div class="box def" id="fx-8">
+  <div class="box-title">Merton 跳扩散（风险中性）与它的期权价格</div>
+  $$\frac{S_T}{S_0}=\exp\Big[(r-\lambda\bar k-\tfrac12\sigma^2)T+\sigma W_T+\sum_{i=1}^{N_T}J_i\Big],\quad N_T\sim\text{Poisson}(\lambda T),\ J_i\iid\N(\mu_J,\delta^2),\ \bar k=e^{\mu_J+\frac12\delta^2}-1;$$
+  $$C=\sum_{n=0}^{\infty}\frac{e^{-\lambda'T}(\lambda'T)^n}{n!}\,\text{BS}\Big(S_0,K,T,\ \sigma_n=\sqrt{\sigma^2+n\delta^2/T},\ r_n=r-\lambda\bar k+\tfrac{n\ln(1+\bar k)}T\Big),\quad\lambda'=\lambda(1+\bar k).$$
+</div>
+<p>先认符号。$N_T$ 是到期前跳了几次，$\lambda$ 是每年平均跳几次。$J_i$ 是第 $i$ 次跳跃的对数幅度，均值 $\mu_J$，标准差 $\delta$。$\bar k$ 是一次跳跃平均让价格变动百分之几。指数里的 $-\lambda\bar k$ 把跳跃带来的平均涨跌扣掉，使 $\E_{\mathbb Q}[S_T]=S_0e^{rT}$ 仍然成立。</p>
+<p>第二行的价格公式看着吓人，思路却很直接：分情况讨论，再加权平均。假如已经知道恰好跳了 $n$ 次，那么 $\ln S_T$ 就是「正态 + $n$ 个正态」，仍是正态的，价格就是一个 BS 价格。每跳一次，对数价格的方差多 $\delta^2$，分摊到 $T$ 年就是 $\delta^2/T$，所以波动率换成 $\sigma_n$。</p>
+<p>平均涨幅也要跟着改。每跳一次，价格平均乘以 $1+\bar k$；跳 $n$ 次是 $(1+\bar k)^n$，摊到 $T$ 年，相当于每年多涨 $\frac{n\ln(1+\bar k)}T$。再减去每年固定扣掉的 $\lambda\bar k$，就得到这一项该用的利率 $r_n$。不知道跳了几次，就把 $n=0,1,2,\dots$ 的价格按泊松概率加权平均。</p>
+<p>权重里用的是 $\lambda'$，不是 $\lambda$。这是因为第 $n$ 项用了利率 $r_n$ 来算 BS 价格，而真正的贴现率是 $r$，两者差一个因子 $e^{(r_n-r)T}$。把它乘进泊松概率 $\frac{e^{-\lambda T}(\lambda T)^n}{n!}$，整理后正好是以 $\lambda'$ 为参数的泊松概率。</p>
+<p>Python [9] 用 40 万条路径的蒙特卡洛核对了三个行权价，误差都在 2 个标准误内。它还检查了风险中性的条件：$\E_{\mathbb Q}[S_T]/S_0=1.0001$，应当是 1。</p>
+<p>结果如何？取扩散波动率 $\sigma=0.45$、$\lambda=5$/年、$\delta=0.12$、30 天到期。下表横向是行权价离现价的远近，$\ln(K/S)=-0.3,\dots,0.3$，负数是低行权价：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$\ln(K/S)$</th><th>−0.3</th><th>−0.15</th><th>0</th><th>0.15</th><th>0.3</th></tr></thead>
+<tbody>
+<tr><td>$\mu_J=0$ 的 IV</td><td>0.544</td><td>0.521</td><td>0.515</td><td>0.526</td><td>0.555</td></tr>
+<tr><td>$\mu_J=-0.06$ 的 IV</td><td>0.597</td><td>0.552</td><td>0.524</td><td>0.513</td><td>0.519</td></tr>
+</tbody></table></div>
+<p>跳跃平均不偏向任何一边时（$\mu_J=0$），得到大致对称的微笑。把跳跃也算进去，总的年化方差是扩散方差加跳跃方差，$\sigma^2+\lambda(\mu_J^2+\delta^2)=0.45^2+5\times0.12^2=0.2745$，开根号得总波动率 0.524。平值 IV 只有 0.515，比它低：多数月份没有大跳，平值期权用不着为跳跃付那么多钱。跳跃平均向下时（$\mu_J=-0.06$），得到左高右低的偏斜。</p>
+<p><strong>期限的影响</strong>：同样的跳跃参数，期限越长，微笑越平。为了公平比较，行权价的远近按 $\sqrt T$ 缩放。7 天时两翼比平值高 3.2 个波动率点，180 天时只高 0.3 个点。原因是中心极限定理：时间长了，很多次跳跃累积起来，总和越来越接近正态。所以跳跃主要影响短期期权。</p>
+<p>说到厚尾，很多人先想到 $t$ 分布，为什么不用它？假如对数收益 $X$ 服从 $t$ 分布，取 $S_0=1$，那么 $\E[S_T]=\E[e^{X}]=\infty$。$t$ 分布的尾巴按幂次衰减，而 $e^x$ 按指数增长，乘起来积分是无穷大；这就是「$t$ 分布没有矩母函数」的意思。标的的平均价格都是无穷，看涨期权价格也是无穷大，所以它不能作为风险中性分布。尾巴可以厚，但必须「厚得有限度」。跳扩散满足这一点，常用的随机波动率模型也满足。</p>
+
+<div class="viz" id="viz-smile">
+  <p class="viz-title"><span class="viz-no">图 10</span>跳跃让微笑出现</p>
+  <p class="viz-desc">这张图把跳跃加进价格，看隐含波动率怎样从一条水平线变成微笑。固定扩散波动率 $\sigma=0.45$，$r=0$。左图横轴是 $\ln(K/S)$，实线是 Merton 价格反解出的 IV；两条水平线是扩散波动率与总波动率 $\sqrt{\sigma^2+\lambda(\mu_J^2+\delta^2)}$；点是用 8 000 条蒙特卡洛路径算价格、再反解的 IV，带 ±2 标准误。右图是风险中性下 $\ln(S_T/S_0)$ 的密度，与同方差的正态对比；纵轴是对数刻度，这样才看得清尾部。</p>
+  <div class="controls" id="ctl-smile"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-smile-i"></div>
+    <div class="sc-chart" id="ch-smile-d"></div>
+  </div>
+  <div id="ro-smile"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「跳强度 $\lambda$」从 0 拖到 20。</li>
+      <li>把 $\lambda$ 调回 5，「跳均值 $\mu_J$」调到 −0.1，再调到 +0.06。</li>
+      <li>把 $\mu_J$ 调回 0，「到期天数」从 7 调到 180。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\lambda=0$ 时没有跳跃，就是纯粹的几何布朗运动，IV 是一条等于 0.45 的水平线。$\lambda$ 增大，整条线上移，两翼翘起；右图里实线的尾部高于正态，这正是两翼更贵的原因。</li>
+      <li>$\mu_J\lt0$ 时左翼（低行权价）更高，形成偏斜，因为大跌的可能性更大。$\mu_J\gt0$ 时右翼更高。</li>
+      <li>期限变长时微笑变平，右图的密度也更接近正态。蒙特卡洛点大多在误差范围内落在曲线上。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-surf">
+  <p class="viz-title"><span class="viz-no">图 11</span>隐含波动率曲面：期限 × 行权价</p>
+  <p class="viz-desc">上一张图只看一个期限。这张图把所有期限摆在一起：横轴为对数行权价 $\ln(K/F)$，纵轴为到期天数，高度或颜色为 IV。为了让不同期限的波动率不一样，在跳扩散上再加一条规律：扩散方差从当前水平 $v_0$ 以速度 $\kappa=6$/年向长期水平 $\bar v=0.45^2$ 回归，就像 GARCH 那样。期限 $T$ 内的平均扩散方差为 $\bar v+(v_0-\bar v)\frac{1-e^{-\kappa T}}{\kappa T}$：$T$ 很短时接近 $v_0$，很长时接近 $\bar v$。曲面每个点都由 Merton 价格反解。</p>
+  <div class="controls" id="ctl-surf"></div>
+  <div class="sc-chart" id="ch-surf" style="height:440px"></div>
+  <div id="ro-surf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「当前波动 $\sqrt{v_0}$」从 0.8 调到 0.3，看读数里 7 天、30 天、180 天的平值 IV。</li>
+      <li>把「跳均值 $\mu_J$」调到 −0.1，切换到「热力图」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\sqrt{v_0}=0.8$ 高于长期的 0.45，市场正处在动荡期，短期限 IV 高、长期限低，也就是倒挂：短期内动荡还在，长期会平静下来。$\sqrt{v_0}=0.3$ 时反过来，是正常的上升结构。</li>
+      <li>沿一个短期限切开，能看到明显的微笑；期限越长，微笑越平，180 天时在默认设置下已经几乎是一条直线。$\mu_J\lt0$ 时，离现价同样远的两个行权价，低的那一个 IV 更高。期限短时仍是两边翘，只是左边翘得更高；期限长了，才变成一条左高右低的斜线。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8–3.9</summary>
+  <p>(a) 一张看涨期权的市场价格低于 $S-Ke^{-rT}$，能反解出隐含波动率吗？(b) 为什么平值期权的 IV 反解几乎不会失败？(c) 跳扩散模型中，为什么长期限的微笑比短期限平？</p>
+  <p><strong>答</strong>：(a) 不能。BS 价格在任何 $\sigma\gt0$ 下都高于这个下界，而且这个报价本身就构成套利。(b) 平值时 $C(\sigma)$ 近似一条直线，vega 不随 $\sigma$ 显著变化，牛顿法几乎一步到位。(c) 期限越长，期间的跳跃次数越多。许多独立跳跃之和按中心极限定理趋于正态，风险中性分布就越来越接近对数正态，微笑也就平了。</p>
+</details>
+
+<h3>3.10 方差风险溢价：谁在为保险付钱</h3>
+<p>3.7 节说，卖出期权并对冲，赚的是「隐含方差 − 已实现方差」。那么平均来看，这个差是正的还是负的？</p>
+<p>先把两边都写清楚。记 $\sigma_I^2$ 为某一天的 30 天隐含方差（年化）。随后 30 天实际实现的方差是 $\text{RV}=\frac{365}{n}\sum_{i=1}^nr_i^2$，$r_i$ 为日对数收益。注意这一节的 RV 是方差，开了根号才是已实现波动率。<strong>方差风险溢价</strong>就是两者之差的平均：$\text{VRP}=\E[\sigma_I^2-\text{RV}]$。</p>
+<p>股指上有大量证据表明它平均为正，加密资产上也有研究得到类似结论：隐含波动率系统性地高于随后的已实现波动率。原因与保险相同。波动率飙升往往伴随大跌、流动性枯竭和追缴保证金，正是最需要钱的时候。投资者愿意为对冲这种时刻多付钱，期权卖方承担这种风险，要求补偿。</p>
+<p>这笔补偿的代价是<strong>负偏的尾部风险</strong>。最典型的做法是卖出跨式，也就是同时卖出平值看涨与看跌。到期时要赔 $|S_T-S_0|$，收到的是权利金。价格动得比权利金少，就赚。大多数时候小赚，偶尔一次大跳，就亏掉几个月的收入。</p>
+<p>下面用模拟量一量。真实世界的设定有两部分：</p>
+<ul>
+  <li>方差 $v_t$（年化）自己也在随机变化，服从 CIR 过程（Cox–Ingersoll–Ross）：$\d v=\kappa(\bar v-v)\d t+\xi\sqrt v\,\d W'$（$\kappa=4$，$\bar v=0.6^2$）。第一项把它拉回长期水平 $\bar v$，$\kappa$ 是拉回的速度；第二项是随机扰动，$\xi$ 叫波动率的波动。</li>
+  <li>价格另有向下的跳跃，每年平均 $\lambda$ 次，对数跳幅 $\N(-0.08,0.06^2)$。</li>
+</ul>
+<p>每一笔交易按什么隐含波动率卖？这里<strong>假设</strong>：先按当前方差算出未来 30 天已实现方差的期望，开根号，再加一个溢价，即 $\sigma_I=\sqrt{\E[\text{RV}]}+$ 溢价。这个溢价是我们自己放进去的，不是对真实市场的估计。</p>
+<p>Python [10] 模拟了 4 万次，溢价 5 个波动率点，盈亏以现价的百分比计。表里的 1% ES 是期望损失（expected shortfall），指最差的 1% 里平均亏多少，C06 讲过：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th></th><th>均值</th><th>中位数</th><th>标准差</th><th>偏度</th><th>胜率</th><th>1% 分位</th><th>1% ES</th></tr></thead>
+<tbody>
+<tr><td>不对冲</td><td>+1.37%</td><td>+3.50%</td><td>10.9%</td><td>−1.60</td><td>0.63</td><td>−33.7%</td><td>−46.3%</td></tr>
+<tr><td>每日 delta 对冲</td><td>+1.31%</td><td>+1.36%</td><td>3.20%</td><td>−0.72</td><td>0.71</td><td>−8.25%</td><td>−11.4%</td></tr>
+</tbody></table></div>
+<p>看第一行：平均每次赚 1.37%，十次里赢六次多。可是最差的 1% 平均亏 46%，一次就抹掉三十多次的平均收入。对冲去掉了涨跌方向的影响，标准差降到不足三分之一，平均收入几乎没变。偏度仍是负的：大跳跃来不及对冲，波动率也可能在卖出之后突然升高，这两种亏损 delta 对冲都挡不住。</p>
+<p>有一个细节：溢价为 0 时，均值仍略为正，是 +0.18%。这不是风险溢价，而是定价方式带来的。跨式的价格近似与波动率成正比，不是与方差成正比，所以平均要赔的钱取决于平均波动率 $\E[\sqrt{\text{RV}}]$。我们却按「期望方差的平方根」来收钱。由 Jensen 不等式，$\sqrt{\E[\text{RV}]}\ge\E[\sqrt{\text{RV}}]$，收的略多于赔的。例如方差一半时候是 0.16，一半时候是 0.64：波动率的平均是 $(0.4+0.8)/2=0.6$，而平均方差开根号是 $\sqrt{0.40}\approx0.632$。</p>
+
+<div class="viz" id="viz-vrp">
+  <p class="viz-title"><span class="viz-no">图 12</span>方差风险溢价与卖出跨式的收益分布</p>
+  <p class="viz-desc">这张图让你看到「常常小赚、偶尔大亏」长什么样，以及溢价和对冲各能改善什么。每次模拟先抽取当前方差，按「期望已实现方差的平方根 + 溢价」卖出 30 天平值跨式，持有到期，可选每日 delta 对冲，共 4 000 次。左图是盈亏的分布，单位是现价的百分比，竖实线为均值，竖虚线为 1% 分位。右图每个点是一次模拟，横轴是已实现波动率，纵轴是盈亏，竖虚线是平均的隐含波动率。</p>
+  <div class="controls" id="ctl-vrp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-vrp-h"></div>
+    <div class="sc-chart" id="ch-vrp-s"></div>
+  </div>
+  <div id="ro-vrp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「溢价」从 0 调到 10 个点，每个位置多次点「重新采样」，记录均值与 1% 分位。</li>
+      <li>溢价调回 5。把「跳强度 $\lambda$」调到 0，再调到 6；然后调回 2，把「波动率的波动 $\xi$」从 0.2 调到 1.6。</li>
+      <li>把 $\xi$ 调回 1.0，切换到「每日 delta 对冲」，看右图的点怎样变化。再把跳强度从 0 调到 6，看 1% 分位。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li><strong>溢价提高平均收入，换不掉尾部风险。</strong>不对冲时，溢价 0、5、10 个点的均值大致落在 −0.2–0.5%、0.9–1.6%、2.1–2.8%。左尾却改善有限：溢价 0 时 1% 分位约 −32% 到 −37%，溢价 10 时约 −30% 到 −35%，两者大幅重叠。偏度始终为负，约 −1.2 到 −2.3。均值已经把大亏算在内，所以长期平均是赚的。问题在单独的一次：多收的权利金只有两个多百分点，碰上尾部那一次，照样亏掉三四十个百分点，本金不够就等不到长期平均。</li>
+      <li><strong>不对冲时，跳得多不多影响不大。</strong>跳强度从 0 调到 6，各项统计的变化与重新采样的波动同一量级，1% 分位都在约 −30% 到 −37% 之间。原因有两个。第一，跳跃在总方差里占的份额小：每次跳跃平均贡献 $0.08^2+0.06^2=0.01$，每年跳 6 次也只有 0.06，而扩散方差平均是 0.36。第二，隐含波动率按包含跳跃的期望方差定价，跳得多，收的权利金也多。</li>
+      <li><strong>波动率本身越不稳定，左尾越差。</strong>$\xi$ 从 0.2 调到 1.6，偏度平均从约 −1.2 变为约 −1.9，1% ES 平均从约 −40% 恶化到约 −50%。原因是权利金按卖出那天的预期来收，$\xi$ 越大，之后 30 天的波动率越可能远远超过预期。单次读数晃动不小，请多重新采样几次再比较。</li>
+      <li><strong>不对冲时，右图是一大团散点。</strong>已实现波动率低于隐含时，赚钱的比例高一些，但盈亏主要看到期价格停在哪里：中途波动很大、最后回到原处，照样赚钱。切到每日对冲后，点明显收拢成一条向下的带子：盈亏主要由「隐含方差 − 已实现方差」决定，已实现低于隐含多半赚，高于隐含多半亏。</li>
+      <li><strong>对冲之后，跳跃的影响就明显了。</strong>跳强度从 0 调到 6，1% 分位从约 −7% 变到约 −10%，右图里也多了离群的大亏。小幅涨跌能对冲掉，跳跃却挡不住，所以跳得越多，左尾越差。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.11 已实现波动率的估计与预测</h3>
+<p>隐含波动率是 60%，这张期权算贵还是便宜？要拿它和价格实际的波动比，所以需要一个对已实现波动率的好估计。这一节先讲怎样用过去的数据估计，再讲怎样预测未来。</p>
+<p>手上通常有每天的开盘、最高、最低、收盘四个价。最简单的办法只用收盘价：把每天的对数收益平方，取平均，再乘 365 换成年化。另外两种办法把最高价和最低价也用上：</p>
+<div class="box def" id="fx-9">
+  <div class="box-title">三种日频方差估计量（年化，假设漂移可忽略）</div>
+  $$\hat\sigma^2_{\text{CC}}=\frac{365}n\sum_{i=1}^n c_i^2,\qquad \hat\sigma^2_{\text{P}}=\frac{365}{n}\sum_{i=1}^n\frac{(h_i-l_i)^2}{4\ln2},\qquad \hat\sigma^2_{\text{GK}}=\frac{365}n\sum_{i=1}^n\Big[\tfrac12(h_i-l_i)^2-(2\ln2-1)c_i^2\Big].$$
+  <p>$c_i=\ln(\text{收盘}_i/\text{开盘}_i)$，$h_i$、$l_i$ 为当日最高、最低价相对开盘价的对数。加密市场 7×24 交易，开盘价即上一日收盘价，没有隔夜跳空。</p>
+</div>
+<p>$h_i-l_i$ 是当天最高和最低之间的距离，叫极差。CC 是收盘价估计量；P 是 Parkinson 估计量，只用极差；GK 是 Garman–Klass 估计量，把极差和收盘价合起来用。</p>
+<p>为什么用极差更好？设想某天 BTC 先涨 5% 又跌回原处。收盘价估计量看到的收益是 0，以为这天风平浪静；极差却记下了这 5% 的来回。一天里走过的路，极差比收盘价知道得多。</p>
+<p>好多少可以算出来。看一天，把当天的波动率取成 1，从开盘算起的对数价格就是 $[0,1]$ 上的标准布朗运动 $W$，极差是 $R=\max W-\min W$。它的矩是已知的：$\E[R^2]=4\ln2$，$\E[R^4]=9\zeta(3)$，这里 $\zeta(3)\approx1.2021$ 是一个固定的常数，等于 $1+\frac1{2^3}+\frac1{3^3}+\cdots$。第一个式子说明，$R^2$ 平均是 $4\ln2\approx2.77$，不是 1，所以 Parkinson 的分母里要除以 $4\ln2$。</p>
+<p>GK 的两个系数也是这样定的，让它平均起来正好是 1：$\frac12\times4\ln2-(2\ln2-1)\times1=1$，其中 $c^2$ 的平均是 1。为什么要减去收盘价那一项？收盘价离开盘价远的日子，极差往往也大。减去一部分 $c^2$，能抵掉一些共同的起伏，估计就更稳。</p>
+<p>下面分别算收盘价和 Parkinson 估计量的方差，再相除：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Var\Big[\frac{R^2}{4\ln2}\Big] &= \frac{\E[R^4]-(\E[R^2])^2}{(4\ln2)^2}=\frac{10.8185-7.6872}{7.6872}=0.4073 && \text{Parkinson，单日、}\sigma=1\text{；}9\zeta(3)=10.8185\text{，}(4\ln2)^2=7.6872 \\
+\Var[c^2] &= \E[Z^4]-(\E[Z^2])^2=3-1=2 && \text{收盘价，}c\sim\N(0,1)\text{，标准正态的四次方平均是 3} \\
+\text{效率比} &= 2/0.4073=4.91 && \text{同样天数下方差之比}
+\end{aligned}
+$$
+</div>
+<p>同样的天数，Parkinson 的方差只有收盘价的约五分之一。也就是说，用高低价的 20 天估计，相当于用收盘价约 100 天的估计。波动率天天在变，能用更短的窗口就很有价值。</p>
+<p>代价是两种偏差，方向相反：</p>
+<ul>
+  <li><strong>离散采样，估低。</strong>实际只能看到一笔笔成交价，两次观测之间真正的最高点、最低点看不到。观测到的极差小于真实极差。</li>
+  <li><strong>微观结构噪声，估高。</strong>成交价在买价和卖价之间来回跳，叫买卖反弹（<a href="D06-microstructure.html">D06</a>）。它会把最高价再抬高一点、最低价再压低一点。</li>
+</ul>
+<p>Python [11] 量了第一种偏差，真值是 0.36。每天只有 24 个观测，也就是每小时看一次时，Parkinson 的平均方差估计为 0.277，低了两成多。每 5 分钟看一次，共 288 个，是 0.333；每分钟一次，共 1 440 个，是 0.349。收盘价估计量只用首尾两个价，不受影响，始终无偏。Garman–Klass 在连续观测下效率更高，方差约为收盘价的 1/7.4，但对离散采样的偏差也更敏感。</p>
+<p><strong>预测。</strong>隐含波动率是市场对未来已实现波动的报价，里面还加了风险溢价。统计上的对照是用过去的数据做预测，也就是 A15 的 GARCH 和 EWMA。Python [11] 用 GARCH(1,1) 模拟日收益，预测未来 30 天的已实现波动率，用均方根误差（root mean squared error，RMSE）打分：预测误差平方的平均，再开根号，单位是波动率点。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>预测方法</th><th>与未来值的相关</th><th>RMSE（波动率点）</th></tr></thead>
+<tbody>
+<tr><td>永远猜 60%</td><td>—</td><td>23.1</td></tr>
+<tr><td>EWMA（$\lambda=0.94$）</td><td>0.584</td><td>20.5</td></tr>
+<tr><td>用真实参数的 GARCH</td><td>0.632</td><td>17.9</td></tr>
+</tbody></table></div>
+<p>最后一行是理想情形：模型完全正确，参数也是真的，误差仍有约 18 个点。剩下的误差不是模型的错，而是 30 天的波动率本身就有很大的随机性。这也是方差风险溢价难以被「套利掉」的原因之一：几个点的溢价，埋在十几个点的噪声里。</p>
+
+<div class="viz" id="viz-rv">
+  <p class="viz-title"><span class="viz-no">图 13</span>波动率估计量的效率与离散采样偏差</p>
+  <p class="viz-desc">这张图比较三种估计量：谁更集中，谁有偏。价格是真实年化波动率 60% 的几何布朗运动，每天观测 $M$ 个价格，得到收盘、最高、最低；用 $n$ 天估计一次年化波动率，重复 200 次。左图横轴是估计值，画出三种估计量的分布；右图是各估计量的均值 ± 1 个标准差。两图的虚线都是真值 0.6。</p>
+  <div class="controls" id="ctl-rv"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rv-h"></div>
+    <div class="sc-chart" id="ch-rv-b"></div>
+  </div>
+  <div id="ro-rv"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「每日观测数 $M$」设为 1440，「窗口 $n$」设为 20 天：比较三个分布的宽度。</li>
+      <li>把每日观测数降到 24，再降到 6。</li>
+      <li>把窗口从 5 天拉到 30 天。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>观测足够密（1440）时，Parkinson 与 GK 的分布比收盘价窄得多：它们多用了日内的信息。读数中收盘价与它们的方差比多半落在 4.5–5.5（理论 4.9）与 6–9.5（理论约 7.4）。只重复了 200 次，数字随重新采样波动，偶尔会超出。</li>
+      <li>观测稀疏时，两种高低价估计量整体左移，也就是低估，因为真正的最高点和最低点被漏掉了。每日 6 个观测时 Parkinson 的均值约 0.45–0.47，而收盘价估计量仍以 0.6 附近为中心。</li>
+      <li>窗口变长时，所有分布按 $1/\sqrt n$ 变窄，因为平均的天数多了；三者之间谁宽谁窄的比例不变。但偏差不会消失：左移的分布只是更集中地停在错的地方。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.10–3.11</summary>
+  <p>(a) 卖出跨式一年中有 9 个月赚钱，能否说明它是好策略？(b) 为什么 Parkinson 估计量在只有小时级数据时偏低？(c) 方差风险溢价为正，意味着买期权一定亏钱吗？</p>
+  <p><strong>答</strong>：(a) 不能。这种「常常小赚、偶尔大亏」的策略，胜率天然很高。必须看均值、看尾部（ES），还要看样本里有没有包含大跳跃。(b) 离散观测看不到两次观测之间的真实最高、最低价，观测极差系统性地小于真实极差。(c) 不是。平均而言买方付了溢价，但换来的是尾部保护。已实现波动远高于隐含的时期，买方会大赚。</p>
+</details>
+
+<details class="verify" id="verify-d04">
+  <summary>验证：平价、二叉树算例、CRR 收敛、BS 积分与蒙特卡洛、希腊字母差分、PDE 残差、对冲算例、Breeden–Litzenberger、IV 反解、Merton 价格、极差的矩、对冲误差的 √N 律</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛用固定种子）；Python 参考值来自 <code>code/D04_options.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-10">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>看涨看跌平价 $C-P=S-Ke^{-rT}$ 只依赖无套利，与价格的分布和波动率无关。币本位价格 = USD 价格 / 现价。</li>
+    <li>能被复制的期权，价格 = 复制成本 = 风险中性期望的贴现值。真实概率与漂移不进入价格，它们的信息已体现在现价中。</li>
+    <li>CRR 二叉树按中心极限定理收敛到 BS，平值误差 $\propto1/N$，随步数的奇偶一高一低。美式看跌在 $r\gt0$ 时有提前行权溢价；标的不分红时，美式看涨没有。</li>
+    <li>BS 公式：$C=SN(d_1)-Ke^{-rT}N(d_2)$。$N(d_2)$ 是风险中性下到期实值的概率，$N(d_1)$ 是 delta。平值 $C\approx0.4S\sigma\sqrt T$。</li>
+    <li>$\Theta=-\frac12\sigma^2S^2\Gamma$（$r=0$）：时间价值的流失就是 gamma 的租金。对冲后多头赚 $\frac12\Gamma S^2(\sigma_{\text{real}}^2-\sigma_{\text{imp}}^2)\d t$。</li>
+    <li>离散对冲误差均值约 0，标准差 $\propto1/\sqrt N$。交易成本随频率上升，Leland 的办法是调高波动率来定价。</li>
+    <li>隐含波动率存在且唯一，当且仅当价格在无套利区间内。牛顿法从拐点 $\sigma^*$ 出发，从一侧单调收敛。</li>
+    <li>微笑 / 偏斜反映风险中性分布的厚尾与不对称。跳跃对短期限影响最大。</li>
+    <li>方差风险溢价通常为正，代价是卖方的收益负偏：常常小赚，偶尔大亏。</li>
+    <li>高低价估计量比收盘价有效约 5 倍，但观测太稀时会低估。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>看涨看跌平价</td><td>检查报价是否一致、构造合成头寸、从期权价格推断远期价格</td><td>欧式、同一标的与到期、可借贷与卖空</td><td>借贷 / 卖空受限（加密现货借币成本高）、币本位与 USD 本位混用</td><td>用期货价格 $F$ 的版本 $C-P=e^{-rT}(F-K)$</td></tr>
+<tr><td>二叉树（CRR）</td><td>美式期权、教学、收益取决于中途价格的期权，例如障碍期权（碰到某个价位就生效或作废）</td><td>每步两种状态、常数 σ</td><td>平值误差随奇偶步振荡；障碍价位没有正好落在节点上时误差很大</td><td>取相邻两个 $N$ 的平均、三叉树、有限差分（在网格上直接解偏微分方程）</td></tr>
+<tr><td>Black–Scholes</td><td>欧式期权的快速定价；报 IV 与希腊字母时的共同标尺</td><td>几何布朗运动、常数 σ 与 r、连续对冲、无成本</td><td>跳跃、波动率随机、短期限虚值期权</td><td>跳扩散、随机波动率模型（如 Heston）、局部波动率模型（σ 随价格和时间变）</td></tr>
+<tr><td>delta 对冲</td><td>做市、把方向风险转换为波动率风险</td><td>可频繁交易、价格连续</td><td>跳跃（来不及调仓）、流动性枯竭时成本暴增</td><td>gamma 对冲（用其他期权抵消 gamma）、带状对冲</td></tr>
+<tr><td>IV 反解</td><td>报价、比较不同行权价与期限</td><td>价格在无套利区间内</td><td>深度虚值 / 极短期限时数值不稳定；买价和卖价对应的 IV 差得远，不知取哪个</td><td>二分 + 牛顿保护、Jäckel 算法；用中间价并报告买卖 IV</td></tr>
+<tr><td>卖出期权收取方差风险溢价</td><td>有足够资本承受尾部损失、分散的期权组合</td><td>溢价持续为正</td><td>波动率突然飙升、跳跃、保证金追缴导致被迫平仓</td><td>同时买入更虚值的期权来限定最大亏损、尾部对冲、按 ES 控制规模</td></tr>
+<tr><td>高低价波动率估计</td><td>日频数据、需要更短窗口的估计</td><td>价格连续、观测足够密</td><td>稀疏成交（低估）、微观结构噪声（高估）</td><td>收盘价估计量、高频已实现方差（D06）、GARCH</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>往前看</strong>，本章用到的工具大多在前面学过：</p>
+<ul>
+  <li>数学骨架来自 D03：几何布朗运动与 Itô 引理给出 BS 方程，跳扩散给出微笑。</li>
+  <li>概率工具来自 Part A：对数正态的配方（A03）给出 BS 积分，中心极限定理（A06）让二叉树收敛，用方差比较估计量的效率（A07）用于比较波动率估计量。</li>
+  <li>A15 的 GARCH / EWMA 只用历史数据预测波动率，是隐含波动率在统计上的对照。</li>
+  <li>C06 的 VaR / ES 用来描述卖出期权的尾部风险。</li>
+  <li>D02 的期货基差决定了加密期权中「利率」的取值。D02 还讲过，往自动做市商（AMM）的资金池里存币，等价于卖出期权：它的无常损失正是本章的负 gamma，手续费相当于 theta。</li>
+</ul>
+<p><strong>往后看</strong>，D05 的组合构建需要波动率与协方差的估计。历史数据只能告诉你过去的波动，期权价格里则含有市场对未来波动的看法。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>D04 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「D03」与「D02」，看它们和本章的联系。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>D03：几何布朗运动、Itô 引理与跳扩散是本章的模型基础。D02：期货基差给出加密期权的利率，AMM 流动性头寸等价于卖出期权。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>下面的代码按本章的顺序，把每个结论用数值计算或模拟核对一遍，只用 numpy / scipy。编号和正文里的 Python [n] 对应：</p>
+<ul>
+  <li>[1]–[3]：平价与币本位换算；一期二叉树；CRR 二叉树，含美式期权。</li>
+  <li>[4]–[5]：BS 的数值积分与蒙特卡洛核对；希腊字母的有限差分，以及 BS 偏微分方程（PDE）两边差多少。</li>
+  <li>[6]–[7]：一次对冲调整；离散对冲、波动率估错与交易成本的蒙特卡洛。</li>
+  <li>[8]–[9]：用牛顿、二分和 brentq（scipy 自带的求根函数）反解 IV；Merton 跳扩散的价格、蒙特卡洛与微笑。</li>
+  <li>[10]–[11]：方差风险溢价模拟；已实现波动率估计量与 EWMA / GARCH 预测。</li>
+</ul>
+<p>输出里「±」后面的数是 1.96 个标准误。完整脚本见 <a href="code/D04_options.py"><code>code/D04_options.py</code></a>。</p>
+<pre><code class="language-python" id="code-d04">"""D04 期权定价与波动率：看涨看跌平价、二叉树与风险中性定价、Black–Scholes、希腊字母、
+delta 对冲的统计学、隐含波动率反解、跳扩散导致的微笑、方差风险溢价、已实现波动率估计量。
+
+只用 numpy / scipy。场景：BTC 期权（以 USD 计价），一年按 365 天（加密市场 7×24 交易）。
+所有价格路径都是模拟的，参数只取量级（BTC 年化波动率约 40–80%，随时期变化很大），不对应任何真实行情。
+"""
+import numpy as np
+from scipy import stats, optimize, integrate
+from scipy.stats import norm
+
+rng = np.random.default_rng(4)
+np.set_printoptions(precision=4, suppress=True)
+Y = 365.0
+
+
+def bs(S, K, T, sig, r=0.0, kind="call"):
+    """Black–Scholes 价格（无股息；加密现货无股息，r 取 USD 利率）。"""
+    S, K, T, sig = map(np.asarray, (S, K, T, sig))
+    sT = sig * np.sqrt(T)
+    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / sT
+    d2 = d1 - sT
+    if kind == "call":
+        return S * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
+    return K * np.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
+
+
+def greeks(S, K, T, sig, r=0.0):
+    sT = sig * np.sqrt(T)
+    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / sT
+    d2 = d1 - sT
+    pdf = norm.pdf(d1)
+    return dict(delta=norm.cdf(d1), gamma=pdf / (S * sT), vega=S * pdf * np.sqrt(T),
+                theta=-S * pdf * sig / (2 * np.sqrt(T)) - r * K * np.exp(-r * T) * norm.cdf(d2),
+                rho=K * T * np.exp(-r * T) * norm.cdf(d2), d1=d1, d2=d2)
+
+
+# ---------------------------------------------------------------
+print("[1] 看涨看跌平价 C − P = S − K·e^{−rT}（与波动率无关）")
+S0, K0, T0 = 60000.0, 60000.0, 30 / Y
+for r, sig in [(0.0, 0.6), (0.05, 0.6), (0.05, 1.2)]:
+    c, p = bs(S0, 55000, T0, sig, r), bs(S0, 55000, T0, sig, r, "put")
+    print(f"    r={r:.2f}, σ={sig}: C={c:9.2f}, P={p:9.2f}, C−P={c - p:9.2f}, S−Ke^(−rT)={S0 - 55000 * np.exp(-r * T0):9.2f}")
+# 币本位（反向）期权：BTC 计价的权利金 = USD 价格 / 现货
+c_usd = bs(S0, K0, T0, 0.6)
+print(f"    币本位看涨：收益 (S_T−K)^+/S_T BTC，今日价值 = C_USD/S0 = {c_usd:.2f}/{S0:.0f} = {c_usd / S0:.5f} BTC")
+# 以 BTC 为计价物的测度下 ln S_T 的漂移是 +σ²/2（测度变换），直接对 BTC 收益求期望
+ST = S0 * np.exp(+0.5 * 0.36 * T0 + 0.6 * np.sqrt(T0) * rng.standard_normal(400000))
+inv_mc = np.mean(np.maximum(ST - K0, 0) / ST)
+print(f"    蒙特卡洛（BTC 计价物测度下 E[(S_T−K)^+/S_T]，40 万条）：{inv_mc:.5f} ± {1.96 * np.std(np.maximum(ST - K0, 0) / ST) / np.sqrt(len(ST)):.5f} BTC")
+
+# ---------------------------------------------------------------
+print("\n[2] 单期二叉树：S=100，u=1.2，d=0.9，r=0，K=100 的看涨期权")
+S, u, d, r, K = 100.0, 1.2, 0.9, 0.0, 100.0
+Cu, Cd = max(S * u - K, 0), max(S * d - K, 0)
+Delta = (Cu - Cd) / (S * u - S * d)
+B = (Cu - Delta * S * u) * np.exp(-r)
+q = (np.exp(r) - d) / (u - d)
+print(f"    Cu={Cu:.1f}, Cd={Cd:.1f}；复制：Δ=(Cu−Cd)/(Su−Sd)={Delta:.4f} 股，借款 B={B:.2f}")
+print(f"    复制成本 ΔS+B = {Delta * S + B:.4f}；风险中性 q=(e^r−d)/(u−d)={q:.4f}，e^(−r)[q·Cu+(1−q)·Cd]={np.exp(-r) * (q * Cu + (1 - q) * Cd):.4f}")
+for p in [0.3, 0.5, 0.8]:
+    print(f"    真实概率 p={p}：期望收益贴现 {p * Cu + (1 - p) * Cd:.2f} ≠ 价格 {Delta * S + B:.4f}；股票期望收益 {p * u + (1 - p) * d - 1:+.3f}")
+
+# ---------------------------------------------------------------
+print("\n[3] 多期二叉树（CRR）：收敛到 Black–Scholes；美式看跌的提前行权")
+
+
+def crr(S, K, T, sig, r, N, kind="call", american=False):
+    dt = T / N
+    u = np.exp(sig * np.sqrt(dt)); d = 1 / u
+    q = (np.exp(r * dt) - d) / (u - d); disc = np.exp(-r * dt)
+    j = np.arange(N + 1)
+    ST = S * u ** (N - j) * d ** j
+    V = np.maximum(ST - K, 0) if kind == "call" else np.maximum(K - ST, 0)
+    for n in range(N - 1, -1, -1):
+        V = disc * (q * V[:-1] + (1 - q) * V[1:])
+        if american:
+            Sn = S * u ** (n - np.arange(n + 1)) * d ** np.arange(n + 1)
+            V = np.maximum(V, (Sn - K) if kind == "call" else (K - Sn))
+    return V[0]
+
+
+ref = bs(S0, K0, T0, 0.6)
+print(f"    BS 参考价（S=K=60000，σ=0.6，T=30 天，r=0）：{ref:.4f}")
+for N in [1, 2, 10, 11, 50, 51, 200, 201, 1000]:
+    v = crr(S0, K0, T0, 0.6, 0.0, N)
+    print(f"    N={N:&gt;4}：CRR={v:10.4f}，误差={v - ref:+9.4f}，N×误差={N * (v - ref):+10.2f}")
+Tp, rp, Kp = 180 / Y, 0.05, 66000.0
+eu = bs(S0, Kp, Tp, 0.6, rp, "put")
+am = crr(S0, Kp, Tp, 0.6, rp, 2000, "put", True)
+am_r0 = crr(S0, Kp, Tp, 0.6, 0.0, 2000, "put", True)
+eu_crr = crr(S0, Kp, Tp, 0.6, rp, 2000, "put", False)
+print(f"    看跌 K=66000，T=180 天，r=5%：欧式 BS {eu:.2f}，美式 CRR(2000) {am:.2f}，提前行权溢价 {am - eu:.2f}（与同为 2000 步的欧式二叉树 {eu_crr:.2f} 相比：{am - eu_crr:.2f}）")
+print(f"    同样的美式看跌但 r=0：{am_r0:.2f}，欧式 {bs(S0, Kp, Tp, 0.6, 0.0, 'put'):.2f}（r=0 时提前行权没有价值）")
+print(f"    美式看涨（无股息，r=5%）：{crr(S0, K0, Tp, 0.6, rp, 2000, 'call', True):.2f} vs 欧式 BS {bs(S0, K0, Tp, 0.6, rp):.2f}（相等：永远不提前行权）")
+
+# ---------------------------------------------------------------
+print("\n[4] Black–Scholes 算例：S=K=60000，σ=0.6，T=30/365，r=0")
+g = greeks(S0, K0, T0, 0.6)
+print(f"    σ√T = {0.6 * np.sqrt(T0):.5f}；d1 = {g['d1']:.5f}，d2 = {g['d2']:.5f}")
+print(f"    N(d1) = {norm.cdf(g['d1']):.5f}，N(d2) = {norm.cdf(g['d2']):.5f}；C = {ref:.2f} USD = {ref / S0 * 100:.3f}% 现货")
+print(f"    平值近似 C ≈ S·σ√T/√(2π) = {S0 * 0.6 * np.sqrt(T0) / np.sqrt(2 * np.pi):.2f}")
+# 风险中性期望的直接数值积分
+m, s = np.log(S0) - 0.5 * 0.36 * T0, 0.6 * np.sqrt(T0)
+f = lambda x: (x - K0) * stats.lognorm.pdf(x, s, scale=np.exp(m))
+val, _ = integrate.quad(f, K0, S0 * 20, limit=200)
+pitm, _ = integrate.quad(lambda x: stats.lognorm.pdf(x, s, scale=np.exp(m)), K0, S0 * 20)
+print(f"    数值积分 E_Q[(S_T−K)^+] = {val:.2f}；Q(S_T&gt;K) = {pitm:.5f}（= N(d2)）")
+Z = rng.standard_normal(1_000_000)
+STq = S0 * np.exp(-0.5 * 0.36 * T0 + 0.6 * np.sqrt(T0) * Z)
+pay = np.maximum(STq - K0, 0)
+print(f"    蒙特卡洛（10^6 条，Q 测度）：{pay.mean():.2f} ± {1.96 * pay.std() / 1e3:.2f}")
+mu = 0.5
+STp = S0 * np.exp((mu - 0.5 * 0.36) * T0 + 0.6 * np.sqrt(T0) * Z)
+print(f"    若用真实漂移 μ=50%/年 求期望（错误做法）：蒙特卡洛 {np.maximum(STp - K0, 0).mean():.2f}，解析 e^(μT)·BS(r=μ) = {np.exp(mu * T0) * bs(S0, K0, T0, 0.6, mu):.2f}；P(S_T&gt;K) = {np.mean(STp &gt; K0):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 希腊字母：解析式 vs 有限差分；BS 偏微分方程 Θ + ½σ²S²Γ + rSΔ − rC = 0")
+S1, K1, T1, sg, r1 = 62000.0, 60000.0, 45 / Y, 0.65, 0.04
+G = greeks(S1, K1, T1, sg, r1)
+h = 1.0
+fd = dict(delta=(bs(S1 + h, K1, T1, sg, r1) - bs(S1 - h, K1, T1, sg, r1)) / (2 * h),
+          gamma=(bs(S1 + 50, K1, T1, sg, r1) - 2 * bs(S1, K1, T1, sg, r1) + bs(S1 - 50, K1, T1, sg, r1)) / 2500,
+          vega=(bs(S1, K1, T1, sg + 1e-5, r1) - bs(S1, K1, T1, sg - 1e-5, r1)) / 2e-5,
+          theta=-(bs(S1, K1, T1 + 1e-6, sg, r1) - bs(S1, K1, T1 - 1e-6, sg, r1)) / 2e-6,
+          rho=(bs(S1, K1, T1, sg, r1 + 1e-6) - bs(S1, K1, T1, sg, r1 - 1e-6)) / 2e-6)
+for k in ["delta", "gamma", "vega", "theta", "rho"]:
+    print(f"    {k:&lt;5}：解析 {G[k]: .6g}   差分 {fd[k]: .6g}")
+C1 = bs(S1, K1, T1, sg, r1)
+print(f"    PDE 残差：{G['theta'] + 0.5 * sg ** 2 * S1 ** 2 * G['gamma'] + r1 * S1 * G['delta'] - r1 * C1:.2e}")
+print(f"    交易员单位：vega {G['vega'] / 100:.2f} USD/波动率点，theta {G['theta'] / Y:.2f} USD/天，rho {G['rho'] / 100:.2f} USD/1% 利率")
+
+# ---------------------------------------------------------------
+print("\n[6] 一次 delta 对冲调整：卖出 1 张平值看涨（同 [4]），一天后 BTC 涨到 61500")
+g0 = greeks(S0, K0, T0, 0.6)
+C_new = bs(61500.0, K0, 29 / Y, 0.6)
+opt_pnl = ref - C_new
+hed_pnl = g0["delta"] * 1500
+theta_day = g0["theta"] / Y
+print(f"    初始：卖出收 {ref:.2f}，买入 Δ = {g0['delta']:.4f} BTC")
+print(f"    一天后看涨价 {C_new:.2f}：期权空头 P&amp;L {opt_pnl:+.2f}，现货对冲 P&amp;L {hed_pnl:+.2f}，合计 {opt_pnl + hed_pnl:+.2f}")
+print(f"    Γ–Θ 近似：−½Γ(ΔS)² − Θ·Δt = −½×{g0['gamma']:.4e}×1500² + {-theta_day:.2f} = {-0.5 * g0['gamma'] * 1500 ** 2 - theta_day:+.2f}")
+print(f"    盈亏平衡的单日波动 σS√Δt = {0.6 * S0 * np.sqrt(1 / Y):.1f} USD（{0.6 * np.sqrt(1 / Y) * 100:.2f}%）")
+g1 = greeks(61500.0, K0, 29 / Y, 0.6)
+print(f"    再平衡：新 Δ = {g1['delta']:.4f}，需再买入 {g1['delta'] - g0['delta']:.4f} BTC（{(g1['delta'] - g0['delta']) * 61500:.0f} USD）")
+
+# ---------------------------------------------------------------
+print("\n[7] 离散 delta 对冲的误差分布（卖出平值看涨，30 天，σ_实现 = σ_隐含 = 60%）")
+
+
+def hedge_sim(N, sig_r, sig_i, n_paths, rng, hedge_sig=None, cost=0.0, S=S0, K=K0, T=T0):
+    """卖出 1 张看涨、按 hedge_sig 计算 delta 离散对冲到期；r=0。返回到期 P&amp;L（USD）。"""
+    hs = sig_i if hedge_sig is None else hedge_sig
+    dt = T / N
+    St = np.full(n_paths, S)
+    cash = bs(S, K, T, sig_i) * np.ones(n_paths)          # 按隐含波动率收到的权利金
+    pos = np.zeros(n_paths)
+    for k in range(N):
+        tau = T - k * dt
+        dlt = norm.cdf((np.log(St / K) + 0.5 * hs ** 2 * tau) / (hs * np.sqrt(tau)))
+        cash -= (dlt - pos) * St + cost * np.abs(dlt - pos) * St
+        pos = dlt
+        St = St * np.exp(-0.5 * sig_r ** 2 * dt + sig_r * np.sqrt(dt) * rng.standard_normal(n_paths))
+    return cash + pos * St - np.maximum(St - K, 0)
+
+
+vega0 = g0["vega"]
+sds = {}
+for N in [7, 30, 120, 480]:
+    pnl = hedge_sim(N, 0.6, 0.6, 20000, rng)
+    sds[N] = pnl.std()
+    dk = np.sqrt(np.pi / 4) * vega0 * 0.6 / np.sqrt(N)
+    print(f"    N={N:&gt;4}：均值 {pnl.mean():+7.2f}，标准差 {pnl.std():7.2f}，√N×标准差 {np.sqrt(N) * pnl.std():8.0f}，"
+          f"近似 √(π/4)·vega·σ/√N = {dk:7.2f}，偏度 {stats.skew(pnl):+.2f}")
+print(f"    标准差之比 N=30 / N=120：{sds[30] / sds[120]:.3f}（理论 2）")
+print("    已实现 ≠ 隐含：卖出时 σ_隐含 = 60%，N = 720（每小时）")
+for sr in [0.45, 0.6, 0.75]:
+    a = hedge_sim(720, sr, 0.6, 6000, rng)
+    b = hedge_sim(720, sr, 0.6, 6000, rng, hedge_sig=sr)
+    print(f"    σ_实现={sr:.2f}：按隐含 σ 对冲 均值 {a.mean():+8.1f}，sd {a.std():6.1f}；按实现 σ 对冲 均值 {b.mean():+8.1f}，sd {b.std():6.1f}；"
+          f"BS(σ_i)−BS(σ_r) = {ref - bs(S0, K0, T0, sr):+8.1f}")
+print("    交易成本（单边比例 k/2）：Leland 调整 σ_L² = σ²[1 + √(2/π)·k/(σ√Δt)]，k 为来回成本")
+for N, kk in [(30, 0.001), (120, 0.001), (120, 0.004)]:
+    pnl = hedge_sim(N, 0.6, 0.6, 20000, rng, cost=kk / 2)
+    sL = 0.6 * np.sqrt(1 + np.sqrt(2 / np.pi) * kk / (0.6 * np.sqrt(T0 / N)))
+    init = kk / 2 * g0["delta"] * S0
+    print(f"    N={N:&gt;4}，来回成本 k={kk * 1e4:.0f} bp：平均成本 {-pnl.mean():7.2f} USD（其中建仓 {init:.2f}，再平衡 {-pnl.mean() - init:.2f}）；Leland 价差 BS(σ_L)−BS(σ) = {bs(S0, K0, T0, sL) - ref:7.2f}（σ_L={sL:.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[8] 隐含波动率反解：牛顿法、二分法与 scipy brentq")
+
+
+def iv_newton(C, S, K, T, r=0.0, s0=None, tol=1e-10, it=50):
+    """牛顿法。默认起点为 C(σ) 的拐点 σ* = √(2|ln(S/K)+rT|/T)（Manaster–Koehler），从那里出发单调收敛。"""
+    s = max(np.sqrt(2 * abs(np.log(S / K) + r * T) / T), 0.05) if s0 is None else s0
+    path = [s]
+    for _ in range(it):
+        g = greeks(S, K, T, s, r)
+        step = (bs(S, K, T, s, r) - C) / g["vega"] if g["vega"] &gt; 0 else np.inf
+        s -= step; path.append(s)
+        if not np.isfinite(s) or s &lt;= 0: break
+        if abs(step) &lt; tol: break
+    return s, path
+
+
+def iv_bisect(C, S, K, T, r=0.0, lo=1e-4, hi=5.0, tol=1e-10):
+    n = 0
+    while hi - lo &gt; tol:
+        mid = 0.5 * (lo + hi); n += 1
+        if bs(S, K, T, mid, r) &gt; C: hi = mid
+        else: lo = mid
+    return 0.5 * (lo + hi), n
+
+
+for K, T, true in [(60000, 30 / Y, 0.6), (75000, 30 / Y, 0.7), (90000, 7 / Y, 0.8)]:
+    C = bs(S0, K, T, true)
+    sn, path = iv_newton(C, S0, K, T)
+    s_bs, p_bs = iv_newton(C, S0, K, T, s0=np.sqrt(2 * np.pi / T) * C / S0, it=8)
+    sb, nb = iv_bisect(C, S0, K, T)
+    sr = optimize.brentq(lambda s: bs(S0, K, T, s) - C, 1e-4, 5)
+    print(f"    K={K}，T={T * Y:.0f} 天，价格 {C:.4f}：牛顿（拐点起点 {path[0]:.3f}）{sn:.8f}，{len(path) - 1} 步；二分 {sb:.8f}，{nb} 步；brentq {sr:.8f}")
+    print(f"        对照：牛顿从平值近似 √(2π/T)·C/S = {p_bs[0]:.3f} 出发 → {s_bs:.4g}（{len(p_bs) - 1} 步{'，失败' if not (np.isfinite(s_bs) and abs(s_bs - true) &lt; 1e-6) else ''}）")
+print(f"    平值 Brenner–Subrahmanyam 近似 σ ≈ √(2π/T)·C/S：{np.sqrt(2 * np.pi / T0) * ref / S0:.5f}（真值 0.6）")
+
+print("\n[9] 跳扩散（Merton）的价格反推出的隐含波动率：微笑与偏斜")
+
+
+def merton(S, K, T, sig, lam, muJ, dJ, r=0.0, nmax=80):
+    k = np.exp(muJ + 0.5 * dJ ** 2) - 1
+    lp = lam * (1 + k)
+    tot = 0.0
+    for n in range(nmax):
+        w = stats.poisson.pmf(n, lp * T)
+        sn = np.sqrt(sig ** 2 + n * dJ ** 2 / T)
+        rn = r - lam * k + n * np.log(1 + k) / T
+        tot = tot + w * bs(S, K, T, sn, rn)
+    return tot
+
+
+def iv(C, S, K, T, r=0.0):
+    f = lambda s: bs(S, K, T, s, r) - C
+    return optimize.brentq(f, 1e-4, 8.0)
+
+
+sig_d, lam, dJ = 0.45, 5.0, 0.12
+Ks = S0 * np.exp(np.array([-0.3, -0.15, 0.0, 0.15, 0.3]))
+for muJ in [0.0, -0.06]:
+    prices = merton(S0, Ks, T0, sig_d, lam, muJ, dJ)
+    ivs = [iv(p_, S0, k_, T0) for p_, k_ in zip(prices, Ks)]
+    print(f"    λ={lam:.0f}/年，μ_J={muJ:+.2f}，δ={dJ}：总波动 {np.sqrt(sig_d ** 2 + lam * (muJ ** 2 + dJ ** 2)):.4f}；"
+          f"ln(K/S)=[-0.3,-0.15,0,0.15,0.3] 的 IV = {np.array(ivs)}")
+# 蒙特卡洛核对（风险中性：漂移补偿 −λk）
+muJ = -0.06; k = np.exp(muJ + 0.5 * dJ ** 2) - 1
+n_mc = 400000
+Nj = rng.poisson(lam * T0, n_mc)
+X = (-lam * k - 0.5 * sig_d ** 2) * T0 + sig_d * np.sqrt(T0) * rng.standard_normal(n_mc) + muJ * Nj + dJ * np.sqrt(Nj) * rng.standard_normal(n_mc)
+STj = S0 * np.exp(X)
+for K in [S0 * np.exp(-0.15), S0, S0 * np.exp(0.15)]:
+    pay = np.maximum(STj - K, 0)
+    print(f"    K={K:8.0f}：Merton 级数 {merton(S0, K, T0, sig_d, lam, muJ, dJ):9.2f}，蒙特卡洛 {pay.mean():9.2f} ± {1.96 * pay.std() / np.sqrt(n_mc):.2f}")
+print(f"    E_Q[S_T] / S0 = {STj.mean() / S0:.5f}（鞅性检验，应为 1）")
+print("    期限结构：同一跳参数下，微笑随期限变平（IV 对 ln(K/S) 的曲率）")
+for Td in [7, 30, 90, 180]:
+    T_ = Td / Y
+    kk = np.array([-0.2, 0.0, 0.2]) * np.sqrt(Td / 30)        # 按 √T 缩放的行权价，使不同期限可比
+    pr = merton(S0, S0 * np.exp(kk), T_, sig_d, lam, 0.0, dJ)
+    v = [iv(p_, S0, S0 * np.exp(k_), T_) for p_, k_ in zip(pr, kk)]
+    print(f"    T={Td:&gt;3} 天：ATM IV {v[1]:.4f}，两翼平均减 ATM = {0.5 * (v[0] + v[2]) - v[1]:+.4f}")
+print("    t 分布的对数收益没有矩母函数：E[e^X] = ∞，不能作为风险中性分布（价格会无穷大）")
+nu = 4; xs = np.linspace(0, 200, 5)
+print(f"    t4 密度 × e^x 在 x={xs} 处：{stats.t.pdf(xs, nu) * np.exp(xs)}（发散）")
+
+# ---------------------------------------------------------------
+print("\n[10] 方差风险溢价：卖出 30 天平值跨式（随机波动 + 跳跃，P 测度）")
+
+
+def vrp_sim(n, rng, prem=0.05, xi=1.0, lam=2.0, muJ=-0.08, dJ=0.06, hedge=False, kappa=4.0, theta=0.36, steps=30):
+    """CIR 方差 v（年化），日步长；隐含波动率 = sqrt(期望已实现方差) + prem（假设）。返回 P&amp;L / S0。"""
+    T = steps / Y; dt = T / steps
+    v = rng.gamma(2 * kappa * theta / xi ** 2, xi ** 2 / (2 * kappa), n)        # 平稳分布
+    ev = theta + (v - theta) * (1 - np.exp(-kappa * T)) / (kappa * T)          # 期望平均扩散方差
+    fair = np.sqrt(ev + lam * (muJ ** 2 + dJ ** 2))
+    siv = fair + prem
+    prem_usd = bs(1.0, 1.0, T, siv) + bs(1.0, 1.0, T, siv, kind="put")
+    S = np.ones(n); cash = prem_usd.copy(); pos = np.zeros(n); rv = np.zeros(n)
+    for k in range(steps):
+        if hedge:
+            tau = T - k * dt
+            d1 = (np.log(S) + 0.5 * siv ** 2 * tau) / (siv * np.sqrt(tau))
+            dl = 2 * norm.cdf(d1) - 1                                          # 跨式 delta = 2N(d1) − 1
+            cash -= (dl - pos) * S; pos = dl                                    # 卖出跨式的 delta 为 −dl，买入 dl 单位现货对冲
+        z = rng.standard_normal(n); nj = rng.poisson(lam * dt, n)
+        jump = muJ * nj + dJ * np.sqrt(nj) * rng.standard_normal(n)
+        ret = -0.5 * v * dt + np.sqrt(v * dt) * z + jump
+        rv += ret ** 2
+        S = S * np.exp(ret)
+        v = np.maximum(v + kappa * (theta - v) * dt + xi * np.sqrt(np.maximum(v, 0) * dt) * rng.standard_normal(n), 1e-6)
+    pnl = cash + pos * S - np.abs(S - 1.0)
+    return pnl, siv, np.sqrt(rv / T)
+
+
+for hedge in [False, True]:
+    for prem in [0.0, 0.05]:
+        pnl, siv, rvol = vrp_sim(40000, rng, prem=prem, hedge=hedge)
+        q01 = np.quantile(pnl, 0.01)
+        print(f"    {'delta 对冲' if hedge else '不对冲    '}，溢价 {prem * 100:.0f} 个波动率点：均值 {pnl.mean() * 100:+.3f}%，中位数 {np.median(pnl) * 100:+.3f}%，"
+              f"sd {pnl.std() * 100:.3f}%，偏度 {stats.skew(pnl):+.2f}，胜率 {np.mean(pnl &gt; 0):.3f}，1% 分位 {q01 * 100:+.2f}%，"
+              f"ES1% {pnl[pnl &lt;= q01].mean() * 100:+.2f}%")
+pnl, siv, rvol = vrp_sim(40000, rng, prem=0.05)
+print(f"    隐含 − 已实现（波动率点）均值 {np.mean(siv - rvol) * 100:+.2f}；隐含方差 − 已实现方差 均值 {np.mean(siv ** 2 - rvol ** 2):+.4f}")
+
+# ---------------------------------------------------------------
+print("\n[11] 已实现波动率估计量：收盘价 vs Parkinson（高低价）vs Garman–Klass")
+print(f"    布朗运动在 [0,1] 上的极差 R：E[R²] = 4ln2 = {4 * np.log(2):.4f}，E[R⁴] = 9ζ(3) = {9 * 1.2020569:.4f}")
+vr_p = (9 * 1.2020569 - 16 * np.log(2) ** 2) / (4 * np.log(2)) ** 2
+print(f"    单日方差估计的方差（σ=1）：收盘价 r² → 2；Parkinson R²/(4ln2) → {vr_p:.4f}；效率比 {2 / vr_p:.3f}")
+sig_a = 0.6
+for M in [24, 288, 1440]:
+    days = int(min(20000, 6e6 // M))
+    inc = sig_a * np.sqrt(1 / Y / M) * rng.standard_normal((days, M))
+    path = np.concatenate([np.zeros((days, 1)), np.cumsum(inc - 0.5 * sig_a ** 2 / Y / M, axis=1)], axis=1)
+    c = path[:, -1]; hi = path.max(axis=1); lo = path.min(axis=1)
+    v_cc = c ** 2 * Y
+    v_pk = (hi - lo) ** 2 / (4 * np.log(2)) * Y
+    v_gk = (0.5 * (hi - lo) ** 2 - (2 * np.log(2) - 1) * c ** 2) * Y
+    print(f"    每日 {M:&gt;4} 个观测：均值 σ²（真值 {sig_a ** 2}）收盘 {v_cc.mean():.4f}，Parkinson {v_pk.mean():.4f}，GK {v_gk.mean():.4f}；"
+          f"方差比 收盘/Parkinson {v_cc.var() / v_pk.var():.2f}，收盘/GK {v_cc.var() / v_gk.var():.2f}")
+print("    EWMA（λ=0.94）预测 vs 未来 30 天已实现：GARCH(1,1) 模拟日收益（年化长期波动 60%）")
+n = 4000; w_, a_, b_ = (0.36 / Y) * (1 - 0.10 - 0.88), 0.10, 0.88
+h_ = np.empty(n); rr = np.empty(n); h_[0] = 0.36 / Y
+for t in range(n):
+    rr[t] = np.sqrt(h_[t]) * rng.standard_normal()
+    if t + 1 &lt; n: h_[t + 1] = w_ + a_ * rr[t] ** 2 + b_ * h_[t]
+ew = np.empty(n); ew[0] = 0.36 / Y
+for t in range(1, n): ew[t] = 0.94 * ew[t - 1] + 0.06 * rr[t - 1] ** 2
+fut = np.array([np.sqrt(np.mean(rr[t:t + 30] ** 2) * Y) for t in range(100, n - 30)])
+fe = np.sqrt(ew[100:n - 30] * Y)
+gf = np.array([np.sqrt(Y * np.mean([0.36 / Y + (a_ + b_) ** j * (h_[t] - 0.36 / Y) for j in range(30)])) for t in range(100, n - 30)])
+print(f"    corr(EWMA 预测, 未来实现) = {np.corrcoef(fe, fut)[0, 1]:.3f}；corr(GARCH 真条件方差预测, 未来实现) = {np.corrcoef(gf, fut)[0, 1]:.3f}")
+print(f"    RMSE（波动率点）：EWMA {np.sqrt(np.mean((fe - fut) ** 2)) * 100:.2f}，GARCH {np.sqrt(np.mean((gf - fut) ** 2)) * 100:.2f}，常数 60% {np.sqrt(np.mean((0.6 - fut) ** 2)) * 100:.2f}")</code></pre>
+<div class="code-out" id="out-d04">[1] 看涨看跌平价 C − P = S − K·e^{−rT}（与波动率无关）
+    r=0.00, σ=0.6: C=  6933.13, P=  1933.13, C−P=  5000.00, S−Ke^(−rT)=  5000.00
+    r=0.05, σ=0.6: C=  7083.59, P=  1858.02, C−P=  5225.56, S−Ke^(−rT)=  5225.56
+    r=0.05, σ=1.2: C= 10720.78, P=  5495.22, C−P=  5225.56, S−Ke^(−rT)=  5225.56
+    币本位看涨：收益 (S_T−K)^+/S_T BTC，今日价值 = C_USD/S0 = 4112.36/60000 = 0.06854 BTC
+    蒙特卡洛（BTC 计价物测度下 E[(S_T−K)^+/S_T]，40 万条）：0.06856 ± 0.00028 BTC
+
+[2] 单期二叉树：S=100，u=1.2，d=0.9，r=0，K=100 的看涨期权
+    Cu=20.0, Cd=0.0；复制：Δ=(Cu−Cd)/(Su−Sd)=0.6667 股，借款 B=-60.00
+    复制成本 ΔS+B = 6.6667；风险中性 q=(e^r−d)/(u−d)=0.3333，e^(−r)[q·Cu+(1−q)·Cd]=6.6667
+    真实概率 p=0.3：期望收益贴现 6.00 ≠ 价格 6.6667；股票期望收益 -0.010
+    真实概率 p=0.5：期望收益贴现 10.00 ≠ 价格 6.6667；股票期望收益 +0.050
+    真实概率 p=0.8：期望收益贴现 16.00 ≠ 价格 6.6667；股票期望收益 +0.140
+
+[3] 多期二叉树（CRR）：收敛到 Black–Scholes；美式看跌的提前行权
+    BS 参考价（S=K=60000，σ=0.6，T=30 天，r=0）：4112.3644
+    N=   1：CRR= 5147.7528，误差=+1035.3883，N×误差=  +1035.39
+    N=   2：CRR= 3644.4897，误差=-467.8747，N×误差=   -935.75
+    N=  10：CRR= 4010.9953，误差=-101.3691，N×误差=  -1013.69
+    N=  11：CRR= 4206.2964，误差= +93.9320，N×误差=  +1033.25
+    N=  50：CRR= 4091.8554，误差= -20.5091，N×误差=  -1025.45
+    N=  51：CRR= 4132.4715，误差= +20.1071，N×误差=  +1025.46
+    N= 200：CRR= 4107.2272，误差=  -5.1372，N×误差=  -1027.44
+    N= 201：CRR= 4117.4573，误差=  +5.0928，N×误差=  +1023.66
+    N=1000：CRR= 4111.3365，误差=  -1.0280，N×误差=  -1027.96
+    看跌 K=66000，T=180 天，r=5%：欧式 BS 12717.56，美式 CRR(2000) 12927.05，提前行权溢价 209.49（与同为 2000 步的欧式二叉树 12716.80 相比：210.26）
+    同样的美式看跌但 r=0：13774.94，欧式 13775.69（r=0 时提前行权没有价值）
+    美式看涨（无股息，r=5%）：10635.71 vs 欧式 BS 10636.94（相等：永远不提前行权）
+
+[4] Black–Scholes 算例：S=K=60000，σ=0.6，T=30/365，r=0
+    σ√T = 0.17201；d1 = 0.08601，d2 = -0.08601
+    N(d1) = 0.53427，N(d2) = 0.46573；C = 4112.36 USD = 6.854% 现货
+    平值近似 C ≈ S·σ√T/√(2π) = 4117.44
+    数值积分 E_Q[(S_T−K)^+] = 4112.36；Q(S_T&gt;K) = 0.46573（= N(d2)）
+    蒙特卡洛（10^6 条，Q 测度）：4108.19 ± 13.06
+    若用真实漂移 μ=50%/年 求期望（错误做法）：蒙特卡洛 5572.06，解析 e^(μT)·BS(r=μ) = 5576.13；P(S_T&gt;K) = 0.5607
+
+[5] 希腊字母：解析式 vs 有限差分；BS 偏微分方程 Θ + ½σ²S²Γ + rSΔ − rC = 0
+    delta：解析  0.610028   差分  0.610028
+    gamma：解析  2.71141e-05   差分  2.7114e-05
+    vega ：解析  8352.39   差分  8352.39
+    theta：解析 -23260.7   差分 -23260.7
+    rho  ：解析  3830.61   差分  3830.61
+    PDE 残差：1.14e-12
+    交易员单位：vega 83.52 USD/波动率点，theta -63.73 USD/天，rho 38.31 USD/1% 利率
+
+[6] 一次 delta 对冲调整：卖出 1 张平值看涨（同 [4]），一天后 BTC 涨到 61500
+    初始：卖出收 4112.36，买入 Δ = 0.5343 BTC
+    一天后看涨价 4887.40：期权空头 P&amp;L -775.04，现货对冲 P&amp;L +801.40，合计 +26.36
+    Γ–Θ 近似：−½Γ(ΔS)² − Θ·Δt = −½×3.8511e-05×1500² + 68.37 = +25.05
+    盈亏平衡的单日波动 σS√Δt = 1884.3 USD（3.14%）
+    再平衡：新 Δ = 0.5912，需再买入 0.0569 BTC（3500 USD）
+
+[7] 离散 delta 对冲的误差分布（卖出平值看涨，30 天，σ_实现 = σ_隐含 = 60%）
+    N=   7：均值   -1.19，标准差 1281.85，√N×标准差     3391，近似 √(π/4)·vega·σ/√N = 1374.09，偏度 -0.42
+    N=  30：均值   -1.65，标准差  642.06，√N×标准差     3517，近似 √(π/4)·vega·σ/√N =  663.75，偏度 -0.22
+    N= 120：均值   +2.91，标准差  325.00，√N×标准差     3560，近似 √(π/4)·vega·σ/√N =  331.88，偏度 -0.13
+    N= 480：均值   +1.18，标准差  163.19，√N×标准差     3575，近似 √(π/4)·vega·σ/√N =  165.94，偏度 -0.07
+    标准差之比 N=30 / N=120：1.976（理论 2）
+    已实现 ≠ 隐含：卖出时 σ_隐含 = 60%，N = 720（每小时）
+    σ_实现=0.45：按隐含 σ 对冲 均值  +1030.2，sd  343.2；按实现 σ 对冲 均值  +1027.0，sd  100.7；BS(σ_i)−BS(σ_r) =  +1026.4
+    σ_实现=0.60：按隐含 σ 对冲 均值     +2.3，sd  133.2；按实现 σ 对冲 均值     +0.0，sd  134.0；BS(σ_i)−BS(σ_r) =     +0.0
+    σ_实现=0.75：按隐含 σ 对冲 均值  -1025.3，sd  469.2；按实现 σ 对冲 均值  -1026.0，sd  167.8；BS(σ_i)−BS(σ_r) =  -1024.5
+    交易成本（单边比例 k/2）：Leland 调整 σ_L² = σ²[1 + √(2/π)·k/(σ√Δt)]，k 为来回成本
+    N=  30，来回成本 k=10 bp：平均成本   70.52 USD（其中建仓 16.03，再平衡 54.49）；Leland 价差 BS(σ_L)−BS(σ) =   51.78（σ_L=0.6076）
+    N= 120，来回成本 k=10 bp：平均成本  116.05 USD（其中建仓 16.03，再平衡 100.02）；Leland 价差 BS(σ_L)−BS(σ) =  102.92（σ_L=0.6151）
+    N= 120，来回成本 k=40 bp：平均成本  479.93 USD（其中建仓 64.11，再平衡 415.82）；Leland 价差 BS(σ_L)−BS(σ) =  397.47（σ_L=0.6582）
+
+[8] 隐含波动率反解：牛顿法、二分法与 scipy brentq
+    K=60000，T=30 天，价格 4112.3644：牛顿（拐点起点 0.050）0.60000000，4 步；二分 0.60000000，36 步；brentq 0.60000000
+        对照：牛顿从平值近似 √(2π/T)·C/S = 0.599 出发 → 0.6（3 步）
+    K=75000，T=30 天，价格 899.2387：牛顿（拐点起点 2.330）0.70000000，6 步；二分 0.70000000，36 步；brentq 0.70000000
+        对照：牛顿从平值近似 √(2π/T)·C/S = 0.131 出发 → -inf（2 步，失败）
+    K=90000，T=7 天，价格 0.2489：牛顿（拐点起点 6.503）0.80000000，13 步；二分 0.80000000，36 步；brentq 0.80000000
+        对照：牛顿从平值近似 √(2π/T)·C/S = 0.000 出发 → -inf（1 步，失败）
+    平值 Brenner–Subrahmanyam 近似 σ ≈ √(2π/T)·C/S：0.59926（真值 0.6）
+
+[9] 跳扩散（Merton）的价格反推出的隐含波动率：微笑与偏斜
+    λ=5/年，μ_J=+0.00，δ=0.12：总波动 0.5239；ln(K/S)=[-0.3,-0.15,0,0.15,0.3] 的 IV = [0.5438 0.5208 0.5152 0.5262 0.5547]
+    λ=5/年，μ_J=-0.06，δ=0.12：总波动 0.5408；ln(K/S)=[-0.3,-0.15,0,0.15,0.3] 的 IV = [0.5967 0.5524 0.524  0.5134 0.5189]
+    K=   51642：Merton 级数   9167.34，蒙特卡洛   9174.96 ± 24.70
+    K=   60000：Merton 级数   3592.79，蒙特卡洛   3598.11 ± 17.54
+    K=   69710：Merton 级数    763.45，蒙特卡洛    768.28 ± 8.47
+    E_Q[S_T] / S0 = 1.00006（鞅性检验，应为 1）
+    期限结构：同一跳参数下，微笑随期限变平（IV 对 ln(K/S) 的曲率）
+    T=  7 天：ATM IV 0.4999，两翼平均减 ATM = +0.0323
+    T= 30 天：ATM IV 0.5152，两翼平均减 ATM = +0.0150
+    T= 90 天：ATM IV 0.5209，两翼平均减 ATM = +0.0060
+    T=180 天：ATM IV 0.5226，两翼平均减 ATM = +0.0031
+    t 分布的对数收益没有矩母函数：E[e^X] = ∞，不能作为风险中性分布（价格会无穷大）
+    t4 密度 × e^x 在 x=[  0.  50. 100. 150. 200.] 处：[3.7500e-01 1.9830e+14 3.2225e+34 2.2014e+55 2.7091e+76]（发散）
+
+[10] 方差风险溢价：卖出 30 天平值跨式（随机波动 + 跳跃，P 测度）
+    不对冲    ，溢价 0 个波动率点：均值 +0.181%，中位数 +2.257%，sd 10.826%，偏度 -1.48，胜率 0.588，1% 分位 -34.02%，ES1% -45.85%
+    不对冲    ，溢价 5 个波动率点：均值 +1.372%，中位数 +3.502%，sd 10.931%，偏度 -1.60，胜率 0.627，1% 分位 -33.65%，ES1% -46.27%
+    delta 对冲，溢价 0 个波动率点：均值 +0.141%，中位数 +0.366%，sd 3.201%，偏度 -1.02，胜率 0.560，1% 分位 -9.97%，ES1% -13.30%
+    delta 对冲，溢价 5 个波动率点：均值 +1.313%，中位数 +1.361%，sd 3.195%，偏度 -0.72，胜率 0.712，1% 分位 -8.25%，ES1% -11.43%
+    隐含 − 已实现（波动率点）均值 +6.20；隐含方差 − 已实现方差 均值 +0.0624
+
+[11] 已实现波动率估计量：收盘价 vs Parkinson（高低价）vs Garman–Klass
+    布朗运动在 [0,1] 上的极差 R：E[R²] = 4ln2 = 2.7726，E[R⁴] = 9ζ(3) = 10.8185
+    单日方差估计的方差（σ=1）：收盘价 r² → 2；Parkinson R²/(4ln2) → 0.4073；效率比 4.910
+    每日   24 个观测：均值 σ²（真值 0.36）收盘 0.3667，Parkinson 0.2773，GK 0.2428；方差比 收盘/Parkinson 6.19，收盘/GK 11.30
+    每日  288 个观测：均值 σ²（真值 0.36）收盘 0.3642，Parkinson 0.3334，GK 0.3215；方差比 收盘/Parkinson 5.25，收盘/GK 8.31
+    每日 1440 个观测：均值 σ²（真值 0.36）收盘 0.3633，Parkinson 0.3488，GK 0.3432；方差比 收盘/Parkinson 5.02，收盘/GK 7.47
+    EWMA（λ=0.94）预测 vs 未来 30 天已实现：GARCH(1,1) 模拟日收益（年化长期波动 60%）
+    corr(EWMA 预测, 未来实现) = 0.584；corr(GARCH 真条件方差预测, 未来实现) = 0.632
+    RMSE（波动率点）：EWMA 20.51，GARCH 17.91，常数 60% 23.11</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 平价与 σ 无关；币本位价格 0.06854 BTC。[2] 复制成本 = 风险中性价 = 6.6667，与 $p$ 无关。</li>
+  <li>[3] CRR 误差奇偶交替，$N\times$误差约 ±1 025；美式看跌溢价 209.49，$r=0$ 时消失。</li>
+  <li>[4] 算例 4 112.36，数值积分与蒙特卡洛一致。用真实漂移会给出 5 576，这是解析值，蒙特卡洛是 5 572。[5] 希腊字母的公式与差分一致，方程两边只差 $10^{-12}$。</li>
+  <li>[6] 对冲算例 +26.36，近似 +25.05。[7] 对冲误差 ∝ $1/\sqrt N$；σ 估错时，平均损益 ≈ 两个 BS 价格之差。</li>
+  <li>[8] 三个例子里，拐点起点的牛顿法都收敛；平值近似的起点用在虚值期权上就失败。[9] 跳跃产生微笑 / 偏斜，期限越长越平。</li>
+  <li>[10] 卖出跨式：平均为正，分布负偏，左尾厚。[11] 高低价估计量效率约 5 倍，离散采样时低估。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用「我对涨跌的看法」给期权定价。</strong>能被复制的期权，价格由复制成本决定，和看法无关。如果按自己的看法报一个更高的价，别人就会卖给你，再用 BTC 复制，稳赚差价。你的看法只该用来决定要不要持有它。</li>
+  <li><strong>把 $N(d_2)$ 当作真实的行权概率。</strong>它是风险中性概率，假定标的平均只涨无风险利率。真实概率依赖于漂移 $\mu$，可能相差很大。本章的算例里是 0.466 对 0.561。</li>
+  <li><strong>年化口径混用。</strong>加密市场 7×24 交易，日波动率 = 年化 / $\sqrt{365}$。如果照搬股票的 $\sqrt{252}$ 来年化，同一组日收益算出的年化波动率会低约 17%，因为 $\sqrt{252/365}=0.83$。年化之前，先确认一年有多少个观测。</li>
+  <li><strong>以为 delta 对冲消除了所有风险。</strong>它只消除小幅涨跌的方向风险。剩下三样：实际波动比隐含的大（gamma）；隐含波动率本身变了（vega）；价格跳跃时来不及调仓的损失。对冲之后，要继续盯着这三样。</li>
+  <li><strong>用高胜率评价卖期权策略。</strong>负偏收益的胜率天然高，因为亏损集中在少数几次。要看 ES、最大回撤，以及样本是否覆盖了波动率飙升的时期。</li>
+  <li><strong>币本位与 USD 本位混算。</strong>币本位期权的权利金与盈亏以 BTC 计。卖出币本位<em>看跌</em>时，BTC 下跌会同时打击两边：看跌的亏损增加，存作保证金的 BTC 换成 USD 也缩水，两种风险叠加。卖出币本位看涨则不同：亏损发生在上涨时，那时保证金里的币也更值钱。算风险时，先把所有头寸和保证金换成同一种单位。</li>
+  <li><strong>认为微笑说明「BS 错了所以没用」。</strong>BS 的假设确实不成立，但它仍是报价的共同标尺。直接比价格，30 天和 90 天、平值和虚值没法比；换算成 IV，就放在了同一个尺度上。所以交易员用 IV 交流，而不是用价格。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>一个 BTC 看涨期权与一个同行权价、同到期的看跌期权，市场报价 $C=5\,000$、$P=3\,000$。现价 $S=60\,000$，行权价 $K=60\,000$，利率 $r=0$。是否存在套利？如何操作？</p>
+  <details><summary>查看答案</summary>
+    <p>先用平价检查报价，再卖贵的、买便宜的。</p>
+    <p>平价要求 $C-P=S-K=0$，实际 $C-P=2\,000$：看涨相对贵。所以卖看涨、买看跌、买入 1 BTC，买币的钱靠借 60 000。这套做法叫转换。</p>
+    <p>今天的净收入是 $5\,000-3\,000-60\,000+60\,000$ $=2\,000$，四项依次是卖看涨、买看跌、买币、借款。</p>
+    <p>到期时，如果 BTC 高于 60 000，对方行使看涨，用 $K$ 买走你的币；如果低于，你行使看跌，用 $K$ 卖掉币。不管哪种，都收到 $K$，正好还清借款。所以锁定利润 2 000，忽略交易成本与借贷成本。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>两期二叉树：$S_0=100$，每期价格乘以 $u=1.2$ 或 $d=0.9$，利率 $r=0$。求行权价 $K=100$ 的欧式看涨与美式看跌价格。</p>
+  <details><summary>查看答案</summary>
+    <p>从到期日往回倒推，每步按风险中性概率加权平均。记 $V_{1,u}$、$V_{1,d}$ 为第一期涨、跌之后的期权价值。</p>
+    <p>$q=(1-0.9)/(1.2-0.9)=1/3$。终端价格 144、108、81，分别对应涨两次、涨跌各一次、跌两次。</p>
+    <p><strong>欧式看涨</strong>。到期收益 44、8、0。倒推一步：$V_{1,u}=\frac13\times44+\frac23\times8=20$，$V_{1,d}=\frac13\times8=2.667$。再倒推一步：$C_0=\frac13\times20+\frac23\times2.667=8.444$。</p>
+    <p><strong>美式看跌</strong>。到期收益 0、0、19。涨之后 $V_{1,u}=0$。跌之后 $V_{1,d}=\frac23\times19=12.667$，与立即行权 $100-90=10$ 比较，持有更值钱，不提前行权。今天 $P_0=\frac23\times12.667=8.444$，立即行权得 0，也不行权。</p>
+    <p>验证平价：$C-P=0=S-K$ ✓。平价本来只对欧式成立；这里 $r=0$，美式看跌不会提前行权，价格等于欧式，所以也能用。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>ETH 现价 3 000，行权价 $K=3\,300$，年化波动率 $\sigma=0.75$，期限 $T=14/365$ 年，利率 $r=0$。用 Black–Scholes 公式计算 $d_1$、$d_2$、看涨价格，以及币本位报价。</p>
+  <details><summary>查看答案</summary>
+    <p>按手算 BS 的顺序：先算 $\sigma\sqrt T$，再算 $d_1$、$d_2$，查正态分布函数，最后代入 $C=S_0N(d_1)-KN(d_2)$。</p>
+    <p>$\sigma\sqrt T=0.75\times0.19585=0.14689$，$\ln(3000/3300)=-0.09531$。</p>
+    <p>$d_1=(-0.09531+0.5\times0.75^2\times0.03836)/0.14689=(-0.09531+0.01079)/0.14689=-0.5754$，$d_2=-0.5754-0.1469=-0.7223$。</p>
+    <p>$N(d_1)=0.28250$，$N(d_2)=0.23505$。$C=3000\times0.28250-3300\times0.23505=847.50-775.67=71.83$ USD；币本位 $71.83/3000=0.02394$ ETH。</p>
+    <p>这张期权是虚值的，要涨 10% 才到行权价，所以只值现价的 2.4%。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>$\varphi$ 是标准正态密度，$\tau$ 是剩余期限，$d_1$、$d_2$ 是 Black–Scholes 公式里的两个量。证明 $S\varphi(d_1)=Ke^{-r\tau}\varphi(d_2)$，并由此推出看涨期权的 delta 为 $N(d_1)$、vega 为 $S\varphi(d_1)\sqrt\tau$。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>恒等式。</strong>看两个密度的比值。$\varphi(z)\propto e^{-z^2/2}$，所以比值的指数是平方差，再用平方差公式拆开。拆出的两个因子是 $d_1-d_2=\sigma\sqrt\tau$ 和 $d_1+d_2=\frac{2\ln(S/K)+2r\tau}{\sigma\sqrt\tau}$，后者由 $d_1$、$d_2$ 的公式相加得到，$\frac12\sigma^2\tau$ 一正一负抵消了：</p>
+    <p>$\varphi(d_2)/\varphi(d_1)=\exp[\frac12(d_1^2-d_2^2)]=\exp[\frac12(d_1-d_2)(d_1+d_2)]=\exp[\frac12\sigma\sqrt\tau\cdot\frac{2\ln(S/K)+2r\tau}{\sigma\sqrt\tau}]=\frac SKe^{r\tau}$</p>
+    <p>两边乘以 $Ke^{-r\tau}\varphi(d_1)$，就得到要证的式子。</p>
+    <p><strong>delta。</strong>对 $C=SN(d_1)-Ke^{-r\tau}N(d_2)$ 求 $S$ 的导数，$d_1$、$d_2$ 里的 $S$ 用链式法则。因为 $\partial_Sd_1=\partial_Sd_2$，两项可以合并，而方括号正是刚证明的恒等式，等于 0：</p>
+    <p>$C_S=N(d_1)+[S\varphi(d_1)-Ke^{-r\tau}\varphi(d_2)]\partial_Sd_1=N(d_1)$</p>
+    <p><strong>vega。</strong>对 $\sigma$ 求导，再用恒等式把 $Ke^{-r\tau}\varphi(d_2)$ 换成 $S\varphi(d_1)$。最后一步用 $d_1-d_2=\sigma\sqrt\tau$，它对 $\sigma$ 的导数是 $\sqrt\tau$：</p>
+    <p>$C_\sigma=S\varphi(d_1)\partial_\sigma d_1-Ke^{-r\tau}\varphi(d_2)\partial_\sigma d_2=S\varphi(d_1)(\partial_\sigma d_1-\partial_\sigma d_2)=S\varphi(d_1)\sqrt\tau$</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>你持有 delta 中性的 BTC 期权多头组合，美元 gamma $\frac12\Gamma S^2=2\times10^{6}$ USD，也就是乘上 $(\Delta S/S)^2$ 就得到 gamma 带来的盈利。组合的隐含波动率为 60%，利率为 0。若明天 BTC 波动 4%，对冲后盈亏约为多少？波动多少时盈亏为零？</p>
+  <details><summary>查看答案</summary>
+    <p>多头赚的是「已实现方差 − 隐含方差」，把两者都换算到一天：已实现是 $0.04^2=0.0016$，隐含是 $0.36/365\approx0.000986$。</p>
+    <p>$\text{P\&L}\approx\frac12\Gamma S^2[(\Delta S/S)^2-\sigma^2\d t]=2\times10^6\times[0.0016-0.36/365]=2\times10^6\times(0.0016-0.000986)=1\,227$ USD。</p>
+    <p>两者相等时盈亏为零：$|\Delta S/S|=0.6/\sqrt{365}=3.14\%$。明天的 4% 超过了它，所以赚钱，不管是涨还是跌。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>$C(K)$ 是行权价为 $K$ 的欧式看涨价格，$q$ 是到期价格 $S_T$ 的风险中性密度。证明 Breeden–Litzenberger 关系 $\partial^2C/\partial K^2=e^{-rT}q(K)$。它对 BS 模型以外的模型成立吗？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把价格写成积分，对 $K$ 求两次导。</p>
+    <p>价格是贴现的期望，只有 $s\gt K$ 的部分有收益：$C(K)=e^{-rT}\int_K^\infty(s-K)q(s)\d s$。</p>
+    <p>$K$ 出现在两个地方：积分的下限，和被积函数里。莱布尼茨法则要求两处都求导。下限那一项是被积函数在 $s=K$ 处的值，$(K-K)q(K)=0$；被积函数对 $K$ 的导数是 $-q(s)$。所以 $C_K=-e^{-rT}\int_K^\infty q(s)\d s=-e^{-rT}\mathbb Q(S_T\gt K)$。</p>
+    <p>再求一次导，这次 $K$ 只在下限里，积分下限求导带一个负号，负负得正：$C_{KK}=e^{-rT}q(K)$。</p>
+    <p>推导只用了「价格 = 贴现的风险中性期望」，外加 $S_T$ 有密度，没有用到 BS 的假设。所以它对其他无套利模型也成立，这正是从微笑中读出市场隐含分布的依据。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>某基金回测「每周卖出 7 天期 BTC 虚值宽跨式」，也就是同时卖出行权价高于现价的看涨和低于现价的看跌。两年中 95% 的周赚钱，年化夏普比率 3。列出你会追问的三个问题。</p>
+  <details><summary>查看答案</summary>
+    <p>这是典型的「常常小赚、偶尔大亏」，要问的都围绕一点：那次大亏在不在样本里，发生时扛不扛得住。</p>
+    <ol>
+      <li>回测期间是否包含波动率飙升、单日大跌的时期？没有尾部事件的样本，会严重高估负偏策略的夏普比率。A06 讲过，厚尾时样本均值收敛得慢，两年远远不够。</li>
+      <li>最坏一周、1% ES 与最大回撤是多少？是否考虑了保证金追缴与强平（D02）？如果中途被强平，就等不到价格回来了。</li>
+      <li>成交价是否用了中间价？买卖价差与滑点算了没有？剧烈行情中，能否按回测的价格成交？</li>
+    </ol>
+    <p>此外还要问，这个策略是不是从很多个版本里挑出来的。试得多了，总有一个碰巧好看，这是 B18 讲的回测过拟合。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 8</div>
+  <p>单期二叉树里，价格从 $S_0$ 变成 $S_0u$ 或 $S_0d$，$d\lt u$，存款变成 $e^{r\Delta t}$ 倍。证明：若 $e^{r\Delta t}\ge u$，则存在套利。再说明 CRR 中（$u=e^{\sigma\sqrt{\Delta t}}$，$d=1/u$）为什么 $\Delta t$ 足够小时总有 $d\lt e^{r\Delta t}\lt u$。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>套利。</strong>存款不输给标的最好的结果，就卖空标的去存款。卖空 1 份标的，得 $S_0$ 存起来，到期得 $S_0e^{r\Delta t}\ge S_0u\ge S_1$，$S_1$ 是到期的价格。买回标的还掉之后，剩余不会是负数；在下跌状态严格为正，因为 $S_0e^{r\Delta t}\gt S_0d$。没花本钱、不会亏、有正的概率赚，这就是套利。</p>
+    <p><strong>CRR。</strong>三个数取对数再比较。$\ln u=\sigma\sqrt{\Delta t}$，$\ln d=-\sigma\sqrt{\Delta t}$，中间是 $r\Delta t$。$\Delta t$ 变小时，$r\Delta t$ 比 $\sigma\sqrt{\Delta t}$ 缩得更快：例如 $\Delta t$ 缩小到 1/100，前者变成 1/100，后者只变成 1/10。所以 $\Delta t$ 足够小时，$-\sigma\sqrt{\Delta t}\lt r\Delta t\lt\sigma\sqrt{\Delta t}$。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR / ESL / Murphy PML</strong> 均不涉及期权定价；本章对应的是金融工程的标准教材。</li>
+  <li>Hull, <em>Options, Futures, and Other Derivatives</em>：平价、二叉树、BS、希腊字母、波动率微笑的标准参考。</li>
+  <li>Shreve, <em>Stochastic Calculus for Finance I: The Binomial Asset Pricing Model</em> 与 <em>II: Continuous-Time Models</em>：第 I 卷从二叉树严格地建立风险中性定价，第 II 卷给出 Girsanov 定理与 Feynman–Kac。</li>
+  <li>Black &amp; Scholes (1973) The Pricing of Options and Corporate Liabilities，<em>Journal of Political Economy</em>；Merton (1973) Theory of Rational Option Pricing，<em>Bell Journal of Economics and Management Science</em>。</li>
+  <li>Cox, Ross &amp; Rubinstein (1979) Option Pricing: A Simplified Approach，<em>Journal of Financial Economics</em>。</li>
+  <li>Merton (1976) Option Pricing When Underlying Stock Returns Are Discontinuous，<em>Journal of Financial Economics</em>。</li>
+  <li>Leland (1985) Option Pricing and Replication with Transactions Costs，<em>Journal of Finance</em>。</li>
+  <li>Breeden &amp; Litzenberger (1978) Prices of State-Contingent Claims Implicit in Option Prices，<em>Journal of Business</em>。</li>
+  <li>Parkinson (1980) The Extreme Value Method for Estimating the Variance of the Rate of Return，<em>Journal of Business</em>；Garman &amp; Klass (1980) On the Estimation of Security Price Volatilities from Historical Data，<em>Journal of Business</em>。</li>
+  <li>Carr &amp; Wu (2009) Variance Risk Premiums，<em>Review of Financial Studies</em>；Bakshi &amp; Kapadia (2003) Delta-Hedged Gains and the Negative Market Volatility Risk Premium，<em>Review of Financial Studies</em>。</li>
+  <li>Gatheral, <em>The Volatility Surface: A Practitioner's Guide</em>；Derman &amp; Miller, <em>The Volatility Smile</em>；Sinclair, <em>Volatility Trading</em>。</li>
+  <li>Jäckel (2015) Let's Be Rational，<em>Wilmott</em>：机器精度的隐含波动率算法。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex, Y = 365;
+  const Nc = x => M.normCdf(x), phi = x => Math.exp(-0.5 * x * x) / Math.sqrt(2 * Math.PI);
+  /* 快速正态分布函数（Abramowitz–Stegun 26.2.17，误差 < 7.5e-8），只用于大量模拟 */
+  function Nf(x) { const t = 1 / (1 + 0.2316419 * Math.abs(x)); const y = phi(x) * t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429)))); return x >= 0 ? 1 - y : y; }
+  function bs(S, K, T, s, r = 0, kind = 'call') {
+    if (T <= 1e-12) return kind === 'call' ? Math.max(S - K, 0) : Math.max(K - S, 0);
+    const sT = s * Math.sqrt(T), d1 = (Math.log(S / K) + (r + 0.5 * s * s) * T) / sT, d2 = d1 - sT;
+    return kind === 'call' ? S * Nc(d1) - K * Math.exp(-r * T) * Nc(d2) : K * Math.exp(-r * T) * Nc(-d2) - S * Nc(-d1);
+  }
+  function greeks(S, K, T, s, r = 0) {
+    const sT = s * Math.sqrt(T), d1 = (Math.log(S / K) + (r + 0.5 * s * s) * T) / sT, d2 = d1 - sT, p = phi(d1), dK = K * Math.exp(-r * T);
+    return { d1, d2, dc: Nc(d1), dp: Nc(d1) - 1, gamma: p / (S * sT), vega: S * p * Math.sqrt(T),
+      thc: -S * p * s / (2 * Math.sqrt(T)) - r * dK * Nc(d2), thp: -S * p * s / (2 * Math.sqrt(T)) + r * dK * Nc(-d2),
+      rhc: K * T * Math.exp(-r * T) * Nc(d2), rhp: -K * T * Math.exp(-r * T) * Nc(-d2) };
+  }
+  /* 二分法反解 IV：kind 指定用看涨还是看跌价格（虚值一侧数值更稳定） */
+  function ivBis(price, S, K, T, r = 0, kind = 'call') {
+    const lo0 = kind === 'call' ? Math.max(S - K * Math.exp(-r * T), 0) : Math.max(K * Math.exp(-r * T) - S, 0), hi0 = kind === 'call' ? S : K * Math.exp(-r * T);
+    if (!(price > lo0 + 1e-12 * S) || !(price < hi0)) return NaN;
+    let lo = 1e-4, hi = 8;
+    for (let i = 0; i < 80; i++) { const m = 0.5 * (lo + hi); if (bs(S, K, T, m, r, kind) > price) hi = m; else lo = m; if (hi - lo < 1e-8) break; }
+    return 0.5 * (lo + hi);
+  }
+  /* Merton 跳扩散看涨价格（级数） */
+  function merton(S, K, T, s, lam, muJ, dJ, r = 0) {
+    if (lam <= 0) return bs(S, K, T, s, r);
+    const k = Math.exp(muJ + 0.5 * dJ * dJ) - 1, m = lam * (1 + k) * T; let w = Math.exp(-m), tot = 0, cum = 0;
+    for (let n = 0; n < 300; n++) { if (n > 0) w *= m / n; const sn = Math.sqrt(s * s + n * dJ * dJ / T), rn = r - lam * k + n * Math.log(1 + k) / T; tot += w * bs(S, K, T, sn, rn); cum += w; if (n > m + 5 && 1 - cum < 1e-13) break; }
+    return tot;
+  }
+  /* 由看涨价格得到 IV：K < F 时用平价换成看跌（r = 0） */
+  const ivOTM = (C, S, K, T) => (K < S ? ivBis(C - (S - K), S, K, T, 0, 'put') : ivBis(C, S, K, T, 0, 'call'));
+  const fmtUSD = v => (Math.abs(v) >= 1e4 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2));
+  const S0 = 60000, K0 = 60000, T0 = 30 / Y;
+
+  /* ====================== 图 1：组合构建器 ====================== */
+  (function () {
+    const s = { st: 'bull', K: 60000, w: 8000, iv: 0.6, el: 0 };
+    const ST = {
+      call: { label: '买入看涨', legs: (K, w) => [['C', K, 1]] },
+      put: { label: '买入看跌', legs: (K, w) => [['P', K, 1]] },
+      cov: { label: '备兑看涨', legs: (K, w) => [['S', 0, 1], ['C', K + w, -1]] },
+      prot: { label: '保护性看跌', legs: (K, w) => [['S', 0, 1], ['P', K - w, 1]] },
+      bull: { label: '牛市价差', legs: (K, w) => [['C', K, 1], ['C', K + w, -1]] },
+      strad: { label: '买入跨式', legs: (K, w) => [['C', K, 1], ['P', K, 1]] },
+      sstr: { label: '卖出宽跨式', legs: (K, w) => [['C', K + w, -1], ['P', K - w, -1]] },
+      fly: { label: '蝶式', legs: (K, w) => [['C', K - w, 1], ['C', K, -2], ['C', K + w, 1]] },
+      syn: { label: '合成远期', legs: (K, w) => [['C', K, 1], ['P', K, -1]] },
+    };
+    const ro = SC.readout('ro-pay');
+    SC.select('ctl-pay', { label: '策略', options: Object.entries(ST).map(([v, o]) => ({ value: v, label: o.label })), value: s.st, onChange: v => { s.st = v; ch.update(); } });
+    SC.slider('ctl-pay', { label: '中心行权价 $K$', min: 40000, max: 80000, step: 1000, value: s.K, onInput: v => { s.K = v; ch.update(); } });
+    SC.slider('ctl-pay', { label: '行权价间距 $w$', min: 2000, max: 20000, step: 1000, value: s.w, onInput: v => { s.w = v; ch.update(); } });
+    SC.slider('ctl-pay', { label: '隐含波动率', min: 0.2, max: 1.5, step: 0.05, value: s.iv, fmt: v => v.toFixed(2), onInput: v => { s.iv = v; ch.update(); } });
+    SC.slider('ctl-pay', { label: '已过天数', min: 0, max: 30, step: 1, value: s.el, onInput: v => { s.el = v; ch.update(); } });
+    const val = (L, S, T) => (L[0] === 'S' ? S : bs(S, L[1], T, s.iv, 0, L[0] === 'C' ? 'call' : 'put'));
+    const ch = SC.chart('ch-pay', P => {
+      const legs = ST[s.st].legs(s.K, s.w), prem = M.sum(legs.map(L => L[2] * val(L, S0, T0)));
+      const xs = M.linspace(20000, 100000, 401), pe = xs.map(x => M.sum(legs.map(L => L[2] * val(L, x, 0))) - prem), pm = xs.map(x => M.sum(legs.map(L => L[2] * val(L, x, Math.max(T0 - s.el / Y, 0)))) - prem);
+      const be = []; for (let i = 1; i < xs.length; i++) if ((pe[i - 1] < 0) !== (pe[i] < 0) && pe[i] !== pe[i - 1]) be.push(xs[i - 1] + (xs[i] - xs[i - 1]) * (-pe[i - 1]) / (pe[i] - pe[i - 1]));
+      const slopeHi = M.sum(legs.map(L => (L[0] === 'P' ? 0 : L[2]))), g = [0, ...legs.filter(L => L[0] !== 'S').map(L => L[1])].map(x => M.sum(legs.map(L => L[2] * val(L, x, 0))) - prem); /* 到期盈亏分段线性：极值只在 S=0 或行权价处 */
+      const mx = slopeHi > 0 ? '无上限' : fmtUSD(Math.max(...g)), mn = slopeHi < 0 ? '无下限（亏损无限）' : fmtUSD(Math.min(...g));
+      const legTxt = legs.map(L => `${L[2] > 0 ? '买' : '卖'} ${Math.abs(L[2])} ${L[0] === 'S' ? 'BTC 现货' : (L[0] === 'C' ? '看涨' : '看跌') + ' $K=' + L[1] + '$'}（${L[0] === 'S' ? fmtUSD(S0) : fmtUSD(val(L, S0, T0))}）`).join('，');
+      ro.set(`${legTxt} &nbsp;·&nbsp; 净权利金 ${prem >= 0 ? '支付' : '收入'} $${fmtUSD(Math.abs(prem))}$ USD &nbsp;·&nbsp; 盈亏平衡点 ${be.length ? be.map(b => '$' + Math.round(b) + '$').join('、') : '无'} &nbsp;·&nbsp; 到期最大盈利 ${mx}，最大亏损 ${mn}`);
+      const ks = [...new Set(legs.filter(L => L[0] !== 'S').map(L => L[1]))];
+      return { data: [{ x: xs, y: pe, mode: 'lines', line: { color: P.c[1], width: 3 }, name: '到期盈亏' }, { x: xs, y: pm, mode: 'lines', line: { color: P.c[0], width: 2, dash: 'dash' }, name: `${s.el} 天后按市值` }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, width: 1 } }, { type: 'line', x0: S0, x1: S0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }].concat(ks.map(k => ({ type: 'line', x0: k, x1: k, yref: 'paper', y0: 0, y1: 0.06, line: { color: P.c[2], width: 3 } }))),
+          xaxis: { title: { text: '到期 BTC 价格 S_T（USD）' } }, yaxis: { title: { text: '盈亏（USD）' } } } };
+    });
+  })();
+
+  /* ====================== 图 2：平价 ====================== */
+  (function () {
+    const s = { sig: 0.6, r: 0.05, T: 30, K: 55000, dev: 0 };
+    const ro = SC.readout('ro-pcp');
+    SC.slider('ctl-pcp', { label: '$\\sigma$', min: 0.2, max: 1.5, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; up(); } });
+    SC.slider('ctl-pcp', { label: '利率 $r$', min: 0, max: 0.1, step: 0.005, value: s.r, fmt: v => (v * 100).toFixed(1) + '%', onInput: v => { s.r = v; up(); } });
+    SC.slider('ctl-pcp', { label: '到期天数', min: 1, max: 365, step: 1, value: s.T, onInput: v => { s.T = v; up(); } });
+    SC.slider('ctl-pcp', { label: '$K$', min: 40000, max: 80000, step: 1000, value: s.K, onInput: v => { s.K = v; up(); } });
+    SC.slider('ctl-pcp', { label: '看跌报价偏离（USD）', min: -500, max: 500, step: 50, value: s.dev, onInput: v => { s.dev = v; up(); } });
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-pcp-l', P => {
+      const T = s.T / Y, xs = M.linspace(30000, 90000, 121), c = xs.map(x => bs(x, s.K, T, s.sig, s.r)), p = xs.map(x => bs(x, s.K, T, s.sig, s.r, 'put'));
+      const C = bs(S0, s.K, T, s.sig, s.r), Pf = bs(S0, s.K, T, s.sig, s.r, 'put'), Pm = Pf + s.dev, fwd = S0 - s.K * Math.exp(-s.r * T);
+      let arb = '平价成立，无套利';
+      if (s.dev > 0) arb = `看跌偏贵：卖看跌（收 $${fmtUSD(Pm)}$）、买看涨、卖空 1 BTC、存入 $Ke^{-rT}=${fmtUSD(s.K * Math.exp(-s.r * T))}$ → 今天净收入 $${fmtUSD(s.dev)}$，到期各项抵消`;
+      if (s.dev < 0) arb = `看跌偏便宜：买看跌（付 $${fmtUSD(Pm)}$）、卖看涨、买入 1 BTC、借入 $Ke^{-rT}$ → 今天净收入 $${fmtUSD(-s.dev)}$，到期各项抵消`;
+      ro.set(`$S_0=60000$：$C=${fmtUSD(C)}$，$P=${fmtUSD(Pf)}$，$C-P=${fmtUSD(C - Pf)}$，$S_0-Ke^{-rT}=${fmtUSD(fwd)}$ &nbsp;·&nbsp; 市场看跌报价 $${fmtUSD(Pm)}$ &nbsp;·&nbsp; ${arb}`);
+      return { data: [{ x: xs, y: c, mode: 'lines', line: { color: P.c[0], width: 2 }, name: 'C' }, { x: xs, y: p, mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'P' }, { x: xs, y: c.map((v, i) => v - p[i]), mode: 'lines', line: { color: P.c[2], width: 4 }, name: 'C − P' }, { x: xs, y: xs.map(x => x - s.K * Math.exp(-s.r * T)), mode: 'lines', line: { color: P.ink, width: 1.5, dash: 'dash' }, name: 'S − Ke^(−rT)' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '今天的 BTC 价格 S（USD）' } }, yaxis: { title: { text: '价格（USD）' } } } };
+    });
+    const chR = SC.chart('ch-pcp-r', P => { const xs = M.linspace(30000, 90000, 121);
+      return { data: [{ x: xs, y: xs.map(x => Math.max(x - s.K, 0)), mode: 'lines', line: { color: P.c[0], width: 2 }, name: '买看涨' }, { x: xs, y: xs.map(x => -Math.max(s.K - x, 0)), mode: 'lines', line: { color: P.c[1], width: 2 }, name: '卖看跌' }, { x: xs, y: xs.map(x => x - s.K), mode: 'lines', line: { color: P.c[2], width: 4 }, name: '之和 = S_T − K' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '到期价格 S_T（USD）' } }, yaxis: { title: { text: '到期收益（USD）' } } } }; });
+  })();
+
+  /* ====================== 图 3：单期二叉树 ====================== */
+  (function () {
+    const s = { u: 1.2, d: 0.9, r: 0, K: 100, p: 0.5 };
+    const ro = SC.readout('ro-bin1');
+    SC.slider('ctl-bin1', { label: '$u$', min: 1.02, max: 1.5, step: 0.01, value: s.u, fmt: v => v.toFixed(2), onInput: v => { s.u = v; up(); } });
+    SC.slider('ctl-bin1', { label: '$d$', min: 0.6, max: 0.99, step: 0.01, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; up(); } });
+    SC.slider('ctl-bin1', { label: '每期利率 $r\\Delta t$', min: 0, max: 0.1, step: 0.005, value: s.r, fmt: v => v.toFixed(3), onInput: v => { s.r = v; up(); } });
+    SC.slider('ctl-bin1', { label: '$K$', min: 80, max: 120, step: 1, value: s.K, onInput: v => { s.K = v; up(); } });
+    SC.slider('ctl-bin1', { label: '真实上涨概率 $p$', min: 0.05, max: 0.95, step: 0.01, value: s.p, fmt: v => v.toFixed(2), onInput: v => { s.p = v; up(); } });
+    function up() { chT.update(); chP.update(); }
+    const calc = () => { const Su = 100 * s.u, Sd = 100 * s.d, Cu = Math.max(Su - s.K, 0), Cd = Math.max(Sd - s.K, 0), D = (Cu - Cd) / (Su - Sd), B = Math.exp(-s.r) * (s.u * Cd - s.d * Cu) / (s.u - s.d), q = (Math.exp(s.r) - s.d) / (s.u - s.d); return { Su, Sd, Cu, Cd, D, B, C: D * 100 + B, q }; };
+    const chT = SC.chart('ch-bin1-t', P => { const c = calc();
+      const ok = c.q > 0 && c.q < 1;
+      ro.set(`复制：$\\Delta=${F(c.D, 4)}$，$B=${F(c.B, 3)}$ &nbsp;·&nbsp; 价格 $C_0=\\Delta S_0+B=${F(c.C, 4)}$ &nbsp;·&nbsp; $q=${F(c.q, 4)}$，$e^{-r\\Delta t}[qC_u+(1-q)C_d]=${F(Math.exp(-s.r) * (c.q * c.Cu + (1 - c.q) * c.Cd), 4)}$ &nbsp;·&nbsp; 用 $p$ 求期望再贴现：$${F(Math.exp(-s.r) * (s.p * c.Cu + (1 - s.p) * c.Cd), 4)}$；$\\P$ 下标的期望收益 $${F(s.p * s.u + (1 - s.p) * s.d - 1, 3)}$` + (ok ? '' : ' &nbsp;·&nbsp; <b>⚠ $q\\notin(0,1)$：$d\\lt e^{r\\Delta t}\\lt u$ 不成立，存在套利</b>'));
+      return { data: [{ x: [0, 1], y: [100, c.Su], mode: 'lines', line: { color: P.axis, width: 2 }, hoverinfo: 'skip' }, { x: [0, 1], y: [100, c.Sd], mode: 'lines', line: { color: P.axis, width: 2 }, hoverinfo: 'skip' },
+        { x: [0, 1, 1], y: [100, c.Su, c.Sd], mode: 'markers+text', marker: { size: 16, color: [P.c[0], P.c[2], P.c[1]] }, text: [`S=100<br>C=${c.C.toFixed(3)}`, `S=${c.Su.toFixed(1)}<br>C_u=${c.Cu.toFixed(2)}`, `S=${c.Sd.toFixed(1)}<br>C_d=${c.Cd.toFixed(2)}`], textposition: ['top center', 'middle right', 'middle right'], textfont: { size: 13, color: P.ink }, hoverinfo: 'skip' }],
+        layout: { showlegend: false, xaxis: { range: [-0.25, 1.6], tickvals: [0, 1], ticktext: ['今天', '一期后'], title: { text: '时间' } }, yaxis: { title: { text: '价格' }, range: [Math.min(c.Sd, 80) - 8, Math.max(c.Su, 120) + 12] } } }; });
+    const chP = SC.chart('ch-bin1-p', P => { const c = calc(), ps = M.linspace(0, 1, 51);
+      return { data: [{ x: ps, y: ps.map(p => Math.exp(-s.r) * (p * c.Cu + (1 - p) * c.Cd)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '用 p 求期望再贴现' }, { x: [0, 1], y: [c.C, c.C], mode: 'lines', line: { color: P.c[0], width: 3 }, name: '复制成本（价格）' },
+        { x: [s.p], y: [Math.exp(-s.r) * (s.p * c.Cu + (1 - s.p) * c.Cd)], mode: 'markers', marker: { size: 11, color: P.c[1] }, name: '当前 p', showlegend: false }, { x: [c.q], y: [c.C], mode: 'markers', marker: { size: 11, color: P.c[0], symbol: 'diamond' }, name: 'p = q' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '真实上涨概率 p' }, range: [0, 1] }, yaxis: { title: { text: '期权价值' } } } }; });
+  })();
+
+  /* ====================== 图 4：CRR ====================== */
+  function crr(S, K, T, sig, r, N, kind, amer, nShow) {
+    const dt = T / N, u = Math.exp(sig * Math.sqrt(dt)), d = 1 / u, q = (Math.exp(r * dt) - d) / (u - d), disc = Math.exp(-r * dt);
+    const pay = x => (kind === 'call' ? Math.max(x - K, 0) : Math.max(K - x, 0));
+    let V = new Float64Array(N + 1); for (let j = 0; j <= N; j++) V[j] = pay(S * Math.pow(u, N - 2 * j));
+    const levels = [];
+    if (nShow !== undefined && N <= nShow) levels[N] = { S: Array.from({ length: N + 1 }, (_, j) => S * Math.pow(u, N - 2 * j)), V: Array.from(V), ex: new Array(N + 1).fill(false) };
+    for (let n = N - 1; n >= 0; n--) {
+      const ex = nShow !== undefined && n <= nShow ? [] : null;
+      for (let j = 0; j <= n; j++) { let v = disc * (q * V[j] + (1 - q) * V[j + 1]); if (amer) { const e = pay(S * Math.pow(u, n - 2 * j)); if (e > v + 1e-9) { v = e; if (ex) ex[j] = true; } } V[j] = v; if (ex && ex[j] === undefined) ex[j] = false; }
+      if (ex) levels[n] = { S: Array.from({ length: n + 1 }, (_, j) => S * Math.pow(u, n - 2 * j)), V: Array.from(V.slice(0, n + 1)), ex };
+    }
+    return { price: V[0], levels };
+  }
+  (function () {
+    const s = { N: 6, kind: 'ec', T: 30, r: 0, K: 60000 };
+    const ro = SC.readout('ro-crr');
+    let cache = null;
+    SC.slider('ctl-crr', { label: '步数 $N$', min: 1, max: 300, step: 1, value: s.N, onInput: v => { s.N = v; up(false); } });
+    SC.segmented('ctl-crr', { label: '合约', options: [{ value: 'ec', label: '欧式看涨' }, { value: 'ep', label: '欧式看跌' }, { value: 'ap', label: '美式看跌' }], value: s.kind, onChange: v => { s.kind = v; up(true); } });
+    SC.slider('ctl-crr', { label: '$K$', min: 40000, max: 90000, step: 1000, value: s.K, onInput: v => { s.K = v; up(true); } });
+    SC.slider('ctl-crr', { label: '到期天数', min: 7, max: 365, step: 1, value: s.T, onInput: v => { s.T = v; up(true); } });
+    SC.slider('ctl-crr', { label: '$r$', min: 0, max: 0.1, step: 0.005, value: s.r, fmt: v => (v * 100).toFixed(1) + '%', onInput: v => { s.r = v; up(true); } });
+    const kindOf = () => (s.kind === 'ec' ? 'call' : 'put');
+    function series() { const T = s.T / Y; cache = { ns: M.range(1, 301), v: M.range(1, 301).map(n => crr(S0, s.K, T, 0.6, s.r, n, kindOf(), s.kind === 'ap').price), bs: bs(S0, s.K, T, 0.6, s.r, kindOf()) }; }
+    function up(full) { if (full || !cache) series(); chT.update(); chC.update(); }
+    series();
+    const chT = SC.chart('ch-crr-t', P => { const T = s.T / Y, nS = Math.min(s.N, 8), res = crr(S0, s.K, T, 0.6, s.r, s.N, kindOf(), s.kind === 'ap', 8), xs = [], ys = [], cs = [], tx = [], exX = [], exY = [], lx = [], ly = [];
+      const dt = T / s.N, u = Math.exp(0.6 * Math.sqrt(dt));
+      for (let n = 0; n <= nS; n++) { const L = res.levels[n]; for (let j = 0; j <= n; j++) { xs.push(n); ys.push(L.S[j]); cs.push(L.V[j]); tx.push(`第 ${n} 步<br>S = ${Math.round(L.S[j])}<br>V = ${L.V[j].toFixed(2)}${L.ex[j] ? '<br>提前行权' : ''}`); if (L.ex[j]) { exX.push(n); exY.push(L.S[j]); } if (n < nS) { lx.push(n, n + 1, null, n, n + 1, null); ly.push(L.S[j], L.S[j] * u, null, L.S[j], L.S[j] / u, null); } } }
+      const q = (Math.exp(s.r * dt) - 1 / u) / (u - 1 / u);
+      ro.set(`$N=${s.N}$：$\\Delta t=${F(dt * Y, 3)}$ 天，$u=${F(u, 5)}$，$q=${F(q, 5)}$ &nbsp;·&nbsp; 二叉树价格 $${F(res.price, 4)}$，欧式 BS $${F(cache.bs, 4)}$，差 $${F(res.price - cache.bs, 3)}$` + (s.kind === 'ap' ? '' : `，$N\\times$差 $${F(s.N * (res.price - cache.bs), 1)}$`) + (s.kind === 'ap' ? ` &nbsp;·&nbsp; 同步数的欧式看跌 $${F(crr(S0, s.K, T, 0.6, s.r, s.N, 'put', false).price, 2)}$，提前行权溢价 $${F(res.price - crr(S0, s.K, T, 0.6, s.r, s.N, 'put', false).price, 2)}$` : ''));
+      return { data: [{ x: lx, y: ly, mode: 'lines', line: { color: SC.alpha(P.ink2, 0.35), width: 1 }, hoverinfo: 'skip', showlegend: false },
+        { x: xs, y: ys, mode: 'markers', marker: { size: 13, color: cs, colorscale: SC.sequentialScale(P), showscale: false, line: { color: P.axis, width: 1 } }, text: tx, hovertemplate: '%{text}<extra></extra>', showlegend: false },
+        { x: exX, y: exY, mode: 'markers', marker: { size: 20, color: 'rgba(0,0,0,0)', line: { color: P.critical, width: 2.5 } }, name: '提前行权', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: `步（共 ${s.N} 步，显示前 ${nS} 步）` }, dtick: 1 }, yaxis: { title: { text: 'BTC 价格（USD）' } } } }; });
+    const chC = SC.chart('ch-crr-c', P => ({ data: [{ x: cache.ns, y: cache.v, mode: 'lines', line: { color: P.c[0], width: 1.5 }, name: '二叉树价格' }, { x: [s.N], y: [cache.v[s.N - 1]], mode: 'markers', marker: { size: 11, color: P.c[1] }, name: `N=${s.N}` }],
+      layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: cache.bs, y1: cache.bs, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '步数 N' }, type: 'log' }, yaxis: { title: { text: '期权价格（USD）' }, range: [cache.bs - Math.max(60, 3 * Math.abs(cache.v[9] - cache.bs)), cache.bs + Math.max(60, 3 * Math.abs(cache.v[9] - cache.bs), cache.v[299] - cache.bs + 60)] } } }));
+  })();
+
+  /* ====================== 图 5：风险中性密度 ====================== */
+  (function () {
+    const s = { K: 60000, sig: 0.6, T: 30, mu: 0.5 };
+    const ro = SC.readout('ro-rn');
+    SC.slider('ctl-rn', { label: '$K$', min: 40000, max: 90000, step: 1000, value: s.K, onInput: v => { s.K = v; up(); } });
+    SC.slider('ctl-rn', { label: '$\\sigma$', min: 0.2, max: 1.2, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; up(); } });
+    SC.slider('ctl-rn', { label: '到期天数', min: 3, max: 180, step: 1, value: s.T, onInput: v => { s.T = v; up(); } });
+    SC.slider('ctl-rn', { label: '真实漂移 $\\mu$', min: -1, max: 1.5, step: 0.05, value: s.mu, fmt: v => (v * 100).toFixed(0) + '%', onInput: v => { s.mu = v; up(); } });
+    function up() { chD.update(); chI.update(); }
+    const lnpdf = (x, m, sd) => (x <= 0 ? 0 : Math.exp(-0.5 * ((Math.log(x) - m) / sd) ** 2) / (x * sd * Math.sqrt(2 * Math.PI)));
+    const par = () => { const T = s.T / Y, sd = s.sig * Math.sqrt(T); return { T, sd, mq: Math.log(S0) - 0.5 * s.sig * s.sig * T, mp: Math.log(S0) + (s.mu - 0.5 * s.sig * s.sig) * T }; };
+    const chD = SC.chart('ch-rn-d', P => { const { T, sd, mq, mp } = par(), hi = S0 * Math.exp(4.2 * sd + Math.max(0, s.mu * T)), lo = S0 * Math.exp(-4.2 * sd + Math.min(0, s.mu * T)), xs = M.linspace(lo, hi, 400), xr = xs.filter(x => x >= s.K);
+      const g = greeks(S0, s.K, T, s.sig), C = bs(S0, s.K, T, s.sig), upper = S0 * Math.exp(12 * sd), num = M.integrate(x => (x - s.K) * lnpdf(x, mq, sd), s.K, upper, 1e-7), pP = 1 - Nc((Math.log(s.K) - mp) / sd), eP = M.integrate(x => (x - s.K) * lnpdf(x, mp, sd), s.K, S0 * Math.exp(12 * sd + Math.abs(s.mu) * T), 1e-7);
+      ro.set(`$\\sigma\\sqrt T=${F(sd, 5)}$，$d_1=${F(g.d1, 5)}$，$d_2=${F(g.d2, 5)}$，$N(d_1)=${F(Nc(g.d1), 5)}$，$N(d_2)=\\mathbb Q(S_T\\gt K)=${F(Nc(g.d2), 5)}$ &nbsp;·&nbsp; BS $C=${F(C, 2)}$，数值积分 $${F(num, 2)}$ &nbsp;·&nbsp; 真实测度：$\\P(S_T\\gt K)=${F(pP, 4)}$，「$\\E_\\P$ 收益」$=${F(eP, 2)}$（不是价格）`);
+      return { data: [{ x: xr, y: xr.map(x => lnpdf(x, mq, sd)), mode: 'lines', fill: 'tozeroy', fillcolor: SC.alpha(P.c[0], 0.25), line: { width: 0 }, name: 'ℚ(S_T>K)', hoverinfo: 'skip' }, { x: xs, y: xs.map(x => lnpdf(x, mq, sd)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '风险中性 ℚ' }, { x: xs, y: xs.map(x => lnpdf(x, mp, sd)), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: '真实 ℙ' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', x0: s.K, x1: s.K, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '到期价格 S_T（USD）' } }, yaxis: { title: { text: '密度' }, showticklabels: false } } }; });
+    const chI = SC.chart('ch-rn-i', P => { const { sd, mq } = par(), hi = S0 * Math.exp(4.5 * sd), xs = M.linspace(s.K, Math.max(hi, s.K * 1.05), 300);
+      return { data: [{ x: xs, y: xs.map(x => (x - s.K) * lnpdf(x, mq, sd)), mode: 'lines', fill: 'tozeroy', fillcolor: SC.alpha(P.c[2], 0.25), line: { color: P.c[2], width: 2.5 }, name: '(S_T − K)⁺·q(S_T)' }],
+        layout: { showlegend: false, xaxis: { title: { text: '到期价格 S_T（USD）' }, range: [Math.min(s.K, S0) * 0.95, Math.max(hi, s.K * 1.05)] }, yaxis: { title: { text: '被积函数（面积 = C）' } } } }; });
+  })();
+
+  /* ====================== 图 6：希腊字母 ====================== */
+  (function () {
+    const s = { g: 'gamma', sig: 0.6, T: 30, r: 0 };
+    const ro = SC.readout('ro-greek');
+    SC.segmented('ctl-greek', { label: '希腊字母', options: [{ value: 'delta', label: 'delta' }, { value: 'gamma', label: 'gamma' }, { value: 'vega', label: 'vega' }, { value: 'theta', label: 'theta' }, { value: 'rho', label: 'rho' }], value: s.g, onChange: v => { s.g = v; up(); } });
+    SC.slider('ctl-greek', { label: '$\\sigma$', min: 0.2, max: 1.5, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; up(); } });
+    SC.slider('ctl-greek', { label: '剩余天数', min: 1, max: 180, step: 1, value: s.T, onInput: v => { s.T = v; up(); } });
+    SC.slider('ctl-greek', { label: '$r$', min: 0, max: 0.1, step: 0.005, value: s.r, fmt: v => (v * 100).toFixed(1) + '%', onInput: v => { s.r = v; up(); } });
+    function up() { chS.update(); chT.update(); }
+    const UNIT = { delta: '（BTC / 张）', gamma: '（每 1 000 USD 的 delta 变化）', vega: '（USD / 波动率点）', theta: '（USD / 天）', rho: '（USD / 1% 利率）' };
+    const pick = (S, T, w) => { const g = greeks(S, 60000, T, s.sig, s.r); return { delta: [g.dc, g.dp], gamma: [g.gamma * 1000, g.gamma * 1000], vega: [g.vega / 100, g.vega / 100], theta: [g.thc / Y, g.thp / Y], rho: [g.rhc / 100, g.rhp / 100] }[w]; };
+    const chS = SC.chart('ch-greek-s', P => { const xs = M.linspace(30000, 90000, 241), T = s.T / Y, v = xs.map(x => pick(x, T, s.g)), a = pick(60000, T, s.g);
+      ro.set(`平值（$S=K=60000$）、${s.T} 天：看涨 ${s.g} $=${F(a[0], 4)}$，看跌 $=${F(a[1], 4)}$ ${UNIT[s.g]}` + (s.g === 'theta' && s.r === 0 ? ` &nbsp;·&nbsp; 检查 $-\\frac12\\sigma^2S^2\\Gamma/365=${F(-0.5 * s.sig * s.sig * 3.6e9 * greeks(60000, 60000, T, s.sig, 0).gamma / Y, 4)}$` : ''));
+      return { data: [{ x: xs, y: v.map(p => p[0]), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '看涨' }, { x: xs, y: v.map(p => p[1]), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: '看跌' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 60000, x1: 60000, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: 'BTC 价格 S（USD）' } }, yaxis: { title: { text: s.g + ' ' + UNIT[s.g] } } } }; });
+    const chT = SC.chart('ch-greek-t', P => { const ds = M.linspace(1, 180, 180), v = ds.map(d => pick(60000, d / Y, s.g));
+      return { data: [{ x: ds, y: v.map(p => p[0]), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '看涨' }, { x: ds, y: v.map(p => p[1]), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: '看跌' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.T, x1: s.T, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '剩余天数（平值）' } }, yaxis: { title: { text: s.g } } } }; });
+  })();
+
+  /* ====================== 图 7：一步对冲 ====================== */
+  (function () {
+    const s = { S1: 61500, dt: 1 };
+    const ro = SC.readout('ro-step');
+    SC.slider('ctl-step', { label: '经过 $\\d t$ 后的价格', min: 54000, max: 66000, step: 100, value: s.S1, onInput: v => { s.S1 = v; ch.update(); } });
+    SC.slider('ctl-step', { label: '经过天数', min: 0.25, max: 5, step: 0.25, value: s.dt, fmt: v => v.toFixed(2), onInput: v => { s.dt = v; ch.update(); } });
+    const g0 = greeks(S0, K0, T0, 0.6), C0 = bs(S0, K0, T0, 0.6);
+    const ch = SC.chart('ch-step', P => { const T1 = T0 - s.dt / Y, xs = M.linspace(52000, 68000, 321);
+      const ex = x => C0 - bs(x, K0, T1, 0.6) + g0.dc * (x - S0), ap = x => -0.5 * g0.gamma * (x - S0) ** 2 - g0.thc * s.dt / Y, un = x => C0 - bs(x, K0, T1, 0.6);
+      const be = 0.6 * S0 * Math.sqrt(s.dt / Y), C1 = bs(s.S1, K0, T1, 0.6), g1 = greeks(s.S1, K0, T1, 0.6);
+      ro.set(`卖出收 $${F(C0, 2)}$，买入 $\\Delta_0=${F(g0.dc, 4)}$ BTC &nbsp;·&nbsp; 新期权价 $${F(C1, 2)}$：期权 P&amp;L $${F(C0 - C1, 2)}$，对冲 P&amp;L $${F(g0.dc * (s.S1 - S0), 2)}$，合计 $${F(ex(s.S1), 2)}$ &nbsp;·&nbsp; 近似 $-\\frac12\\Gamma(\\Delta S)^2-\\Theta\\d t=${F(ap(s.S1), 2)}$ &nbsp;·&nbsp; 盈亏平衡 $\\pm\\sigma S\\sqrt{\\d t}=\\pm${F(be, 1)}$ &nbsp;·&nbsp; 再平衡：新 $\\Delta=${F(g1.dc, 4)}$，买入 $${F(g1.dc - g0.dc, 4)}$ BTC`);
+      return { data: [{ x: xs, y: xs.map(ex), mode: 'lines', line: { color: P.c[0], width: 3 }, name: '对冲后（精确）' }, { x: xs, y: xs.map(ap), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: 'Γ–Θ 近似' }, { x: xs, y: xs.map(un), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.6), width: 1.5, dash: 'dot' }, name: '未对冲（右轴）', yaxis: 'y2' }, { x: [s.S1], y: [ex(s.S1)], mode: 'markers', marker: { size: 11, color: P.c[0] }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, margin: { r: 60 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, width: 1 } }, { type: 'line', x0: S0 - be, x1: S0 - be, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: S0 + be, x1: S0 + be, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }],
+          xaxis: { title: { text: '新的 BTC 价格（USD）' } }, yaxis: { title: { text: '对冲后盈亏（USD）' }, range: [-400, 250] }, yaxis2: Object.assign({}, SC.baseAxis(P), { overlaying: 'y', side: 'right', title: { text: '未对冲盈亏（USD）' }, showgrid: false, range: [-8000, 5000] }) } }; });
+  })();
+
+  /* ====================== 图 8：对冲模拟 ====================== */
+  (function () {
+    const NS = [5, 7, 15, 30, 60, 120, 240, 480, 720];
+    const s = { ni: 3, sr: 0.6, si: 0.6, k: 0, hd: 'imp' };
+    const ro = SC.readout('ro-hedge');
+    let R0, D;
+    SC.slider('ctl-hedge', { label: '对冲次数 $N$', min: 0, max: NS.length - 1, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; up(); } });
+    SC.slider('ctl-hedge', { label: '已实现波动率 $\\sigma_r$', min: 0.3, max: 0.9, step: 0.05, value: s.sr, fmt: v => v.toFixed(2), onInput: v => { s.sr = v; up(); } });
+    SC.slider('ctl-hedge', { label: '隐含波动率 $\\sigma_i$', min: 0.3, max: 0.9, step: 0.05, value: s.si, fmt: v => v.toFixed(2), onInput: v => { s.si = v; up(); } });
+    SC.slider('ctl-hedge', { label: '来回成本（bp）', min: 0, max: 40, step: 5, value: s.k, onInput: v => { s.k = v; up(); } });
+    SC.segmented('ctl-hedge', { label: 'delta 用', options: [{ value: 'imp', label: '隐含 σ' }, { value: 'real', label: '已实现 σ' }], value: s.hd, onChange: v => { s.hd = v; up(); } });
+    const seeder = SC.seedControl('ctl-hedge', { seed: 404, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), N = NS[s.ni], dt = T0 / N, nP = 1000, nShow = 20, hs = s.hd === 'imp' ? s.si : s.sr, c1 = s.k / 2e4, C0 = bs(S0, K0, T0, s.si);
+      const pnl = new Float64Array(nP), costs = new Float64Array(nP), paths = [];
+      for (let p = 0; p < nP; p++) { let S = S0, cash = C0, pos = 0, cst = 0; const tr = p < nShow ? [0] : null;
+        for (let k = 0; k < N; k++) { const tau = T0 - k * dt, dl = Nf((Math.log(S / K0) + 0.5 * hs * hs * tau) / (hs * Math.sqrt(tau))); const c = c1 * Math.abs(dl - pos) * S; cash -= (dl - pos) * S + c; cst += c; pos = dl;
+          S *= Math.exp(-0.5 * s.sr * s.sr * dt + s.sr * Math.sqrt(dt) * R.normal());
+          if (tr) tr.push(cash + pos * S - bs(S, K0, T0 - (k + 1) * dt, s.si)); }
+        pnl[p] = cash + pos * S - Math.max(S - K0, 0); costs[p] = cst; if (tr) paths.push(tr); }
+      D = { N, pnl: Array.from(pnl), cost: M.mean(Array.from(costs)), paths, ts: M.range(0, N + 1).map(k => k * dt * Y) }; }
+    function up() { comp(); chP.update(); chH.update(); }
+    comp();
+    const chP = SC.chart('ch-hedge-p', P => ({ data: D.paths.map((tr, i) => ({ x: D.ts, y: tr, mode: 'lines', line: { color: SC.alpha(P.c[i % 6], 0.75), width: 1.3 }, hoverinfo: 'skip', showlegend: false })),
+      layout: { shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '天' } }, yaxis: { title: { text: '累计按市值盈亏（USD）' } } } }));
+    const chH = SC.chart('ch-hedge-h', P => { const x = D.pnl, mu = M.mean(x), sd = M.sd(x), lo = Math.min(...x), hi = Math.max(...x), h = M.histogram(x, lo, hi, 50), vega = greeks(S0, K0, T0, s.si).vega, approx = Math.sqrt(Math.PI / 4) * vega * s.si / Math.sqrt(D.N);
+      ro.set(`$N=${D.N}$：均值 $${F(mu, 1)}$，标准差 $${F(sd, 1)}$，$\\sqrt N\\times$标准差 $${F(Math.sqrt(D.N) * sd, 0)}$ &nbsp;·&nbsp; 近似 $\\sqrt{\\pi/4}\\,\\text{vega}\\,\\sigma/\\sqrt N=${F(approx, 1)}$（$\\sigma_r=\\sigma_i$ 时适用） &nbsp;·&nbsp; $\\text{BS}(\\sigma_i)-\\text{BS}(\\sigma_r)=${F(bs(S0, K0, T0, s.si) - bs(S0, K0, T0, s.sr), 1)}$ &nbsp;·&nbsp; 平均交易成本 $${F(D.cost, 1)}$ &nbsp;·&nbsp; 1% 分位 $${F(M.quantile(x, 0.01), 0)}$`);
+      return { data: [{ type: 'bar', x: h.centers, y: h.counts, marker: { color: SC.alpha(P.c[0], 0.7) }, width: h.width, hovertemplate: '%{x:.0f}：%{y}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: mu, x1: mu, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], width: 2 } }, { type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '到期盈亏（USD）' } }, yaxis: { title: { text: '路径数' } } } }; });
+  })();
+
+  /* ====================== 图 9：IV 反解 ====================== */
+  (function () {
+    const s = { sig: 0.7, K: 75000, T: 30, s0: 0.13, m: 'newton' };
+    const ro = SC.readout('ro-iv');
+    SC.segmented('ctl-iv', { label: '方法', options: [{ value: 'newton', label: '牛顿（自定起点）' }, { value: 'infl', label: '牛顿（拐点起点）' }, { value: 'bis', label: '二分' }], value: s.m, onChange: v => { s.m = v; ch.update(); } });
+    SC.slider('ctl-iv', { label: '真实 σ', min: 0.2, max: 1.5, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; ch.update(); } });
+    SC.slider('ctl-iv', { label: '$K$', min: 50000, max: 100000, step: 1000, value: s.K, onInput: v => { s.K = v; ch.update(); } });
+    SC.slider('ctl-iv', { label: '到期天数', min: 2, max: 90, step: 1, value: s.T, onInput: v => { s.T = v; ch.update(); } });
+    SC.slider('ctl-iv', { label: '起点 $\\sigma_0$', min: 0.05, max: 3, step: 0.01, value: s.s0, fmt: v => v.toFixed(2), onInput: v => { s.s0 = v; ch.update(); } });
+    const ch = SC.chart('ch-iv', P => { const T = s.T / Y, target = bs(S0, s.K, T, s.sig), sx = M.linspace(0.005, 3, 300), sStar = Math.sqrt(2 * Math.abs(Math.log(S0 / s.K)) / T);
+      const it = [], tr = []; let msg = '';
+      if (s.m === 'bis') { let lo = 1e-4, hi = 5; for (let n = 1; n <= 60; n++) { const m = 0.5 * (lo + hi), f = bs(S0, s.K, T, m) - target; it.push([n, m, f]); if (f > 0) hi = m; else lo = m; if (hi - lo < 1e-10) break; } msg = `二分 ${it.length} 步，$\\hat\\sigma=${F(it[it.length - 1][1], 8)}$`; }
+      else { let x = s.m === 'infl' ? Math.max(sStar, 0.05) : s.s0; it.push([0, x, bs(S0, s.K, T, x) - target]); const lx = [], ly = [];
+        for (let n = 1; n <= 40; n++) { const f = bs(S0, s.K, T, x) - target, v = greeks(S0, s.K, T, x).vega, xn = v > 0 ? x - f / v : -Infinity; lx.push(x, Math.min(Math.max(xn, -0.2), 3.2), null); ly.push(target + f, target, null);
+          if (!Number.isFinite(xn) || xn <= 0 || xn > 50) { it.push([n, xn, NaN]); msg = `第 ${n} 步跳到 $\\sigma=${Number.isFinite(xn) ? F(xn, 3) : (xn > 0 ? '+\\infty' : '-\\infty')}$，越界失败`; break; }
+          lx.push(xn, xn, null); ly.push(target, bs(S0, s.K, T, xn), null); x = xn; it.push([n, x, bs(S0, s.K, T, x) - target]); if (Math.abs(f / v) < 1e-10) { msg = `牛顿 ${n} 步收敛，$\\hat\\sigma=${F(x, 8)}$`; break; } }
+        tr.push({ x: lx, y: ly, mode: 'lines', line: { color: P.c[1], width: 1.5 }, name: '切线迭代', hoverinfo: 'skip' }); }
+      const pts = it.filter(r => Number.isFinite(r[1]) && r[1] > 0 && r[1] < 3.2);
+      ro.set(`目标价格 $${F(target, 4)}$（真实 σ = ${s.sig}）&nbsp;·&nbsp; 拐点 $\\sigma^*=${F(sStar, 3)}$ &nbsp;·&nbsp; ${msg || '未在 40 步内收敛'}<br>` + it.slice(0, 8).map(r => `$n=${r[0]}$：$\\sigma=${Number.isFinite(r[1]) ? F(r[1], 6) : '\\pm\\infty'}$` + (Number.isFinite(r[2]) ? `，$C-C_{\\text{mkt}}=${F(r[2], 3)}$` : '')).join(' &nbsp;|&nbsp; '));
+      return { data: [{ x: sx, y: sx.map(v => bs(S0, s.K, T, v)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'C(σ)' }].concat(tr, [{ x: pts.map(r => r[1]), y: pts.map(r => bs(S0, s.K, T, r[1])), mode: 'markers+text', text: pts.map(r => (r[0] <= 5 ? String(r[0]) : '')), textposition: 'top left', marker: { size: 9, color: P.c[1] }, name: '迭代点' }, { x: [sStar], y: [bs(S0, s.K, T, Math.max(sStar, 1e-4))], mode: 'markers', marker: { size: 12, symbol: 'triangle-up', color: P.c[2] }, name: '拐点 σ*' }]),
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: target, y1: target, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'σ' }, range: [0, 3] }, yaxis: { title: { text: '看涨价格 C(σ)（USD）' } } } }; });
+  })();
+
+  /* ====================== 图 10：微笑 ====================== */
+  (function () {
+    const s = { lam: 5, mu: 0, dJ: 0.12, T: 30 }, sig = 0.45;
+    const ro = SC.readout('ro-smile');
+    let R0;
+    SC.slider('ctl-smile', { label: '跳强度 $\\lambda$（每年）', min: 0, max: 20, step: 0.5, value: s.lam, fmt: v => v.toFixed(1), onInput: v => { s.lam = v; up(); } });
+    SC.slider('ctl-smile', { label: '跳均值 $\\mu_J$', min: -0.15, max: 0.1, step: 0.01, value: s.mu, fmt: v => v.toFixed(2), onInput: v => { s.mu = v; up(); } });
+    SC.slider('ctl-smile', { label: '跳幅标准差 $\\delta$', min: 0.02, max: 0.25, step: 0.01, value: s.dJ, fmt: v => v.toFixed(2), onInput: v => { s.dJ = v; up(); } });
+    SC.slider('ctl-smile', { label: '到期天数', min: 3, max: 180, step: 1, value: s.T, onInput: v => { s.T = v; up(); } });
+    const seeder = SC.seedControl('ctl-smile', { seed: 1010, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); chI.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function up() { chI.update(); chD.update(); }
+    const tot = () => Math.sqrt(sig * sig + s.lam * (s.mu * s.mu + s.dJ * s.dJ));
+    const chI = SC.chart('ch-smile-i', P => { const T = s.T / Y, W = Math.max(0.15, Math.min(0.8, 0.4 * Math.sqrt(s.T / 30))), ks = M.linspace(-W, W, 41), iv = ks.map(k => ivOTM(merton(S0, S0 * Math.exp(k), T, sig, s.lam, s.mu, s.dJ), S0, S0 * Math.exp(k), T));
+      const R = SC.rng(R0), n = 8000, kap = Math.exp(s.mu + 0.5 * s.dJ * s.dJ) - 1, X = new Float64Array(n);
+      for (let i = 0; i < n; i++) { const nj = s.lam > 0 ? R.poisson(s.lam * T) : 0; X[i] = (-s.lam * kap - 0.5 * sig * sig) * T + sig * Math.sqrt(T) * R.normal() + s.mu * nj + (nj ? s.dJ * Math.sqrt(nj) * R.normal() : 0); }
+      const mk = M.linspace(-0.75 * W, 0.75 * W, 7), mcx = [], mcy = [], eup = [], edn = [];
+      mk.forEach(k => { const K = S0 * Math.exp(k), put = K < S0, pay = Array.from(X, x => (put ? Math.max(K - S0 * Math.exp(x), 0) : Math.max(S0 * Math.exp(x) - K, 0))), m = M.mean(pay), se = M.sd(pay) / Math.sqrt(n), kind = put ? 'put' : 'call';
+        const v = ivBis(m, S0, K, T, 0, kind), vu = ivBis(m + 2 * se, S0, K, T, 0, kind), vd = ivBis(Math.max(m - 2 * se, 1e-9), S0, K, T, 0, kind); if (Number.isFinite(v)) { mcx.push(k); mcy.push(v); eup.push(Number.isFinite(vu) ? vu - v : 0); edn.push(Number.isFinite(vd) ? v - vd : v); } });
+      const at = k => ivOTM(merton(S0, S0 * Math.exp(k), T, sig, s.lam, s.mu, s.dJ), S0, S0 * Math.exp(k), T);
+      const pts = [-0.3, -0.15, 0, 0.15, 0.3].map(at);
+      ro.set(`总波动率 $${F(tot(), 4)}$ &nbsp;·&nbsp; $\\ln(K/S)=-0.3,-0.15,0,0.15,0.3$ 的 IV：$${pts.map(v => F(v, 4)).join(',\\ ')}$ &nbsp;·&nbsp; 左翼 − 右翼（$\\pm0.15$）$${F((pts[1] - pts[3]) * 100, 2)}$ 个点，两翼平均 − 平值 $${F((0.5 * (pts[1] + pts[3]) - pts[2]) * 100, 2)}$ 个点`);
+      return { data: [{ x: ks, y: iv, mode: 'lines', line: { color: P.c[0], width: 3 }, name: 'Merton → IV' }, { x: mcx, y: mcy, mode: 'markers', marker: { size: 8, color: P.c[1] }, error_y: { type: 'data', symmetric: false, array: eup, arrayminus: edn, color: P.c[1] }, name: '蒙特卡洛 ±2SE' }, { x: [-W, W], y: [sig, sig], mode: 'lines', line: { color: P.ink2, dash: 'dot' }, name: '扩散 σ' }, { x: [-W, W], y: [tot(), tot()], mode: 'lines', line: { color: P.c[2], dash: 'dash' }, name: '总波动率' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'ln(K/S)' } }, yaxis: { title: { text: '隐含波动率' } } } }; });
+    const chD = SC.chart('ch-smile-d', P => { const T = s.T / Y, kap = Math.exp(s.mu + 0.5 * s.dJ * s.dJ) - 1, m0 = (-s.lam * kap - 0.5 * sig * sig) * T, lt = s.lam * T, sdT = tot() * Math.sqrt(T), xs = M.linspace(-6 * sdT, 6 * sdT, 301);
+      const dens = x => { let w = Math.exp(-lt), d = 0; for (let n = 0; n < 200; n++) { if (n > 0) w *= lt / n; const sd = Math.sqrt(sig * sig * T + n * s.dJ * s.dJ); d += w * M.normPdf(x, m0 + n * s.mu, sd); if (n > lt + 5 && w < 1e-14) break; } return d; };
+      const mean = m0 + lt * s.mu;
+      return { data: [{ x: xs, y: xs.map(dens), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '跳扩散' }, { x: xs, y: xs.map(x => M.normPdf(x, mean, sdT)), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '同均值同方差正态' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'ln(S_T/S_0)' } }, yaxis: { title: { text: '密度（对数刻度）' }, type: 'log', range: [-4, Math.log10(1 / (sig * Math.sqrt(T) * 2.2))] } } }; });
+  })();
+
+  /* ====================== 图 11：IV 曲面 ====================== */
+  (function () {
+    const s = { v0: 0.8, lam: 5, mu: 0, view: '3d' }, vb = 0.45 * 0.45, kap = 6, dJ = 0.12;
+    const ro = SC.readout('ro-surf');
+    SC.slider('ctl-surf', { label: '当前波动 $\\sqrt{v_0}$', min: 0.3, max: 1.2, step: 0.05, value: s.v0, fmt: v => v.toFixed(2), onInput: v => { s.v0 = v; ch.update(); } });
+    SC.slider('ctl-surf', { label: '跳强度 $\\lambda$', min: 0, max: 20, step: 1, value: s.lam, onInput: v => { s.lam = v; ch.update(); } });
+    SC.slider('ctl-surf', { label: '跳均值 $\\mu_J$', min: -0.15, max: 0.1, step: 0.01, value: s.mu, fmt: v => v.toFixed(2), onInput: v => { s.mu = v; ch.update(); } });
+    SC.segmented('ctl-surf', { label: '视图', options: [{ value: '3d', label: '3D 曲面' }, { value: 'heat', label: '热力图' }], value: s.view, onChange: v => { s.view = v; ch.update(); } });
+    const Td = [3, 7, 14, 30, 60, 90, 180], ks = M.linspace(-0.4, 0.4, 17);
+    const ch = SC.chart('ch-surf', P => { const z = Td.map(d => { const T = d / Y, v0 = s.v0 * s.v0, sd = Math.sqrt(vb + (v0 - vb) * (1 - Math.exp(-kap * T)) / (kap * T)); return ks.map(k => { const v = ivOTM(merton(S0, S0 * Math.exp(k), T, sd, s.lam, s.mu, dJ), S0, S0 * Math.exp(k), T); return Number.isFinite(v) ? v : null; }); });
+      const atm = i => z[i][8], wing = i => 0.5 * (z[i][6] + z[i][10]) - z[i][8];
+      ro.set(`平值 IV：7 天 $${F(atm(1), 4)}$，30 天 $${F(atm(3), 4)}$，180 天 $${F(atm(6), 4)}$ &nbsp;·&nbsp; $\\ln(K/F)=\\pm0.1$ 两翼平均 − 平值：7 天 $${F(wing(1) * 100, 2)}$ 个点，180 天 $${F(wing(6) * 100, 2)}$ 个点 &nbsp;·&nbsp; $\\ln(K/F)=-0.2$ 减 $+0.2$（30 天）$${F((z[3][4] - z[3][12]) * 100, 2)}$ 个点`);
+      if (s.view === 'heat') return { data: [{ type: 'heatmap', x: ks, y: Td.map(String), z, colorscale: SC.sequentialScale(P), colorbar: { title: { text: 'IV' }, tickfont: { color: P.ink2 } }, hovertemplate: 'ln(K/F)=%{x:.2f}<br>%{y} 天<br>IV=%{z:.3f}<extra></extra>' }], layout: { xaxis: { title: { text: 'ln(K/F)' } }, yaxis: { title: { text: '到期天数' }, type: 'category' } } };
+      return { data: [{ type: 'surface', x: ks, y: Td, z, colorscale: SC.sequentialScale(P), showscale: false, hovertemplate: 'ln(K/F)=%{x:.2f}<br>%{y} 天<br>IV=%{z:.3f}<extra></extra>' }], layout: { margin: { l: 0, r: 0, t: 0, b: 0 }, scene: { xaxis: { title: { text: 'ln(K/F)' }, tickvals: [-0.3, -0.15, 0, 0.15, 0.3] }, yaxis: { title: { text: '到期天数' }, nticks: 5 }, zaxis: { title: { text: 'IV' }, nticks: 4 }, aspectmode: 'manual', aspectratio: { x: 1.15, y: 1.15, z: 0.75 }, camera: { eye: { x: 1.3, y: -1.3, z: 0.5 }, center: { x: 0, y: 0, z: -0.28 } }, domain: { x: [0, 1], y: [0, 1] } } } }; });
+  })();
+
+  /* ====================== 图 12：方差风险溢价 ====================== */
+  (function () {
+    const s = { prem: 5, xi: 1.0, lam: 2, hedge: 'none' };
+    const ro = SC.readout('ro-vrp');
+    let R0, D;
+    SC.slider('ctl-vrp', { label: '溢价（波动率点）', min: 0, max: 10, step: 1, value: s.prem, onInput: v => { s.prem = v; up(); } });
+    SC.slider('ctl-vrp', { label: '波动率的波动 $\\xi$', min: 0.2, max: 1.6, step: 0.1, value: s.xi, fmt: v => v.toFixed(1), onInput: v => { s.xi = v; up(); } });
+    SC.slider('ctl-vrp', { label: '跳强度 $\\lambda$（每年）', min: 0, max: 6, step: 0.5, value: s.lam, fmt: v => v.toFixed(1), onInput: v => { s.lam = v; up(); } });
+    SC.segmented('ctl-vrp', { label: '对冲', options: [{ value: 'none', label: '不对冲' }, { value: 'daily', label: '每日 delta 对冲' }], value: s.hedge, onChange: v => { s.hedge = v; up(); } });
+    const seeder = SC.seedControl('ctl-vrp', { seed: 1212, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), n = 4000, steps = 30, T = steps / Y, dt = T / steps, kappa = 4, th = 0.36, muJ = -0.08, dJ = 0.06, prem = s.prem / 100, hedge = s.hedge === 'daily';
+      const pnl = [], rvs = [], ivs = [];
+      for (let i = 0; i < n; i++) { let v = R.gamma(2 * kappa * th / (s.xi * s.xi), s.xi * s.xi / (2 * kappa)); const ev = th + (v - th) * (1 - Math.exp(-kappa * T)) / (kappa * T), siv = Math.sqrt(ev + s.lam * (muJ * muJ + dJ * dJ)) + prem;
+        const c0 = bs(1, 1, T, siv), cash0 = 2 * c0; let S = 1, cash = cash0, pos = 0, rv = 0;
+        for (let k = 0; k < steps; k++) { if (hedge) { const tau = T - k * dt, dl = 2 * Nf((Math.log(S) + 0.5 * siv * siv * tau) / (siv * Math.sqrt(tau))) - 1; cash -= (dl - pos) * S; pos = dl; }
+          const nj = s.lam > 0 ? R.poisson(s.lam * dt) : 0, jump = nj ? muJ * nj + dJ * Math.sqrt(nj) * R.normal() : 0, ret = -0.5 * v * dt + Math.sqrt(v * dt) * R.normal() + jump; rv += ret * ret; S *= Math.exp(ret);
+          v = Math.max(v + kappa * (th - v) * dt + s.xi * Math.sqrt(Math.max(v, 0) * dt) * R.normal(), 1e-6); }
+        pnl.push((cash + pos * S - Math.abs(S - 1)) * 100); rvs.push(Math.sqrt(rv / T)); ivs.push(siv); }
+      D = { pnl, rvs, ivs }; }
+    function up() { comp(); chH.update(); chS.update(); }
+    comp();
+    const chH = SC.chart('ch-vrp-h', P => { const x = D.pnl, mu = M.mean(x), sd = M.sd(x), q01 = M.quantile(x, 0.01), tail = x.filter(v => v <= q01), sk = M.mean(x.map(v => ((v - mu) / sd) ** 3)), lo = Math.min(...x), hi = Math.max(...x), h = M.histogram(x, lo, hi, 70);
+      ro.set(`均值 $${F(mu, 3)}\\%$，中位数 $${F(M.quantile(x, 0.5), 3)}\\%$，标准差 $${F(sd, 3)}\\%$，偏度 $${F(sk, 2)}$，胜率 $${F(M.mean(x.map(v => (v > 0 ? 1 : 0))), 3)}$ &nbsp;·&nbsp; 1% 分位 $${F(q01, 2)}\\%$，1% ES $${F(M.mean(tail), 2)}\\%$ &nbsp;·&nbsp; 平均（隐含 − 已实现）$${F(M.mean(D.ivs.map((v, i) => v - D.rvs[i])) * 100, 2)}$ 个波动率点`);
+      return { data: [{ type: 'bar', x: h.centers, y: h.counts, width: h.width, marker: { color: SC.alpha(P.c[0], 0.75) }, hovertemplate: '%{x:.1f}%：%{y}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: mu, x1: mu, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[2], width: 2.5 } }, { type: 'line', x0: q01, x1: q01, yref: 'paper', y0: 0, y1: 1, line: { color: P.critical, width: 2, dash: 'dash' } }], xaxis: { title: { text: '卖出跨式的盈亏（% 现价）' } }, yaxis: { title: { text: '次数' } } } }; });
+    const chS = SC.chart('ch-vrp-s', P => ({ data: [{ x: D.rvs, y: D.pnl, mode: 'markers', marker: { size: 3.5, color: SC.alpha(P.c[1], 0.35) }, hoverinfo: 'skip' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', x0: M.mean(D.ivs), x1: M.mean(D.ivs), yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, width: 1 } }], xaxis: { title: { text: '30 天已实现波动率（年化）' }, range: [0, 2] }, yaxis: { title: { text: '盈亏（% 现价）' } } } }));
+  })();
+
+  /* ====================== 图 13：波动率估计量 ====================== */
+  (function () {
+    const MS = [6, 24, 96, 288, 1440];
+    const s = { n: 20, mi: 4 };
+    const ro = SC.readout('ro-rv');
+    let R0, D;
+    SC.slider('ctl-rv', { label: '窗口 $n$（天）', min: 5, max: 30, step: 1, value: s.n, onInput: v => { s.n = v; up(); } });
+    SC.slider('ctl-rv', { label: '每日观测数 $M$', min: 0, max: MS.length - 1, step: 1, value: s.mi, fmt: v => String(MS[v]), onInput: v => { s.mi = v; up(); } });
+    const seeder = SC.seedControl('ctl-rv', { seed: 1313, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), Mo = MS[s.mi], reps = 200, sg = 0.6, h = sg * Math.sqrt(1 / Y / Mo), dr = -0.5 * sg * sg / Y / Mo, c2 = 2 * Math.log(2) - 1, out = { cc: [], pk: [], gk: [] };
+      for (let r = 0; r < reps; r++) { let scc = 0, spk = 0, sgk = 0;
+        for (let d = 0; d < s.n; d++) { let x = 0, hi = 0, lo = 0; for (let j = 0; j < Mo; j++) { x += dr + h * R.normal(); if (x > hi) hi = x; if (x < lo) lo = x; } const rg = hi - lo; scc += x * x; spk += rg * rg / (4 * Math.log(2)); sgk += 0.5 * rg * rg - c2 * x * x; }
+        out.cc.push(scc * Y / s.n); out.pk.push(spk * Y / s.n); out.gk.push(Math.max(sgk, 0) * Y / s.n); }
+      D = out; }
+    function up() { comp(); chH.update(); chB.update(); }
+    comp();
+    const NAMES = [['cc', '收盘价'], ['pk', 'Parkinson'], ['gk', 'Garman–Klass']];
+    const chH = SC.chart('ch-rv-h', P => { const all = NAMES.map(([k]) => D[k].map(Math.sqrt)), lo = Math.min(...all.flat()), hi = Math.max(...all.flat());
+      const vr = k => M.variance(D.cc) / M.variance(D[k]);
+      ro.set(NAMES.map(([k, nm]) => `${nm}：$\\overline{\\hat\\sigma^2}=${F(M.mean(D[k]), 4)}$，$\\overline{\\hat\\sigma}=${F(M.mean(D[k].map(Math.sqrt)), 3)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 方差比 收盘 / Parkinson $${F(vr('pk'), 2)}$，收盘 / GK $${F(vr('gk'), 2)}$（真值 $\\sigma^2=0.36$）`);
+      return { data: NAMES.map(([k, nm], i) => { const h = M.histogram(D[k].map(Math.sqrt), lo, hi, 40); return { type: 'bar', x: h.centers, y: h.counts, width: h.width, name: nm, marker: { color: SC.alpha(P.c[i], 0.5) } }; }),
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 0.6, x1: 0.6, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '年化波动率估计 σ̂' } }, yaxis: { title: { text: '次数（200 次重复）' } } } }; });
+    const chB = SC.chart('ch-rv-b', P => { const st = NAMES.map(([k]) => { const v = D[k].map(Math.sqrt); return [M.mean(v), M.sd(v)]; });
+      return { data: [{ x: NAMES.map(n => n[1]), y: st.map(v => v[0]), mode: 'markers', marker: { size: 12, color: [P.c[0], P.c[1], P.c[2]] }, error_y: { type: 'data', array: st.map(v => v[1]), color: P.ink2, thickness: 2 } }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.6, y1: 0.6, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: 'σ̂ 的均值 ± 1 sd' }, range: [0.2, 0.9] } } }; });
+  })();
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a03', label: 'A03 连续分布', x: 9, y: 10, chapter: 'A03', tip: '对数正态与「配方」给出 BS 积分' },
+    { id: 'a06', label: 'A06 极限定理', x: 9, y: 37, chapter: 'A06', tip: 'CLT：二叉树收敛到对数正态 / BS' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 64, chapter: 'A07', tip: '估计量的效率：收盘价 vs 高低价' },
+    { id: 'd03', label: 'D03 随机微积分', x: 9, y: 91, chapter: 'D03', tip: 'GBM、Itô 引理、跳扩散：本章的模型基础' },
+    { id: 'self', label: 'D04 期权与波动率', x: 45, y: 50, self: true, tip: '复制、风险中性、BS、希腊字母、IV、VRP' },
+    { id: 'd02', label: 'D02 交易机制', x: 82, y: 10, chapter: 'D02', tip: '期货基差给出利率；AMM 流动性头寸 ≈ 卖出期权' },
+    { id: 'a15', label: 'A15 GARCH', x: 82, y: 37, chapter: 'A15', tip: 'GARCH / EWMA 预测是隐含波动率的统计对照' },
+    { id: 'c06', label: 'C06 极值与 ES', x: 82, y: 64, chapter: 'C06', tip: '卖出期权的尾部风险用 VaR / ES 度量' },
+    { id: 'd05', label: 'D05 组合与协方差', x: 82, y: 91, chapter: 'D05', tip: '波动率与协方差估计、期权提供前瞻波动信息' },
+  ], [
+    { from: 'a03', to: 'self' }, { from: 'a06', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'd03', to: 'self' },
+    { from: 'd02', to: 'self' }, { from: 'a15', to: 'self' }, { from: 'self', to: 'c06' }, { from: 'self', to: 'd05' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-d04', () => {
+    const rows = [];
+    { const T = 30 / Y, c = bs(S0, 55000, T, 1.2, 0.05), p = bs(S0, 55000, T, 1.2, 0.05, 'put'); rows.push({ name: '平价：$C-P=S-Ke^{-rT}$（$r=5\\%$，$\\sigma=1.2$）', analytic: S0 - 55000 * Math.exp(-0.05 * T), numeric: c - p, tol: 1e-6 }); }
+    { const D = (20 - 0) / (120 - 90), B = (1.2 * 0 - 0.9 * 20) / 0.3, q = (1 - 0.9) / 0.3; rows.push({ name: '一期二叉树：复制成本 $\\Delta S_0+B=6.6667$', analytic: 20 / 3, numeric: D * 100 + B, tol: 1e-10 }); rows.push({ name: '一期二叉树：$q\\,C_u=6.6667$（$q=1/3$）', analytic: D * 100 + B, numeric: q * 20, tol: 1e-10 }); rows.push({ name: '一期二叉树：借款 $B=-60$', analytic: -60, numeric: B, tol: 1e-10 }); }
+    const C_ex = bs(S0, K0, T0, 0.6);
+    rows.push({ name: 'BS 算例：$C=4112.36$', analytic: 4112.36, numeric: C_ex, tol: 0.005 });
+    rows.push({ name: 'BS 算例：$N(d_2)=0.46573$', analytic: 0.46573, numeric: Nc(-0.5 * 0.6 * Math.sqrt(T0)), tol: 5e-6 });
+    { const v = crr(S0, K0, T0, 0.6, 0, 1000, 'call', false).price; rows.push({ name: 'CRR $N=1000$ ≈ BS（误差 $\\approx-1.03$）', analytic: C_ex, numeric: v, tol: 1.2 }); rows.push({ name: 'CRR：$N\\times$误差 ≈ −1028（$N=1000$）', analytic: -1027.96, numeric: 1000 * (v - C_ex), tol: 0.5 }); }
+    rows.push({ name: 'CRR $N=10$：4010.9953', analytic: 4010.9953, numeric: crr(S0, K0, T0, 0.6, 0, 10, 'call', false).price, tol: 1e-3 });
+    { const T = 180 / Y; rows.push({ name: '美式看涨（无分红，$r=5\\%$）= 欧式（CRR 500 步）', analytic: crr(S0, K0, T, 0.6, 0.05, 500, 'call', false).price, numeric: crr(S0, K0, T, 0.6, 0.05, 500, 'call', true).price, tol: 1e-8 }); rows.push({ name: '美式看跌 $r=0$：提前行权溢价 = 0', analytic: crr(S0, 66000, T, 0.6, 0, 500, 'put', false).price, numeric: crr(S0, 66000, T, 0.6, 0, 500, 'put', true).price, tol: 1e-8 }); rows.push({ name: '美式看跌 $r=5\\%$：溢价 ≈ 210.26（同步数欧式 CRR 为基准，500 步）', analytic: 210.26, numeric: crr(S0, 66000, T, 0.6, 0.05, 500, 'put', true).price - crr(S0, 66000, T, 0.6, 0.05, 500, 'put', false).price, tol: 0.5 }); }
+    { const sd = 0.6 * Math.sqrt(T0), m = Math.log(S0) - 0.5 * sd * sd, q = x => Math.exp(-0.5 * ((Math.log(x) - m) / sd) ** 2) / (x * sd * Math.sqrt(2 * Math.PI));
+      rows.push({ name: '路线 (a)：$\\int_K^\\infty(s-K)q(s)\\,ds$ = BS 价格', analytic: C_ex, numeric: M.integrate(x => (x - K0) * q(x), K0, S0 * 8, 1e-8), tol: 1e-3 });
+      rows.push({ name: '$\\int_K^\\infty q(s)\\,ds=N(d_2)$', analytic: Nc(-0.5 * sd), numeric: M.integrate(q, K0, S0 * 8, 1e-12), tol: 1e-7 });
+      const h = 20, bl = (bs(S0, K0 + h, T0, 0.6) - 2 * C_ex + bs(S0, K0 - h, T0, 0.6)) / (h * h); rows.push({ name: 'Breeden–Litzenberger：$\\partial^2C/\\partial K^2=q(K)$', analytic: q(K0), numeric: bl, tol: 1e-3, relative: true });
+      const R = SC.rng(4040), n = 200000; let sum = 0, sum2 = 0; for (let i = 0; i < n; i++) { const p = Math.max(S0 * Math.exp(-0.5 * sd * sd + sd * R.normal()) - K0, 0); sum += p; sum2 += p * p; } const mc = sum / n, se = Math.sqrt(sum2 / n - mc * mc) / Math.sqrt(n);
+      rows.push({ name: '蒙特卡洛（$\\mathbb Q$，$2\\times10^5$ 条）≈ BS', analytic: C_ex, numeric: mc, tol: 3 * se, note: `3 个标准误 = ${(3 * se).toFixed(1)}` });
+      const Rb = SC.rng(4041); let sb = 0; for (let i = 0; i < n; i++) { const ST = S0 * Math.exp(0.5 * sd * sd + sd * Rb.normal()); sb += Math.max(ST - K0, 0) / ST; } rows.push({ name: '币本位：BTC 计价物测度下 $\\E[(S_T-K)^+/S_T]=C/S_0$', analytic: C_ex / S0, numeric: sb / n, tol: 3e-4 }); }
+    { const S = 62000, K = 60000, T = 45 / Y, sg = 0.65, r = 0.04, g = greeks(S, K, T, sg, r), C = bs(S, K, T, sg, r), e = 1e-4;
+      rows.push({ name: 'delta：解析 vs 中心差分', analytic: g.dc, numeric: (bs(S + 1, K, T, sg, r) - bs(S - 1, K, T, sg, r)) / 2, tol: 1e-7 });
+      rows.push({ name: 'gamma：解析 vs 二阶差分', analytic: g.gamma, numeric: (bs(S + 50, K, T, sg, r) - 2 * C + bs(S - 50, K, T, sg, r)) / 2500, tol: 1e-4, relative: true });
+      rows.push({ name: 'vega：解析 vs 差分', analytic: g.vega, numeric: (bs(S, K, T, sg + e, r) - bs(S, K, T, sg - e, r)) / (2 * e), tol: 1e-5, relative: true });
+      rows.push({ name: 'theta：解析 vs 差分', analytic: g.thc, numeric: -(bs(S, K, T + e, sg, r) - bs(S, K, T - e, sg, r)) / (2 * e), tol: 1e-5, relative: true });
+      rows.push({ name: 'rho：解析 vs 差分', analytic: g.rhc, numeric: (bs(S, K, T, sg, r + e) - bs(S, K, T, sg, r - e)) / (2 * e), tol: 1e-5, relative: true });
+      rows.push({ name: 'BS 偏微分方程残差 $\\Theta+\\frac12\\sigma^2S^2\\Gamma+rS\\Delta-rC$', analytic: 0, numeric: g.thc + 0.5 * sg * sg * S * S * g.gamma + r * S * g.dc - r * C, tol: 1e-7 });
+      rows.push({ name: '看跌 delta $=$ 看涨 delta $-1$', analytic: g.dc - 1, numeric: (bs(S + 1, K, T, sg, r, 'put') - bs(S - 1, K, T, sg, r, 'put')) / 2, tol: 1e-7 }); }
+    { const g0 = greeks(S0, K0, T0, 0.6), ex = C_ex - bs(61500, K0, 29 / Y, 0.6) + g0.dc * 1500, ap = -0.5 * g0.gamma * 1500 ** 2 - g0.thc / Y;
+      rows.push({ name: '对冲算例：精确盈亏 +26.36', analytic: 26.36, numeric: ex, tol: 0.01 }); rows.push({ name: '对冲算例：$\\Gamma$–$\\Theta$ 近似 +25.05 ≈ 精确', analytic: ex, numeric: ap, tol: 2 });
+      rows.push({ name: '$r=0$：$\\Theta=-\\frac12\\sigma^2S^2\\Gamma$（−24 955/年）', analytic: -0.5 * 0.36 * S0 * S0 * g0.gamma, numeric: g0.thc, tol: 1e-6 }); }
+    { const T = 30 / Y, C = bs(S0, 75000, T, 0.7), sS = Math.sqrt(2 * Math.abs(Math.log(S0 / 75000)) / T); let x = sS; for (let i = 0; i < 30; i++) { const st = (bs(S0, 75000, T, x) - C) / greeks(S0, 75000, T, x).vega; x -= st; if (Math.abs(st) < 1e-12) break; }
+      rows.push({ name: 'IV 反解：二分法恢复 $\\sigma=0.7$', analytic: 0.7, numeric: ivBis(C, S0, 75000, T), tol: 1e-6 }); rows.push({ name: 'IV 反解：牛顿法（拐点起点 2.33）恢复 0.7', analytic: 0.7, numeric: x, tol: 1e-9 });
+      rows.push({ name: '平值近似 $\\sigma\\approx\\sqrt{2\\pi/T}\\,C/S$（真值 0.6）', analytic: 0.59926, numeric: Math.sqrt(2 * Math.PI / T0) * C_ex / S0, tol: 1e-5 }); }
+    rows.push({ name: 'Merton：$\\lambda=0$ 退化为 BS', analytic: C_ex, numeric: merton(S0, K0, T0, 0.6, 0, -0.1, 0.1), tol: 1e-9 });
+    rows.push({ name: 'Merton 平值价格 3592.79（Python [9]，$\\mu_J=-0.06$）', analytic: 3592.79, numeric: merton(S0, K0, T0, 0.45, 5, -0.06, 0.12), tol: 0.01 });
+    { const R = SC.rng(9090), n = 200000, lam = 5, muJ = -0.06, dJ = 0.12, sg = 0.45, kap = Math.exp(muJ + 0.5 * dJ * dJ) - 1; let sum = 0, sum2 = 0; for (let i = 0; i < n; i++) { const nj = R.poisson(lam * T0), x = (-lam * kap - 0.5 * sg * sg) * T0 + sg * Math.sqrt(T0) * R.normal() + muJ * nj + (nj ? dJ * Math.sqrt(nj) * R.normal() : 0), p = Math.max(S0 * Math.exp(x) - K0, 0); sum += p; sum2 += p * p; } const mc = sum / n, se = Math.sqrt(sum2 / n - mc * mc) / Math.sqrt(n);
+      rows.push({ name: 'Merton 级数 ≈ 蒙特卡洛（$2\\times10^5$ 条）', analytic: merton(S0, K0, T0, sg, lam, muJ, dJ), numeric: mc, tol: 3 * se, note: `3 个标准误 = ${(3 * se).toFixed(1)}` }); }
+    rows.push({ name: '微笑：$\\mu_J=0$ 时 IV($\\ln K/S=0.3$) = 0.5547', analytic: 0.5547, numeric: ivOTM(merton(S0, S0 * Math.exp(0.3), T0, 0.45, 5, 0, 0.12), S0, S0 * Math.exp(0.3), T0), tol: 1e-4 });
+    { const R = SC.rng(7070), n = 2000, m = 4000, dt = 1 / m; let s2 = 0, s4 = 0; for (let i = 0; i < n; i++) { let x = 0, hi = 0, lo = 0; for (let j = 0; j < m; j++) { x += Math.sqrt(dt) * R.normal(); if (x > hi) hi = x; if (x < lo) lo = x; } const r2 = (hi - lo) ** 2; s2 += r2; s4 += r2 * r2; }
+      rows.push({ name: '布朗运动极差：$\\E[R^2]=4\\ln2=2.7726$（4000 步离散，略低）', analytic: 4 * Math.log(2), numeric: s2 / n, tol: 0.2 }); rows.push({ name: '布朗运动极差：$\\E[R^4]=9\\zeta(3)=10.82$（离散略低）', analytic: 9 * 1.2020569, numeric: s4 / n, tol: 1.2 }); }
+    rows.push({ name: 'Parkinson 效率比 $2/0.4073=4.91$', analytic: 4.910, numeric: 2 / ((9 * 1.2020569 - 16 * Math.log(2) ** 2) / (4 * Math.log(2)) ** 2), tol: 1e-3 });
+    { const R = SC.rng(5050), sim = N => { const dt = T0 / N, out = []; for (let p = 0; p < 3000; p++) { let S = S0, cash = C_ex, pos = 0; for (let k = 0; k < N; k++) { const tau = T0 - k * dt, dl = Nc((Math.log(S / K0) + 0.18 * tau) / (0.6 * Math.sqrt(tau))); cash -= (dl - pos) * S; pos = dl; S *= Math.exp(-0.18 * dt + 0.6 * Math.sqrt(dt) * R.normal()); } out.push(cash + pos * S - Math.max(S - K0, 0)); } return M.sd(out); };
+      rows.push({ name: '离散对冲：标准差之比 $N=30$ / $N=120$ ≈ 2', analytic: 2, numeric: sim(30) / sim(120), tol: 0.15, note: '3000 条路径，固定种子' }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

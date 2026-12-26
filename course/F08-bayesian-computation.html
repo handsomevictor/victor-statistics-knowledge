@@ -1,0 +1,2117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F08 贝叶斯计算进阶：HMC、诊断与变分推断 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="F08">
+<main>
+
+<h1>F08 贝叶斯计算进阶：HMC、诊断与变分推断</h1>
+<p class="subtitle">A13 讲了怎样用 Metropolis–Hastings 和 Gibbs 从后验中抽样。参数一多、后验又弯又窄，这两种办法就走不动了，而层次模型几乎总是这样。这一章讲现代贝叶斯软件（Stan、PyMC、NumPyro）怎么处理这个问题，分三件事。第一，用后验的坡度给链指路，让它一次滑出很远，这叫哈密顿蒙特卡洛（HMC），它的自动版叫 NUTS。第二，检查抽样结果能不能信：几条链走到一起了没有，几千个样本到底抵得上多少个独立样本。第三，抽样太贵时，改用优化去找一个简单的近似分布，这叫变分推断；然后再检查这个近似靠不靠得住。全章用同一个例子：从 8 家交易所的日收益估计 BTC 的波动率，并让小交易所的估计向总体「借力」。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>先看这一章要回答哪些问题。右边的名词现在不认识没有关系，对应的小节会逐个讲。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>为什么随机游走 MH 在高维越来越慢？慢多少？</td><td>最优尺度 $\ell/\sqrt d$、0.234 接受率</td><td>3.1</td></tr>
+<tr><td>怎样用梯度让提议点走得远、又几乎总被接受？</td><td>哈密顿动力学、蛙跳积分、辛性与可逆性</td><td>3.2</td></tr>
+<tr><td>步长和步数怎么选？能不能自动选？</td><td>稳定性极限、周期性与抖动、NUTS 的 U 型转向</td><td>3.3</td></tr>
+<tr><td>层次模型为什么让 HMC 报「发散」？怎么修？</td><td>Neal 漏斗、非中心化参数化</td><td>3.4</td></tr>
+<tr><td>链收敛了吗？样本值多少个独立样本？</td><td>分裂 $\hat R$、秩归一化、bulk / tail ESS、MCSE</td><td>3.5</td></tr>
+<tr><td>抽样太贵时能不能用优化代替？代价是什么？</td><td>ELBO、平均场、坐标上升、重参数化梯度、ADVI</td><td>3.6</td></tr>
+<tr><td>近似分布可信吗？怎样廉价地做留一交叉验证？</td><td>重要性抽样、PSIS 与 $\hat k$、PSIS-LOO</td><td>3.7</td></tr>
+<tr><td>整个推断流程（模型 + 算法 + 代码）有没有错？</td><td>模拟校准 SBC</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">Metropolis–Hastings 与细致平衡（<a href="A13-bayesian.html">A13</a>）</div>
+  <p>我们想从后验 $\pi(\theta)\propto p(y\mid\theta)p(\theta)$ 里抽样，可是它前面的归一化常数算不出来。Metropolis–Hastings（简称 MH）的办法是让一个点在参数空间里走。站在 $\theta$ 处，先按提议分布 $q(\theta'\mid\theta)$ 抽一个候选点 $\theta'$，再以下面的概率走过去；没走成就留在原地，把原地再记一次：</p>
+  $$\alpha=\min\{1,\ \pi(\theta')q(\theta\mid\theta')/[\pi(\theta)q(\theta'\mid\theta)]\}$$
+  <p>式子里只有 $\pi$ 的比值，那个算不出来的常数约掉了。</p>
+  <p>为什么这样走就对？因为它满足<strong>细致平衡</strong>：$\pi(\theta)K(\theta\to\theta')=\pi(\theta')K(\theta'\to\theta)$，其中 $K$ 是一步从一处走到另一处的概率。意思是任意两处之间，来和去的流量一样大，所以各处的占比不再变化，$\pi$ 就是这条链的平稳分布。拿两个点算一下：A 的概率是 2/3，B 是 1/3，每次都提议去另一个点。从 A 去 B 以 1/2 的概率接受，从 B 去 A 总是接受。两个方向的流量都是 1/3。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">MCMC 的中心极限定理、长期方差与 ESS（<a href="A06-limit-theorems.html">A06</a>、<a href="A13-bayesian.html">A13</a>）</div>
+  <p>用一条走动的链来代替后验，这类方法统称马尔可夫链蒙特卡洛（MCMC）。链上前后两个样本很像，所以 1000 个样本里没有 1000 份新信息。要打多少折？样本均值 $\bar g_N$ 仍然近似正态，但它的方差要多乘一个系数：</p>
+  $$\Var(\bar g_N)\approx\frac{\sigma^2}{N}\big(1+2\sum_{k\ge1}\rho_k\big)$$
+  <p>$\sigma^2$ 是单个样本的方差，$\rho_k$ 是相隔 $k$ 步的两个样本的相关系数。$\sigma^2(1+2\sum_k\rho_k)$ 这一整块在 A06 里叫长期方差。所以 $N$ 个相关样本只抵得上 $\text{ESS}=N/(1+2\sum_k\rho_k)$ 个独立样本，ESS 叫有效样本量。最常用的例子是 AR(1)，也就是「这一步等于上一步的 $\rho$ 倍，再加一点新噪声」。这时 $\rho_k=\rho^k$，$\text{ESS}=N\frac{1-\rho}{1+\rho}$。$\rho=0.9$ 时，1000 个样本只抵得上 53 个。</p>
+  <p>A13 还给出了多条链的检查量 $\hat R$，它比较「不同链之间的差别」和「每条链自己的波动」：</p>
+  $$\hat R=\sqrt{\big(\frac{N-1}{N}W+\frac1NB\big)/W}$$
+  <p>$W$ 是链内方差：每条链自己算一个样本方差，再取平均。$B$ 是链间方差：各条链均值的方差，再乘以链长 $N$。均值的波动本来就比单个样本小得多，乘上 $N$ 才能和 $W$ 放在一起比。各条链走到同一片地方时，$\hat R$ 接近 1；停在不同地方时，$B$ 很大，$\hat R$ 明显大于 1。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">ELBO 与重参数化技巧（<a href="B16-generative-models.html">B16</a>、<a href="B08-clustering.html">B08</a>）</div>
+  <p>想用一个简单的分布 $q(\theta)$ 去贴近后验，但后验里有个算不出来的 $p(y)$，没法直接量两者差多远。下面的恒等式绕开了它，对任意 $q$ 都成立：</p>
+  $$\log p(y)=\underbrace{\E_q[\log p(y,\theta)]-\E_q[\log q(\theta)]}_{\text{ELBO}(q)}+\mathrm{KL}\big(q\,\|\,p(\theta\mid y)\big)$$
+  <p>左边是固定的数。右边第二项 KL 散度衡量 $q$ 和后验差多远，它不会是负的。所以第一项最多等于 $\log p(y)$，名字就叫证据下界（ELBO）。两项之和不变，把 ELBO 推高多少，KL 就降低多少。例如 $\log p(y)=-3$、ELBO 是 $-3.5$，KL 就是 0.5。</p>
+  <p>推高 ELBO 要对 $q$ 的参数求导。B16 的重参数化技巧是把抽样写成 $\theta=m+s\odot z$、$z\sim\N(0,I)$：随机的部分都放进 $z$，$m$ 和 $s$ 就可以直接求导。$\odot$ 是逐个元素相乘。这样算出的梯度，波动比得分函数估计小得多。得分函数估计是另一种办法，不用对 $\log p$ 求导，但很吵。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">重要性抽样（<a href="D10-changepoint-smc.html">D10</a>）与广义 Pareto 分布（<a href="C06-extreme-value.html">C06</a>）</div>
+  <p>想求 $\E_p[h(\theta)]$，手里却只有从另一个分布 $q$ 抽来的样本，怎么办？给每个样本配一个权重 $w=p/q$，在 $p$ 下更常见的样本多算一点：$\E_p[h]=\E_q[h\,w]$。归一化常数不知道时，用权重的总和去除：$\sum_sw_sh(\theta_s)/\sum_sw_s$，这叫自归一化估计。</p>
+  <p>它最怕少数几个权重特别大。权重的尾巴有多厚，可以用 C06 的结论来量。只要原来的分布满足适当的条件，超过一个高门槛的部分就大致服从广义帕累托分布（GPD），常见的连续分布大多满足。它的分布函数是 $1-(1+\xi y/\beta)^{-1/\xi}$。$\xi$ 越大尾巴越厚，$\xi\ge1/2$ 时方差无穷。3.7 节用它来拟合权重的尾部，那里把 $\xi$ 记作 $k$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">留一交叉验证（<a href="B02-model-evaluation.html">B02</a>）与梯度优化（<a href="B11-optimization.html">B11</a>）</div>
+  <p>留一交叉验证（LOOCV）用来估计模型对新数据的预测能力：每次拿掉一个观测，用其余的拟合，再看模型对拿掉的那个预测得好不好。贝叶斯版本给第 $i$ 个观测打的分是 $\log p(y_i\mid y_{-i})$，$y_{-i}$ 表示除第 $i$ 个以外的全部数据。真实值落在预测分布里越可能的地方，分数越高。</p>
+  <p>3.6 节要用梯度做随机优化，用的是 B11 的 Adam：每个参数自动调整自己的步子大小。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>随机游走 MH</td><td>random-walk Metropolis (RWM)</td><td>候选点等于当前点加一个随机的小位移，再按 MH 规则决定去不去</td></tr>
+<tr><td>最优尺度</td><td>optimal scaling</td><td>随机游走 MH 的步长要随维数缩小，取 $\ell/\sqrt d$；调到最好时接受率约 0.234</td></tr>
+<tr><td>哈密顿蒙特卡洛</td><td>Hamiltonian Monte Carlo (HMC)</td><td>把参数看成在山谷里滑动的小球：随机踢一脚，顺着坡度滑一段，再用 MH 决定接不接受终点</td></tr>
+<tr><td>蛙跳积分</td><td>leapfrog integrator</td><td>用小步子模拟小球的滑动：速度走半步，位置走一整步，速度再走半步。它不改变体积，而且能倒放</td></tr>
+<tr><td>辛积分 / 影子哈密顿量</td><td>symplectic integrator / shadow Hamiltonian</td><td>辛积分是专门为小球滑动这类方程设计的数值积分方法，保持体积是它的性质之一。它不能精确保住能量 $H$，但几乎精确地保住另一个很接近的量，和 $H$ 只差 $O(\varepsilon^2)$，这个量叫影子哈密顿量</td></tr>
+<tr><td>质量矩阵</td><td>mass matrix / metric</td><td>随机动量的协方差 $M$。让 $M^{-1}$ 等于后验协方差的估计，相当于先把后验拉圆再抽样</td></tr>
+<tr><td>无 U 型转向采样器</td><td>No-U-Turn Sampler (NUTS)</td><td>自动决定滑多远的 HMC：轨迹的两端一开始互相靠近就停</td></tr>
+<tr><td>对偶平均</td><td>dual averaging</td><td>正式抽样之前自动调步长的办法，让平均接受概率达到目标（默认 0.8）</td></tr>
+<tr><td>发散</td><td>divergent transition</td><td>小球的能量误差突然爆炸（如 $\gt1000$），说明后验里有这个步长进不去的地方</td></tr>
+<tr><td>Neal 漏斗</td><td>Neal's funnel</td><td>一个参数控制其余参数的宽窄，后验于是口宽颈窄，像个漏斗</td></tr>
+<tr><td>非中心化参数化</td><td>non-centered parameterization</td><td>不直接抽 $\theta_j$，改抽标准化后的 $\eta_j$，再用 $\theta_j=\mu+\tau\eta_j$、$\eta_j\sim\N(0,1)$ 换算回来，漏斗就消失了</td></tr>
+<tr><td>分裂 $\hat R$</td><td>split-$\hat R$</td><td>把每条链切成前后两半再算 $\hat R$，能发现一条链自己在漂移</td></tr>
+<tr><td>秩归一化</td><td>rank normalization</td><td>先把所有抽样换成名次，再把名次换成正态分布的分位数，极端值就捣不了乱</td></tr>
+<tr><td>bulk / tail ESS</td><td>bulk / tail effective sample size</td><td>有效样本量分两处看：bulk 看分布的中间，tail 看 5% 和 95% 分位附近</td></tr>
+<tr><td>蒙特卡洛标准误</td><td>Monte Carlo standard error (MCSE)</td><td>因为只抽了有限个样本，后验均值这类结果本身带的误差：均值的 MCSE $=\text{sd}/\sqrt{\text{ESS}}$</td></tr>
+<tr><td>证据下界</td><td>evidence lower bound (ELBO)</td><td>$\log p(y)$ 的一个下界。把它往上推，近似分布就越来越像真正的后验</td></tr>
+<tr><td>平均场</td><td>mean-field</td><td>假设近似分布里各个参数互相独立：$q(\theta)=\prod_jq_j(\theta_j)$</td></tr>
+<tr><td>坐标上升变分推断</td><td>coordinate ascent VI (CAVI)</td><td>一次只更新一个参数的近似分布，其余固定，轮流做：$\log q_j=\E_{-j}[\log p]+$ 常数</td></tr>
+<tr><td>自动微分变分推断</td><td>automatic differentiation VI (ADVI)</td><td>变分推断的通用做法：先把参数变换到没有范围限制的空间，用高斯分布作近似，再用重参数化梯度做随机优化</td></tr>
+<tr><td>Pareto 平滑重要性抽样</td><td>Pareto smoothed importance sampling (PSIS)</td><td>把最大的一批权重换成拟合 GPD 给出的平滑值，同时用拟合出的形状 $\hat k$ 判断结果可不可信</td></tr>
+<tr><td>留一交叉验证</td><td>leave-one-out cross-validation (LOO, LOOCV)</td><td>每次拿掉一个观测，看用其余数据拟合的模型对它预测得多好。用 PSIS 近似计算时叫 PSIS-LOO</td></tr>
+<tr><td>期望对数逐点预测密度</td><td>expected log pointwise predictive density (elpd)</td><td>把每个观测的留一得分加起来：$\sum_i\log p(y_i\mid y_{-i})$，越大说明对新数据预测得越好</td></tr>
+<tr><td>模拟校准</td><td>simulation-based calibration (SBC)</td><td>自己造出已知真参数的数据，看真参数在后验抽样里的名次是不是均匀，用来查整套程序有没有错</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A13（MCMC、层次模型）、A06（长期方差）</li>
+      <li>B16 / B08（ELBO）、B11（Adam）、D10（重要性抽样）、C06（GPD）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>解释随机游走 MH 的代价为何随维数线性增长，HMC 为何只随 $d^{1/4}$ 增长</li>
+      <li>手写 HMC，推导蛙跳的保体积与可逆性，读懂能量误差与发散</li>
+      <li>识别漏斗几何，在中心化与非中心化之间做选择</li>
+      <li>用秩归一化分裂 $\hat R$、bulk / tail ESS、MCSE 判断 MCMC 结果能否使用</li>
+      <li>推导平均场变分推断的解并说明它为何低估方差；实现 ADVI</li>
+      <li>用 PSIS 的 $\hat k$ 判断重要性抽样与留一交叉验证是否可信，用 SBC 检查整个推断流程</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：8 家交易所的波动率，与一条走不动的链</h2>
+<p>你负责一份风险报表，要填 BTC 的年化波动率。股票市场有合并报价，加密市场没有。各家交易所的撮合方式、做市深度、每天从几点算起、有没有宕机都不同，日收益也就略有差别。所以很自然的做法是按交易所分别估计。</p>
+<p>麻烦在于各家的数据量差很多：大交易所约有一年，新交易所只有一两个月。第 $j$ 家用 $n_j$ 天的收益算出样本标准差 $s_j$，我们取它的对数 $y_j=\log(s_j\sqrt{365})$ 当作观测。$y_j$ 有多准？A06 的 delta 方法能从 $s_j$ 的误差推出 $\log s_j$ 的误差，结果是 $\Var(\log s_j)\approx\frac{\kappa-1}{4n_j}$，其中 $\kappa$ 是收益的峰度，越大说明极端行情越多。日收益的峰度按 5 左右算，代进去得 $\frac{5-1}{4n_j}=\frac1{n_j}$。再开根号，$y_j$ 的标准误就是 $\sigma_j\approx1/\sqrt{n_j}$：一年数据约 0.05，30 天约 0.18，差了三倍多。这里假设各天的收益独立同分布；现实中波动会扎堆出现，真正的标准误还要更大。</p>
+<p>各家「真实」的对数波动率 $\theta_j$ 应该相近，但不必相同。A13 的层次模型正好描述这种情形，它分两层：观测围绕各家的真值波动，$y_j\mid\theta_j\sim\N(\theta_j,\sigma_j^2)$；各家的真值又围绕一个总体均值 $\mu$ 波动，$\theta_j\mid\mu,\tau\sim\N(\mu,\tau^2)$。$\mu$ 和 $\tau$ 也不知道，各给一个先验。$\mu\sim\N(\log0.6,\,0.5^2)$，意思是总体的年化波动率以 60% 为中心，23% 到 160% 之间都算合理。$\tau$ 不能是负数，用半正态分布：把 $\N(0,0.2^2)$ 只留下正的一半。</p>
+<p>关键是 $\tau$，它表示交易所之间到底差多少。$\tau$ 小，说明大家本来就差不多，数据少的交易所就被大幅拉向总体；$\tau$ 大，就各算各的。我们模拟了 8 家交易所，真值是 $\mu=\log0.6$（年化 60%）、$\tau=0.05$。观测到的年化波动率却从 53% 到 82% 不等（Python [6]），这里面大部分是数据太少带来的噪声。</p>
+<p>模型不难写，难的是计算。数据只有 8 家，分不清「交易所之间差一点」和「完全没差别」，所以 $\tau$ 很接近 0 也是可能的。而 $\tau$ 很小时，8 个 $\theta_j$ 必须全部挤在 $\mu$ 旁边极窄的范围里。把后验画出来就像一个漏斗：$\tau$ 大的地方是宽口，$\tau$ 小的地方是细颈。抽样算法是让一个点在后验里一步步走动。如果每一步的大小固定，适合宽口的步子进不了细颈，适合细颈的步子在宽口又走得太慢。</p>
+<p>换成本章要讲的新算法就行了吗？还不行。直接对 $\theta_j$ 抽样，跑 4 条链、每条 1000 次，程序报了 101 次警告，说自己在某些地方算崩了（3.4 节把这种警告叫「发散」）。4000 个 $\log\tau$ 的样本，也只抵得上 25 个独立样本。可是只要换一种写法，情况就变了。令 $\theta_j=\mu+\tau\eta_j$，$\eta_j$ 表示第 $j$ 家偏离总体几个 $\tau$。不管 $\tau$ 是大是小，$\eta_j$ 大致都在 −2 到 2 之间，不会跟着 $\tau$ 一起变窄，细颈就没有了。改为对 $\eta_j$ 抽样，同样的算法一次警告都没有，4000 个样本抵得上 997 个。模型没有变，变的只是坐标。</p>
+<p>有两个容易想到的补救办法，都不管用。第一个是「跑久一点」。问题不在于细颈里的样本不够，而在于链根本进不去。它一直少报小的 $\tau$，画出来的轨迹却很平稳，看不出毛病。第二个是干脆不抽样，用一个高斯分布去近似后验。这很快，几秒就算完，但它给出的 $\tau$ 的 90% 区间是 [0.035, 0.120]，比抽样得到的 [0.015, 0.191] 窄得多（Python [8]）。不确定性被低估了一半，风险报表上的数字就显得比实际可靠。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 随机游走 MH 的维数代价</h3>
+<p>随机游走 MH 的每一步，都是在当前点周围随便挑一个方向试探。参数少的时候够用，参数一多就越走越慢。这一节把「慢」算清楚：有 $d$ 个参数时，步子最多能迈多大，走遍整个分布要多少步。</p>
+<p>拿最简单的目标来算：$d$ 维标准正态 $\pi=\N(0,I_d)$，也就是 $d$ 个互相独立的标准正态。提议是给每个坐标加一点噪声，$\theta'=\theta+s z$，$z\sim\N(0,I_d)$，$s\gt0$ 是步长。假设链已经走平稳了，$\theta\sim\N(0,I_d)$。</p>
+<p>接不接受，只看新旧两点的密度之比。思路是：先写出这个比值的对数，记作 $W$；再看 $d$ 很大时 $W$ 大约服从什么分布；最后对它求平均，得到接受率。结果里的 $\Phi(x)$ 是标准正态变量小于 $x$ 的概率，例如 $\Phi(-1.19)=0.117$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\log\frac{\pi(\theta')}{\pi(\theta)} &= -\tfrac12\|\theta+sz\|^2+\tfrac12\|\theta\|^2 && \text{标准正态的对数密度：}\log\pi=-\tfrac12\|\theta\|^2+\text{常数} \\
+&= -s\,\theta^\top z-\tfrac{s^2}{2}\|z\|^2 && \text{展开平方，}\|\theta\|^2\text{ 抵消} \\
+\theta^\top z &\sim \N(0,\ \|\theta\|^2)\approx\N(0,d),\qquad \|z\|^2\approx d && \text{给定 }\theta\text{；}d\text{ 个平均为 1 的数相加约等于 }d\text{（大数定律）} \\
+\Rightarrow\ W:=\log\frac{\pi(\theta')}{\pi(\theta)} &\approx \N\big(-\tfrac{s^2d}{2},\ s^2d\big) && \text{代回第二行。取 }s=\ell/\sqrt d\text{ 得 }\N(-\ell^2/2,\ \ell^2) \\
+a(\ell)=\E[\min(1,e^W)] &= 2\Phi(-\ell/2) && \text{对 }W\sim\N(-\sigma^2/2,\sigma^2)\text{ 求平均，习题 2 一步步算}
+\end{aligned}
+$$
+</div>
+<p>关键在第四行。$W$ 平均是负的：给一个坐标加噪声，平均会让它离中心远一点，对数密度就损失 $s^2/2$。$d$ 个坐标的损失加在一起，就是 $s^2d/2$。如果步长 $s$ 不随 $d$ 缩小，那么 $-s^2d/2\to-\infty$，接受率按指数趋于 0。想让接受率不消失，$s^2d$ 就不能变大，所以必须 $s\propto d^{-1/2}$。把步长写成 $s=\ell/\sqrt d$ 之后，剩下的 $\ell$ 才是真正要调的旋钮。</p>
+<p>$\ell$ 取多大好？太小，每步都被接受，但几乎没动；太大，几乎总被拒绝。用「每个坐标每步移动距离的平方，平均是多少」来衡量，这叫期望平方跳距。提议移动的平方距离平均是 $s^2$，有 $a$ 的机会成真。$d$ 很大时，走多远和会不会被接受几乎无关，两者可以直接相乘，所以它近似是</p>
+$$s^2a=\frac{\ell^2a(\ell)}{d}$$
+<p>分子是 $\ell^2a(\ell)=2\ell^2\Phi(-\ell/2)$。$\ell$ 变大时，$\ell^2$ 变大而 $a(\ell)$ 变小，乘积在中间某处最大。这个位置没有简洁的公式，用数值方法求得 $\ell^*=2.38$，此时 $a(\ell^*)=0.234$（Python [1]）。A13 提到的「最优接受率约 23%」就是这么来的。</p>
+<p>分母上的 $d$ 是躲不掉的代价。随机游走没有方向，走 $T$ 步累积的平方距离只有单步的 $T$ 倍。单步是 $1/d$ 的量级，所以从分布一端走到另一端要 $O(d)$ 步。下面的定理说，这个结论不只对正态成立。</p>
+<div class="box thm" id="fx-1">
+  <div class="box-title">随机游走 MH 的最优尺度（Roberts、Gelman 与 Gilks 1997）</div>
+  <p>设目标为 $d$ 个独立同分布坐标的乘积 $\pi(\theta)=\prod_{i=1}^df(\theta_i)$，$f$ 足够光滑（$(\log f)'$ 满足 Lipschitz 条件、相关矩有限），链从平稳分布出发，提议 $\theta'=\theta+\frac{\ell}{\sqrt d}z$、$z\sim\N(0,I_d)$。当 $d\to\infty$，任一坐标按时间 $t\cdot d$ 加速后收敛到一个 Langevin 扩散，其速度为</p>
+  $$h(\ell)=\ell^2\cdot2\Phi\Big(-\frac{\ell\sqrt I}{2}\Big),\qquad I=\E_f\big[((\log f)')^2\big].$$
+  <p>$h$ 在接受率 $a=0.234$ 时取最大（与 $f$ 无关）。因此混合所需的迭代次数 $\propto d$。</p>
+</div>
+<p>框里的话可以这样理解。Lipschitz 条件是说 $\log f$ 的坡度不会突变。Langevin 扩散是一种连续时间的随机运动，一边被坡度推向高密度处，一边随机抖动。「按时间 $t\cdot d$ 加速」是说：把 $d$ 步压成一个单位时间来看，单个坐标的走法才像这种扩散，所以走遍分布的步数和 $d$ 成正比。$I$ 衡量 $f$ 有多窄，越窄 $I$ 越大，步子要越小；标准正态的 $I=1$，$h(\ell)$ 就回到上面的 $2\ell^2\Phi(-\ell/2)$。「混合」指链走遍整个分布、忘掉起点。</p>
+<p>条件很重要：定理要求各坐标独立同分布、链已平稳。如果一个参数的后验标准差是另一个的 100 倍，各个方向又用同样的步长，那么步长会被最窄的方向卡住，效率远低于定理给出的值。参数之间强相关时也一样，因为后验在某个斜方向上会很窄。所以实践中要先做「预处理」：用后验协方差的估计来调整提议的形状，让它和后验一样扁、一样斜。0.234 这个数也只是高维的极限，$d=1$ 时最优接受率约 0.44（A13）。</p>
+
+<div class="box example">
+  <div class="box-title">手算：100 维正态上的最优步长</div>
+  <p class="step"><b>第 1 步</b>$d=100$，取 $\ell=2.38$：步长 $s=\ell/\sqrt d=2.38/10=0.238$。</p>
+  <p class="step"><b>第 2 步</b>接受率 $a=2\Phi(-\ell/2)=2\Phi(-1.19)=2\times0.1170=0.234$。</p>
+  <p class="step"><b>第 3 步</b>每个坐标的期望平方跳距是 $s^2a=0.0566\times0.234=0.0133$。一个坐标的方差是 1，粗略地说，要 $1/0.0133\approx75$ 步才能「走过」一个标准差。$d=400$ 时步长减半，平方跳距变成四分之一，需要约 300 步。</p>
+  <p class="step"><b>第 4 步</b>对照：如果不缩放，仍用 $d=1$ 时合适的 $s=2.38$，会怎样？这时 $\ell=23.8$，代入公式得 $a=2\Phi(-11.9)\approx1.2\times10^{-32}$。$\ell$ 这么大时，极限公式本身已经不准，直接积分算出来约是 $7\times10^{-21}$。两个数都小到没有区别：链永远不动。</p>
+  <p class="step"><b>核对</b>在图 1 中取 $d=100$、$\ell=2.38$ 可复现第 2 步的 0.234，Python [1] 也算了一次。</p>
+</div>
+
+<div class="viz" id="viz-scale">
+  <p class="viz-title"><span class="viz-no">图 1</span>随机游走 MH 的最优尺度</p>
+  <p class="viz-desc">这张图让你看到：只要步长按 $\ell/\sqrt d$ 缩小，维数到了几十以上，曲线就几乎不再随维数变化。目标是 $\N(0,I_d)$，提议步长 $s=\ell/\sqrt d$。左图是接受率随 $\ell$ 的变化，曲线为高维极限 $2\Phi(-\ell/2)$，点是当前 $d$ 下的模拟，每个 $\ell$ 跑 1 500 步。右图是每维期望平方跳距乘以 $d$，也就是链走得多快，曲线为理论值 $\ell^2\cdot2\Phi(-\ell/2)$，点为模拟。竖线标出当前的 $\ell$。</p>
+  <div class="controls" id="ctl-scale"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-scale-a"></div>
+    <div class="sc-chart" id="ch-scale-j"></div>
+  </div>
+  <div id="ro-scale"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>维数 $d=100$、$\ell=2.38$：比较读数里的理论接受率与模拟接受率。</li>
+      <li>把 $d$ 从 2 拖到 400，观察模拟点与理论曲线的距离。</li>
+      <li>勾选「步长不随 $d$ 缩放」，再增大 $d$，看左图的点。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>按 $\ell/\sqrt d$ 缩放后，$d$ 从几十变到几百，两张图几乎不动，模拟点贴着理论曲线。右图的峰在 $\ell\approx2.4$，对应接受率约 0.23。这说明调参的规则和维数无关：盯住接受率就行。</li>
+      <li>$d$ 很小时（如 2），模拟的接受率明显高于曲线：$\ell=2.38$ 时约 0.35，而不是 0.234。右图的点也更散乱，峰不明显。推导用了「$d$ 很大」的近似，所以 0.234 只是高维的结论。</li>
+      <li>勾选不缩放后，步长固定为 $s=\ell/\sqrt{10}$，$d$ 一增大，接受率就迅速掉到 0。原因是每个坐标都要损失一点密度，坐标越多，总损失越大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>模拟结果和理论一致。Python [1] 把随机游走 MH（random-walk Metropolis，下面简称 RWM）用在 $d=10,50,200$ 三种维数上，每次迭代的 ESS 乘以 $d$ 都在 0.21–0.26 之间，也就是 ESS $\propto1/d$。$d$ 增大 20 倍，RWM 的效率下降约 24 倍。下一节的 HMC 只下降约 3.7 倍。</p>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) $d=25$ 时随机游走 MH 的推荐步长是多少？(b) 为什么步长固定时接受率随 $d$ 指数下降？(c) 目标的两个坐标标准差分别为 1 和 0.01，用各向同性的步长（两个方向一样大）会怎样？</p>
+  <p><strong>答</strong>：(a) $2.38/5=0.476$。(b) 接受比的对数 $W$ 平均是 $-s^2d/2$，随 $d$ 线性下降；代入 $a=2\Phi(-s\sqrt d/2)$，接受率大约按 $e^{-s^2d/8}$ 的速度往下掉。(c) 步长必须适应窄方向，约 0.01 量级。宽方向每步也就只移动 0.01，随机游走要约 $10^4$ 步才走过一个标准差。应先按后验尺度做预处理。</p>
+</details>
+
+<h3>3.2 哈密顿蒙特卡洛</h3>
+<p>随机游走的毛病是没有方向感：它不知道后验往哪边高、往哪边弯。梯度 $\nabla\log\pi(\theta)$ 知道，它指向密度上升最快的方向。可是一直沿着梯度走，只会爬到最高点停下来。那是优化，不是抽样；抽样要求在每个地方停留的时间正比于那里的密度。</p>
+<p>HMC 从物理里借来一个办法。把 $-\log\pi$ 看成地形的高度，密度越大的地方地势越低。放一个小球在上面，没有摩擦，随机踢它一脚，让它滑一段时间，停在哪里，哪里就是候选点。小球滑进低处会加速，冲上高处会减速，但总能量不变。所以它能一口气滑出很远，而终点和起点仍处在同一个能量水平上，几乎总会被接受。</p>
+<p>写成公式时，小球的位置就是参数 $\theta$，高度叫势能 $U$；踢的那一脚叫动量 $p$，它带来的能量叫动能 $K$。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">哈密顿蒙特卡洛（Duane 等 1987；Neal 2011）</div>
+  <p>引入与 $\theta\in\R^d$ 同维的辅助动量 $p$，定义哈密顿量（总能量）</p>
+  $$H(\theta,p)=U(\theta)+K(p),\qquad U(\theta)=-\log\pi(\theta),\qquad K(p)=\tfrac12p^\top M^{-1}p,$$
+  <p>其中质量矩阵 $M$ 为正定矩阵（本章取 $M=I$）。联合分布 $\pi(\theta,p)\propto e^{-H(\theta,p)}=\pi(\theta)\cdot\N(p;0,M)$，所以 $\theta$ 的边缘分布恰为目标 $\pi$。每次迭代：(1) 抽 $p\sim\N(0,M)$；(2) 从 $(\theta,p)$ 用步长 $\varepsilon\gt0$ 的蛙跳积分走 $L$ 步，得到 $(\theta^*,p^*)$；(3) 以概率 $\min\{1,\exp[H(\theta,p)-H(\theta^*,p^*)]\}$ 接受 $\theta^*$，否则保留 $\theta$。</p>
+</div>
+<p>框里有两点要讲开。第一，为什么多加一个 $p$ 不会改变答案？因为 $e^{-H}$ 正好拆成两个因子，一个只含 $\theta$，一个只含 $p$，两者互相独立。抽完以后把 $p$ 扔掉，剩下的 $\theta$ 就服从 $\pi$。第二，第 (3) 步比的是能量：终点能量和起点相同，接受概率就是 $e^0=1$；终点能量高出 1，接受概率是 $e^{-1}\approx0.37$。</p>
+<p>小球怎么滑，由下面两个方程决定。位置的变化率由动量决定，$M=I$ 时就等于动量。动量的变化率是地形坡度的反方向，也就是小球总被往下坡推：</p>
+$$\frac{d\theta}{dt}=\frac{\partial H}{\partial p}=M^{-1}p,\qquad \frac{dp}{dt}=-\frac{\partial H}{\partial\theta}=\nabla\log\pi(\theta)$$
+<p>这样的运动有三个性质，HMC 全靠它们：</p>
+<ul>
+  <li><strong>(i) 能量守恒。</strong>对时间求导，再把上面两个方程代进去，两项正好抵消：$\frac{dH}{dt}=\nabla_\theta H^\top\dot\theta+\nabla_pH^\top\dot p=\nabla_\theta H^\top\nabla_pH-\nabla_pH^\top\nabla_\theta H=0$。字母上的点表示对时间求导。</li>
+  <li><strong>(ii) 体积守恒</strong>（Liouville 定理）。把所有可能的 $(\theta,p)$ 放在一起，叫相空间。在里面取一小块区域，让块里每个点都滑同样长的时间，这块区域会变形，但体积不变。</li>
+  <li><strong>(iii) 可以倒放。</strong>到终点后把动量反向，再滑同样长的时间，就回到起点，只是动量也反了。</li>
+</ul>
+<p>要是能精确算出轨迹，接受率就恒为 1。实际只能用小步子近似，能量会有一点误差，所以要用 MH 那一步来纠正。纠正的公式只看能量差，它成立的前提是 (ii) 和 (iii)。所以小步子的走法可以在能量上差一点，却必须严格保住体积和倒放。下面的蛙跳积分做得到。</p>
+
+<div class="box thm" id="fx-3">
+  <div class="box-title">蛙跳积分的保体积性与可逆性 ⇒ HMC 满足细致平衡</div>
+  <p>蛙跳一步（$M=I$）：</p>
+  $$p_{1/2}=p+\tfrac\varepsilon2\nabla\log\pi(\theta),\qquad \theta'=\theta+\varepsilon\,p_{1/2},\qquad p'=p_{1/2}+\tfrac\varepsilon2\nabla\log\pi(\theta').$$
+  <p>记 $L$ 步蛙跳再把动量取反的映射为 $\Psi(\theta,p)=(\theta^*,-p^*)$。则 (a) $|\det\nabla\Psi|=1$（保体积）；(b) $\Psi\circ\Psi=\text{id}$（对合）。由此，以 $\Psi$ 为确定性提议、接受概率 $\min\{1,e^{-\Delta H}\}$ 的转移关于 $e^{-H}$ 满足细致平衡。</p>
+</div>
+<p>蛙跳就是：动量走半步，位置走一整步，动量再走半步。「对合」是说同样的操作做两遍就回到原处。$\Delta H$ 是终点能量减起点能量。</p>
+<p>证明分三段。先证体积不变：一步蛙跳由三个小动作组成，每个动作只改 $\theta$ 和 $p$ 中的一个，改多少只看另一个。这好比把一叠扑克牌推斜，每张牌只是平移，整叠的体积不变。用雅可比（一阶导数排成的矩阵）来说，就是行列式等于 1，行列式正是体积放大的倍数。再证可以倒放。最后把这两条代进细致平衡。</p>
+<div class="derive">
+$$
+\begin{aligned}
+(\theta,p)\mapsto(\theta,\ p+\tfrac\varepsilon2\nabla\log\pi(\theta)) &:\ \text{雅可比}=\begin{pmatrix}I&0\\ \ast&I\end{pmatrix},\ \det=1 && \text{只改 }p\text{；三角矩阵的行列式是对角元之积} \\
+(\theta,p)\mapsto(\theta+\varepsilon p,\ p) &:\ \text{雅可比}=\begin{pmatrix}I&\varepsilon I\\0&I\end{pmatrix},\ \det=1 && \text{只改 }\theta\text{，理由相同} \\
+\det(\text{一步蛙跳})&=1\cdot1\cdot1=1 && \text{三个动作的行列式相乘；动量取反，}\det=\pm1 \\
+\text{从 }(\theta^*,-p^*)\text{ 出发走一步} &\Rightarrow\ p_{1/2}\text{ 变回 }-p_{1/2}\text{，}\theta\text{ 退回原处} && \text{半步、整步、半步，前后对称，逐个撤销} \\
+\pi(\theta,p)\,\alpha\big((\theta,p)\to\Psi\big) &= \min\{e^{-H(\theta,p)},\ e^{-H(\Psi(\theta,p))}\} && \text{把 }e^{-H(\theta,p)}\text{ 乘进 }\min\{1,e^{-\Delta H}\} \\
+&= \pi(\Psi(\theta,p))\,\alpha\big(\Psi\to\Psi\circ\Psi\big) && \text{上一行对起点、终点对称；}\Psi\circ\Psi=\text{id}
+\end{aligned}
+$$
+</div>
+<p>最后两行说的是：从起点到终点的流量，等于从终点回到起点的流量，这就是细致平衡。体积在这里也用上了。流量是「密度乘以一小块体积」，如果映射会把体积放大一倍，同样的概率就摊薄一半，两边不再相等，还得补一个修正系数。蛙跳保体积，所以不用补。</p>
+<p>更直接的走法为什么不行？显式欧拉法让位置和动量同时走一整步：$\theta'=\theta+\varepsilon p$、$p'=p+\varepsilon\nabla\log\pi(\theta)$。对 $U=\theta^2/2$，它的映射矩阵 $\begin{pmatrix}1&\varepsilon\\-\varepsilon&1\end{pmatrix}$ 的行列式是 $1+\varepsilon^2\gt1$。每一步都把相空间的面积放大一点，能量按指数增长（图 3），而且倒放也回不到原处。</p>
+<p>蛙跳的能量误差则很规矩。用一维标准正态 $U=\theta^2/2$ 可以完全算清楚。思路是：先把一步蛙跳写成 $(\theta,p)$ 的线性变换；再看步长多大时，反复做这个变换会让点飞出去；最后找出一个被严格守恒的量，用它给能量误差定一个上限。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\theta' &= (1-\tfrac{\varepsilon^2}2)\theta+\varepsilon p && \text{把 }p_{1/2}=p-\tfrac\varepsilon2\theta\text{ 代入 }\theta'=\theta+\varepsilon p_{1/2} \\
+p' &= -\varepsilon(1-\tfrac{\varepsilon^2}4)\theta+(1-\tfrac{\varepsilon^2}2)p && \text{把上一行的 }\theta'\text{ 代入 }p'=p_{1/2}-\tfrac\varepsilon2\theta' \\
+\det &= (1-\tfrac{\varepsilon^2}2)^2+\varepsilon^2(1-\tfrac{\varepsilon^2}4)=1,\qquad \text{tr}=2-\varepsilon^2 && \text{前两行的四个系数排成矩阵；}\text{tr}\text{ 是对角元之和} \\
+\text{稳定} &\iff |\text{tr}|\lt2 \iff \varepsilon\lt2 && \text{此时特征值为 }e^{\pm i\omega}\text{，长度为 1，反复乘也只是转圈} \\
+\tilde H(\theta,p) &= \tfrac12p^2+\tfrac12(1-\tfrac{\varepsilon^2}4)\theta^2\ \text{ 在映射下不变} && \text{把 }\theta'\text{、}p'\text{ 代入，整理后等于原值（影子哈密顿量）} \\
+H-\tilde H=\tfrac{\varepsilon^2}8\theta^2 &\Rightarrow\ \Delta H=\tfrac{\varepsilon^2}8(\theta_L^2-\theta_0^2),\quad |\Delta H|\le\frac{\varepsilon^2\tilde H}{4-\varepsilon^2} && \tilde H\text{ 前后相等，差只剩这一项；又 }\theta^2\le2\tilde H/(1-\varepsilon^2/4)
+\end{aligned}
+$$
+</div>
+<p>第四行说的是稳不稳。反复乘同一个矩阵，结果会不会越来越大，要看它的特征值。两个特征值的和是 $\text{tr}$，乘积是行列式 1，所以它们是方程 $\lambda^2-\text{tr}\,\lambda+1=0$ 的两个根。$|\text{tr}|\lt2$ 时判别式 $\text{tr}^2-4$ 是负的，两个根是一对共轭复数，乘积又是 1，所以长度都是 1，点只会绕圈。$|\text{tr}|\gt2$ 时是两个不相等的实根，乘积仍是 1，必有一个的绝对值大于 1，每走一步就放大一次。比如 $\varepsilon=2.1$，这个特征值约是 $-1.88$，走十几步就飞到天边。</p>
+<p>后两行给出能量误差的上限。蛙跳不能精确保住 $H$，但精确保住了一个很像 $H$ 的量 $\tilde H$。小球其实是在一个稍微变形的地形上严格地滑，所以误差不会越积越多，只在一个范围内来回摆动，大小是 $O(\varepsilon^2)$：步长减半，误差约降到四分之一。</p>
+<p>如果目标的标准差是 $\sigma$ 而不是 1，稳定的条件就变成 $\varepsilon\lt2\sigma$。步长一旦越过这个极限，误差就按指数爆炸。对一般的光滑目标，数值分析里的「后向误差分析」给出同样的图像。蛙跳属于一类叫「辛积分」的方法，它们保持哈密顿运动的几何结构，保体积只是其中一个结果。辛积分几乎精确地守恒某个影子哈密顿量，它与 $H$ 相差 $O(\varepsilon^2)$。</p>
+
+<div class="box example">
+  <div class="box-title">手算：一步蛙跳与接受概率</div>
+  <p>目标 $\N(0,1)$，$U=\theta^2/2$，$\nabla\log\pi=-\theta$。起点 $\theta_0=1$，抽到的动量 $p_0=0.5$，$\varepsilon=0.5$，$L=1$。</p>
+  <p class="step"><b>第 1 步</b>半步动量：$p_{1/2}=0.5-0.25\times1=0.25$。</p>
+  <p class="step"><b>第 2 步</b>整步位置：$\theta_1=1+0.5\times0.25=1.125$。</p>
+  <p class="step"><b>第 3 步</b>半步动量，坡度用新位置算：$p_1=0.25-0.25\times1.125=-0.03125$。</p>
+  <p class="step"><b>第 4 步</b>能量：$H_0=\frac12+\frac{0.25}2=0.625$；$H_1=\frac{1.265625}2+\frac{0.0009766}2=0.633301$；$\Delta H=0.008301$。用上面的公式核对：$\frac{0.25}8(1.265625-1)=0.008301$，一致。接受概率 $e^{-0.008301}=0.9917$，几乎总是接受。</p>
+  <p class="step"><b>第 5 步</b>影子哈密顿量：$\tilde H_0=0.125+0.9375\times0.5=0.59375$，$\tilde H_1=0.000488+0.9375\times0.632813=0.59375$，精确不变。图 3 取 $\varepsilon=0.5$、$L=1$ 可复现；Python [2] 的输出与此相同。</p>
+</div>
+
+<div class="viz" id="viz-traj">
+  <p class="viz-title"><span class="viz-no">图 2</span>随机游走 MH vs HMC：在相关正态上的前 60 步</p>
+  <p class="viz-desc">这张图比较两种走法在同一个狭长分布上能走多远。目标是二元正态，单位方差、相关系数 $\rho$，灰色为 1、2 个标准差的等高线。左图是随机游走 MH 的路径。右图是 HMC 的路径：实线连接每次迭代后的位置。虚线是一条示意的蛙跳轨迹，用来看一次迭代内部怎样滑动：从倒数第二个位置出发，另抽一个动量走 $L$ 步，所以终点不一定落在实线的最后一点上。读数里的 ESS 来自各跑 2 000 次迭代、第一个坐标。比较要公平，所以还除以计算次数：RWM 每次迭代算一次密度，HMC 每次迭代算 $L$ 次梯度。</p>
+  <div class="controls" id="ctl-traj"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-traj-r" style="height:380px"></div>
+    <div class="sc-chart" id="ch-traj-h" style="height:380px"></div>
+  </div>
+  <div id="ro-traj"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\rho=0.95$、其余默认，比较两张图，多点几次「重新采样」。</li>
+      <li>把 $\rho$ 降到 0，再升到 0.99。</li>
+      <li>$\rho$ 放回 0.95，把「HMC 步长 $\varepsilon$」从 0.18 慢慢拖过 0.45，看读数里 HMC 的接受率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\rho=0.95$ 时，RWM 在狭长的椭圆里小步挪动，60 步只覆盖一小段。HMC 每次迭代都沿着长轴滑出很远，因为梯度会把它从两侧推回来，留下的主要是沿长轴的运动。按每次计算的 ESS 算，HMC 通常是 RWM 的数倍（Python [4]：0.050 vs 0.011）。</li>
+      <li>$\rho=0$ 时椭圆变成圆，两者都高效：实测 RWM 约 0.04 / 次，HMC 约 0.16 / 次。$\rho=0.99$ 时椭圆极窄，RWM 的 ESS 只有 10–30；HMC 在 $\varepsilon=0.18$ 下接受率降到约 0.64，仍能沿长轴移动。</li>
+      <li>步长过了 0.45 附近，接受率垮掉：实测 $\varepsilon=0.40$ 时约 0.65，0.45 时约 0.24，0.50 时约 0。原因在椭圆最窄的方向，也就是 $\theta_1-\theta_2$ 的方向，那里的标准差是 $\sqrt{1-\rho}=0.224$。稳定极限是它的两倍，$2\sqrt{1-\rho}=0.447$。下一节专门讲这件事。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-leap">
+  <p class="viz-title"><span class="viz-no">图 3</span>蛙跳 vs 显式欧拉：相空间与能量误差</p>
+  <p class="viz-desc">这张图看小步子近似会不会越走越偏。目标是一维标准正态，起点 $(\theta_0,p_0)=(1,0.5)$，就是上面的算例。左图是相空间，横轴 $\theta$、纵轴 $p$；灰色虚线为精确轨道 $H=H_0$，是一个圆；橙色为蛙跳的 $L$ 个点，蓝色为显式欧拉。右图是能量 $H$ 随步数的变化，纵轴取对数。</p>
+  <div class="controls" id="ctl-leap"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-leap-p" style="height:380px"></div>
+    <div class="sc-chart" id="ch-leap-e" style="height:380px"></div>
+  </div>
+  <div id="ro-leap"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\varepsilon=0.5$、$L=1$：读数与算例对照。</li>
+      <li>$L=40$，$\varepsilon$ 依次取 0.1、0.5、1.5、1.9、2.1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>蛙跳的点落在一个略扁的椭圆上，这个椭圆就是影子哈密顿量的等值线。所以能量只在 $H_0$ 附近来回摆动，最大误差不超过读数中的上界 $\varepsilon^2\tilde H/(4-\varepsilon^2)$。</li>
+      <li>欧拉法的点向外螺旋，能量单调增长。它每一步都把能量乘以 $1+\varepsilon^2$；$\varepsilon=0.5$ 时每步乘 1.25，40 步后放大到初值的上千倍。</li>
+      <li>$\varepsilon$ 越过 2 时蛙跳也失稳，能量指数爆炸。3.4 节讲的「发散」，就是在真实模型里碰到了这种情况。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) HMC 中动量 $p$ 为什么必须每次迭代重新抽？(b) 如果积分器不保体积，HMC 的接受概率公式需要怎样修改？(c) $U=\theta^2/(2\sigma^2)$ 时蛙跳的稳定性条件是什么？</p>
+  <p><strong>答</strong>：(a) 滑动时能量不变，所以一次滑动只能到达同一能量水平上的点。换到别的能量水平，全靠重新抽动量；不重抽，链就走不遍整个分布。(b) 要乘以映射的雅可比行列式 $|\det\nabla\Psi|$，补上体积变化。而且映射还必须可以倒放，不能倒放的映射根本不能作为确定性提议。(c) 把 $\theta$ 换成 $\theta/\sigma$ 就回到标准情形，条件为 $\varepsilon\lt2\sigma$。</p>
+</details>
+
+<h3>3.3 步长、步数与 NUTS</h3>
+<p>HMC 有两个旋钮要调：每一小步走多远（步长 $\varepsilon$），一共走几小步（步数 $L$）。两个都不能乱取。</p>
+<p><strong>步长 $\varepsilon$</strong> 由最窄的方向说了算。如果目标各个方向的标准差从 $\sigma_{\min}$ 到 $\sigma_{\max}$ 不等，由上一节的稳定条件，必须 $\varepsilon\lt2\sigma_{\min}$。超过了，窄方向就失稳，接受率崩溃。</p>
+<p><strong>步数 $L$</strong> 由最宽的方向说了算。$L\varepsilon$ 是小球总共滑了多长时间，叫积分时间。在正态目标上，精确的滑动是来回振荡，像钟摆一样：$\theta(t)=\theta_0\cos(t/\sigma)+\sigma p_0\sin(t/\sigma)$。滑到四分之一个周期，也就是 $t=\frac\pi2\sigma$ 时，余弦变成 0，终点就和起点无关了，这正是我们想要的。所以要让最宽的方向也走到这一步，需要 $L\varepsilon\approx\frac\pi2\sigma_{\max}$ 量级。</p>
+<p>两条合起来，$L\propto\sigma_{\max}/\sigma_{\min}$：分布越扁，每次迭代要走的步数越多。这个比值是协方差矩阵条件数的平方根，和 B11 里梯度下降被条件数拖慢是同一个问题，解法也一样，先做预处理。令 $M^{-1}\approx\Cov(\theta)$，等于先把后验「拉圆」再走。Stan 在预热期做这件事。预热期是正式抽样前用来调参数的一段，抽到的样本会扔掉。</p>
+<p>维数的影响比随机游走小得多。道理和 3.1 一样，看 $d$ 个坐标的误差加起来有多大。3.2 节算过，每个坐标的能量误差是 $\varepsilon^2$ 量级，而且有正有负，平均接近 0。$d$ 个这样的独立误差相加，大部分互相抵消，总误差的典型大小约是 $\sqrt d\,\varepsilon^2$。要让它不随 $d$ 变大，只需 $\varepsilon\propto d^{-1/4}$。随机游走每个坐标的对数密度变化是 $s$ 量级，不是平方，所以要按 $d^{-1/2}$ 缩小。对各坐标独立的乘积型目标，Beskos 等（2013）严格证明了这个结论，最优接受率约 0.651。</p>
+<p>步长缩小，滑同样远就要多走 $d^{1/4}$ 倍的步数。再算上每一步要处理 $d$ 个坐标，总代价是 $O(d^{5/4})$，远好于 RWM 的 $O(d^2)$。$d$ 从 10 变成 1000 时，前者变成约 316 倍，后者变成 1 万倍。</p>
+<p>步长太大会失稳，这是第一个陷阱。第二个陷阱是<strong>周期性</strong>。既然是来回振荡，周期 $2\pi\sigma$，滑多久就很有讲究。滑到半个周期，$L\varepsilon$ 接近 $\pi\sigma$，终点 $\approx-\theta$，正好在对面；前后两个样本一正一负，估计均值时误差互相抵消，反而有利。滑满整个周期 $2\pi\sigma$，终点 $\approx\theta$，白走一圈回到原处。Python [3] 在一维、$\varepsilon=0.1$ 时试过：$L=31$（$\approx\pi$）的每个样本抵得上 3.2 个独立样本，$L=63$（$\approx2\pi$）的只抵 0.003 个。</p>
+<p>各方向的尺度不同，周期也不同，固定的 $L\varepsilon$ 很容易让其中某个方向正好接近转满一圈。对策有两个。一是每次迭代随机改变 $\varepsilon$ 或 $L$，让滑动时间不固定。幅度必须够大，图 4 会看到只抖动 ±20% 躲不开。二是干脆让程序自己决定滑多远，这就是后面的 NUTS。</p>
+
+<div class="viz" id="viz-tune">
+  <p class="viz-title"><span class="viz-no">图 4</span>步长与步数：稳定性极限与周期性</p>
+  <p class="viz-desc">这张图让你亲手碰到上面两个陷阱。目标有两个可选：一维标准正态，或 50 维独立正态（标准差 $\sigma_i$ 从 0.1 到 1 等距，只看最宽的那个坐标）。左图：当前 $\varepsilon$ 下，每次梯度计算换来多少 ESS，随步数 $L$ 怎么变，每个 $L$ 都单独跑若干次迭代。右图：当前 $(\varepsilon,L)$ 下被监测坐标的迹图，也就是把每次迭代的值按顺序连起来，画前 150 次迭代。</p>
+  <div class="controls" id="ctl-tune"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tune-e"></div>
+    <div class="sc-chart" id="ch-tune-t"></div>
+  </div>
+  <div id="ro-tune"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「一维 N(0,1)」、$\varepsilon=0.1$、不抖动：$L$ 取 31 和 63，看迹图。</li>
+      <li>勾选「步长抖动 ±20%」，再看左图在 $L\approx63$ 处的低谷。</li>
+      <li>切到「50 维各向异性」，$L$ 取 16，$\varepsilon$ 从 0.1 拖到 0.19、0.21、0.25。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>一维无抖动时，左图有高有低，呈周期起伏。$L\varepsilon\approx\pi$ 附近 ESS/梯度很高，迹图正负交替，因为每次都跳到对面。$L\varepsilon\approx2\pi$ 附近跌到接近 0，迹图几乎是直线，因为每次都回到原处。</li>
+      <li>±20% 的步长抖动在 $L\varepsilon\approx2\pi$ 处只把 ESS/梯度从约 0 抬到 0.001–0.003，图上几乎看不出。小幅抖动躲不开坏的时间长度，要大幅随机化轨迹长度，或者用下面的 NUTS。</li>
+      <li>50 维时，$\varepsilon$ 越过 $2\sigma_{\min}=0.2$，接受率断崖式下跌。实测 $L=16$ 时，$\varepsilon=0.19$ 约 0.36，0.21 及以上为 0，迹图变成长长的平台。被监测的坐标标准差是 1，本来很宽松，拖垮它的是标准差只有 0.1 的那个方向。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>NUTS 的想法</strong>（Hoffman 与 Gelman 2014）：轨迹不是越长越好。走过头以后，小球开始往回走，后面的梯度就白算了。所以应该在它刚要往回走的时候停下。</p>
+<p>怎么知道它在往回走？看轨迹两端的距离还在不在变大。设轨迹最左端为 $\theta^-$（动量 $p^-$），最右端为 $\theta^+$（动量 $p^+$）。对两端距离的平方 $\frac12\|\theta^+-\theta^-\|^2$ 求时间导数，正的表示还在拉开，负的表示在靠近（取 $M=I$，字母上的点表示对时间求导）：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{d}{dt}\tfrac12\|\theta^+-\theta^-\|^2 &= (\theta^+-\theta^-)^\top\Big(\frac{d\theta^+}{dt}-\frac{d\theta^-}{dt}\Big) && \text{链式法则} \\
+&= (\theta^+-\theta^-)^\top p^+ + (\theta^+-\theta^-)^\top p^- && \dot\theta^+=p^+\text{；左端倒着时间延伸，}\dot\theta^-=-p^- \\
+\text{停止条件：}\ (\theta^+-\theta^-)^\top p^-\lt0\ \ &\text{或}\ \ (\theta^+-\theta^-)^\top p^+\lt0 && \text{哪一项为负，哪一端就在往回走}
+\end{aligned}
+$$
+</div>
+<p>所以停止条件的意思是：某一端再往外延伸，就会朝另一端靠过去。两个向量的内积为负，说明它们的方向大体相反。$\theta^+-\theta^-$ 是从左端指向右端的方向。右端正要去的方向是 $p^+$，$(\theta^+-\theta^-)^\top p^+\lt0$ 说明右端在往左端走。左端倒着时间延伸，正要去的方向是 $-p^-$，$(\theta^+-\theta^-)^\top p^-\lt0$ 说明左端在往右端走。这就是名字里的「U 型转向」。</p>
+<p>NUTS 的一次迭代这样进行：</p>
+<ol>
+  <li>从当前点出发，每轮随机选一个方向（向前或向后），把轨迹长度加倍，新加的部分依次是 1、2、4、8……个蛙跳步。</li>
+  <li>每轮检查有没有 U 型转向，不只查整条轨迹，也查它对半再对半分出来的每一段（叫平衡子树）。有就停。</li>
+  <li>一直没有转向，也不能无限加倍。最多加倍的轮数叫最大树深，Stan 默认 10，即最多 1023 步。</li>
+  <li>最后从轨迹上的点里选一个作为下一个状态，按 $e^{-H}$ 的权重随机选，能量低的更容易选中。具体做法有两种，都能保证结果正确。原论文用切片变量：先随机定一个门槛，只在 $e^{-H}$ 高于门槛的点里等概率地选。Stan 用多项抽样：直接按权重抽一个。</li>
+</ol>
+<p>有两条规则是为了细致平衡：从轨迹上任何一点出发，得到同一条轨迹的概率必须一样。第一条，加倍的方向要随机选，不能总是向前。第二条，如果某一轮新加的那一段内部已经出现转向，这一轮新加的点全部作废，只从之前的点里选。因为从那一段里的点出发，会更早停下，长不成这条轨迹。</p>
+<p>步长则在预热期用对偶平均自动调整。先定一个目标接受率 $\delta$（默认 0.8）；实际接受率低于它就把步长调小，高于它就调大；调整的幅度越来越小，步长也就稳定下来。</p>
+<p>NUTS 也有代价。Python [4] 比较每次梯度换来的 ESS：仔细调好的固定步数 HMC 是 0.050，NUTS 是 0.028，RWM 是 0.011。NUTS 来回试探浪费了一些计算，换来的是不用手工调 $L$。</p>
+
+<div class="viz" id="viz-nuts">
+  <p class="viz-title"><span class="viz-no">图 5</span>NUTS 的轨迹加倍与 U 型转向</p>
+  <p class="viz-desc">这张图一轮一轮地展示 NUTS 怎么决定停下。目标为二元正态（$\rho=0.9$）。从一个随机起点与随机动量出发，第 $j$ 轮在随机方向上把轨迹加倍，新加 $2^j$ 个蛙跳点，颜色按轮次。左图是轨迹，短箭头是两端的动量方向。右图是每轮结束后整条轨迹的两个 U 型转向判据 $(\theta^+-\theta^-)^\top p^-$ 与 $(\theta^+-\theta^-)^\top p^+$，任何一个掉到 0 以下就该停。浅色竖带标出 NUTS 停下的那一轮，竖虚线是当前显示到的轮次。这里做了简化，只检查整条轨迹，真实的 NUTS 还检查每个子树。</p>
+  <div class="controls" id="ctl-nuts"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-nuts-t" style="height:380px"></div>
+    <div class="sc-chart" id="ch-nuts-c" style="height:380px"></div>
+  </div>
+  <div id="ro-nuts"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「显示到第 $j$ 轮加倍」从 0 拖到 7，看轨迹何时绕回。</li>
+      <li>多次「重新采样」，记下读数里的停止轮次。</li>
+      <li>把 $\varepsilon$ 减小到 0.05，停止轮次怎样变化？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>轨迹先沿椭圆伸展，两条判据都为正。当轨迹覆盖了大约半个椭圆，两端开始相向运动，至少一条判据变负，NUTS 在这一轮停止。之后的轮次画得较淡，只是让你看看再走下去会怎样：它会绕着椭圆兜圈子。</li>
+      <li>不同的随机动量和方向给出不同的停止轮次：默认 $\varepsilon=0.2$ 时实测在第 0–4 轮，中位数 2。每次踢的力度和方向不同，要滑多远才转向也就不同，所以固定的 $L$ 很难合适。</li>
+      <li>$\varepsilon=0.05$ 时停止轮次分布在 1–7，中位数升到 4。步长缩到 1/4，走同样远就要 4 倍的步数，正好多加倍两轮。可见 NUTS 看的是走了多远，不是走了几步。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 一个目标的最窄方向标准差 0.05、最宽 2，固定步数的 HMC 步长上限与大致需要的步数是多少？(b) 为什么 NUTS 每轮的加倍方向要随机？(c) $L\varepsilon=\pi$ 时一维正态上的 HMC 为什么「效率超过独立抽样」？</p>
+  <p><strong>答</strong>：(a) 步长要 $\varepsilon\lt0.1$。宽方向要滑约 $\frac\pi2\times2\approx3$ 的时间，步长取到上限时约 30 步；实践中步长只取上限的一半左右，步数再翻倍，所以 $L\gtrsim30$–60。(b) 若总向前延伸，从轨迹上不同的点出发会得到不同的轨迹，来和去的概率不再相等，不满足细致平衡。(c) 提议点 $\approx-\theta$，相邻样本负相关，$1+2\sum\rho_k\lt1$，ESS 大于 $N$。这只对均值这类奇函数成立（$\theta$ 变号，函数值也变号）。对 $\theta^2$ 毫无帮助，因为 $-\theta$ 和 $\theta$ 的平方一样。</p>
+</details>
+
+<h3>3.4 几何问题：漏斗、发散与非中心化</h3>
+<p>到这里 HMC 需要的只是一个合适的步长。可是第 2 节的例子里，根本不存在一个处处合适的步长：同一个参数，在后验的这一头很宽，到那一头又很窄。这一节先用一个玩具例子看清楚问题，再给出解法。</p>
+<p>Neal（2003）用的玩具是一个 10 维的分布，变量 $v$ 决定其余 9 个变量有多宽：</p>
+$$v\sim\N(0,3^2),\qquad x_i\mid v\sim\N(0,e^{v}),\quad i=1,\dots,9.$$
+<p>$v$ 相当于层次模型里的 $\log\tau^2$，$x_i$ 相当于各家交易所偏离总体的部分。给定 $v$ 时，$x_i$ 的标准差是 $e^{v/2}$：$v=4$ 时为 7.4，$v=-4$ 时为 0.14，相差 55 倍。画出来就是一个漏斗，$v$ 大的一头是宽口，$v$ 小的一头是细颈。</p>
+<p>3.2 节算过，蛙跳在某个方向上要稳定，步长不能超过这个方向标准差的 2 倍，$\varepsilon\lt2\times$ 该方向的尺度。所以颈部需要极小的步长，口部用这么小的步长又要走很多步。固定一个步长，链要么进不去颈部，要么在口部爬得极慢。</p>
+<p>步长太大的链闯进颈部时，能量误差会突然爆炸。程序看到这种情况就记一次<strong>发散</strong>（divergent transition），Stan 会把次数报告给你。发散是一个警报：这里有一块后验，链没能好好走进去。</p>
+
+<div class="box example">
+  <div class="box-title">手算：固定步长能进入漏斗多深</div>
+  <p class="step"><b>第 1 步</b>在 $v$ 处，$x_i$ 方向的尺度为 $e^{v/2}$，蛙跳稳定要求 $\varepsilon\lt2e^{v/2}$。两边取对数，得 $v\gt2\log(\varepsilon/2)$。</p>
+  <p class="step"><b>第 2 步</b>$\varepsilon=0.3$：$v_{\min}=2\log0.15=2\times(-1.897)=-3.794$。比这更低的地方，这个步长走不稳。</p>
+  <p class="step"><b>第 3 步</b>$v\sim\N(0,9)$，所以 $\P(v\lt-3.794)=\Phi(-3.794/3)=\Phi(-1.265)=0.103$：约 10% 的概率质量位于这个步长无法稳定积分的区域。</p>
+  <p class="step"><b>第 4 步</b>那就把步长调小？要让 $v=-6$ 也稳定（它下面还有约 2.3% 的质量），需要 $\varepsilon\lt2e^{-3}=0.0996$。可是在口部 $v=4$ 处，尺度是 7.4，用这么小的步子走一个标准差要约 75 步。图 6 的读数给出当前 $\varepsilon$ 对应的 $v_{\min}$ 与这一概率。</p>
+</div>
+
+<p>调步长两头不讨好，那就换一个坐标，让漏斗从一开始就不存在。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">中心化与非中心化参数化</div>
+  <p>层次模型 $\theta_j\mid\mu,\tau\sim\N(\mu,\tau^2)$ 有两种等价写法：</p>
+  $$\text{中心化（CP）：对 }(\mu,\tau,\theta_{1:J})\text{ 抽样}；\qquad \text{非中心化（NCP）：}\eta_j\sim\N(0,1),\ \ \theta_j=\mu+\tau\eta_j,\ \text{对 }(\mu,\tau,\eta_{1:J})\text{ 抽样}.$$
+  <p>二者定义同一个联合分布，但后验的几何不同：NCP 在先验下 $\eta$ 与 $(\mu,\tau)$ 独立；CP 在先验下 $\theta_j$ 的尺度由 $\tau$ 决定，形成漏斗。</p>
+</div>
+<p>$\eta_j$ 的意思是「第 $j$ 家偏离总体几个 $\tau$」。不管 $\tau$ 是大是小，$\eta_j$ 的先验都是标准正态，宽窄不变，所以没有漏斗。抽到 $\mu$、$\tau$、$\eta_j$ 之后，再换算出 $\theta_j$ 就行。</p>
+<p>在 Neal 的漏斗上可以把这件事算清楚：令 $x_i=e^{v/2}z_i$，把密度从 $(v,x)$ 换到 $(v,z)$。做变量替换时，密度要乘上雅可比行列式，补上体积的伸缩。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(v,x) &= \N(v;0,9)\prod_{i=1}^9\N(x_i;0,e^v) && \text{漏斗的中心化写法} \\
+x_i &= e^{v/2}z_i,\quad \Big|\frac{\partial x}{\partial z}\Big|=e^{9v/2} && \text{9 个坐标各放大 }e^{v/2}\text{ 倍，体积放大它们的乘积} \\
+p(v,z) &= \N(v;0,9)\prod_i\frac{1}{\sqrt{2\pi e^v}}e^{-z_i^2/2}\cdot e^{9v/2} && \text{写出正态密度，代入 }x_i^2/e^v=z_i^2 \\
+&= \N(v;0,9)\prod_i\N(z_i;0,1) && \text{9 个 }1/\sqrt{e^v}\text{ 乘成 }e^{-9v/2}\text{，与 }e^{9v/2}\text{ 抵消}
+\end{aligned}
+$$
+</div>
+<p>结果是 10 个互相独立的正态，$v$ 的标准差是 3，其余都是 1。宽窄差不多，也不再随 $v$ 变化，HMC 走起来毫无困难。抽完再用 $x=e^{v/2}z$ 变回去即可。</p>
+<p>层次模型也一样，先验部分的漏斗完全消除了。但加上数据以后，事情多了一层。如果每家的数据都很多（$\sigma_j\ll\tau$），数据已经把 $\theta_j$ 牢牢钉在某个值附近，它不再随 $\tau$ 变宽变窄，中心化写法的后验就接近正态，很好走。这时反而是非中心化出问题：$\theta_j$ 钉死了，$\eta_j=(\theta_j-\mu)/\tau$ 就必须跟着 $\tau$ 反向变化。比如 $\theta_j-\mu$ 固定为 0.05，$\tau=0.1$ 时 $\eta_j$ 只能是 0.5，$\tau=0.01$ 时只能是 5。两者强烈相关，形成一个「倒漏斗」。</p>
+<p>经验规则（Papaspiliopoulos、Roberts 与 Sköld 2007；Betancourt 与 Girolami 2015）：<strong>数据弱用非中心化，数据强用中心化</strong>，各组强弱不一时可以逐组选择。</p>
+<p>实际跑一次是什么样？Python [5] 用自适应步长的 NUTS，对漏斗跑 4 条链、每条 2000 次。中心化只报了 9 次发散，$\hat R=1.023$，看起来「还行」。但真实分布里 $v\lt-2$ 的概率是 0.2525，它只估出 $\hat\P(v\lt-2)=0.151$；链到过的最低点只有 −3.49，再往下的地方一次也没去过。非中心化没有发散，估出 $\hat\P(v\lt-2)=0.2516$，bulk-ESS（分布中部的有效样本量，3.5 节细讲）也从 152 升到 1 929。所以哪怕只有几次发散，也很可能意味着结果有偏，不能忽略，要查清楚它们集中在哪里。</p>
+
+<div class="viz" id="viz-funnel">
+  <p class="viz-title"><span class="viz-no">图 6</span>Neal 漏斗：中心化 vs 非中心化</p>
+  <p class="viz-desc">这张图看两种写法各能走进漏斗多深。左图是 $(x_1,v)$ 的散点，灰线为 $x_1=\pm2e^{v/2}$，也就是给定 $v$ 时的 ±2 个标准差；红叉是发生发散的那次迭代的起点。右图是 $v$ 的直方图与真实密度 $\N(0,9)$。用的是固定步数的 HMC，跑 2 000 次迭代，步长抖动 ±10%，积分时间约 3，即 $L=\lceil3/\varepsilon\rceil$。选非中心化时在 $(v,z)$ 空间抽样，再变换回 $x_1=e^{v/2}z_1$ 作图。</p>
+  <div class="controls" id="ctl-funnel"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-funnel-s" style="height:400px"></div>
+    <div class="sc-chart" id="ch-funnel-h" style="height:400px"></div>
+  </div>
+  <div id="ro-funnel"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「中心化」、$\varepsilon=0.3$：看读数中的 $v_{\min}$ 与 $\hat\P(v\lt-2)$，真值是 0.2525。</li>
+      <li>把 $\varepsilon$ 减到 0.05，再增大到 0.8。</li>
+      <li>切换到「非中心化」，重复。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>中心化（$\varepsilon=0.3$）：散点只填满漏斗口。$v$ 的最小值停在 −3.1 到 −4.0，与算出的 $v_{\min}=-3.79$ 吻合，$v\lt-4$ 的约 9% 质量完全缺失。发散通常只有 0–7 次，光看发散数发现不了问题。</li>
+      <li>多次重新采样，中心化的 $\hat\P(v\lt-2)$ 在 0.07–0.38 之间大幅摆动。链进不去颈部就低估；偶尔卡在颈部入口出不来，又会高估。约 1/20 次整条链都卡在那里：接受率 0.03–0.35、发散数十次、$\hat\P(v\lt-2)$ 达 0.7 甚至 1。</li>
+      <li>减小 $\varepsilon$ 能进得更深、发散更少，但仍到不了底，而且计算量成倍增加。增大 $\varepsilon$（如 0.8）则发散增到 20–80 次，接受率约 0.2–0.3，$v\lt-2$ 一个样本都没有。</li>
+      <li>非中心化：散点填满整个漏斗，几乎没有发散，直方图贴合真实密度，$\hat\P(v\lt-2)$ 在 0.25 附近波动。目标已经变成独立正态，没有哪里特别窄。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>回到 8 家交易所。Python [6] 用 NUTS（自适应步长、目标接受率 0.8）对两种写法各跑 4 条链。先看原始数据。小交易所只有 30–60 天，$\sigma_j$ 与 $\tau$ 同一量级甚至更大，属于数据弱的情形，结果是非中心化大胜：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>原始数据，看 $\log\tau$</th><th>发散次数</th><th>$\hat R$（接近 1 才好）</th><th>bulk-ESS（分布中部）</th><th>tail-ESS（两端）</th><th>$\tau$ 的 5% 分位</th></tr></thead>
+<tbody>
+<tr><td>中心化</td><td>101</td><td>1.111</td><td>25</td><td>11</td><td>0.038</td></tr>
+<tr><td>非中心化</td><td>0</td><td>1.002</td><td>997</td><td>884</td><td>0.015</td></tr>
+</tbody></table></div>
+<p>最后一列最要紧。中心化的链进不了小 $\tau$ 的区域，所以把 $\tau$ 的下端报高了，看起来像是「交易所之间肯定有差别」，其实数据没有这么说。</p>
+<p>再把每家的数据量放大 100 倍，$\sigma_j$ 缩小 10 倍，变成数据强的情形。两种写法都不再发散，但效率反过来了：每 1 000 次梯度换来的 bulk-ESS，中心化是 2.1，非中心化只有 0.4。这和上面的经验规则一致。</p>
+
+<div class="viz" id="viz-hier">
+  <p class="viz-title"><span class="viz-no">图 7</span>多交易所波动率的层次模型：参数化的选择取决于数据强弱</p>
+  <p class="viz-desc">这张图让你自己改变数据的多少，看哪种写法更好走。左图为中心化，右图为非中心化，散点都是 $(\theta_1,\log\tau)$，红叉为发散。模型有 8 家交易所，抽样的参数是 $(\mu,\log\tau,\theta_{1:8})$ 或 $(\mu,\log\tau,\eta_{1:8})$。数据量倍数为 1 时使用 Python [6] 中的同一组观测；倍数 $c\gt1$ 时 $\sigma_j$ 变为 $\sigma_j/\sqrt c$，观测按同一组真值重新模拟。两种写法各用 NUTS（对偶平均调步长）跑 4 条链，每条预热 300 次、保留 400 次。</p>
+  <div class="controls" id="ctl-hier"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-hier-c" style="height:380px"></div>
+    <div class="sc-chart" id="ch-hier-n" style="height:380px"></div>
+  </div>
+  <div id="ro-hier"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「数据量倍数」为 1：比较两张图与读数中的发散数、$\hat R$、ESS。</li>
+      <li>把「目标接受率 $\delta$」从 0.8 提高到 0.99（Stan 里对应的设置叫 <code>adapt_delta</code>）。</li>
+      <li>把数据量倍数拖到 100。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>倍数 1，中心化：散点只铺到漏斗的上半截，下沿像被切掉一样。红叉集中在靠下的地方，那里最窄。每次重新采样差别很大：发散多在 10–100 次，偶尔只有几次；$\hat R$ 多在 1.04–1.4，bulk-ESS 多在 10–80。</li>
+      <li>倍数 1，非中心化：换算回 $\theta_1$ 后，能看到漏斗往下收窄的尖端，散点延伸到更小的 $\tau$：5% 分位多在 0.012–0.018，而中心化多在 0.035–0.055。没有发散，bulk-ESS 多在 350–520，通常高出一个数量级。</li>
+      <li>$\delta$ 提高到 0.99，步长变小，中心化的发散多数时候降到 0，偶尔还有几次到十几次。但 $\hat R$ 仍多在 1.05 以上，bulk-ESS 多在 60 以下。警报几乎不响了，链却没有走对，所以调 $\delta$ 只是治标。</li>
+      <li>倍数 100：漏斗消失，两种写法的优劣反过来了。中心化不再发散，每 1 000 次梯度换来的 bulk-ESS 多在 1.3–3.1；非中心化多在 0.1–0.4，大约差 10 倍。原因是数据已经把每个 $\theta_j$ 钉住了，$\eta_j$ 只能跟着 $\tau$ 反向变化，形成前面说的倒漏斗。这里的链比较短，两种写法的 $\hat R$ 都常常超过 1.01，要正式使用还得跑更久。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么发散的迭代哪怕只占 0.1% 也不能忽略？(b) 非中心化在什么情况下会比中心化更差？(c) $\theta_j\sim\N(\mu,\tau^2)$ 用非中心化写法，$\tau$ 很小时 $\eta_j$ 的后验是什么样子？</p>
+  <p><strong>答</strong>：(a) 发散往往说明积分器进不去某块区域。链在那里抽得一直太少，估计就有偏。偏差大小与发散次数不成比例：完全进不去的区域，反而可能一次警报都没有。(b) 每家的数据都很多时。$\theta_j$ 被数据钉住，$\eta_j=(\theta_j-\mu)/\tau$ 必须随 $\tau$ 反比变化，形成强相关的倒漏斗。(c) $\tau\to0$ 时 $\theta_j\approx\mu$，不管 $\eta_j$ 是多少，$\theta_j$ 都差不多，数据也就说不出 $\eta_j$ 该是多少。所以 $\eta_j$ 的后验接近先验 $\N(0,1)$，形状规则，HMC 好走。</p>
+</details>
+
+<h3>3.5 收敛诊断：分裂 $\hat R$、秩归一化、bulk / tail ESS 与 MCSE</h3>
+<p>链跑完了，结果能不能用？这一节讲两件事：怎么判断几条链真的走到了同一个分布，以及抽到的样本到底值多少。</p>
+<p>A13 的 $\hat R$ 比较链间方差 $B$ 与链内方差 $W$。如果各条链都走遍了同一个分布，它们彼此的差别应该不比自己内部的波动大，$\hat R$ 就接近 1。这个想法是对的，但它有两个盲点。</p>
+<ul>
+  <li><strong>一条链自己在漂移。</strong>如果每条链都还在慢慢往上或往下走，但几条链的平均值恰好差不多，$B$ 就很小，$\hat R\approx1$，看不出问题。</li>
+  <li><strong>重尾，或者只有宽窄不同。</strong>后验的尾巴很厚、甚至没有有限的方差时，$W$、$B$ 都被少数极端值左右，$\hat R$ 就没有意义了。另外，如果各条链中心相同，只是有的散得开、有的缩得紧，只比较均值的 $\hat R$ 完全看不出来。</li>
+</ul>
+<p>Vehtari 等（2021）针对它们加了三道处理：把链切成两半，对付漂移；把数值换成名次，对付重尾；再对「离中心多远」也查一遍，对付宽窄不同。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">秩归一化分裂 $\hat R$、bulk / tail ESS 与 MCSE（Vehtari 等 2021）</div>
+  <p>设 $M$ 条链各 $N$ 个抽样。(1) <strong>分裂</strong>：把每条链切成前后两半，得到 $2M$ 条长 $N/2$ 的链。(2) <strong>秩归一化</strong>：把所有 $MN$ 个抽样合在一起排秩 $r$，变换为 $z=\Phi^{-1}\big(\frac{r-3/8}{MN+1/4}\big)$。(3) 对 $z$ 计算 A13 的 $\hat R$ 得到 $\hat R_{\text{bulk}}$；对折叠后的 $|\theta-\text{中位数}|$ 做同样的事得到 $\hat R_{\text{tail}}$；报告 $\hat R=\max(\hat R_{\text{bulk}},\hat R_{\text{tail}})$，建议 $\lt1.01$。(4) 多链 ESS：</p>
+  $$\hat\rho_t=1-\frac{W-\frac1M\sum_m\hat\gamma_{m,t}}{\widehat{\text{var}}^+},\qquad \text{ESS}=\frac{MN}{-1+2\sum_{k=0}^{K}(\hat\rho_{2k}+\hat\rho_{2k+1})},$$
+  <p>其中 $\hat\gamma_{m,t}$ 是第 $m$ 条链滞后 $t$ 的自协方差，$\widehat{\text{var}}^+=\frac{N-1}{N}W+\frac1NB$；求和用 Geyer 初始单调正序列截断（相邻两项之和首次为负时停止，并强制单调递减）。bulk-ESS 是对秩归一化分裂链算的 ESS；tail-ESS 是指示变量 $\ind\{\theta\le q_{0.05}\}$ 与 $\ind\{\theta\ge q_{0.95}\}$ 的 ESS 中较小者。均值的 MCSE $=\widehat{\text{sd}}/\sqrt{\text{ESS}}$。</p>
+</div>
+<p>框里内容很密，一条一条看。</p>
+<ul>
+  <li><strong>分裂为什么能发现漂移？</strong>一条一直往上走的链，前半段的平均低，后半段的平均高。切开后当成两条链，差别就露出来了。</li>
+  <li><strong>换成名次有什么用？</strong>秩就是从小到大排第几名。4000 个抽样里最大的那个，不管它是 10 还是 10 万，都是第 4000 名，变换后都是 $z\approx3.6$。极端值再大也搅不乱结果，所以连没有方差的柯西分布也能用。</li>
+  <li><strong>折叠是什么？</strong>把 $\theta$ 换成它到中位数的距离。散得开的链，这个距离普遍更大。于是「宽窄不同」就变成「平均不同」，$\hat R$ 能看见了。</li>
+  <li><strong>ESS 的公式在算什么？</strong>分母仍是前置回顾里的 $1+2\sum_k\rho_k$，只是两两配对来写：$\hat\rho_0=1$ 被乘了 2，所以前面减 1。相隔很远的自相关几乎全是估计噪声，加进来只会添乱，Geyer 截断就是规定加到哪里为止。</li>
+  <li><strong>为什么用 $\widehat{\text{var}}^+$ 做分母？</strong>几条链没走到一起时，它比 $W$ 大，$\hat\rho_t$ 就被推高，ESS 被压低。链与链之间的分歧也算作信息不足。</li>
+  <li><strong>bulk 和 tail 为什么要分开？</strong>算后验均值，要看分布中部抽得够不够；报告 5% 或 95% 分位这类风险数字，要看两端抽得够不够。中间够，两端不一定够。多少算够？Vehtari 等建议跑 4 条链时，两个 ESS 都至少 400，平均每条链 100。低于这个数，$\hat R$ 和 MCSE 自己的估计也不稳。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">手算：分裂 $\hat R$ 发现了经典 $\hat R$ 看不到的漂移</div>
+  <p>两条链各 4 个抽样：链 1 = (0.2, 0.5, 0.9, 1.4)，一直上升；链 2 = (1.1, 0.7, 1.3, 0.9)，上下波动。</p>
+  <p class="step"><b>第 1 步</b>先算经典 $\hat R$。两条链的均值是 0.75、1.0；样本方差（除以 $N-1$）是 0.27、0.0667，平均得 $W=0.1683$；$B=N\cdot\Var(\text{链均值})=4\times0.03125=0.125$。</p>
+  <p class="step"><b>第 2 步</b>$\widehat{\text{var}}^+=\frac34\times0.1683+\frac{0.125}4=0.1575$，$\hat R=\sqrt{0.1575/0.1683}=0.967$，比 1 还小，看上去很完美。</p>
+  <p class="step"><b>第 3 步</b>分裂成 4 条半链：(0.2, 0.5)、(0.9, 1.4)、(1.1, 0.7)、(1.3, 0.9)。均值 0.35、1.15、0.9、1.1，方差 0.045、0.125、0.08、0.08，平均得 $W=0.0825$。</p>
+  <p class="step"><b>第 4 步</b>半链均值的方差为 0.1342，每条半链长 2，所以 $B=2\times0.1342=0.2683$。$\widehat{\text{var}}^+=\frac12\times0.0825+\frac12\times0.2683=0.1754$，分裂 $\hat R=\sqrt{0.1754/0.0825}=1.458$，远大于 1.01。链 1 的前后两半平均是 0.35 和 1.15，明显不是同一片地方。</p>
+  <p class="step"><b>核对</b>图 8 选择「手算算例」可复现两个数；Python [7] 输出 0.9673 与 1.4582。</p>
+</div>
+
+<div class="viz" id="viz-rhat">
+  <p class="viz-title"><span class="viz-no">图 8</span>四种情形下的 $\hat R$</p>
+  <p class="viz-desc">这张图把一种正常情形和三种毛病放在一起，看哪个版本的 $\hat R$ 能发现哪种毛病。都是 4 条链。左图是迹图，画前 $N$ 个抽样。右图是经典 $\hat R$、分裂 $\hat R$、秩归一化分裂 $\hat R$ 随链长 $N$ 的变化，横的虚线为 1.01，竖线为当前 $N$。「链内漂移」里两条链向上、两条向下匀速漂移。漂移量按 4 000 步定义，所以 $N=1000$ 时各链均值还不一样；Python [7] 按 1 000 步定义，两边数值不可直接对比。「柯西尾」是独立的柯西抽样，其中第一条链的尺度乘 3。</p>
+  <div class="controls" id="ctl-rhat"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rhat-t"></div>
+    <div class="sc-chart" id="ch-rhat-r"></div>
+  </div>
+  <div id="ro-rhat"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次选择四种情形，每种都看 $N=1000$ 与 $N=4000$。</li>
+      <li>选择「手算算例」核对上面的数字。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>混合良好：三种 $\hat R$ 都在 1.00 附近。一条链在别处：三种都明显大于 1.01，而且不随 $N$ 减小，因为那条链一直没走过来，跑再久也没用。</li>
+      <li>链内漂移：$N=1000$ 时，向上的链还在低处，向下的链还在高处，各链均值不同，三种 $\hat R$ 都在 1.5 上下，全都报警。到 $N=4000$，每条链都从一头走到了另一头，均值都接近 0，经典 $\hat R\approx1.00$，被骗过去了。分裂 $\hat R$ 仍在 1.2 以上，因为前后两半的平均差得很远。</li>
+      <li>柯西尾：经典和分裂 $\hat R$ 都约为 1.00，只有秩归一化版本超过 1.01（Python [7]：1.058）。起作用的是它里面的折叠那一步，因为第一条链只是更散，中心并没有偏。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>接下来是第二件事：样本值多少。用一条 AR(1) 链算一遍，看忽略自相关会错多远。</p>
+<div class="box example">
+  <div class="box-title">手算：AR(1) 链的 ESS 与 MCSE</div>
+  <p class="step"><b>第 1 步</b>单条 AR(1) 链，$\rho=0.9$，$N=1000$：$1+2\sum_{k\ge1}0.9^k=1+2\times\frac{0.9}{0.1}=19$，$\text{ESS}=1000/19=52.6$。1000 个样本只抵 53 个独立样本。</p>
+  <p class="step"><b>第 2 步</b>这条链的方差是 1，所以均值的 MCSE $=1/\sqrt{52.6}=0.138$。若误当独立样本，会算成 $1/\sqrt{1000}=0.032$，只有正确值的 $\sqrt{1/19}=0.229$ 倍，把误差说小了四倍多。</p>
+  <p class="step"><b>第 3 步</b>4 条这样的链：ESS $\approx4\times52.6=210.5$，MCSE $=1/\sqrt{210.5}=0.069$。若想把 MCSE 降到 0.02，需要 ESS $=2500$，约 12 倍的抽样。</p>
+  <p class="step"><b>核对</b>图 9 中 $\rho=0.9$、$N=1000$ 的读数给出理论值。Python [7] 重复 200 次，ESS 估计的平均是 209.5，和 210.5 很接近；另做 400 次重复，按 MCSE 构造的 95% 区间有 95.8% 套住真值，说明这个误差算得对。</p>
+</div>
+
+<div class="viz" id="viz-ess">
+  <p class="viz-title"><span class="viz-no">图 9</span>ESS、自相关与 MCSE</p>
+  <p class="viz-desc">这张图让你看到：把相关的样本当成独立的，误差带会窄得离谱。数据是 4 条 AR(1) 链，边缘分布 $\N(0,1)$，真实均值 0。左图是第一条链的自相关，柱为样本值，线为理论 $\rho^k$，竖线为 Geyer 截断位置。右图是第一条链的累积均值，也就是用前 $n$ 个样本算出的平均；外面较宽的浅橙色带是 ±1.96 MCSE，用该链的 ESS 估计；里面较窄、颜色较深的蓝色带是「当作独立样本」的 ±1.96 sd/√n。</p>
+  <div class="controls" id="ctl-ess"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ess-a"></div>
+    <div class="sc-chart" id="ch-ess-m"></div>
+  </div>
+  <div id="ro-ess"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>自相关 $\rho=0.9$、每条链长度 $N=1000$：读数中的 ESS 估计与理论值。</li>
+      <li>$\rho=0.99$，多次重新采样，看累积均值是否落在两条带内。</li>
+      <li>$\rho=0$ 时 bulk-ESS 与 tail-ESS 的关系。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>ESS 估计在理论值 $4N(1-\rho)/(1+\rho)$ 附近波动，$\rho=0.9$、$N=1000$ 时理论值是 210.5。自相关衰减越慢，截断位置越靠右，要加进来的项越多，ESS 就越小。</li>
+      <li>$\rho=0.99$ 时，累积均值长时间偏离 0，常常跑出「独立样本」的窄带，但大多留在 MCSE 带内。链走得慢，会在一侧停留很久，窄带没有把这一点算进去。</li>
+      <li>对 AR(1) 链，tail-ESS 反而高于 bulk-ESS：$\rho=0.9$ 时实测 tail 约 310–570、bulk 约 160–260。因为「是否落在最低 5%」这种 0/1 变量，自相关衰减得比原变量快。tail-ESS 偏低的典型情形是重尾，或者链很难走进尾部，例如图 8 的柯西尾。$\rho=0$ 时样本真的独立，两者都接近 $4N$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>最后把 Python [7] 的四种情形合起来看，可以当成一张对照表。「一条链停在别处」最好发现，每个数都报警。另外两种都有诊断会漏掉：链内漂移骗过了经典 $\hat R$，重尾加尺度不同连分裂 $\hat R$ 也骗过了。所以报告时几个数要一起看。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形（4 条链 × 1000）</th><th>经典 $\hat R$</th><th>分裂 $\hat R$</th><th>秩归一化分裂 $\hat R$</th><th>bulk-ESS</th><th>tail-ESS</th></tr></thead>
+<tbody>
+<tr><td>混合良好</td><td>1.000</td><td>1.000</td><td>1.000</td><td>1476</td><td>2501</td></tr>
+<tr><td>一条链停在别处</td><td>1.404</td><td>1.354</td><td>1.313</td><td>10</td><td>36</td></tr>
+<tr><td>链内漂移</td><td>1.001，没发现</td><td>1.256</td><td>1.251</td><td>12</td><td>117</td></tr>
+<tr><td>重尾、一条链尺度 ×3</td><td>1.000，没发现</td><td>1.000，没发现</td><td>1.058</td><td>3838</td><td>1013，明显低于 bulk</td></tr>
+</tbody></table></div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 4 条链各 1 000 个抽样，后验标准差 0.8，bulk-ESS 320，后验均值的 MCSE 是多少？(b) 为什么 tail-ESS 对报告 5% 分位很重要？(c) 秩归一化后 $\hat R$ 会不会掩盖「链均值不同」的问题？</p>
+  <p><strong>答</strong>：(a) $0.8/\sqrt{320}=0.0447$。注意除的是 320，不是 4 000。(b) 分位数估得准不准，取决于尾部附近有多少有效抽样。尾部的抽样常常比中部更难换位置，bulk-ESS 高并不代表分位数准确。(c) 不会。换成名次不改变大小顺序，某条链整体偏高，它的名次也整体偏高，$\hat R_{\text{bulk}}$ 同样升高（图 8「一条链在别处」）。</p>
+</details>
+
+<h3>3.6 变分推断</h3>
+<p>MCMC 给足时间就能收敛到正确答案，代价是慢。模型有几百万个参数，或者要反复拟合很多次时，等不起。变分推断（variational inference, VI）反过来：先圈定一类简单、好算的分布 $\mathcal Q$，在里面找最接近后验的那个 $q$。积分问题变成了优化问题，算得快，但答案有偏。</p>
+<p>「最接近」用 KL 散度来量，它衡量用一个分布代替另一个要付出多大代价，两者相同时为 0。KL 里含有算不出来的 $p(y)$，不能直接最小化。前置回顾里的恒等式说，KL 与 ELBO 加起来是定值 $\log p(y)$，所以把 KL 压到最低，就等于把 ELBO 推到最高：</p>
+$$q^*=\argmin_{q\in\mathcal Q}\mathrm{KL}\big(q\,\|\,p(\theta\mid y)\big)=\argmax_{q\in\mathcal Q}\ \text{ELBO}(q),\qquad \text{ELBO}(q)=\E_q[\log p(y,\theta)]-\E_q[\log q(\theta)].$$
+<p>ELBO 里只有 $p(y,\theta)$，也就是似然乘先验，这个我们写得出来。ELBO 的两项各有分工：第一项鼓励 $q$ 把概率放在后验高的地方，第二项鼓励 $q$ 散开，不要缩成一个点。</p>
+<p>最常用的一类分布是<strong>平均场</strong> $q(\theta)=\prod_jq_j(\theta_j)$，假设各个参数互相独立。一次优化所有因子很难，就一次只动一个：固定其他因子，求 $q_j$ 的最优解。思路是把 ELBO 里和 $q_j$ 有关的部分挑出来，凑成一个 KL 散度，而 KL 最小在哪里我们知道。下面的 $\E_{-j}$ 表示对 $\prod_{k\ne j}q_k$，也就是其余所有因子求平均。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{ELBO} &= \int q_j\,\E_{-j}[\log p(y,\theta)]\,d\theta_j-\int q_j\log q_j\,d\theta_j+\text{常数} && \text{与 }q_j\text{ 无关的项归入常数} \\
+&= -\mathrm{KL}\big(q_j\,\|\,\tilde q_j\big)+\text{常数},\quad \tilde q_j(\theta_j)\propto\exp\{\E_{-j}[\log p(y,\theta)]\} && \text{第一项就是 }\int q_j\log\tilde q_j\text{，只差归一化常数} \\
+\Rightarrow\ \log q_j^*(\theta_j) &= \E_{-j}[\log p(y,\theta)]+\text{常数} && \text{KL 最小是 0，在 }q_j=\tilde q_j\text{ 时取到}
+\end{aligned}
+$$
+</div>
+<p>最后一行给出了更新规则：把对数联合密度对其他参数求平均，剩下的关于 $\theta_j$ 的函数就是新的 $\log q_j$。对 $j=1,2,\dots$ 轮流做，直到不再变化，叫坐标上升变分推断（CAVI）。每一步都不会让 ELBO 下降。</p>
+<p>这样得到的近似好不好？找一个后验已知的例子，和真答案对照。设后验为二元正态 $\N(0,\Sigma)$，$\Sigma=\begin{pmatrix}1&\rho\\\rho&1\end{pmatrix}$。它的逆叫精度矩阵，$\Lambda=\Sigma^{-1}=\frac1{1-\rho^2}\begin{pmatrix}1&-\rho\\-\rho&1\end{pmatrix}$。步骤是：写出对数密度，对 $\theta_2$ 求平均（不含 $\theta_1$ 的项都归入常数），读出 $q_1$ 是什么分布，再看反复更新会收敛到哪里。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\log p(\theta) &= -\tfrac12\big(\Lambda_{11}\theta_1^2+2\Lambda_{12}\theta_1\theta_2+\Lambda_{22}\theta_2^2\big)+\text{常数} && \text{正态密度取对数} \\
+\E_{q_2}[\log p] &= -\tfrac12\Lambda_{11}\theta_1^2-\Lambda_{12}\theta_1m_2+\text{常数} && m_2=\E_{q_2}[\theta_2] \\
+\Rightarrow\ q_1^* &= \N\Big(-\frac{\Lambda_{12}}{\Lambda_{11}}m_2,\ \frac1{\Lambda_{11}}\Big)=\N\big(\rho\,m_2,\ 1-\rho^2\big) && \text{配方，读出均值和方差} \\
+\text{CAVI}:\ m_1\leftarrow\rho m_2,\ m_2\leftarrow\rho m_1 &\Rightarrow\ \text{每轮均值乘以 }\rho^2\to(0,0) && \text{两次更新各乘 }\rho \\
+\mathrm{KL}(q^*\|p) &= \tfrac12\big[\text{tr}(\Lambda\Sigma_q)-2+\log\det\Sigma-\log\det\Sigma_q\big]=-\tfrac12\log(1-\rho^2) && \text{正态的 KL 公式}
+\end{aligned}
+$$
+</div>
+<p>最后一行代入的是 $\text{tr}(\Lambda\Sigma_q)=2$、$\det\Sigma=1-\rho^2$、$\det\Sigma_q=(1-\rho^2)^2$。</p>
+<p>均值收敛到真值 0，方差却错了：真正的 $\theta_1$ 方差是 1，平均场给出 $1-\rho^2$。两个参数越相关，错得越多。这不是二元正态特有的，下面的结论对任意维的正态后验都成立。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">平均场 VI 低估方差</div>
+  <p>后验为多元正态 $\N(\mu,\Sigma)$ 时，最小化 $\mathrm{KL}(q\|p)$ 的平均场高斯 $q$ 均值正确，第 $j$ 个因子的方差为 $1/\Lambda_{jj}$（$\Lambda=\Sigma^{-1}$），即<em>条件</em>方差 $\Var(\theta_j\mid\theta_{-j})=\Sigma_{jj}-\Sigma_{j,-j}\Sigma_{-j,-j}^{-1}\Sigma_{-j,j}\le\Sigma_{jj}$。等号当且仅当 $\theta_j$ 与其余参数不相关。反过来，最小化前向 $\mathrm{KL}(p\|q)$ 的平均场 $q$ 等于各边缘分布的乘积（矩匹配），方差正确但丢掉相关。</p>
+</div>
+<p>条件方差是「已经知道其他参数之后，$\theta_j$ 还剩多少不确定」。我们要的却是不知道其他参数时的总不确定。只要 $\theta_j$ 和其他参数相关，总不确定就一定更大。平均场却拿条件方差当成了总的方差。</p>
+<p>为什么会这样？看 KL 里 $q$ 和 $p$ 谁在前面。这里用的是反向 KL，$\E_q[\log q/p]$，平均是按 $q$ 取的。如果 $q$ 在某处放了概率，而 $p$ 在那里几乎为 0，$\log q/p$ 就极大，罚得很重；$p$ 有概率而 $q$ 没放，却几乎不罚。所以 $q$ 宁可缩在 $p$ 的里面。后验有好几个峰时，$q$ 往往会锁定其中一个，F01 把这叫「锁定一个模式」（mode-seeking）。</p>
+
+<div class="box example">
+  <div class="box-title">手算：$\rho=0.8$ 的平均场解</div>
+  <p class="step"><b>第 1 步</b>$\Lambda_{11}=\frac1{1-0.64}=2.778$，平均场方差 $1/\Lambda_{11}=0.36$，标准差 0.6。真实的边缘标准差是 1。</p>
+  <p class="step"><b>第 2 步</b>看迭代。从 $m=(2,-1)$ 出发：$m_1\leftarrow0.8\times(-1)=-0.8$，$m_2\leftarrow0.8\times(-0.8)=-0.64$。第 2 轮得到 $(-0.512,-0.4096)$。从这以后每轮都乘以 $\rho^2=0.64$，很快趋于 0。</p>
+  <p class="step"><b>第 3 步</b>收敛后 $\mathrm{KL}(q^*\|p)=-\frac12\log0.36=0.511$。巧合的是，前向 KL 的最优解（边缘乘积）的 $\mathrm{KL}(p\|q)$ 也是 $-\frac12\log(1-\rho^2)$。它正是两个坐标的互信息（F01），也就是知道一个能让另一个的不确定性减少多少。</p>
+  <p class="step"><b>第 4 步</b>后果有多大？平均场报告的 95% 区间是 $\pm1.96\times0.6=\pm1.18$，在真实的边缘分布下只能套住 $2\Phi(1.18)-1=0.76$。号称 95%，实际 76%。图 10 取 $\rho=0.8$ 可复现第 1–3 步；Python [8] 也算了一次。</p>
+</div>
+
+<div class="viz" id="viz-vi">
+  <p class="viz-title"><span class="viz-no">图 10</span>平均场变分推断：椭圆里的圆</p>
+  <p class="viz-desc">这张图看平均场怎样拿一个圆去近似一个斜椭圆。后验为二元标准正态、相关系数 $\rho$。左图：灰色是真实后验的 1、2 个标准差等高线，橙色是平均场 $q$ 的 1、2 个标准差等高线，折线是 CAVI 从 $(2,-1)$ 出发前 $k$ 轮的均值路径。右图：$\theta_1$ 的真实边缘密度与 $q_1$。可在反向 $\mathrm{KL}(q\|p)$ 与前向 $\mathrm{KL}(p\|q)$ 之间切换，看目标函数换个方向会有什么不同。</p>
+  <div class="controls" id="ctl-vi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-vi-e" style="height:380px"></div>
+    <div class="sc-chart" id="ch-vi-m" style="height:380px"></div>
+  </div>
+  <div id="ro-vi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\rho=0.8$，「CAVI 轮数 $k$」从 0 拖到 10，看读数中的 KL。</li>
+      <li>把 $\rho$ 拖到 0.95 与 0。</li>
+      <li>切换到「前向 KL(p‖q)」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>反向 KL：$q$ 是一个小圆，标准差 $\sqrt{1-\rho^2}$，比椭圆的长轴短得多。平均场不允许相关，$q$ 没法跟着椭圆倾斜；想伸到椭圆两头，就会把概率放到椭圆外面，被重罚。CAVI 每次只能动一个坐标，所以均值沿阶梯状的折线逼近原点，KL 从大到小收敛到 $-\frac12\log(1-\rho^2)$。</li>
+      <li>$\rho=0.95$ 时 $q$ 的标准差只有 0.31，覆盖率读数跌到 0.45 左右，标称 95% 的区间一半都套不住。$\rho=0$ 时 $q$ 与后验完全重合，KL 为 0：参数本来就独立，平均场就没有损失。</li>
+      <li>前向 KL：$q$ 是与椭圆相交的单位圆，两个边缘方差都对了。代价是左上和右下两个角落，那里后验几乎为 0，$q$ 却放了大量质量。两种 KL 各有各的错法。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>ADVI 与重参数化梯度</strong>（Kucukelbir 等 2017）。上面的更新能手算，是因为后验恰好是正态。换一个模型就要重新推公式，很麻烦。自动微分变分推断（ADVI）给出一套通用做法：</p>
+<ol>
+  <li>把所有参数变换到可以取任意实数的空间，例如 $\tau\to\log\tau$。这样才能放心地用高斯近似，不会给出负的 $\tau$。3.4 节讲过，换坐标时密度要乘上雅可比行列式；取了对数，就是在 $\log p$ 上加它的对数。换成 $\log\tau$ 时，加的那一项正好是 $\log\tau$。</li>
+  <li>取 $q=\N(m,\text{diag}(e^{2\omega}))$。标准差写成 $e^{\omega}$，$\omega$ 随便取什么值，标准差都是正的。</li>
+  <li>把抽样写成 $\theta=m+e^{\omega}\odot z$、$z\sim\N(0,I)$，再对 $m$ 和 $\omega$ 求导。</li>
+</ol>
+$$\nabla_m\text{ELBO}=\E_z\big[\nabla_\theta\log p(y,\theta)\big],\qquad \nabla_\omega\text{ELBO}=\E_z\big[\nabla_\theta\log p(y,\theta)\odot e^{\omega}\odot z\big]+\mathbf 1,$$
+<p>第一式说：后验在当前样本处往哪边升高，$m$ 就往哪边移。第二式调整宽窄，最后的 $\mathbf 1$ 一直在推着 $q$ 变宽，它来自高斯分布的熵 $\sum_j\omega_j+$ 常数。式中的期望用少量 $z$ 的平均来估计，再交给 Adam（B11）更新。</p>
+<p>用在 8 家交易所的非中心化模型上，结果如下（Python [8]，跑 6 000 步）。两个参数的不确定性都只报出了一半左右：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>后验的</th><th>ADVI</th><th>NUTS</th></tr></thead>
+<tbody>
+<tr><td>$\log\tau$ 的标准差</td><td>0.373</td><td>0.876</td></tr>
+<tr><td>$\mu$ 的标准差</td><td>0.028</td><td>0.053</td></tr>
+<tr><td>$\tau$ 的 90% 区间</td><td>[0.035, 0.120]</td><td>[0.015, 0.191]</td></tr>
+</tbody></table></div>
+<p>对风险报表来说，ADVI 让你以为交易所间的差异被估得很准，实际上并没有。</p>
+<p>前置回顾说重参数化梯度比得分函数估计稳，这里也有数字。Python [8] 取 $q=\N(1,1)$、$p=\N(0,1)$，每次只用一个样本估计 $\partial_m\E_q[\log p]$，真值是 −1。两种办法平均都对，但重参数化估计的方差是 1.00（理论 1），得分函数估计是 7.62（理论 7.5）。要达到同样的精度，后者大约要 7 到 8 倍的样本。</p>
+<p><strong>VI 与 MCMC 怎么选</strong>：模型超大、要快速试很多版本，或者要做摊销推断时，用 VI。摊销推断是训练一个网络，看到新数据就直接输出近似后验，B16 的变分自编码器（VAE）就是这样。需要可靠的区间、尾部概率，或者关心 $\tau$ 这类方差参数时，用 MCMC。二者也可以结合：用 VI 的结果当 MCMC 的起点，或者把 $q$ 当作重要性抽样的提议，再用下一节的 $\hat k$ 检查它靠不靠得住（Yao 等 2018）。</p>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 三元正态后验中，用另外两个参数回归 $\theta_1$ 的 $R^2=0.75$（多重相关系数的平方），$\Var(\theta_1)=4$，平均场给出的方差是多少？(b) 为什么 ELBO 不需要知道 $p(y)$？(c) 如果后验是两个分得很开的峰，平均场高斯会怎样？</p>
+  <p><strong>答</strong>：(a) 平均场给出的是条件方差，也就是另外两个参数解释不掉的那部分。条件方差 $=\Var(\theta_1)(1-R^2)=4\times0.25=1$。(b) $\text{ELBO}=\E_q[\log p(y,\theta)-\log q]$ 只用联合密度。$\log p(y)$ 是 ELBO 与 KL 之和，它不随 $q$ 变，不参与优化。(c) 反向 KL 迫使 $q$ 落在一个峰上，因为落在两峰之间会把质量放在密度近 0 的区域。结果是完全忽略另一个峰。</p>
+</details>
+
+<h3>3.7 重要性抽样、PSIS 与 LOO</h3>
+<p>我们常常手里有从 $q$ 抽来的样本，想要的却是 $p$ 下的平均。用 VI 得到 $q$ 之后，想把它修正成真正的后验；有了全部数据的后验，想知道去掉一个观测会怎样；昨天算好了后验，今天来了新数据。每次都重新抽样太贵，重要性抽样（IS）的办法是给旧样本重新加权。</p>
+<p>第 $s$ 个样本的权重是 $w_s=p(\theta_s)/q(\theta_s)$，意思是它在 $p$ 下比在 $q$ 下常见多少倍。$p$ 只需到常数为止。估计就是加权平均：</p>
+$$\hat\E_p[h]=\sum_sw_sh(\theta_s)/\sum_sw_s$$
+<p>样本够多时，它会收敛到正确答案。但「够多」是多少，全看权重的尾巴有多厚。如果 $w$ 的方差无穷，中心极限定理就不成立，误差缩小得比 $1/\sqrt S$ 慢，而且结果经常被一两个巨大的权重主导：名义上有几千个样本，实际只有一两个说了算。</p>
+<p>所以用重要性抽样之前，要先量一量权重的尾巴。C06 告诉我们：在适当的条件下，超过一个高门槛的部分大致服从广义帕累托分布（GPD），它的形状参数 $k$（C06 记作 $\xi$）说明尾巴多厚。$k$ 越大，存在的矩越少，$\E[w^r]\lt\infty$ 当且仅当 $r\lt1/k$。方差要用到二阶矩，$r=2$，所以 $k\lt0.5$ 时方差才有限。Pareto 平滑重要性抽样（PSIS）把这个想法做成了一套现成的流程：</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">Pareto 平滑重要性抽样（Vehtari、Simpson、Gelman、Yao 与 Gabry 2024）</div>
+  <p>取最大的 $M=\lceil\min(0.2S,3\sqrt S)\rceil$ 个权重，用经验贝叶斯方法（Zhang 与 Stephens 2009）对超过阈值的部分拟合 GPD，得到形状估计 $\hat k$；再把这 $M$ 个权重替换为拟合 GPD 的期望次序统计量 $F^{-1}\big(\frac{z-1/2}{M}\big)$，$z=1,\dots,M$（并截断在原始最大权重处）。诊断：$\hat k\lt0.5$ 时权重方差有限，估计可靠；$0.5\le\hat k\lt0.7$ 时原始 IS 方差无穷，但 PSIS 仍有实用的收敛速度；$\hat k\ge0.7$（样本少时阈值为 $\min(1-1/\log_{10}S,\ 0.7)$）时估计不可信，应换提议分布或直接重新计算。</p>
+</div>
+<p>它做了两件事。一是平滑：最大的那批权重原本是几个忽大忽小的随机数，现在换成拟合曲线上均匀取的分位数，排第几就取第几个，波动小多了。二是报警：$\hat k$ 告诉你算出的结果能不能信，0.7 是实用的分界线。</p>
+<p>$k$ 到底由什么决定？有一个例子能完全算出来：目标 $\N(0,1)$，提议 $\N(0,s^2)$，$s\lt1$。提议比目标窄，VI 低估方差时正是这种情形。思路是：先写出权重，再算它超过一个大数 $t$ 的概率。如果这个概率按 $t^{-\alpha}$ 下降，尾指数就是 $\alpha$，而 $k=1/\alpha$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+w(\theta) &= \frac{\N(\theta;0,1)}{\N(\theta;0,s^2)}=s\,\exp(a\theta^2),\quad a=\tfrac12\big(\tfrac1{s^2}-1\big)\gt0 && \text{两个正态密度相除，指数里的 }\theta^2\text{ 合并} \\
+\P_q(w\gt t) &= \P_q\Big(\theta^2\gt\frac{\log(t/s)}{a}\Big)=\P\Big(|Z|\gt\sqrt{\tfrac{\log(t/s)}{as^2}}\Big) && \text{解出 }\theta^2\text{；}q\text{ 下 }\theta=sZ\text{，}Z\sim\N(0,1) \\
+&\approx \exp\Big(-\frac{\log(t/s)}{2as^2}\Big)\times(\text{对数因子})=(t/s)^{-1/(2as^2)}\times(\cdots) && \P(|Z|\gt x)\approx e^{-x^2/2}\times\text{慢变因子} \\
+\Rightarrow\ \text{尾指数 }\alpha &= \frac1{2as^2}=\frac1{1-s^2},\qquad k=\frac1\alpha=1-s^2 && \text{把 }a\text{ 代入，}2as^2=1-s^2 \\
+\E_q[w^2] &= \int\frac{p^2}{q}\,d\theta=\frac{s^2}{\sqrt{2s^2-1}}\ \text{（}s^2\gt\tfrac12\text{），否则 }\infty && \text{高斯积分，见习题 7}
+\end{aligned}
+$$
+</div>
+<p>结论很简洁：$k=1-s^2$，提议越窄，$k$ 越大。最后一行直接算二阶矩，它在 $s^2\gt\tfrac12$ 时才有限，和 $k\lt\tfrac12$ 是同一个条件。</p>
+
+<div class="box example">
+  <div class="box-title">手算：提议太窄时的 $k$</div>
+  <p class="step"><b>第 1 步</b>$s=0.5$：$a=\frac12(4-1)=1.5$，$w=0.5e^{1.5\theta^2}$。在 $\theta=0$ 处权重是 0.5，在 $\theta=1$ 处是 2.2，在 $\theta=2$ 处已经是 202。</p>
+  <p class="step"><b>第 2 步</b>为什么这很危险？在目标 $\N(0,1)$ 下，$|\theta|\gt2$ 的概率约 4.6%。在提议下，2 是 4 个标准差，概率只有约 0.006%，抽 4000 次平均只碰到 0.25 次。多数时候一次也碰不到，估计就偏低；碰到一次，它的权重又压过一大片样本。</p>
+  <p class="step"><b>第 3 步</b>用公式判断：$k=1-0.25=0.75\gt0.7$，不可信。$2s^2-1=-0.5\lt0$，权重方差无穷。</p>
+  <p class="step"><b>第 4 步</b>$s=0.8$ 就好得多：$k=0.36\lt0.5$，$\E_q[w^2]=0.64/\sqrt{0.28}=1.21$，有效样本的比例约为 $1/1.21=0.83$。</p>
+  <p>第 4 步的有效样本量和自相关无关，说的是权重有多不均匀，算法是 $(\sum_sw_s)^2/\sum_sw_s^2$。权重全相等时，它等于样本数 $S$；一个权重独大时，它接近 1。样本多时，分子约为 $(S\,\E_q[w])^2$，分母约为 $S\,\E_q[w^2]$。而 $\E_q[w]=\int q\cdot\frac pq\,d\theta=1$，所以有效样本占的比例约为 $1/\E_q[w^2]$。</p>
+  <p class="step"><b>第 5 步</b>模拟对照，Python [9] 每次抽 $S=4000$ 个，重复 100 次。$s=0.8$ 时 $\hat k$ 的中位数是 0.36，和理论一样；$s=0.6$ 时是 0.61，理论值 0.64；$s=0.5$ 时是 0.70，理论值 0.75。$s$ 越小，$\hat k$ 越偏低，因为样本有限，看不到真正的远端，拟合时又往中间收缩了一点。所以 $\hat k$ 刚好在 0.7 附近时要更小心。</p>
+  <p class="step"><b>第 6 步</b>拿来估计 $\E[\theta^2]=1$ 会怎样？$s=0.5$ 时，原始 IS 平均只得到 0.87，偏低，因为能纠正它的大权重很少被抽到。均方根误差（RMSE，估计偏离真值的典型大小）是 0.31，用 PSIS 平滑后降到 0.23。图 11 可复现 $s=0.5$ 与 $s=0.8$ 的理论值，并给出模拟的 $\hat k$。</p>
+</div>
+
+<div class="viz" id="viz-is">
+  <p class="viz-title"><span class="viz-no">图 11</span>重要性权重的尾部与 PSIS 的 $\hat k$</p>
+  <p class="viz-desc">这张图看提议变窄时，少数几个权重怎样主导结果。目标 $\N(0,1)$，提议 $\N(0,s^2)$，$S$ 个抽样。左图：目标与提议的密度，竖线是权重最大的 20 个抽样的位置。右图：最大的 $M$ 个归一化权重按大小排序，纵轴取对数，比较原始权重与 PSIS 平滑后的权重。</p>
+  <div class="controls" id="ctl-is"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-is-d"></div>
+    <div class="sc-chart" id="ch-is-w"></div>
+  </div>
+  <div id="ro-is"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「提议标准差 $s$」取 0.5 与 0.8：读数中的 $\hat k$ 与理论 $1-s^2$。</li>
+      <li>$s=0.4$，多次重新采样，看最大权重占总权重的比例与 $\E[\theta^2]$ 的估计，真值是 1。</li>
+      <li>$s=1.5$（提议比目标宽）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$s\lt1$ 时，最大的权重都来自提议的两端，因为那里目标比提议高得最多。$\hat k$ 大致随 $1-s^2$ 变化，但通常略低。它本身也有误差：$s=0.5$ 时实测在 0.45–0.88 之间跳动，约三分之一到一半的次数越过 0.7。</li>
+      <li>$s=0.4$ 时，单个最大的权重多占总权重的 2%–8%，偶尔超过 10%（实测一次 34%）。$\E[\theta^2]$ 的原始估计明显偏低，而且次次不同。PSIS 让排序后的权重曲线变平滑，但不能凭空补回从未抽到的尾部。</li>
+      <li>$s\gt1$ 时，提议处处盖得住目标的尾部，权重不会超过一个上限，$\hat k$ 为负，两种估计都稳定在 1 附近。所以提议分布宁宽勿窄。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>PSIS-LOO</strong>（Vehtari、Gelman 与 Gabry 2017）。重要性抽样最实用的场合之一是留一交叉验证（leave-one-out，LOO）。B02 的做法要拟合 $n$ 次；对 MCMC 来说，就是跑 $n$ 次链。其实不必，因为去掉第 $i$ 个观测的后验，和全数据后验只差一个似然因子。</p>
+<p>思路是：把 $p(\theta\mid y_{-i})$ 当作先验，$y_i$ 当成新来的数据，更新一次就得到全数据后验。贝叶斯定理写出来是 $p(\theta\mid y)=p(\theta\mid y_{-i})\,p(y_i\mid\theta)/p(y_i\mid y_{-i})$，条件是给定 $\theta$ 时各观测互相独立。把 $p(\theta\mid y_{-i})$ 单独留在左边，就是下面第一行。后两行把它变成可以用全数据后验样本来算的式子：</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(\theta\mid y_{-i}) &= \frac{p(\theta\mid y)\,p(y_i\mid y_{-i})}{p(y_i\mid\theta)} && \text{贝叶斯定理，再移项} \\
+1 &= p(y_i\mid y_{-i})\ \E_{\theta\mid y}\Big[\frac1{p(y_i\mid\theta)}\Big] && \text{两边对 }\theta\text{ 积分，左边密度积分为 1} \\
+\Rightarrow\ p(y_i\mid y_{-i}) &= \Big(\E_{\theta\mid y}\big[1/p(y_i\mid\theta)\big]\Big)^{-1}\approx\frac{\sum_sr_s\,p(y_i\mid\theta_s)}{\sum_sr_s},\quad r_s=\frac1{p(y_i\mid\theta_s)} && \text{重要性抽样}
+\end{aligned}
+$$
+</div>
+<p>最后的分式是加权平均的写法。分子里每一项 $r_s\,p(y_i\mid\theta_s)$ 都等于 1，所以它就是「样本个数除以权重之和」，也就是 $1/p(y_i\mid\theta_s)$ 的平均再取倒数。</p>
+<p>权重 $r_s$ 是似然的倒数：越解释不了 $y_i$ 的那些参数，权重越大。道理是全数据的后验已经被 $y_i$ 拉过一把，要把它的影响退回去。拿三个后验样本算一下，它们给 $y_i$ 的似然是 0.4、0.2、0.1，权重就是 2.5、5、10，留一预测密度是 $3/17.5\approx0.17$。直接平均是 0.23，偏乐观。第三个样本一个就占了 57% 的权重。</p>
+<p>这也说明了它的软肋：几个似然特别小的样本会主导结果。一个离群点如果对后验影响很大，去掉它以后后验会移动很远，手里的样本几乎覆盖不到那里，权重的尾巴就极重。PSIS 平滑这些权重，并对每个观测单独给出 $\hat k_i$。$\hat k_i\gt0.7$ 的观测，应当真的去掉它重新拟合一次，或改用 K 折交叉验证。</p>
+<p>把各个观测的得分加起来，$\text{elpd}_{\text{loo}}=\sum_i\log p(y_i\mid y_{-i})$，就可以比较模型，越大越好。F02 的 AIC 是用拟合得分减去参数个数来比较模型，两者目的相同，都是估计模型对新数据的预测能力。不同的是 elpd 用了整个后验而不只是一个点估计，并且每个观测都自带可信度检查。</p>
+<p>看一次实际效果。Python [10] 用 30 个观测做贝叶斯线性回归，最后一个是放在 $x=4$ 处的离群点。真的逐个去掉重新拟合，elpd 是 −59.90；PSIS-LOO 给出 −57.48。差距几乎全部来自那个离群点（PSIS −11.29、精确 −13.63），而它的 $\hat k=1.37$，早已报警。其余 29 个点的最大偏差只有 0.013。如果根本不留出，用拟合过的数据给自己打分（输出里叫「样本内 lppd」），得到 −48.54，过于乐观。</p>
+
+<div class="viz" id="viz-loo">
+  <p class="viz-title"><span class="viz-no">图 12</span>PSIS-LOO 与逐点 $\hat k$</p>
+  <p class="viz-desc">这张图让你移动一个点，看什么样的点会让 PSIS-LOO 报警。模型是贝叶斯线性回归 $y=\beta_0+\beta_1x+\varepsilon$，$\sigma=1$ 已知，$\beta\sim\N(0,10^2I)$。29 个正常点 $x\sim U(-1,1)$，外加一个可移动的点：位置是 $x_0$，比真实直线高出 $\Delta$。左图是数据，颜色按 $\hat k_i$；实线为全数据后验均值，虚线为去掉可移动点后的后验均值。右图是各观测的 $\hat k_i$。后验在这里有闭式，所以能算出精确的留一结果来对照；PSIS-LOO 用 2 000 个后验样本。</p>
+  <div class="controls" id="ctl-loo"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-loo-d"></div>
+    <div class="sc-chart" id="ch-loo-k"></div>
+  </div>
+  <div id="ro-loo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>偏移 $\Delta=0$、位置 $x_0=4$：这个点离得远，但没有偏离直线。</li>
+      <li>$\Delta=8$、$x_0=4$；再把 $x_0$ 拖回 0.5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\Delta=0$、$x_0=4$：其余 29 点的 $\hat k_i$ 都低于 0.5，可移动点的 $\hat k$ 实测 0.35–0.95，常常越过 0.7。它离其他点很远，几乎独自决定直线那一头的高低（这叫杠杆高），去掉它后验就会变宽。好在它没有偏离直线，PSIS 与精确值相差仍在 0.3 以内。</li>
+      <li>$\Delta=8$、$x_0=4$：实线被拉向离群点，与虚线分开。去掉它，后验会移动很远，所以 $\hat k$ 超过 0.7，通常超过 1，PSIS 估计比精确值高 0.5–5.8，过于乐观。其余点不受影响。</li>
+      <li>$\Delta=8$、$x_0=0.5$：同样的偏移，但它混在其他点中间，杠杆很低，后验几乎不动，PSIS 与精确值相差缩到 0.3 以内。$\hat k$ 多在 0.4–0.9，仍可能越过 0.7。可见 $\hat k$ 大是「需要检查」，不等于「一定错了」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 提议 $\N(0,0.9^2)$ 对目标 $\N(0,1)$ 的 $k$ 是多少？可靠吗？(b) 为什么 PSIS-LOO 中 $\hat k$ 大的点不应该直接删除？(c) 原始 LOO 重要性比值为什么是「似然的倒数」？</p>
+  <p><strong>答</strong>：(a) $k=1-0.81=0.19\lt0.5$，可靠。(b) $\hat k$ 大说明这个点对后验影响大，是计算上的警报，不是数据错误的证据。它可能恰恰说明模型对这类点刻画不足，应换更能容忍离群点的似然，如 $t$ 分布。计算上的处理方法是对这些点精确重拟合。(c) 目标是留一后验，它 $\propto p(\theta\mid y)/p(y_i\mid\theta)$；提议是全数据后验 $p(\theta\mid y)$。目标除以提议 $=1/p(y_i\mid\theta)$，只差一个常数。</p>
+</details>
+
+<h3>3.8 模拟校准（SBC）</h3>
+<p>前面的诊断只检查「这一次」的链走得好不好。如果代码里似然少写了一项，或者先验写错了，链可能走得又稳又匀，只是走向了错误的分布，$\hat R$ 照样漂亮。采样器总是漏掉某块区域时也一样。怎么查这种错？</p>
+<p>办法是自己出题自己批改。从先验里抽一个参数当作真值，用它造一份数据，再把数据交给待检查的程序。真值我们是知道的，就可以看它落在后验抽样的什么位置。一次说明不了问题，重复很多次，位置应该没有偏好。Cook、Gelman 与 Rubin（2006）以及 Talts 等（2018）把这个想法做成了模拟校准（simulation-based calibration，SBC）：</p>
+<div class="box thm" id="fx-8">
+  <div class="box-title">模拟校准（SBC）的秩均匀性</div>
+  <p>重复 $R$ 次：抽 $\tilde\theta\sim p(\theta)$，抽 $\tilde y\sim p(y\mid\tilde\theta)$，用待检验的算法得到 $L$ 个后验抽样 $\theta_1,\dots,\theta_L$，计算秩 $r=\#\{l:\theta_l\lt\tilde\theta\}\in\{0,1,\dots,L\}$。若 $\theta_l$ 是来自精确后验 $p(\theta\mid\tilde y)$ 的独立抽样（$\theta$ 为连续变量），则 $r$ 在 $\{0,\dots,L\}$ 上均匀分布。</p>
+</div>
+<p>秩 $r$ 就是「有几个后验抽样比真值小」。抽了 99 个，真值比其中 30 个大，秩就是 30。为什么应该均匀？推导只有四行，关键是看出：真值和后验抽样其实是同一种东西。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(\tilde\theta,\tilde y) &= p(\tilde\theta)p(\tilde y\mid\tilde\theta)=p(\tilde y)\,p(\tilde\theta\mid\tilde y) && \text{同一个联合分布，可以先抽参数再抽数据，也可以反过来看} \\
+\Rightarrow\ \tilde\theta\mid\tilde y &\sim p(\theta\mid\tilde y) && \text{给定这份数据，真参数本身就是一个后验抽样} \\
+(\tilde\theta,\theta_1,\dots,\theta_L)\mid\tilde y &\ \text{独立同分布} && \text{算法正确时，}\theta_l\text{ 也独立地来自同一个后验} \\
+\P(r=i\mid\tilde y) &= \frac1{L+1},\ i=0,\dots,L && L+1\text{ 个同类的数里，}\tilde\theta\text{ 排在每个名次的机会相同}
+\end{aligned}
+$$
+</div>
+<p>所以把很多次的秩画成直方图，应该是平的。不平时，形状会告诉你错在哪里：</p>
+<ul>
+  <li><strong>∪ 形，两端多</strong>：后验太窄。真值常常落在所有抽样之外，不是最小就是最大。</li>
+  <li><strong>∩ 形，中间多</strong>：后验太宽。真值更常落在抽样的中间，很少排在两头。</li>
+  <li><strong>向一边倾斜</strong>：后验的均值有偏。例如后验整体偏高，真值就常常比大多数抽样小，秩集中在左端。</li>
+</ul>
+<p>使用时有两个条件。第一，$\theta_l$ 必须近似独立。MCMC 的抽样高度自相关，要先稀释，也就是隔几个留一个，隔多少可以按 ESS 来定。不稀释，抽样会扎堆，真值容易落在这一堆的外面，即使算法正确，直方图也会是 ∪ 形。第二，造数据用的先验必须和推断用的先验完全一致。</p>
+<p>也要清楚它不能说明什么。SBC 通过，只说明「如果模型是对的，你的计算是对的」。模型符不符合真实数据，是另一个问题，要靠后验预测检查：用拟合好的模型模拟数据，看像不像真实数据。</p>
+<p>Python [11] 故意制造了几种错误来看效果。模型是最简单的正态均值，$\theta\sim\N(0,1)$，10 个观测；做 1 000 次模拟，每次 99 个抽样，秩分进 20 个箱，每箱期望 50 个。</p>
+<ul>
+  <li><strong>正确的后验</strong>：两端 45 和 52，$\chi^2$ 均匀性检验（比较各箱的计数和期望的 50 差多少）$p=0.063$，没有理由怀疑。</li>
+  <li><strong>标准差乘 0.6</strong>：两端堆到 160 和 152，$p\approx10^{-102}$，明显的 ∪ 形。标准差乘 1.6 则相反，中间一箱 88，两端只有 7 和 8。</li>
+  <li><strong>均值偏移 0.5 个后验标准差</strong>：左端 146，右端 18。</li>
+  <li><strong>$\rho=0.97$ 的自相关链，没有稀释</strong>：两端 180 和 172。算法本身没有错，错在把相关的抽样当成独立的。</li>
+</ul>
+
+<div class="viz" id="viz-sbc">
+  <p class="viz-title"><span class="viz-no">图 13</span>模拟校准：秩直方图与 ECDF 差</p>
+  <p class="viz-desc">这张图让你学会从直方图的形状读出错误的类型。模型 $\theta\sim\N(0,1)$，$y_{1:10}\mid\theta\sim\N(\theta,1)$，每次模拟用 $L=99$ 个「后验」抽样。左图是秩的 20 箱直方图，灰带为均匀分布下每箱计数的 99% 范围（正态近似）。右图是同一批数据的另一种画法：把秩缩到 0 和 1 之间，用经验累积分布（ECDF，不超过 $u$ 的比例）减去均匀分布应有的 $u$，灰带为逐点 95% 范围。曲线在 0 以上，说明小的秩偏多。</p>
+  <div class="controls" id="ctl-sbc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sbc-h"></div>
+    <div class="sc-chart" id="ch-sbc-e"></div>
+  </div>
+  <div id="ro-sbc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「正确」：多次重新采样，看 $p$ 值与直方图的起伏。</li>
+      <li>依次选其他四种情形，先猜形状再看图。</li>
+      <li>「均值偏移」时把「模拟次数 $R$」从 1 000 降到 200。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>正确：直方图在灰带内起伏，ECDF 差在 0 附近，$p$ 值在 0–1 之间随机变化。偶尔出现小于 0.05 的 $p$ 值也正常，平均 20 次就有一次。</li>
+      <li>方差低估与自相关链：∪ 形。左端的秩偏多，ECDF 差先升到 0 以上；右端也偏多，中间偏少，所以后半段落到 0 以下，最后回到 0。方差高估：∩ 形，ECDF 差正好反过来，先负后正。均值偏移：左高右低，ECDF 差全程为正。</li>
+      <li>模拟次数少时直方图更粗糙。0.5 个标准差的均值偏移在 $R=200$ 时仍显著（实测 $p\lesssim10^{-3}$，多在 $10^{-5}$ 以下），但更细微的偏差需要更多模拟才能看出来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) SBC 的秩直方图呈 ∪ 形，可能的原因有哪些？(b) 为什么 SBC 需要从先验而不是从某个固定的「真值」模拟参数？(c) 一个模型在 SBC 中完美通过，能说明它对真实的交易所数据是好模型吗？</p>
+  <p><strong>答</strong>：(a) 后验太窄，例如似然写错、变分推断的梯度写错、平均场 VI 低估方差；MCMC 抽样自相关却没有稀释；采样器进不去分布的两头尾部。如果只漏掉一侧，例如漏斗颈部的小 $\tau$，直方图会向一边堆积，不是 ∪ 形（见习题 8）。(b) 均匀性依赖于 $\tilde\theta\mid\tilde y$ 恰好服从后验，这要求 $\tilde\theta$ 来自推断所用的先验。固定一个真值时，后验会被先验拉偏，秩不必均匀。(c) 不能。SBC 只检验计算与模型的自洽，模型是否符合真实数据需要后验预测检查、LOO 等。</p>
+</details>
+
+<details class="verify" id="verify-f08">
+  <summary>验证：最优尺度、蛙跳的辛性 / 可逆性 / 影子哈密顿量、HMC 与 NUTS 的矩、漏斗、分裂 R̂ 算例、ESS、平均场解与 KL、重参数化梯度、IS 二阶矩、PSIS 的 k̂、LOO 恒等式、SBC 秩的矩</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照（蒙特卡洛行使用固定种子）；Python 参考值来自 <code>code/F08_bayesian_computation.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-9">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>随机游走 MH</strong>：步长必须按 $\ell/\sqrt d$ 缩小，调到最好时接受率 0.234，走遍分布所需的迭代数 $\propto d$。前提是各坐标近似独立同分布；尺度不一时先做预处理。</li>
+    <li><strong>HMC</strong>：把目标扩成 $\pi(\theta)\N(p;0,M)$，抽完扔掉动量。蛙跳保体积、可倒放，所以只需用 $\min\{1,e^{-\Delta H}\}$ 修正。能量误差是 $O(\varepsilon^2)$，来回摆动而不累积；步长超过 $2\sigma_{\min}$ 就失稳。维数增大时步长只需按 $\propto d^{-1/4}$ 缩小。</li>
+    <li><strong>步数</strong>：固定步数的 HMC 要大幅随机化 $\varepsilon$ 或 $L$，否则可能正好转满一圈回到原处。NUTS 用 U 型转向判据自动选轨迹长度，用对偶平均自动选步长。</li>
+    <li><strong>发散</strong>：说明后验里有弯得太厉害、积分器进不去的区域，结果很可能有偏。层次模型的漏斗用非中心化消除；数据强时中心化更好。</li>
+    <li><strong>诊断</strong>：秩归一化分裂 $\hat R\lt1.01$，bulk-ESS 与 tail-ESS 足够大（4 条链时至少 400），无发散，MCSE 小于所需精度。四项都满足才使用结果。</li>
+    <li><strong>平均场 VI</strong>：轮流求解 $\log q_j=\E_{-j}\log p+$ 常数。后验是高斯时，它给出的是条件方差，系统性低估不确定性。ADVI 用重参数化梯度做随机优化，适用于一般模型。</li>
+    <li><strong>重要性抽样</strong>：可不可靠，由权重尾部的 GPD 形状 $k$ 决定；PSIS 的 $\hat k\lt0.7$ 可用。PSIS-LOO 用一次拟合近似 $n$ 次留一，并用 $\hat k_i$ 标出需要重拟合的观测。</li>
+    <li><strong>SBC</strong>：算法正确时，真参数在后验独立抽样中的秩是均匀的。直方图的形状指出后验过窄、过宽或有偏。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>随机游走 MH / Gibbs</td><td>参数少、没有梯度，或者每个参数的完全条件分布有现成公式（共轭）</td><td>后验接近各向同性，或可以分块</td><td>高维、强相关、漏斗</td><td>HMC / NUTS；重新参数化</td></tr>
+<tr><td>HMC / NUTS</td><td>连续参数、几十到几万维的中等规模模型</td><td>$\log\pi$ 可微；无离散参数</td><td>漏斗和重尾会引起发散或走得很慢；多个峰之间跨不过去；离散参数不能用</td><td>非中心化、把离散参数求和消掉、并行回火、SMC</td></tr>
+<tr><td>非中心化参数化</td><td>层次模型、组内数据弱</td><td>组效应近似正态</td><td>组内数据强时形成倒漏斗</td><td>中心化，或逐组选择</td></tr>
+<tr><td>平均场 VI / ADVI</td><td>超大模型、需要快速迭代或摊销推断</td><td>后验近似单峰、参数相关性弱</td><td>低估方差，尾部概率与方差分量都不准；多峰只抓一个峰</td><td>全秩高斯 VI、归一化流、MCMC</td></tr>
+<tr><td>PSIS（修正近似分布）</td><td>已有 VI / Laplace 近似，想检查或修正</td><td>提议覆盖目标的主要质量</td><td>$\hat k\gt0.7$：提议太窄或维数太高</td><td>直接 MCMC</td></tr>
+<tr><td>PSIS-LOO</td><td>贝叶斯模型比较、找有影响的观测</td><td>观测条件独立（时间序列需留出未来块）</td><td>高杠杆离群点 $\hat k\gt0.7$；时序依赖</td><td>精确重拟合、K 折 CV、前推验证（B18）</td></tr>
+<tr><td>SBC</td><td>新模型 / 新采样器上线前</td><td>能从先验与似然模拟；抽样近似独立</td><td>只检验自洽，不检验模型是否符合数据</td><td>后验预测检查、LOO</td></tr>
+</tbody></table></div>
+<p>表里有几个本章没有展开的名字，各说一句：</p>
+<ul>
+  <li><strong>并行回火</strong>：同时跑几条「压平」程度不同的链，压得平的链容易跨过低谷，再不时交换位置，帮原来的链换到另一个峰。</li>
+  <li><strong>SMC</strong>（序贯蒙特卡洛）：让一群样本从先验逐步过渡到后验，中途不断重新加权、重新抽样。D10 的粒子滤波用的是同样的操作，只是那里跟踪的是随时间变化的状态。</li>
+  <li><strong>全秩高斯 VI</strong>：近似分布仍是高斯，但允许参数相关，代价是要学整个协方差矩阵。</li>
+  <li><strong>归一化流</strong>：把高斯分布经过一串可逆变换，变成更灵活的形状。B16 里叫标准化流。</li>
+  <li><strong>Laplace 近似</strong>：在后验最高点附近用一个高斯去贴合。</li>
+</ul>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>往前看，本章延续 A13 和 A06。MH 的细致平衡原样用在 HMC 上；A06 的长期方差就是 ESS 和 $\hat R$ 的来源。HMC 的动量与质量矩阵，对应 B11 的动量法与条件数。</p>
+<p>变分推断和 B08 的 EM 算法、B16 的 VAE 用的是同一个目标 ELBO。二元正态的平均场 KL，恰好等于两个坐标的互信息（F01）。</p>
+<p>PSIS 把 C06 的 GPD 用在 D10 的重要性抽样上。PSIS-LOO 与 F02 的 AIC 都估计模型对新数据的预测得分；时间序列（A14、A15）上，前后的观测互相关联，应改用 B18 的前推验证，只用过去预测未来。SBC 与 C07 的共形预测用的是同一个道理：一组可交换的数，也就是打乱顺序后分布不变的数，其中任何一个排在每个名次的机会都相同。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>F08 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A13」「C06」「F01」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A13：MH / Gibbs 与基本诊断；C06：GPD 被用来诊断重要性权重；F01：反向 KL 倾向于锁定一个模式、缩在后验里面，这解释了平均场为何低估方差。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本只用 numpy / scipy 复现本章的全部数字，完整脚本见 <a href="code/F08_bayesian_computation.py"><code>code/F08_bayesian_computation.py</code></a>。</p>
+<pre><code class="language-python" id="code-f08">"""F08 贝叶斯计算进阶：随机游走 MH 的维数代价、HMC 与蛙跳、NUTS（带对偶平均步长自适应）、
+Neal 漏斗与非中心化、多交易所波动率层次模型、分裂 R̂ / 秩归一化 / bulk 与 tail ESS / MCSE、
+平均场变分推断（闭式与 ADVI）、重要性抽样与 PSIS 的 k̂、PSIS-LOO、模拟校准（SBC）。
+
+只用 numpy / scipy。所有数据都是模拟的。
+"""
+import time
+import numpy as np
+from scipy import stats, optimize
+
+np.set_printoptions(precision=4, suppress=True)
+T0 = time.time()
+
+# =====================================================================
+# 通用工具：HMC、NUTS、诊断
+# =====================================================================
+def leapfrog(x, p, g, eps, grad_fn):
+    """一步蛙跳：半步动量、整步位置、半步动量。grad_fn 返回 (log π, ∇log π)。"""
+    p = p + 0.5 * eps * g
+    x = x + eps * p
+    lp, g = grad_fn(x)
+    p = p + 0.5 * eps * g
+    return x, p, g, lp
+
+def hmc(grad_fn, x0, eps, L, n, rng, jitter=0.0):
+    """静态 HMC（单位质量矩阵）。jitter&gt;0 时步长在 [1-jitter, 1+jitter]·eps 内均匀抖动。"""
+    x = np.array(x0, float); lp, g = grad_fn(x); out = np.empty((n, len(x))); acc = 0.0; ngrad = 0
+    for i in range(n):
+        e = eps * (1 + jitter * (2 * rng.random() - 1)) if jitter else eps
+        p0 = rng.standard_normal(len(x)); xn, pn, gn, lpn = x, p0, g, lp
+        for _ in range(L):
+            xn, pn, gn, lpn = leapfrog(xn, pn, gn, e, grad_fn)
+        ngrad += L
+        dH = (lpn - 0.5 * pn @ pn) - (lp - 0.5 * p0 @ p0)          # −ΔH
+        a = 1.0 if dH &gt;= 0 else (np.exp(dH) if np.isfinite(dH) else 0.0)
+        acc += a
+        if rng.random() &lt; a:
+            x, lp, g = xn, lpn, gn
+        out[i] = x
+    return out, acc / n, ngrad
+
+def rwm(logp, x0, s, n, rng):
+    x = np.array(x0, float); lp = logp(x); out = np.empty((n, len(x))); acc = 0
+    for i in range(n):
+        y = x + s * rng.standard_normal(len(x)); ly = logp(y)
+        if np.log(rng.random()) &lt; ly - lp:
+            x, lp = y, ly; acc += 1
+        out[i] = x
+    return out, acc / n
+
+def nuts(grad_fn, x0, n_warm, n_samp, rng, delta=0.8, max_depth=7):
+    """NUTS（Hoffman &amp; Gelman 2014 的算法 3 + 对偶平均步长自适应，单位质量矩阵）。
+    返回 样本、预热后的步长、发散次数、梯度计算次数、平均树深。"""
+    cnt = [0]
+    def gf(x):
+        cnt[0] += 1; return grad_fn(x)
+    x = np.array(x0, float); lp, g = gf(x); d = len(x)
+    # 找一个合理的初始步长：让一步蛙跳的接受概率越过 0.5
+    eps = 1.0; p = rng.standard_normal(d)
+    _, p1, _, lp1 = leapfrog(x, p, g, eps, gf)
+    a = 2.0 * ((lp1 - 0.5 * p1 @ p1) - (lp - 0.5 * p @ p) &gt; np.log(0.5)) - 1
+    for _ in range(50):
+        _, p1, _, lp1 = leapfrog(x, p, g, eps, gf)
+        dd = (lp1 - 0.5 * p1 @ p1) - (lp - 0.5 * p @ p)
+        if not np.isfinite(dd) or a * dd &lt;= -a * np.log(2): break
+        eps *= 2.0 ** a
+    mu, Hbar, leb, gamma, t0, kappa = np.log(10 * eps), 0.0, 0.0, 0.05, 10, 0.75
+
+    def build(x, p, g, logu, v, j, e, H0):
+        if j == 0:
+            x1, p1, g1, lp1 = leapfrog(x, p, g, v * e, gf)
+            H1 = lp1 - 0.5 * p1 @ p1
+            if not np.isfinite(H1): H1 = -np.inf
+            n1 = int(logu &lt;= H1); s1 = logu &lt; H1 + 1000.0         # ΔH &gt; 1000 记为发散
+            return x1, p1, g1, x1, p1, g1, x1, lp1, g1, n1, s1, min(1.0, np.exp(min(0.0, H1 - H0))), 1, not s1
+        xm, pm, gm, xp, pp, gp, x1, lp1, g1, n1, s1, a1, na1, dv = build(x, p, g, logu, v, j - 1, e, H0)
+        if s1:
+            if v == -1:
+                xm, pm, gm, _, _, _, x2, lp2, g2, n2, s2, a2, na2, dv2 = build(xm, pm, gm, logu, v, j - 1, e, H0)
+            else:
+                _, _, _, xp, pp, gp, x2, lp2, g2, n2, s2, a2, na2, dv2 = build(xp, pp, gp, logu, v, j - 1, e, H0)
+            if n1 + n2 &gt; 0 and rng.random() &lt; n2 / (n1 + n2):
+                x1, lp1, g1 = x2, lp2, g2
+            a1 += a2; na1 += na2; n1 += n2; dv = dv or dv2
+            dx = xp - xm
+            s1 = s2 and dx @ pm &gt;= 0 and dx @ pp &gt;= 0            # U 型转向判据
+        return xm, pm, gm, xp, pp, gp, x1, lp1, g1, n1, s1, a1, na1, dv
+
+    out = np.empty((n_samp, d)); ndiv = 0; depths = []; grads_samp = 0
+    for m in range(1, n_warm + n_samp + 1):
+        c0 = cnt[0]
+        p0 = rng.standard_normal(d); H0 = lp - 0.5 * p0 @ p0
+        logu = H0 - rng.exponential()
+        xm = xp = x; pm = pp = p0; gm = gp = g; j = 0; nn = 1; s = True; div = False
+        while s and j &lt; max_depth:
+            v = 1 if rng.random() &lt; 0.5 else -1
+            if v == -1:
+                xm, pm, gm, _, _, _, x1, lp1, g1, n1, s1, al, nal, dv = build(xm, pm, gm, logu, v, j, eps, H0)
+            else:
+                _, _, _, xp, pp, gp, x1, lp1, g1, n1, s1, al, nal, dv = build(xp, pp, gp, logu, v, j, eps, H0)
+            div = div or dv
+            if s1 and rng.random() &lt; min(1.0, n1 / nn):
+                x, lp, g = x1, lp1, g1
+            nn += n1; dx = xp - xm
+            s = s1 and dx @ pm &gt;= 0 and dx @ pp &gt;= 0
+            j += 1
+        if m &lt;= n_warm:                                          # 对偶平均
+            Hbar = (1 - 1 / (m + t0)) * Hbar + (delta - al / nal) / (m + t0)
+            le = mu - np.sqrt(m) / gamma * Hbar; eta = m ** -kappa
+            leb = eta * le + (1 - eta) * leb; eps = np.exp(le)
+            if m == n_warm: eps = np.exp(leb)
+        else:
+            out[m - n_warm - 1] = x; ndiv += div; depths.append(j); grads_samp += cnt[0] - c0
+    return out, eps, ndiv, grads_samp, np.mean(depths)
+
+def autocov(x):
+    n = len(x); xc = x - x.mean(); f = np.fft.rfft(xc, 2 * n)
+    return np.fft.irfft(f * np.conj(f))[:n] / n
+
+def ess(ch):
+    """多链 ESS（Vehtari et al. 2021；Geyer 初始单调正序列）。ch 形状 (M, N)。"""
+    ch = np.atleast_2d(ch); M, N = ch.shape
+    ac = np.array([autocov(c) for c in ch])
+    mean_var = ac[:, 0].mean() * N / (N - 1)
+    var_plus = mean_var * (N - 1) / N + (ch.mean(1).var(ddof=1) if M &gt; 1 else 0.0)
+    rho = 1 - (mean_var - ac.mean(0)) / var_plus; rho[0] = 1.0
+    P = []
+    for t in range(0, N - 1, 2):
+        pt = rho[t] + rho[t + 1]
+        if pt &lt; 0: break
+        P.append(pt)
+    P = np.minimum.accumulate(P)
+    tau = max(-1 + 2 * P.sum(), 1 / np.log10(M * N))
+    return M * N / tau
+
+def split(ch):
+    ch = np.atleast_2d(ch); h = ch.shape[1] // 2
+    return np.vstack([ch[:, :h], ch[:, -h:]])
+
+def rhat_basic(ch):
+    ch = np.atleast_2d(ch); M, N = ch.shape
+    W = ch.var(1, ddof=1).mean(); B = N * ch.mean(1).var(ddof=1)
+    return np.sqrt(((N - 1) / N * W + B / N) / W)
+
+def ranknorm(ch):
+    r = stats.rankdata(ch, method="average").reshape(ch.shape)
+    return stats.norm.ppf((r - 0.375) / (ch.size + 0.25))
+
+def rhat_rank(ch):
+    s = split(ch)
+    return max(rhat_basic(ranknorm(s)), rhat_basic(ranknorm(np.abs(s - np.median(s)))))
+
+def ess_bulk(ch): return ess(ranknorm(split(ch)))
+
+def ess_tail(ch):
+    s = split(ch); q05, q95 = np.quantile(s, [0.05, 0.95])
+    return min(ess((s &lt;= q05).astype(float)), ess((s &gt;= q95).astype(float)))
+
+def diag(ch):
+    return dict(rhat=rhat_rank(ch), bulk=ess_bulk(ch), tail=ess_tail(ch))
+
+def gpdfit(x):
+    """广义 Pareto 拟合（Zhang &amp; Stephens 2009 的经验贝叶斯估计 + Vehtari 等的弱信息先验修正）。"""
+    x = np.sort(x); n = len(x); m = 30 + int(np.sqrt(n)); prior = 3
+    xstar = x[int(n / 4 + 0.5) - 1]
+    theta = 1 / x[-1] + (1 - np.sqrt(m / (np.arange(1, m + 1) - 0.5))) / prior / xstar
+    k = np.array([np.mean(np.log1p(-t * x)) for t in theta])
+    lth = n * (np.log(-theta / k) - k - 1)
+    w = np.exp(lth - lth.max()); w /= w.sum()
+    th = np.sum(theta * w)
+    k = np.mean(np.log1p(-th * x)); sigma = -k / th
+    k = (k * n + 0.5 * 10) / (n + 10)
+    return k, sigma
+
+def psis(logw):
+    """Pareto 平滑重要性抽样：返回平滑后的对数权重与 k̂。"""
+    S = len(logw); lw = logw - logw.max()
+    M = int(np.ceil(min(0.2 * S, 3 * np.sqrt(S))))
+    o = np.argsort(lw); cutoff = lw[o[-M - 1]]
+    tail = o[-M:]
+    k, sigma = gpdfit(np.exp(lw[tail]) - np.exp(cutoff))
+    pz = (np.arange(1, M + 1) - 0.5) / M
+    q = np.exp(cutoff) + sigma * np.expm1(-k * np.log1p(-pz)) / k
+    out = lw.copy(); out[tail] = np.minimum(np.log(q), 0.0)        # 截断在原始最大权重
+    return out, k
+
+# =====================================================================
+print("[1] 随机游走 MH 的维数代价：目标 N(0, I_d)，提议步长 s = ℓ/√d")
+acc_th = lambda l: 2 * stats.norm.cdf(-l / 2)
+res = optimize.minimize_scalar(lambda l: -l * l * acc_th(l), bounds=(0.5, 5), method="bounded")
+print(f"    理论：接受率 a(ℓ) = 2Φ(−ℓ/2)；每维期望平方跳距 ∝ ℓ²·a(ℓ) 在 ℓ* = {res.x:.4f} 处最大，a(ℓ*) = {acc_th(res.x):.4f}")
+print(f"    算例：d = 100、ℓ = 2.38 → s = {2.38 / 10:.3f}，a = 2Φ(−1.19) = {acc_th(2.38):.4f}")
+rng = np.random.default_rng(1)
+logp_std = lambda x: -0.5 * x @ x
+grad_std = lambda x: (-0.5 * x @ x, -x)
+print("      d    RWM 接受率   RWM ESS/次(x₁)   d×ESS/次    HMC(ε=1.2·d^-1/4, L=⌈1.5/ε⌉) 接受率   ESS/梯度")
+for d in [10, 50, 200]:
+    ch, a = rwm(logp_std, rng.standard_normal(d), 2.38 / np.sqrt(d), 20000, rng)
+    e1 = ess(ch[2000:, 0]) / 18000
+    eps = 1.2 * d ** -0.25; L = int(np.ceil(1.5 / eps))
+    chh, ah, ng = hmc(grad_std, rng.standard_normal(d), eps, L, 2000, rng, jitter=0.1)
+    e2 = ess(chh[200:, 0]) / (1800 * L)
+    print(f"    {d:&gt;4}    {a:.3f}        {e1:.4f}          {d * e1:.3f}       {ah:.3f}  (L={L})                       {e2:.4f}")
+
+# =====================================================================
+print("\n[2] 蛙跳积分：一步算例、辛性（雅可比行列式）、可逆性、能量误差")
+x, p, eps = 1.0, 0.5, 0.5
+ph = p - eps / 2 * x; x1 = x + eps * ph; p1 = ph - eps / 2 * x1
+H = lambda x, p: 0.5 * x * x + 0.5 * p * p
+print(f"    U(θ)=θ²/2，θ₀=1，p₀=0.5，ε=0.5：p½={ph:.5f}，θ₁={x1:.5f}，p₁={p1:.5f}")
+print(f"    H₀={H(x, p):.6f}，H₁={H(x1, p1):.6f}，ΔH={H(x1, p1) - H(x, p):.6f}，接受概率 e^(−ΔH)={np.exp(-(H(x1, p1) - H(x, p))):.5f}")
+Ht = lambda x, p, e: 0.5 * p * p + 0.5 * (1 - e * e / 4) * x * x
+print(f"    影子哈密顿量 H̃ = p²/2 + (1−ε²/4)θ²/2：H̃₀={Ht(x, p, eps):.6f}，H̃₁={Ht(x1, p1, eps):.6f}（守恒）；ΔH = ε²(θ₁²−θ₀²)/8 = {eps ** 2 * (x1 ** 2 - x ** 2) / 8:.6f}")
+gU = lambda z: (-0.5 * np.sum(z ** 2) - 0.25 * np.sum(z ** 4), -z - z ** 3)   # 非线性目标：U = θ²/2 + θ⁴/4
+def lf_map(z, L=10, e=0.3):
+    q, pp = z[:2].copy(), z[2:].copy(); _, g = gU(q)
+    for _ in range(L): q, pp, g, _ = leapfrog(q, pp, g, e, gU)
+    return np.r_[q, pp]
+z0 = np.array([0.7, -0.4, 0.3, 1.1]); J = np.empty((4, 4)); h = 1e-6
+for k in range(4):
+    dz = np.zeros(4); dz[k] = h; J[:, k] = (lf_map(z0 + dz) - lf_map(z0 - dz)) / (2 * h)
+zL = lf_map(z0); back = lf_map(np.r_[zL[:2], -zL[2:]])
+print(f"    非线性目标 U=Σθ²/2+θ⁴/4，二维，10 步蛙跳：雅可比行列式 = {np.linalg.det(J):.8f}（体积守恒）；翻转动量再走 10 步回到起点的误差 {np.max(np.abs(back[:2] - z0[:2])):.1e}")
+print("    一维标准正态上 L=20 步的最大 |ΔH|（θ₀=1, p₀=0.5）：")
+for e in [0.1, 0.5, 1.0, 1.5, 1.9, 2.1]:
+    q, pp, mx = 1.0, 0.5, 0.0; E0 = H(q, pp); mxe = 0.0; qe, pe = 1.0, 0.5
+    for _ in range(20):
+        pp -= e / 2 * q; q += e * pp; pp -= e / 2 * q; mx = max(mx, abs(H(q, pp) - E0))
+        qe, pe = qe + e * pe, pe - e * qe; mxe = max(mxe, abs(H(qe, pe) - E0))
+    bound = e * e * Ht(1.0, 0.5, e) / (4 - e * e) if e &lt; 2 else np.inf
+    print(f"      ε={e:&lt;4} 蛙跳 {mx:.3e}（上界 ε²H̃/(4−ε²) = {bound:.3e}）   显式欧拉 {mxe:.3e}")
+
+# =====================================================================
+print("\n[3] 各向异性高斯（d=50，σᵢ 从 0.1 到 1 等距）：步长的稳定性极限 2·σ_min = 0.2")
+sig = np.linspace(0.1, 1, 50)
+grad_an = lambda x: (-0.5 * np.sum((x / sig) ** 2), -x / sig ** 2)
+rng = np.random.default_rng(3)
+for e in [0.05, 0.1, 0.15, 0.19, 0.21, 0.25]:
+    L = int(np.ceil(1.6 / e))
+    ch, a, ng = hmc(grad_an, sig * rng.standard_normal(50), e, L, 600, rng, jitter=0.1)
+    es = ess(ch[100:, -1] / sig[-1])
+    print(f"    ε={e:&lt;5} L={L:&lt;3} 接受率 {a:.3f}   最大尺度坐标的 ESS/梯度 {es / (500 * L):.4f}")
+print("    步数的周期性（一维标准正态、ε=0.1、无抖动）：Lε 接近 π 时提议 ≈ −θ，接近 2π 时 ≈ θ（回到原处）")
+grad_1 = lambda x: (-0.5 * x @ x, -x)
+for L in [8, 16, 31, 47, 63]:
+    ch, a, _ = hmc(grad_1, [0.0], 0.1, L, 1500, np.random.default_rng(L))
+    r1 = np.corrcoef(ch[1:, 0], ch[:-1, 0])[0, 1]
+    print(f"      L={L:&lt;3} Lε={0.1 * L:.1f}  一阶自相关 {r1:+.3f}   ESS/次 {ess(ch[:, 0]) / 1500:.3f}")
+
+# =====================================================================
+print("\n[4] 二维相关正态（ρ=0.95）：RWM vs HMC vs NUTS，每次梯度 / 密度计算的 ESS")
+rho = 0.95; S2 = np.array([[1, rho], [rho, 1]]); P2 = np.linalg.inv(S2)
+lp2 = lambda x: -0.5 * x @ P2 @ x
+g2 = lambda x: (-0.5 * x @ P2 @ x, -P2 @ x)
+rng = np.random.default_rng(4)
+ch, a = rwm(lp2, [0, 0], 0.45, 20000, rng)
+print(f"    RWM（s=0.45）：接受率 {a:.3f}，ESS(x₁) = {ess(ch[:, 0]):.0f} / 20000 次密度计算 → {ess(ch[:, 0]) / 20000:.4f} / 次")
+ch, a, ng = hmc(g2, [0, 0], 0.18, 10, 2000, rng, jitter=0.1)
+print(f"    HMC（ε=0.18, L=10）：接受率 {a:.3f}，ESS(x₁) = {ess(ch[:, 0]):.0f} / {ng} 次梯度 → {ess(ch[:, 0]) / ng:.4f} / 次")
+ch, e_ad, nd, ng, dep = nuts(g2, [0, 0], 500, 2000, rng)
+print(f"    NUTS：自适应步长 {e_ad:.3f}，平均树深 {dep:.2f}，ESS(x₁) = {ess(ch[:, 0]):.0f} / {ng} 次梯度 → {ess(ch[:, 0]) / ng:.4f} / 次，发散 {nd}")
+
+# =====================================================================
+print("\n[5] Neal 漏斗（v ~ N(0,3²)，x₁..₉ | v ~ N(0, e^v)）：中心化 vs 非中心化，NUTS 各 4 条链 × 2000")
+def g_funnel(z):
+    v, x = z[0], z[1:]; ev = np.exp(-v); s = x @ x
+    return -v * v / 18 - 0.5 * s * ev - 4.5 * v, np.r_[-v / 9 + 0.5 * s * ev - 4.5, -x * ev]
+g_funnel_nc = lambda z: (-z[0] ** 2 / 18 - 0.5 * z[1:] @ z[1:], np.r_[-z[0] / 9, -z[1:]])
+print(f"    真值：P(v &lt; −2) = Φ(−2/3) = {stats.norm.cdf(-2 / 3):.4f}，E[v] = 0，sd(v) = 3")
+for name, gfn in [("中心化", g_funnel), ("非中心化", g_funnel_nc)]:
+    rng = np.random.default_rng(5); chs = []; nd_t = 0; ng_t = 0; epss = []
+    for c in range(4):
+        ch, e_ad, nd, ng, dep = nuts(gfn, np.r_[rng.normal(0, 1), rng.normal(0, 1, 9)], 500, 2000, rng)
+        chs.append(ch[:, 0]); nd_t += nd; ng_t += ng; epss.append(e_ad)
+    V = np.array(chs); dg = diag(V)
+    print(f"    {name}：步长 {np.mean(epss):.3f}，发散 {nd_t} / 8000，P̂(v&lt;−2) = {np.mean(V &lt; -2):.4f}，v 的均值 {V.mean():+.3f}，"
+          f"sd {V.std():.3f}，min v {V.min():+.2f}，R̂ {dg['rhat']:.3f}，bulk-ESS {dg['bulk']:.0f}，tail-ESS {dg['tail']:.0f}")
+
+# =====================================================================
+print("\n[6] 多交易所波动率的层次模型（8 家交易所，对数年化波动率）")
+J = 8; n_days = np.array([360, 300, 200, 120, 90, 60, 40, 30])
+mu_true, tau_true = np.log(0.6), 0.05
+rng = np.random.default_rng(6)
+theta_true = mu_true + tau_true * rng.standard_normal(J)
+sig_j = 1 / np.sqrt(n_days)                   # 峰度 κ≈5 时 Var(log s) ≈ (κ−1)/(4n) = 1/n
+y_obs = theta_true + sig_j * rng.standard_normal(J)
+m0, s0, st = np.log(0.6), 0.5, 0.2            # 先验：μ ~ N(log 0.6, 0.5²)，τ ~ 半正态(0, 0.2)
+print(f"    σⱼ = {sig_j}")
+print(f"    真值 θⱼ = {theta_true}")
+print(f"    观测 yⱼ = {y_obs}（年化波动率 {np.exp(y_obs)}）")
+def make_models(y, sj):
+    def gc(z):
+        mu, lt, th = z[0], z[1], z[2:]; t = np.exp(lt); d = th - mu
+        lp = -0.5 * np.sum((y - th) ** 2 / sj ** 2) - 0.5 * np.sum(d * d) / t ** 2 - J * lt - 0.5 * (mu - m0) ** 2 / s0 ** 2 - 0.5 * t * t / st ** 2 + lt
+        return lp, np.r_[np.sum(d) / t ** 2 - (mu - m0) / s0 ** 2, np.sum(d * d) / t ** 2 - J - t * t / st ** 2 + 1, (y - th) / sj ** 2 - d / t ** 2]
+    def gn(z):
+        mu, lt, eta = z[0], z[1], z[2:]; t = np.exp(lt); r = (y - mu - t * eta) / sj ** 2
+        lp = -0.5 * np.sum((y - mu - t * eta) ** 2 / sj ** 2) - 0.5 * eta @ eta - 0.5 * (mu - m0) ** 2 / s0 ** 2 - 0.5 * t * t / st ** 2 + lt
+        return lp, np.r_[np.sum(r) - (mu - m0) / s0 ** 2, t * np.sum(r * eta) - t * t / st ** 2 + 1, t * r - eta]
+    return gc, gn
+def run_hier(y, sj, seed, label):
+    gc, gn = make_models(y, sj); out = {}
+    for name, gfn in [("中心化", gc), ("非中心化", gn)]:
+        rng = np.random.default_rng(seed); chs = []; nd_t = 0; ng_t = 0
+        for c in range(4):
+            z0 = np.r_[m0 + 0.1 * rng.standard_normal(), np.log(0.1) + 0.5 * rng.standard_normal(), 0.1 * rng.standard_normal(J) + (m0 if name == "中心化" else 0)]
+            ch, e_ad, nd, ng, dep = nuts(gfn, z0, 500, 1000, rng)
+            chs.append(ch); nd_t += nd; ng_t += ng
+        C = np.array(chs); lt = C[:, :, 1]
+        th1 = C[:, :, 2] if name == "中心化" else C[:, :, 0] + np.exp(lt) * C[:, :, 2]
+        dg = diag(lt); out[name] = (C, lt, th1)
+        print(f"    {label}{name}：发散 {nd_t} / 4000，log τ 的 R̂ {dg['rhat']:.3f}、bulk-ESS {dg['bulk']:.0f}、tail-ESS {dg['tail']:.0f}；"
+              f"每 1000 次梯度的 bulk-ESS {1000 * dg['bulk'] / ng_t:.1f}；τ 的 5% / 50% / 95% 分位 {np.exp(np.quantile(lt, [0.05, 0.5, 0.95]))}；θ₁ 后验均值 {th1.mean():.4f}")
+    return out
+hres = run_hier(y_obs, sig_j, 60, "")
+C_nc, lt_nc, _ = hres["非中心化"]
+print("    数据量放大 100 倍（σⱼ 缩小 10 倍，似然主导）：")
+rng = np.random.default_rng(61); y_big = theta_true + sig_j / 10 * rng.standard_normal(J)
+_ = run_hier(y_big, sig_j / 10, 62, "  ×100 ")
+
+# =====================================================================
+print("\n[7] 收敛诊断：分裂 R̂、秩归一化、bulk / tail ESS、MCSE")
+c1 = np.array([0.2, 0.5, 0.9, 1.4]); c2 = np.array([1.1, 0.7, 1.3, 0.9]); C = np.vstack([c1, c2])
+W = C.var(1, ddof=1).mean(); B = 4 * C.mean(1).var(ddof=1)
+print(f"    算例（2 条链各 4 个值）：链均值 {C.mean(1)}，W = {W:.4f}，B = {B:.4f}，R̂ = {rhat_basic(C):.4f}")
+Sp = split(C); Ws = Sp.var(1, ddof=1).mean(); Bs = 2 * Sp.mean(1).var(ddof=1)
+print(f"    分裂成 4 条半链 {Sp.tolist()}：均值 {Sp.mean(1)}，W = {Ws:.4f}，B = {Bs:.4f}，分裂 R̂ = {rhat_basic(Sp):.4f}")
+rho_ar = 0.9; N = 1000
+print(f"    AR(1) 理论：ESS = N(1−ρ)/(1+ρ) = {N * (1 - rho_ar) / (1 + rho_ar):.1f}（ρ=0.9，N=1000），MCSE(均值) = 1/√ESS = {1 / np.sqrt(N * (1 - rho_ar) / (1 + rho_ar)):.4f}")
+def ar1(rng, M, N, rho, scale=1.0, start=None):
+    x = np.empty((M, N)); x[:, 0] = rng.standard_normal(M) if start is None else start
+    e = rng.standard_normal((M, N)) * np.sqrt(1 - rho ** 2)
+    for t in range(1, N): x[:, t] = rho * x[:, t - 1] + e[:, t]
+    return x * scale
+rng = np.random.default_rng(7)
+ests = [ess(ar1(rng, 4, 1000, 0.9)) for _ in range(200)]
+print(f"    4 条 AR(1) 链（ρ=0.9，各 1000）：ESS 估计的均值 {np.mean(ests):.1f}（理论 {4000 * 0.1 / 1.9:.1f}），2.5%–97.5% 分位 [{np.quantile(ests, 0.025):.0f}, {np.quantile(ests, 0.975):.0f}]")
+cover = 0
+for r in range(400):
+    x = ar1(rng, 4, 1000, 0.9); m = x.mean(); se = x.std() / np.sqrt(ess(x))
+    cover += abs(m) &lt; 1.96 * se
+print(f"    MCSE = sd/√ESS 的 95% 区间覆盖率（400 次）：{cover / 400:.3f}；若把样本当独立（sd/√4000）：区间只有正确宽度的 {np.sqrt(4000 * 0.1 / 1.9 / 4000):.3f} 倍")
+print("    四种情形（4 条链 × 1000）：经典 R̂ / 分裂 R̂ / 秩归一化分裂 R̂ / bulk-ESS / tail-ESS")
+rng = np.random.default_rng(71)
+cases = {}
+cases["混合良好"] = ar1(rng, 4, 1000, 0.5)
+x = ar1(rng, 4, 1000, 0.5); x[3] += 2.0; cases["一条链在别处"] = x
+x = ar1(rng, 4, 1000, 0.5); x += np.linspace(-1.5, 1.5, 1000) * np.array([1, -1, 1, -1])[:, None]; cases["链内漂移（方向相反）"] = x
+x = rng.standard_cauchy((4, 1000)); x[0] *= 3; cases["柯西尾、一条链尺度 ×3"] = x
+for k, x in cases.items():
+    print(f"      {k:&lt;16} {rhat_basic(x):.3f}  {rhat_basic(split(x)):.3f}  {rhat_rank(x):.3f}   {ess_bulk(x):7.0f}  {ess_tail(x):7.0f}")
+
+# =====================================================================
+print("\n[8] 变分推断：平均场高斯 vs 真实后验")
+rho = 0.8
+print(f"    二元标准正态 ρ={rho}：平均场最优 q 的方差 = 1/Λᵢᵢ = 1−ρ² = {1 - rho ** 2:.3f}（sd {np.sqrt(1 - rho ** 2):.3f}，真值 1）")
+print(f"    KL(q‖p) 最小值 = −½ log(1−ρ²) = {-0.5 * np.log(1 - rho ** 2):.4f}；前向 KL(p‖q) 的最优 q 为边缘 N(0,1)，KL(p‖q) = −½ log(1−ρ²) = {-0.5 * np.log(1 - rho ** 2):.4f}")
+m = np.array([2.0, -1.0]); Lam = np.linalg.inv(np.array([[1, rho], [rho, 1]]))
+for it in range(6):
+    m[0] = -Lam[0, 1] / Lam[0, 0] * m[1]; m[1] = -Lam[1, 0] / Lam[1, 1] * m[0]
+    if it &lt; 3: print(f"    CAVI 第 {it + 1} 轮：m = {m}")
+print(f"    CAVI 每轮把均值乘以 ρ² = {rho ** 2:.2f}：第 6 轮 m = {m}")
+# ADVI：平均场高斯，对非中心化的层次模型
+gc, gn = make_models(y_obs, sig_j)
+rng = np.random.default_rng(8); D = J + 2
+mq = np.r_[m0, np.log(0.1), np.zeros(J)]; om = np.full(D, -1.0)     # q = N(mq, diag(e^{2ω}))
+b1, b2, lr = 0.9, 0.999, 0.02; mm = np.zeros(2 * D); vv = np.zeros(2 * D); K = 8
+for it in range(1, 6001):
+    z = rng.standard_normal((K, D)); xs = mq + np.exp(om) * z
+    gs = np.array([gn(x)[1] for x in xs])
+    gm = gs.mean(0); go = (gs * z * np.exp(om)).mean(0) + 1.0      # 熵项 Σω 的梯度为 1
+    gvec = np.r_[gm, go]; mm = b1 * mm + (1 - b1) * gvec; vv = b2 * vv + (1 - b2) * gvec ** 2
+    step = lr * (mm / (1 - b1 ** it)) / (np.sqrt(vv / (1 - b2 ** it)) + 1e-8)
+    mq += step[:D]; om += step[D:]
+elbo = np.mean([gn(mq + np.exp(om) * rng.standard_normal(D))[0] for _ in range(4000)]) + np.sum(om) + 0.5 * D * (1 + np.log(2 * np.pi))
+lt_all = lt_nc.ravel()
+print(f"    ADVI（非中心化，平均场，6000 步 Adam，每步 {K} 个重参数化样本）：ELBO ≈ {elbo:.3f}")
+print(f"      log τ：ADVI 均值 {mq[1]:.3f}、sd {np.exp(om[1]):.3f}；NUTS 均值 {lt_all.mean():.3f}、sd {lt_all.std():.3f}")
+print(f"      τ 的 90% 区间：ADVI [{np.exp(mq[1] - 1.645 * np.exp(om[1])):.4f}, {np.exp(mq[1] + 1.645 * np.exp(om[1])):.4f}]；NUTS [{np.exp(np.quantile(lt_all, 0.05)):.4f}, {np.exp(np.quantile(lt_all, 0.95)):.4f}]")
+mu_n = C_nc[:, :, 0].ravel()
+print(f"      μ：ADVI 均值 {mq[0]:.4f}、sd {np.exp(om[0]):.4f}；NUTS 均值 {mu_n.mean():.4f}、sd {mu_n.std():.4f}")
+# 重参数化 vs 得分函数梯度的方差：∂/∂m E_q[log p]，q = N(m, s²)，p = N(0,1)，在 m=1, s=1 处
+rng = np.random.default_rng(81); z = rng.standard_normal(200000); xx = 1 + z
+g_rep = -xx; g_sf = (-0.5 * xx ** 2) * z
+print(f"    单样本梯度 ∂/∂m E_q[log p]（m=1, s=1, p=N(0,1)，真值 −1）：重参数化 均值 {g_rep.mean():.3f}、方差 {g_rep.var():.3f}；得分函数 均值 {g_sf.mean():.3f}、方差 {g_sf.var():.3f}")
+
+# =====================================================================
+print("\n[9] 重要性抽样与 PSIS：目标 N(0,1)，提议 N(0,s²)，估计 E[θ²]=1，S=4000")
+print("    理论：s&lt;1 时权重的尾指数 k = 1 − s²；s² ≤ 1/2（k ≥ 1/2）时权重方差无穷")
+rg = np.random.default_rng(99)
+for kt in [0.2, 0.5, 0.8]:                                      # 手写 GPD 拟合 vs scipy 极大似然
+    xg = stats.genpareto.rvs(kt, scale=1, size=2000, random_state=rg)
+    kz, sz = gpdfit(xg); c_, _, sc_ = stats.genpareto.fit(xg, floc=0)
+    print(f"    GPD 对照 k={kt}：手写 Zhang–Stephens k̂={kz:.3f}、σ̂={sz:.3f}；scipy MLE k̂={c_:.3f}、σ̂={sc_:.3f}")
+rng = np.random.default_rng(9)
+for s in [0.4, 0.5, 0.6, 0.8, 1.2, 2.0]:
+    ks, e_raw, e_ps = [], [], []
+    for r in range(100):
+        x = s * rng.standard_normal(4000); lw = stats.norm.logpdf(x) - stats.norm.logpdf(x, 0, s)
+        w = np.exp(lw - lw.max()); e_raw.append(np.sum(w * x * x) / w.sum())
+        lws, k = psis(lw); ws = np.exp(lws); e_ps.append(np.sum(ws * x * x) / ws.sum()); ks.append(k)
+    kth = max(1 - s * s, 0)
+    print(f"    s={s:&lt;4} k̂ 中位数 {np.median(ks):+.3f}（理论 {f'{kth:.2f}' if s &lt; 1 else '≤ 0'}）   RMSE：原始 IS {np.sqrt(np.mean((np.array(e_raw) - 1) ** 2)):.4f}，PSIS {np.sqrt(np.mean((np.array(e_ps) - 1) ** 2)):.4f}   原始 IS 均值 {np.mean(e_raw):.3f}")
+
+# =====================================================================
+print("\n[10] PSIS-LOO：贝叶斯线性回归（σ=1 已知，β ~ N(0, 10²I)），n=30，最后一个点是高杠杆离群点")
+rng = np.random.default_rng(10); n = 30
+xr = np.r_[rng.uniform(-1, 1, n - 1), 4.0]; X = np.c_[np.ones(n), xr]
+yr = 0.5 + 1.0 * xr + rng.standard_normal(n); yr[-1] += 8.0
+def post(X, y):
+    V = np.linalg.inv(X.T @ X + np.eye(2) / 100); return V @ X.T @ y, V
+mb, Vb = post(X, yr)
+S = 4000; bs = rng.multivariate_normal(mb, Vb, S)
+ll = stats.norm.logpdf(yr[None, :], bs @ X.T, 1.0)              # (S, n)
+elpd_ps, kh, elpd_ex = np.empty(n), np.empty(n), np.empty(n)
+for i in range(n):
+    lws, kh[i] = psis(-ll[:, i])
+    elpd_ps[i] = np.log(np.sum(np.exp(lws + ll[:, i]))) - np.log(np.sum(np.exp(lws)))
+    msk = np.arange(n) != i; m_i, V_i = post(X[msk], yr[msk])
+    elpd_ex[i] = stats.norm.logpdf(yr[i], X[i] @ m_i, np.sqrt(1 + X[i] @ V_i @ X[i]))
+naive = np.log(np.mean(np.exp(ll), 0))
+print(f"    elpd_loo：PSIS {elpd_ps.sum():.3f}，精确（逐点重拟合）{elpd_ex.sum():.3f}；样本内 lppd {naive.sum():.3f}（过于乐观）")
+print(f"    k̂ 最大的 3 个点：{np.argsort(-kh)[:3]}，k̂ = {np.sort(kh)[::-1][:3]}；离群点（第 {n - 1} 个）：PSIS {elpd_ps[-1]:.3f}，精确 {elpd_ex[-1]:.3f}")
+print(f"    其余 29 个点 |PSIS − 精确| 的最大值 {np.max(np.abs(elpd_ps[:-1] - elpd_ex[:-1])):.4f}；k̂ &gt; 0.7 的点数 {np.sum(kh &gt; 0.7)}")
+
+# =====================================================================
+print("\n[11] 模拟校准（SBC）：θ ~ N(0,1)，y₁..₁₀ | θ ~ N(θ,1)，每次 L=99 个后验抽样，1000 次模拟，20 个箱")
+def sbc(kind, rng, R=1000, L=99):
+    ranks = np.empty(R, int)
+    for r in range(R):
+        th = rng.standard_normal(); y = th + rng.standard_normal(10)
+        pm, psd = y.sum() / 11, np.sqrt(1 / 11)
+        if kind == "正确": d = pm + psd * rng.standard_normal(L)
+        elif kind == "方差低估（sd×0.6）": d = pm + 0.6 * psd * rng.standard_normal(L)
+        elif kind == "方差高估（sd×1.6）": d = pm + 1.6 * psd * rng.standard_normal(L)
+        elif kind == "均值偏移（+0.5 sd）": d = pm + 0.5 * psd + psd * rng.standard_normal(L)
+        else:                                              # 高度自相关的链（ρ=0.97），未稀释
+            d = np.empty(L); d[0] = pm + psd * rng.standard_normal()
+            for t in range(1, L): d[t] = pm + 0.97 * (d[t - 1] - pm) + psd * np.sqrt(1 - 0.97 ** 2) * rng.standard_normal()
+        ranks[r] = np.sum(d &lt; th)
+    cnt = np.bincount(ranks // 5, minlength=20)
+    return cnt, stats.chisquare(cnt).pvalue
+rng = np.random.default_rng(11)
+for kind in ["正确", "方差低估（sd×0.6）", "方差高估（sd×1.6）", "均值偏移（+0.5 sd）", "自相关链"]:
+    cnt, pv = sbc(kind, rng)
+    print(f"    {kind:&lt;14} 两端 {cnt[:2]} … {cnt[-2:]}，中间 {cnt[9:11]}，p = {pv:.3g}")
+print(f"\n总耗时 {time.time() - T0:.1f} 秒")</code></pre>
+<div class="code-out" id="out-f08">[1] 随机游走 MH 的维数代价：目标 N(0, I_d)，提议步长 s = ℓ/√d
+    理论：接受率 a(ℓ) = 2Φ(−ℓ/2)；每维期望平方跳距 ∝ ℓ²·a(ℓ) 在 ℓ* = 2.3812 处最大，a(ℓ*) = 0.2338
+    算例：d = 100、ℓ = 2.38 → s = 0.238，a = 2Φ(−1.19) = 0.2340
+      d    RWM 接受率   RWM ESS/次(x₁)   d×ESS/次    HMC(ε=1.2·d^-1/4, L=⌈1.5/ε⌉) 接受率   ESS/梯度
+      10    0.258        0.0261          0.261       0.869  (L=3)                       0.5935
+      50    0.242        0.0042          0.211       0.858  (L=4)                       0.2725
+     200    0.239        0.0011          0.226       0.851  (L=5)                       0.1611
+
+[2] 蛙跳积分：一步算例、辛性（雅可比行列式）、可逆性、能量误差
+    U(θ)=θ²/2，θ₀=1，p₀=0.5，ε=0.5：p½=0.25000，θ₁=1.12500，p₁=-0.03125
+    H₀=0.625000，H₁=0.633301，ΔH=0.008301，接受概率 e^(−ΔH)=0.99173
+    影子哈密顿量 H̃ = p²/2 + (1−ε²/4)θ²/2：H̃₀=0.593750，H̃₁=0.593750（守恒）；ΔH = ε²(θ₁²−θ₀²)/8 = 0.008301
+    非线性目标 U=Σθ²/2+θ⁴/4，二维，10 步蛙跳：雅可比行列式 = 1.00000000（体积守恒）；翻转动量再走 10 步回到起点的误差 2.2e-16
+    一维标准正态上 L=20 步的最大 |ΔH|（θ₀=1, p₀=0.5）：
+      ε=0.1  蛙跳 1.248e-03（上界 ε²H̃/(4−ε²) = 1.563e-03）   显式欧拉 1.376e-01
+      ε=0.5  蛙跳 3.122e-02（上界 ε²H̃/(4−ε²) = 3.958e-02）   显式欧拉 5.359e+01
+      ε=1.0  蛙跳 1.250e-01（上界 ε²H̃/(4−ε²) = 1.667e-01）   显式欧拉 6.554e+05
+      ε=1.5  蛙跳 2.811e-01（上界 ε²H̃/(4−ε²) = 4.420e-01）   显式欧拉 1.080e+10
+      ε=1.9  蛙跳 1.133e+00（上界 ε²H̃/(4−ε²) = 1.608e+00）   显式欧拉 1.175e+13
+      ε=2.1  蛙跳 3.802e+09（上界 ε²H̃/(4−ε²) = inf）   显式欧拉 2.883e+14
+
+[3] 各向异性高斯（d=50，σᵢ 从 0.1 到 1 等距）：步长的稳定性极限 2·σ_min = 0.2
+    ε=0.05  L=32  接受率 0.975   最大尺度坐标的 ESS/梯度 0.0315
+    ε=0.1   L=16  接受率 0.880   最大尺度坐标的 ESS/梯度 0.0518
+    ε=0.15  L=11  接受率 0.698   最大尺度坐标的 ESS/梯度 0.0471
+    ε=0.19  L=9   接受率 0.340   最大尺度坐标的 ESS/梯度 0.0346
+    ε=0.21  L=8   接受率 0.083   最大尺度坐标的 ESS/梯度 0.0037
+    ε=0.25  L=7   接受率 0.000   最大尺度坐标的 ESS/梯度 0.0003
+    步数的周期性（一维标准正态、ε=0.1、无抖动）：Lε 接近 π 时提议 ≈ −θ，接近 2π 时 ≈ θ（回到原处）
+      L=8   Lε=0.8  一阶自相关 +0.711   ESS/次 0.161
+      L=16  Lε=1.6  一阶自相关 -0.029   ESS/次 1.051
+      L=31  Lε=3.1  一阶自相关 -0.999   ESS/次 3.176
+      L=47  Lε=4.7  一阶自相关 +0.002   ESS/次 0.997
+      L=63  Lε=6.3  一阶自相关 +0.997   ESS/次 0.003
+
+[4] 二维相关正态（ρ=0.95）：RWM vs HMC vs NUTS，每次梯度 / 密度计算的 ESS
+    RWM（s=0.45）：接受率 0.476，ESS(x₁) = 220 / 20000 次密度计算 → 0.0110 / 次
+    HMC（ε=0.18, L=10）：接受率 0.955，ESS(x₁) = 1006 / 20000 次梯度 → 0.0503 / 次
+    NUTS：自适应步长 0.301，平均树深 2.70，ESS(x₁) = 368 / 12930 次梯度 → 0.0284 / 次，发散 0
+
+[5] Neal 漏斗（v ~ N(0,3²)，x₁..₉ | v ~ N(0, e^v)）：中心化 vs 非中心化，NUTS 各 4 条链 × 2000
+    真值：P(v &lt; −2) = Φ(−2/3) = 0.2525，E[v] = 0，sd(v) = 3
+    中心化：步长 0.384，发散 9 / 8000，P̂(v&lt;−2) = 0.1505，v 的均值 +0.799，sd 2.481，min v -3.49，R̂ 1.023，bulk-ESS 152，tail-ESS 178
+    非中心化：步长 0.882，发散 0 / 8000，P̂(v&lt;−2) = 0.2516，v 的均值 +0.005，sd 3.053，min v -10.68，R̂ 1.001，bulk-ESS 1929，tail-ESS 2808
+
+[6] 多交易所波动率的层次模型（8 家交易所，对数年化波动率）
+    σⱼ = [0.0527 0.0577 0.0707 0.0913 0.1054 0.1291 0.1581 0.1826]
+    真值 θⱼ = [-0.4582 -0.422  -0.6385 -0.5177 -0.4601 -0.4432 -0.4781 -0.436 ]
+    观测 yⱼ = [-0.4429 -0.3902 -0.6259 -0.6158 -0.5494 -0.3942 -0.5699 -0.2038]（年化波动率 [0.6422 0.6769 0.5348 0.5402 0.5773 0.6742 0.5656 0.8156]）
+    中心化：发散 101 / 4000，log τ 的 R̂ 1.111、bulk-ESS 25、tail-ESS 11；每 1000 次梯度的 bulk-ESS 0.6；τ 的 5% / 50% / 95% 分位 [0.0382 0.0964 0.2021]；θ₁ 后验均值 -0.4541
+    非中心化：发散 0 / 4000，log τ 的 R̂ 1.002、bulk-ESS 997、tail-ESS 884；每 1000 次梯度的 bulk-ESS 3.7；τ 的 5% / 50% / 95% 分位 [0.0154 0.0851 0.1906]；θ₁ 后验均值 -0.4580
+    数据量放大 100 倍（σⱼ 缩小 10 倍，似然主导）：
+      ×100 中心化：发散 0 / 4000，log τ 的 R̂ 1.026、bulk-ESS 189、tail-ESS 243；每 1000 次梯度的 bulk-ESS 2.1；τ 的 5% / 50% / 95% 分位 [0.0491 0.0744 0.1333]；θ₁ 后验均值 -0.4613
+      ×100 非中心化：发散 0 / 4000，log τ 的 R̂ 1.022、bulk-ESS 182、tail-ESS 315；每 1000 次梯度的 bulk-ESS 0.4；τ 的 5% / 50% / 95% 分位 [0.0503 0.0748 0.1257]；θ₁ 后验均值 -0.4613
+
+[7] 收敛诊断：分裂 R̂、秩归一化、bulk / tail ESS、MCSE
+    算例（2 条链各 4 个值）：链均值 [0.75 1.  ]，W = 0.1683，B = 0.1250，R̂ = 0.9673
+    分裂成 4 条半链 [[0.2, 0.5], [1.1, 0.7], [0.9, 1.4], [1.3, 0.9]]：均值 [0.35 0.9  1.15 1.1 ]，W = 0.0825，B = 0.2683，分裂 R̂ = 1.4582
+    AR(1) 理论：ESS = N(1−ρ)/(1+ρ) = 52.6（ρ=0.9，N=1000），MCSE(均值) = 1/√ESS = 0.1378
+    4 条 AR(1) 链（ρ=0.9，各 1000）：ESS 估计的均值 209.5（理论 210.5），2.5%–97.5% 分位 [142, 270]
+    MCSE = sd/√ESS 的 95% 区间覆盖率（400 次）：0.958；若把样本当独立（sd/√4000）：区间只有正确宽度的 0.229 倍
+    四种情形（4 条链 × 1000）：经典 R̂ / 分裂 R̂ / 秩归一化分裂 R̂ / bulk-ESS / tail-ESS
+      混合良好             1.000  1.000  1.000      1476     2501
+      一条链在别处           1.404  1.354  1.313        10       36
+      链内漂移（方向相反）       1.001  1.256  1.251        12      117
+      柯西尾、一条链尺度 ×3     1.000  1.000  1.058      3838     1013
+
+[8] 变分推断：平均场高斯 vs 真实后验
+    二元标准正态 ρ=0.8：平均场最优 q 的方差 = 1/Λᵢᵢ = 1−ρ² = 0.360（sd 0.600，真值 1）
+    KL(q‖p) 最小值 = −½ log(1−ρ²) = 0.5108；前向 KL(p‖q) 的最优 q 为边缘 N(0,1)，KL(p‖q) = −½ log(1−ρ²) = 0.5108
+    CAVI 第 1 轮：m = [-0.8  -0.64]
+    CAVI 第 2 轮：m = [-0.512  -0.4096]
+    CAVI 第 3 轮：m = [-0.3277 -0.2621]
+    CAVI 每轮把均值乘以 ρ² = 0.64：第 6 轮 m = [-0.0859 -0.0687]
+    ADVI（非中心化，平均场，6000 步 Adam，每步 8 个重参数化样本）：ELBO ≈ -3.870
+      log τ：ADVI 均值 -2.733、sd 0.373；NUTS 均值 -2.624、sd 0.876
+      τ 的 90% 区间：ADVI [0.0352, 0.1200]；NUTS [0.0154, 0.1906]
+      μ：ADVI 均值 -0.4797、sd 0.0281；NUTS 均值 -0.4892、sd 0.0534
+    单样本梯度 ∂/∂m E_q[log p]（m=1, s=1, p=N(0,1)，真值 −1）：重参数化 均值 -1.002、方差 1.003；得分函数 均值 -1.008、方差 7.618
+
+[9] 重要性抽样与 PSIS：目标 N(0,1)，提议 N(0,s²)，估计 E[θ²]=1，S=4000
+    理论：s&lt;1 时权重的尾指数 k = 1 − s²；s² ≤ 1/2（k ≥ 1/2）时权重方差无穷
+    GPD 对照 k=0.2：手写 Zhang–Stephens k̂=0.191、σ̂=1.067；scipy MLE k̂=0.187、σ̂=1.069
+    GPD 对照 k=0.5：手写 Zhang–Stephens k̂=0.524、σ̂=0.966；scipy MLE k̂=0.523、σ̂=0.967
+    GPD 对照 k=0.8：手写 Zhang–Stephens k̂=0.724、σ̂=1.007；scipy MLE k̂=0.724、σ̂=1.007
+    s=0.4  k̂ 中位数 +0.748（理论 0.84）   RMSE：原始 IS 0.5069，PSIS 0.4017   原始 IS 均值 0.764
+    s=0.5  k̂ 中位数 +0.703（理论 0.75）   RMSE：原始 IS 0.3055，PSIS 0.2320   原始 IS 均值 0.872
+    s=0.6  k̂ 中位数 +0.609（理论 0.64）   RMSE：原始 IS 0.2081，PSIS 0.1470   原始 IS 均值 0.959
+    s=0.8  k̂ 中位数 +0.362（理论 0.36）   RMSE：原始 IS 0.0567，PSIS 0.0523   原始 IS 均值 1.002
+    s=1.2  k̂ 中位数 -1.674（理论 ≤ 0）   RMSE：原始 IS 0.0197，PSIS 0.0197   原始 IS 均值 1.001
+    s=2.0  k̂ 中位数 -1.676（理论 ≤ 0）   RMSE：原始 IS 0.0184，PSIS 0.0184   原始 IS 均值 1.000
+
+[10] PSIS-LOO：贝叶斯线性回归（σ=1 已知，β ~ N(0, 10²I)），n=30，最后一个点是高杠杆离群点
+    elpd_loo：PSIS -57.475，精确（逐点重拟合）-59.895；样本内 lppd -48.540（过于乐观）
+    k̂ 最大的 3 个点：[29 23 16]，k̂ = [1.3656 0.1937 0.178 ]；离群点（第 29 个）：PSIS -11.290，精确 -13.634
+    其余 29 个点 |PSIS − 精确| 的最大值 0.0128；k̂ &gt; 0.7 的点数 1
+
+[11] 模拟校准（SBC）：θ ~ N(0,1)，y₁..₁₀ | θ ~ N(θ,1)，每次 L=99 个后验抽样，1000 次模拟，20 个箱
+    正确             两端 [45 57] … [41 52]，中间 [55 50]，p = 0.0629
+    方差低估（sd×0.6）   两端 [160  57] … [ 63 152]，中间 [36 27]，p = 4.35e-102
+    方差高估（sd×1.6）   两端 [ 7 18] … [13  8]，中间 [88 74]，p = 3.19e-45
+    均值偏移（+0.5 sd）  两端 [146 100] … [18 18]，中间 [38 40]，p = 5.32e-65
+    自相关链           两端 [180  53] … [ 45 172]，中间 [43 32]，p = 1.2e-140
+
+总耗时 42.6 秒</div>
+<p>读输出：[1]–[4] 对应 3.1–3.3，是随机游走、蛙跳、步长和 NUTS；[5][6] 对应 3.4 的漏斗与层次模型；[7] 对应 3.5 的诊断；[8] 对应 3.6 的变分推断；[9][10] 对应 3.7 的 PSIS 与留一；[11] 对应 3.8 的模拟校准。正文里标了 Python [n] 的数字都来自这份输出。</p>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「只有几个发散，可以忽略」。</strong>发散往往说明有一块后验区域进不去，而偏差有多大，从发散次数看不出来：3.4 的漏斗只报了 9 次，概率却从 0.25 估成了 0.15。先重新参数化，不行再提高 <code>adapt_delta</code>。</li>
+  <li><strong>用旧的 $\hat R\lt1.1$ 标准、只跑一条链或不分裂。</strong>链内漂移、尺度不同的重尾都会骗过经典 $\hat R$（Python [7]）。应该至少跑 4 条起点分散的链，用秩归一化分裂 $\hat R\lt1.01$。</li>
+  <li><strong>把迹图「看起来平稳」当作收敛。</strong>从没进过漏斗颈部的链，迹图同样平稳，因为它不知道自己漏了什么。要同时看发散、多条链、ESS 和 SBC。</li>
+  <li><strong>用 VI 的区间报告风险。</strong>参数相关时，平均场系统性低估方差，$\rho=0.8$ 时标准差只有真实值的 0.6 倍；层次模型里 $\tau$ 这类方差参数尤其严重。需要区间时用 MCMC，或至少用 PSIS 检查 $q$。</li>
+  <li><strong>为提高精度而稀释（thinning）链。</strong>稀释就是每隔几个样本留一个。扔掉样本只会丢信息，不会让结果更准。它的正当用途只有两个：节省存储，以及让 SBC 的抽样近似独立。</li>
+  <li><strong>在时间序列上直接用 PSIS-LOO 比较模型。</strong>留一假设观测条件独立。对收益序列留出一天，却用它前后的数据来拟合，等于偷看了未来。应该留出未来的一整块（B18）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>某同学用 HMC 从一个近似正态的后验里抽样。其他参数的 $\hat R$ 都很好，只有一个参数的 $\hat R$ 明显大于 1.01、ESS 只有 3，每条链的迹图都几乎是一条水平线。他用的是固定步长 $\varepsilon=0.1$、固定步数 $L=63$，该参数的后验标准差约为 1。发生了什么？怎样修？</p>
+  <details><summary>查看答案</summary>
+    <p>先算每次迭代滑了多久：$L\varepsilon=6.3\approx2\pi\sigma$。正态目标上的滑动是周期 $2\pi\sigma$ 的来回振荡，所以这个方向每次恰好转满一圈，提议点几乎回到原处，迹图当然不动。各条链都停在自己的起点附近，所以 $\hat R$ 也很差。3.3 的 Python [3] 就是这种情形，$L=63$ 时相邻样本的自相关是 +0.997。</p>
+    <p>修法：每次迭代随机抖动 $\varepsilon$ 或 $L$，抖动的幅度要大到能躲开整周期；或者改用 NUTS。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>设 $W\sim\N(-\sigma^2/2,\sigma^2)$，证明 $\E[\min(1,e^W)]=2\Phi(-\sigma/2)$，并由此得出随机游走 MH 的高维接受率 $2\Phi(-\ell/2)$。这里 $\ell$ 是缩放后的步长，步长 $s=\ell/\sqrt d$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：按 $W$ 的正负拆成两段。$W\ge0$ 时 $\min(1,e^W)=1$，$W\lt0$ 时它等于 $e^W$，所以</p>
+    <p>$\E[\min(1,e^W)]=\P(W\ge0)+\E[e^W\ind\{W\lt0\}]$。</p>
+    <p>第一项 $=\Phi\big(\frac{-\sigma^2/2}{\sigma}\big)=\Phi(-\sigma/2)$，这是把 $W$ 标准化后查正态分布。</p>
+    <p>第二项要用一个配方。$e^w$ 乘上均值为 $-\sigma^2/2$ 的正态密度，正好是均值为 $+\sigma^2/2$ 的正态密度：$e^w\N(w;-\sigma^2/2,\sigma^2)=\N(w;\sigma^2/2,\sigma^2)$。验证只需看指数：$w-\frac{(w+\sigma^2/2)^2}{2\sigma^2}=-\frac{(w-\sigma^2/2)^2}{2\sigma^2}$。所以第二项 $=\P(\N(\sigma^2/2,\sigma^2)\lt0)=\Phi(-\sigma/2)$。</p>
+    <p>两项相加得 $2\Phi(-\sigma/2)$。3.1 中 $W$ 的方差是 $\ell^2$，也就是 $\sigma=\ell$，代入即得高维接受率。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>用随机游走 MH 对 $d=400$ 维标准正态抽样：推荐步长是多少？与 $d=4$ 相比，要得到相同的 ESS 大约需要多少倍的迭代？每次迭代的计算量又是多少倍？</p>
+  <details><summary>查看答案</summary>
+    <p>步长 $s=2.38/20=0.119$。每次迭代的 ESS $\propto1/d$，维数是 100 倍，所以迭代数约 100 倍。每次迭代要算 $d$ 维的密度，计算量再乘 100，总计约 $10^4$ 倍，也就是 $O(d^2)$。</p>
+    <p>HMC 的总代价按 $d^{5/4}$ 增长，约变成 $(100)^{5/4}\approx316$ 倍，涨幅只有随机游走的三十分之一左右。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>Neal 漏斗中，给定 $v$ 时 $x_i$ 的标准差是 $e^{v/2}$。$v=-6$ 处 $x_i$ 的条件标准差是多少？要稳定积分到那里，蛙跳步长上限是多少？若要在漏斗口 $v=6$ 处让 $x_i$ 移动一个标准差（时间约等于该方向尺度），大约需要多少步？</p>
+  <details><summary>查看答案</summary>
+    <p>颈部的标准差是 $e^{-3}=0.0498$。蛙跳要稳定，步长不能超过它的 2 倍：$\varepsilon\lt2\times0.0498=0.0996$。</p>
+    <p>口部 $v=6$ 处尺度 $e^3=20.1$，用同样的步长，需要约 $20.1/0.0996\approx200$ 步。颈部逼着步长变小，口部就要付出几百步的代价。非中心化后 $v$ 的标准差是 3，其余方向都是 1，这些问题消失。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>设后验是 $d$ 维正态 $\N(\mu,\Sigma)$，$\Lambda=\Sigma^{-1}$。证明它的平均场最优解为 $q_j=\N(\mu_j,1/\Lambda_{jj})$，并证明 $1/\Lambda_{jj}\le\Sigma_{jj}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：套用 3.6 的更新规则，把 $\log p$ 对其余参数求平均，再配方。</p>
+    <p>$\log p=-\frac12(\theta-\mu)^\top\Lambda(\theta-\mu)+c$。对 $q_{-j}$（除 $q_j$ 外的所有因子）取期望，只保留含 $\theta_j$ 的项，得</p>
+    $$-\frac12\Lambda_{jj}(\theta_j-\mu_j)^2-(\theta_j-\mu_j)\sum_{k\ne j}\Lambda_{jk}(m_k-\mu_k)$$
+    <p>其中 $m_k$ 是 $q_k$ 的均值。这是 $\theta_j$ 的二次函数，所以 $q_j$ 是正态，方差 $1/\Lambda_{jj}$，均值 $\mu_j-\Lambda_{jj}^{-1}\sum_{k\ne j}\Lambda_{jk}(m_k-\mu_k)$。</p>
+    <p>均值收敛到哪里？把 $m=\mu$ 代进去，每个方程都成立。这组线性方程的系数矩阵是正定的 $\Lambda$，解唯一，所以就是 $m=\mu$。</p>
+    <p>最后比较方差。由分块矩阵求逆（A16 的 Schur 补），$1/\Lambda_{jj}=\Sigma_{jj}-\Sigma_{j,-j}\Sigma_{-j,-j}^{-1}\Sigma_{-j,j}$。减去的这一项是正定矩阵 $\Sigma_{-j,-j}^{-1}$ 的二次型，不会是负的，所以 $1/\Lambda_{jj}\le\Sigma_{jj}$。它的含义是：后验为正态时，平均场从不高估方差，只要参数之间有相关就会低估。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>用 4 条链估计某个波动率参数，后验标准差为 0.04，bulk-ESS 为 250、tail-ESS 为 90。(a) 后验均值的蒙特卡洛标准误（MCSE）是多少？(b) 想把 MCSE 降到 0.001，需要多少 ESS、大约把链延长到多少倍？(c) 报告 95% 分位时你会担心什么？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 后验均值用 bulk-ESS：$0.04/\sqrt{250}=0.00253$。</p>
+    <p>(b) 由 MCSE $=\text{sd}/\sqrt{\text{ESS}}$ 反解，ESS $=(0.04/0.001)^2=1600$，是现在的约 6.4 倍，链也要延长到约 6.4 倍。</p>
+    <p>(c) 95% 分位要看 tail-ESS，只有 90，每条链约 22。分位数的 MCSE 较大，而且这个 MCSE 的估计本身也不稳定。应延长链，直到 tail-ESS 至少约 400，或检查尾部是否存在漏斗之类的几何问题。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>用提议 $q=\N(0,s^2)$ 对目标 $p=\N(0,1)$ 做重要性抽样，权重 $w=p/q$，$k$ 是权重尾部的 GPD 形状参数。证明 $\E_q[w^2]=s^2/\sqrt{2s^2-1}$（$s^2\gt1/2$），并说明它与 $k=1-s^2\lt1/2$ 一致。$s=0.75$ 时重要性抽样的有效样本比例约为多少？</p>
+  <details><summary>查看答案</summary>
+    <p>$\E_q[w^2]$ 是 $p^2/q$ 的积分。代入两个正态密度，指数合并成一个 $\theta^2$ 项，再用高斯积分 $\int e^{-c\theta^2}d\theta=\sqrt{\pi/c}$：</p>
+    $$\E_q[w^2]=\int\frac{p^2}{q}=\int\frac{\frac1{2\pi}e^{-\theta^2}}{\frac1{s\sqrt{2\pi}}e^{-\theta^2/(2s^2)}}d\theta=\frac s{\sqrt{2\pi}}\int e^{-\theta^2(1-\frac1{2s^2})}d\theta=\frac s{\sqrt{2\pi}}\sqrt{\frac{\pi}{1-1/(2s^2)}}=\frac{s^2}{\sqrt{2s^2-1}}$$
+    <p>积分收敛要求 $1-\frac1{2s^2}\gt0$，也就是 $s^2\gt\frac12$，换成 $k$ 就是 $k=1-s^2\lt\frac12$。两种说法一致：$k$ 小于 0.5 时权重方差才有限。</p>
+    <p>$s=0.75$ 时，$\E_q[w^2]=0.5625/\sqrt{0.125}=1.591$。3.7 节说过，有效样本比例约为 $1/\E_q[w^2]$，这里 $\approx1/1.591=0.63$：抽 1000 个大约抵得上 630 个直接从目标抽的样本。这时 $k=0.4375$，仍在可靠范围内。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>团队为交易所波动率的层次模型写了新的 Stan 代码，$\tau$ 是交易所之间差异的标准差。SBC 显示 $\tau$ 的秩直方图左端堆积（大量秩接近 0），其他参数正常；同时实际数据上的拟合有少量发散。最可能的问题是什么？下一步怎么做？</p>
+  <details><summary>查看答案</summary>
+    <p>秩是「有几个后验抽样比真值小」。秩接近 0，说明真值常常小于所有的后验抽样，也就是后验系统性高估 $\tau$。这正是中心化参数化进不去小 $\tau$ 区域（漏斗颈部）的症状，发散也印证了这一点。</p>
+    <p>下一步：改为非中心化，重跑 SBC，看直方图变平没有。若各交易所数据量差别极大，可对数据强的交易所保留中心化。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong> 不涉及 MCMC 与变分推断。<strong>ESL</strong> §8.6「MCMC for Sampling from the Posterior」简要介绍 Gibbs 抽样。<strong>Murphy PML</strong> 第 2 卷（<em>Advanced Topics</em>）有变分推断与 MCMC（含 HMC）的专门章节。</li>
+  <li>Gelman, Carlin, Stern, Dunson, Vehtari &amp; Rubin (2013) <em>Bayesian Data Analysis</em>（3rd ed.）：第 11 章 MCMC 基础、第 12 章计算高效的 MCMC（含 HMC）、第 13 章分布近似（含变分推断）。Bishop (2006) <em>Pattern Recognition and Machine Learning</em> 第 10 章（近似推断）与第 11 章（抽样方法，含 Hybrid Monte Carlo）。</li>
+  <li>Neal (2011) MCMC Using Hamiltonian Dynamics，收于 Brooks 等编 <em>Handbook of Markov Chain Monte Carlo</em>；Betancourt (2017) A Conceptual Introduction to Hamiltonian Monte Carlo，arXiv:1701.02434。</li>
+  <li>Roberts, Gelman &amp; Gilks (1997) Weak Convergence and Optimal Scaling of Random Walk Metropolis Algorithms，<em>Annals of Applied Probability</em>；Beskos, Pillai, Roberts, Sanz-Serna &amp; Stuart (2013) Optimal Tuning of the Hybrid Monte Carlo Algorithm，<em>Bernoulli</em>。</li>
+  <li>Hoffman &amp; Gelman (2014) The No-U-Turn Sampler，<em>JMLR</em>；Neal (2003) Slice Sampling，<em>Annals of Statistics</em>（漏斗的出处）；Papaspiliopoulos, Roberts &amp; Sköld (2007) A General Framework for the Parametrization of Hierarchical Models，<em>Statistical Science</em>；Betancourt &amp; Girolami (2015) Hamiltonian Monte Carlo for Hierarchical Models。</li>
+  <li>Vehtari, Gelman, Simpson, Carpenter &amp; Bürkner (2021) Rank-Normalization, Folding, and Localization: An Improved $\hat R$ for Assessing Convergence of MCMC，<em>Bayesian Analysis</em>；Gelman &amp; Rubin (1992)，<em>Statistical Science</em>。</li>
+  <li>Blei, Kucukelbir &amp; McAuliffe (2017) Variational Inference: A Review for Statisticians，<em>JASA</em>；Kucukelbir, Tran, Ranganath, Gelman &amp; Blei (2017) Automatic Differentiation Variational Inference，<em>JMLR</em>；Yao, Vehtari, Simpson &amp; Gelman (2018) Yes, but Did It Work?: Evaluating Variational Inference，<em>ICML</em>。</li>
+  <li>Vehtari, Simpson, Gelman, Yao &amp; Gabry (2024) Pareto Smoothed Importance Sampling，<em>JMLR</em>；Vehtari, Gelman &amp; Gabry (2017) Practical Bayesian Model Evaluation Using Leave-One-Out Cross-Validation and WAIC，<em>Statistics and Computing</em>；Zhang &amp; Stephens (2009) A New and Efficient Estimation Method for the Generalized Pareto Distribution，<em>Technometrics</em>。</li>
+  <li>Cook, Gelman &amp; Rubin (2006) Validation of Software for Bayesian Models Using Posterior Quantiles，<em>JCGS</em>；Talts, Betancourt, Simpson, Vehtari &amp; Gelman (2018) Validating Bayesian Inference Algorithms with Simulation-Based Calibration，arXiv:1804.06788。Gelman 等 (2020) Bayesian Workflow，arXiv:2011.01808。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const seedOf = R => Math.floor(R.random() * 1e9);
+  const lin = (a, b, n) => M.linspace(a, b, n);
+
+  /* ====================== 诊断工具 ====================== */
+  function essM(ch) {
+    const Mm = ch.length, N = ch[0].length;
+    const means = ch.map(c => M.mean(c));
+    const xc = ch.map((c, m) => c.map(v => v - means[m]));
+    const acov = t => { let tot = 0; for (const c of xc) { let s = 0; for (let i = 0; i + t < N; i++) s += c[i] * c[i + t]; tot += s / N; } return tot / Mm; };
+    const meanVar = acov(0) * N / (N - 1);
+    const varPlus = meanVar * (N - 1) / N + (Mm > 1 ? M.variance(means) : 0);
+    if (!(varPlus > 0)) return NaN;
+    const rho = t => (t === 0 ? 1 : 1 - (meanVar - acov(t)) / varPlus);
+    let sum = 0, prev = Infinity, tEnd = 0;
+    for (let t = 0; t + 1 < N; t += 2) { let P = rho(t) + rho(t + 1); if (P < 0) break; P = Math.min(P, prev); prev = P; sum += P; tEnd = t + 1; }
+    const tau = Math.max(-1 + 2 * sum, 1 / Math.log10(Mm * N));
+    const out = Mm * N / tau; essM.lastT = tEnd; return out;
+  }
+  const splitCh = ch => { const h = Math.floor(ch[0].length / 2); return ch.map(c => c.slice(0, h)).concat(ch.map(c => c.slice(c.length - h))); };
+  function rhatBasic(ch) { const N = ch[0].length, W = M.mean(ch.map(c => M.variance(c))), B = N * M.variance(ch.map(c => M.mean(c))); return Math.sqrt(((N - 1) / N * W + B / N) / W); }
+  function rankNorm(ch) {
+    const all = []; ch.forEach((c, m) => c.forEach((v, i) => all.push([v, m, i]))); all.sort((a, b) => a[0] - b[0]);
+    const S = all.length, out = ch.map(c => new Array(c.length)); let i = 0;
+    while (i < S) { let j = i; while (j + 1 < S && all[j + 1][0] === all[i][0]) j++; const z = M.normInv(((i + j) / 2 + 1 - 0.375) / (S + 0.25)); for (let k = i; k <= j; k++) out[all[k][1]][all[k][2]] = z; i = j + 1; }
+    return out;
+  }
+  function rhatRank(ch) { const s = splitCh(ch), med = M.quantile([].concat(...s), 0.5); return Math.max(rhatBasic(rankNorm(s)), rhatBasic(rankNorm(s.map(c => c.map(v => Math.abs(v - med)))))); }
+  const essBulk = ch => essM(rankNorm(splitCh(ch)));
+  function essTail(ch) { const s = splitCh(ch), all = [].concat(...s), q05 = M.quantile(all, 0.05), q95 = M.quantile(all, 0.95); return Math.min(essM(s.map(c => c.map(v => (v <= q05 ? 1 : 0)))), essM(s.map(c => c.map(v => (v >= q95 ? 1 : 0))))); }
+  function gpdfit(xs) {
+    const x = xs.slice().sort((a, b) => a - b), n = x.length, m = 30 + Math.floor(Math.sqrt(n)), prior = 3, xstar = x[Math.floor(n / 4 + 0.5) - 1];
+    const th = [], lth = [];
+    for (let j = 1; j <= m; j++) { const t = 1 / x[n - 1] + (1 - Math.sqrt(m / (j - 0.5))) / prior / xstar; let k = 0; for (const v of x) k += Math.log1p(-t * v); k /= n; th.push(t); lth.push(n * (Math.log(-t / k) - k - 1)); }
+    const mx = Math.max(...lth.filter(Number.isFinite)); let ws = 0, tw = 0;
+    th.forEach((t, i) => { if (!Number.isFinite(lth[i])) return; const w = Math.exp(lth[i] - mx); ws += w; tw += w * t; });
+    const t = tw / ws; let k = 0; for (const v of x) k += Math.log1p(-t * v); k /= n; const sigma = -k / t;
+    return { k: (k * n + 5) / (n + 10), sigma };
+  }
+  function psis(logw) {
+    const S = logw.length; let mx = -Infinity; for (const v of logw) if (v > mx) mx = v;
+    const lw = logw.map(v => v - mx), Mt = Math.ceil(Math.min(0.2 * S, 3 * Math.sqrt(S)));
+    const o = M.range(0, S).sort((a, b) => lw[a] - lw[b]), cutoff = lw[o[S - Mt - 1]], ec = Math.exp(cutoff), tail = o.slice(S - Mt);
+    const fit = gpdfit(tail.map(i => Math.exp(lw[i]) - ec)), out = lw.slice();
+    tail.forEach((idx, z) => { const pz = (z + 0.5) / Mt, q = ec + fit.sigma * Math.expm1(-fit.k * Math.log1p(-pz)) / fit.k; out[idx] = Math.min(Math.log(q), 0); });
+    return { lw: out, k: fit.k, M: Mt, raw: lw, order: o };
+  }
+  const lse = a => { let m = -Infinity; for (const v of a) if (v > m) m = v; let s = 0; for (const v of a) s += Math.exp(v - m); return m + Math.log(s); };
+
+  /* ====================== HMC / NUTS ====================== */
+  function leap(x, p, g, e, gf) { const d = x.length, pn = new Array(d), xn = new Array(d); for (let i = 0; i < d; i++) { pn[i] = p[i] + 0.5 * e * g[i]; xn[i] = x[i] + e * pn[i]; } const r = gf(xn); for (let i = 0; i < d; i++) pn[i] += 0.5 * e * r.g[i]; return { x: xn, p: pn, g: r.g, lp: r.lp }; }
+  const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+  /* 静态 HMC：返回 draws、divs（发散标记，记在迭代起点）、acc */
+  function hmcS(gf, x0, eps, L, n, R, jitter) {
+    let x = x0.slice(), cur = gf(x), acc = 0, ng = 0; const draws = [], divs = [], starts = [];
+    for (let it = 0; it < n; it++) {
+      const e = jitter ? eps * (1 + jitter * (2 * R.random() - 1)) : eps, p0 = x.map(() => R.normal()), H0 = cur.lp - 0.5 * dot(p0, p0);
+      let s = { x, p: p0, g: cur.g, lp: cur.lp }, div = false;
+      for (let l = 0; l < L; l++) { s = leap(s.x, s.p, s.g, e, gf); ng++; const H = s.lp - 0.5 * dot(s.p, s.p); if (!Number.isFinite(H) || H < H0 - 1000) { div = true; break; } }
+      const start = x; let a = 0;
+      if (!div) { const dH = (s.lp - 0.5 * dot(s.p, s.p)) - H0; a = dH >= 0 ? 1 : Math.exp(dH); if (R.random() < a) { x = s.x; cur = { lp: s.lp, g: s.g }; } }
+      acc += a; draws.push(x); divs.push(div); starts.push(start);
+    }
+    return { draws, divs, starts, acc: acc / n, ng };
+  }
+  function nutsJS(gradFn, x0, nWarm, nSamp, R, delta, maxDepth) {
+    let cnt = 0; const gf = x => { cnt++; return gradFn(x); }, d = x0.length, rn = () => Array.from({ length: d }, () => R.normal()), Hd = (lp, p) => lp - 0.5 * dot(p, p);
+    let x = x0.slice(), c0 = gf(x), lp = c0.lp, g = c0.g, eps = 1, p = rn(), s1 = leap(x, p, g, eps, gf), dd = Hd(s1.lp, s1.p) - Hd(lp, p);
+    const a = dd > Math.log(0.5) ? 1 : -1;
+    for (let i = 0; i < 50; i++) { s1 = leap(x, p, g, eps, gf); dd = Hd(s1.lp, s1.p) - Hd(lp, p); if (!Number.isFinite(dd) || a * dd <= -a * Math.log(2)) break; eps *= Math.pow(2, a); }
+    const mu = Math.log(10 * eps); let Hbar = 0, leb = 0;
+    function build(x, p, g, logu, v, j, e, H0) {
+      if (j === 0) { const r = leap(x, p, g, v * e, gf); let H1 = Hd(r.lp, r.p); if (!Number.isFinite(H1)) H1 = -Infinity; const s = logu < H1 + 1000;
+        return { xm: r.x, pm: r.p, gm: r.g, xp: r.x, pp: r.p, gp: r.g, x1: r.x, lp1: r.lp, g1: r.g, n: logu <= H1 ? 1 : 0, s, a: Math.exp(Math.min(0, H1 - H0)), na: 1, div: !s }; }
+      const t = build(x, p, g, logu, v, j - 1, e, H0);
+      if (t.s) { let t2; if (v === -1) { t2 = build(t.xm, t.pm, t.gm, logu, v, j - 1, e, H0); t.xm = t2.xm; t.pm = t2.pm; t.gm = t2.gm; } else { t2 = build(t.xp, t.pp, t.gp, logu, v, j - 1, e, H0); t.xp = t2.xp; t.pp = t2.pp; t.gp = t2.gp; }
+        if (t.n + t2.n > 0 && R.random() < t2.n / (t.n + t2.n)) { t.x1 = t2.x1; t.lp1 = t2.lp1; t.g1 = t2.g1; }
+        t.a += t2.a; t.na += t2.na; t.n += t2.n; t.div = t.div || t2.div;
+        const dx = t.xp.map((q, i) => q - t.xm[i]); t.s = t2.s && dot(dx, t.pm) >= 0 && dot(dx, t.pp) >= 0; }
+      return t;
+    }
+    const draws = [], divs = []; let grads = 0;
+    for (let m = 1; m <= nWarm + nSamp; m++) {
+      const cs = cnt, p0 = rn(), H0 = Hd(lp, p0), logu = H0 + Math.log(1 - R.random());
+      let xm = x, xp = x, pm = p0, pp = p0, gm = g, gp = g, j = 0, nn = 1, s = true, div = false, al = 0, nal = 1;
+      while (s && j < maxDepth) {
+        const v = R.random() < 0.5 ? 1 : -1; let t;
+        if (v === -1) { t = build(xm, pm, gm, logu, v, j, eps, H0); xm = t.xm; pm = t.pm; gm = t.gm; } else { t = build(xp, pp, gp, logu, v, j, eps, H0); xp = t.xp; pp = t.pp; gp = t.gp; }
+        div = div || t.div;
+        if (t.s && R.random() < Math.min(1, t.n / nn)) { x = t.x1; lp = t.lp1; g = t.g1; }
+        nn += t.n; const dx = xp.map((q, i) => q - xm[i]); s = t.s && dot(dx, pm) >= 0 && dot(dx, pp) >= 0; j++; al = t.a; nal = t.na;
+      }
+      if (m <= nWarm) { Hbar = (1 - 1 / (m + 10)) * Hbar + (delta - al / nal) / (m + 10); const le = mu - Math.sqrt(m) / 0.05 * Hbar, eta = Math.pow(m, -0.75); leb = eta * le + (1 - eta) * leb; eps = Math.exp(le); if (m === nWarm) eps = Math.exp(leb); }
+      else { draws.push(x); divs.push(div); grads += cnt - cs; }
+    }
+    return { draws, divs, eps, grads };
+  }
+  /* 二元正态（单位方差、相关 ρ）的 c-sd 等高线 */
+  function ellipse(rho, c, cx = 0, cy = 0) { const t = lin(0, 2 * Math.PI, 120), a = Math.sqrt(1 + rho), b = Math.sqrt(Math.max(1 - rho, 1e-9)); return { x: t.map(u => cx + c * (a * Math.cos(u) + b * Math.sin(u)) / Math.SQRT2), y: t.map(u => cy + c * (a * Math.cos(u) - b * Math.sin(u)) / Math.SQRT2) }; }
+  const gauss2 = rho => { const k = 1 / (1 - rho * rho); return x => { const q = k * (x[0] * x[0] - 2 * rho * x[0] * x[1] + x[1] * x[1]); return { lp: -0.5 * q, g: [-k * (x[0] - rho * x[1]), -k * (x[1] - rho * x[0])] }; }; };
+
+  /* ====================== 图 1：最优尺度 ====================== */
+  (function () {
+    const s = { d: 100, l: 2.38, fix: false }, ro = SC.readout('ro-scale'), LS = [0.4, 0.8, 1.2, 1.6, 2, 2.38, 2.8, 3.2, 3.8, 4.5, 5.5];
+    let R0, D;
+    SC.slider('ctl-scale', { label: '维数 $d$', min: 2, max: 400, step: 2, value: s.d, fmt: v => String(v), onInput: v => { s.d = v; up(); } });
+    SC.slider('ctl-scale', { label: '$\\ell$（步长 $s=\\ell/\\sqrt d$）', min: 0.2, max: 6, step: 0.02, value: s.l, fmt: v => v.toFixed(2), onInput: v => { s.l = v; up(); } });
+    SC.checkbox('ctl-scale', { label: '步长不随 $d$ 缩放（$s=\\ell/\\sqrt{10}$）', value: s.fix, onChange: v => { s.fix = v; up(); } });
+    const seeder = SC.seedControl('ctl-scale', { seed: 801, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function rwm(R, d, sz, n) { const x = new Float64Array(d), y = new Float64Array(d); for (let i = 0; i < d; i++) x[i] = R.normal(); let lp = 0; for (let i = 0; i < d; i++) lp -= 0.5 * x[i] * x[i]; let acc = 0, jump = 0;
+      for (let t = 0; t < n; t++) { let ly = 0; for (let i = 0; i < d; i++) { y[i] = x[i] + sz * R.normal(); ly -= 0.5 * y[i] * y[i]; } if (Math.log(R.random()) < ly - lp) { let j2 = 0; for (let i = 0; i < d; i++) { j2 += (y[i] - x[i]) ** 2; x[i] = y[i]; } lp = ly; acc++; jump += j2; } }
+      return { a: acc / n, j: jump / n }; }
+    function comp() { const R = SC.rng(R0), sc = l => (s.fix ? l / Math.sqrt(10) : l / Math.sqrt(s.d)); D = { pts: LS.map(l => rwm(R, s.d, sc(l), 1500)), cur: rwm(R, s.d, sc(s.l), 3000) }; }
+    function up() { comp(); chA.update(); chJ.update(); }
+    comp();
+    const lsT = lin(0.05, 6, 200), aT = l => 2 * M.normCdf(-l / 2);
+    const chA = SC.chart('ch-scale-a', P => { const sz = s.fix ? s.l / Math.sqrt(10) : s.l / Math.sqrt(s.d), le = sz * Math.sqrt(s.d);
+      ro.set(`$d=${s.d}$，步长 $s=${F(sz, 4)}$（有效 $\\ell=s\\sqrt d=${F(le, 3)}$） &nbsp;·&nbsp; 理论接受率 $2\\Phi(-\\ell/2)=${F(aT(le), 4)}$，模拟 $${F(D.cur.a, 4)}$ &nbsp;·&nbsp; 每次迭代平方跳距 $\\|\\Delta\\theta\\|^2$：理论 $\\ell^2a=${F(le * le * aT(le), 3)}$，模拟 $${F(D.cur.j, 3)}$ &nbsp;·&nbsp; 每维每步 $${F(D.cur.j / s.d, 5)}$`);
+      return { data: [{ x: lsT, y: lsT.map(aT), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '高维极限 2Φ(−ℓ/2)' }, { x: LS, y: D.pts.map(o => o.a), mode: 'markers', marker: { size: 9, color: P.c[1] }, name: `模拟 d=${s.d}` }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.l, x1: s.l, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }], xaxis: { title: { text: 'ℓ' } }, yaxis: { title: { text: '接受率' }, range: [0, 1.02] } } }; });
+    const chJ = SC.chart('ch-scale-j', P => ({ data: [{ x: lsT, y: lsT.map(l => l * l * aT(l)), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '理论 ℓ²·2Φ(−ℓ/2)' }, { x: LS, y: D.pts.map(o => o.j), mode: 'markers', marker: { size: 9, color: P.c[1] }, name: '模拟 ‖Δθ‖²/步' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 2.38, x1: 2.38, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: s.l, x1: s.l, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }], xaxis: { title: { text: 'ℓ' } }, yaxis: { title: { text: '每维平方跳距 × d' }, range: [0, 1.6] } } }));
+  })();
+
+  /* ====================== 图 2：RWM vs HMC ====================== */
+  (function () {
+    const s = { rho: 0.95, sr: 0.45, eps: 0.18, L: 10 }, ro = SC.readout('ro-traj');
+    let R0, D;
+    SC.slider('ctl-traj', { label: '相关 $\\rho$', min: 0, max: 0.99, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-traj', { label: 'RWM 步长 $s$', min: 0.05, max: 2, step: 0.05, value: s.sr, fmt: v => v.toFixed(2), onInput: v => { s.sr = v; up(); } });
+    SC.slider('ctl-traj', { label: 'HMC 步长 $\\varepsilon$', min: 0.02, max: 0.8, step: 0.01, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; up(); } });
+    SC.slider('ctl-traj', { label: 'HMC 步数 $L$', min: 1, max: 40, step: 1, value: s.L, fmt: v => String(v), onInput: v => { s.L = v; up(); } });
+    const seeder = SC.seedControl('ctl-traj', { seed: 802, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), gf = gauss2(s.rho), n = 2000; let x = [-2, -2], lp = gf(x).lp, acc = 0; const rw = [x];
+      for (let t = 0; t < n; t++) { const y = [x[0] + s.sr * R.normal(), x[1] + s.sr * R.normal()], ly = gf(y).lp; if (Math.log(R.random()) < ly - lp) { x = y; lp = ly; acc++; } rw.push(x); }
+      const h = hmcS(gf, [-2, -2], s.eps, s.L, n, R, 0.1);
+      /* 示意的蛙跳轨迹：从第 59 次迭代后的位置出发，另抽一个动量走 L 步 */
+      const st = h.draws[58], R2 = SC.rng(R0 + 7), p0 = [R2.normal(), R2.normal()]; let q = { x: st, p: p0, g: gf(st).g }; const tr = [st];
+      for (let l = 0; l < s.L; l++) { q = leap(q.x, q.p, q.g, s.eps, gf); tr.push(q.x); }
+      D = { rw, ar: acc / n, h, essR: essM([rw.slice(1).map(v => v[0])]), essH: essM([h.draws.map(v => v[0])]), tr }; }
+    function up() { comp(); chR.update(); chH.update(); }
+    comp();
+    const base = P => [1, 2].map(c => { const e = ellipse(s.rho, c); return { x: e.x, y: e.y, mode: 'lines', line: { color: P.ink2, width: 1 }, hoverinfo: 'skip', showlegend: false }; });
+    const lay = t => ({ showlegend: false, title: { text: t, font: { size: 13 } }, xaxis: { title: { text: 'θ₁' }, range: [-3.3, 3.3] }, yaxis: { title: { text: 'θ₂' }, range: [-3.3, 3.3], scaleanchor: 'x' } });
+    const chR = SC.chart('ch-traj-r', P => { const p = D.rw.slice(0, 61);
+      ro.set(`RWM：接受率 $${F(D.ar, 3)}$，ESS$(\\theta_1)=${F(D.essR, 0)}$ / 2000 次密度计算 $\\to ${F(D.essR / 2000, 4)}$ / 次 &nbsp;·&nbsp; HMC：接受率 $${F(D.h.acc, 3)}$，ESS$(\\theta_1)=${F(D.essH, 0)}$ / ${D.h.ng} 次梯度 $\\to ${F(D.essH / D.h.ng, 4)}$ / 次 &nbsp;·&nbsp; 蛙跳稳定极限 $2\\sqrt{1-\\rho}=${F(2 * Math.sqrt(1 - s.rho), 3)}$（最窄主轴标准差 $\\sqrt{1-\\rho}$）`);
+      return { data: base(P).concat([{ x: p.map(v => v[0]), y: p.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[0], width: 1.5 }, marker: { size: 4 } }]), layout: lay('随机游走 MH（前 60 步）') }; });
+    const chH = SC.chart('ch-traj-h', P => { const p = [[-2, -2]].concat(D.h.draws.slice(0, 60));
+      return { data: base(P).concat([{ x: p.map(v => v[0]), y: p.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[1], width: 1.5 }, marker: { size: 5 } }, { x: D.tr.map(v => v[0]), y: D.tr.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[2], dash: 'dot', width: 1.5 }, marker: { size: 3 } }]), layout: lay('HMC（前 60 次迭代；虚线为一条蛙跳轨迹）') }; });
+  })();
+
+  /* ====================== 图 3：蛙跳 vs 欧拉 ====================== */
+  (function () {
+    const s = { e: 0.5, L: 1 }, ro = SC.readout('ro-leap');
+    SC.slider('ctl-leap', { label: '步长 $\\varepsilon$', min: 0.05, max: 2.2, step: 0.05, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; up(); } });
+    SC.slider('ctl-leap', { label: '步数 $L$', min: 1, max: 60, step: 1, value: s.L, fmt: v => String(v), onInput: v => { s.L = v; up(); } });
+    let D;
+    const H = (q, p) => 0.5 * q * q + 0.5 * p * p;
+    function comp() { const e = s.e; let q = 1, p = 0.5, qe = 1, pe = 0.5; const lf = [[q, p]], eu = [[qe, pe]];
+      for (let l = 0; l < s.L; l++) { p -= e / 2 * q; q += e * p; p -= e / 2 * q; lf.push([q, p]); [qe, pe] = [qe + e * pe, pe - e * qe]; eu.push([qe, pe]); }
+      D = { lf, eu }; }
+    function up() { comp(); chP.update(); chE.update(); }
+    comp();
+    const chP = SC.chart('ch-leap-p', P => { const c = lin(0, 2 * Math.PI, 150), r = Math.sqrt(2 * 0.625), e = s.e, ht = 0.5 * 0.25 + 0.5 * (1 - e * e / 4), s1 = D.lf[1], H0 = 0.625;
+      const mx = Math.max(...D.lf.map(v => Math.abs(H(v[0], v[1]) - H0))), bound = e < 2 ? e * e * ht / (4 - e * e) : Infinity;
+      ro.set(`第 1 步：$\\theta_1=${F(s1[0], 5)}$，$p_1=${F(s1[1], 5)}$，$H_1=${F(H(s1[0], s1[1]), 6)}$，$\\Delta H=${F(H(s1[0], s1[1]) - H0, 6)}$，接受概率 $${F(Math.min(1, Math.exp(-(H(s1[0], s1[1]) - H0))), 5)}$ &nbsp;·&nbsp; $L$ 步内蛙跳最大 $|\\Delta H|=${F(mx, 4)}$，上界 $\\varepsilon^2\\tilde H/(4-\\varepsilon^2)=${e < 2 ? F(bound, 4) : '\\infty'}$ &nbsp;·&nbsp; 欧拉第 $L$ 步能量 $${F(H(...D.eu[D.eu.length - 1]), 4)}$（初值 0.625）`);
+      return { data: [{ x: c.map(u => r * Math.cos(u)), y: c.map(u => r * Math.sin(u)), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '精确轨道 H=H₀' }, { x: D.eu.map(v => v[0]), y: D.eu.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[0], width: 1 }, marker: { size: 5 }, name: '显式欧拉' }, { x: D.lf.map(v => v[0]), y: D.lf.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[1], width: 1 }, marker: { size: 6 }, name: '蛙跳' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'θ' }, range: [-3, 3] }, yaxis: { title: { text: 'p' }, range: [-3, 3], scaleanchor: 'x' } } }; });
+    const chE = SC.chart('ch-leap-e', P => ({ data: [{ x: M.range(0, D.eu.length), y: D.eu.map(v => H(v[0], v[1])), mode: 'lines+markers', line: { color: P.c[0] }, marker: { size: 4 }, name: '欧拉' }, { x: M.range(0, D.lf.length), y: D.lf.map(v => H(v[0], v[1])), mode: 'lines+markers', line: { color: P.c[1] }, marker: { size: 4 }, name: '蛙跳' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.625, y1: 0.625, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '步数' } }, yaxis: { title: { text: '能量 H（对数轴）' }, type: 'log' } } }));
+  })();
+
+  /* ====================== 图 4：步长与步数 ====================== */
+  (function () {
+    const s = { tgt: '1d', e: 0.1, L: 31, jit: false }, ro = SC.readout('ro-tune'), sig50 = lin(0.1, 1, 50);
+    let R0, cache = {}, D;
+    SC.segmented('ctl-tune', { label: '目标', options: [{ value: '1d', label: '一维 N(0,1)' }, { value: '50d', label: '50 维各向异性' }], value: s.tgt, onChange: v => { s.tgt = v; up(); } });
+    SC.slider('ctl-tune', { label: '步长 $\\varepsilon$', min: 0.02, max: 0.3, step: 0.01, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; up(); } });
+    SC.slider('ctl-tune', { label: '步数 $L$', min: 1, max: 80, step: 1, value: s.L, fmt: v => String(v), onInput: v => { s.L = v; up(); } });
+    SC.checkbox('ctl-tune', { label: '步长抖动 ±20%', value: s.jit, onChange: v => { s.jit = v; up(); } });
+    const seeder = SC.seedControl('ctl-tune', { seed: 804, fixed: false, onResample: R => { R0 = seedOf(R); cache = {}; up(); } });
+    R0 = seedOf(seeder.rng());
+    const g1 = x => ({ lp: -0.5 * x[0] * x[0], g: [-x[0]] });
+    const g50 = x => { let lp = 0; const g = new Array(50); for (let i = 0; i < 50; i++) { const z = x[i] / sig50[i]; lp -= 0.5 * z * z; g[i] = -z / sig50[i]; } return { lp, g }; };
+    function run(L, n, R) { const one = s.tgt === '1d', gf = one ? g1 : g50, x0 = one ? [R.normal()] : sig50.map(v => v * R.normal()), h = hmcS(gf, x0, s.e, L, n, R, s.jit ? 0.2 : 0), tr = h.draws.map(v => (one ? v[0] : v[49] / sig50[49])); return { h, tr, ess: essM([tr]) }; }
+    function comp() { const key = [s.tgt, s.e, s.jit].join('|');
+      if (!cache[key]) { const R = SC.rng(R0), Ls = s.tgt === '1d' ? M.range(1, 81) : [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 80], n = s.tgt === '1d' ? 500 : 200; cache[key] = { Ls, v: Ls.map(L => { const r = run(L, n, R); return r.ess / (n * L); }) }; }
+      D = { curve: cache[key], cur: run(s.L, s.tgt === '1d' ? 600 : 300, SC.rng(R0 + 1)) }; }
+    function up() { comp(); chE.update(); chT.update(); }
+    comp();
+    const chE = SC.chart('ch-tune-e', P => { const c = D.cur, n = c.tr.length, r1 = M.corr(c.tr.slice(1), c.tr.slice(0, -1));
+      ro.set(`当前 $\\varepsilon=${s.e}$，$L=${s.L}$，$L\\varepsilon=${F(s.L * s.e, 2)}$（$\\pi=3.14$，$2\\pi=6.28$） &nbsp;·&nbsp; 接受率 $${F(c.h.acc, 3)}$ &nbsp;·&nbsp; 一阶自相关 $${F(r1, 3)}$ &nbsp;·&nbsp; ESS/次 $${F(c.ess / n, 3)}$，ESS/梯度 $${F(c.ess / (n * s.L), 4)}$` + (s.tgt === '50d' ? ` &nbsp;·&nbsp; 稳定极限 $2\\sigma_{\\min}=0.2$` : ''));
+      return { data: [{ x: D.curve.Ls, y: D.curve.v, mode: 'lines+markers', line: { color: P.c[1], width: 2 }, marker: { size: 5 } }], layout: { showlegend: false, shapes: [{ type: 'line', x0: s.L, x1: s.L, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dot' } }], xaxis: { title: { text: '步数 L' } }, yaxis: { title: { text: 'ESS / 梯度计算' }, rangemode: 'tozero' } } }; });
+    const chT = SC.chart('ch-tune-t', P => ({ data: [{ x: M.range(0, 150), y: D.cur.tr.slice(0, 150), mode: 'lines', line: { color: P.c[0], width: 1.5 } }], layout: { showlegend: false, xaxis: { title: { text: '迭代' } }, yaxis: { title: { text: s.tgt === '1d' ? 'θ' : 'θ₅₀ / σ₅₀' }, range: [-3.5, 3.5] } } }));
+  })();
+
+  /* ====================== 图 5：NUTS U 型转向 ====================== */
+  (function () {
+    const s = { j: 7, e: 0.2 }, rho = 0.9, gf = gauss2(rho), ro = SC.readout('ro-nuts');
+    let R0, D;
+    SC.slider('ctl-nuts', { label: '显示到第 $j$ 轮加倍', min: 0, max: 7, step: 1, value: s.j, fmt: v => String(v), onInput: v => { s.j = v; up(); } });
+    SC.slider('ctl-nuts', { label: '步长 $\\varepsilon$', min: 0.05, max: 0.5, step: 0.01, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; up(); } });
+    const seeder = SC.seedControl('ctl-nuts', { seed: 805, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), x0 = [R.normal() * 0.8, R.normal() * 0.8], p0 = [R.normal(), R.normal()];
+      let left = { x: x0, p: p0, g: gf(x0).g }, right = left; const pts = [{ x: x0, r: -1, k: 0 }], rounds = []; let kL = 0, kR = 0, stop = -1;
+      for (let j = 0; j <= 7; j++) { const v = R.random() < 0.5 ? 1 : -1;
+        for (let i = 0; i < 2 ** j; i++) { if (v === 1) { right = leap(right.x, right.p, right.g, s.e, gf); kR++; pts.push({ x: right.x, r: j, k: kR }); } else { left = leap(left.x, left.p, left.g, -s.e, gf); kL--; pts.push({ x: left.x, r: j, k: kL }); } }
+        const dx = [right.x[0] - left.x[0], right.x[1] - left.x[1]], cm = dot(dx, left.p), cp = dot(dx, right.p);
+        rounds.push({ v, cm, cp, xm: left.x, pm: left.p, xp: right.x, pp: right.p });
+        if (stop < 0 && (cm < 0 || cp < 0)) stop = j; }
+      D = { pts, rounds, stop, x0 }; }
+    function up() { comp(); chT.update(); chC.update(); }
+    comp();
+    const chT = SC.chart('ch-nuts-t', P => { const tr = [1, 2].map(c => { const e = ellipse(rho, c); return { x: e.x, y: e.y, mode: 'lines', line: { color: P.ink2, width: 1 }, hoverinfo: 'skip', showlegend: false }; });
+      const shown = D.pts.filter(o => o.r <= s.j).sort((a, b) => a.k - b.k), rd = D.rounds[s.j], st = D.stop < 0 ? 99 : D.stop;
+      tr.push({ x: shown.map(o => o.x[0]), y: shown.map(o => o.x[1]), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.5), width: 1 }, hoverinfo: 'skip', showlegend: false });
+      tr.push({ x: shown.map(o => o.x[0]), y: shown.map(o => o.x[1]), mode: 'markers', marker: { size: 6, color: shown.map(o => (o.r < 0 ? P.ink : P.c[(o.r + 8) % 8])), opacity: shown.map(o => (o.r > st ? 0.25 : 1)) }, hovertemplate: '%{x:.2f}, %{y:.2f}<extra></extra>', showlegend: false });
+      const arr = (x, p, sg) => ({ x: [x[0], x[0] + 0.35 * sg * p[0]], y: [x[1], x[1] + 0.35 * sg * p[1]], mode: 'lines+markers', line: { color: P.c[7], width: 3 }, marker: { size: [0, 7], symbol: 'triangle-up', color: P.c[7] }, showlegend: false, hoverinfo: 'skip' });
+      tr.push(arr(rd.xm, rd.pm, -1), arr(rd.xp, rd.pp, 1));
+      tr.push({ x: [D.x0[0]], y: [D.x0[1]], mode: 'markers', marker: { size: 13, symbol: 'star', color: P.ink }, name: '起点', showlegend: false });
+      ro.set(`第 $j=${s.j}$ 轮后：轨迹含 $${2 ** (s.j + 1)}$ 个状态（本轮方向 ${rd.v > 0 ? '向前' : '向后'}） &nbsp;·&nbsp; $(\\theta^+-\\theta^-)^\\top p^-=${F(rd.cm, 3)}$，$(\\theta^+-\\theta^-)^\\top p^+=${F(rd.cp, 3)}$ &nbsp;·&nbsp; ` + (D.stop < 0 ? '7 轮内未出现 U 型转向（会到最大树深）' : `NUTS 在第 ${D.stop} 轮出现 U 型转向而停止（共 $${2 ** (D.stop + 1) - 1}$ 次蛙跳）`));
+      return { data: tr, layout: { xaxis: { title: { text: 'θ₁' }, range: [-3.5, 3.5] }, yaxis: { title: { text: 'θ₂' }, range: [-3.5, 3.5], scaleanchor: 'x' } } }; });
+    const chC = SC.chart('ch-nuts-c', P => { const js = M.range(0, 8);
+      return { data: [{ x: js, y: D.rounds.map(r => r.cm), mode: 'lines+markers', line: { color: P.c[0], width: 2 }, name: '(θ⁺−θ⁻)·p⁻' }, { x: js, y: D.rounds.map(r => r.cp), mode: 'lines+markers', line: { color: P.c[1], width: 2 }, name: '(θ⁺−θ⁻)·p⁺' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: s.j, x1: s.j, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }].concat(D.stop >= 0 ? [{ type: 'rect', x0: D.stop - 0.3, x1: D.stop + 0.3, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.c[7], 0.15), line: { width: 0 } }] : []), xaxis: { title: { text: '加倍轮次 j' }, dtick: 1 }, yaxis: { title: { text: 'U 型转向判据' } } } }; });
+  })();
+
+  /* ====================== 图 6：Neal 漏斗 ====================== */
+  const gFunCP = z => { const v = z[0], ev = Math.exp(-v); let ss = 0; for (let i = 1; i < 10; i++) ss += z[i] * z[i]; const g = new Array(10); g[0] = -v / 9 + 0.5 * ss * ev - 4.5; for (let i = 1; i < 10; i++) g[i] = -z[i] * ev; return { lp: -v * v / 18 - 0.5 * ss * ev - 4.5 * v, g }; };
+  const gFunNC = z => { let ss = 0; const g = new Array(10); g[0] = -z[0] / 9; for (let i = 1; i < 10; i++) { ss += z[i] * z[i]; g[i] = -z[i]; } return { lp: -z[0] * z[0] / 18 - 0.5 * ss, g }; };
+  (function () {
+    const s = { par: 'cp', e: 0.3 }, ro = SC.readout('ro-funnel');
+    let R0, D;
+    SC.segmented('ctl-funnel', { label: '参数化', options: [{ value: 'cp', label: '中心化' }, { value: 'nc', label: '非中心化' }], value: s.par, onChange: v => { s.par = v; up(); } });
+    SC.slider('ctl-funnel', { label: '步长 $\\varepsilon$', min: 0.05, max: 1, step: 0.05, value: s.e, fmt: v => v.toFixed(2), onInput: v => { s.e = v; up(); } });
+    const seeder = SC.seedControl('ctl-funnel', { seed: 806, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), L = Math.ceil(3 / s.e), x0 = [0].concat(M.range(0, 9).map(() => R.normal())), h = hmcS(s.par === 'cp' ? gFunCP : gFunNC, x0, s.e, L, 2200, R, 0.1);
+      const tf = z => (s.par === 'cp' ? [z[1], z[0]] : [Math.exp(z[0] / 2) * z[1], z[0]]);
+      const pts = h.draws.slice(200).map(tf), dv = h.starts.slice(200).filter((_, i) => h.divs[200 + i]).map(tf);
+      D = { pts, dv, acc: h.acc, ng: h.ng, L }; }
+    function up() { comp(); chS.update(); chH.update(); }
+    comp();
+    const chS = SC.chart('ch-funnel-s', P => { const vs = lin(-10, 9, 120), vv = D.pts.map(p => p[1]), vmin = 2 * Math.log(s.e / 2);
+      ro.set(`$L=${D.L}$，接受率 $${F(D.acc, 3)}$，发散 $${D.dv.length}$ / 2000 &nbsp;·&nbsp; $\\hat\\P(v\\lt-2)=${F(M.mean(vv.map(v => (v < -2 ? 1 : 0))), 4)}$（真值 0.2525），$v$ 的均值 $${F(M.mean(vv), 3)}$、最小值 $${F(Math.min(...vv), 2)}$ &nbsp;·&nbsp; 中心化下当前 $\\varepsilon$ 能稳定积分的最低 $v_{\\min}=2\\log(\\varepsilon/2)=${F(vmin, 3)}$，$\\P(v\\lt v_{\\min})=\\Phi(v_{\\min}/3)=${F(M.normCdf(vmin / 3), 4)}$`);
+      return { data: [{ x: vs.map(v => 2 * Math.exp(v / 2)), y: vs, mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 1 }, hoverinfo: 'skip' }, { x: vs.map(v => -2 * Math.exp(v / 2)), y: vs, mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 1 }, hoverinfo: 'skip' },
+        { x: D.pts.map(p => p[0]), y: D.pts.map(p => p[1]), mode: 'markers', marker: { size: 3, color: SC.alpha(P.c[0], 0.45) }, hoverinfo: 'skip' }, { x: D.dv.map(p => p[0]), y: D.dv.map(p => p[1]), mode: 'markers', marker: { size: 8, symbol: 'x', color: P.c[7] }, hoverinfo: 'skip' }],
+        layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-15, 15] }, yaxis: { title: { text: 'v' }, range: [-10, 9] } } }; });
+    const chH = SC.chart('ch-funnel-h', P => { const hh = M.histogram(D.pts.map(p => p[1]), -10, 9, 38), vs = lin(-10, 9, 150);
+      return { data: [{ type: 'bar', x: hh.centers, y: hh.density, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '样本' }, { x: vs, y: vs.map(v => M.normPdf(v, 0, 3)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '真实 N(0,9)' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0.02, xaxis: { title: { text: 'v' } }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 7：交易所层次模型 ====================== */
+  const TH_TRUE = [-0.45817, -0.422001, -0.63849, -0.517724, -0.46014, -0.443219, -0.478136, -0.43597];
+  const Y_OBS = [-0.442888, -0.390174, -0.625852, -0.615753, -0.549382, -0.394214, -0.569873, -0.203817];
+  const NDAYS = [360, 300, 200, 120, 90, 60, 40, 30], SIGJ = NDAYS.map(n => 1 / Math.sqrt(n));
+  function hierModels(y, sj) { const J = 8, m0 = Math.log(0.6), s0 = 0.5, st = 0.2;
+    const gc = z => { const mu = z[0], lt = z[1], t2 = Math.exp(2 * lt), g = new Array(10); let lp = -J * lt - 0.5 * (mu - m0) ** 2 / (s0 * s0) - 0.5 * t2 / (st * st) + lt, gmu = -(mu - m0) / (s0 * s0), glt = -J - t2 / (st * st) + 1;
+      for (let j = 0; j < J; j++) { const th = z[2 + j], d = th - mu; lp += -0.5 * (y[j] - th) ** 2 / (sj[j] * sj[j]) - 0.5 * d * d / t2; gmu += d / t2; glt += d * d / t2; g[2 + j] = (y[j] - th) / (sj[j] * sj[j]) - d / t2; }
+      g[0] = gmu; g[1] = glt; return { lp, g }; };
+    const gn = z => { const mu = z[0], lt = z[1], t = Math.exp(lt), g = new Array(10); let lp = -0.5 * (mu - m0) ** 2 / (s0 * s0) - 0.5 * t * t / (st * st) + lt, gmu = -(mu - m0) / (s0 * s0), glt = -t * t / (st * st) + 1;
+      for (let j = 0; j < J; j++) { const e = z[2 + j], res = y[j] - mu - t * e, r = res / (sj[j] * sj[j]); lp += -0.5 * res * r - 0.5 * e * e; gmu += r; glt += t * r * e; g[2 + j] = t * r - e; }
+      g[0] = gmu; g[1] = glt; return { lp, g }; };
+    return { gc, gn }; }
+  (function () {
+    const MULT = [1, 3, 10, 30, 100], s = { mi: 0, delta: 0.8 }, ro = SC.readout('ro-hier');
+    let R0, D;
+    SC.slider('ctl-hier', { label: '数据量倍数', min: 0, max: 4, step: 1, value: s.mi, fmt: v => '×' + MULT[v], onInput: v => { s.mi = v; up(); } });
+    SC.slider('ctl-hier', { label: '目标接受率 $\\delta$', min: 0.8, max: 0.99, step: 0.01, value: s.delta, fmt: v => v.toFixed(2), onInput: v => { s.delta = v; up(); } });
+    const seeder = SC.seedControl('ctl-hier', { seed: 807, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const c = MULT[s.mi], Rd = SC.rng(R0 + 11), sj = SIGJ.map(v => v / Math.sqrt(c)), y = c === 1 ? Y_OBS : TH_TRUE.map((t, j) => t + sj[j] * Rd.normal()), mods = hierModels(y, sj), m0 = Math.log(0.6);
+      D = { c }; ['cp', 'nc'].forEach(par => { const R = SC.rng(R0 + (par === 'cp' ? 1 : 2)), chs = [], th1 = [], lts = [], dv = []; let ndiv = 0, ng = 0;
+        for (let k = 0; k < 4; k++) { const z0 = [m0 + 0.1 * R.normal(), Math.log(0.1) + 0.5 * R.normal()].concat(M.range(0, 8).map(() => 0.1 * R.normal() + (par === 'cp' ? m0 : 0)));
+          const r = nutsJS(par === 'cp' ? mods.gc : mods.gn, z0, 300, 400, R, s.delta, 7); ng += r.grads;
+          chs.push(r.draws.map(z => z[1]));
+          r.draws.forEach((z, i) => { const t1 = par === 'cp' ? z[2] : z[0] + Math.exp(z[1]) * z[2]; th1.push(t1); lts.push(z[1]); if (r.divs[i]) { ndiv++; dv.push([t1, z[1]]); } }); }
+        const all = [].concat(...chs);
+        D[par] = { th1, lts, dv, ndiv, ng, rh: rhatRank(chs), eb: essBulk(chs), et: essTail(chs), q: [0.05, 0.5, 0.95].map(q => Math.exp(M.quantile(all, q))) }; }); }
+    function up() { comp(); chC.update(); chN.update(); }
+    comp();
+    const line = (k, o) => `${k}：发散 $${o.ndiv}$ / 1600，$\\log\\tau$ 的 $\\hat R=${F(o.rh, 3)}$、bulk-ESS $${F(o.eb, 0)}$、tail-ESS $${F(o.et, 0)}$，每 1000 次梯度 bulk-ESS $${F(1000 * o.eb / o.ng, 2)}$，$\\tau$ 的 5%/50%/95% 分位 $${F(o.q[0], 3)}$ / $${F(o.q[1], 3)}$ / $${F(o.q[2], 3)}$`;
+    const sc = (P, o, t) => ({ data: [{ x: o.th1, y: o.lts, mode: 'markers', marker: { size: 3, color: SC.alpha(P.c[0], 0.4) }, hoverinfo: 'skip' }, { x: o.dv.map(p => p[0]), y: o.dv.map(p => p[1]), mode: 'markers', marker: { size: 8, symbol: 'x', color: P.c[7] }, hoverinfo: 'skip' }],
+      layout: { showlegend: false, title: { text: t, font: { size: 13 } }, xaxis: { title: { text: 'θ₁（交易所 A 的对数波动率）' } }, yaxis: { title: { text: 'log τ' }, range: [-9, -0.5] } } });
+    const chC = SC.chart('ch-hier-c', P => { ro.set(`数据量 ×${D.c} &nbsp;·&nbsp; ` + line('中心化', D.cp) + '<br>' + line('非中心化', D.nc)); return sc(P, D.cp, '中心化'); });
+    const chN = SC.chart('ch-hier-n', P => sc(P, D.nc, '非中心化（变换回 θ₁）'));
+  })();
+
+  /* ====================== 图 8：R̂ ====================== */
+  const HAND = [[0.2, 0.5, 0.9, 1.4], [1.1, 0.7, 1.3, 0.9]];
+  function ar1(R, N, rho) { const x = [R.normal()]; const s = Math.sqrt(1 - rho * rho); for (let t = 1; t < N; t++) x.push(rho * x[t - 1] + s * R.normal()); return x; }
+  (function () {
+    const s = { sc: 'good', N: 1000 }, ro = SC.readout('ro-rhat'), NS = [100, 200, 400, 700, 1000, 1500, 2000, 3000, 4000];
+    let R0, D;
+    SC.segmented('ctl-rhat', { label: '情形', options: [{ value: 'good', label: '混合良好' }, { value: 'stuck', label: '一条链在别处' }, { value: 'drift', label: '链内漂移' }, { value: 'cauchy', label: '柯西尾' }, { value: 'hand', label: '手算算例' }], value: s.sc, onChange: v => { s.sc = v; up(); } });
+    SC.slider('ctl-rhat', { label: '链长 $N$', min: 100, max: 4000, step: 100, value: s.N, fmt: v => String(v), onInput: v => { s.N = v; up(true); } });
+    const seeder = SC.seedControl('ctl-rhat', { seed: 808, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), Nm = 4000; let ch;
+      if (s.sc === 'cauchy') ch = M.range(0, 4).map(m => M.range(0, Nm).map(() => (m === 0 ? 3 : 1) * Math.tan(Math.PI * (R.random() - 0.5))));
+      else ch = M.range(0, 4).map(m => { const x = ar1(R, Nm, 0.5); if (s.sc === 'stuck' && m === 3) return x.map(v => v + 2); if (s.sc === 'drift') return x.map((v, t) => v + 3 * (t / (Nm - 1) - 0.5) * (m % 2 ? -1 : 1)); return x; });
+      const r3 = c => [rhatBasic(c), rhatBasic(splitCh(c)), rhatRank(c)];
+      D = { ch, curve: s.sc === 'hand' ? null : NS.map(n => r3(ch.map(c => c.slice(0, n)))) }; }
+    function cur() { if (s.sc === 'hand') { D.now = [rhatBasic(HAND), rhatBasic(splitCh(HAND)), rhatRank(HAND)]; D.ess = null; return; } const c = D.ch.map(x => x.slice(0, s.N)); D.now = [rhatBasic(c), rhatBasic(splitCh(c)), rhatRank(c)]; D.ess = [essBulk(c), essTail(c)]; }
+    function up(onlyN) { if (!onlyN) comp(); cur(); chT.update(); chR.update(); }
+    comp(); cur();
+    const chT = SC.chart('ch-rhat-t', P => { ro.set(`${s.sc === 'hand' ? '算例（2 条链 × 4）' : `$N=${s.N}$`}：经典 $\\hat R=${F(D.now[0], 4)}$，分裂 $\\hat R=${F(D.now[1], 4)}$，秩归一化分裂 $\\hat R=${F(D.now[2], 4)}$` + (D.ess ? ` &nbsp;·&nbsp; bulk-ESS $${F(D.ess[0], 0)}$，tail-ESS $${F(D.ess[1], 0)}$` : ''));
+      if (s.sc === 'hand') return { data: HAND.map((c, m) => ({ x: [1, 2, 3, 4], y: c, mode: 'lines+markers', line: { color: P.c[m], width: 2 }, marker: { size: 9 }, name: `链 ${m + 1}` })), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '迭代' }, dtick: 1 }, yaxis: { title: { text: 'θ' } } } };
+      const st = Math.max(1, Math.floor(s.N / 800));
+      return { data: D.ch.map((c, m) => { const xs = M.range(0, s.N, st); return { x: xs, y: xs.map(i => c[i]), mode: 'lines', line: { color: P.c[m], width: 1 }, name: `链 ${m + 1}` }; }), layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '迭代' } }, yaxis: { title: { text: 'θ' }, range: s.sc === 'cauchy' ? [-15, 15] : [-4, 5] } } }; });
+    const chR = SC.chart('ch-rhat-r', P => { const nm = ['经典 R̂', '分裂 R̂', '秩归一化分裂 R̂'];
+      if (s.sc === 'hand') return { data: [{ type: 'bar', x: nm, y: D.now, marker: { color: [P.c[0], P.c[1], P.c[2]] }, text: D.now.map(v => v.toFixed(4)), textposition: 'outside' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: 'R̂' }, range: [0, 1.8] } } };
+      return { data: nm.map((n, k) => ({ x: NS, y: D.curve.map(r => r[k]), mode: 'lines+markers', line: { color: P.c[k], width: 2, dash: k === 2 ? 'solid' : k === 1 ? 'dash' : 'dot' }, name: n })), layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1.01, y1: 1.01, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: s.N, x1: s.N, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '链长 N（对数）' }, type: 'log', tickvals: [100, 200, 500, 1000, 2000, 4000] }, yaxis: { title: { text: 'R̂' } } } }; });
+  })();
+
+  /* ====================== 图 9：ESS 与 MCSE ====================== */
+  (function () {
+    const s = { rho: 0.9, N: 1000 }, ro = SC.readout('ro-ess');
+    let R0, D;
+    SC.slider('ctl-ess', { label: '自相关 $\\rho$', min: 0, max: 0.99, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-ess', { label: '每条链长度 $N$', min: 200, max: 5000, step: 100, value: s.N, fmt: v => String(v), onInput: v => { s.N = v; up(); } });
+    const seeder = SC.seedControl('ctl-ess', { seed: 809, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), ch = M.range(0, 4).map(() => ar1(R, s.N, s.rho)), e = essM(ch), e1 = essM([ch[0]]), T1 = essM.lastT, all = [].concat(...ch);
+      D = { ch, e, e1, T1, eb: essBulk(ch), et: essTail(ch), sd: M.sd(all), m: M.mean(all) }; }
+    function up() { comp(); chA.update(); chM.update(); }
+    comp();
+    const chA = SC.chart('ch-ess-a', P => { const c = D.ch[0], mu = M.mean(c), v0 = M.variance(c, 0), K = Math.min(s.N - 1, Math.max(30, Math.min(300, 2 * D.T1 + 10))), ks = M.range(0, K + 1), ac = ks.map(k => { let t = 0; for (let i = 0; i + k < c.length; i++) t += (c[i] - mu) * (c[i + k] - mu); return t / c.length / v0; });
+      const th = 4 * s.N * (1 - s.rho) / (1 + s.rho);
+      ro.set(`4 条链合计 ESS 估计 $${F(D.e, 1)}$，理论 $4N\\frac{1-\\rho}{1+\\rho}=${F(th, 1)}$（每条链 $${F(th / 4, 1)}$） &nbsp;·&nbsp; bulk-ESS $${F(D.eb, 0)}$，tail-ESS $${F(D.et, 0)}$ &nbsp;·&nbsp; 均值 $${F(D.m, 4)}$，MCSE $=\\text{sd}/\\sqrt{\\text{ESS}}=${F(D.sd / Math.sqrt(D.e), 4)}$（当作独立：$${F(D.sd / Math.sqrt(4 * s.N), 4)}$）`);
+      return { data: [{ type: 'bar', x: ks, y: ac, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '样本自相关' }, { x: ks, y: ks.map(k => Math.pow(s.rho, k)), mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'ρᵏ' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0, shapes: [{ type: 'line', x0: D.T1, x1: D.T1, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '滞后 k（链 1）' } }, yaxis: { title: { text: '自相关' }, range: [-0.3, 1.05] } } }; });
+    const chM = SC.chart('ch-ess-m', P => { const c = D.ch[0], cm = M.cumsum(c).map((v, i) => v / (i + 1)), st = Math.max(1, Math.floor(s.N / 400)), xs = M.range(9, s.N, st), r = D.e1 / s.N;
+      const nb = xs.map(i => 1.96 / Math.sqrt(i + 1)), mb = xs.map(i => 1.96 / Math.sqrt(Math.max(1, (i + 1) * r)));
+      const band = (w, col) => ({ x: xs.concat(xs.slice().reverse()), y: w.concat(w.slice().reverse().map(v => -v)), mode: 'lines', fill: 'toself', fillcolor: col, line: { width: 0 }, hoverinfo: 'skip' });
+      return { data: [Object.assign(band(mb, SC.alpha(P.c[1], 0.18)), { name: '±1.96 MCSE' }), Object.assign(band(nb, SC.alpha(P.c[0], 0.3)), { name: '±1.96 sd/√n（当作独立）' }), { x: xs, y: xs.map(i => cm[i]), mode: 'lines', line: { color: P.ink, width: 2 }, name: '累积均值' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '迭代 n（链 1）' } }, yaxis: { title: { text: '累积均值' }, range: [-1.5, 1.5] } } }; });
+  })();
+
+  /* ====================== 图 10：平均场 VI ====================== */
+  (function () {
+    const s = { rho: 0.8, k: 10, mode: 'rev' }, ro = SC.readout('ro-vi');
+    SC.slider('ctl-vi', { label: '相关 $\\rho$', min: -0.95, max: 0.95, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-vi', { label: 'CAVI 轮数 $k$', min: 0, max: 10, step: 1, value: s.k, fmt: v => String(v), onInput: v => { s.k = v; up(); } });
+    SC.segmented('ctl-vi', { label: '目标', options: [{ value: 'rev', label: '反向 KL(q‖p)' }, { value: 'fwd', label: '前向 KL(p‖q)' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    let D;
+    function comp() { const r = s.rho; let m = [2, -1]; const path = [m.slice()]; for (let i = 0; i < s.k; i++) { m = [r * m[1], m[1]]; path.push(m.slice()); m = [m[0], r * m[0]]; path.push(m.slice()); }
+      const rev = s.mode === 'rev', sq = rev ? Math.sqrt(1 - r * r) : 1, c = rev ? m : [0, 0], Lam = 1 / (1 - r * r);
+      const kl = rev ? 0.5 * Lam * (c[0] * c[0] - 2 * r * c[0] * c[1] + c[1] * c[1]) - 0.5 * Math.log(1 - r * r) : -0.5 * Math.log(1 - r * r);
+      D = { path, sq, c, kl, rev }; }
+    function up() { comp(); chE.update(); chM.update(); }
+    comp();
+    const chE = SC.chart('ch-vi-e', P => { const t = lin(0, 2 * Math.PI, 120), tr = [1, 2].map(c => { const e = ellipse(s.rho, c); return { x: e.x, y: e.y, mode: 'lines', line: { color: P.ink2, width: 1.5 }, hoverinfo: 'skip', showlegend: false }; });
+      [1, 2].forEach(c => tr.push({ x: t.map(u => D.c[0] + c * D.sq * Math.cos(u)), y: t.map(u => D.c[1] + c * D.sq * Math.sin(u)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, hoverinfo: 'skip', showlegend: false }));
+      if (D.rev) tr.push({ x: D.path.map(v => v[0]), y: D.path.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[0], width: 1.5 }, marker: { size: 5 }, showlegend: false });
+      ro.set(`$q$ 的标准差 $${F(D.sq, 4)}$（真实边缘 1） &nbsp;·&nbsp; $q$ 的均值 $(${F(D.c[0], 4)},\\ ${F(D.c[1], 4)})$ &nbsp;·&nbsp; ${D.rev ? '$\\mathrm{KL}(q\\|p)$' : '$\\mathrm{KL}(p\\|q)$'} $=${F(D.kl, 4)}$（极限 $-\\tfrac12\\log(1-\\rho^2)=${F(-0.5 * Math.log(1 - s.rho * s.rho), 4)}$） &nbsp;·&nbsp; $q$ 的 95% 区间在真实边缘下的覆盖率 $${F(2 * M.normCdf(1.96 * D.sq) - 1, 3)}$`);
+      return { data: tr, layout: { xaxis: { title: { text: 'θ₁' }, range: [-3.3, 3.3] }, yaxis: { title: { text: 'θ₂' }, range: [-3.3, 3.3], scaleanchor: 'x' } } }; });
+    const chM = SC.chart('ch-vi-m', P => { const xs = lin(-4, 4, 200);
+      return { data: [{ x: xs, y: xs.map(x => M.normPdf(x)), mode: 'lines', line: { color: P.ink2, width: 2.5 }, name: '真实边缘 N(0,1)' }, { x: xs, y: xs.map(x => M.normPdf(x, D.c[0], D.sq)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'q₁' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'θ₁' } }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 11：IS 与 PSIS ====================== */
+  (function () {
+    const s = { sd: 0.5, S: 4000 }, ro = SC.readout('ro-is');
+    let R0, D;
+    SC.slider('ctl-is', { label: '提议标准差 $s$', min: 0.3, max: 2.5, step: 0.05, value: s.sd, fmt: v => v.toFixed(2), onInput: v => { s.sd = v; up(); } });
+    SC.slider('ctl-is', { label: '样本数 $S$', min: 500, max: 20000, step: 500, value: s.S, fmt: v => String(v), onInput: v => { s.S = v; up(); } });
+    const seeder = SC.seedControl('ctl-is', { seed: 811, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), x = M.range(0, s.S).map(() => s.sd * R.normal()), lw = x.map(v => -0.5 * v * v + 0.5 * v * v / (s.sd * s.sd) + Math.log(s.sd)), ps = psis(lw);
+      const est = l => { let a = 0, b = 0; l.forEach((v, i) => { const w = Math.exp(v); a += w * x[i] * x[i]; b += w; }); return a / b; };
+      const w = ps.raw.map(Math.exp), sw = M.sum(w), sw2 = M.sum(w.map(v => v * v));
+      D = { x, ps, eRaw: est(ps.raw), ePs: est(ps.lw), essIS: sw * sw / sw2, maxShare: Math.max(...w) / sw, sw, swp: M.sum(ps.lw.map(Math.exp)) }; }
+    function up() { comp(); chD.update(); chW.update(); }
+    comp();
+    const chD = SC.chart('ch-is-d', P => { const xs = lin(-5, 5, 300), top = D.ps.order.slice(-20).map(i => D.x[i]), kth = s.sd < 1 ? 1 - s.sd * s.sd : null;
+      ro.set(`$\\hat k=${F(D.ps.k, 3)}$` + (kth !== null ? `（理论 $1-s^2=${F(kth, 3)}$）` : '（$s\\ge1$：权重有界，理论 $k\\le0$）') + ` &nbsp;·&nbsp; 尾部拟合用 $M=${D.ps.M}$ 个权重 &nbsp;·&nbsp; IS 有效样本 $(\\sum w)^2/\\sum w^2=${F(D.essIS, 0)}$ / ${s.S}，最大权重占比 $${F(D.maxShare, 4)}$ &nbsp;·&nbsp; $\\E[\\theta^2]=1$ 的估计：原始 $${F(D.eRaw, 4)}$，PSIS $${F(D.ePs, 4)}$` + (s.sd * s.sd > 0.5 ? ` &nbsp;·&nbsp; $\\E_q[w^2]=s^2/\\sqrt{2s^2-1}=${F(s.sd * s.sd / Math.sqrt(2 * s.sd * s.sd - 1), 4)}$` : ' &nbsp;·&nbsp; $s^2\\le1/2$：权重方差无穷'));
+      return { data: [{ x: xs, y: xs.map(v => M.normPdf(v)), mode: 'lines', line: { color: P.ink2, width: 2.5 }, name: '目标 N(0,1)' }, { x: xs, y: xs.map(v => M.normPdf(v, 0, s.sd)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: `提议 N(0,${s.sd}²)` }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: top.map(v => ({ type: 'line', x0: v, x1: v, y0: 0, y1: 0.08, line: { color: P.c[7], width: 1.5 } })), xaxis: { title: { text: 'θ' } }, yaxis: { title: { text: '密度（红色竖线：权重最大的 20 个抽样）' } } } }; });
+    const chW = SC.chart('ch-is-w', P => { const o = D.ps.order.slice(-D.ps.M).reverse(), rk = M.range(1, o.length + 1);
+      return { data: [{ x: rk, y: o.map(i => Math.exp(D.ps.raw[i]) / D.sw), mode: 'markers', marker: { size: 5, color: P.c[0] }, name: '原始权重' }, { x: rk, y: o.map(i => Math.exp(D.ps.lw[i]) / D.swp), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'PSIS 平滑后' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '权重排名（对数）' }, type: 'log', dtick: 1, exponentformat: 'power' }, yaxis: { title: { text: '归一化权重（对数）' }, type: 'log', dtick: 1, exponentformat: 'power' } } }; });
+  })();
+
+  /* ====================== 图 12：PSIS-LOO ====================== */
+  function postReg(X, y) { let a = 0.01, b = 0, c = 0, d = 0.01, u = 0, v = 0; X.forEach((r, i) => { a += r[0] * r[0]; b += r[0] * r[1]; d += r[1] * r[1]; u += r[0] * y[i]; v += r[1] * y[i]; }); c = b; const det = a * d - b * c, V = [[d / det, -b / det], [-c / det, a / det]]; return { m: [V[0][0] * u + V[0][1] * v, V[1][0] * u + V[1][1] * v], V }; }
+  function looAll(X, y, S, R) { const n = y.length, po = postReg(X, y), l11 = Math.sqrt(po.V[0][0]), l21 = po.V[1][0] / l11, l22 = Math.sqrt(po.V[1][1] - l21 * l21);
+    const B = M.range(0, S).map(() => { const z1 = R.normal(), z2 = R.normal(); return [po.m[0] + l11 * z1, po.m[1] + l21 * z1 + l22 * z2]; });
+    const res = M.range(0, n).map(i => { const ll = B.map(b => -0.5 * Math.log(2 * Math.PI) - 0.5 * (y[i] - b[0] - b[1] * X[i][1]) ** 2), ps = psis(ll.map(v => -v)), ep = lse(ps.lw.map((w, s) => w + ll[s])) - lse(ps.lw);
+      const Xi = X.filter((_, j) => j !== i), yi = y.filter((_, j) => j !== i), pi = postReg(Xi, yi), mu = pi.m[0] + pi.m[1] * X[i][1], vv = 1 + pi.V[0][0] + 2 * pi.V[0][1] * X[i][1] + pi.V[1][1] * X[i][1] ** 2;
+      return { k: ps.k, ep, ex: -0.5 * Math.log(2 * Math.PI * vv) - 0.5 * (y[i] - mu) ** 2 / vv }; });
+    return { po, res }; }
+  (function () {
+    const s = { dl: 8, x0: 4 }, ro = SC.readout('ro-loo');
+    let R0, D;
+    SC.slider('ctl-loo', { label: '偏移 $\\Delta$', min: 0, max: 12, step: 0.5, value: s.dl, fmt: v => v.toFixed(1), onInput: v => { s.dl = v; up(); } });
+    SC.slider('ctl-loo', { label: '位置 $x_0$', min: -1, max: 5, step: 0.25, value: s.x0, fmt: v => v.toFixed(2), onInput: v => { s.x0 = v; up(); } });
+    const seeder = SC.seedControl('ctl-loo', { seed: 812, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), xs = M.range(0, 29).map(() => -1 + 2 * R.random()), ys = xs.map(x => 0.5 + x + R.normal()), e0 = R.normal();
+      xs.push(s.x0); ys.push(0.5 + s.x0 + e0 + s.dl); const X = xs.map(x => [1, x]), L = looAll(X, ys, 2000, SC.rng(R0 + 3)), p29 = postReg(X.slice(0, 29), ys.slice(0, 29));
+      D = { xs, ys, L, p29 }; }
+    function up() { comp(); chD.update(); chK.update(); }
+    comp();
+    const chD = SC.chart('ch-loo-d', P => { const r = D.L.res, col = r.map(o => (o.k > 0.7 ? P.c[7] : o.k > 0.5 ? P.c[3] : P.c[0])), gx = lin(-1.5, 5.5, 50), last = r[29], others = r.slice(0, 29);
+      ro.set(`$\\text{elpd}_{\\text{loo}}$：PSIS $${F(M.sum(r.map(o => o.ep)), 3)}$，精确 $${F(M.sum(r.map(o => o.ex)), 3)}$ &nbsp;·&nbsp; 可移动点：$\\hat k=${F(last.k, 3)}$，PSIS $${F(last.ep, 3)}$，精确 $${F(last.ex, 3)}$ &nbsp;·&nbsp; 其余 29 点 $|\\text{PSIS}-\\text{精确}|$ 最大 $${F(Math.max(...others.map(o => Math.abs(o.ep - o.ex))), 4)}$ &nbsp;·&nbsp; $\\hat k\\gt0.7$ 的点数 $${r.filter(o => o.k > 0.7).length}$`);
+      return { data: [{ x: gx, y: gx.map(x => D.L.po.m[0] + D.L.po.m[1] * x), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '全数据后验均值' }, { x: gx, y: gx.map(x => D.p29.m[0] + D.p29.m[1] * x), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '去掉可移动点' }, { x: D.xs, y: D.ys, mode: 'markers', marker: { size: D.xs.map((_, i) => (i === 29 ? 13 : 8)), color: col, line: { color: P.ink, width: 0.5 } }, name: '数据', hovertemplate: 'x=%{x:.2f}, y=%{y:.2f}<extra></extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'y' } } } }; });
+    const chK = SC.chart('ch-loo-k', P => { const r = D.L.res;
+      return { data: [{ type: 'bar', x: M.range(1, 31), y: r.map(o => o.k), marker: { color: r.map(o => (o.k > 0.7 ? P.c[7] : o.k > 0.5 ? P.c[3] : P.c[0])) } }], layout: { showlegend: false, shapes: [0.5, 0.7].map(v => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: v, y1: v, line: { color: P.ink2, dash: v === 0.7 ? 'dash' : 'dot' } })), xaxis: { title: { text: '观测编号（30 为可移动点）' } }, yaxis: { title: { text: 'k̂ᵢ' } } } }; });
+  })();
+
+  /* ====================== 图 13：SBC ====================== */
+  function sbcRanks(kind, R, Rn, L = 99) { const out = [];
+    for (let r = 0; r < Rn; r++) { const th = R.normal(); let sy = 0; for (let i = 0; i < 10; i++) sy += th + R.normal(); const pm = sy / 11, psd = Math.sqrt(1 / 11); let d;
+      if (kind === 'ok') d = M.range(0, L).map(() => pm + psd * R.normal());
+      else if (kind === 'narrow') d = M.range(0, L).map(() => pm + 0.6 * psd * R.normal());
+      else if (kind === 'wide') d = M.range(0, L).map(() => pm + 1.6 * psd * R.normal());
+      else if (kind === 'bias') d = M.range(0, L).map(() => pm + 0.5 * psd + psd * R.normal());
+      else { d = [pm + psd * R.normal()]; const c = Math.sqrt(1 - 0.97 * 0.97); for (let t = 1; t < L; t++) d.push(pm + 0.97 * (d[t - 1] - pm) + psd * c * R.normal()); }
+      out.push(d.filter(v => v < th).length); }
+    return out; }
+  (function () {
+    const s = { kind: 'ok', R: 1000 }, ro = SC.readout('ro-sbc');
+    let R0, D;
+    SC.segmented('ctl-sbc', { label: '后验', options: [{ value: 'ok', label: '正确' }, { value: 'narrow', label: '方差低估' }, { value: 'wide', label: '方差高估' }, { value: 'bias', label: '均值偏移' }, { value: 'ac', label: '自相关链' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.slider('ctl-sbc', { label: '模拟次数 $R$', min: 200, max: 2000, step: 100, value: s.R, fmt: v => String(v), onInput: v => { s.R = v; up(); } });
+    const seeder = SC.seedControl('ctl-sbc', { seed: 813, fixed: false, onResample: R => { R0 = seedOf(R); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const rk = sbcRanks(s.kind, SC.rng(R0), s.R), cnt = new Array(20).fill(0); rk.forEach(r => cnt[Math.floor(r / 5)]++); const E = s.R / 20, chi = M.sum(cnt.map(c => (c - E) ** 2 / E)); D = { rk, cnt, chi, p: 1 - M.chi2Cdf(chi, 19) }; }
+    function up() { comp(); chH.update(); chE.update(); }
+    comp();
+    const chH = SC.chart('ch-sbc-h', P => { const E = s.R / 20, w = 2.576 * Math.sqrt(s.R * 0.05 * 0.95);
+      ro.set(`$R=${s.R}$ 次模拟，每箱期望 $${E}$ &nbsp;·&nbsp; 两端箱 $${D.cnt[0]}$、$${D.cnt[19]}$，中间箱 $${D.cnt[9]}$、$${D.cnt[10]}$ &nbsp;·&nbsp; $\\chi^2_{19}=${F(D.chi, 1)}$，均匀性 $p${D.p < 1e-16 ? '\\lt10^{-16}' : '=' + (D.p < 1e-4 ? F(D.p, 2) : F(D.p, 4))}$ &nbsp;·&nbsp; 秩的均值 $${F(M.mean(D.rk), 2)}$（均匀时 49.5）`);
+      return { data: [{ x: [-0.5, 19.5, 19.5, -0.5], y: [E + w, E + w, Math.max(0, E - w), Math.max(0, E - w)], mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.ink2, 0.18), line: { width: 0 }, hoverinfo: 'skip' }, { type: 'bar', x: M.range(0, 20), y: D.cnt, marker: { color: P.c[0] } }],
+        layout: { showlegend: false, bargap: 0.05, xaxis: { title: { text: '秩所在的箱（每箱 5 个秩）' } }, yaxis: { title: { text: '计数' } } } }; });
+    const chE = SC.chart('ch-sbc-e', P => { const ts = M.range(1, 100).map(k => k / 100), sorted = D.rk.slice().sort((a, b) => a - b), ec = ts.map(t => { const k = Math.round(t * 100); let c = 0; for (const r of sorted) { if (r < k) c++; else break; } return c / s.R - t; }), w = ts.map(t => 1.96 * Math.sqrt(t * (1 - t) / s.R));
+      return { data: [{ x: ts.concat(ts.slice().reverse()), y: w.concat(w.slice().reverse().map(v => -v)), mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.ink2, 0.18), line: { width: 0 }, hoverinfo: 'skip' }, { x: ts, y: ec, mode: 'lines', line: { color: P.c[1], width: 2.5 } }],
+        layout: { showlegend: false, xaxis: { title: { text: '归一化秩 u' } }, yaxis: { title: { text: 'ECDF(u) − u' }, range: [1.15 * Math.min(-Math.max(...w), ...ec), 1.15 * Math.max(Math.max(...w), ...ec)] } } }; });
+  })();
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a13', label: 'A13 贝叶斯统计', x: 10, y: 12, chapter: 'A13', tip: 'MH、Gibbs、细致平衡、基本的 R̂ 与 ESS、层次模型' },
+    { id: 'a06', label: 'A06 极限定理', x: 10, y: 38, chapter: 'A06', tip: '相关序列的 CLT 与长期方差 → ESS、MCSE' },
+    { id: 'b11', label: 'B11 优化方法', x: 10, y: 64, chapter: 'B11', tip: '动量与条件数 ↔ HMC 与质量矩阵；Adam 用于 ADVI' },
+    { id: 'b16', label: 'B16 生成模型', x: 10, y: 90, chapter: 'B16', tip: 'ELBO 与重参数化梯度' },
+    { id: 'self', label: 'F08 贝叶斯计算进阶', x: 45, y: 50, self: true, tip: 'HMC / NUTS、诊断、VI、PSIS、SBC' },
+    { id: 'c06', label: 'C06 极值理论', x: 82, y: 10, chapter: 'C06', tip: 'GPD 拟合重要性权重的尾部 → k̂' },
+    { id: 'd10', label: 'D10 变点与粒子滤波', x: 82, y: 32, chapter: 'D10', tip: '重要性抽样与权重退化' },
+    { id: 'b02', label: 'B02 模型评估', x: 82, y: 54, chapter: 'B02', tip: 'PSIS-LOO 是留一交叉验证的贝叶斯版本' },
+    { id: 'f01', label: 'F01 信息论 I', x: 82, y: 76, chapter: 'F01', tip: '反向 KL 的模式寻找 → 平均场低估方差' },
+    { id: 'f02', label: 'F02 信息论 II', x: 60, y: 92, chapter: 'F02', tip: 'AIC 与 elpd_loo 都估计期望对数预测密度' },
+  ], [
+    { from: 'a13', to: 'self' }, { from: 'a06', to: 'self' }, { from: 'b11', to: 'self' }, { from: 'b16', to: 'self' },
+    { from: 'c06', to: 'self' }, { from: 'd10', to: 'self' }, { from: 'self', to: 'b02' }, { from: 'f01', to: 'self' }, { from: 'self', to: 'f02' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-f08', () => {
+    const rows = [], R = SC.rng(8808);
+    rows.push({ name: '最优尺度算例：$2\\Phi(-1.19)=0.2340$', analytic: 0.2340, numeric: 2 * M.normCdf(-1.19), tol: 1e-4 });
+    { let best = 0, bl = 0; for (let l = 1; l < 4; l += 0.0005) { const v = l * l * 2 * M.normCdf(-l / 2); if (v > best) { best = v; bl = l; } } rows.push({ name: '$\\ell^2\\cdot2\\Phi(-\\ell/2)$ 的最大点 $\\ell^*=2.3812$（网格搜索）', analytic: 2.3812, numeric: bl, tol: 0.002 }); rows.push({ name: '$a(\\ell^*)=0.2338$', analytic: 0.2338, numeric: 2 * M.normCdf(-bl / 2), tol: 3e-4 }); }
+    { const d = 100, sz = 0.238; let x = M.range(0, d).map(() => R.normal()), lp = -0.5 * dot(x, x), acc = 0; for (let t = 0; t < 6000; t++) { const y = x.map(v => v + sz * R.normal()), ly = -0.5 * dot(y, y); if (Math.log(R.random()) < ly - lp) { x = y; lp = ly; acc++; } } rows.push({ name: 'RWM 模拟接受率（$d=100$，$s=0.238$，6000 步）≈ 0.234', analytic: 2 * M.normCdf(-1.19), numeric: acc / 6000, tol: 0.03 }); }
+    { const e = 0.5; let q = 1, p = 0.5; p -= e / 2 * q; q += e * p; p -= e / 2 * q; rows.push({ name: '蛙跳算例：$\\Delta H=0.008301$', analytic: 0.008301, numeric: 0.5 * q * q + 0.5 * p * p - 0.625, tol: 1e-6 }); rows.push({ name: '蛙跳算例：$p_1=-0.03125$', analytic: -0.03125, numeric: p, tol: 1e-12 }); }
+    { const e = 0.7, Ht = (q, p) => 0.5 * p * p + 0.5 * (1 - e * e / 4) * q * q; let q = 1, p = 0.5; for (let l = 0; l < 50; l++) { p -= e / 2 * q; q += e * p; p -= e / 2 * q; } rows.push({ name: '影子哈密顿量 $\\tilde H$ 在 50 步蛙跳后不变（$\\varepsilon=0.7$）', analytic: Ht(1, 0.5), numeric: Ht(q, p), tol: 1e-12 }); }
+    { const e = 1.3; let q = 1, p = 0.5; for (let l = 0; l < 37; l++) { p -= e / 2 * q; q += e * p; p -= e / 2 * q; } rows.push({ name: '$\\Delta H=\\varepsilon^2(\\theta_L^2-\\theta_0^2)/8$（$\\varepsilon=1.3$，37 步）', analytic: e * e * (q * q - 1) / 8, numeric: 0.5 * q * q + 0.5 * p * p - 0.625, tol: 1e-10 }); }
+    { const e = 0.9, st = (q, p) => { p -= e / 2 * q; q += e * p; p -= e / 2 * q; return [q, p]; }, c1 = st(1, 0), c2 = st(0, 1); rows.push({ name: '一步蛙跳矩阵的迹 $=2-\\varepsilon^2$（$\\varepsilon=0.9$）', analytic: 2 - e * e, numeric: c1[0] + c2[1], tol: 1e-12 }); rows.push({ name: '一步蛙跳矩阵的行列式 $=1$', analytic: 1, numeric: c1[0] * c2[1] - c2[0] * c1[1], tol: 1e-12 }); }
+    { const gU = x => ({ lp: -0.5 * dot(x, x) - 0.25 * (x[0] ** 4 + x[1] ** 4), g: [-x[0] - x[0] ** 3, -x[1] - x[1] ** 3] }), mp = z => { let s = { x: z.slice(0, 2), p: z.slice(2), g: gU(z.slice(0, 2)).g }; for (let l = 0; l < 10; l++) s = leap(s.x, s.p, s.g, 0.3, gU); return s.x.concat(s.p); };
+      const z0 = [0.7, -0.4, 0.3, 1.1], h = 1e-6, J = [0, 1, 2, 3].map(k => { const a = z0.slice(), b = z0.slice(); a[k] += h; b[k] -= h; const fa = mp(a), fb = mp(b); return fa.map((v, i) => (v - fb[i]) / (2 * h)); });
+      const det4 = A => { const m = A.map(r => r.slice()); let d = 1; for (let c = 0; c < 4; c++) { let pv = c; for (let r = c + 1; r < 4; r++) if (Math.abs(m[r][c]) > Math.abs(m[pv][c])) pv = r; if (pv !== c) { [m[c], m[pv]] = [m[pv], m[c]]; d = -d; } d *= m[c][c]; for (let r = c + 1; r < 4; r++) { const f = m[r][c] / m[c][c]; for (let k = c; k < 4; k++) m[r][k] -= f * m[c][k]; } } return d; };
+      rows.push({ name: '非线性目标上 10 步蛙跳的雅可比行列式 $=1$（有限差分）', analytic: 1, numeric: det4(J), tol: 1e-6 });
+      const zL = mp(z0), back = mp([zL[0], zL[1], -zL[2], -zL[3]]); rows.push({ name: '可逆性：翻转动量再走 10 步回到起点', analytic: 0, numeric: Math.max(Math.abs(back[0] - z0[0]), Math.abs(back[1] - z0[1])), tol: 1e-12 }); }
+    { const h = hmcS(gauss2(0.9), [0, 0], 0.15, 12, 3000, R, 0.1); rows.push({ name: 'HMC（$\\rho=0.9$，3000 次）：$\\E[\\theta_1^2]=1$', analytic: 1, numeric: M.mean(h.draws.map(v => v[0] * v[0])), tol: 0.15 }); rows.push({ name: 'HMC：$\\E[\\theta_1\\theta_2]=\\rho=0.9$', analytic: 0.9, numeric: M.mean(h.draws.map(v => v[0] * v[1])), tol: 0.15 }); }
+    { const g5 = x => ({ lp: -0.5 * dot(x, x), g: x.map(v => -v) }), r = nutsJS(g5, [1, 1, 1, 1, 1], 300, 1000, R, 0.8, 7); rows.push({ name: 'NUTS（5 维标准正态，1000 次）：$\\E[\\|\\theta\\|^2]/5=1$', analytic: 1, numeric: M.mean(r.draws.map(v => dot(v, v) / 5)), tol: 0.1 }); }
+    { const h = hmcS(gFunNC, [0].concat(M.range(0, 9).map(() => R.normal())), 0.5, 6, 4000, R, 0.1); rows.push({ name: '非中心化漏斗：$\\P(v\\lt-2)=\\Phi(-2/3)=0.2525$', analytic: M.normCdf(-2 / 3), numeric: M.mean(h.draws.map(v => (v[0] < -2 ? 1 : 0))), tol: 0.04 }); }
+    rows.push({ name: '漏斗算例：$\\varepsilon=0.3$ 时 $v_{\\min}=2\\log0.15=-3.794$', analytic: -3.794, numeric: 2 * Math.log(0.15), tol: 1e-3 });
+    rows.push({ name: '漏斗算例：$\\Phi(-3.794/3)=0.103$', analytic: 0.103, numeric: M.normCdf(2 * Math.log(0.15) / 3), tol: 1e-3 });
+    rows.push({ name: '分裂 $\\hat R$ 算例：经典 $\\hat R=0.9673$', analytic: 0.9673, numeric: rhatBasic(HAND), tol: 1e-4 });
+    rows.push({ name: '分裂 $\\hat R$ 算例：分裂 $\\hat R=1.4582$', analytic: 1.4582, numeric: rhatBasic(splitCh(HAND)), tol: 1e-4 });
+    { const c = ar1(R, 20000, 0.9); rows.push({ name: '单条 AR(1) 链（$\\rho=0.9$，$N=20000$）的 ESS ≈ $N(1-\\rho)/(1+\\rho)=1052.6$', analytic: 20000 / 19, numeric: essM([c]), tol: 0.2, relative: true }); }
+    { const ch = M.range(0, 4).map(() => ar1(R, 2000, 0.9)); rows.push({ name: '多链 ESS：4 条 AR(1)（$\\rho=0.9$，各 2000）≈ 421', analytic: 8000 * 0.1 / 1.9, numeric: essM(ch), tol: 0.25, relative: true }); }
+    { const ch = M.range(0, 4).map(() => M.range(0, 1000).map(() => R.normal())); rows.push({ name: '独立抽样的 ESS ≈ $MN=4000$', analytic: 4000, numeric: essM(ch), tol: 0.2, relative: true }); }
+    { const r = 0.8, det = 1 - r * r; { let bv = 0, bk = Infinity; for (let v = 0.05; v < 1.5; v += 0.0005) { const kl = 0.5 * (2 * v / det - 2 - 2 * Math.log(v) + Math.log(det)); if (kl < bk) { bk = kl; bv = v; } } rows.push({ name: '平均场方差：数值最小化 $\\mathrm{KL}(q\\|p)$ 得 $v^*=1/\\Lambda_{11}=0.36$', analytic: 0.36, numeric: bv, tol: 1e-3 }); rows.push({ name: '最小 KL 值 $=-\\frac12\\log0.36$', analytic: -0.5 * Math.log(det), numeric: bk, tol: 1e-6 }); }
+      let s = 0; const n = 100000, sq = Math.sqrt(det); for (let i = 0; i < n; i++) { const a = sq * R.normal(), b = sq * R.normal(), lq = -Math.log(2 * Math.PI * det) - 0.5 * (a * a + b * b) / det, lp = -Math.log(2 * Math.PI) - 0.5 * Math.log(det) - 0.5 * (a * a - 2 * r * a * b + b * b) / det; s += lq - lp; }
+      rows.push({ name: '$\\mathrm{KL}(q^*\\|p)=-\\frac12\\log0.36=0.5108$（蒙特卡洛）', analytic: -0.5 * Math.log(det), numeric: s / n, tol: 0.01 });
+      let s2 = 0; for (let i = 0; i < n; i++) { const a = R.normal(), b = r * a + sq * R.normal(), lp = -Math.log(2 * Math.PI) - 0.5 * Math.log(det) - 0.5 * (a * a - 2 * r * a * b + b * b) / det, lq = -Math.log(2 * Math.PI) - 0.5 * (a * a + b * b); s2 += lp - lq; }
+      rows.push({ name: '前向 $\\mathrm{KL}(p\\|q_{\\text{边缘}})=0.5108$（蒙特卡洛）', analytic: -0.5 * Math.log(det), numeric: s2 / n, tol: 0.01 });
+      { let a = 0, c = 0; for (let i = 0; i < 400000; i++) { const t2 = R.normal(), t1 = r * t2 + sq * R.normal(); if (Math.abs(t2 + 1) < 0.02) { a += t1; c++; } } rows.push({ name: 'CAVI 第 1 轮更新 $m_1=\\rho m_2=-0.8$ 即条件均值 $\\E[\\theta_1\\mid\\theta_2=-1]$（蒙特卡洛，取 $|\\theta_2+1|\\lt0.02$）', analytic: -0.8, numeric: a / c, tol: 0.05 }); } }
+    { let a = 0, b = 0; const n = 200000; for (let i = 0; i < n; i++) { const z = R.normal(), x = 1 + z; a += -x; b += -0.5 * x * x * z; } rows.push({ name: '重参数化梯度均值 $=-1$', analytic: -1, numeric: a / n, tol: 0.02 }); rows.push({ name: '得分函数梯度均值 $=-1$', analytic: -1, numeric: b / n, tol: 0.05 }); }
+    rows.push({ name: '$\\E_q[w^2]=s^2/\\sqrt{2s^2-1}$（$s=0.8$，数值积分）', analytic: 0.64 / Math.sqrt(0.28), numeric: M.integrate(t => M.normPdf(t) ** 2 / M.normPdf(t, 0, 0.8), -12, 12), tol: 1e-6 });
+    rows.push({ name: '习题 7：$s=0.75$ 时 $\\E_q[w^2]=1.591$', analytic: 1.591, numeric: 0.5625 / Math.sqrt(0.125), tol: 1e-3 });
+    { const x = M.range(0, 20000).map(() => 0.8 * R.normal()), ps = psis(x.map(v => -0.5 * v * v + 0.5 * v * v / 0.64)); rows.push({ name: 'PSIS：$s=0.8$、$S=20000$ 时 $\\hat k\\approx1-s^2=0.36$', analytic: 0.36, numeric: ps.k, tol: 0.12 }); }
+    { const y = [0.3, 1.2, -0.4, 0.9, 0.5], n = 5, sy = M.sum(y), pm = sy / (n + 1), pv = 1 / (n + 1), pm1 = (sy - y[0]) / n, pv1 = 1 / n, exact = M.normPdf(y[0], pm1, Math.sqrt(1 + pv1)); let s = 0; const S = 200000; for (let i = 0; i < S; i++) { const t = pm + Math.sqrt(pv) * R.normal(); s += 1 / M.normPdf(y[0], t, 1); }
+      rows.push({ name: 'LOO 恒等式 $p(y_i\\mid y_{-i})=1/\\E[1/p(y_i\\mid\\theta)]$（正态均值模型）', analytic: exact, numeric: S / s, tol: 0.01, relative: true }); }
+    { const rk = sbcRanks('ok', R, 2000); rows.push({ name: 'SBC（正确后验）：秩的均值 $=49.5$', analytic: 49.5, numeric: M.mean(rk), tol: 2 }); rows.push({ name: 'SBC：秩的方差 $=(100^2-1)/12=833.25$', analytic: 833.25, numeric: M.variance(rk), tol: 0.08, relative: true }); }
+    { let cov = 0; const reps = 200; for (let k = 0; k < reps; k++) { const ch = M.range(0, 4).map(() => ar1(R, 500, 0.9)), all = [].concat(...ch), se = M.sd(all) / Math.sqrt(essM(ch)); if (Math.abs(M.mean(all)) < 1.96 * se) cov++; } rows.push({ name: 'MCSE 区间覆盖率（4 条 AR(1) 链 × 500，200 次重复）≈ 0.95', analytic: 0.95, numeric: cov / reps, tol: 0.06 }); }
+    { let s = 0, s2 = 0; const reps = 3000, n = 200; for (let r = 0; r < reps; r++) { const x = M.range(0, n).map(() => R.normal()), v = Math.log(M.sd(x)); s += v; s2 += v * v; } const vv = s2 / reps - (s / reps) ** 2; rows.push({ name: 'delta 方法：正态收益 $\\Var(\\log s)\\approx1/(2n)$（$n=200$）', analytic: 1 / 400, numeric: vv, tol: 0.1, relative: true }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

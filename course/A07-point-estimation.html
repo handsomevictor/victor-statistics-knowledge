@@ -1,0 +1,1252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A07 点估计 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A07">
+<main>
+
+<h1>A07 点估计</h1>
+<p class="subtitle">胜率、波动率、尾指数、夏普比率，都是从一批数据里算出来的一个数。这一章讲怎么系统地算出这个数。矩估计最简单。最大似然估计（MLE）在样本很大、模型也对的时候最准。最大后验估计（MAP）再加上事先的判断，把估计「拉向」合理的位置。最后讲 Fisher 信息与 Cramér–Rao 下界：在常见的条件下，数据只有这么多，无偏估计再怎么改进，精度也有一个上限。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong>A02–A05 假定参数已知，问「数据会长什么样」。本章反过来：数据已经在手上，问「参数是多少」，以及「这个答案有多可靠」。</p>
+<p>用来猜参数的那个公式叫<strong id="gl-2">估计量</strong>（estimator），写成 $\hat\theta=T(X_1,\dots,X_n)$。$\theta$ 是真值，我们看不到。戴帽子的 $\hat\theta$ 是从数据算出来的猜测。$T$ 就是计算规则，例如「取平均」。</p>
+<p>数据是随机的，换一批样本，算出来的数就不一样。所以估计量自己也是随机变量，有自己的分布，叫<strong id="gl-3">抽样分布</strong>（sampling distribution）。好的估计量，抽样分布应该集中在真值附近。本章讲三种造估计量的方法：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>思想</th><th>优点</th><th>缺点</th></tr></thead>
+<tbody>
+<tr><td>矩估计（MoM）</td><td>令样本矩 = 理论矩，解出参数。矩就是均值、方差这一类量</td><td>简单，常有现成公式，不需要知道完整的分布</td><td>通常不是最准的；尾巴厚时，高阶矩（如峰度）极不稳定</td></tr>
+<tr><td>最大似然（MLE）</td><td>选使观测数据「最可能」出现的参数</td><td>样本很大时：靠近真值、误差近似正态、几乎没有方法比它更准。估出了方差，开根号就是标准差的最大似然估计，不用重新估</td><td>小样本可能有偏；需要正确的模型</td></tr>
+<tr><td>最大后验（MAP）</td><td>似然 × 先验，取后验最高的那一点（众数）</td><td>小样本更稳；等价于给似然加惩罚，也就是机器学习里的正则化</td><td>依赖先验；只给一个数，不是完整的贝叶斯推断（A13）</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">大数定律、中心极限定理，和两种箭头（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>样本越多，样本均值越靠近真实均值，这是大数定律（LLN），记作 $\bar X_n\xrightarrow{P}\mu$。箭头上的 $P$ 读作「依概率」：偏离超过任何一个给定距离的可能性，都会趋于 0。</p>
+  <p>剩下的误差长什么样？中心极限定理（CLT）说它近似正态：$\sqrt n(\bar X_n-\mu)\xrightarrow{d}\N(0,\sigma^2)$。箭头上的 $d$ 读作「依分布」：分布的形状越来越像。所以 $\bar X_n$ 的标准差是 $\sigma/\sqrt n$。日波动 2%，取 100 天平均，标准差就是 $2\%/10=0.2\%$。</p>
+  <p style="margin-bottom:0">Slutsky 定理：分子依分布收敛，分母依概率收敛到一个非零常数，那么求极限时可以直接把分母换成这个常数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">为什么老是取对数，为什么要看二阶导</div>
+  <p>很多个概率相乘，数会小到没法用，求导也麻烦。取对数以后，乘法变成加法：$\ln(ab)=\ln a+\ln b$。对数是递增的，所以原来哪里最高，取对数后还是哪里最高。求导时常用一条规则：$(\ln f)'=f'/f$。</p>
+  <p style="margin-bottom:0">在山顶，一阶导数是 0，二阶导数是负数。二阶导数越负，山顶越尖。例如 $-x^2$ 和 $-5x^2$ 都在 0 处最高，二阶导数分别是 $-2$ 和 $-10$，后一座山更尖。二阶导数的大小叫<strong>曲率</strong>，本章用它衡量「数据的意见有多明确」。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Jensen 不等式（<a href="A05-transformations-moments.html">A05</a>）</div>
+  <p style="margin-bottom:0">先平均再代入函数，和先代入函数再平均，结果一般不一样。对碗形的凸函数，例如 $x\gt0$ 时的 $1/x$，有 $\E[g(X)]\ge g(\E X)$。设 $X$ 一半机会是 1，一半机会是 3，均值是 2。先平均再取倒数是 $1/2=0.5$；先取倒数再平均是 $(1+1/3)/2\approx0.667$，更大。对 $\sqrt x$ 这样的凹函数，方向反过来。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">本章用到的三个分布（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <ul style="margin:0">
+    <li><strong>指数</strong> $\operatorname{Exp}(\lambda)$：下一件事要等多久。$\lambda$ 是单位时间平均发生几次，平均等待 $1/\lambda$。</li>
+    <li><strong>Gamma</strong>$(k,\theta)$：$k$ 叫形状，$\theta$ 叫尺度，均值 $k\theta$，方差 $k\theta^2$。$n$ 段独立的指数等待加起来，就是形状为 $n$、尺度为 $1/\lambda$ 的 Gamma。</li>
+    <li><strong>$\chi^2_m$</strong>：$m$ 个独立标准正态的平方和，均值 $m$，方差 $2m$。对 $n$ 个正态样本，$\sum(X_i-\bar X)^2/\sigma^2$ 服从 $\chi^2_{n-1}$。是 $n-1$ 不是 $n$，因为这些偏差加起来必须等于 0，知道了 $n-1$ 个，最后一个就定了。</li>
+  </ul>
+</div>
+
+<div class="box recap">
+  <div class="box-title">先验、后验与 Beta 分布（<a href="A01-probability.html">A01</a>、<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>先验是看数据之前对参数的判断，后验是看完数据之后的判断。贝叶斯公式说：后验 $\propto$ 似然 × 先验。符号 $\propto$ 读作「正比于」，和参数无关的常数可以先丢掉。</p>
+  <p style="margin-bottom:0">对胜率这种 0 到 1 之间的数，常用 Beta$(a,b)$ 当先验。它的密度 $\propto p^{a-1}(1-p)^{b-1}$，均值是 $\frac{a}{a+b}$，最高点（众数）是 $\frac{a-1}{a+b-2}$，后一个式子要求 $a,b\gt1$。例如 Beta$(3,2)$ 的均值是 $3/5=0.6$，众数是 $2/3$。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>估计量</td><td>estimator</td><td>从样本算出来、用来猜真值的那个公式。换一批样本，结果就会变</td></tr>
+<tr><td>偏差 / 无偏</td><td>bias / unbiased</td><td>同样的实验重复很多次，估计值的平均和真值差多少。差 0 就叫无偏</td></tr>
+<tr><td>均方误差</td><td>mean squared error, MSE</td><td>估计值和真值之差的平方，取平均。等于偏差的平方加方差</td></tr>
+<tr><td>相合（一致）</td><td>consistent</td><td>样本越来越多，估计值越来越靠近真值</td></tr>
+<tr><td>标准误</td><td>standard error, SE</td><td>估计值自己的标准差：换一批样本，估计值大概会晃多少</td></tr>
+<tr><td>矩估计</td><td>method of moments, MoM</td><td>让理论上的均值、方差等于样本的均值、方差，反过来解出参数</td></tr>
+<tr><td>似然</td><td>likelihood</td><td>数据固定，把参数当变量：看每个参数取值下，手上这批数据出现的可能性有多大</td></tr>
+<tr><td>最大似然估计</td><td>maximum likelihood estimation, MLE</td><td>选让手上这批数据出现的可能性最大的那个参数值</td></tr>
+<tr><td>argmax</td><td>argument of the maximum</td><td>让目标达到最大的那个取值，不是最大值本身</td></tr>
+<tr><td>得分函数</td><td>score</td><td>对数似然对参数的导数，也就是山坡的坡度。在山顶处等于 0</td></tr>
+<tr><td>轮廓似然</td><td>profile likelihood</td><td>有两个参数、只关心一个时，把另一个调到最好，再看剩下的高度</td></tr>
+<tr><td>最大后验估计</td><td>maximum a posteriori, MAP</td><td>在似然上再乘先验，选乘积最大的那个参数值</td></tr>
+<tr><td>收缩</td><td>shrinkage</td><td>把不太可靠的估计往一个中心拉一拉。多一点偏差，常常能换来小得多的方差</td></tr>
+<tr><td>Fisher 信息</td><td>Fisher information</td><td>对数似然在最高点附近平均有多尖。越尖，估得越准</td></tr>
+<tr><td>观测信息</td><td>observed information</td><td>手上这一批数据的对数似然，在最高点处实际有多尖</td></tr>
+<tr><td>Cramér–Rao 下界</td><td>Cramér–Rao bound, CRLB</td><td>无偏估计的方差再小也有个底：不会低于 Fisher 信息的倒数</td></tr>
+<tr><td>有效 / 效率</td><td>efficient / efficiency</td><td>同样多的数据，谁的方差更小，谁的效率就更高。达到 Cramér–Rao 下界的无偏估计叫「有效」</td></tr>
+<tr><td>渐近相对效率</td><td>asymptotic relative efficiency, ARE</td><td>样本很大时，两个估计量的方差之比</td></tr>
+<tr><td>渐近</td><td>asymptotic</td><td>样本量趋于无穷时成立；样本有限时只是近似</td></tr>
+<tr><td>支撑集</td><td>support</td><td>随机变量可能取到的值的范围</td></tr>
+<tr><td>正则条件</td><td>regularity conditions</td><td>让求导和积分能交换次序的一组技术要求。最常被违反的一条是：支撑集不能随参数变</td></tr>
+<tr><td>Wald 区间</td><td>Wald interval</td><td>估计值加减 1.96 个标准误</td></tr>
+<tr><td>似然区间</td><td>likelihood interval</td><td>对数似然离最高点不超过 1.92 的那些参数值</td></tr>
+<tr><td>截尾均值</td><td>trimmed mean</td><td>把最大和最小的一部分数据各去掉一些，再取平均</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A02–A03：常用分布的密度 / 概率质量函数</li>
+      <li>A06：大数定律、CLT、Delta 方法</li>
+      <li>微积分：求导、二阶条件</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>对常见分布写出似然、推导 MLE 与矩估计</li>
+      <li>用 MSE = 偏差² + 方差评价估计量，理解「有偏但更好」</li>
+      <li>计算 Fisher 信息与 Cramér–Rao 下界，给出 MLE 的标准误</li>
+      <li>理解先验强度如何控制 MAP 的收缩</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：似然是「参数的打分函数」</h2>
+<p>某策略做了 30 笔交易，赢了 18 笔。它的真实胜率 $p$ 是多少？</p>
+<p>可以给每个候选的 $p$ 打分：如果胜率真是这么多，恰好赢 18 笔的概率有多大？</p>
+<ul>
+  <li>假如 $p=0.3$，这个概率是 $\binom{30}{18}0.3^{18}0.7^{12}\approx4.6\times10^{-4}$，一万次里才有四五次。</li>
+  <li>假如 $p=0.6$，用同样的公式算，约为 $0.15$，六七次里就有一次。</li>
+</ul>
+<p>所以 $p=0.6$ 比 $p=0.3$ 更能解释手上的数据。0.15 本身不大，这没关系：要比的是谁高谁低。</p>
+<p>让 $p$ 从 0 走到 1，每个 $p$ 都算一个分数，就得到一条曲线。它叫<strong id="gl-1">似然函数</strong>（likelihood），记作 $L(p)$。注意谁在变：数据固定不动，变的是参数。这条曲线在 $p=18/30=0.6$ 处最高。<strong id="gl-4">最大似然估计</strong>（maximum likelihood estimation，MLE）就是选这个最高点。</p>
+<p>最高点告诉你答案是多少，曲线的<strong>形状</strong>告诉你答案有多可靠。峰很尖，说明 $p$ 稍微偏一点，分数就掉很多，数据的「意见」很明确。峰很平，说明一大片 $p$ 都差不多说得通，估计就不精确。取对数以后，峰的尖锐程度（曲率）用 <strong>Fisher 信息</strong>来衡量，3.5 节会给出定义。</p>
+<p>有两个参数时，曲线变成一座山。下图就是这样一座山：数据来自正态分布，两个参数是均值 $\mu$ 和标准差 $\sigma$。</p>
+
+<div class="viz" id="viz-surf">
+  <p class="viz-title"><span class="viz-no">图 1</span>似然函数曲面：正态模型的 $(\mu,\sigma)$</p>
+  <p class="viz-desc">这张图让你看到两件事：山顶在哪里，山有多尖。数据是从 $\N(\mu_0=0.5,\ \sigma_0=1)$ 抽的 $n$ 个样本。左图是从上往下看这座山，可以切换成 3D。高度是相对对数似然 $\ell(\mu,\sigma)-\ell(\hat\mu,\hat\sigma)$，$\ell$ 是似然的对数，山顶的高度定为 0。白点是山顶，也就是 MLE；菱形是真值。粗的实线圈是高度 $-1.92$ 的等高线：圈里的参数和数据还算合得来，圈外的就比较勉强了。为什么选 $-1.92$，图后面会说。虚线椭圆是把山顶附近近似成抛物面（二次近似）之后的同一条等高线，椭圆的大小由 Fisher 信息算出。右图只看 $\mu$：对每个 $\mu$，先把 $\sigma$ 调到最好，再画这时的高度，这叫轮廓似然（profile likelihood）。</p>
+  <div class="controls" id="ctl-surf"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-surf"></div>
+    <div class="sc-chart" id="ch-prof"></div>
+  </div>
+  <div id="ro-surf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $n$ 调到 10，多点几次「重新采样」：图下读数里的 $\hat\mu$、$\hat\sigma$ 每次变多少？菱形离白点有多远？等高线有多宽？</li>
+      <li>把 $n$ 拉到 200，看横轴、纵轴的刻度：等高线的宽度大约缩小几倍？</li>
+      <li>把 $n$ 调回 10，切换到「3D 曲面」，拖动旋转，从侧面看 $\sigma$ 方向：$\sigma$ 小的一侧和大的一侧，哪边更陡？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>每换一批样本，读数里的 $\hat\mu$、$\hat\sigma$ 都会变，因为 MLE 是从随机数据算出来的，自己也是随机的。看图时要留意：横轴总是以白点为中心，所以白点左右不动，动的是菱形和坐标轴的刻度。</li>
+      <li>多数时候，真值（菱形）落在 $-1.92$ 等高线以内。样本较大时约有 85% 的情形是这样。默认的那批数据恰好是少数的例外，不管 $n$ 取 10、20 还是 200，菱形都在圈外。多点几次「重新采样」，就会看到菱形大多在圈里。</li>
+      <li>$n$ 从 10 变成 200，增大 20 倍，等高线宽度约缩小 $\sqrt{20}\approx4.5$ 倍，因为标准误和 $1/\sqrt n$ 成正比。等高线的形状也越来越接近椭圆，说明二次近似越来越准。</li>
+      <li>小样本时，$\sigma$ 方向明显不对称，3D 图上看得最清楚：小 $\sigma$ 一侧下降很陡，大 $\sigma$ 一侧很平。原因是，把 $\sigma$ 猜得太小，手上那几个离得远的数据就几乎不可能出现，分数掉得很快；猜得偏大，数据仍然说得通，只是扣一点分。</li>
+    </ul></div>
+  </div>
+</div>
+<p>$-1.92$ 这个数从哪里来？先看最简单的情形：$\sigma$ 已知，只估 $\mu$。正态密度正比于 $e^{-(x-\mu)^2/(2\sigma^2)}$。取对数，把 $n$ 个数据加起来，山顶在 $\bar x$。$\mu$ 离开山顶之后，高度下降 $\frac{n(\mu-\bar x)^2}{2\sigma^2}$。$\bar x$ 的标准误是 $\sigma/\sqrt n$，所以把距离写成 $z$ 个标准误，$\mu-\bar x=z\sigma/\sqrt n$，代进去正好是 $z^2/2$。</p>
+<p>别的模型也差不多：把山顶近似成抛物线，偏离山顶 $z$ 个标准误，高度就下降约 $z^2/2$。取常用的 $z=1.96$，下降 $1.96^2/2\approx1.92$。所以只看一个参数时，「高度不低于 $-1.92$」和「估计值加减 1.96 个标准误」几乎是同一回事，约有 95% 的机会包住真值。图 1 左边的圈要求两个参数同时在圈里，更难做到，所以只有约 85%。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 估计量的评价：偏差、方差、MSE</h3>
+<p>同一个参数可以有好几种估计办法，需要一把尺子来比较。估计出错有两种原因。一种是<strong>系统性地偏</strong>：重复很多次，平均下来也不等于真值。另一种是<strong>晃得厉害</strong>：平均是对的，但每一次都可能离得很远。下面三个量分别衡量偏、晃和总误差。公式里的 $\E$ 表示「把同样的实验重复很多次，取平均」。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">偏差、方差与均方误差</div>
+  <p style="margin:0">估计量 $\hat\theta$ 的<strong>偏差</strong>（bias）$\operatorname{Bias}(\hat\theta)=\E\hat\theta-\theta$；若对所有 $\theta$ 偏差为 0，称<strong>无偏</strong>（unbiased）。<strong>均方误差</strong>（mean squared error）$\operatorname{MSE}(\hat\theta)=\E(\hat\theta-\theta)^2$。若 $\hat\theta_n\xrightarrow{P}\theta$，称<strong>相合</strong>（consistent）。</p>
+</div>
+<p>相合说的是另一件事：样本越来越多时，估计值会不会越来越靠近真值。</p>
+<p>总误差 MSE 正好可以拆成「偏」和「晃」两份。思路是：在估计值和真值中间插进一个中转站 $\E\hat\theta$，再把平方展开。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\operatorname{MSE}(\hat\theta) &= \E\big[(\hat\theta-\E\hat\theta)+(\E\hat\theta-\theta)\big]^2 && \text{减去 }\E\hat\theta\text{ 再加回来，数值不变} \\
+&= \E(\hat\theta-\E\hat\theta)^2+2(\E\hat\theta-\theta)\underbrace{\E(\hat\theta-\E\hat\theta)}_{=0}+(\E\hat\theta-\theta)^2 && \text{展开；}\E\hat\theta-\theta\text{ 是常数，可以提到 }\E\text{ 外面} \\
+&= \Var(\hat\theta)+\operatorname{Bias}(\hat\theta)^2 && \text{第一项是方差的定义，最后一项是偏差的平方}
+\end{aligned}
+$$
+</div>
+<p>中间那项为什么是 0？$\hat\theta$ 减去它自己的平均，再取平均，正的和负的刚好抵消。所以结论是：总误差 = 方差 + 偏差的平方。这叫偏差–方差分解。</p>
+
+<div class="box example">
+  <div class="box-title">只有两个数据，方差该除以 1 还是除以 2</div>
+  <p>某资产每天要么 $+1$，要么 $-1$，机会各一半。真实均值是 0，真实方差是 1。你只看到两天，要估计方差。两天的结果只有四种，机会相等，可以全部列出来。</p>
+  <p class="step"><b>第 1 步</b>算偏差平方和 $\sum(X_i-\bar X)^2$。两天相同（$+1,+1$ 或 $-1,-1$）时，它是 0。两天不同时，均值是 0，它是 $1+1=2$。四种情况依次是 0、2、2、0。</p>
+  <p class="step"><b>第 2 步</b>除以 $n-1=1$。估计值是 0、2、2、0，平均为 1，等于真值，所以无偏。每次离 1 都差 1，方差是 1。MSE $=1+0^2=1$。</p>
+  <p class="step"><b>第 3 步</b>除以 $n=2$。估计值是 0、1、1、0，平均为 0.5，偏差是 $-0.5$。每次离 0.5 都差 0.5，方差是 0.25。MSE $=0.25+(-0.5)^2=0.5$。</p>
+  <p class="step"><b>第 4 步</b>直接按定义核对第 3 步：四种情况离真值 1 的平方是 1、0、0、1，平均确实是 0.5。</p>
+  <p style="margin-bottom:0">除以 2 的办法有偏，总误差却只有无偏办法的一半。</p>
+</div>
+
+<p>所以无偏不等于好：一个有偏、但方差小得多的估计量，可能有更小的 MSE。数据是正态时，可以把这件事算得很清楚。考虑一族估计量 $S_c=\frac1c\sum(X_i-\bar X)^2$，除数 $c$ 由你选。前置回顾里说过，$\sum(X_i-\bar X)^2/\sigma^2\sim\chi^2_{n-1}$，均值是 $n-1$，方差是 $2(n-1)$。所以 $S_c$ 就是一个 $\chi^2_{n-1}$ 随机数乘以 $\sigma^2/c$。乘一个常数，均值跟着乘这个常数，方差乘它的平方：</p>
+$$\operatorname{Bias}(S_c)=\Big(\frac{n-1}{c}-1\Big)\sigma^2,\qquad\Var(S_c)=\frac{2(n-1)}{c^2}\sigma^4,\qquad \operatorname{MSE}\text{ 在 }c=n+1\text{ 处最小}.$$
+<p>除数 $c$ 变大，方差一直变小，但估计值也整体偏小。两边一折中，最好的除数是 $n+1$，习题 5 会推导。取 $n=5$、$\sigma^2=1$ 算一算：</p>
+<ul>
+  <li>除以 4：偏差 0，方差 $8/16=0.5$，MSE 是 0.5。</li>
+  <li>除以 5：偏差 $-0.2$，方差 $8/25=0.32$，MSE 是 $0.04+0.32=0.36$。</li>
+  <li>除以 6：偏差约 $-0.333$，方差约 0.222，MSE 约 0.333，最小。</li>
+</ul>
+
+<div class="viz" id="viz-mse">
+  <p class="viz-title"><span class="viz-no">图 2</span>偏差–方差权衡：$\sigma^2$ 的估计除以几？</p>
+  <p class="viz-desc">多一点偏差，可以换来更小的总误差，这张图把这笔交换画了出来。数据是正态样本，真值 $\sigma^2=1$。左图是三个估计量的抽样分布，分别除以 $n-1$（无偏）、$n$（MLE）、$n+1$（最小 MSE），各由 20000 次模拟得到。右图的横轴是除数 $c$，把它当成可以连续变化的数，三条线是偏差²、方差和 MSE 的理论值。</p>
+  <div class="controls" id="ctl-mse"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mse-h"></div>
+    <div class="sc-chart" id="ch-mse-c"></div>
+  </div>
+  <div id="ro-mse"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $n=5$：看图下的读数，三个估计量的均值各是多少？哪一个 MSE 最小？</li>
+      <li>把 $n$ 加到 100，三者的差别还重要吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>右图的 MSE 曲线在 $c=n+1$ 处最低。从 $n-1$ 往右走到 $n+1$，偏差² 上升，但方差下降得更多，所以总误差变小。</li>
+      <li>左图三条分布都右偏，也就是右边拖着长尾巴，这是 $\chi^2$ 的形状。除数越大，整条分布越往左缩。</li>
+      <li>$n$ 大时，三者几乎一样：MSE 的差别是 $O(1/n^2)$，$n$ 增大 10 倍，差别大约缩小 100 倍，可以忽略。实践中更要紧的是厚尾：收益的尾巴一厚，方差估计的波动会成倍放大（A06 习题 5）。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 矩估计</h3>
+<p>有了评价的尺子，接下来要有办法把估计量造出来。最直接的办法是「对上号」：理论上的均值、方差是参数的函数，样本的均值、方差可以直接算。让两边相等，把参数解出来。</p>
+<p>均值、方差这类量统称为<strong>矩</strong>，所以这个办法叫矩估计。若分布有 $d$ 个参数，就令前 $d$ 个样本矩等于理论矩，得到 $d$ 个方程，解出来。</p>
+<p>以 Gamma$(k,\theta)$ 为例，它有两个参数，要用两个矩：$\E X=k\theta$，$\Var X=k\theta^2$。用方差除以均值，$k$ 被约掉，剩下 $\theta$。再用均值除以 $\theta$，得到 $k$。把理论值换成样本均值 $\bar X$ 和样本方差 $S^2$：</p>
+$$\hat k_{\text{MoM}}=\frac{\bar X^2}{S^2},\qquad\hat\theta_{\text{MoM}}=\frac{S^2}{\bar X}.$$
+<p>例如一批持仓时间的均值是 6 小时，方差是 12，那么 $\hat\theta=12/6=2$，$\hat k=36/12=3$。</p>
+<p>矩估计算起来快，但它只用到了数据的前两阶矩，丢掉了分布形状里的其他信息，所以一般不如 MLE 有效（图 6）。「有效」的意思是：同样多的数据，方差更小。</p>
+<p>数据的尾巴很厚时，还有更大的麻烦。有人用样本峰度去估计 $t$ 分布的自由度 $\nu$。$t$ 分布的超额峰度（峰度减 3，正态是 0）记作 $\gamma_2$，理论公式是 $\gamma_2=6/(\nu-4)$。做法是算出样本的超额峰度，代进去，反解出 $\nu=4+6/\gamma_2$。这样做有两个问题：</p>
+<ul>
+  <li>峰度是四次方的平均，几个极端值就能左右它。尾巴稍厚，样本峰度就收敛得极慢，而且多半偏低（A05 图 4）。$\gamma_2$ 偏低，反解出的 $\nu$ 就偏大，让你以为尾巴比实际的薄。</li>
+  <li>公式要求 $\nu\gt4$，因为 $\nu\le4$ 时理论峰度不是有限的数。可是日收益的 $\nu$ 往往就在 3 到 5 之间。假如真值是 3，只要样本的 $\gamma_2$ 是正数，反解出的 $\nu$ 就一定大于 4，永远得不到 3。</li>
+</ul>
+
+<h3>3.3 最大似然估计</h3>
+<p>矩估计只看均值、方差这几个数。第 2 节的打分办法则用上了整个分布：每个数据都按密度打分，再合起来。现在把它写成公式。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">似然、对数似然与得分函数</div>
+  <p style="margin:0">独立样本 $x_1,\dots,x_n$ 下，$L(\theta)=\prod_if(x_i;\theta)$，$\ell(\theta)=\sum_i\ln f(x_i;\theta)$。<strong>得分函数</strong>（score）$s(\theta)=\ell'(\theta)$。MLE $\hat\theta=\argmax_\theta\ell(\theta)$，在内点且光滑时满足 $s(\hat\theta)=0$。</p>
+</div>
+<p>逐个来看：</p>
+<ul>
+  <li>$f(x_i;\theta)$ 是参数为 $\theta$ 时，第 $i$ 个数据的概率或密度。数据独立，所以整批数据的概率是把它们乘起来，这就是似然 $L$。</li>
+  <li>取对数后乘法变加法，得到对数似然 $\ell$。两者在同一个地方最高，所以通常用 $\ell$。</li>
+  <li>得分函数是 $\ell$ 的坡度。$\argmax$ 是让 $\ell$ 最高的那个 $\theta$。山顶是平的，坡度为 0，所以求 MLE 就是解「得分 = 0」。</li>
+  <li>「内点」指最高点不在取值范围的边界上。反例：10 笔交易全赢，似然 $p^{10}$ 在边界 $p=1$ 处最高，那里的坡度是 10，不是 0。</li>
+</ul>
+<p><strong>例 1：伯努利胜率。</strong>$n$ 笔交易赢了 $k$ 笔。每赢一笔，似然乘一个 $p$；每输一笔，乘一个 $1-p$。取对数，求导，令导数为 0：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(p) &= k\ln p+(n-k)\ln(1-p) && \text{二项系数与 }p\text{ 无关，不影响最高点的位置，略去} \\
+\ell'(p) &= \frac kp-\frac{n-k}{1-p}=0 && \text{令得分为 0。去分母得 }k(1-p)=(n-k)p\text{，化简得 }k=np \\
+\Rightarrow\ \hat p &= \frac kn && \ell''(p)=-\frac{k}{p^2}-\frac{n-k}{(1-p)^2}\lt0\text{，确为最大值}
+\end{aligned}
+$$
+</div>
+<p>结果就是样本里的胜率。直觉的做法，原来也是最大似然的做法。</p>
+<p><strong>例 2：正态。</strong>把正态密度取对数，$n$ 个加起来：</p>
+$$\ell(\mu,\sigma^2)=-\frac n2\ln(2\pi\sigma^2)-\frac{1}{2\sigma^2}\sum(x_i-\mu)^2$$
+<p>先看 $\mu$。只有第二项含 $\mu$，对 $\mu$ 求导得 $\frac{1}{\sigma^2}\sum(x_i-\mu)=0$，所以 $\hat\mu=\bar x$，和 $\sigma$ 是多少无关。再把 $\hat\mu=\bar x$ 代回去，把 $\sigma^2$ 当成一个整体来求导：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial\ell}{\partial\sigma^2} &= -\frac{n}{2\sigma^2}+\frac{1}{2\sigma^4}\sum_i(x_i-\bar x)^2=0 && \ln\sigma^2\text{ 的导数是 }1/\sigma^2\text{，}1/\sigma^2\text{ 的导数是 }-1/\sigma^4 \\
+\Rightarrow\ \hat\sigma^2 &= \frac1n\sum_i(x_i-\bar x)^2 && \text{两边乘 }2\sigma^4\text{ 再移项。除以 }n\text{：有偏（图 2）}
+\end{aligned}
+$$
+</div>
+<p>用 1、2、3 三个数试一次：$\hat\mu=2$，偏差平方和是 $1+0+1=2$，所以 $\hat\sigma^2=2/3\approx0.667$。无偏的办法除以 $n-1=2$，得到 1。</p>
+<p><strong>例 3：指数（事件间隔、持仓时间）。</strong>密度是 $\lambda e^{-\lambda x}$，取对数再相加，得 $\ell(\lambda)=n\ln\lambda-\lambda\sum x_i$。求导得 $\frac n\lambda-\sum x_i=0$，所以 $\hat\lambda=1/\bar x$。例如三次清算的间隔是 1、2、3 小时，平均隔 2 小时一次，$\hat\lambda=0.5$ 次 / 小时。</p>
+<p>这个估计有偏，平均偏高。$1/x$ 是凸函数，Jensen 不等式给出 $\E\hat\lambda\gt\lambda$。还可以算出精确的数：$n\bar X$ 是 $n$ 段指数等待之和，所以 $n\bar X\sim\operatorname{Gamma}(n,1/\lambda)$。对这个 Gamma 随机数取倒数再平均，用它的密度积分，得到 $\E\big[1/\sum X_i\big]=\frac{\lambda}{n-1}$（要求 $n\gt1$，习题 6 还会用到）。而 $\hat\lambda=n/\sum X_i$，再乘上 $n$，就是 $\E\hat\lambda=\frac{n}{n-1}\lambda$。$n=20$ 时平均高出约 5%。Python [3] 里真值是 2，模拟的平均是 2.105，正好对上。</p>
+<p>估出了一个参数，常常还想要它的某个函数。例如估出方差，想要标准差；估出日波动率，想要年化波动率。MLE 在这里很省事：</p>
+<div class="box prop" id="fx-3">
+  <div class="box-title">MLE 的不变性</div>
+  <p style="margin:0">若 $\hat\theta$ 是 $\theta$ 的 MLE，则对任意函数 $g$，$g(\hat\theta)$ 是 $g(\theta)$ 的 MLE。例：$\hat\sigma=\sqrt{\hat\sigma^2}$；年化波动率的 MLE 是日波动率 MLE 乘 $\sqrt{252}$。注意：无偏性<em>没有</em>这种不变性——$S^2$ 无偏，但 $S$ 低估 $\sigma$。</p>
+</div>
+<p>为什么成立？把 $\sigma^2$ 改写成 $\sigma$，只是给横轴换了一套刻度。每个位置的高度没变，最高点还是那个最高点。有的 $g$ 会把几个参数值变成同一个值，例如 $p(1-p)$ 在 $p=0.4$ 和 $0.6$ 处相等。这时约定取其中最高的那个似然，结论照样成立。</p>
+<p>无偏性就没有这么好的性质。它说的是平均值，而平均值经不起弯曲的变换。根号是凹函数，由 Jensen 不等式，$\E S\lt\sqrt{\E S^2}=\sigma$。10 个正态样本算出的 $S$，平均只有 $\sigma$ 的 97% 左右。</p>
+
+<div class="viz" id="viz-curv">
+  <p class="viz-title"><span class="viz-no">图 3</span>对数似然的曲率 = 信息量</p>
+  <p class="viz-desc">交易越多，山顶越尖，胜率估得越准。横轴是胜率 $p$。实线是伯努利对数似然离最高点的高度 $\ell(p)-\ell(\hat p)$。虚线是抛物线近似 $-\frac12J(\hat p)(p-\hat p)^2$，它在山顶处和实线一样弯。这里的 $J$ 叫<strong>观测信息</strong>，就是山顶的二阶导数去掉负号：$J(\hat p)=-\ell''(\hat p)=\frac{n}{\hat p(1-\hat p)}$。水平的点线是 $-1.92=-\chi^2_{1,0.95}/2$，其中 $\chi^2_{1,0.95}\approx3.84$ 是 $\chi^2_1$ 分布的 95% 分位数，正好等于 $1.96^2$。实线高于这条线的那一段 $p$，叫<strong>似然区间</strong>。</p>
+  <div class="controls" id="ctl-curv"></div>
+  <div class="sc-chart" id="ch-curv"></div>
+  <div id="ro-curv"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $n$ 调到 10：二次近似与真实曲线差在哪里？</li>
+      <li>把 $n$ 加到 500，二者是否几乎重合？</li>
+      <li>把真实胜率调到 0.9 附近、$n=20$：似然区间是否对称？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$n$ 小时，实线左右不对称，抛物线却总是对称的。用抛物线得到的区间是 $\hat p\pm1.96\,\text{SE}$，叫 Wald 区间。标准误可以从抛物线上读出来：第 2 节说过，偏离 1 个标准误，高度下降 $1/2$；令 $\frac12J\cdot\text{SE}^2=\frac12$，就解出 $\text{SE}=1/\sqrt J$。Wald 区间可能越过 0 或 1：默认的数据在 $n=10$ 时，Wald 区间的右端是 1.048，胜率不可能超过 1。</li>
+      <li>似然区间不会这样。$p$ 靠近 0 或 1 时，只要数据里有赢有输，对数似然就会一直往下掉，所以区间自动留在 $(0,1)$ 里。</li>
+      <li>真实胜率 0.9、$n=20$ 时，默认的那批数据恰好 20 笔全赢，$\hat p=1$ 就在边界上，似然区间只能向左伸，左端约为 0.908。这时 $\hat p(1-\hat p)=0$，$J$ 的分母是 0，所以图上不画抛物线，也没有 Wald 区间。点几次「重新采样」，多数时候会有赢有输。这时 $\hat p$ 离边界很近，似然区间在远离边界的那一侧伸得更长，明显不对称。</li>
+      <li>$n$ 大时，曲线接近抛物线，曲率 $\propto n$，宽度 $\propto1/\sqrt n$。给抛物线取指数，得到的是钟形，所以 $n$ 大时，似然函数本身就像一条正态曲线。3.6 节要讲的「MLE 渐近正态」说的是另一件事：反复抽样时，$\hat p$ 的分布接近正态。两者来自同一个二次近似，宽窄也差不多，但一个是参数在变，一个是数据在变。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 MAP 估计与收缩</h3>
+<p>MLE 只听数据的。数据很少时，这很危险：一个策略前 4 笔全赢，MLE 就说胜率是 100%。谁都不会信，因为我们事先知道，胜率大多离 50% 不远。最大后验估计（MAP）就是把这份事先的判断也算进去。</p>
+<p>贝叶斯视角下，参数本身有一个先验分布 $\pi(\theta)$，看过数据之后变成后验 $\pi(\theta\mid x)\propto L(\theta)\pi(\theta)$。<strong>MAP</strong> 取后验的众数，也就是后验最高的那一点。取对数，乘法变加法：</p>
+$$\hat\theta_{\text{MAP}}=\argmax_\theta\big[\ell(\theta)+\ln\pi(\theta)\big]$$
+<p>和 MLE 相比，只多了一项 $\ln\pi(\theta)$。事先觉得不太可能的 $\theta$，这一项很低，等于扣了分。所以对数先验就是加在对数似然上的<strong>惩罚项</strong>。</p>
+<p>胜率配 Beta$(a,b)$ 先验最方便，因为后验还是 Beta（A04 讲过，这叫共轭）。下面先把两项加起来，再借用例 1 的结果，最后把答案改写成加权平均：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(p)+\ln\pi(p) &= (k+a-1)\ln p+(n-k+b-1)\ln(1-p)+\text{常数} && \text{Beta 先验 }\propto p^{a-1}(1-p)^{b-1}\text{，取对数} \\
+\hat p_{\text{MAP}} &= \frac{k+a-1}{n+a+b-2} && \text{形式同例 1，相当于多了 }a-1\text{ 胜、}b-1\text{ 负} \\
+&= w\cdot\frac kn+(1-w)\cdot\frac{a-1}{a+b-2},\quad w=\frac{n}{n+a+b-2} && \text{MLE 与先验众数的加权平均}
+\end{aligned}
+$$
+</div>
+<p>第 3 行可以倒着验证：$w\cdot\frac kn=\frac{k}{n+a+b-2}$，$(1-w)\cdot\frac{a-1}{a+b-2}=\frac{a-1}{n+a+b-2}$，加起来就是第 2 行。结论是：MAP 站在「数据说的」和「先验说的」之间，$w$ 是数据的权重，数据越多，$w$ 越接近 1。把估计往一个中心拉，这个动作叫<strong>收缩</strong>。</p>
+
+<div class="box example">
+  <div class="box-title">前 4 笔全赢，胜率该估多少</div>
+  <p>先验取 Beta$(10,10)$，意思是：看数据之前，觉得胜率在 0.5 附近。</p>
+  <p class="step"><b>第 1 步</b>MLE 只看数据：$\hat p=4/4=1$。</p>
+  <p class="step"><b>第 2 步</b>先验相当于多看了 $a-1=9$ 胜、$b-1=9$ 负。合起来是 $4+9=13$ 胜，共 $4+18=22$ 笔。</p>
+  <p class="step"><b>第 3 步</b>$\hat p_{\text{MAP}}=13/22\approx0.591$。</p>
+  <p class="step"><b>第 4 步</b>用加权平均核对：$w=4/22\approx0.182$，先验众数是 $9/18=0.5$，$0.182\times1+0.818\times0.5\approx0.591$。</p>
+  <p style="margin-bottom:0">4 笔数据只占约 18% 的权重，所以估计只比 0.5 高出 0.09。如果换成 400 笔全赢，$w=400/418\approx0.957$，MAP 就升到约 0.978，先验基本让位给数据。</p>
+</div>
+
+<p>先验强度 $\kappa=a+b$ 大致就是「虚拟样本量」。准确的笔数，要看你报告后验的哪个数。报告最高点（MAP）时，虚拟交易是 $\kappa-2$ 笔，算例里就是 $20-2=18$ 笔。报告后验均值 $\frac{k+a}{n+a+b}$ 时，是 $\kappa$ 笔，也就是 20 笔。$\kappa$ 较大时，这个差别可以忽略。$n\ll\kappa$（数据远少于虚拟样本）时估计贴近先验，$n\gg\kappa$ 时贴近 MLE。</p>
+<p>同样的想法可以用在别的模型上。正态均值配正态先验 $\N(m,\tau^2)$ 时，$\ln\pi$ 是 $-\frac{(\mu-m)^2}{2\tau^2}$ 再加一个常数：$\mu$ 离 $m$ 越远，扣分越多。所以 MAP 是 $\bar x$ 向 $m$ 的收缩。如果给回归系数配先验，中心取在 $m=0$，扣分就和系数的平方成正比。机器学习里的岭回归（L2 正则）在损失上加的正是这一项，B03 会详细讲。把先验换成以 0 为中心的拉普拉斯分布，扣分和系数的绝对值成正比，对应的是 Lasso（L1 正则）。</p>
+
+<div class="viz" id="viz-map">
+  <p class="viz-title"><span class="viz-no">图 4</span>先验强度对 MAP 的影响</p>
+  <p class="viz-desc">左图让你看到先验怎样把估计拉过去。三条曲线是先验 Beta$(a,b)$、似然和后验的密度，似然按比例缩放成了总面积为 1。两条竖线是 MLE 与 MAP。先验由先验均值 $m$ 与强度 $\kappa=a+b$ 决定。右图回答「这一拉划不划算」：横轴是真实胜率，纵轴是 MLE 与 MAP 的 MSE。MAP 的 MSE 用精确公式 $w^2\frac{p(1-p)}{n}+(1-w)^2(p-p_0)^2$ 算出，$p_0$ 为先验众数。前一项是方差，乘了 $w^2$ 所以变小了；后一项是偏差的平方，真值离先验越远越大。</p>
+  <div class="controls" id="ctl-map"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-map-d"></div>
+    <div class="sc-chart" id="ch-map-r"></div>
+  </div>
+  <div id="ro-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先验强度 $\kappa$ 从 2 拉到 100：MAP 竖线如何从 MLE 移向先验？</li>
+      <li>固定 $\kappa=20$，把交易笔数 $n$ 从 10 加到 500。</li>
+      <li>$n$ 调回 30，看右图：在什么真实胜率下 MAP 比 MLE 好？什么时候更差？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\kappa=2$ 且先验均值为 0.5 时，$a=b=1$，先验是一条平线，对谁都不扣分，所以 MAP = MLE。$\kappa$ 越大，虚拟样本越多，收缩越强。</li>
+      <li>数据越多，先验的影响越小。$n=500$、$\kappa=20$ 时，数据的权重约 0.965，先验几乎没有作用。</li>
+      <li>真实胜率接近先验均值时，MAP 的 MSE 大幅低于 MLE；远离先验时，MAP 更差。默认设置下，分界线大约在 0.32 和 0.68。</li>
+      <li>所以收缩是一笔交换：先验对的时候更准，先验错的时候更糟。先验应该来自独立的证据，例如大量同类策略的胜率分布，而不是看过这份数据之后再选。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 Fisher 信息与 Cramér–Rao 下界</h3>
+<p>到这里，我们会求估计值了。接下来的问题是：它有多准？还能不能更准？图 3 已经给了线索：山顶越尖，估得越准。Fisher 信息把「尖」变成一个数，Cramér–Rao 下界再把这个数变成精度的上限。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">Fisher 信息</div>
+  <p style="margin:0">单个观测的 Fisher 信息 $I(\theta)=\E\big[s_1(\theta)^2\big]$，其中 $s_1(\theta)=\frac{\partial}{\partial\theta}\ln f(X;\theta)$。正则条件下 $\E s_1(\theta)=0$，且 $I(\theta)=-\E\big[\frac{\partial^2}{\partial\theta^2}\ln f(X;\theta)\big]$。$n$ 个独立观测的信息为 $nI(\theta)$。</p>
+</div>
+<p>$s_1$ 是单个观测的得分：看到这个数据，对数似然想把 $\theta$ 往哪边推，推得多用力。框里给了两种算法：</p>
+<ul>
+  <li>第一种，得分的平方取平均。得分平均为 0，所以这就是得分的<strong>方差</strong>。每个数据推得越用力，关于 $\theta$ 的信息越多。</li>
+  <li>第二种，二阶导数取平均，再去掉负号。这就是山顶的平均<strong>尖锐程度</strong>。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">一笔交易含多少信息，30 笔能估多准</div>
+  <p>设真实胜率 $p=0.6$。单笔交易的得分是：赢了为 $1/p$，输了为 $-1/(1-p)$。</p>
+  <p class="step"><b>第 1 步</b>算得分。赢：$1/0.6\approx1.667$，把 $p$ 往上推。输：$-1/0.4=-2.5$，把 $p$ 往下推。</p>
+  <p class="step"><b>第 2 步</b>核对平均为 0：$0.6\times1.667-0.4\times2.5=0$。</p>
+  <p class="step"><b>第 3 步</b>平方再平均：$0.6\times2.778+0.4\times6.25\approx4.167$。这就是 $I(p)$，正好等于 $\frac{1}{p(1-p)}=\frac{1}{0.24}$。</p>
+  <p class="step"><b>第 4 步</b>30 笔独立交易的信息相加：$30\times4.167=125$。</p>
+  <p class="step"><b>第 5 步</b>换成标准误。图 3 里说过，标准误是信息的平方根的倒数：$1/\sqrt{125}\approx0.0894$。直接核对：$n$ 笔交易的胜率，标准差是 $\sqrt{p(1-p)/n}=\sqrt{0.24/30}\approx0.0894$，两个数一样。</p>
+  <p style="margin-bottom:0">30 笔交易估出的胜率，标准误大约是 9 个百分点。如果观测到的胜率是 0.6，近似的 95% 区间是 $0.6\pm1.96\times0.0894$，约为 0.425 到 0.775，连「胜率是不是超过一半」都还说不准。图 3 默认设置下的读数就是这几个数。</p>
+</div>
+
+<p>两种算法为什么相等？思路是：密度的总面积永远是 1，不管 $\theta$ 是多少，所以对 $\theta$ 求导必须是 0。求一次导，得到「得分平均为 0」；再用乘积求导法则求一次导，得到两种定义相等。下面用 $\partial_\theta$ 表示对 $\theta$ 求导。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E s_1(\theta) &= \int\frac{\partial_\theta f}{f}\,f\,\d x=\partial_\theta\int f\,\d x=\partial_\theta1=0 && s_1=\partial_\theta f/f\text{；积分与求导可交换} \\
+0 &= \partial_\theta\int(\partial_\theta\ln f)f\,\d x=\int(\partial^2_\theta\ln f)f\,\d x+\int(\partial_\theta\ln f)^2f\,\d x && \text{再求一次导；}\partial_\theta f=(\partial_\theta\ln f)f \\
+\Rightarrow\ I(\theta) &= \E s_1^2=-\E\,\partial^2_\theta\ln f && \text{第一个积分移到左边，两种定义相等}
+\end{aligned}
+$$
+</div>
+<p>框里的「正则条件」，主要就是为了保证这里能把求导和积分交换次序。常见的分布大多满足。第 4 节会给一个不满足的例子。</p>
+<p>有了信息量，就可以回答「还能不能更准」：</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">Cramér–Rao 下界</div>
+  <p style="margin:0">正则条件下，任何无偏估计量 $T$ 满足 $\Var(T)\ge\dfrac{1}{nI(\theta)}$。（若 $\E T=\theta+b(\theta)$，下界变为 $\frac{(1+b'(\theta))^2}{nI(\theta)}$。）达到下界的无偏估计量称为<strong>有效</strong>（efficient）。</p>
+</div>
+<p>样本量 $n$ 越大，或者单个观测的信息 $I$ 越多，下界就越低，才有可能估得更准。拿刚才的例子来说，$p=0.6$、$n=30$ 时下界是 $1/125=0.008$。而 $\hat p=k/n$ 的方差是 $0.6\times0.4/30=0.008$，正好踩在下界上。所以在无偏估计里，没有谁比「数一数赢了几笔」更准。</p>
+<p>证明的思路是：看无偏估计量 $T$ 和总得分 $S_n$ 的协方差。先算出它一定等于 1，再用「协方差的平方不超过两个方差的乘积」。最后这句话就是相关系数不超过 1，也叫 Cauchy–Schwarz 不等式。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Cov(T,S_n) &= \E[TS_n]=\int T\,\partial_\theta L\,\d x=\partial_\theta\E T=1 && S_n=\textstyle\sum_is_i\text{，}\E S_n=0\text{；}T\text{ 无偏} \\
+1 &= \Cov(T,S_n)^2\le\Var(T)\Var(S_n)=\Var(T)\cdot nI(\theta) && \text{Cauchy–Schwarz；独立 ⇒ }\Var S_n=nI \\
+\Rightarrow\ \Var(T) &\ge\frac{1}{nI(\theta)} && \text{等号当且仅当 }T-\theta\propto S_n
+\end{aligned}
+$$
+</div>
+<p>第 1 行走了四小步：</p>
+<ol>
+  <li>协方差是 $\E[TS_n]-\E T\,\E S_n$，而 $\E S_n=0$，所以只剩 $\E[TS_n]$。</li>
+  <li>$S_n$ 是对数似然的导数，$S_n=\partial_\theta\ln L=\partial_\theta L/L$。取期望时要乘上整批数据的密度 $L$，正好把分母约掉，剩下 $\int T\,\partial_\theta L\,\d x$。</li>
+  <li>$T$ 只由数据算出，不含 $\theta$，所以求导可以提到积分外面，变成 $\partial_\theta\int T L\,\d x=\partial_\theta\E T$。</li>
+  <li>$T$ 无偏，$\E T=\theta$，对 $\theta$ 求导得 1。如果有偏差 $b(\theta)$，这里就是 $1+b'(\theta)$，框里括号中的式子就是这么来的。</li>
+</ol>
+<p>注意「无偏」这个限定词。有偏的估计不受 $\frac{1}{nI}$ 的约束，图 4 里 MAP 的 MSE 就可以比它低。</p>
+<p>下表列出几个常见模型。最后一列说 MLE 能不能踩到下界：「精确」指任何样本量都行，「渐近」指样本很大时才接近。</p>
+<p>谁能精确踩到，看证明最后一行的等号条件：估计的误差 $T-\theta$ 要和总得分 $S_n$ 成正比。伯努利的总得分可以化简成 $\frac{n(\hat p-p)}{p(1-p)}$，正好和误差 $\hat p-p$ 成正比，所以能踩到。指数的总得分是 $\frac n\lambda-\sum x_i$，和它成正比的是 $\bar x$ 的误差，不是 $1/\bar x$ 的误差，所以踩不到。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>模型</th><th>参数</th><th>$I(\theta)$（单个观测）</th><th>MLE</th><th>达到下界？</th></tr></thead>
+<tbody>
+<tr><td>伯努利</td><td>$p$</td><td>$\frac{1}{p(1-p)}$</td><td>$k/n$</td><td>是（精确）</td></tr>
+<tr><td>泊松</td><td>$\lambda$</td><td>$\frac1\lambda$</td><td>$\bar x$</td><td>是（精确）</td></tr>
+<tr><td>正态（$\sigma$ 已知）</td><td>$\mu$</td><td>$\frac{1}{\sigma^2}$</td><td>$\bar x$</td><td>是（精确）</td></tr>
+<tr><td>正态</td><td>$\sigma$</td><td>$\frac{2}{\sigma^2}$</td><td>$\hat\sigma$</td><td>渐近</td></tr>
+<tr><td>指数</td><td>$\lambda$</td><td>$\frac{1}{\lambda^2}$</td><td>$1/\bar x$（有偏）</td><td>渐近；无偏版方差 $\frac{\lambda^2}{n-2}\gt\frac{\lambda^2}{n}$</td></tr>
+</tbody></table></div>
+<p>指数那一行的「无偏版」，是把 $1/\bar x$ 乘以 $\frac{n-1}{n}$，抵消例 3 算出的偏差。它的方差比下界略大一点，习题 6 会推导。</p>
+
+<div class="viz" id="viz-crlb">
+  <p class="viz-title"><span class="viz-no">图 5</span>Cramér–Rao 下界与实际方差</p>
+  <p class="viz-desc">实际的估计量离下界有多远？横轴是参数的真值，纵轴是 $n\cdot\Var(\hat\theta)$，乘上 $n$ 是为了让不同样本量可以直接比较。曲线是下界 $1/I(\theta)$。每个点是在一个参数取值 $\theta$ 上模拟 3000 次算出来的。点落在曲线上，就是达到了下界。</p>
+  <div class="controls" id="ctl-crlb"></div>
+  <div class="sc-chart" id="ch-crlb"></div>
+  <div id="ro-crlb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换四个模型，看哪些点落在曲线上。</li>
+      <li>选「指数 $\lambda$（无偏版）」，把 $n$ 从 5 加到 100。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>伯努利、泊松的点都在曲线上，只差一点模拟误差。再看曲线的形状：胜率在 $p=0.5$ 附近最难估，因为这时 $p(1-p)$ 最大，每笔交易的结果最难料。泊松的强度越大，绝对误差也越大。</li>
+      <li>指数的无偏估计量，方差是下界的 $\frac{n}{n-2}$ 倍。$n=5$ 时是 1.67 倍，$n=100$ 时只有 1.02 倍，点几乎贴在曲线上。这就是<em>渐近</em>有效：样本很大时才达到下界。</li>
+      <li>正态 $\sigma$ 的 MLE 在 $n$ 很小时，点会略低于曲线。这不违反定理，因为它是有偏的，而 $1/I$ 这条线只约束无偏估计量。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 MLE 的渐近性质</h3>
+<p>下界告诉我们最好能好到哪里。那么 MLE 离它有多远？答案是：样本很大时，几乎就在下界上，而且误差近似正态。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">MLE 的渐近正态性</div>
+  <p style="margin:0">正则条件下（模型正确、参数在内点、支撑集不依赖 $\theta$ 等），$\hat\theta_n\xrightarrow{P}\theta$，且 $\sqrt n(\hat\theta_n-\theta)\xrightarrow{d}\N\big(0,\,I(\theta)^{-1}\big)$。多参数时 $I$ 为矩阵，协方差为 $I(\bm\theta)^{-1}$。</p>
+</div>
+<p>前半句说 MLE 相合。后半句说：$n$ 很大时，$\hat\theta$ 近似服从均值为 $\theta$、方差为 $\frac{1}{nI(\theta)}$ 的正态分布，方差正好是 Cramér–Rao 下界。</p>
+<p>推导的思路是：在山顶，得分为 0。在真值附近把得分近似成一条直线，就能把误差 $\hat\theta-\theta$ 写成一个分数。分子是很多个独立的得分相加，用 CLT；分母是很多个二阶导数的平均，用 LLN。</p>
+<div class="derive">
+$$
+\begin{aligned}
+0=\ell'(\hat\theta) &\approx \ell'(\theta)+\ell''(\theta)(\hat\theta-\theta) && \text{得分在真值处一阶展开；}\hat\theta\text{ 离 }\theta\text{ 很近，高阶项可以忽略} \\
+\sqrt n(\hat\theta-\theta) &\approx \frac{\ell'(\theta)/\sqrt n}{-\ell''(\theta)/n} && \text{移项，乘 }\sqrt n\text{，再把分子分母同除以 }n \\
+\ell'(\theta)/\sqrt n &\xrightarrow{d}\N\big(0,I(\theta)\big),\quad -\ell''(\theta)/n\xrightarrow{P}I(\theta) && \text{CLT（得分均值 0、方差 }I\text{）；LLN} \\
+\Rightarrow\ \sqrt n(\hat\theta-\theta) &\xrightarrow{d}\N\big(0,\,I(\theta)/I(\theta)^2\big)=\N\big(0,\,I(\theta)^{-1}\big) && \text{Slutsky（A06）}
+\end{aligned}
+$$
+</div>
+<p>最后一行里，分母换成了常数 $I(\theta)$。随机变量除以一个常数，方差要除以这个常数的平方，所以是 $I/I^2=1/I$。</p>
+<p>实践中 $\theta$ 未知，$I(\theta)$ 也就算不出来。办法是用手上数据的观测信息 $J(\hat\theta)=-\ell''(\hat\theta)$ 代替 $nI(\theta)$。先分清这三个量：</p>
+<ul>
+  <li>$I(\theta)$：一个观测平均带来多少信息，是理论值。</li>
+  <li>$nI(\theta)$：$n$ 个观测平均带来的总信息，也是理论值。</li>
+  <li>$J(\hat\theta)$：手上这 $n$ 个数据实际给出的总信息。$\ell$ 本来就是 $n$ 项之和，所以 $J$ 前面不用再乘 $n$。</li>
+</ul>
+<p>为什么可以代替？推导的第 3 行说，$n$ 很大时 $-\ell''(\theta)/n$ 靠近 $I(\theta)$。$\hat\theta$ 又靠近 $\theta$，所以 $J(\hat\theta)$ 和 $nI(\theta)$ 差不多。方差是 $\frac{1}{nI(\theta)}$，换成 $J$ 再开方，标准误就是 $\text{SE}(\hat\theta)=J(\hat\theta)^{-1/2}$。统计软件报告的「MLE 标准误」多半就是这么来的，也就是图 3 里那条抛物线的宽窄。</p>
+
+<div class="viz" id="viz-mom">
+  <p class="viz-title"><span class="viz-no">图 6</span>矩估计 vs MLE：Gamma 形状参数</p>
+  <p class="viz-desc">同样的数据，换成 MLE 能准多少？这张图用 Gamma 分布比给你看，它常用来描述违约损失或交易持续时间。每次从 Gamma$(k,\theta=1)$ 抽 $n$ 个样本，两种办法各估一次 $k$，重复 2000 次。两块阴影是两种估计值的分布：矩估计 $\hat k_{\text{MoM}}=\bar x^2/s^2$，和 MLE。MLE 没有现成公式，要用牛顿法（一步步逼近的数值算法）解方程 $\ln k-\psi(k)=\ln\bar x-\overline{\ln x}$。$\overline{\ln x}$ 是先取对数再平均；$\psi$ 是 $\ln\Gamma$ 的导数，$\psi_1$ 是 $\psi$ 的导数，软件里都有现成的函数。橙线是上面的定理给出的渐近分布 $\N\big(k,\ \frac{k}{n(k\psi_1(k)-1)}\big)$。这个方差比 $\frac{1}{n\psi_1(k)}$ 大，后者是 $\theta$ 已知、只估 $k$ 时的方差。现在 $\theta$ 也要一起估，未知数多了一个，$k$ 就更难估准。计算时，先写出两个参数的 $2\times2$ 信息矩阵，求逆，再取 $k$ 对应的那一格。</p>
+  <div class="controls" id="ctl-mom"></div>
+  <div class="sc-chart" id="ch-mom"></div>
+  <div id="ro-mom"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认 $k=2$、$n=50$：两个估计量的方差比是多少？</li>
+      <li>把 $k$ 调到 0.5（高度右偏）或 10（接近正态），效率差距如何变化？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MLE 的分布更集中，方差约为矩估计的 65%。两者在小样本下都略有正偏：平均值比真值 2 大一点。</li>
+      <li>$k=0.5$ 时，分布很偏、右边尾巴更长，矩估计的劣势更明显，MLE 的方差只有它的三成左右。原因是样本方差很容易被几个大值带偏。</li>
+      <li>$k=10$ 时，两者很接近，方差比约 0.9。这时 Gamma 接近正态，而正态分布由均值和方差完全决定，所以只看前两阶矩也几乎没有丢掉信息。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<p>相合和无偏听起来像，其实是两回事。无偏说的是：样本量固定，重复很多次，平均等于真值。相合说的是：样本越来越多，估计值靠近真值。有一个，不一定有另一个。</p>
+<div class="box prop" id="fx-7">
+  <div class="box-title">相合 ≠ 无偏</div>
+  <ul style="margin:0">
+    <li>无偏但不相合：$\hat\mu=X_1$（只用第一个观测）。</li>
+    <li>相合但有偏：$\hat\sigma^2_{\text{MLE}}$（偏差 $-\sigma^2/n\to0$）、$1/\bar X$。</li>
+    <li>MSE $\to0$ ⇒ 相合（切比雪夫 / 马尔可夫不等式）。</li>
+  </ul>
+</div>
+<p>第一条：只看第一个数据，平均是对的，但后面来再多数据也不用，所以永远不会变准。第二条：$n$ 变大时，偏差会消失，方差也趋于 0，所以大样本时没有问题。只有偏差消失还不够，$X_1+\frac1n$ 就是反例：偏差趋于 0，却还是只用了一个数据。第三条给了一个方便的检查办法：总误差趋于 0，估计值离真值很远的可能性也就趋于 0，这正是相合的意思。</p>
+<p>两个估计量都相合时，再比谁的方差小。</p>
+<div class="box prop" id="fx-8">
+  <div class="box-title">相对效率与稳健性</div>
+  <p style="margin:0">两个无偏（或渐近无偏）估计量的<strong>渐近相对效率</strong> $\text{ARE}=\lim\frac{\Var(\hat\theta_2)}{\Var(\hat\theta_1)}$。正态数据下，中位数相对均值的 ARE 为 $2/\pi\approx0.64$；但 $t_3$ 数据下，中位数反而好 1.6 倍。「最优」依赖于模型假设——MLE 只在模型正确时最优（图 7）。</p>
+</div>
+<p>先对一下框里的下标。ARE 说的是 $\hat\theta_1$ 相对 $\hat\theta_2$ 的效率，被评价的是 $\hat\theta_1$，它的方差放在分母。「中位数相对均值」时，$\hat\theta_1$ 是中位数，$\hat\theta_2$ 是均值。中位数的方差越小，ARE 越大；大于 1 就表示中位数更准。</p>
+<p>ARE 可以换算成数据量。0.64 的意思是：数据是正态时，中位数要用约 $\pi/2\approx1.57$ 倍的数据（$2/\pi$ 的倒数），才能和均值一样准。$t_3$ 是自由度为 3 的 $t$ 分布，尾巴很厚。这时均值会被少数极端值拉走，中位数只看排在中间的那个数，几乎不受影响，所以反过来是中位数更准：ARE 约为 1.6，均值要用 1.6 倍的数据才追得上。</p>
+<div class="viz" id="viz-eff">
+  <p class="viz-title"><span class="viz-no">图 7</span>均值、中位数、截尾均值：谁更有效取决于尾部</p>
+  <p class="viz-desc">这张图回答：想估计一个分布的中心，用均值、中位数，还是截尾均值？截尾均值是把最大和最小的各约 10% 的数据去掉，剩下的取平均。数据来自 $t_\nu$ 分布，自由度 $\nu$ 越小尾巴越厚，$\nu\to\infty$ 即正态。左图的柱高是三个估计量的 $n\cdot\Var$，越矮越好，由 $n=101$ 的 4000 次模拟得到。右图的横轴是 $\nu$，曲线是中位数相对均值的渐近相对效率 $\text{ARE}=\frac{\Var(\text{均值})}{\Var(\text{中位数})}=\frac{\nu}{\nu-2}\cdot4f_\nu(0)^2$，高于 1 表示中位数更准。式子里 $\frac{\nu}{\nu-2}$ 是 $t_\nu$ 的方差，$f_\nu(0)$ 是密度在中心的高度：中间越密，中位数越稳。</p>
+  <div class="controls" id="ctl-eff"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-eff-b"></div>
+    <div class="sc-chart" id="ch-eff-c"></div>
+  </div>
+  <div id="ro-eff"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\nu$ 从 30 往下拉到 3：哪个估计量从最好变成最差？</li>
+      <li>$\nu\le2$ 时均值的方差会怎样？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\nu$ 大时，均值最好、中位数最差（ARE ≈ 0.64）。往下拉，均值越来越差，到 $\nu=3$ 时已经垫底。ARE 曲线在 $\nu\approx4.7$ 处穿过 1，从这里往左，中位数就比均值准。</li>
+      <li>$\nu\le2$ 时，$t$ 分布的方差是无穷大。均值的柱子多半会顶到图的上限 12，被截断，所以要看柱顶标的数字，也就是图下读数里的 $n\Var$。每次重新采样，这个数字都会大幅跳动，$\nu=1.5$ 时尤其厉害：真正的方差是无穷大，模拟出来的方差就没有一个固定的数可以靠近。</li>
+      <li>10% 截尾均值在 $\nu\ge3$ 的范围里都接近最优。正态时，它的方差只比均值大约 6%；厚尾时，却比均值小得多。这就是「稳健」：牺牲一点正态下的效率，换取厚尾下的大幅改善。日收益通常对应 $\nu\approx3$–5，正好用得上。</li>
+    </ul></div>
+  </div>
+</div>
+<p>3.5 节留了一个问题：正则条件不满足时会怎样？最简单的例子是均匀分布。数据在 0 到 $\theta$ 之间均匀分布，要估计上限 $\theta$。假如看到 2、5、9 三个数，$\theta$ 至少是 9，否则 9 不可能出现。在 $\theta\ge9$ 的范围里，似然是 $(1/\theta)^3$，$\theta$ 越大越低。所以似然在 $\theta=9$ 处最高，也就是 $\hat\theta=\max X_i$。这个最高点是一处断崖，不是平滑的山顶，靠求导找不到。</p>
+<div class="box prop" id="fx-9">
+  <div class="box-title">非正则情形：CR 下界不适用</div>
+  <p style="margin:0">当支撑集依赖参数（如 Uniform$(0,\theta)$）时，求导与积分不可交换，CR 下界失效。$\hat\theta=\max X_i$ 的方差是 $O(1/n^2)$，比任何「正则」估计量的 $O(1/n)$ 快得多；而矩估计 $2\bar X$ 的方差 $\frac{\theta^2}{3n}$ 只有 $O(1/n)$。</p>
+</div>
+<p>$O(1/n)$ 的意思是：数据增大 10 倍，方差大约缩小 10 倍。$O(1/n^2)$ 则缩小约 100 倍。为什么最大值这么快？$n$ 个点撒在 0 到 $\theta$ 之间，相邻两点的间隔平均只有 $\theta/(n+1)$，最大的那个点离 $\theta$ 也就差不多这么远。所以误差的大小和 $1/n$ 差不多。方差衡量的是误差的平方，于是和 $1/n^2$ 差不多。普通平均值的误差约为 $1/\sqrt n$ 的大小，平方之后只有 $1/n$。</p>
+<p>最大值总是偏小一点，乘上 $\frac{n+1}{n}$ 就无偏了。矩估计来自「均值等于 $\theta/2$」，它只看平均，没有用上「最大值紧贴边界」这条线索。</p>
+<div class="viz" id="viz-unif">
+  <p class="viz-title"><span class="viz-no">图 8</span>Uniform$(0,\theta)$：$O(1/n)$ 与 $O(1/n^2)$</p>
+  <p class="viz-desc">这张图比较三个估计量的方差随样本量下降得多快。横轴是样本量，纵轴是方差，两个轴都取对数，所以 $1/n$ 画出来是斜率为 −1 的直线，$1/n^2$ 是斜率为 −2 的直线。真值 $\theta=1$。线为精确公式，点为 3000 次模拟。</p>
+  <div class="controls" id="ctl-unif"></div>
+  <div class="sc-chart" id="ch-unif"></div>
+  <div id="ro-unif"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>「重新采样」几次，看模拟点与理论线的吻合度；比较几条线的斜率。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>矩估计的斜率为 −1，基于最大值的两个估计量斜率为 −2，所以样本越大差得越远。$n=1000$ 时，矩估计的方差是无偏版最大值估计的约 330 倍。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用</th><th>不适用 / 风险</th><th>金融中的例子</th></tr></thead>
+<tbody>
+<tr><td>矩估计</td><td>想要现成公式、快速得到一个数；MLE 没有公式、要让计算机搜索时，用它当搜索的起点</td><td>厚尾下用高阶矩</td><td>由均值和方差反推 Gamma / Beta 参数</td></tr>
+<tr><td>MLE</td><td>模型可信、样本中等以上</td><td>一，假设的分布不对，也叫模型错设。这时数据再多，MLE 也只会靠近「最接近真相」的那个错误模型，远近用 KL 散度来量，它衡量两个分布差多远（F01）。<br>二，真实参数在取值范围的边界上，例如方差为 0。这时误差不再近似正态，按正态算的区间不可信。<br>三，小样本：可能有偏，标准误也不准</td><td>GARCH（让波动率随时间变的模型，A15）；尾指数，也就是尾巴有多厚，用 Hill 估计（C06）；违约强度，也就是平均每年违约几次（习题 2）</td></tr>
+<tr><td>MAP / 收缩</td><td>参数多、样本少；有可靠的外部先验</td><td>先验来自同一份数据，等于把数据用了两次；需要知道不确定性有多大时，应该用完整后验（A13）</td><td>期望收益的收缩、协方差矩阵的 Ledoit–Wolf 收缩</td></tr>
+<tr><td>稳健估计（中位数、截尾均值）</td><td>厚尾、异常值</td><td>正态数据下损失效率；目标量不同：分布不对称时，中位数 ≠ 均值</td><td>日收益的位置、交易成本的「典型值」</td></tr>
+</tbody></table></div>
+<p>最后看一个直接影响投资的结论，它就是本章标准误公式的应用。</p>
+<p><strong>一个关键的金融事实（Merton, 1980）：</strong>收益均值的估计精度只取决于数据的<em>时间跨度</em>，与采样频率无关；波动率的估计精度则随采样频率提高而不断改善。</p>
+<p>先看均值。把 $T$ 年的对数收益加起来，除以 $T$，就是年化均值的估计。可是不管切成月、日还是 5 分钟，加起来的总数都一样：它只取决于第一个价格和最后一个价格。中间看得再细，也没有新信息。$T$ 年总收益的方差是 $\sigma^2T$，除以 $T$ 之后方差是 $\sigma^2T/T^2$，所以标准差是 $\sigma/\sqrt T$，里面没有采样频率。</p>
+<p>再看波动率。切得越细，看到的涨跌越多，每一次涨跌都告诉你一点「晃得有多厉害」。每年 $m$ 个观测，$T$ 年共有 $N=mT$ 个。3.5 节的表里，正态标准差的信息是 $2/\sigma^2$，所以用 $N$ 个观测估计时，标准误是标准差本身除以 $\sqrt{2N}$。每一小段收益的标准差是 $\sigma/\sqrt m$，它的标准误就是 $\frac{\sigma/\sqrt m}{\sqrt{2N}}$。换算成年化波动率要乘 $\sqrt m$，正好约掉，得到 $\sigma/\sqrt{2N}=\sigma/\sqrt{2mT}$。$m$ 越大，它越小。</p>
+<p>这解释了为什么风险（波动率、协方差）可以估得比较准，而期望收益几乎估不准。</p>
+<div class="viz" id="viz-merton">
+  <p class="viz-title"><span class="viz-no">图 9</span>采样频率：均值估不准，波动率估得准</p>
+  <p class="viz-desc">上面两个公式画出来就是这样。左图的纵轴是年化均值估计 $\hat\mu$ 的标准差，右图是年化波动率估计 $\hat\sigma$ 的标准差，横轴都是采样频率，从每年一次到每 5 分钟一次。线为理论值 $\sigma/\sqrt T$ 与 $\sigma/\sqrt{2mT}$，点为模拟。数据是年化 $\mu=8\%$、$\sigma=20\%$ 的布朗运动，也就是每一小段的收益都独立、服从正态。观测跨度为 $T$ 年，每年 $m$ 个观测，每个频率模拟 2000 次。为了省时间，程序不逐条生成收益，而是直接抽取总和与样本方差。这两个数叫充分统计量：关于 $\mu$、$\sigma$ 的信息，它们一点没丢。所以结果的分布和逐条生成时完全一样。</p>
+  <div class="controls" id="ctl-merton"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mer-mu"></div>
+    <div class="sc-chart" id="ch-mer-sig"></div>
+  </div>
+  <div id="ro-merton"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>固定 $T=5$ 年：从月度换成 5 分钟数据，两个标准差各变化多少？</li>
+      <li>要把 $\hat\mu$ 的标准差降到 2%，需要多少年？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图是水平线：5 年数据下，$\hat\mu$ 的标准差约 9%，比 8% 的真值还大。换成多高频的数据都没用。</li>
+      <li>右图在对数坐标下斜率是 −1/2，因为标准差和 $1/\sqrt m$ 成正比。5 分钟数据下，$\hat\sigma$ 的标准差不到 0.05%。真实市场没有这么理想：买卖价来回跳动之类的微观结构噪声会限制精度，这是「已实现波动率」文献的主题。</li>
+      <li>要让 $\sigma/\sqrt T=2\%$，需要 $T=(0.2/0.02)^2=100$ 年。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a07">
+  <summary>验证：Fisher 信息、MSE 公式、MLE 偏差、MAP 风险、相对效率与习题数值</summary>
+  <p class="verify-intro muted">Fisher 信息用数值积分 / 求和计算 $\E s^2$ 与 $-\E\ell''$ 并比较；Python 参考值来自 <code>code/A07_point_estimation.py</code>；随机项固定种子。</p>
+</details>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>往检验走。</strong>有了 MLE 和标准误，就能给出区间，也能检验参数是不是等于某个值，这是 A08 的 Wald 置信区间与检验。A08 的似然比检验看的是对数似然的高度差，它用的 $-1.92$ 这类门槛，也来自本章的二次近似。</p>
+<p><strong>往贝叶斯走。</strong>MAP 是 A13 贝叶斯推断的「点估计版本」，只报告后验最高的那一点。后验均值、后验区间给出更完整的答案。</p>
+<p><strong>往机器学习走。</strong>B 部分的很多损失函数，就是本章的对数似然加一个负号，所以「让损失最小」就是「让似然最大」：</p>
+<ul>
+  <li>最小二乘是正态噪声下的 MLE，逻辑回归是伯努利 MLE。</li>
+  <li>交叉熵损失就是负对数似然。</li>
+  <li>L2 / L1 正则化是 MAP，分别对应以 0 为中心的正态 / 拉普拉斯先验。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 10</span>A07 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的，右边是用到本章的。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B 部分」节点。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>监督学习里很多常用的损失函数，都是某个模型的负对数似然，正则化项是负对数先验。图上的 NLL 就是负对数似然（negative log-likelihood）的缩写。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码用模拟检查本章的结论，每组输出前面的编号对应一个实验：</p>
+<ul>
+  <li>[1] 让计算机搜索 MLE，和现成公式对照；[2] $\sigma^2$ 三种估计的偏差、方差、MSE。</li>
+  <li>[3] 指数 MLE 的偏差与 CR 下界；[4] Gamma 形状参数的矩估计与 MLE；[5] 非正则的均匀分布。</li>
+  <li>[6] Beta 先验下 MAP 的 MSE；[7] 均值与中位数的效率；[8] Merton 的采样频率实验。</li>
+</ul>
+<p>完整脚本见 <a href="code/A07_point_estimation.py"><code>code/A07_point_estimation.py</code></a>。</p>
+<pre><code class="language-python" id="code-a07">"""A07 点估计 —— 矩估计、MLE、MAP、偏差-方差、Fisher 信息与 Cramér–Rao 下界。
+运行：python A07_point_estimation.py   （Python 3.13+，numpy、scipy）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats, optimize, special
+
+rng = np.random.default_rng(7)
+
+# ---------- 1. MLE：数值最大化对数似然 vs 闭式解（正态的 μ, σ） ----------
+x = rng.normal(0.05, 0.2, 60)                       # 60 个月度收益（示意）
+nll = lambda th: -stats.norm.logpdf(x, th[0], np.exp(th[1])).sum()   # 用 log σ 保证 σ &gt; 0
+res = optimize.minimize(nll, x0=[0.0, np.log(0.1)])
+print(f"[1] 正态 MLE：数值优化 μ̂ = {res.x[0]:.5f}, σ̂ = {np.exp(res.x[1]):.5f}   "
+      f"闭式 x̄ = {x.mean():.5f}, √(Σ(x−x̄)²/n) = {x.std(ddof=0):.5f}")
+
+# ---------- 2. σ² 的三种估计：除以 n−1、n、n+1 ----------
+n, reps, sig2 = 10, 400_000, 1.0
+xs = rng.standard_normal((reps, n))
+ss = ((xs - xs.mean(axis=1, keepdims=True)) ** 2).sum(axis=1)
+print(f"[2] 正态 σ² = 1，n = {n}：")
+for c in [n - 1, n, n + 1]:
+    est = ss / c
+    bias, var = est.mean() - sig2, est.var()
+    print(f"    除以 {c:&gt;2}：偏差 {bias:+.4f}（理论 {(n - 1) / c - 1:+.4f}）  方差 {var:.4f}（理论 {2 * (n - 1) / c**2:.4f}）  "
+          f"MSE {bias**2 + var:.4f}（理论 {((n - 1) / c - 1) ** 2 + 2 * (n - 1) / c**2:.4f}）")
+
+# ---------- 3. 指数分布 λ 的 MLE：有偏；Fisher 信息与 CR 下界 ----------
+lam, n = 2.0, 20
+xb = rng.exponential(1 / lam, (reps, n)).mean(axis=1)
+mle, unb = 1 / xb, (n - 1) / (n * xb)
+print(f"[3] Exp(λ=2), n = {n}：E[1/x̄] = {mle.mean():.4f}（理论 nλ/(n−1) = {n * lam / (n - 1):.4f}）")
+print(f"    无偏版 (n−1)/(n x̄)：方差 {unb.var():.5f}（理论 λ²/(n−2) = {lam**2 / (n - 2):.5f}）  CR 下界 λ²/n = {lam**2 / n:.5f}")
+
+# ---------- 4. Gamma 形状参数：矩估计 vs MLE ----------
+k_true, th_true, n, reps4 = 2.0, 0.5, 50, 4_000
+mom, mle_k = [], []
+for _ in range(reps4):
+    g = rng.gamma(k_true, th_true, n)
+    mom.append(g.mean() ** 2 / g.var(ddof=0))
+    s = np.log(g.mean()) - np.log(g).mean()              # MLE：解 ln k − ψ(k) = s
+    mle_k.append(optimize.brentq(lambda k: np.log(k) - special.digamma(k) - s, 1e-3, 1e3))
+mom, mle_k = np.array(mom), np.array(mle_k)
+print(f"[4] Gamma(k=2, θ=0.5), n = {n}：k 的矩估计 均值 {mom.mean():.3f} 方差 {mom.var():.4f}   "
+      f"MLE 均值 {mle_k.mean():.3f} 方差 {mle_k.var():.4f}   相对效率 Var(MLE)/Var(MoM) = {mle_k.var() / mom.var():.3f}")
+
+# ---------- 5. 非正则情形：Uniform(0, θ) ----------
+th, n = 1.0, 20
+u = rng.uniform(0, th, (reps, n))
+for name, est, theo in [("矩估计 2x̄", 2 * u.mean(axis=1), th**2 / (3 * n)),
+                        ("MLE max", u.max(axis=1), th**2 * n / ((n + 1) ** 2 * (n + 2))),
+                        ("无偏 (n+1)/n·max", (n + 1) / n * u.max(axis=1), th**2 / (n * (n + 2)))]:
+    print(f"[5] U(0,1), n = {n}：{name:&lt;16} 均值 {est.mean():.4f}  方差 {est.var():.6f}（理论 {theo:.6f}）")
+
+# ---------- 6. MAP：Beta 先验下的胜率估计 ----------
+n, a, b = 30, 10.0, 10.0                              # 先验 Beta(10, 10)：均值 0.5，强度 a+b = 20
+print(f"[6] 胜率估计，n = {n} 笔交易，先验 Beta({a:.0f},{b:.0f})：MSE 对比")
+for p in [0.5, 0.55, 0.6, 0.7]:
+    k = rng.binomial(n, p, reps)
+    m_mle, m_map = k / n, (k + a - 1) / (n + a + b - 2)
+    print(f"    真 p = {p:.2f}：MSE(MLE) = {np.mean((m_mle - p) ** 2):.5f}（理论 {p * (1 - p) / n:.5f}）   MSE(MAP) = {np.mean((m_map - p) ** 2):.5f}")
+
+# ---------- 7. 有效性：均值 vs 中位数（正态与 t_3） ----------
+n = 101
+for name, gen, var_mean, var_med in [
+    ("N(0,1)", lambda: rng.standard_normal((100_000, n)), 1 / n, np.pi / (2 * n)),
+    ("t_3", lambda: rng.standard_t(3, (100_000, n)), 3 / n, 1 / (4 * n * stats.t.pdf(0, 3) ** 2)),
+]:
+    d = gen()
+    print(f"[7] {name:&lt;6} n = {n}：Var(均值) = {d.mean(axis=1).var():.5f}（理论 {var_mean:.5f}）  "
+          f"Var(中位数) = {np.median(d, axis=1).var():.5f}（渐近 {var_med:.5f}）")
+
+# ---------- 8. Merton：均值与波动率的估计精度如何依赖采样频率 ----------
+mu_a, sig_a, years = 0.08, 0.20, 5
+print(f"[8] 年化 μ = {mu_a}, σ = {sig_a}，{years} 年数据：不同采样频率下估计量的标准差（模拟 4000 次，5 分钟一行只模拟 400 次）")
+for name, per_year in [("月度", 12), ("日度", 252), ("5 分钟", 252 * 78)]:
+    N, dt = years * per_year, 1 / per_year
+    mus, sigs = [], []
+    for _ in range(4_000 if per_year &lt; 1000 else 400):
+        r = rng.normal(mu_a * dt, sig_a * np.sqrt(dt), N)
+        mus.append(r.mean() / dt); sigs.append(r.std(ddof=1) / np.sqrt(dt))
+    print(f"    {name:&lt;5} N = {N:&gt;6}：sd(μ̂) = {np.std(mus):.4f}（理论 σ/√T = {sig_a / np.sqrt(years):.4f}）   "
+          f"sd(σ̂) = {np.std(sigs):.5f}（理论 σ/√(2N) = {sig_a / np.sqrt(2 * N):.5f}）")</code></pre>
+<div class="code-out" id="out-a07">[1] 正态 MLE：数值优化 μ̂ = 0.00813, σ̂ = 0.17636   闭式 x̄ = 0.00813, √(Σ(x−x̄)²/n) = 0.17636
+[2] 正态 σ² = 1，n = 10：
+    除以  9：偏差 +0.0003（理论 +0.0000）  方差 0.2227（理论 0.2222）  MSE 0.2227（理论 0.2222）
+    除以 10：偏差 -0.0998（理论 -0.1000）  方差 0.1804（理论 0.1800）  MSE 0.1904（理论 0.1900）
+    除以 11：偏差 -0.1816（理论 -0.1818）  方差 0.1491（理论 0.1488）  MSE 0.1821（理论 0.1818）
+[3] Exp(λ=2), n = 20：E[1/x̄] = 2.1052（理论 nλ/(n−1) = 2.1053）
+    无偏版 (n−1)/(n x̄)：方差 0.22247（理论 λ²/(n−2) = 0.22222）  CR 下界 λ²/n = 0.20000
+[4] Gamma(k=2, θ=0.5), n = 50：k 的矩估计 均值 2.164 方差 0.2636   MLE 均值 2.109 方差 0.1709   相对效率 Var(MLE)/Var(MoM) = 0.648
+[5] U(0,1), n = 20：矩估计 2x̄          均值 1.0005  方差 0.016680（理论 0.016667）
+[5] U(0,1), n = 20：MLE max          均值 0.9524  方差 0.002070（理论 0.002061）
+[5] U(0,1), n = 20：无偏 (n+1)/n·max   均值 1.0000  方差 0.002282（理论 0.002273）
+[6] 胜率估计，n = 30 笔交易，先验 Beta(10,10)：MSE 对比
+    真 p = 0.50：MSE(MLE) = 0.00832（理论 0.00833）   MSE(MAP) = 0.00325
+    真 p = 0.55：MSE(MLE) = 0.00825（理论 0.00825）   MSE(MAP) = 0.00357
+    真 p = 0.60：MSE(MLE) = 0.00800（理论 0.00800）   MSE(MAP) = 0.00453
+    真 p = 0.70：MSE(MLE) = 0.00700（理论 0.00700）   MSE(MAP) = 0.00836
+[7] N(0,1) n = 101：Var(均值) = 0.00983（理论 0.00990）  Var(中位数) = 0.01537（渐近 0.01555）
+[7] t_3    n = 101：Var(均值) = 0.03038（理论 0.02970）  Var(中位数) = 0.01857（渐近 0.01832）
+[8] 年化 μ = 0.08, σ = 0.2，5 年数据：不同采样频率下估计量的标准差（模拟 4000 次，5 分钟一行只模拟 400 次）
+    月度    N =     60：sd(μ̂) = 0.0873（理论 σ/√T = 0.0894）   sd(σ̂) = 0.01821（理论 σ/√(2N) = 0.01826）
+    日度    N =   1260：sd(μ̂) = 0.0905（理论 σ/√T = 0.0894）   sd(σ̂) = 0.00397（理论 σ/√(2N) = 0.00398）
+    5 分钟  N =  98280：sd(μ̂) = 0.0942（理论 σ/√T = 0.0894）   sd(σ̂) = 0.00046（理论 σ/√(2N) = 0.00045）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 让计算机搜索出来的答案，和现成公式（输出里叫「闭式」）算出来的，5 位小数都一样。正态其实不用搜索，这里是拿它来检验搜索的办法。实践中多数模型没有公式，例如 GARCH、混合分布、Gamma 形状。标准做法是用 <code>scipy.optimize.minimize</code>，让负对数似然最小。代码里搜索的是 $\ln\sigma$ 而不是 $\sigma$，这样不管搜到什么数，还原出来的 $\sigma$ 都是正的。这叫重参数化。</li>
+  <li>[4] Gamma 形状 MLE 的方差是 0.171，仍高于理论的渐近值 $\frac{k}{n(k\psi_1(k)-1)}=0.138$。渐近公式只在样本很大时才准，$n=50$ 还不够大。</li>
+  <li>[6] 先验均值是 0.5。真实胜率在 0.5 附近时，MAP 的 MSE 比 MLE 小得多。真实胜率为 0.7 时，MAP 是 0.00836，反而高于 MLE 的 0.00700。先验错了，收缩就要付代价。</li>
+  <li>[8] 采样频率从月度提高到 5 分钟，观测数是原来的 1638 倍，$\hat\sigma$ 的标准差缩小约 40 倍（$\sqrt{1638}\approx40$）。$\hat\mu$ 的标准差没有变小，三行都在理论值 0.0894 上下。5 分钟那一行是 0.0942，偏得最多。这不说明高频更不准：为了省时间，这一行只模拟了 400 次，另外两行是 4000 次，所以它的模拟误差更大。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「无偏就是好的」。</strong>无偏只说平均值对，没说每次晃多大。总误差要看 MSE，它把偏差和方差都算进去，有偏的收缩估计常常更好（图 2、图 4）。无偏性还经不起变换：$S^2$ 无偏，$S$ 对 $\sigma$ 却有偏；指数分布里，$\bar X$ 对均值 $1/\lambda$ 无偏，$1/\bar X$ 对 $\lambda$ 却有偏。</li>
+  <li><strong>把似然当成参数的概率。</strong>$L(\theta)$ 是「给定参数，数据出现的可能性」，不是「给定数据，参数取这个值的概率」。它对 $\theta$ 积分不一定为 1，不是 $\theta$ 的密度。想谈参数的概率，要先乘上先验，再调整到总面积为 1，得到的后验才是。</li>
+  <li><strong>以为模型错设时，MLE 的标准误仍然有效。</strong>标准误的公式假定模型是对的。例如真实分布厚尾，模型却假设正态，那么由 $I(\theta)^{-1}$ 算出的 $\hat\sigma$ 的方差就偏低。A06 习题 5 算过：超额峰度为 6 时，$\hat\sigma$ 真正的标准误是正态公式的两倍。应该改用「三明治」稳健标准误，也就是 $J^{-1}KJ^{-1}$ 的平方根。这里 $J$ 是整批数据对数似然的曲率，$K$ 是整批数据总得分的方差，都已经把 $n$ 个观测加在一起，不用再除以 $n$。模型正确时两者大致相等，式子化简回 $J^{-1}$。A11 有它在回归里的用法。</li>
+  <li><strong>以为用更高频的数据就能估准期望收益。</strong>均值估计的精度只取决于时间跨度（图 9）。5 年的 5 分钟数据，和 5 年的月度数据一样不准。想估得更准，只能用更长的历史，或者加入外部信息。</li>
+  <li><strong>先看数据，再选先验。</strong>这等于把同一份数据用了两次，MAP 的「收缩」变成了「确认偏误」：先验只是在重复数据已经说过的话，让你对结果过分自信。先验应来自独立的信息。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>数据 $X_1,\dots,X_n$ 独立同分布，均值为 $\mu$，方差为 $\sigma^2$。对每个估计量判断「无偏？」「相合？」：(a) 用第一个观测 $X_1$ 估计 $\mu$；(b) 用除以 $n$ 的 $\hat\sigma^2_{\text{MLE}}$ 估计 $\sigma^2$；(c) $\bar X+\frac1n$ 估计 $\mu$；(d) 正态样本中用 $S$ 估计 $\sigma$，$S^2$ 是除以 $n-1$ 的样本方差。</p>
+  <details><summary>查看答案</summary>
+    <p>无偏看「平均等不等于真值」，相合看「$n$ 变大时会不会靠近真值」，两件事分开判断。</p>
+    <p>(a) 无偏、不相合。$\E X_1=\mu$，但方差恒为 $\sigma^2$，来再多数据也不变小。</p>
+    <p>(b) 有偏、相合。偏差是 $-\sigma^2/n$，方差也趋于 0。</p>
+    <p>(c) 有偏、相合。偏差是 $1/n$，会消失；$\bar X$ 本身由大数定律靠近 $\mu$。</p>
+    <p>(d) 有偏、相合。根号是凹函数，由 Jensen 不等式，$\E S\le\sqrt{\E S^2}=\sigma$，平均偏低。$n$ 变大时 $S^2$ 靠近 $\sigma^2$，所以 $S$ 靠近 $\sigma$。</p>
+    <p>可见有偏的估计量，照样可以在大样本下很可靠；无偏的反而可能毫无用处。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>某信用组合 10 年中共发生 23 次违约，假设每年违约次数独立服从 Poisson$(\lambda)$，$\lambda$ 是平均每年的违约次数。求 $\lambda$ 的 MLE、Fisher 信息与近似标准误。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：写出单年数据的对数概率，求一阶导得到 MLE，求二阶导得到信息，再换成标准误。</p>
+    <p>每年 $x$ 次的概率是 $\lambda^xe^{-\lambda}/x!$，所以 $\ln f=x\ln\lambda-\lambda-\ln x!$。10 年相加再求导，得 $\sum x_i/\lambda-n=0$，所以 $\hat\lambda=\bar x=2.3$。</p>
+    <p>二阶导数是 $\partial^2_\lambda\ln f=-x/\lambda^2$。去掉负号再取平均，$\E X=\lambda$，得 $I(\lambda)=\E X/\lambda^2=1/\lambda$。</p>
+    <p>方差约为 $\frac{1}{nI}=\lambda/n$，用 $\hat\lambda$ 代替 $\lambda$：$\text{SE}=\sqrt{\hat\lambda/n}=\sqrt{2.3/10}\approx0.480$。</p>
+    <p>平均每年约 2.3 次违约，误差大约是 0.5 次。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>策略 30 笔交易赢 18 笔。胜率的先验为 Beta$(10,10)$。求 MLE、MAP、后验均值，并说明 MAP 相当于「多观察了几笔交易」。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：Beta 先验等于添加虚拟的胜负次数，把它们和真实数据加在一起。</p>
+    <p>MLE $=18/30=0.6$。</p>
+    <p>MAP $=\frac{18+9}{30+18}=\frac{27}{48}=0.5625$。它相当于额外的 9 胜 9 负（$a-1$、$b-1$），共 18 笔虚拟交易。</p>
+    <p>后验是 Beta$(10+18,\,10+12)$，也就是 Beta$(28,22)$，均值 $28/50=0.56$。</p>
+    <p>MAP 和后验均值都比 0.6 低，因为先验把估计往 0.5 拉。两者差一点，是因为一个取后验的最高点，一个取后验的平均。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>某资产年化波动率 $\sigma=20\%$，收益独立、服从正态。(a) 要使年化期望收益估计的标准误降到 2%，需要多少年的数据？(b) 用 1 年日数据（252 天）估计年化波动率，标准误约为多少？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：均值的标准误是 $\sigma/\sqrt T$，只看年数 $T$；波动率的标准误是 $\sigma/\sqrt{2N}$，看观测个数 $N$。</p>
+    <p>(a) $\sigma/\sqrt T=0.02$ ⇒ $T=(0.2/0.02)^2=100$ 年。</p>
+    <p>(b) $\sigma/\sqrt{2N}=0.2/\sqrt{504}\approx0.0089$，即约 0.89 个百分点。</p>
+    <p>波动率用一年数据就能估到误差不足 1 个百分点，期望收益要 100 年才能把误差降到 2 个百分点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>用 $S_c=\frac1c\sum(X_i-\bar X)^2$ 估计方差 $\sigma^2$，$c$ 是可以任选的除数。证明在这一族估计量中，正态数据下 MSE 最小的除数为 $c=n+1$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把 3.1 节的偏差和方差代入 MSE = 偏差² + 方差。直接对 $c$ 求导很乱，换成 $u=1/c$，MSE 就是 $u$ 的二次函数，最低点很容易找。</p>
+    $$
+    \begin{aligned}
+    \operatorname{MSE}(c)/\sigma^4 &= \Big(\frac{n-1}{c}-1\Big)^2+\frac{2(n-1)}{c^2} && \text{偏差}^2+\text{方差，记 }u=1/c \\
+    &= (n-1)^2u^2-2(n-1)u+1+2(n-1)u^2=(n-1)(n+1)u^2-2(n-1)u+1 && \text{展开；}(n-1)^2+2(n-1)=(n-1)(n+1) \\
+    \frac{\d}{\d u} &= 2(n-1)(n+1)u-2(n-1)=0\ \Rightarrow\ u=\frac{1}{n+1} && \text{二次项系数为正，所以这是最小值点}
+    \end{aligned}
+    $$
+    <p>$u=1/c$，所以 $c=n+1$。除数比无偏的 $n-1$ 大 2，就是用一点偏差换来更小的方差。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>设 $X_1,\dots,X_n\overset{\iid}{\sim}\operatorname{Exp}(\lambda)$（密度 $\lambda e^{-\lambda x}$），$n\gt2$。(a) 求 $\lambda$ 的 MLE；(b) 求 Fisher 信息与 CR 下界；(c) 利用 $\E[1/\sum X_i]=\frac{\lambda}{n-1}$、$\E[1/(\sum X_i)^2]=\frac{\lambda^2}{(n-1)(n-2)}$，证明 $\frac{n-1}{\sum X_i}$ 是无偏估计量，方差为 $\frac{\lambda^2}{n-2}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：(a) 令得分为 0；(b) 用二阶导数求信息；(c) 用「方差 = 平方的期望 − 期望的平方」。记 $T=\frac{n-1}{\sum X_i}$，由给出的第一个式子，$\E T=(n-1)\cdot\frac{\lambda}{n-1}=\lambda$，所以它无偏。</p>
+    $$
+    \begin{aligned}
+    \ell(\lambda) &= n\ln\lambda-\lambda\textstyle\sum x_i,\quad \ell'=\frac n\lambda-\sum x_i=0\ \Rightarrow\ \hat\lambda=1/\bar x && \text{(a)} \\
+    \partial^2_\lambda\ln f &= -\frac{1}{\lambda^2}\ \Rightarrow\ I(\lambda)=\frac{1}{\lambda^2},\quad\text{CRLB}=\frac{\lambda^2}{n} && \text{(b)：}\ln f=\ln\lambda-\lambda x\text{，求两次导} \\
+    \Var\Big(\frac{n-1}{\sum X_i}\Big) &= (n-1)^2\frac{\lambda^2}{(n-1)(n-2)}-\lambda^2=\lambda^2\Big(\frac{n-1}{n-2}-1\Big)=\frac{\lambda^2}{n-2} && \text{(c)：}\E T^2-(\E T)^2
+    \end{aligned}
+    $$
+    <p>$\frac{\lambda^2}{n-2}$ 比下界 $\frac{\lambda^2}{n}$ 大一点，$n$ 越大越接近。图 5 的「指数 $\lambda$（无偏版）」画的就是这个差距。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>正态模型 $\N(\mu,\sigma^2)$，以 $(\mu,\sigma)$ 为参数。计算单个观测的 $2\times2$ Fisher 信息矩阵，并说明为什么 $\hat\mu$ 与 $\hat\sigma$ 渐近独立。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：两个参数时，信息是一个矩阵。对角线上是各参数自己的二阶导数，非对角线上是先对一个、再对另一个求导。每一格都取平均，再去掉负号。</p>
+    $$
+    \begin{aligned}
+    \ln f &= -\ln\sigma-\frac{(x-\mu)^2}{2\sigma^2}+\text{常数} \\
+    \partial_\mu^2\ln f &= -\frac{1}{\sigma^2},\quad \partial_\sigma^2\ln f=\frac{1}{\sigma^2}-\frac{3(x-\mu)^2}{\sigma^4},\quad \partial_\mu\partial_\sigma\ln f=-\frac{2(x-\mu)}{\sigma^3} && \text{二阶导} \\
+    I(\mu,\sigma) &= \begin{pmatrix}1/\sigma^2&0\\0&2/\sigma^2\end{pmatrix} && \E(x-\mu)=0,\ \E(x-\mu)^2=\sigma^2
+    \end{aligned}
+    $$
+    <p>右下角是这样来的：$\frac{1}{\sigma^2}-\frac{3\sigma^2}{\sigma^4}=-\frac{2}{\sigma^2}$，去掉负号得 $\frac{2}{\sigma^2}$。</p>
+    <p>非对角元为 0，所以渐近协方差 $I^{-1}/n$ 也是对角阵，两个估计量不相关。它们又近似服从联合正态分布，而联合正态下不相关就是独立，所以渐近独立。这也是图 1 中椭圆的轴与坐标轴平行的原因：知道 $\hat\mu$ 估高了还是估低了，并不能告诉你 $\hat\sigma$ 往哪边错。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Murphy PML</strong>（2022）§4.2：最大似然估计（伯努利、正态、多元正态的 MLE）；§4.5：正则化与 MAP（§4.5.1 Beta 先验下的 MAP）；§4.7：频率学派统计——抽样分布、MLE 的高斯近似、偏差–方差权衡（§4.7.6）。§4.7.2 中有 Fisher 信息的定义和讨论。</li>
+  <li><strong>ESL</strong>（2nd ed.）§8.2.2：最大似然推断（Fisher 信息、观测信息与渐近分布）；§7.3：偏差–方差分解；§3.4.1：岭回归作为 MAP。</li>
+  <li><strong>ISLR</strong>（2nd ed.）§2.2.2：偏差–方差权衡的直观讨论；§4.3.2：逻辑回归的最大似然。</li>
+  <li>补充：Casella &amp; Berger, <em>Statistical Inference</em> 第 7 章（点估计的系统处理）；Merton (1980), "On Estimating the Expected Return on the Market", <em>Journal of Financial Economics</em> 8(4)；Ledoit &amp; Wolf (2004) 关于协方差矩阵收缩。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ====================== 图 1：似然曲面 ====================== */
+  (function () {
+    const mu0 = 0.5, s0 = 1;
+    const s = { n: 20, view: 'contour', x: [] };
+    const ro = SC.readout('ro-surf');
+    let seeder;
+    const gen = R => { s.x = Array.from({ length: 200 }, () => R.normal(mu0, s0)); };
+    SC.slider('ctl-surf', { label: '样本量 $n$', min: 5, max: 200, step: 1, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; up(); } });
+    SC.segmented('ctl-surf', { label: '视图', options: [{ value: 'contour', label: '等高线' }, { value: 'surface', label: '3D 曲面' }], value: s.view, onChange: v => { s.view = v; up(); } });
+    seeder = SC.seedControl('ctl-surf', { seed: 11, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function stats_() { const xs = s.x.slice(0, s.n), m = M.mean(xs), v = xs.reduce((a, x) => a + (x - m) ** 2, 0) / xs.length; return { xs, m, sh: Math.sqrt(v), v }; }
+    const ll = (n, m, v, mu, sg) => -n * Math.log(sg) - n * (v + (m - mu) ** 2) / (2 * sg * sg);
+    function up() { chS.update(); chP.update(); }
+    const chS = SC.chart('ch-surf', P => {
+      const { m, sh, v } = stats_(), n = s.n, lmax = ll(n, m, v, m, sh);
+      const wmu = Math.max(1.2, 4 * sh / Math.sqrt(n)), mus = M.linspace(m - wmu, m + wmu, 90);
+      const slo = Math.max(0.2, sh * (1 - 3.2 / Math.sqrt(2 * n))), shi = sh * (1 + 4.5 / Math.sqrt(2 * n)) + 0.3, sgs = M.linspace(slo, shi, 90);
+      const z = sgs.map(sg => mus.map(mu => Math.max(-12, ll(n, m, v, mu, sg) - lmax)));
+      const cs = [[0, SC.alpha(P.c[0], 0.05)], [0.5, SC.alpha(P.c[0], 0.35)], [1, P.c[0]]];
+      ro.set(`MLE：$\\hat\\mu=${F(m, 4)}$，$\\hat\\sigma=${F(sh, 4)}$ &nbsp;·&nbsp; 真值 $(0.5,\\,1)$ 处的相对对数似然 $${F(ll(n, m, v, mu0, s0) - lmax, 3)}$ &nbsp;·&nbsp; Fisher 标准误：$\\text{SE}(\\hat\\mu)=\\hat\\sigma/\\sqrt n=${F(sh / Math.sqrt(n), 4)}$，$\\text{SE}(\\hat\\sigma)=\\hat\\sigma/\\sqrt{2n}=${F(sh / Math.sqrt(2 * n), 4)}$`);
+      if (s.view === 'surface') {
+        return { data: [{ type: 'surface', x: mus, y: sgs, z, colorscale: cs, showscale: false, contours: { z: { show: true, usecolormap: false, color: P.ink2, width: 1, start: -10, end: 0, size: 1 } }, hovertemplate: 'μ=%{x:.3f}<br>σ=%{y:.3f}<br>ℓ−ℓmax=%{z:.2f}<extra></extra>' }],
+          layout: { margin: { l: 0, r: 0, t: 10, b: 0 }, scene: { xaxis: { title: { text: 'μ' }, color: P.ink2 }, yaxis: { title: { text: 'σ' }, color: P.ink2 }, zaxis: { title: { text: 'ℓ − ℓmax' }, color: P.ink2 }, camera: { eye: { x: 1.5, y: -1.6, z: 0.9 } } } } };
+      }
+      const th = M.linspace(0, 2 * Math.PI, 120), r = Math.sqrt(2 * 1.92);
+      const ex = th.map(t => m + r * Math.cos(t) * sh / Math.sqrt(n)), ey = th.map(t => sh + r * Math.sin(t) * sh / Math.sqrt(2 * n));
+      return { data: [
+        { type: 'contour', x: mus, y: sgs, z, colorscale: cs, showscale: false, contours: { start: -10, end: 0, size: 1, coloring: 'fill', showlines: true }, line: { color: SC.alpha(P.ink2, 0.5), width: 0.8 }, hovertemplate: 'μ=%{x:.3f}<br>σ=%{y:.3f}<br>ℓ−ℓmax=%{z:.2f}<extra></extra>', name: 'ℓ − ℓmax' },
+        { type: 'contour', x: mus, y: sgs, z, showscale: false, contours: { start: -1.92, end: -1.92, size: 1, coloring: 'none' }, line: { color: P.c[1], width: 2.5 }, hoverinfo: 'skip', name: '−1.92 等高线' },
+        { x: ex, y: ey, line: { color: P.c[1], width: 2, dash: 'dot' }, name: '二次近似（Fisher）', hoverinfo: 'skip' },
+        { x: [m], y: [sh], mode: 'markers', marker: { color: '#ffffff', size: 11, line: { color: P.ink, width: 2 } }, name: 'MLE', hovertemplate: 'MLE<br>μ̂=%{x:.3f}<br>σ̂=%{y:.3f}<extra></extra>' },
+        { x: [mu0], y: [s0], mode: 'markers', marker: { color: P.c[2], size: 12, symbol: 'diamond', line: { color: P.surface, width: 2 } }, name: '真值', hovertemplate: '真值<extra></extra>' },
+      ], layout: { xaxis: { title: { text: 'μ' }, range: [mus[0], mus[mus.length - 1]] }, yaxis: { title: { text: 'σ' }, range: [slo, shi] } } };
+    });
+    const chP = SC.chart('ch-prof', P => {
+      const { m, sh, v } = stats_(), n = s.n, wmu = Math.max(1.2, 4 * sh / Math.sqrt(n)), mus = M.linspace(m - wmu, m + wmu, 300);
+      const prof = mus.map(mu => -n / 2 * Math.log(1 + (m - mu) ** 2 / v));  // σ̂²(μ) = v + (m−μ)²
+      const quad = mus.map(mu => -n * (mu - m) ** 2 / (2 * v));
+      const half = sh / Math.sqrt(n) * 1.96;
+      return { data: [
+        { x: mus, y: prof, line: { color: P.c[0], width: 3 }, name: '轮廓对数似然', hovertemplate: 'μ=%{x:.3f}<br>%{y:.2f}<extra></extra>' },
+        { x: mus, y: quad, line: { color: P.c[1], width: 2, dash: 'dash' }, name: '二次近似', hoverinfo: 'skip' },
+        { x: [mus[0], mus[mus.length - 1]], y: [-1.92, -1.92], line: { color: P.axis, width: 1.5, dash: 'dot' }, name: '−1.92', hoverinfo: 'skip' },
+        { x: [m - half, m + half], y: [-1.92, -1.92], mode: 'markers', marker: { color: P.c[1], size: 9, symbol: 'line-ns-open', line: { width: 3, color: P.c[1] } }, name: 'μ̂ ± 1.96 SE', hoverinfo: 'skip' },
+      ], layout: { shapes: [{ type: 'line', x0: mu0, x1: mu0, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[2], width: 2, dash: 'dot' } }], xaxis: { title: { text: 'μ（绿色虚线：真值）' } }, yaxis: { title: { text: 'ℓp(μ) − ℓmax' }, range: [-8, 0.5] } } };
+    });
+  })();
+
+  /* ====================== 图 2：MSE ====================== */
+  const mseC = (n, c) => { const b = (n - 1) / c - 1, v = 2 * (n - 1) / (c * c); return { b2: b * b, v, mse: b * b + v }; };
+  (function () {
+    const s = { n: 5, ss: [] }, reps = 20000;
+    const ro = SC.readout('ro-mse');
+    let seeder;
+    const gen = R => { s.ss = Array.from({ length: reps }, () => { let a = 0, b = 0; for (let i = 0; i < s.n; i++) { const x = R.normal(); a += x; b += x * x; } return b - a * a / s.n; }); };
+    SC.slider('ctl-mse', { label: '样本量 $n$', min: 3, max: 100, step: 1, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-mse', { seed: 2, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chH.update(); chC.update(); }
+    const cols = P => [P.c[0], P.c[1], P.c[2]];
+    const chH = SC.chart('ch-mse-h', P => {
+      const n = s.n, hi = Math.min(6, 1 + 5 * Math.sqrt(2 / (n - 1))), data = [], parts = [];
+      [n - 1, n, n + 1].forEach((c, j) => {
+        const est = s.ss.map(v => v / c), h = M.histogram(est, 0, hi, 70), mse = M.mean(est.map(e => (e - 1) ** 2));
+        data.push({ x: h.centers, y: h.density, line: { color: cols(P)[j], width: 2.5, shape: 'hvh' }, name: `÷ ${c}${j === 0 ? '（无偏）' : j === 1 ? '（MLE）' : '（最小 MSE）'}`, hovertemplate: '%{x:.2f}<br>%{y:.3f}<extra></extra>' });
+        parts.push(`$\\div${c}$：均值 $${F(M.mean(est), 3)}$，MSE $${F(mse, 4)}$（理论 $${F(mseC(n, c).mse, 4)}$）`);
+      });
+      ro.set(parts.join(' &nbsp;·&nbsp; '));
+      return { data, layout: { shapes: [{ type: 'line', x0: 1, x1: 1, y0: 0, y1: 1, yref: 'paper', line: { color: P.axis, width: 1.5, dash: 'dot' } }], xaxis: { title: { text: 'σ² 的估计值（真值 1）' }, range: [0, hi] }, yaxis: { title: { text: '密度' }, rangemode: 'tozero' } } };
+    });
+    const chC = SC.chart('ch-mse-c', P => {
+      const n = s.n, cs = M.linspace(Math.max(1, n - 2.5), n + 5, 200), r = cs.map(c => mseC(n, c));
+      return { data: [
+        { x: cs, y: r.map(o => o.mse), line: { color: P.c[0], width: 3 }, name: 'MSE', hovertemplate: 'c=%{x:.2f}<br>MSE=%{y:.4f}<extra></extra>' },
+        { x: cs, y: r.map(o => o.v), line: { color: P.c[3], width: 2, dash: 'dash' }, name: '方差', hoverinfo: 'skip' },
+        { x: cs, y: r.map(o => o.b2), line: { color: P.c[4], width: 2, dash: 'dot' }, name: '偏差²', hoverinfo: 'skip' },
+        { x: [n - 1, n, n + 1], y: [n - 1, n, n + 1].map(c => mseC(n, c).mse), mode: 'markers', marker: { color: cols(P), size: 11, line: { color: P.surface, width: 2 } }, name: '三个估计量', hovertemplate: 'c=%{x}<br>MSE=%{y:.4f}<extra></extra>' },
+      ], layout: { xaxis: { title: { text: '除数 c' } }, yaxis: { title: { text: '误差（单位 σ⁴）' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 3：曲率 ====================== */
+  (function () {
+    const s = { n: 30, p: 0.6, u: [] };
+    const ro = SC.readout('ro-curv');
+    let seeder;
+    const gen = R => { s.u = Array.from({ length: 500 }, () => R.random()); };
+    SC.slider('ctl-curv', { label: '交易笔数 $n$', min: 5, max: 500, step: 5, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; ch.update(); } });
+    SC.slider('ctl-curv', { label: '真实胜率 $p$', min: 0.05, max: 0.95, step: 0.01, value: s.p, onInput: v => { s.p = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-curv', { seed: 3, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-curv', P => {
+      const n = s.n; let k = 0; for (let i = 0; i < n; i++) if (s.u[i] < s.p) k++;
+      const ph = k / n, edge = k === 0 || k === n; // 全输或全赢：山顶在边界上，高度为 0
+      const ll = p => k * Math.log(p) + (n - k) * Math.log(1 - p), lm = edge ? 0 : ll(ph);
+      const J = n / (ph * (1 - ph)), ps = M.linspace(0.001, 0.999, 600);
+      const se = 1 / Math.sqrt(J);
+      const root = (a, b) => { for (let i = 0; i < 80; i++) { const c = (a + b) / 2; if ((ll(c) - lm + 1.92) * (ll(a) - lm + 1.92) <= 0) b = c; else a = c; } return (a + b) / 2; };
+      const L = k === 0 ? 0 : root(1e-9, Math.min(ph, 1 - 1e-9)), U = k === n ? 1 : root(Math.max(ph, 1e-9), 1 - 1e-9);
+      ro.set(`$k=${k}$，$\\hat p=${F(ph, 3)}$ &nbsp;·&nbsp; ${edge ? `${k ? '全赢' : '全输'}，$\\hat p(1-\\hat p)=0$，观测信息和 Wald 区间算不出来` : `观测信息 $J=${F(J, 1)}$，$\\text{SE}=${F(se, 4)}$ &nbsp;·&nbsp; Wald 区间 $[${F(ph - 1.96 * se, 3)},\\,${F(ph + 1.96 * se, 3)}]$`} &nbsp;·&nbsp; 似然区间 $[${F(L, 3)},\\,${F(U, 3)}]$`);
+      return { data: [
+        { x: ps, y: ps.map(p => ll(p) - lm), line: { color: P.c[0], width: 3 }, name: 'ℓ(p) − ℓ(p̂)', hovertemplate: 'p=%{x:.3f}<br>%{y:.2f}<extra></extra>' },
+        { x: ps, y: ps.map(p => (edge ? null : -0.5 * J * (p - ph) ** 2)), line: { color: P.c[1], width: 2, dash: 'dash' }, name: '二次近似 −J(p − p̂)²/2', hoverinfo: 'skip' },
+        { x: [0, 1], y: [-1.92, -1.92], line: { color: P.axis, width: 1.5, dash: 'dot' }, name: '−1.92', hoverinfo: 'skip' },
+        { x: [L, U], y: [-1.92, -1.92], mode: 'markers', marker: { color: P.c[0], size: 10, line: { color: P.surface, width: 2 } }, name: '似然区间端点', hoverinfo: 'skip' },
+      ], layout: { shapes: [{ type: 'line', x0: s.p, x1: s.p, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[2], width: 2, dash: 'dot' } }], xaxis: { title: { text: '胜率 p（绿色虚线：真值）' }, range: [0, 1] }, yaxis: { title: { text: '相对对数似然' }, range: [-8, 0.5] } } };
+    });
+  })();
+
+  /* ====================== 图 4：MAP ====================== */
+  const mapRisk = (p, n, a, b) => { const w = n / (n + a + b - 2), p0 = (a - 1) / (a + b - 2 || 1); return w * w * p * (1 - p) / n + (1 - w) ** 2 * (p - p0) ** 2; };
+  (function () {
+    const s = { m: 0.5, kap: 20, n: 30, p: 0.6, u: [] };
+    const ro = SC.readout('ro-map');
+    let seeder;
+    const gen = R => { s.u = Array.from({ length: 500 }, () => R.random()); };
+    SC.slider('ctl-map', { label: '先验均值 $m$', min: 0.3, max: 0.7, step: 0.01, value: s.m, onInput: v => { s.m = v; up(); } });
+    SC.slider('ctl-map', { label: '先验强度 $\\kappa=a+b$', min: 2, max: 200, step: 1, value: s.kap, fmt: v => v.toFixed(0), onInput: v => { s.kap = v; up(); } });
+    SC.slider('ctl-map', { label: '交易笔数 $n$', min: 5, max: 500, step: 5, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; up(); } });
+    SC.slider('ctl-map', { label: '真实胜率 $p$', min: 0.3, max: 0.8, step: 0.01, value: s.p, onInput: v => { s.p = v; up(); } });
+    seeder = SC.seedControl('ctl-map', { seed: 4, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chD.update(); chR.update(); }
+    const chD = SC.chart('ch-map-d', P => {
+      const a = s.m * s.kap, b = (1 - s.m) * s.kap, n = s.n; let k = 0; for (let i = 0; i < n; i++) if (s.u[i] < s.p) k++;
+      const ps = M.linspace(0.002, 0.998, 500), mle = k / n, map = (k + a - 1) / (n + a + b - 2);
+      const lik = ps.map(p => M.betaPdf(p, k + 1, n - k + 1)), pri = ps.map(p => M.betaPdf(p, a, b)), post = ps.map(p => M.betaPdf(p, k + a, n - k + b));
+      const w = n / (n + a + b - 2);
+      ro.set(`先验 Beta$(${F(a, 2)},\\,${F(b, 2)})$ &nbsp;·&nbsp; $k=${k}$ 胜 / $n=${n}$ &nbsp;·&nbsp; MLE $${F(mle, 4)}$，MAP $${F(map, 4)}$，后验均值 $${F((k + a) / (n + a + b), 4)}$ &nbsp;·&nbsp; 数据权重 $w=\\frac{n}{n+\\kappa-2}=${F(w, 3)}$`);
+      const ymax = Math.max(...post, ...lik, ...pri) * 1.08;
+      return { data: [
+        { x: ps, y: pri, line: { color: P.c[3], width: 2, dash: 'dash' }, name: '先验', hoverinfo: 'skip' },
+        { x: ps, y: lik, line: { color: P.c[0], width: 2 }, name: '似然（归一化）', hoverinfo: 'skip' },
+        { x: ps, y: post, line: { color: P.c[1], width: 3 }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[1], 0.12), name: '后验', hovertemplate: 'p=%{x:.3f}<br>%{y:.2f}<extra>后验</extra>' },
+        { x: [mle, mle], y: [0, ymax], line: { color: P.c[0], width: 2, dash: 'dot' }, name: 'MLE', hoverinfo: 'skip' },
+        { x: [map, map], y: [0, ymax], line: { color: P.c[1], width: 2, dash: 'dot' }, name: 'MAP', hoverinfo: 'skip' },
+      ], layout: { xaxis: { title: { text: '胜率 p' }, range: [0.1, 0.95] }, yaxis: { title: { text: '密度' }, range: [0, ymax] } } };
+    });
+    const chR = SC.chart('ch-map-r', P => {
+      const a = s.m * s.kap, b = (1 - s.m) * s.kap, n = s.n, ps = M.linspace(0.3, 0.8, 200);
+      return { data: [
+        { x: ps, y: ps.map(p => p * (1 - p) / n), line: { color: P.c[0], width: 2.5 }, name: 'MSE(MLE)', hovertemplate: 'p=%{x:.2f}<br>%{y:.5f}<extra>MLE</extra>' },
+        { x: ps, y: ps.map(p => mapRisk(p, n, a, b)), line: { color: P.c[1], width: 3 }, name: 'MSE(MAP)', hovertemplate: 'p=%{x:.2f}<br>%{y:.5f}<extra>MAP</extra>' },
+      ], layout: { shapes: [{ type: 'line', x0: s.p, x1: s.p, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[2], width: 2, dash: 'dot' } }], xaxis: { title: { text: '真实胜率 p（绿色虚线：当前）' } }, yaxis: { title: { text: 'MSE' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 5：CRLB ====================== */
+  (function () {
+    const MODELS = {
+      bern: { label: '伯努利 $p$', grid: M.linspace(0.05, 0.95, 10), draw: (R, t) => (R.random() < t ? 1 : 0), est: (xs) => M.mean(xs), inv: t => t * (1 - t), xl: 'p' },
+      pois: { label: '泊松 $\\lambda$', grid: M.linspace(0.5, 10, 10), draw: (R, t) => R.poisson(t), est: (xs) => M.mean(xs), inv: t => t, xl: 'λ' },
+      exp: { label: '指数 $\\lambda$（无偏版）', grid: M.linspace(0.5, 3, 10), draw: (R, t) => R.exponential(t), est: (xs) => (xs.length - 1) / xs.reduce((a, b) => a + b, 0), inv: t => t * t, xl: 'λ' },
+      nsig: { label: '正态 $\\sigma$（MLE）', grid: M.linspace(0.5, 3, 10), draw: (R, t) => R.normal(0, t), est: (xs) => { const m = M.mean(xs); return Math.sqrt(xs.reduce((a, x) => a + (x - m) ** 2, 0) / xs.length); }, inv: t => t * t / 2, xl: 'σ' },
+    };
+    const s = { key: 'bern', n: 20, pts: [] }, reps = 3000;
+    const ro = SC.readout('ro-crlb');
+    let seeder;
+    const gen = R => { const md = MODELS[s.key]; s.pts = md.grid.map(t => { const e = Array.from({ length: reps }, () => md.est(Array.from({ length: s.n }, () => md.draw(R, t)))); return s.n * M.variance(e); }); };
+    SC.segmented('ctl-crlb', { label: '模型', options: Object.entries(MODELS).map(([k, d]) => ({ value: k, label: d.label })), value: s.key, onChange: v => { s.key = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-crlb', { label: '样本量 $n$', min: 5, max: 100, step: 1, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-crlb', { seed: 5, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-crlb', P => {
+      const md = MODELS[s.key], g = M.linspace(md.grid[0], md.grid[md.grid.length - 1], 200);
+      const ratio = M.mean(s.pts.map((v, i) => v / md.inv(md.grid[i])));
+      const extra = s.key === 'exp' ? `；理论比值 $\\frac{n}{n-2}=${F(s.n / (s.n - 2), 3)}$` : s.key === 'nsig' ? '（有偏，小样本下 $n\\Var$ 略低于 $1/I$ 并不违反下界：下界只约束无偏估计量）' : '';
+      ro.set(`$n=${s.n}$：模拟 $n\\Var(\\hat\\theta)$ 与下界 $1/I(\\theta)$ 之比的平均值 $${F(ratio, 3)}$${extra}`);
+      const data = [{ x: g, y: g.map(md.inv), line: { color: P.c[1], width: 3 }, name: 'CR 下界 1/I(θ)', hoverinfo: 'skip' },
+        { x: md.grid, y: s.pts, mode: 'markers', marker: { color: P.c[0], size: 10, line: { color: P.surface, width: 2 } }, name: '模拟 n·Var(θ̂)', hovertemplate: '%{x:.2f}<br>n·Var=%{y:.4f}<extra></extra>' }];
+      if (s.key === 'exp') data.push({ x: g, y: g.map(t => t * t * s.n / (s.n - 2)), line: { color: P.c[0], width: 2, dash: 'dash' }, name: '无偏估计量精确：nλ²/(n−2)', hoverinfo: 'skip' });
+      return { data, layout: { xaxis: { title: { text: `参数 ${md.xl}` } }, yaxis: { title: { text: 'n · Var' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 6：MoM vs MLE ====================== */
+  function gammaShapeMLE(xs) {
+    const m = M.mean(xs), lm = M.mean(xs.map(Math.log)), sv = Math.log(m) - lm;
+    let k = (3 - sv + Math.sqrt((sv - 3) ** 2 + 24 * sv)) / (12 * sv);   // Minka 初值
+    for (let i = 0; i < 30; i++) { const f = Math.log(k) - M.digamma(k) - sv, d = 1 / k - M.trigamma(k), kn = k - f / d; k = kn > 0 ? kn : k / 2; if (Math.abs(f) < 1e-12) break; }
+    return k;
+  }
+  (function () {
+    const s = { k: 2, n: 50, mom: [], mle: [] }, reps = 2000;
+    const ro = SC.readout('ro-mom');
+    let seeder;
+    const gen = R => { s.mom = []; s.mle = []; for (let r = 0; r < reps; r++) { const xs = Array.from({ length: s.n }, () => R.gamma(s.k, 1)); const m = M.mean(xs), v = xs.reduce((a, x) => a + (x - m) ** 2, 0) / s.n; s.mom.push(m * m / v); s.mle.push(gammaShapeMLE(xs)); } };
+    SC.slider('ctl-mom', { label: '真实形状 $k$', min: 0.5, max: 10, step: 0.5, value: s.k, onInput: v => { s.k = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-mom', { label: '样本量 $n$', min: 20, max: 500, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-mom', { seed: 6, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-mom', P => {
+      const k = s.k, n = s.n, av = k / (n * (k * M.trigamma(k) - 1)), sd = Math.sqrt(av);
+      const lo = Math.max(0, k - 4.5 * sd), hi = k + 6 * sd, hm = M.histogram(s.mom, lo, hi, 60), hl = M.histogram(s.mle, lo, hi, 60), xs = M.linspace(lo, hi, 300);
+      const vm = M.variance(s.mom), vl = M.variance(s.mle);
+      ro.set(`矩估计：均值 $${F(M.mean(s.mom), 3)}$，方差 $${F(vm, 4)}$ &nbsp;·&nbsp; MLE：均值 $${F(M.mean(s.mle), 3)}$，方差 $${F(vl, 4)}$ &nbsp;·&nbsp; 方差比 MLE/矩估计 $${F(vl / vm, 3)}$ &nbsp;·&nbsp; MLE 渐近方差 $\\frac{k}{n(k\\psi_1(k)-1)}=${F(av, 4)}$`);
+      return { data: [
+        { x: hm.centers, y: hm.density, line: { color: P.c[3], width: 2.5, shape: 'hvh' }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[3], 0.15), name: '矩估计 x̄²/s²', hovertemplate: '%{x:.2f}<br>%{y:.3f}<extra>矩估计</extra>' },
+        { x: hl.centers, y: hl.density, line: { color: P.c[0], width: 2.5, shape: 'hvh' }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[0], 0.15), name: 'MLE', hovertemplate: '%{x:.2f}<br>%{y:.3f}<extra>MLE</extra>' },
+        { x: xs, y: xs.map(x => M.normPdf(x, k, sd)), line: { color: P.c[1], width: 2.5 }, name: 'MLE 渐近分布', hoverinfo: 'skip' },
+      ], layout: { shapes: [{ type: 'line', x0: k, x1: k, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[2], width: 2, dash: 'dot' } }], xaxis: { title: { text: 'k 的估计值（绿色虚线：真值）' }, range: [lo, hi] }, yaxis: { title: { text: '密度' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 7：效率 ====================== */
+  const tf0 = nu => Math.exp(M.lgamma((nu + 1) / 2) - M.lgamma(nu / 2)) / Math.sqrt(nu * Math.PI);
+  const areMedMean = nu => (nu === Infinity ? 2 / Math.PI : (nu / (nu - 2)) * 4 * tf0(nu) ** 2);
+  (function () {
+    const s = { nu: 5, vals: null }, n = 101, reps = 4000;
+    const nuOf = v => (v >= 31 ? Infinity : v);
+    const ro = SC.readout('ro-eff');
+    let seeder;
+    const gen = R => {
+      const nu = nuOf(s.nu), me = [], md = [], tr = [];
+      for (let r = 0; r < reps; r++) {
+        const xs = Array.from({ length: n }, () => (nu === Infinity ? R.normal() : R.studentT(nu))).sort((a, b) => a - b);
+        me.push(M.mean(xs)); md.push(xs[50]); tr.push(M.mean(xs.slice(10, 91)));
+      }
+      s.vals = [me, md, tr].map(a => n * M.variance(a));
+    };
+    SC.slider('ctl-eff', { label: '自由度 $\\nu$（最右为正态）', min: 1.5, max: 31, step: 0.5, value: s.nu, fmt: v => (v >= 31 ? '∞' : v.toFixed(1)), onInput: v => { s.nu = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-eff', { seed: 7, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chB.update(); chC.update(); }
+    const chB = SC.chart('ch-eff-b', P => {
+      const nu = nuOf(s.nu), names = ['均值', '中位数', '10% 截尾均值'], cap = 12;
+      const thMean = nu === Infinity ? 1 : nu > 2 ? nu / (nu - 2) : Infinity, thMed = 1 / (4 * (nu === Infinity ? M.normPdf(0) : tf0(nu)) ** 2);
+      ro.set(`$\\nu=${nu === Infinity ? '\\infty' : nu}$ &nbsp;·&nbsp; $n\\Var$：均值 $${F(s.vals[0], 3)}$（理论 $${Number.isFinite(thMean) ? F(thMean, 3) : '\\infty'}$），中位数 $${F(s.vals[1], 3)}$（渐近 $\\frac{1}{4f(0)^2}=${F(thMed, 3)}$），截尾均值 $${F(s.vals[2], 3)}$${s.vals[0] > cap ? ` &nbsp;·&nbsp; 均值的柱被截断在 ${cap}` : ''}`);
+      return { data: [{ type: 'bar', x: names, y: s.vals.map(v => Math.min(v, cap)), marker: { color: [P.c[0], P.c[1], P.c[2]] }, width: 0.55, text: s.vals.map(v => v.toFixed(2)), textposition: 'outside', textfont: { color: P.ink }, hovertemplate: '%{x}<br>n·Var=%{text}<extra></extra>', showlegend: false }],
+        layout: { xaxis: { title: { text: '估计量' } }, yaxis: { title: { text: 'n · Var（越小越好）' }, range: [0, Math.min(cap, Math.max(...s.vals)) * 1.25] } } };
+    });
+    const chC = SC.chart('ch-eff-c', P => {
+      const nus = M.linspace(2.05, 40, 300), nu = nuOf(s.nu), cur = nu === Infinity ? 40 : Math.max(nu, 2.05);
+      return { data: [
+        { x: nus, y: nus.map(areMedMean), line: { color: P.c[1], width: 3 }, name: 'ARE（中位数 vs 均值）', hovertemplate: 'ν=%{x:.1f}<br>ARE=%{y:.3f}<extra></extra>' },
+        { x: [2, 40], y: [1, 1], line: { color: P.axis, width: 1.5, dash: 'dot' }, name: 'ARE = 1', hoverinfo: 'skip' },
+        { x: [2, 40], y: [2 / Math.PI, 2 / Math.PI], line: { color: P.c[0], width: 1.5, dash: 'dash' }, name: '正态极限 2/π', hoverinfo: 'skip' },
+        { x: [cur], y: [nu === Infinity ? 2 / Math.PI : areMedMean(cur)], mode: 'markers', marker: { color: P.c[1], size: 12, line: { color: P.surface, width: 2 } }, name: '当前 ν', hoverinfo: 'skip' },
+      ], layout: { xaxis: { type: 'log', title: { text: '自由度 ν（对数）' } }, yaxis: { title: { text: 'Var(均值) / Var(中位数)' }, range: [0, 3] } } };
+    });
+  })();
+
+  /* ====================== 图 8：Uniform ====================== */
+  const uVar = { mom: n => 1 / (3 * n), mle: n => n / ((n + 1) ** 2 * (n + 2)), unb: n => 1 / (n * (n + 2)) };
+  (function () {
+    const NS = [5, 10, 20, 50, 100, 200, 500, 1000], s = { pts: null }, reps = 3000;
+    const ro = SC.readout('ro-unif');
+    let seeder;
+    const gen = R => {
+      s.pts = { mom: [], mle: [], unb: [] };
+      for (const n of NS) { const a = [], b = [], c = []; for (let r = 0; r < reps; r++) { let sum = 0, mx = 0; for (let i = 0; i < n; i++) { const u = R.random(); sum += u; if (u > mx) mx = u; } a.push(2 * sum / n); b.push(mx); c.push((n + 1) / n * mx); } s.pts.mom.push(M.variance(a)); s.pts.mle.push(M.variance(b)); s.pts.unb.push(M.variance(c)); }
+    };
+    seeder = SC.seedControl('ctl-unif', { seed: 8, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-unif', P => {
+      const g = NS, names = { mom: '矩估计 2x̄', mle: 'MLE max Xᵢ', unb: '无偏 (n+1)/n · max' }, cols = { mom: P.c[3], mle: P.c[0], unb: P.c[1] }, data = [];
+      for (const k of ['mom', 'mle', 'unb']) {
+        data.push({ x: g, y: g.map(uVar[k]), line: { color: cols[k], width: 2.5 }, name: names[k], legendgroup: k, hoverinfo: 'skip' });
+        data.push({ x: g, y: s.pts[k], mode: 'markers', marker: { color: cols[k], size: 9, line: { color: P.surface, width: 2 } }, name: names[k] + '（模拟）', legendgroup: k, showlegend: false, hovertemplate: 'n=%{x}<br>Var=%{y:.2e}<extra></extra>' });
+      }
+      ro.set(`$n=1000$：$\\Var(2\\bar X)=${F(uVar.mom(1000) * 1e4, 3)}\\times10^{-4}$，$\\Var\\big(\\tfrac{n+1}{n}\\max\\big)=${F(uVar.unb(1000) * 1e6, 3)}\\times10^{-6}$，比值 $${F(uVar.mom(1000) / uVar.unb(1000), 1)}$`);
+      return { data, layout: { xaxis: { type: 'log', title: { text: '样本量 n（对数）' } }, yaxis: { type: 'log', exponentformat: 'power', title: { text: '方差（对数）' } } } };
+    });
+  })();
+
+  /* ====================== 图 9：Merton ====================== */
+  (function () {
+    const mu = 0.08, sg = 0.2, FREQ = [{ m: 1, l: '年' }, { m: 12, l: '月' }, { m: 52, l: '周' }, { m: 252, l: '日' }, { m: 252 * 7, l: '小时' }, { m: 252 * 78, l: '5 分钟' }];
+    const s = { T: 5, pts: null }, reps = 2000;
+    const ro = SC.readout('ro-merton');
+    let seeder;
+    const gen = R => {
+      s.pts = FREQ.map(f => {
+        const N = Math.round(f.m * s.T), dt = 1 / f.m, mus = [], sgs = [];
+        for (let r = 0; r < reps; r++) {
+          const S = R.normal(N * mu * dt, sg * Math.sqrt(N * dt));               // 和的精确分布
+          mus.push(S / (N * dt));
+          if (N > 1) sgs.push(Math.sqrt(sg * sg * dt * 2 * R.gamma((N - 1) / 2, 1) / (N - 1)) / Math.sqrt(dt));   // σ²dt·χ²_{N−1}/(N−1)
+        }
+        return { N, sdMu: M.sd(mus), sdSig: sgs.length ? M.sd(sgs) : NaN };
+      });
+    };
+    SC.slider('ctl-merton', { label: '时间跨度 $T$（年）', min: 1, max: 50, step: 1, value: s.T, fmt: v => v.toFixed(0), onInput: v => { s.T = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-merton', { seed: 9, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chM.update(); chS.update(); }
+    const ms = FREQ.map(f => f.m), mg = M.linspace(0, Math.log10(252 * 78), 100).map(e => 10 ** e);
+    const tickv = ms, tickt = FREQ.map(f => f.l);
+    const chM = SC.chart('ch-mer-mu', P => {
+      ro.set(`$T=${s.T}$ 年：$\\operatorname{sd}(\\hat\\mu)=\\sigma/\\sqrt T=${F(sg / Math.sqrt(s.T), 4)}$（与频率无关；真值 $\\mu=0.08$）&nbsp;·&nbsp; 5 分钟数据下 $\\operatorname{sd}(\\hat\\sigma)=${F(s.pts[5].sdSig, 5)}$（理论 $${F(sg / Math.sqrt(2 * s.pts[5].N), 5)}$）`);
+      return { data: [
+        { x: mg, y: mg.map(() => sg / Math.sqrt(s.T)), line: { color: P.c[0], width: 2.5 }, name: '理论 σ/√T', hoverinfo: 'skip' },
+        { x: ms, y: s.pts.map(p => p.sdMu), mode: 'markers', marker: { color: P.c[0], size: 10, line: { color: P.surface, width: 2 } }, name: '模拟', hovertemplate: '%{x} 次/年<br>sd(μ̂)=%{y:.4f}<extra></extra>' },
+      ], layout: { showlegend: true, xaxis: { type: 'log', tickvals: tickv, ticktext: tickt, title: { text: '采样频率（对数）' } }, yaxis: { title: { text: 'sd(μ̂)（年化）' }, range: [0, 0.25] } } };
+    });
+    const chS = SC.chart('ch-mer-sig', P => {
+      const ok = s.pts.map((p, i) => [ms[i], p.sdSig]).filter(q => Number.isFinite(q[1]));
+      return { data: [
+        { x: mg.filter(m => m * s.T >= 2), y: mg.filter(m => m * s.T >= 2).map(m => sg / Math.sqrt(2 * m * s.T)), line: { color: P.c[1], width: 2.5 }, name: '理论 σ/√(2mT)', hoverinfo: 'skip' },
+        { x: ok.map(q => q[0]), y: ok.map(q => q[1]), mode: 'markers', marker: { color: P.c[1], size: 10, line: { color: P.surface, width: 2 } }, name: '模拟', hovertemplate: '%{x} 次/年<br>sd(σ̂)=%{y:.5f}<extra></extra>' },
+      ], layout: { xaxis: { type: 'log', tickvals: tickv, ticktext: tickt, title: { text: '采样频率（对数）' } }, yaxis: { type: 'log', exponentformat: 'power', title: { text: 'sd(σ̂)（年化，对数）' } } } };
+    });
+  })();
+
+  /* ====================== 图 10：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a04', label: 'A04 分布关系', x: 9, y: 25, chapter: 'A04', tip: '共轭先验 → MAP 的闭式解' },
+    { id: 'a06', label: 'A06 极限定理', x: 9, y: 75, chapter: 'A06', tip: 'LLN → 相合；CLT + Slutsky → MLE 渐近正态' },
+    { id: 'self', label: 'A07 点估计', x: 36, y: 50, self: true, tip: 'MoM、MLE、MAP、Fisher 信息、CR 下界' },
+    { id: 'a08', label: 'A08 区间与检验', x: 64, y: 14, chapter: 'A08', tip: 'Wald 区间 $\\hat\\theta\\pm1.96\\,\\text{SE}$；似然比检验' },
+    { id: 'a13', label: 'A13 贝叶斯', x: 64, y: 38, chapter: 'A13', tip: '从 MAP 到完整后验' },
+    { id: 'a11', label: 'A11 回归', x: 64, y: 62, chapter: 'A11', tip: 'OLS = 正态 MLE；稳健（三明治）标准误' },
+    { id: 'a15', label: 'A15 时间序列', x: 64, y: 86, chapter: 'A15', tip: 'GARCH 的 MLE' },
+    { id: 'b', label: 'B 部分 机器学习', x: 90, y: 50, chapter: null, tip: '损失 = 负对数似然；正则 = 负对数先验' },
+  ], [
+    { from: 'a04', to: 'self', label: '共轭' }, { from: 'a06', to: 'self' },
+    { from: 'self', to: 'a08' }, { from: 'self', to: 'a13' }, { from: 'self', to: 'a11' }, { from: 'self', to: 'a15' },
+    { from: 'self', to: 'b', label: 'NLL / 正则' },
+  ], { height: 300 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a07', () => {
+    const rows = [], I = M.integrate, EG = 0.5772156649015329;
+    // 特殊函数
+    rows.push({ name: '$\\psi(1)=-\\gamma$', analytic: -EG, numeric: M.digamma(1), tol: 1e-12 });
+    rows.push({ name: '$\\psi(0.5)=-\\gamma-2\\ln2$', analytic: -EG - 2 * Math.LN2, numeric: M.digamma(0.5), tol: 1e-12 });
+    rows.push({ name: '$\\psi_1(1)=\\pi^2/6$', analytic: Math.PI ** 2 / 6, numeric: M.trigamma(1), tol: 1e-11 });
+    rows.push({ name: '$\\psi_1(2)=\\pi^2/6-1$', analytic: Math.PI ** 2 / 6 - 1, numeric: M.trigamma(2), tol: 1e-11 });
+    rows.push({ name: '$\\psi(x)$ 与 $\\frac{\\d}{\\d x}\\ln\\Gamma(x)$ 数值导数（$x=3.7$）', analytic: (M.lgamma(3.7 + 1e-5) - M.lgamma(3.7 - 1e-5)) / 2e-5, numeric: M.digamma(3.7), tol: 1e-8 });
+    // Fisher 信息：E s² 与 −E ℓ''
+    const p = 0.3, bernS2 = p * (1 / p) ** 2 + (1 - p) * (1 / (1 - p)) ** 2;
+    rows.push({ name: '伯努利 $p=0.3$：$\\E s^2=1/(p(1-p))$', analytic: 1 / (p * (1 - p)), numeric: bernS2, tol: 1e-12 });
+    let ps2 = 0, pl2 = 0; const lam = 2.5; for (let k = 0; k < 80; k++) { const w = M.poisPmf(k, lam); ps2 += w * (k / lam - 1) ** 2; pl2 += w * (k / lam ** 2); }
+    rows.push({ name: '泊松 $\\lambda=2.5$：$\\E s^2=1/\\lambda$', analytic: 1 / lam, numeric: ps2, tol: 1e-12 });
+    rows.push({ name: '泊松：$-\\E\\ell^{\\prime\\prime}=\\E X/\\lambda^2$', analytic: 1 / lam, numeric: pl2, tol: 1e-12 });
+    const le = 1.7;
+    rows.push({ name: '指数 $\\lambda=1.7$：$\\E s^2=\\int(1/\\lambda-x)^2f=1/\\lambda^2$', analytic: 1 / le ** 2, numeric: I(x => (1 / le - x) ** 2 * le * Math.exp(-le * x), 0, 40, 1e-12), tol: 1e-9 });
+    const sg = 1.3;
+    rows.push({ name: '正态 $\\sigma=1.3$：$I(\\sigma)=\\E\\big[(-1/\\sigma+x^2/\\sigma^3)^2\\big]=2/\\sigma^2$', analytic: 2 / sg ** 2, numeric: I(x => (-1 / sg + x * x / sg ** 3) ** 2 * M.normPdf(x, 0, sg), -15, 15, 1e-12), tol: 1e-9 });
+    const kk = 2, gS = x => Math.log(x) - M.digamma(kk);   // Gamma(k, θ=1)：对 k 的得分
+    rows.push({ name: 'Gamma 形状 $k=2$（$\\theta$ 已知）：$\\E s^2=\\psi_1(k)$', analytic: M.trigamma(2), numeric: I(x => gS(x) ** 2 * M.gammaPdf(x, kk, 1), 1e-9, 60, 1e-12), tol: 1e-7 });
+    // MSE 公式 vs Python
+    rows.push({ name: '$n=10$，÷9：MSE $=2/9$（Python 0.2227）', analytic: 0.2227, numeric: mseC(10, 9).mse, tol: 0.002 });
+    rows.push({ name: '$n=10$，÷11：MSE $=0.1818$（Python 0.1821）', analytic: 0.1821, numeric: mseC(10, 11).mse, tol: 0.001 });
+    rows.push({ name: '数值最小化 MSE(c)，$n=10$ ⇒ $c=n+1$', analytic: 11, numeric: (() => { let best = 0, bv = Infinity; for (let c = 5; c <= 20; c += 0.001) { const v = mseC(10, c).mse; if (v < bv) { bv = v; best = c; } } return best; })(), tol: 2e-3 });
+    // 指数 MLE 偏差（数值积分）
+    const n20 = 20, lamE = 2, sumPdf = s => M.gammaPdf(s, n20, 1 / lamE);
+    rows.push({ name: '$\\E[1/\\bar X]=n\\lambda/(n-1)$，$n=20$（积分；Python 2.1052）', analytic: n20 * lamE / (n20 - 1), numeric: I(s => (n20 / s) * sumPdf(s), 0.5, 40, 1e-12), tol: 1e-8 });
+    const e1 = I(s => ((n20 - 1) / s) * sumPdf(s), 0.5, 40, 1e-12), e2 = I(s => ((n20 - 1) / s) ** 2 * sumPdf(s), 0.5, 40, 1e-12);
+    rows.push({ name: '无偏版方差 $\\lambda^2/(n-2)$（积分；Python 0.22247）', analytic: lamE ** 2 / (n20 - 2), numeric: e2 - e1 * e1, tol: 1e-8 });
+    // Uniform
+    rows.push({ name: 'U(0,1) $n=20$：$\\Var(\\max)=\\frac{n}{(n+1)^2(n+2)}$（积分 Beta(20,1)）', analytic: uVar.mle(20), numeric: (() => { const m1 = I(x => x * 20 * x ** 19, 0, 1, 1e-13), m2 = I(x => x * x * 20 * x ** 19, 0, 1, 1e-13); return m2 - m1 * m1; })(), tol: 1e-10 });
+    rows.push({ name: '同上 vs Python 模拟 0.002070', analytic: 0.002070, numeric: uVar.mle(20), tol: 3e-5 });
+    // MAP
+    rows.push({ name: 'MAP 风险 $p=0.5$，$n=30$，Beta(10,10)（Python 0.00325）', analytic: 0.00325, numeric: mapRisk(0.5, 30, 10, 10), tol: 4e-5 });
+    rows.push({ name: 'MAP 风险 $p=0.7$（Python 0.00836）', analytic: 0.00836, numeric: mapRisk(0.7, 30, 10, 10), tol: 6e-5 });
+    let ex = 0; for (let k = 0; k <= 30; k++) ex += M.binomPmf(k, 30, 0.6) * ((k + 9) / 48 - 0.6) ** 2;
+    rows.push({ name: 'MAP 风险 $p=0.6$：公式 vs 对二项分布精确求和', analytic: ex, numeric: mapRisk(0.6, 30, 10, 10), tol: 1e-12 });
+    // Gamma MLE
+    const Rg = SC.rng(21), xsG = Array.from({ length: 20000 }, () => Rg.gamma(3.5, 1));
+    rows.push({ name: 'Gamma 形状 MLE（牛顿法）在 $n=20000$ 时 ≈ 3.5', analytic: 3.5, numeric: gammaShapeMLE(xsG), tol: 4 * Math.sqrt(3.5 / (20000 * (3.5 * M.trigamma(3.5) - 1))) });
+    rows.push({ name: 'Gamma $k=2,n=50$ 渐近方差 $\\frac{k}{n(k\\psi_1(k)-1)}$ = 0.138', analytic: 2 / (50 * (2 * (Math.PI ** 2 / 6 - 1) - 1)), numeric: 2 / (50 * (2 * M.trigamma(2) - 1)), tol: 1e-10 });
+    // 矩估计 vs MLE 的渐近方差比（Var(k̂_MoM) ≈ 2k(k+1)/n）
+    const aMoM = k => 2 * k * (k + 1), aMLE = k => k / (k * M.trigamma(k) - 1);
+    const Rm = SC.rng(41), momS = Array.from({ length: 3000 }, () => { const xs = Array.from({ length: 2000 }, () => Rm.gamma(2, 1)); const m = M.mean(xs), v = xs.reduce((a, x) => a + (x - m) ** 2, 0) / 2000; return m * m / v; });
+    rows.push({ name: '矩估计渐近方差 $2k(k+1)/n$：$k=2$，$n=2000$（模拟）', analytic: aMoM(2) / 2000, numeric: M.variance(momS), tol: 4 * aMoM(2) / 2000 * Math.sqrt(2 / 3000) * 1.5 });
+    rows.push({ name: '图 6 文字：渐近方差比 MLE/矩估计 随 $k$ 增大而接近 1（$k=0.5$）', analytic: 0.227, numeric: aMLE(0.5) / aMoM(0.5), tol: 0.002 });
+    rows.push({ name: '同上（$k=2$）', analytic: 0.575, numeric: aMLE(2) / aMoM(2), tol: 0.002 });
+    rows.push({ name: '同上（$k=10$）', analytic: 0.88, numeric: aMLE(10) / aMoM(10), tol: 0.005 });
+    // 效率
+    rows.push({ name: '$t_3$：$f(0)=\\frac{2}{\\pi\\sqrt3}$', analytic: 2 / (Math.PI * Math.sqrt(3)), numeric: tf0(3), tol: 1e-12 });
+    rows.push({ name: '$t_3$，$n=101$：中位数渐近方差（Python 0.01832）', analytic: 0.01832, numeric: 1 / (4 * 101 * tf0(3) ** 2), tol: 1e-5 });
+    rows.push({ name: '正态：ARE → $2/\\pi$（$\\nu=10^6$）', analytic: 2 / Math.PI, numeric: areMedMean(1e6), tol: 1e-5 });
+    const cross = M.quantile_ ? null : null; void cross;
+    let lo = 3, hi = 10; for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (areMedMean(m) > 1) lo = m; else hi = m; }
+    rows.push({ name: '图 7 文字：ARE 在 $\\nu\\approx4.7$ 处穿过 1', analytic: 4.7, numeric: lo, tol: 0.05 });
+    // Merton
+    rows.push({ name: 'Merton：$T=5$，$\\sigma/\\sqrt T$（Python 理论 0.0894）', analytic: 0.0894, numeric: 0.2 / Math.sqrt(5), tol: 5e-5 });
+    rows.push({ name: '读输出：$\\sqrt{252\\cdot78/12}=\\sqrt{1638}\\approx40$', analytic: 40.47, numeric: Math.sqrt(1638), tol: 0.01 });
+    // 习题
+    rows.push({ name: '习题 2：$\\sqrt{2.3/10}$', analytic: 0.48, numeric: Math.sqrt(0.23), tol: 0.0005 });
+    rows.push({ name: '习题 3：MAP $27/48$', analytic: 0.5625, numeric: (18 + 9) / (30 + 18), tol: 1e-12 });
+    rows.push({ name: '习题 4(b)：$0.2/\\sqrt{504}$', analytic: 0.0089, numeric: 0.2 / Math.sqrt(504), tol: 5e-5 });
+    const Rn = SC.rng(31), sh = Array.from({ length: 6000 }, () => { const xs = Array.from({ length: 20 }, () => Rn.normal(0, 2)); const m = M.mean(xs); return Math.sqrt(xs.reduce((a, x) => a + (x - m) ** 2, 0) / 20); });
+    rows.push({ name: '正态 $\\sigma=2$，$n=20$：$n\\Var(\\hat\\sigma)\\approx\\sigma^2/2=2$（模拟）', analytic: 2, numeric: 20 * M.variance(sh), tol: 0.2, note: '小样本有偏，略低于渐近值' });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

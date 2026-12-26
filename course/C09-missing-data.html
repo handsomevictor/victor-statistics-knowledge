@@ -1,0 +1,1692 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C09 缺失数据 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C09">
+<main><h1>C09 缺失数据：看不见的值如何制造偏差</h1>
+<p class="subtitle">真实数据几乎总有空格：小交易所在行情剧烈时宕机，链上指标在节点故障时断档，问卷里亏钱的用户不愿填盈亏，退市的币从数据库里消失。常见的处理有三种：删掉有空格的行，用均值填上，用前一天的价格顶上。它们看起来无害，却可能让均值、波动率、相关系数和 $\beta$ 系统性地偏掉，还会让置信区间窄得不真实。本章先按「缺失是怎么发生的」把缺失分成三类：和什么都无关（完全随机缺失，MCAR），只和看得见的数据有关（随机缺失，MAR），和看不见的那个值本身有关（非随机缺失，MNAR）。然后看删行在每一类下会偏多少。接着讲怎样用看得见的数据把偏差纠正回来，以及怎样把「填补本身的不确定」算进区间：回归估计、加权、多重插补和 EM 算法。最后讨论两种难办的情形：缺失取决于看不见的值本身，以及价格序列里的陈旧价格。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>方法 / 结论</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>缺失是「随机」的吗？怎样精确地说？</td><td>缺失指示变量 $R$；完全随机缺失（MCAR）、随机缺失（MAR）、非随机缺失（MNAR）的定义</td><td>3.1</td></tr>
+<tr><td>直接删掉不完整的行，什么时候没事？</td><td>完整案例分析（CCA）的偏差公式；回归中「看缺失取决于谁」</td><td>3.2</td></tr>
+<tr><td>为什么 MAR 下可以不对缺失机制建模？</td><td>可忽略性、因子化似然、逆概率加权（IPW）</td><td>3.3</td></tr>
+<tr><td>填一个值进去有什么问题？</td><td>均值插补、回归插补、随机回归插补的偏差与「假精确」</td><td>3.4</td></tr>
+<tr><td>怎样把「填补的不确定性」算进标准误？</td><td>多重插补、恰当插补、Rubin 规则、缺失信息比例</td><td>3.5</td></tr>
+<tr><td>不插补，能否直接求最大似然估计（MLE）？</td><td>EM 算法：期望充分统计量、单调性、收敛速度</td><td>3.6</td></tr>
+<tr><td>缺失取决于缺失值本身怎么办？</td><td>选择模型、模式混合模型、$\delta$ 调整与临界点分析</td><td>3.7</td></tr>
+<tr><td>价格序列中的缺失怎样影响 $\beta$ 和波动率？</td><td>前值填充（陈旧价格）的衰减公式、Dimson 修正</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">条件概率、贝叶斯公式与条件独立（<a href="A01-probability.html">A01</a>）</div>
+  <p>本章反复要问：只看「有数据」的那些天，$Y$ 的分布和全部天相比变了没有？回答它要用贝叶斯公式。</p>
+  <p>条件密度 $p(y\mid x)=p(x,y)/p(x)$，是知道 $X=x$ 之后 $Y$ 的分布。用 $R=r$ 表示「有没有数据」这件事的结果，贝叶斯公式说：</p>
+  $$p(y\mid x,r)=\dfrac{\P(R=r\mid x,y)\,p(y\mid x)}{\P(R=r\mid x)}$$
+  <p>如果知道 $x$ 之后，有没有数据和 $y$ 无关，那么 $\P(R=r\mid x,y)$ 就等于 $\P(R=r\mid x)$。分子分母约掉，得到 $p(y\mid x,r)=p(y\mid x)$：分布没有变。这种情形叫「给定 $X$ 后 $R$ 与 $Y$ 条件独立」，记作 $R\perp Y\mid X$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">全期望与全方差公式（<a href="A01-probability.html">A01</a> 3.7）</div>
+  <p>把数据按 $Z$ 分成几组。总平均是各组平均的平均；总方差由两部分组成，一部分是组内的波动，另一部分是组与组之间的差别：</p>
+  $$\E[Y]=\E\big[\E[Y\mid Z]\big],\qquad \Var(Y)=\E\big[\Var(Y\mid Z)\big]+\Var\big(\E[Y\mid Z]\big)$$
+  <p>例如一半日子平均收益是 0，一半是 2，每种日子内部的方差都是 1。组内部分是 1，两个组均值 0 和 2 的方差也是 1，总方差就是 2。</p>
+  <p>3.5 节合并多份插补结果的 Rubin 规则 $T=\bar U+(1+1/m)B$ 就来自这个公式：$Z$ 换成缺失值 $Y_{\text{mis}}$，$\bar U$ 对应组内，$B$ 对应组间。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">二元正态的条件分布与线性回归（<a href="A16-multivariate.html">A16</a> 3.1、<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>知道 BTC 今天的收益 $x$，山寨币的收益 $Y$ 大概是多少、还剩多少不确定？若 $(X,Y)$ 服从二元正态，均值 $(\mu_X,\mu_Y)$，方差 $\sigma_{XX},\sigma_{YY}$，协方差 $\sigma_{XY}$，答案是：</p>
+  $$Y\mid X=x\ \sim\ \N\Big(\mu_Y+\beta(x-\mu_X),\ \ \sigma_{YY}-\frac{\sigma_{XY}^2}{\sigma_{XX}}\Big),\qquad \beta=\frac{\sigma_{XY}}{\sigma_{XX}}.$$
+  <p>均值是一条直线，斜率为 $\beta$。方差是原来的 $\sigma_{YY}$ 减去被 $X$ 解释掉的部分，也可以写成 $\sigma_{Y\mid X}^2=\sigma_{YY}(1-\rho^2)$，A16 里叫 Schur 补。注意本章的 $\sigma_{XX},\sigma_{YY}$ 已经是方差，不用再平方。</p>
+  <p>用样本来估这条直线，就是 A11 的最小二乘（OLS）：$\hat\beta_1=S_{xy}/S_{xx}$，$\hat\beta_0=\bar y-\hat\beta_1\bar x$，其中 $S_{xx}=\sum(x_i-\bar x)^2$，$S_{xy}=\sum(x_i-\bar x)(y_i-\bar y)$。点到直线的竖直距离叫残差，残差平方和 $\text{RSS}=\sum(y_i-\hat\beta_0-\hat\beta_1x_i)^2$ 用来估条件方差。本章的插补和 EM 都要用到这条直线和它周围的波动。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">似然、MLE 与 Fisher 信息（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>似然 $L(\theta)=p(\text{数据}\mid\theta)$ 是把数据固定、把参数当变量：看每个 $\theta$ 下，手上这批数据出现的可能性有多大。最大似然估计（MLE）选让它最大的那个参数，$\hat\theta=\argmax_\theta\log L(\theta)$。</p>
+  <p>对数似然在最高点附近越尖，参数估得越准。「有多尖」用 Fisher 信息 $I(\theta)=-\partial^2\log L/\partial\theta^2$ 来量，$\Var(\hat\theta)\approx I(\hat\theta)^{-1}$。</p>
+  <p>3.3 节要用一个简单的事实：若似然能写成两个因子的乘积 $L(\theta,\phi)=L_1(\theta)L_2(\phi)$，且 $\theta,\phi$ 的取值互不约束，那么找最好的 $\theta$ 时，$L_2$ 只是一个常数，可以丢掉。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">后验与后验预测分布（<a href="A13-bayesian.html">A13</a>）</div>
+  <p>后验 $p(\theta\mid y)\propto p(y\mid\theta)p(\theta)$ 是看完数据之后对参数的判断。想预测一个还没看到的值 $\tilde y$，有两份不确定：参数不确定，参数已知时 $\tilde y$ 仍会随机波动。后验预测分布把两份都算进去：</p>
+  $$p(\tilde y\mid y)=\int p(\tilde y\mid\theta)\,p(\theta\mid y)\,\d\theta$$
+  <p>从它抽样分两步：先从后验抽一个参数 $\theta^*$，再从 $p(\tilde y\mid\theta^*)$ 抽 $\tilde y$。3.5 节的「恰当插补」就是对缺失值做这两步。</p>
+  <p>对正态线性回归，取常用的无信息先验 $p(\beta,\sigma^2)\propto1/\sigma^2$，参数的后验有现成的形式：$\sigma^2\mid y\sim\text{RSS}/\chi^2_{n-p}$，也就是残差平方和除以一个卡方随机数，$p$ 是系数的个数；$\beta\mid\sigma^2,y\sim\N\big(\hat\beta,\sigma^2(X^\top X)^{-1}\big)$，以最小二乘估计为中心，散开的程度就是它的抽样方差。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">EM 算法与证据下界（<a href="B08-clustering.html">B08</a> 3.2）</div>
+  <p>模型里有看不见的量 $z$（隐变量）时，似然往往不好直接最大化。EM 的办法是换一个好处理的下界，一步一步往上推。对任何一个分布 $q(z)$，由 Jensen 不等式：</p>
+  $$\log p(x;\theta)\ge\sum_zq(z)\log\frac{p(x,z;\theta)}{q(z)}$$
+  <p>E 步取 $q(z)=p(z\mid x;\theta^{(t)})$，让下界在当前参数处刚好碰到真正的对数似然。M 步再选 $\theta$，把下界推到最高。下界升高，对数似然至少跟着升这么多，所以它单调不减。B08 里看不见的是「每个点属于哪个簇」，本章里看不见的就是缺失值。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">选择偏差与逆概率加权（<a href="C01-causal-inference-1.html">C01</a>、<a href="C02-causal-inference-2.html">C02</a> 3.2）</div>
+  <p>C01 讲过：直接比较得到的差别 = 真实效应 + 选择偏差。偏差的来源是「谁进入了样本」和结果有关。缺失数据是同一个问题：有数据的日子，不一定能代表全部日子。</p>
+  <p>C02 的纠正办法是加权。样本来自分布 $q$，而你想要的是 $p$ 下的均值，就给每个样本乘以权重 $p/q$。逆概率加权（IPW）用的权重是 $1/e(X)$，$e(X)$ 是这类人被处理的概率。它在两个条件下成立：条件可交换（$X$ 相同的人，谁被处理和结果无关）和重叠（每类人都有机会被处理）。</p>
+  <p>换到本章：「被观测到」相当于「被处理」，观测概率 $\pi(X)=\P(R=1\mid X)$ 相当于 $e(X)$，MAR 假设相当于条件可交换。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>缺失指示变量</td><td>response / missingness indicator</td><td>$R_i=1$ 表示 $Y_i$ 被观测到，$R_i=0$ 表示缺失</td></tr>
+<tr><td>完全随机缺失</td><td>MCAR, missing completely at random</td><td>谁缺和任何数据都无关，不管是看到的还是没看到的</td></tr>
+<tr><td>随机缺失</td><td>MAR, missing at random</td><td>谁缺只和已经看到的数据有关；看到的数据相同，缺不缺就和缺失值本身无关</td></tr>
+<tr><td>非随机缺失</td><td>MNAR, missing not at random</td><td>把看到的数据都考虑进去之后，谁缺仍然和没看到的那个值本身有关</td></tr>
+<tr><td>可忽略性</td><td>ignorability</td><td>MAR 成立，且数据模型和缺失机制的参数互不约束时，用似然做推断可以不管缺失机制长什么样</td></tr>
+<tr><td>完整案例分析</td><td>complete-case analysis (CCA), listwise deletion</td><td>任何变量有缺失的行都删掉，只用完整的行</td></tr>
+<tr><td>因子化似然</td><td>factored likelihood</td><td>当缺失模式是单调的（例如 $X$ 从不缺、只有 $Y$ 会缺），把观测数据的似然拆成几个可以分别最大化的因子</td></tr>
+<tr><td>单一插补</td><td>single imputation</td><td>每个缺失值只填一个数，然后当作完整数据分析</td></tr>
+<tr><td>多重插补</td><td>multiple imputation (MI)</td><td>每个缺失值填 $m$ 个不同的抽样值，得到 $m$ 份完整数据，分别分析后合并</td></tr>
+<tr><td>恰当插补</td><td>proper imputation</td><td>先随机抽一组模型参数，再抽缺失值，这样参数估不准的那份不确定也算了进去</td></tr>
+<tr><td>Rubin 规则</td><td>Rubin's rules</td><td>合并 $m$ 份结果：点估计取平均，方差 = 组内 + $(1+1/m)\times$ 组间</td></tr>
+<tr><td>缺失信息比例</td><td>fraction of missing information (FMI), $\lambda$</td><td>估计值的总方差里，由缺失造成的占多大比例</td></tr>
+<tr><td>EM 算法</td><td>expectation–maximization</td><td>有些值看不见时的估计办法：先按当前参数猜它们，再按猜的结果更新参数，来回交替，直到不再变化</td></tr>
+<tr><td>期望充分统计量</td><td>expected sufficient statistics</td><td>充分统计量是概括数据的几个汇总数，例如 $\sum y_i$、$\sum y_i^2$。有缺失时算不出来，就换成给定观测数据下的条件期望</td></tr>
+<tr><td>选择模型 / 模式混合模型</td><td>selection model / pattern-mixture model</td><td>MNAR 的两种写法。选择模型 $p(y)p(r\mid y)$：先有数据，再决定哪些缺。模式混合模型 $p(r)p(y\mid r)$：按缺不缺分组，每组各有自己的分布</td></tr>
+<tr><td>临界点分析</td><td>tipping-point analysis</td><td>找出偏离 MAR 多远时结论会被推翻</td></tr>
+<tr><td>前值填充 / 陈旧价格</td><td>LOCF / stale price</td><td>缺失时沿用上一个观测值；价格序列中表现为价格「停住」</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01：条件概率、全期望与全方差公式</li>
+      <li>A07：似然与 MLE；A13：后验预测</li>
+      <li>A11 / A16：OLS 与二元正态条件分布</li>
+      <li>B08：EM 算法；C02：逆概率加权</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>判断一个具体场景属于 MCAR、MAR 还是 MNAR，并说清楚哪些可以检验、哪些不能</li>
+      <li>推导完整案例分析的偏差，判断删除缺失行后回归系数是否仍然无偏</li>
+      <li>解释均值插补、回归插补为什么会扭曲方差与相关、并让区间过窄</li>
+      <li>做多重插补并用 Rubin 规则合并，读懂 $\lambda$ 与自由度</li>
+      <li>为二元正态写出 EM 的 E 步与 M 步，并知道它收敛到哪里</li>
+      <li>在 MNAR 下做 $\delta$ 调整的敏感性分析；识别价格序列中陈旧价格造成的 $\beta$ 衰减</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：宕机的交易所</h2>
+<p>你在研究一个只在某家小交易所上市的山寨币，想知道它的日均收益、波动率和对 BTC 的 $\beta$，也就是 BTC 动 1% 时它跟着动多少。BTC 的价格来自大交易所，从不缺失。但这家小交易所的数据接口并不稳定：BTC 暴跌的日子里流量激增，它经常宕机，那天山寨币的收盘价就拿不到。一年下来，40% 的日子没有山寨币的数据。</p>
+<p><strong>朴素做法一：删掉没有数据的日子。</strong>宕机多半发生在 BTC 下跌的日子，所以删掉的主要是这些日子。山寨币和 BTC 高度相关，那几天它多半也在跌。剩下的日子平均收益偏高、波动偏小，你会高估它的收益、低估它的风险。在本章的模拟中（相关系数 $\rho=0.7$，缺失率 40%），这种删除让日均收益偏高约 0.3 个标准差。对 BTC 的 $\beta$ 倒没有偏，因为缺哪些天只取决于 BTC，3.2 节会说明原因。</p>
+<p><strong>朴素做法二：用山寨币的平均收益填上。</strong>这个平均收益本身就是从被删减过的日子算出来的，偏差原封不动。而且你往数据里塞了 40% 一模一样的数，样本方差被压小，与 BTC 的相关也被稀释。</p>
+<p><strong>朴素做法三：沿用前一天的价格。</strong>宕机那天收益变成 0，恢复那天的收益是两天的累计。假设 BTC 周一暴跌，山寨币当天其实跌了 4%，周二又涨回 1%。你的表里写的却是周一 0、周二 −3%（按对数收益算）。BTC 暴跌那天山寨币看上去纹丝不动，第二天才补跌，用同一天的收益做回归，$\beta$ 就被严重低估。</p>
+<p>那应该怎么办？关键在于：<em>缺失与否取决于 BTC 的收益，而 BTC 的收益我们看得见</em>。只看 BTC 收益相同的那些日子，山寨币有没有数据就像抛硬币，和它自己当天的收益无关。这种情形叫<strong>随机缺失</strong>。它给出两条纠偏的路：</p>
+<ul>
+  <li><strong>学规律，再补上。</strong>用有数据的日子学到「BTC 涨跌这么多时，山寨币通常怎么走」，再把它用到缺失的日子上。3.3–3.6 节的回归估计、多重插补和 EM 算法走的都是这条路。</li>
+  <li><strong>给留下来的日子加权。</strong>BTC 下跌的日子被删得多，就让留下来的那几天各代表更多天，把份额补回来。这是 3.3 节的逆概率加权。</li>
+</ul>
+<p>还有一种更麻烦的情形：宕机取决于山寨币<em>自身</em>的暴跌，比如这家交易所专门在自己的币崩盘时「维护」。这叫<strong>非随机缺失</strong>。这时，看得见的数据无法告诉你缺失的那些日子有多糟。能做的是敏感性分析：假设它们比预计的糟一点、再糟一点，看结论什么时候会变（3.7 节）。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 记号与三种缺失机制</h3>
+<p>「这些数据是随机缺失的」这句话在日常用语里很含糊。本节把它说准确：先用一个变量记下「谁缺了」，再看这个变量和数据是什么关系。</p>
+<p>设有 $n$ 个单位（天、用户、币种），每个单位记录了几个变量。假如什么都没缺，数据是一张表：一行一个单位，一列一个变量，记作 $Y_{\text{com}}$。缺失指示矩阵 $R$ 与它同形状：$R_{ij}=1$ 表示第 $i$ 行第 $j$ 列被观测到，$R_{ij}=0$ 表示缺失。按照 $R$，$Y_{\text{com}}$ 拆成看得见的部分 $Y_{\text{obs}}$ 和看不见的部分 $Y_{\text{mis}}$。</p>
+<p>这里有两个模型要分清：</p>
+<ul>
+  <li><strong>数据的模型</strong> $p(Y_{\text{com}}\mid\theta)$：收益本身怎样分布，参数是 $\theta$。我们关心的是它。</li>
+  <li><strong>缺失机制</strong> $p(R\mid Y_{\text{obs}},Y_{\text{mis}},\phi)$：给定数据后，哪些格子会缺，参数是 $\phi$。$R$ 本身也是随机的，这就是它的分布。</li>
+</ul>
+<p>本章的主例只有两列。$X$ 是 BTC 的日收益，永远观测到；$Y$ 是山寨币的日收益，可能缺失。两者都标准化成均值 0、方差 1，$(X,Y)$ 服从相关系数 $\rho=0.7$ 的二元正态。因为只有 $Y$ 会缺，每天只要一个 $R_i\in\{0,1\}$ 就够了。另外记观测概率 $\pi(x,y)=\P(R=1\mid X=x,Y=y)$，缺失比例 $f=n_{\text{mis}}/n$，$n_{\text{mis}}$ 是缺失的天数。</p>
+<p>三种机制的区别，只在于「缺不缺」可以依赖什么：</p>
+
+<div class="box def" id="fx-1">
+  <div class="box-title">三种缺失机制（Rubin 1976）</div>
+  <ul style="margin:0">
+    <li><strong>MCAR</strong>（完全随机缺失）：$p(R\mid Y_{\text{obs}},Y_{\text{mis}},\phi)=p(R\mid\phi)$。缺失与数据完全无关，例如 API 随机丢包。</li>
+    <li><strong>MAR</strong>（随机缺失）：$p(R\mid Y_{\text{obs}},Y_{\text{mis}},\phi)=p(R\mid Y_{\text{obs}},\phi)$。缺失只取决于观测到的数据，例如宕机只取决于（看得见的）BTC 收益。</li>
+    <li><strong>MNAR</strong>（非随机缺失）：上式不成立，缺失还取决于 $Y_{\text{mis}}$，例如宕机取决于山寨币自己的收益。</li>
+  </ul>
+</div>
+<p>用一个具体场景区分后两种。假设 BTC 跌 5% 的日子有 10 天，其中 8 天宕机。MAR 是说：这 8 天和另外 2 天相比，山寨币自己的涨跌没有系统差别，谁宕机只是运气。MNAR 是说：即使同样是 BTC 跌 5% 的日子，也是山寨币跌得更惨的那几天更容易宕机。</p>
+<p>为了做模拟，要给缺失概率定一个具体的式子。本章用 S 形的逻辑斯蒂函数，它把任何数变成 0 到 1 之间的概率：</p>
+$$\P(R_i=0\mid x_i,y_i)=\operatorname{expit}(a-\gamma z_i),\qquad \operatorname{expit}(t)=\frac{1}{1+e^{-t}},\qquad z_i=\begin{cases}\text{无（取 }\gamma=0\text{）} & \text{MCAR}\\ x_i & \text{MAR}\\ y_i & \text{MNAR}\end{cases}$$
+<p>$z_i$ 是决定缺失的那个变量：MAR 时是 BTC 的收益，MNAR 时是山寨币自己的收益。$\gamma\ge0$ 是<strong>选择强度</strong>：$\gamma$ 越大，$z$ 低的日子越容易缺，也就是「越跌越宕机」。截距 $a$ 控制总的缺失率。它由方程 $\E[\operatorname{expit}(a-\gamma Z)]=f$、$Z\sim\N(0,1)$ 反解出来，没有现成公式，用数值方法求。</p>
+<p>代入一组数看看。缺失率 $f=0.4$、$\gamma=1.5$ 时，$a=-0.5723$（Python [2]）。$z=-1$ 的日子，缺失概率约 72%；$z=0$ 时约 36%；$z=1$ 时只有约 11%。</p>
+<p>三点容易误解的地方：</p>
+<ul>
+  <li><strong>MAR 不是「随便乱缺」的意思。</strong>MAR 下缺失可以很有规律，比如暴跌日几乎全缺，只要这种规律能被看得见的变量完全解释。它的「随机」是有条件的：$R\perp Y_{\text{mis}}\mid Y_{\text{obs}}$，看得见的数据相同时，缺不缺才和缺失值无关。</li>
+  <li><strong>属于哪种机制，取决于你手上有哪些变量。</strong>同一份数据，分析时如果把 BTC 收益丢掉，原本的 MAR 就变成了 MNAR：缺失取决于一个没进入分析的变量，而它又与 $Y$ 相关。所以实务中最重要的一条原则是：把可能解释缺失的变量都保留下来，用到后面的分析里。3.4 节以后会用模型去填缺失值，这些变量都要放进那个模型。</li>
+  <li><strong>MCAR 可以被数据推翻，MAR 与 MNAR 却无法用数据区分。</strong>如果是 MCAR，缺失组和观测组在所有看得见的变量上应该同分布，所以可以比较两组的 $X$；Little（1988）的 MCAR 检验把这个比较推广到多个变量。MAR 与 MNAR 的区别则在于缺失值本身，而缺失值恰恰没看到。Molenberghs 等（2008）证明：每个 MNAR 模型都有一个 MAR 模型，对观测数据拟合得完全一样好。区分它们只能靠领域知识。</li>
+</ul>
+
+<div class="viz" id="viz-mech">
+  <p class="viz-title"><span class="viz-no">图 1</span>三种缺失机制：哪些点不见了？</p>
+  <p class="viz-desc">这张图让你看三种机制各自删掉了哪些天，以及剩下的 $Y$ 因此偏了多少。左图每个点是一天，横轴是 BTC 收益，纵轴是山寨币收益：蓝点是观测到的天，空心橙圈是缺失的天（模拟中我们知道它们的真实值，分析者看不到）。右图是 $Y$ 的直方图：灰色是全部的天，蓝色只用观测到的天，竖线是各自的均值。模拟 600 天，$\rho=0.7$。</p>
+  <div class="controls" id="ctl-mech"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mech-s" style="height:360px"></div>
+    <div class="sc-chart" id="ch-mech-h" style="height:360px"></div>
+  </div>
+  <div id="ro-mech"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持缺失率 0.40、选择强度 $\gamma=1.5$，依次点「MCAR」「MAR（取决于 X）」「MNAR（取决于 Y）」，看左图橙圈的位置和右图两条竖线的距离。</li>
+      <li>在「MAR（取决于 X）」下把 $\gamma$ 拖到 3，再拖到 0。</li>
+      <li>每次切换后，看图下读数里的「观测组与缺失组的 $\bar X$ 之差」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MCAR：橙圈均匀散布，两个直方图几乎重合，均值差接近 0。删掉的天没有特别之处，所以剩下的天仍能代表全体。</li>
+      <li>MAR：橙圈集中在左侧，也就是 BTC 跌的日子。$Y$ 与 $X$ 相关，左侧的 $Y$ 平均也低，删掉它们，剩下的 $Y$ 就整体右移。</li>
+      <li>MNAR：橙圈集中在下方，直接删掉了 $Y$ 低的日子，所以右移得更多。$\gamma=0$ 时缺失不再看任何变量，MAR、MNAR 都退化为 MCAR。</li>
+      <li>MAR 与 MNAR 下，观测组与缺失组的 $\bar X$ 都明显不同，$t$ 统计量远大于 2，所以能拒绝 MCAR。但两种机制下都有这个差异，它不能告诉你究竟是 MAR 还是 MNAR。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 完整案例分析：偏差从哪里来</h3>
+<p>最省事的做法是删掉不完整的行，只用 $R_i=1$ 的单位。这叫完整案例分析（complete-case analysis，CCA）。它算出来的均值，瞄准的不是全体的 $\E[Y]$，而是「有数据的那些天」的 $\E[Y\mid R=1]$。两者差多少？可以精确写出来：</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">完整案例均值的偏差</div>
+  $$\E[Y\mid R=1]-\E[Y]=\frac{\Cov\big(Y,\ \pi(X,Y)\big)}{\E[\pi(X,Y)]}.$$
+  <p>MCAR 下 $\pi$ 为常数，偏差为 0。若缺失只取决于 $X$（MAR）且 $\E[Y\mid X]=\mu_Y+\beta(X-\mu_X)$，偏差 $=\beta\big(\E[X\mid R=1]-\E[X]\big)$。</p>
+</div>
+<p>分子是 $Y$ 与「被观测到的概率」的协方差，分母是平均的观测概率。收益越高的日子越容易有数据，协方差就为正，删行后的均值就偏高。</p>
+<p>用三天验证一下。真实收益是 $-3,\ 0,\ 3$，被观测到的概率分别是 $0.2,\ 0.5,\ 0.8$。真实平均是 0，平均观测概率是 0.5。协方差是 $(-3\times0.2+0\times0.5+3\times0.8)/3=0.6$，按公式，偏差是 $0.6/0.5=1.2$。直接按观测概率加权求平均也一样：$(-0.6+0+2.4)/(0.2+0.5+0.8)=1.2$。</p>
+<p>推导的思路是：先把条件期望写成一个比值，再把分子拆成「协方差 + 均值的乘积」。最后三行单独处理 MAR 的情形。</p>
+<p>有两处要先说明。$\ind\{R=1\}$ 是指示函数，$R=1$ 时取 1，否则取 0。第五行用的全协方差公式和全方差公式是同一个道理：总的协方差 = 组内协方差的平均 + 组均值之间的协方差。这里按 $X$ 分组，同一组里 $\pi(X)$ 是常数，所以 $\Cov(Y,\pi(X)\mid X)=0$，组内那一份就没有了。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[Y\mid R=1] &= \frac{\E[Y\,\ind\{R=1\}]}{\P(R=1)} && \text{条件期望的定义} \\
+&= \frac{\E\big[Y\,\E[\ind\{R=1\}\mid X,Y]\big]}{\E\big[\E[\ind\{R=1\}\mid X,Y]\big]} && \text{全期望公式，先对 }R\text{ 取平均} \\
+&= \frac{\E[Y\,\pi(X,Y)]}{\E[\pi(X,Y)]} && \E[\ind\{R=1\}\mid X,Y]=\pi(X,Y) \\
+&= \frac{\Cov(Y,\pi)+\E[Y]\E[\pi]}{\E[\pi]}=\E[Y]+\frac{\Cov(Y,\pi)}{\E[\pi]} && \E[UV]=\Cov(U,V)+\E U\,\E V \\
+\text{MAR：}\ \Cov\big(Y,\pi(X)\big) &= \Cov\big(\E[Y\mid X],\pi(X)\big) && \text{全协方差公式，组内那份为 0} \\
+&= \beta\,\Cov\big(X,\pi(X)\big) && \E[Y\mid X]\text{ 是 }X\text{ 的直线，斜率 }\beta \\
+\Rightarrow\ \text{偏差} &= \beta\,\frac{\Cov(X,\pi(X))}{\E[\pi(X)]}=\beta\big(\E[X\mid R=1]-\E[X]\big) && \text{对 }X\text{ 重复第 1–4 行}
+\end{aligned}
+$$
+</div>
+<p>MAR 的结论可以这样读：删行先让 $X$ 的均值偏了一截，再乘以斜率 $\beta$ 传到 $Y$ 上。</p>
+<p>代入主例，$\mu_X=0$，$\beta=\rho=0.7$。记 $m(\gamma)=\E[Z\mid R=1]$，它是「决定缺失的那个变量」在有数据的日子里的平均值，$Z$ 是标准正态变量。MAR 时缺失由 $X$ 决定，$X$ 的均值偏了 $m(\gamma)$，传到 $Y$ 上要乘以斜率 $\rho$，偏差是 $\rho\,m(\gamma)$。MNAR 时缺失直接由 $Y$ 决定，偏差就是 $m(\gamma)$ 本身。</p>
+<p>缺失率 $f=0.4$、$\gamma=1.5$ 时，$m=0.4269$。MAR 的理论偏差是 $0.7\times0.4269=0.2988$，MNAR 是 $0.4269$。Python [2] 的模拟结果是 $0.3015$ 和 $0.4280$，与理论吻合。波动也被低估了：真值是 1，MAR 下算出的标准差是 0.933，MNAR 下是 0.860。</p>
+<p>即使在 MCAR 下没有偏差，删行也浪费信息。$n$ 天只用了 $n_{\text{cc}}=(1-f)n$ 天，标准误放大到 $1/\sqrt{1-f}$ 倍；缺 40% 时约为 1.29 倍。变量多的时候浪费更严重：若有 10 个变量，每个独立地缺 5%，完整的行只剩 $0.95^{10}\approx60\%$。</p>
+
+<h4>回归中的 CCA：看缺失取决于谁</h4>
+<p>用删行后的数据算均值有偏，算回归系数却不一定有偏。关键看缺失是否取决于<em>因变量</em>，也就是回归要解释的那个变量：</p>
+<div class="box prop" id="fx-3">
+  <div class="box-title">CCA 回归的无偏条件</div>
+  <p>假设给定自变量 $X$ 后 $R$ 与因变量 $Y$ 条件独立，即 $\P(R=1\mid x,y)=\P(R=1\mid x)$。那么完整案例中 $Y$ 对 $X$ 的条件分布与总体相同，CCA 回归（OLS、广义线性模型 GLM、分位数回归……）对 $p(y\mid x)$ 的参数一致，也就是样本越多越靠近真值。</p>
+  <p>这个结论与缺失取决于 $X$ 的程度无关。<em>即使缺的是 $X$ 本身，而且缺不缺就取决于 $X$ 自己的值（MNAR），它也成立</em>。反之，若缺失取决于因变量，CCA 回归一般有偏。</p>
+</div>
+<p>理由在前置回顾里见过：用贝叶斯公式写出「有数据的日子里」$Y$ 的条件分布，看它和总体的是否相同。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(y\mid x,R=1) &= \frac{\P(R=1\mid x,y)\,p(y\mid x)}{\P(R=1\mid x)} && \text{贝叶斯公式，全程在 }X=x\text{ 的条件下} \\
+&= \frac{\P(R=1\mid x)\,p(y\mid x)}{\P(R=1\mid x)} && \text{假设：}\P(R=1\mid x,y)\text{ 不依赖 }y \\
+&= p(y\mid x) && \text{上下约掉，要求 }\P(R=1\mid x)>0
+\end{aligned}
+$$
+</div>
+<p>这三行的意思是：删行只改变了各种 $x$ 出现得多还是少，没有改变每个 $x$ 处 $Y$ 怎样分布。回归要学的正是每个 $x$ 处 $Y$ 怎样分布，所以不受影响。不过这要求回归的形式设对了。假如真实关系是弯的，你却拟合一条直线，那么各种 $x$ 的比例一变，拟合出的直线也会跟着变。</p>
+<p>同一份数据，换一个回归方向，结论就可能反过来。MAR 时缺失取决于 $X$。用 $X$ 解释 $Y$，$X$ 是自变量，斜率没问题；反过来用 $Y$ 解释 $X$，$X$ 成了因变量，斜率就有偏。MNAR 时缺失取决于 $Y$，情况正好相反。Python [2] 的结果如下，两个方向的真值都是 0.7：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>机制</th><th>$Y$ 对 $X$ 的斜率</th><th>$X$ 对 $Y$ 的斜率</th></tr></thead>
+<tbody>
+<tr><td>MAR（缺失取决于 $X$）</td><td>0.701</td><td>0.595（偏低）</td></tr>
+<tr><td>MNAR（缺失取决于 $Y$）</td><td>0.594（偏低）</td><td>0.699</td></tr>
+</tbody></table></div>
+<p>所以不要笼统地问「这份数据有没有偏」，要问<em>「用它估计某个具体的量，有没有偏」</em>。</p>
+
+<div class="viz" id="viz-bias">
+  <p class="viz-title"><span class="viz-no">图 2</span>三种机制下完整案例分析的偏差</p>
+  <p class="viz-desc">这张图把上面两个结论画出来：左图看均值偏多少，右图看斜率偏不偏。横轴都是选择强度 $\gamma$，越往右，缺失越「挑日子」。左图纵轴是 CCA 均值的偏差，实线为理论值 $\rho\,m(\gamma)$（MAR）与 $m(\gamma)$（MNAR），点为模拟，每个点用 $n=4000$ 天。右图纵轴是 CCA 中 $Y$ 对 $X$ 的回归斜率（模拟），虚线为真值 $\rho$。</p>
+  <div class="controls" id="ctl-bias"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bias-m"></div>
+    <div class="sc-chart" id="ch-bias-b"></div>
+  </div>
+  <div id="ro-bias"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把缺失率从 0.1 拖到 0.7，看左图两条曲线抬高多少。</li>
+      <li>把相关系数 $\rho$ 从 0.7 拖到 0，再拖到 0.95，看左图哪条曲线会动。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MCAR 的点始终在 0 附近。MAR 与 MNAR 的偏差随 $\gamma$ 单调增大，模拟点落在理论曲线附近。</li>
+      <li>缺失率越高，两条曲线抬得越高。$\gamma=1.5$、$\rho=0.7$ 时，缺失率从 0.1 升到 0.7，MAR 的理论偏差从约 0.09 升到约 0.53，MNAR 从约 0.12 升到约 0.76。删掉的天越多，剩下的就越集中在涨得好的那些日子，越不能代表全体。</li>
+      <li>MAR 的均值偏差与 $\rho$ 成正比。$\rho=0$ 时 $X$ 与 $Y$ 无关，「按 $X$ 删」对 $Y$ 来说就像随机删，偏差消失。MNAR 的曲线不随 $\rho$ 变，因为它直接按 $Y$ 删。</li>
+      <li>右图中，MAR 的斜率始终在 $\rho$ 附近，因为缺失取决于自变量。MNAR 的斜率随 $\gamma$ 增大越来越偏低，因为它专门删掉 $Y$ 低的点，剩下的点看起来更平。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-reg">
+  <p class="viz-title"><span class="viz-no">图 3</span>完整案例回归：缺失取决于自变量还是因变量？</p>
+  <p class="viz-desc">这张图让你亲眼看到，同一批缺失在一个回归方向上无害，在另一个方向上有害。灰线用全部数据拟合（含缺失值的真实值），橙线只用完整案例拟合；两条线明显分开，就说明有偏差。横轴总是所选回归的自变量，纵轴总是因变量。模拟 800 天，缺失率 40%。</p>
+  <div class="controls" id="ctl-reg"></div>
+  <div class="sc-chart" id="ch-reg" style="height:360px"></div>
+  <div id="ro-reg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>机制选「MAR：取决于 X」，依次点「Y 对 X」与「X 对 Y」，比较灰线和橙线。</li>
+      <li>机制换成「MNAR：取决于 Y」，再看两个方向。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>缺失取决于横轴变量（自变量）时，两条线几乎重合，只差抽样误差。多次重新采样，斜率的差值有正有负，通常在 ±0.08 以内。原因是删掉的点主要在横轴的一侧，而每个横坐标处剩下的点，上下分布没有变。</li>
+      <li>缺失取决于纵轴变量（因变量）时，底部的点被削掉，完整案例的回归线变平，斜率明显低于全数据。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) 某交易所在维护窗口（每周二凌晨）不提供数据，你研究的是日收益。这是哪种机制？(b) 链上地址余额的数据缺失多发生在大户上（大户更倾向于隐私保护），你要估计平均余额。是哪种机制？CCA 偏向哪边？(c) MAR 下用 CCA 估计 $Y$ 对 $X$ 的回归，有偏吗？估计 $Y$ 的均值呢？</p>
+  <p><strong>答</strong>：(a) 若收益与星期几无关，是 MCAR。若周二的收益有系统性特征，而「星期几」被纳入了分析，就是 MAR。(b) 缺失取决于余额本身，是 MNAR。缺的多是大户，剩下的平均余额就偏低。(c) 回归没有偏差，因为缺失取决于自变量。均值有偏，偏差是 $\beta(\E[X\mid R=1]-\E[X])$。</p>
+</details>
+<h3>3.3 可忽略性：为什么 MAR 下不必对缺失机制建模</h3>
+<p>3.2 节说明，MAR 下直接删行，均值会偏。要纠正它，是不是得先弄清楚交易所宕机的规律？本节的答案是：如果是 MAR，再加上一个通常都满足的条件，用似然做估计时就不需要。这个条件写在下面的定理里。</p>
+<p>先看我们到底观测到了什么。除了看得见的数值 $Y_{\text{obs}}$，还有「哪些值缺了」，也就是 $R$；它本身也是数据。完整的似然应当是两者的联合分布 $(Y_{\text{obs}},R)$。没看到的值 $Y_{\text{mis}}$ 有各种可能，要把这些可能全部加起来，也就是对它积分：</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">可忽略性（Rubin 1976）</div>
+  <p>若缺失机制是 MAR，且 $\theta$ 与 $\phi$ 的取值互不约束（「参数相异」），则</p>
+  $$p(Y_{\text{obs}},R\mid\theta,\phi)=p(Y_{\text{obs}}\mid\theta)\cdot p(R\mid Y_{\text{obs}},\phi),$$
+  <p>对 $\theta$ 的似然推断（MLE、似然比检验）与贝叶斯推断（若先验也独立）只需要 $p(Y_{\text{obs}}\mid\theta)=\int p(Y_{\text{obs}},Y_{\text{mis}}\mid\theta)\,\d Y_{\text{mis}}$，缺失机制可以忽略。</p>
+</div>
+<p>框里的式子把似然拆成两块。左边一块只含 $\theta$（收益怎样分布），右边一块只含 $\phi$（什么时候宕机）。我们关心的是 $\theta$，右边那块对它来说只是一个常数，丢掉不影响最大化的结果。「参数相异」的意思是：知道宕机规律的参数 $\phi$，并不会限制 $\theta$ 能取哪些值。</p>
+<p>推导的关键在第三行。MAR 让缺失机制里不再出现 $Y_{\text{mis}}$，于是它可以提到积分外面：</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(Y_{\text{obs}},R\mid\theta,\phi) &= \int p(Y_{\text{obs}},Y_{\text{mis}},R\mid\theta,\phi)\,\d Y_{\text{mis}} && \text{没看到的部分取各种值都有可能，全部积掉} \\
+&= \int p(Y_{\text{obs}},Y_{\text{mis}}\mid\theta)\,p(R\mid Y_{\text{obs}},Y_{\text{mis}},\phi)\,\d Y_{\text{mis}} && \text{乘法法则：数据模型} \times \text{缺失机制} \\
+&= \int p(Y_{\text{obs}},Y_{\text{mis}}\mid\theta)\,p(R\mid Y_{\text{obs}},\phi)\,\d Y_{\text{mis}} && \text{MAR：机制不依赖 }Y_{\text{mis}} \\
+&= p(R\mid Y_{\text{obs}},\phi)\int p(Y_{\text{obs}},Y_{\text{mis}}\mid\theta)\,\d Y_{\text{mis}} && \text{与 }Y_{\text{mis}}\text{ 无关的因子提到积分外} \\
+&= p(R\mid Y_{\text{obs}},\phi)\,p(Y_{\text{obs}}\mid\theta) && \text{把 }Y_{\text{mis}}\text{ 积掉，剩下 }Y_{\text{obs}}\text{ 的分布}
+\end{aligned}
+$$
+</div>
+<p>「可忽略」很容易误解。能忽略的是<em>缺失机制</em>，不是缺失的行。$p(Y_{\text{obs}}\mid\theta)$ 里包含不完整的行中看得见的部分，也就是缺 $Y$ 的那些天的 $X$。纠正偏差靠的正是这部分信息，把整行删掉就丢了。</p>
+<p>还有一个理论上的细节。如果关心的是 $\hat\theta$ 在重复抽样中的波动，例如它的方差，严格说要求 MAR 对所有可能出现的数据集都成立，而不只是对手上这一份成立。Seaman 等（2013）称之为「处处 MAR」。这个区别在实践中很少造成问题。</p>
+
+<h4>因子化似然：二元正态的闭式 MLE</h4>
+<p>现在把这个结论用到主例上，看它具体给出什么估计。主例的缺失模式是<strong>单调</strong>的：$X$ 总是观测到，$Y$ 有时缺失。这时似然可以整理成很简单的样子，不用迭代就能求出 MLE。</p>
+<p>做法是把每一天的联合密度写成「$X$ 的分布 × 知道 $X$ 之后 $Y$ 的分布」，再把同类的因子收到一起：</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(Y_{\text{obs}}\mid\theta) &= \prod_{i:R_i=1}p(x_i,y_i\mid\theta)\prod_{i:R_i=0}\int p(x_i,y\mid\theta)\,\d y && \text{完整行用联合密度，缺 }Y\text{ 的行对 }y\text{ 积分} \\
+&= \prod_{i:R_i=1}p(x_i\mid\theta)\,p(y_i\mid x_i,\theta)\prod_{i:R_i=0}p(x_i\mid\theta) && p(x,y)=p(x)p(y\mid x)\text{；}\textstyle\int p(y\mid x)\d y=1 \\
+&= \underbrace{\prod_{i=1}^np(x_i\mid\mu_X,\sigma_{XX})}_{\text{全部 }n\text{ 个 }x}\ \cdot\ \underbrace{\prod_{i:R_i=1}p(y_i\mid x_i;\beta_0,\beta_1,\sigma^2_{Y\mid X})}_{\text{完整案例上的回归}} && \text{同类因子归到一起}
+\end{aligned}
+$$
+</div>
+<p>最后一行有两个因子。第一个只涉及 $X$，用全部 $n$ 天；第二个是「$Y$ 对 $X$ 的回归」，只用有数据的天。</p>
+<p>能不能分开最大化？原来的参数是 $(\mu_X,\mu_Y,\sigma_{XX},\sigma_{XY},\sigma_{YY})$，现在换成了 $(\mu_X,\sigma_{XX},\beta_0,\beta_1,\sigma^2_{Y\mid X})$。两组参数可以一一对应地互相换算，而且五个新参数的取值互不约束，所以两个因子可以<em>分别</em>最大化：</p>
+<ul>
+  <li>第一个因子给出 $\hat\mu_X=\bar x$、$\hat\sigma_{XX}=\frac1n\sum(x_i-\bar x)^2$，用全部 $n$ 天。</li>
+  <li>第二个因子就是完整案例上的最小二乘，给出 $\hat\beta_0,\hat\beta_1$ 与 $\hat\sigma^2_{Y\mid X}=\text{RSS}/n_{\text{cc}}$。</li>
+</ul>
+<p>最后换算回原来的参数。MLE 有一个方便的性质：参数换一种写法，把 MLE 直接代进去，得到的仍然是 MLE（叫不变性）。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">单调缺失下二元正态的 MLE（Anderson 1957）</div>
+  $$\hat\mu_Y=\hat\beta_0+\hat\beta_1\bar x=\bar y_{\text{cc}}+\hat\beta_1(\bar x-\bar x_{\text{cc}}),\qquad \hat\sigma_{YY}=\hat\sigma^2_{Y\mid X}+\hat\beta_1^2\,\hat\sigma_{XX},\qquad \hat\sigma_{XY}=\hat\beta_1\hat\sigma_{XX}.$$
+</div>
+<p>下标 cc 表示只用完整案例。$\hat\mu_Y$ 的意思是：从完整案例的均值 $\bar y_{\text{cc}}$ 出发，看完整案例的 $X$ 比全体偏了多少，乘以斜率，把这一截补回来。宕机的天 BTC 多半在跌，所以 $\bar x<\bar x_{\text{cc}}$，$\bar y_{\text{cc}}$ 要往下调。抽样调查里把它叫<strong>回归估计量</strong>。$\hat\sigma_{YY}$ 则是全方差公式：直线周围的波动，加上直线本身随 $X$ 起伏的部分。</p>
+<p>效果如何？Python [2] 中，MAR 下它的偏差只有 $+0.002$，而直接删行是 $+0.30$。但 MNAR 下它仍偏 $+0.25$。原因是它默认「有数据的日子学到的回归线，对全体也成立」，而 MNAR 下这一点不成立。</p>
+
+<div class="box example">
+  <div class="box-title">手算例子 1：6 天的数据</div>
+  <p class="step"><b>第 1 步</b>BTC 收益 $x=(0,1,2,3,-2,-1)$，山寨币收益 $y=(0,2,2,4,\ ?,\ ?)$：后两天（BTC 下跌日）山寨币缺失。完整案例 $n_{\text{cc}}=4$：$\bar x_{\text{cc}}=1.5$，$\bar y_{\text{cc}}=2$。</p>
+  <p class="step"><b>第 2 步</b>在这 4 天上做回归。$S_{xx}=(-1.5)^2+(-0.5)^2+0.5^2+1.5^2=5$，$S_{xy}=(-1.5)(-2)+(-0.5)(0)+(0.5)(0)+(1.5)(2)=6$，所以 $\hat\beta_1=6/5=1.2$，$\hat\beta_0=2-1.2\times1.5=0.2$。</p>
+  <p class="step"><b>第 3 步</b>全部 6 天 $\bar x=3/6=0.5$，比完整案例的 1.5 低 1。回归估计 $\hat\mu_Y=2+1.2\times(0.5-1.5)=0.8$。直接删行给出 2，是它的 2.5 倍。</p>
+  <p class="step"><b>第 4 步</b>方差分两块。直线周围的波动：残差 $(-0.2,\,0.6,\,-0.6,\,0.2)$，$\text{RSS}=0.8$，$\hat\sigma^2_{Y\mid X}=0.8/4=0.2$。$X$ 的方差：$\hat\sigma_{XX}=17.5/6=2.9167$，17.5 是 6 个 $x$ 的离差平方和。合起来 $\hat\sigma_{YY}=0.2+1.2^2\times2.9167=0.2+4.2=4.4$。完整案例的方差（除以 $n_{\text{cc}}$）只有 $8/4=2$，因为 BTC 大跌的两天不在里面。</p>
+  <p class="step"><b>第 5 步</b>在图 5（选「手算例子 1」）与图 8 中可以复现这些数；Python [1] 给出同样的 0.80 与 4.4000。</p>
+</div>
+
+<h4>另一条路：逆概率加权</h4>
+<p>上面的办法是给 $Y$ 建模。也可以反过来，不管 $Y$ 怎样分布，只给缺失机制建模：先估计每天有数据的概率 $\pi(x)=\P(R=1\mid x)$。$R$ 只取 0 和 1，所以通常用逻辑回归：拿全部 $n$ 天的 $x_i$ 去预测 $R_i$，得到每天的 $\hat\pi(x_i)$。然后给每个完整案例乘以权重 $1/\hat\pi(x_i)$。例如 BTC 大跌的日子有 10 天，只有 2 天留下数据，观测概率是 0.2。那就让这 2 天各代表 5 天，权重是 5。</p>
+<p>这样加权之后，平均值为什么是对的：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\Big[\frac{R\,Y}{\pi(X)}\Big] &= \E\Big[\frac{Y}{\pi(X)}\,\E[R\mid X,Y]\Big] && \text{全期望公式：先固定 }X,Y\text{，对 }R\text{ 取平均} \\
+&= \E\Big[\frac{Y}{\pi(X)}\,\pi(X)\Big] && \text{MAR：}\E[R\mid X,Y]=\P(R=1\mid X)=\pi(X) \\
+&= \E[Y] && \text{约掉 }\pi(X)\text{，要求 }\pi(X)>0\text{（重叠）}
+\end{aligned}
+$$
+</div>
+<p>最后一步要求 $\pi(X)>0$：每一类日子都得有机会留下数据。如果某类日子一天数据都没有，再怎么加权也变不出来。</p>
+<p>实践中通常再除以权重之和，让权重加起来等于 1。这叫 Hájek 版本，也就是 C02 的 IPW：</p>
+$$\hat\mu_{\text{IPW}}=\sum_iR_iy_i/\hat\pi_i\big/\sum_iR_i/\hat\pi_i$$
+<p>两种办法哪个更稳？Python [4] 用 $n=200$ 天重复模拟。IPW 几乎没有偏差（$+0.003$），但估计值的标准差是 0.142，比回归估计的 0.090 大得多。原因有两个。它没有用到 $X$ 与 $Y$ 的关系；而暴跌日大多被删，只剩几个完整案例，每个的权重都很大，它们稍有波动，结果就跟着晃。</p>
+<p>两种办法可以结合起来，这就是 C02 的双稳健估计，也叫增广逆概率加权（augmented IPW，AIPW）。它同时用两个模型：一个是 $Y$ 对 $X$ 的回归，另一个是观测概率 $\pi(x)$。在 MAR 下，两个里只要有一个设对，样本很大时估计就会靠近真值。</p>
+
+<div class="viz" id="viz-fact">
+  <p class="viz-title"><span class="viz-no">图 4</span>回归估计与逆概率加权</p>
+  <p class="viz-desc">这张图让你看两件事：回归估计怎样把均值「滑」回正确的位置，以及它和 IPW 谁更稳。左图是一份 $n=300$ 的数据：橙线是完整案例（蓝点）上的回归线，竖虚线标出 $\bar x_{\text{cc}}$ 与全体的 $\bar x$，方块是 $(\bar x_{\text{cc}},\bar y_{\text{cc}})$，菱形是回归估计 $(\bar x,\hat\mu_Y)$，水平点线是真值 $\mu_Y=0$。右图是 300 次重复（每次 $n=200$）中三种估计量的分布；IPW 的 $\hat\pi(x)$ 用逻辑回归估计。</p>
+  <div class="controls" id="ctl-fact"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-fact-s" style="height:360px"></div>
+    <div class="sc-chart" id="ch-fact-b" style="height:360px"></div>
+  </div>
+  <div id="ro-fact"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「MAR」，缺失率 0.40，$\gamma=1.5$：看左图方块与菱形的位置，再看右图三个箱子的中心与宽度。</li>
+      <li>把机制换成「MNAR」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MAR 左图：方块在真值上方约 0.3，这是删行的偏差。菱形沿着回归线滑到 $\bar x$ 处，回到 0 附近。</li>
+      <li>MAR 右图：回归估计与 IPW 的箱子都以 0 为中心，说明两者都没有明显偏差。IPW 的箱子更宽，因为少数权重很大的点主导了结果。</li>
+      <li>MNAR：两种方法都偏离 0，回归估计偏高约 0.25。缺失取决于 $Y$ 本身，只利用 $X$ 来纠偏就不够了。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.4 单一插补的问题</h3>
+<p>插补（imputation）是把缺失值填上，得到一份「完整」的数据，再用标准方法分析。它很实用：下游的代码、模型、报表都不用改。但每个空格只填一个数（单一插补），会带来两层问题：</p>
+<ul>
+  <li><strong>分布失真。</strong>填的值可能让均值、方差或相关偏掉。</li>
+  <li><strong>假精确。</strong>就算分布没失真，把填的值当成真实观测，标准误也会算得太小。</li>
+</ul>
+<p>下面依次看三种填法，它们一个比一个好，但都躲不开第二层问题。</p>
+<p><strong>均值插补</strong>：每个缺失值都填 $\bar y_{\text{cc}}$。均值仍然是 $\bar y_{\text{cc}}$，删行的偏差原样保留。方差被压缩，与其他变量的协方差也被稀释，因为填进去的值不随任何东西变化。方差压缩多少，可以精确算出：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bar y_{\text{imp}} &= \tfrac1n\big(n_{\text{cc}}\,\bar y_{\text{cc}}+n_{\text{mis}}\,\bar y_{\text{cc}}\big)=\bar y_{\text{cc}} && \text{填进去的都是 }\bar y_{\text{cc}} \\
+\sum_{i=1}^n(y_i-\bar y_{\text{imp}})^2 &= \sum_{R_i=1}(y_i-\bar y_{\text{cc}})^2+\sum_{R_i=0}(\bar y_{\text{cc}}-\bar y_{\text{cc}})^2=(n_{\text{cc}}-1)s^2_{\text{cc}} && \text{填的值正好等于均值，离差为 0} \\
+s^2_{\text{imp}} &= \frac{(n_{\text{cc}}-1)\,s^2_{\text{cc}}}{n-1}\ \approx\ (1-f)\,s^2_{\text{cc}} && \text{平方和没变，除数变大}
+\end{aligned}
+$$
+</div>
+<p>缺 40%，方差就大约缩到完整案例方差的六成。而 MAR 下完整案例的方差本来就偏小，所以和真值比，还要不到六成。</p>
+<p><strong>回归插补</strong>：每个缺失值填条件均值 $\hat\beta_0+\hat\beta_1x_i$，也就是回归线上对应的点。插补后的均值恰好等于 3.3 节的回归估计。原因是完整案例的最小二乘残差加起来为 0，所以真实的 $y_i$ 换成拟合值，总和也不变；全部 $n$ 天的平均就等于 $\hat\beta_0+\hat\beta_1\bar x$。所以 MAR 下均值没有偏差。</p>
+<p>问题出在方差上。真实的点散落在回归线两侧，填的点却全部落在线上。少掉的正是围绕直线的那部分波动。下面第一行的 $\sigma^2_{Y\mid X}$ 是直线周围的波动，$\beta^2\sigma_{XX}$ 是直线本身随 $X$ 的起伏：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Var(Y) &= \E\big[\Var(Y\mid X)\big]+\Var\big(\E[Y\mid X]\big)=\sigma^2_{Y\mid X}+\beta^2\sigma_{XX} && \text{全方差公式} \\
+\text{插补值 }\hat y_i&=\hat\beta_0+\hat\beta_1x_i\ \Rightarrow\ \Var(\hat y_i\mid x_i)=0 && \text{填的点都在线上，这些行少了第一项} \\
+\hat\sigma^2_{\text{reg-imp}} &\approx \hat\sigma_{YY}-f\,\hat\sigma^2_{Y\mid X} && \text{缺失的行占比例 }f\text{，只有它们少了条件方差}
+\end{aligned}
+$$
+</div>
+<p>填的点与 $X$ 严格成一条直线，所以 $X$ 与 $Y$ 的相关系数还会被<em>抬高</em>。</p>
+<p><strong>随机回归插补</strong>：在条件均值上再加一个随机残差 $\hat\sigma_{Y\mid X}\,\varepsilon_i$，让填的点也散落在线的两侧。这样条件方差补回来了，均值、方差、相关都对了。</p>
+<p>剩下的是第二层问题。分析时把 $n$ 个值都当作真实观测，标准误按 $s/\sqrt n$ 计算。但事实上只有 $n_{\text{cc}}$ 个 $Y$ 是真的，其余是用一条估出来的回归线生成的，而回归系数 $\hat\beta$ 自己也有误差。标准误没有反映这些。</p>
+
+<div class="box example">
+  <div class="box-title">手算例子 1（续）：三种插补</div>
+  <p class="step"><b>第 1 步</b>均值插补：两个缺失值填 $\bar y_{\text{cc}}=2$，数据变为 $(0,2,2,4,2,2)$。均值 2，偏差不变。离差平方和仍是 8，样本方差 $8/5=1.6$，而完整案例为 $8/3=2.667$：恰好是 $\frac{n_{\text{cc}}-1}{n-1}=\frac35$ 倍。</p>
+  <p class="step"><b>第 2 步</b>回归插补：$\hat y(-2)=0.2+1.2\times(-2)=-2.2$，$\hat y(-1)=0.2-1.2=-1.0$。数据变为 $(0,2,2,4,-2.2,-1)$，均值 $4.8/6=0.8$，等于回归估计。</p>
+  <p class="step"><b>第 3 步</b>回归插补的方差（除以 $n$）：离差 $(-0.8,1.2,1.2,3.2,-3,-1.8)$，平方和 26，$26/6=4.3333$。上一个例子算出的 MLE 是 4.4，差 $0.0667=\hat\sigma^2_{Y\mid X}\times\frac{n_{\text{mis}}}{n}=0.2\times\frac26$，与上面的推导吻合。</p>
+  <p class="step"><b>第 4 步</b>随机回归插补：在 $-2.2$ 和 $-1.0$ 上各加一个随机残差，残差的标准差由 $\hat\sigma^2_{Y\mid X}$ 开根号得到。每次抽到的数不同，所以没有唯一的答案。</p>
+</div>
+
+<p>这些问题最后都会体现在置信区间上。Python [3] 重复了 2 000 次（$n=200$，MAR，缺失率 40%）：每次填好之后，当作完整数据算 95% 区间 $\bar y\pm1.96\,s/\sqrt n$，看有多少次套住了真值 $\mu_Y=0$，这个比例叫覆盖率。区间如果可靠，最后一列应该在 0.95 左右：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>$\hat\mu_Y$ 平均</th><th>$\hat\sigma_Y$ 平均（真值 1）</th><th>$\text{corr}(X,Y)$（真值 0.7）</th><th>名义 95% 区间的覆盖率</th></tr></thead>
+<tbody>
+<tr><td>完整案例</td><td>+0.301</td><td>0.932</td><td>0.644</td><td>0.062</td></tr>
+<tr><td>均值插补</td><td>+0.301</td><td>0.721</td><td>0.429</td><td>0.011</td></tr>
+<tr><td>回归插补</td><td>+0.003</td><td>0.891</td><td>0.783</td><td>0.832</td></tr>
+<tr><td>随机回归插补</td><td>+0.003</td><td>0.998</td><td>0.699</td><td>0.847</td></tr>
+</tbody></table></div>
+<p>前两种方法几乎从不套住真值，因为均值偏了，区间的中心就放错了地方。后两种方法中心是对的，但区间太窄，覆盖率只有 83%–85%。窄了多少？$\hat\mu_Y$ 在重复中的标准差约为 0.090–0.096，区间的半宽应该约 $1.96\times0.09\approx0.18$，实际平均只有 0.124 与 0.138。</p>
+
+<div class="viz" id="viz-single">
+  <p class="viz-title"><span class="viz-no">图 5</span>单一插补：分布被怎样扭曲</p>
+  <p class="viz-desc">这张图让你看填进去的点和真实的点有什么不同。左图横轴是 BTC 收益，纵轴是插补后的山寨币收益：蓝点为观测值，橙点为插补值。右图是插补后 $Y$ 的直方图；选模拟数据时，还画出真实分布 $\N(0,1)$ 的密度作对照。读数给出插补后的均值、标准差、相关系数和「当作完整数据」的 95% 区间。</p>
+  <div class="controls" id="ctl-single"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-single-s" style="height:340px"></div>
+    <div class="sc-chart" id="ch-single-h" style="height:340px"></div>
+  </div>
+  <div id="ro-single"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>数据选「模拟（n = 200，MAR）」，依次点「均值插补」「回归插补」「随机回归插补」，看橙点的形状。</li>
+      <li>数据选「手算例子 1」，核对两种均值 2 / 0.8 与均值插补的方差 1.6。</li>
+      <li>回到模拟，把缺失率拖到 0.7。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均值插补：橙点排成一条水平线，直方图中间出现一根尖刺，因为填的全是同一个数。均值仍偏高，标准差与相关都偏小。</li>
+      <li>回归插补：橙点排成一条斜线。均值不再系统性偏高，多次重新采样，它在 0 上下摆动。但橙点没有上下的散布，所以标准差偏小、相关偏大。</li>
+      <li>随机回归插补：橙点散开，与蓝点混在一起。标准差与相关不再有系统性偏差，只剩单个样本的抽样误差。</li>
+      <li>缺失率越高，前两种方法的扭曲越严重。随机回归插补看起来没有扭曲，但读数里的区间仍按 $n$ 个「真实」观测来算，还是太窄（见图 6）。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3–3.4</summary>
+  <p>(a) MAR 下，为什么用完整案例的回归加上全部 $X$ 能纠正均值的偏差，而只用完整案例不能？(b) 回归插补后计算 $X$ 与 $Y$ 的相关，会偏大还是偏小？为什么？(c) MAR 成立、各自的模型也设对时，IPW 与回归估计都基本没有偏差。为什么 IPW 的方差通常更大？</p>
+  <p><strong>答</strong>：(a) 要把两份信息合起来。缺失天的 $X$ 告诉我们被删掉的是哪些天（BTC 下跌日）；完整案例回归告诉我们在这些 $X$ 处 $Y$ 平均是多少，MAR 下它与总体相同。合起来就恢复了 $\E[Y]=\E[\E[Y\mid X]]$。只用完整案例，就缺了第一份信息。(b) 偏大。插补值与 $X$ 完全线性相关，没有残差，拉高了整体的相关。(c) IPW 只利用「谁缺失」的信息，不利用 $X$ 对 $Y$ 的预测力。而且权重 $1/\hat\pi$ 在缺失率高的区域很大，少数完整案例主导了估计。</p>
+</details>
+<h3>3.5 多重插补与 Rubin 规则</h3>
+<p>单一插补的毛病在于：填的值是猜的，却假装它是确定的。怎样量出「猜得有多不准」？多重插补（multiple imputation，MI；Rubin 1987）的办法是多猜几遍。每个空格填好几个不同的值，得到好几份数据，各算各的。<em>几份结果彼此差多少，就反映了缺失带来多少不确定</em>。</p>
+<ol>
+  <li><strong>插补</strong>：从缺失值的后验预测分布 $p(Y_{\text{mis}}\mid Y_{\text{obs}})$ 中独立抽取 $m$ 份 $Y_{\text{mis}}^{(1)},\dots,Y_{\text{mis}}^{(m)}$，得到 $m$ 份完整数据。</li>
+  <li><strong>分析</strong>：对每份完整数据用标准方法，得到点估计 $\hat Q_l$ 与它的方差估计 $U_l$。例如要估的是均值，就有 $\hat Q_l=\bar y^{(l)}$，$U_l=s^{2(l)}/n$。</li>
+  <li><strong>合并</strong>：用 Rubin 规则合并 $m$ 个结果。</li>
+</ol>
+<div class="box thm" id="fx-6">
+  <div class="box-title">Rubin 规则</div>
+  $$\bar Q=\frac1m\sum_{l=1}^m\hat Q_l,\qquad \bar U=\frac1m\sum_{l=1}^mU_l,\qquad B=\frac1{m-1}\sum_{l=1}^m(\hat Q_l-\bar Q)^2,\qquad T=\bar U+\Big(1+\frac1m\Big)B.$$
+  <p>区间 $\bar Q\pm t_{\nu,\,0.975}\sqrt T$，自由度 $\nu=(m-1)\big(1+1/r\big)^2$，其中 $r=(1+1/m)B/\bar U$ 是「缺失导致的方差相对增量」。缺失信息比例的估计 $\hat\lambda=(1+1/m)B/T$。</p>
+</div>
+<p>点估计 $\bar Q$ 就是 $m$ 份结果的平均。总方差 $T$ 由三份不确定加起来：</p>
+<ul>
+  <li>$\bar U$ 是<strong>组内方差</strong>：就算数据完整，样本有限，估计值本来也会晃这么多。</li>
+  <li>$B$ 是<strong>组间方差</strong>：填法不同，估计值就不同。它量的是缺失带来的额外不确定。</li>
+  <li>$B/m$ 是<strong>只抽了 $m$ 份的代价</strong>：$m$ 份的平均和抽无穷多份的平均之间还有差距，$m$ 越大，这一份越小。</li>
+</ul>
+<p>$\hat\lambda$ 是后两份在 $T$ 中占的比例，回答「总的不确定里，有多少是缺失造成的」。</p>
+<p>为什么三份方差可以直接相加？思路是：把要估的那个量记作 $Q$，按贝叶斯的视角当它是随机的，把 $Y_{\text{mis}}$ 当作分组变量，用一次全方差公式，再补上 $m$ 有限的误差。下面 $\bar Q_m$ 表示 $m$ 份的平均，$\bar Q_\infty$ 和 $B_\infty$ 表示抽无穷多份时的平均与组间方差。第二行里，对缺失值的平均没法精确算，就用 $m$ 份样本的平均代替。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p(Q\mid Y_{\text{obs}}) &= \int p(Q\mid Y_{\text{obs}},Y_{\text{mis}})\,p(Y_{\text{mis}}\mid Y_{\text{obs}})\,\d Y_{\text{mis}} && \text{缺失值取各种可能，按概率加权平均} \\
+\E[Q\mid Y_{\text{obs}}] &= \E\big[\E[Q\mid Y_{\text{obs}},Y_{\text{mis}}]\ \big|\ Y_{\text{obs}}\big]\approx\frac1m\sum_l\hat Q_l=\bar Q && \text{全期望；}\hat Q_l\approx\E[Q\mid Y_{\text{com}}^{(l)}] \\
+\Var(Q\mid Y_{\text{obs}}) &= \E\big[\Var(Q\mid Y_{\text{com}})\mid Y_{\text{obs}}\big]+\Var\big(\E[Q\mid Y_{\text{com}}]\mid Y_{\text{obs}}\big) && \text{全方差公式，按 }Y_{\text{mis}}\text{ 分组} \\
+&\approx \bar U+B_\infty && U_l\approx\Var(Q\mid Y_{\text{com}}^{(l)})\text{；}B_\infty\text{ 为 }\hat Q_l\text{ 的方差} \\
+\Var(\bar Q_m-\bar Q_\infty) &= B_\infty/m && m\text{ 份独立抽样取平均，方差除以 }m \\
+T &= \bar U+B+B/m=\bar U+(1+1/m)B && \text{用 }B\text{ 估计 }B_\infty\text{，再加上只抽 }m\text{ 份的误差}
+\end{aligned}
+$$
+</div>
+<p><strong>自由度从哪里来。</strong>$B$ 只由 $m$ 个数算出，自己就估不准，所以区间要用比正态尾巴更厚的 $t$ 分布。$\nu$ 的公式来自 Satterthwaite 近似：$T$ 是两项之和，用一个卡方分布去近似它的波动，再读出这个卡方的自由度。把 $r$ 和 $\hat\lambda$ 的定义代进去，$\nu$ 也等于 $(m-1)/\hat\lambda^2$。所以缺失影响小时，$\nu$ 很大，区间接近正态；缺失影响大而 $m$ 又小时，$\nu$ 可能只有十几，$t$ 分位数明显大于 1.96。</p>
+<p>原始公式有一个漏洞。假如没有缺失时的自由度 $\nu_{\text{com}}$ 本来就很小，它可能算出 $\nu>\nu_{\text{com}}$，等于说「缺了数据反而知道得更多」。Barnard &amp; Rubin（1999）的修正是现代软件的默认值，它把两种自由度合在一起，结果不会超过其中任何一个：</p>
+$$\nu_{\text{adj}}=(1/\nu+1/\hat\nu_{\text{obs}})^{-1},\qquad \hat\nu_{\text{obs}}=\frac{\nu_{\text{com}}+1}{\nu_{\text{com}}+3}\nu_{\text{com}}(1-\hat\lambda)$$
+<p>本章的 $n$ 较大，用哪一个，$t$ 分位数只差约 1%，所以用原始公式。</p>
+
+<div class="box example">
+  <div class="box-title">手算例子 2：5 份插补的合并</div>
+  <p class="step"><b>第 1 步</b>5 份插补数据上山寨币的平均日收益（%）为 $\hat Q=(0.82,\ 0.75,\ 0.91,\ 0.70,\ 0.87)$，各自的方差估计 $U=(0.040,\ 0.042,\ 0.038,\ 0.041,\ 0.039)$。</p>
+  <p class="step"><b>第 2 步</b>分别取平均：$\bar Q=4.05/5=0.81$；$\bar U=0.200/5=0.040$。</p>
+  <p class="step"><b>第 3 步</b>组间方差。5 个估计离 0.81 的距离是 $(0.01,-0.06,0.10,-0.11,0.06)$，平方和 $0.0001+0.0036+0.0100+0.0121+0.0036=0.0294$，$B=0.0294/4=0.00735$。</p>
+  <p class="step"><b>第 4 步</b>总方差。$(1+1/m)B=1.2\times0.00735=0.00882$，$T=0.040+1.2\times0.00735=0.04882$，$\sqrt T=0.2210$。于是 $r=0.00882/0.040=0.2205$，$\nu=4\times(1+1/0.2205)^2=122.6$，$\hat\lambda=0.00882/0.04882=0.181$：总的不确定里约 18% 是缺失造成的。</p>
+  <p class="step"><b>第 5 步</b>$t_{122.6,\,0.975}=1.9795$，95% 区间 $0.81\pm1.9795\times0.2210=[0.373,\ 1.247]$。若只用第一份插补，区间是 $0.82\pm1.96\times0.2=[0.428,\ 1.212]$，窄了约 10%，因为它没有算缺失的那份不确定。图 7 选「手算例子 2」可复现；Python [5] 给出同样的数。</p>
+</div>
+
+<h4>恰当插补：先抽参数，再抽缺失值</h4>
+<p>Rubin 规则要给出正确的区间，前提是 $m$ 份填法之间的差异够真实。差异应该来自两处：真实的点会散落在回归线两侧；而回归线本身也是估出来的，换一批数据，它的位置就会变。所以抽样用的是<em>后验预测</em>分布，它把两处都算进去：</p>
+$$p(Y_{\text{mis}}\mid Y_{\text{obs}})=\int p(Y_{\text{mis}}\mid Y_{\text{obs}},\theta)\,p(\theta\mid Y_{\text{obs}})\,\d\theta$$
+<p>如果图省事，每一份都用同一条估出来的回归线 $\hat\theta$，只加不同的随机残差，就叫「不恰当」的插补。这时 $B$ 只反映了残差的随机性，漏掉了 $\hat\beta$ 本身的估计误差，$T$ 就偏小。</p>
+<p>漏掉的这一份为什么要紧？假如估出来的回归线整体画高了，沿着它填进去的点会一起偏高，取平均也抵消不掉，均值就跟着偏高。可是每一份用的都是同一条线，这个偏差在每一份里都一样大。只比较各份之间的差别，根本看不出这个误差。</p>
+<p>恰当的做法是每一份都先抽一条新的回归线，再填点。有的线高一些，有的线低一些，各份的均值就会彼此不同，这份误差便进入了 $B$。对主例的正态回归，生成一份插补要三步：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sigma^{2*} &= \text{RSS}\,/\,g,\quad g\sim\chi^2_{n_{\text{cc}}-2} && \text{抽残差的方差：先验 }p(\beta,\sigma^2)\propto1/\sigma^2\text{ 下的后验（见前置回顾）} \\
+\beta^* &\sim \N\big(\hat\beta,\ \sigma^{2*}(X_{\text{cc}}^\top X_{\text{cc}})^{-1}\big) && \text{抽一条回归线：给定 }\sigma^{2*}\text{ 时 }\beta\text{ 的后验} \\
+y_i^* &= \beta_0^*+\beta_1^*x_i+\sigma^*\varepsilon_i,\quad\varepsilon_i\iid\N(0,1),\ \ R_i=0 && \text{沿这条线填点，再加随机残差}
+\end{aligned}
+$$
+</div>
+<p>其中 $X_{\text{cc}}$ 是完整案例的设计矩阵（一列 1、一列 $x$），$\hat\beta,\text{RSS}$ 来自完整案例的最小二乘。$\chi^2$ 的自由度是 $n_{\text{cc}}-2$，因为估截距和斜率用掉了 2 个。</p>
+<p>两种做法差多少？Python [4] 各重复 1 000 次。恰当插补的覆盖率是 0.951（$m=5$）和 0.942（$m=20$），与 0.95 只差模拟误差。不恰当插补是 0.907 和 0.913，把 $m$ 加大也救不回来：$m$ 只管 $B/m$ 那一份，而这里的毛病是 $B$ 本身系统性偏小。从 $\hat\lambda$ 也看得出：恰当时平均 0.36，不恰当时只有 0.18，缺失造成的不确定少算了一大截。</p>
+<p>用现成的软件时要留意这一点。sklearn 的 <code>IterativeImputer(sample_posterior=True)</code> 名字里有「后验」，却不会每份抽一条新的回归线。主例只有一列缺失，它每一份插补用的都是同一条拟合好的线（<code>BayesianRidge</code>）。它也考虑了参数不准，但办法是把每个点各自的随机噪声加大一点。这样一来，有的点偏高，有的点偏低，一取平均就大多抵消了，各份均值之间的差别 $B$ 仍然偏小。Python [6] 中它的覆盖率是 0.905，和不恰当插补一样偏低。</p>
+<p><strong>$m$ 取多少？</strong>如果只看点估计，不用很多。$\bar Q_m$ 相对于 $m=\infty$ 的效率是 $(1+\lambda/m)^{-1}$：$\lambda=0.36$、$m=5$ 时为 0.933，标准误只大 3.5%。早期「$m=5$ 就够」的说法就是这么来的。但区间端点、$p$ 值和 $\lambda$ 本身，随抽样晃动得比点估计厉害得多。White、Royston &amp; Wood（2011）建议 $m$ 不少于不完整案例的百分比，缺 40% 就用 40 份左右。现在算力便宜，$m=20$–$100$ 是常见选择。</p>
+
+<div class="viz" id="viz-cover">
+  <p class="viz-title"><span class="viz-no">图 6</span>哪些区间真的有 95% 的覆盖率？</p>
+  <p class="viz-desc">这张图检验六种方法给出的 95% 区间是不是名副其实。左图纵轴是覆盖率，也就是区间套住真值 $\mu_Y=0$ 的比例，虚线为 0.95。右图的柱子是区间的平均宽度，黑色短线是「需要的宽度」：$2\times1.96\times$ 估计值在重复中的标准差。柱子比短线矮，就说明区间太窄。模拟设置：MAR，$\gamma=1.5$，$n=200$，300 次重复。</p>
+  <div class="controls" id="ctl-cover"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cover-c" style="height:340px"></div>
+    <div class="sc-chart" id="ch-cover-w" style="height:340px"></div>
+  </div>
+  <div id="ro-cover"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$m=5$、缺失率 0.40：比较左图六根柱子离虚线多远。</li>
+      <li>把缺失率拖到 0.60，再把插补份数 $m$ 从 2 拖到 40。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>完整案例与均值插补的覆盖率接近 0，因为区间的中心偏了。</li>
+      <li>缺失率 0.40 时，回归插补与随机回归插补约 0.8–0.87。中心没偏，但右图的柱子比黑色短线矮，区间太窄。</li>
+      <li>恰当的多重插补在 0.95 附近（300 次重复的模拟误差约 ±0.013），柱子与短线齐平。不恰当的多重插补多在 0.90 上下，多重新采样几次，会看到它系统性地低于 0.95。</li>
+      <li>缺失率拖到 0.60，回归插补与随机回归插补的覆盖率降到 0.7 上下，因为假装成真实观测的值更多了。不恰当的多重插补也降到约 0.85。</li>
+      <li>缺失率 0.60 时增大 $m$：恰当插补的区间先明显变窄，平均宽度从 $m=2$ 时的约 1.2 降到 $m=5$ 时的约 0.5；再加到 40，只是略微变窄。只有 2 份时，$B$ 估得很不准，自由度很小，$t$ 分位数就很大；即使区间这么宽，覆盖率也只有约 0.91。所以 $m$ 不能太小。</li>
+      <li>但增大 $m$ 治不好不恰当插补：不管取几份，它的覆盖率都停在 0.85 左右。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-rubin">
+  <p class="viz-title"><span class="viz-no">图 7</span>多重插补的方差分解</p>
+  <p class="viz-desc">这张图把总方差 $T$ 拆开，看缺失贡献了多少。左图横轴是插补编号，点是每份数据的估计 $\hat Q_l$，竖线是 $\pm1.96\sqrt{U_l}$，水平线为 $\bar Q$。右图横轴是方差：$T$ 分解为组内 $\bar U$、组间 $B$ 与有限 $m$ 的修正 $B/m$；最下面一根是单一插补会报告的方差 $U_1$。</p>
+  <div class="controls" id="ctl-rubin"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rubin-q" style="height:330px"></div>
+    <div class="sc-chart" id="ch-rubin-v" style="height:330px"></div>
+  </div>
+  <div id="ro-rubin"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「手算例子 2」，核对 $T=0.04882$、$\nu=122.6$。</li>
+      <li>回到「模拟（n = 200，MAR）」，把缺失率从 0.1 拖到 0.7，看左图的点散开多少。</li>
+      <li>把插补份数 $m$ 从 2 拖到 50，每一档多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>缺失率越高，填法不同造成的差别越大，左图的 $\hat Q_l$ 散得越开，$B$ 在 $T$ 中的占比（$\hat\lambda$）也越大。缺失率 0.1 时 $\hat\lambda$ 通常不到 0.25，$T$ 主要是 $\bar U$；缺失率 0.7 时 $\hat\lambda$ 大多在 0.5 到 0.9 之间，中间值约 0.7，$T$ 的大部分通常来自缺失。</li>
+      <li>$m$ 小时，$B/m$ 那一段很明显，$\nu$ 小，$t$ 分位数大于 1.96。$m$ 增大后 $B/m$ 趋于消失，$\nu$ 变大。</li>
+      <li>$\bar U$ 与 $B$ 不会随 $m$ 增大而消失，它们只是估得更稳，重新采样时 $\hat\lambda$ 的波动变小。缺失带来的不确定，靠多抽几份是去不掉的。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.6 EM 算法：不插补，直接求 MLE</h3>
+<p>3.3 节能一步写出 MLE，是因为只有 $Y$ 会缺。如果 $X$ 和 $Y$ 都可能缺，观测数据的对数似然 $\log p(Y_{\text{obs}}\mid\theta)$ 就没有现成的最大值公式。麻烦在于一个循环：知道参数，就能猜出缺失值；知道缺失值，参数一算就有。两样都不知道，怎么办？</p>
+<p>EM 算法（expectation–maximization；Dempster, Laird &amp; Rubin 1977）的办法是来回交替。先随便给一组参数，按它猜缺失的部分（E 步）；再把猜的结果当作完整数据，重新算参数（M 步）；反复做，直到不再变化。</p>
+<div class="box thm" id="fx-7">
+  <div class="box-title">缺失数据的 EM</div>
+  <p><strong>E 步</strong>：$Q(\theta\mid\theta^{(t)})=\E\big[\log p(Y_{\text{com}}\mid\theta)\ \big|\ Y_{\text{obs}},\theta^{(t)}\big]$。<strong>M 步</strong>：$\theta^{(t+1)}=\argmax_\theta Q(\theta\mid\theta^{(t)})$。每一步 $\log p(Y_{\text{obs}}\mid\theta^{(t+1)})\ge\log p(Y_{\text{obs}}\mid\theta^{(t)})$。</p>
+  <p>若完整数据模型属于指数族，$\log p(Y_{\text{com}}\mid\theta)$ 关于充分统计量 $T(Y_{\text{com}})$ 线性，E 步就是计算<strong>期望充分统计量</strong> $\E[T(Y_{\text{com}})\mid Y_{\text{obs}},\theta^{(t)}]$，M 步就是把它代入完整数据的 MLE 公式。</p>
+</div>
+<p>先说明记号：这里的 $Q$ 和 $T$ 与上一节 Rubin 规则里的无关，只是习惯上用了相同的字母。</p>
+<p>E 步的意思是：缺失值不知道，完整数据的对数似然就算不出来；那就按当前参数，对缺失值的各种可能取平均。M 步再选一组参数，让这个平均最大。</p>
+<p>框里第二段说的是一条捷径。充分统计量是概括数据的几个汇总数。对二元正态，知道 $\sum x_i,\sum y_i,\sum x_i^2,\sum y_i^2,\sum x_iy_i$ 这五个数，均值、方差、协方差就都能算出来。所以 E 步不用猜每个缺失值的一切，只要给出这五个和的期望。正态、二项、泊松这类分布（统称指数族）都能这样做。</p>
+<p>为什么每一步都不会变差？证明与 B08 相同。把缺失值看作隐变量，任取一个分布 $q$，$\log p(Y_{\text{obs}}\mid\theta)$ 都有下界 $\E_q[\log p(Y_{\text{com}}\mid\theta)]+H(q)$，其中 $H(q)$ 是 $q$ 的熵，与 $\theta$ 无关。取 $q=p(Y_{\text{mis}}\mid Y_{\text{obs}},\theta^{(t)})$ 时，下界在当前参数处正好等于对数似然。M 步把下界推高，对数似然也就跟着升高。</p>
+<p>回到主例，只有 $Y$ 缺失。对每个缺失的行，E 步要算三个期望。第一个是二元正态的条件均值（见前置回顾）。第二个要当心：平方的平均不等于平均的平方，还要加上方差。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat y_i&:=\E[y_i\mid x_i,\theta^{(t)}]=\mu_Y^{(t)}+\beta^{(t)}(x_i-\mu_X),\quad\beta^{(t)}=\sigma_{XY}^{(t)}/\sigma_{XX} && \text{回归线上的点} \\
+\E[y_i^2\mid x_i,\theta^{(t)}]&=\hat y_i^2+\sigma^{2(t)}_{Y\mid X},\quad\sigma^{2(t)}_{Y\mid X}=\sigma_{YY}^{(t)}-\big(\sigma_{XY}^{(t)}\big)^2/\sigma_{XX} && \E[W^2]=(\E W)^2+\Var W \\
+\E[x_iy_i\mid x_i,\theta^{(t)}]&=x_i\,\hat y_i && x_i\text{ 已知，是常数，提到期望外}
+\end{aligned}
+$$
+</div>
+<p>观测到的行不用猜，直接用 $y_i,y_i^2,x_iy_i$。记 $\tilde y_i,\widetilde{y_i^2}$ 为「有观测就用观测值，没有就用 E 步的期望」。M 步就是平常的均值、方差、协方差公式，只是代入这些值：</p>
+$$\mu_Y^{(t+1)}=\frac1n\sum_i\tilde y_i,\qquad \sigma_{YY}^{(t+1)}=\frac1n\sum_i\widetilde{y_i^2}-\big(\mu_Y^{(t+1)}\big)^2,\qquad \sigma_{XY}^{(t+1)}=\frac1n\sum_ix_i\tilde y_i-\mu_X\mu_Y^{(t+1)}$$
+<p>$X$ 没有缺失，所以 $\mu_X,\sigma_{XX}$ 用全部 $x$ 算一次，之后不变。</p>
+<p><strong>最常见的错误</strong>是 E 步只把 $y_i$ 换成 $\hat y_i$，再用 $\hat y_i^2$ 代替 $\E[y_i^2]$，漏掉了条件方差 $\sigma^2_{Y\mid X}$。这等于反复做回归插补：填的点全在线上，少了线周围的波动。结果是均值仍收敛到 MLE，方差却收敛到 $\hat\sigma_{YY}-f\hat\sigma^2_{Y\mid X}$，系统性偏小（见习题 7）。</p>
+
+<div class="box example">
+  <div class="box-title">手算例子 3：EM 的第一步（数据同手算例子 1）</div>
+  <p class="step"><b>第 1 步</b>固定 $\mu_X=0.5$，$\sigma_{XX}=2.9167$。初值取完整案例的均值、方差、协方差（除以 $n_{\text{cc}}$）：$\mu_Y^{(0)}=2$，$\sigma_{YY}^{(0)}=8/4=2$，$\sigma_{XY}^{(0)}=6/4=1.5$。</p>
+  <p class="step"><b>第 2 步</b>E 步，先算回归线和它周围的方差：$\beta^{(0)}=1.5/2.9167=0.5143$，$\sigma^{2(0)}_{Y\mid X}=2-1.5^2/2.9167=1.2286$。再猜两个缺失的 $y$：$\hat y(-2)=2+0.5143\times(-2.5)=0.7143$，$\hat y(-1)=2+0.5143\times(-1.5)=1.2286$（和上面的方差数值相同，只是巧合）。平方的期望要加上条件方差：$\E[y^2]$ 分别为 $0.7143^2+1.2286=1.7388$ 与 $1.2286^2+1.2286=2.7380$。</p>
+  <p class="step"><b>第 3 步</b>M 步：$\mu_Y^{(1)}=(0+2+2+4+0.7143+1.2286)/6=1.6571$。观测到的 4 天，$y^2$ 之和是 24，$xy$ 之和是 18，再加上缺失两天的期望：$\sigma_{YY}^{(1)}=(24+1.7388+2.7380)/6-1.6571^2=4.7461-2.7461=2.0000$；$\sigma_{XY}^{(1)}=(18-1.4286-1.2286)/6-0.5\times1.6571=1.7286$。</p>
+  <p class="step"><b>第 4 步</b>均值已经从 2 降到 1.66，方向对了。继续迭代，$\mu_Y\to0.8$，$\sigma_{YY}\to4.4$，正是 3.3 节的闭式 MLE（Python [1]：131 步后，每步的变化小于 $10^{-12}$）。只填条件均值的错误版本收敛到 $\sigma_{YY}=4.3333$。图 8 选「手算例子 1」可以看到整条路径。</p>
+</div>
+
+<p><strong>收敛速度。</strong>EM 每走一步，离终点的距离大约乘上一个固定的比例，这叫线性收敛。写成式子是 $\theta^{(t+1)}-\hat\theta\approx J(\theta^{(t)}-\hat\theta)$。Dempster 等证明 $J=I_{\text{com}}^{-1}I_{\text{mis}}$：$I_{\text{com}}$ 是数据完整时的 Fisher 信息，$I_{\text{mis}}$ 是其中因缺失而丢掉的部分，所以 $J$ 就是「丢掉的信息占多大比例」。</p>
+<p>只有一个参数时，$J$ 是一个 0 到 1 之间的数。例如丢掉了 40% 的信息，每走一步，离终点的距离就剩上一步的 40%。原因是 E 步按当前参数去猜缺失值，猜的部分只会附和当前的参数；真正把参数往终点拉的，只有看得见的那 60%。参数不止一个时，速度由 $J$ 的最大特征值决定，也就是最慢的那个方向。</p>
+<p>缺失越多，走得越慢。Python [7]（$n=1000$，MAR）量了相邻两步 $\mu_Y$ 变化量之比。比值越接近 1，每一步改进得越少：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>缺失率</th><th>0.20</th><th>0.40</th><th>0.60</th><th>0.78</th></tr></thead>
+<tbody>
+<tr><td>相邻两步的变化量之比</td><td>0.41</td><td>0.69</td><td>0.82</td><td>0.93</td></tr>
+<tr><td>每步变化小于 $10^{-13}$ 需要的步数</td><td>33</td><td>77</td><td>138</td><td>350</td></tr>
+</tbody></table></div>
+<p>比值是 0.41 时，走 10 步，变化量只剩约万分之一；是 0.93 时，走 10 步还剩将近一半。比值并不等于缺失比例本身，因为决定快慢的是信息丢得最多的那个参数方向。</p>
+<p><strong>两个变量都会缺时。</strong>Python [7] 还让 $X$ 也在部分行中缺失（$n=300$，$X$ 缺 19%，$Y$ 缺 29%）。E 步对每一行，按它缺了什么分别取条件期望。结果和另一种办法对得上：用 scipy 的 Nelder–Mead 直接搜索观测数据似然的最大值，两者四位小数完全一致。EM 的对数似然在 300 次迭代中也没有下降过。</p>
+<p><strong>EM 不给标准误。</strong>它只给点估计。要标准误，有几条路：用 Louis（1982）的公式算观测信息矩阵 $I_{\text{obs}}=I_{\text{com}}-I_{\text{mis}}$，意思是完整信息减去丢掉的信息；用 SEM 算法（supplemented EM，从 EM 的收敛速度反推丢掉的信息）；用自助法（A10）；或者直接改用多重插补，这也是最常见的选择。EM 的估计常被用作多重插补模型的初值。</p>
+
+<div class="viz" id="viz-em">
+  <p class="viz-title"><span class="viz-no">图 8</span>EM 的迭代路径</p>
+  <p class="viz-desc">这张图让你看 EM 走到哪里、走得多快。左图横轴是迭代次数，纵轴是 $\mu_Y^{(t)}$ 与 $\sigma_{YY}^{(t)}$ 的值：实线为正确的 EM，虚线为「只填条件均值」的错误版本，水平点线为闭式 MLE。右图纵轴是相邻两步 $|\mu_Y^{(t+1)}-\mu_Y^{(t)}|$ 的对数（以 10 为底）。每步缩小的比例固定时，它是一条直线，斜率就是这个比例的 $\log_{10}$；直线越平，收敛越慢。</p>
+  <div class="controls" id="ctl-em"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-em-p" style="height:340px"></div>
+    <div class="sc-chart" id="ch-em-r" style="height:340px"></div>
+  </div>
+  <div id="ro-em"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「手算例子 1」，看读数里第 1 步的 $\mu_Y$ 与最后收敛到的值。</li>
+      <li>选「模拟（n = 300，MAR）」，把缺失率从 0.2 拖到 0.8，看右图直线的斜度。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>手算例子：$\mu_Y^{(1)}=1.6571$，EM 收敛到 0.8 与 4.4。虚线的 $\mu_Y$ 也收敛到 0.8，但 $\sigma_{YY}$ 停在 4.333，因为它漏掉了条件方差。</li>
+      <li>缺失率越高，右图的直线越平，需要的迭代越多：丢掉的信息多，每一步能修正的就少。错误版本的方差偏差也越大，约为 $f\,\hat\sigma^2_{Y\mid X}$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5–3.6</summary>
+  <p>(a) 某次 MI 得到 $\bar U=0.010$，$B=0.005$，$m=10$。$T$ 和 $\hat\lambda$ 各是多少？(b) 为什么「不恰当」的插补即使取 $m=1000$ 也不能让覆盖率达到 95%？(c) EM 的 E 步中漏掉条件方差，哪些估计会出错，哪些不会？</p>
+  <p><strong>答</strong>：(a) $T=0.010+1.1\times0.005=0.0155$，$\hat\lambda=0.0055/0.0155=0.355$。(b) 它的 $B$ 只反映给定 $\hat\beta$ 时的残差随机性，漏掉了 $\hat\beta$ 本身的抽样误差。增大 $m$ 只消除 $B/m$，不能修正 $B$ 的系统性偏小。(c) 均值与回归系数仍收敛到 MLE；$\sigma_{YY}$ 偏小，由它算出的相关系数就偏大。</p>
+</details>
+
+<h3>3.7 MNAR：选择模型、模式混合模型与敏感性分析</h3>
+<p>前面的方法都假设 MAR。如果宕机取决于山寨币自己的暴跌，也就是 MNAR，会怎样？3.1 节说过，对任何一个 MNAR 模型，总能找到一个 MAR 模型，对观测数据拟合得一样好，却给出不同的 $\E[Y]$。也就是说，光靠观测数据定不下 $\E[Y]$。</p>
+<p>剩下两条路。第一条，对缺失机制做额外的假设并建模，但这些假设无法用数据检验。第二条，做敏感性分析：看偏离 MAR 多远时，结论才会变。</p>
+<p>建模有两种常见的写法，区别在于把「数据」和「缺不缺」的联合分布怎样拆开：</p>
+<ul>
+  <li><strong>选择模型</strong>：$p(y,r)=p(y\mid\theta)\,p(r\mid y,\phi)$。先有数据，再「选择」哪些被观测到。经典例子是 Heckman（1979）的样本选择模型：另有一个看不见的变量决定是否观测，而它与 $Y$ 相关。能不能估出来，要靠正态性假设，最好还有一个只影响「是否观测」、不影响 $Y$ 本身的变量（叫排除变量）。</li>
+  <li><strong>模式混合模型</strong>：$p(y,r)=p(y\mid r,\theta)\,p(r\mid\phi)$。按缺不缺分组，每组有自己的分布。缺失组的分布无法从数据中估计，必须用一个自己设定的数把它与观测组联系起来，这个数叫敏感性参数。</li>
+</ul>
+<p>最常用的是模式混合模型的 <strong>$\delta$ 调整</strong>。先在 MAR 假设下做多重插补，再把每个插补值都加上 $\delta$。$\delta$ 取负数，意思是「缺失的那些天，山寨币的收益比 MAR 模型预测的平均低 $|\delta|$」。$\delta=0$ 就是 MAR。</p>
+<p>加上 $\delta$ 之后，估计会变多少？</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat Q_l(\delta) &= \frac1n\Big(\sum_{R_i=1}y_i+\sum_{R_i=0}\big(y_i^{*(l)}+\delta\big)\Big) && \text{第 }l\text{ 份插补：观测值不动，缺失值都加 }\delta \\
+&= \hat Q_l(0)+\frac{n_{\text{mis}}}{n}\,\delta && \delta\text{ 一共加了 }n_{\text{mis}}\text{ 次，单独拿出来} \\
+\bar Q(\delta) &= \bar Q(0)+f\,\delta && \text{对 }l\text{ 平均，}f=n_{\text{mis}}/n
+\end{aligned}
+$$
+</div>
+<p>点估计随 $\delta$ 线性变化，斜率是缺失比例 $f$。缺 40% 时，$\delta$ 每降 0.5，均值就降 0.2。方差方面，每份估计都平移了同样多，所以 $B$ 不变；插补值整体平移会改变样本方差，所以 $\bar U$ 略有变化。</p>
+<p>$\delta$ 该取多少，数据回答不了。所以做法是反过来问，叫<strong>临界点分析</strong>：先找出让结论翻转的 $\delta$，例如区间开始包含 0 的那个值，再问领域专家：「缺失的那些天，收益真有可能比 MAR 预测低这么多吗？」</p>
+<p>Python [8] 演示了一遍（MNAR，$\gamma=1.5$，缺失率 40%，$n=500$）。把缺失值也算上，真实的 $\bar y$ 是 $-0.015$，几乎为 0。直接删行给出 $+0.399$。按 MAR 做多重插补，$\bar Q=+0.236$，95% 区间 $[0.148,\ 0.325]$ 不含 0，会得出「平均收益显著为正」的错误结论。</p>
+<p>再试几个 $\delta$。$\delta=-0.25$ 时，区间 $[0.046,\ 0.229]$ 仍不含 0；$\delta=-0.5$ 时，区间 $[-0.057,\ 0.133]$ 就包含 0 了。所以临界点在 $-0.25$ 与 $-0.5$ 之间。要让估计回到真值，需要 $\delta\approx-0.635$；现实中你不会知道这个数，因为它要用到缺失值的真值。</p>
+<p>多收集数据也没有用。把样本加到 $n=200\,000$，MAR 估计收敛到 $+0.249$，而不是 0：MNAR 的偏差不会随样本量消失。</p>
+
+<div class="viz" id="viz-mnar">
+  <p class="viz-title"><span class="viz-no">图 9</span>$\delta$ 调整的敏感性分析</p>
+  <p class="viz-desc">这张图让你自己找临界点：把插补值往下移多少，结论才会翻转。左图是三组 $Y$ 的分布：观测到的 $Y$（蓝）、当前 $\delta$ 下的插补值（橙，合并 20 份）、缺失值的真实分布（灰色轮廓，只有模拟中才知道）。右图横轴是 $\delta$，画出 $\bar Q(\delta)$ 与 95% 区间（阴影）；水平虚线为 0，点线为真实 $\bar y$，竖线为当前 $\delta$。模拟设置：$n=500$，缺失率 40%，$m=20$ 份恰当插补。</p>
+  <div class="controls" id="ctl-mnar"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mnar-h" style="height:340px"></div>
+    <div class="sc-chart" id="ch-mnar-d" style="height:340px"></div>
+  </div>
+  <div id="ro-mnar"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>机制选「MNAR」，$\delta=0$：比较左图的橙色直方图与灰色轮廓。</li>
+      <li>把 $\delta$ 往负方向拖，看右图竖线处的阴影，直到它碰到 0。</li>
+      <li>机制换成「MAR」，把 $\delta$ 放回 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MNAR、$\delta=0$：插补值的中心明显高于缺失值的真实中心，因为 MAR 模型不知道：即使 BTC 收益相同，也是山寨币跌得更惨的日子更容易缺。所以 $\bar Q$ 高于真实 $\bar y$，区间不含真值。</li>
+      <li>$\delta$ 每减小 1，$\bar Q$ 减小 $f\approx0.4$。读数给出临界点（区间下端碰到 0 的 $\delta$）与「回到真值所需的 $\delta$」。</li>
+      <li>MAR 数据：$\delta=0$ 时插补值与灰色轮廓重合，$\bar Q$ 在真值附近。但现实中没有灰色轮廓，只看观测数据，你无法分辨自己处在哪一种情形。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.8 时间序列：陈旧价格与前值填充</h3>
+<p>价格序列里的缺失有一个特殊之处：价格是一天天<em>累积</em>出来的。小交易所宕机那天没有收盘价，最常见的处理是沿用前一天的价格，叫前值填充（last observation carried forward，LOCF；pandas 里是 <code>ffill</code>）。于是宕机那天收益为 0，恢复那天的收益是这几天的累计。</p>
+<p>流动性差的资产，即使不宕机也有同样的问题。没有人成交，价格就停在上一笔，这叫陈旧价格（stale price）。两个资产的价格因此不是同一时刻的，这种现象又叫非同步交易。</p>
+<p>这会让 $\beta$ 偏低多少？为了算清楚，设一个最简单的情形。BTC 收益 $X_t$ 独立同分布，山寨币真实收益 $Y_t=\beta X_t+\varepsilon_t$。每天以概率 $p$ 独立地缺失（MCAR），缺失时价格用前值填充。这里的 $p$ 是宕机率，相当于前几节的缺失比例 $f$，和表示密度的 $p(\cdot)$ 无关。填充后算出的收益记为 $\tilde Y_t$。$K_t$ 表示第 $t$ 天之前连续缺了几天，是随机的。</p>
+<p>思路是：先写出 $\tilde Y_t$ 里装着哪几天的真实收益，再看它和同一天的 BTC、前几天的 BTC 各有多少协方差。最后一步把 $\tilde Y_t$ 对当天和前 $K$ 天的 BTC 收益一起回归；不带下标的 $K$ 是我们自己选的天数，和 $K_t$ 不是一回事。因为 $X$ 各期独立，多元回归的每个系数就等于单独回归得到的系数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\tilde Y_t &= \begin{cases}0 & \text{第 }t\text{ 天缺失}\\ Y_t+Y_{t-1}+\dots+Y_{t-K_t} & \text{第 }t\text{ 天观测到，此前连续缺失 }K_t\text{ 天}\end{cases} && \text{价格停住，恢复时一次性补上} \\
+\Cov(\tilde Y_t,X_t) &= \P(\text{第 }t\text{ 天观测到})\cdot\Cov(Y_t,X_t)=(1-p)\,\beta\,\sigma_X^2 && X_t\text{ 只与 }Y_t\text{ 相关；缺失时 }\tilde Y_t=0 \\
+\hat\beta_{\text{LOCF}} &\to \frac{\Cov(\tilde Y_t,X_t)}{\Var(X_t)}=(1-p)\,\beta && \text{同日回归的斜率 = 协方差 ÷ 方差} \\
+\Cov(\tilde Y_t,X_{t-k}) &= \P(t\text{ 观测到},\ t-1,\dots,t-k\text{ 都缺失})\,\beta\sigma_X^2=(1-p)p^k\beta\sigma_X^2 && Y_{t-k}\text{ 只在 }K_t\ge k\text{ 时进入 }\tilde Y_t \\
+\sum_{k=0}^{K}\hat\beta_k &\to (1-p)(1+p+\dots+p^K)\beta=(1-p^{K+1})\beta && X\text{ 各期独立；等比数列求和}
+\end{aligned}
+$$
+</div>
+<p>第三行说：宕机率 30%，同日 $\beta$ 就只剩真值的 70%。丢掉的部分没有消失，只是跑到了后几天，表现为「BTC 昨天动，它今天才动」。</p>
+<p>最后一行就是把它们找回来的办法，叫 Dimson（1979）的 $\beta$ 修正：把 $\tilde Y_t$ 对 $X_t,X_{t-1},\dots,X_{t-K}$ 一起回归，再把系数加起来。$p=0.3$ 时，同日系数是 $0.7\beta$，滞后一天的系数是 $0.3\times0.7\beta=0.21\beta$，合起来 $0.91\beta$。所以只加一阶滞后，还差的比例是 $p^2$，这里是 9%。</p>
+<p><strong>波动率呢？</strong>结果有些意外：按全部天数算，平均下来它没有变。设平均收益为 0，方差就是收益平方的平均。观测到的那天，$\tilde Y_t$ 包含 $K_t+1$ 天的收益，各天独立，所以 $\E[\tilde Y_t^2\mid\text{观测},K_t]=(K_t+1)\sigma_Y^2$。$K_t$ 服从几何分布 $\P(K_t=k)=(1-p)p^k$，于是 $\E[K_t+1]=1/(1-p)$：平均每隔 $1/(1-p)$ 天观测到一次。有数据的天占 $1-p$，每次平均带着 $1/(1-p)$ 天的方差，两者正好抵消：</p>
+$$\E[\tilde Y_t^2]=(1-p)\cdot\sigma_Y^2/(1-p)=\sigma_Y^2$$
+<p>也就是说，<em>前值填充不改变平均的平方收益</em>。总的价格变动一点没少，只是被挪到了恢复那天。但单日收益的分布被扭曲了：大量的 0，加上偶尔的「多日跳跃」。极端值相对变多（峰度变大），与其他资产的同日相关变弱，自相关也可能失真。</p>
+<p>如果宕机不是随机发生，而是集中在 BTC 大幅波动的日子（MAR），$\beta$ 会偏得更厉害，因为被置成 0 的恰恰是信息量最大的日子。Python [9] 比较了几种处理（$T=1000$ 天，真 $\beta=0.7$，500 次重复）。「删去受影响的天」指只保留当天和前一天都有价格的日子，这样算出的才是真实的单日收益：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>宕机机制</th><th>宕机率</th><th>全数据 $\hat\beta$</th><th>删去受影响的天</th><th>前值填充</th><th>前值填充 + Dimson（1 阶）</th><th>$\hat\sigma_Y$：删去 / 前值填充</th></tr></thead>
+<tbody>
+<tr><td>MCAR</td><td>0.1</td><td>0.701</td><td>0.701</td><td>0.631</td><td>0.696</td><td>0.999 / 0.999</td></tr>
+<tr><td>MCAR</td><td>0.3</td><td>0.700</td><td>0.700</td><td>0.488</td><td>0.635</td><td>0.999 / 0.998</td></tr>
+<tr><td>随 BTC 波动</td><td>0.1</td><td>0.699</td><td>0.699</td><td>0.524</td><td>0.680</td><td>0.955 / 0.996</td></tr>
+<tr><td>随 BTC 波动</td><td>0.3</td><td>0.698</td><td>0.699</td><td>0.294</td><td>0.589</td><td>0.889 / 0.998</td></tr>
+</tbody></table></div>
+<p>从表里可以看出三件事：</p>
+<ul>
+  <li><strong>公式对得上。</strong>MCAR 时，前值填充的 $\hat\beta$ 与 $(1-p)\beta$ 吻合（$0.9\times0.7=0.63$，$0.7\times0.7=0.49$），Dimson 一阶修正与 $(1-p^2)\beta$ 吻合（0.693、0.637）。</li>
+  <li><strong>宕机跟着 BTC 波动时，衰减严重得多。</strong>宕机率同样设为 30%，前值填充的 $\hat\beta$ 却只有 0.294，不到真值的一半。而且这一行实际的宕机率只有约 27%，因为大波动日算出的宕机概率会超过 1，只能按 1 算。</li>
+  <li><strong>删去受影响的天，$\beta$ 是对的，波动率却偏低。</strong>缺失只取决于自变量 $X$，所以回归不受影响（3.2 节）；但删掉的多是大波动日，剩下的日子自然显得平静。</li>
+</ul>
+<p>没有一种处理对所有目标都好。所以<em>先确定要估计什么，再选择处理缺失的方法</em>。如果愿意建模，状态空间模型（C04）处理这类缺失最自然：没有观测的那天只做预测、不做更新，不确定性自动累积。</p>
+
+<div class="viz" id="viz-stale">
+  <p class="viz-title"><span class="viz-no">图 10</span>陈旧价格让 $\beta$ 衰减</p>
+  <p class="viz-desc">这张图让你看价格怎样停住，以及 $\beta$ 因此掉多少。左图横轴是天，纵轴是山寨币的累计对数收益（前 120 天）：灰线是真实价格，橙线是前值填充后的价格，橙色叉号标出宕机日。右图是五种 $\beta$ 估计在 200 次重复中的平均（每次 $T=500$ 天）：全数据（没有宕机时的参照）、删去受影响的天、前值填充、Dimson 一阶和二阶修正。虚线为真值 0.7。选 MCAR 时，黑色短线为理论值 $(1-p)\beta$、$(1-p^2)\beta$、$(1-p^3)\beta$。</p>
+  <div class="controls" id="ctl-stale"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-stale-p" style="height:340px"></div>
+    <div class="sc-chart" id="ch-stale-b" style="height:340px"></div>
+  </div>
+  <div id="ro-stale"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「MCAR」，把宕机率 $p$ 从 0 拖到 0.5，看右图「前值填充」那根柱子。</li>
+      <li>机制换成「随 BTC 波动」，宕机率 0.30，再看同一根柱子和读数里的 $\hat\sigma_Y$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图中橙线呈阶梯状：宕机期间水平，恢复时一步跳到真实价格。</li>
+      <li>MCAR：前值填充的柱子落在 $(1-p)\beta$ 的短线上，Dimson 一阶、二阶分别落在 $(1-p^2)\beta$、$(1-p^3)\beta$ 上，每多加一阶滞后，就多找回一部分 $\beta$。删去受影响天的柱子在 0.7，因为留下的都是真实的单日收益。</li>
+      <li>随 BTC 波动：前值填充的 $\beta$ 远低于 $(1-p)\beta$，因为 $\beta$ 主要靠 BTC 大动的日子估出来，而这些日子的收益多被置成了 0。读数中，删去受影响天的波动率明显低于 1，前值填充的波动率仍接近 1。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7–3.8</summary>
+  <p>(a) 为什么 MNAR 下不能用观测数据估计 $\delta$？(b) 宕机率 20%（MCAR），前值填充后同日回归 $\hat\beta=0.8$。真 $\beta$ 约为多少？(c) 用前值填充后的日收益算年化波动率，会低估吗？</p>
+  <p><strong>答</strong>：(a) $\delta$ 描述的是缺失值与 MAR 预测之差，而缺失值没有被观测到。任何 $\delta$ 都与观测数据同样相容。(b) 同日 $\beta$ 只剩真值的 $1-p$ 倍，所以真 $\beta$ 约为 $0.8/(1-0.2)=1.0$。(c) 看怎么算。按全部天数（含零收益日）计算，平均平方收益不变，不会低估。把零收益日删掉再算，反而会高估，因为剩下的包含多日累积的收益。只保留真实的单日收益，而缺失又集中在大波动日，则会低估。</p>
+</details>
+
+<details class="verify" id="verify-c09">
+  <summary>验证：手算例子 1–3、CCA 偏差公式、均值插补方差公式、Rubin 规则、多重插补覆盖率、$\delta$ 调整的线性关系、陈旧价格的 $\beta$ 衰减</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C09_missing.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-8">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>三种机制</strong>按缺失指示 $R$ 依赖什么来分：MCAR 什么都不依赖，MAR 只依赖看得见的数据，MNAR 还依赖缺失值本身。MCAR 可以被数据否定；MAR 与 MNAR 无法用数据区分。</li>
+    <li><strong>删行算均值</strong>：偏差 $=\Cov(Y,\pi)/\E[\pi]$，$\pi$ 是观测概率。MCAR 下无偏，但浪费信息。</li>
+    <li><strong>删行做回归</strong>：只要给定自变量后，缺失与因变量无关，就没有偏差，不管缺失多么依赖自变量。</li>
+    <li><strong>可忽略性</strong>：MAR 成立且两组参数互不约束（参数相异）时，只需最大化观测数据似然 $p(Y_{\text{obs}}\mid\theta)$，它包含不完整行里看得见的部分。单调模式下似然可以拆成几个因子，得到闭式 MLE，也就是回归估计。</li>
+    <li><strong>两条纠偏的路</strong>：IPW 对缺失机制建模，回归 / 插补对数据建模。MAR 成立、各自的模型也设对时，两者在大样本下都没有偏差；IPW 还要求重叠，也就是每类日子都有机会留下数据。IPW 的方差通常更大。两者结合起来就是双稳健估计，两个模型只要有一个设对就行。</li>
+    <li><strong>单一插补</strong>都低估不确定性。均值插补保留删行的偏差，并压缩方差与相关；回归插补均值正确，但方差偏小、相关偏大；随机回归插补分布正确，但标准误过小。</li>
+    <li><strong>多重插补</strong>：恰当插补（先抽参数，再抽缺失值）加上 Rubin 规则 $T=\bar U+(1+1/m)B$，区间的覆盖率才接近名义上的 95%。不恰当插补的 $B$ 偏小，增大 $m$ 也无法修正。</li>
+    <li><strong>EM</strong> 的 E 步计算期望充分统计量，必须含条件方差。对数似然单调不减，收敛速率由缺失信息比例决定。它只给点估计。</li>
+    <li><strong>MNAR</strong> 下，MAR 方法的偏差不随样本量消失。用 $\delta$ 调整做临界点分析，$\bar Q(\delta)=\bar Q(0)+f\delta$，$f$ 是缺失比例。</li>
+    <li><strong>价格前值填充</strong>：宕机率为 $p$ 且随机发生时，同日 $\beta$ 衰减为 $(1-p)\beta$，Dimson $K$ 阶修正为 $(1-p^{K+1})\beta$；按全部天数计算的平方收益不变。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>完整案例分析（删行）</td><td>缺失很少；或做回归且缺失与因变量条件独立</td><td>MCAR（估计均值）；$R\perp Y\mid X$（估计回归）</td><td>缺失取决于结果；多变量时样本大量流失</td><td>多重插补、IPW</td></tr>
+<tr><td>逆概率加权</td><td>容易说清楚什么时候会缺，却难说清楚 $Y$ 怎样分布</td><td>MAR；$\pi(x)$ 模型正确；重叠</td><td>$\hat\pi$ 接近 0 时权重极大，少数几个点主导结果</td><td>给权重设上限；双稳健 AIPW</td></tr>
+<tr><td>均值 / 中位数插补</td><td>只为让预测模型能跑起来（配合一列「是否缺失」的 0/1 变量）</td><td>不用于推断</td><td>拿来估计均值、方差、相关、标准误</td><td>多重插补</td></tr>
+<tr><td>回归 / 随机回归插补</td><td>快速得到点估计。回归插补只适合估均值；估方差、相关要用随机回归插补</td><td>MAR；插补模型正确</td><td>标准误、区间过窄</td><td>多重插补</td></tr>
+<tr><td>多重插补（恰当）</td><td>通用的推断方法，尤其多变量、任意缺失模式</td><td>MAR；插补模型包含分析模型的所有变量</td><td>插补模型比分析模型少了东西，例如漏了交互项、非线性或结果变量</td><td>完整信息 MLE（或 EM）+ 自助法</td></tr>
+<tr><td>EM / 完整信息 MLE（FIML）</td><td>参数模型明确（多元正态、混合模型）</td><td>MAR；模型正确</td><td>需要标准误；模型设错</td><td>多重插补；贝叶斯数据增广（把缺失值也当参数一起抽样）</td></tr>
+<tr><td>$\delta$ 调整 / 选择模型</td><td>怀疑 MNAR，例如用户退出、拒答、币退市</td><td>敏感性参数由领域知识给出</td><td>把单个 $\delta$ 的结果当成定论</td><td>报告一系列 $\delta$ 与临界点</td></tr>
+<tr><td>前值填充</td><td>价格水平类变量，作为最后的数据整理</td><td>只关心累积变动</td><td>拿来估计同日 $\beta$、相关、短期动量</td><td>Dimson / Scholes–Williams 修正（两种为非同步交易设计的 $\beta$ 估计）；状态空间模型</td></tr>
+</tbody></table></div>
+<p>表里的「完整信息 MLE」（full information maximum likelihood，FIML），就是 3.3 节的做法：直接最大化观测数据似然，不完整的行也用上看得见的部分。EM 是求出它的一种算法，两者得到同一个估计。</p>
+<p>上表针对的是<strong>推断</strong>，也就是把参数和标准误估对。如果目标只是<strong>预测</strong>（B 系列章节），要求就不同了。缺失本身可能有预测力：「这天没数据」说明交易所可能出事了。常见做法有两种。一种是简单插补，再加一列「是否缺失」。另一种是让树模型直接处理缺失：决策树可以找一个替代变量来分裂（B06 的替代分裂），梯度提升库会给缺失值学一个默认走向。</p>
+<p>这些做法会让参数估计有偏，但只要训练与部署时的缺失机制相同，预测仍然有效。注意插补模型也必须只用训练集拟合，否则就是 B18 讲的数据泄漏。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>因果推断（C01、C02）。</strong>它和缺失数据是同一个问题的两个面。潜在结果框架（C01）里，每个人有「接受处理」和「不接受」两种结果，我们只看到其中一个，另一个就是缺失的。「接受处理」相当于 $R=1$，条件可交换相当于 MAR，倾向得分相当于观测概率 $\pi(x)$。所以 C02 的 IPW 与双稳健估计可以原样用于缺失数据。Rubin 本人正是这两个领域的奠基者之一。</p>
+<p><strong>EM 的其他用处。</strong>B08 的高斯混合模型用 EM，看不见的是每个点属于哪个簇；C05 的 Baum–Welch 算法也是 EM，看不见的是市场每天处在哪个状态；本章里看不见的是缺失值。</p>
+<p><strong>时间序列里的缺失。</strong>C04 的卡尔曼滤波遇到缺失观测时跳过更新步。这等价于对状态空间模型做精确的似然计算，是时间序列缺失的标准答案。</p>
+<p><strong>本章用到的工具。</strong>多重插补的贝叶斯基础来自 A13 的后验预测；Rubin 规则是 A01 全方差公式的直接应用；EM 没有给出的标准误，可以用 A10 的自助法来补。</p>
+<p><strong>相近的问题。</strong>C08 的删失是一种「部分缺失」：知道事件发生在某个时间之后，但不知道具体何时。C07 的加权共形预测与 IPW 思路相同：训练与测试的分布不同时，用两个分布的比值（似然比）作权重来修正。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 11</span>C09 在全课中的位置</p>
+  <p class="viz-desc">把鼠标停在节点上，看这一章和其他章的联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C02」与「B08」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>停在 C02 上：IPW 与双稳健估计直接用于 MAR 缺失。停在 B08 上：EM 的隐变量从簇标签换成缺失值。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本分成九段，基本按正文的顺序：手算例子 1、删行的偏差、单一插补、多重插补与 IPW、Rubin 规则的手算例子 2、与 sklearn 的 <code>SimpleImputer</code> 和 <code>IterativeImputer</code> 对照、EM、MNAR 下的 $\delta$ 调整、陈旧价格。完整脚本见 <a href="code/C09_missing.py"><code>code/C09_missing.py</code></a>。</p>
+<pre><code class="language-python" id="code-c09">"""C09 缺失数据：三种缺失机制、完整案例分析的偏差、因子化似然、单一插补的问题、
+多重插补与 Rubin 规则、EM 算法、MNAR 敏感性分析、陈旧价格与前值填充。
+
+只用 numpy / scipy / sklearn。
+数据：X = BTC 日收益（标准化，永远观测到），Y = 某山寨币日收益（标准化，可能缺失），
+(X, Y) ~ 二元正态，均值 0、方差 1、相关 ρ = 0.7。缺失概率 P(R=0 | x, y) = expit(a − γ·z)，
+z = 常数（MCAR）、x（MAR）或 y（MNAR）：值越低越容易缺失（「暴跌时小交易所宕机」）。
+"""
+import numpy as np
+from scipy import stats, integrate, optimize
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+from sklearn.impute import IterativeImputer, SimpleImputer
+from sklearn.linear_model import LogisticRegression, BayesianRidge
+
+rng = np.random.default_rng(9)
+np.set_printoptions(precision=4, suppress=True)
+RHO = 0.7
+expit = lambda t: 1 / (1 + np.exp(-t))
+
+
+def calib_a(rate, gamma):
+    """求截距 a，使 E[expit(a − γZ)] = rate，Z ~ N(0,1)。"""
+    f = lambda a: integrate.quad(lambda z: expit(a - gamma * z) * stats.norm.pdf(z), -10, 10)[0] - rate
+    return optimize.brentq(f, -30, 30)
+
+
+def gen(n, rng, mech="MAR", rate=0.4, gamma=1.5, a=None, reps=None):
+    shape = (n,) if reps is None else (reps, n)
+    x = rng.standard_normal(shape)
+    y = RHO * x + np.sqrt(1 - RHO ** 2) * rng.standard_normal(shape)
+    if mech == "MCAR":
+        p = np.full(shape, rate)
+    else:
+        a = calib_a(rate, gamma) if a is None else a
+        p = expit(a - gamma * (x if mech == "MAR" else y))
+    obs = rng.uniform(size=shape) &gt;= p          # R = 1：观测到
+    return x, y, obs
+
+
+def ols(x, y):
+    xm, ym = x.mean(), y.mean()
+    b = np.sum((x - xm) * (y - ym)) / np.sum((x - xm) ** 2)
+    return ym - b * xm, b
+
+
+# ---------------------------------------------------------------
+print("[1] 手算例子 1：6 天数据，后两天（BTC 下跌日）山寨币收益缺失")
+X1 = np.array([0., 1, 2, 3, -2, -1]); Y1 = np.array([0., 2, 2, 4, np.nan, np.nan]); o1 = ~np.isnan(Y1)
+b0, b1 = ols(X1[o1], Y1[o1])
+print(f"    完整案例：x̄_cc = {X1[o1].mean():.2f}，ȳ_cc = {Y1[o1].mean():.2f}，S_xx = {np.sum((X1[o1] - 1.5) ** 2):.2f}，"
+      f"S_xy = {np.sum((X1[o1] - 1.5) * (Y1[o1] - 2)):.2f}，β̂₁ = {b1:.2f}，β̂₀ = {b0:.2f}")
+yreg = np.where(o1, Y1, b0 + b1 * X1)
+ymean = np.where(o1, Y1, Y1[o1].mean())
+print(f"    x̄（全部 6 天）= {X1.mean():.2f}；因子化似然 / 回归估计：μ̂_Y = ȳ_cc + β̂₁(x̄ − x̄_cc) = {Y1[o1].mean() + b1 * (X1.mean() - X1[o1].mean()):.2f}")
+print(f"    回归插补值：{yreg[~o1]}；插补后均值 {yreg.mean():.2f}")
+print(f"    样本方差（ddof=1）：完整案例 {np.var(Y1[o1], ddof=1):.4f}，均值插补 {np.var(ymean, ddof=1):.4f}"
+      f"（= (n_obs−1)/(n−1)·s² = {3 / 5 * np.var(Y1[o1], ddof=1):.4f}），回归插补 {np.var(yreg, ddof=1):.4f}")
+rss = np.sum((Y1[o1] - b0 - b1 * X1[o1]) ** 2); s2yx = rss / o1.sum(); s2x = np.var(X1)
+print(f"    MLE（除以 n）：σ̂²_x = {s2x:.4f}，σ̂²_y|x = RSS/n_cc = {rss:.2f}/4 = {s2yx:.4f}，"
+      f"σ̂²_Y = σ̂²_y|x + β̂₁²σ̂²_x = {s2yx + b1 ** 2 * s2x:.4f}；回归插补的方差（除以 n）= {np.var(yreg):.4f}，"
+      f"少了 σ̂²_y|x·n_mis/n = {s2yx * 2 / 6:.4f}")
+
+
+def em_monotone(x, y, obs, iters=200, naive=False, tol=1e-12):
+    """Y 部分缺失、X 完整的二元正态 EM。naive=True：只填条件均值、不加条件方差（迭代回归插补）。"""
+    n = len(x); mx, sxx = x.mean(), x.var()
+    my, syy, sxy = y[obs].mean(), y[obs].var(), np.cov(x[obs], y[obs], ddof=0)[0, 1]   # 初值：完整案例
+    path = [(my, syy, sxy)]
+    for t in range(iters):
+        b = sxy / sxx; cv = syy - sxy ** 2 / sxx
+        ey = np.where(obs, y, my + b * (x - mx))                          # E[y_i | x_i]
+        ey2 = np.where(obs, y ** 2, ey ** 2 + (0 if naive else cv))      # E[y_i² | x_i]
+        my_n = ey.mean(); syy_n = ey2.mean() - my_n ** 2; sxy_n = np.mean(x * ey) - mx * my_n
+        path.append((my_n, syy_n, sxy_n))
+        if max(abs(my_n - my), abs(syy_n - syy), abs(sxy_n - sxy)) &lt; tol:
+            my, syy, sxy = my_n, syy_n, sxy_n; break
+        my, syy, sxy = my_n, syy_n, sxy_n
+    return np.array(path)
+
+
+Y1z = np.nan_to_num(Y1)
+p = em_monotone(X1, Y1z, o1)
+print(f"    EM（初值 = 完整案例）：第 1 步 μ_Y = {p[1, 0]:.4f}、σ_YY = {p[1, 1]:.4f}、σ_XY = {p[1, 2]:.4f}；{len(p) - 1} 步后收敛到 μ_Y = {p[-1, 0]:.4f}，σ_YY = {p[-1, 1]:.4f}")
+pn = em_monotone(X1, Y1z, o1, naive=True)
+print(f"    只填条件均值的「EM」收敛到 μ_Y = {pn[-1, 0]:.4f}，σ_YY = {pn[-1, 1]:.4f}（偏小）")
+
+# ---------------------------------------------------------------
+print("\n[2] 三种机制下完整案例分析的偏差（n = 500，缺失率 40%，γ = 1.5，2000 次重复；真值：均值 0、标准差 1、Y 对 X 的斜率 0.7、X 对 Y 的斜率 0.7）")
+gamma, rate = 1.5, 0.4
+a0 = calib_a(rate, gamma)
+pi1 = lambda z: 1 - expit(a0 - gamma * z)                        # P(观测到 | z)
+m_sel = integrate.quad(lambda z: z * pi1(z) * stats.norm.pdf(z), -10, 10)[0] / (1 - rate)   # E[Z | R=1]
+print(f"    截距 a = {a0:.4f}；理论 E[Z | R=1] = {m_sel:.4f}")
+for mech in ["MCAR", "MAR", "MNAR"]:
+    x, y, o = gen(500, rng, mech, rate, gamma, reps=2000)
+    nc = o.sum(1)
+    ym = np.sum(y * o, 1) / nc; xm = np.sum(x * o, 1) / nc
+    sy = np.sqrt(np.sum(((y - ym[:, None]) * o) ** 2, 1) / (nc - 1))
+    cxy = np.sum((x - xm[:, None]) * (y - ym[:, None]) * o, 1)
+    byx = cxy / np.sum(((x - xm[:, None]) * o) ** 2, 1); bxy = cxy / np.sum(((y - ym[:, None]) * o) ** 2, 1)
+    # 回归估计（因子化似然的 MLE）：ȳ_cc + β̂(x̄ − x̄_cc)
+    mreg = ym + byx * (x.mean(1) - xm)
+    th = {"MCAR": 0.0, "MAR": RHO * m_sel, "MNAR": m_sel}[mech]
+    print(f"    {mech:&lt;4}：实际缺失率 {1 - o.mean():.3f}；CCA 均值偏差 {ym.mean():+.4f}（理论 {th:+.4f}），CCA 标准差 {sy.mean():.4f}，"
+          f"Y~X 斜率 {byx.mean():.4f}，X~Y 斜率 {bxy.mean():.4f}，回归估计均值偏差 {mreg.mean():+.4f}")
+
+# ---------------------------------------------------------------
+print("\n[3] 单一插补（MAR，n = 200，缺失率 40%，2000 次重复）：把插补值当真实值时 μ_Y 的「95% 区间」覆盖率")
+REPS, N = 2000, 200
+res = {k: [] for k in ["完整案例", "均值插补", "回归插补", "随机回归插补"]}
+for r in range(REPS):
+    x, y, o = gen(N, rng, "MAR", rate, gamma, a=a0)
+    b0_, b1_ = ols(x[o], y[o]); sres = np.sqrt(np.sum((y[o] - b0_ - b1_ * x[o]) ** 2) / (o.sum() - 2))
+    comp = {"完整案例": y[o], "均值插补": np.where(o, y, y[o].mean()), "回归插补": np.where(o, y, b0_ + b1_ * x),
+            "随机回归插补": np.where(o, y, b0_ + b1_ * x + sres * rng.standard_normal(N))}
+    for k, v in comp.items():
+        m, s = v.mean(), v.std(ddof=1); se = s / np.sqrt(len(v))
+        xx = x[o] if k == "完整案例" else x
+        res[k].append((m, s, np.corrcoef(xx, v)[0, 1], abs(m) &lt;= 1.96 * se, 2 * 1.96 * se))
+for k, v in res.items():
+    v = np.array(v)
+    print(f"    {k:&lt;8}：μ̂ 均值 {v[:, 0].mean():+.4f}，σ̂ {v[:, 1].mean():.4f}，corr {v[:, 2].mean():.4f}，"
+          f"覆盖率 {v[:, 3].mean():.3f}，区间平均宽度 {v[:, 4].mean():.4f}，μ̂ 的真实标准差 {v[:, 0].std():.4f}")
+
+
+# ---------------------------------------------------------------
+def mi_norm(x, y, o, m, rng, proper=True):
+    """Y 缺失的正态线性模型多重插补（Rubin 1987 的贝叶斯回归抽样）。返回 m 份插补后的 y。"""
+    Xc = np.column_stack([np.ones(o.sum()), x[o]]); yc = y[o]; nc = len(yc)
+    XtXi = np.linalg.inv(Xc.T @ Xc); bh = XtXi @ Xc.T @ yc; rss = np.sum((yc - Xc @ bh) ** 2)
+    L = np.linalg.cholesky(XtXi); out = []
+    for _ in range(m):
+        if proper:
+            s2 = rss / rng.chisquare(nc - 2)                      # σ²* ~ RSS / χ²_{n_cc−2}
+            b = bh + np.sqrt(s2) * L @ rng.standard_normal(2)      # β* ~ N(β̂, σ²*(XᵀX)⁻¹)
+        else:
+            s2, b = rss / (nc - 2), bh                             # 不抽参数：「不恰当」的插补
+        out.append(np.where(o, y, b[0] + b[1] * x + np.sqrt(s2) * rng.standard_normal(len(x))))
+    return out
+
+
+def rubin(Q, U):
+    Q, U = np.asarray(Q), np.asarray(U); m = len(Q)
+    qb, ub, b = Q.mean(), U.mean(), Q.var(ddof=1)
+    t = ub + (1 + 1 / m) * b; r = (1 + 1 / m) * b / ub
+    nu = (m - 1) * (1 + 1 / r) ** 2 if b &gt; 0 else np.inf
+    return qb, ub, b, t, nu, (1 + 1 / m) * b / t
+
+
+print("\n[4] 多重插补（同 [3] 的设定，1000 次重复）：Rubin 规则的覆盖率")
+for proper in [True, False]:
+    for m in [5, 20]:
+        cov, wid, lam, est = [], [], [], []
+        for r in range(1000):
+            x, y, o = gen(N, rng, "MAR", rate, gamma, a=a0)
+            Ys = mi_norm(x, y, o, m, rng, proper)
+            qb, ub, b, t, nu, lm = rubin([v.mean() for v in Ys], [v.var(ddof=1) / N for v in Ys])
+            h = stats.t.ppf(0.975, nu) * np.sqrt(t)
+            cov.append(abs(qb) &lt;= h); wid.append(2 * h); lam.append(lm); est.append(qb)
+        print(f"    {'恰当' if proper else '不恰当（固定 β̂、σ̂）'} m={m:&gt;2}：μ̂ 均值 {np.mean(est):+.4f}，覆盖率 {np.mean(cov):.3f}，"
+              f"平均宽度 {np.mean(wid):.4f}，平均 λ̂ {np.mean(lam):.3f}，μ̂ 的真实标准差 {np.std(est):.4f}")
+# 对照：IPW（sklearn 逻辑回归估计 P(R=1 | x)）
+ipw = []
+for r in range(1000):
+    x, y, o = gen(N, rng, "MAR", rate, gamma, a=a0)
+    ph = LogisticRegression(C=1e6).fit(x[:, None], o).predict_proba(x[:, None])[:, 1]
+    w = o / ph; ipw.append(np.sum(w * np.nan_to_num(np.where(o, y, 0))) / np.sum(w))
+print(f"    IPW（Hájek，倾向由 LogisticRegression 估计）：μ̂ 均值 {np.mean(ipw):+.4f}，标准差 {np.std(ipw):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 手算例子 2：Rubin 规则，m = 5")
+Q = np.array([0.82, 0.75, 0.91, 0.70, 0.87]); U = np.array([0.040, 0.042, 0.038, 0.041, 0.039])
+qb, ub, b, t, nu, lm = rubin(Q, U); tq = stats.t.ppf(0.975, nu)
+print(f"    Q̄ = {qb:.4f}，Ū = {ub:.4f}，B = {b:.5f}，T = Ū + (1+1/m)B = {t:.5f}，√T = {np.sqrt(t):.4f}")
+print(f"    r = (1+1/m)B/Ū = {(1 + 1 / 5) * b / ub:.4f}，ν = (m−1)(1+1/r)² = {nu:.1f}，λ = (1+1/m)B/T = {lm:.4f}")
+print(f"    t_{{0.975, ν}} = {tq:.4f}，95% 区间 [{qb - tq * np.sqrt(t):.4f}, {qb + tq * np.sqrt(t):.4f}]；相对效率 (1+λ/m)⁻¹ = {1 / (1 + lm / 5):.4f}")
+print(f"    只用第一份插补（单一插补）的区间：0.82 ± 1.96×√0.040 = [{0.82 - 1.96 * 0.2:.4f}, {0.82 + 1.96 * 0.2:.4f}]")
+
+# ---------------------------------------------------------------
+print("\n[6] 与 sklearn 对照（MAR，n = 2000，缺失率 40%）")
+x, y, o = gen(2000, rng, "MAR", rate, gamma, a=a0)
+D = np.column_stack([x, np.where(o, y, np.nan)])
+mean_imp = SimpleImputer(strategy="mean").fit_transform(D)[:, 1]
+print(f"    SimpleImputer(mean) 与手写均值插补的最大差 {np.max(np.abs(mean_imp - np.where(o, y, y[o].mean()))):.2e}")
+Ys = mi_norm(x, y, o, 20, rng)
+own = rubin([v.mean() for v in Ys], [v.var(ddof=1) / 2000 for v in Ys])
+sk = []
+for k in range(20):
+    imp = IterativeImputer(estimator=BayesianRidge(), sample_posterior=True, random_state=k, max_iter=10).fit_transform(D)
+    sk.append((imp[:, 1].mean(), imp[:, 1].var(ddof=1) / 2000))
+skr = rubin(*zip(*sk))
+print(f"    手写恰当 MI（m=20）：Q̄ = {own[0]:+.4f}，√T = {np.sqrt(own[3]):.4f}，λ̂ = {own[5]:.3f}")
+print(f"    IterativeImputer(sample_posterior=True, m=20)：Q̄ = {skr[0]:+.4f}，√T = {np.sqrt(skr[3]):.4f}，λ̂ = {skr[5]:.3f}")
+print(f"    完整数据（神谕）的 ȳ = {y.mean():+.4f}；完整案例 ȳ_cc = {y[o].mean():+.4f}")
+cov_sk = []
+for r in range(200):                                 # IterativeImputer 做 m = 5 的 MI，200 次重复（n = 200）的覆盖率
+    x, y, o = gen(N, rng, "MAR", rate, gamma, a=a0); D = np.column_stack([x, np.where(o, y, np.nan)]); q, u = [], []
+    for k in range(5):
+        v = IterativeImputer(estimator=BayesianRidge(), sample_posterior=True, random_state=1000 * r + k).fit_transform(D)[:, 1]
+        q.append(v.mean()); u.append(v.var(ddof=1) / N)
+    rr = rubin(q, u); cov_sk.append(abs(rr[0]) &lt;= stats.t.ppf(0.975, rr[4]) * np.sqrt(rr[3]))
+print(f"    IterativeImputer m=5 在 [3] 的设定下 200 次重复的覆盖率 {np.mean(cov_sk):.3f}（每份插补用同一组回归系数，B 偏小）")
+
+# ---------------------------------------------------------------
+print("\n[7] EM：收敛到因子化似然的闭式 MLE；收敛速度随缺失比例变慢")
+for rt in [0.2, 0.4, 0.6, 0.8]:
+    x, y, o = gen(1000, rng, "MAR", rt, gamma)
+    b0_, b1_ = ols(x[o], y[o]); s2yx_ = np.mean((y[o] - b0_ - b1_ * x[o]) ** 2)
+    mu_cf = b0_ + b1_ * x.mean(); syy_cf = s2yx_ + b1_ ** 2 * x.var()
+    pth = em_monotone(x, np.nan_to_num(np.where(o, y, 0)), o, iters=5000, tol=1e-13)
+    d = np.abs(np.diff(pth[:, 0])); kk = min(20, len(d) // 2); ratio = d[kk] / d[kk - 1]
+    pn = em_monotone(x, np.where(o, y, 0), o, iters=5000, naive=True, tol=1e-13)
+    print(f"    缺失率 {1 - o.mean():.3f}：闭式 μ̂_Y = {mu_cf:+.5f}、σ̂²_Y = {syy_cf:.5f}；EM {len(pth) - 1} 步后 μ = {pth[-1, 0]:+.5f}、σ² = {pth[-1, 1]:.5f}；"
+          f"相邻步长比 {ratio:.3f}；只填均值的迭代 σ² → {pn[-1, 1]:.5f}")
+
+
+# 一般缺失模式（X、Y 都可能缺失）：EM vs scipy 直接最大化观测数据似然
+def em_general(Z, iters=500):
+    n = len(Z); M = ~np.isnan(Z); mu = np.nanmean(Z, 0); S = np.diag(np.nanvar(Z, 0)); ll = []
+    for _ in range(iters):
+        T1 = np.zeros(2); T2 = np.zeros((2, 2))
+        for i in range(n):
+            z = Z[i]; mo = M[i]
+            if mo.all(): e = z.copy(); C = np.zeros((2, 2))
+            elif not mo.any(): e = mu.copy(); C = S.copy()
+            else:
+                j, k = (0, 1) if mo[0] else (1, 0)          # j 观测，k 缺失
+                e = z.copy(); e[k] = mu[k] + S[k, j] / S[j, j] * (z[j] - mu[j]); C = np.zeros((2, 2)); C[k, k] = S[k, k] - S[k, j] ** 2 / S[j, j]
+            T1 += e; T2 += np.outer(e, e) + C
+        mu = T1 / n; S = T2 / n - np.outer(mu, mu); ll.append(obs_ll(np.r_[mu, S[0, 0], S[1, 1], S[0, 1]], Z))
+    return mu, S, ll
+
+
+def obs_ll(th, Z):
+    mu = th[:2]; S = np.array([[th[2], th[4]], [th[4], th[3]]])
+    if th[2] &lt;= 0 or th[3] &lt;= 0 or np.linalg.det(S) &lt;= 0: return -np.inf
+    M = ~np.isnan(Z); l = 0.0
+    bo = M.all(1); l += stats.multivariate_normal(mu, S).logpdf(Z[bo]).sum()
+    for j in range(2):
+        only = M[:, j] &amp; ~M[:, 1 - j]; l += stats.norm(mu[j], np.sqrt(S[j, j])).logpdf(Z[only, j]).sum()
+    return l
+
+
+x, y, o = gen(300, rng, "MAR", 0.3, gamma)
+ox = (rng.uniform(size=300) &gt;= 0.25) | ~o                     # X 也有缺失（只在 Y 观测到的行），这里只比较两种最大化方法
+Z = np.column_stack([np.where(ox, x, np.nan), np.where(o, y, np.nan)])
+mu_e, S_e, ll = em_general(Z, 300)
+opt = optimize.minimize(lambda th: -obs_ll(th, Z), np.r_[np.nanmean(Z, 0), np.nanvar(Z, 0), 0.0], method="Nelder-Mead",
+                        options={"xatol": 1e-8, "fatol": 1e-10, "maxiter": 20000, "maxfev": 40000})
+print(f"    一般缺失模式（n=300，X 缺 {np.mean(~ox):.2f}、Y 缺 {np.mean(~o):.2f}）：EM μ = {mu_e}，Σ = [{S_e[0, 0]:.4f}, {S_e[0, 1]:.4f}; {S_e[1, 1]:.4f}]")
+print(f"    scipy Nelder–Mead 直接最大化观测似然：μ = {opt.x[:2]}，Σ = [{opt.x[2]:.4f}, {opt.x[4]:.4f}; {opt.x[3]:.4f}]；"
+      f"对数似然 EM {ll[-1]:.4f} vs NM {-opt.fun:.4f}；EM 对数似然单调不减：{bool(np.all(np.diff(ll) &gt; -1e-9))}")
+
+# ---------------------------------------------------------------
+print("\n[8] MNAR（缺失依赖于 Y 本身，γ = 1.5，缺失率 40%，n = 500）：按 MAR 做的多重插补仍有偏；δ 调整的敏感性分析")
+x, y, o = gen(500, rng, "MNAR", rate, gamma, a=a0)
+Ys = mi_norm(x, y, o, 50, rng)
+fm = 1 - o.mean()
+base = rubin([v.mean() for v in Ys], [v.var(ddof=1) / 500 for v in Ys])
+print(f"    真实 ȳ（含缺失值）= {y.mean():+.4f}；完整案例 {y[o].mean():+.4f}；MAR 多重插补 Q̄ = {base[0]:+.4f}，√T = {np.sqrt(base[3]):.4f}")
+for dl in [0.0, -0.25, -0.5, -0.75, -1.0]:
+    q = [np.where(o, v, v + dl).mean() for v in Ys]; u = [np.where(o, v, v + dl).var(ddof=1) / 500 for v in Ys]
+    r_ = rubin(q, u); h = stats.t.ppf(0.975, r_[4]) * np.sqrt(r_[3])
+    print(f"      δ = {dl:+.2f}：Q̄ = {r_[0]:+.4f}（= MAR 估计 + δ × 缺失比例 {base[0] + dl * fm:+.4f}），95% 区间 [{r_[0] - h:+.4f}, {r_[0] + h:+.4f}]")
+print(f"    让估计回到真实均值所需的 δ ≈ (真值 − MAR 估计)/缺失比例 = {(y.mean() - base[0]) / fm:+.3f}；"
+      f"真实的「缺失值 − MAR 预测」平均差 = {np.mean(y[~o] - np.mean([v[~o] for v in Ys], 0)):+.3f}")
+big = gen(200000, rng, "MNAR", rate, gamma, a=a0)
+bb0, bb1 = ols(big[0][big[2]], big[1][big[2]])
+print(f"    大样本（n=200 000）：MAR 估计的极限 {bb0 + bb1 * big[0].mean():+.4f}，完整案例 {big[1][big[2]].mean():+.4f}，CCA 的 Y~X 斜率 {bb1:.4f}（真值 0.7）")
+
+# ---------------------------------------------------------------
+print("\n[9] 时间序列：小交易所宕机 → 陈旧价格（前值填充）与 β 估计（T = 1000，真 β = 0.7，500 次重复）")
+def ts_sim(T, p, mech, rng):
+    xb = rng.standard_normal(T); ya = 0.7 * xb + np.sqrt(1 - 0.49) * rng.standard_normal(T)
+    if mech == "MCAR": miss = rng.uniform(size=T) &lt; p
+    else:
+        s = np.abs(xb); w = np.exp(1.2 * s); miss = rng.uniform(size=T) &lt; np.minimum(1, p * w / w.mean())
+    miss[0] = False
+    lp = np.cumsum(ya); lp_obs = lp.copy()
+    for t in range(1, T):                              # 前值填充：价格停在上一个观测
+        if miss[t]: lp_obs[t] = lp_obs[t - 1]
+    r_locf = np.diff(lp_obs, prepend=0.0)
+    return xb, ya, miss, r_locf
+for mech in ["MCAR", "MAR"]:
+    for p in [0.1, 0.3]:
+        out = []
+        for _ in range(500):
+            xb, ya, miss, rl = ts_sim(1000, p, mech, rng)
+            keep = ~miss
+            keep2 = keep &amp; np.r_[True, keep[:-1]]          # 当天和前一天都有价格：收益是真实的单日收益
+            b_full = ols(xb, ya)[1]; b_cc = ols(xb[keep2], ya[keep2])[1]; b_locf = ols(xb, rl)[1]
+            A = np.column_stack([np.ones(999), xb[1:], xb[:-1]]); cf = np.linalg.lstsq(A, rl[1:], rcond=None)[0]
+            out.append((b_full, b_cc, b_locf, cf[1] + cf[2], ya.std(), ya[keep2].std(), rl.std(), np.mean(rl == 0)))
+        v = np.array(out).mean(0)
+        print(f"    {mech:&lt;4} 宕机率 {p:.1f}：β 全数据 {v[0]:.3f}，删去受影响的日子 {v[1]:.3f}，前值填充 {v[2]:.3f}，前值填充 + Dimson（β_t + β_t−1）{v[3]:.3f}；"
+              f"σ_Y 全数据 {v[4]:.3f}，删去 {v[5]:.3f}，前值填充 {v[6]:.3f}；零收益比例 {v[7]:.3f}")</code></pre>
+<div class="code-out" id="out-c09">[1] 手算例子 1：6 天数据，后两天（BTC 下跌日）山寨币收益缺失
+    完整案例：x̄_cc = 1.50，ȳ_cc = 2.00，S_xx = 5.00，S_xy = 6.00，β̂₁ = 1.20，β̂₀ = 0.20
+    x̄（全部 6 天）= 0.50；因子化似然 / 回归估计：μ̂_Y = ȳ_cc + β̂₁(x̄ − x̄_cc) = 0.80
+    回归插补值：[-2.2 -1. ]；插补后均值 0.80
+    样本方差（ddof=1）：完整案例 2.6667，均值插补 1.6000（= (n_obs−1)/(n−1)·s² = 1.6000），回归插补 5.2000
+    MLE（除以 n）：σ̂²_x = 2.9167，σ̂²_y|x = RSS/n_cc = 0.80/4 = 0.2000，σ̂²_Y = σ̂²_y|x + β̂₁²σ̂²_x = 4.4000；回归插补的方差（除以 n）= 4.3333，少了 σ̂²_y|x·n_mis/n = 0.0667
+    EM（初值 = 完整案例）：第 1 步 μ_Y = 1.6571、σ_YY = 2.0000、σ_XY = 1.7286；131 步后收敛到 μ_Y = 0.8000，σ_YY = 4.4000
+    只填条件均值的「EM」收敛到 μ_Y = 0.8000，σ_YY = 4.3333（偏小）
+
+[2] 三种机制下完整案例分析的偏差（n = 500，缺失率 40%，γ = 1.5，2000 次重复；真值：均值 0、标准差 1、Y 对 X 的斜率 0.7、X 对 Y 的斜率 0.7）
+    截距 a = -0.5723；理论 E[Z | R=1] = 0.4269
+    MCAR：实际缺失率 0.400；CCA 均值偏差 -0.0013（理论 +0.0000），CCA 标准差 0.9989，Y~X 斜率 0.7006，X~Y 斜率 0.6998，回归估计均值偏差 -0.0016
+    MAR ：实际缺失率 0.400；CCA 均值偏差 +0.3015（理论 +0.2988），CCA 标准差 0.9333，Y~X 斜率 0.7012，X~Y 斜率 0.5948，回归估计均值偏差 +0.0019
+    MNAR：实际缺失率 0.401；CCA 均值偏差 +0.4280（理论 +0.4269），CCA 标准差 0.8596，Y~X 斜率 0.5939，X~Y 斜率 0.6993，回归估计均值偏差 +0.2505
+
+[3] 单一插补（MAR，n = 200，缺失率 40%，2000 次重复）：把插补值当真实值时 μ_Y 的「95% 区间」覆盖率
+    完整案例    ：μ̂ 均值 +0.3008，σ̂ 0.9324，corr 0.6435，覆盖率 0.062，区间平均宽度 0.3338，μ̂ 的真实标准差 0.0870
+    均值插补    ：μ̂ 均值 +0.3008，σ̂ 0.7213，corr 0.4289，覆盖率 0.011，区间平均宽度 0.1999，μ̂ 的真实标准差 0.0870
+    回归插补    ：μ̂ 均值 +0.0026，σ̂ 0.8912，corr 0.7827，覆盖率 0.832，区间平均宽度 0.2470，μ̂ 的真实标准差 0.0903
+    随机回归插补  ：μ̂ 均值 +0.0033，σ̂ 0.9979，corr 0.6988，覆盖率 0.847，区间平均宽度 0.2766，μ̂ 的真实标准差 0.0957
+
+[4] 多重插补（同 [3] 的设定，1000 次重复）：Rubin 规则的覆盖率
+    恰当 m= 5：μ̂ 均值 -0.0016，覆盖率 0.951，平均宽度 0.3764，平均 λ̂ 0.361，μ̂ 的真实标准差 0.0907
+    恰当 m=20：μ̂ 均值 +0.0028，覆盖率 0.942，平均宽度 0.3527，平均 λ̂ 0.361，μ̂ 的真实标准差 0.0925
+    不恰当（固定 β̂、σ̂） m= 5：μ̂ 均值 -0.0015，覆盖率 0.907，平均宽度 0.3131，平均 λ̂ 0.184，μ̂ 的真实标准差 0.0926
+    不恰当（固定 β̂、σ̂） m=20：μ̂ 均值 +0.0029，覆盖率 0.913，平均宽度 0.3050，平均 λ̂ 0.174，μ̂ 的真实标准差 0.0875
+    IPW（Hájek，倾向由 LogisticRegression 估计）：μ̂ 均值 +0.0028，标准差 0.1423
+
+[5] 手算例子 2：Rubin 规则，m = 5
+    Q̄ = 0.8100，Ū = 0.0400，B = 0.00735，T = Ū + (1+1/m)B = 0.04882，√T = 0.2210
+    r = (1+1/m)B/Ū = 0.2205，ν = (m−1)(1+1/r)² = 122.6，λ = (1+1/m)B/T = 0.1807
+    t_{0.975, ν} = 1.9795，95% 区间 [0.3726, 1.2474]；相对效率 (1+λ/m)⁻¹ = 0.9651
+    只用第一份插补（单一插补）的区间：0.82 ± 1.96×√0.040 = [0.4280, 1.2120]
+
+[6] 与 sklearn 对照（MAR，n = 2000，缺失率 40%）
+    SimpleImputer(mean) 与手写均值插补的最大差 2.22e-16
+    手写恰当 MI（m=20）：Q̄ = +0.0337，√T = 0.0278，λ̂ = 0.324
+    IterativeImputer(sample_posterior=True, m=20)：Q̄ = +0.0378，√T = 0.0244，λ̂ = 0.136
+    完整数据（神谕）的 ȳ = +0.0421；完整案例 ȳ_cc = +0.3386
+    IterativeImputer m=5 在 [3] 的设定下 200 次重复的覆盖率 0.905（每份插补用同一组回归系数，B 偏小）
+
+[7] EM：收敛到因子化似然的闭式 MLE；收敛速度随缺失比例变慢
+    缺失率 0.203：闭式 μ̂_Y = +0.02136、σ̂²_Y = 0.92010；EM 33 步后 μ = +0.02136、σ² = 0.92010；相邻步长比 0.412；只填均值的迭代 σ² → 0.81558
+    缺失率 0.396：闭式 μ̂_Y = +0.08857、σ̂²_Y = 0.93627；EM 77 步后 μ = +0.08857、σ² = 0.93627；相邻步长比 0.694；只填均值的迭代 σ² → 0.73165
+    缺失率 0.600：闭式 μ̂_Y = -0.01612、σ̂²_Y = 0.94514；EM 138 步后 μ = -0.01612、σ² = 0.94514；相邻步长比 0.819；只填均值的迭代 σ² → 0.65505
+    缺失率 0.781：闭式 μ̂_Y = +0.03050、σ̂²_Y = 0.91004；EM 350 步后 μ = +0.03050、σ² = 0.91004；相邻步长比 0.926；只填均值的迭代 σ² → 0.55857
+    一般缺失模式（n=300，X 缺 0.19、Y 缺 0.29）：EM μ = [-0.093  -0.0641]，Σ = [1.1415, 0.8435; 1.1727]
+    scipy Nelder–Mead 直接最大化观测似然：μ = [-0.093  -0.0641]，Σ = [1.1415, 0.8435; 1.1727]；对数似然 EM -622.0344 vs NM -622.0344；EM 对数似然单调不减：True
+
+[8] MNAR（缺失依赖于 Y 本身，γ = 1.5，缺失率 40%，n = 500）：按 MAR 做的多重插补仍有偏；δ 调整的敏感性分析
+    真实 ȳ（含缺失值）= -0.0150；完整案例 +0.3986；MAR 多重插补 Q̄ = +0.2364，√T = 0.0450
+      δ = +0.00：Q̄ = +0.2364（= MAR 估计 + δ × 缺失比例 +0.2364），95% 区间 [+0.1480, +0.3247]
+      δ = -0.25：Q̄ = +0.1374（= MAR 估计 + δ × 缺失比例 +0.1374），95% 区间 [+0.0463, +0.2285]
+      δ = -0.50：Q̄ = +0.0384（= MAR 估计 + δ × 缺失比例 +0.0384），95% 区间 [-0.0566, +0.1333]
+      δ = -0.75：Q̄ = -0.0606（= MAR 估计 + δ × 缺失比例 -0.0606），95% 区间 [-0.1605, +0.0392]
+      δ = -1.00：Q̄ = -0.1596（= MAR 估计 + δ × 缺失比例 -0.1596），95% 区间 [-0.2652, -0.0540]
+    让估计回到真实均值所需的 δ ≈ (真值 − MAR 估计)/缺失比例 = -0.635；真实的「缺失值 − MAR 预测」平均差 = -0.635
+    大样本（n=200 000）：MAR 估计的极限 +0.2493，完整案例 +0.4253，CCA 的 Y~X 斜率 0.5899（真值 0.7）
+
+[9] 时间序列：小交易所宕机 → 陈旧价格（前值填充）与 β 估计（T = 1000，真 β = 0.7，500 次重复）
+    MCAR 宕机率 0.1：β 全数据 0.701，删去受影响的日子 0.701，前值填充 0.631，前值填充 + Dimson（β_t + β_t−1）0.696；σ_Y 全数据 0.999，删去 0.999，前值填充 0.999；零收益比例 0.100
+    MCAR 宕机率 0.3：β 全数据 0.700，删去受影响的日子 0.700，前值填充 0.488，前值填充 + Dimson（β_t + β_t−1）0.635；σ_Y 全数据 1.000，删去 0.999，前值填充 0.998；零收益比例 0.300
+    MAR  宕机率 0.1：β 全数据 0.699，删去受影响的日子 0.699，前值填充 0.524，前值填充 + Dimson（β_t + β_t−1）0.680；σ_Y 全数据 0.997，删去 0.955，前值填充 0.996；零收益比例 0.099
+    MAR  宕机率 0.3：β 全数据 0.698，删去受影响的日子 0.699，前值填充 0.294，前值填充 + Dimson（β_t + β_t−1）0.589；σ_Y 全数据 0.999，删去 0.889，前值填充 0.998；零收益比例 0.273</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 手算例子 1 的所有数：回归估计 0.80，MLE 方差 4.4。EM 收敛到同一点，漏掉条件方差的版本停在 4.333。</li>
+  <li>[2] 删行后的均值偏差与理论 $\rho\,m(\gamma)$、$m(\gamma)$ 吻合。回归斜率只在缺失取决于因变量时有偏。回归估计在 MAR 下无偏，MNAR 下仍偏。</li>
+  <li>[3] 单一插补的覆盖率都远低于 95%。</li>
+  <li>[4] 恰当的多重插补约 0.95，不恰当约 0.91。IPW 无偏，但方差大。</li>
+  <li>[5] Rubin 规则的手算数值。</li>
+  <li>[6] <code>SimpleImputer</code> 与手写一致。<code>IterativeImputer</code> 的点估计接近，但 $\hat\lambda$ 与覆盖率偏低，因为每份插补用的是同一组回归系数。</li>
+  <li>[7] EM 与闭式 MLE、与 scipy 直接最大化一致；缺失越多，收敛越慢。</li>
+  <li>[8] MNAR 下，MAR 估计在大样本下仍偏 0.25；临界点在 $\delta\in(-0.5,-0.25)$。</li>
+  <li>[9] 陈旧价格的 $\beta$ 衰减与 $(1-p)\beta$、$(1-p^2)\beta$ 吻合。这两个公式只针对随机宕机（MCAR）。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「缺失率才 5%，删掉无所谓。」</strong>偏差不只看缺失率，还看缺的是哪些。如果缺的恰好是最极端的 5%，例如崩盘日，尾部风险就会被严重低估。变量多时，每个变量只缺一点，完整的行也可能只剩一半。先问「为什么会缺」，再决定能不能删。</li>
+  <li><strong>用均值填充后计算相关、回归、波动率。</strong>填进去的值全都一样，方差被压缩，相关被稀释，标准误被低估。均值插补只在「让预测模型能跑」时才勉强可以接受；要估参数，用多重插补。</li>
+  <li><strong>插补一次，然后当作真实数据算标准误。</strong>即使插补没有偏差，区间也过窄，因为填的值被当成了真实观测。要么做多重插补，要么直接最大化观测数据似然（EM / FIML），再配合正确的信息矩阵或自助法来算标准误。</li>
+  <li><strong>插补模型漏掉了分析模型中的变量。</strong>例如随机填一个自变量时，没有用上结果变量。在其他变量都相同的行里，真实值和结果是有联系的，填出来的值却没有。混进这些行之后，这个自变量的系数会被拉向 0。插补模型应包含分析模型的全部变量（含交互项、非线性项），以及能预测缺失的辅助变量（Meng 1994 称为「相容性」）。</li>
+  <li><strong>以为多重插补能解决 MNAR。</strong>标准的多重插补假设 MAR。MNAR 下它仍有偏差，而且加大样本量也消不掉。应该做敏感性分析，看结论对偏离 MAR 有多敏感。</li>
+  <li><strong>对价格做前值填充，或者对收益 <code>fillna(0)</code>，再算同日 $\beta$、相关。</strong>两种做法都会让 $\beta$ 偏低，但程度不同，能不能补救也不同。设宕机率为 $p$ 且随机发生。价格前值填充让 $\beta$ 衰减为 $(1-p)\beta$；漏掉的涨跌会在恢复那天一次补上，所以可以用 Dimson 修正找回大部分。如果不填价格，宕机当天和恢复那天的收益都算不出来，把两天都填成 0，$\beta$ 就衰减为 $(1-p)^2\beta$；漏掉的涨跌彻底没了，加滞后也找不回来。更稳妥的办法是只用真实的单日收益，或者用状态空间模型。</li>
+  <li><strong>在全部数据（含测试集）上拟合插补模型。</strong>这把未来的信息泄漏到了过去，回测成绩可能虚高。插补器必须和其他预处理一样，只在训练窗口内拟合。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>$X\in\{0,1\}$ 各占一半（0 = BTC 下跌日，1 = 上涨日），$Y$ 是山寨币收益，$\E[Y\mid X=0]=0$，$\E[Y\mid X=1]=2$。下跌日 $Y$ 被观测到的概率是 0.5，上涨日是 1；$R=1$ 表示被观测到。求 $\E[Y]$、删行后均值的极限（样本很大时趋近的值）、偏差，以及逆概率加权（IPW）的权重。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先算真实平均，再算「有数据的日子」的平均，两者相减就是偏差。</p>
+    <p>真实平均 $\E[Y]=0.5\times0+0.5\times2=1$。全部日子里，有数据的下跌日占 0.25，有数据的上涨日占 0.5，所以 $\P(R=1)=0.5\times0.5+0.5\times1=0.75$，$\E[Y\mid R=1]=(0.25\times0+0.5\times2)/0.75=1.333$，偏差 $+0.333$。</p>
+    <p>用 3.2 节的公式核对：$\E[X\mid R=1]=0.5/0.75=0.667$，$\E[X]=0.5$，斜率 $\beta=2$，偏差 $2\times0.167=0.333$。</p>
+    <p>IPW 的权重是观测概率的倒数：下跌日 $1/0.5=2$，上涨日 1。加权均值 $(0.25\times2\times0+0.5\times1\times2)/(0.25\times2+0.5\times1)=1/1=1$，正好等于真实平均。下跌日有一半没留下数据，让剩下的每天代表两天，比例就恢复了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>共 $n$ 天，$X$ 都有数据，$Y$ 只在 $n_{\text{cc}}$ 天有数据，缺失比例为 $f$。把缺的 $Y$ 全部填成完整案例的均值 $\bar y_{\text{cc}}$。证明：填完后 $X$ 与 $Y$ 的样本协方差（除以 $n-1$）恰好等于 $\frac{n_{\text{cc}}-1}{n-1}$ 乘以完整案例上的样本协方差 $s_{xy,\text{cc}}$（尽管 $\bar x\ne\bar x_{\text{cc}}$）。MCAR 下相关系数被压缩约多少倍？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：缺失的行对协方差没有贡献，只剩完整的行；再处理 $\bar x$ 与 $\bar x_{\text{cc}}$ 不同的问题。</p>
+    <p>插补后 $\bar y_{\text{imp}}=\bar y_{\text{cc}}$。$\sum_i(x_i-\bar x)(y_i-\bar y_{\text{cc}})$ 中，缺失行的 $y_i-\bar y_{\text{cc}}=0$，只剩完整行。再把 $x_i-\bar x$ 写成 $(x_i-\bar x_{\text{cc}})+(\bar x_{\text{cc}}-\bar x)$：</p>
+    $$\sum_{R_i=1}(x_i-\bar x)(y_i-\bar y_{\text{cc}})=\sum_{R_i=1}(x_i-\bar x_{\text{cc}})(y_i-\bar y_{\text{cc}})+(\bar x_{\text{cc}}-\bar x)\sum_{R_i=1}(y_i-\bar y_{\text{cc}})$$
+    <p>第二项中 $\sum_{R_i=1}(y_i-\bar y_{\text{cc}})=0$，因为对自己的均值求离差，加起来总是 0。第一项等于 $(n_{\text{cc}}-1)s_{xy,\text{cc}}$。除以 $n-1$，协方差 $=\frac{n_{\text{cc}}-1}{n-1}s_{xy,\text{cc}}$。</p>
+    <p>MCAR 下 $s_{xy,\text{cc}}$ 是 $\sigma_{XY}$ 的无偏估计，所以插补后协方差约为 $(1-f)\sigma_{XY}$。$s_X$ 不变，$s_Y$ 压缩约 $\sqrt{1-f}$ 倍，两者相除，相关系数约压缩为 $\sqrt{1-f}\,\rho$。例如缺 40% 时，真实相关 0.7 会被算成约 0.54。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>3 份插补数据给出的估计是 $\hat Q=(1.0,\ 1.2,\ 1.1)$，每份的方差估计 $U$ 都是 0.04。用 Rubin 规则求合并估计 $\bar Q$、组间方差 $B$、总方差 $T$、自由度 $\nu$、缺失信息比例 $\hat\lambda$，并写出 95% 区间（$t_{32,0.975}=2.037$）。</p>
+  <details><summary>查看答案</summary>
+    <p>点估计取平均：$\bar Q=1.1$。组间方差：离差是 $-0.1,\ 0.1,\ 0$，$B=(0.01+0.01+0)/2=0.01$。总方差：$T=0.04+\frac43\times0.01=0.05333$，$\sqrt T=0.2309$，其中 $\frac43=1+\frac13$ 就是 $1+1/m$。</p>
+    <p>$r=0.01333/0.04=0.3333$，$\nu=2\times(1+3)^2=32$；$\hat\lambda=0.01333/0.05333=0.25$。区间 $1.1\pm2.037\times0.2309=[0.630,\ 1.570]$。</p>
+    <p>含义：总的不确定里有四分之一来自缺失。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>$R=1$ 表示 $Y$ 被观测到，$\pi(X)=\P(R=1\mid X)$。证明 MAR 下 $\E[RY/\pi(X)]=\E[Y]$。若缺失取决于 $Y$（MNAR），真正的观测概率是 $\pi(X,Y)=\P(R=1\mid X,Y)$，而你仍用 $\pi(X)$ 加权，写出 $\E[RY/\pi(X)]-\E[Y]$ 的表达式。</p>
+  <details><summary>查看答案</summary>
+    <p>MAR 的证明见 3.3 节的推导。</p>
+    <p>MNAR 下，先固定 $X,Y$、对 $R$ 取平均，$R$ 变成 $\pi(X,Y)$，于是 $\E[RY/\pi(X)]=\E\big[Y\,\pi(X,Y)/\pi(X)\big]$。这次约不掉了，因为 $\pi(X)=\E[\pi(X,Y)\mid X]$ 只是 $\pi(X,Y)$ 在固定 $X$ 时的平均。对每个 $X$ 用一次 3.2 节的偏差公式，再对 $X$ 平均：</p>
+    $$\text{偏差}=\E\Big[\dfrac{\Cov\big(Y,\pi(X,Y)\mid X\big)}{\pi(X)}\Big]$$
+    <p>含义：即使 $X$ 相同，收益高的日子仍更容易有数据，这个协方差就为正，加权后的均值仍偏高。除非这个协方差处处为 0，或者各个 $X$ 处的偏差恰好互相抵消，否则总偏差不为 0。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>某小币种 20% 的日子没有成交（MCAR），价格用前一天的填充。真 $\beta=1.2$。用填充后的收益做同日回归、Dimson 一阶修正（加上滞后 1 天的 BTC 收益）、二阶修正（加到滞后 2 天），得到的 $\beta$ 分别收敛到多少？</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.8 节的结论：加到 $K$ 阶滞后，$\beta$ 收敛到真值的 $1-p^{K+1}$ 倍，这里 $p=0.2$。</p>
+    <p>同日：$0.8\times1.2=0.96$；一阶：$(1-0.04)\times1.2=1.152$；二阶：$(1-0.008)\times1.2=1.190$。宕机率不高时，加一两阶滞后就能找回绝大部分 $\beta$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>判断以下缺失属于哪种机制，并说明对估计的影响：(a) 数据供应商的 API 随机丢失 3% 的请求；(b) 一家小交易所在 BTC 单日跌幅超过 10% 时停止报价（BTC 价格完整）；(c) 关于交易盈亏的问卷，亏损大的用户更不愿意回答；(d) 研究「上市满一年的币的平均年收益」，数据库只保留了仍在交易的币。</p>
+  <details><summary>查看答案</summary>
+    <p>(a) MCAR。删行没有偏差，只是少用了一点数据。</p>
+    <p>(b) MAR，以 BTC 收益为条件。删行后均值偏高，应使用包含 BTC 收益的回归估计或多重插补。IPW 在这里用不了：跌幅超过 10% 的日子一天报价都没有，观测概率是 0，不满足重叠。回归和插补也有隐患，它们要假设同一条回归线在这个没见过的区域仍然成立。</p>
+    <p>(c) MNAR：盈亏的缺失取决于盈亏本身。亏得多的人不回答，删行会高估平均盈亏。只能做敏感性分析，或者寻找与亏损相关的辅助变量（如交易频率、账户余额变化），让 MAR 更可信。</p>
+    <p>(d) 退市取决于币自己的价格表现，是 MNAR，也叫幸存者偏差。平均收益会被严重高估。应使用包含已退市币的时点一致数据库，也就是记录了每个历史时刻当时有哪些币的数据库（B18）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>$X$ 完整，$Y$ 缺失的比例为 $f$（单调模式）。有人做 EM 时，E 步只把缺失的 $y_i$ 换成条件均值，没有加条件方差 $\hat\sigma^2_{Y\mid X}$。这个「只填条件均值」的迭代收敛到与 MLE 相同的 $\hat\mu_Y,\hat\beta$。证明它的 $\sigma_{YY}$ 的极限为 $\hat\sigma_{YY}-f\,\hat\sigma^2_{Y\mid X}$，其中 $\hat\sigma_{YY}$ 是正确的 MLE，并用手算例子 1 验证。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：比较收敛之后，两种做法的 M 步差在哪里。</p>
+    <p>两者在缺失行填的都是 $\hat y_i=\hat\beta_0+\hat\beta_1x_i$，所以 $\mu_Y$ 相同。差别在 $\frac1n\sum\widetilde{y_i^2}$：正确的 EM 在每个缺失行多加一项 $\hat\sigma^2_{Y\mid X}$，错误版本没有。缺失行共 $n_{\text{mis}}$ 个，所以 $\sigma_{YY}$ 相差 $\frac{n_{\text{mis}}}{n}\hat\sigma^2_{Y\mid X}=f\hat\sigma^2_{Y\mid X}$。</p>
+    <p>手算例子 1 里，6 天缺 2 天，$\hat\sigma_{YY}=4.4$，$\hat\sigma^2_{Y\mid X}=0.2$：$4.4-\frac26\times0.2=4.3333$，与 Python [1] 一致。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>sklearn 的 <code>IterativeImputer(sample_posterior=True)</code> 先用有数据的行拟合一个回归，再从预测分布里给每个缺失值随机抽一个数。同事用它换 5 个随机种子做了 5 份插补，按 Rubin 规则合并，报告了 95% 区间。你应该担心什么？怎样检查？</p>
+  <details><summary>查看答案</summary>
+    <p>担心区间太窄。换随机种子，只改变了从预测分布逐点抽样的噪声；回归系数是确定性拟合出来的，没有从后验中抽样。像本章这样只有一列缺失时，每份插补的系数完全相同。所以参数的不确定几乎没有进入组间方差 $B$，$B$ 与 $\hat\lambda$ 偏小，区间偏窄。Python [6] 中覆盖率约 0.905。</p>
+    <p>检查的办法是在已知真值的模拟数据上，把整个流程重复很多次，看覆盖率是不是接近 95%。如果不是，改用恰当插补：每份插补先对完整案例做自助重抽样再拟合，或者从参数的后验中抽样。同时检查插补模型是否包含分析模型的全部变量。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§12.3「Missing Values and Matrix Completion」：用矩阵补全（低秩近似）插补，并讨论 MAR 的含义。</li>
+  <li><strong>ESL</strong>（2nd ed.）§9.6「Missing Data」：MCAR / MAR 的区分，丢弃、插补与树模型替代分裂等处理方式的比较。</li>
+  <li><strong>Murphy PML</strong>（2022）§8.7「Bound optimization」中的 EM 算法；Murphy（2012）<em>MLAPP</em> §11.6「Fitting models with missing data」。</li>
+  <li>Little &amp; Rubin (2019) <em>Statistical Analysis with Missing Data</em>（3rd ed.）：本领域的标准教科书，因子化似然、EM、MNAR 模型的权威来源。</li>
+  <li>van Buuren (2018) <em>Flexible Imputation of Missing Data</em>（2nd ed.，免费在线）：多重插补的实务指南，链式方程（MICE）、$m$ 的选择、诊断。</li>
+  <li>Rubin (1976) Inference and Missing Data，<em>Biometrika</em>；Rubin (1987) <em>Multiple Imputation for Nonresponse in Surveys</em>；Dempster, Laird &amp; Rubin (1977) Maximum Likelihood from Incomplete Data via the EM Algorithm，<em>JRSS-B</em>。</li>
+  <li>Barnard &amp; Rubin (1999) 小样本自由度；White, Royston &amp; Wood (2011) Multiple imputation using chained equations，<em>Statistics in Medicine</em>；Seaman 等 (2013) What Is Meant by "Missing at Random"?；Molenberghs 等 (2008) Every missingness not at random model has a missingness at random counterpart with equal fit。</li>
+  <li>Heckman (1979) Sample Selection Bias as a Specification Error；Scholes &amp; Williams (1977)、Dimson (1979) 非同步交易下的 $\beta$ 估计，<em>Journal of Financial Economics</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const RHO = 0.7;
+  const expit = t => 1 / (1 + Math.exp(-t));
+  /* 截距 a：E[expit(a − γZ)] = rate，Z ~ N(0,1) */
+  const aCache = {};
+  function calibA(rate, g) { const key = rate.toFixed(4) + '|' + g.toFixed(4); if (key in aCache) return aCache[key];
+    const f = a => M.integrate(z => expit(a - g * z) * M.normPdf(z, 0, 1), -9, 9, 1e-8) - rate;
+    let lo = -30, hi = 30; for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (f(mid) > 0) hi = mid; else lo = mid; }
+    return (aCache[key] = (lo + hi) / 2); }
+  /* m(γ) = E[Z | R = 1] */
+  function mSel(rate, g) { const a = calibA(rate, g); return M.integrate(z => z * (1 - expit(a - g * z)) * M.normPdf(z, 0, 1), -9, 9, 1e-9) / (1 - rate); }
+  function genXY(R, n, rho = RHO) { const x = [], y = []; const c = Math.sqrt(1 - rho * rho); for (let i = 0; i < n; i++) { const a = R.normal(); x.push(a); y.push(rho * a + c * R.normal()); } return { x, y }; }
+  /* 观测指示：obs[i] = true 表示观测到 */
+  function obsMask(u, x, y, mech, rate, g) { if (mech === 'MCAR' || g === 0) return u.map(v => v >= rate); const a = calibA(rate, g), z = mech === 'MAR' ? x : y; return u.map((v, i) => v >= expit(a - g * z[i])); }
+  function genAll(R, n, mech, rate, g, rho = RHO) { const d = genXY(R, n, rho), u = M.range(0, n).map(() => R.random()); d.obs = obsMask(u, d.x, d.y, mech, rate, g); return d; }
+  function ols(xs, ys) { const n = xs.length, xm = M.mean(xs), ym = M.mean(ys); let sxx = 0, sxy = 0; for (let i = 0; i < n; i++) { sxx += (xs[i] - xm) ** 2; sxy += (xs[i] - xm) * (ys[i] - ym); } const b1 = sxy / sxx, b0 = ym - b1 * xm; let rss = 0; for (let i = 0; i < n; i++) rss += (ys[i] - b0 - b1 * xs[i]) ** 2; return { b0, b1, rss, n, xm, ym, sxx }; }
+  const pick = (arr, m, v = true) => arr.filter((_, i) => m[i] === v);
+  /* 恰当 / 不恰当的正态回归多重插补 */
+  function miNorm(R, x, y, obs, m, proper = true) {
+    const xc = pick(x, obs), yc = pick(y, obs), nc = xc.length, fit = ols(xc, yc), sx = M.sum(xc), sxx = M.sum(xc.map(v => v * v)), det = nc * sxx - sx * sx;
+    const A = sxx / det, Bm = -sx / det, C = nc / det, L11 = Math.sqrt(A), L21 = Bm / L11, L22 = Math.sqrt(Math.max(1e-300, C - L21 * L21)), out = [];
+    for (let l = 0; l < m; l++) { let b0 = fit.b0, b1 = fit.b1, s2 = fit.rss / (nc - 2);
+      if (proper) { s2 = fit.rss / R.gamma((nc - 2) / 2, 2); const z1 = R.normal(), z2 = R.normal(), s = Math.sqrt(s2); b0 += s * L11 * z1; b1 += s * (L21 * z1 + L22 * z2); }
+      const s = Math.sqrt(s2); out.push(x.map((xi, i) => (obs[i] ? y[i] : b0 + b1 * xi + s * R.normal()))); }
+    return out; }
+  function rubin(Q, U) { const m = Q.length, qb = M.mean(Q), ub = M.mean(U), b = m > 1 ? M.variance(Q, 1) : 0, t = ub + (1 + 1 / m) * b, r = (1 + 1 / m) * b / ub, nu = b > 0 ? (m - 1) * (1 + 1 / r) ** 2 : Infinity; return { qb, ub, b, t, r, nu, lam: (1 + 1 / m) * b / t, m }; }
+  const tq = nu => (Number.isFinite(nu) && nu < 1e6 ? M.tInv(0.975, nu) : 1.959964);
+  /* 一维逻辑回归（牛顿法）：P(R=1|x) = expit(c0 + c1 x) */
+  function logit1(x, r) { let c0 = 0, c1 = 0; for (let it = 0; it < 30; it++) { let g0 = 0, g1 = 0, h00 = 0, h01 = 0, h11 = 0; for (let i = 0; i < x.length; i++) { const p = expit(c0 + c1 * x[i]), w = p * (1 - p), e = r[i] - p; g0 += e; g1 += e * x[i]; h00 += w; h01 += w * x[i]; h11 += w * x[i] * x[i]; } const d = h00 * h11 - h01 * h01; if (Math.abs(d) < 1e-12) break; const s0 = (h11 * g0 - h01 * g1) / d, s1 = (-h01 * g0 + h00 * g1) / d; c0 += s0; c1 += s1; if (Math.abs(s0) + Math.abs(s1) < 1e-10) break; } return x.map(v => expit(c0 + c1 * v)); }
+  /* 小型最小二乘：正规方程 + 高斯消元 */
+  function lstsq(cols, y) { const k = cols.length, n = y.length, A = M.range(0, k).map(i => M.range(0, k).map(j => { let s = 0; for (let t = 0; t < n; t++) s += cols[i][t] * cols[j][t]; return s; })), b = M.range(0, k).map(i => { let s = 0; for (let t = 0; t < n; t++) s += cols[i][t] * y[t]; return s; });
+    for (let i = 0; i < k; i++) { let p = i; for (let r = i + 1; r < k; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r; [A[i], A[p]] = [A[p], A[i]]; [b[i], b[p]] = [b[p], b[i]]; for (let r = i + 1; r < k; r++) { const f = A[r][i] / A[i][i]; for (let c = i; c < k; c++) A[r][c] -= f * A[i][c]; b[r] -= f * b[i]; } }
+    const x = Array(k).fill(0); for (let i = k - 1; i >= 0; i--) { let s = b[i]; for (let c = i + 1; c < k; c++) s -= A[i][c] * x[c]; x[i] = s / A[i][i]; } return x; }
+  /* 单调二元正态 EM（y 缺失处的值不被使用） */
+  function emMono(x, y, obs, iters, naive) { const n = x.length, mx = M.mean(x), sxx = M.variance(x, 0), xc = pick(x, obs), yc = pick(y, obs);
+    let my = M.mean(yc), syy = M.variance(yc, 0), sxy = M.cov(xc, yc, 0); const path = [[my, syy, sxy]];
+    for (let t = 0; t < iters; t++) { const b = sxy / sxx, cv = syy - sxy * sxy / sxx; let s1 = 0, s2 = 0, s3 = 0;
+      for (let i = 0; i < n; i++) { const e = obs[i] ? y[i] : my + b * (x[i] - mx), e2 = obs[i] ? y[i] * y[i] : e * e + (naive ? 0 : cv); s1 += e; s2 += e2; s3 += x[i] * e; }
+      const nm = s1 / n, ns = s2 / n - nm * nm, nxy = s3 / n - mx * nm; path.push([nm, ns, nxy]); const done = Math.max(Math.abs(nm - my), Math.abs(ns - syy), Math.abs(nxy - sxy)) < 1e-12; my = nm; syy = ns; sxy = nxy; if (done) break; }
+    return path; }
+  function closedForm(x, y, obs) { const xc = pick(x, obs), yc = pick(y, obs), f = ols(xc, yc), mx = M.mean(x), vx = M.variance(x, 0); return { mu: f.b0 + f.b1 * mx, syy: f.rss / xc.length + f.b1 * f.b1 * vx, b1: f.b1, s2: f.rss / xc.length }; }
+  const EX1 = { x: [0, 1, 2, 3, -2, -1], y: [0, 2, 2, 4, 0, 0], obs: [true, true, true, true, false, false] };
+  const OBS_LBL = '缺失（真实值，分析者看不到）';
+
+  /* ====================== 图 1：三种缺失机制 ====================== */
+  (function () {
+    const n = 600, s = { mech: 'MAR', rate: 0.4, g: 1.5 };
+    const ro = SC.readout('ro-mech');
+    let D, U;
+    SC.segmented('ctl-mech', { label: '机制', options: [{ value: 'MCAR', label: 'MCAR' }, { value: 'MAR', label: 'MAR（取决于 X）' }, { value: 'MNAR', label: 'MNAR（取决于 Y）' }], value: s.mech, onChange: v => { s.mech = v; up(); } });
+    SC.slider('ctl-mech', { label: '缺失率', min: 0.1, max: 0.7, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; up(); } });
+    SC.slider('ctl-mech', { label: '选择强度 γ', min: 0, max: 3, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; up(); } });
+    const seeder = SC.seedControl('ctl-mech', { seed: 91, fixed: false, onResample: R => { init(R); up(); } });
+    function init(R) { D = genXY(R, n); U = M.range(0, n).map(() => R.random()); }
+    init(seeder.rng());
+    let obs;
+    function comp() { obs = obsMask(U, D.x, D.y, s.mech, s.rate, s.g); }
+    function up() { comp(); chS.update(); chH.update(); }
+    comp();
+    const chS = SC.chart('ch-mech-s', P => ({ data: [
+      { x: pick(D.x, obs), y: pick(D.y, obs), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.6) }, name: '观测到', hoverinfo: 'skip' },
+      { x: pick(D.x, obs, false), y: pick(D.y, obs, false), mode: 'markers', marker: { size: 5, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 1.2 } }, name: OBS_LBL, hoverinfo: 'skip' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'BTC 收益 X（标准化）' }, range: [-3.8, 3.8] }, yaxis: { title: { text: '山寨币收益 Y（标准化）' }, range: [-3.8, 3.8] } } }));
+    const chH = SC.chart('ch-mech-h', P => { const yo = pick(D.y, obs), xo = pick(D.x, obs), xm = pick(D.x, obs, false), mAll = M.mean(D.y), mObs = M.mean(yo);
+      const t = (M.mean(xo) - M.mean(xm)) / Math.sqrt(M.variance(xo) / xo.length + M.variance(xm) / xm.length);
+      ro.set(`实际缺失率 $${F(1 - yo.length / n, 3)}$ &nbsp;·&nbsp; $\\bar y$：全部 $${F(mAll, 3)}$，只用观测 $${F(mObs, 3)}$（偏差 $${F(mObs - mAll, 3)}$） &nbsp;·&nbsp; $s_Y$：全部 $${F(M.sd(D.y), 3)}$，只用观测 $${F(M.sd(yo), 3)}$ &nbsp;·&nbsp; 观测组与缺失组的 $\\bar X$ 之差 $${F(M.mean(xo) - M.mean(xm), 3)}$，$t=${F(t, 1)}$`);
+      return { data: [{ type: 'histogram', x: D.y, histnorm: 'probability density', xbins: { start: -4, end: 4, size: 0.25 }, marker: { color: SC.alpha(P.ink2, 0.35) }, name: '全部 Y' }, { type: 'histogram', x: yo, histnorm: 'probability density', xbins: { start: -4, end: 4, size: 0.25 }, marker: { color: SC.alpha(P.c[0], 0.5) }, name: '观测到的 Y' }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [[mAll, P.ink2], [mObs, P.c[0]]].map(([v, c]) => ({ type: 'line', x0: v, x1: v, yref: 'paper', y0: 0, y1: 1, line: { color: c, width: 2, dash: 'dash' } })), xaxis: { title: { text: 'Y' }, range: [-4, 4] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 2：偏差 vs γ ====================== */
+  (function () {
+    const s = { rate: 0.4, rho: 0.7 }, gs = M.linspace(0, 3, 31), gp = [0, 0.5, 1, 1.5, 2, 2.5, 3], n = 4000;
+    const ro = SC.readout('ro-bias');
+    let R0, mth, sim;
+    SC.slider('ctl-bias', { label: '缺失率', min: 0.1, max: 0.7, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; comp(true); up(); } });
+    SC.slider('ctl-bias', { label: '相关系数 ρ', min: 0, max: 0.95, step: 0.05, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; comp(false); up(); } });
+    const seeder = SC.seedControl('ctl-bias', { seed: 92, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(false); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp(th) { if (th || !mth) mth = gs.map(g => (g === 0 ? 0 : mSel(s.rate, g)));
+      const R = SC.rng(R0); sim = { MCAR: [], MAR: [], MNAR: [] };
+      gp.forEach(g => { const d = genXY(R, n, s.rho), u = M.range(0, n).map(() => R.random());
+        ['MCAR', 'MAR', 'MNAR'].forEach(mc => { const o = obsMask(u, d.x, d.y, mc, s.rate, mc === 'MCAR' ? 0 : g), xo = pick(d.x, o), yo = pick(d.y, o); sim[mc].push({ bias: M.mean(yo) - M.mean(d.y), slope: ols(xo, yo).b1 }); }); }); }
+    comp(true);
+    function up() { chM.update(); chB.update(); }
+    const chM = SC.chart('ch-bias-m', P => { const i15 = 3;
+      ro.set(`$\\gamma=1.5$：$m(\\gamma)=${F(mth[15], 4)}$ &nbsp;·&nbsp; CCA 均值偏差理论值 MAR $\\rho\\,m=${F(s.rho * mth[15], 4)}$、MNAR $m=${F(mth[15], 4)}$ &nbsp;·&nbsp; 模拟 MCAR $${F(sim.MCAR[i15].bias, 3)}$、MAR $${F(sim.MAR[i15].bias, 3)}$、MNAR $${F(sim.MNAR[i15].bias, 3)}$ &nbsp;·&nbsp; CCA 斜率（真值 $${F(s.rho, 2)}$）：MAR $${F(sim.MAR[i15].slope, 3)}$，MNAR $${F(sim.MNAR[i15].slope, 3)}$`);
+      return { data: [{ x: gs, y: gs.map(() => 0), mode: 'lines', line: { color: P.c[2], width: 2 }, name: 'MCAR 理论' }, { x: gs, y: mth.map(v => s.rho * v), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'MAR 理论 ρ·m(γ)' }, { x: gs, y: mth, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'MNAR 理论 m(γ)' },
+        ...[['MCAR', 2], ['MAR', 0], ['MNAR', 1]].map(([mc, c]) => ({ x: gp, y: sim[mc].map(v => v.bias), mode: 'markers', marker: { size: 8, color: P.c[c], symbol: 'circle-open', line: { width: 2 } }, name: mc + ' 模拟', showlegend: false }))],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '选择强度 γ' } }, yaxis: { title: { text: 'CCA 均值的偏差' }, range: [-0.1, 1.2] } } }; });
+    const chB = SC.chart('ch-bias-b', P => ({ data: [['MAR', 0], ['MNAR', 1]].map(([mc, c]) => ({ x: gp, y: sim[mc].map(v => v.slope), mode: 'lines+markers', marker: { size: 7, color: P.c[c] }, line: { color: P.c[c], width: 2 }, name: mc })).concat([{ x: [0, 3], y: [s.rho, s.rho], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真值 ρ' }]),
+      layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '选择强度 γ' } }, yaxis: { title: { text: 'CCA 中 Y 对 X 的斜率' }, range: [Math.min(0, s.rho - 0.5), 1.05] } } }));
+  })();
+
+  /* ====================== 图 3：CCA 回归方向 ====================== */
+  (function () {
+    const n = 800, s = { mech: 'MAR', dir: 'yx', g: 1.5 };
+    const ro = SC.readout('ro-reg');
+    let D, U;
+    SC.segmented('ctl-reg', { label: '机制', options: [{ value: 'MAR', label: 'MAR：取决于 X' }, { value: 'MNAR', label: 'MNAR：取决于 Y' }], value: s.mech, onChange: v => { s.mech = v; ch.update(); } });
+    SC.segmented('ctl-reg', { label: '回归', options: [{ value: 'yx', label: 'Y 对 X' }, { value: 'xy', label: 'X 对 Y' }], value: s.dir, onChange: v => { s.dir = v; ch.update(); } });
+    SC.slider('ctl-reg', { label: '选择强度 γ', min: 0, max: 3, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-reg', { seed: 93, fixed: false, onResample: R => { D = genXY(R, n); U = M.range(0, n).map(() => R.random()); ch.update(); } });
+    { const R = seeder.rng(); D = genXY(R, n); U = M.range(0, n).map(() => R.random()); }
+    const ch = SC.chart('ch-reg', P => { const o = obsMask(U, D.x, D.y, s.mech, 0.4, s.g), H = s.dir === 'yx' ? D.x : D.y, V = s.dir === 'yx' ? D.y : D.x, fa = ols(H, V), fc = ols(pick(H, o), pick(V, o)), xs = [-3.5, 3.5];
+      const hl = s.dir === 'yx' ? 'X（BTC）' : 'Y（山寨币）', vl = s.dir === 'yx' ? 'Y（山寨币）' : 'X（BTC）';
+      ro.set(`${s.dir === 'yx' ? 'Y 对 X' : 'X 对 Y'}的斜率：全数据 $${F(fa.b1, 3)}$，完整案例 $${F(fc.b1, 3)}$（差 $${F(fc.b1 - fa.b1, 3)}$） &nbsp;·&nbsp; 缺失 ${s.mech === 'MAR' ? '取决于 X' : '取决于 Y'}，${(s.mech === 'MAR') === (s.dir === 'yx') ? '即取决于<b>自变量</b>：CCA 斜率一致' : '即取决于<b>因变量</b>：CCA 斜率有偏'}`);
+      return { data: [{ x: pick(H, o), y: pick(V, o), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.55) }, name: '观测到', hoverinfo: 'skip' }, { x: pick(H, o, false), y: pick(V, o, false), mode: 'markers', marker: { size: 4, color: 'rgba(0,0,0,0)', line: { color: SC.alpha(P.c[1], 0.7), width: 1 } }, name: '缺失', hoverinfo: 'skip' },
+        { x: xs, y: xs.map(v => fa.b0 + fa.b1 * v), mode: 'lines', line: { color: P.ink2, width: 3 }, name: '全数据回归' }, { x: xs, y: xs.map(v => fc.b0 + fc.b1 * v), mode: 'lines', line: { color: P.c[1], width: 3, dash: 'dash' }, name: '完整案例回归' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: hl + '：自变量' }, range: [-3.5, 3.5] }, yaxis: { title: { text: vl + '：因变量' }, range: [-3.8, 3.8] } } }; });
+  })();
+
+  /* ====================== 图 4：回归估计与 IPW ====================== */
+  (function () {
+    const s = { mech: 'MAR', rate: 0.4, g: 1.5 };
+    const ro = SC.readout('ro-fact');
+    let R0;
+    SC.segmented('ctl-fact', { label: '机制', options: [{ value: 'MAR', label: 'MAR' }, { value: 'MNAR', label: 'MNAR' }], value: s.mech, onChange: v => { s.mech = v; up(); } });
+    SC.slider('ctl-fact', { label: '缺失率', min: 0.1, max: 0.7, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; up(); } });
+    SC.slider('ctl-fact', { label: '选择强度 γ', min: 0, max: 3, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; up(); } });
+    const seeder = SC.seedControl('ctl-fact', { seed: 94, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let D, E;
+    function comp() { const R = SC.rng(R0); D = genAll(R, 300, s.mech, s.rate, s.g); E = { cc: [], reg: [], ipw: [] };
+      for (let r = 0; r < 300; r++) { const d = genAll(R, 200, s.mech, s.rate, s.g), xo = pick(d.x, d.obs), yo = pick(d.y, d.obs), f = ols(xo, yo), ph = logit1(d.x, d.obs.map(v => (v ? 1 : 0)));
+        let sw = 0, swy = 0; for (let i = 0; i < 200; i++) if (d.obs[i]) { sw += 1 / ph[i]; swy += d.y[i] / ph[i]; }
+        E.cc.push(M.mean(yo)); E.reg.push(f.b0 + f.b1 * M.mean(d.x)); E.ipw.push(swy / sw); } }
+    function up() { comp(); chS.update(); chB.update(); }
+    comp();
+    const chS = SC.chart('ch-fact-s', P => { const xo = pick(D.x, D.obs), yo = pick(D.y, D.obs), f = ols(xo, yo), xa = M.mean(D.x), xc = M.mean(xo), yc = M.mean(yo), mu = f.b0 + f.b1 * xa;
+      return { data: [{ x: pick(D.x, D.obs, false), y: pick(D.y, D.obs, false), mode: 'markers', marker: { size: 4, color: 'rgba(0,0,0,0)', line: { color: SC.alpha(P.ink2, 0.45), width: 1 } }, name: '缺失（看不到）', hoverinfo: 'skip' }, { x: xo, y: yo, mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.6) }, name: '完整案例', hoverinfo: 'skip' },
+        { x: [-3.5, 3.5], y: [f.b0 - 3.5 * f.b1, f.b0 + 3.5 * f.b1], mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '完整案例回归' },
+        { x: [xc], y: [yc], mode: 'markers', marker: { size: 13, symbol: 'square', color: P.c[3], line: { color: P.ink, width: 1 } }, name: 'CCA：(x̄_cc, ȳ_cc)' }, { x: [xa], y: [mu], mode: 'markers', marker: { size: 14, symbol: 'diamond', color: P.c[2], line: { color: P.ink, width: 1 } }, name: '回归估计：(x̄, μ̂_Y)' }],
+        layout: { legend: { orientation: 'h', y: 1.18 }, shapes: [[xc, P.c[3]], [xa, P.c[2]]].map(([v, c]) => ({ type: 'line', x0: v, x1: v, yref: 'paper', y0: 0, y1: 1, line: { color: c, dash: 'dash', width: 1.5 } })).concat([{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dot' } }]), xaxis: { title: { text: 'BTC 收益 X' }, range: [-3.5, 3.5] }, yaxis: { title: { text: '山寨币收益 Y' }, range: [-3.5, 3.5] } } }; });
+    const chB = SC.chart('ch-fact-b', P => { const keys = [['cc', '完整案例 ȳ_cc', 3], ['reg', '回归估计', 2], ['ipw', 'IPW（Hájek）', 0]];
+      ro.set(keys.map(([k, nm]) => `${nm}：均值 $${F(M.mean(E[k]), 3)}$，标准差 $${F(M.sd(E[k]), 3)}$`).join(' &nbsp;·&nbsp; ') + ' &nbsp;·&nbsp; 真值 $\\mu_Y=0$；完整数据的标准差 $1/\\sqrt{200}=0.071$');
+      return { data: keys.map(([k, nm, c]) => ({ type: 'box', y: E[k], name: nm, marker: { color: P.c[c], size: 3 }, boxpoints: 'outliers' })), layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '估计值（300 次重复）' } } } }; });
+  })();
+
+  /* ====================== 图 5：单一插补 ====================== */
+  (function () {
+    const n = 200, s = { meth: 'mean', data: 'sim', rate: 0.4 };
+    const ro = SC.readout('ro-single');
+    let R0;
+    SC.segmented('ctl-single', { label: '方法', options: [{ value: 'mean', label: '均值插补' }, { value: 'reg', label: '回归插补' }, { value: 'sreg', label: '随机回归插补' }], value: s.meth, onChange: v => { s.meth = v; up(); } });
+    const segD = SC.segmented('ctl-single', { label: '数据', options: [{ value: 'sim', label: '模拟（n = 200，MAR）' }, { value: 'ex1', label: '手算例子 1' }], value: s.data, onChange: v => { s.data = v; up(); } });
+    const toSim = () => { if (s.data !== 'sim') { s.data = 'sim'; segD.set('sim', false); } };
+    SC.slider('ctl-single', { label: '缺失率（模拟）', min: 0.1, max: 0.7, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; toSim(); up(); } });
+    const seeder = SC.seedControl('ctl-single', { seed: 95, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); toSim(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let C;
+    function comp() { const R = SC.rng(R0), d = s.data === 'ex1' ? EX1 : genAll(R, n, 'MAR', s.rate, 1.5), xo = pick(d.x, d.obs), yo = pick(d.y, d.obs), f = ols(xo, yo), sr = Math.sqrt(f.rss / (xo.length - 2)), ym = M.mean(yo);
+      const yi = d.x.map((x, i) => (d.obs[i] ? d.y[i] : s.meth === 'mean' ? ym : f.b0 + f.b1 * x + (s.meth === 'sreg' ? sr * R.normal() : 0)));
+      C = { d, yi }; }
+    function up() { comp(); chS.update(); chH.update(); }
+    comp();
+    const chS = SC.chart('ch-single-s', P => { const d = C.d, sim = s.data === 'sim';
+      return { data: [{ x: pick(d.x, d.obs), y: pick(C.yi, d.obs), mode: 'markers', marker: { size: sim ? 5 : 10, color: SC.alpha(P.c[0], 0.7) }, name: '观测值' }, { x: pick(d.x, d.obs, false), y: pick(C.yi, d.obs, false), mode: 'markers', marker: { size: sim ? 6 : 12, color: P.c[1], symbol: 'diamond' }, name: '插补值' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'BTC 收益 X' }, range: sim ? [-3.5, 3.5] : [-2.5, 3.5] }, yaxis: { title: { text: '山寨币收益 Y（插补后）' }, range: sim ? [-3.5, 3.5] : [-3, 5] } } }; });
+    const chH = SC.chart('ch-single-h', P => { const d = C.d, yi = C.yi, nn = yi.length, m = M.mean(yi), sd = M.sd(yi), r = M.corr(d.x, yi), h = 1.96 * sd / Math.sqrt(nn), sim = s.data === 'sim', xs = M.linspace(-4, 4, 200);
+      ro.set(`插补后：$\\bar y=${F(m, 3)}$，$s^2=${F(sd * sd, 4)}$（$s=${F(sd, 3)}$），$\\text{corr}(X,Y)=${F(r, 3)}$ &nbsp;·&nbsp; 「当作完整数据」的 95% 区间 $[${F(m - h, 3)},\\ ${F(m + h, 3)}]$ ${sim ? `&nbsp;·&nbsp; 真值：$\\mu_Y=0$，$\\sigma_Y=1$，$\\rho=0.7$；该区间${Math.abs(m) <= h ? '' : '<b>不</b>'}覆盖 0` : '&nbsp;·&nbsp; 对照：回归估计 0.8，MLE 方差 4.4'}`);
+      const data = [{ type: 'histogram', x: yi, histnorm: 'probability density', xbins: sim ? { start: -4, end: 4, size: 0.25 } : { start: -3, end: 5, size: 0.5 }, marker: { color: SC.alpha(P.c[1], 0.55) }, name: '插补后的 Y' }];
+      if (sim) data.push({ x: xs, y: xs.map(v => M.normPdf(v, 0, 1)), mode: 'lines', line: { color: P.ink2, width: 2.5 }, name: '真实 N(0,1)' });
+      return { data, layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'Y' } }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 6：覆盖率比较 ====================== */
+  const COVER_NAMES = ['完整案例', '均值插补', '回归插补', '随机回归插补', 'MI（不恰当）', 'MI（恰当）'];
+  function coverSim(R, reps, n, rate, m) { const res = COVER_NAMES.map(() => ({ hit: 0, w: [], est: [] }));
+    for (let r = 0; r < reps; r++) { const d = genAll(R, n, 'MAR', rate, 1.5), xo = pick(d.x, d.obs), yo = pick(d.y, d.obs), f = ols(xo, yo), sr = Math.sqrt(f.rss / (xo.length - 2)), ym = M.mean(yo);
+      const naive = (k, arr) => { const mm = M.mean(arr), h = 1.96 * M.sd(arr) / Math.sqrt(arr.length); res[k].est.push(mm); res[k].w.push(2 * h); if (Math.abs(mm) <= h) res[k].hit++; };
+      naive(0, yo); naive(1, d.x.map((x, i) => (d.obs[i] ? d.y[i] : ym))); naive(2, d.x.map((x, i) => (d.obs[i] ? d.y[i] : f.b0 + f.b1 * x))); naive(3, d.x.map((x, i) => (d.obs[i] ? d.y[i] : f.b0 + f.b1 * x + sr * R.normal())));
+      [false, true].forEach((pr, j) => { const Ys = miNorm(R, d.x, d.y, d.obs, m, pr), rb = rubin(Ys.map(v => M.mean(v)), Ys.map(v => M.variance(v) / n)), h = tq(rb.nu) * Math.sqrt(rb.t), k = 4 + j; res[k].est.push(rb.qb); res[k].w.push(2 * h); if (Math.abs(rb.qb) <= h) res[k].hit++; }); }
+    return res.map(v => ({ cov: v.hit / reps, w: M.mean(v.w), need: 2 * 1.96 * M.sd(v.est), bias: M.mean(v.est) })); }
+  (function () {
+    const s = { m: 5, rate: 0.4 }, reps = 300, n = 200;
+    const ro = SC.readout('ro-cover');
+    let R0, RES;
+    SC.slider('ctl-cover', { label: '插补份数 m', min: 2, max: 40, step: 1, value: s.m, onInput: v => { s.m = v; up(); } });
+    SC.slider('ctl-cover', { label: '缺失率', min: 0.1, max: 0.7, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; up(); } });
+    const seeder = SC.seedControl('ctl-cover', { seed: 96, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function up() { RES = coverSim(SC.rng(R0), reps, n, s.rate, s.m); chC.update(); chW.update(); }
+    RES = coverSim(SC.rng(R0), reps, n, s.rate, s.m);
+    const chC = SC.chart('ch-cover-c', P => { ro.set(COVER_NAMES.map((nm, i) => `${nm} $${F(RES[i].cov, 3)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; （300 次重复，覆盖率的蒙特卡洛标准误约 $0.013$）`);
+      return { data: [{ type: 'bar', x: COVER_NAMES, y: RES.map(v => v.cov), marker: { color: RES.map(v => (Math.abs(v.cov - 0.95) < 0.03 ? P.c[2] : P.c[1])) }, text: RES.map(v => v.cov.toFixed(3)), textposition: 'outside', hovertemplate: '%{x}: %{y:.3f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '95% 区间的覆盖率' }, range: [0, 1.12] } } }; });
+    const chW = SC.chart('ch-cover-w', P => ({ data: [{ type: 'bar', x: COVER_NAMES, y: RES.map(v => v.w), marker: { color: SC.alpha(P.c[0], 0.7) }, name: '平均区间宽度' }, { x: COVER_NAMES, y: RES.map(v => v.need), mode: 'markers', marker: { symbol: 'line-ew', size: 30, line: { width: 3, color: P.ink } }, name: '需要的宽度' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, yaxis: { title: { text: '区间宽度' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 7：Rubin 方差分解 ====================== */
+  (function () {
+    const n = 200, s = { data: 'sim', m: 10, rate: 0.4 };
+    const ro = SC.readout('ro-rubin');
+    let R0, RB, Q, U;
+    const toSim = () => { if (s.data !== 'sim') { s.data = 'sim'; segD.set('sim', false); } };
+    const segD = SC.segmented('ctl-rubin', { label: '数据', options: [{ value: 'sim', label: '模拟（n = 200，MAR）' }, { value: 'ex2', label: '手算例子 2' }], value: s.data, onChange: v => { s.data = v; up(); } });
+    SC.slider('ctl-rubin', { label: '插补份数 m', min: 2, max: 50, step: 1, value: s.m, onInput: v => { s.m = v; toSim(); up(); } });
+    SC.slider('ctl-rubin', { label: '缺失率', min: 0.1, max: 0.7, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; toSim(); up(); } });
+    const seeder = SC.seedControl('ctl-rubin', { seed: 97, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); toSim(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { if (s.data === 'ex2') { Q = [0.82, 0.75, 0.91, 0.70, 0.87]; U = [0.040, 0.042, 0.038, 0.041, 0.039]; }
+      else { const R = SC.rng(R0), d = genAll(R, n, 'MAR', s.rate, 1.5), Ys = miNorm(SC.rng(R0 + 1), d.x, d.y, d.obs, s.m, true); Q = Ys.map(v => M.mean(v)); U = Ys.map(v => M.variance(v) / n); }
+      RB = rubin(Q, U); }
+    function up() { comp(); chQ.update(); chV.update(); }
+    comp();
+    const chQ = SC.chart('ch-rubin-q', P => ({ data: [{ x: M.range(1, Q.length + 1), y: Q, mode: 'markers', marker: { size: 8, color: P.c[0] }, error_y: { type: 'data', array: U.map(u => 1.96 * Math.sqrt(u)), color: SC.alpha(P.c[0], 0.6), thickness: 1.2 }, name: 'Q̂_l ± 1.96√U_l' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: RB.qb, y1: RB.qb, line: { color: P.c[1], width: 2 } }], xaxis: { title: { text: '插补编号 l' } }, yaxis: { title: { text: '估计值 Q̂_l' } } } }));
+    const chV = SC.chart('ch-rubin-v', P => { const t = tq(RB.nu), h = t * Math.sqrt(RB.t);
+      ro.set(`$m=${RB.m}$ &nbsp;·&nbsp; $\\bar Q=${F(RB.qb, 4)}$，$\\bar U=${F(RB.ub, 5)}$，$B=${F(RB.b, 5)}$，$T=\\bar U+(1+1/m)B=${F(RB.t, 5)}$ &nbsp;·&nbsp; $r=${F(RB.r, 4)}$，$\\nu=${F(RB.nu, 1)}$，$t_{\\nu,0.975}=${F(t, 4)}$，$\\hat\\lambda=${F(RB.lam, 3)}$ &nbsp;·&nbsp; 95% 区间 $[${F(RB.qb - h, 4)},\\ ${F(RB.qb + h, 4)}]$ &nbsp;·&nbsp; 相对效率 $(1+\\hat\\lambda/m)^{-1}=${F(1 / (1 + RB.lam / RB.m), 4)}$${s.data === 'ex2' ? '（手算例子固定 m = 5）' : ''}`);
+      const cats = ['单一插补 U₁', 'MI 总方差 T'];
+      return { data: [{ type: 'bar', orientation: 'h', y: cats, x: [U[0], RB.ub], name: '组内 Ū（单一插补为 U₁）', marker: { color: P.c[0] } }, { type: 'bar', orientation: 'h', y: cats, x: [0, RB.b], name: '组间 B', marker: { color: P.c[1] } }, { type: 'bar', orientation: 'h', y: cats, x: [0, RB.b / RB.m], name: 'B/m', marker: { color: P.c[3] } }],
+        layout: { barmode: 'stack', legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: '方差' }, rangemode: 'tozero' }, margin: { l: 110 } } }; });
+  })();
+
+  /* ====================== 图 8：EM ====================== */
+  (function () {
+    const s = { data: 'ex1', rate: 0.4 };
+    const ro = SC.readout('ro-em');
+    let R0, D, PE, PN, CF;
+    const segD = SC.segmented('ctl-em', { label: '数据', options: [{ value: 'ex1', label: '手算例子 1' }, { value: 'sim', label: '模拟（n = 300，MAR）' }], value: s.data, onChange: v => { s.data = v; up(); } });
+    const toSim = () => { if (s.data !== 'sim') { s.data = 'sim'; segD.set('sim', false); } };
+    SC.slider('ctl-em', { label: '缺失率（模拟）', min: 0.1, max: 0.85, step: 0.05, value: s.rate, fmt: v => v.toFixed(2), onInput: v => { s.rate = v; toSim(); up(); } });
+    const seeder = SC.seedControl('ctl-em', { seed: 98, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); toSim(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { D = s.data === 'ex1' ? EX1 : genAll(SC.rng(R0), 300, 'MAR', s.rate, 1.5); PE = emMono(D.x, D.y, D.obs, 2000, false); PN = emMono(D.x, D.y, D.obs, 2000, true); CF = closedForm(D.x, D.y, D.obs); }
+    function up() { comp(); chP.update(); chR.update(); }
+    comp();
+    const chP = SC.chart('ch-em-p', P => { const T = Math.min(60, Math.max(PE.length, PN.length)), it = M.range(0, T), g = (p, j) => it.map(t => p[Math.min(t, p.length - 1)][j]);
+      return { data: [{ x: it, y: g(PE, 0), mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[0], width: 2 }, name: 'EM μ_Y' }, { x: it, y: g(PE, 1), mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[1], width: 2 }, name: 'EM σ_YY' },
+        { x: it, y: g(PN, 0), mode: 'lines', line: { color: P.c[0], width: 1.5, dash: 'dash' }, name: '只填均值 μ_Y' }, { x: it, y: g(PN, 1), mode: 'lines', line: { color: P.c[1], width: 1.5, dash: 'dash' }, name: '只填均值 σ_YY' }],
+        layout: { legend: { orientation: 'h', y: 1.2 }, shapes: [CF.mu, CF.syy].map(v => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: v, y1: v, line: { color: P.ink2, dash: 'dot' } })), xaxis: { title: { text: '迭代 t（前 60 步）' } }, yaxis: { title: { text: '参数值' } } } }; });
+    const chR = SC.chart('ch-em-r', P => { const d = M.range(1, PE.length).map(t => Math.abs(PE[t][0] - PE[t - 1][0])), keep = d.map((v, i) => [i + 1, v]).filter(([, v]) => v > 1e-13), k = Math.min(20, Math.floor(d.length / 2)), rate = k >= 2 && d[k - 1] > 0 ? d[k] / d[k - 1] : NaN, fm = D.obs.filter(v => !v).length / D.obs.length;
+      ro.set(`缺失比例 $f=${F(fm, 3)}$ &nbsp;·&nbsp; EM 第 1 步 $\\mu_Y^{(1)}=${F(PE[1][0], 4)}$，$\\sigma_{YY}^{(1)}=${F(PE[1][1], 4)}$ &nbsp;·&nbsp; ${PE.length - 1} 步后 $\\mu_Y=${F(PE[PE.length - 1][0], 4)}$，$\\sigma_{YY}=${F(PE[PE.length - 1][1], 4)}$；闭式 MLE $${F(CF.mu, 4)}$、$${F(CF.syy, 4)}$ &nbsp;·&nbsp; 只填均值：$\\sigma_{YY}\\to${F(PN[PN.length - 1][1], 4)}$（差 $${F(CF.syy - PN[PN.length - 1][1], 4)}$，$f\\hat\\sigma^2_{Y\\mid X}=${F(fm * CF.s2, 4)}$） &nbsp;·&nbsp; 相邻步长比 $\\approx${F(rate, 3)}$`);
+      return { data: [{ x: keep.map(v => v[0]), y: keep.map(v => Math.log10(v[1])), mode: 'lines+markers', marker: { size: 4, color: P.c[2] }, line: { color: P.c[2], width: 2 } }], layout: { showlegend: false, xaxis: { title: { text: '迭代 t' } }, yaxis: { title: { text: 'log₁₀ |μ_Y(t) − μ_Y(t−1)|' } } } }; });
+  })();
+
+  /* ====================== 图 9：δ 调整 ====================== */
+  (function () {
+    const n = 500, mm = 20, s = { mech: 'MNAR', d: 0, g: 1.5 }, ds = M.linspace(-1.5, 0.5, 41);
+    const ro = SC.readout('ro-mnar');
+    let R0, D, Ys, curve, fm;
+    SC.segmented('ctl-mnar', { label: '数据机制', options: [{ value: 'MNAR', label: 'MNAR' }, { value: 'MAR', label: 'MAR' }], value: s.mech, onChange: v => { s.mech = v; comp(); up(); } });
+    SC.slider('ctl-mnar', { label: 'δ', min: -1.5, max: 0.5, step: 0.05, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; up(); } });
+    SC.slider('ctl-mnar', { label: '选择强度 γ', min: 0, max: 3, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-mnar', { seed: 99, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const atD = dl => { const q = Ys.map(v => M.mean(v.map((y, i) => (D.obs[i] ? y : y + dl)))), u = Ys.map(v => M.variance(v.map((y, i) => (D.obs[i] ? y : y + dl))) / n), rb = rubin(q, u), h = tq(rb.nu) * Math.sqrt(rb.t); return { q: rb.qb, lo: rb.qb - h, hi: rb.qb + h }; };
+    function comp() { const R = SC.rng(R0); D = genAll(R, n, s.mech, 0.4, s.g); Ys = miNorm(R, D.x, D.y, D.obs, mm, true); fm = D.obs.filter(v => !v).length / n; curve = ds.map(atD); }
+    function up() { chH.update(); chD.update(); }
+    comp();
+    const chH = SC.chart('ch-mnar-h', P => { const imp = []; Ys.forEach(v => v.forEach((y, i) => { if (!D.obs[i]) imp.push(y + s.d); }));
+      const bins = { start: -4, end: 4, size: 0.25 };
+      return { data: [{ type: 'histogram', x: pick(D.y, D.obs), histnorm: 'probability density', xbins: bins, marker: { color: SC.alpha(P.c[0], 0.45) }, name: '观测到的 Y' }, { type: 'histogram', x: imp, histnorm: 'probability density', xbins: bins, marker: { color: SC.alpha(P.c[1], 0.5) }, name: '插补值（+δ）' }, { type: 'histogram', x: pick(D.y, D.obs, false), histnorm: 'probability density', xbins: bins, marker: { color: 'rgba(0,0,0,0)', line: { color: P.ink2, width: 1.5 } }, name: '缺失值的真实分布' }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'Y' }, range: [-4, 4] }, yaxis: { title: { text: '密度' } } } }; });
+    const chD = SC.chart('ch-mnar-d', P => { const truth = M.mean(D.y), c0 = atD(0), cur = atD(s.d);
+      let tip = null; if (c0.lo > 0) { for (let dl = 0; dl >= -3; dl -= 0.005) { if (atD(dl).lo <= 0) { tip = dl; break; } } }
+      ro.set(`缺失比例 $f=${F(fm, 3)}$ &nbsp;·&nbsp; MAR（$\\delta=0$）：$\\bar Q=${F(c0.q, 3)}$，95% 区间 $[${F(c0.lo, 3)},\\ ${F(c0.hi, 3)}]$ &nbsp;·&nbsp; 当前 $\\delta=${F(s.d, 2)}$：$\\bar Q=${F(cur.q, 3)}$ $=\\bar Q(0)+f\\delta=${F(c0.q + fm * s.d, 3)}$，区间 $[${F(cur.lo, 3)},\\ ${F(cur.hi, 3)}]$ &nbsp;·&nbsp; ${tip === null ? '$\\delta=0$ 时区间已包含 0（或在 0 以下），没有需要推翻的「显著为正」' : `临界点：$\\delta\\approx${F(tip, 2)}$ 时区间下端碰到 0`} &nbsp;·&nbsp; 真实 $\\bar y=${F(truth, 3)}$，回到真值所需 $\\delta=${F((truth - c0.q) / fm, 3)}$`);
+      return { data: [{ x: ds.concat(ds.slice().reverse()), y: curve.map(c => c.hi).concat(curve.map(c => c.lo).reverse()), fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.2), line: { width: 0 }, name: '95% 区间', hoverinfo: 'skip' }, { x: ds, y: curve.map(c => c.q), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'Q̄(δ)' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: truth, y1: truth, line: { color: P.c[2], dash: 'dot', width: 2 } }, { type: 'line', x0: s.d, x1: s.d, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], width: 1.5 } }], xaxis: { title: { text: '敏感性参数 δ' } }, yaxis: { title: { text: 'μ_Y 的估计' } } } }; });
+  })();
+
+  /* ====================== 图 10：陈旧价格 ====================== */
+  function staleSim(R, T, p, mech) { const x = [], y = []; for (let t = 0; t < T; t++) { const a = R.normal(); x.push(a); y.push(0.7 * a + Math.sqrt(0.51) * R.normal()); }
+    let miss; if (mech === 'MCAR') miss = x.map(() => R.random() < p); else { const w = x.map(v => Math.exp(1.2 * Math.abs(v))), wm = M.mean(w); miss = w.map(v => R.random() < Math.min(1, p * v / wm)); }
+    miss[0] = false; const lp = M.cumsum(y), lo = lp.slice(); for (let t = 1; t < T; t++) if (miss[t]) lo[t] = lo[t - 1];
+    const rl = lo.map((v, t) => (t === 0 ? v : v - lo[t - 1])); return { x, y, miss, lp, lo, rl }; }
+  function staleEst(S) { const T = S.x.length, keep = M.range(0, T).filter(t => t > 0 && !S.miss[t] && !S.miss[t - 1]);
+    const b = (xs, ys) => ols(xs, ys).b1, one = M.range(0, T).map(() => 1);
+    const d1 = lstsq([one.slice(1), S.x.slice(1), S.x.slice(0, -1)], S.rl.slice(1)), d2 = lstsq([one.slice(2), S.x.slice(2), S.x.slice(1, -1), S.x.slice(0, -2)], S.rl.slice(2));
+    return { full: b(S.x, S.y), del: b(keep.map(t => S.x[t]), keep.map(t => S.y[t])), locf: b(S.x, S.rl), dim1: d1[1] + d1[2], dim2: d2[1] + d2[2] + d2[3], sdFull: M.sd(S.y), sdDel: M.sd(keep.map(t => S.y[t])), sdLocf: M.sd(S.rl) }; }
+  (function () {
+    const s = { p: 0.3, mech: 'MCAR' }, T = 500, reps = 200;
+    const ro = SC.readout('ro-stale');
+    let R0, S0, AV;
+    SC.slider('ctl-stale', { label: '宕机率 p', min: 0, max: 0.5, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: v => { s.p = v; up(); } });
+    SC.segmented('ctl-stale', { label: '机制', options: [{ value: 'MCAR', label: 'MCAR' }, { value: 'MAR', label: '随 BTC 波动' }], value: s.mech, onChange: v => { s.mech = v; up(); } });
+    const seeder = SC.seedControl('ctl-stale', { seed: 100, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); S0 = staleSim(R, T, s.p, s.mech); const all = M.range(0, reps).map(() => staleEst(staleSim(R, T, s.p, s.mech))); AV = {}; Object.keys(all[0]).forEach(k => { AV[k] = M.mean(all.map(v => v[k])); }); }
+    function up() { comp(); chP.update(); chB.update(); }
+    comp();
+    const chP = SC.chart('ch-stale-p', P => { const tt = M.range(0, 120), mi = tt.filter(t => S0.miss[t]);
+      return { data: [{ x: tt, y: tt.map(t => S0.lp[t]), mode: 'lines', line: { color: P.ink2, width: 1.5 }, name: '真实对数价格' }, { x: tt, y: tt.map(t => S0.lo[t]), mode: 'lines', line: { color: P.c[1], width: 2, shape: 'hv' }, name: '前值填充' }, { x: mi, y: mi.map(t => S0.lo[t]), mode: 'markers', marker: { symbol: 'x', size: 7, color: P.c[1] }, name: '宕机日' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '天' } }, yaxis: { title: { text: '累计对数收益（标准化单位）' } } } }; });
+    const chB = SC.chart('ch-stale-b', P => { const names = ['全数据', '删去受影响的天', '前值填充', 'Dimson 1 阶', 'Dimson 2 阶'], vals = [AV.full, AV.del, AV.locf, AV.dim1, AV.dim2], p = s.p;
+      ro.set(`$\\hat\\beta$ 平均：全数据 $${F(AV.full, 3)}$，删去受影响的天 $${F(AV.del, 3)}$，前值填充 $${F(AV.locf, 3)}$，Dimson 1 阶 $${F(AV.dim1, 3)}$，2 阶 $${F(AV.dim2, 3)}$ &nbsp;·&nbsp; MCAR 理论 $(1-p)\\beta=${F((1 - p) * 0.7, 3)}$，$(1-p^2)\\beta=${F((1 - p * p) * 0.7, 3)}$，$(1-p^3)\\beta=${F((1 - p ** 3) * 0.7, 3)}$ &nbsp;·&nbsp; $\\hat\\sigma_Y$：全数据 $${F(AV.sdFull, 3)}$，删去 $${F(AV.sdDel, 3)}$，前值填充 $${F(AV.sdLocf, 3)}$`);
+      const data = [{ type: 'bar', x: names, y: vals, marker: { color: [P.ink2, P.c[0], P.c[1], P.c[3], P.c[2]] }, text: vals.map(v => v.toFixed(3)), textposition: 'outside', name: 'β̂' }];
+      if (s.mech === 'MCAR') data.push({ x: names.slice(2), y: [(1 - p) * 0.7, (1 - p * p) * 0.7, (1 - p ** 3) * 0.7], mode: 'markers', marker: { symbol: 'line-ew', size: 34, line: { width: 3, color: P.ink } }, name: '理论 (1 − p^(K+1))β' });
+      return { data, layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.7, y1: 0.7, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: 'β 的估计（200 次平均）' }, range: [0, 0.85] }, showlegend: s.mech === 'MCAR' } }; });
+  })();
+
+  /* ====================== 图 11：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a01', label: 'A01 概率基础', x: 9, y: 10, chapter: 'A01', tip: '条件独立、全期望 / 全方差：Rubin 规则的来源' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 36, chapter: 'A07', tip: '似然与 MLE：可忽略性与因子化似然' },
+    { id: 'a13', label: 'A13 贝叶斯统计', x: 9, y: 62, chapter: 'A13', tip: '后验预测：恰当插补的抽样分布' },
+    { id: 'b08', label: 'B08 聚类 / EM', x: 9, y: 88, chapter: 'B08', tip: 'EM：隐变量从簇标签换成缺失值' },
+    { id: 'self', label: 'C09 缺失数据', x: 45, y: 50, self: true, tip: 'MCAR / MAR / MNAR、CCA、MI 与 Rubin 规则、EM、δ 调整' },
+    { id: 'c01', label: 'C01 因果推断 I', x: 80, y: 8, chapter: 'C01', tip: '潜在结果 = 缺失数据；选择偏差' },
+    { id: 'c02', label: 'C02 因果推断 II', x: 80, y: 30, chapter: 'C02', tip: 'IPW 与双稳健：观测概率 ↔ 倾向得分' },
+    { id: 'c04', label: 'C04 卡尔曼滤波', x: 80, y: 52, chapter: 'C04', tip: '缺失观测：跳过更新步，只做预测' },
+    { id: 'c07', label: 'C07 共形预测', x: 80, y: 74, chapter: 'C07', tip: '加权共形：用似然比修正分布差异' },
+    { id: 'c08', label: 'C08 生存分析', x: 80, y: 94, chapter: 'C08', tip: '删失：机制已知的部分缺失' },
+  ], [
+    { from: 'a01', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'a13', to: 'self' }, { from: 'b08', to: 'self' },
+    { from: 'self', to: 'c01' }, { from: 'self', to: 'c02' }, { from: 'self', to: 'c04' }, { from: 'self', to: 'c07' }, { from: 'self', to: 'c08' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c09', () => {
+    const rows = [], R = SC.rng(9001);
+    const xo = EX1.x.slice(0, 4), yo = EX1.y.slice(0, 4), f = ols(xo, yo), cf = closedForm(EX1.x, EX1.y, EX1.obs);
+    rows.push({ name: '手算例子 1：$\\hat\\beta_1=S_{xy}/S_{xx}=6/5$', analytic: 1.2, numeric: f.b1, tol: 1e-12 });
+    rows.push({ name: '手算例子 1：回归估计 $\\hat\\mu_Y=0.8$', analytic: 0.8, numeric: cf.mu, tol: 1e-12 });
+    rows.push({ name: '手算例子 1：$\\hat\\sigma_{YY}=0.2+1.2^2\\times2.9167=4.4$', analytic: 4.4, numeric: cf.syy, tol: 1e-12 });
+    rows.push({ name: '手算例子 1：均值插补方差 $=\\frac35\\times\\frac83=1.6$', analytic: 1.6, numeric: M.variance([0, 2, 2, 4, 2, 2]), tol: 1e-12 });
+    rows.push({ name: '手算例子 1：回归插补方差（除以 $n$）$=4.4-\\frac26\\times0.2$', analytic: 4.4 - 0.2 * 2 / 6, numeric: M.variance([0, 2, 2, 4, -2.2, -1], 0), tol: 1e-12 });
+    { const pe = emMono(EX1.x, EX1.y, EX1.obs, 2000, false), pn = emMono(EX1.x, EX1.y, EX1.obs, 2000, true);
+      rows.push({ name: '手算例子 3：EM 第 1 步 $\\mu_Y^{(1)}=1.6571$', analytic: 1.6571, numeric: pe[1][0], tol: 5e-5 });
+      rows.push({ name: '手算例子 3：EM 第 1 步 $\\sigma_{XY}^{(1)}=1.7286$', analytic: 1.7286, numeric: pe[1][2], tol: 5e-5 });
+      rows.push({ name: '手算例子 3：EM 收敛到闭式 $\\sigma_{YY}=4.4$', analytic: 4.4, numeric: pe[pe.length - 1][1], tol: 1e-9 });
+      rows.push({ name: '习题 7：只填均值的迭代 $\\sigma_{YY}\\to4.3333$', analytic: 4.4 - 0.2 / 3, numeric: pn[pn.length - 1][1], tol: 1e-9 }); }
+    rows.push({ name: 'Python [2]：$f=0.4,\\gamma=1.5$ 的截距 $a=-0.5723$', analytic: -0.5723, numeric: calibA(0.4, 1.5), tol: 1e-4 });
+    rows.push({ name: 'Python [2]：$m(1.5)=\\E[Z\\mid R=1]=0.4269$', analytic: 0.4269, numeric: mSel(0.4, 1.5), tol: 1e-4 });
+    { const n = 200000, d = genAll(R, n, 'MAR', 0.4, 1.5), yo2 = pick(d.y, d.obs);
+      rows.push({ name: 'CCA 均值偏差 $=\\rho\\,m(\\gamma)$（MAR，$n=200\\,000$ 模拟）', analytic: RHO * mSel(0.4, 1.5), numeric: M.mean(yo2) - M.mean(d.y), tol: 0.012 });
+      const xo2 = pick(d.x, d.obs); rows.push({ name: 'MAR 偏差 $=\\beta(\\E[X\\mid R=1]-\\E X)$（同一份模拟）', analytic: RHO * (M.mean(xo2) - M.mean(d.x)), numeric: M.mean(yo2) - M.mean(d.y), tol: 0.012 }); }
+    { const d = genAll(R, 300, 'MAR', 0.4, 1.5), yo3 = pick(d.y, d.obs), imp = d.y.map((y, i) => (d.obs[i] ? y : M.mean(yo3)));
+      rows.push({ name: '均值插补：$s^2_{\\text{imp}}=\\frac{n_{\\text{cc}}-1}{n-1}s^2_{\\text{cc}}$（随机数据）', analytic: (yo3.length - 1) / 299 * M.variance(yo3), numeric: M.variance(imp), tol: 1e-12 });
+      const f3 = ols(pick(d.x, d.obs), yo3), reg = d.x.map((x, i) => (d.obs[i] ? d.y[i] : f3.b0 + f3.b1 * x));
+      rows.push({ name: '回归插补的均值 = 回归估计 $\\hat\\beta_0+\\hat\\beta_1\\bar x$', analytic: f3.b0 + f3.b1 * M.mean(d.x), numeric: M.mean(reg), tol: 1e-12 }); }
+    { const rb = rubin([0.82, 0.75, 0.91, 0.70, 0.87], [0.040, 0.042, 0.038, 0.041, 0.039]);
+      rows.push({ name: '手算例子 2：$T=0.04882$', analytic: 0.04882, numeric: rb.t, tol: 1e-6 });
+      rows.push({ name: '手算例子 2：$\\nu=122.6$', analytic: 122.6, numeric: rb.nu, tol: 0.1 });
+      rows.push({ name: '手算例子 2：$\\hat\\lambda=0.1807$', analytic: 0.1807, numeric: rb.lam, tol: 1e-4 });
+      rows.push({ name: '手算例子 2：区间下端 $0.3726$（$t_{122.6}=1.9795$）', analytic: 0.3726, numeric: rb.qb - M.tInv(0.975, rb.nu) * Math.sqrt(rb.t), tol: 2e-4 });
+      const r3 = rubin([1.0, 1.2, 1.1], [0.04, 0.04, 0.04]); rows.push({ name: '习题 3：$\\nu=32$，$\\hat\\lambda=0.25$（记为 $\\nu+\\hat\\lambda$）', analytic: 32.25, numeric: r3.nu + r3.lam, tol: 1e-9 }); }
+    { const res = coverSim(SC.rng(4242), 1000, 200, 0.4, 5);
+      rows.push({ name: '恰当 MI（$m=5$）覆盖率 ≈ 0.95（1 000 次重复）', analytic: 0.95, numeric: res[5].cov, tol: 0.03 });
+      rows.push({ name: '回归插补的名义 95% 区间覆盖不足（Python [3] 0.832）', analytic: 0.832, numeric: res[2].cov, tol: 0.04 }); }
+    { const d = genAll(R, 500, 'MNAR', 0.4, 1.5), Ys = miNorm(R, d.x, d.y, d.obs, 10, true), fm = d.obs.filter(v => !v).length / 500, Q = dl => M.mean(Ys.map(v => M.mean(v.map((y, i) => (d.obs[i] ? y : y + dl)))));
+      rows.push({ name: '$\\delta$ 调整：$\\bar Q(-0.7)=\\bar Q(0)-0.7f$', analytic: Q(0) - 0.7 * fm, numeric: Q(-0.7), tol: 1e-12 }); }
+    { const p = 0.3, est = M.range(0, 150).map(() => staleEst(staleSim(R, 1000, p, 'MCAR')));
+      rows.push({ name: '前值填充 $\\hat\\beta\\to(1-p)\\beta=0.49$（$p=0.3$，150 次）', analytic: 0.49, numeric: M.mean(est.map(e => e.locf)), tol: 0.01 });
+      rows.push({ name: 'Dimson 1 阶 $\\to(1-p^2)\\beta=0.637$', analytic: 0.637, numeric: M.mean(est.map(e => e.dim1)), tol: 0.012 });
+      rows.push({ name: '前值填充不改变平均平方收益：$\\hat\\sigma_Y\\approx1$', analytic: 1, numeric: M.mean(est.map(e => e.sdLocf)), tol: 0.01 }); }
+    rows.push({ name: '习题 1：完整案例均值 $1/0.75$', analytic: 4 / 3, numeric: (0.25 * 0 + 0.5 * 2) / 0.75, tol: 1e-12 });
+    rows.push({ name: '习题 5：Dimson 2 阶 $(1-0.2^3)\\times1.2=1.1904$', analytic: 1.1904, numeric: (1 - 0.008) * 1.2, tol: 1e-12 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

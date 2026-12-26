@@ -1,0 +1,1738 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E12 时间序列深度学习与预测基础模型 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="E12">
+<main><h1>E12 时间序列深度学习与预测基础模型：全局模型、N-BEATS、patch、线性基线与零样本</h1>
+<p class="subtitle">交易所里有几千个交易对，每个的历史都不长；链上有成千上万个合约，每个的活跃度都随一天里的时段起伏。深度学习对时间序列的真正贡献，主要不是「更复杂的网络」，而是「把很多条序列放在一起学」：一个模型从所有序列里学共同的形状。本章先讲怎样把预测变成普通的监督学习，再讲什么时候该把序列合起来学。然后逐个拆开几种有代表性的模型：输出「趋势 + 季节」的网络、把一段数据当作一个词来读的 Transformer，以及常常不输给它们的一层线性模型。接着讲怎样预测整个分布，以及「没见过的序列也能直接预测」在统计上是什么意思。最后回到金融：收益里可预测的部分太小，再复杂的网络也救不了；波动率、成交量和链上活动量，才是这些方法能发挥的地方。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>一条序列怎样变成监督学习的样本？多步预测是一步一步滚，还是一次输出？</td><td>回看窗口、预测长度、递推法与直接法</td><td>3.1</td></tr>
+<tr><td>500 个交易对各拟合一个模型，还是一个模型拟合全部？</td><td>局部 vs 全局模型、合并估计、逐序列标准化</td><td>3.2</td></tr>
+<tr><td>能不能让网络输出「趋势 + 季节」这样看得懂的成分？</td><td>N-BEATS：基函数展开、双重残差堆叠</td><td>3.3</td></tr>
+<tr><td>Transformer 怎样读一条序列？每次读多长的一段？</td><td>patch 词元、注意力 = 类比预测、计算量 $O(N^2)$</td><td>3.4</td></tr>
+<tr><td>为什么一层线性模型常常打平甚至赢过 Transformer？</td><td>DLinear、移动平均分解、函数类等价</td><td>3.5</td></tr>
+<tr><td>只给一个点预测够吗？厚尾怎么办？</td><td>分位数头、pinball 损失、混合分布头</td><td>3.6</td></tr>
+<tr><td>没见过的序列也能直接预测？</td><td>预训练、零样本、上下文学习、分词</td><td>3.7</td></tr>
+<tr><td>为什么这些方法预测不了 BTC 收益，却能预测波动率？</td><td>样本外 $R^2$、信噪比、非平稳、回测</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+<div class="box recap">
+  <div class="box-title">AR 模型与 $h$ 步预测（<a href="A14-time-series-1.html">A14</a>）</div>
+  <p>AR 模型（自回归，autoregressive）用序列自己过去的值预测现在。只用前一期的叫 AR(1)：$y_t=\phi y_{t-1}+\varepsilon_t$，$|\phi|\lt1$，$\varepsilon_t$ 是方差为 $\sigma^2$ 的新噪声。</p>
+  <p>往前预测 $h$ 步，就把 $\phi$ 连乘 $h$ 次：$\hat y_{T+h\mid T}=\phi^h y_T$，误差方差是 $\sigma^2\frac{1-\phi^{2h}}{1-\phi^2}$。例如 $\phi=0.5$、现在的值是 8，那么一步预测是 4，两步预测是 2。看得越远，预测越靠近均值 0，误差也越大。</p>
+  <p>「相隔 $k$ 期的两个值有多像」用自协方差 $\gamma_k=\Cov(y_t,y_{t-k})$ 来量，$\gamma_0$ 就是方差。除以方差得到自相关 $\rho_k=\gamma_k/\gamma_0$。AR(2) 用前两期来预测，它的自相关由 Yule–Walker 方程给出：先算 $\rho_1=\phi_1/(1-\phi_2)$，再逐个往后推，$\rho_k=\phi_1\rho_{k-1}+\phi_2\rho_{k-2}$，其中 $\rho_0=1$。3.1 节会用到。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">最小二乘与岭回归（<a href="A11-linear-regression.html">A11</a>、<a href="B03-regularization.html">B03</a>）</div>
+  <p>最小二乘（OLS）找一组系数，让残差的平方和最小：$\hat{\bm\beta}=(X\T X)^{-1}X\T\bm y$，$X$ 的一行是一个样本，一列是一个特征。岭回归再加上系数平方和的惩罚，把系数往 0 拉一拉，换来更小的波动：$(X\T X+\lambda I)^{-1}X\T\bm y$，$\lambda$ 越大拉得越狠。</p>
+  <p>从几何上看，拟合值 $X(X\T X)^{-1}X\T\bm y$ 是 $\bm y$ 在「$X$ 各列能组合出来的所有向量」上的投影。所以残差和 $X$ 的每一列都正交：这些列能解释的部分，残差里已经一点不剩。3.3 节会用到这一点。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">多层感知机与注意力（<a href="B12-neural-networks.html">B12</a>、<a href="B14-sequence-models.html">B14</a>、<a href="B15-transformer.html">B15</a>）</div>
+  <p><strong>多层感知机</strong>（MLP）是最基本的神经网络，一层线性变换套一层非线性：$f(\bm x)=W_2\tanh(W_1\bm x+\bm b_1)+b_2$。训练时用反向传播算梯度，再用 Adam（一种自动调步长的梯度下降）更新参数。</p>
+  <p><strong>循环神经网络</strong>（RNN）一步一步读序列，每读一个值就更新一次记忆 $\bm h_t=g(\bm h_{t-1},y_t)$。B14 指出，波动率模型 GARCH(1,1) 就是一个线性的 RNN。</p>
+  <p><strong>缩放点积注意力</strong>：$\operatorname{Attn}(Q,K,V)=\operatorname{softmax}(QK\T/\sqrt{d_k})V$。B15 把它叫作「可微分的字典查找」。拿一个查询 $Q$ 去和每个键 $K$ 比相似度，用 softmax 把相似度变成加起来等于 1 的权重，再用这些权重对相应的值 $V$ 取平均。每个词元（模型读入的最小单位）都要和所有词元比一遍，所以 $N$ 个词元的计算量按 $N^2$ 增长。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">pinball 损失与时序验证（<a href="D09-robust-quantile.html">D09</a>、<a href="B18-finance-ml.html">B18</a>）</div>
+  <p>想让模型报出「有 5% 的可能比它更低」的那个数，就要换一种损失。pinball 损失是 $\rho_\tau(u)=u(\tau-\ind\{u\lt0\})$，$\tau\in(0,1)$，$u=Y-q$ 是实际值减去报的数；$\ind\{u\lt0\}$ 在 $u\lt0$ 时取 1，否则取 0。取 $\tau=0.05$：实际值高出 $q$ 一个单位，罚 0.05；低于 $q$ 一个单位，罚 0.95。平均损失 $\E\rho_\tau(Y-q)$ 在 $q$ 等于 $Y$ 的 $\tau$ 分位数时最小。</p>
+  <p>金融时间序列的检验必须前推（walk-forward）：永远用过去训练，用未来检验。训练集还要清洗（purge），去掉和测试段共用同一段时间的样本；再设禁区（embargo），把紧跟在测试段之后的一小段也去掉。试过多少个模型也要记下来，因为试得越多，最好的那个越可能只是运气好；B18 的 Deflated Sharpe 就是把试验次数算进去，再判断夏普比率是不是真的高。预测怎么打分、怎么比较，见 <a href="E10-forecast-evaluation.html">E10</a>。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">GARCH 与波动率聚集（<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>大涨大跌的日子后面，往往还是大涨大跌。GARCH(1,1) 描述这件事。收益写成「当天的波动率 × 一个标准化的随机数」，$r_t=\sigma_tz_t$；当天的方差由三份相加：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$，分别是保底的常数、昨天的涨跌、昨天的方差。</p>
+  <p>在这个模型里，收益本身前后不相关，收益的平方却前后相关。平方收益服从 ARMA(1,1)，也就是由昨天的值、昨天的冲击和今天的新冲击决定。$\alpha+\beta$ 叫持续性，越接近 1，高波动消退得越慢。一句话：收益没有记忆，波动率有。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>回看窗口 / 预测长度</td><td>lookback $L$ / horizon $H$</td><td>模型输入过去 $L$ 个值，输出未来 $H$ 个值</td></tr>
+<tr><td>递推法 / 直接法</td><td>recursive / direct (MIMO)</td><td>递推法只学预测一步，再把预测当成真值喂回去，一步步往前滚；直接法一次输出全部 $H$ 步</td></tr>
+<tr><td>局部 / 全局模型</td><td>local / global model</td><td>局部模型每条序列一套参数；全局模型所有序列共用一套参数</td></tr>
+<tr><td>逐序列标准化</td><td>instance normalization (RevIN)</td><td>把每条序列减均值、除标准差，输出时再还原；RevIN 按每个窗口来算</td></tr>
+<tr><td>基函数展开</td><td>basis expansion</td><td>先定好几种基本形状（例如直线、正弦波），网络只输出每种形状各占多少，也就是系数 $\bm\theta$；预测是这些形状的加权和</td></tr>
+<tr><td>双重残差堆叠</td><td>doubly residual stacking</td><td>每一块从输入中减去自己解释掉的部分，再交给下一块；各块的预测相加</td></tr>
+<tr><td>patch</td><td>patch</td><td>把连续 $P$ 个点打包成一个词元</td></tr>
+<tr><td>通道独立</td><td>channel independence</td><td>一组多变量序列里，每个变量（通道）都当作单独的序列，共用同一套权重</td></tr>
+<tr><td>分位数头</td><td>quantile head</td><td>网络同时输出多个分位数，用 pinball 损失训练</td></tr>
+<tr><td>混合密度网络</td><td>mixture density network</td><td>输出几个正态分布的权重、均值、标准差，合成一个分布；用负对数似然训练</td></tr>
+<tr><td>基础模型</td><td>foundation model</td><td>在大量序列上预训练、可直接用于新序列的大模型</td></tr>
+<tr><td>零样本预测</td><td>zero-shot forecasting</td><td>对目标序列不做任何训练，只把它的历史作为上下文输入</td></tr>
+<tr><td>样本外 $R^2$</td><td>out-of-sample $R^2$</td><td>$1-\text{MSE}_{\text{模型}}/\text{MSE}_{\text{历史均值}}$，在没见过的数据上算。0 表示和「永远预测历史均值」一样好，负数表示还不如它</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A14 / A15：AR 预测、GARCH</li>
+      <li>A11 / B03：最小二乘、岭回归</li>
+      <li>B12 / B14 / B15：MLP、RNN、注意力</li>
+      <li>D09 / B18：pinball 损失、时序交叉验证</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>把一批序列切成样本，选择递推或直接多步</li>
+      <li>判断该用全局还是局部模型，并解释原因</li>
+      <li>读懂 N-BEATS、PatchTST、DLinear 的结构，知道它们各自假设了什么</li>
+      <li>给网络加分位数头或分布头，并检验它在平静期和动荡期是否都准</li>
+      <li>理解基础模型零样本预测的统计含义与边界</li>
+      <li>在动手前用样本外 $R^2$ 公式估计「这个目标值不值得上深度学习」</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：每条序列都短，但序列很多</h2>
+<p>你在一家交易所做数据，要预测 500 个交易对未来 24 小时的逐小时成交量，用于做市商的库存规划和撮合引擎的扩容。新上线的交易对只有几周历史。老交易对有几年，但三年前的成交量模式已经不是现在的样子。</p>
+<p>朴素做法一：每个交易对单独拟合一个传统的时间序列模型，例如用过去 48 小时预测下一小时。这样要估计 48 个系数，而新交易对只有几百个点，系数估不准，误差会吃掉大部分信号。</p>
+<p>朴素做法二：上一个大网络，只用 BTC 的历史训练。结果它把训练期背了下来，到了测试期，还不如「明天同一小时 = 今天这一小时」这种最简单的猜法。</p>
+<p>两种做法错在同一个地方：<strong>把每条序列当作孤立的数据集</strong>。500 个交易对的成交量其实很像：都随亚洲、欧洲、美洲时段起伏，都在大行情时同时放量，都在周末萎缩。把 500 条序列合在一起，训练同一个模型，每个参数背后就有几十万个样本。新交易对哪怕只有一周历史，也能借用从别的交易对学到的「一天里的形状」。</p>
+<p>这样的模型叫<strong>全局模型</strong>，本章所有现代方法都从这里出发。预测基础模型把「很多序列」推到了极致：先在各个领域的海量序列上训练好，再对一条从未见过的序列直接给出预测。</p>
+<p>另一个直觉同样重要：<strong>能共享的是结构，不是信号</strong>。成交量和波动率有很强的结构：有周期，高了之后还会高一阵。所以借用别人的数据有用。BTC 明天是涨是跌就不同了，可预测的部分即使存在，也小到被估计误差淹没。第 3.8 节会给出一个公式，告诉你需要多少数据，模型才能在没见过的数据上赢过「永远预测平均值」。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 窗口化：把预测变成监督学习</h3>
+<p>回归、神经网络这些工具要的是一对一对的「输入 → 答案」，而我们手上只有一条长长的序列。办法是拿一个固定宽度的窗口在序列上滑动：窗口里的值当输入，紧接着的几个值当答案。每滑一格，就多一个样本。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">窗口样本</div>
+  <p>序列 $y_1,\dots,y_T$，回看窗口 $L\ge1$，预测长度 $H\ge1$。第 $t$ 个样本为输入 $\bm x_t=(y_{t-L+1},\dots,y_t)\in\R^L$、目标 $\bm y_t=(y_{t+1},\dots,y_{t+H})\in\R^H$，$t=L,\dots,T-H$，共 $T-L-H+1$ 个样本。面板数据（$M$ 条序列）把各序列的样本合并。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">算例 1：数一数样本</div>
+  <p>某代币 8 天的日成交量（百万美元）：$3,5,4,6,8,7,9,10$。用过去 3 天预测未来 2 天，也就是 $L=3$、$H=2$。</p>
+  <p class="step"><b>第 1 步</b>样本数 $T-L-H+1=8-3-2+1=4$。</p>
+  <p class="step"><b>第 2 步</b>逐个列出：$(3,5,4)\to(6,8)$；$(5,4,6)\to(8,7)$；$(4,6,8)\to(7,9)$；$(6,8,7)\to(9,10)$。</p>
+  <p class="step"><b>第 3 步</b>最后 $L+H-1=4$ 个点不能作为任何样本的起点，因为从那里开始，后面凑不满 5 个数。$L$ 每增大 1，样本就少 1 个。对只有几百个点的新币，$L=168$、$H=24$ 会吃掉大半数据，这是第 3.2 节全局模型的动机。图 1 左取 $L=3,H=2$，拖到第 4 个窗口即可复现；Python [1] 打印了同样 4 个样本。</p>
+</div>
+
+<p>有了样本，任何回归器都能当预测器。多步预测有两种做法：</p>
+<ul>
+  <li><strong>递推法</strong>：只训练一个预测一步的模型 $f:\R^L\to\R$。先算 $\hat y_{T+1}=f(\bm x_T)$，再把 $\hat y_{T+1}$ 当成真值拼回窗口，预测 $\hat y_{T+2}$，如此重复。</li>
+  <li><strong>直接法</strong>（multiple-input multiple-output，MIMO）：训练 $g:\R^L\to\R^H$，一次输出全部 $H$ 步。每一步都直接拿该步的真实值来训练。</li>
+</ul>
+<p>哪个好？看模型的形式对不对。拿一个最小的例子来算：真实过程是 AR(2)，今天的值取决于前两天；我们却误用了 AR(1)，只拿 $y_t$ 去预测 $y_{t+h}$，写成 $b\,y_t$。设序列平稳、均值为 0。思路是：先算出系数为 $b$ 时的均方误差（mean squared error，MSE），再求出最好的 $b$，最后看递推法用的 $b$ 差了多少。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E(y_{t+h}-b\,y_t)^2 &= \gamma_0-2b\gamma_h+b^2\gamma_0 && \text{展开平方；平稳，所以 }\Var(y_{t+h})=\Var(y_t)=\gamma_0 \\
+b^\star &= \gamma_h/\gamma_0=\rho_h && \text{对 }b\text{ 求导令其为 0。样本很多时，直接法学到的就是它} \\
+b_{\text{递推}} &= \hat\phi^h\to\rho_1^h && \text{一步回归的系数趋于 }\rho_1\text{，往前滚 }h\text{ 步就连乘 }h\text{ 次} \\
+\text{递推的超额 MSE} &= \gamma_0(\rho_h-\rho_1^h)^2 && \text{把 }b=\rho_1^h\text{ 和 }b=\rho_h\text{ 分别代回第一行，相减}
+\end{aligned}
+$$
+</div>
+<p>超额 MSE 就是递推法比直接法多出来的误差。真实过程是 AR(2)、$h\ge2$ 时，除了个别特殊的系数，都有 $\rho_h\ne\rho_1^h$，这一项就大于 0，样本再多也不会消失。以 $\phi=(0.5,0.35)$ 为例，$\rho_1\approx0.77$。相隔 5 期的真实自相关是 $\rho_5\approx0.51$，递推法却以为是 $0.77^5\approx0.27$：它把序列的记忆看短了。直接法没有这个系统偏差，只受估计误差的影响。</p>
+<p>Python [1] 做了实验。误用 AR(1) 时，第 5 步（$h=5$）的 MSE 递推是 2.412，直接法是 2.131。换成正确的 AR(2)，两者是 2.094 与 2.105，差不多，因为这时递推法用的模型结构是对的。</p>
+<p>深度模型几乎不可能刚好写对真实过程，这是大多数现代时序网络用直接法、一次输出整段预测的原因之一。另一个原因是：递推时把预测当成真值喂回去，前面的误差会带到后面，越积越多。</p>
+
+<div class="viz" id="viz-win">
+  <p class="viz-title"><span class="viz-no">图 1</span>窗口化与递推 / 直接多步</p>
+  <p class="viz-desc">左图看样本是怎么切出来的，右图看两种多步预测谁的误差小。左：算例 1 的 8 个点，蓝色是输入窗口，橙色是目标。右：横轴是预测第几步，纵轴是测试 MSE，越低越好；灰色虚线「真模型最优」是知道真实模型时能达到的最低误差。真实过程是 AR(2)，$\phi=(0.5,0.35)$，噪声方差 1，训练 3000 点、测试 3000 点，$h=1..10$。</p>
+  <div class="controls" id="ctl-win"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-win-a" style="height:330px"></div>
+    <div class="sc-chart" id="ch-win-b" style="height:330px"></div>
+  </div>
+  <div id="ro-win"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「回看 $L$」从 1 拖到 5，看读数里的样本数怎样减少；拖动「窗口编号」逐个查看样本。</li>
+      <li>在右图切换「拟合 AR(1)」与「拟合 AR(2)」，并重新采样几次，比较「递推」和「直接」两条线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>样本数 $=8-L-H+1$。$L=5,H=4$ 时一个样本也没有，因为一个窗口要 9 个数，而序列只有 8 个。</li>
+      <li>拟合 AR(1) 时，从 $h=2$ 起「递推」一直高于「直接」，$h=10$ 处高约 0.08–0.20，随种子变化，理论值是 0.13。这就是上面算出的超额 MSE。拟合 AR(2) 时模型形式对了，两条线几乎重合，并贴近灰色最优线。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) $T=1000$，$L=96$，$H=24$，有多少样本？(b) 为什么直接法不受「误差累积」影响，它付出的代价是什么？</p>
+  <p><strong>答</strong>：(a) $1000-96-24+1=881$。(b) 直接法的第 $h$ 步输出直接按第 $h$ 步的真实值训练，不使用自己的中间预测。代价是要学 $H$ 个输出，参数更多；而且各步是分开学的，相邻两步的预测不一定接得平滑。</p>
+</details>
+
+<h3>3.2 局部模型与全局模型</h3>
+<p>现在有 $M$ 条序列 $y_{i,t}$（$i=1..M$）。<strong>局部模型</strong>给每条序列估一套自己的参数 $\bm\beta_i$；<strong>全局模型</strong>让所有序列共用一套 $\bm\beta$。本章后面讲到的 N-BEATS、DeepAR、PatchTST、DLinear 都是全局模型。共用一套参数到底意味着什么？先看最简单的情形：没有截距的 AR(1)，每条序列有自己的 $\phi_i$。</p>
+<p>下面先写出单条序列的最小二乘斜率，再写出把所有序列合起来做一次回归的斜率，看两者是什么关系。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\phi_i &= \frac{\sum_t y_{i,t}y_{i,t-1}}{S_i},\quad S_i=\sum_t y_{i,t-1}^2 && \text{局部 OLS：只用第 }i\text{ 条序列} \\
+\hat\phi_{\text{全局}} &= \frac{\sum_i\sum_t y_{i,t}y_{i,t-1}}{\sum_iS_i}=\frac{\sum_i\hat\phi_iS_i}{\sum_jS_j} && \text{合并 OLS；由第一行，}\textstyle\sum_t y_{i,t}y_{i,t-1}=\hat\phi_iS_i \\
+&= \sum_iw_i\hat\phi_i,\quad w_i=S_i/\textstyle\sum_jS_j && \text{局部估计的加权平均，权重是 }S_i\text{ 占的份额}
+\end{aligned}
+$$
+</div>
+<p>所以全局估计就是局部估计的加权平均，$S_i$ 越大的序列说话越算数。各序列的噪声一样大时，这很合理：$S_i$ 大，说明它对斜率提供的信息多。但如果只是成交量的单位不同，数值大的序列 $S_i$ 也大，却没有带来更多信息，所以合并之前要先标准化，下面会讲。</p>
+<p>用两条 4 点序列算一次：$A=(1,0.8,0.9,0.5)$、$B=(2,1,0.4,0.6)$。单独估计，$\hat\phi_A=1.97/2.45=0.804$，$\hat\phi_B=2.64/5.16=0.512$。合并估计是 $(1.97+2.64)/(2.45+5.16)=4.61/7.61=0.606$，落在两者之间。$A$ 占的份额是 $2.45/7.61$，所以 $w_A=0.322$（Python [2]）。</p>
+<p>每条序列都用同一个平均值，相当于把各自的估计完全拉到中心，这是收缩的极端情形。<a href="A13-bayesian.html">A13</a> 的层次模型走中间路线：往中心拉一部分，自己的数据越少，拉得越多。</p>
+<p>合起来估好不好？要看两种误差谁大。</p>
+<ul>
+  <li><strong>局部估计不偏向别人，但波动大。</strong>$T$ 个点估一个 AR(1) 系数，方差约为 $(1-\phi^2)/T$。乘上 $y$ 自己的方差 $\sigma^2/(1-\phi^2)$，换算成预测误差，正好多出 $\sigma^2/T$。用 $L$ 个滞后，代价约是 $L$ 倍，预测 MSE 大致是 $\sigma^2(1+L/T)$ 的量级。第 3.8 节给出精确式。</li>
+  <li><strong>全局估计波动小，但有偏差。</strong>各序列相互独立、长度相近时，它的方差约小 $M$ 倍。可是第 $i$ 条序列的真实系数是 $\phi_i$，全局模型给它的却是大家的平均 $\bar\phi$，偏差是 $\phi_i-\bar\phi$，数据再多也不会消失。</li>
+</ul>
+<p>所以序列短、彼此相似时，全局赢；序列长、彼此差异大时，局部赢。Python [2] 用 50 条 AR(2) 序列、6 个滞后验证了这两头。表里是相对 MSE，用真实模型来预测是 1：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>局部</th><th>全局</th><th>谁赢</th></tr></thead>
+<tbody>
+<tr><td>序列来自同一个过程，每条很短，$T=30$</td><td>1.949</td><td>1.146</td><td>全局</td></tr>
+<tr><td>序列差异大（图 2 的异质性 $\tau=1$），每条很长，$T=480$</td><td>1.023</td><td>1.104</td><td>局部</td></tr>
+</tbody></table></div>
+<p>第一行里，局部模型的误差几乎是最优值的两倍，比粗略公式 $1+6/30=1.2$ 糟得多。粗略公式只在样本远多于系数时才准，而这里每个样本要用掉 6 个历史值，30 个点只切得出 24 个样本，却要估 6 个系数加 1 个截距。估计很不稳，少数序列错得特别离谱，把平均误差拉高了。</p>
+<p>实际使用全局模型，还有两点要注意。</p>
+<p>第一，<strong>逐序列标准化</strong>。BTC 成交量是某个山寨币的上万倍，不标准化，损失就只由大序列决定。常见做法是每个窗口减去自己的均值、除以自己的标准差，模型输出后再乘回去、加回去。Kim 等（2022）的 RevIN 把这一步做成网络里可逆的一层。具体做法各家不同：3.7 节的迷你基础模型按每个窗口标准化；图 2 的全局模型用每条序列训练期的均值和标准差。两者都是为了让大小悬殊的序列能放在一起学。3.5 节的 NLinear 更简单，只减去窗口的最后一个值，用来应对序列整体高低的变化。</p>
+<p>第二，「共用参数」听起来更受限，其实不一定。Montero-Manso 与 Hyndman（2021）证明，对一组有限的序列，局部方法能给出的预测，某个全局方法也能给出。前提是全局模型要足够复杂，例如用更多滞后、允许非线性；好在它有足够多的数据来支撑这种复杂度。DeepAR（Salinas 等 2020）就是一个例子：一个在很多条序列上一起训练的自回归 RNN，输出的不是一个点，而是一个概率分布（3.6）。</p>
+
+<div class="viz" id="viz-glob">
+  <p class="viz-title"><span class="viz-no">图 2</span>局部 vs 全局：序列长度与异质性</p>
+  <p class="viz-desc">这张图回答：每条序列要多长，单独建模才划算。横轴是每条序列的训练长度 $T$，纵轴是测试期 1 步 MSE 除以噪声方差，真模型是 1，越低越好。$M$ 条 AR(2) 序列的系数是 $\phi_{1,i}=0.5+0.3\tau u_i$、$\phi_{2,i}=0.3-0.2\tau v_i$（$u,v\sim U(-1,1)$），所以异质性 $\tau$ 越大，序列之间越不像（这个 $\tau$ 和分位数无关）；每条还有自己的均值与尺度。模型都是 6 个滞后的线性回归：局部每条单独拟合，全局在逐序列标准化后合并拟合。</p>
+  <div class="controls" id="ctl-glob"></div>
+  <div class="sc-chart" id="ch-glob" style="height:340px"></div>
+  <div id="ro-glob"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>让「异质性 $\tau$」为 0（所有序列同一个过程），看两条线的差距随 $T$ 怎样变化。</li>
+      <li>把 $\tau$ 拖到 1，找两条线的交叉点；再把「序列数 $M$」从 50 降到 5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\tau=0$ 时，全局在所有 $T$ 上都不差于局部。$T=30$ 时差距最大，局部约 1.6–2.4，全局约 1.15–1.35。$T$ 变大，局部的估计误差变小，两条线靠拢。</li>
+      <li>$\tau=1$、$M=50$ 时，短序列全局赢，长序列局部赢，局部首次胜出的 $T$ 在 45–90 之间（实测 7 次）。原因是序列一长，局部的波动消失了，而全局的偏差还在。</li>
+      <li>$M=5$ 时结果随种子大幅波动，个别种子下 $T=30$ 处局部高达 9–11、全局 2–3。只有 5 条序列，任何结论都不稳。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) 全局模型不做逐序列标准化，会被哪些序列主导？(b) 一个新上线 3 天的交易对，为什么全局模型几乎是唯一选择？</p>
+  <p><strong>答</strong>：(a) 平方损失按绝对尺度累加，成交量最大的几条序列贡献了几乎全部损失，小币的模式被忽略。(b) 3 天只有 72 个小时点，连一个 $L=168$ 的窗口都切不出来，局部模型无法估计。全局模型的参数已经在别的序列上学好了，只需要把这段短历史作为输入。前提是它的回看窗口不超过 72（例如 $L=48$），或者训练时就教过它怎样处理不足的历史。</p>
+</details>
+
+<h3>3.3 N-BEATS：让网络输出基函数的系数</h3>
+<p>普通网络直接吐出 $H$ 个数，人看不出它为什么这样预测。N-BEATS（Neural Basis Expansion Analysis，Oreshkin 等 2020）换了一种输出方式：先准备好几种基本形状，例如一条直线、几条正弦波，网络只负责回答「每种形状各要多少」。这些基本形状叫<strong>基函数</strong>，「各要多少」就是系数 $\bm\theta$。</p>
+<p>它是一个只用全连接层的全局模型，由许多<strong>块</strong>串起来。每一块做两件事：解释一部分历史，再给出一部分预测。第 $l$ 块的输入记为 $\bm x_l\in\R^L$，第一块的 $\bm x_1$ 就是回看窗口：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm h_l &= \operatorname{FC}_l(\bm x_l) && \text{几层全连接（FC）+ ReLU（负数变成 0）} \\
+\bm\theta^b_l=W^b_l\bm h_l,\quad \bm\theta^f_l &= W^f_l\bm h_l && \text{两组系数：}b\text{ 用来重构回看段，}f\text{ 用来预测；}\dim\bm\theta\ll L \\
+\hat{\bm x}_l=V^b\bm\theta^b_l,\quad \hat{\bm y}_l &= V^f\bm\theta^f_l && V^b\in\R^{L\times k},\ V^f\in\R^{H\times k}\text{：每一列是一种基本形状} \\
+\bm x_{l+1} &= \bm x_l-\hat{\bm x}_l,\qquad \hat{\bm y}=\textstyle\sum_l\hat{\bm y}_l && \text{双重残差：输入减去已解释部分，预测逐块相加}
+\end{aligned}
+$$
+</div>
+<p>第二行的 $\dim\bm\theta\ll L$ 是说，系数的个数远少于输入的点数，所以每一块只能抓住大致的形状，记不下每个点。</p>
+<p>最后一行是关键。第一块解释掉一部分历史，从输入里减去，剩下的交给第二块，依此类推。每一块只需要处理前面没解释的东西，最后把各块的预测加起来。</p>
+<p>基本形状可以让网络自己学（generic 版），也可以事先定成有意义的形状（interpretable 版）。后者有两种块：</p>
+<ul>
+  <li><strong>趋势块</strong>用低次多项式 $V_{t,j}=s_t^{\,j}$，$s_t$ 是归一化时间，也就是时刻除以窗口长度，让数值不至于太大，$j=0..d$。$d=1$ 就是一条直线。</li>
+  <li><strong>季节块</strong>用傅里叶基，也就是一组正弦波和余弦波：$\cos(2\pi jt/P_s),\sin(2\pi jt/P_s)$，$j=1..K$。周期 $P_s$ 是一轮季节的长度，例如 24 小时。$j=1$ 的波每 $P_s$ 个点走完一圈，$j=2$ 的波在同样的时间里走两圈，依此类推。这些波叫谐波，$K$ 越大，能画出的日内形状越细。</li>
+</ul>
+<p>原文的季节基由预测长度 $H$ 决定（时间归一化到 $[0,1)$，$j=0..\lfloor H/2-1\rfloor$），这里直接指定周期 $P_s$ 是本章的简化。趋势块先拿走慢变部分，季节块只看到剩下的，于是预测自然分成「趋势 + 季节」两份，可以分开看。原文报告它在 M3、M4、TOURISM 三个竞赛数据集上优于当时的统计方法与 M4 冠军方法。</p>
+<p>一个块到底能表示什么？真实的网络是非线性的，不好直接看。下面做一个<strong>分析假设</strong>，把它简化到能手算：全连接层是线性的，而且 $\bm\theta^b$ 恰好让回看段的重构误差最小。这不是原模型的训练方式，原模型只用预测损失训练，回看分支并不直接以重构为目标。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm\theta^b &= \argmin_{\bm\theta}\|\bm x-V^b\bm\theta\|^2=(V^{b\top}V^b)^{-1}V^{b\top}\bm x && \text{把 }\bm x\text{ 对各个基本形状做最小二乘（A11）} \\
+\bm x-V^b\bm\theta^b &\perp \operatorname{col}(V^b) && \text{最小二乘的残差与每个基函数正交：下一块看不到已解释的成分} \\
+\hat{\bm y} &= V^f(V^{b\top}V^b)^{-1}V^{b\top}\bm x=:W\bm x && \text{取 }\bm\theta^f=\bm\theta^b\text{，把第一行代入 }\hat{\bm y}=V^f\bm\theta^f
+\end{aligned}
+$$
+</div>
+<p>最后一行说明：预测等于一个固定矩阵 $W$ 乘以输入，也就是对过去各个值加权求和。所以线性化的 N-BEATS 块就是一层线性模型，只是 $W$ 不能随便取，必须是「先拟合出基本形状，再把形状往未来延长」。第 3.5 节的线性基线则是不加这个约束的版本。</p>
+<p>图 3 用的正是这个线性版本，它不训练网络，只把每一块的分工演示清楚。Python [3] 用它处理一段模拟的链上活跃度，回看 168 小时。先看它解释了多少历史：输入的方差是 0.392，趋势块拿走一点，剩 0.347；季节块拿走一大半，只剩 0.125。再看未来 24 步的 MSE：「永远等于最后一个值」的朴素预测是 0.716，「等于昨天同一小时」的季节朴素是 0.294，趋势 + 季节是 0.173，最好。只用趋势块是 0.375，还不如季节朴素，可见这里最值钱的是日周期。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：一次趋势块</div>
+  <p>回看 4 个点 $\bm x=(1,2,4,5)$，$t=0,1,2,3$；基本形状取常数和直线，$V^b=[\bm 1,\ t]$，预测 $t=4,5$。</p>
+  <p class="step"><b>第 1 步</b>就是拟合一条直线。$\bar t=1.5$，$\bar x=3$；$\sum(t-\bar t)(x-\bar x)=3+0.5+0.5+3=7$，$\sum(t-\bar t)^2=5$，斜率 $7/5$，即 $\theta_1=1.4$，截距 $\theta_0=3-1.4\times1.5=0.9$。</p>
+  <p class="step"><b>第 2 步</b>把直线延长：$\hat y_4=0.9+1.4\times4=6.5$，$\hat y_5=0.9+1.4\times5=7.9$。</p>
+  <p class="step"><b>第 3 步</b>写成对过去的加权和。直线过中心点，所以 $\hat y_4=\bar x+(4-\bar t)\cdot\frac{\sum(t-\bar t)x}{5}=\sum_jw_jx_j$。$\bar x$ 给每个点 $1/4$ 的权重，$(4-1.5)/5=0.5$，合起来 $w_j=0.25+0.5(t_j-1.5)=(-0.5,0,0.5,1)$。每个权重乘上对应的 $x_j$ 再相加，验算 $-0.5+0+2+5=6.5$。最近的点权重最大，最早的点权重是负的：早期的值越低，直线越陡，预测反而越高。图 3 选「算例」、次数 1 即可复现；Python [3] 输出相同的 $\bm\theta$ 与权重。</p>
+</div>
+
+<div class="viz" id="viz-nb">
+  <p class="viz-title"><span class="viz-no">图 3</span>N-BEATS 式分解：趋势块 + 季节块</p>
+  <p class="viz-desc">这张图演示两个块怎样分工。「模拟」画的是「链上活跃度」，横轴的 0 是预测起点，左边是历史，右边是预测；虚线只用趋势块，粗线是趋势 + 季节。数据是 $5+0.004t+0.6\sin(2\pi t/24)+0.3\cos(4\pi t/24)$ 加 AR(1) 噪声（$\phi=0.6$），回看 168 小时、预测 24 小时。趋势块用 $d$ 次多项式；季节块用周期 24 的前 $K$ 个谐波，作用在趋势块的残差上。读数中的 24 步 MSE 是 100 多个预测起点的平均。</p>
+  <div class="controls" id="ctl-nb"></div>
+  <div class="sc-chart" id="ch-nb" style="height:360px"></div>
+  <div id="ro-nb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例」，「趋势次数 $d$」取 1，核对 $\bm\theta=(0.9,1.4)$ 与预测 6.5、7.9；再把 $d$ 调到 2、3。</li>
+      <li>选「模拟」，$d$ 调回 1，先令「谐波数 $K$」为 0（只有趋势），再逐步加到 3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例：$d=1$ 给出 6.5、7.9。$d=2$ 结果不变，因为这 4 个点拟合出的二次项恰好是 0。$d=3$ 时三次曲线正好穿过全部 4 个点，但一出数据范围就急转直下，预测变成 3 和 $-4$。高次多项式外推很危险，所以趋势块只用低次。</li>
+      <li>模拟：$K=0$ 时预测是一条直线，跟不上日内起伏，24 步 MSE 约 0.37–0.43，高于季节朴素的 0.26–0.33。加上一个谐波，误差就降到季节朴素以下；$K\ge2$ 后基本不再改善，约 0.15–0.19，因为数据里本来就只有两个波。</li>
+      <li>读数里的回看方差逐块减小：每一块都拿走了一部分。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 为什么季节块要作用在趋势块的残差上，而不是原始输入上？(b) 线性化的 N-BEATS 块与一层线性模型有什么区别？</p>
+  <p><strong>答</strong>：(a) 残差与趋势基正交，季节块不会重复拟合趋势，各块的分工清楚、预测可以分解解释。(b) 分两种情况。若 $V$ 固定，且 $\bm\theta^f=\bm\theta^b$ 取最小二乘解，那么 $W=V^f(V^{b\top}V^b)^{-1}V^{b\top}$ 完全确定，没有可学的参数。若全连接层是一般的线性层，则 $W=V^fC$，$C\in\R^{k\times L}$ 可学，共 $kL$ 个参数。这时 $W$ 的秩不超过 $k$，也就是说 $H$ 步预测都只能由 $k$ 种形状拼出来。它仍是一层线性模型的子集，相当于加了低秩约束。</p>
+</details>
+
+<h3>3.4 时序 Transformer 与 patch</h3>
+<p>Transformer（B15）原本读的是一串词。换成时间序列，最自然的想法是每个时间点当一个词元。这样做有两个问题：</p>
+<ul>
+  <li><strong>算得慢。</strong>$L=336$ 时，每两个时间点都要比一次，注意力矩阵有 $336^2\approx11$ 万个元素。</li>
+  <li><strong>更根本的是，单个数值没有「意思」。</strong>两个时刻的值都是 1.3，一个可能正在上升，一个可能正在下降，光看这个数分不出来。</li>
+</ul>
+<p>PatchTST（patch time series Transformer，Nie 等 2023）的办法是把连续 $P$ 个点打包成一个词元，叫一个 patch。这样每个词元都是一小段形状。相邻两个 patch 的起点相隔 $S$ 个点，$S$ 叫步长。词元数 $N$ 就从 $L$ 降到大约 $L/S$（$d$ 是每个词元的向量长度）：</p>
+$$N=\Big\lfloor\frac{L-P}{S}\Big\rfloor+1,\qquad \text{注意力计算量}\propto N^2d .$$
+<p>计算量随 $N$ 的平方变，所以词元数降到 $1/8$，计算量就降到 $1/64$。上面是不填充的计数。PatchTST 原文在序列末尾把最后一个值重复填充 $S$ 次，多出一个 patch，得到 $N=\lfloor(L-P)/S\rfloor+2$，例如 $L=336,P=16,S=8$ 时为 42。</p>
+<p>它的另一个设计是<strong>通道独立</strong>：多变量序列的每个通道当作一条单独的单变量序列，共用同一套权重。这又是全局模型的思想。</p>
+<p>patch 该取多长？为了看清它的作用，我们把注意力简化成不用训练的版本。最后一个 patch 是<strong>查询</strong> $\bm q$，代表「现在的形状」。回看窗口中更早的 patch 是<strong>键</strong> $\bm k_j$，代表「以前出现过的形状」。$\bm k_j$ 之后的 $H$ 个点是<strong>值</strong> $\bm v_j$，代表「那一次后来怎样了」。</p>
+<p>为了只比形状、不比高低，$\bm q$ 和 $\bm k_j$ 各减去自己的均值。$\bm v_j$ 减的是 $\bm k_j$ 的均值，这样它记录的是「那段形状之后，比当时的平均高度高了多少、低了多少」。最后把这些变化量按权重平均，加到现在的平均高度 $\bar q$ 上，就是预测。写成式子：</p>
+<div class="derive">
+$$
+\begin{aligned}
+a_j &= \frac{\exp(-\|\bm q-\bm k_j\|^2/(P\tau))}{\sum_l\exp(-\|\bm q-\bm k_l\|^2/(P\tau))} && \text{形状越像，权重越大；}\tau\gt0\text{ 叫温度，越小越只看最像的几个} \\
+-\|\bm q-\bm k_j\|^2 &= 2\bm q\T\bm k_j-\|\bm q\|^2-\|\bm k_j\|^2 && \text{展开平方；}\|\bm q\|^2\text{ 对所有 }j\text{ 相同，在 softmax 中约掉} \\
+\hat{\bm y} &= \bar q\,\bm 1+\textstyle\sum_ja_j\bm v_j && \text{值的加权平均，再加回查询的平均高度 }\bar q
+\end{aligned}
+$$
+</div>
+<p>这里的 $\tau$ 是温度。它和图 2 的异质性 $\tau$、分位数水平 $\tau$ 只是用了同一个字母，彼此无关。</p>
+<p>算一次权重。取温度 $\tau=0.3$，历史里有两段：第一段和现在一模一样，距离 $\|\bm q-\bm k_j\|^2/P$ 是 0；第二段差一些，是 0.6。两者的指数是 $e^0=1$ 和 $e^{-2}\approx0.135$，归一化后权重约为 0.88 和 0.12。预测主要听第一段的。</p>
+<p>第二行说明它和标准注意力的关系：如果各个键的长度 $\|\bm k_j\|$ 差不多，按距离打分就等于按点积 $\bm q\T\bm k_j$ 打分，这正是点积注意力。训练好的 Transformer 多一步：先把 $\bm q,\bm k,\bm v$ 各乘一个学出来的矩阵 $W_Q,W_K,W_V$，再去比较，这样它能学会该看形状的哪些方面。</p>
+<p>整个式子说的是「在历史中找形状相似的片段，看它们后来怎样」，这叫<strong>类比预测</strong>。<a href="C10-nonparametric.html">C10</a> 的 Nadaraya–Watson 核平滑也是这个做法：用相似度当权重取平均。</p>
+<p>现在回到开头的问题：patch 该取多长？不训练的版本已经能给出答案：</p>
+<ul>
+  <li><strong>太短，看不出形状。</strong>$P=1$ 时，一个数减去自己的均值恒等于 0，所有键都一样像，权重全相等。模型退化成把所有历史片段平均，日内周期被抹平。</li>
+  <li><strong>接近周期，正好。</strong>一个 patch 装得下完整的一天，就能认出「现在处在一天里的哪个位置」。</li>
+  <li><strong>太长，键就太少。</strong>没几段历史可以平均，噪声消不掉。</li>
+</ul>
+<p>Python [4] 用周期 24 的序列加 AR 噪声，预测 24 步。$L=96$ 时，$P=1$ 的 MSE 是 1.708，$P=24$ 降到 0.498，$P=48$ 又回升到 0.708。窗口加长到 $L=336$，$P=48$ 也有足够多的键，和 $P=24$ 就差不多了：0.383 与 0.389。同时词元数从逐点的 336 降到 7 和 14。</p>
+
+<div class="viz" id="viz-patch">
+  <p class="viz-title"><span class="viz-no">图 4</span>patch 长度如何影响注意力预测</p>
+  <p class="viz-desc">这张图让你看到 patch 太短、太长各有什么毛病。左：最后一个预测起点的回看窗口，阴影是查询 patch，柱高是各个键 patch 的注意力权重，画在键的末端。右：横轴是 patch 长度 $P$，纵轴是测试期约 380–410 个预测起点（每 7 小时一个）的平均 MSE。序列是 $\sin(2\pi t/24)+0.5\sin(4\pi t/24+1)$ 加 AR(1) 噪声（$\phi=0.7$，每一步新噪声的标准差是 0.4），预测未来 24 步，温度 $\tau=0.3$。每个键后面要留出 24 个点当值，所以最近的键止于预测起点前 24 小时，再往前每隔 $P$ 个点取一个，也就是步长 $S=P$。$P$ 大于 24 时，最近的键会和查询重叠一段。</p>
+  <div class="controls" id="ctl-patch"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-patch-a" style="height:340px"></div>
+    <div class="sc-chart" id="ch-patch-b" style="height:340px"></div>
+  </div>
+  <div id="ro-patch"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「回看 $L$」选 96，把「patch 长度 $P$」从 1 拖到 72，看左图权重的分布与右图的曲线。</li>
+      <li>换成 $L=336$ 再拖一次；重新采样几次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$P=1$ 时柱子一样高，因为模型分不出谁更像，MSE 也最大，约 1.8。$L=96$ 时，$P=12$ 降到约 0.66–0.78，$P=24$ 最低，约 0.52–0.62：一个 patch 正好装下一整天。</li>
+      <li>$L=96$ 时，$P=48、72$ 只剩 1 个键，等于照抄一段历史，连噪声也抄了进来，MSE 回升到约 0.65–0.86。</li>
+      <li>$L=336$ 时，$P=24、48、72$ 都接近最低（约 0.39–0.45）；$P=16、32$ 和 24 小时的周期对不上拍，能和「现在」对齐的历史片段变少，略差。词元数 $N=\lfloor L/P\rfloor$ 随 $P$ 反比下降。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) $L=512$、$P=16$、$S=8$，词元数是多少？相对逐点词元，注意力计算量降了多少倍？(b) 为什么说 $P=1$ 的不训练注意力会抹掉日内周期？</p>
+  <p><strong>答</strong>：(a) 不填充时 $N=\lfloor496/8\rfloor+1=63$（PatchTST 的填充版为 64）；计算量之比 $512^2/63^2\approx66$ 倍。(b) 单点 patch 减去自身均值后恒为 0，与所有键的距离都相同，权重均匀。预测就是所有历史片段之后走势的平均，早上开始的、晚上开始的混在一起，高低互相抵消。</p>
+</details>
+
+<h3>3.5 线性基线为什么常常不输：DLinear</h3>
+<p>2021–2022 年出现了一批专做长期预测的 Transformer，例如 Informer、Autoformer、FEDformer。它们越来越复杂，可是最简单的模型能做到多好？Zeng 等（2023）做了一个尖锐的对照：只用一层线性映射 $\hat{\bm y}=W\bm x$，$W\in\R^{H\times L}$，也就是每一步预测都是过去 $L$ 个值的加权和。</p>
+<p>他们还给出两个小变体。DLinear（D 指分解，decomposition）先用移动平均把输入拆成平滑的<strong>趋势</strong>和剩下的<strong>余项</strong>，各用一层线性，再相加。NLinear（N 指标准化，normalization）先减去窗口的最后一个值，预测完再加回来。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">DLinear 与 NLinear</div>
+  $$\bm x^{T}=A\bm x\ (\text{核长 }k\text{ 的移动平均，边缘复制填充}),\quad \bm x^{R}=\bm x-\bm x^{T},\quad \hat{\bm y}=W_T\bm x^{T}+W_R\bm x^{R}.$$
+  <p>NLinear：先减去窗口最后一个值 $x_L$，$\hat{\bm y}=W(\bm x-x_L\bm 1)+x_L\bm 1$，用于应对水平漂移。</p>
+</div>
+<p>$\bm x^T$ 的上标 $T$ 指趋势（trend），不是转置；$A$ 是「取移动平均」这个操作写成的矩阵。窗口两端凑不满 $k$ 个数时，把端点的值复制几份补上，这叫边缘复制填充。用 5 个数走一遍就清楚了：</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：DLinear 的分解</div>
+  <p>回看 $\bm x=(10,12,11,15,14)$，核长 $k=3$，预测下一个值。设训练好的权重是 $W_T=(0,0,0,-1,2)$ 和 $W_R=(0,0,0,0,-0.5)$。前者把趋势的最后一步照样再走一步，后者认为余项下一步会反号，大小减半。</p>
+  <p class="step"><b>第 1 步</b>两端各复制一个：$(10,\,10,12,11,15,14,\,14)$。每 3 个数取平均，得趋势 $\bm x^T=(10.667,\,11,\,12.667,\,13.333,\,14.333)$。例如第一个是 $(10+10+12)/3$。</p>
+  <p class="step"><b>第 2 步</b>余项 $\bm x^R=\bm x-\bm x^T=(-0.667,\,1,\,-1.667,\,1.667,\,-0.333)$。</p>
+  <p class="step"><b>第 3 步</b>$W_T\bm x^T=2\times14.333-13.333=15.333$；$W_R\bm x^R=-0.5\times(-0.333)=0.167$；预测 $15.5$。</p>
+  <p class="step"><b>第 4 步</b>不分解，直接对 $\bm x$ 加权，也能得到同一个数。等价权重 $W_{\text{eq}}=W_TA+W_R(I-A)=(0,\,0,\,-0.333,\,0.5,\,0.833)$，$W_{\text{eq}}\bm x=-3.667+7.5+11.667=15.5$。图 5 选「算例」、$k=3$ 可复现；Python [5] 输出相同。</p>
+</div>
+
+<p>线性模型和 Transformer 谁预测得更准？下面是 Zeng 等人的实验，只引用定性结论。实验用的是 ETT、Electricity、Traffic、Weather、ILI、Exchange 等长期预测基准。这六个数据集依次记录变压器温度、用电量、道路占用率、天气、流感就诊比例、汇率，其中道路占用率是路面传感器上有车的时间比例。在大多数设置下，这些一层线性模型优于当时的 Transformer 模型。而且回看窗口加长时，线性模型的误差下降，那些 Transformer 却不改善，甚至变差：给了更多信息，它们没能用上。之后 PatchTST 报告，用 patch 与通道独立超过了 DLinear。PatchTST 的作者认为，问题不在注意力本身，而在逐点词元与过拟合。</p>
+<p>线性为什么这么强？会不会是「趋势 + 余项」的分解起了作用？先看一个代数事实。把 $\bm x^T=A\bm x$ 和 $\bm x^R=(I-A)\bm x$ 代进 DLinear：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat{\bm y} &= W_TA\bm x+W_R(I-A)\bm x && \text{趋势和余项都是输入的线性变换} \\
+&= \big[W_TA+W_R(I-A)\big]\bm x=:W_{\text{eq}}\bm x && \text{合并成一个矩阵。DLinear 与一层线性的函数类完全相同}
+\end{aligned}
+$$
+</div>
+<p>「函数类相同」的意思是：DLinear 能给出的任何一种预测，一层线性也能给出，反过来也一样（习题 5）。算例 3 的第 4 步就是一个例子。所以分解本身不增加表达能力，只是同一个模型换了一种参数写法。写法不同，正则化和优化走的路会不同，最后的结果可能有小差别。</p>
+<p>线性强的真正原因在数据。这些基准里的序列以强周期、慢趋势为主，而周期和趋势本来就能用线性办法外推，例如「明天这一小时 ≈ 今天这一小时」就是一个线性公式。剩下的部分接近噪声。非线性模型能多学到的东西很少，却因为参数多，要付出更多的估计误差。</p>
+<p>Python [5] 用三种模拟过程对照了这个说法，噪声方差都是 0.25，所以 MSE 不可能稳定低于 0.25。其中一种叫 ExpAR（exponential autoregressive），$y_t=(0.4+1.5e^{-y_{t-1}^2})y_{t-1}+\varepsilon_t$，是真正非线性的：$y_{t-1}$ 接近 0 时系数是 1.9，会被推离 0；$y_{t-1}=\pm2$ 时系数只有约 0.43，会被拉回来。一条直线画不出这种关系。样本 $n=3000$ 时的测试 MSE：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>真实过程</th><th>线性</th><th>MLP</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>线性 AR</td><td>0.248</td><td>0.253</td><td>几乎打平</td></tr>
+<tr><td>季节</td><td>0.267</td><td>0.310</td><td>线性赢</td></tr>
+<tr><td>ExpAR</td><td>0.328</td><td>0.260</td><td>MLP 赢，接近下限</td></tr>
+</tbody></table></div>
+<p>只有真有非线性，网络才值得。而且样本要够：$n=300$ 时，MLP 在三种过程上都更差。线性与 DLinear 的 MSE 在输出里逐位相同，正是上面的等价式。</p>
+
+<div class="viz" id="viz-dlin">
+  <p class="viz-title"><span class="viz-no">图 5</span>DLinear 的分解与等价权重</p>
+  <p class="viz-desc">这张图验证 DLinear 和一层线性是同一个模型。左：输入窗口、移动平均趋势与余项（余项用右侧的纵轴）。右：两个模型对过去每个小时各给多少权重，横轴是滞后几小时。「模拟」下用 48 小时回看预测下一小时，数据是带日周期的模拟活跃度，6000 个样本；DLinear 与一层线性用同一个岭惩罚 $\lambda$ 分别拟合，再把 DLinear 折算成作用在原始输入上的等价权重。「算例」下画算例 3 的等价权重。</p>
+  <div class="controls" id="ctl-dlin"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dlin-a" style="height:330px"></div>
+    <div class="sc-chart" id="ch-dlin-b" style="height:330px"></div>
+  </div>
+  <div id="ro-dlin"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「算例」下核对趋势、余项与预测 15.5。</li>
+      <li>「模拟」下把「$\log_{10}\lambda$」从 $-6$ 拖到 4，观察两组等价权重；再改变「核长 $k$」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\lambda$ 很小时，两组权重重合，最大差约 $10^{-9}$，测试 MSE 相同：分解不改变模型能表示什么。</li>
+      <li>$\lambda=10^4$ 时两者分开，最大差约 0.01，MSE 出现小差别。原因是惩罚加在不同的参数上：DLinear 罚的是 $W_T$ 和 $W_R$，一层线性罚的是 $W$。</li>
+      <li>$\lambda$ 很小时，滞后 1 的权重最大，约 0.68，其余都很小：日周期没有集中在滞后 24 上，而是由许多小权重共同表示。$\lambda=10^4$ 时惩罚太重，滞后 1 的权重只剩约 0.09，两个模型的测试 MSE 都从约 0.10 升到约 0.15。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-lvm">
+  <p class="viz-title"><span class="viz-no">图 6</span>线性 vs MLP：什么时候网络才值得</p>
+  <p class="viz-desc">左图比较三个模型的测试 MSE，虚线 0.25 是噪声下限；右图把测试点的 $y_t$ 对 $y_{t-1}$ 画出来，叠上两个模型的预测，看它们学到了什么形状。三种过程是线性 AR(2)、非线性 ExpAR、AR(1) + 日周期，噪声方差都是 0.25。线性 = 最小二乘；MLP = 1 个隐藏层（tanh），在浏览器里用 Adam 训练（mini-batch 64，权重衰减 $10^{-3}$）。回看 8 步（季节为 24 步），测试 2000 点。</p>
+  <div class="controls" id="ctl-lvm"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lvm-a" style="height:330px"></div>
+    <div class="sc-chart" id="ch-lvm-b" style="height:330px"></div>
+  </div>
+  <div id="ro-lvm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「ExpAR」，把「训练样本 $n$」从 300 拖到 4000。</li>
+      <li>切到「线性 AR」与「季节」，做同样的事；重新采样几次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>ExpAR：$n=300$ 时，MLP 平均略差于线性，个别样本打平。$n=4000$ 时，MLP 低 0.07–0.08，接近噪声下限。右图说明了原因。模型用了过去 8 步，横轴只画最近一步，所以预测是一片点，不是一条细线。「线性预测」的点大致沿一条直线排开；「MLP 预测」的点在 0 附近陡、往两边变平，跟上了测试点的弯曲形状。</li>
+      <li>线性 AR 与季节：线性贴近噪声下限 0.25。$n=300$ 时，MLP 在线性 AR 上差约 0.06–0.23，在季节上差得更多，约 0.23–0.48，因为季节的输入有 24 步，要估的参数更多。$n=4000$ 时，差距大多在 0.02 以内，基本追平，但没有明显超过。没有非线性可学，多出来的参数只带来误差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 证明 NLinear 也属于一层线性的函数类（含截距）。(b) 某论文说「DLinear 比 Linear 好 3%」，可能的原因是什么？</p>
+  <p><strong>答</strong>：(a) 用 $\bm e_L\T\bm x=x_L$（$\bm e_L$ 只有第 $L$ 个分量是 1）把 $x_L$ 写成 $\bm x$ 的线性函数，再合并同类项：$W(\bm x-x_L\bm 1)+x_L\bm 1=[W+(\bm 1-W\bm 1)\bm e_L\T]\bm x$，仍是一个矩阵乘 $\bm x$。(b) 不是表达能力，而是优化与正则化：参数写法不同，梯度下降走的路、早停和权重衰减的效果都不同。也可能只是随机波动，需要用 DM 检验（Diebold–Mariano，E10）判断差别是不是真的。</p>
+</details>
+
+<h3>3.6 概率预测头：分位数与混合分布</h3>
+<p>做市商关心的不是「明天的成交量是多少」，而是「有 5% 的可能低于多少」；风控关心的是极端情况。只给一个数的预测回答不了这些问题。办法是只换掉网络的最后一层：前面照旧，最后一层改成输出一个分布。这最后一层叫<strong>头</strong>（head）。常用的头有两类：直接输出几个分位数，或者输出某个分布的参数。</p>
+<p><strong>分位数头</strong>同时输出 $q_{\tau_1}\lt\dots\lt q_{\tau_m}$，损失为各 $\tau$ 的 pinball 损失之和。从这里起，$\tau$ 又是分位数水平，例如 0.05，不再是 3.4 节的温度。有个小麻烦：每个分位数各自输出，可能出现 5% 分位数比 10% 分位数还高，这叫分位数交叉。常见修正是只输出第一个，后面的都输出「再往上加多少」：$q_{\tau_1}=a_1$，$q_{\tau_{k+1}}=q_{\tau_k}+\operatorname{softplus}(a_{k+1})$。这里 $\operatorname{softplus}(x)=\log(1+e^x)$，它把任意数变成正数：$-3$ 变成约 0.05，3 变成约 3.05。每次加的都是正数，自然不会交叉。</p>
+<p>分位数可以每天都报同一个数，也可以根据最近的行情来报。后一种叫<strong>条件分位数</strong>，「条件」指的是「已知今天之前的信息」。最简单而有效的条件分位数头是「尺度 × 系数」：$q_\tau(t)=b_\tau\hat\sigma_t$。$\hat\sigma_t$ 是今天的波动率估计，用 EWMA（指数加权平均）算：</p>
+$$\hat\sigma_t^2=0.94\,\hat\sigma_{t-1}^2+0.06\,r_{t-1}^2$$
+<p>昨天的估计占 94%，昨天收益的平方占 6%，所以它只用到 $t$ 之前的信息。$b_\tau$ 是「几倍波动率」，每个 $\tau$ 一个。波动大的日子，分位线自动放宽。</p>
+<p>最优的 $b_\tau$ 不用训练网络，可以直接写出来。思路是：先把 $\hat\sigma_t$ 从损失里提出来，再对 $b$ 求导，令它为 0，最后看解的含义。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sum_t\rho_\tau(r_t-b\hat\sigma_t) &= \sum_t\hat\sigma_t\,\rho_\tau(z_t-b),\quad z_t=r_t/\hat\sigma_t && \text{pinball 损失的输入放大 }c\gt0\text{ 倍，损失也放大 }c\text{ 倍：}\rho_\tau(cu)=c\rho_\tau(u) \\
+\partial_b:\ \sum_t\hat\sigma_t\big(\ind\{z_t\lt b\}-\tau\big) &= 0 && \text{次梯度为 0；}\rho_\tau'(u)=\tau-\ind\{u\lt0\}\text{，}u=z_t-b\text{ 再带出一个负号} \\
+\Rightarrow\ \frac{\sum_t\hat\sigma_t\ind\{z_t\lt b\}}{\sum_t\hat\sigma_t} &= \tau && b_\tau=z\text{ 以 }\hat\sigma\text{ 加权的 }\tau\text{ 分位数}
+\end{aligned}
+$$
+</div>
+<p>$z_t$ 是当天的收益相当于几倍波动率。最后一行说：把所有 $z_t$ 从小到大排好，从最小的开始累加权重 $\hat\sigma_t$，加到总权重的 $\tau$ 那一处，就是 $b_\tau$。为什么不直接取 $z_t$ 的普通分位数，而要加权？因为损失是按收益的大小算的：同样错 0.1 倍波动率，波动率高一倍的日子，罚得也多一倍。所以动荡的日子对 $b_\tau$ 的影响更大。</p>
+<p>样本有限时，等号只能近似成立。Python [6] 里 $b_{0.05}=-1.635$，与 sklearn 的 <code>QuantileRegressor</code> 一致。意思是：今天有 5% 的可能，跌幅超过 1.635 倍的今日波动率。</p>
+<p>怎么检验分位数报得准不准？收益跌破 5% 分位线叫一次击穿，击穿的比例应该是 5%。但只看总比例不够。Python [6] 用 GARCH(1,1) 模拟日收益（$\alpha=0.10,\beta=0.85$，年化波动率约 60%），把日子按波动率分成三等份，分别数击穿率：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>5% 分位数的做法</th><th>总体击穿率</th><th>低波动组</th><th>高波动组</th></tr></thead>
+<tbody>
+<tr><td>常数：每天都报同一个数</td><td>0.056</td><td>0.023</td><td>0.091</td></tr>
+<tr><td>条件：$b_\tau\hat\sigma_t$</td><td>0.055</td><td>0.063</td><td>0.041</td></tr>
+</tbody></table></div>
+<p>常数分位数的总体击穿率看起来很好，可是平静时只有约 2%，动荡时却超过 9%：错误集中在最危险的时候。条件分位数在两种时期都接近 5%。这种「在每一类日子里都准」的要求叫<strong>条件覆盖</strong>，正式的检验（Christoffersen）见 E10 与 C06。</p>
+
+<div class="viz" id="viz-q">
+  <p class="viz-title"><span class="viz-no">图 7</span>分位数头：常数 vs 条件</p>
+  <p class="viz-desc">这张图让你看到：总体准，不等于在动荡期也准。左：测试期最后 400 天的收益，加上两种做法报出的分位线，虚线是常数分位，实线是条件分位；每种各有两条，下面一条是 $\tau$ 分位，上面一条是 $1-\tau$ 分位。右：按 $\hat\sigma_t$ 三等分后，各组的下尾击穿率，虚线是目标 $\tau$，柱子越贴近虚线越好。模拟 8000 天 GARCH(1,1) 收益，前 4000 天训练、后 4000 天测试。条件头 $q_\tau=b_\tau\hat\sigma_t$（EWMA $\lambda=0.94$，这个 $\lambda$ 是昨天的估计占的比例，不是岭惩罚）；常数头为训练期的经验分位数。</p>
+  <div class="controls" id="ctl-q"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-q-a" style="height:330px"></div>
+    <div class="sc-chart" id="ch-q-b" style="height:330px"></div>
+  </div>
+  <div id="ro-q"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「下尾 $\tau$」取 0.05，重新采样 3 次，比较右图的两组柱子。</li>
+      <li>把 $\tau$ 调到 0.01 与 0.2。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图中，条件分位线随波动聚集张开、收拢，常数线是水平的。所以动荡期里收益更容易冲出常数线。</li>
+      <li>右图中，常数头的柱子从低波动到高波动一路升高。默认设置下是 0.023 和 0.091，差了约 4 倍；换种子后倍数会变，方向不变。条件头三组是 0.065、0.058、0.041，都在 0.05 附近，低波动组略高于 $\tau$。</li>
+      <li>两者的总体击穿率都接近 $\tau$，光看这个数，分不出谁好谁坏。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>分布头</strong>输出一个分布的参数，用负对数似然训练：模型给实际发生的结果分配的概率越高，损失越小。先看最简单的高斯头。它输出 $(\mu,\sigma)$，用 $\sigma=\operatorname{softplus}(\cdot)$ 保证为正，损失是 $\frac12\log(2\pi\sigma^2)+\frac{(y-\mu)^2}{2\sigma^2}$。第一项不让 $\sigma$ 报得太大，第二项在误差大而 $\sigma$ 小时重罚，两边一拉，$\sigma$ 就停在合适的位置。</p>
+<p>换一个分布就换一个头。计数数据（例如链上交易笔数）用负二项头，这是 DeepAR 的做法；极端值多，用 Student-$t$ 头。<strong>混合密度网络</strong>（mixture density network，Bishop 1994）更灵活，它输出 $K$ 个正态分布，按权重 $\pi_k$ 合成一个：</p>
+$$p(y\mid\bm x)=\sum_{k=1}^K\pi_k(\bm x)\,\N\big(y;\mu_k(\bm x),\sigma_k^2(\bm x)\big),\qquad \bm\pi=\operatorname{softmax}(\cdot),\quad -\log p\text{ 为损失。}$$
+<p>softmax 保证各个权重为正、加起来等于 1。权重、均值、标准差都是输入 $\bm x$ 的函数，所以分布的形状可以随行情变。它能表示一个正态画不出的形状，例如两个峰，或者「平时小波动、偶尔跳跃」。</p>
+<p>Python [6] 模拟的正是后一种情况：95% 的日子标准差是 2.5%，5% 的日子发生跳跃，标准差是 8%。问涨跌超过 10% 的概率有多大。平常日子要 4 倍标准差，几乎不可能；跳跃日只要 1.25 倍，概率约 21%。乘上 5%，总共约 1.06%。两种模型的答案是：</p>
+<ul>
+  <li>单个正态把两种日子混成一个标准差，给出 $P(|r|\gt10\%)=0.0008$，低估了十倍以上。</li>
+  <li>两分量混合给出 0.0100，和测试集的经验值 0.0084 接近。测试负对数似然从 $-2.103$ 降到 $-2.166$，越低越好。三个分量不再改善。</li>
+</ul>
+
+<div class="viz" id="viz-mix">
+  <p class="viz-title"><span class="viz-no">图 8</span>混合分布头：分量数与尾部</p>
+  <p class="viz-desc">这张图比较单个正态与混合分布在尾部的差别。横轴是日收益，纵轴是密度，用对数刻度，这样尾部很小的概率也看得清。灰柱是测试数据的直方图，实线是 $K$ 分量混合，虚线是单个正态。训练与测试各 5000 个日收益：以概率 $\pi_J$ 来自 $\N(0,0.08^2)$（跳跃），否则来自 $\N(0.0005,0.025^2)$。用 EM 算法拟合 $K$ 分量高斯混合（B08：先猜每天属于哪个分量，再按猜的结果更新参数，来回交替），相当于输入恒定时的混合密度头。</p>
+  <div class="controls" id="ctl-mix"></div>
+  <div class="sc-chart" id="ch-mix" style="height:340px"></div>
+  <div id="ro-mix"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「分量数 $K$」取 1 与 2，对比尾部；再试 3、4。</li>
+      <li>把「跳跃概率 $\pi_J$」调到 0.01 与 0.15。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认跳跃概率下，$K=1$ 的正态在 $|r|$ 超过约 10% 后迅速掉到直方图下面，12% 以外低一个数量级以上。所以它算的 $P(|r|\gt10\%)$ 只有约 0.001，而经验值约 0.01。$K=2$ 贴住尾部，测试 NLL（负对数似然）明显下降。</li>
+      <li>$K=3,4$ 的测试 NLL 与 $K=2$ 几乎相同：数据本来就只有两种日子，多出的分量没有用。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 一个分位数头的总体 95% 覆盖率恰好是 95%，它就校准了吗？(b) 为什么用 $\operatorname{softplus}$ 而不是直接输出 $\sigma$？</p>
+  <p><strong>答</strong>：(a) 不一定：可能在平静期覆盖过度、在动荡期覆盖不足，平均起来恰好 95%。要看条件覆盖，可以按波动分组，也可以做 Christoffersen 独立性检验。(b) $\sigma$ 必须为正，网络直接输出的数可能是负的。softplus 光滑、处处可导，并且输入很大时近似线性增长。另一个常见选择 $\exp$ 是指数增长，输入稍大，就会让 $\sigma$ 与梯度变得极大甚至溢出。</p>
+</details>
+
+<h3>3.7 预训练与预测基础模型</h3>
+<p>第 3.2 节的全局模型在一个领域内共享参数，例如 500 个交易对。基础模型把这一步推到极端：先在来自能源、交通、零售、天气、网页流量等的海量序列上预训练一个大模型。遇到一条从未见过的序列时，<strong>不做任何梯度更新</strong>，只把它的历史当作上下文输入，直接输出预测分布。这叫零样本预测。</p>
+<p>没在这条序列上训练过，凭什么能预测它？可以把模型想成一个看过很多种序列的人。给他看一段历史，他先认出「这像是哪一类」，再按那一类的规律往下画。下面把这句话写成式子。</p>
+<p>设预训练语料里的每条序列都由某个生成过程 $\psi$ 产生，例如「日周期」「随机游走」，而 $\psi$ 本身是随机抽来的，$\psi\sim p(\psi)$。模型 $p_\theta(\bm y_{\text{未来}}\mid\bm y_{\text{上下文}})$ 看到上下文，给出未来的分布。训练目标是让真实的未来在这个分布下的对数似然尽量大。推导分两步：先说明训练的终点是真实的条件分布，再把这个条件分布按 $\psi$ 拆开。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\max_\theta\ &\E_{\psi}\E_{\bm y\mid\psi}\log p_\theta(\bm y_{\text{未来}}\mid\bm y_{\text{上下文}}) && \text{预训练目标：先抽过程，再抽序列，取平均} \\
+\Rightarrow\ p_{\theta^\star}(\bm y_{\text{未来}}\mid\bm y_{\text{上下文}}) &= p(\bm y_{\text{未来}}\mid\bm y_{\text{上下文}}) && \text{对数得分是恰当打分规则（E10）：报真实的条件分布，平均得分最高} \\
+&= \int p(\bm y_{\text{未来}}\mid\bm y_{\text{上下文}},\psi)\,p(\psi\mid\bm y_{\text{上下文}})\,d\psi && \text{全概率公式：对未知的过程求后验平均（A13）}
+\end{aligned}
+$$
+</div>
+<p>最后一行里，$p(\psi\mid\bm y_{\text{上下文}})$ 是「看过这段历史后，它属于过程 $\psi$ 的概率」，前面那一项是「如果真是 $\psi$，未来会怎样」。两者相乘，对所有过程加起来。用两个过程算一次：预训练时见过「日周期」和「随机游走」，看完上下文，模型有 90% 的把握是日周期。按日周期，下一小时是 120；按随机游走是 100。那么预测的均值是 $0.9\times120+0.1\times100=118$。</p>
+<p>也就是说，容量足够、训练充分的预训练模型在做贝叶斯预测，预训练语料的分布就是先验。这同时解释了它的边界：</p>
+<ul>
+  <li><strong>目标像语料里的东西</strong>，它就不需要目标自己的训练数据。</li>
+  <li><strong>目标是语料里没有的类型</strong>（叫分布外），后验只能落在错误的过程上，预测也就跟着错。</li>
+  <li><strong>给模型看的历史越长</strong>，后验越集中，它对「这条序列像哪一类」越有把握。但历史足够长时，直接在目标上拟合的本地模型会追上来，因为它可以自己把规律学出来，不必再借。</li>
+</ul>
+<p>大模型还要解决两件事：不同序列尺度不同怎么办，一串数字怎样变成词元。下面是几个已发表的代表，只列各论文明确描述的设计：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>模型</th><th>架构</th><th>输入表示</th><th>输出</th></tr></thead>
+<tbody>
+<tr><td>Chronos（Ansari 等 2024）</td><td>T5 语言模型结构</td><td>按上下文的平均绝对值缩放后，均匀分箱成离散词元；训练数据含高斯过程核生成的合成序列（KernelSynth）与混合增强（TSMixup，把几条序列按比例混成新序列）</td><td>词元上的分类分布，交叉熵训练；采样得概率预测</td></tr>
+<tr><td>TimesFM（Das 等 2024）</td><td>仅解码器 Transformer（只看过去、逐段往后生成）</td><td>patch 输入，输出 patch 长于输入 patch</td><td>以点预测为主</td></tr>
+<tr><td>Moirai（Woo 等 2024）</td><td>掩码编码器 Transformer（盖住一部分，让模型填空）</td><td>按频率使用不同 patch 大小；「任意变量」注意力把多变量展平；预训练语料 LOTSA</td><td>混合分布（含 Student-$t$、负二项、对数正态等分量）</td></tr>
+<tr><td>Lag-Llama（Rasul 等 2023）</td><td>仅解码器 Transformer（LLaMA 式）</td><td>以一组滞后值作为每步的特征</td><td>Student-$t$ 分布头</td></tr>
+</tbody></table></div>
+<p>Chronos、TimesFM、Moirai 报告：在各自的基准集合上，零样本预测与两类对手相比具有竞争力，常常更好。这两类对手是逐序列拟合的统计模型，以及在目标数据上监督训练的深度模型。Lag-Llama 报告的零样本表现是「有竞争力」，它更强的结果来自在目标数据集上微调之后。阅读这些结论时要注意三点：</p>
+<ol>
+  <li>预训练语料与评测集可能重叠（同一来源的序列），零样本的「零」要打折扣。</li>
+  <li>基准以强周期、强持续性的序列为主。</li>
+  <li>金融收益序列在其中占比很小。第 3.8 节说明，它们为什么不是这类模型的用武之地。</li>
+</ol>
+<p><strong>分词</strong>说的是把连续的数字变成有限个词元，这样就能直接套用语言模型。以 Chronos 的思路为例，分三步：</p>
+<ol>
+  <li><strong>缩放。</strong>上下文有 $C$ 个值，算平均绝对值 $s=\frac1C\sum_{t=1}^C|y_t|$，每个值除以它，$z_t=y_t/s$。这样 BTC 和小币都落在 1 附近。</li>
+  <li><strong>分箱。</strong>在 $[-c,c]$ 上取 $B$ 个等距中心，间距 $\Delta=2c/(B-1)$。每个 $z_t$ 映射到最近的中心，中心的编号就是词元。</li>
+  <li><strong>解码。</strong>中心 $\times s$，回到原来的尺度。</li>
+</ol>
+<p>取最近的中心，离它最多半个间距，所以区间内的重构误差不超过 $s\Delta/2$；超出 $[-c,c]$ 的值则被截断到端点。（原文使用固定区间与数千个箱；下面的算例为演示取小参数。）</p>
+
+<div class="box example">
+  <div class="box-title">算例 4：把成交量变成词元</div>
+  <p>上下文 $(96,120,84,100)$，取 $c=5$、$B=101$。间距是 $10/100$，即 $\Delta=0.1$；中心是 $-5,-4.9,\dots,5$，编号 0–100。</p>
+  <p class="step"><b>第 1 步</b>$s=(96+120+84+100)/4=100$，$\bm z=(0.96,1.2,0.84,1.0)$。</p>
+  <p class="step"><b>第 2 步</b>最近的中心是 $1.0,1.2,0.8,1.0$。编号 $=(\text{中心}+5)/0.1$，第一个是 $(1.0+5)/0.1=60$，全部是 $(60,62,58,60)$。</p>
+  <p class="step"><b>第 3 步</b>解码得 $(100,120,80,100)$。解码 − 原值 $=(4,0,-4,0)$，绝对值不超过 $s\Delta/2=5$。</p>
+  <p class="step"><b>第 4 步</b>如果最后混进一个 2000 的插针，$s$ 会变大，每一格代表的成交量也变大，正常点就分得更粗。Python [7] 用 30 个约 100 的点试过：加一个插针，$s$ 从 101 升到 162，正常点的重构误差（均方根误差 RMSE）从 2.02 升到 4.16。前 3 步在图 9 选「算例」、$c=5$、$B=101$ 可复现。</p>
+</div>
+
+<div class="viz" id="viz-tok">
+  <p class="viz-title"><span class="viz-no">图 9</span>缩放 + 分箱：分辨率与插针</p>
+  <p class="viz-desc">这张图让你看到分箱丢了多少信息，以及一个异常值怎样拖累其他点。横轴是第几个点，灰线是原值，彩色阶梯是解码值，两者的差就是重构误差。「算例」为算例 4 的 4 个点；「插针」为 30 个约 100 的点（标准差 2），可在末尾加一个 2000 的插针。</p>
+  <div class="controls" id="ctl-tok"></div>
+  <div class="sc-chart" id="ch-tok" style="height:330px"></div>
+  <div id="ro-tok"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「算例」，令「区间 $c$」为 5、「箱数 $B$」为 101，核对词元与解码值；再把 $B$ 调大调小。</li>
+      <li>选「插针」，勾选与取消「末尾加插针 2000」，看正常点的重构误差与插针本身的解码值；再改变 $c$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$B$ 越大，格子越细，误差界越小；没被截断的点，误差始终不超过 $s\Delta/2$。</li>
+      <li>插针让 $s$ 从约 100 升到约 160，所有正常点共用这个 $s$，RMSE 随之增大。</li>
+      <li>$c=5$ 时，插针的 $z\approx12$ 超出区间，被截断到 $5s$，约 800，远低于 2000。$c$ 调到 13 以上才能表示它，但同样多的箱要铺满更宽的区间，格子变粗：$c$ 从 5 调到 15，误差界 $s\Delta/2$ 从约 8 升到约 24。正常点的 RMSE 不一定跟着变大，因为它们都挤在 $z\approx0.62$ 附近，误差要看最近的中心碰巧离它们多远。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>最后用一个「迷你基础模型」把零样本的机制跑一遍。预训练语料是 300 条合成序列，AR、日周期、带漂移的随机游走各占三分之一。在上面训练一个全局岭回归，输入 $L=48$、输出 $H=24$，逐窗口标准化。然后让它对新序列做零样本预测，和只用目标自身历史拟合的本地岭回归比较。它是线性的、很小，只说明机制，不代表大模型的水平。Python [8] 的 24 步 MSE：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>目标序列</th><th>零样本</th><th>本地，历史 100 点</th><th>200 点</th><th>400 点</th><th>1000 点</th></tr></thead>
+<tbody>
+<tr><td>日周期（语料里有）</td><td>1.168</td><td>1.515</td><td>1.248</td><td>0.829</td><td>0.716</td></tr>
+<tr><td>周周期，168 小时（语料里没有）</td><td>1.502</td><td>7.318</td><td>0.813</td><td>0.681</td><td>0.645</td></tr>
+</tbody></table></div>
+<p>目标在语料里，零样本能顶替一两百点的历史，再长就不如自己学。目标不在语料里，本地模型只要 200 点就远远超过它。</p>
+<p>历史只有 100 点时，两种目标上本地模型都不如季节朴素（1.247 和 2.460）。数一下样本就明白了：100 个点只能切出 $100-48-24+1=29$ 个样本，每一步预测却要估 48 个系数。周周期更糟，一圈是 168 小时，100 个点连一圈都没走完，误差高达 7.318。</p>
+
+<div class="viz" id="viz-zs">
+  <p class="viz-title"><span class="viz-no">图 10</span>零样本 vs 本地拟合：历史长度与分布外</p>
+  <p class="viz-desc">这张图回答：目标序列攒够多少历史，就不必再依赖零样本。横轴是目标序列的可用历史，纵轴是未来 24 步的平均 MSE；零样本和季节朴素不在目标上训练，所以是两条水平线。预训练语料由固定种子生成，条数可调；「重新采样」重抽目标序列（每个历史长度 12 条，测试期相同）。</p>
+  <div class="controls" id="ctl-zs"></div>
+  <div class="sc-chart" id="ch-zs" style="height:340px"></div>
+  <div id="ro-zs"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>目标选「日周期（同分布）」，找本地模型的曲线从哪里开始低于零样本；重新采样几次。</li>
+      <li>切到「周周期（分布外）」；再把「预训练序列数」从 300 降到 30。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>同分布：历史只有 100 点时，本地模型一般更差，默认设置下是 1.836 对零样本的 1.247。它首次优于零样本的历史长度随种子在 100–300 点之间变化。历史达到上千点时，本地模型明显更好，因为它学到了这一条序列特有的规律。</li>
+      <li>分布外：零样本仍优于只认识日周期的季节朴素，但本地模型在 150–200 点时就超过它，1000 点时 MSE 降到零样本的一半左右或更低。没见过的规律，只能从目标自己的数据里学。</li>
+      <li>语料从 300 条减到 30 条，零样本几乎不变：瓶颈是线性模型的容量，不是语料的数量。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 用贝叶斯的语言解释「零样本」：先验、似然、后验分别是什么？(b) 一个在零售与能源数据上预训练的模型，用于预测某个新 L2 的日活跃地址数，你会怎样检验它可用？</p>
+  <p><strong>答</strong>：(a) 先验是预训练语料隐含的过程分布，似然是上下文在各过程下的概率，后验是「这条序列像哪类过程」，预测是对后验的平均。(b) 用前推的方式在该序列（或同类链上序列）上与季节朴素、本地模型对比，用 DM 检验（E10）判断差异；同时检查分位数的条件覆盖率。</p>
+</details>
+
+<h3>3.8 金融上的局限：信噪比、非平稳与回测</h3>
+<p>先回答一个动手前就该算的问题。假设你知道目标的变动里大约有百分之几是可以预测的，例如 1%。那么需要多少数据，模型在没见过的数据上才能赢过「永远预测历史均值」？</p>
+<p>设 $y=\bm x\T\bm\beta+\varepsilon$，$\bm x\sim\N(0,\Sigma)$ 有 $p$ 维，$\Var(\varepsilon)=\sigma^2$，用 $n$ 个样本做 OLS。假如 $\bm\beta$ 已知，能解释的比例是总体 $R^2=\frac{\bm\beta\T\Sigma\bm\beta}{\bm\beta\T\Sigma\bm\beta+\sigma^2}$，也就是信号的方差除以总方差。但 $\bm\beta$ 要从数据里估，估不准就要付代价。思路是：先写出估计误差有多大，再算它让新样本的预测误差变大多少，最后换算成 $R^2$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat{\bm\beta}-\bm\beta &= (X\T X)^{-1}X\T\bm\varepsilon,\quad \Cov(\hat{\bm\beta}\mid X)=\sigma^2(X\T X)^{-1} && \text{OLS，A11} \\
+\E(y_0-\bm x_0\T\hat{\bm\beta})^2 &= \sigma^2+\E\big[(\hat{\bm\beta}-\bm\beta)\T\Sigma(\hat{\bm\beta}-\bm\beta)\big] && \text{新样本 }(\bm x_0,y_0)\text{ 与训练集独立，交叉项为 0；}\E\bm x_0\bm x_0\T=\Sigma \\
+&= \sigma^2+\sigma^2\,\E\operatorname{tr}\big[\Sigma(X\T X)^{-1}\big] && \text{均值为 0 的 }\bm u\text{ 满足 }\E[\bm u\T\Sigma\bm u]=\operatorname{tr}(\Sigma\Cov\bm u) \\
+&= \sigma^2\Big(1+\frac{p}{n-p-1}\Big) && X\T X\sim\text{Wishart}_p(\Sigma,n),\ \E(X\T X)^{-1}=\frac{\Sigma^{-1}}{n-p-1},\ \operatorname{tr}(\Sigma\Sigma^{-1})=p \\
+R^2_{\text{样本外}} &= 1-\frac{\sigma^2(1+\frac{p}{n-p-1})}{\sigma^2/(1-R^2)}=R^2-(1-R^2)\frac{p}{n-p-1} && \text{分母是预测均值的 MSE：}\Var(y)=\sigma^2/(1-R^2)
+\end{aligned}
+$$
+</div>
+<p>第三行的 $\operatorname{tr}$ 是迹，矩阵对角线上的数之和。第四行的 Wishart 分布，就是 $n$ 个正态向量各自乘以自己的转置、再加起来所服从的分布；这里只用到它的逆的平均值。</p>
+<p>结果很好读：样本外 $R^2$ = 本来能解释的部分 − 估计参数付出的代价。代价大约是 $p/n$，每多估一个系数，就多付约 $1/n$。真实 $R^2$ 比 $p/n$ 还小，就得不偿失。</p>
+
+<div class="box example">
+  <div class="box-title">算例 5：20 个因子、1000 天</div>
+  <p>真实 $R^2=0.01$，$p=20$，$n=1000$。</p>
+  <p class="step"><b>第 1 步</b>估计误差项：$\frac{p}{n-p-1}=\frac{20}{979}=0.02043$。</p>
+  <p class="step"><b>第 2 步</b>$R^2_{\text{样本外}}=0.01-0.99\times0.02043=0.01-0.02022=-0.0102$。能解释的只有 1%，估 20 个系数却要付 2%，平均来看比预测均值还差。</p>
+  <p class="step"><b>第 3 步</b>Python [9] 重复模拟了 400 次：平均 $-0.0104$，样本外 $R^2\gt0$ 的比例只有 0.037。图 11 设 $R^2=0.01$、$p=20$、$n=1000$ 可复现。</p>
+</div>
+
+<p>要多少数据才能打平？令公式为 0，解出盈亏平衡样本量 $n^\star=p\frac{1-R^2}{R^2}+p+1$。日收益的真实 $R^2$ 即使有 1%，20 个特征也需要 $20\times99+21$ 天，即 $n^\star=2001$，约 5.5 年的加密日数据，才能让<em>期望</em>的样本外 $R^2$ 刚好回到 0。而这么长的时间里，市场结构早已变了。网络要估的参数通常比 $p$ 多得多，情况一般只会更糟。</p>
+<p>这个公式有几个条件，用的时候要记得：</p>
+<ul>
+  <li>没有截距，比较的基准是已知的真均值 0。如果基准的均值也是用历史估计的，基准自己的 MSE 也要再加上约 $1/n$ 的估计误差。</li>
+  <li>要求 $n\gt p+1$。</li>
+  <li>它是对训练样本与新样本都取期望的「期望 MSE 的 $R^2$」，单次结果会在它周围波动。</li>
+  <li>真实的滞后收益特征既不独立也不服从正态，公式只是近似。</li>
+</ul>
+
+<div class="viz" id="viz-snr">
+  <p class="viz-title"><span class="viz-no">图 11</span>样本外 $R^2$ 与样本量</p>
+  <p class="viz-desc">这张图回答：样本要多大，模型才开始有用。横轴是样本量 $n$，纵轴是样本外 $R^2$，水平线 0 表示和预测均值一样好。曲线是公式 $R^2-(1-R^2)p/(n-p-1)$；小点是模拟，每个 $n$ 40 次，菱形是均值。竖虚线为当前 $n$，点线为盈亏平衡 $n^\star$。（模拟时不生成数据，而是用 Wishart 的 Bartlett 分解直接抽 $\hat{\bm\beta}-\bm\beta$，这样更快。）</p>
+  <div class="controls" id="ctl-snr"></div>
+  <div class="sc-chart" id="ch-snr" style="height:340px"></div>
+  <div id="ro-snr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设「真实 $R^2$」为 0.010、「特征数 $p$」为 20、「样本量 $n$」为 1000，读出 $-0.0102$。</li>
+      <li>把 $p$ 加到 100；再把 $p$ 调回 20，$R^2$ 提到 0.16（波动率预测的量级）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$R^2=0.01$ 时，在 $n$ 小于 $n^\star$ 的区域，模拟点大多在 0 以下，均值贴着公式曲线。样本少，估计误差的代价盖过了那 1% 的信号。</li>
+      <li>$p$ 越大，$n^\star$ 越大，近似成正比：$p=100$ 时是 10001。</li>
+      <li>$R^2\approx0.16$（滑块实际为 0.158）、$p=20$ 时，$n^\star$ 只要约 127。信号强，几百个样本就足够。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>同一条价格序列，收益与波动率的可预测性天差地别。拿 GARCH 模型算一算：如果完全知道模型，预测明天的收益平方 $r_{t+1}^2$，最好能做到多少 $R^2$？</p>
+<p>$r_{t+1}^2=\sigma_{t+1}^2z_{t+1}^2$。前一半 $\sigma_{t+1}^2$ 在 $t$ 时刻就已知，是可预测的；后一半 $z_{t+1}^2$ 是新的随机数，没人能预测，平均值是 1。所以最好的预测就是 $\sigma_{t+1}^2$。</p>
+<p>剩下的误差是 $r_{t+1}^2-\sigma_{t+1}^2=\sigma_{t+1}^2(z_{t+1}^2-1)$，平均为 0，而且和 $\sigma_{t+1}^2$ 不相关。所以 $r_{t+1}^2$ 的总方差正好拆成两份：$\sigma_{t+1}^2$ 的方差，加上误差的方差。$R^2$ 是 1 减去误差占总方差的比例，也就等于 $\sigma_{t+1}^2$ 的方差占总方差的比例。这就是上限。算它要用到 $\E\sigma^4$，把 GARCH 递推式平方、两边取期望，就能解出来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+R^{2\star} &= \frac{\Var(\sigma^2_{t+1})}{\Var(r^2_{t+1})}=\frac{\E\sigma^4-m^2}{3\E\sigma^4-m^2},\quad m=\E\sigma^2=\frac{\omega}{1-\alpha-\beta} && \E r^4=\E\sigma^4\cdot\E z^4\text{，正态的 }\E z^4=3 \\
+\E\sigma^4 &= \omega^2+2\omega(\alpha+\beta)m+(3\alpha^2+2\alpha\beta+\beta^2)\E\sigma^4 && \text{对 }\sigma^2_{t+1}=\omega+(\alpha z_t^2+\beta)\sigma_t^2\text{ 平方取期望；平稳，两边的 }\E\sigma^4\text{ 相同} \\
+\Rightarrow\ \E\sigma^4 &= \frac{\omega^2+2\omega(\alpha+\beta)m}{1-3\alpha^2-2\alpha\beta-\beta^2} && \text{移项；要求分母为正（四阶矩存在）}
+\end{aligned}
+$$
+</div>
+<p>代入 $\alpha=0.10$、$\beta=0.85$。比例和单位无关，取 $\omega=0.05$，这样 $m=1$。先算 $\E\sigma^4=(0.0025+0.095)/(1-0.9225)=0.0975/0.0775\approx1.258$，分子是 $1.258-1$，分母是 $3\times1.258-1$，相除得 $R^{2\star}=0.093$。也就是说，即使模型完全正确，单日 $r^2$ 也有九成以上猜不到，因为 $z^2$ 这份噪声太大。</p>
+<p>把目标换成未来 5 天的已实现方差（5 天的 $r^2$ 相加），各天的噪声互相抵消一部分，$R^2$ 就更高。Python [9] 用 20 个滞后的线性模型比较了几种目标，表里是 3 次模拟的平均样本外 $R^2$（对数成交量带日周期，用 48 个滞后）：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>预测目标</th><th>样本外 $R^2$</th><th>含义</th></tr></thead>
+<tbody>
+<tr><td>次日收益</td><td>$-0.0067$</td><td>不如预测均值；换成 MLP 是 $-0.2520$，严重过拟合</td></tr>
+<tr><td>次日 $r^2$</td><td>0.0874</td><td>接近理论上限 0.093；3 次在 0.067–0.112 之间，单次可能超过总体上限</td></tr>
+<tr><td>未来 5 日已实现方差</td><td>0.2268</td><td>噪声被平均掉一部分</td></tr>
+<tr><td>对数成交量</td><td>0.7332</td><td>周期强、持续性高</td></tr>
+</tbody></table></div>
+
+<div class="viz" id="viz-pred">
+  <p class="viz-title"><span class="viz-no">图 12</span>收益、波动率与成交量的可预测性</p>
+  <p class="viz-desc">四根柱子是四个目标的样本外 $R^2$，越高越容易预测，0 以下表示不如预测均值。虚线是次日 $r^2$ 的理论上限 $R^{2\star}$。收益由 GARCH(1,1) 模拟，$\alpha=0.10$，$\beta=$ 持续性 $-0.10$，前一半训练、后一半测试。四个目标是次日收益、次日 $r^2$、未来 5 日 $\sum r^2$、模拟对数成交量（日周期 + AR 噪声），各用自身 20 个滞后（成交量用 48 个）做线性回归。</p>
+  <div class="controls" id="ctl-pred"></div>
+  <div class="sc-chart" id="ch-pred" style="height:340px"></div>
+  <div id="ro-pred"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>重新采样 3 次，看「次日收益」那根柱子的符号。</li>
+      <li>把「持续性 $\alpha+\beta$」从 0.95 降到 0.6，再升到 0.98；改变「总样本（天）」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>收益的样本外 $R^2$ 在 0 附近，几乎总是为负：数据里本来就没有信号，估系数只会添误差。</li>
+      <li>$r^2$ 通常为正，与理论上限 0.093 同一量级。但极端值多，单次结果波动很大，偶尔超过上限，偶尔为负。5 日已实现方差更高；成交量最高，约 0.73。</li>
+      <li>持续性降到 0.6 时，$r^2$ 与 5 日方差的 $R^2$ 都降到 0 附近，一般不超过约 0.02，有时为负；$r^2$ 的理论上限也只有 0.015。高波动很快消退，今天的波动对明天几乎没有提示。收益始终没有可预测性。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>除了信噪比，金融序列还有两个结构性问题。</p>
+<p><strong>非平稳</strong>，也就是规律本身在变。市场会在平静与动荡之间切换（C05），交易所上新下架，手续费与资金费率规则也会改。过去的窗口与未来的窗口因此来自不同分布，全局模型跨币种借来的「结构」，可能恰恰是过去那种市场状态的结构。对策是前推评估、给近期样本更大的权重、定期重训，并监控误差有没有慢慢变大。</p>
+<p><strong>回测过拟合</strong>。深度模型有大量要事先选定的设置：$L$、$P$、层数、学习率、训练到第几轮停。每试一组，就多一次碰运气的机会，这是多重检验问题（A09）。所以 B18 的清洗、禁区和 Deflated Sharpe 都必须用上。比较两个预测器，要用 E10 的 Diebold–Mariano 检验，而不是看谁的 MSE 低了 1%。</p>
+<p>结论：这些方法适合<strong>结构强、持续性高</strong>的量，例如已实现波动率、隐含波动率曲面的变化、成交量、订单簿深度。链上活跃地址、gas 使用量、资金费率的水平、交易所之间的流量，也属于这一类。它们不适合直接预测收益的方向。即使是波动率，金融里最强的基准本身就是参数很少的线性模型，例如 HAR（用过去一天、一周、一个月的波动率做线性回归，E10）和 GARCH。深度模型是不是真的更好，需要用严格的前推检验来证明。</p>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) $R^2=0.5\%$、$p=10$，盈亏平衡样本量是多少？(b) 为什么预测 $r^2$ 的 $R^2$ 天然有上限，而 5 日已实现方差更高？</p>
+  <p><strong>答</strong>：(a) $n^\star=10\times0.995/0.005+11=2001$。(b) $r^2=\sigma^2z^2$，$z^2$ 的方差（正态下为 2）是不可预测的噪声，所以 $R^{2\star}=\Var(\sigma^2)/\Var(r^2)$ 远小于 1。5 日求和把 5 个独立的 $z^2$ 平均掉一部分；而 $\sigma^2$ 有持续性，5 日内的条件方差仍可预测。</p>
+</details>
+
+<details class="verify" id="verify-e12">
+  <summary>验证：窗口计数、合并估计、N-BEATS 投影与滤波、DLinear 等价、注意力与 patch 计数、加权分位数、混合分布、分词误差界、样本外 $R^2$ 公式、Wishart 逆矩、GARCH 可预测性上限</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照；Python 参考值来自 <code>code/E12_deep_time_series.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>切样本。</strong>窗口化给出 $T-L-H+1$ 个样本。模型形式不对、样本又足够多时，直接法通常优于递推法。例如误用 AR(1)，只拿 $y_t$ 一个值做预测，样本很多时递推法多出的 MSE 是 $\gamma_0(\rho_h-\rho_1^h)^2$。</li>
+    <li><strong>局部还是全局。</strong>合并估计是局部估计的加权平均，各序列噪声一样大时，权重就是信息量。序列短、彼此相似时全局赢；序列长、差异大时局部赢。全局模型需要逐序列标准化。</li>
+    <li><strong>N-BEATS</strong>：$\hat{\bm y}=\sum_lV^f\bm\theta^f_l$，每块减去自己解释掉的部分，预测逐块相加。线性化后，它就是一层线性模型，也就是对过去的值加权求和，只是权重受基本形状的约束。</li>
+    <li><strong>patch</strong> 把词元数降到 $\lfloor(L-P)/S\rfloor+1$（不填充）。注意力 = 对相似历史片段加权平均；$P$ 太短看不出形状，太长则可比的片段太少。</li>
+    <li><strong>DLinear</strong> 与一层线性能表示的函数完全相同。在强周期 / 趋势序列上，线性难以被超越；非线性网络只有在真有非线性、且样本充足时才赢。</li>
+    <li><strong>概率头。</strong>分位数头 $q_\tau=b_\tau\hat\sigma_t$ 的最优 $b_\tau$ 是加权分位数，检验要看它在平静期和动荡期是否都准（条件覆盖）。混合分布头刻画跳跃与厚尾。</li>
+    <li><strong>零样本</strong> ≈ 以预训练语料为先验的贝叶斯预测。目标像语料里的序列、自己的历史又短时，零样本有优势；历史一长，本地拟合就会超过它。目标是语料里没有的类型时，超过得更早，3.7 节的例子里 200 点就够了。</li>
+    <li><strong>可预测性。</strong>$R^2_{\text{样本外}}=R^2-(1-R^2)\frac{p}{n-p-1}$。收益的 $R^2$ 太小，波动率、成交量、链上活动量才是合适的目标。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>局部统计模型（ARIMA、指数平滑 ETS、GARCH）</td><td>单条长序列、需要可解释参数</td><td>结构稳定</td><td>历史短、序列多</td><td>全局线性 / 全局网络</td></tr>
+<tr><td>全局线性 / DLinear</td><td>大量相似序列、强周期与趋势</td><td>逐序列标准化后共享结构</td><td>真有强非线性；序列间差异很大</td><td>全局 MLP、N-BEATS、把相似的序列分组建模</td></tr>
+<tr><td>N-BEATS / MLP 类</td><td>中长期预测、需要趋势 / 季节分解</td><td>样本充足</td><td>小样本过拟合；用高次多项式外推趋势</td><td>线性基线、ETS</td></tr>
+<tr><td>PatchTST 类 Transformer</td><td>长回看、多通道、海量数据</td><td>patch 长度与周期匹配</td><td>逐点词元；数据少；没有与线性基线对照</td><td>DLinear、N-BEATS</td></tr>
+<tr><td>分位数 / 分布头</td><td>需要区间、在险价值（VaR）、库存规划</td><td>条件分布形状可由头表示</td><td>只看总体覆盖；分位数交叉</td><td>共形预测（C07）、GARCH-$t$（随机数 $z_t$ 改用 $t$ 分布的 GARCH）</td></tr>
+<tr><td>预测基础模型（零样本）</td><td>新序列刚上线、历史很短（不够单独训练，但够当上下文）；序列多而人力少；快速基线</td><td>目标与预训练语料相似</td><td>分布外；低信噪比的收益序列；评测数据混进过预训练语料</td><td>本地模型、在目标上微调</td></tr>
+<tr><td>任何模型预测收益方向</td><td>—</td><td>$R^2$ 足够大于 $p/n$</td><td>样本外 $R^2\lt0$；回测过拟合</td><td>预测波动率、成交量，做风险而不是方向</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章的模型大多是旧思想的新写法：</p>
+<ul>
+  <li>窗口化的线性模型就是 A14 的 AR；GARCH 是 B14 所说的线性 RNN。</li>
+  <li>全局模型的合并估计，是 A13 层次模型收缩到底的极端情形。</li>
+  <li>N-BEATS 的基函数展开，在 3.3 节的线性化假设下，就是 A11 的最小二乘投影。</li>
+  <li>patch 注意力是 C10 的核平滑：按相似度加权平均。</li>
+  <li>状态空间模型（C04）也是一步步递推，而且每一步都带着不确定性。</li>
+</ul>
+<p>概率头和两章有关。D09 的分位数回归是分位数头的线性版本。C07 的共形预测可以套在任何模型外面：留出一批数据，看模型通常错多少，再按这个幅度调整区间，让覆盖率达到目标。它不用假设误差服从什么分布，但要求数据可交换，也就是打乱先后次序，联合分布不变。时间序列一般做不到这一点，要改用 C07 的 3.7 节讲的自适应共形推断，它保证的是长期平均的覆盖率，不是每一步。</p>
+<p>预测的打分与比较交给 E10。样本外 $R^2$ 公式与 B01 的偏差–方差分解、B18 的回测过拟合，讲的是同一件事的不同侧面：从有限的数据里估参数，要付代价。基础模型的预训练与分词，和 C13 的语言模型训练同源；零样本预测则对应 B15 提到的 in-context learning，也就是不更新参数，只靠上下文完成新任务。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>E12 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B15」「C10」与「E10」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B15：patch 词元上的注意力；C10：注意力 = 核回归；E10：预测的打分与 DM 检验。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本按第 3 节的顺序，把前面的实验重跑一遍：窗口化与递推 / 直接法；局部 vs 全局；线性化 N-BEATS；patch 注意力；DLinear 与 sklearn <code>MLPRegressor</code>；条件分位数头（与 <code>QuantileRegressor</code> 对照）和 EM 混合分布；分词；迷你基础模型的零样本；样本外 $R^2$ 与 GARCH 的可预测性。只用 numpy / scipy / scikit-learn，约 10 秒。完整脚本见 <a href="code/E12_deep_time_series.py"><code>code/E12_deep_time_series.py</code></a>。</p>
+<pre><code class="language-python" id="code-e12">"""E12 时间序列深度学习与预测基础模型：窗口化、局部 vs 全局、N-BEATS 基函数、patch 注意力、
+DLinear 与线性基线、MLP（sklearn）、分位数头与混合分布头、Chronos 式分词、「迷你基础模型」零样本、
+信噪比与可预测性（收益 vs 波动率）。
+
+只用 numpy / scipy / scikit-learn，全部数据模拟。
+"""
+import numpy as np
+from scipy import stats
+from sklearn.neural_network import MLPRegressor
+from sklearn.linear_model import QuantileRegressor
+
+rng = np.random.default_rng(12)
+np.set_printoptions(precision=4, suppress=True)
+
+
+def lagmat(x, L, H=1):
+    """把序列切成 (过去 L 个值, 未来 H 个值) 的样本；返回 X (n×L，最近的在最后一列) 与 Y (n×H)。"""
+    n = len(x) - L - H + 1
+    X = np.stack([x[i:i + L] for i in range(n)])
+    Y = np.stack([x[i + L:i + L + H] for i in range(n)])
+    return X, Y
+
+
+def ridge(X, Y, lam=1e-6):
+    """带截距的岭回归（截距不惩罚）。"""
+    A = np.column_stack([np.ones(len(X)), X])
+    P = lam * np.eye(A.shape[1]); P[0, 0] = 0
+    return np.linalg.solve(A.T @ A + P, A.T @ Y)
+
+
+def ridge_pred(W, X):
+    return np.column_stack([np.ones(len(X)), X]) @ W
+
+
+# ---------------------------------------------------------------
+print("[1] Windowing: L=3, H=2 on an 8-point toy series")
+x = np.array([3., 5, 4, 6, 8, 7, 9, 10])
+X, Y = lagmat(x, 3, 2)
+print(f"    samples = T-L-H+1 = 8-3-2+1 = {len(X)}")
+for a, b in zip(X, Y):
+    print(f"    input {a} -&gt; target {b}")
+# 直接法 vs 递推法：真实为 AR(2)，拟合 AR(p)
+def ar2(n, rng, p1=0.5, p2=0.35):
+    z = np.zeros(n + 200)
+    for t in range(2, n + 200):
+        z[t] = p1 * z[t - 1] + p2 * z[t - 2] + rng.standard_normal()
+    return z[200:]
+xs = ar2(6000, rng); tr, te = xs[:3000], xs[3000:]
+for p in (1, 2):
+    Xr, Yr = lagmat(tr, p, 1); W1 = ridge(Xr, Yr)
+    Xd, Yd = lagmat(tr, p, 10); Wd = ridge(Xd, Yd)
+    Xt, Yt = lagmat(te, p, 10)
+    win = Xt.copy(); rec = []
+    for h in range(10):
+        f = ridge_pred(W1, win)[:, 0]; rec.append(f); win = np.column_stack([win[:, 1:], f])
+    rec = np.array(rec).T; dirf = ridge_pred(Wd, Xt)
+    mr = ((Yt - rec) ** 2).mean(0); md = ((Yt - dirf) ** 2).mean(0)
+    print(f"    fit AR({p}): h=1 MSE rec {mr[0]:.3f} dir {md[0]:.3f} | h=5 rec {mr[4]:.3f} dir {md[4]:.3f} | h=10 rec {mr[9]:.3f} dir {md[9]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[2] Local vs global: M=50 AR(2) series, L=6 lags, relative 1-step MSE (oracle = 1)")
+def make_panel(M, T, tau, rng):
+    out = []
+    for i in range(M):
+        p1 = 0.5 + 0.3 * tau * rng.uniform(-1, 1); p2 = 0.3 - 0.2 * tau * rng.uniform(-1, 1)
+        if p1 + p2 &gt; 0.95: p2 = 0.95 - p1
+        sig = np.exp(rng.normal(0, 0.7)); mu = rng.normal(0, 5)
+        z = np.zeros(T + 500 + 200)
+        for t in range(2, len(z)):
+            z[t] = p1 * z[t - 1] + p2 * z[t - 2] + rng.standard_normal()
+        out.append((mu + sig * z[200:], sig))
+    return out
+
+def local_global(panel, T, L=6):
+    loc, glo, XX, YY, stats_ = [], [], [], [], []
+    for s, sig in panel:
+        tr = s[:T]; m, sd = tr.mean(), tr.std()
+        stats_.append((m, sd))
+        X, Y = lagmat((tr - m) / sd, L); XX.append(X); YY.append(Y)
+    Wg = ridge(np.vstack(XX), np.vstack(YY))
+    for (s, sig), (m, sd) in zip(panel, stats_):
+        tr, te = s[:T], s[T - L:T + 500]
+        Xt, Yt = lagmat(te, L)
+        Wl = ridge(*lagmat(tr, L), lam=1e-3)
+        loc.append(np.mean((Yt - ridge_pred(Wl, Xt)) ** 2) / sig ** 2)
+        glo.append(np.mean((Yt - (m + sd * ridge_pred(Wg, (Xt - m) / sd))) ** 2) / sig ** 2)
+    return np.mean(loc), np.mean(glo)
+
+for tau in (0.0, 1.0):
+    row = []
+    for T in (30, 60, 120, 480):
+        panel = make_panel(50, T, tau, rng)
+        l, g = local_global(panel, T); row.append(f"T={T}: local {l:.3f} global {g:.3f}")
+    print(f"    heterogeneity tau={tau}: " + " | ".join(row))
+
+# 合并估计 = 局部估计的加权平均（无截距 AR(1) 的小例子）
+A = np.array([1, 0.8, 0.9, 0.5]); B = np.array([2, 1.0, 0.4, 0.6])
+fa = A[1:] @ A[:-1] / (A[:-1] @ A[:-1]); fb = B[1:] @ B[:-1] / (B[:-1] @ B[:-1])
+fp = (A[1:] @ A[:-1] + B[1:] @ B[:-1]) / (A[:-1] @ A[:-1] + B[:-1] @ B[:-1])
+print(f"    toy pooling: phi_A={fa:.4f}, phi_B={fb:.4f}, pooled={fp:.4f}, weight_A={(A[:-1] @ A[:-1]) / (A[:-1] @ A[:-1] + B[:-1] @ B[:-1]):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[3] N-BEATS style basis expansion (linear theta = least-squares projection)")
+xb = np.array([1., 2, 4, 5]); t = np.arange(4.); Bb = np.column_stack([np.ones(4), t])
+theta = np.linalg.lstsq(Bb, xb, rcond=None)[0]
+Bf = np.column_stack([np.ones(2), [4., 5]])
+print(f"    toy: theta = {theta}, forecast t=4,5 -&gt; {Bf @ theta}")
+Wlin = Bf @ np.linalg.pinv(Bb)
+print(f"    the same block as a linear filter, weights for t=4: {Wlin[0]}")
+
+def basis(L, H, deg, K, per):
+    tt = np.arange(-L, H, dtype=float)
+    s = tt / L
+    T = np.column_stack([s ** d for d in range(deg + 1)])
+    S = np.column_stack([f(2 * np.pi * k * tt / per) for k in range(1, K + 1) for f in (np.sin, np.cos)]) if K else np.zeros((L + H, 0))
+    return T[:L], T[L:], S[:L], S[L:]
+
+def nbeats_linear(ctx, H, deg, K, per):
+    L = len(ctx); Tb, Tf, Sb, Sf = basis(L, H, deg, K, per)
+    th = np.linalg.lstsq(Tb, ctx, rcond=None)[0]           # 趋势块
+    r1 = ctx - Tb @ th
+    ts = np.linalg.lstsq(Sb, r1, rcond=None)[0] if K else np.zeros(0)   # 季节块作用在残差上
+    r2 = r1 - (Sb @ ts if K else 0)
+    return Tf @ th, (Sf @ ts if K else np.zeros(H)), ctx.var(), r1.var(), r2.var()
+
+def activity(n, rng, per=24, slope=0.004):
+    tt = np.arange(n); e = np.zeros(n)
+    for i in range(1, n):
+        e[i] = 0.6 * e[i - 1] + 0.3 * rng.standard_normal()
+    return 5 + slope * tt + 0.6 * np.sin(2 * np.pi * tt / per) + 0.3 * np.cos(4 * np.pi * tt / per) + e
+
+s = activity(4000, rng); L, H = 168, 24; res = {k: [] for k in ("naive", "snaive", "trend", "trend+season")}
+var_b = []
+for o in range(L, len(s) - H, 37):
+    ctx, fut = s[o - L:o], s[o:o + H]
+    ft, fs, v0, v1, v2 = nbeats_linear(ctx, H, 1, 3, 24); var_b.append((v0, v1, v2))
+    res["naive"].append(np.mean((fut - ctx[-1]) ** 2)); res["snaive"].append(np.mean((fut - ctx[-24:]) ** 2))
+    res["trend"].append(np.mean((fut - ft) ** 2)); res["trend+season"].append(np.mean((fut - ft - fs) ** 2))
+vb = np.mean(var_b, 0)
+print(f"    backcast variance: input {vb[0]:.3f} -&gt; after trend block {vb[1]:.3f} -&gt; after season block {vb[2]:.3f}")
+print("    24-step MSE: " + ", ".join(f"{k} {np.mean(v):.3f}" for k, v in res.items()))
+
+# ---------------------------------------------------------------
+print("\n[4] Patch tokens + (untrained) attention = analog forecasting; H=24, period 24")
+def season_series(n, rng, per=24):
+    tt = np.arange(n); e = np.zeros(n)
+    for i in range(1, n):
+        e[i] = 0.7 * e[i - 1] + 0.4 * rng.standard_normal()
+    return np.sin(2 * np.pi * tt / per) + 0.5 * np.sin(4 * np.pi * tt / per + 1) + e
+
+def patch_attn(x, L, P, H=24, temp=0.3, step=7):
+    errs = []
+    for o in range(L, len(x) - H, step):
+        q = x[o - P:o]; qc = q - q.mean(); ks, vs = [], []
+        for e in range(o - H, o - L + P - 1, -P):     # 键 = 回看窗口内的 patch，值 = 它后面的 H 个点
+            k = x[e - P:e]; ks.append(k - k.mean()); vs.append(x[e:e + H] - k.mean())
+        sc = -((np.array(ks) - qc) ** 2).mean(1) / temp
+        w = np.exp(sc - sc.max()); w /= w.sum()
+        errs.append(np.mean((x[o:o + H] - q.mean() - w @ np.array(vs)) ** 2))
+    return np.mean(errs)
+
+xp = season_series(3000, rng)
+Ps = [1, 2, 4, 8, 12, 24, 48, 72]
+for L in (96, 336):
+    print(f"    L={L}: " + ", ".join(f"P={P}:{patch_attn(xp, L, P):.3f}" for P in Ps))
+print(f"    tokens N=L/P for L=336: " + ", ".join(f"P={P}:{336 // P}" for P in Ps) + "  (attention cost ~ N^2)")
+
+# ---------------------------------------------------------------
+print("\n[5] DLinear decomposition and linear vs MLP")
+x5 = np.array([10., 12, 11, 15, 14])
+def mavg(x, k):
+    pad = (k - 1) // 2; xp_ = np.concatenate([np.repeat(x[0], pad), x, np.repeat(x[-1], k - 1 - pad)])
+    return np.convolve(xp_, np.ones(k) / k, mode="valid")
+tr5 = mavg(x5, 3); rm5 = x5 - tr5
+wT = np.array([0, 0, 0, -1, 2.]); wR = np.array([0, 0, 0, 0, -0.5])
+print(f"    toy trend {tr5}, remainder {rm5}")
+print(f"    forecast = wT.trend + wR.remainder = {wT @ tr5:.4f} + {wR @ rm5:.4f} = {wT @ tr5 + wR @ rm5:.4f}")
+
+def gen(kind, n, rng, sig=0.5):
+    z = np.zeros(n + 200); tt = np.arange(n + 200)
+    for t in range(2, n + 200):
+        e = sig * rng.standard_normal()
+        if kind == "linear AR": z[t] = 0.6 * z[t - 1] + 0.25 * z[t - 2] + e
+        elif kind == "nonlinear ExpAR": z[t] = (0.4 + 1.5 * np.exp(-z[t - 1] ** 2)) * z[t - 1] + e
+        else: z[t] = 0.6 * z[t - 1] + e
+    if kind == "seasonal": z = z + np.sin(2 * np.pi * tt / 24)
+    return z[200:]
+
+def dlinear_feats(X, k=7):
+    T = np.stack([mavg(r, k) for r in X]); return np.column_stack([T, X - T])
+
+for kind in ("linear AR", "nonlinear ExpAR", "seasonal"):
+    out = []
+    for n in (300, 3000):
+        m = {"naive": [], "linear": [], "DLinear": [], "MLP": []}
+        for rep in range(3):
+            z = gen(kind, n + 2000, rng); L = 24 if kind == "seasonal" else 8
+            X, Y = lagmat(z, L); Y = Y[:, 0]; Xtr, ytr, Xte, yte = X[:n], Y[:n], X[n:], Y[n:]
+            m["naive"].append(np.mean((yte - Xte[:, -1]) ** 2))
+            m["linear"].append(np.mean((yte - ridge_pred(ridge(Xtr, ytr), Xte)) ** 2))
+            m["DLinear"].append(np.mean((yte - ridge_pred(ridge(dlinear_feats(Xtr), ytr, 1e-6), dlinear_feats(Xte))) ** 2))
+            net = MLPRegressor(hidden_layer_sizes=(16,), activation="tanh", alpha=1e-3, learning_rate_init=0.01,
+                               max_iter=1500, random_state=rep).fit(Xtr, ytr)
+            m["MLP"].append(np.mean((yte - net.predict(Xte)) ** 2))
+        out.append(f"n={n}: " + " ".join(f"{k} {np.mean(v):.3f}" for k, v in m.items()))
+    print(f"    {kind:16s} (noise var 0.25) " + " | ".join(out))
+
+# ---------------------------------------------------------------
+print("\n[6] Probabilistic heads on GARCH(1,1) daily returns (alpha=0.10, beta=0.85, ~60% annual vol)")
+def garch(n, rng, a=0.10, b=0.85, vol=0.6 / np.sqrt(365)):
+    w = vol ** 2 * (1 - a - b); r = np.zeros(n); s2 = np.full(n, vol ** 2)
+    for t in range(1, n):
+        s2[t] = w + a * r[t - 1] ** 2 + b * s2[t - 1]; r[t] = np.sqrt(s2[t]) * rng.standard_normal()
+    return r, s2
+
+r, s2 = garch(8000, rng)
+ew = np.zeros_like(r); ew[0] = r[:250].var()
+for t in range(1, len(r)):
+    ew[t] = 0.94 * ew[t - 1] + 0.06 * r[t - 1] ** 2          # ew[t] 只用到 t-1 及以前
+sh = np.sqrt(ew); ntr = 4000
+taus = [0.05, 0.25, 0.5, 0.75, 0.95]
+
+def wquantile(v, w, tau):
+    o = np.argsort(v); cw = np.cumsum(w[o]) / w.sum(); return v[o][np.searchsorted(cw, tau)]
+
+hi = sh[ntr:] &gt; np.quantile(sh[ntr:], 2 / 3); lo = sh[ntr:] &lt; np.quantile(sh[ntr:], 1 / 3)
+for tau in (0.05, 0.95):
+    c = np.quantile(r[:ntr], tau); b_ = wquantile(r[:ntr] / sh[:ntr], sh[:ntr], tau)
+    qr = QuantileRegressor(quantile=tau, alpha=0, fit_intercept=False, solver="highs").fit(sh[:ntr, None], r[:ntr])
+    yt = r[ntr:]; cc = yt &lt; c; cb = yt &lt; b_ * sh[ntr:]
+    print(f"    tau={tau}: b_tau={b_:.4f} (sklearn QuantileRegressor {qr.coef_[0]:.4f}); hit rate const {cc.mean():.3f} "
+          f"[low-vol {cc[lo].mean():.3f}, high-vol {cc[hi].mean():.3f}] | cond {cb.mean():.3f} [low {cb[lo].mean():.3f}, high {cb[hi].mean():.3f}]")
+
+def em_gmm(x, K, it=300, seed=0):
+    g = np.random.default_rng(seed); pi = np.full(K, 1 / K); mu = g.choice(x, K); sd = np.full(K, x.std()) * np.linspace(0.5, 2, K)
+    for _ in range(it):
+        d = pi * stats.norm.pdf(x[:, None], mu, sd); g_ = d / d.sum(1, keepdims=True); nk = g_.sum(0)
+        pi = nk / len(x); mu = (g_ * x[:, None]).sum(0) / nk; sd = np.sqrt((g_ * (x[:, None] - mu) ** 2).sum(0) / nk) + 1e-9
+    return pi, mu, sd
+
+def jumpy(n, rng):
+    j = rng.random(n) &lt; 0.05
+    return np.where(j, rng.normal(0, 0.08, n), rng.normal(0.0005, 0.025, n))
+
+xtr, xte = jumpy(5000, rng), jumpy(5000, rng)
+for K in (1, 2, 3):
+    pi, mu, sd = em_gmm(xtr, K)
+    nll = -np.mean(np.log((pi * stats.norm.pdf(xte[:, None], mu, sd)).sum(1)))
+    tail = (pi * 2 * stats.norm.sf(0.1, np.abs(mu), sd)).sum()
+    print(f"    mixture K={K}: test NLL {nll:.4f}, model P(|r|&gt;10%) {tail:.4f}")
+print(f"    empirical P(|r|&gt;10%) on test {np.mean(np.abs(xte) &gt; 0.1):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[7] Chronos-style tokenization: mean-abs scaling + uniform bins on [-c, c]")
+ctx = np.array([96., 120, 84, 100]); sc = np.mean(np.abs(ctx)); z = ctx / sc
+cent = np.linspace(-5, 5, 101); tok = np.abs(z[:, None] - cent).argmin(1)
+print(f"    scale s={sc:.1f}, scaled {z}, token ids {tok}, decoded {cent[tok] * sc}")
+spike = np.r_[np.full(30, 100.) + rng.normal(0, 2, 30), 2000.]
+for name, v in (("no spike", spike[:-1]), ("with spike", spike)):
+    sc_ = np.mean(np.abs(v)); rec = np.linspace(-5, 5, 101)[np.abs(v[:30, None] / sc_ - np.linspace(-5, 5, 101)).argmin(1)] * sc_
+    print(f"    {name}: s={sc_:.1f}, reconstruction RMSE of the 30 normal points = {np.sqrt(np.mean((rec - v[:30]) ** 2)):.2f}")
+
+# ---------------------------------------------------------------
+print("\n[8] A mini 'foundation model': pretrain one global ridge (L=48, H=24) on 300 synthetic series, use zero-shot")
+def synth(kind, n, rng):
+    tt = np.arange(n); e = np.zeros(n); phi = rng.uniform(0.3, 0.95)
+    for i in range(1, n):
+        e[i] = phi * e[i - 1] + rng.standard_normal()
+    if kind == "ar": return e
+    if kind == "season": return e * 0.5 + rng.uniform(1, 3) * np.sin(2 * np.pi * tt / 24 + rng.uniform(0, 6.3))
+    if kind == "trend": return np.cumsum(rng.normal(rng.uniform(-0.2, 0.2), 0.5, n)) + 0.3 * e
+    if kind == "weekly": return e * 0.5 + 2 * np.sin(2 * np.pi * tt / 168 + rng.uniform(0, 6.3)) + 0.5 * np.sin(2 * np.pi * tt / 24)
+
+def norm_win(X, Y=None):
+    m = X.mean(1, keepdims=True); s = X.std(1, keepdims=True) + 1e-8
+    return ((X - m) / s, None if Y is None else (Y - m) / s, m, s)
+
+Lz, Hz = 48, 24; XX, YY = [], []
+for i in range(300):
+    X, Y = lagmat(synth(("ar", "season", "trend")[i % 3], 400, rng), Lz, Hz)
+    Xn, Yn, _, _ = norm_win(X, Y); XX.append(Xn); YY.append(Yn)
+Wz = ridge(np.vstack(XX), np.vstack(YY), lam=1.0)
+
+def eval_target(kind, nhs=(100, 200, 400, 1000), reps=40):
+    """同一段测试期；本地模型只能用测试期之前的 nh 个点。"""
+    out = {k: {nh: [] for nh in nhs} for k in ("zero-shot", "local", "seasonal naive")}
+    for _ in range(reps):
+        s = synth(kind, 1500, rng); Xt, Yt = lagmat(s[1200 - Lz:], Lz, Hz)
+        Xn, _, m, sd = norm_win(Xt)
+        zs = np.mean((Yt - (m + sd * ridge_pred(Wz, Xn))) ** 2); sn = np.mean((Yt - Xt[:, -24:]) ** 2)
+        for nh in nhs:
+            Xh, Yh = lagmat(s[1200 - nh:1200], Lz, Hz)
+            out["local"][nh].append(np.mean((Yt - ridge_pred(ridge(Xh, Yh, lam=10.0), Xt)) ** 2))
+            out["zero-shot"][nh].append(zs); out["seasonal naive"][nh].append(sn)
+    for nh in nhs:
+        print(f"    target={kind:6s} history={nh:4d}: " + ", ".join(f"{k} {np.mean(v[nh]):.3f}" for k, v in out.items()))
+
+for kind in ("season", "weekly"):
+    eval_target(kind)
+
+# ---------------------------------------------------------------
+print("\n[9] Signal-to-noise: expected out-of-sample R^2 = R^2 - (1-R^2) p/(n-p-1)")
+R2, p, n = 0.01, 20, 1000
+print(f"    worked example: R2={R2}, p={p}, n={n}: {R2 - (1 - R2) * p / (n - p - 1):.4f}")
+oos = []
+for rep in range(400):
+    Xp = rng.standard_normal((n, p)); beta = np.zeros(p); beta[0] = np.sqrt(R2 / (1 - R2))
+    y = Xp @ beta + rng.standard_normal(n); bh = np.linalg.lstsq(Xp, y, rcond=None)[0]
+    oos.append(1 - ((bh - beta) @ (bh - beta) + 1) / (beta @ beta + 1))
+print(f"    Monte Carlo (400 reps): mean OOS R2 {np.mean(oos):.4f}, P(OOS R2 &gt; 0) = {np.mean(np.array(oos) &gt; 0):.3f}")
+
+def r2_oos(y, f, ytr): return 1 - np.mean((y - f) ** 2) / np.mean((y - ytr.mean()) ** 2)
+
+a_, b_ = 0.10, 0.85; m2 = 1.0 / (1 - a_ - b_); E4 = (1 + 2 * (a_ + b_) * m2) / (1 - 3 * a_ ** 2 - 2 * a_ * b_ - b_ ** 2)
+print(f"    GARCH theory: best possible 1-step R2 for r^2 = Var(sigma^2)/Var(r^2) = {(E4 - m2 ** 2) / (3 * E4 - m2 ** 2):.4f}")
+res = {"return": [], "r^2": [], "5d RV": [], "log volume": [], "return MLP": []}
+for rep in range(3):
+    r, s2 = garch(6000, rng); n0 = 3000; L = 20
+    X, Y = lagmat(r, L); y = Y[:, 0]
+    res["return"].append(r2_oos(y[n0:], ridge_pred(ridge(X[:n0], y[:n0]), X[n0:]), y[:n0]))
+    net = MLPRegressor(hidden_layer_sizes=(16,), activation="tanh", alpha=1e-3, max_iter=800, random_state=rep).fit(X[:n0] / 0.03, y[:n0] / 0.03)
+    res["return MLP"].append(r2_oos(y[n0:], 0.03 * net.predict(X[n0:] / 0.03), y[:n0]))
+    q = r ** 2; X, Y = lagmat(q, L); y = Y[:, 0]
+    res["r^2"].append(r2_oos(y[n0:], ridge_pred(ridge(X[:n0], y[:n0]), X[n0:]), y[:n0]))
+    X, Y = lagmat(q, L, 5); y = Y.sum(1)
+    res["5d RV"].append(r2_oos(y[n0:], ridge_pred(ridge(X[:n0], y[:n0]), X[n0:]), y[:n0]))
+    lv = activity(6000, rng, slope=0.0); X, Y = lagmat(lv, 48); y = Y[:, 0]
+    res["log volume"].append(r2_oos(y[n0:], ridge_pred(ridge(X[:n0], y[:n0]), X[n0:]), y[:n0]))
+print("    OOS R2 (3 reps, mean [min, max]): " + "; ".join(f"{k} {np.mean(v):.4f} [{min(v):.4f}, {max(v):.4f}]" for k, v in res.items()))</code></pre>
+<div class="code-out" id="out-e12">[1] Windowing: L=3, H=2 on an 8-point toy series
+    samples = T-L-H+1 = 8-3-2+1 = 4
+    input [3. 5. 4.] -&gt; target [6. 8.]
+    input [5. 4. 6.] -&gt; target [8. 7.]
+    input [4. 6. 8.] -&gt; target [7. 9.]
+    input [6. 8. 7.] -&gt; target [ 9. 10.]
+    fit AR(1): h=1 MSE rec 1.108 dir 1.108 | h=5 rec 2.412 dir 2.131 | h=10 rec 2.907 dir 2.728
+    fit AR(2): h=1 MSE rec 0.969 dir 0.969 | h=5 rec 2.094 dir 2.105 | h=10 rec 2.694 dir 2.718
+
+[2] Local vs global: M=50 AR(2) series, L=6 lags, relative 1-step MSE (oracle = 1)
+    heterogeneity tau=0.0: T=30: local 1.949 global 1.146 | T=60: local 1.371 global 1.095 | T=120: local 1.055 global 1.001 | T=480: local 1.021 global 1.009
+    heterogeneity tau=1.0: T=30: local 2.898 global 1.988 | T=60: local 1.279 global 1.281 | T=120: local 1.101 global 1.181 | T=480: local 1.023 global 1.104
+    toy pooling: phi_A=0.8041, phi_B=0.5116, pooled=0.6058, weight_A=0.3219
+
+[3] N-BEATS style basis expansion (linear theta = least-squares projection)
+    toy: theta = [0.9 1.4], forecast t=4,5 -&gt; [6.5 7.9]
+    the same block as a linear filter, weights for t=4: [-0.5  0.   0.5  1. ]
+    backcast variance: input 0.392 -&gt; after trend block 0.347 -&gt; after season block 0.125
+    24-step MSE: naive 0.716, snaive 0.294, trend 0.375, trend+season 0.173
+
+[4] Patch tokens + (untrained) attention = analog forecasting; H=24, period 24
+    L=96: P=1:1.708, P=2:1.614, P=4:1.454, P=8:0.992, P=12:0.641, P=24:0.498, P=48:0.708, P=72:0.666
+    L=336: P=1:1.765, P=2:1.661, P=4:1.458, P=8:0.889, P=12:0.539, P=24:0.389, P=48:0.383, P=72:0.421
+    tokens N=L/P for L=336: P=1:336, P=2:168, P=4:84, P=8:42, P=12:28, P=24:14, P=48:7, P=72:4  (attention cost ~ N^2)
+
+[5] DLinear decomposition and linear vs MLP
+    toy trend [10.6667 11.     12.6667 13.3333 14.3333], remainder [-0.6667  1.     -1.6667  1.6667 -0.3333]
+    forecast = wT.trend + wR.remainder = 15.3333 + 0.1667 = 15.5000
+    linear AR        (noise var 0.25) n=300: naive 0.295 linear 0.258 DLinear 0.258 MLP 0.384 | n=3000: naive 0.293 linear 0.248 DLinear 0.248 MLP 0.253
+    nonlinear ExpAR  (noise var 0.25) n=300: naive 0.396 linear 0.351 DLinear 0.351 MLP 0.433 | n=3000: naive 0.383 linear 0.328 DLinear 0.328 MLP 0.260
+    seasonal         (noise var 0.25) n=300: naive 0.344 linear 0.287 DLinear 0.287 MLP 0.657 | n=3000: naive 0.345 linear 0.267 DLinear 0.267 MLP 0.310
+
+[6] Probabilistic heads on GARCH(1,1) daily returns (alpha=0.10, beta=0.85, ~60% annual vol)
+    tau=0.05: b_tau=-1.6349 (sklearn QuantileRegressor -1.6349); hit rate const 0.056 [low-vol 0.023, high-vol 0.091] | cond 0.055 [low 0.063, high 0.041]
+    tau=0.95: b_tau=1.6460 (sklearn QuantileRegressor 1.6460); hit rate const 0.948 [low-vol 0.974, high-vol 0.911] | cond 0.942 [low 0.927, high 0.947]
+    mixture K=1: test NLL -2.1029, model P(|r|&gt;10%) 0.0008
+    mixture K=2: test NLL -2.1663, model P(|r|&gt;10%) 0.0100
+    mixture K=3: test NLL -2.1659, model P(|r|&gt;10%) 0.0106
+    empirical P(|r|&gt;10%) on test 0.0084
+
+[7] Chronos-style tokenization: mean-abs scaling + uniform bins on [-c, c]
+    scale s=100.0, scaled [0.96 1.2  0.84 1.  ], token ids [60 62 58 60], decoded [100. 120.  80. 100.]
+    no spike: s=101.0, reconstruction RMSE of the 30 normal points = 2.02
+    with spike: s=162.2, reconstruction RMSE of the 30 normal points = 4.16
+
+[8] A mini 'foundation model': pretrain one global ridge (L=48, H=24) on 300 synthetic series, use zero-shot
+    target=season history= 100: zero-shot 1.168, local 1.515, seasonal naive 1.247
+    target=season history= 200: zero-shot 1.168, local 1.248, seasonal naive 1.247
+    target=season history= 400: zero-shot 1.168, local 0.829, seasonal naive 1.247
+    target=season history=1000: zero-shot 1.168, local 0.716, seasonal naive 1.247
+    target=weekly history= 100: zero-shot 1.502, local 7.318, seasonal naive 2.460
+    target=weekly history= 200: zero-shot 1.502, local 0.813, seasonal naive 2.460
+    target=weekly history= 400: zero-shot 1.502, local 0.681, seasonal naive 2.460
+    target=weekly history=1000: zero-shot 1.502, local 0.645, seasonal naive 2.460
+
+[9] Signal-to-noise: expected out-of-sample R^2 = R^2 - (1-R^2) p/(n-p-1)
+    worked example: R2=0.01, p=20, n=1000: -0.0102
+    Monte Carlo (400 reps): mean OOS R2 -0.0104, P(OOS R2 &gt; 0) = 0.037
+    GARCH theory: best possible 1-step R2 for r^2 = Var(sigma^2)/Var(r^2) = 0.0930
+    OOS R2 (3 reps, mean [min, max]): return -0.0067 [-0.0121, -0.0020]; r^2 0.0874 [0.0674, 0.1119]; 5d RV 0.2268 [0.1735, 0.2842]; log volume 0.7332 [0.7269, 0.7379]; return MLP -0.2520 [-0.3144, -0.2093]</div>
+<p>输出里值得看的几处：</p>
+<ul>
+  <li>[1]：模型形式不对时（fit AR(1)），直接法（dir）在 $h\ge2$ 后比递推法（rec）好。[2]：全局模型（global）在短序列上赢；序列差异大而且长时，局部模型（local）赢。</li>
+  <li>[3]：趋势 + 季节的误差明显低于季节朴素（snaive）。[4]：patch 太短不好；窗口只有 96 时，太长也不好。[5]：线性与 DLinear 完全相同，MLP 只在 ExpAR 且 $n$ 大时赢。</li>
+  <li>[6]：条件分位数头让平静期和动荡期的击穿率都接近目标。[8]：零样本只在目标历史短时占优。[9]：收益不可预测，波动率与成交量可预测。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>不和朴素基线比。</strong>只在几个复杂模型之间比高低，看不出它们是不是都不如简单办法。很多「新架构」的提升，在和调好的线性基线比较后就消失了。季节朴素、线性回归、EWMA 必须出现在每一张结果表里。</li>
+  <li><strong>标准化泄漏未来。</strong>用全样本的均值和标准差做标准化，看起来只是预处理，其实把测试期的信息放进了训练（B18）。例如测试期暴涨，全样本均值就已经被抬高了。应当逐窗口计算，或只用训练期的统计量。</li>
+  <li><strong>随机切分训练 / 测试。</strong>相邻两个窗口只差一格，几乎一样。随机切分会让测试样本的「近亲」出现在训练集里，误差被严重低估。必须按时间切分，并清洗掉和测试段重叠的样本。</li>
+  <li><strong>把基础模型论文的基准结论搬到收益预测上。</strong>那些基准以强周期序列为主，且可能与预训练语料重叠；收益序列的信噪比完全不同。要在自己的目标上，用前推的方式重新检验。</li>
+  <li><strong>只看总体覆盖率。</strong>95% 区间总共漏掉 5%，听起来没问题，但这 5% 可能全部集中在大行情里。应当按波动率分组来看，或做独立性检验。</li>
+  <li><strong>用 MSE 评价波动率预测，却不考虑代理噪声。</strong>真实方差 $\sigma^2$ 看不到，只能用 $r^2$ 代替，而 $r^2$ 带着很大的噪声，所以 $R^2$ 天然有上限，数值低不等于模型差。比较模型时，损失要对代理噪声稳健，也就是用 $r^2$ 排出来的名次，平均而言和用 $\sigma^2$ 排的一样。E10 说明，直接比方差的 MSE 和 QLIKE 都满足；但 MSE 的结论容易被少数极端日子左右，所以最好同时看 QLIKE（一种评价方差预测的损失，低估比高估罚得重）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>一个全局模型在 500 个交易对上训练，其中 BTC、ETH 的成交量是其他币的 1000 倍以上。不做逐序列标准化会怎样？标准化后，模型输出如何还原？</p>
+  <details><summary>查看答案</summary>
+    <p>平方损失由大序列主导，模型实际上只为 BTC、ETH 优化，小币的日内形状被忽略；不同尺度的序列也无法共享「形状」。</p>
+    <p>做法是逐窗口标准化 $\tilde x=(x-m)/s$，均值和标准差 $m,s$ 只用回看窗口计算。模型在标准化后的尺度上预测 $\tilde y$，再还原为 $\hat y=m+s\tilde y$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>真实过程是 AR(2)，$y_t=0.5y_{t-1}+0.35y_{t-2}+\varepsilon_t$，$\gamma_0$ 是它的方差，$\rho_k$ 是相隔 $k$ 期的自相关。只用 $y_t$ 做 2 步预测，也就是预测写成 $b\,y_t$：(a) 求 $\rho_1,\rho_2$；(b) 样本很多时，递推法与直接法的系数 $b$ 各是多少；(c) 递推法的超额 MSE 占 $\gamma_0$ 的比例。</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 用 Yule–Walker 方程 $\rho_1=\phi_1/(1-\phi_2)$，代入得 $\rho_1=0.5/0.65=0.7692$，$\rho_2=0.5\times0.7692+0.35=0.7346$。</p>
+    <p>(b) 递推法把一步系数连乘两次，$\rho_1^2=0.5917$；直接法学到 $\rho_2=0.7346$。</p>
+    <p>(c) $(0.7346-0.5917)^2=0.0204$，占 $\gamma_0$ 的 2.0%。只走两步，差别还不大；3.1 节的图 1 可以看到步数更多时的情形。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>$M$ 条序列 $y_{i,t}$ 各有自己的均值。先把每条序列减去自己的均值 $\bar y_i$，再合并做一次 AR(1) 回归。证明合并的斜率仍是各序列局部斜率 $\hat\phi_i$ 的加权平均，并写出权重。</p>
+  <details><summary>查看答案</summary>
+    <p>记去均值后的值为 $\tilde y_{i,t}=y_{i,t}-\bar y_i$，$\tilde S_i=\sum_t\tilde y_{i,t-1}^2$。局部斜率是 $\hat\phi_i=\sum_t\tilde y_{i,t}\tilde y_{i,t-1}/\tilde S_i$，所以 $\sum_t\tilde y_{i,t}\tilde y_{i,t-1}=\hat\phi_i\tilde S_i$。</p>
+    <p>合并 OLS 斜率 $=\sum_i\sum_t\tilde y_{i,t}\tilde y_{i,t-1}/\sum_i\tilde S_i$。由上一行，分子 $=\sum_i\hat\phi_i\tilde S_i$，就得到加权平均，权重 $w_i=\tilde S_i/\sum_j\tilde S_j$。方差大、样本长的序列权重大。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>回看 $\bm x=(2,4,6,5)$，时间是 $t=0..3$。用一条直线拟合这 4 个点（3.3 节的线性趋势块），预测 $t=4$。把预测写成对 4 个值的加权和，给出权重并验算。</p>
+  <details><summary>查看答案</summary>
+    <p>权重只取决于时间 $t$，和 $x$ 的数值无关，所以与算例 2 相同：$(-0.5,0,0.5,1)$，$\hat y_4=-1+0+3+5=7$。</p>
+    <p>验算：直接拟合直线。$\bar x=4.25$；因为 $\sum(t-\bar t)=0$，斜率 $=\sum(t-\bar t)x/5=(-3-2+3+7.5)/5=1.1$；$\hat y_4=4.25+2.5\times1.1=7$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>DLinear 的预测是 $\hat{\bm y}=W_TA\bm x+W_R(I-A)\bm x$，$A$ 是移动平均矩阵；一层线性模型是 $\hat{\bm y}=W\bm x$。证明两者的函数类相同，也就是一方能给出的预测，另一方也都能给出。并说明为什么在同一个岭惩罚下，两者的解一般不同。</p>
+  <details><summary>查看答案</summary>
+    <p>先证 DLinear 都能写成一层线性：$\hat{\bm y}=W_TA\bm x+W_R(I-A)\bm x=W_{\text{eq}}\bm x$，其中 $W_{\text{eq}}=W_TA+W_R(I-A)$。</p>
+    <p>反过来，任给 $W$，取 $W_T=W_R=W$，则 $W_{\text{eq}}=WA+W-WA=W$。所以两个函数类相等。</p>
+    <p>岭惩罚一个是 $\lambda(\|W_T\|^2+\|W_R\|^2)$，一个是 $\lambda\|W\|^2$。同一个 $W_{\text{eq}}$，在两种写法下要付的惩罚不同，所以 $\lambda\gt0$ 时解一般不同。$\lambda\to0$ 时惩罚消失，只要最小二乘解唯一，两者就趋于同一个 $W_{\text{eq}}$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>$r_t$ 是收益，$\hat\sigma_t\gt0$ 是波动率估计，$\rho_\tau(u)=u(\tau-\ind\{u\lt0\})$ 是 pinball 损失。证明 $\min_b\sum_t\rho_\tau(r_t-b\hat\sigma_t)$ 的解是 $z_t=r_t/\hat\sigma_t$ 以 $\hat\sigma_t$ 为权重的 $\tau$ 分位数，并说明为什么由此得到的各 $\tau$ 的分位线 $q_\tau(t)=b_\tau\hat\sigma_t$ 不会交叉。</p>
+  <details><summary>查看答案</summary>
+    <p>推导见 3.6：先用 $\rho_\tau(cu)=c\rho_\tau(u)$ 把 $\hat\sigma_t$ 提出来，再令次梯度为 0，得到「$z_t$ 低于 $b$ 的那些天，权重之和占总权重的 $\tau$」，这就是加权分位数。</p>
+    <p>不交叉：要占的比例越大，分位数只会往上走，不会往下走。所以 $\tau_1\lt\tau_2$ 时 $b_{\tau_1}\le b_{\tau_2}$。两边同乘正数 $\hat\sigma_t$，得 $q_{\tau_1}(t)\le q_{\tau_2}(t)$，对每个 $t$ 都成立。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>(a) 3.7 节的分词：先除以缩放因子 $s$，再在 $[-c,c]$ 上取 $B$ 个等距中心。取 $c=15$、$B=4096$，区间内相对于 $s$ 的最大重构误差是多少？(b) 真实 $R^2=0.5\%$，特征数 $p=10$，样本量 $n=2500$，期望样本外 $R^2$ 是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 间距 $\Delta=30/4095=0.00733$，最大误差是半个间距乘回 $s$：$s\Delta/2=0.00366s$，约为 $s$ 的 0.37%。</p>
+    <p>(b) $0.005-0.995\times10/2489=0.005-0.00400=0.0010$。刚刚为正，几乎没有用处：2500 天的数据，信号的五分之四都赔在估计误差上。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>同事用一个预测基础模型零样本预测 BTC 日收益，回测夏普比率很高。列出你要检查的三件事，并用第 3.7 节的贝叶斯解释说明为什么不该期待它有效。</p>
+  <details><summary>查看答案</summary>
+    <p>检查三件事：</p>
+    <ol>
+      <li>预训练语料是否包含 BTC 或相关价格序列。包含的话，模型可能已经见过「未来」，这是泄漏。</li>
+      <li>回测是否前推，是否试了很多模型、上下文长度或阈值再挑最好的（回测过拟合，B18）。</li>
+      <li>样本外 $R^2$ 与 DM 检验（E10），以及扣掉交易成本后的结果。</li>
+    </ol>
+    <p>为什么不该期待：零样本是以预训练语料的过程为先验，做后验预测。收益序列近似鞅差，也就是根据过去的信息，下一期的平均值大约是 0。不管模型认为它「像哪一类序列」，合理的条件均值都接近 0，能预测的只有波动的大小。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）第 10 章「Deep Learning」中的 RNN 一节，用纽约证交所的成交量序列做时间序列预测，并与自回归线性模型对照。Hyndman &amp; Athanasopoulos <em>Forecasting: Principles and Practice</em>（3rd ed.）：预测的基本功与评估。</li>
+  <li>Oreshkin, Carpov, Chapados, Bengio (2020) N-BEATS: Neural Basis Expansion Analysis for Interpretable Time Series Forecasting，<em>ICLR</em>。Salinas, Flunkert, Gasthaus, Januschowski (2020) DeepAR，<em>International Journal of Forecasting</em>。</li>
+  <li>Zeng, Chen, Zhang, Xu (2023) Are Transformers Effective for Time Series Forecasting?，<em>AAAI</em>。Nie, Nguyen, Sinthong, Kalagnanam (2023) A Time Series is Worth 64 Words: Long-term Forecasting with Transformers，<em>ICLR</em>。Kim 等 (2022) Reversible Instance Normalization，<em>ICLR</em>。</li>
+  <li>Montero-Manso &amp; Hyndman (2021) Principles and Algorithms for Forecasting Groups of Time Series: Locality and Globality，<em>International Journal of Forecasting</em>。Makridakis, Spiliotis, Assimakopoulos (2020) The M4 Competition，<em>International Journal of Forecasting</em>。</li>
+  <li>Ansari 等 (2024) Chronos: Learning the Language of Time Series，<em>TMLR</em>；Das, Kong, Sen, Zhou (2024) A Decoder-only Foundation Model for Time-series Forecasting，<em>ICML</em>；Woo 等 (2024) Unified Training of Universal Time Series Forecasting Transformers，<em>ICML</em>；Rasul 等 (2023) Lag-Llama（arXiv 预印本）。</li>
+  <li>Bishop (1994) Mixture Density Networks（技术报告）。Patton (2011) 关于波动率预测的稳健损失，见 E10。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ---------- 公共工具 ---------- */
+  function lagmat(x, L, H) { H = H || 1; const X = [], Y = []; for (let i = 0; i + L + H <= x.length; i++) { X.push(x.slice(i, i + L)); Y.push(x.slice(i + L, i + L + H)); } return { X, Y }; }
+  function solveM(A, B) { const p = A.length, q = B[0].length, a = A.map((r, i) => Array.from(r).concat(Array.from(B[i])));
+    for (let c = 0; c < p; c++) { let m = c; for (let r = c + 1; r < p; r++) if (Math.abs(a[r][c]) > Math.abs(a[m][c])) m = r; [a[c], a[m]] = [a[m], a[c]];
+      const pv = a[c][c]; for (let r = 0; r < p; r++) if (r !== c) { const f = a[r][c] / pv; if (f) for (let k = c; k < p + q; k++) a[r][k] -= f * a[c][k]; } }
+    return a.map((r, i) => r.slice(p).map(v => v / r[i])); }
+  /* 带截距的岭回归（截距不惩罚）：X n×d，Y n×q（数组的数组）；返回 (d+1)×q */
+  function ridge(X, Y, lam) { const n = X.length, p = X[0].length + 1, q = Y[0].length, A = Array.from({ length: p }, () => new Float64Array(p)), B = Array.from({ length: p }, () => new Float64Array(q)), row = new Float64Array(p);
+    for (let i = 0; i < n; i++) { row[0] = 1; const xi = X[i], yi = Y[i]; for (let j = 1; j < p; j++) row[j] = xi[j - 1];
+      for (let j = 0; j < p; j++) { const rj = row[j], Aj = A[j], Bj = B[j]; for (let k = j; k < p; k++) Aj[k] += rj * row[k]; for (let k = 0; k < q; k++) Bj[k] += rj * yi[k]; } }
+    for (let j = 0; j < p; j++) for (let k = 0; k < j; k++) A[j][k] = A[k][j];
+    for (let j = 1; j < p; j++) A[j][j] += (lam === undefined ? 1e-6 : lam);
+    return solveM(A, B); }
+  const rpred = (W, x) => { const q = W[0].length, o = new Array(q); for (let k = 0; k < q; k++) { let s = W[0][k]; for (let j = 0; j < x.length; j++) s += W[j + 1][k] * x[j]; o[k] = s; } return o; };
+  const col = Y => Y.map(v => [v]);
+  function lstsq(Bm, y) { const k = Bm[0].length, A = M.range(0, k).map(i => M.range(0, k).map(j => M.sum(Bm.map(r => r[i] * r[j])))), b = M.range(0, k).map(i => [M.sum(Bm.map((r, t) => r[i] * y[t]))]); return solveM(A, b).map(r => r[0]); }
+  function mavg(x, k) { const pad = (k - 1) >> 1, xp = Array(pad).fill(x[0]).concat(x, Array(k - 1 - pad).fill(x[x.length - 1])); return x.map((_, i) => { let s = 0; for (let j = 0; j < k; j++) s += xp[i + j]; return s / k; }); }
+  function mavgMat(L, k) { return M.range(0, L).map(i => { const e = new Array(L).fill(0); e[i] = 1; return e; }).map(e => mavg(e, k)).reduce((A, colv, j) => { colv.forEach((v, i) => { A[i][j] = v; }); return A; }, M.range(0, L).map(() => new Array(L).fill(0))); }
+  function ar2(R, n, p1, p2) { const z = new Array(n + 200).fill(0); for (let t = 2; t < n + 200; t++) z[t] = p1 * z[t - 1] + p2 * z[t - 2] + R.normal(); return z.slice(200); }
+  function mlpFit(X, y, o) {
+    const R = SC.rng(o.seed || 7), n = X.length, d = X[0].length, h = o.h || 16, E = o.epochs || 60, bs = 64, lr = 0.01, wd = 1e-3;
+    const mu = new Float64Array(d), sd = new Float64Array(d);
+    for (const r of X) for (let j = 0; j < d; j++) mu[j] += r[j] / n;
+    for (const r of X) for (let j = 0; j < d; j++) sd[j] += (r[j] - mu[j]) ** 2 / n;
+    for (let j = 0; j < d; j++) sd[j] = Math.sqrt(sd[j]) || 1;
+    const ym = M.mean(y), ys = M.sd(y, 0) || 1, Z = X.map(r => Float64Array.from(r, (v, j) => (v - mu[j]) / sd[j])), t = y.map(v => (v - ym) / ys);
+    const np_ = h * d + 2 * h + 1, P = new Float64Array(np_), G = new Float64Array(np_), m1 = new Float64Array(np_), m2 = new Float64Array(np_);
+    for (let k = 0; k < h * d; k++) P[k] = R.normal() * Math.sqrt(1 / d);
+    for (let k = 0; k < h; k++) P[h * d + h + k] = R.normal() * Math.sqrt(1 / h);
+    const oB1 = h * d, oW2 = h * d + h, oB2 = np_ - 1, a = new Float64Array(h), idx = M.range(0, n); let step = 0;
+    for (let ep = 0; ep < E; ep++) {
+      for (let i = n - 1; i > 0; i--) { const j = Math.floor(R.random() * (i + 1)); const tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp; }
+      for (let s0 = 0; s0 < n; s0 += bs) { G.fill(0); const s1 = Math.min(n, s0 + bs), nb = s1 - s0;
+        for (let b = s0; b < s1; b++) { const z = Z[idx[b]]; let out = P[oB2];
+          for (let k = 0; k < h; k++) { let u = P[oB1 + k]; const o_ = k * d; for (let j = 0; j < d; j++) u += P[o_ + j] * z[j]; a[k] = Math.tanh(u); out += P[oW2 + k] * a[k]; }
+          const e = out - t[idx[b]]; G[oB2] += e;
+          for (let k = 0; k < h; k++) { G[oW2 + k] += e * a[k]; const dl = e * P[oW2 + k] * (1 - a[k] * a[k]); G[oB1 + k] += dl; const o_ = k * d; for (let j = 0; j < d; j++) G[o_ + j] += dl * z[j]; } }
+        step++; const c1 = 1 - Math.pow(0.9, step), c2 = 1 - Math.pow(0.999, step);
+        for (let k = 0; k < np_; k++) { let g = G[k] / nb; if (k < oB1 || (k >= oW2 && k < oB2)) g += wd * P[k];
+          m1[k] = 0.9 * m1[k] + 0.1 * g; m2[k] = 0.999 * m2[k] + 0.001 * g * g; P[k] -= lr * (m1[k] / c1) / (Math.sqrt(m2[k] / c2) + 1e-8); } } }
+    return xr => { let out = P[oB2]; for (let k = 0; k < h; k++) { let u = P[oB1 + k]; const o_ = k * d; for (let j = 0; j < d; j++) u += P[o_ + j] * (xr[j] - mu[j]) / sd[j]; out += P[oW2 + k] * Math.tanh(u); } return ym + ys * out; };
+  }
+  const mse = (a, b) => M.mean(a.map((v, i) => (v - b[i]) ** 2));
+  function activity(R, n, slope) { const e = new Array(n).fill(0); for (let i = 1; i < n; i++) e[i] = 0.6 * e[i - 1] + 0.3 * R.normal(); return e.map((v, t) => 5 + slope * t + 0.6 * Math.sin(2 * Math.PI * t / 24) + 0.3 * Math.cos(4 * Math.PI * t / 24) + v); }
+  function garch(R, n, a, b) { const vol = 0.6 / Math.sqrt(365), w = vol * vol * (1 - a - b), r = new Array(n).fill(0); let s2 = vol * vol; for (let t = 1; t < n; t++) { s2 = w + a * r[t - 1] ** 2 + b * s2; r[t] = Math.sqrt(s2) * R.normal(); } return r; }
+  const newSeed = R => Math.floor(R.random() * 1e9);
+
+  /* ====================== 图 1：窗口化 ====================== */
+  const TOY = [3, 5, 4, 6, 8, 7, 9, 10];
+  (function () {
+    const s = { L: 3, H: 2, k: 4, p: '1' }; let R0;
+    const ro = SC.readout('ro-win');
+    const sk = SC.slider('ctl-win', { label: '回看 $L$', min: 1, max: 5, step: 1, value: s.L, onInput: v => { s.L = v; fixK(); chA.update(); } });
+    SC.slider('ctl-win', { label: '预测 $H$', min: 1, max: 4, step: 1, value: s.H, onInput: v => { s.H = v; fixK(); chA.update(); } });
+    const kk = SC.slider('ctl-win', { label: '窗口编号', min: 1, max: 6, step: 1, value: s.k, onInput: v => { s.k = v; chA.update(); } });
+    SC.segmented('ctl-win', { label: '右图', options: [{ value: '1', label: '拟合 AR(1)' }, { value: '2', label: '拟合 AR(2)' }], value: s.p, onChange: v => { s.p = v; comp(); chA.update(); chB.update(); } });
+    const seeder = SC.seedControl('ctl-win', { seed: 1201, onResample: R => { R0 = newSeed(R); comp(); chA.update(); chB.update(); } });
+    R0 = newSeed(seeder.rng());
+    function fixK() { const n = 8 - s.L - s.H + 1; if (s.k > Math.max(n, 1)) { s.k = Math.max(n, 1); kk.set(s.k, false); } }
+    let D;
+    function comp() { const R = SC.rng(R0), x = ar2(R, 6000, 0.5, 0.35), tr = x.slice(0, 3000), te = x.slice(3000), p = +s.p, Hh = 10;
+      const a1 = lagmat(tr, p, 1), W1 = ridge(a1.X, a1.Y), ad = lagmat(tr, p, Hh), Wd = ridge(ad.X, ad.Y), at = lagmat(te, p, Hh);
+      const er = new Array(Hh).fill(0), ed = new Array(Hh).fill(0);
+      at.X.forEach((x0, i) => { let w = x0.slice(); const fd = rpred(Wd, x0); for (let h = 0; h < Hh; h++) { const f = rpred(W1, w)[0]; er[h] += (at.Y[i][h] - f) ** 2; ed[h] += (at.Y[i][h] - fd[h]) ** 2; w = w.slice(1).concat([f]); } });
+      const nn = at.X.length, psi = [1, 0.5]; for (let j = 2; j < Hh; j++) psi.push(0.5 * psi[j - 1] + 0.35 * psi[j - 2]);
+      D = { er: er.map(v => v / nn), ed: ed.map(v => v / nn), opt: M.range(0, Hh).map(h => M.sum(psi.slice(0, h + 1).map(v => v * v))) }; }
+    comp();
+    const chA = SC.chart('ch-win-a', P => { const n = 8 - s.L - s.H + 1, k = s.k - 1, ok = n > 0 && k < n;
+      const cols = TOY.map((_, i) => ok && i >= k && i < k + s.L ? P.c[0] : ok && i >= k + s.L && i < k + s.L + s.H ? P.c[1] : SC.alpha(P.ink2, 0.5));
+      ro.set(`样本数 $T-L-H+1=8-${s.L}-${s.H}+1=${Math.max(n, 0)}$` + (ok ? ` &nbsp;·&nbsp; 窗口 ${s.k}：输入 $(${TOY.slice(k, k + s.L).join(',')})$ → 目标 $(${TOY.slice(k + s.L, k + s.L + s.H).join(',')})$` : ' &nbsp;·&nbsp; 该编号没有样本') +
+        ` &nbsp;·&nbsp; 右图（拟合 AR(${s.p})）：$h=5$ 递推 $${F(D.er[4], 3)}$ / 直接 $${F(D.ed[4], 3)}$；$h=10$ 递推 $${F(D.er[9], 3)}$ / 直接 $${F(D.ed[9], 3)}$`);
+      return { data: [{ x: M.range(1, 9), y: TOY, mode: 'lines+markers', line: { color: SC.alpha(P.ink2, 0.4) }, marker: { size: 13, color: cols }, showlegend: false, hovertemplate: '第 %{x} 天：%{y}<extra></extra>' }],
+        layout: { xaxis: { title: { text: '天' }, dtick: 1 }, yaxis: { title: { text: '成交量（百万美元）' } }, annotations: [{ xref: 'paper', yref: 'paper', x: 0.02, y: 0.98, showarrow: false, text: '蓝：输入　橙：目标', font: { color: P.ink2 } }] } }; });
+    const chB = SC.chart('ch-win-b', P => ({ data: [
+      { x: M.range(1, 11), y: D.er, mode: 'lines+markers', name: '递推', line: { color: P.c[0], width: 2.5 } },
+      { x: M.range(1, 11), y: D.ed, mode: 'lines+markers', name: '直接', line: { color: P.c[1], width: 2.5 } },
+      { x: M.range(1, 11), y: D.opt, mode: 'lines', name: '真模型最优', line: { color: P.ink2, dash: 'dash' } }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '预测步数 h' }, dtick: 1 }, yaxis: { title: { text: '测试 MSE' } } } }));
+  })();
+
+  /* ====================== 图 2：局部 vs 全局 ====================== */
+  const TG = [30, 45, 60, 90, 120, 240, 480];
+  (function () {
+    const s = { tau: 0, M: 50 }; let R0;
+    const ro = SC.readout('ro-glob');
+    SC.slider('ctl-glob', { label: '异质性 $\\tau$', min: 0, max: 1, step: 0.1, value: s.tau, fmt: v => v.toFixed(1), onInput: v => { s.tau = v; up(); } });
+    SC.slider('ctl-glob', { label: '序列数 $M$', min: 5, max: 100, step: 5, value: s.M, onInput: v => { s.M = v; up(); } });
+    const seeder = SC.seedControl('ctl-glob', { seed: 1202, onResample: R => { R0 = newSeed(R); up(); } });
+    R0 = newSeed(seeder.rng());
+    let D;
+    function comp() { const R = SC.rng(R0), L = 6; D = { loc: [], glo: [] };
+      TG.forEach(T => { const pan = M.range(0, s.M).map(() => { let p1 = 0.5 + 0.3 * s.tau * R.uniform(-1, 1), p2 = 0.3 - 0.2 * s.tau * R.uniform(-1, 1); if (p1 + p2 > 0.95) p2 = 0.95 - p1; const sig = Math.exp(R.normal(0, 0.7)), mu = R.normal(0, 5), z = ar2(R, T + 500, p1, p2); return { y: z.map(v => mu + sig * v), sig }; });
+        const XX = [], YY = [], st = [];
+        pan.forEach(o => { const tr = o.y.slice(0, T), m = M.mean(tr), sd = M.sd(tr, 0); st.push([m, sd]); const a = lagmat(tr.map(v => (v - m) / sd), L); a.X.forEach((x, i) => { XX.push(x); YY.push(a.Y[i]); }); });
+        const Wg = ridge(XX, YY); let l = 0, g = 0;
+        pan.forEach((o, i) => { const [m, sd] = st[i], a = lagmat(o.y.slice(0, T), L), Wl = ridge(a.X, a.Y, 1e-3), te = lagmat(o.y.slice(T - L), L); let el = 0, eg = 0;
+          te.X.forEach((x, j) => { const yv = te.Y[j][0]; el += (yv - rpred(Wl, x)[0]) ** 2; eg += (yv - (m + sd * rpred(Wg, x.map(v => (v - m) / sd))[0])) ** 2; });
+          l += el / te.X.length / o.sig ** 2; g += eg / te.X.length / o.sig ** 2; });
+        D.loc.push(l / s.M); D.glo.push(g / s.M); }); }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-glob', P => { let cross = null; for (let i = 0; i < TG.length; i++) if (D.loc[i] < D.glo[i]) { cross = TG[i]; break; }
+      ro.set(`$T=30$：局部 $${F(D.loc[0], 3)}$，全局 $${F(D.glo[0], 3)}$ &nbsp;·&nbsp; $T=480$：局部 $${F(D.loc[6], 3)}$，全局 $${F(D.glo[6], 3)}$ &nbsp;·&nbsp; ` + (cross ? `局部首次胜出的 $T$：${cross}` : '在所有 $T$ 上全局都不差于局部'));
+      return { data: [{ x: TG, y: D.loc, mode: 'lines+markers', name: '局部（每条单独拟合）', line: { color: P.c[0], width: 2.5 } }, { x: TG, y: D.glo, mode: 'lines+markers', name: '全局（标准化后合并）', line: { color: P.c[1], width: 2.5 } }, { x: [30, 480], y: [1, 1], mode: 'lines', name: '真模型', line: { color: P.ink2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '每条序列的训练长度 T' }, type: 'log', tickvals: TG }, yaxis: { title: { text: '相对 1 步 MSE' }, range: [0.9, Math.max(1.6, ...D.loc, ...D.glo) * 1.05] } } }; });
+  })();
+
+  /* ====================== 图 3：N-BEATS ====================== */
+  function nbBasis(L, H, deg, K, per) { const tt = M.range(-L, H), Tm = tt.map(t => M.range(0, deg + 1).map(d => Math.pow(t / L, d))), Sm = tt.map(t => { const r = []; for (let k = 1; k <= K; k++) r.push(Math.sin(2 * Math.PI * k * t / per), Math.cos(2 * Math.PI * k * t / per)); return r; }); return { Tb: Tm.slice(0, L), Tf: Tm.slice(L), Sb: Sm.slice(0, L), Sf: Sm.slice(L) }; }
+  function nbFit(ctx, H, deg, K) { const L = ctx.length, B = nbBasis(L, H, deg, K, 24), th = lstsq(B.Tb, ctx), tb = B.Tb.map(r => M.sum(r.map((v, j) => v * th[j]))), r1 = ctx.map((v, i) => v - tb[i]);
+    const ts = K ? lstsq(B.Sb, r1) : [], sb = B.Sb.map(r => K ? M.sum(r.map((v, j) => v * ts[j])) : 0), r2 = r1.map((v, i) => v - sb[i]);
+    return { th, ft: B.Tf.map(r => M.sum(r.map((v, j) => v * th[j]))), fs: B.Sf.map(r => K ? M.sum(r.map((v, j) => v * ts[j])) : 0), tb, sb, v0: M.variance(ctx, 0), v1: M.variance(r1, 0), v2: M.variance(r2, 0) }; }
+  (function () {
+    const s = { mode: 'sim', d: 1, K: 3 }; let R0;
+    const ro = SC.readout('ro-nb');
+    SC.segmented('ctl-nb', { label: '数据', options: [{ value: 'toy', label: '算例' }, { value: 'sim', label: '模拟' }], value: s.mode, onChange: v => { s.mode = v; ch.update(); } });
+    SC.slider('ctl-nb', { label: '趋势次数 $d$', min: 0, max: 3, step: 1, value: s.d, onInput: v => { s.d = v; ch.update(); } });
+    SC.slider('ctl-nb', { label: '谐波数 $K$', min: 0, max: 4, step: 1, value: s.K, onInput: v => { s.K = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-nb', { seed: 1203, onResample: R => { R0 = newSeed(R); gen(); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    let S; function gen() { S = activity(SC.rng(R0), 4000, 0.004); }
+    gen();
+    const ch = SC.chart('ch-nb', P => {
+      if (s.mode === 'toy') { const xb = [1, 2, 4, 5], d = Math.min(s.d, 3), Bb = [0, 1, 2, 3].map(t => M.range(0, d + 1).map(j => Math.pow(t, j))), th = lstsq(Bb, xb), f = t => M.sum(th.map((v, j) => v * Math.pow(t, j))), xs = M.linspace(0, 5, 101);
+        ro.set(`算例：$\\bm\\theta=(${th.map(v => v.toFixed(4)).join(',\\,')})$ &nbsp;·&nbsp; $\\hat y_4=${F(f(4), 4)}$，$\\hat y_5=${F(f(5), 4)}$` + (d >= 3 ? ' &nbsp;·&nbsp; 4 个点被完全插值' : ''));
+        return { data: [{ x: [0, 1, 2, 3], y: xb, mode: 'markers', name: '回看', marker: { size: 12, color: P.c[0] } }, { x: xs, y: xs.map(f), mode: 'lines', name: `${d} 次趋势`, line: { color: P.c[1], width: 2.5 } }, { x: [4, 5], y: [f(4), f(5)], mode: 'markers+text', text: [f(4).toFixed(2), f(5).toFixed(2)], textposition: 'top center', name: '预测', marker: { size: 12, color: P.c[1], symbol: 'diamond' } }],
+          layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 't' } }, yaxis: { title: { text: 'x' } } } }; }
+      const L = 168, H = 24, o = S.length - H, ctx = S.slice(o - L, o), fut = S.slice(o, o + H), r = nbFit(ctx, H, s.d, s.K);
+      const e = { naive: [], sn: [], nb: [] }, vv = [0, 0, 0]; let cnt = 0;
+      for (let oo = L; oo < S.length - H; oo += 37) { const c = S.slice(oo - L, oo), fu = S.slice(oo, oo + H), q = nbFit(c, H, s.d, s.K); e.naive.push(mse(fu, fu.map(() => c[L - 1]))); e.sn.push(mse(fu, c.slice(L - 24))); e.nb.push(mse(fu, q.ft.map((v, i) => v + q.fs[i]))); vv[0] += q.v0; vv[1] += q.v1; vv[2] += q.v2; cnt++; }
+      ro.set(`回看方差：输入 $${F(vv[0] / cnt, 3)}$ → 趋势块后 $${F(vv[1] / cnt, 3)}$ → 季节块后 $${F(vv[2] / cnt, 3)}$ &nbsp;·&nbsp; 24 步 MSE（${cnt} 个起点）：朴素 $${F(M.mean(e.naive), 3)}$，季节朴素 $${F(M.mean(e.sn), 3)}$，N-BEATS 式 $${F(M.mean(e.nb), 3)}$`);
+      const tb = M.range(-L, 0), tf = M.range(0, H);
+      return { data: [{ x: tb.concat(tf), y: ctx.concat(fut), mode: 'lines', name: '真实', line: { color: SC.alpha(P.ink2, 0.6), width: 1.5 } },
+        { x: tb, y: r.tb.map((v, i) => v + r.sb[i]), mode: 'lines', name: '回看重构', line: { color: SC.alpha(P.c[0], 0.6), width: 1.5 } },
+        { x: tf, y: r.ft, mode: 'lines', name: '趋势块预测', line: { color: P.c[2], width: 2, dash: 'dash' } },
+        { x: tf, y: r.ft.map((v, i) => v + r.fs[i]), mode: 'lines', name: '趋势 + 季节', line: { color: P.c[1], width: 3 } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '小时（0 = 预测起点）' } }, yaxis: { title: { text: '对数活跃度' } } } }; });
+  })();
+
+  /* ====================== 图 4：patch 注意力 ====================== */
+  const PS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 72];
+  function seasonSeries(R, n) { const e = new Array(n).fill(0); for (let i = 1; i < n; i++) e[i] = 0.7 * e[i - 1] + 0.4 * R.normal(); return e.map((v, t) => Math.sin(2 * Math.PI * t / 24) + 0.5 * Math.sin(4 * Math.PI * t / 24 + 1) + v); }
+  function patchAttn(x, o, L, P, H, temp) { const q = x.slice(o - P, o), qm = M.mean(q), ks = [], vs = [], ends = [];
+    for (let e = o - H; e >= o - L + P; e -= P) { const k = x.slice(e - P, e), km = M.mean(k); ks.push(k.map(v => v - km)); vs.push(x.slice(e, e + H).map(v => v - km)); ends.push(e); }
+    const sc = ks.map(k => -M.mean(k.map((v, j) => (v - (q[j] - qm)) ** 2)) / temp), mx = Math.max(...sc), w = sc.map(v => Math.exp(v - mx)), sw = M.sum(w);
+    const a = w.map(v => v / sw), f = M.range(0, H).map(h => qm + M.sum(a.map((aj, j) => aj * vs[j][h]))); return { a, f, ends }; }
+  (function () {
+    const s = { pi: 8, L: '96' }; let R0, X, curve = null;
+    const ro = SC.readout('ro-patch');
+    SC.slider('ctl-patch', { label: 'patch 长度 $P$', min: 0, max: PS.length - 1, step: 1, value: s.pi, fmt: v => String(PS[v]), onInput: v => { s.pi = v; chA.update(); chB.update(); } });
+    SC.segmented('ctl-patch', { label: '回看 $L$', options: [{ value: '96', label: '96' }, { value: '168', label: '168' }, { value: '336', label: '336' }], value: s.L, onChange: v => { s.L = v; curve = null; chA.update(); chB.update(); } });
+    const seeder = SC.seedControl('ctl-patch', { seed: 1204, onResample: R => { R0 = newSeed(R); X = seasonSeries(SC.rng(R0), 3000); curve = null; chA.update(); chB.update(); } });
+    R0 = newSeed(seeder.rng()); X = seasonSeries(SC.rng(R0), 3000);
+    function getCurve() { if (curve) return curve; const L = +s.L; curve = PS.map(P => { const e = []; for (let o = L; o < X.length - 24; o += 7) { const r = patchAttn(X, o, L, P, 24, 0.3); e.push(mse(X.slice(o, o + 24), r.f)); } return M.mean(e); }); return curve; }
+    const chA = SC.chart('ch-patch-a', P_ => { const L = +s.L, P = PS[s.pi], o = X.length - 24, r = patchAttn(X, o, L, P, 24, 0.3), cv = getCurve();
+      ro.set(`$P=${P}$：词元数 $N=\\lfloor L/P\\rfloor=${Math.floor(L / P)}$，注意力元素 $N^2=${Math.floor(L / P) ** 2}$（逐点为 $${L * L}$） &nbsp;·&nbsp; 键数 ${r.a.length}，最大权重 $${F(Math.max(...r.a), 3)}$ &nbsp;·&nbsp; 平均 24 步 MSE $${F(cv[s.pi], 3)}$（本 $L$ 下最好：$P=${PS[cv.indexOf(Math.min(...cv))]}$，$${F(Math.min(...cv), 3)}$）`);
+      const tt = M.range(-L, 0);
+      return { data: [{ x: tt, y: X.slice(o - L, o), mode: 'lines', name: '回看窗口', line: { color: P_.c[0], width: 1.5 } },
+        { x: r.ends.map(e => e - o), y: r.a, type: 'bar', name: '注意力权重', yaxis: 'y2', marker: { color: SC.alpha(P_.c[1], 0.75) }, width: Math.max(0.8, Math.min(P, 8)) }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'rect', x0: -P, x1: 0, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P_.c[2], 0.18), line: { width: 0 } }], xaxis: { title: { text: '小时（0 = 预测起点）' } }, yaxis: { title: { text: '序列值' } }, yaxis2: { overlaying: 'y', side: 'right', range: [0, 1.05], title: { text: '权重' }, showgrid: false } } }; });
+    const chB = SC.chart('ch-patch-b', P_ => { const cv = getCurve(); return { data: [{ x: PS, y: cv, mode: 'lines+markers', line: { color: P_.c[0], width: 2.5 }, showlegend: false, hovertemplate: 'P=%{x}：%{y:.3f}<extra></extra>' }, { x: [PS[s.pi]], y: [cv[s.pi]], mode: 'markers', marker: { size: 15, color: P_.c[1] }, showlegend: false }],
+      layout: { xaxis: { title: { text: 'patch 长度 P' }, type: 'log', tickvals: PS }, yaxis: { title: { text: '平均 24 步 MSE' } } } }; });
+  })();
+
+  /* ====================== 图 5：DLinear ====================== */
+  const X5 = [10, 12, 11, 15, 14], WT5 = [0, 0, 0, -1, 2], WR5 = [0, 0, 0, 0, -0.5];
+  (function () {
+    const s = { mode: 'sim', k: 3, ll: -6 }; let R0, D = null;
+    const ro = SC.readout('ro-dlin');
+    SC.segmented('ctl-dlin', { label: '数据', options: [{ value: 'sim', label: '模拟' }, { value: 'toy', label: '算例' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-dlin', { label: '核长 $k$', min: 3, max: 25, step: 2, value: s.k, onInput: v => { s.k = v; D = null; up(); } });
+    SC.slider('ctl-dlin', { label: '$\\log_{10}\\lambda$', min: -6, max: 4, step: 0.5, value: s.ll, fmt: v => v.toFixed(1), onInput: v => { s.ll = v; D = null; up(); } });
+    const seeder = SC.seedControl('ctl-dlin', { seed: 1205, onResample: R => { R0 = newSeed(R); D = null; up(); } });
+    R0 = newSeed(seeder.rng());
+    function up() { chA.update(); chB.update(); }
+    function sim() { if (D) return D; const R = SC.rng(R0), x = activity(R, 8000, 0), L = 48, a = lagmat(x, L), A = mavgMat(L, s.k), lam = Math.pow(10, s.ll);
+      const feat = X => X.map(r => { const t = mavg(r, s.k); return t.concat(r.map((v, i) => v - t[i])); });
+      const ntr = 6000, Xtr = a.X.slice(0, ntr), Ytr = a.Y.slice(0, ntr), Xte = a.X.slice(ntr), Yte = a.Y.slice(ntr).map(r => r[0]);
+      const Wl = ridge(Xtr, Ytr, lam), Wd = ridge(feat(Xtr), Ytr, lam), wl = Wl.slice(1).map(r => r[0]), wt = Wd.slice(1, L + 1).map(r => r[0]), wr = Wd.slice(L + 1).map(r => r[0]);
+      const weq = M.range(0, L).map(j => M.sum(M.range(0, L).map(i => wt[i] * A[i][j])) + wr[j] - M.sum(M.range(0, L).map(i => wr[i] * A[i][j])));
+      D = { x: a.X[a.X.length - 1], wl, weq, ml: mse(Yte, Xte.map(r => rpred(Wl, r)[0])), md: mse(Yte, feat(Xte).map(r => rpred(Wd, r)[0])) }; return D; }
+    const chA = SC.chart('ch-dlin-a', P => { const x = s.mode === 'toy' ? X5 : sim().x, t = mavg(x, s.k), rm = x.map((v, i) => v - t[i]), ii = M.range(1, x.length + 1);
+      if (s.mode === 'toy') { const A = mavgMat(5, s.k), weq = M.range(0, 5).map(j => M.sum(M.range(0, 5).map(i => WT5[i] * A[i][j])) + WR5[j] - M.sum(M.range(0, 5).map(i => WR5[i] * A[i][j]))), f1 = M.sum(WT5.map((w, i) => w * t[i])), f2 = M.sum(WR5.map((w, i) => w * rm[i]));
+        ro.set(`$k=${s.k}$：趋势 $(${t.map(v => v.toFixed(3)).join(',')})$，余项 $(${rm.map(v => v.toFixed(3)).join(',')})$ &nbsp;·&nbsp; $W_T\\bm x^T=${F(f1, 4)}$，$W_R\\bm x^R=${F(f2, 4)}$，预测 $${F(f1 + f2, 4)}$；等价权重作用于 $\\bm x$：$${F(M.sum(weq.map((w, i) => w * x[i])), 4)}$`); }
+      else { const d = sim(); ro.set(`$k=${s.k}$，$\\lambda=10^{${s.ll}}$：测试 MSE 线性 $${F(d.ml, 5)}$，DLinear $${F(d.md, 5)}$ &nbsp;·&nbsp; 两组等价权重的最大差 $${F(Math.max(...d.wl.map((v, i) => Math.abs(v - d.weq[i]))), 4)}$`); }
+      return { data: [{ x: ii, y: x, mode: 'lines+markers', name: '输入', line: { color: SC.alpha(P.ink2, 0.7) }, marker: { size: s.mode === 'toy' ? 9 : 3 } }, { x: ii, y: t, mode: 'lines', name: '趋势（移动平均）', line: { color: P.c[0], width: 2.5 } }, { x: ii, y: rm, mode: 'lines', name: '余项', yaxis: 'y2', line: { color: P.c[1], width: 1.5, dash: 'dot' } }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '回看位置（最右 = 最近）' } }, yaxis: { title: { text: '值' } }, yaxis2: { overlaying: 'y', side: 'right', title: { text: '余项' }, showgrid: false } } }; });
+    const chB = SC.chart('ch-dlin-b', P => { if (s.mode === 'toy') { const A = mavgMat(5, s.k), weq = M.range(0, 5).map(j => M.sum(M.range(0, 5).map(i => WT5[i] * A[i][j])) + WR5[j] - M.sum(M.range(0, 5).map(i => WR5[i] * A[i][j])));
+        return { data: [{ x: M.range(1, 6), y: weq, type: 'bar', name: '等价权重', marker: { color: P.c[2] }, text: weq.map(v => v.toFixed(3)), textposition: 'outside' }], layout: { showlegend: false, xaxis: { title: { text: '回看位置' } }, yaxis: { title: { text: 'W_eq' } } } }; }
+      const d = sim(), lag = M.range(1, 49).reverse();
+      return { data: [{ x: lag, y: d.wl, mode: 'lines+markers', name: '一层线性', line: { color: P.c[0], width: 3 }, marker: { size: 5 } }, { x: lag, y: d.weq, mode: 'lines', name: 'DLinear 等价权重', line: { color: P.c[1], width: 2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '滞后（小时）' }, autorange: 'reversed' }, yaxis: { title: { text: '权重' } } } }; });
+  })();
+
+  /* ====================== 图 6：线性 vs MLP ====================== */
+  function genKind(R, kind, n) { const z = new Array(n + 200).fill(0); for (let t = 2; t < n + 200; t++) { const e = 0.5 * R.normal(); z[t] = kind === 'ar' ? 0.6 * z[t - 1] + 0.25 * z[t - 2] + e : kind === 'exp' ? (0.4 + 1.5 * Math.exp(-(z[t - 1] ** 2))) * z[t - 1] + e : 0.6 * z[t - 1] + e; }
+    if (kind === 'season') for (let t = 0; t < n + 200; t++) z[t] += Math.sin(2 * Math.PI * t / 24); return z.slice(200); }
+  (function () {
+    const s = { kind: 'exp', n: 3000 }; let R0, D;
+    const ro = SC.readout('ro-lvm');
+    SC.segmented('ctl-lvm', { label: '过程', options: [{ value: 'ar', label: '线性 AR' }, { value: 'exp', label: 'ExpAR' }, { value: 'season', label: '季节' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.slider('ctl-lvm', { label: '训练样本 $n$', min: 200, max: 4000, step: 100, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-lvm', { seed: 1206, onResample: R => { R0 = newSeed(R); up(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0), L = s.kind === 'season' ? 24 : 8, z = genKind(R, s.kind, s.n + 2000 + L), a = lagmat(z, L), y = a.Y.map(r => r[0]);
+      const Xtr = a.X.slice(0, s.n), ytr = y.slice(0, s.n), Xte = a.X.slice(s.n, s.n + 2000), yte = y.slice(s.n, s.n + 2000);
+      const W = ridge(Xtr, col(ytr)), f = mlpFit(Xtr, ytr, { seed: R0 % 1000 + 1, epochs: Math.round(Math.min(400, 60 * 3000 / s.n)) });
+      const pl = Xte.map(x => rpred(W, x)[0]), pm = Xte.map(f);
+      D = { L, Xte, yte, pl, pm, naive: mse(yte, Xte.map(x => x[L - 1])), lin: mse(yte, pl), mlp: mse(yte, pm) }; }
+    function up() { comp(); chA.update(); chB.update(); }
+    comp();
+    const chA = SC.chart('ch-lvm-a', P => { ro.set(`测试 MSE：朴素 $${F(D.naive, 3)}$，线性 $${F(D.lin, 3)}$，MLP $${F(D.mlp, 3)}$（噪声下限 0.25） &nbsp;·&nbsp; MLP − 线性 $=${F(D.mlp - D.lin, 3)}$`);
+      return { data: [{ type: 'bar', x: ['朴素（上一值）', '线性', 'MLP'], y: [D.naive, D.lin, D.mlp], marker: { color: [P.ink2, P.c[0], P.c[1]] }, text: [D.naive, D.lin, D.mlp].map(v => v.toFixed(3)), textposition: 'outside' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.25, y1: 0.25, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '测试 MSE' }, range: [0, Math.max(0.5, D.naive, D.lin, D.mlp) * 1.15] } } }; });
+    const chB = SC.chart('ch-lvm-b', P => { const k = M.range(0, 600), x1 = k.map(i => D.Xte[i][D.L - 1]), o = M.range(0, 600).sort((a, b) => x1[a] - x1[b]);
+      return { data: [{ x: x1, y: k.map(i => D.yte[i]), mode: 'markers', name: '测试点', marker: { size: 4, color: SC.alpha(P.ink2, 0.35) } }, { x: o.map(i => x1[i]), y: o.map(i => D.pl[i]), mode: 'markers', name: '线性预测', marker: { size: 4, color: P.c[0] } }, { x: o.map(i => x1[i]), y: o.map(i => D.pm[i]), mode: 'markers', name: 'MLP 预测', marker: { size: 4, color: P.c[1] } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'y(t−1)' } }, yaxis: { title: { text: 'y(t)' } } } }; });
+  })();
+
+  /* ====================== 图 7：分位数头 ====================== */
+  function wq(v, w, tau) { const o = M.range(0, v.length).sort((a, b) => v[a] - v[b]), tw = M.sum(w); let c = 0; for (const i of o) { c += w[i] / tw; if (c >= tau) return v[i]; } return v[o[o.length - 1]]; }
+  function ewmaVol(r) { const ew = new Array(r.length); ew[0] = M.variance(r.slice(0, 250), 0); for (let t = 1; t < r.length; t++) ew[t] = 0.94 * ew[t - 1] + 0.06 * r[t - 1] ** 2; return ew.map(Math.sqrt); }
+  (function () {
+    const s = { tau: 0.05 }; let R0, D;
+    const ro = SC.readout('ro-q');
+    SC.slider('ctl-q', { label: '下尾 $\\tau$', min: 0.01, max: 0.2, step: 0.01, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; up(); } });
+    const seeder = SC.seedControl('ctl-q', { seed: 1207, onResample: R => { R0 = newSeed(R); up(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const r = garch(SC.rng(R0), 8000, 0.1, 0.85), sh = ewmaVol(r), n = 4000, rt = r.slice(0, n), st = sh.slice(0, n), z = rt.map((v, i) => v / st[i]);
+      const bl = wq(z, st, s.tau), bu = wq(z, st, 1 - s.tau), cl = M.quantile(rt, s.tau), cu = M.quantile(rt, 1 - s.tau), te = r.slice(n), se = sh.slice(n), q1 = M.quantile(se, 1 / 3), q2 = M.quantile(se, 2 / 3);
+      const grp = se.map(v => (v < q1 ? 0 : v < q2 ? 1 : 2)), hc = [0, 0, 0], hb = [0, 0, 0], cn = [0, 0, 0];
+      te.forEach((v, i) => { cn[grp[i]]++; if (v < cl) hc[grp[i]]++; if (v < bl * se[i]) hb[grp[i]]++; });
+      D = { te, se, bl, bu, cl, cu, hc: hc.map((v, i) => v / cn[i]), hb: hb.map((v, i) => v / cn[i]), tc: M.sum(hc) / te.length, tb: M.sum(hb) / te.length }; }
+    function up() { comp(); chA.update(); chB.update(); }
+    comp();
+    const chA = SC.chart('ch-q-a', P => { const k = M.range(3600, 4000), pc = v => 100 * v;
+      ro.set(`$b_{${s.tau}}=${F(D.bl, 4)}$，$b_{${F(1 - s.tau, 2)}}=${F(D.bu, 4)}$ &nbsp;·&nbsp; 下尾总体击穿率：常数 $${F(D.tc, 3)}$，条件 $${F(D.tb, 3)}$ &nbsp;·&nbsp; 低 / 中 / 高波动组：常数 $${D.hc.map(v => v.toFixed(3)).join(' / ')}$，条件 $${D.hb.map(v => v.toFixed(3)).join(' / ')}$`);
+      return { data: [{ x: k, y: k.map(i => pc(D.te[i])), mode: 'markers', name: '收益', marker: { size: 3, color: SC.alpha(P.ink2, 0.6) } },
+        { x: k, y: k.map(i => pc(D.bl * D.se[i])), mode: 'lines', name: '条件分位', line: { color: P.c[1], width: 2 } }, { x: k, y: k.map(i => pc(D.bu * D.se[i])), mode: 'lines', showlegend: false, line: { color: P.c[1], width: 2 } },
+        { x: [3600, 3999], y: [pc(D.cl), pc(D.cl)], mode: 'lines', name: '常数分位', line: { color: P.c[0], width: 2, dash: 'dash' } }, { x: [3600, 3999], y: [pc(D.cu), pc(D.cu)], mode: 'lines', showlegend: false, line: { color: P.c[0], width: 2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '测试期第几天' } }, yaxis: { title: { text: '日收益（%）' } } } }; });
+    const chB = SC.chart('ch-q-b', P => ({ data: [{ type: 'bar', x: ['低波动', '中波动', '高波动'], y: D.hc, name: '常数头', marker: { color: P.c[0] } }, { type: 'bar', x: ['低波动', '中波动', '高波动'], y: D.hb, name: '条件头', marker: { color: P.c[1] } }],
+      layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: s.tau, y1: s.tau, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '下尾击穿率' } } } }));
+  })();
+
+  /* ====================== 图 8：混合分布头 ====================== */
+  function emGmm(x, K, it) { const qs = M.range(0, K).map(k => M.quantile(x, (k + 0.5) / K)); let pi = new Array(K).fill(1 / K), mu = qs.slice(), sd = M.range(0, K).map(k => M.sd(x, 0) * (0.5 + 1.5 * k / Math.max(1, K - 1)));
+    const n = x.length, g = M.range(0, n).map(() => new Float64Array(K));
+    for (let r = 0; r < (it || 200); r++) { for (let i = 0; i < n; i++) { let s = 0; for (let k = 0; k < K; k++) { g[i][k] = pi[k] * M.normPdf((x[i] - mu[k]) / sd[k]) / sd[k]; s += g[i][k]; } for (let k = 0; k < K; k++) g[i][k] /= s || 1; }
+      for (let k = 0; k < K; k++) { let nk = 0, m = 0; for (let i = 0; i < n; i++) { nk += g[i][k]; m += g[i][k] * x[i]; } m /= nk; let v = 0; for (let i = 0; i < n; i++) v += g[i][k] * (x[i] - m) ** 2; pi[k] = nk / n; mu[k] = m; sd[k] = Math.sqrt(v / nk) + 1e-6; } }
+    return { pi, mu, sd }; }
+  const gmmPdf = (m, y) => M.sum(m.pi.map((p, k) => p * M.normPdf((y - m.mu[k]) / m.sd[k]) / m.sd[k]));
+  const gmmTail = (m, c) => M.sum(m.pi.map((p, k) => p * (1 - M.normCdf(c, m.mu[k], m.sd[k]) + M.normCdf(-c, m.mu[k], m.sd[k]))));
+  function jumpy(R, n, pj) { return M.range(0, n).map(() => (R.random() < pj ? R.normal(0, 0.08) : R.normal(0.0005, 0.025))); }
+  (function () {
+    const s = { K: 2, pj: 0.05 }; let R0, xtr, xte, fits;
+    const ro = SC.readout('ro-mix');
+    SC.slider('ctl-mix', { label: '分量数 $K$', min: 1, max: 4, step: 1, value: s.K, onInput: v => { s.K = v; ch.update(); } });
+    SC.slider('ctl-mix', { label: '跳跃概率 $\\pi_J$', min: 0.01, max: 0.15, step: 0.01, value: s.pj, fmt: v => v.toFixed(2), onInput: v => { s.pj = v; gen(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-mix', { seed: 1208, onResample: R => { R0 = newSeed(R); gen(); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    function gen() { const R = SC.rng(R0); xtr = jumpy(R, 5000, s.pj); xte = jumpy(R, 5000, s.pj); fits = [1, 2, 3, 4].map(K => emGmm(xtr, K, 150)); }
+    gen();
+    const ch = SC.chart('ch-mix', P => { const m = fits[s.K - 1], nll = fits.map(f => -M.mean(xte.map(y => Math.log(gmmPdf(f, y))))), emp = M.mean(xte.map(v => (Math.abs(v) > 0.1 ? 1 : 0)));
+      ro.set(`测试 NLL：${nll.map((v, i) => `$K=${i + 1}$：$${F(v, 4)}$`).join('，')} &nbsp;·&nbsp; $P(|r|\\gt10\\%)$：模型（$K=${s.K}$）$${F(gmmTail(m, 0.1), 4)}$，经验 $${F(emp, 4)}$`);
+      const edges = M.linspace(-0.3, 0.3, 61), w = edges[1] - edges[0], cnt = new Array(60).fill(0); xte.forEach(v => { const j = Math.floor((v + 0.3) / w); if (j >= 0 && j < 60) cnt[j]++; });
+      const mids = cnt.map((_, j) => edges[j] + w / 2), xs = M.linspace(-0.3, 0.3, 301);
+      return { data: [{ type: 'bar', x: mids.map(v => 100 * v), y: cnt.map(c => (c ? c / (xte.length * w) : null)), name: '测试直方图', marker: { color: SC.alpha(P.ink2, 0.35) } },
+        { x: xs.map(v => 100 * v), y: xs.map(v => gmmPdf(m, v)), mode: 'lines', name: `${s.K} 分量混合`, line: { color: P.c[1], width: 3 } },
+        { x: xs.map(v => 100 * v), y: xs.map(v => gmmPdf(fits[0], v)), mode: 'lines', name: '单个正态', line: { color: P.c[0], width: 2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, bargap: 0, xaxis: { title: { text: '日收益（%）' } }, yaxis: { title: { text: '密度（对数刻度）' }, type: 'log', range: [-2, 1.4] } } }; });
+  })();
+
+  /* ====================== 图 9：分词 ====================== */
+  const BS = [11, 21, 51, 101, 201, 401, 1001, 4001];
+  (function () {
+    const s = { mode: 'spk', bi: 3, c: 5, spike: true }; let R0, base;
+    const ro = SC.readout('ro-tok');
+    SC.segmented('ctl-tok', { label: '数据', options: [{ value: 'spk', label: '插针' }, { value: 'toy', label: '算例' }], value: s.mode, onChange: v => { s.mode = v; ch.update(); } });
+    SC.slider('ctl-tok', { label: '箱数 $B$', min: 0, max: BS.length - 1, step: 1, value: s.bi, fmt: v => String(BS[v]), onInput: v => { s.bi = v; ch.update(); } });
+    SC.slider('ctl-tok', { label: '区间 $c$', min: 2, max: 15, step: 1, value: s.c, onInput: v => { s.c = v; ch.update(); } });
+    SC.checkbox('ctl-tok', { label: '末尾加插针 2000', value: s.spike, onChange: v => { s.spike = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-tok', { seed: 1209, onResample: R => { R0 = newSeed(R); const RR = SC.rng(R0); base = M.range(0, 30).map(() => 100 + 2 * RR.normal()); ch.update(); } });
+    R0 = newSeed(seeder.rng()); { const RR = SC.rng(R0); base = M.range(0, 30).map(() => 100 + 2 * RR.normal()); }
+    const ch = SC.chart('ch-tok', P => { const v = s.mode === 'toy' ? [96, 120, 84, 100] : (s.spike ? base.concat([2000]) : base.slice()), B = BS[s.bi], c = s.c, dl = 2 * c / (B - 1), sc = M.mean(v.map(Math.abs));
+      const tok = v.map(y => Math.min(B - 1, Math.max(0, Math.round((y / sc + c) / dl)))), dec = tok.map(j => (-c + j * dl) * sc), nn = s.mode === 'toy' ? v.length : 30, rm = Math.sqrt(M.mean(M.range(0, nn).map(i => (dec[i] - v[i]) ** 2)));
+      ro.set(`$s=${F(sc, 2)}$，$\\Delta=${F(dl, 4)}$，误差界 $s\\Delta/2=${F(sc * dl / 2, 3)}$ &nbsp;·&nbsp; ` + (s.mode === 'toy' ? `$\\bm z=(${v.map(y => (y / sc).toFixed(2)).join(',')})$，词元 $(${tok.join(',')})$，解码 $(${dec.map(y => y.toFixed(1)).join(',')})$` : `正常点重构 RMSE $${F(rm, 3)}$` + (s.spike ? `；插针 $z=${F(2000 / sc, 2)}$，解码为 $${F(dec[30], 1)}$` : '')));
+      const ii = M.range(1, v.length + 1);
+      return { data: [{ x: ii, y: v, mode: 'lines+markers', name: '原值', line: { color: SC.alpha(P.ink2, 0.6) }, marker: { size: 6 } }, { x: ii, y: dec, mode: 'lines+markers', name: '解码值', line: { color: P.c[1], width: 2, shape: 'hv' }, marker: { size: 6 } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '位置' } }, yaxis: { title: { text: '值' }, range: s.mode === 'spk' && !s.spike ? [80, 120] : null } } }; });
+  })();
+
+  /* ====================== 图 10：零样本 ====================== */
+  function synth(R, kind, n) { const phi = R.uniform(0.3, 0.95), e = new Array(n).fill(0); for (let i = 1; i < n; i++) e[i] = phi * e[i - 1] + R.normal();
+    if (kind === 'ar') return e;
+    if (kind === 'season') { const A = R.uniform(1, 3), ph = R.uniform(0, 6.3); return e.map((v, t) => 0.5 * v + A * Math.sin(2 * Math.PI * t / 24 + ph)); }
+    if (kind === 'trend') { const d = R.uniform(-0.2, 0.2); let c = 0; return e.map(v => (c += R.normal(d, 0.5)) + 0.3 * v); }
+    const ph = R.uniform(0, 6.3); return e.map((v, t) => 0.5 * v + 2 * Math.sin(2 * Math.PI * t / 168 + ph) + 0.5 * Math.sin(2 * Math.PI * t / 24)); }
+  const normWin = x => { const m = M.mean(x), sd = M.sd(x, 0) + 1e-8; return { z: x.map(v => (v - m) / sd), m, sd }; };
+  const NH = [100, 150, 200, 300, 400, 600, 1000];
+  (function () {
+    const s = { kind: 'season', nc: 300 }; let R0, Wz = null, D;
+    const ro = SC.readout('ro-zs');
+    SC.segmented('ctl-zs', { label: '目标', options: [{ value: 'season', label: '日周期（同分布）' }, { value: 'weekly', label: '周周期（分布外）' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.slider('ctl-zs', { label: '预训练序列数', min: 30, max: 300, step: 30, value: s.nc, onInput: v => { s.nc = v; Wz = null; up(); } });
+    const seeder = SC.seedControl('ctl-zs', { seed: 1210, onResample: R => { R0 = newSeed(R); up(); } });
+    R0 = newSeed(seeder.rng());
+    function pretrain() { const R = SC.rng(777), XX = [], YY = []; for (let i = 0; i < s.nc; i++) { const a = lagmat(synth(R, ['ar', 'season', 'trend'][i % 3], 400), 48, 24); a.X.forEach((x, j) => { const w = normWin(x); XX.push(w.z); YY.push(a.Y[j].map(v => (v - w.m) / w.sd)); }); } Wz = ridge(XX, YY, 1.0); }
+    function comp() { if (!Wz) pretrain(); const R = SC.rng(R0), reps = 12; D = { zs: 0, sn: 0, loc: NH.map(() => 0) };
+      for (let r = 0; r < reps; r++) { const sr = synth(R, s.kind, 1500), te = lagmat(sr.slice(1200 - 48), 48, 24); let zs = 0, sn = 0;
+        te.X.forEach((x, j) => { const w = normWin(x), f = rpred(Wz, w.z).map(v => w.m + w.sd * v); zs += mse(te.Y[j], f); sn += mse(te.Y[j], x.slice(24)); });
+        D.zs += zs / te.X.length / reps; D.sn += sn / te.X.length / reps;
+        NH.forEach((nh, k) => { const a = lagmat(sr.slice(1200 - nh, 1200), 48, 24), W = ridge(a.X, a.Y, 10); let e = 0; te.X.forEach((x, j) => { e += mse(te.Y[j], rpred(W, x)); }); D.loc[k] += e / te.X.length / reps; }); } }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-zs', P => { let cross = null; for (let k = 0; k < NH.length; k++) if (D.loc[k] < D.zs) { cross = NH[k]; break; }
+      ro.set(`零样本 $${F(D.zs, 3)}$，季节朴素 $${F(D.sn, 3)}$ &nbsp;·&nbsp; 本地（历史 100 / 200 / 1000）：$${F(D.loc[0], 3)}$ / $${F(D.loc[2], 3)}$ / $${F(D.loc[6], 3)}$ &nbsp;·&nbsp; ` + (cross ? `本地首次优于零样本的历史长度：${cross}` : '本地在所有历史长度上都不如零样本'));
+      const top = Math.min(Math.max(D.zs, D.sn) * 2.2, Math.max(...D.loc, D.zs, D.sn) * 1.05);
+      return { data: [{ x: NH, y: D.loc, mode: 'lines+markers', name: '本地岭回归（只用目标历史）', line: { color: P.c[0], width: 2.5 } }, { x: [100, 1000], y: [D.zs, D.zs], mode: 'lines', name: '零样本（预训练）', line: { color: P.c[1], width: 3 } }, { x: [100, 1000], y: [D.sn, D.sn], mode: 'lines', name: '季节朴素', line: { color: P.ink2, dash: 'dash' } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '目标序列的可用历史（点）' }, type: 'log', tickvals: NH }, yaxis: { title: { text: '24 步平均 MSE' }, range: [0, top] } } }; });
+  })();
+
+  /* ====================== 图 11：样本外 R² ====================== */
+  function oosDraw(R, n, p, r2) { /* Bartlett：W = A Aᵀ ~ Wishart_p(I, n)；β̂−β ~ N(0, σ² W⁻¹) = σ A⁻ᵀ z */
+    const A = M.range(0, p).map(() => new Float64Array(p)); for (let i = 0; i < p; i++) { A[i][i] = Math.sqrt(R.gamma((n - i) / 2, 2)); for (let j = 0; j < i; j++) A[i][j] = R.normal(); }
+    const z = M.range(0, p).map(() => R.normal()), u = new Array(p).fill(0); for (let i = p - 1; i >= 0; i--) { let s = z[i]; for (let k = i + 1; k < p; k++) s -= A[k][i] * u[k]; u[i] = s / A[i][i]; }
+    return 1 - (1 - r2) * (1 + M.sum(u.map(v => v * v)));
+  }
+  (function () {
+    const s = { lr: -2, p: 20, n: 1000 }; let R0;
+    const ro = SC.readout('ro-snr');
+    SC.slider('ctl-snr', { label: '真实 $R^2$', min: -3, max: -0.5, step: 0.1, value: s.lr, fmt: v => Math.pow(10, v).toPrecision(2), onInput: v => { s.lr = v; ch.update(); } });
+    SC.slider('ctl-snr', { label: '特征数 $p$', min: 1, max: 100, step: 1, value: s.p, onInput: v => { s.p = v; ch.update(); } });
+    SC.slider('ctl-snr', { label: '样本量 $n$', min: 200, max: 10000, step: 100, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-snr', { seed: 1211, onResample: R => { R0 = newSeed(R); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    const ch = SC.chart('ch-snr', P => { const r2 = Math.pow(10, s.lr), p = s.p, f = n => r2 - (1 - r2) * p / (n - p - 1), nst = p * (1 - r2) / r2 + p + 1, R = SC.rng(R0);
+      const ng = [200, 500, 1000, 2000, 5000, 10000].filter(n => n > p + 5), px = [], py = [], mx = [], my = []; let cur = [];
+      ng.concat([s.n]).forEach((n, gi) => { const d = M.range(0, 40).map(() => oosDraw(R, n, p, r2)); if (gi < ng.length) { d.forEach(v => { px.push(n * Math.exp(0.08 * R.normal())); py.push(v); }); mx.push(n); my.push(M.mean(d)); } else cur = d; });
+      const xs = M.linspace(Math.log10(p + 5), 4.3, 200).map(v => Math.pow(10, v));
+      ro.set(`公式：$R^2_{\\text{样本外}}=${F(r2, 4)}-${F(1 - r2, 4)}\\times\\frac{${p}}{${s.n}-${p}-1}=${F(f(s.n), 4)}$ &nbsp;·&nbsp; 当前 $n$ 的 40 次模拟：均值 $${F(M.mean(cur), 4)}$，$\\gt0$ 的比例 $${F(M.mean(cur.map(v => (v > 0 ? 1 : 0))), 3)}$ &nbsp;·&nbsp; 盈亏平衡 $n^\\star=${Math.round(nst)}$`);
+      const lo = Math.min(-0.05, f(Math.max(p + 5, 200)) * 1.1), hi = Math.max(r2 * 1.3, 0.02);
+      return { data: [{ x: px, y: py, mode: 'markers', name: '模拟', marker: { size: 4, color: SC.alpha(P.c[0], 0.35) } }, { x: mx, y: my, mode: 'markers', name: '模拟均值', marker: { size: 11, symbol: 'diamond', color: P.c[0] } }, { x: xs, y: xs.map(f), mode: 'lines', name: '公式', line: { color: P.c[1], width: 3 } }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.n, x1: s.n, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: nst, x1: nst, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[2], dash: 'dot', width: 2 } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, width: 1 } }],
+          xaxis: { title: { text: '样本量 n' }, type: 'log' }, yaxis: { title: { text: '样本外 R²' }, range: [lo, hi] } } }; });
+  })();
+
+  /* ====================== 图 12：可预测性 ====================== */
+  function garchR2star(a, b) { const m = 1 / (1 - a - b), E4 = (1 + 2 * (a + b) * m) / (1 - 3 * a * a - 2 * a * b - b * b); return (E4 - m * m) / (3 * E4 - m * m); }
+  (function () {
+    const s = { pers: 0.95, n: 6000 }; let R0, D;
+    const ro = SC.readout('ro-pred');
+    SC.slider('ctl-pred', { label: '持续性 $\\alpha+\\beta$', min: 0.5, max: 0.98, step: 0.01, value: s.pers, fmt: v => v.toFixed(2), onInput: v => { s.pers = v; up(); } });
+    SC.slider('ctl-pred', { label: '总样本（天）', min: 1000, max: 8000, step: 500, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-pred', { seed: 1212, onResample: R => { R0 = newSeed(R); up(); } });
+    R0 = newSeed(seeder.rng());
+    function r2o(X, y, n0) { const W = ridge(X.slice(0, n0), col(y.slice(0, n0))), mtr = M.mean(y.slice(0, n0)), yt = y.slice(n0), ft = X.slice(n0).map(x => rpred(W, x)[0]); return 1 - mse(yt, ft) / M.mean(yt.map(v => (v - mtr) ** 2)); }
+    function comp() { const R = SC.rng(R0), r = garch(R, s.n, 0.1, s.pers - 0.1), n0 = Math.floor(s.n / 2), q = r.map(v => v * v);
+      const a = lagmat(r, 20), b = lagmat(q, 20), c = lagmat(q, 20, 5), lv = activity(R, s.n, 0), d = lagmat(lv, 48);
+      D = [r2o(a.X, a.Y.map(v => v[0]), n0), r2o(b.X, b.Y.map(v => v[0]), n0), r2o(c.X, c.Y.map(v => M.sum(v)), n0), r2o(d.X, d.Y.map(v => v[0]), n0)]; }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-pred', P => { const st = garchR2star(0.1, s.pers - 0.1), lab = ['次日收益', '次日 r²', '5 日已实现方差', '对数成交量'];
+      ro.set(`样本外 $R^2$：${lab.map((l, i) => `${l} $${F(D[i], 4)}$`).join('，')} &nbsp;·&nbsp; $r^2$ 的理论上限 $R^{2\\star}=${F(st, 4)}$`);
+      return { data: [{ type: 'bar', x: lab, y: D, marker: { color: [P.c[0], P.c[1], P.c[2], P.c[3] || P.c[1]] }, text: D.map(v => v.toFixed(4)), textposition: 'outside', cliponaxis: false }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: 0.6, x1: 1.4, y0: st, y1: st, line: { color: P.ink2, dash: 'dash', width: 2 } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.ink2, width: 1 } }], yaxis: { title: { text: '样本外 R²' }, range: [Math.min(-0.05, ...D) - 0.1, 1] } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a14', label: 'A14 时间序列 I', x: 9, y: 10, chapter: 'A14', tip: '窗口化线性模型就是 AR；h 步预测' },
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 36, chapter: 'A11', tip: 'N-BEATS 基函数 = 最小二乘投影；样本外 R² 公式' },
+    { id: 'b14', label: 'B14 RNN', x: 9, y: 62, chapter: 'B14', tip: 'DeepAR 的骨架；GARCH 是线性 RNN' },
+    { id: 'b15', label: 'B15 Transformer', x: 9, y: 88, chapter: 'B15', tip: 'patch 词元上的注意力' },
+    { id: 'self', label: 'E12 时序深度学习', x: 45, y: 50, self: true, tip: '全局模型、N-BEATS、patch、DLinear、概率头、基础模型' },
+    { id: 'c10', label: 'C10 非参数', x: 45, y: 12, chapter: 'C10', tip: '注意力 = 核回归 / 类比预测' },
+    { id: 'c13', label: 'C13 LLM 训练', x: 45, y: 88, chapter: 'C13', tip: '预训练、分词；上下文学习见 B15' },
+    { id: 'd09', label: 'D09 分位数回归', x: 81, y: 10, chapter: 'D09', tip: '分位数头的 pinball 损失' },
+    { id: 'b18', label: 'B18 金融 ML', x: 81, y: 36, chapter: 'B18', tip: '前推验证、泄漏、回测过拟合' },
+    { id: 'e10', label: 'E10 预测评估', x: 81, y: 62, chapter: 'E10', tip: '打分规则、DM 检验、QLIKE' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 81, y: 88, chapter: 'A15', tip: 'GARCH：波动率可预测、收益不可预测' },
+  ], [
+    { from: 'a14', to: 'self' }, { from: 'a11', to: 'self' }, { from: 'b14', to: 'self' }, { from: 'b15', to: 'self' }, { from: 'c10', to: 'self' }, { from: 'c13', to: 'self' },
+    { from: 'self', to: 'd09' }, { from: 'self', to: 'b18' }, { from: 'self', to: 'e10' }, { from: 'a15', to: 'self' },
+  ], { height: 360 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-e12', () => {
+    const rows = [], R = SC.rng(12012);
+    rows.push({ name: '算例 1：样本数 $T-L-H+1=4$', analytic: 4, numeric: lagmat(TOY, 3, 2).X.length, tol: 0 });
+    { const A = [1, 0.8, 0.9, 0.5], B = [2, 1, 0.4, 0.6], sxy = v => M.sum(v.slice(1).map((x, i) => x * v[i])), sxx = v => M.sum(v.slice(0, -1).map(x => x * x)), fa = sxy(A) / sxx(A), fb = sxy(B) / sxx(B), w = sxx(A) / (sxx(A) + sxx(B));
+      rows.push({ name: '合并估计 $=\\sum w_i\\hat\\phi_i$（$0.6058$）', analytic: (sxy(A) + sxy(B)) / (sxx(A) + sxx(B)), numeric: w * fa + (1 - w) * fb, tol: 1e-12 });
+      rows.push({ name: '合并算例：$\\hat\\phi_A=0.8041$，$\\hat\\phi_B=0.5116$', analytic: 0.8041 + 0.5116, numeric: fa + fb, tol: 1e-4 }); }
+    { const rho1 = 0.5 / 0.65, rho2 = 0.5 * rho1 + 0.35, x = ar2(R, 200000, 0.5, 0.35), ac = k => M.sum(x.slice(k).map((v, i) => v * x[i])) / M.sum(x.map(v => v * v));
+      rows.push({ name: 'AR(2)：$\\rho_1=\\phi_1/(1-\\phi_2)=0.7692$（模拟 20 万点）', analytic: rho1, numeric: ac(1), tol: 0.01 });
+      rows.push({ name: 'AR(2)：$\\rho_2=\\phi_1\\rho_1+\\phi_2=0.7346$', analytic: rho2, numeric: ac(2), tol: 0.01 });
+      rows.push({ name: '习题 2：递推超额 MSE $=(\\rho_2-\\rho_1^2)^2=0.0204$', analytic: 0.0204, numeric: (rho2 - rho1 * rho1) ** 2, tol: 1e-4 });
+      const a2 = lagmat(x.slice(0, 50000), 1, 2), W = ridge(a2.X, a2.Y); rows.push({ name: '直接法 2 步系数 → $\\rho_2$（回归）', analytic: rho2, numeric: W[1][1], tol: 0.015 }); }
+    { const th = lstsq([0, 1, 2, 3].map(t => [1, t]), [1, 2, 4, 5]); rows.push({ name: '算例 2：$\\theta_1=1.4$', analytic: 1.4, numeric: th[1], tol: 1e-10 }); rows.push({ name: '算例 2：$\\hat y_4=6.5$', analytic: 6.5, numeric: th[0] + 4 * th[1], tol: 1e-10 }); rows.push({ name: '算例 2：滤波权重 $(-0.5,0,0.5,1)\\cdot\\bm x$', analytic: th[0] + 4 * th[1], numeric: -0.5 * 1 + 0 + 0.5 * 4 + 1 * 5, tol: 1e-10 }); }
+    { const ctx = activity(R, 168, 0.004), B = nbBasis(168, 24, 1, 3, 24), q = nbFit(ctx, 24, 1, 3), r1 = ctx.map((v, i) => v - q.tb[i]); rows.push({ name: '趋势块残差与趋势基正交：$\\max_j|V^{b\\top}_j(\\bm x-\\hat{\\bm x})|$', analytic: 0, numeric: Math.max(...M.range(0, 2).map(j => Math.abs(M.sum(B.Tb.map((r, t) => r[j] * r1[t]))))), tol: 1e-8 }); }
+    { const t = mavg(X5, 3), rm = X5.map((v, i) => v - t[i]); rows.push({ name: '算例 3：趋势 $x^T_3=12.667$', analytic: 38 / 3, numeric: t[2], tol: 1e-10 }); rows.push({ name: '算例 3：预测 15.5', analytic: 15.5, numeric: M.sum(WT5.map((w, i) => w * t[i])) + M.sum(WR5.map((w, i) => w * rm[i])), tol: 1e-10 }); }
+    { const x = activity(R, 3000, 0), a = lagmat(x, 24), k = 5, feat = X => X.map(r => { const t = mavg(r, k); return t.concat(r.map((v, i) => v - t[i])); }), Wl = ridge(a.X, a.Y, 1e-9), Wd = ridge(feat(a.X), a.Y, 1e-9), xt = a.X[a.X.length - 1];
+      rows.push({ name: 'DLinear ≡ 一层线性（$\\lambda\\to0$ 时预测相同）', analytic: rpred(Wl, xt)[0], numeric: rpred(Wd, feat([xt])[0])[0], tol: 1e-5 }); }
+    { const x = seasonSeries(R, 600), r = patchAttn(x, 500, 96, 1, 24, 0.3); rows.push({ name: '$P=1$：中心化后所有键等价，权重均匀 $1/N$', analytic: 1 / r.a.length, numeric: Math.max(...r.a), tol: 1e-12 }); rows.push({ name: '注意力权重之和 = 1（$P=24$）', analytic: 1, numeric: M.sum(patchAttn(x, 500, 96, 24, 24, 0.3).a), tol: 1e-12 }); }
+    rows.push({ name: '自测 3.4：$N=\\lfloor(512-16)/8\\rfloor+1=63$', analytic: 63, numeric: Math.floor((512 - 16) / 8) + 1, tol: 0 });
+    { const r = garch(R, 4000, 0.1, 0.85), sh = ewmaVol(r), z = r.map((v, i) => v / sh[i]), b = wq(z, sh, 0.05), loss = bb => M.sum(r.map((v, i) => { const u = v - bb * sh[i]; return u * (0.05 - (u < 0 ? 1 : 0)); }));
+      const grid = M.linspace(b - 0.3, b + 0.3, 601), best = grid.reduce((m, g) => (loss(g) < loss(m) ? g : m), grid[0]);
+      rows.push({ name: '加权分位数 = pinball 最小点（网格搜索）', analytic: loss(b), numeric: loss(best), tol: 1e-9 * Math.abs(loss(b)) + 1e-12 }); }
+    { const xs = M.range(0, 40000).map(() => R.normal()), grid = M.linspace(-2.2, -1.1, 221), L = q => M.mean(xs.map(v => { const u = v - q; return u * (0.05 - (u < 0 ? 1 : 0)); })), best = grid.reduce((m, g) => (L(g) < L(m) ? g : m), grid[0]);
+      rows.push({ name: 'pinball 期望在真分位数 $\\Phi^{-1}(0.05)=-1.645$ 处最小', analytic: M.normInv(0.05), numeric: best, tol: 0.04 }); }
+    { const m = { pi: [0.95, 0.05], mu: [0.0005, 0], sd: [0.025, 0.08] }, R2 = SC.rng(5), xs = jumpy(R2, 200000, 0.05), v = M.sum(m.pi.map((p, k) => p * (m.sd[k] ** 2 + m.mu[k] ** 2))) - M.sum(m.pi.map((p, k) => p * m.mu[k])) ** 2;
+      rows.push({ name: '混合方差 $\\sum\\pi_k(\\sigma_k^2+\\mu_k^2)-\\bar\\mu^2$（模拟）', analytic: v, numeric: M.variance(xs, 0), tol: 0.03 * v });
+      rows.push({ name: '混合尾部 $P(|r|\\gt10\\%)$（模拟）', analytic: gmmTail(m, 0.1), numeric: M.mean(xs.map(y => (Math.abs(y) > 0.1 ? 1 : 0))), tol: 0.001 });
+      const y0 = 0.03; rows.push({ name: '混合密度积分为 1', analytic: 1, numeric: M.integrate(y => gmmPdf(m, y), -1, 1), tol: 1e-6 }); rows.push({ name: '高斯 NLL $\\frac12\\log2\\pi\\sigma^2+\\frac{(y-\\mu)^2}{2\\sigma^2}$', analytic: 0.5 * Math.log(2 * Math.PI * 0.025 ** 2) + (y0 - 0.0005) ** 2 / (2 * 0.025 ** 2), numeric: -Math.log(M.normPdf((y0 - 0.0005) / 0.025) / 0.025), tol: 1e-10 }); }
+    { const v = [96, 120, 84, 100], s = M.mean(v), dl = 0.1, tok = v.map(y => Math.round((y / s + 5) / dl)), dec = tok.map(j => (-5 + j * dl) * s); rows.push({ name: '算例 4：词元 $(60,62,58,60)$', analytic: 60 + 62 + 58 + 60, numeric: M.sum(tok), tol: 0 }); rows.push({ name: '算例 4：最大误差 $4\\le s\\Delta/2=5$', analytic: 4, numeric: Math.max(...dec.map((d, i) => Math.abs(d - v[i]))), tol: 1e-9 }); }
+    rows.push({ name: '算例 5：$0.01-0.99\\times20/979=-0.0102$', analytic: -0.0102, numeric: 0.01 - 0.99 * 20 / 979, tol: 1e-4 });
+    { const n = 100, p = 5, r2 = 0.05, d = M.range(0, 4000).map(() => oosDraw(R, n, p, r2)); rows.push({ name: '样本外 $R^2$ 公式 vs Bartlett 模拟（$n=100,p=5,R^2=0.05$）', analytic: r2 - (1 - r2) * p / (n - p - 1), numeric: M.mean(d), tol: 0.004 }); }
+    { const n = 60, p = 4, reps = 3000; let acc = 0; for (let r = 0; r < reps; r++) { const X = M.range(0, n).map(() => M.range(0, p).map(() => R.normal())), A = M.range(0, p).map(i => M.range(0, p).map(j => M.sum(X.map(x => x[i] * x[j])))), inv = solveM(A, M.range(0, p).map(i => M.range(0, p).map(j => (i === j ? 1 : 0)))); acc += M.sum(M.range(0, p).map(i => inv[i][i])); }
+      rows.push({ name: 'Wishart：$\\E\\operatorname{tr}(X^\\top X)^{-1}=p/(n-p-1)$（直接抽 $X$）', analytic: p / (n - p - 1), numeric: acc / reps, tol: 0.003 }); }
+    rows.push({ name: '自测 3.8：$n^\\star=10\\times0.995/0.005+11=2001$', analytic: 2001, numeric: 10 * 0.995 / 0.005 + 11, tol: 1e-9 });
+    rows.push({ name: 'GARCH $R^{2\\star}(0.10,0.85)=0.0930$', analytic: 0.093, numeric: garchR2star(0.1, 0.85), tol: 5e-4 });
+    { const a = 0.08, b = 0.8, n = 400000, w = 1 - a - b; let s2 = 1, r = 0; const v2 = [], q = []; for (let t = 0; t < n; t++) { s2 = w + a * r * r + b * s2; r = Math.sqrt(s2) * R.normal(); v2.push(s2); q.push(r * r); }
+      rows.push({ name: 'GARCH $R^{2\\star}=\\Var(\\sigma^2)/\\Var(r^2)$（$\\alpha=0.08,\\beta=0.80$，模拟 40 万点）', analytic: garchR2star(a, b), numeric: M.variance(v2, 0) / M.variance(q, 0), tol: 0.01 });
+      rows.push({ name: 'A15：$\\rho_1(r^2)=\\frac{\\alpha(1-\\alpha\\beta-\\beta^2)}{1-2\\alpha\\beta-\\beta^2}$（模拟）', analytic: a * (1 - a * b - b * b) / (1 - 2 * a * b - b * b), numeric: M.corr(q.slice(1), q.slice(0, -1)), tol: 0.02 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

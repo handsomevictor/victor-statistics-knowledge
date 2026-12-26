@@ -1,0 +1,2428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G06 异常检测与市场操纵识别 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="G06">
+<main><h1>G06 异常检测与市场操纵识别：没有标签时，怎样找出「不该发生」的东西</h1>
+<p class="subtitle">一百万个账户里，操纵者可能只占千分之一，而且没有人告诉你是谁。异常检测要做三件事：给每个观测打一个「有多不寻常」的分数；决定分数多高才值得人工复核；在没有标签时判断这套分数到底有没有用。本章先整理前面几章里零散出现过的异常分数，再补上三种新方法：局部离群因子（LOF）、孤立森林（Isolation Forest）和单类支持向量机（One-Class SVM）。然后讨论没有标签时怎样评估、怎样定阈值。最后用它们识别两种操纵。一种是洗售：自己和自己或同伙成交，制造假的成交量。另一种是拉盘砸盘：先推高价格吸引别人跟风，再高位卖出。这时还要面对一个麻烦：被检测的人会改变做法来躲你。</p>
+
+<div id="toc"></div>
+
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>「异常」相对于什么？为什么报警大多是误报？</td><td>三种异常（点、上下文、集体）；分数 + 阈值；基础率</td><td>3.1</td></tr>
+<tr><td>多维数据怎样给「不寻常」打分？密度不均匀时怎么办？</td><td>马氏距离、稳健协方差 MCD、核密度 KDE、k 近邻（kNN）距离、LOF</td><td>3.2</td></tr>
+<tr><td>不估计密度，能不能直接把异常「隔离」出来？</td><td>Isolation Forest、平均路径长度 $c(n)$、子采样与掩蔽</td><td>3.3</td></tr>
+<tr><td>只有正常数据时，怎样学一个「正常区域」的边界？</td><td>One-Class SVM、对偶与 $\nu$ 性质</td><td>3.4</td></tr>
+<tr><td>每个坐标都正常、组合起来却不正常怎么办？</td><td>PCA 重构误差（SPE）与 $T^2$、自编码器</td><td>3.5</td></tr>
+<tr><td>时间序列里的尖峰、水平变化与「一段」异常怎样分工？</td><td>季节残差、控制图、窗口统计量、CUSUM</td><td>3.6</td></tr>
+<tr><td>没有标签，怎样评估检测器、怎样定阈值？</td><td>人工注入异常、精确率@k、污染率、共形 p 值 + BH</td><td>3.7</td></tr>
+<tr><td>洗售与拉盘砸盘怎样识别？操纵者适应检测器怎么办？</td><td>交易图特征 + Isolation Forest、量价联合规则、阈值博弈</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<p><strong>前面的章讲过什么，本章多了什么。</strong>前面几章已经给出一些异常分数：A16 的马氏距离，D09 的稳健协方差 MCD，E09 的稳健 z 分数与刷量指纹（虚增成交量留下的痕迹），D10 的 CUSUM 累积和。它们各解决一个具体问题，但有三件事没有回答：</p>
+<ol>
+  <li>正常数据不是一个椭圆时，用什么分数？例如有好几个簇、各处密度不同、或者形状是弯的。</li>
+  <li>没有标签时，怎样比较两种分数，怎样把分数变成报警，又怎样控制误报？</li>
+  <li>被检测的人会改变行为，怎么办？</li>
+</ol>
+<p>针对第一件事，本章新增 LOF、Isolation Forest、One-Class SVM，都有推导和手写实现；还会说明主成分分析（PCA）的重构误差和马氏距离是什么关系。针对第二件事，先留一批干净的数据，看新观测的分数在里面排第几，由名次得到 p 值，这是 C07 的共形思想；再用 A09 的 BH 方法定阈值，让误报占全部报警的平均比例不超过事先设定的数。针对第三件事，把检测者和操纵者写成一个先后行动的博弈。</p>
+<p>洗售的识别要和 E09 区分开。E09 在<em>交易所</em>层面问：这家的成交量真不真？本章在<em>账户</em>层面问：是谁在对倒，也就是互相买来卖去、制造假成交？为此要把成交画成一张图，这也是在为 G11 的网络分析做准备。</p>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">马氏距离与 $\chi^2$ 阈值（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>同样偏离 1%，对日波动 3% 的 BTC 不算什么，对日波动 0.1% 的稳定币就是大事。所以距离要用「平时的波动」作单位。有多个变量时，还要考虑它们平时怎样一起动。马氏距离同时做这两件事：</p>
+  <p>$d^2(\bm x)=(\bm x-\bm\mu)\T\Sigma^{-1}(\bm x-\bm\mu)$</p>
+  <p>$\bm\mu$ 是均值，$\Sigma$ 是协方差矩阵。数据是正态时，$d^2$ 的分布是已知的。先对数据做白化，也就是一次线性变换，让各变量方差为 1、互不相关：$\bm z=L^{-1}(\bm x-\bm\mu)\sim\N(\bm 0,I_p)$，其中 $\Sigma=LL\T$。白化后 $d^2=\|\bm z\|^2\sim\chi^2_p$，是 $p$ 个标准正态的平方和，所以阈值取分位数 $\chi^2_{p,1-\alpha}$。真实收益的尾巴比正态厚，超过阈值的比例会远高于 $\alpha$。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">MCD 与掩蔽效应（<a href="D09-robust-quantile.html">D09</a>）</div>
+  <p>算马氏距离要先估协方差，而样本协方差的崩溃点为 0：很少的坏点就能把它带偏。一簇异常会把 $\hat\Sigma$ 撑大，椭圆跟着变大，把这簇异常自己也包了进去，于是查不出来。这叫<strong>掩蔽</strong>。反过来，椭圆被异常拉歪，把正常点挤到外面变成误报，叫<strong>淹没</strong>；D09 没讲后一种，这里补上。</p>
+  <p>MCD（最小协方差行列式）的办法是只信挤得最紧的一批点：在大小为 $h\approx n/2$ 的子集中，找协方差行列式最小的那个，用它估协方差，再算稳健距离。计算时反复做「C 步」：按当前估计取距离最近的 $h$ 个点，重新估计。每做一次，行列式只会变小或不变。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">稳健 z 分数与误报预算（<a href="E09-market-data-quality.html">E09</a>）</div>
+  <p>普通的 z 分数用均值和标准差，而这两个数本身会被异常值拉走。稳健 z 分数换成中位数和 MAD。MAD 是各点到中位数的距离的中位数：</p>
+  <p>$z_i=(x_i-\operatorname{med}\bm x)/(1.4826\,\text{MAD})$</p>
+  <p>乘 1.4826，是为了让数据为正态时分母等于 $\sigma$。例如五个报价 99、100、100、101、130：中位数 100，MAD 是 1，130 的稳健 z 约为 20，一眼可见。用普通标准差算，它只有约 1.8。</p>
+  <p>阈值 $k$ 由误报预算倒推：一共检查 $N$ 次，平均能接受 $F$ 次误报，就取 $k=\Phi^{-1}(1-F/(2N))$。例如查 1 000 次、允许 1 次误报，$k\approx3.29$。除以 2 是因为偏高、偏低都算。E09 还讲过怎样在交易所层面看出刷量：量价关系、成交量 / 深度、成交规模的分布、成交的节奏。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">核密度估计（<a href="C10-nonparametric.html">C10</a>）与 kNN 距离（本章补充）</div>
+  <p>一个地方平时有没有数据，可以用密度来量。核密度估计（KDE）在每个数据点上放一个小山包，再取平均：$\hat f_h(\bm x)=\frac1n\sum_iK_h(\bm x-\bm X_i)$，带宽 $h$ 是山包的宽度。密度低的地方不寻常，所以 $-\log\hat f_h(\bm x)$ 越大越异常。</p>
+  <p>另一个办法更直接：看离第 $k$ 近的邻居有多远，记作 $r_k(\bm x)$，叫 kNN 距离。它其实也是一种密度估计。以 $\bm x$ 为中心、$r_k(\bm x)$ 为半径的球里恰有 $k$ 个点，密度约等于「点数的比例除以球的体积」：$\hat f(\bm x)\approx k/(n\,V_pr_k(\bm x)^p)$，$V_p$ 是 $p$ 维单位球的体积。距离越大，密度越低。数据密的地方球小，疏的地方球大，相当于带宽会自动调整。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">SVM 的对偶、KKT 与核技巧（<a href="B05-svm-kernels.html">B05</a>）</div>
+  <p>支持向量机（SVM）在两类点之间找一条最宽的街道。求解时常常换成等价的对偶问题，每个样本 $i$ 对应一个权重 $\alpha_i$：</p>
+  <p>$\max_{\bm\alpha}\sum\alpha_i-\frac12\sum\alpha_i\alpha_jy_iy_jk(\bm x_i,\bm x_j)$，$0\le\alpha_i\le C$，另外还有等式约束 $\sum_i\alpha_iy_i=0$。</p>
+  <p>权重的大小说明点的位置。这来自 KKT 条件里的互补松弛：一个约束要么刚好卡住，要么它的乘子是 0。$\alpha_i=0$ 的点在街道外，对边界没有影响；$0\lt\alpha_i\lt C$ 的点正好在街道边上；$\alpha_i=C$ 的点越了界。</p>
+  <p>核函数 $k(\bm x,\bm y)=\langle\varphi(\bm x),\varphi(\bm y)\rangle$ 直接给出两个点在高维特征空间里的内积，不用真的算出高维特征 $\varphi$。SMO 是求解对偶的算法，每次只更新一对 $\alpha$。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">PCA 与重构误差（<a href="B09-dimensionality-reduction.html">B09</a>）</div>
+  <p>PCA 找数据散布最大的几个方向，用它们代替原来的很多变量。做法是对协方差矩阵做特征分解 $S=V\Lambda V\T$：特征向量是方向，特征值 $\lambda_j$ 是沿这个方向的方差。只留前 $k$ 个方向，再把数据还原回去，会差一点，差的部分叫重构误差：</p>
+  <p>$\frac1n\sum\|\bm z_i-V_kV_k\T\bm z_i\|^2=\sum_{j\gt k}\lambda_j$</p>
+  <p>右边说，平均误差正好是丢掉的那些方向的方差之和。用任何别的 $k$ 维子空间，误差都不会更小。自编码器是用神经网络做同一件事；如果网络是线性的，它学到的正是这个子空间。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">CUSUM 与控制图（<a href="D10-changepoint-smc.html">D10</a>）</div>
+  <p>单点控制图每次只看当前的偏离，超过阈值就报警。它擅长抓<em>瞬时</em>的大偏离，但每次只偏一点点、一直偏下去的变化，它看不见。CUSUM（累积和）把小偏离攒起来：</p>
+  <p>$S_t=\max(0,S_{t-1}+\ell_t)$，$S_t\ge h$ 报警。</p>
+  <p>要查「标准正态的均值变成了 $\delta$」，每步加的量取 $\ell_t=\delta(z_t-\delta/2)$。没有变化时它平均是负的，$S_t$ 总会回到 0；变化之后它平均是正的，$S_t$ 一路往上爬。所以 CUSUM 擅长抓<em>持续</em>的小变化。没有变化时，平均要等多久才误报一次，记作 $\text{ARL}_0$。它有一个下限：$\text{ARL}_0\ge e^h$，所以 $h$ 越高，误报越少。如果数据前后相关，要先把相关性去掉再监控。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">BH 程序与共形的秩均匀性（<a href="A09-multiple-testing.html">A09</a>、<a href="C07-conformal-prediction.html">C07</a>）</div>
+  <p>一次做 $m$ 个检验，误报会很多。BH 方法控制的是错误发现率（FDR）：报出来的「发现」里，平均有多大比例是假的。做法是把 p 值从小到大排好，取 $k=\max\{i:p_{(i)}\le iq/m\}$，拒绝前 $k$ 个。各检验独立，或满足 PRDS（一种正相关条件）时，$\text{FDR}\le\frac{m_0}{m}q$，$m_0$ 是其中真正没问题的个数。</p>
+  <p>共形预测用到的事实是：如果 $S_1,\dots,S_{n+1}$ 可交换（打乱顺序，分布不变）且没有并列，那么最后一个排第几名是完全随机的，$S_{n+1}$ 的秩在 $\{1,\dots,n+1\}$ 上均匀。3.7 节用它造 p 值。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">精确率、召回率与 PR 曲线（<a href="B02-model-evaluation.html">B02</a>）；逆向归纳（<a href="E01-game-theory-1.html">E01</a>）</div>
+  <p>精确率问「报出来的里面有多少是真的」，$=\text{TP}/(\text{TP}+\text{FP})$。召回率问「真的里面抓到了多少」，$=\text{TP}/(\text{TP}+\text{FN})$。TP 是报对的，FP 是误报，FN 是漏报。AUC 是随机挑一个异常和一个正常点，异常的分数更高的概率。异常极少时，AUC 会显得很好看，而你真正能看的只有前几十个报警。这时更有用的是前 $k$ 个报警的精确率，记作 precision@k。</p>
+  <p>逆向归纳（E01）用在有先后的博弈里：先行动的人先想清楚「对方看到我的选择后会怎么做」，再倒过来决定自己怎么选。本章补充一点：先行动的人还可以公开承诺一条带随机性的规则。先行动者叫领导者，这类博弈叫 Stackelberg 博弈。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>点异常</td><td>point anomaly</td><td>单个观测相对于整体分布就不寻常</td></tr>
+<tr><td>上下文异常</td><td>contextual anomaly</td><td>数值本身常见，在它的上下文（时刻、品种）中不寻常</td></tr>
+<tr><td>集体异常</td><td>collective anomaly</td><td>单看都正常，合在一起（一段时间、一组账户）才不寻常</td></tr>
+<tr><td>污染率</td><td>contamination</td><td>训练数据中异常的比例；sklearn 里同名的参数只用来定阈值</td></tr>
+<tr><td>掩蔽 / 淹没</td><td>masking / swamping</td><td>掩蔽：异常成簇，互相掩护，查不出来；淹没：正常点被异常带偏的模型挤成误报</td></tr>
+<tr><td>局部离群因子</td><td>local outlier factor (LOF)</td><td>邻居周围有多密，除以自己周围有多密；约为 1 是正常，远大于 1 是异常</td></tr>
+<tr><td>可达距离</td><td>reachability distance</td><td>$p$ 到 $o$ 的距离，但太近时按 $o$ 的 $k$ 距离算：$\max(k\text{-dist}(o),d(p,o))$</td></tr>
+<tr><td>孤立森林</td><td>Isolation Forest (IF)</td><td>随机切分直到每个点被单独隔离；越早被隔离越异常</td></tr>
+<tr><td>路径长度</td><td>path length $h(\bm x)$</td><td>切几刀才能把这个点单独分开；叶节点里还剩多个点时，加上估计的剩余刀数 $c(\cdot)$</td></tr>
+<tr><td>子采样大小</td><td>subsampling size $\psi$</td><td>每棵孤立树只用 $\psi$ 个随机样本（默认 256）</td></tr>
+<tr><td>单类 SVM</td><td>One-Class SVM</td><td>只用正常数据画一条边界：在特征空间中把数据与原点以最大间隔分开</td></tr>
+<tr><td>平方预测误差</td><td>SPE / Q statistic</td><td>数据偏离「平时一起动的样子」有多远，也就是到主成分子空间的距离平方 $\|\bm z-V_kV_k\T\bm z\|^2$</td></tr>
+<tr><td>Hotelling $T^2$</td><td>Hotelling's $T^2$</td><td>顺着「平时一起动」的方向走了多远，用各方向平时的方差（特征值）作单位</td></tr>
+<tr><td>精确率@k</td><td>precision@k</td><td>分数最高的 $k$ 个观测中真异常的比例</td></tr>
+<tr><td>注入异常</td><td>anomaly injection</td><td>人为加入已知异常来评估检测器</td></tr>
+<tr><td>共形 p 值</td><td>conformal p-value</td><td>看新点的分数在一批干净数据的分数里排第几，由名次得到的 p 值；不需要知道数据的分布</td></tr>
+<tr><td>洗售交易</td><td>wash trading</td><td>自己和自己（或同伙）对倒的成交，资产实际上没有换主人</td></tr>
+<tr><td>拉盘砸盘</td><td>pump-and-dump</td><td>推高价格吸引跟风，再高位卖出</td></tr>
+<tr><td>环路占比</td><td>loop share</td><td>一个账户的成交量里，大约有多大比例落在 A→B→A（2 环）或 A→B→C→A（3 环）这样的闭合环路上；同一笔成交可能被几个环重复计算，超过 1 时按 1 算</td></tr>
+<tr><td>堆积</td><td>bunching</td><td>很多人的行为刚好停在阈值的正下方</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A16 马氏距离；D09 MCD；E09 稳健 z 与刷量指纹</li>
+      <li>C10 核密度；B04 k 近邻；B05 SVM 对偶与核</li>
+      <li>B09 PCA；D10 CUSUM；A09 BH 方法；C07 共形预测</li>
+      <li>B02 精确率与 PR；E01 逆向归纳</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>区分三种异常，选对「上下文」与统计量，算出基础率下的精确率</li>
+      <li>手算 LOF 与 Isolation Forest 的期望路径长度，推导 $c(n)$</li>
+      <li>推导 One-Class SVM 的对偶与 $\nu$ 性质，用重构误差抓「相关性破裂」</li>
+      <li>没有标签时，用注入异常和精确率@k 评估检测器，用共形 p 值 + BH 定阈值</li>
+      <li>用交易图特征识别洗售账户，预判操纵者对阈值的适应</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：「不寻常」永远是相对于某个参照说的</h2>
+<p>设想你负责一家交易所的市场监控，规则很简单：小时成交量超过均值 3 个标准差就报警。用了一个月，你发现三件事。</p>
+<ul>
+  <li>报警几乎都落在美股开盘这类本来就活跃的时段。规则能抓到的，只有绝对数值特别大的那种，叫<strong>点异常</strong>。</li>
+  <li>有一天凌晨 4 点，成交量达到了平时下午的水平。对凌晨来说这很不正常，规则却没有报警，因为和全天所有时刻放在一起看，这个数并不突出。这叫<strong>上下文异常</strong>。</li>
+  <li>某个小币种连续 6 小时温和放量、价格慢慢上涨，随后暴跌。每个小时单看都没过阈值，连起来看才可疑。这叫<strong>集体异常</strong>。</li>
+</ul>
+<p>规则漏掉后两种，不是因为 3 这个数选得不好，而是因为它拿错了东西作比较。凌晨应该和凌晨比，一段时间应该作为一段来看。</p>
+<p>再看账户。假设有一百万个账户，操纵者约占千分之一，也就是 1 000 人。你的模型能抓住其中 90%，误报率只有 1%，听起来很好。算一下人数：抓到的真异常 900 个；正常账户有 999 000 个，其中 1% 被误报，是 9 990 个。报警名单里只有 8.3% 是真的（Python [1]）。问题出在<strong>基础率</strong>，也就是异常本来占多大比例：异常越稀少，误报率就要压得越低，名单才有用。</p>
+<p>后来你找到一批对倒账户：A 卖给 B，B 卖给 C，C 又卖回 A，每个人的净头寸几乎不变。你写了一条规则「净买卖接近 0」，结果把做市商全标了出来，因为他们的工作就是同时挂买单和卖单，净买卖同样接近 0。加上「对手方很集中」，才抓住真正的对倒者。可是三周后，这批人开始和散户做些真实成交，把集中度冲淡，规则又失灵了。这是第三个教训：<strong>被检测的人会适应</strong>。市场监控不是一次性的考试，而是一场反复进行的博弈。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 异常的类型、分数与基础率</h3>
+<p>第 2 节的监控规则漏掉了两种异常，因为它比错了对象，也就是参照选错了。这一节先把「参照」写清楚，再算一笔账：为什么报警大多是误报。</p>
+<p>Hawkins（1980）给异常下过一个定义：「与其他观测差别大到让人怀疑它来自另一种机制」的观测。照这个说法，数据可以看成两种来源混在一起，写成 $(1-\pi)P_0+\pi P_1$。$P_0$ 是正常数据的分布，$P_1$ 是异常的分布，$\pi$ 是异常占的比例，很小。</p>
+<p>麻烦在于 $P_1$：异常花样很多，还会变，我们事先不知道它长什么样。所以多数方法不去管 $P_1$，只描述 $P_0$，再问一个新观测「如果它是正常的，有多不可能出现」。越不可能，分数越高。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">异常检测 = 分数 + 阈值</div>
+  <p>异常分数 $s:\mathcal X\to\R$ 给每个观测一个数，越大越异常。再定一个阈值 $\tau$，报警规则是 $\hat y(\bm x)=\ind\{s(\bm x)\gt\tau\}$：超过就报 1，否则报 0。三种异常对应三种「参照」：</p>
+  <ul style="margin:0">
+    <li><strong>点异常</strong>：和所有数据比。$s(\bm x)$ 相对于整体分布 $P_0$；</li>
+    <li><strong>上下文异常</strong>：只和同类情形比。$s(\bm x\mid\bm c)$ 相对于条件分布 $P_0(\cdot\mid\bm c)$，$\bm c$ 是上下文，例如几点钟、哪个币种、哪类账户；</li>
+    <li><strong>集体异常</strong>：把一组观测当成一个整体来看。$s(\bm x_{t-w+1:t})$ 由最近 $w$ 个观测一起算出，其中每一个 $\bm x_t$ 单独的分数可以都不高。</li>
+  </ul>
+</div>
+<p><strong>报警里有多少是真的。</strong>有了阈值，分数就变成了决策。决策好不好，要看三个量：</p>
+<ul>
+  <li>基础率 $\pi=\P(\text{异常})$：异常本来占多大比例；</li>
+  <li>检出率 $\text{TPR}=\P(s\gt\tau\mid\text{异常})$：异常被报出来的概率；</li>
+  <li>误报率 $\text{FPR}=\P(s\gt\tau\mid\text{正常})$：正常的被错报的概率。</li>
+</ul>
+<p>我们真正关心的是反过来的概率：已经报警了，它是真异常的概率有多大。这就是精确率，用贝叶斯公式来算：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{精确率}=\P(\text{异常}\mid s\gt\tau) &= \frac{\P(s\gt\tau\mid\text{异常})\,\P(\text{异常})}{\P(s\gt\tau)} && \text{贝叶斯公式（A01）} \\
+&= \frac{\pi\,\text{TPR}}{\pi\,\text{TPR}+(1-\pi)\,\text{FPR}} && \text{全概率公式展开分母} \\
+&\approx \frac{\pi}{\pi+\text{FPR}/\text{TPR}}\quad(\pi\ll1) && \text{要精确率达到 }1/2\text{，需要 }\text{FPR}\lesssim\pi\,\text{TPR}
+\end{aligned}
+$$
+</div>
+<p>第二行的分子是「真异常且报警」，分母再加上「正常却报警」。第三行说明谁在起作用：$\pi$ 很小时，精确率取决于 $\text{FPR}/\text{TPR}$ 和 $\pi$ 谁更大。想让报警有一半是真的，误报率就要压到和 $\pi$ 差不多小。</p>
+<p>代入第 2 节的数：$\pi=0.001$、$\text{TPR}=0.9$。误报率 $\text{FPR}=1\%$ 时，精确率只有 0.083；降到 $\text{FPR}=0.1\%$，才到 0.474（Python [1]）。实际工作里，更自然的约束往往是「每天只能复核 $k$ 个」，那就直接看前 $k$ 个里有几个是真的，这就是 3.7 节的 precision@k。</p>
+
+<p><strong>三种异常，三种统计量。</strong>用一段模拟的小时成交量来看参照有多重要。成交量取对数，写成三部分之和：</p>
+<p>$y_t=\mu+s(h_t)+u_t$</p>
+<p>$\mu$ 是平均水平。$s(h)$ 是日内季节项，只取决于钟点 $h_t$：欧美时段重叠时最高，对数尺度上约 $\pm0.5$。这里的 $s$ 取自季节（seasonal），不是上面框里的异常分数。$u_t$ 是 AR(1) 噪声，也就是这一小时的波动有一部分延续自上一小时。针对三种异常，各配一个统计量：</p>
+<ul>
+  <li>全局 z：减去总均值，除以总标准差。它只能抓点异常。</li>
+  <li>季节残差 z：先减去同一钟点的平常水平，得到残差 $r_t$，再换算成稳健 z 分数。它能抓上下文异常。</li>
+  <li>6 小时窗口：把最近 $w=6$ 个小时的残差加起来，$\sum_{j\lt w}r_{t-j}$，再除以「6 小时之和」平时的波动幅度，换算成稳健 z 分数。它抓集体异常：每小时偏一点，加起来就明显了。</li>
+</ul>
+<p>Python [1] 模拟了 300 条路径，阈值都取 4，检出率如下：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>统计量</th><th>点异常</th><th>上下文异常</th><th>集体异常</th><th>其余时刻平均误报（次）</th></tr></thead>
+<tbody>
+<tr><td>全局 z</td><td>0.88</td><td>0.00</td><td>0.00</td><td>0.00</td></tr>
+<tr><td>季节残差 z</td><td>0.98</td><td>0.96</td><td>0.19</td><td>0.13</td></tr>
+<tr><td>6 小时窗口</td><td>0.01</td><td>0.02</td><td>0.58</td><td>0.22</td></tr>
+</tbody></table></div>
+<p>没有一个统计量能抓住全部三种。只换参照、不动阈值，上下文异常的检出率就从 0 升到 0.96。几个统计量可以一起用，代价是误报也会加在一起。</p>
+
+<div class="viz" id="viz-types">
+  <p class="viz-title"><span class="viz-no">图 1</span>三种异常与三种统计量</p>
+  <p class="viz-desc">这张图让你看到：同一段数据，换一个参照，能抓到的异常就不一样。数据是 60 天的小时对数成交量（季节项 + AR(1) 噪声，$\phi=0.3$），阴影处人为加了三个异常。第 10 天 15 点是点异常（$+1.6$），第 25 天凌晨 4 点是上下文异常（$+1.5$），第 40 天 2–7 点是集体异常（每小时 $+0.6$）。上图是成交量和报警点；下图是所选的统计量，横线是阈值。</p>
+  <div class="controls" id="ctl-types"></div>
+  <div class="sc-chart" id="ch-types-v" style="height:260px"></div>
+  <div class="sc-chart" id="ch-types-s" style="height:220px"></div>
+  <div id="ro-types"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换三种统计量，看哪个阴影区出现报警点。</li>
+      <li>选「季节残差 z」，把阈值从 4 降到 3，再多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>全局 z 多数时候只标出第 10 天的点异常，偶尔连它也漏掉，从不标出另外两个。季节残差 z 标出点异常和上下文异常，因为它拿凌晨和凌晨比。窗口统计量多数时候标出集体异常，但对两个单点异常没有反应：一个小时的偏离摊到 6 小时里，就不显眼了。</li>
+      <li>把阈值降到 3，季节残差 z 也常能碰到集体异常中最大的那一小时，但其余时刻的误报变成约 1–7 个，偶尔更多。窗口统计量在阈值 4、几乎没有误报时就能做到。可见换一个合适的统计量，比降低阈值划算。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) $\pi=0.002$、TPR $=0.8$，要精确率达到 0.5，FPR 至多多少？(b) 为什么「凌晨 4 点的巨量」用全局 z 抓不到？(c) 举一个加密市场中的集体异常。</p>
+  <p><strong>答</strong>：(a) 精确率 0.5 就是真报警和误报一样多：$\pi\text{TPR}=(1-\pi)\text{FPR}$，所以 $\text{FPR}=0.0016/0.998\approx0.0016$。(b) 它的绝对数值并不夸张，只相当于活跃时段偏高的水平，全局 z 约为 2，离阈值 4 还远。只有和「凌晨 4 点平时是多少」比，它才极端。(c) 例如：一组账户在几分钟内轮流对倒；一个小币种连续几小时温和放量并上涨（拉盘）；多个预言机喂价同时轻微偏离。</p>
+</details>
+
+<h3>3.2 距离与密度：从马氏距离到 LOF</h3>
+<p>有了框架，接下来要给多维数据打分。最先想到的是马氏距离（A16），再加上 MCD（D09）防止椭圆被异常拉偏。它们都假设正常数据是<em>一个</em>椭圆。只要正常数据分成两个簇，单一椭圆就会把两簇之间的空白也圈进去，当作正常。</p>
+<p>不想假设形状，就改用密度：哪里数据稀，哪里就可疑。具体可以用 KDE 的 $-\log\hat f(\bm x)$，或者 kNN 距离 $r_k(\bm x)$，第 1 节的回顾框讲过这两个。</p>
+<p>密度也有一个更隐蔽的问题：<strong>各处的密度本来就不均匀</strong>。设想左边有一个很密的簇，点和点之间只隔 1；右边有一个很稀的簇，点和点之间隔 6。有一个点离左边的簇 3 个单位。和它的邻居比，它明显离群；可是和全部数据比，它离邻居的距离还不如右边那些正常点远，所以 kNN 和 KDE 都不会把它排在前面。</p>
+<p>LOF（局部离群因子，Breunig 等 2000）换了一个问法：不问「你周围有多密」，而是问「和你的邻居比，你周围有多稀」。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">局部离群因子 LOF（Breunig, Kriegel, Ng &amp; Sander 2000）</div>
+  <p>记 $N_k(p)$ 为 $p$ 的 $k$ 个最近邻，$k\text{-dist}(p)$ 为到第 $k$ 个近邻的距离（$k\ge1$ 为整数）。</p>
+  $$\text{reach}_k(p,o)=\max\{k\text{-dist}(o),\,d(p,o)\},\qquad \text{lrd}_k(p)=\Big(\frac1k\sum_{o\in N_k(p)}\text{reach}_k(p,o)\Big)^{-1},\qquad \text{LOF}_k(p)=\frac1k\sum_{o\in N_k(p)}\frac{\text{lrd}_k(o)}{\text{lrd}_k(p)}.$$
+  <p>$\text{lrd}$（local reachability density，局部可达密度）是「到邻居的平均可达距离」的倒数，可以看作局部密度；LOF 是邻居的平均局部密度与自己的局部密度之比。</p>
+</div>
+<p>三个式子从左到右算。第一步量距离：$d(p,o)$ 是 $p$ 到邻居 $o$ 的距离，$\text{reach}$ 是它的「可达距离」。第二步把距离变成密度：到 $k$ 个邻居平均有多远，取倒数，越近越密。第三步作比较：邻居们的密度，平均是我的几倍。LOF 等于 2，就是说邻居周围平均比我周围密一倍。</p>
+<p>为什么第一步不直接用距离，而要取 $\max$？为了平滑。如果 $p$ 和 $o$ 碰巧挨得特别近，直接取倒数，密度会大得离谱。所以规定：只要 $p$ 落在 $o$ 的 $k$ 距离球里，距离一律按 $k\text{-dist}(o)$ 算。</p>
+<p>LOF 最重要的性质是：簇内部的点，LOF 约等于 1，不管这个簇是密是疏。思路是：在密度均匀的地方，所有距离都差不多大，一比就约掉了。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{设 }p\text{ 及其所有邻居、邻居的邻居都处在一个密度近似均匀的区域} && \text{「深处在簇内部」} \\
+&\Rightarrow\ k\text{-dist}(o)\approx r\ \ \forall o\in N_k(p),\quad d(p,o)\le k\text{-dist}(p)\approx r && \text{均匀密度下 }k\text{ 距离近似相同} \\
+&\Rightarrow\ \text{reach}_k(p,o)=\max\{k\text{-dist}(o),d(p,o)\}\approx r,\quad \text{lrd}_k(p)\approx\text{lrd}_k(o)\approx1/r && \text{代入定义} \\
+&\Rightarrow\ \text{LOF}_k(p)\approx1 && \text{比值约掉 }r\text{：与簇本身有多密无关}
+\end{aligned}
+$$
+</div>
+<p>所以 1 就是「正常」的刻度，只有比邻居稀疏得多的点才会远大于 1。</p>
+<p>LOF 也有代价。要算所有点两两之间的距离，计算量是 $O(n^2)$：点数变成 2 倍，时间变成约 4 倍。分数没有概率含义，「LOF = 2.5」算不算异常没有统一标准，通常只用来排序。$k$ 也要选：太小，结果噪声大；太大，就失去了「局部」的意思。另外，如果一簇异常的点数多于 $k$，每个异常的邻居都是自己的同伙，它们会互相掩护。</p>
+
+<div class="box example">
+  <div class="box-title">手算 LOF：一维 8 个点（$k=2$）</div>
+  <p>就是上面那个情形：密集簇 $\{0,1,2\}$，稀疏簇 $\{20,26,32,38\}$，可疑点 $5$。拿 5 和稀疏簇里的正常点 26 比，kNN 距离和 LOF 各自认为谁更可疑？</p>
+  <p class="step"><b>第 1 步</b>求每个点的 $k$ 距离，也就是到第 2 近邻的距离：$0\to2$（邻居 1、2），$1\to1$（邻居 0、2），$2\to2$（邻居 1、0），$5\to4$（邻居 2、1），$20\to12$（邻居 26、32），$26\to6$（邻居 20、32），$32\to6$，$38\to12$。只看 kNN 距离，$26$ 的 6 比 $5$ 的 4 还大，正常点反而显得更「异常」。</p>
+  <p class="step"><b>第 2 步</b>算点 5 的 lrd。它到邻居 2 的可达距离是 $\text{reach}(5,2)=\max(k\text{-dist}(2)=2,\ d=3)=3$，到邻居 1 的是 $\text{reach}(5,1)=\max(1,4)=4$。平均 3.5，取倒数，$\text{lrd}(5)=1/3.5=0.2857$。</p>
+  <p class="step"><b>第 3 步</b>算它两个邻居的 lrd。先算 $\text{lrd}(2)$：$\text{reach}(2,1)=\max(1,1)=1$，$\text{reach}(2,0)=\max(2,2)=2$，平均 1.5，$\text{lrd}=0.6667$。再算 $\text{lrd}(1)$：$\text{reach}(1,0)=\max(2,1)=2$，$\text{reach}(1,2)=\max(2,1)=2$，平均 2，$\text{lrd}=0.5$。</p>
+  <p class="step"><b>第 4 步</b>邻居的平均密度除以自己的密度：$\text{LOF}(5)=\frac{(0.6667+0.5)/2}{0.2857}=\frac{0.5833}{0.2857}=2.042$。邻居周围比它周围密一倍。</p>
+  <p class="step"><b>第 5 步</b>再算点 26：$\text{reach}(26,20)=\max(12,6)=12$，$\text{reach}(26,32)=\max(6,6)=6$，平均 9，$\text{lrd}(26)=1/9$。用同样的算法，$\text{lrd}(20)=\text{lrd}(32)=1/9$，所以 $\text{LOF}(26)=1.000$。它的邻居和它一样稀，它就是正常的。</p>
+  <p>排序反过来了：可疑点 5 的 LOF 是 2.04，稀疏簇里的四个点都恰好是 1。Python [3] 与 sklearn 的 LocalOutlierFactor 给出同样的 8 个值；图 3 的「算例（一维 8 点）」模式可以复现。</p>
+</div>
+
+<div class="viz" id="viz-surf">
+  <p class="viz-title"><span class="viz-no">图 2</span>二维数据上 7 种异常分数的打分面</p>
+  <p class="viz-desc">这张图让你比较：同一批数据，7 种方法各自认为哪里「不正常」。颜色表示该处的分数在训练点分数里排在什么分位，越黄越异常。白线是报警的边界，按「报警比例 = $c$」画出，更黄的一侧会被报警。数据有 300 个点的密集簇（标准差 0.35）和 100 个点的稀疏簇（中心 (4,3)，标准差 1）。红叉是 10 个全局异常，离两个簇都远；橙叉是 6 个局部异常，紧贴密集簇，距中心 1.4–1.8。</p>
+  <div class="controls" id="ctl-surf"></div>
+  <div class="sc-chart" id="ch-surf" style="height:430px"></div>
+  <div id="ro-surf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换 7 种方法，对比两簇之间的空白区与密集簇周围的颜色。</li>
+      <li>把报警比例 $c$ 从 4% 拉到 10%，看阈值线先「吞掉」哪里。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>经典马氏距离与 MCD 的边界都是一个椭圆，两簇之间的空白区被当作正常，局部异常的 AUC 只有约 0.65–0.85。MCD 的椭圆以密集簇为中心，整个稀疏簇的分数都比局部异常还高，阈值放宽时先报警的是稀疏簇里的正常点。局部异常的 AUC 恰为 0.75 = 300/400，意思是它们只胜过了密集簇的 300 个点。</li>
+      <li>KDE 与 kNN 的阈值线贴着稀疏簇的外缘。局部异常的分数常常不如稀疏簇边缘的普通点高，它们的 AUC 是：KDE 约 0.83–0.90，kNN 约 0.93–0.96。LOF 的阈值线在密集簇周围收得很紧，局部异常 AUC 在 0.997 以上，因为它拿每个点和自己的邻居比。</li>
+      <li>Isolation Forest（IF，3.3 节讲）的阈值线带有横平竖直的延伸，例如从密集簇沿 $x_1$ 方向伸出的一条带。这是因为它每一刀都垂直于某个坐标轴。One-Class SVM（OCSVM，3.4 节讲，这里用高斯核，也叫 RBF 核）的边界是光滑的，形状随核参数 $\gamma$ 变化，见图 6。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-lof">
+  <p class="viz-title"><span class="viz-no">图 3</span>kNN 距离 vs LOF：密度不均匀时谁更可靠</p>
+  <p class="viz-desc">左右两图是同一批数据，左边按 kNN 距离打分，右边按 LOF 打分，看谁能把紧贴密集簇的橙色点排到前面。「二维（图 2 数据）」模式用图 2 的数据，圆圈标出分数最高的 16 个点。「算例（一维 8 点）」模式用上面手算的 8 个点，直接显示每个点的分数。</p>
+  <div class="controls" id="ctl-lof"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lof-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-lof-r" style="height:330px"></div>
+  </div>
+  <div id="ro-lof"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「二维（图 2 数据）」模式下，把近邻数 $k$ 从 5 拉到 40，多次重新采样。</li>
+      <li>切到「算例（一维 8 点）」，把 $k$ 设为 2 对照手算结果；再改成 1、3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>二维时，LOF 的前 16 名包含大多数局部异常，kNN 的前 16 名里混入了稀疏簇边缘的点：那里本来就稀，邻居离得远。$k$ 很小时 LOF 也会出错，把密集簇内部碰巧稀疏的点排进来，因为只看一两个邻居，偶然性太大。</li>
+      <li>算例 $k=2$ 时 LOF(5) = 2.04，稀疏簇的 LOF 全为 1，与手算一致。kNN 距离最大的是稀疏簇两端的 20 与 38，它们其实是正常点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>Python [2] 用图 2 的数据给 7 种方法打了分。AUC 为 1 是完美排序，0.5 等于乱猜：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>AUC，全部 16 个异常</th><th>AUC，只看 6 个局部异常</th></tr></thead>
+<tbody>
+<tr><td>经典马氏距离</td><td>0.873</td><td>0.684</td></tr>
+<tr><td>MCD</td><td>0.875</td><td>0.750</td></tr>
+<tr><td>KDE</td><td>0.923</td><td>0.799</td></tr>
+<tr><td>kNN 距离</td><td>0.978</td><td>0.943</td></tr>
+<tr><td>LOF</td><td>0.999</td><td>0.999</td></tr>
+<tr><td>Isolation Forest（3.3 节）</td><td>0.993</td><td>0.983</td></tr>
+<tr><td>One-Class SVM（3.4 节）</td><td>0.915</td><td>0.785</td></tr>
+</tbody></table></div>
+<p>差别主要出在局部异常上，LOF 和 Isolation Forest 最好。手写的 LOF 与 sklearn 最大只差 $3\times10^{-9}$。</p>
+<p>不要把这张表当成方法的排行榜。它只对这一种数据形状成立，3.7 节会看到，换一种异常，排名可以颠倒。另外，变量很多时，任意两点之间的距离会变得差不多大，「远」和「近」分不开，这叫距离集中。所有靠距离的方法都受它影响，这时做好特征、先降维，往往比换检测器更有用。</p>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) 一个均匀密度区域内部的点，LOF 约等于多少？为什么与密度大小无关？(b) 为什么一簇 30 个点的异常在 $k=10$ 时 LOF 可能不高？(c) 用 $\chi^2_{p,0.99}$ 做马氏距离阈值，在两簇数据上会犯什么错？</p>
+  <p><strong>答</strong>：(a) 约为 1；LOF 是密度之比，共同的尺度 $r$ 约掉了。(b) 每个异常点的 10 个近邻都在同一簇异常里，它们的局部密度彼此相近，比值约为 1。这一小簇在互相掩护，所以 $k$ 需要大于异常簇的大小。(c) 单一椭圆的中心落在两簇之间，空白区被判为正常，簇的外缘却可能被判为异常。而且整体分布不是正态，$\chi^2$ 阈值对应的 1% 误报率也不成立。</p>
+</details>
+
+<h3>3.3 Isolation Forest：异常更容易被「隔离」</h3>
+<p>前面的方法都要算距离或密度。数据有几百万行时，两两算距离太慢；密度在高维下又很难估。Liu、Ting 与 Zhou（2008）换了一个角度：异常的特点是<strong>少而不同</strong>，那就直接试试把每个点单独「切」出来要花几刀。</p>
+<p>想象纸上有一堆挤在一起的点，外加远处孤零零的一个。你闭着眼睛随便画横线和竖线，把纸切开。远处那个点周围全是空白，一两刀就单独分出来了；挤在中间的点，要切很多刀才能和邻居分开。所以不用估计密度，数刀数就行：刀数越少，越异常。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">孤立树与 Isolation Forest（Liu, Ting &amp; Zhou 2008）</div>
+  <p><strong>建树</strong>：从训练集中无放回抽 $\psi$ 个样本（默认 256）。在当前节点随机选一个特征 $q$，在这些点该特征的 $[\min,\max]$ 上均匀随机取一个分割点，把点分成两半。对每一半重复同样的动作，直到节点只剩 1 个点，或达到深度上限 $\lceil\log_2\psi\rceil$。重复建 $t$ 棵树（默认 100）。</p>
+  <p><strong>打分</strong>：$h(\bm x)$ 是 $\bm x$ 从根落到叶节点经过的边数 $e$，也就是切了几刀。若叶节点还剩 $m\gt1$ 个训练点，说明没切完，再加上 $c(m)$，即这 $m$ 个点继续分下去平均还要几刀。对所有树取平均，再换算成 0 到 1 之间的分数</p>
+  $$s(\bm x,\psi)=2^{-\E[h(\bm x)]/c(\psi)},\qquad \E[h(\bm x)]\to0\Rightarrow s\to1;\quad \E[h(\bm x)]=c(\psi)\Rightarrow s=0.5;\quad \E[h(\bm x)]\to\psi-1\Rightarrow s\to0.$$
+</div>
+<p>为什么要除以 $c(\psi)$？光说「平均 5 刀」没法判断是多是少：100 个点里 5 刀算少，8 个点里 5 刀算多。$c(\psi)$ 是「一共 $\psi$ 个点时，随便挑一个点，平均几刀被隔离」，拿它当标准刀数。刀数正好等于标准，分数是 0.5；明显少于标准，分数靠近 1，可疑；多于标准，分数低于 0.5，正常。</p>
+<p>下面求 $c(n)$。先把切法简化一下：$n$ 个点从小到大排好，中间有 $n-1$ 个间隙，每一刀等可能地落在某一个间隙里。这叫随机秩分割，只看名次，不看间隙有多宽。把平均刀数记作 $L(n)$，只有 1 个点时不用切，$L(1)=0$。思路是：先写出 $L(n)$ 和更小的 $L(k)$ 之间的关系；再把 $n$ 和 $n-1$ 的式子相减，消掉求和；最后得到一个递推，一步步加起来。</p>
+<p>第一步，按第一刀的位置分情况。第一刀本身算 1 刀，它落在每个间隙的概率都是 $\frac1{n-1}$。切完左边有 $k$ 个点、右边有 $n-k$ 个。随便挑的那个点以概率 $k/n$ 落在左边，还要再切 $L(k)$ 刀；落在右边则还要 $L(n-k)$ 刀：</p>
+<div class="derive">
+$$
+\begin{aligned}
+L(n) &= 1+\sum_{k=1}^{n-1}\frac1{n-1}\Big[\frac kn L(k)+\frac{n-k}nL(n-k)\Big] && \text{按第一刀的位置分情况} \\
+&= 1+\frac2{n(n-1)}\sum_{k=1}^{n-1}k\,L(k) && \text{两项的和相等，合并成 2 倍}
+\end{aligned}
+$$
+</div>
+<p>两项的和为什么相等？$k$ 从 1 加到 $n-1$ 时，$n-k$ 从 $n-1$ 减到 1，加的是同一批数，只是顺序反过来。</p>
+<p>第二步，消掉求和。先把上一行的 1 移到左边，再两边乘 $n(n-1)$：左边是 $n(n-1)\big(L(n)-1\big)$，右边是 $2\sum_{k=1}^{n-1}k\,L(k)$。对 $n-1$ 也写一次（$n\ge3$），两式相减，右边只剩 $k=n-1$ 那一项：</p>
+<div class="derive">
+$$
+\begin{aligned}
+n(n-1)\big(L(n)-1\big)-(n-1)(n-2)\big(L(n-1)-1\big) &= 2(n-1)L(n-1) && \text{两式相减} \\
+n\big(L(n)-1\big)-(n-2)\big(L(n-1)-1\big) &= 2L(n-1) && \text{两边除以 }n-1
+\end{aligned}
+$$
+</div>
+<p>第三步，把最后一行展开，$L(n-1)$ 的项合并，得到 $nL(n)=nL(n-1)+2$。两边除以 $n$，就是一个很简单的递推，从 $L(1)=0$ 开始一项一项加上去：</p>
+<div class="derive">
+$$
+\begin{aligned}
+L(n) &= L(n-1)+\frac2n && n=2\text{ 时一刀必然分开，}L(2)=1\text{，也符合} \\
+c(n)\equiv L(n) &= 2\sum_{j=2}^n\frac1j=2(H_n-1)=2H_{n-1}-\frac{2(n-1)}n && H_n=\textstyle\sum_{j=1}^n1/j\text{ 为调和数}
+\end{aligned}
+$$
+</div>
+<p>结论是：从 $n-1$ 个点增加到 $n$ 个点，平均只多切 $2/n$ 刀，所以 $c(n)$ 涨得很慢，大约是 $c(n)\approx2\ln n$。如果每一刀都恰好对半分，只需要 $\log_2n$ 刀；随机切要多一些，$n$ 很大时约为它的 1.39 倍。最后一种写法就是论文中的形式。算法课里也有同一个递归：在二叉搜索树里查一个不存在的数，平均要走几步。</p>
+<p>用的时候有两点要知道。第一，论文与 sklearn 不直接加出调和数，而是用近似 $H(i)\approx\ln i+0.5772$。点多时没有差别：$n=256$ 时精确 10.2487、近似 10.2448。点少时差得明显：$n=4$ 时精确 $13/6=2.1667$、近似 1.8517（Python [4]）。第二，真正的孤立树是按<em>取值</em>均匀切的，间隙越宽越容易被切中，所以实际的平均刀数不会正好等于 $c(n)$。Python [4] 中 256 个均匀分布的点平均切 10.43 刀，正态 11.31，指数 11.75，都比 $c(256)=10.25$ 略多。$c(n)$ 只是一把统一的尺子。</p>
+<p>如果所有点的分数都在 0.5 附近，说明没有哪个点特别容易切出来，这批数据里没有明显的异常。</p>
+
+<div class="box example">
+  <div class="box-title">手算期望路径长度：一维 4 个点 $\{0,1,2,10\}$</div>
+  <p>10 离其他三个点很远，应该很快被切出来。算一下平均要几刀。不设深度上限，分割点在当前节点的 $[\min,\max]$ 上均匀，所以落在哪个间隙的概率和间隙的宽度成正比。</p>
+  <p class="step"><b>第 1 步</b>第一刀 $U\sim\text{U}(0,10)$。落在 $(2,10)$ 的概率是 0.8，这时 10 被单独切出，深度 1。落在 $(1,2)$ 的概率是 0.1，右边剩 $\{2,10\}$。落在 $(0,1)$ 的概率也是 0.1，右边剩 $\{1,2,10\}$。</p>
+  <p class="step"><b>第 2 步</b>看没切出来的两种情形。$\{2,10\}$ 再切一刀必然分开，10 的深度为 2。$\{1,2,10\}$ 的下一刀 $\sim\text{U}(1,10)$：以概率 $8/9$ 落在 $(2,10)$，深度 2；以概率 $1/9$ 落在 $(1,2)$，剩 $\{2,10\}$，还要一刀，深度 3。</p>
+  <p class="step"><b>第 3 步</b>按概率加权：$\E[h(10)]=0.8\times1+0.1\times2+0.1\times\big(\tfrac89\times2+\tfrac19\times3\big)=1+\tfrac{19}{90}=1.2111$。平均一刀多一点。</p>
+  <p class="step"><b>第 4 步</b>用同样的办法算点 0。第一刀落在 $(0,1)$，概率 0.1，深度 1。落在 $(1,2)$，概率 0.1，剩 $\{0,1\}$，深度 2。落在 $(2,10)$，概率 0.8，剩 $\{0,1,2\}$；下一刀各一半的概率，要么把 0 直接切出（深度 2），要么剩下 $\{0,1\}$（深度 3），平均 2.5。合起来 $\E[h(0)]=0.1+0.2+0.8\times2.5=2.3$，几乎是 10 的两倍。</p>
+  <p class="step"><b>第 5 步</b>换算成分数。标准刀数是 $c(4)=2(H_4-1)=13/6=2.1667$，所以 $s(10)=2^{-1.2111/2.1667}=0.679$，$s(0)=2^{-2.3/2.1667}=0.479$。10 明显高于 0.5，0 略低于 0.5。如果用 sklearn 的近似 $c(4)=1.8517$，则 $s(10)=0.636$。</p>
+  <p>和代码对照。Python [4] 用 4 000 棵手写孤立树得到 0、1、2、10 的平均刀数 $\E[h]=(2.297,\ 2.894,\ 2.503,\ 1.211)$，与精确值 $(2.3,\ 2.889,\ 2.5,\ 1.211)$ 一致。sklearn 取 $\psi=4$ 时给 10 的分数是 0.633，理论值是 0.636。这时树的深度上限只有 2，但没有影响：到了上限最多还剩 2 个点，修正项 $c(2)=1$ 正好等于再切一刀。图 4 的「算例 {0,1,2,10}」模式可以复现。</p>
+</div>
+
+<div class="viz" id="viz-itree">
+  <p class="viz-title"><span class="viz-no">图 4</span>孤立树：异常点更早被隔离</p>
+  <p class="viz-desc">这张图让你看到随机切分怎样把离群的点先切出来，以及要多少棵树，平均刀数才稳定。「算例 {0,1,2,10}」模式：左图是最后一棵树切在哪里，竖线旁的数字是第几层切的；右图是随着树的数量增加，4 个点的平均路径长度怎样变化，虚线是精确期望。「二维」模式：数据一共 256 个点，其中 254 个来自标准正态，另外放了一个异常点 (2.8, 2.8)（红）与一个中心点（蓝）。左图是一棵树的全部切分；右图是这两个点在多棵树上路径长度的分布。</p>
+  <div class="controls" id="ctl-itree"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-itree-l" style="height:340px"></div>
+    <div class="sc-chart" id="ch-itree-r" style="height:340px"></div>
+  </div>
+  <div id="ro-itree"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「算例 {0,1,2,10}」模式：把「树的数量」从 1 拉到 3 000，看平均路径长度如何收敛到虚线。</li>
+      <li>切到「二维」，多次重新采样，看左图中红点所在的格子有多大。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>树少时平均路径长度上下跳动，因为每棵树都是随机切的，几棵树的平均靠不住。几千棵树后，10 的平均深度稳定在 1.21 附近，0 在 2.3 附近，分数 $s(10)\approx0.64$（用 sklearn 的 $c$）。</li>
+      <li>二维时，红点几乎总在一个很大的格子里，因为它周围没有别的点，几刀就被单独分开。它的路径长度多在 2–8 之间，平均约 3.9–5.1，分数约 0.71–0.77。蓝点在中心的小格子里，路径长度平均约 13.3–13.9，分数约 0.39–0.41。这个数比 8 层的深度上限大，是因为叶节点里还剩不少点，要加上修正 $c(\cdot)$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>子采样与掩蔽。</strong>每棵树为什么只抽 $\psi$ 个点，不用全部数据？省时间只是一半的原因。另一半是对付成簇的异常，例如同一个操纵者的一批账户，或者同一个故障产生的一批坏点。用全部数据建树时，这批异常自己挤成一团，看上去像一个小的正常簇，要很多刀才分得开。这就是掩蔽。只抽一小部分时，每棵树里只剩几个簇内的点，旁边又是空白，很快就被隔离。</p>
+<p>Python [5] 在 1 000 个正常点旁边加了一个 100 点的紧密异常簇。$\psi=16,64,256,1000$ 时，AUC 依次是 1.000、0.997、0.920、0.857：抽得越多，反而越差。如果异常簇只有 10 个点，四种 $\psi$ 的 AUC 都在 0.99 以上，选哪个都行。</p>
+<p>另一个弱点来自切法。每一刀都垂直于坐标轴，所以分数的等高线会沿坐标轴方向拖出假的条带，图 2 里能看到。扩展孤立森林（Hariri 等 2021）改用随机方向的斜切来避免。</p>
+
+<div class="viz" id="viz-psi">
+  <p class="viz-title"><span class="viz-no">图 5</span>子采样大小 $\psi$ 与掩蔽</p>
+  <p class="viz-desc">这张图让你看到：异常成簇时，每棵树抽的点越多，越难发现它们。数据是 1 000 个标准正态点，加一个以 (3.5, 3.5) 为中心、标准差 0.15 的异常簇，簇里有 $m$ 个点。左图用颜色显示所选 $\psi$ 下每个点的分数；右图是 Isolation Forest（100 棵树）的 AUC 随 $\psi$ 的变化，横轴是对数刻度。</p>
+  <div class="controls" id="ctl-psi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-psi-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-psi-r" style="height:330px"></div>
+  </div>
+  <div id="ro-psi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「异常簇大小 m」从 10 拉到 150，看右图的曲线。</li>
+      <li>在 $m=100$ 时把「左图 ψ」从 16 换到 1 000，看右上角那一簇的颜色。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$m$ 小时，AUC 在所有 $\psi$ 下都接近 1。$m$ 增大后，右图曲线向右下倾斜：$\psi$ 越大，抽进每棵树的同伙越多，掩蔽越严重。</li>
+      <li>$\psi=16$ 时异常簇的颜色最亮。$\psi=1000$ 时颜色明显变浅，分数接近正常点，因为要分开这一团密集的点，得切很多刀。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) $c(3)$ 等于多少？用递归 $L(n)=L(n-1)+2/n$ 验证。(b) 一个点的平均路径长度恰好等于 $c(\psi)$，分数是多少？(c) 为什么 Isolation Forest 不需要计算任何距离？</p>
+  <p><strong>答</strong>：(a) $L(2)=1$，$L(3)=1+2/3=5/3$。直接算也一样：3 个点的第一刀以 1/2 概率切成 (1,2) 或 (2,1)，被单独切出的点深度 1，另两个深度 2，平均 $(1+2+2)/3=5/3$。(b) $2^{-1}=0.5$。(c) 它只用每个特征的取值范围和随机分割点。建树的计算量是 $O(t\psi\log\psi)$，给一个点打分是 $O(t\log\psi)$，都与样本量 $n$ 无关。这是它适合大规模监控的主要原因。</p>
+</details>
+
+<h3>3.4 One-Class SVM：只用正常数据画一条边界</h3>
+<p>有时你手上有一段确认正常的数据，想直接画一条边界：里面算正常，外面算异常。普通的 SVM 用不上，因为它要两类样本才能找分界，而这里只有一类。</p>
+<p>Schölkopf 等人（2001）的办法是把<em>原点</em>当作另一类的代表：在核特征空间里找一个超平面，把数据和原点以最大间隔分开，落在原点一侧的就是异常。</p>
+<p>为什么原点可以代表「异常」？以高斯核 $k(\bm x,\bm y)=e^{-\gamma\|\bm x-\bm y\|^2}$ 为例。它量两个点有多像：同一个点是 1，离得越远越接近 0。一个新点如果和所有训练点都离得很远，它和每个训练点的核函数值都接近 0，也就是和它们的内积都接近 0。这和原点的表现一样，因为原点和任何点的内积都是 0。所以在特征空间里，离数据很远的点会和原点落在超平面的同一侧。</p>
+<p>注意，这不是说它离原点更近。高斯核下 $k(\bm x,\bm x)=1$，每个点在特征空间里到原点的距离都是 1，不同的只是方向。这个解释也只适用于高斯核这类「越远越接近 0」的核，换成线性核就不能这样理解。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">$\nu$-One-Class SVM（Schölkopf et al. 2001）</div>
+  $$\min_{\bm w,\bm\xi,\rho}\ \frac12\|\bm w\|^2+\frac1{\nu n}\sum_{i=1}^n\xi_i-\rho\qquad\text{s.t.}\ \ \langle\bm w,\varphi(\bm x_i)\rangle\ge\rho-\xi_i,\ \ \xi_i\ge0.$$
+  <p>$\nu\in(0,1]$ 控制越界比例，$\rho$ 为偏移，$\xi_i$ 为松弛变量。决策函数 $f(\bm x)=\langle\bm w,\varphi(\bm x)\rangle-\rho$，$f\lt0$ 判为异常。</p>
+</div>
+<p>约束说的是：每个训练点的得分 $\langle\bm w,\varphi(\bm x_i)\rangle$ 要达到门槛 $\rho$，达不到的，差多少就记作 $\xi_i$。目标函数有三项。原点到超平面的距离是 $\rho/\|\bm w\|$，所以让 $\|\bm w\|$ 小、让 $\rho$ 大，就是把间隔拉宽。中间那一项是越界的罚款，单价是 $\frac1{\nu n}$：$\nu$ 越小，罚得越重，越界的点越少。</p>
+<p>直接解这个问题要用到高维的 $\varphi$，算不了。和 B05 一样，换成对偶问题。思路是：先把约束带着乘子写进目标，得到拉格朗日函数；再对 $\bm w$、$\bm\xi$、$\rho$ 分别求导并令导数为 0；最后代回去，只剩下乘子 $\alpha_i$ 和核函数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L &= \tfrac12\|\bm w\|^2+\tfrac1{\nu n}\textstyle\sum\xi_i-\rho-\sum\alpha_i\big(\langle\bm w,\varphi(\bm x_i)\rangle-\rho+\xi_i\big)-\sum\beta_i\xi_i && \alpha_i,\beta_i\ge0\text{ 为拉格朗日乘子} \\
+\partial_{\bm w}\mathcal L=0 &\Rightarrow \bm w=\textstyle\sum_i\alpha_i\varphi(\bm x_i) && \text{与 B05 相同：}\bm w\text{ 是数据的加权和} \\
+\partial_{\xi_i}\mathcal L=0 &\Rightarrow \alpha_i=\tfrac1{\nu n}-\beta_i\le\tfrac1{\nu n} && \beta_i\ge0\text{，所以 }\alpha_i\text{ 有上限} \\
+\partial_\rho\mathcal L=0 &\Rightarrow \textstyle\sum_i\alpha_i=1 && \rho\text{ 的系数 }-1+\textstyle\sum\alpha_i=0 \\
+\min_{\bm\alpha}\ &\tfrac12\textstyle\sum_{i,j}\alpha_i\alpha_jk(\bm x_i,\bm x_j)\quad\text{s.t. }0\le\alpha_i\le\tfrac1{\nu n},\ \sum_i\alpha_i=1 && \text{代回 }\mathcal L\text{，}\bm\xi\text{ 与 }\rho\text{ 消去} \\
+f(\bm x) &= \textstyle\sum_i\alpha_ik(\bm x_i,\bm x)-\rho && \text{代入 }\bm w\text{，内积换成核函数}
+\end{aligned}
+$$
+</div>
+<p>第五行是怎么来的？由前面三个条件，$\bm\xi$ 和 $\rho$ 在 $\mathcal L$ 里的系数都变成 0，它们消失了；和 $\bm w$ 有关的两项合起来是 $\frac12\|\bm w\|^2-\|\bm w\|^2=-\frac12\|\bm w\|^2$。对偶问题要最大化它，也就是最小化 $\frac12\|\bm w\|^2$，展开后就是核函数的双重求和。</p>
+<p>最后一行说明了怎样给新点打分：算它和每个训练点有多像，按 $\alpha_i$ 加权求和，再和门槛 $\rho$ 比。和大家都不像，得分就低于门槛，判为异常。</p>
+<p>$\nu$ 不大、$\gamma$ 也不太大时，大部分 $\alpha_i$ 是 0，这些点不参与打分。哪些点的 $\alpha_i$ 是 0，要看互补松弛：约束没有卡住，乘子就是 0。这里有两个约束，所以有两条：</p>
+<ul>
+  <li>$\alpha_i\gt0$ 时，第一个约束刚好卡住，也就是 $f(\bm x_i)=-\xi_i$；</li>
+  <li>$\beta_i\gt0$ 时，$\xi_i=0$，也就是没有越界。前面求导得到 $\alpha_i=\frac1{\nu n}-\beta_i$，所以只要 $\alpha_i$ 没到上限 $\frac1{\nu n}$，就有 $\beta_i\gt0$，这个点没有越界。</li>
+</ul>
+<p>两条合起来，训练点按 $\alpha_i$ 分成三类：</p>
+<ul>
+  <li>$\alpha_i=0\Rightarrow f\ge0$：在边界内部（或刚好在边界上），不参与打分；</li>
+  <li>$0\lt\alpha_i\lt\frac1{\nu n}\Rightarrow f=0$：正好在边界上，可以用它求出 $\rho$；</li>
+  <li>$\alpha_i=\frac1{\nu n}\Rightarrow f\le0$：越了界，或者刚好在边界上。</li>
+</ul>
+<p>$\alpha_i\gt0$ 的点叫支持向量，边界由它们决定。从这三类点可以推出 $\nu$ 的含义：你设的 $\nu$，是训练点中越界比例的上限，也是支持向量比例的下限。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">$\nu$ 性质</div>
+  <p>设 $n_{\text{out}}=\#\{i:f(\bm x_i)\lt0\}$，$n_{\text{SV}}=\#\{i:\alpha_i\gt0\}$，则 $\displaystyle\frac{n_{\text{out}}}n\le\nu\le\frac{n_{\text{SV}}}n$。若数据来自连续分布、核为解析且非常数的函数（如高斯核），则当 $n\to\infty$ 时两个比例以概率 1 都收敛到 $\nu$。</p>
+</div>
+<p>证明只用两个事实：所有 $\alpha_i$ 加起来等于 1，每个 $\alpha_i$ 最多是 $\frac1{\nu n}$。所以越界的点不能太多，支持向量又不能太少。</p>
+<div class="derive">
+$$
+\begin{aligned}
+f(\bm x_i)\lt0 &\Rightarrow \xi_i\gt0\Rightarrow\beta_i=0\Rightarrow\alpha_i=\tfrac1{\nu n} && \text{越界必有 }\xi_i\gt0\text{；互补松弛 }\beta_i\xi_i=0 \\
+1=\textstyle\sum_i\alpha_i &\ge n_{\text{out}}\cdot\tfrac1{\nu n}\ \Rightarrow\ \tfrac{n_{\text{out}}}n\le\nu && \text{只加越界的点，漏掉的 }\alpha\ge0 \\
+1=\textstyle\sum_{i:\alpha_i\gt0}\alpha_i &\le n_{\text{SV}}\cdot\tfrac1{\nu n}\ \Rightarrow\ \nu\le\tfrac{n_{\text{SV}}}n && \text{加全部支持向量，每个最多 }\tfrac1{\nu n}
+\end{aligned}
+$$
+</div>
+<p>例如 200 个训练点、$\nu$ 取 0.1：越界的点最多 20 个，支持向量至少 20 个。所以 $\nu$ 可以直接按「我愿意把百分之几的训练数据划到界外」来定。定理最后一句说的是：用高斯核时，训练数据越多，这两个比例都越接近 $\nu$。</p>
+<p>Python [6] 验证了这一点。$\nu=0.05$ 时，越界比例 0.023，支持向量比例 0.080，正好一个在下、一个在上。$\nu=0.2$ 时是 0.190 与 0.213，靠得更近。手写 SMO 的 $f$ 乘以 $\nu n$ 后与 sklearn 的决策函数一致，最大差不超过 $2\times10^{-4}$。要乘这个倍数，是因为 sklearn 用的 libsvm 把约束放大成了 $\sum\alpha_i=\nu n$。</p>
+<p><strong>和 KDE 的关系。</strong>取 $\nu=1$。这时每个 $\alpha_i$ 最多 $1/n$，加起来又要等于 1，只能是 $\alpha_i\equiv1/n$。决策函数变成 $f(\bm x)=\frac1n\sum_ik(\bm x_i,\bm x)-\rho$，在高斯核下就是 KDE（差一个固定倍数）减去一个常数。$\nu$ 比较小、$\gamma$ 又不太大时，只有少数点的权重不为 0。这时可以把 One-Class SVM 看成精简版的 KDE：同样是圈出密度高的区域，但只记住边界上和界外的点。</p>
+<p><strong>$\gamma$ 难选。</strong>$\gamma$ 决定多近才算「像」。$\gamma$ 大，边界紧贴每个点；$\gamma$ 小，边界是一个接近椭圆的大圈。没有标签时，不存在公认好用的办法来选 $\gamma$，这是实践中最大的困难。</p>
+
+<div class="viz" id="viz-ocsvm">
+  <p class="viz-title"><span class="viz-no">图 6</span>One-Class SVM：$\nu$ 与 $\gamma$</p>
+  <p class="viz-desc">左图看边界的形状，右图看 $\nu$ 性质是否成立。数据是两个簇，200 + 100 个点。左图画的是决策函数 $f$ 的等高线，白线是边界 $f=0$；空心圆是支持向量（$\alpha_i\gt0$），红点是越界点（$f\lt0$）。右图是在当前 $\gamma$ 下，越界比例与支持向量比例随 $\nu$ 的变化，虚线是 $y=\nu$。</p>
+  <div class="controls" id="ctl-ocsvm"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-oc-l" style="height:340px"></div>
+    <div class="sc-chart" id="ch-oc-r" style="height:340px"></div>
+  </div>
+  <div id="ro-ocsvm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\gamma=0.5$ 时把 $\nu$ 从 0.02 拉到 0.5，再拉到 1。</li>
+      <li>固定 $\nu=0.05$，把 $\gamma$ 从 0.1 拉到 5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>右图越界比例始终在虚线下方（或重合）、支持向量比例始终在虚线上方，和 $\nu$ 性质说的一样。$\nu$ 增大时，允许越界的点变多，边界向内收缩。$\nu=1$ 时所有点都是支持向量，等高线与 KDE 的形状相同。</li>
+      <li>$\gamma$ 小时，隔得较远的点也算「像」，边界是一个包住两簇的大椭圆，两簇之间也被判为正常。$\gamma$ 大时，只有紧挨着的点才算「像」，边界碎成围绕各个点的小岛，支持向量比例明显上升：模型在死记每个训练点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) $n=1000$、$\nu=0.03$，越界的训练点至多几个？支持向量至少几个？(b) 为什么 $\nu=1$ 时 One-Class SVM 退化为 KDE？(c) 为什么 sklearn 的 decision_function 与本节公式差一个倍数？</p>
+  <p><strong>答</strong>：(a) 至多 30 个越界，至少 30 个支持向量。(b) 约束 $0\le\alpha_i\le1/n$、$\sum\alpha_i=1$ 的唯一可行解是 $\alpha_i=1/n$，决策函数变成核的平均。(c) libsvm 把对偶变量缩放为 $0\le\alpha_i\le1$、$\sum\alpha_i=\nu n$，决策函数整体乘以 $\nu n$；符号与排序不变。</p>
+</details>
+
+<h3>3.5 重构误差：每个坐标都正常，组合起来却不正常</h3>
+<p>还有一种异常，看哪个变量都正常，合起来看才不对。同一个币在 8 家交易所的分钟收益几乎由一个共同因子驱动：市场涨，8 家一起涨。各家自己的噪声很小，只有 1–2 bp（1 bp 是 0.01%）。</p>
+<p>现在有一家报价错了 9 bp。单看这一家，收益本来就会随市场上下波动，9 bp 只有约 1 个标准差，单变量规则看不出来。可是其他 7 家都没动，只有它动了，这破坏了「8 家一起动」的结构。A16 把这种情况叫「相关性破裂」。</p>
+<p>要抓这种异常，可以用 PCA：先从正常数据里学到「平时怎样一起动」，再看新数据能不能用这个模式还原出来。还原不出来的部分叫重构误差，也叫 SPE（平方预测误差）。下面说明它和马氏距离的关系：马氏距离其实是两部分相加，SPE 对应其中的第二部分。</p>
+<div class="box prop" id="fx-6">
+  <div class="box-title">马氏距离 = 子空间内的 $T^2$ + 子空间外的加权残差</div>
+  <p>$\bm z=\bm x-\bm\mu$，$\Sigma=V\Lambda V\T$，$\lambda_1\ge\dots\ge\lambda_p\gt0$，$V_k$ 为前 $k$ 个特征向量。</p>
+  $$d^2(\bm x)=\sum_{j=1}^p\frac{(\bm v_j\T\bm z)^2}{\lambda_j}=\underbrace{\sum_{j\le k}\frac{(\bm v_j\T\bm z)^2}{\lambda_j}}_{T^2_k}+\sum_{j\gt k}\frac{(\bm v_j\T\bm z)^2}{\lambda_j},\qquad \text{SPE}_k(\bm x)=\|\bm z-V_kV_k\T\bm z\|^2=\sum_{j\gt k}(\bm v_j\T\bm z)^2.$$
+  <p>正态下 $T^2_k\sim\chi^2_k$，$\text{SPE}_k=\sum_{j\gt k}\lambda_j\chi^2_{1,j}$。这里 $\chi^2_{1,j}$ 是第 $j$ 个自由度为 1 的卡方变量，彼此独立；下标 $j$ 只是编号，不是分位数。每个 $\chi^2_1$ 的平均值是 1，所以 $\text{SPE}_k$ 的均值是 $\sum_{j\gt k}\lambda_j$。若 $\lambda_{k+1}=\dots=\lambda_p=\sigma^2$，则 $\text{SPE}_k/\sigma^2\sim\chi^2_{p-k}$，$d^2=T^2_k+\text{SPE}_k/\sigma^2$。</p>
+</div>
+<p>怎样读这个式子？$\bm v_j\T\bm z$ 是数据沿第 $j$ 个方向走了多远，$\lambda_j$ 是这个方向平时的方差。前 $k$ 个方向是「平时一起动」的方向，$T^2_k$（Hotelling $T^2$）量的是顺着它们走得有多远。剩下的方向平时几乎不动，$\text{SPE}_k$ 量的是数据往这些方向偏了多少。推导的思路是：把协方差矩阵拆成一个个互相垂直的方向，每个方向单独算，再加起来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Sigma^{-1} &= V\Lambda^{-1}V\T=\textstyle\sum_j\lambda_j^{-1}\bm v_j\bm v_j\T && \text{特征分解；}V\text{ 正交，}V^{-1}=V\T\text{，所以求逆只要把 }\lambda_j\text{ 换成 }1/\lambda_j \\
+d^2 &= \bm z\T\Sigma^{-1}\bm z=\textstyle\sum_j(\bm v_j\T\bm z)^2/\lambda_j && \text{左右各乘 }\bm z\text{，}\bm z\T\bm v_j\bm v_j\T\bm z\text{ 就是 }(\bm v_j\T\bm z)^2 \\
+\bm z-V_kV_k\T\bm z &= \textstyle\sum_{j\gt k}(\bm v_j\T\bm z)\bm v_j && \bm z=\textstyle\sum_j(\bm v_j\T\bm z)\bm v_j\text{，投影就是保留前 }k\text{ 项，减掉后剩下其余的} \\
+\text{SPE}_k &= \textstyle\sum_{j\gt k}(\bm v_j\T\bm z)^2 && \bm v_j\text{ 互相垂直、长度为 1，长度平方等于各分量平方和（勾股定理）} \\
+\bm v_j\T\bm Z &\sim \N(0,\lambda_j)\ \text{独立} && \bm Z\sim\N(\bm0,\Sigma)\Rightarrow V\T\bm Z\sim\N(\bm0,\Lambda)\text{，}\Lambda\text{ 是对角阵，所以各分量独立}
+\end{aligned}
+$$
+</div>
+<p>结论是：$T^2$ 和 SPE 各管一半，而马氏距离把两半都算了进去。那为什么还要单独看 SPE？因为马氏距离的第二部分要除以很小的 $\lambda_j$。这些小特征值最难估准，估低一点，$d^2$ 就会把噪声放大很多。SPE 不除以 $\lambda_j$，所以更稳定。</p>
+<p>报警阈值可以用 Jackson–Mudholkar（1979）的近似公式，也可以直接取一批正常数据的 SPE 的分位数。工业过程监控的标准做法是两个一起看。$T^2$ 大，说明沿正常的方向走得太远，例如整个市场暴涨。SPE 大，说明离开了正常的结构，例如只有一家在动。</p>
+
+<div class="box example">
+  <div class="box-title">二维算例：相关系数 0.9 的两家交易所</div>
+  <p>两家交易所的收益都已标准化，$\Sigma=\begin{pmatrix}1&0.9\\0.9&1\end{pmatrix}$。来了两个观测：$A=(2,2)$，两家一起大涨；$B=(2,-2)$，一家涨一家跌。每个坐标的 $|z|$ 都是 2，单看任何一家，两个观测同样不起眼。</p>
+  <p class="step"><b>第 1 步</b>特征分解。「一起动」的方向 $\bm v_1=(1,1)/\sqrt2$，方差 $\lambda_1=1.9$；「反着动」的方向 $\bm v_2=(1,-1)/\sqrt2$，方差只有 $\lambda_2=0.1$。</p>
+  <p class="step"><b>第 2 步</b>$A$ 完全落在第一个方向上：$\bm v_1\T A=4/\sqrt2=2\sqrt2$，$\bm v_2\T A=0$。所以 $T^2_1=8/1.9=4.211$，$\text{SPE}_1=0$，$d^2=4.211\lt\chi^2_{2,0.99}=9.21$，没过阈值，正常。</p>
+  <p class="step"><b>第 3 步</b>$B$ 完全落在第二个方向上：$\bm v_1\T B=0$，$\bm v_2\T B=2\sqrt2$。所以 $T^2_1=0$，$\text{SPE}_1=8$，$d^2=8/0.1=80$，远远超过 9.21，极端异常。</p>
+  <p class="step"><b>第 4 步</b>8 算不算大？SPE 平时的平均值是 $\E[\text{SPE}_1]=\lambda_2=0.1$，$B$ 是它的 80 倍。这和 $d^2$ 的结论一致，因为这里只有一个残差方向，$d^2$ 的残差部分 $=\text{SPE}_1/\lambda_2$。Python [7] 打印了同样的数；图 7 左图在 $\rho=0.9$ 时复现。</p>
+</div>
+
+<p><strong>自编码器。</strong>PCA 只会用平面去描述「正常的样子」。如果正常数据落在一个弯曲的面上，可以把 $V_kV_k\T$ 换成一个中间很窄的神经网络 $g_\theta$：先压缩，再还原。分数还是还原得有多差，$\|\bm x-g_\theta(\bm x)\|^2$。</p>
+<p><strong>8 家交易所的比较。</strong>Python [7] 按开头的例子模拟数据。第一特征值 500 bp²，是市场因子。第二个约 10 bp²，来自 USDT / USD 基差：用两种货币报价的交易所会略微分开。其余都约 2.2 bp²，是各家的噪声。测试集里有 40 行，每行随机有一家偏离 9 bp。结果是：</p>
+<ul>
+  <li>单变量 max|z|（取 8 家里最大的 $|z|$）的 AUC 只有 0.675，比乱猜好不了太多。</li>
+  <li>利用了相关结构的方法都很好：马氏 0.990，自编码器 0.985，SPE 在 $k=2$ 时 0.993。</li>
+  <li>SPE 的好坏取决于 $k$：$k=1,2,3,4$ 时依次是 0.970、0.993、0.923、0.930。真正的共同因子只有两个，多留的方向是噪声，却把一部分异常也「还原」了出来。</li>
+</ul>
+<p><strong>陷阱：异常被学成正常。</strong>$k$ 太大，或者自编码器的<strong>容量足够大时，模型也学会重构异常</strong>。训练集里如果反复出现同一种故障，它就会变成「正常模式」。Python [7] 让训练集 5% 的行带同一种故障，「交易所 3 偏高 9 bp」，再换一批测试数据，其中的异常也都是这种故障。这时第三特征值从 2.4 变成 5.2。第三个主成分 PC3 是 8 家交易所的加权组合，交易所 3 的权重达到 0.77，这个权重叫载荷。8 个权重的平方加起来是 1，交易所 3 一家就占了近六成。也就是说，PCA 把故障当成了第三个共同因子。留 $k=3$ 个主成分时，AUC 从干净训练的 0.860 跌到 0.531，接近乱猜。</p>
+<p>你可能会问，干净训练为什么也只有 0.860，比 $k\le2$ 时低？因为后面几个特征值几乎相等，第三个方向基本是随机的，这次碰巧也偏向交易所 3。图 7 可以多次重新采样，干净训练多在 0.98 以上。</p>
+
+<div class="viz" id="viz-recon">
+  <p class="viz-title"><span class="viz-no">图 7</span>重构误差：相关性破裂与被污染的训练集</p>
+  <p class="viz-desc">左图看「每个坐标都正常、合起来不正常」是什么样子，右图看训练集里混进故障会怎样。左图是二维算例：300 个相关系数为 $\rho$ 的标准化点，$d^2=\chi^2_{2,0.99}$ 的椭圆，第一主成分方向，以及 $A=(2,2)$、$B=(2,-2)$ 两个点。右图是 8 家交易所：测试集中 40 行「交易所 3 偏高 9 bp」，纵轴是 SPE 的 AUC，横轴是主成分个数 $k$。实线用干净的训练集；虚线用 5% 的行带同一种故障的训练集；两条水平线是马氏距离与单变量 max|z|。</p>
+  <div class="controls" id="ctl-recon"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rec-l" style="height:340px"></div>
+    <div class="sc-chart" id="ch-rec-r" style="height:340px"></div>
+  </div>
+  <div id="ro-recon"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>左图把 $\rho$ 从 0 拉到 0.9 再到 0.99，看 $A$ 与 $B$ 的 $d^2$、SPE。</li>
+      <li>右图把 $k$ 从 1 拉到 5，对比实线与虚线；多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\rho=0$ 时 $A$ 与 $B$ 的 $d^2$ 都是 8，没有区别。$\rho=0.9$ 时 $A$ 为 4.21、$B$ 为 80，与算例一致。$\rho$ 越接近 1，椭圆越扁，$B$ 越极端：两家平时跟得越紧，一涨一跌就越不正常。</li>
+      <li>右图 $k\le2$ 时两条线都在 0.96 以上。$k\ge3$ 时虚线（污染训练）跌到约 0.4–0.6：多出来的主成分被故障占用，模型把它当成了「正常」。实线在 $k=3$ 时多在 0.98 以上；$k\ge4$ 时，多出的主成分是噪声方向，偶尔碰巧对准交易所 3，实线也会塌，个别采样降到 0.6–0.8。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) $p=10$、$k=2$，尾部 8 个特征值都等于 $\sigma^2=2$，$\text{SPE}_2$ 的 99% 分位数是多少？(b) 为什么监控时要同时看 $T^2$ 和 SPE？(c) 自编码器训练集里混入了 1% 的同类异常，你会怎么做？</p>
+  <p><strong>答</strong>：(a) $\text{SPE}/2\sim\chi^2_8$，$\chi^2_{8,0.99}=20.09$，乘以 2，阈值 40.2。(b) $T^2$ 抓「沿正常方向走得太远」，如极端行情；SPE 抓「离开正常子空间」，如单家坏点。两类异常在业务上的含义不同，处理的人也不同。(c) 可以做四件事：用一段确认干净的数据训练；用稳健方法，例如 MCD，或者把重构误差最大的样本去掉后重新训练；限制容量，例如减小瓶颈维数、加正则化；检查学到的主要方向里，有没有哪个对应已知的故障模式。</p>
+</details>
+
+<h3>3.6 时间序列：残差、控制图，以及与 D10 的分工</h3>
+<p>成交量每天有固定的起伏，前后两个小时又互相关联。直接在原始序列上设阈值，两头不讨好：阈值低了，会把正常的高峰当成异常；阈值高了，又会漏掉凌晨这类低谷时段的异常。所以核心的一步是：先建一个模型预测「这个小时本来应该是多少」，再对<em>残差</em>做检测，残差就是实际值减去预测值。</p>
+<p>沿用 3.1 节的模型：$y_t=\mu+s(h_t)+u_t$，其中噪声 $u_t=\phi u_{t-1}+\varepsilon_t$，$\phi$ 是上一小时的波动延续到这一小时的比例，$\varepsilon_t$ 是这一小时新出现的变动，叫新息。</p>
+<p>下面分四步处理。第一步减掉季节，平常水平用历史上同一钟点的中位数，这样不怕异常值。第二步减掉从上一小时延续来的部分，让剩下的数前后近似独立，这叫白化。第三步除以稳健的尺度，换算成 $z_t$。第四步把 $z_t$ 交给两种规则：单点规则（Shewhart 控制图）只看当前一小时，CUSUM 把偏离累加起来，这里按「均值上移 1 个标准差」来设计。</p>
+<div class="derive">
+$$
+\begin{aligned}
+r_t &= y_t-\hat\mu-\hat s(h_t) && \text{季节残差} \\
+e_t &= r_t-\hat\phi\,r_{t-1} && \text{AR(1) 白化：}e_t\approx\varepsilon_t\text{ 近似独立} \\
+z_t &= e_t/\hat\sigma_\varepsilon,\quad \hat\sigma_\varepsilon=1.4826\,\text{MAD}(e) && \text{稳健 z 分数（E09）} \\
+\text{单点（Shewhart）：}&\ |z_t|\gt k;\qquad \text{CUSUM：}S_t=\max(0,S_{t-1}+z_t-\tfrac12)\ge h && \text{D10，设计变化 }\delta=1
+\end{aligned}
+$$
+</div>
+<p>为什么两种规则都需要？因为两类变化在新息上留下的痕迹完全不同。拿 Python [8] 的参数算一遍：$\phi=0.3$，新息的标准差是 0.25，单点阈值 $|z|\gt4$，CUSUM 阈值 $h=5$（和钟点 $h_t$ 无关）。</p>
+<ul>
+  <li><strong>尖峰</strong>，只有一个小时多出 $\Delta$。当时 $e_t=\Delta+\varepsilon_t$，下一小时 $e_{t+1}=-\phi\Delta+\varepsilon_{t+1}$：模型以为尖峰会延续一部分，结果没有，于是出现一个小的负回声。取 $\Delta=1.2$，当时的 $z$ 平均是 $1.2/0.25=4.8$，超过 4；下一小时平均是 −1.44。</li>
+  <li><strong>水平上移</strong>，从 $t_0$ 起每个小时都多出 $\Delta$。第一个小时完全没料到，$\Delta$ 全部算作新变动。从第二个小时起，模型看到上一小时偏高，已经预料到其中的 $\phi\Delta$ 会延续下来，只有剩下的部分算新变动：$e_t=(1-\phi)\Delta+\varepsilon_t$。偏得不多，但一直偏。取 $\Delta=0.3$，$z$ 平均只有 0.84，离 4 很远，单点规则几乎看不见。CUSUM 每小时平均攒下 $0.84-0.5=0.34$，十几个小时就能攒到 5。</li>
+</ul>
+<p>Python [8] 各模拟了 200 次，两种规则各自擅长抓什么，和上面的估算一致。水平上移时，48 小时内单点规则的报警比例只有 0.09，CUSUM 是 0.99。尖峰 $+1.2$ 时反过来，单点规则当时就报警的比例是 0.79，CUSUM 在 2 小时内报警的比例是 0.52。</p>
+<p>不过 CUSUM 比粗算的十几个小时快：中位延迟只有 8 小时。原因有三个。第一个小时的新息没有打折，偏得更多。变化发生时，$S_t$ 常常已经在 0 以上，不用从头攒。实际用时又有长有短，多数情形较快，少数拖得很久，所以中位数低于平均数。</p>
+<p>所以分工是：<strong>瞬时的点异常与上下文异常，交给残差加单点阈值；持续的水平或方差变化，交给 D10 的变点方法</strong>。两者还要互相通知。确认了水平上移，就要重新估计季节模型，否则单点规则和窗口统计量会拿旧标准去量新水平，不断误报。确认了尖峰，就要把它从 CUSUM 的输入里剔除，否则一个尖峰就可能把 $S_t$ 推过阈值。</p>
+<p><strong>拉盘砸盘的量价模式。</strong>在小币种上，组织者几小时内逐步买入，成交量逐步放大，价格同步上涨；等跟风的人进来，他们在高位卖出，价格崩落。只对成交量设单点阈值，常常到拉盘末段才报警，还有约三成要等到砸盘时才报，那就来不及了。改进的办法有两条：把最近 $w$ 个小时加起来看；同时要求成交量和价格都异常。写成量价联合规则：</p>
+$$W_t=\frac1{\sqrt w}\sum_{j=0}^{w-1}z_{t-j}\gt a\quad\text{且}\quad R_t=\frac1{\sigma_r\sqrt w}\sum_{j=0}^{w-1}r^{\text{价}}_{t-j}\gt b,$$
+<p>$W_t$ 是最近 $w$ 小时成交量新息之和，除以 $\sqrt w$ 是为了让它在平时仍然有标准差 1。$R_t$ 对价格收益 $r^{\text{价}}$ 做同样的事，$\sigma_r$ 是小时收益的标准差。模拟中 $\sigma_r$ 取 0.8%，年化约 75%。这和 BTC 同量级，对小币种来说偏低。</p>
+<p>看它为什么能早一点报警。Python [8] 取 $w=4$、$a=b=3$，拉盘 4 小时每小时涨 3%，第 5 小时 −15%；拉盘时对数成交量比平时依次多出 0.4、0.7、1.0、1.3。下面不管噪声，只算平均值。</p>
+<p>先算 $z$。要先减掉从上一小时延续来的 0.3 倍，再除以 0.25。第 1 小时是 $0.4/0.25=1.6$，第 2 小时是 $(0.7-0.3\times0.4)/0.25\approx2.32$，第 3、4 小时同样算出 3.16、4.0。单看哪一个都没有明显超过 4。</p>
+<p>再把它们加起来，除以 $\sqrt4=2$。四个小时的 $W_t$ 依次是 0.8、2.0、3.5、5.5。例如第 3 小时是 $(1.6+2.32+3.16)/2\approx3.5$，已经过了 3；窗口里还有拉盘前的一个小时，平均是 0。这时价格累计涨了 9%，$R_t=9\%/(0.8\%\times2)\approx5.6$，也过了 3。</p>
+<p>模拟结果正是如此：联合规则在砸盘前报警的比例是 0.98，首次报警的中位数在拉盘第 3 小时；只看成交量 $|z|\gt4$，砸盘前报警的比例是 0.70。</p>
+<p>单独的放量、单独的上涨都很常见，要求两者同时出现可以减少误报，但它仍然只是筛选，报警之后要有人去查。还要注意时间尺度。公开组织的加密拉盘（Kamps &amp; Kleinberg 2018；Xu &amp; Livshits 2019）常在几分钟内拉起并崩落，要用分钟或逐笔数据才来得及。这里的小时级模式，更接近较慢的拉抬，或者拉盘前悄悄买入的阶段。</p>
+
+<div class="viz" id="viz-ts">
+  <p class="viz-title"><span class="viz-no">图 8</span>残差控制图 vs CUSUM：尖峰、水平上移与拉盘砸盘</p>
+  <p class="viz-desc">这张图对比两种规则各自在什么时候报警。数据是 60 天的小时对数成交量，模型同图 1，季节项与 AR 系数用前 30 天估计，图上只显示事件前后 4 天。上图是成交量：红叉是单点规则报警，橙色三角是 CUSUM 报警，绿色菱形是量价联合规则报警。「拉盘砸盘」模式另画价格，用右轴。下图是新息 $z_t$ 与 CUSUM 统计量 $S_t$。</p>
+  <div class="controls" id="ctl-ts"></div>
+  <div class="sc-chart" id="ch-ts-v" style="height:280px"></div>
+  <div class="sc-chart" id="ch-ts-s" style="height:220px"></div>
+  <div id="ro-ts"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「尖峰」与「水平上移」各重新采样几次，对比两种报警出现的时刻。</li>
+      <li>「水平上移」时把 CUSUM 阈值 $h$ 从 5 调到 3、8。</li>
+      <li>切到「拉盘砸盘」，看绿色菱形是否出现在价格崩落之前。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>尖峰：红叉多数时候恰在尖峰处，下一小时 $z_t$ 有一个小的负回声。CUSUM 有时也报警，因为尖峰本身就可能把 $S_t$ 推过阈值。</li>
+      <li>水平上移：48 小时内通常没有红叉。$S_t$ 在事件后总体往上爬，中间有起伏，多在 3–20 小时后越过阈值，偶尔接近 30 小时：每小时平均只多攒一点，噪声却不小，所以每次采样差别很大。$h$ 决定快慢和误报的取舍。$h=3$ 时通常更快，但第 30–45 天的 CUSUM 误报从 0–1 次增加到多为 1–6 次；$h=8$ 时几乎没有误报，但延迟多在 7–35 小时，个别近 60 小时。</li>
+      <li>拉盘砸盘：绿色菱形通常出现在拉盘的第 3 小时左右，在砸盘之前。红叉通常集中在拉盘末段与砸盘那一小时，因为单个小时的成交量到那时才足够大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) $\phi=0.3$、$\sigma_\varepsilon=0.25$，水平上移 0.3 后每期新息的均值是多少个标准差？按 $\delta=1$ 设计的 CUSUM 每期漂移多少？(b) 为什么尖峰之后的下一期新息为负？(c) 水平上移被确认后，为什么要重新估计季节模型？</p>
+  <p><strong>答</strong>：(a) 每期新息的均值是 $(1-0.3)\times0.3/0.25=0.84$ 个标准差。CUSUM 每期减去 0.5，漂移 $0.84-0.5=0.34$。按均值粗算，从 0 爬到 $h=5$ 约需 15 期；Python [8] 的中位数是 8 小时，比粗算快的三个原因见上文。(b) $e_{t+1}=r_{t+1}-\phi r_t$，$r_t$ 里含有尖峰 $\Delta$，被减去了 $\phi\Delta$。(c) 用旧基准量，所有新残差都偏高，单点规则与窗口统计量会不断误报。把变点之后的数据当作新常态重新估计，才能继续检测下一个异常。</p>
+</details>
+
+<h3>3.7 没有标签时：评估、阈值与误报控制</h3>
+<p>有标签时，算一下精确率和召回率就知道检测器好不好。现在没有标签，两个问题都悬着：哪个检测器更好？阈值定在哪里？这一节给出三个常用做法，每个都有要小心的地方；最后介绍共形 p 值，它能对误报给出真正的保证。</p>
+<p><strong>(1) 注入异常。</strong>没有真的异常，就自己造：在干净数据中加入已知的异常，看检测器能不能把它们排到前面。问题是<strong>你注入什么，就在评估什么</strong>。Python [9] 在 8 家交易所的数据里分别注入三种异常，每种 20 个，然后看精确率@20，也就是分数最高的 20 个里有多少是注入的：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>注入的异常</th><th>单变量 max|z|</th><th>马氏</th><th>kNN</th><th>IF</th><th>SPE</th></tr></thead>
+<tbody>
+<tr><td>「单家坏点」：一家偏离 7 bp</td><td>0.00</td><td>0.55</td><td>0.20</td><td>0.00</td><td>0.60</td></tr>
+<tr><td>「极端行情」：8 家一起 ±32 bp</td><td>0.75</td><td>0.65</td><td>0.75</td><td>0.85</td><td>0.05</td></tr>
+<tr><td>「基差跳变」：4 家 +4 bp，4 家 −4 bp，或反过来</td><td>0.05</td><td>0.50</td><td>0.50</td><td>0.05</td><td>0.00</td></tr>
+</tbody></table></div>
+<p>排名可以完全颠倒。看 SPE：单家坏点时它最好，极端行情时却垫底。原因在 3.5 节说过。SPE 只看「有没有离开平时一起动的结构」，8 家一起暴涨恰好完全符合这个结构，所以它看不见。因此注入什么，要和业务方一起定，并且要覆盖多种类型。</p>
+<p><strong>(2) 精确率@k。</strong>每天能复核的数量 $k$ 是硬约束。AUC 衡量整个排序，而我们只关心最前面的一小段：第 5 000 名和第 6 000 名谁先谁后，没有人会去看。</p>
+<p><strong>(3) 污染率参数只是一个分位数。</strong>sklearn 的 contamination 参数看起来像在告诉模型「异常占多少」，好像会让模型更聪明。其实它不改变任何一个点的分数，只把阈值设为训练分数的 $1-c$ 分位数。所以在训练数据上，报警数永远是 $cn$：你说有 5% 的异常，它就报 5%。</p>
+<p>Python [9] 用 1 000 个点试过，其中真异常 20 个，也就是真实污染 2%。取 $c=0.5\%,1\%,2\%,5\%,10\%$，精确率依次是 1.00、1.00、0.95、0.40、0.20，召回率依次是 0.25、0.50、0.95、1.00、1.00。报得太少会漏掉真异常，报得太多则大半是误报。$c$ 设成真实比例时两者最平衡，可是真实比例正是你不知道的。</p>
+<p>更大的问题是，模型本来就在带异常的数据上训练。异常越多，就越像一个正常的小簇，分数也越不突出。下面的图 9 可以看到这一点。</p>
+
+<div class="viz" id="viz-cont">
+  <p class="viz-title"><span class="viz-no">图 9</span>污染率：训练集中的异常与阈值参数</p>
+  <p class="viz-desc">这张图让你看两件事：设定的 contamination 怎样在精确率和召回率之间取舍；训练集里的异常多了，分数会怎样变得不可靠。训练集 1 000 个点：正常点来自 $\N(\bm0,I_2)$；比例 $\varepsilon$ 的异常分成 4 个小簇，中心 $(\pm3,\pm3)$，标准差 0.5。用 Isolation Forest 打分，阈值取训练分数的 $1-c$ 分位数。左图是正常（蓝）与异常（橙）的分数直方图，以及阈值的位置；右图是精确率与召回率随 $c$ 的变化，竖虚线为真实的 $\varepsilon$。勾选「用干净参考集训练」时，模型只用另外 1 000 个正常点训练，再给同一批数据打分。</p>
+  <div class="controls" id="ctl-cont"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cont-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-cont-r" style="height:320px"></div>
+  </div>
+  <div id="ro-cont"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「真实污染 ε」保持 $\varepsilon=2\%$，把「设定的 contamination c」从 0.5% 拉到 20%。</li>
+      <li>把 $\varepsilon$ 拉到 15%，再勾选「用干净参考集训练」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$c\lt\varepsilon$ 时精确率高、召回率低，$c\gt\varepsilon$ 时反过来。两条曲线在 $c=\varepsilon$ 处交叉：这时报警数等于真异常数，两个比例的分子和分母都相同。</li>
+      <li>$\varepsilon=15\%$ 时，异常的平均分数从约 0.71 降到约 0.61，向正常点靠拢。这就是掩蔽：异常多了，要更多刀才能分开。$c=\varepsilon$ 时精确率约 0.89–0.95。用干净参考集训练后，异常平均分数回到约 0.73–0.74，精确率升到 0.97–1.00。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>共形 p 值。</strong>前面定阈值的办法都没有回答一个问题：报出来的里面，有多少是误报？如果每个分数都能换算成一个 p 值，就可以用 A09 的 BH 方法来控制误报的比例。可是 p 值通常要知道正常数据的分布，而孤立森林这类分数的分布谁也写不出来。</p>
+<p>共形的想法绕开了这个困难：不用知道分布，只要留一批干净的数据来比名次。拿 99 个确认正常的观测打好分，再给新观测打分。如果它也是正常的，它在这 100 个分数里排第几完全是随机的，排第 1 名的机会只有 1%。所以「排第 1」就相当于 p 值等于 0.01。</p>
+<p>写成一般的形式。把每个待检观测看作一个假设 $H_{0,j}$：「$\bm x_j$ 来自 $P_0$」，也就是它是正常的。手上有<em>与训练集分开</em>的干净校准集 $\bm x_1,\dots,\bm x_n\iid P_0$，和任意一个已经拟合好的分数 $s$。</p>
+<div class="box thm" id="fx-7">
+  <div class="box-title">共形 p 值（Bates, Candès, Lei, Romano &amp; Sesia 2023）</div>
+  <p>校准分数 $S_i=s(\bm x_i)$，待检分数 $S_{\text{new}}=s(\bm x_{\text{new}})$，</p>
+  $$\hat p(\bm x_{\text{new}})=\frac{1+\#\{i\le n:S_i\ge S_{\text{new}}\}}{n+1}.$$
+  <p>若 $H_0$ 成立（$\bm x_{\text{new}}$ 与校准集可交换），则对任意 $\alpha\in[0,1]$ 有 $\P(\hat p\le\alpha)\le\alpha$。再设多个待检点共用同一个校准集，其中的正常点彼此独立，也独立于校准集和其他待检点。这时各 p 值是正相关的，并满足 PRDS 条件，所以对它们做 BH 能把错误发现率控制在 $q$ 以下。</p>
+</div>
+<p>式子的分子是「校准集里分数不低于新点的个数，加上新点自己」，也就是新点从大到小的名次；分母是总个数。为什么它是有效的 p 值？思路是：先说明名次在 1 到 $n+1$ 上均匀，再把「p 值不超过 $\alpha$」翻译成「名次不超过某个数」，数一数就行。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&S_1,\dots,S_n,S_{\text{new}}\ \text{可交换（假设无并列）} && H_0\text{ 下，且 }s\text{ 不依赖校准集} \\
+&R=\#\{i:S_i\ge S_{\text{new}}\}+1\ \text{是 }S_{\text{new}}\text{ 在 }n+1\text{ 个分数中从大到小的秩} && \text{秩（名次）的定义} \\
+&\P(R=r)=\tfrac1{n+1},\ r=1,\dots,n+1 && \text{可交换时，每个名次的机会相同（C07）} \\
+&\P(\hat p\le\alpha)=\P\big(R\le\alpha(n+1)\big)=\frac{\lfloor\alpha(n+1)\rfloor}{n+1}\le\alpha && \hat p=R/(n+1)\text{，数名次}
+\end{aligned}
+$$
+</div>
+<p>第一行用到了两个条件。$H_0$ 成立时，新点和校准点来自同一个分布；分数 $s$ 又没有用校准集来拟合，所以对它们一视同仁。最后一行是在数名次：例如 $n=99$、$\alpha=0.05$，不超过 5 的名次有 5 个，概率正好是 5/100。</p>
+<p>整个推导没有用到 $P_0$ 的形状，也没有要求分数 $s$ 是好的。分数不好，只会让真异常排不到前面，不会让误报失控。定理里关于 BH 的部分多要求一条：待检的正常点彼此独立。即使点是独立的，它们的 p 值仍然相关，因为都和同一个校准集比；定理说的是，这种正相关不影响 BH。监控时间序列时要小心，相邻时刻的观测往往不独立，要先像 3.6 节那样去掉自相关。</p>
+<p>代价有两个。</p>
+<p><strong>代价一：校准集要够大。</strong>名次最靠前是第 1，所以 p 值最小也只能是 $1/(n+1)$。而 BH 要拒绝 $k$ 个，需要第 $k$ 小的 p 值满足 $p_{(k)}\le kq/m$。如果只有一个异常，就要求 $1/(n+1)\le q/m$，即 $n\ge m/q-1$。检验很多时这个数很大：$m=1000$、$q=0.1$ 时，要 $1/(n+1)\le10^{-4}$，即 $n\ge9\,999$。异常多一些反而容易：若 $k$ 个异常同时拿到最小 p 值，门槛放宽到 $kq/m$，只需 $n\ge m/(kq)-1$。同样的设置，$k=50$ 时只需 $1/(n+1)\le50\times0.1/1000$，即 $n\ge199$。</p>
+<p>Python [9] 用这组设置模拟，取 $n=200,100,50$，功效（异常被抓到的比例）依次是 0.745、0.000、0.000。$n=100$ 和 50 不够大，一个也抓不到。$n=200$ 刚刚过线，差不多要 50 个 p 值同时取到最小值才行。多数模拟里凑得够，异常几乎全被抓到；其余的凑不够，一个也报不出来。0.745 是这两种情形的平均。所以校准集要比 199 多留一些余量。</p>
+<p><strong>代价二：依赖可交换性。</strong>校准集和待检的正常点必须来自同一个分布。Python [9] 用校准 500、待检 1 000（含 50 个异常）、$q=0.1$ 模拟了 300 次，记录 FDP，也就是一次分析里误报占全部报警的比例：</p>
+<ul>
+  <li>分布一致时，平均 FDP 0.085，低于理论上界 $q\,m_0/m=0.095$，功效 0.977。</li>
+  <li>待检的正常点波动变大，尺度漂移 ×1.3 时，FDP 升到 0.533：一半以上的报警是误报。正常点和旧的校准集比，也显得很极端。</li>
+  <li>校准集混入 5% 同类异常时，FDP 与功效都为 0，什么也报不出来。校准集的 500 个点里有 25 个异常，待检的异常要和它们比名次，多半排在第 1 到第 26 名之间，p 值大致散在 $1/501$ 到 $26/501$。于是第 $k$ 小的 p 值约为 $0.001k$，而 BH 的门槛只有 $kq/m=0.0001k$，差了约 10 倍。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">共形 p 值 + BH：19 个校准分数、4 个待检点</div>
+  <p>校准分数（已排序）：0.12, 0.25, 0.31, 0.38, 0.44, 0.50, 0.57, 0.63, 0.70, 0.78, 0.85, 0.93, 1.02, 1.10, 1.21, 1.35, 1.52, 1.80, 2.40。待检分数：3.1、2.9、2.1、1.05。取 $q=0.2$，也就是能接受报警里平均有两成误报。</p>
+  <p class="step"><b>第 1 步</b>数一数校准分数中有几个 $\ge$ 待检分数：3.1 → 0 个；2.9 → 0 个；2.1 → 1 个（2.40）；1.05 → 6 个（1.10 到 2.40）。</p>
+  <p class="step"><b>第 2 步</b>加 1 再除以 20，$\hat p=(1+\#)/20$：0.05、0.05、0.10、0.35。注意 0.05 是 $n=19$ 时能得到的最小 p 值，3.1 再大十倍也还是 0.05。</p>
+  <p class="step"><b>第 3 步</b>做 BH。$m=4$，门槛 $iq/m=0.05,0.10,0.15,0.20$。从小到大逐个比：$0.05\le0.05$ ✓，$0.05\le0.10$ ✓，$0.10\le0.15$ ✓，$0.35\gt0.20$ ✗。最后一个没超过的是第 3 个，拒绝 3 个。</p>
+  <p class="step"><b>第 4 步</b>和 Bonferroni 对比。它要求每个 p 值都不超过 $0.2/4=0.05$，只拒绝前 2 个，比 BH 严。</p>
+  <p>Python [9] 打印了同样的 4 个 p 值和拒绝个数，图 11 的「算例」模式可以复现。这里只有 4 个待检点，19 个校准点就够用；待检点上千时，校准集要按上面代价一的公式加大。</p>
+</div>
+
+<div class="viz" id="viz-patk">
+  <p class="viz-title"><span class="viz-no">图 10</span>精确率@k：注入什么，就在评估什么</p>
+  <p class="viz-desc">这张图让你看到：换一种注入的异常，哪个检测器最好就跟着换。横轴是复核前 $k$ 个，纵轴是其中真异常的比例，五条曲线对应五种分数。训练集为 2 000 分钟的 8 家交易所收益；测试集 1 000 分钟，其中 20 分钟注入所选类型的异常。强度可调，1 倍为：单家坏点 7 bp、极端行情 ±32 bp、基差跳变两组反向 ±4 bp。</p>
+  <div class="controls" id="ctl-patk"></div>
+  <div class="sc-chart" id="ch-patk" style="height:340px"></div>
+  <div id="ro-patk"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换三种注入类型，记下每种情况下 $k=20$ 处最高的曲线。</li>
+      <li>把「强度倍数」从 1 倍调到 0.6 倍、1.5 倍。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>单家坏点：SPE 与马氏距离最高，因为它们知道 8 家应该一起动；IF 与单变量接近 0，因为单看每一家都不算大。极端行情：IF、kNN、单变量领先，SPE 接近 0，因为 8 家一起动没有破坏结构。基差跳变：马氏与 kNN 领先，SPE 接近 0，因为 $k=2$ 时它把基差因子也当作正常方向。</li>
+      <li>强度降低时所有曲线下降，但排名基本不变：排名由「异常的形状」决定，而不是强度。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-conf">
+  <p class="viz-title"><span class="viz-no">图 11</span>共形 p 值 + BH：何时能控制误报</p>
+  <p class="viz-desc">这张图用来检查：共形 p 值加 BH，是不是真的把误报比例压在 $q$ 附近；前提被破坏时又会怎样。「模拟」模式：用 500 个 $\N(\bm0,I_2)$ 点拟合马氏距离分数；校准集 $n$ 个点；待检 1 000 个点，其中 50 个异常（中心 (3.2, 3.2)）。可以让待检的正常点尺度漂移，或让校准集混入同类异常。左图是第一次模拟中排好序的 p 值（对数轴）与 BH 斜线，最后一个落在斜线下方的点，连同排在它前面的，全部被拒绝；右图的每个点是一次模拟的 FDP，共 60 次，横线是平均值。「算例」模式：上面手算的 19 个校准点与 4 个待检点。</p>
+  <div class="controls" id="ctl-conf"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-conf-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-conf-r" style="height:330px"></div>
+  </div>
+  <div id="ro-conf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置下多次重新采样，看平均 FDP 与 $q$ 的关系。</li>
+      <li>把「待检正常点的尺度漂移」调到 1.3；再恢复为 1，把「校准集污染」调到 5%。</li>
+      <li>把校准集大小 $n$ 降到 200、100、19；切到「算例」，把 $q$ 调到 0.1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认时平均 FDP 约 0.06–0.10，在 $q\,m_0/m=0.095$ 附近。单次的 FDP 在平均值上下波动：BH 保证的是平均，不是每一次；60 次模拟的平均本身也会波动。功效约 0.96–0.99。</li>
+      <li>漂移 1.3 时平均 FDP 约 0.49–0.58，远超 $q$：正常点的波动变大了，拿旧的校准集去比，很多正常点都显得极端。校准集污染 5% 时一个也不拒绝，因为校准集里已经有同样大的分数。</li>
+      <li>校准集不够大时，功效会突然掉到 0。$n$ 在 199 附近出现断崖：$n=200$ 时功效 0.5–0.85，$n=100$ 时几乎为 0。$n=19$ 时最小 p 值为 0.05，BH 要拒绝 $k$ 个，需要有 $k$ 个 p 值 $\le kq/m$，即 $k\ge500$。而 p 值 $\le0.05$ 的只有约 50 个异常加约 48 个正常点，凑不够，所以一个也拒绝不了。算例在 $q=0.2$ 时拒绝 3 个；$q=0.1$ 时门槛变为 0.025、0.05、0.075、0.1，只拒绝 2 个。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 为什么校准集必须与训练分数的数据分开？(b) 要对每天 5 000 个账户做 BH（$q=0.05$），校准集至少要多大？(c) 「我的 IF 在注入测试中 precision@20 = 0.85」这句话还缺什么信息？</p>
+  <p><strong>答</strong>：(a) 分数是在训练点上拟合出来的，模型「见过」它们，给它们的分数会系统性偏小。拿这些点作校准，新的正常点就显得比它们大，不再可交换，p 值偏小，误报增加。C07 的分裂共形要把数据分成两半，是同样的理由。(b) 取决于同时出现的异常数 $k$。只有一个时要 $n\ge m/q-1=99\,999$；若通常有 $k=10$ 个且都拿到最小 p 值，只需 $n\ge m/(kq)-1=9\,999$。(c) 还要知道：注入的是什么类型、多大强度、占多大比例，测试数据与线上数据是否同分布。换一种注入，排名可能完全不同。</p>
+</details>
+
+<h3>3.8 组合：交易图 + Isolation Forest 识别洗售，量价规则识别拉盘，以及对手的适应</h3>
+<p>最后把工具用到真正的操纵上。这里会遇到两件前面没有的事：单看一个账户看不出问题，要看账户之间的关系；而且对手会改变做法。</p>
+<p><strong>(1) 洗售：从账户的成交到账户之间的图。</strong>洗售就是自己和自己（或同伙）对倒，制造假的成交量。每一笔看上去都很正常，破绽在账户之间：A 卖给 B，B 又卖回 A，叫 2 环；或者 A→B→C→A，叫 3 环。转一圈，每个人的头寸几乎没有变，数量也差不多，而且来来去去总是那几个对手。</p>
+<p>要看出这种<strong>闭合环路</strong>，就把成交表画成一张有方向、有权重的图：每个账户是一个点，$W_{uv}$ 是 $u$ 卖给 $v$ 的总量。账户 $u$ 的总成交量是卖出加买入，$\text{vol}_u=\sum_vW_{uv}+W_{vu}$。然后给每个账户算四个特征：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{net}_u &= \Big|\textstyle\sum_vW_{vu}-\sum_vW_{uv}\Big|\big/\text{vol}_u && \text{净买卖比例} \\
+\text{HHI}_u &= \textstyle\sum_v\big((W_{uv}+W_{vu})/\text{vol}_u\big)^2 && \text{对手方集中度} \\
+\text{loop}_u &= \Big[2\textstyle\sum_v\min(W_{uv},W_{vu})+2\sum_{v,w}\min(W_{uv},W_{vw},W_{wu})\Big]\big/\text{vol}_u && \text{环路占比（截断到 1）} \\
+\deg_u &= \#\{v:W_{uv}+W_{vu}\gt0\} && \text{对手方个数}
+\end{aligned}
+$$
+</div>
+<ul>
+  <li><strong>净买卖比例</strong>：买入和卖出相差多少，占成交量的几成。洗售与做市商都接近 0。</li>
+  <li><strong>对手方集中度（HHI）</strong>：每个对手各占成交量的几成，平方后加起来。只和一个人交易时是 1，对手越分散越接近 0。做市商很低，洗售很高。</li>
+  <li><strong>环路占比</strong>：成交量里大约有几成落在 2 环与 3 环上。一个环能转多少量，由最细的那条边决定，所以取 $\min$；账户在环里既卖出又买入，所以乘 2。同一笔成交可能同时属于好几个环，会被重复计算，加起来可能超过 1，超过时按 1 算。</li>
+  <li><strong>对手方个数</strong>：和多少个不同的账户成交过。</li>
+</ul>
+<p>算一个 3 人轮转的例子。A 卖给 B 共 100，B 卖给 C 共 100，C 卖给 A 共 100。对 A 来说，卖出 100、买入 100，成交量 200。净比例是 0。对手方有 2 个，各占一半，HHI 是 $0.5^2+0.5^2=0.5$。环路占比是 $2\times100/200=1$：全部成交都在环上。做市商的净比例也接近 0，但假如他有 100 个对手，每个占 1%，HHI 就只有 0.01。</p>
+<p>Python [10] 模拟了 400 个散户、15 个做市商、6 个洗售环（2 人对倒或 3 人轮转），只看成交 $\ge10$ 笔的账户。第一次模拟里，各类账户的中位数是：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>账户类型</th><th>对手方数</th><th>HHI</th><th>环路占比</th><th>净比例</th></tr></thead>
+<tbody>
+<tr><td>散户</td><td>13</td><td>0.15</td><td>0.72</td><td>0.35</td></tr>
+<tr><td>做市商</td><td>139</td><td>0.02</td><td>1.00</td><td>0.11</td></tr>
+<tr><td>洗售</td><td>2</td><td>0.50</td><td>0.99</td><td>0.00</td></tr>
+</tbody></table></div>
+<p>意外的是，做市商的环路占比也高达 1.00。这不等于他们的成交全在对倒。做市商的对手很多，对手之间、做市商之间也互相成交，于是会凑出大量 3 环，同一笔成交被许多个环重复计算。加起来超过了 1，才被截断成 1。散户的 0.72 也主要是这样来的。所以环路占比单独区分不了洗售和做市商，要和集中度一起看：环路占比高，<em>而且</em>对手只有一两个，才可疑。</p>
+<p>把特征交给 Isolation Forest 打分，看分数最高的 $k$ 个账户里有多少是洗售，$k$ 取洗售账户的真实个数，结果取 3 次平均。只用普通特征（成交量、笔数、净比例）时，precision@k 是 0.000，前 $k$ 名里 94% 是做市商：它们确实「不寻常」，只是不是我们要找的。换成图特征，$\psi=64$ 时 precision@k 是 0.730，AUC 是 0.986。</p>
+<p>效果不错，但把图特征和 Isolation Forest 组合起来，也带来三个新陷阱：</p>
+<ul>
+  <li><strong>掩蔽。</strong>同一个环里的账户特征几乎相同，挤成图 5 那样的紧密小簇。$\psi$ 从 64 换成默认的 256，precision@k 就从 0.730 降到 0.445。可以用更小的 $\psi$，或者把整个环当作一个对象来打分。</li>
+  <li><strong>伪装。</strong>对手给每笔洗售掺进一些真实成交，来冲淡集中度。平均每笔掺 0.5、1、2 笔时，图特征（$\psi=64$）的 precision@k 降到 0.160、0.086、0.000，AUC 降到 0.789、0.736、0.597。这时调 $\psi$ 也救不回来。第 7 节的输出里，伪装 0.5 时 $\psi=256$ 看起来比 64 好，但那只是 3 次模拟的平均；多模拟几十次，两者就分不出高低，成绩都很差。所以要找新的破绽：成交规模的分布（E09）、时间节奏、是否从同一个地址充值（G11）。</li>
+  <li><strong>长环与泄漏。</strong>4 个人或更多人轮转时，2 环和 3 环的特征都看不到，需要专门的环检测（G11）。如果手上有确认过的案例，想训练有监督的模型，要按环来切分训练集和测试集。同一个环的账户若分在两边，模型等于提前见过答案，评估会虚高。图神经网络（C16）同样受这些问题影响。</li>
+</ul>
+
+<div class="viz" id="viz-wash">
+  <p class="viz-title"><span class="viz-no">图 12</span>洗售环路的识别：图特征 vs 普通特征</p>
+  <p class="viz-desc">这张图对比：用图特征和用普通特征，谁能把洗售账户排到前面；对手开始伪装后又会怎样。左图画出洗售环和它们伪装成交的对手方。红色节点与粗红边是洗售环，灰色节点是散户，蓝色是做市商。橙色圆圈标出图特征的 Isolation Forest 分数最高的 $k$ 个账户，$k$ 等于洗售账户数；前 $k$ 名里如果有和洗售环没有往来的散户，图上不画。右图是两组特征的 precision@k 曲线，竖虚线为洗售账户数。只看成交 ≥ 10 笔的账户，$\psi=64$，100 棵树。</p>
+  <div class="controls" id="ctl-wash"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-wash-l" style="height:360px"></div>
+    <div class="sc-chart" id="ch-wash-r" style="height:360px"></div>
+  </div>
+  <div id="ro-wash"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「伪装」为 0 时多次重新采样，对比两条曲线。</li>
+      <li>把伪装从 0 拉到 2。</li>
+      <li>伪装调回 0，把「洗售环个数」从 6 加到 12。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>伪装为 0 时，图特征的曲线在 $k$ = 洗售数处多在 0.5–1.0，普通特征约 0–0.1，因为普通特征的前 $k$ 名中八九成是做市商。</li>
+      <li>伪装增加后，左图每个环伸出越来越多的灰边，图特征的曲线迅速下降：对手方变多，集中度就不再突出。伪装 0.5 时 precision@k 多在 0.05–0.35；伪装 1 时多在 0–0.25，常常和普通特征差不多；伪装 2 时几乎总是 0，不比普通特征好。</li>
+      <li>环增加到 12 个时，洗售账户在特征空间里更像一个「正常的小群体」，图特征的 precision@k 多数时候明显下降：6 个环时多在 0.5–1.0，12 个环时多在 0.25–0.75，每次采样差别很大。这就是掩蔽。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>(2) 拉盘砸盘：同时监控上千个币种。</strong>3.6 节的量价规则只看一个币种。币种有上千个时，每小时就要做上千次检验，误报会成倍增加。有两个办法：按币种数提高阈值；或者把窗口统计量换成共形 p 值，用该币种自己的历史作校准，再做 BH。</p>
+<p>要证明是操纵，账户层面的证据更有说服力，例如同一批账户在拉盘前建仓、砸盘时卖出。时间序列规则的价值在于<em>及时</em>：它告诉你现在该去查哪个币种。</p>
+
+<p><strong>(3) 阈值博弈。</strong>传统统计假设数据不会因为你的检验而改变。监控正好相反：你定了阈值，对手就会照着阈值调整。用一个简化的模型看看会发生什么。</p>
+<p>操纵者 $i$ 选择刷多少量，$a\ge0$。每刷一单位赚 $b_i$，没被抓时收益是 $b_ia$；被抓则收益没收，还要受罚 $L$。检测者看到的不是 $a$ 本身，而是 $a+\eta$，其中 $\eta\sim\N(0,\sigma^2)$ 是特征里的噪声，也可以是检测者故意加进去的随机性。看到的数超过阈值 $\tau$ 就报警。</p>
+<p>操纵者面对一个取舍：刷得越多赚得越多，也越容易被抓。下面求他的最优刷量 $a_i^*$。思路是：先写出期望收益，再对 $a$ 求导，说明导数只会从正变负一次，所以最优点只有一个；最后看噪声很小时它在哪里。</p>
+<p>先定几个记号。记 $z=(a-\tau)/\sigma$，也就是刷量超过阈值几个标准差（负数表示在阈值以下），被抓概率是 $P=\Phi(z)$。为了式子简短，再定义 $m(z)=(1-\Phi(z))/\phi(z)$。这里 $\Phi$ 是标准正态的累积概率，$\phi$ 是标准正态的密度，不是 3.6 节的 AR 系数。$m(z)$ 是右尾的概率除以密度，叫 Mills 比，$z$ 越大它越小。式子里的 $a_{\max}$ 是最多能刷的量，模拟里取 6。</p>
+<div class="derive">
+$$
+\begin{aligned}
+U_i(a) &= b_ia\,(1-P)-L\,P && \text{被抓概率 }P=\P(\eta\gt\tau-a) \\
+U_i'(a) &= b_i(1-P)-(b_ia+L)\,\phi(z)/\sigma && P'=\phi(z)/\sigma \\
+&= \frac{b_i\phi(z)}{\sigma}\Big[\sigma\big(m(z)-z\big)-\tau-\frac L{b_i}\Big] && \text{提出公因子，代入 }a=\tau+\sigma z \\
+\frac{d}{dz}\big(m(z)-z\big) &= z\,m(z)-2\lt0 && m'=zm-1\text{，且 }z\,m(z)\lt1 \\
+a_i^* &= \tau+\sigma z_i^*,\quad m(z_i^*)-z_i^*=\frac{\tau+L/b_i}{\sigma} && \text{令方括号为 0，再截到 }[0,a_{\max}] \\
+a_i^* &\approx \tau-\sigma\sqrt{2\ln\frac{\tau+L/b_i}{\sqrt{2\pi}\,\sigma}}\quad(\sigma\to0) && z\to-\infty\text{ 时 }m(z)\approx1/\phi(z)
+\end{aligned}
+$$
+</div>
+<p>逐行说明：</p>
+<ul>
+  <li>第二行：第一项是多刷一点多赚的钱，第二项是多担的风险。</li>
+  <li>第三行：公因子总是正的，导数的正负号只看方括号。</li>
+  <li>第四行说明方括号随 $z$ 一直变小，所以 $U'$ 只由正变负一次，最优点只有一个。这里用了两个事实。$m'=zm-1$ 来自商的求导法则，加上 $\phi'(z)=-z\,\phi(z)$。$z\,m(z)\lt1$ 分两种情形：$z\le0$ 时左边不是正数；$z\gt0$ 时，右尾里的 $t$ 都大于 $z$，$t/z\gt1$，所以 $1-\Phi(z)=\int_z^\infty\phi(t)\,dt\lt\int_z^\infty\frac tz\phi(t)\,dt=\phi(z)/z$，两边乘 $z/\phi(z)$ 就是它。</li>
+  <li>第六行：$\sigma$ 很小时，等式右边 $\frac{\tau+L/b_i}{\sigma}$ 很大，$z$ 必须是绝对值很大的负数。这时 $m(z)\approx1/\phi(z)=\sqrt{2\pi}\,e^{z^2/2}$，远大于 $-z$，可以把 $-z$ 忽略，取对数就解出 $z$。</li>
+</ul>
+<p>结论是：噪声很小时，操纵者都会停在阈值正下方一点点，因为一越过阈值就很可能被抓，收益全部没收。停在多远的地方？代入 $\tau=2$、$L=4$、$b_i=1$、$\sigma=0.1$，最后一行给出 $0.1\times\sqrt{2\ln23.9}\approx0.25$，也就是刷到约 1.75。一般地，这个距离是 $\sigma\sqrt{2\ln(1/\sigma)}$ 量级。罚得越重（$L$ 大）、每单位赚得越少（$b_i$ 小），退得越远。</p>
+<p>很多账户挤在阈值正下方，叫<strong>堆积</strong>。它本身就是可以检测的信号：正常用户不知道也不在乎阈值在哪里，不会刚好停在那里。经济学里用同样的思路研究纳税人，看有多少人的收入刚好停在税率跳升点附近（Saez 2010）。</p>
+<p><strong>检测者该怎么选阈值？</strong>检测者先公布规则，操纵者看到后再选最优反应，这就是第 1 节回顾框里的 Stackelberg 博弈。按 E01 的逆向归纳，检测者应该先算出对手会怎么反应，再倒过来选 $\tau$。Python [11] 模拟了 1 000 个操纵者，$L=4$，正常用户的特征 $\sim\N(0,1)$。检测者的损失 = 20 × 误报率 + 平均漏掉的刷量，权重 20 只是示意；$\tau$ 在 0.5–6 之间找。看 $\sigma=0.1$ 时两种检测者的差别：</p>
+<ul>
+  <li>天真的检测者以为操纵者不会变，总是刷到上限 $a_{\max}=6$。于是把阈值定在 $\tau=5.45$，觉得既不误报好人，又能抓住所有坏人。结果操纵者全都贴在 5.45 下方，真实损失是 5.162。</li>
+  <li>预判适应的检测者把阈值定在 $\tau=2.05$，损失 2.201。抓到的人同样很少，但每个人都只能刷到 2 以下。也不能定得更低：阈值越低，被误报的正常用户越多，这部分代价会超过少刷带来的好处。</li>
+</ul>
+<p>在这个模型里，对手会适应，阈值的作用就主要不是抓人，而是限制他能刷多少。</p>
+<p><strong>故意加一点随机性，可能反而更好。</strong>在这组参数下就是这样：把 $\sigma$ 提高到 0.75，最优损失降到 1.725。操纵者说不准线在哪里，只好退得更远。但也不能加太多，因为正常用户也会被随机性误伤：$\sigma=1.5$ 时损失回升到 2.086。加重惩罚的效果更直接：$\sigma=0.75$ 时，$L=1,4,10$ 的最优损失依次为 1.909、1.725、1.493。</p>
+
+<p><strong>本章没有覆盖的操纵。</strong>幌骗（spoofing）与分层挂单（layering）指挂出大单制造假象、不等成交就撤掉。识别它们需要逐笔委托数据，看挂单与撤单的时序、委托成交比、成交前是否在对侧下单。「分数 + 阈值 + 对手适应」的框架同样适用，但特征完全不同，本章不展开。</p>
+
+<div class="viz" id="viz-game">
+  <p class="viz-title"><span class="viz-no">图 13</span>阈值博弈：堆积与预判适应的阈值</p>
+  <p class="viz-desc">左图看操纵者会停在哪里，右图看检测者该把阈值定在哪里。共有 1 000 个操纵者，单位收益 $b_i$ 取对数正态分布的分位点；给定 $(\tau,\sigma,L)$，每个人选择自己的最优刷量 $a_i^*\in[0,6]$，被抓则收益没收。左图是 $a^*$ 的直方图（橙）、正常用户特征 $\N(0,1+\sigma^2)$ 的密度（灰，缩放过）与阈值 $\tau$。右图是检测者损失随 $\tau$ 的变化：实线是考虑操纵者适应后的真实损失，虚线是「假设操纵者不适应」时检测者以为的损失，圆点是各自的最小值。</p>
+  <div class="controls" id="ctl-game"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-game-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-game-r" style="height:330px"></div>
+  </div>
+  <div id="ro-game"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\sigma=0.1$、$L=4$，把「阈值 τ」从 1.5 拉到 4，看左图的橙色柱子。</li>
+      <li>把「特征噪声 σ」从 0.1 拉到 1.5，看左图柱子的宽窄和右图实线的最低点；再在 $\sigma=0.75$ 时把「惩罚 L」从 4 调到 1 和 10。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\sigma=0.1$ 时，左图所有操纵者都挤在 $\tau$ 正下方约 0.25 的窄带里（堆积），没有人选 $a=6$，被抓概率不到 1%。$\tau$ 从 1.5 移到 4，堆积也跟着移动：对手是照着你的线来定的。</li>
+      <li>$\sigma$ 增大时，堆积变宽、离阈值更远：$\tau-a^*$ 的中位数从 0.25 增到 $\sigma=1.5$ 时的 1.36。右图实线的最低点从 $\sigma=0.1$ 的 2.20 降到 $\sigma=0.75$ 的 1.73，再增大又回升，$\sigma=1.5$ 时是 2.09。所以在这组参数下，适度的随机最好。</li>
+      <li>虚线的最低点在更高的 $\tau$ 处，$\sigma=0.1$ 时是 5.45。照它定阈值，真实损失是 5.16，而最优只有 2.20。$\sigma=1.5$ 时两者只差约 0.06。</li>
+      <li>$\sigma=0.75$ 时把 $L$ 从 1 调到 10，操纵者退得更远，$\tau-a^*$ 中位数 0.68 → 1.41，实线最低点从 1.91 降到 1.49。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 为什么「净买卖比例接近 0」单独不能识别洗售？(b) 为什么同一个操纵者控制的账户会让 Isolation Forest 失效，怎么补救？(c) 检测者把阈值公开会发生什么？完全保密就安全了吗？</p>
+  <p><strong>答</strong>：(a) 做市商的净头寸同样接近 0，而且成交量大得多，会占满报警名单。要加上对手方集中度、环路占比这类图特征，两者才能分开。(b) 它们的特征几乎相同，挤成紧密的小簇，互相掩蔽。补救办法是用较小的 $\psi$，或者先把有交易关系的账户归成一组，例如同一个环或同一个连通分量，再给整组打分。(c) 公开阈值会导致贴线堆积。保密也不安全，对手可以用小额试错，看会不会被处罚，慢慢试出线在哪里。所以要定期更换特征与阈值、引入随机化，并把「阈值下方的堆积」本身作为一个检测信号。</p>
+</details>
+
+<details class="verify" id="verify-g06">
+  <summary>验证：LOF 算例、$c(n)$ 递归与闭式、4 点算例的精确期望与蒙特卡洛、One-Class SVM 的 $\nu$ 性质与 KKT、马氏距离分解、共形 p 值的有效性、BH 算例、基础率、博弈最优反应</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛用固定种子）；Python 参考值来自 <code>code/G06_anomaly_detection.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-8">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>框架。</strong>异常检测 = 分数 + 阈值。先确定和谁比（整体、上下文、一段窗口），再选统计量。精确率 $=\pi\text{TPR}/(\pi\text{TPR}+(1-\pi)\text{FPR})$：异常很少时，要让报警有一半是真的，误报率就要低到约 $\pi\,\text{TPR}$；想要更准，还要更低。</li>
+    <li><strong>距离与密度。</strong>马氏距离 / MCD 假设正常数据是一个椭圆；KDE 与 kNN 看绝对的密度；LOF 看相对于邻居的密度，簇内部的点 LOF ≈ 1，所以能处理各处密度不同的数据。</li>
+    <li><strong>Isolation Forest。</strong>分数是 $2^{-\E[h]/c(\psi)}$，标准刀数 $c(n)=2(H_n-1)$。每棵树只抽 $\psi$ 个点，可以缓解成簇异常的掩蔽。每一刀都垂直于坐标轴，会带来沿坐标轴方向的假条带。</li>
+    <li><strong>One-Class SVM。</strong>$\nu$ 是训练点越界比例的上界，也是支持向量比例的下界。$\nu=1$ 时退化为 KDE。$\gamma$ 很难在没有标签时选好。</li>
+    <li><strong>重构误差。</strong>$d^2=T^2_k+\sum_{j\gt k}(\bm v_j\T\bm z)^2/\lambda_j$。SPE 抓「离开正常子空间」；相关性破裂这类异常，单变量规则抓不到。模型容量过大，会把反复出现的异常学成正常。</li>
+    <li><strong>时间序列。</strong>先减掉季节和自相关，再检测。单点规则抓瞬时异常，CUSUM（D10）抓持续变化，窗口统计量与量价联合规则抓集体异常。</li>
+    <li><strong>无标签评估。</strong>注入什么异常，决定了谁排第一。precision@k 贴近业务。contamination 只决定报警多少。共形 p 值 + BH 在可交换时控制 FDR，分布漂移时失效。$k$ 个异常都拿到最小 p 值时，要能被拒绝，校准集需要 $n\ge m/(kq)-1$。</li>
+    <li><strong>操纵识别。</strong>洗售要靠图特征，环路和集中度一起看。同一操纵者的账户成簇，会互相掩蔽。对手会伪装，也会贴着阈值走，所以定阈值时要预判他的反应，并承诺适度的随机化。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>稳健 z / 马氏距离 / MCD</td><td>低维、单峰、近似椭圆</td><td>正常数据近似（椭圆）分布；$n\gg p$</td><td>正常数据分成多个簇，或形状弯曲；尾巴比正态厚，$\chi^2$ 阈值失真</td><td>LOF、IF、经验分位数阈值</td></tr>
+<tr><td>KDE / kNN 距离</td><td>变量少，并且想用「密度」来解释分数</td><td>带宽 / $k$ 合适</td><td>变量很多时，远近分不开（距离集中）；各处密度不同时，偏向把稀疏簇的正常点当异常</td><td>LOF、先降维</td></tr>
+<tr><td>LOF</td><td>多个密度不同的簇</td><td>$k$ 大于异常簇的大小</td><td>数据量大时太慢，$O(n^2)$；$k$ 小时噪声大；分数没有概率含义，难定阈值</td><td>IF；层次密度聚类 HDBSCAN（B08）附带的离群分数</td></tr>
+<tr><td>Isolation Forest</td><td>大规模、中等维度、表格特征</td><td>异常「少而不同」</td><td>异常成簇而 $\psi$ 太大；无关特征太多，切不到有用的那几个；切分只沿坐标轴带来的偏差</td><td>扩展 IF、LOF、特征选择</td></tr>
+<tr><td>One-Class SVM</td><td>中等样本量、只有正常数据</td><td>训练集基本干净；$\gamma$、$\nu$ 选得合适</td><td>$\gamma$ 选错；$n$ 大时太慢，$O(n^2)$ 以上；训练集里混有异常</td><td>KDE、IF、用神经网络学边界的单类方法</td></tr>
+<tr><td>PCA SPE / 自编码器</td><td>多个高度相关的序列（多交易所、多期限）</td><td>正常数据集中在一个低维的平面或曲面（流形）附近</td><td>$k$ 或容量过大，把异常也学会了；训练集里混有异常</td><td>稳健 PCA（G07）、MCD</td></tr>
+<tr><td>残差 + 控制图 / CUSUM</td><td>有季节与自相关的监控序列</td><td>预期值模型正确；新息近似独立</td><td>变点后不重新估计导致持续误报</td><td>D10 的变点方法，例如贝叶斯在线变点检测（BOCPD）</td></tr>
+<tr><td>共形 p 值 + BH</td><td>需要误报保证、有干净校准集</td><td>校准与待检正常点可交换</td><td>分布随时间漂移；校准集里混有异常；校准集太小</td><td>加权共形（C07）、定期重校准</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章的多数分数，是前面学过的工具换了用途：</p>
+<ul>
+  <li>马氏距离（A16）与 MCD（D09）来自协方差估计。</li>
+  <li>KDE（C10）与 kNN（B04）来自非参数方法。</li>
+  <li>One-Class SVM 是 B05 的对偶问题只剩一类时的样子。</li>
+  <li>SPE 就是 B09 的重构误差。</li>
+</ul>
+<p>时间序列上与 D10 分工：本章管瞬时的异常，D10 管持续的变化。没有标签时的评估用到 B02 的指标、A09 的 BH 方法和 C07 的共形思想。如果要一直监控下去、随时查看结果，可以换用 F04 的 e 值与置信序列。交易图的部分为 G11 的网络分析铺垫；C16 的图神经网络可以自动学习图特征，不用手工设计。对手适应用的是 E01 的逆向归纳，本章补充了领导者承诺随机化的规则（Stackelberg）。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>G06 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B05」「C07」「E01」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B05：One-Class SVM 是只有一类时的 SVM 对偶；C07：共形 p 值来自同一个秩均匀性；E01：检测者先行动，用逆向归纳预判操纵者的适应。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码手写了 LOF、孤立树和 One-Class SVM 的求解算法 SMO，并与 sklearn 对照；本章所有模拟也在里面。只用 numpy / scipy / scikit-learn。完整脚本见 <a href="code/G06_anomaly_detection.py"><code>code/G06_anomaly_detection.py</code></a>。</p>
+<pre><code class="language-python" id="code-g06">"""G06 异常检测与市场操纵识别：异常的三种类型、距离与密度方法（马氏距离、MCD、KDE、kNN、LOF）、
+Isolation Forest（手写 iTree 与 c(n)）、One-Class SVM（手写 SMO）、PCA / 自编码器重构误差、
+时间序列的残差控制图与 CUSUM、无标签评估（注入异常、精确率@k、共形 p 值 + BH）、
+洗售交易的图特征 + Isolation Forest、拉盘砸盘的量价模式、检测者与操纵者的阈值博弈。
+
+只用 numpy / scipy / scikit-learn；所有数据都是模拟的。
+"""
+import numpy as np
+from scipy import special, stats
+from sklearn.covariance import MinCovDet
+from sklearn.ensemble import IsolationForest
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.svm import OneClassSVM
+from sklearn.neural_network import MLPRegressor
+
+EULER = 0.5772156649015329
+
+
+def auc(score, y):
+    """AUC = P(异常的分数 &gt; 正常的分数)，用秩（Mann–Whitney）计算，并列取平均秩。"""
+    r = stats.rankdata(score)
+    n1, n0 = y.sum(), (1 - y).sum()
+    return (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+
+def prec_at_k(score, y, k):
+    return y[np.argsort(-score)[:k]].mean()
+
+
+def pdist2(A, B):
+    return ((A[:, None, :] - B[None, :, :]) ** 2).sum(-1)
+
+
+# ---------------------------------------------------------------- 距离 / 密度类打分
+def knn_score(X, Q=None, k=10):
+    """到第 k 个近邻的距离；Q=None 时对训练点自身打分（排除自己）。"""
+    D = np.sqrt(pdist2(X if Q is None else Q, X))
+    if Q is None:
+        np.fill_diagonal(D, np.inf)
+    return np.sort(D, axis=1)[:, k - 1]
+
+
+def lof_score(X, k=20):
+    """LOF（Breunig et al. 2000）：k 距离、可达距离、局部可达密度 lrd、LOF = 邻居 lrd 的均值 / 自己的 lrd。"""
+    D = np.sqrt(pdist2(X, X))
+    np.fill_diagonal(D, np.inf)
+    nb = np.argsort(D, axis=1)[:, :k]
+    kd = D[np.arange(len(X)), nb[:, -1]]
+    reach = np.maximum(kd[nb], D[np.arange(len(X))[:, None], nb])   # reach-dist(p, o) = max(kd(o), d(p, o))
+    lrd = 1 / reach.mean(1)
+    return lrd[nb].mean(1) / lrd
+
+
+def kde_score(X, Q=None):
+    """−log f̂（高斯积核，Scott 带宽 h_j = σ_j n^{-1/(d+4)}）。"""
+    n, d = X.shape
+    h = X.std(0, ddof=1) * n ** (-1 / (d + 4))
+    Q = X if Q is None else Q
+    Z = ((Q[:, None, :] - X[None, :, :]) / h) ** 2
+    f = np.exp(-0.5 * Z.sum(-1)).sum(1) / (n * np.prod(h) * (2 * np.pi) ** (d / 2))
+    return -np.log(f + 1e-300)
+
+
+def maha_score(X, mu, S):
+    Si = np.linalg.inv(S)
+    Z = X - mu
+    return np.einsum("ij,jk,ik-&gt;i", Z, Si, Z)
+
+
+# ---------------------------------------------------------------- Isolation Forest（手写）
+def c_exact(n):
+    """随机秩分割模型下 n 个点的平均隔离深度：c(n) = 2(H_n − 1)。"""
+    return 0.0 if n &lt;= 1 else 2 * (np.sum(1 / np.arange(1, n + 1)) - 1)
+
+
+def c_approx(n):
+    """Liu et al. (2008) 与 sklearn 的写法：2H(n−1) − 2(n−1)/n，H(i) ≈ ln i + γ；n = 2 时取 1。"""
+    if n &lt;= 1:
+        return 0.0
+    if n == 2:
+        return 1.0
+    return 2 * (np.log(n - 1) + EULER) - 2 * (n - 1) / n
+
+
+def build_itree(X, depth, limit, rng):
+    n = len(X)
+    if n &lt;= 1 or depth &gt;= limit:
+        return ("leaf", n)
+    lo, hi = X.min(0), X.max(0)
+    ok = np.where(hi &gt; lo)[0]
+    if len(ok) == 0:
+        return ("leaf", n)
+    q = rng.choice(ok)
+    p = rng.uniform(lo[q], hi[q])
+    m = X[:, q] &lt; p
+    return ("node", q, p, build_itree(X[m], depth + 1, limit, rng), build_itree(X[~m], depth + 1, limit, rng))
+
+
+def path_len(x, t, e=0):
+    while t[0] == "node":
+        t = t[3] if x[t[1]] &lt; t[2] else t[4]
+        e += 1
+    return e + c_approx(t[1])
+
+
+def iforest(Xtr, Xte, n_trees=100, psi=256, rng=None, limit=None):
+    psi = min(psi, len(Xtr))
+    limit = int(np.ceil(np.log2(psi))) if limit is None else limit
+    H = np.zeros(len(Xte))
+    for _ in range(n_trees):
+        t = build_itree(Xtr[rng.choice(len(Xtr), psi, replace=False)], 0, limit, rng)
+        H += np.array([path_len(x, t) for x in Xte])
+    Eh = H / n_trees
+    return 2 ** (-Eh / c_approx(psi)), Eh
+
+
+def exact_depth_1d(pts, target):
+    """一维、分割点在 [min, max] 上均匀、不设深度上限时，target 被隔离的期望深度（精确递归）。"""
+    pts = sorted(pts)
+    if len(pts) &lt;= 1:
+        return 0.0
+    lo, hi = pts[0], pts[-1]
+    tot = 0.0
+    for a, b in zip(pts[:-1], pts[1:]):           # 分割点落在相邻两点之间的概率 = 间隙 / 全距
+        side = [p for p in pts if (p &lt;= a) == (target &lt;= a)]
+        tot += (b - a) / (hi - lo) * (1 + exact_depth_1d(side, target))
+    return tot
+
+
+# ---------------------------------------------------------------- One-Class SVM（手写 SMO）
+def ocsvm_smo(K, nu, tol=1e-6, max_iter=200000):
+    """min ½αᵀKα  s.t. 0 ≤ α_i ≤ C = 1/(νn), Σα_i = 1。每次把质量从梯度最大的 j 挪到梯度最小的 i。"""
+    n = len(K)
+    C = 1 / (nu * n)
+    a = np.full(n, 1 / n)
+    G = K @ a
+    for it in range(max_iter):
+        up = a &lt; C - 1e-12
+        dn = a &gt; 1e-12
+        if not up.any() or not dn.any():
+            break
+        i = np.where(up)[0][np.argmin(G[up])]
+        j = np.where(dn)[0][np.argmax(G[dn])]
+        if G[j] - G[i] &lt; tol:
+            break
+        eta = max(K[i, i] + K[j, j] - 2 * K[i, j], 1e-12)
+        t = min((G[j] - G[i]) / eta, C - a[i], a[j])
+        a[i] += t
+        a[j] -= t
+        G += t * (K[:, i] - K[:, j])
+    free = (a &gt; 1e-9) &amp; (a &lt; C - 1e-9)
+    if free.any():
+        rho = G[free].mean()
+    else:
+        up, dn = a &lt; C - 1e-12, a &gt; 1e-12
+        rho = 0.5 * ((G[up].min() if up.any() else G.max()) + (G[dn].max() if dn.any() else G.min()))
+    return a, rho, it
+
+
+def rbf(A, B, g):
+    return np.exp(-g * pdist2(A, B))
+
+
+print("[1] 三种异常：对数小时成交量 = 季节项 + AR(1)（φ=0.3，σ=0.25），60 天")
+
+
+def robz(x):
+    return (x - np.median(x)) / (1.4826 * np.median(np.abs(x - np.median(x))))
+
+
+def types_sim(rng, T=24 * 60):
+    hour = np.arange(T) % 24
+    u = np.zeros(T)
+    for t in range(1, T):
+        u[t] = 0.3 * u[t - 1] + 0.25 * rng.standard_normal()
+    lv = 3.0 + 0.5 * np.cos(2 * np.pi * (hour - 15) / 24) + u      # 15 点（UTC）附近最活跃
+    return hour, lv
+
+
+i_pt, i_ctx, i_col = 10 * 24 + 15, 25 * 24 + 4, 40 * 24 + 2 + np.arange(6)
+hits = np.zeros((300, 3, 3))
+fa = np.zeros((300, 3))
+for rep in range(300):
+    hour, lv = types_sim(np.random.default_rng(6010 + rep))
+    lv[i_pt] += 1.6                                                 # 点异常：活跃时段的巨量（×e^1.6）
+    lv[i_ctx] += 1.5                                                # 上下文异常：凌晨 4 点出现「下午水平」的成交量
+    lv[i_col] += 0.6                                                # 集体异常：连续 6 小时各高出 0.6
+    gz = (lv - lv.mean()) / lv.std()
+    prof = np.array([np.median(lv[hour == h]) for h in range(24)])
+    rs = robz(lv - prof[hour])                                      # 季节残差的稳健 z
+    w6 = robz(np.convolve(rs, np.ones(6), "valid"))                 # 6 小时窗口和，再按自身的稳健尺度标准化
+    w6f = np.full(len(lv), -np.inf)
+    w6f[5:] = w6                                                    # w6f[t] = 以 t 结尾的窗口
+    for j, s in enumerate([np.abs(gz), np.abs(rs), w6f]):
+        hits[rep, j] = [s[i_pt] &gt; 4, s[i_ctx] &gt; 4, s[i_col].max() &gt; 4]
+        m = np.ones(len(lv), bool)
+        m[[i_pt, i_ctx]] = False
+        m[i_col[0]:i_col[-1] + 6] = False
+        fa[rep, j] = np.sum(s[m] &gt; 4)
+    if rep == 0:
+        print(f"    第一条路径（全局 z / 残差 z）：点 {gz[i_pt]:+.2f} / {rs[i_pt]:+.2f}；上下文 {gz[i_ctx]:+.2f} / {rs[i_ctx]:+.2f}；"
+              f"集体：单点残差 z 最大 {rs[i_col].max():.2f}，窗口统计量 {w6f[i_col[-1]]:.2f}")
+print("    300 条路径、阈值 4 的检出率      点      上下文    集体    其余时刻平均误报")
+for j, nm in enumerate(["全局 z", "季节残差 z", "6 小时窗口"]):
+    print(f"    {nm:&lt;22}{hits[:, j, 0].mean():&gt;10.2f}{hits[:, j, 1].mean():&gt;12.2f}{hits[:, j, 2].mean():&gt;10.2f}{fa[:, j].mean():&gt;14.2f}")
+pi_, tpr, fpr, N = 0.001, 0.9, 0.01, 1_000_000
+tp, fp = N * pi_ * tpr, N * (1 - pi_) * fpr
+print(f"    基础率 0.1%、TPR 0.9、FPR 1%（100 万账户）→ 报警 {tp + fp:.0f} 个，真异常 {tp:.0f}，精确率 {tp / (tp + fp):.4f}")
+print(f"            FPR 0.1% → 精确率 {N * pi_ * tpr / (N * pi_ * tpr + N * (1 - pi_) * 0.001):.4f}")
+
+print("\n[2] 二维数据：一个密集簇 + 一个稀疏簇 + 全局异常 + 局部异常，7 种打分的 AUC")
+rng = np.random.default_rng(602)
+Xd = rng.normal([0, 0], 0.35, (300, 2))
+Xs = rng.normal([4, 3], 1.0, (100, 2))
+G = []
+while len(G) &lt; 10:
+    p = rng.uniform([-4, -4], [9, 8])
+    if np.linalg.norm(p) &gt; 2.2 and np.linalg.norm(p - [4, 3]) &gt; 3.6:
+        G.append(p)
+ang = rng.uniform(0, 2 * np.pi, 6)
+L = np.c_[np.cos(ang), np.sin(ang)] * rng.uniform(1.4, 1.8, (6, 1))
+X2 = np.vstack([Xd, Xs, np.array(G), L])
+y2 = np.r_[np.zeros(400), np.ones(16)].astype(int)
+loc = np.r_[np.zeros(410), np.ones(6)].astype(bool)
+mcd = MinCovDet(random_state=0).fit(X2)
+sc = {
+    "马氏距离（经典）": maha_score(X2, X2.mean(0), np.cov(X2.T)),
+    "稳健马氏（MCD）": mcd.mahalanobis(X2),
+    "KDE：−log f̂": kde_score(X2),
+    "kNN 距离（k=10）": knn_score(X2, k=10),
+    "LOF（k=20）": lof_score(X2, 20),
+    "Isolation Forest": iforest(X2, X2, 200, 256, np.random.default_rng(1))[0],
+}
+K2 = rbf(X2, X2, 0.5)
+a2, rho2, _ = ocsvm_smo(K2, 0.05)
+sc["One-Class SVM（ν=0.05, γ=0.5）"] = -(K2 @ a2 - rho2)
+yl = y2.copy()
+print("    方法                         全部 16 个异常 AUC   只看 6 个局部异常 AUC   精确率@16")
+for k_, s in sc.items():
+    m = ~(y2.astype(bool) &amp; ~loc)                                 # 正常点 + 局部异常
+    print(f"    {k_:&lt;26}{auc(s, y2):&gt;10.3f}{auc(s[m], y2[m]):&gt;18.3f}{prec_at_k(s, y2, 16):&gt;16.3f}")
+sk_lof = -LocalOutlierFactor(n_neighbors=20).fit(X2).negative_outlier_factor_
+print(f"    手写 LOF 与 sklearn LocalOutlierFactor 的最大差：{np.abs(sk_lof - sc['LOF（k=20）']).max():.2e}")
+
+print("\n[3] 手算 LOF：一维 8 个点（k=2），密集簇 {0,1,2}、稀疏簇 {20,26,32,38}、可疑点 5")
+x1 = np.array([0, 1, 2, 5, 20, 26, 32, 38], float)[:, None]
+D1 = np.abs(x1 - x1.T)
+np.fill_diagonal(D1, np.inf)
+nb1 = np.argsort(D1, axis=1, kind="stable")[:, :2]
+kd1 = D1[np.arange(8), nb1[:, -1]]
+reach1 = np.maximum(kd1[nb1], D1[np.arange(8)[:, None], nb1])
+lrd1 = 1 / reach1.mean(1)
+lof1 = lrd1[nb1].mean(1) / lrd1
+print("    点     k 距离   lrd       LOF     kNN 距离")
+for i in range(8):
+    print(f"    {x1[i, 0]:&gt;4.0f}   {kd1[i]:&gt;5.0f}   {lrd1[i]:.4f}   {lof1[i]:.4f}   {kd1[i]:&gt;4.0f}")
+sk1 = -LocalOutlierFactor(n_neighbors=2).fit(x1).negative_outlier_factor_
+print(f"    sklearn LOF：{np.round(sk1, 4)}")
+print(f"    kNN 距离：26（6）&gt; 5（4）；LOF：5 为 {lof1[3]:.3f}，26 为 {lof1[5]:.3f}")
+
+print("\n[4] Isolation Forest：平均隔离深度 c(n) 与一个 4 点算例")
+print("        n   精确 2(H_n−1)   近似(论文/sklearn)   log2 n")
+for n in [2, 3, 4, 8, 16, 64, 256, 1024]:
+    print(f"    {n:&gt;5}   {c_exact(n):&gt;12.4f}   {c_approx(n):&gt;17.4f}   {np.log2(n):&gt;6.2f}")
+pts = [0, 1, 2, 10]
+ed = {p: exact_depth_1d(pts, p) for p in pts}
+print("    点集 {0,1,2,10} 的精确期望深度：" + "，".join(f"h({p}) = {ed[p]:.4f}" for p in pts))
+print(f"    s = 2^(−E[h]/c(4))：精确 c(4) = {c_exact(4):.4f} → s(10) = {2 ** (-ed[10] / c_exact(4)):.4f}，s(0) = {2 ** (-ed[0] / c_exact(4)):.4f}；"
+      f"sklearn 的 c(4) = {c_approx(4):.4f} → s(10) = {2 ** (-ed[10] / c_approx(4)):.4f}")
+Xp = np.array(pts, float)[:, None]
+s_my, h_my = iforest(Xp, Xp, 4000, 4, np.random.default_rng(3))
+skf = IsolationForest(n_estimators=4000, max_samples=4, random_state=0).fit(Xp)
+print(f"    手写 iTree（4000 棵）：E[h] = {np.round(h_my, 4)}；sklearn 分数 = {np.round(-skf.score_samples(Xp), 4)}"
+      f"（理论 {np.round([2 ** (-ed[p] / c_approx(4)) for p in pts], 4)}）")
+rng = np.random.default_rng(4)
+for nm, gen in [("均匀分布", lambda n: rng.uniform(0, 1, (n, 1))), ("正态分布", lambda n: rng.normal(0, 1, (n, 1))),
+                ("指数分布", lambda n: rng.exponential(1, (n, 1)))]:
+    dd = []
+    for _ in range(20):
+        Z = gen(256)
+        t = build_itree(Z, 0, 10 ** 9, rng)
+        dd.append(np.mean([path_len(z, t) for z in Z]))
+    print(f"    256 个{nm}点（无深度上限）平均隔离深度 {np.mean(dd):.3f}（c(256) = {c_exact(256):.3f}）")
+
+print("\n[5] 子采样 ψ 与掩蔽：1000 个正常点 + 一个紧密的异常簇（中心 (3.5,3.5)，标准差 0.15）")
+rng = np.random.default_rng(605)
+print("    异常簇大小 m    ψ=16    ψ=64    ψ=256   ψ=1000")
+for m in [10, 50, 100]:
+    Xn = rng.normal(0, 1, (1000, 2))
+    Xa = rng.normal(3.5, 0.15, (m, 2))
+    X5 = np.vstack([Xn, Xa])
+    y5 = np.r_[np.zeros(1000), np.ones(m)].astype(int)
+    row = [auc(iforest(X5, X5, 100, psi, np.random.default_rng(7))[0], y5) for psi in [16, 64, 256, 1000]]
+    print(f"    {m:&gt;10}     " + "  ".join(f"{v:.3f}" for v in row))
+
+print("\n[6] One-Class SVM：手写 SMO vs sklearn；ν 性质「异常比例 ≤ ν ≤ 支持向量比例」")
+rng = np.random.default_rng(606)
+X6 = np.vstack([rng.normal([0, 0], 0.5, (200, 2)), rng.normal([3, 2], 0.8, (100, 2))])
+K6 = rbf(X6, X6, 0.5)
+print("      ν     异常比例   支持向量比例   ‖f_手写·νn − f_sklearn‖∞   SMO 迭代")
+for nu in [0.02, 0.05, 0.1, 0.2, 0.5]:
+    a6, rho6, it6 = ocsvm_smo(K6, nu)
+    f6 = K6 @ a6 - rho6
+    sk6 = OneClassSVM(nu=nu, gamma=0.5, tol=1e-8).fit(X6)
+    fs = sk6.decision_function(X6)
+    print(f"    {nu:&gt;5}   {np.mean(f6 &lt; -1e-5):&gt;8.3f}   {np.mean(a6 &gt; 1e-9):&gt;10.3f}   {np.abs(f6 * nu * len(X6) - fs).max():&gt;18.2e}   {it6:&gt;8}")
+a1, rho1, _ = ocsvm_smo(K6, 1.0)
+print(f"    ν=1 时 α_i ≡ 1/n：max|α−1/n| = {np.abs(a1 - 1 / len(X6)).max():.1e}，决策函数 = 核密度（Parzen 窗）减常数")
+
+print("\n[7] 重构误差：二维算例与 8 家交易所的分钟收益（bp）")
+S2 = np.array([[1, 0.9], [0.9, 1]])
+for v in [np.array([2, 2]), np.array([2, -2])]:
+    lam, V = np.linalg.eigh(S2)
+    pc = V[:, 1]
+    spe = np.sum((v - pc * (pc @ v)) ** 2)
+    print(f"    x = {v}：马氏 d² = {v @ np.linalg.inv(S2) @ v:.3f}，T²（第一主成分）= {(pc @ v) ** 2 / lam[1]:.3f}，SPE = {spe:.3f}，各坐标 |z| = 2")
+
+
+def exchanges(n, rng, basis=True):
+    f = 8 * rng.standard_normal(n)
+    b = 1.0 * rng.standard_normal(n) if basis else np.zeros(n)
+    load_b = np.r_[np.ones(4), -np.ones(4)] * 0.5
+    return f[:, None] + b[:, None] * load_b[None, :] * 2 + 1.5 * rng.standard_normal((n, 8))
+
+
+rng = np.random.default_rng(607)
+Xtr = exchanges(3000, rng)
+Xte = exchanges(2000, rng)
+y7 = np.zeros(2000, int)
+idx = rng.choice(2000, 40, replace=False)
+y7[idx] = 1
+ex = rng.integers(0, 8, 40)
+Xte[idx, ex] += rng.choice([-1, 1], 40) * 9                    # 单家交易所偏离 9 bp（6σ_e）
+mu, Sg = Xtr.mean(0), np.cov(Xtr.T)
+lam, V = np.linalg.eigh(Sg)
+lam, V = lam[::-1], V[:, ::-1]
+print(f"    特征值（bp²）：{np.round(lam, 1)}")
+uz = np.abs((Xte - mu) / Xtr.std(0)).max(1)
+md = maha_score(Xte, mu, Sg)
+for nm, s in [("单变量 max|z|", uz), ("马氏 d²", md)]:
+    print(f"    {nm:&lt;14} AUC {auc(s, y7):.3f}，精确率@40 {prec_at_k(s, y7, 40):.3f}")
+
+
+def spe(X, mu, V, k):
+    Z = X - mu
+    R = Z - Z @ V[:, :k] @ V[:, :k].T
+    return (R ** 2).sum(1)
+
+
+for k in [1, 2, 3, 4]:
+    s = spe(Xte, mu, V, k)
+    print(f"    PCA 重构误差 SPE（k={k}） AUC {auc(s, y7):.3f}，精确率@40 {prec_at_k(s, y7, 40):.3f}")
+sd = Xtr.std(0)
+ae = MLPRegressor(hidden_layer_sizes=(16, 2, 16), activation="tanh", max_iter=3000, random_state=0, alpha=1e-4)
+ae.fit((Xtr - mu) / sd, (Xtr - mu) / sd)
+rec = (((Xte - mu) / sd - ae.predict((Xte - mu) / sd)) ** 2).sum(1)
+print(f"    自编码器 8-16-2-16-8（tanh）重构误差 AUC {auc(rec, y7):.3f}，精确率@40 {prec_at_k(rec, y7, 40):.3f}")
+Xc = Xtr.copy()
+ci = rng.choice(3000, 150, replace=False)
+Xc[ci, 2] += 9                                                 # 训练集里 5% 的行有同一种故障（交易所 3 偏高 9 bp）
+muc, Sc = Xc.mean(0), np.cov(Xc.T)
+lc, Vc = np.linalg.eigh(Sc)
+lc, Vc = lc[::-1], Vc[:, ::-1]
+y7b = np.zeros(2000, int)
+Xte2 = exchanges(2000, rng)
+ib = rng.choice(2000, 40, replace=False)
+Xte2[ib, 2] += 9
+y7b[ib] = 1
+print(f"    训练集 5% 带同一故障：特征值 {np.round(lc[:4], 1)}；PC3 在交易所 3 上的载荷 {Vc[2, 2]:+.3f}")
+for k in [1, 2, 3, 4]:
+    print(f"      SPE(k={k}) AUC：干净训练 {auc(spe(Xte2, mu, V, k), y7b):.3f}，污染训练 {auc(spe(Xte2, muc, Vc, k), y7b):.3f}")
+
+print("\n[8] 时间序列：残差控制图 vs CUSUM；拉盘砸盘")
+rng = np.random.default_rng(608)
+
+
+def ts_sim(rng, T=24 * 60):
+    hour = np.arange(T) % 24
+    u = np.zeros(T)
+    for t in range(1, T):
+        u[t] = 0.3 * u[t - 1] + 0.25 * rng.standard_normal()
+    return hour, 3 + 0.5 * np.cos(2 * np.pi * (hour - 15) / 24) + u, 0.008 * rng.standard_normal(T)
+
+
+def detect(logv, hour, h=5.0):
+    prof = np.array([np.median(logv[:24 * 30][hour[:24 * 30] == k]) for k in range(24)])   # 用前 30 天估计
+    r = logv - prof[hour]
+    ph = np.corrcoef(r[1:24 * 30], r[:24 * 30 - 1])[0, 1]
+    e = np.r_[0, r[1:] - ph * r[:-1]]
+    sc = 1.4826 * np.median(np.abs(e[:24 * 30] - np.median(e[:24 * 30])))
+    z = e / sc
+    S, al = 0.0, []
+    for t in range(len(z)):
+        S = max(0.0, S + z[t] - 0.5)                                # CUSUM，设计变化 δ = 1
+        if S &gt;= h:
+            al.append(t)
+            S = 0.0
+    return z, np.array(al)
+
+
+n_sh = n_cu = 0
+d_cu = []
+fa_sh = fa_cu = 0
+for rep in range(200):
+    hour, lv, _ = ts_sim(rng)
+    lv[24 * 40:] += 0.3                                             # 第 40 天起成交量水平上移 0.3（×1.35）
+    z, al = detect(lv, hour)
+    fa_sh += np.sum(np.abs(z[24 * 30:24 * 40]) &gt; 4)
+    fa_cu += np.sum((al &gt;= 24 * 30) &amp; (al &lt; 24 * 40))
+    n_sh += np.any(np.abs(z[24 * 40:24 * 40 + 48]) &gt; 4)
+    post = al[al &gt;= 24 * 40]
+    if len(post) and post[0] &lt; 24 * 40 + 48:
+        n_cu += 1
+        d_cu.append(post[0] - 24 * 40)
+print(f"    水平上移 0.3（200 次）：48 小时内报警比例 Shewhart(|z|&gt;4) {n_sh / 200:.2f}，CUSUM(h=5) {n_cu / 200:.2f}，"
+      f"CUSUM 中位延迟 {np.median(d_cu):.0f} 小时")
+print(f"    变化前 10 天的平均误报：Shewhart {fa_sh / 200:.2f} 次，CUSUM {fa_cu / 200:.2f} 次")
+hit_sh = hit_cu = 0
+for rep in range(200):
+    hour, lv, _ = ts_sim(rng)
+    lv[24 * 45 + 3] += 1.2                                          # 单点尖峰（凌晨 3 点）
+    z, al = detect(lv, hour)
+    hit_sh += abs(z[24 * 45 + 3]) &gt; 4
+    hit_cu += np.any((al &gt;= 24 * 45 + 3) &amp; (al &lt;= 24 * 45 + 5))
+print(f"    尖峰 +1.2：Shewhart 当时报警 {hit_sh / 200:.2f}，CUSUM 2 小时内报警 {hit_cu / 200:.2f}")
+pump_v = np.array([0.4, 0.7, 1.0, 1.3, 1.8, 0.9, 0.4])
+pump_r = np.array([0.03, 0.03, 0.03, 0.03, -0.15, -0.02, 0.0])
+first_joint, first_sh = [], []
+for rep in range(200):
+    hour, lv, r = ts_sim(rng)
+    s0 = 24 * 50 + 2
+    lv[s0:s0 + 7] += pump_v
+    r[s0:s0 + 7] += pump_r
+    z, _ = detect(lv, hour)
+    W = np.convolve(z, np.ones(4), "valid") / 2                     # 过去 4 小时新息 z 之和 / √4
+    R4 = np.convolve(r, np.ones(4), "valid") / (0.008 * 2)          # 过去 4 小时累计收益 / (σ√4)
+    j = np.where((W[s0 - 3:s0 + 4] &gt; 3) &amp; (R4[s0 - 3:s0 + 4] &gt; 3))[0]
+    first_joint.append(j[0] if len(j) else 99)
+    k = np.where(np.abs(z[s0:s0 + 7]) &gt; 4)[0]
+    first_sh.append(k[0] if len(k) else 99)
+fj, fs_ = np.array(first_joint), np.array(first_sh)
+print(f"    拉盘（4 小时各 +3%，第 5 小时 −15%）：量价联合规则砸盘前报警 {np.mean(fj &lt;= 3):.2f}，"
+      f"首次报警中位第 {np.median(fj[fj &lt; 99]) + 1:.0f} 小时；单看成交量 |z|&gt;4 砸盘前报警 {np.mean(fs_ &lt;= 3):.2f}")
+
+print("\n[9] 无标签评估：注入异常、污染率、共形 p 值 + BH")
+rng = np.random.default_rng(609)
+Xtr = exchanges(2000, rng)
+mu, Sg = Xtr.mean(0), np.cov(Xtr.T)
+lam, V = np.linalg.eigh(Sg)
+V = V[:, ::-1]
+for typ in ["单家坏点", "极端行情", "基差跳变"]:
+    Xte = exchanges(1000, rng)
+    yy = np.zeros(1000, int)
+    ii = rng.choice(1000, 20, replace=False)
+    yy[ii] = 1
+    if typ == "单家坏点":
+        Xte[ii, rng.integers(0, 8, 20)] += rng.choice([-1, 1], 20) * 7
+    elif typ == "极端行情":
+        Xte[ii] += (rng.choice([-1, 1], 20) * 32)[:, None]          # 所有交易所同时 ±32 bp（4σ_f）
+    else:
+        Xte[ii] += (rng.choice([-1, 1], 20) * 4)[:, None] * np.r_[np.ones(4), -np.ones(4)][None, :]
+    Xall = np.vstack([Xtr, Xte])
+    s = {"单变量 max|z|": np.abs((Xte - mu) / Xtr.std(0)).max(1), "马氏 d²": maha_score(Xte, mu, Sg),
+         "kNN(k=10)": knn_score(Xtr, Xte, 10), "IF": iforest(Xtr, Xte, 100, 256, np.random.default_rng(11))[0],
+         "SPE(k=2)": spe(Xte, mu, V, 2)}
+    print(f"    注入「{typ}」20 个：" + "；".join(f"{k} {prec_at_k(v, yy, 20):.2f}" for k, v in s.items()) + "（P@20）")
+# 污染率参数只决定阈值
+rng = np.random.default_rng(610)
+Xn = rng.normal(0, 1, (980, 2))
+Xa = rng.normal(0, 1, (20, 2)) * 0.5 + rng.choice([-1, 1], (20, 2)) * 3
+X9 = np.vstack([Xn, Xa])
+y9 = np.r_[np.zeros(980), np.ones(20)].astype(int)
+s9 = -IsolationForest(n_estimators=200, random_state=0).fit(X9).score_samples(X9)
+print("    真实污染 2%，contamination = c：")
+for c in [0.005, 0.01, 0.02, 0.05, 0.1]:
+    thr = np.quantile(s9, 1 - c)
+    fl = s9 &gt;= thr
+    print(f"      c = {c:&lt;6} 报警 {fl.sum():&gt;4} 个，精确率 {y9[fl].mean():.3f}，召回率 {fl[y9 == 1].mean():.3f}")
+# 共形 p 值
+cal = np.array([0.12, 0.25, 0.31, 0.38, 0.44, 0.5, 0.57, 0.63, 0.7, 0.78, 0.85, 0.93, 1.02, 1.1, 1.21, 1.35, 1.52, 1.8, 2.4])
+tst = np.array([3.1, 2.9, 2.1, 1.05])
+pv = (1 + (cal[None, :] &gt;= tst[:, None]).sum(1)) / (len(cal) + 1)
+
+
+def bh(p, q):
+    m = len(p)
+    o = np.argsort(p)
+    ok = np.where(p[o] &lt;= q * np.arange(1, m + 1) / m)[0]
+    rej = np.zeros(m, bool)
+    if len(ok):
+        rej[o[:ok[-1] + 1]] = True
+    return rej
+
+
+print(f"    算例：19 个校准分数、4 个待检分数 {tst} → 共形 p 值 {pv}；BH(q=0.2) 拒绝 {bh(pv, 0.2).sum()} 个，Bonferroni(0.2/4) 拒绝 {(pv &lt;= 0.05).sum()} 个")
+
+
+def conformal_sim(rng, drift=1.0, cal_cont=0.0, reps=300, q=0.1, ncal=500):
+    fdp, pw = [], []
+    for _ in range(reps):
+        tr = rng.normal(0, 1, (500, 2))
+        m_, S_ = tr.mean(0), np.cov(tr.T)
+        ca = rng.normal(0, 1, (ncal, 2))
+        nc = int(cal_cont * ncal)
+        if nc:
+            ca[:nc] = rng.normal(0, 1, (nc, 2)) * 0.5 + 3.2
+        te = rng.normal(0, 1, (1000, 2)) * drift
+        ya = np.zeros(1000, bool)
+        ya[:50] = True
+        te[:50] = rng.normal(0, 1, (50, 2)) * 0.5 + 3.2
+        sc_, st_ = maha_score(ca, m_, S_), maha_score(te, m_, S_)
+        p = (1 + (sc_[None, :] &gt;= st_[:, None]).sum(1)) / (ncal + 1)
+        rj = bh(p, q)
+        fdp.append((rj &amp; ~ya).sum() / max(rj.sum(), 1))
+        pw.append((rj &amp; ya).sum() / 50)
+    return np.mean(fdp), np.mean(pw)
+
+
+rng = np.random.default_rng(611)
+for nm, kw in [("校准集与测试正常点同分布", {}), ("测试正常点尺度漂移 ×1.3", {"drift": 1.3}), ("校准集混入 5% 异常", {"cal_cont": 0.05})]:
+    f_, p_ = conformal_sim(rng, **kw)
+    print(f"    共形 p 值 + BH(q=0.1)，{nm}：平均 FDP {f_:.3f}，功效 {p_:.3f}")
+print("    校准集大小 n（m=1000，k=50 个异常，临界 m/(kq)−1 = 199）的功效："
+      + "，".join(f"n={n} {conformal_sim(rng, reps=100, ncal=n)[1]:.3f}" for n in [200, 100, 50]))
+
+print("\n[10] 洗售：交易图特征 + Isolation Forest（成交 ≥ 10 笔的账户）")
+
+
+def wash_sim(rng, n_ret=400, n_mm=15, n_ring=6, camo=0.0):
+    """返回成交列表 (卖方, 买方, 数量) 与账户类型（0 散户，1 做市商，2 洗售）。
+    camo = 每笔洗售成交平均附带的伪装成交笔数（与随机散户 / 做市商的真实成交）。"""
+    trades = []
+    n_acc = n_ret + n_mm
+    typ = [0] * n_ret + [1] * n_mm
+    bias = rng.uniform(-1, 1, n_ret)
+    for i in range(n_ret):
+        for _ in range(1 + rng.poisson(np.exp(rng.normal(1.8, 0.8)))):
+            cp = n_ret + rng.integers(n_mm) if rng.random() &lt; 0.7 else rng.integers(n_ret)
+            if cp == i:
+                continue
+            sz = np.exp(rng.normal(0, 1))
+            buy = rng.random() &lt; (1 + 0.6 * bias[i]) / 2
+            trades.append((cp, i, sz) if buy else (i, cp, sz))
+    for _ in range(300):                                            # 做市商之间对冲库存
+        a_, b_ = rng.choice(n_mm, 2, replace=False)
+        trades.append((n_ret + a_, n_ret + b_, np.exp(rng.normal(0.5, 1))))
+    for r in range(n_ring):
+        s = int(rng.choice([2, 3]))                                 # 2 人对倒或 3 人轮转
+        mem = list(range(n_acc, n_acc + s))
+        n_acc += s
+        typ += [2] * s
+        base = np.exp(rng.normal(0.3, 0.5))
+        for t in range(int(rng.integers(15, 40)) * s):
+            k = t % s
+            trades.append((mem[k], mem[(k + 1) % s], base * np.exp(0.05 * rng.standard_normal())))
+            for _ in range(rng.poisson(camo)):
+                cp = n_ret + rng.integers(n_mm) if rng.random() &lt; 0.7 else rng.integers(n_ret)
+                sz = base * np.exp(0.3 * rng.standard_normal())
+                trades.append((mem[k], cp, sz) if rng.random() &lt; 0.5 else (cp, mem[k], sz))
+    return trades, np.array(typ)
+
+
+def wash_features(trades, n):
+    W = np.zeros((n, n))                                            # W[u, v] = u 卖给 v 的总量
+    cnt = np.zeros(n)
+    for s_, b_, q_ in trades:
+        W[s_, b_] += q_
+        cnt[s_] += 1
+        cnt[b_] += 1
+    sell, buy = W.sum(1), W.sum(0)
+    vol = sell + buy
+    pair = W + W.T
+    hhi = ((pair / vol[:, None]) ** 2).sum(1)                      # 对手方集中度（按成交量的 HHI）
+    ndeg = (pair &gt; 0).sum(1)
+    loop2 = np.minimum(W, W.T).sum(1) * 2                           # 往返（2 环）上的成交量
+    Wb = W &gt; 0
+    loop3 = np.zeros(n)
+    for u in range(n):                                              # 3 环：u→v→w→u，按三条边的最小量计
+        for v in np.where(Wb[u])[0]:
+            ws = np.where(Wb[v] &amp; Wb[:, u])[0]
+            if len(ws):
+                loop3[u] += 2 * np.minimum(np.minimum(W[u, v], W[v, ws]), W[ws, u]).sum()
+    loop = np.minimum((loop2 + loop3) / vol, 1)
+    net = np.abs(buy - sell) / vol
+    plain = np.c_[np.log(vol), np.log(cnt), net]                    # 普通特征：成交量、笔数、净买卖比例
+    graph = np.c_[net, np.log(ndeg), hhi, loop]                     # 图特征：净比例、对手方个数、集中度、环路占比
+    return plain, graph, cnt, (ndeg, hhi, loop, net)
+
+
+for camo in [0.0, 0.5, 1.0, 2.0]:
+    res = []
+    for rep in range(3):
+        rng = np.random.default_rng(6120 + rep)
+        tr_, ty_ = wash_sim(rng, camo=camo)
+        pl, gr, cnt, raw = wash_features(tr_, len(ty_))
+        keep = cnt &gt;= 10
+        pl, gr, ty = pl[keep], gr[keep], ty_[keep]
+        yw = (ty == 2).astype(int)
+        k = yw.sum()
+        sp = iforest(pl, pl, 100, 64, np.random.default_rng(rep))[0]
+        sg = iforest(gr, gr, 100, 64, np.random.default_rng(rep))[0]
+        sg2 = iforest(gr, gr, 100, 256, np.random.default_rng(rep))[0]
+        res.append([prec_at_k(sp, yw, k), prec_at_k(sg, yw, k), prec_at_k(sg2, yw, k), auc(sp, yw), auc(sg, yw),
+                    np.mean(ty[np.argsort(-sp)[:k]] == 1)])
+        if camo == 0 and rep == 0:
+            ndeg, hhi, loop, net = (r_[keep] for r_ in raw)
+            print("    第一次模拟（中位数）   个数   对手方数   HHI   环路占比   净比例")
+            for t_, nm in [(0, "散户  "), (1, "做市商"), (2, "洗售  ")]:
+                m_ = ty == t_
+                print(f"      {nm}            {m_.sum():&gt;4}   {np.median(ndeg[m_]):&gt;6.0f}   {np.median(hhi[m_]):.2f}   {np.median(loop[m_]):&gt;6.2f}   {np.median(net[m_]):&gt;6.2f}")
+            print("    伪装   P@k：普通 / 图ψ64 / 图ψ256    AUC：普通 / 图ψ64    普通特征前 k 名中做市商占比")
+    r_ = np.mean(res, 0)
+    print(f"    {camo:&gt;4}        {r_[0]:.3f} / {r_[1]:.3f} / {r_[2]:.3f}         {r_[3]:.3f} / {r_[4]:.3f}           {r_[5]:.3f}")
+
+print("\n[11] 阈值博弈：被抓则收益没收，U = b·a·(1−P) − L·P，P = Φ((a−τ)/σ)")
+b = np.exp(0.5 * stats.norm.ppf((np.arange(1000) + 0.5) / 1000))   # 1000 个操纵者单位刷量的收益：对数正态的分位点
+amax = 6.0
+
+
+def best_resp(tau, sig, L, bb=b):
+    """U'(a) ∝ σ(m(z) − z) − τ − L/b，m 为 Mills 比，m(z) − z 严格递减 → 二分求唯一驻点，再截到 [0, amax]。"""
+    rhs = (tau + L / bb) / sig
+    lo, hi = np.full(len(bb), -30.0), np.full(len(bb), 8.0)
+    for _ in range(45):
+        z = (lo + hi) / 2
+        g = special.ndtr(-z) * np.sqrt(2 * np.pi) * np.exp(z * z / 2) - z - rhs
+        lo, hi = np.where(g &gt; 0, z, lo), np.where(g &gt; 0, hi, z)
+    return np.clip(tau + sig * (lo + hi) / 2, 0, amax)
+
+
+def loss(tau, sig, L):
+    a_ = best_resp(tau, sig, L)
+    P = stats.norm.sf((tau - a_) / sig)
+    fpr_ = stats.norm.sf(tau / np.sqrt(1 + sig ** 2))
+    return 20 * fpr_ + np.mean(a_ * (1 - P)), a_, P, fpr_       # 误报成本（每 1% 误报 0.2）+ 漏掉的刷量
+
+
+ag = np.linspace(0, amax, 6001)
+P_ = stats.norm.sf((2.5 - ag) / 0.3)
+U_ = b[::100, None] * ag[None, :] * (1 - P_) - 4 * P_
+print(f"    二分解 vs 网格搜索（τ=2.5, σ=0.3, L=4）：最大差 {np.abs(best_resp(2.5, 0.3, 4, b[::100]) - ag[U_.argmax(1)]).max():.1e}")
+print("    σ    τ    平均刷量  被抓概率  τ−a* 中位数  误报率   （L=4）")
+for sig in [0.1, 0.5, 1.0]:
+    for tau in [2.0, 3.0]:
+        _, a_, P, fpr_ = loss(tau, sig, 4)
+        print(f"    {sig:&lt;4} {tau}   {a_.mean():&gt;7.3f}  {P.mean():&gt;7.3f}  {np.median(tau - a_):&gt;10.3f}  {fpr_:&gt;8.4f}")
+taus = np.linspace(0.5, 6, 111)
+for L in [1, 4, 10]:
+    for sig in ([0.1, 0.25, 0.5, 0.75, 1.0, 1.5] if L == 4 else [0.1, 0.75]):
+        ls = np.array([loss(t, sig, L)[0] for t in taus])
+        fpr_ = stats.norm.sf(taus / np.sqrt(1 + sig ** 2))
+        ln = 20 * fpr_ + amax * stats.norm.cdf((taus - amax) / sig)   # 假设操纵者不适应（一直 a = amax）
+        i_s, i_n = ls.argmin(), ln.argmin()
+        print(f"    L={L:&lt;2} σ={sig:&lt;4}：预判适应的最优 τ = {taus[i_s]:.2f}（损失 {ls[i_s]:.3f}）；天真的 τ = {taus[i_n]:.2f}（真实损失 {ls[i_n]:.3f}）")</code></pre>
+<div class="code-out" id="out-g06">[1] 三种异常：对数小时成交量 = 季节项 + AR(1)（φ=0.3，σ=0.25），60 天
+    第一条路径（全局 z / 残差 z）：点 +4.56 / +5.75；上下文 +2.08 / +5.35；集体：单点残差 z 最大 2.54，窗口统计量 3.62
+    300 条路径、阈值 4 的检出率      点      上下文    集体    其余时刻平均误报
+    全局 z                        0.88        0.00      0.00          0.00
+    季节残差 z                      0.98        0.96      0.19          0.13
+    6 小时窗口                      0.01        0.02      0.58          0.22
+    基础率 0.1%、TPR 0.9、FPR 1%（100 万账户）→ 报警 10890 个，真异常 900，精确率 0.0826
+            FPR 0.1% → 精确率 0.4739
+
+[2] 二维数据：一个密集簇 + 一个稀疏簇 + 全局异常 + 局部异常，7 种打分的 AUC
+    方法                         全部 16 个异常 AUC   只看 6 个局部异常 AUC   精确率@16
+    马氏距离（经典）                       0.873             0.684           0.562
+    稳健马氏（MCD）                      0.875             0.750           0.375
+    KDE：−log f̂                    0.923             0.799           0.562
+    kNN 距离（k=10）                   0.978             0.943           0.625
+    LOF（k=20）                      0.999             0.999           0.875
+    Isolation Forest               0.993             0.983           0.812
+    One-Class SVM（ν=0.05, γ=0.5）     0.915             0.785           0.562
+    手写 LOF 与 sklearn LocalOutlierFactor 的最大差：3.31e-09
+
+[3] 手算 LOF：一维 8 个点（k=2），密集簇 {0,1,2}、稀疏簇 {20,26,32,38}、可疑点 5
+    点     k 距离   lrd       LOF     kNN 距离
+       0       2   0.6667   0.8750      2
+       1       1   0.5000   1.3333      1
+       2       2   0.6667   0.8750      2
+       5       4   0.2857   2.0417      4
+      20      12   0.1111   1.0000     12
+      26       6   0.1111   1.0000      6
+      32       6   0.1111   1.0000      6
+      38      12   0.1111   1.0000     12
+    sklearn LOF：[0.875  1.3333 0.875  2.0417 1.     1.     1.     1.    ]
+    kNN 距离：26（6）&gt; 5（4）；LOF：5 为 2.042，26 为 1.000
+
+[4] Isolation Forest：平均隔离深度 c(n) 与一个 4 点算例
+        n   精确 2(H_n−1)   近似(论文/sklearn)   log2 n
+        2         1.0000              1.0000     1.00
+        3         1.6667              1.2074     1.58
+        4         2.1667              1.8517     2.00
+        8         3.4357              3.2963     3.00
+       16         4.7615              4.6955     4.00
+       64         7.4878              7.4720     6.00
+      256        10.2487             10.2448     8.00
+     1024        13.0184             13.0174    10.00
+    点集 {0,1,2,10} 的精确期望深度：h(0) = 2.3000，h(1) = 2.8889，h(2) = 2.5000，h(10) = 1.2111
+    s = 2^(−E[h]/c(4))：精确 c(4) = 2.1667 → s(10) = 0.6788，s(0) = 0.4791；sklearn 的 c(4) = 1.8517 → s(10) = 0.6355
+    手写 iTree（4000 棵）：E[h] = [2.2968 2.894  2.5032 1.2112]；sklearn 分数 = [0.4265 0.3399 0.3901 0.6331]（理论 [0.4227 0.3391 0.3923 0.6355]）
+    256 个均匀分布点（无深度上限）平均隔离深度 10.425（c(256) = 10.249）
+    256 个正态分布点（无深度上限）平均隔离深度 11.308（c(256) = 10.249）
+    256 个指数分布点（无深度上限）平均隔离深度 11.750（c(256) = 10.249）
+
+[5] 子采样 ψ 与掩蔽：1000 个正常点 + 一个紧密的异常簇（中心 (3.5,3.5)，标准差 0.15）
+    异常簇大小 m    ψ=16    ψ=64    ψ=256   ψ=1000
+            10     1.000  1.000  1.000  0.993
+            50     1.000  1.000  0.982  0.951
+           100     1.000  0.997  0.920  0.857
+
+[6] One-Class SVM：手写 SMO vs sklearn；ν 性质「异常比例 ≤ ν ≤ 支持向量比例」
+      ν     异常比例   支持向量比例   ‖f_手写·νn − f_sklearn‖∞   SMO 迭代
+     0.02      0.000        0.067             1.09e-05       1361
+     0.05      0.023        0.080             2.29e-05        791
+      0.1      0.080        0.110             2.96e-05        378
+      0.2      0.190        0.213             3.35e-05        318
+      0.5      0.490        0.510             1.88e-04        225
+    ν=1 时 α_i ≡ 1/n：max|α−1/n| = 0.0e+00，决策函数 = 核密度（Parzen 窗）减常数
+
+[7] 重构误差：二维算例与 8 家交易所的分钟收益（bp）
+    x = [2 2]：马氏 d² = 4.211，T²（第一主成分）= 4.211，SPE = 0.000，各坐标 |z| = 2
+    x = [ 2 -2]：马氏 d² = 80.000，T²（第一主成分）= 0.000，SPE = 8.000，各坐标 |z| = 2
+    特征值（bp²）：[500.3  10.2   2.4   2.3   2.3   2.2   2.2   2.1]
+    单变量 max|z|     AUC 0.675，精确率@40 0.075
+    马氏 d²          AUC 0.990，精确率@40 0.875
+    PCA 重构误差 SPE（k=1） AUC 0.970，精确率@40 0.600
+    PCA 重构误差 SPE（k=2） AUC 0.993，精确率@40 0.875
+    PCA 重构误差 SPE（k=3） AUC 0.923，精确率@40 0.775
+    PCA 重构误差 SPE（k=4） AUC 0.930，精确率@40 0.700
+    自编码器 8-16-2-16-8（tanh）重构误差 AUC 0.985，精确率@40 0.650
+    训练集 5% 带同一故障：特征值 [500.8  10.9   5.2   2.3]；PC3 在交易所 3 上的载荷 +0.773
+      SPE(k=1) AUC：干净训练 0.989，污染训练 0.984
+      SPE(k=2) AUC：干净训练 0.999，污染训练 0.990
+      SPE(k=3) AUC：干净训练 0.860，污染训练 0.531
+      SPE(k=4) AUC：干净训练 0.878，污染训练 0.536
+
+[8] 时间序列：残差控制图 vs CUSUM；拉盘砸盘
+    水平上移 0.3（200 次）：48 小时内报警比例 Shewhart(|z|&gt;4) 0.09，CUSUM(h=5) 0.99，CUSUM 中位延迟 8 小时
+    变化前 10 天的平均误报：Shewhart 0.04 次，CUSUM 0.45 次
+    尖峰 +1.2：Shewhart 当时报警 0.79，CUSUM 2 小时内报警 0.52
+    拉盘（4 小时各 +3%，第 5 小时 −15%）：量价联合规则砸盘前报警 0.98，首次报警中位第 3 小时；单看成交量 |z|&gt;4 砸盘前报警 0.70
+
+[9] 无标签评估：注入异常、污染率、共形 p 值 + BH
+    注入「单家坏点」20 个：单变量 max|z| 0.00；马氏 d² 0.55；kNN(k=10) 0.20；IF 0.00；SPE(k=2) 0.60（P@20）
+    注入「极端行情」20 个：单变量 max|z| 0.75；马氏 d² 0.65；kNN(k=10) 0.75；IF 0.85；SPE(k=2) 0.05（P@20）
+    注入「基差跳变」20 个：单变量 max|z| 0.05；马氏 d² 0.50；kNN(k=10) 0.50；IF 0.05；SPE(k=2) 0.00（P@20）
+    真实污染 2%，contamination = c：
+      c = 0.005  报警    5 个，精确率 1.000，召回率 0.250
+      c = 0.01   报警   10 个，精确率 1.000，召回率 0.500
+      c = 0.02   报警   20 个，精确率 0.950，召回率 0.950
+      c = 0.05   报警   50 个，精确率 0.400，召回率 1.000
+      c = 0.1    报警  100 个，精确率 0.200，召回率 1.000
+    算例：19 个校准分数、4 个待检分数 [3.1  2.9  2.1  1.05] → 共形 p 值 [0.05 0.05 0.1  0.35]；BH(q=0.2) 拒绝 3 个，Bonferroni(0.2/4) 拒绝 2 个
+    共形 p 值 + BH(q=0.1)，校准集与测试正常点同分布：平均 FDP 0.085，功效 0.977
+    共形 p 值 + BH(q=0.1)，测试正常点尺度漂移 ×1.3：平均 FDP 0.533，功效 0.996
+    共形 p 值 + BH(q=0.1)，校准集混入 5% 异常：平均 FDP 0.000，功效 0.000
+    校准集大小 n（m=1000，k=50 个异常，临界 m/(kq)−1 = 199）的功效：n=200 0.745，n=100 0.000，n=50 0.000
+
+[10] 洗售：交易图特征 + Isolation Forest（成交 ≥ 10 笔的账户）
+    第一次模拟（中位数）   个数   对手方数   HHI   环路占比   净比例
+      散户               206       13   0.15     0.72     0.35
+      做市商              15      139   0.02     1.00     0.11
+      洗售                16        2   0.50     0.99     0.00
+    伪装   P@k：普通 / 图ψ64 / 图ψ256    AUC：普通 / 图ψ64    普通特征前 k 名中做市商占比
+     0.0        0.000 / 0.730 / 0.445         0.856 / 0.986           0.940
+     0.5        0.022 / 0.160 / 0.363         0.903 / 0.789           0.978
+     1.0        0.039 / 0.086 / 0.065         0.918 / 0.736           0.961
+     2.0        0.022 / 0.000 / 0.000         0.925 / 0.597           0.932
+
+[11] 阈值博弈：被抓则收益没收，U = b·a·(1−P) − L·P，P = Φ((a−τ)/σ)
+    二分解 vs 网格搜索（τ=2.5, σ=0.3, L=4）：最大差 4.8e-04
+    σ    τ    平均刷量  被抓概率  τ−a* 中位数  误报率   （L=4）
+    0.1  2.0     1.749    0.006       0.251    0.0233
+    0.1  3.0     2.742    0.005       0.257    0.0014
+    0.5  2.0     1.143    0.046       0.854    0.0368
+    0.5  3.0     2.095    0.037       0.900    0.0036
+    1.0  2.0     0.759    0.114       1.232    0.0786
+    1.0  3.0     1.641    0.091       1.347    0.0169
+    L=1  σ=0.1 ：预判适应的最优 τ = 2.05（损失 2.217）；天真的 τ = 5.45（真实损失 5.167）
+    L=1  σ=0.75：预判适应的最优 τ = 2.55（损失 1.909）；天真的 τ = 3.85（真实损失 2.614）
+    L=4  σ=0.1 ：预判适应的最优 τ = 2.05（损失 2.201）；天真的 τ = 5.45（真实损失 5.162）
+    L=4  σ=0.25：预判适应的最优 τ = 2.10（损失 1.960）；天真的 τ = 4.80（真实损失 4.180）
+    L=4  σ=0.5 ：预判适应的最优 τ = 2.25（损失 1.760）；天真的 τ = 4.20（真实损失 3.154）
+    L=4  σ=0.75：预判适应的最优 τ = 2.50（损失 1.725）；天真的 τ = 3.85（真实损失 2.503）
+    L=4  σ=1.0 ：预判适应的最优 τ = 2.75（损失 1.793）；天真的 τ = 3.70（真实损失 2.174）
+    L=4  σ=1.5 ：预判适应的最优 τ = 3.35（损失 2.086）；天真的 τ = 3.75（真实损失 2.141）
+    L=10 σ=0.1 ：预判适应的最优 τ = 2.05（损失 2.181）；天真的 τ = 5.45（真实损失 5.152）
+    L=10 σ=0.75：预判适应的最优 τ = 2.45（损失 1.493）；天真的 τ = 3.85（真实损失 2.335）</div>
+<p>各部分输出说明了什么：</p>
+<ul>
+  <li>[1] 三种统计量各管一种异常。</li>
+  <li>[2]–[5] LOF 与 IF 在两簇数据上最好；$c(n)$ 的近似在 $n$ 小时偏差明显；异常成簇时，$\psi$ 越大掩蔽越重。</li>
+  <li>[6] $\nu$ 性质成立。</li>
+  <li>[7] 训练集里混进故障，会使 $k=3$ 的 SPE 失效。</li>
+  <li>[8] 单点规则管尖峰，CUSUM 管水平上移。</li>
+  <li>[9] 注入类型决定排名；分布漂移使共形 + BH 失效。</li>
+  <li>[10] 普通特征只找到做市商，图特征才找到洗售。</li>
+  <li>[11] 预判对手会适应而定的阈值，损失远低于天真的阈值；只有噪声很大时两者才接近。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用全局阈值处理有上下文的数据。</strong>钟点、币种、账户类型都是上下文。不区分它们，报警就全落在「本来就大」的时段，真正的上下文异常一个也抓不到。应该先减去同类情形下的平常水平，再设阈值。</li>
+  <li><strong>忽视基础率。</strong>「检出率 90%、误报率 1%」听起来很好，但异常比例只有 0.1% 时，92% 的报警是误报。先算精确率，再谈模型好坏。</li>
+  <li><strong>把 contamination 当作模型参数来「调」。</strong>它不会让模型变好，只决定报多少个。没有标签时，你也看不到调完之后精确率是多少，用它去追求某个精确率是在骗自己。阈值应该来自复核容量，或者共形 p 值。</li>
+  <li><strong>用同一批数据既训练分数又校准阈值。</strong>模型见过这些点，给它们的分数偏小，由此定出的阈值偏低，上线后误报会比预期多。应该另留一批没参与训练的数据来定阈值，和 C07 分裂共形的道理相同。</li>
+  <li><strong>以为一次注入测试就能选出「最好的检测器」。</strong>谁排第一，取决于注入的异常是什么形状。要覆盖多种类型，并和业务方确认他们关心哪些。</li>
+  <li><strong>以为训练数据都是正常的。</strong>反复出现的故障、长期存在的操纵团伙会混在训练集里，被模型当成正常：PCA 会为它留一个主成分，自编码器会学会还原它，IF 会把它当成一个小簇。要用确认干净的参考期训练，并定期检查。</li>
+  <li><strong>把检测器当作静态的。</strong>操纵者会试探、伪装、贴着阈值走，固定的规则会逐渐失效。要监控「阈值下方的堆积」，定期更换特征，适度随机化。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>某交易所 50 万个活跃账户，估计洗售账户占 0.2%。检测器的检出率 0.7。(a) 要让报警中至少 30% 是真的，误报率最多多少？(b) 复核团队每天能看 500 个报警，误报率按 (a) 的上限，每天会产生多少个报警？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 思路：把精确率公式倒过来解误报率。$\pi=0.002$，$\text{TPR}=0.7$，所以 $\pi\text{TPR}=0.0014$，也就是每个账户平均贡献这么多真报警。精确率 $\ge0.3$ 要求 $0.0014/(0.0014+0.998\,\text{FPR})\ge0.3$，$\text{FPR}\le0.0014\times0.7/(0.3\times0.998)=0.00327$。</p>
+    <p>(b) 报警数是账户总数乘以每个账户被报警的概率，真报警和误报都算：$=5\times10^5\times(0.0014+0.998\times0.00327)\approx2\,333$，远超每天能看的 500 个。精确率达标还不够，复核能力才是真正的限制：要么进一步降低误报率，要么只复核分数最高的 500 个，这时该看的指标是 precision@500。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>随机秩分割是指：$n$ 个点排好序后，每一刀在相邻两点之间的间隙中等可能地选一个，直到每个点单独分开。记平均隔离深度为 $L(n)$，也写作 $c(n)$；$H_n=1+\frac12+\dots+\frac1n$。(a) 直接枚举 $n=3$ 的所有树，求 3 个点的平均隔离深度；(b) 用 $L(n)=L(n-1)+2/n$ 证明 $c(n)=2H_n-2$，并说明 $c(n)/\log_2n\to2\ln2\approx1.386$。</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 第一刀以各 1/2 的概率切成 $\{1\},\{2,3\}$ 或 $\{1,2\},\{3\}$；每种情形下一个点深度 1、两个点深度 2，平均 $(1+2+2)/3=5/3$。</p>
+    <p>(b) 从 $L(1)=0$ 开始，每次加上 $2/j$，加到 $n$ 为止：$L(n)=\sum_{j=2}^n2/j=2(H_n-1)$。调和数满足 $H_n=\ln n+0.5772+O(1/n)$，所以 $c(n)/\log_2n=2(\ln n+0.5772-1)/(\ln n/\ln2)\to2\ln2$：$n$ 很大时常数项可以忽略，分子分母里的 $\ln n$ 约掉。含义是，随机切分比每次都对半切要多花约 39% 的刀数。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>一维点集 $\{0,1,2,3,10\}$，近邻数 $k=2$。求点 10 与点 3 的局部离群因子 LOF，并说明哪个点异常。</p>
+  <details><summary>查看答案</summary>
+    <p>按定义一步步算：先求 $k$ 距离，再求可达距离和 lrd，最后求比值。</p>
+    <p>$k$ 距离（到第 2 近邻的距离）：0→2，1→1，2→1，3→2，10→8（邻居 3、2）。</p>
+    <p>$\text{lrd}(10)$：$\text{reach}(10,3)=\max(2,7)=7$，$\text{reach}(10,2)=\max(1,8)=8$，平均 7.5，$\text{lrd}=1/7.5$。</p>
+    <p>$\text{lrd}(3)$：邻居 2、1，$\text{reach}(3,2)=\max(1,1)=1$，$\text{reach}(3,1)=\max(1,2)=2$，$\text{lrd}=1/1.5$。</p>
+    <p>$\text{lrd}(2)$：邻居 1、3，$\text{reach}=\max(1,1)=1$ 和 $\max(2,1)=2$，$\text{lrd}=1/1.5$。$\text{lrd}(1)$：邻居 0、2，$\text{reach}=\max(2,1)=2$ 和 $\max(1,1)=1$，$\text{lrd}=1/1.5$。</p>
+    <p>点 10 的邻居是 3 和 2，$\text{LOF}(10)=\frac{(1/1.5+1/1.5)/2}{1/7.5}=5.0$。点 3 的邻居是 2 和 1，$\text{LOF}(3)=\frac{(1/1.5+1/1.5)/2}{1/1.5}=1.0$。</p>
+    <p>点 10 的邻居周围的密度是它的 5 倍，它是异常；点 3 虽然在簇的边上，但和邻居一样密，正常。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>One-Class SVM 有 $n$ 个训练点，拉格朗日乘子 $\alpha_i$ 满足 $0\le\alpha_i\le1/(\nu n)$、$\sum_i\alpha_i=1$，松弛变量 $\xi_i\ge0$ 的乘子是 $\beta_i$，$f$ 是决策函数。由它的 KKT 条件证明：(a) 越界点（$f(\bm x_i)\lt0$）的 $\alpha_i=1/(\nu n)$；(b) $\nu$ 性质：越界比例 $\le\nu\le$ 支持向量比例；(c) 若 $\nu\lt1/n$，问题会出现什么情况？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 思路：越界的点一定用到了松弛变量，由此推出 $\beta_i=0$。约束是 $\langle\bm w,\varphi_i\rangle\ge\rho-\xi_i$，其中 $\varphi_i=\varphi(\bm x_i)$，也就是 $f(\bm x_i)\ge-\xi_i$。$f(\bm x_i)\lt0$ 时，只有 $\xi_i\gt0$ 才能满足它。互补松弛 $\beta_i\xi_i=0$ 给出 $\beta_i=0$，于是 $\alpha_i=1/(\nu n)-\beta_i=1/(\nu n)$。</p>
+    <p>(b) 把 $\sum\alpha_i=1$ 从两头估。只加越界的点，每个是 $1/(\nu n)$：$1=\sum\alpha_i\ge n_{\text{out}}/(\nu n)$，所以越界比例 $\le\nu$。加全部支持向量，每个最多 $1/(\nu n)$：$1=\sum_{\alpha_i\gt0}\alpha_i\le n_{\text{SV}}/(\nu n)$，所以支持向量比例 $\ge\nu$。</p>
+    <p>(c) 这时 $1/(\nu n)\gt1$，而所有 $\alpha_i$ 加起来才是 1，没有哪个能碰到上限。由 (a)，越界的点必须碰到上限，所以 $n_{\text{out}}\lt1$，即没有训练点越界。这相当于硬边界：训练集里哪怕混进一个异常，边界也会把它圈进来。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>校准集有 99 个干净观测的分数。待检的 5 个点，分数分别超过校准集中的 99、99、97、90、40 个点（即校准集中 $\ge$ 它的个数为 0、0、2、9、59）。(a) 求每个点的共形 p 值；(b) 用 BH 方法把错误发现率控制在 $q=0.1$，拒绝哪几个？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) p 值是名次除以总数。校准集里有几个不低于它，加上自己，再除以 $99+1$：$\hat p=(1+\#)/100$：0.01、0.01、0.03、0.10、0.60。</p>
+    <p>(b) $m=5$，第 $i$ 小的 p 值和 $iq/m$ 比，门槛依次是 0.02、0.04、0.06、0.08、0.10。排序后 $0.01\le0.02$，$0.01\le0.04$，$0.03\le0.06$，$0.10\gt0.08$，$0.60\gt0.10$；最后一个没超过门槛的是第 3 个，所以拒绝前 3 个，也就是把分数最高的三个点判为异常。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>记 $\bm z=\bm x-\bm\mu$，协方差矩阵 $\Sigma=V\Lambda V\T$，特征向量 $\bm v_j$，特征值 $\lambda_1\ge\dots\ge\lambda_p$。$T^2_k=\sum_{j\le k}(\bm v_j\T\bm z)^2/\lambda_j$，$\text{SPE}_k=\sum_{j\gt k}(\bm v_j\T\bm z)^2$。证明 $d^2(\bm x)=T^2_k+\sum_{j\gt k}(\bm v_j\T\bm z)^2/\lambda_j$，并说明：(a) 若尾部特征值都等于 $\sigma^2$，$d^2=T^2_k+\text{SPE}_k/\sigma^2$；(b) 为什么当 $\lambda_p$ 的估计很不准时，用 SPE 比用完整的 $d^2$ 更稳定。</p>
+  <details><summary>查看答案</summary>
+    <p>把 $\Sigma^{-1}$ 按特征方向拆开：$\Sigma^{-1}=\sum_j\lambda_j^{-1}\bm v_j\bm v_j\T$。左右各乘 $\bm z$，得到 $d^2=\sum_j(\bm v_j\T\bm z)^2/\lambda_j$。把 $j\le k$ 与 $j\gt k$ 的项分开写，第一部分就是 $T^2_k$，等式得证。</p>
+    <p>(a) 尾部 $\lambda_j=\sigma^2$ 时，分母可以提出来，第二项 $=\sigma^{-2}\sum_{j\gt k}(\bm v_j\T\bm z)^2=\text{SPE}_k/\sigma^2$。</p>
+    <p>(b) $d^2$ 里有一项 $(\bm v_p\T\bm z)^2/\hat\lambda_p$，要除以最小的特征值。样本协方差的最小特征值系统性偏小，变量数 $p$ 接近样本量 $n$ 时尤其严重。分母偏小，这一项就被放大，一点小噪声也会变成巨大的距离。SPE 不除以 $\hat\lambda_j$，对尾部的每个方向一视同仁，所以受到的影响小得多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>团队 A 用「单家交易所坏点」注入测试选出 SPE（PCA 重构误差），团队 B 用「极端行情」注入测试选出 Isolation Forest（孤立森林）。两人各自的结论都有数据支持。你怎么判断？</p>
+  <details><summary>查看答案</summary>
+    <p>两个结论都对，但回答的是不同的问题。A 在做数据质量监控，找坏报价；B 在做市场异常监控，找极端行情。3.7 节说过，注入什么，就在评估什么。</p>
+    <p>所以先明确业务目标，再按目标设计注入，让类型、强度、比例都接近真实情况。如果两类都要监控，就两个检测器都上，分别设阈值，因为它们的误报来源也不同。还应检查注入是否「太容易」：强度过大时，任何方法都是满分，比不出高下。如果手上有少量真实确认的案例，留作最终检验。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>交易所规定「单日自成交占比超过 30% 的账户将被调查」，并公布了这条规则。(a) 预测规则公布之后，自成交占比的分布会怎样变化？(b) 怎样利用这个变化做检测？(c) 改成「随机抽查，占比越高被抽中的概率越大」有什么好处和代价？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 原来高于 30% 的账户里，有一部分会把占比压到略低于 30%。于是 25%–30% 之间出现堆积，30% 以上的账户变少。这就是 3.8 节的 $a^*\to\tau$：越线会被罚，所以停在线下一点点。</p>
+    <p>(b) 比较规则公布前后 30% 附近的分布，多出来的那一堆账户本身就值得复核。也可以看「刚好低于阈值」的账户，是否在多个指标上同时贴线。</p>
+    <p>(c) 好处是不再有一条「线下安全、线上被查」的线可以贴。占比越高，被抽中的概率越大，期望惩罚平滑上升，相当于 3.8 节里 $\sigma\gt0$ 的情形。对手只能降低占比来减少风险，不会再挤在 30% 下面。代价是部分正常账户也会被抽查，误报率上升，规则也不如以前透明、可预期。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR / ESL / Murphy PML</strong> 都没有专门的异常检测章节：ESL 第 14 章的无监督学习（PCA、聚类）与 Murphy PML 中关于密度估计、自编码器的内容是本章的基础。系统的教材是 Aggarwal (2017) <em>Outlier Analysis</em>（2nd ed., Springer）。</li>
+  <li>Chandola, Banerjee &amp; Kumar (2009) Anomaly Detection: A Survey，<em>ACM Computing Surveys</em>：点 / 上下文 / 集体异常的分类出自这里。</li>
+  <li>Breunig, Kriegel, Ng &amp; Sander (2000) LOF: Identifying Density-Based Local Outliers，<em>SIGMOD</em>。</li>
+  <li>Liu, Ting &amp; Zhou (2008) Isolation Forest，<em>ICDM</em>；同作者 (2012) Isolation-Based Anomaly Detection，<em>ACM TKDD</em>。Hariri, Carrasco Kind &amp; Brunner (2021) Extended Isolation Forest，<em>IEEE TKDE</em>。</li>
+  <li>Schölkopf, Platt, Shawe-Taylor, Smola &amp; Williamson (2001) Estimating the Support of a High-Dimensional Distribution，<em>Neural Computation</em>。</li>
+  <li>Jackson &amp; Mudholkar (1979) Control Procedures for Residuals Associated with Principal Component Analysis，<em>Technometrics</em>；Montgomery <em>Introduction to Statistical Quality Control</em>（控制图）。</li>
+  <li>Bates, Candès, Lei, Romano &amp; Sesia (2023) Testing for Outliers with Conformal p-values，<em>Annals of Statistics</em>。</li>
+  <li>Campos et al. (2016) On the Evaluation of Unsupervised Outlier Detection，<em>Data Mining and Knowledge Discovery</em>：评估指标与基准数据的系统比较。</li>
+  <li>加密市场：Cong, Li, Tang &amp; Yang (2023) Crypto Wash Trading，<em>Management Science</em>；Victor &amp; Weintraud (2021) Detecting and Quantifying Wash Trading on Decentralized Cryptocurrency Exchanges，<em>WWW</em>；Kamps &amp; Kleinberg (2018) To the Moon: Defining and Detecting Cryptocurrency Pump-and-Dumps，<em>Crime Science</em>；Xu &amp; Livshits (2019) The Anatomy of a Cryptocurrency Pump-and-Dump Scheme，<em>USENIX Security</em>。</li>
+  <li>对手适应：Dalvi, Domingos, Mausam, Sanghai &amp; Verma (2004) Adversarial Classification，<em>KDD</em>；堆积估计：Saez (2010) Do Taxpayers Bunch at Kink Points?，<em>American Economic Journal: Economic Policy</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ---------------- 通用工具 ---------------- */
+  const med = xs => M.quantile(xs, 0.5);
+  const robz = xs => { const m = med(xs), s = 1.4826 * med(xs.map(v => Math.abs(v - m))); return xs.map(v => (v - m) / s); };
+  const seedOf = R => Math.floor(R.random() * 1e9);
+  function aucS(s, y) { const n = s.length, idx = M.range(0, n).sort((a, b) => s[a] - s[b]), r = new Array(n); let i = 0;
+    while (i < n) { let j = i; while (j + 1 < n && s[idx[j + 1]] === s[idx[i]]) j++; for (let k = i; k <= j; k++) r[idx[k]] = (i + j) / 2 + 1; i = j + 1; }
+    let n1 = 0, sr = 0; for (let k = 0; k < n; k++) if (y[k]) { n1++; sr += r[k]; } return (sr - n1 * (n1 + 1) / 2) / (n1 * (n - n1)); }
+  function pCurve(s, y, K) { const o = M.range(0, s.length).sort((a, b) => s[b] - s[a]), out = []; let c = 0; for (let k = 1; k <= K; k++) { c += y[o[k - 1]]; out.push(c / k); } return out; }
+  const d2 = (a, b) => { let s = 0; for (let j = 0; j < a.length; j++) { const t = a[j] - b[j]; s += t * t; } return s; };
+  function kNear(X, q, k, skip) { const id = [], dd = [];
+    for (let i = 0; i < X.length; i++) { if (i === skip) continue; const v = d2(X[i], q); if (dd.length === k && v >= dd[k - 1]) continue;
+      if (dd.length < k) { dd.push(v); id.push(i); } else { dd[k - 1] = v; id[k - 1] = i; }
+      let p = dd.length - 1; while (p > 0 && dd[p - 1] > dd[p]) { [dd[p - 1], dd[p]] = [dd[p], dd[p - 1]]; [id[p - 1], id[p]] = [id[p], id[p - 1]]; p--; } }
+    return { id, d: dd.map(Math.sqrt) }; }
+  function lofFit(X, k) { const nn = X.map((x, i) => kNear(X, x, k, i)), kd = nn.map(o => o.d[k - 1]);
+    const lrd = nn.map(o => 1 / M.mean(o.id.map((j, t) => Math.max(kd[j], o.d[t]))));
+    const lof = nn.map((o, i) => M.mean(o.id.map(j => lrd[j])) / lrd[i]);
+    return { kd, lrd, lof, knn: kd, q: x => { const o = kNear(X, x, k, -1), l = 1 / M.mean(o.id.map((j, t) => Math.max(kd[j], o.d[t]))); return M.mean(o.id.map(j => lrd[j])) / l; } }; }
+  function kdeFit(X) { const n = X.length, p = X[0].length, h = M.range(0, p).map(j => M.sd(X.map(x => x[j])) * Math.pow(n, -1 / (p + 4))), c = n * h.reduce((a, b) => a * b, 1) * Math.pow(2 * Math.PI, p / 2);
+    return x => { let f = 0; for (const xi of X) { let s = 0; for (let j = 0; j < p; j++) { const t = (x[j] - xi[j]) / h[j]; s += t * t; } f += Math.exp(-0.5 * s); } return -Math.log(f / c + 1e-300); }; }
+  function inv(A) { const n = A.length, a = A.map((r, i) => r.concat(M.range(0, n).map(j => (i === j ? 1 : 0))));
+    for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; const d = a[c][c]; for (let k = 0; k < 2 * n; k++) a[c][k] /= d;
+      for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c]; for (let k = 0; k < 2 * n; k++) a[r][k] -= f * a[c][k]; } }
+    return a.map(r => r.slice(n)); }
+  function meanCov(X, ddof) { const n = X.length, p = X[0].length, mu = M.range(0, p).map(j => M.mean(X.map(x => x[j]))), S = M.range(0, p).map(() => new Array(p).fill(0));
+    for (const x of X) for (let i = 0; i < p; i++) for (let j = 0; j < p; j++) S[i][j] += (x[i] - mu[i]) * (x[j] - mu[j]);
+    return { mu, S: S.map(r => r.map(v => v / (n - (ddof ?? 1)))) }; }
+  function mahaFit(mu, S) { const Si = inv(S); return x => { const z = x.map((v, j) => v - mu[j]); let s = 0; for (let i = 0; i < z.length; i++) for (let j = 0; j < z.length; j++) s += z[i] * Si[i][j] * z[j]; return s; }; }
+  function eigSym(A0) { const n = A0.length, A = A0.map(r => r.slice()), V = M.range(0, n).map(i => M.range(0, n).map(j => (i === j ? 1 : 0)));
+    for (let sw = 0; sw < 100; sw++) { let off = 0; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) off += A[i][j] ** 2; if (off < 1e-22) break;
+      for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) { if (Math.abs(A[p][q]) < 1e-300) continue;
+        const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < n; k++) { const a1 = A[k][p], a2 = A[k][q]; A[k][p] = c * a1 - s * a2; A[k][q] = s * a1 + c * a2; }
+        for (let k = 0; k < n; k++) { const a1 = A[p][k], a2 = A[q][k]; A[p][k] = c * a1 - s * a2; A[q][k] = s * a1 + c * a2; }
+        for (let k = 0; k < n; k++) { const v1 = V[k][p], v2 = V[k][q]; V[k][p] = c * v1 - s * v2; V[k][q] = s * v1 + c * v2; } } }
+    const ev = A.map((r, i) => r[i]), o = M.range(0, n).sort((a, b) => ev[b] - ev[a]); return { val: o.map(i => ev[i]), vec: o.map(i => V.map(r => r[i])) }; }
+  /* MCD（二维，FAST-MCD 的简化版：随机起点 + C 步 + 一致性修正 + 重加权） */
+  function mcd2(X, R) { const n = X.length, h = Math.floor((n + 3) / 2); let best = null;
+    const fitIdx = idx => meanCov(idx.map(i => X[i]), 0), det = S => S[0][0] * S[1][1] - S[0][1] * S[1][0];
+    for (let st = 0; st < 30; st++) { let idx = R.shuffle(M.range(0, n)).slice(0, 3), mc = fitIdx(idx); if (det(mc.S) < 1e-12) continue;
+      for (let it = 0; it < 15; it++) { const f = mahaFit(mc.mu, mc.S), d = X.map(f), o = M.range(0, n).sort((a, b) => d[a] - d[b]).slice(0, h); mc = fitIdx(o); }
+      if (!best || det(mc.S) < det(best.S)) best = mc; }
+    let f = mahaFit(best.mu, best.S); const d = X.map(f), cf = med(d) / (2 * Math.log(2)); const S1 = best.S.map(r => r.map(v => v * cf)); f = mahaFit(best.mu, S1);
+    const keep = X.filter(x => f(x) <= 7.378); const rw = meanCov(keep, 1); return mahaFit(rw.mu, rw.S); }
+  /* Isolation Forest */
+  const EUL = 0.5772156649015329;
+  const cA = n => (n <= 1 ? 0 : n === 2 ? 1 : 2 * (Math.log(n - 1) + EUL) - 2 * (n - 1) / n);
+  const cE = n => { if (n <= 1) return 0; let h = 0; for (let i = 1; i <= n; i++) h += 1 / i; return 2 * (h - 1); };
+  function iTree(X, idx, depth, lim, R, box, segs) {
+    if (idx.length <= 1 || depth >= lim) return { s: idx.length };
+    const p = X[0].length, feats = [];
+    for (let q = 0; q < p; q++) { let lo = Infinity, hi = -Infinity; for (const i of idx) { const v = X[i][q]; if (v < lo) lo = v; if (v > hi) hi = v; } if (hi > lo) feats.push([q, lo, hi]); }
+    if (!feats.length) return { s: idx.length };
+    const [q, lo, hi] = feats[Math.floor(R.random() * feats.length)], v = lo + (hi - lo) * R.random(), L = [], Rr = [];
+    for (const i of idx) (X[i][q] < v ? L : Rr).push(i);
+    let bl = null, br = null;
+    if (box) { segs.push(q === 0 ? { x: [v, v], y: [box[1][0], box[1][1]], d: depth } : { x: [box[0][0], box[0][1]], y: [v, v], d: depth });
+      bl = box.map(b => b.slice()); br = box.map(b => b.slice()); bl[q][1] = v; br[q][0] = v; }
+    return { q, v, l: iTree(X, L, depth + 1, lim, R, bl, segs), r: iTree(X, Rr, depth + 1, lim, R, br, segs) }; }
+  function pathLen(x, t) { let e = 0; while (t.q !== undefined) { t = x[t.q] < t.v ? t.l : t.r; e++; } return e + cA(t.s); }
+  function subsample(n, m, R) { const a = M.range(0, n); for (let i = 0; i < m; i++) { const j = i + Math.floor(R.random() * (n - i)); [a[i], a[j]] = [a[j], a[i]]; } return a.slice(0, m); }
+  function iforest(Xtr, Q, nT, psi, R, lim) { psi = Math.min(psi, Xtr.length); const L = lim ?? Math.ceil(Math.log2(psi)), H = new Array(Q.length).fill(0);
+    for (let t = 0; t < nT; t++) { const tr = iTree(Xtr, subsample(Xtr.length, psi, R), 0, L, R); for (let i = 0; i < Q.length; i++) H[i] += pathLen(Q[i], tr); }
+    const Eh = H.map(v => v / nT); return { s: Eh.map(h => Math.pow(2, -h / cA(psi))), Eh }; }
+  /* One-Class SVM：SMO */
+  function ocsvm(K, nu, tol) { const n = K.length, C = 1 / (nu * n), a = new Array(n).fill(1 / n), G = K.map(r => M.sum(r) / n); let it = 0;
+    for (; it < 60000; it++) { let i = -1, j = -1, gi = Infinity, gj = -Infinity;
+      for (let t = 0; t < n; t++) { if (a[t] < C - 1e-12 && G[t] < gi) { gi = G[t]; i = t; } if (a[t] > 1e-12 && G[t] > gj) { gj = G[t]; j = t; } }
+      if (i < 0 || j < 0 || gj - gi < (tol || 1e-6)) break;
+      const eta = Math.max(K[i][i] + K[j][j] - 2 * K[i][j], 1e-12), st = Math.min((gj - gi) / eta, C - a[i], a[j]);
+      a[i] += st; a[j] -= st; for (let r = 0; r < n; r++) G[r] += st * (K[r][i] - K[r][j]); }
+    const free = M.range(0, n).filter(t => a[t] > 1e-9 && a[t] < C - 1e-9); let rho;
+    if (free.length) rho = M.mean(free.map(t => G[t])); else { const up = M.range(0, n).filter(t => a[t] < C - 1e-12).map(t => G[t]), dn = M.range(0, n).filter(t => a[t] > 1e-12).map(t => G[t]); rho = 0.5 * ((up.length ? Math.min(...up) : Math.max(...G)) + (dn.length ? Math.max(...dn) : Math.min(...G))); }
+    return { a, rho, it, C, f: G.map(g => g - rho), free }; }
+  const rbfK = (X, g) => X.map(x => X.map(y => Math.exp(-g * d2(x, y))));
+  function bh(p, q) { const m = p.length, o = M.range(0, m).sort((a, b) => p[a] - p[b]); let k = -1; for (let i = 0; i < m; i++) if (p[o[i]] <= q * (i + 1) / m) k = i; const rej = new Array(m).fill(false); for (let i = 0; i <= k; i++) rej[o[i]] = true; return rej; }
+  /* 数据生成 */
+  function twoClusters(R) { const X = [], y = [], loc = [];
+    for (let i = 0; i < 300; i++) { X.push([0.35 * R.normal(), 0.35 * R.normal()]); y.push(0); loc.push(0); }
+    for (let i = 0; i < 100; i++) { X.push([4 + R.normal(), 3 + R.normal()]); y.push(0); loc.push(0); }
+    let g = 0; while (g < 10) { const p = [-4 + 13 * R.random(), -4 + 12 * R.random()]; if (Math.hypot(p[0], p[1]) > 2.2 && Math.hypot(p[0] - 4, p[1] - 3) > 3.6) { X.push(p); y.push(1); loc.push(0); g++; } }
+    for (let i = 0; i < 6; i++) { const a = 2 * Math.PI * R.random(), r = 1.4 + 0.4 * R.random(); X.push([r * Math.cos(a), r * Math.sin(a)]); y.push(1); loc.push(1); }
+    return { X, y, loc }; }
+  const LB = [1, 1, 1, 1, -1, -1, -1, -1];
+  function exch(n, R) { const X = []; for (let i = 0; i < n; i++) { const f = 8 * R.normal(), b = R.normal(); X.push(LB.map(l => f + b * l + 1.5 * R.normal())); } return X; }
+  function hourly(R, T, phi) { const lv = []; let u = 0; for (let t = 0; t < T; t++) { u = t ? phi * u + 0.25 * R.normal() : 0; lv.push(3 + 0.5 * Math.cos(2 * Math.PI * (t % 24 - 15) / 24) + u); } return lv; }
+
+  /* ====================== 图 1：三种异常 ====================== */
+  (function () {
+    const s = { det: 'res', k: 4 }, ro = SC.readout('ro-types'); let R0, D;
+    const IP = 10 * 24 + 15, IC = 25 * 24 + 4, IL = 40 * 24 + 2;
+    SC.segmented('ctl-types', { label: '统计量', options: [{ value: 'glob', label: '全局 z' }, { value: 'res', label: '季节残差 z' }, { value: 'win', label: '6 小时窗口' }], value: s.det, onChange: v => { s.det = v; up(); } });
+    SC.slider('ctl-types', { label: '阈值', min: 2, max: 6, step: 0.1, value: s.k, fmt: v => v.toFixed(1), onInput: v => { s.k = v; up(); } });
+    const seeder = SC.seedControl('ctl-types', { seed: 61, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), lv = hourly(R, 1440, 0.3); lv[IP] += 1.6; lv[IC] += 1.5; for (let j = 0; j < 6; j++) lv[IL + j] += 0.6;
+      const mu = M.mean(lv), sd = M.sd(lv, 0), gz = lv.map(v => Math.abs((v - mu) / sd));
+      const prof = M.range(0, 24).map(h => med(lv.filter((_, t) => t % 24 === h))), rs = robz(lv.map((v, t) => v - prof[t % 24]));
+      const ws = []; for (let t = 5; t < lv.length; t++) { let a = 0; for (let j = 0; j < 6; j++) a += rs[t - j]; ws.push(a); }
+      const wz = robz(ws), win = lv.map((_, t) => (t >= 5 ? wz[t - 5] : -Infinity));
+      D = { lv, st: { glob: gz, res: rs.map(Math.abs), win } }; }
+    comp();
+    function up() { chV.update(); chS.update(); }
+    const days = M.range(0, 1440).map(t => t / 24);
+    const ev = [[IP, IP + 1, '点'], [IC, IC + 1, '上下文'], [IL, IL + 6, '集体']];
+    const chV = SC.chart('ch-types-v', P => { const st = D.st[s.det], fl = M.range(0, 1440).filter(t => st[t] > s.k), inEv = t => ev.some(e => t >= e[0] && t < e[1] + (s.det === 'win' ? 5 : 0));
+      const hit = ev.map(e => M.range(e[0], e[1] + (s.det === 'win' ? 5 : 0)).some(t => st[t] > s.k)), fa = fl.filter(t => !inEv(t)).length;
+      ro.set(`点异常 ${hit[0] ? '✓ 检出' : '✗ 漏检'} &nbsp;·&nbsp; 上下文异常 ${hit[1] ? '✓ 检出' : '✗ 漏检'} &nbsp;·&nbsp; 集体异常 ${hit[2] ? '✓ 检出' : '✗ 漏检'} &nbsp;·&nbsp; 其余时刻的报警 ${fa} 个 &nbsp;·&nbsp; 事件处统计量：$${F(st[IP], 2)}$，$${F(st[IC], 2)}$，$${F(Math.max(...M.range(IL, IL + 11).map(t => st[t])), 2)}$`);
+      return { data: [{ x: days, y: D.lv, mode: 'lines', line: { color: SC.alpha(P.c[0], 0.75), width: 1 }, name: '对数成交量', hoverinfo: 'skip' },
+        { x: fl.map(t => days[t]), y: fl.map(t => D.lv[t]), mode: 'markers', marker: { color: P.c[7], size: 8, symbol: 'x' }, name: '报警' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: ev.map(e => ({ type: 'rect', x0: days[e[0]] - 0.3, x1: days[Math.min(1439, e[1])] + 0.3, yref: 'paper', y0: 0, y1: 1, fillcolor: SC.alpha(P.c[3], 0.25), line: { width: 0 } })),
+          xaxis: { title: { text: '天' } }, yaxis: { title: { text: '小时对数成交量' } } } }; });
+    const chS = SC.chart('ch-types-s', P => { const st = D.st[s.det].map(v => (Number.isFinite(v) ? v : null));
+      return { data: [{ x: days, y: st, mode: 'lines', line: { color: P.c[1], width: 1 }, name: '统计量', hoverinfo: 'skip' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: s.k, y1: s.k, line: { color: P.c[7], dash: 'dash' } }],
+        xaxis: { title: { text: '天' } }, yaxis: { title: { text: s.det === 'win' ? '窗口统计量' : '|z|' } } } }; });
+  })();
+
+  /* ====================== 图 2：打分面 ====================== */
+  const METHODS = [{ value: 'maha', label: '马氏（经典）' }, { value: 'mcd', label: 'MCD' }, { value: 'kde', label: 'KDE' }, { value: 'knn', label: 'kNN' }, { value: 'lof', label: 'LOF' }, { value: 'if', label: 'IF' }, { value: 'oc', label: 'OCSVM' }];
+  (function () {
+    const s = { m: 'lof', c: 0.04 }, ro = SC.readout('ro-surf'); let R0, D, cache = {};
+    const gx = M.linspace(-4, 9, 46), gy = M.linspace(-4, 8, 42), G = []; gy.forEach(y => gx.forEach(x => G.push([x, y])));
+    SC.select('ctl-surf', { label: '方法', options: METHODS, value: s.m, onChange: v => { s.m = v; ch.update(); } });
+    SC.slider('ctl-surf', { label: '报警比例 c', min: 0.01, max: 0.2, step: 0.01, value: s.c, fmt: v => (100 * v).toFixed(0) + '%', onInput: v => { s.c = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-surf', { seed: 62, fixed: false, onResample: R => { R0 = seedOf(R); comp(); ch.update(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { D = twoClusters(SC.rng(R0)); cache = {}; }
+    function scores(m) { if (cache[m]) return cache[m]; const X = D.X, R = SC.rng(R0 + 7); let f, tr;
+      if (m === 'maha') { const mc = meanCov(X); f = mahaFit(mc.mu, mc.S); }
+      else if (m === 'mcd') f = mcd2(X, R);
+      else if (m === 'kde') f = kdeFit(X);
+      else if (m === 'knn') { tr = X.map((x, i) => kNear(X, x, 10, i).d[9]); f = x => kNear(X, x, 10, -1).d[9]; }
+      else if (m === 'lof') { const L = lofFit(X, 20); tr = L.lof; f = L.q; }
+      else if (m === 'if') { const all = iforest(X, X.concat(G), 100, 256, R); tr = all.s.slice(0, X.length); cache[m] = { tr, g: all.s.slice(X.length) }; return cache[m]; }
+      else if (m === 'oc') { const K = rbfK(X, 0.5), o = ocsvm(K, 0.05); f = x => { let v = 0; for (let i = 0; i < X.length; i++) if (o.a[i] > 0) v += o.a[i] * Math.exp(-0.5 * d2(X[i], x)); return -(v - o.rho); }; tr = o.f.map(v => -v); }
+      cache[m] = { tr: tr || X.map(f), g: G.map(f) }; return cache[m]; }
+    comp();
+    const ch = SC.chart('ch-surf', P => { const sc = scores(s.m), srt = sc.tr.slice().sort((a, b) => a - b), cdf = v => { let lo = 0, hi = srt.length; while (lo < hi) { const md = (lo + hi) >> 1; if (srt[md] <= v) lo = md + 1; else hi = md; } return lo / srt.length; };
+      const Z = gy.map((_, i) => gx.map((_, j) => cdf(sc.g[i * gx.length + j]))), y = D.y, ml = M.range(0, y.length).filter(i => !y[i] || D.loc[i]);
+      const kc = Math.round(s.c * y.length), pc = pCurve(sc.tr, y, kc)[kc - 1];
+      ro.set(`AUC（全部 16 个异常）$${F(aucS(sc.tr, y), 3)}$ &nbsp;·&nbsp; AUC（只看 6 个局部异常）$${F(aucS(ml.map(i => sc.tr[i]), ml.map(i => y[i])), 3)}$ &nbsp;·&nbsp; 精确率@16 $${F(pCurve(sc.tr, y, 16)[15], 3)}$ &nbsp;·&nbsp; 报警 ${kc} 个（$c=${(100 * s.c).toFixed(0)}\\%$）：精确率 $${F(pc, 3)}$，召回率 $${F(pc * kc / 16, 3)}$`);
+      const pt = (f, c, sym, nm, sz) => { const ii = M.range(0, y.length).filter(f); return { x: ii.map(i => D.X[i][0]), y: ii.map(i => D.X[i][1]), mode: 'markers', marker: { color: c, size: sz, symbol: sym, line: { color: P.ink, width: sym === 'x' ? 0 : 0.5 } }, name: nm, hoverinfo: 'skip' }; };
+      return { data: [{ type: 'heatmap', x: gx, y: gy, z: Z, colorscale: [[0, P.seq[6]], [0.6, P.seq[3]], [0.9, '#f2c94c'], [1, '#ffe680']], zmin: 0, zmax: 1, showscale: false, hoverinfo: 'skip' },
+        { type: 'contour', x: gx, y: gy, z: Z, showscale: false, contours: { start: 1 - s.c, end: 1 - s.c, size: 1, coloring: 'none' }, line: { color: '#ffffff', width: 2.5 }, hoverinfo: 'skip', name: '阈值' },
+        pt(i => !y[i], SC.alpha('#ffffff', 0.6), 'circle', '正常', 4), pt(i => y[i] && !D.loc[i], P.c[7], 'x', '全局异常', 10), pt(i => D.loc[i], P.c[3], 'x', '局部异常', 10)],
+        layout: { legend: { orientation: 'h', y: 1.08 }, xaxis: { title: { text: 'x₁' }, range: [-4, 9] }, yaxis: { title: { text: 'x₂' }, range: [-4, 8] } } }; });
+  })();
+
+  /* ====================== 图 3：kNN vs LOF ====================== */
+  const EX1 = [0, 1, 2, 5, 20, 26, 32, 38];
+  (function () {
+    const s = { mode: '2d', k: 20 }, ro = SC.readout('ro-lof'); let D2;
+    SC.segmented('ctl-lof', { label: '数据', options: [{ value: 'ex', label: '算例（一维 8 点）' }, { value: '2d', label: '二维（图 2 数据）' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-lof', { label: '近邻数 k', min: 1, max: 40, step: 1, value: s.k, onInput: v => { s.k = v; up(); } });
+    const seeder = SC.seedControl('ctl-lof', { seed: 63, fixed: false, onResample: R => { D2 = twoClusters(SC.rng(seedOf(R))); up(); } });
+    D2 = twoClusters(SC.rng(seedOf(seeder.rng())));
+    function up() { chL.update(); chR.update(); }
+    let cur;
+    function comp() { if (s.mode === 'ex') { const k = Math.min(s.k, 7), L = lofFit(EX1.map(v => [v]), k); cur = { k, L }; }
+      else { const L = lofFit(D2.X, s.k); cur = { k: s.k, L, knn: D2.X.map((x, i) => kNear(D2.X, x, s.k, i).d[s.k - 1]) }; } }
+    const chL = SC.chart('ch-lof-l', P => { comp(); const { k, L } = cur;
+      if (s.mode === 'ex') { ro.set(`$k=${k}$${s.k > 7 ? '（8 个点最多 $k=7$）' : ''} &nbsp;·&nbsp; $\\text{lrd}(5)=${F(L.lrd[3], 4)}$，$\\text{LOF}(5)=${F(L.lof[3], 4)}$ &nbsp;·&nbsp; $\\text{lrd}(26)=${F(L.lrd[5], 4)}$，$\\text{LOF}(26)=${F(L.lof[5], 4)}$ &nbsp;·&nbsp; kNN 距离：点 5 为 $${F(L.kd[3], 2)}$，点 26 为 $${F(L.kd[5], 2)}$`);
+        return { data: [{ type: 'bar', x: EX1.map(String), y: L.kd, marker: { color: EX1.map((v, i) => (i === 3 ? P.c[7] : i >= 4 ? P.c[0] : P.c[2])) }, text: L.kd.map(v => v.toFixed(1)), textposition: 'outside' }], layout: { showlegend: false, title: { text: 'kNN 距离（k 距离）', font: { size: 13 } }, xaxis: { title: { text: '点' }, type: 'category' }, yaxis: { title: { text: 'k 距离' } } } }; }
+      const y = D2.y, top = M.range(0, y.length).sort((a, b) => cur.knn[b] - cur.knn[a]).slice(0, 16);
+      return { data: [{ x: D2.X.map(p => p[0]), y: D2.X.map(p => p[1]), mode: 'markers', marker: { size: 5, color: y.map((v, i) => (D2.loc[i] ? P.c[3] : v ? P.c[7] : SC.alpha(P.ink2, 0.5))) }, name: '点', hoverinfo: 'skip' },
+        { x: top.map(i => D2.X[i][0]), y: top.map(i => D2.X[i][1]), mode: 'markers', marker: { size: 13, color: 'rgba(0,0,0,0)', line: { color: P.c[0], width: 2 } }, name: 'kNN 前 16' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x₁' } }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } }; });
+    const chR = SC.chart('ch-lof-r', P => { const { L } = cur;
+      if (s.mode === 'ex') return { data: [{ type: 'bar', x: EX1.map(String), y: L.lof, marker: { color: EX1.map((v, i) => (i === 3 ? P.c[7] : i >= 4 ? P.c[0] : P.c[2])) }, text: L.lof.map(v => v.toFixed(3)), textposition: 'outside' }], layout: { showlegend: false, title: { text: 'LOF', font: { size: 13 } }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '点' }, type: 'category' }, yaxis: { title: { text: 'LOF' } } } };
+      const y = D2.y, top = M.range(0, y.length).sort((a, b) => L.lof[b] - L.lof[a]).slice(0, 16), tk = M.range(0, y.length).sort((a, b) => cur.knn[b] - cur.knn[a]).slice(0, 16);
+      const cnt = (t, f) => t.filter(f).length;
+      ro.set(`$k=${s.k}$ &nbsp;·&nbsp; 前 16 名中：kNN 含全局异常 ${cnt(tk, i => y[i] && !D2.loc[i])} 个、局部异常 ${cnt(tk, i => D2.loc[i])} 个 &nbsp;·&nbsp; LOF 含全局异常 ${cnt(top, i => y[i] && !D2.loc[i])} 个、局部异常 ${cnt(top, i => D2.loc[i])} 个 &nbsp;·&nbsp; AUC：kNN $${F(aucS(cur.knn, y), 3)}$，LOF $${F(aucS(L.lof, y), 3)}$`);
+      return { data: [{ x: D2.X.map(p => p[0]), y: D2.X.map(p => p[1]), mode: 'markers', marker: { size: 5, color: y.map((v, i) => (D2.loc[i] ? P.c[3] : v ? P.c[7] : SC.alpha(P.ink2, 0.5))) }, name: '点', hoverinfo: 'skip' },
+        { x: top.map(i => D2.X[i][0]), y: top.map(i => D2.X[i][1]), mode: 'markers', marker: { size: 13, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 2 } }, name: 'LOF 前 16' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x₁' } }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } }; });
+  })();
+
+  /* ====================== 图 4：孤立树 ====================== */
+  const EX4 = [0, 1, 2, 10];
+  function exactDepth(pts, tg) { pts = pts.slice().sort((a, b) => a - b); if (pts.length <= 1) return 0; const lo = pts[0], hi = pts[pts.length - 1]; let tot = 0;
+    for (let i = 0; i + 1 < pts.length; i++) { const a = pts[i], b = pts[i + 1], side = pts.filter(p => (p <= a) === (tg <= a)); tot += (b - a) / (hi - lo) * (1 + exactDepth(side, tg)); } return tot; }
+  (function () {
+    const s = { mode: 'ex', T: 500 }, ro = SC.readout('ro-itree'); let R0, D;
+    SC.segmented('ctl-itree', { label: '数据', options: [{ value: 'ex', label: '算例 {0,1,2,10}' }, { value: '2d', label: '二维' }], value: s.mode, onChange: v => { s.mode = v; comp(); up(); } });
+    SC.slider('ctl-itree', { label: '树的数量', min: 1, max: 3000, step: 1, value: s.T, onInput: v => { s.T = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-itree', { seed: 64, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const ex = EX4.map(p => exactDepth(EX4, p));
+    function comp() { const R = SC.rng(R0);
+      if (s.mode === 'ex') { const X = EX4.map(v => [v]), run = EX4.map(() => []), sum = [0, 0, 0, 0]; let segs;
+        for (let t = 0; t < s.T; t++) { segs = []; const tr = iTree(X, [0, 1, 2, 3], 0, 50, R, [[0, 10], [-1, 1]], segs); X.forEach((x, i) => { sum[i] += pathLen(x, tr); run[i].push(sum[i] / (t + 1)); }); }
+        D = { run, segs, Eh: sum.map(v => v / s.T) }; }
+      else { const X = M.range(0, 256).map(() => [R.normal(), R.normal()]); X[0] = [2.8, 2.8]; X[1] = [0.2, -0.1]; const hA = [], hB = []; let segs = [];
+        for (let t = 0; t < Math.min(s.T, 2000); t++) { const sg = [], tr = iTree(X, M.range(0, 256), 0, 8, R, t === 0 ? [[-4, 4], [-4, 4]] : null, sg); if (t === 0) segs = sg; hA.push(pathLen(X[0], tr)); hB.push(pathLen(X[1], tr)); }
+        D = { X, hA, hB, segs }; } }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-itree-l', P => {
+      if (s.mode === 'ex') { const sh = D.segs.map(g => ({ type: 'line', x0: g.x[0], x1: g.x[0], y0: -1, y1: 1, line: { color: P.c[1], width: 2, dash: 'dot' } }));
+        ro.set(`${s.T} 棵树的平均路径长度：` + EX4.map((p, i) => `$h(${p})=${F(D.Eh[i], 3)}$（精确 $${F(ex[i], 3)}$）`).join('，') + ` &nbsp;·&nbsp; $s(10)=2^{-\\bar h/c(4)}$：sklearn 的 $c$ 得 $${F(Math.pow(2, -D.Eh[3] / cA(4)), 3)}$，精确 $c(4)=13/6$ 得 $${F(Math.pow(2, -D.Eh[3] / cE(4)), 3)}$`);
+        return { data: [{ x: EX4, y: [0, 0, 0, 0], mode: 'markers+text', text: EX4.map(String), textposition: 'top center', marker: { size: 14, color: [P.c[0], P.c[0], P.c[0], P.c[7]] }, hoverinfo: 'skip' },
+          { x: D.segs.map(g => g.x[0]), y: D.segs.map(() => -0.6), mode: 'text', text: D.segs.map(g => '深度 ' + (g.d + 1)), textfont: { color: P.c[1] }, hoverinfo: 'skip' }],
+          layout: { showlegend: false, shapes: sh, xaxis: { title: { text: 'x（最后一棵树的切分）' }, range: [-0.5, 10.5] }, yaxis: { visible: false, range: [-1, 1] } } }; }
+      const X = D.X, sh = D.segs.map(g => ({ type: 'line', x0: g.x[0], x1: g.x[1], y0: g.y[0], y1: g.y[1], line: { color: SC.alpha(P.ink2, 0.5), width: 1 } }));
+      const mA = M.mean(D.hA), mB = M.mean(D.hB);
+      ro.set(`异常点 (2.8, 2.8)：平均路径长度 $${F(mA, 3)}$，分数 $${F(Math.pow(2, -mA / cA(256)), 3)}$ &nbsp;·&nbsp; 中心点：$${F(mB, 3)}$，分数 $${F(Math.pow(2, -mB / cA(256)), 3)}$ &nbsp;·&nbsp; $c(256)=${F(cA(256), 3)}$，深度上限 8`);
+      return { data: [{ x: X.slice(2).map(p => p[0]), y: X.slice(2).map(p => p[1]), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.6) }, hoverinfo: 'skip' },
+        { x: [X[0][0], X[1][0]], y: [X[0][1], X[1][1]], mode: 'markers', marker: { size: 12, color: [P.c[7], P.c[0]], line: { color: P.ink, width: 1.5 } }, hoverinfo: 'skip' }],
+        layout: { showlegend: false, shapes: sh, xaxis: { title: { text: 'x₁（第一棵树的全部切分）' }, range: [-4, 4] }, yaxis: { title: { text: 'x₂' }, range: [-4, 4], scaleanchor: 'x' } } }; });
+    const chR = SC.chart('ch-itree-r', P => {
+      if (s.mode === 'ex') { const xs = M.range(1, s.T + 1), stp = Math.max(1, Math.floor(s.T / 400)), sub = xs.filter((_, i) => i % stp === 0 || i === s.T - 1);
+        return { data: EX4.map((p, i) => ({ x: sub, y: sub.map(t => D.run[i][t - 1]), mode: 'lines', line: { color: P.c[i === 3 ? 7 : i], width: 2 }, name: 'h(' + p + ')' })),
+          layout: { legend: { orientation: 'h', y: 1.12 }, shapes: ex.map((v, i) => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: v, y1: v, line: { color: P.c[i === 3 ? 7 : i], dash: 'dash', width: 1 } })), xaxis: { title: { text: '树的数量' }, type: 'log' }, yaxis: { title: { text: '平均路径长度' }, range: [0.5, 3.6] } } }; }
+      return { data: [{ type: 'histogram', x: D.hA, name: '异常点', marker: { color: SC.alpha(P.c[7], 0.7) }, xbins: { start: 0, end: 13, size: 0.5 } }, { type: 'histogram', x: D.hB, name: '中心点', marker: { color: SC.alpha(P.c[0], 0.7) }, xbins: { start: 0, end: 13, size: 0.5 } }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '路径长度 h（含叶节点修正）' } }, yaxis: { title: { text: '树的数量' } } } }; });
+  })();
+
+  /* ====================== 图 5：ψ 与掩蔽 ====================== */
+  (function () {
+    const PSI = [16, 32, 64, 128, 256, 512, 1000], s = { m: 100, pi: 6 }, ro = SC.readout('ro-psi'); let R0, D;
+    SC.slider('ctl-psi', { label: '异常簇大小 m', min: 10, max: 150, step: 10, value: s.m, onInput: v => { s.m = v; comp(); up(); } });
+    SC.slider('ctl-psi', { label: '左图 ψ', min: 0, max: 6, step: 1, value: s.pi, fmt: v => String(PSI[v]), onInput: v => { s.pi = v; chL.update(); } });
+    const seeder = SC.seedControl('ctl-psi', { seed: 65, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), X = M.range(0, 1000).map(() => [R.normal(), R.normal()]); for (let i = 0; i < s.m; i++) X.push([3.5 + 0.15 * R.normal(), 3.5 + 0.15 * R.normal()]);
+      const y = X.map((_, i) => (i >= 1000 ? 1 : 0)), res = PSI.map((p, j) => iforest(X, X, 100, p, SC.rng(R0 + 11 + j)).s); D = { X, y, res, auc: res.map(sc => aucS(sc, y)) }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-psi-l', P => { const sc = D.res[s.pi], y = D.y;
+      ro.set(`$m=${s.m}$ &nbsp;·&nbsp; AUC：` + PSI.map((p, j) => `$\\psi=${p}$：$${F(D.auc[j], 3)}$`).join('，') + ` &nbsp;·&nbsp; 当前 $\\psi=${PSI[s.pi]}$ 时异常簇的平均分数 $${F(M.mean(sc.slice(1000)), 3)}$，正常点 $${F(M.mean(sc.slice(0, 1000)), 3)}$`);
+      return { data: [{ x: D.X.map(p => p[0]), y: D.X.map(p => p[1]), mode: 'markers', marker: { size: y.map(v => (v ? 7 : 5)), color: sc, colorscale: [[0, P.seq[1]], [0.5, P.seq[4]], [1, P.c[7]]], cmin: 0.35, cmax: 0.75, symbol: y.map(v => (v ? 'diamond' : 'circle')), showscale: true, colorbar: { title: { text: 's' }, thickness: 10 } }, hoverinfo: 'skip' }],
+        layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-4, 4.5] }, yaxis: { title: { text: 'x₂' }, range: [-4, 4.5], scaleanchor: 'x' } } }; });
+    const chR = SC.chart('ch-psi-r', P => ({ data: [{ x: PSI, y: D.auc, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 8 } }], layout: { showlegend: false, xaxis: { title: { text: '子采样大小 ψ（对数）' }, type: 'log' }, yaxis: { title: { text: 'AUC' }, range: [0.5, 1.02] } } }));
+  })();
+
+  /* ====================== 图 6：One-Class SVM ====================== */
+  (function () {
+    const s = { nu: 0.05, g: 0.5 }, ro = SC.readout('ro-ocsvm'); let R0, X, cur;
+    const NUS = [0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5];
+    SC.slider('ctl-ocsvm', { label: 'ν', min: 0.01, max: 1, step: 0.01, value: s.nu, fmt: v => v.toFixed(2), onInput: v => { s.nu = v; chL.update(); } });
+    SC.slider('ctl-ocsvm', { label: 'γ', min: 0.1, max: 5, step: 0.1, value: s.g, fmt: v => v.toFixed(1), onInput: v => { s.g = v; up(); } });
+    const seeder = SC.seedControl('ctl-ocsvm', { seed: 66, fixed: false, onResample: R => { R0 = seedOf(R); gen(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function gen() { const R = SC.rng(R0); X = M.range(0, 200).map(() => [0.5 * R.normal(), 0.5 * R.normal()]).concat(M.range(0, 100).map(() => [3 + 0.8 * R.normal(), 2 + 0.8 * R.normal()])); }
+    gen();
+    function up() { chL.update(); chR.update(); }
+    const gx = M.linspace(-2.5, 6, 44), gy = M.linspace(-2.5, 5, 40);
+    const chL = SC.chart('ch-oc-l', P => { const K = rbfK(X, s.g), o = ocsvm(K, s.nu), n = X.length; cur = o;
+      const Z = gy.map(y => gx.map(x => { let v = 0; for (let i = 0; i < n; i++) if (o.a[i] > 0) v += o.a[i] * Math.exp(-s.g * ((X[i][0] - x) ** 2 + (X[i][1] - y) ** 2)); return v - o.rho; }));
+      const out = M.range(0, n).filter(i => o.f[i] < -1e-5), sv = M.range(0, n).filter(i => o.a[i] > 1e-9), fm = o.free.length ? Math.max(...o.free.map(i => Math.abs(o.f[i]))) : 0;
+      ro.set(`$\\nu=${s.nu.toFixed(2)}$，$\\gamma=${s.g.toFixed(1)}$ &nbsp;·&nbsp; 越界比例 $${F(out.length / n, 3)}$ $\\le\\nu\\le$ 支持向量比例 $${F(sv.length / n, 3)}$ &nbsp;·&nbsp; $\\sum\\alpha_i=${F(M.sum(o.a), 6)}$，$\\max\\alpha_i=${F(Math.max(...o.a), 4)}$（上限 $1/(\\nu n)=${F(o.C, 4)}$） &nbsp;·&nbsp; SMO 迭代 ${o.it} 次，自由支持向量上 $\\max|f|=${fm.toExponential(1)}$`);
+      return { data: [{ type: 'contour', x: gx, y: gy, z: Z, colorscale: SC.sequentialScale(P), showscale: false, showlegend: false, contours: { coloring: 'heatmap' }, line: { width: 0 }, opacity: 0.75, hoverinfo: 'skip' },
+        { type: 'contour', x: gx, y: gy, z: Z, showscale: false, showlegend: false, contours: { start: 0, end: 0, size: 1, coloring: 'none' }, line: { color: '#ffffff', width: 2.5 }, hoverinfo: 'skip' },
+        { x: X.map(p => p[0]), y: X.map(p => p[1]), mode: 'markers', marker: { size: 4, color: X.map((_, i) => (o.f[i] < -1e-5 ? P.c[7] : P.ink)) }, name: '数据', hoverinfo: 'skip' },
+        { x: sv.map(i => X[i][0]), y: sv.map(i => X[i][1]), mode: 'markers', marker: { size: 10, color: 'rgba(0,0,0,0)', line: { color: P.c[3], width: 1.5 } }, name: '支持向量' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'x₁' }, range: [-2.5, 6] }, yaxis: { title: { text: 'x₂' }, range: [-2.5, 5] } } }; });
+    const chR = SC.chart('ch-oc-r', P => { const K = rbfK(X, s.g), n = X.length, r = NUS.map(nu => { const o = ocsvm(K, nu); return [o.f.filter(v => v < -1e-5).length / n, o.a.filter(v => v > 1e-9).length / n]; });
+      return { data: [{ x: [0, 0.55], y: [0, 0.55], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'y = ν' }, { x: NUS, y: r.map(v => v[0]), mode: 'lines+markers', line: { color: P.c[7], width: 2.5 }, name: '越界比例' }, { x: NUS, y: r.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[3], width: 2.5 }, name: '支持向量比例' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'ν' } }, yaxis: { title: { text: '比例' }, range: [0, 0.8] } } }; });
+  })();
+
+  /* ====================== 图 7：重构误差 ====================== */
+  function spe(Xc, V, k) { return Xc.map(z => { let r = d2(z, z.map(() => 0)); for (let j = 0; j < k; j++) { let p = 0; for (let i = 0; i < z.length; i++) p += V[j][i] * z[i]; r -= p * p; } return Math.max(r, 0); }); }
+  (function () {
+    const s = { rho: 0.9, k: 2 }, ro = SC.readout('ro-recon'); let R0, D;
+    SC.slider('ctl-recon', { label: '左：相关系数 ρ', min: 0, max: 0.99, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; chL.update(); } });
+    SC.slider('ctl-recon', { label: '右：主成分个数 k', min: 1, max: 6, step: 1, value: s.k, onInput: v => { s.k = v; chR.update(); } });
+    const seeder = SC.seedControl('ctl-recon', { seed: 67, fixed: false, onResample: R => { R0 = seedOf(R); comp(); chL.update(); chR.update(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), tr = exch(3000, R), trc = tr.map(r => r.slice()); R.shuffle(M.range(0, 3000)).slice(0, 150).forEach(i => (trc[i][2] += 9));
+      const te = exch(2000, R), y = te.map(() => 0); R.shuffle(M.range(0, 2000)).slice(0, 40).forEach(i => { te[i][2] += 9; y[i] = 1; });
+      const fit = T => { const mc = meanCov(T), e = eigSym(mc.S), Xc = te.map(x => x.map((v, j) => v - mc.mu[j])); return { e, auc: M.range(1, 7).map(k => aucS(spe(Xc, e.vec, k), y)), maha: aucS(te.map(mahaFit(mc.mu, mc.S)), y) }; };
+      const sdv = M.range(0, 8).map(j => M.sd(tr.map(x => x[j]))), mu = M.range(0, 8).map(j => M.mean(tr.map(x => x[j])));
+      D = { clean: fit(tr), cont: fit(trc), uni: aucS(te.map(x => Math.max(...x.map((v, j) => Math.abs((v - mu[j]) / sdv[j])))), y), z2: [] };
+      const R2 = SC.rng(R0 + 3); D.z2 = M.range(0, 300).map(() => [R2.normal(), R2.normal()]); }
+    comp();
+    const A = [2, 2], B = [2, -2];
+    const chL = SC.chart('ch-rec-l', P => { const r = s.rho, l1 = 1 + r, l2 = 1 - r, v1 = [Math.SQRT1_2, Math.SQRT1_2], v2 = [Math.SQRT1_2, -Math.SQRT1_2];
+      const m = p => { const a = v1[0] * p[0] + v1[1] * p[1], b = v2[0] * p[0] + v2[1] * p[1]; return { d2: a * a / l1 + b * b / l2, T2: a * a / l1, spe: b * b }; }, mA = m(A), mB = m(B);
+      const th = M.linspace(0, 2 * Math.PI, 120), rr = Math.sqrt(9.21), ell = th.map(t => [rr * (Math.sqrt(l1) * Math.cos(t) * v1[0] + Math.sqrt(l2) * Math.sin(t) * v2[0]), rr * (Math.sqrt(l1) * Math.cos(t) * v1[1] + Math.sqrt(l2) * Math.sin(t) * v2[1])]);
+      const pts = D.z2.map(z => [Math.sqrt(l1) * z[0] * v1[0] + Math.sqrt(l2) * z[1] * v2[0], Math.sqrt(l1) * z[0] * v1[1] + Math.sqrt(l2) * z[1] * v2[1]]);
+      ro.set(`左（$\\rho=${r.toFixed(2)}$）：$A=(2,2)$：$d^2=${F(mA.d2, 3)}$，$T^2_1=${F(mA.T2, 3)}$，$\\text{SPE}_1=${F(mA.spe, 3)}$；$B=(2,-2)$：$d^2=${F(mB.d2, 3)}$，$T^2_1=${F(mB.T2, 3)}$，$\\text{SPE}_1=${F(mB.spe, 3)}$；$\\chi^2_{2,0.99}=9.21$ &nbsp;|&nbsp; 右（$k=${s.k}$）：SPE 的 AUC 干净训练 $${F(D.clean.auc[s.k - 1], 3)}$、污染训练 $${F(D.cont.auc[s.k - 1], 3)}$；马氏 $${F(D.clean.maha, 3)}$；单变量 max|z| $${F(D.uni, 3)}$；干净训练的特征值 $${D.clean.e.val.slice(0, 4).map(v => v.toFixed(1)).join(',\\ ')},\\dots$，污染训练 $${D.cont.e.val.slice(0, 4).map(v => v.toFixed(1)).join(',\\ ')},\\dots$`);
+      return { data: [{ x: pts.map(p => p[0]), y: pts.map(p => p[1]), mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.45) }, hoverinfo: 'skip', name: '正常' },
+        { x: ell.map(p => p[0]), y: ell.map(p => p[1]), mode: 'lines', line: { color: P.c[2], width: 2 }, name: 'd² = 9.21' },
+        { x: [-4 * v1[0], 4 * v1[0]], y: [-4 * v1[1], 4 * v1[1]], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '第一主成分' },
+        { x: [A[0], B[0]], y: [A[1], B[1]], mode: 'markers+text', text: ['A', 'B'], textposition: 'middle right', marker: { size: 12, color: [P.c[3], P.c[7]] }, name: 'A、B' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '交易所 1（标准化）' }, range: [-4.5, 4.5] }, yaxis: { title: { text: '交易所 2' }, range: [-4.5, 4.5], scaleanchor: 'x' } } }; });
+    const chR = SC.chart('ch-rec-r', P => { const ks = M.range(1, 7);
+      return { data: [{ x: ks, y: D.clean.auc, mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: 'SPE，干净训练' }, { x: ks, y: D.cont.auc, mode: 'lines+markers', line: { color: P.c[7], width: 2.5, dash: 'dash' }, name: 'SPE，污染训练' },
+        { x: [s.k], y: [D.cont.auc[s.k - 1]], mode: 'markers', marker: { size: 14, color: 'rgba(0,0,0,0)', line: { color: P.ink, width: 2 } }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.clean.maha, y1: D.clean.maha, line: { color: P.c[2], dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.uni, y1: D.uni, line: { color: P.ink2, dash: 'dot' } }],
+          annotations: [{ xref: 'paper', x: 0.02, y: D.clean.maha, text: '马氏', showarrow: false, yshift: 9, font: { color: P.c[2], size: 11 } }, { xref: 'paper', x: 0.02, y: D.uni, text: '单变量 max|z|', showarrow: false, yshift: 9, font: { color: P.ink2, size: 11 } }],
+          xaxis: { title: { text: '主成分个数 k' }, dtick: 1 }, yaxis: { title: { text: 'AUC（交易所 3 偏高 9 bp）' }, range: [0.4, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 8：时间序列 ====================== */
+  function tsDetect(lv, h, kk) { const T = lv.length, N30 = 24 * 30, prof = M.range(0, 24).map(k => med(lv.slice(0, N30).filter((_, t) => t % 24 === k))), r = lv.map((v, t) => v - prof[t % 24]);
+    const ph = M.corr(r.slice(1, N30), r.slice(0, N30 - 1)), e = r.map((v, t) => (t ? v - ph * r[t - 1] : 0)), e30 = e.slice(0, N30), m30 = med(e30), sc = 1.4826 * med(e30.map(v => Math.abs(v - m30))), z = e.map(v => v / sc);
+    let S = 0; const Ss = [], cu = []; for (let t = 0; t < T; t++) { S = Math.max(0, S + z[t] - 0.5); Ss.push(S); if (S >= h) { cu.push(t); S = 0; } }
+    return { z, Ss, cu, sh: M.range(0, T).filter(t => Math.abs(z[t]) > kk), ph }; }
+  (function () {
+    const s = { mode: 'spike', h: 5, k: 4 }, ro = SC.readout('ro-ts'); let R0, D;
+    const E = 45 * 24, PV = [0.4, 0.7, 1.0, 1.3, 1.8, 0.9, 0.4], PR = [0.03, 0.03, 0.03, 0.03, -0.15, -0.02, 0];
+    SC.segmented('ctl-ts', { label: '事件', options: [{ value: 'spike', label: '尖峰' }, { value: 'level', label: '水平上移' }, { value: 'pump', label: '拉盘砸盘' }], value: s.mode, onChange: v => { s.mode = v; comp(); up(); } });
+    SC.slider('ctl-ts', { label: 'CUSUM 阈值 h', min: 2, max: 10, step: 0.5, value: s.h, fmt: v => v.toFixed(1), onInput: v => { s.h = v; comp(); up(); } });
+    SC.slider('ctl-ts', { label: '单点阈值 k', min: 2.5, max: 6, step: 0.1, value: s.k, fmt: v => v.toFixed(1), onInput: v => { s.k = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-ts', { seed: 68, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), lv = hourly(R, 1440, 0.3), rr = M.range(0, 1440).map(() => 0.008 * R.normal());
+      if (s.mode === 'spike') lv[E + 3] += 1.2; else if (s.mode === 'level') { for (let t = E; t < 1440; t++) lv[t] += 0.3; } else for (let j = 0; j < 7; j++) { lv[E + 2 + j] += PV[j]; rr[E + 2 + j] += PR[j]; }
+      const d = tsDetect(lv, s.h, s.k), W = d.z.map((_, t) => (t >= 3 ? (d.z[t] + d.z[t - 1] + d.z[t - 2] + d.z[t - 3]) / 2 : 0)), R4 = rr.map((_, t) => (t >= 3 ? (rr[t] + rr[t - 1] + rr[t - 2] + rr[t - 3]) / (0.008 * 2) : 0));
+      const jt = M.range(0, 1440).filter(t => W[t] > 3 && R4[t] > 3), price = M.cumsum(rr).map(v => 100 * v);
+      D = { lv, d, jt, price }; }
+    comp();
+    function up() { chV.update(); chS.update(); }
+    const t0 = E - 96, t1 = E + 96, win = M.range(t0, t1), xr = t => t - E;
+    const chV = SC.chart('ch-ts-v', P => { const { lv, d, jt, price } = D, inW = t => t >= t0 && t < t1, sh = d.sh.filter(inW), cu = d.cu.filter(inW), jj = jt.filter(inW);
+      const pre = d.sh.filter(t => t >= t0 && t < E).length, preC = d.cu.filter(t => t >= 24 * 30 && t < E).length;
+      let msg;
+      if (s.mode === 'spike') msg = `尖峰处 $z=${F(d.z[E + 3], 2)}$（单点规则${Math.abs(d.z[E + 3]) > s.k ? '报警' : '未报警'}），下一小时 $z=${F(d.z[E + 4], 2)}$ &nbsp;·&nbsp; CUSUM 在尖峰后 2 小时内${d.cu.some(t => t >= E + 3 && t <= E + 5) ? '报警' : '未报警'}`;
+      else if (s.mode === 'level') { const c1 = d.cu.find(t => t >= E), s1 = d.sh.filter(t => t >= E && t < E + 48).length; msg = `水平上移后：CUSUM 首次报警在 ${c1 === undefined ? '——（未报警）' : (c1 - E) + ' 小时后'} &nbsp;·&nbsp; 48 小时内单点规则报警 ${s1} 次`; }
+      else { const j1 = jt.find(t => t >= E - 1), s1 = d.sh.find(t => t >= E + 2); msg = `拉盘从第 1 小时开始，第 5 小时砸盘 &nbsp;·&nbsp; 量价联合规则首次报警：${j1 === undefined || j1 > E + 12 ? '——' : '第 ' + (j1 - E - 1) + ' 小时'} &nbsp;·&nbsp; 单点规则首次报警：${s1 === undefined || s1 > E + 12 ? '——' : '第 ' + (s1 - E - 1) + ' 小时'}`; }
+      ro.set(msg + ` &nbsp;·&nbsp; 事件前 4 天单点误报 ${pre} 次；第 30–45 天 CUSUM 误报 ${preC} 次 &nbsp;·&nbsp; $\\hat\\phi=${F(d.ph, 3)}$`);
+      const data = [{ x: win.map(xr), y: win.map(t => lv[t]), mode: 'lines', line: { color: P.c[0], width: 1.3 }, name: '对数成交量', hoverinfo: 'skip' },
+        { x: sh.map(xr), y: sh.map(t => lv[t]), mode: 'markers', marker: { color: P.c[7], size: 9, symbol: 'x' }, name: '单点' },
+        { x: cu.map(xr), y: cu.map(t => lv[t]), mode: 'markers', marker: { color: P.c[1], size: 10, symbol: 'triangle-up' }, name: 'CUSUM' }];
+      if (s.mode === 'pump') { data.push({ x: jj.map(xr), y: jj.map(t => lv[t]), mode: 'markers', marker: { color: P.c[2], size: 10, symbol: 'diamond' }, name: '量价联合' }); data.push({ x: win.map(xr), y: win.map(t => price[t] - price[t0]), mode: 'lines', line: { color: P.c[4], width: 1.5 }, yaxis: 'y2', name: '价格（%，右轴）', hoverinfo: 'skip' }); }
+      return { data, layout: { legend: { orientation: 'h', y: 1.18 }, margin: { r: 50 }, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '小时（相对事件日 0 点）' } }, yaxis: { title: { text: '对数成交量' } },
+        yaxis2: { overlaying: 'y', side: 'right', showgrid: false, title: { text: '累计收益 %' }, visible: s.mode === 'pump' } } }; });
+    const chS = SC.chart('ch-ts-s', P => { const { d } = D;
+      return { data: [{ x: win.map(xr), y: win.map(t => d.z[t]), mode: 'lines', line: { color: SC.alpha(P.c[0], 0.7), width: 1 }, name: '新息 z', hoverinfo: 'skip' }, { x: win.map(xr), y: win.map(t => d.Ss[t]), mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'CUSUM S', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.2 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: s.h, y1: s.h, line: { color: P.c[1], dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: s.k, y1: s.k, line: { color: P.c[7], dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: -s.k, y1: -s.k, line: { color: P.c[7], dash: 'dot' } }],
+          xaxis: { title: { text: '小时（相对事件日 0 点）' } }, yaxis: { title: { text: 'z / S' } } } }; });
+  })();
+
+  /* ====================== 图 9：污染率 ====================== */
+  (function () {
+    const s = { eps: 0.02, c: 0.02, clean: false }, ro = SC.readout('ro-cont'); let R0, D;
+    const CS = M.linspace(0.005, 0.25, 50);
+    SC.slider('ctl-cont', { label: '真实污染 ε', min: 0, max: 0.2, step: 0.01, value: s.eps, fmt: v => (100 * v).toFixed(0) + '%', onInput: v => { s.eps = v; comp(); up(); } });
+    SC.slider('ctl-cont', { label: '设定的 contamination c', min: 0.005, max: 0.25, step: 0.005, value: s.c, fmt: v => (100 * v).toFixed(1) + '%', onInput: v => { s.c = v; up(); } });
+    SC.checkbox('ctl-cont', { label: '用干净参考集训练', value: s.clean, onChange: v => { s.clean = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-cont', { seed: 69, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), nA = Math.round(s.eps * 1000), X = [], y = [];
+      for (let i = 0; i < 1000 - nA; i++) { X.push([R.normal(), R.normal()]); y.push(0); }
+      for (let i = 0; i < nA; i++) { const sx = R.random() < 0.5 ? -1 : 1, sy = R.random() < 0.5 ? -1 : 1; X.push([3 * sx + 0.5 * R.normal(), 3 * sy + 0.5 * R.normal()]); y.push(1); }
+      const ref = M.range(0, 1000).map(() => [R.normal(), R.normal()]), sc = iforest(s.clean ? ref : X, X, 100, 256, SC.rng(R0 + 5)).s; D = { X, y, sc, nA }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    function pr(c) { const srt = D.sc.slice().sort((a, b) => b - a), k = Math.max(1, Math.round(c * D.sc.length)), thr = srt[k - 1], fl = D.sc.map(v => v >= thr); let tp = 0, f = 0; fl.forEach((v, i) => { if (v) { f++; tp += D.y[i]; } }); return { prec: tp / f, rec: D.nA ? tp / D.nA : NaN, f, thr }; }
+    const chL = SC.chart('ch-cont-l', P => { const r = pr(s.c), a = D.sc.filter((_, i) => D.y[i]), nm = D.sc.filter((_, i) => !D.y[i]);
+      ro.set(`报警 ${r.f} 个（$=c\\times1000$）&nbsp;·&nbsp; 精确率 $${F(r.prec, 3)}$，召回率 $${D.nA ? F(r.rec, 3) : '—'}$ &nbsp;·&nbsp; 异常的平均分数 $${a.length ? F(M.mean(a), 3) : '—'}$，正常 $${F(M.mean(nm), 3)}$${s.clean ? '（用干净参考集训练）' : ''}`);
+      return { data: [{ type: 'histogram', x: nm, name: '正常', marker: { color: SC.alpha(P.c[0], 0.6) }, histnorm: 'probability density', xbins: { start: 0.3, end: 0.85, size: 0.01 } }, { type: 'histogram', x: a, name: '异常', marker: { color: SC.alpha(P.c[1], 0.75) }, histnorm: 'probability density', xbins: { start: 0.3, end: 0.85, size: 0.01 } }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: r.thr, x1: r.thr, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], dash: 'dash', width: 2 } }], xaxis: { title: { text: 'Isolation Forest 分数' } }, yaxis: { title: { text: '密度' } } } }; });
+    const chR = SC.chart('ch-cont-r', P => { const r = CS.map(pr), cur = pr(s.c);
+      return { data: [{ x: CS.map(v => 100 * v), y: r.map(o => o.prec), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '精确率' }, { x: CS.map(v => 100 * v), y: r.map(o => o.rec), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '召回率' },
+        { x: [100 * s.c, 100 * s.c], y: [cur.prec, cur.rec], mode: 'markers', marker: { size: 11, color: [P.c[0], P.c[1]], line: { color: P.ink, width: 1.5 } }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 100 * s.eps, x1: 100 * s.eps, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '设定的 contamination c（%）' } }, yaxis: { title: { text: '比例' }, range: [0, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 10：精确率@k ====================== */
+  (function () {
+    const s = { typ: 'bad', mult: 1 }, ro = SC.readout('ro-patk'); let R0, D;
+    SC.segmented('ctl-patk', { label: '注入', options: [{ value: 'bad', label: '单家坏点' }, { value: 'ext', label: '极端行情' }, { value: 'basis', label: '基差跳变' }], value: s.typ, onChange: v => { s.typ = v; comp(); ch.update(); } });
+    SC.slider('ctl-patk', { label: '强度倍数', min: 0.4, max: 2, step: 0.1, value: s.mult, fmt: v => v.toFixed(1) + '×', onInput: v => { s.mult = v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-patk', { seed: 70, fixed: false, onResample: R => { R0 = seedOf(R); comp(); ch.update(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), tr = exch(2000, R), te = exch(1000, R), y = te.map(() => 0), ii = R.shuffle(M.range(0, 1000)).slice(0, 20);
+      ii.forEach(i => { y[i] = 1; const sg = R.random() < 0.5 ? -1 : 1;
+        if (s.typ === 'bad') te[i][Math.floor(R.random() * 8)] += sg * 7 * s.mult; else if (s.typ === 'ext') te[i] = te[i].map(v => v + sg * 32 * s.mult); else te[i] = te[i].map((v, j) => v + sg * 4 * s.mult * LB[j]); });
+      const mc = meanCov(tr), sdv = M.range(0, 8).map(j => Math.sqrt(mc.S[j][j])), e = eigSym(mc.S), Xc = te.map(x => x.map((v, j) => v - mc.mu[j]));
+      const sc = { '单变量 max|z|': te.map(x => Math.max(...x.map((v, j) => Math.abs((v - mc.mu[j]) / sdv[j])))), '马氏 d²': te.map(mahaFit(mc.mu, mc.S)), 'kNN(k=10)': te.map(x => kNear(tr, x, 10, -1).d[9]), 'IF': iforest(tr, te, 100, 256, SC.rng(R0 + 9)).s, 'SPE(k=2)': spe(Xc, e.vec, 2) };
+      D = { y, sc }; }
+    comp();
+    const ch = SC.chart('ch-patk', P => { const ks = M.range(1, 61), names = Object.keys(D.sc);
+      ro.set(names.map(n => `${n}：P@20 $${F(pCurve(D.sc[n], D.y, 20)[19], 2)}$，AUC $${F(aucS(D.sc[n], D.y), 3)}$`).join(' &nbsp;·&nbsp; '));
+      return { data: names.map((n, i) => ({ x: ks, y: pCurve(D.sc[n], D.y, 60), mode: 'lines', line: { color: [P.ink2, P.c[2], P.c[3], P.c[1], P.c[0]][i], width: 2.5, dash: i === 0 ? 'dot' : 'solid' }, name: n })),
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 20, x1: 20, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'k（复核前 k 个）' } }, yaxis: { title: { text: '精确率@k' }, range: [0, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 11：共形 p 值 + BH ====================== */
+  const CAL = [0.12, 0.25, 0.31, 0.38, 0.44, 0.5, 0.57, 0.63, 0.7, 0.78, 0.85, 0.93, 1.02, 1.1, 1.21, 1.35, 1.52, 1.8, 2.4], TST = [3.1, 2.9, 2.1, 1.05];
+  const confP = (cal, sc) => (1 + cal.filter(v => v >= sc).length) / (cal.length + 1);
+  function confRun(R, nCal, drift, cont, q) { const tr = M.range(0, 500).map(() => [R.normal(), R.normal()]), mc = meanCov(tr), f = mahaFit(mc.mu, mc.S), nc = Math.round(cont * nCal);
+    const cal = M.range(0, nCal).map(i => (i < nc ? [3.2 + 0.5 * R.normal(), 3.2 + 0.5 * R.normal()] : [R.normal(), R.normal()])).map(f).sort((a, b) => a - b);
+    const ya = M.range(0, 1000).map(i => i < 50), te = ya.map(a => (a ? [3.2 + 0.5 * R.normal(), 3.2 + 0.5 * R.normal()] : [drift * R.normal(), drift * R.normal()])).map(f);
+    const p = te.map(v => { let lo = 0, hi = cal.length; while (lo < hi) { const md = (lo + hi) >> 1; if (cal[md] < v) lo = md + 1; else hi = md; } return (1 + cal.length - lo) / (cal.length + 1); });
+    const rj = bh(p, q); let V = 0, Rn = 0, TP = 0; rj.forEach((r, i) => { if (r) { Rn++; if (ya[i]) TP++; else V++; } }); return { p, ya, fdp: V / Math.max(Rn, 1), pow: TP / 50, Rn }; }
+  (function () {
+    const s = { mode: 'sim', q: 0.1, drift: 1, cont: 0, n: 500 }, ro = SC.readout('ro-conf'); let R0, D;
+    SC.segmented('ctl-conf', { label: '模式', options: [{ value: 'sim', label: '模拟' }, { value: 'ex', label: '算例' }], value: s.mode, onChange: v => { s.mode = v; comp(); up(); } });
+    SC.slider('ctl-conf', { label: 'q', min: 0.02, max: 0.3, step: 0.01, value: s.q, fmt: v => v.toFixed(2), onInput: v => { s.q = v; comp(); up(); } });
+    SC.slider('ctl-conf', { label: '待检正常点的尺度漂移', min: 1, max: 1.5, step: 0.05, value: s.drift, fmt: v => '×' + v.toFixed(2), onInput: v => { s.drift = v; comp(); up(); } });
+    SC.slider('ctl-conf', { label: '校准集污染', min: 0, max: 0.1, step: 0.01, value: s.cont, fmt: v => (100 * v).toFixed(0) + '%', onInput: v => { s.cont = v; comp(); up(); } });
+    SC.slider('ctl-conf', { label: '校准集大小 n', min: 19, max: 2000, step: 1, value: s.n, onInput: v => { s.n = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-conf', { seed: 71, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { if (s.mode === 'ex') { const p = TST.map(v => confP(CAL, v)); D = { p, rej: bh(p, s.q) }; return; }
+      const R = SC.rng(R0), runs = M.range(0, 60).map(() => confRun(R, s.n, s.drift, s.cont, s.q)); D = { runs }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-conf-l', P => { const q = s.q;
+      if (s.mode === 'ex') { const o = M.range(0, 4).sort((a, b) => D.p[a] - D.p[b]);
+        ro.set(`共形 p 值：` + TST.map((v, i) => `$s=${v}$ → $\\hat p=${F(D.p[i], 3)}$`).join('，') + ` &nbsp;·&nbsp; BH($q=${q.toFixed(2)}$) 拒绝 ${D.rej.filter(Boolean).length} 个；Bonferroni($q/4$) 拒绝 ${D.p.filter(v => v <= q / 4).length} 个 &nbsp;·&nbsp; 最小可能的 p 值 $1/20=0.05$`);
+        return { data: [{ x: [1, 2, 3, 4], y: o.map(i => D.p[i]), mode: 'markers+text', text: o.map(i => 's=' + TST[i]), textposition: 'top center', marker: { size: 12, color: o.map(i => (D.rej[i] ? P.c[7] : P.c[0])) }, name: '排序后的 p 值' }, { x: [1, 2, 3, 4], y: [1, 2, 3, 4].map(i => i * q / 4), mode: 'lines+markers', line: { color: P.c[1], dash: 'dash' }, name: 'BH 斜线 iq/m' }],
+          layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '排序 i' }, dtick: 1 }, yaxis: { title: { text: 'p 值' }, range: [0, 0.45] } } }; }
+      const r0 = D.runs[0], o = M.range(0, 1000).sort((a, b) => r0.p[a] - r0.p[b]).slice(0, 150), fd = M.mean(D.runs.map(r => r.fdp)), pw = M.mean(D.runs.map(r => r.pow));
+      ro.set(`60 次模拟：平均 FDP $${F(fd, 3)}$（$q\\,m_0/m=${F(q * 0.95, 3)}$），平均功效 $${F(pw, 3)}$，平均拒绝数 $${F(M.mean(D.runs.map(r => r.Rn)), 1)}$ &nbsp;·&nbsp; 最小可能的 p 值 $1/(n+1)=${F(1 / (s.n + 1), 4)}$；50 个异常都拿到它时需过第 50 个门槛 $50q/m=${F(50 * q / 1000, 4)}$，即 $n\\ge m/(kq)-1=${Math.ceil(1000 / (50 * q) - 1)}$（只拒绝 1 个需 $n\\ge${Math.ceil(1000 / q - 1)}$）`);
+      return { data: [{ x: o.map((_, i) => i + 1), y: o.map(i => r0.p[i]), mode: 'markers', marker: { size: 5, color: o.map(i => (r0.ya[i] ? P.c[7] : P.c[0])) }, name: '排序 p 值（红 = 异常）' }, { x: [1, 150], y: [q / 1000, 150 * q / 1000], mode: 'lines', line: { color: P.c[1], dash: 'dash' }, name: 'BH 斜线' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '排序 i（前 150 个）' } }, yaxis: { title: { text: 'p 值（对数）' }, type: 'log' } } }; });
+    const chR = SC.chart('ch-conf-r', P => {
+      if (s.mode === 'ex') return { data: [{ x: CAL, y: CAL.map(() => 0), mode: 'markers', marker: { size: 9, color: P.c[0] }, name: '校准分数' }, { x: TST, y: TST.map(() => 0.5), mode: 'markers+text', text: D.p.map(v => 'p=' + v.toFixed(2)), textposition: 'top center', marker: { size: 12, color: D.rej.map(r => (r ? P.c[7] : P.c[3])), symbol: 'diamond' }, name: '待检分数' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '分数' } }, yaxis: { visible: false, range: [-0.5, 1.2] } } };
+      const fd = D.runs.map(r => r.fdp);
+      return { data: [{ x: M.range(1, 61), y: fd, mode: 'markers', marker: { size: 6, color: P.c[0] }, name: '单次 FDP' }, { x: [1, 60], y: [M.mean(fd), M.mean(fd)], mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '平均 FDP' }, { x: [1, 60], y: [s.q, s.q], mode: 'lines', line: { color: P.c[7], dash: 'dash' }, name: 'q' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '模拟次数' } }, yaxis: { title: { text: 'FDP' }, range: [0, Math.max(0.3, 1.1 * Math.max(...fd))] } } }; });
+  })();
+
+  /* ====================== 图 12：洗售 ====================== */
+  function washSim(R, nRing, camo) { const nRet = 400, nMM = 15, tr = [], typ = []; let nAcc = nRet + nMM; for (let i = 0; i < nRet; i++) typ.push(0); for (let i = 0; i < nMM; i++) typ.push(1);
+    const cpRand = () => (R.random() < 0.7 ? nRet + Math.floor(R.random() * nMM) : Math.floor(R.random() * nRet)), rings = [];
+    for (let i = 0; i < nRet; i++) { const bias = 2 * R.random() - 1, nt = 1 + R.poisson(Math.exp(1.8 + 0.8 * R.normal())); for (let t = 0; t < nt; t++) { const cp = cpRand(); if (cp === i) continue; const sz = Math.exp(R.normal()); tr.push(R.random() < (1 + 0.6 * bias) / 2 ? [cp, i, sz, 0] : [i, cp, sz, 0]); } }
+    for (let t = 0; t < 300; t++) { const a = Math.floor(R.random() * nMM); let b = Math.floor(R.random() * (nMM - 1)); if (b >= a) b++; tr.push([nRet + a, nRet + b, Math.exp(0.5 + R.normal()), 0]); }
+    for (let r = 0; r < nRing; r++) { const sz = R.random() < 0.5 ? 2 : 3, mem = M.range(nAcc, nAcc + sz); nAcc += sz; mem.forEach(() => typ.push(2)); rings.push(mem); const base = Math.exp(0.3 + 0.5 * R.normal()), nt = (15 + Math.floor(R.random() * 25)) * sz;
+      for (let t = 0; t < nt; t++) { const k = t % sz; tr.push([mem[k], mem[(k + 1) % sz], base * Math.exp(0.05 * R.normal()), 1]); const nc = R.poisson(camo);
+        for (let c = 0; c < nc; c++) { const cp = cpRand(), q = base * Math.exp(0.3 * R.normal()); tr.push(R.random() < 0.5 ? [mem[k], cp, q, 2] : [cp, mem[k], q, 2]); } } }
+    return { tr, typ, n: nAcc, rings }; }
+  function washFeat(S) { const n = S.n, W = M.range(0, n).map(() => new Float64Array(n)), cnt = new Array(n).fill(0);
+    S.tr.forEach(([a, b, q]) => { W[a][b] += q; cnt[a]++; cnt[b]++; });
+    const out = M.range(0, n).map(u => { let sell = 0, buy = 0, l2 = 0, deg = 0; const pv = []; for (let v = 0; v < n; v++) { sell += W[u][v]; buy += W[v][u]; const p = W[u][v] + W[v][u]; if (p > 0) { deg++; pv.push(p); } l2 += Math.min(W[u][v], W[v][u]); } const vol = sell + buy;
+      let l3 = 0; for (let v = 0; v < n; v++) { if (!(W[u][v] > 0)) continue; for (let w = 0; w < n; w++) if (W[v][w] > 0 && W[w][u] > 0) l3 += Math.min(W[u][v], W[v][w], W[w][u]); }
+      const hhi = pv.reduce((a, p) => a + (p / vol) ** 2, 0), net = Math.abs(buy - sell) / vol, loop = Math.min((2 * l2 + 2 * l3) / vol, 1);
+      return { plain: [Math.log(vol), Math.log(cnt[u]), net], graph: [net, Math.log(deg), hhi, loop], cnt: cnt[u] }; });
+    return out; }
+  (function () {
+    const s = { camo: 0, nr: 6 }, ro = SC.readout('ro-wash'); let R0, D;
+    SC.slider('ctl-wash', { label: '伪装（每笔洗售附带的真实成交）', min: 0, max: 2, step: 0.25, value: s.camo, fmt: v => v.toFixed(2), onInput: v => { s.camo = v; comp(); up(); } });
+    SC.slider('ctl-wash', { label: '洗售环个数', min: 2, max: 12, step: 1, value: s.nr, onInput: v => { s.nr = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-wash', { seed: 72, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const S = washSim(SC.rng(R0), s.nr, s.camo), Fe = washFeat(S), keep = M.range(0, S.n).filter(i => Fe[i].cnt >= 10), y = keep.map(i => (S.typ[i] === 2 ? 1 : 0)), K = M.sum(y);
+      const Xp = keep.map(i => Fe[i].plain), Xg = keep.map(i => Fe[i].graph), sp = iforest(Xp, Xp, 100, 64, SC.rng(R0 + 1)).s, sg = iforest(Xg, Xg, 100, 64, SC.rng(R0 + 2)).s;
+      const topG = new Set(M.range(0, keep.length).sort((a, b) => sg[b] - sg[a]).slice(0, K).map(j => keep[j])), topP = M.range(0, keep.length).sort((a, b) => sp[b] - sp[a]).slice(0, K);
+      D = { S, keep, y, K, sp, sg, topG, mmTop: topP.filter(j => S.typ[keep[j]] === 1).length / K }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-wash-l', P => { const { S } = D, pos = {}, nr = S.rings.length;
+      S.rings.forEach((mem, r) => { const a = 2 * Math.PI * r / nr, cx = 3 * Math.cos(a), cy = 3 * Math.sin(a); mem.forEach((u, k) => { const b = 2 * Math.PI * k / mem.length; pos[u] = [cx + 0.35 * Math.cos(b), cy + 0.35 * Math.sin(b)]; }); });
+      for (let m = 0; m < 15; m++) { const a = 2 * Math.PI * m / 15; pos[400 + m] = [0.9 * Math.cos(a), 0.9 * Math.sin(a)]; }
+      const R = SC.rng(R0 + 3), ex = [[], []], ec = [[], []];
+      S.tr.forEach(([a, b, q, k]) => { if (k === 1) { ex[0].push(pos[a][0], pos[b][0], null); ex[1].push(pos[a][1], pos[b][1], null); } else if (k === 2) { const o = S.typ[a] === 2 ? b : a, ring = S.typ[a] === 2 ? a : b; if (!pos[o]) { const ang = Math.atan2(pos[ring][1], pos[ring][0]) + 0.9 * (R.random() - 0.5), rad = 1.7 + 0.5 * R.random(); pos[o] = [rad * Math.cos(ang), rad * Math.sin(ang)]; } ec[0].push(pos[a][0], pos[b][0], null); ec[1].push(pos[a][1], pos[b][1], null); } });
+      const ids = Object.keys(pos).map(Number), col = u => (S.typ[u] === 2 ? P.c[7] : S.typ[u] === 1 ? P.c[0] : P.ink2), fl = ids.filter(u => D.topG.has(u));
+      return { data: [{ x: ec[0], y: ec[1], mode: 'lines', line: { color: SC.alpha(P.ink2, 0.35), width: 0.7 }, hoverinfo: 'skip', name: '伪装成交' }, { x: ex[0], y: ex[1], mode: 'lines', line: { color: P.c[7], width: 3 }, hoverinfo: 'skip', name: '洗售成交' },
+        { x: ids.map(u => pos[u][0]), y: ids.map(u => pos[u][1]), mode: 'markers', marker: { size: ids.map(u => (S.typ[u] === 2 ? 9 : S.typ[u] === 1 ? 8 : 5)), color: ids.map(col) }, hoverinfo: 'skip', name: '账户' },
+        { x: fl.map(u => pos[u][0]), y: fl.map(u => pos[u][1]), mode: 'markers', marker: { size: 16, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 2 } }, name: '图特征前 k' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { visible: false, range: [-4, 4] }, yaxis: { visible: false, range: [-4, 4], scaleanchor: 'x' } } }; });
+    const chR = SC.chart('ch-wash-r', P => { const { y, K, sp, sg } = D, ks = M.range(1, 41), cg = pCurve(sg, y, 40), cp = pCurve(sp, y, 40);
+      ro.set(`成交 ≥ 10 笔的账户 ${y.length} 个，其中洗售 ${K} 个 &nbsp;·&nbsp; precision@${K}：图特征 $${F(cg[K - 1], 3)}$，普通特征 $${F(cp[K - 1], 3)}$（其前 ${K} 名中做市商占 $${F(D.mmTop, 2)}$） &nbsp;·&nbsp; AUC：图特征 $${F(aucS(sg, y), 3)}$，普通特征 $${F(aucS(sp, y), 3)}$`);
+      return { data: [{ x: ks, y: cg, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '图特征（净比例、对手方数、HHI、环路占比）' }, { x: ks, y: cp, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '普通特征（成交量、笔数、净比例）' }],
+        layout: { legend: { orientation: 'h', y: 1.16 }, shapes: [{ type: 'line', x0: K, x1: K, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'k' } }, yaxis: { title: { text: '精确率@k' }, range: [0, 1.05] } } }; });
+  })();
+
+  /* ====================== 图 13：阈值博弈 ====================== */
+  const BN = 1000, BB = M.range(0, BN).map(i => Math.exp(0.5 * M.normInv((i + 0.5) / BN))), AMAX = 6;
+  function bestA(b, tau, sig, L) { const rhs = (tau + L / b) / sig; let lo = -30, hi = 8; for (let it = 0; it < 45; it++) { const z = (lo + hi) / 2, g = (1 - M.normCdf(z)) * Math.sqrt(2 * Math.PI) * Math.exp(z * z / 2) - z - rhs; if (g > 0) lo = z; else hi = z; } return M.clamp(tau + sig * (lo + hi) / 2, 0, AMAX); }
+  function gameLoss(tau, sig, L) { const a = BB.map(b => bestA(b, tau, sig, L)), miss = M.mean(a.map(v => v * (1 - M.normCdf((v - tau) / sig)))), fpr = 1 - M.normCdf(tau / Math.sqrt(1 + sig * sig)); return { a, loss: 20 * fpr + miss, naive: 20 * fpr + AMAX * (1 - M.normCdf((AMAX - tau) / sig)), fpr, det: M.mean(a.map(v => M.normCdf((v - tau) / sig))) }; }
+  (function () {
+    const s = { tau: 2, sig: 0.1, L: 4 }, ro = SC.readout('ro-game'), TAUS = M.linspace(0.5, 6, 111);
+    SC.slider('ctl-game', { label: '阈值 τ', min: 0.5, max: 6, step: 0.05, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; up(); } });
+    SC.slider('ctl-game', { label: '特征噪声 σ', min: 0.05, max: 1.5, step: 0.05, value: s.sig, fmt: v => v.toFixed(2), onInput: v => { s.sig = v; up(); } });
+    SC.slider('ctl-game', { label: '惩罚 L', min: 0.5, max: 12, step: 0.5, value: s.L, fmt: v => v.toFixed(1), onInput: v => { s.L = v; up(); } });
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-game-l', P => { const g = gameLoss(s.tau, s.sig, s.L), gap = med(g.a.map(v => s.tau - v)), zero = g.a.filter(v => v === 0).length / BN;
+      const xs = M.linspace(-3, 6, 200), sd = Math.sqrt(1 + s.sig ** 2), dens = xs.map(x => M.normCdf(x + 0.0225, 0, sd) - M.normCdf(x - 0.0225, 0, sd));
+      ro.set(`平均刷量 $${F(M.mean(g.a), 3)}$，平均被抓概率 $${F(g.det, 3)}$ &nbsp;·&nbsp; $\\tau-a^*$ 的中位数 $${F(gap, 3)}$，不刷的比例 $${F(zero, 3)}$ &nbsp;·&nbsp; 正常用户误报率 $${F(g.fpr, 4)}$ &nbsp;·&nbsp; 检测者损失 $${F(g.loss, 3)}$`);
+      const mx = Math.max(...dens);
+      return { data: [{ type: 'histogram', x: g.a, name: '操纵者的 a*', marker: { color: SC.alpha(P.c[1], 0.8) }, xbins: { start: -0.025, end: 6.05, size: 0.05 }, histnorm: 'probability' }, { x: xs, y: dens.map(v => (v / mx) * 0.12), mode: 'lines', line: { color: P.ink2, width: 2 }, name: '正常用户（缩放）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.tau, x1: s.tau, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], dash: 'dash', width: 2 } }], xaxis: { title: { text: '刷量强度 a（特征单位）' }, range: [-3, 6.3] }, yaxis: { title: { text: '比例' } } } }; });
+    const chR = SC.chart('ch-game-r', P => { const r = TAUS.map(t => gameLoss(t, s.sig, s.L)), ls = r.map(o => o.loss), ln = r.map(o => o.naive), iS = ls.indexOf(Math.min(...ls)), iN = ln.indexOf(Math.min(...ln));
+      ro.el.innerHTML += SC.texHTML(` &nbsp;·&nbsp; 预判适应的最优 $\\tau=${TAUS[iS].toFixed(2)}$（损失 $${F(ls[iS], 3)}$）；天真的 $\\tau=${TAUS[iN].toFixed(2)}$，真实损失 $${F(ls[iN], 3)}$`);
+      return { data: [{ x: TAUS, y: ls, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '真实损失（操纵者适应）' }, { x: TAUS, y: ln, mode: 'lines', line: { color: P.c[0], width: 2, dash: 'dash' }, name: '天真的预期（不适应）' },
+        { x: [TAUS[iS], TAUS[iN]], y: [ls[iS], ls[iN]], mode: 'markers', marker: { size: 11, color: [P.c[1], P.c[0]], line: { color: P.ink, width: 1.5 } }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.tau, x1: s.tau, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], dash: 'dot' } }], xaxis: { title: { text: '阈值 τ' } }, yaxis: { title: { text: '检测者损失' }, range: [0, 8] } } }; });
+  })();
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 10, chapter: 'A16', tip: '马氏距离与 χ² 阈值' },
+    { id: 'd09', label: 'D09 稳健统计', x: 9, y: 30, chapter: 'D09', tip: 'MCD 与掩蔽效应' },
+    { id: 'c10', label: 'C10 非参数', x: 9, y: 50, chapter: 'C10', tip: '核密度估计：−log f̂ 作分数' },
+    { id: 'b05', label: 'B05 SVM 与核', x: 9, y: 70, chapter: 'B05', tip: 'One-Class SVM 是只有一类时的 SVM 对偶' },
+    { id: 'b09', label: 'B09 降维', x: 9, y: 90, chapter: 'B09', tip: 'PCA 重构误差 → SPE；自编码器' },
+    { id: 'self', label: 'G06 异常检测', x: 48, y: 50, self: true, tip: 'LOF、Isolation Forest、One-Class SVM、SPE、共形 p 值、洗售识别' },
+    { id: 'e09', label: 'E09 数据质量', x: 48, y: 12, chapter: 'E09', tip: '稳健 z 与交易所层面的刷量指纹' },
+    { id: 'd10', label: 'D10 变点', x: 48, y: 88, chapter: 'D10', tip: '持续变化交给 CUSUM；瞬时异常归本章' },
+    { id: 'c07', label: 'C07 共形预测', x: 87, y: 10, chapter: 'C07', tip: '秩均匀性 → 共形 p 值' },
+    { id: 'a09', label: 'A09 多重检验', x: 87, y: 30, chapter: 'A09', tip: 'BH 控制报警中的错误发现率' },
+    { id: 'e01', label: 'E01 博弈论 I', x: 87, y: 50, chapter: 'E01', tip: '检测者先行动：逆向归纳预判操纵者的适应；承诺随机化（Stackelberg）' },
+    { id: 'g11', label: 'G11 网络分析', x: 87, y: 70, chapter: 'G11', tip: '链上交易网络、图统计量与地址聚类' },
+    { id: 'c16', label: 'C16 图神经网络', x: 87, y: 90, chapter: 'C16', tip: '端到端学习交易图上的欺诈特征' },
+  ], [
+    { from: 'a16', to: 'self' }, { from: 'd09', to: 'self' }, { from: 'c10', to: 'self' }, { from: 'b05', to: 'self' }, { from: 'b09', to: 'self' },
+    { from: 'e09', to: 'self' }, { from: 'self', to: 'd10' }, { from: 'c07', to: 'self' }, { from: 'a09', to: 'self' }, { from: 'e01', to: 'self' },
+    { from: 'self', to: 'g11' }, { from: 'self', to: 'c16' },
+  ], { height: 380 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-g06', () => {
+    const rows = [];
+    { const L = lofFit(EX1.map(v => [v]), 2); rows.push({ name: 'LOF 算例：$\\text{LOF}(5)=\\frac{(2/3+1/2)/2}{2/7}=49/24$', analytic: 49 / 24, numeric: L.lof[3], tol: 1e-12 });
+      rows.push({ name: 'LOF 算例：$\\text{lrd}(5)=2/7$', analytic: 2 / 7, numeric: L.lrd[3], tol: 1e-12 });
+      rows.push({ name: 'LOF 算例：稀疏簇内部 $\\text{LOF}(26)=1$', analytic: 1, numeric: L.lof[5], tol: 1e-12 });
+      rows.push({ name: '习题 3：$\\{0,1,2,3,10\\}$ 中 $\\text{LOF}(10)=5$', analytic: 5, numeric: lofFit([0, 1, 2, 3, 10].map(v => [v]), 2).lof[4], tol: 1e-12 }); }
+    { let L = 0; for (let n = 2; n <= 256; n++) L += 2 / n; rows.push({ name: '$c(256)$：递归 $L(n)=L(n-1)+2/n$ = $2H_{255}-2\\cdot255/256$', analytic: (() => { let h = 0; for (let i = 1; i <= 255; i++) h += 1 / i; return 2 * h - 2 * 255 / 256; })(), numeric: L, tol: 1e-12 }); }
+    { const R = SC.rng(6601); let tot = 0; const N = 4000, n = 64; const dep = (m) => { if (m <= 1) return 0; const k = 1 + Math.floor(R.random() * (m - 1)); return m + dep(k) + dep(m - k); }; for (let t = 0; t < N; t++) tot += dep(n) / n;
+      rows.push({ name: '随机秩分割树的平均隔离深度 = $c(64)=2(H_{64}-1)$（蒙特卡洛 4000 棵）', analytic: cE(64), numeric: tot / N, tol: 0.05 }); }
+    rows.push({ name: '自测 3.3：$c(3)=5/3$', analytic: 5 / 3, numeric: cE(3), tol: 1e-12 });
+    rows.push({ name: '4 点算例：$\\E[h(10)]=109/90$（精确递归）', analytic: 109 / 90, numeric: exactDepth(EX4, 10), tol: 1e-12 });
+    rows.push({ name: '4 点算例：$\\E[h(0)]=2.3$（精确递归）', analytic: 2.3, numeric: exactDepth(EX4, 0), tol: 1e-12 });
+    { const R = SC.rng(6602), X = EX4.map(v => [v]), sum = [0, 0, 0, 0], N = 20000; for (let t = 0; t < N; t++) { const tr = iTree(X, [0, 1, 2, 3], 0, 2, R); X.forEach((x, i) => (sum[i] += pathLen(x, tr))); }
+      rows.push({ name: '孤立树（深度上限 2，叶节点 $c(2)=1$ 修正）蒙特卡洛 $\\E[h(10)]$', analytic: 109 / 90, numeric: sum[3] / N, tol: 0.02 });
+      rows.push({ name: '同上：$\\E[h(1)]=26/9$', analytic: 26 / 9, numeric: sum[1] / N, tol: 0.03 }); }
+    rows.push({ name: '分数：$s(10)=2^{-1.2111/1.8517}=0.6355$（sklearn 的 $c(4)$）', analytic: 0.6355, numeric: Math.pow(2, -(109 / 90) / cA(4)), tol: 1e-4 });
+    rows.push({ name: '$\\E[h]=c(\\psi)$ 时分数 $=0.5$', analytic: 0.5, numeric: Math.pow(2, -cA(256) / cA(256)), tol: 1e-12 });
+    { const R = SC.rng(6603), X = M.range(0, 150).map(() => [R.normal(), R.normal()]), K = rbfK(X, 0.5);
+      [0.05, 0.2].forEach(nu => { const o = ocsvm(K, nu, 1e-8), out = o.f.filter(v => v < -1e-6).length / 150, sv = o.a.filter(v => v > 1e-10).length / 150;
+        rows.push({ name: `One-Class SVM（$\\nu=${nu}$）：$\\sum\\alpha_i=1$`, analytic: 1, numeric: M.sum(o.a), tol: 1e-10 });
+        rows.push({ name: `$\\nu$ 性质（$\\nu=${nu}$）：$\\max(0,\\ n_{\\text{out}}/n-\\nu)+\\max(0,\\ \\nu-n_{\\text{SV}}/n)=0$`, analytic: 0, numeric: Math.max(0, out - nu) + Math.max(0, nu - sv), tol: 1e-12 });
+        rows.push({ name: `KKT（$\\nu=${nu}$）：自由支持向量上 $f(\\bm x_i)=0$`, analytic: 0, numeric: o.free.length ? Math.max(...o.free.map(i => Math.abs(o.f[i]))) : 0, tol: 1e-6 }); });
+      const o1 = ocsvm(K, 1); rows.push({ name: '$\\nu=1$：$\\alpha_i\\equiv1/n$（退化为 KDE）', analytic: 0, numeric: Math.max(...o1.a.map(v => Math.abs(v - 1 / 150))), tol: 1e-12 }); }
+    { const S = [[1, 0.9], [0.9, 1]], f = mahaFit([0, 0], S); rows.push({ name: '二维算例：$d^2(2,-2)=80$', analytic: 80, numeric: f([2, -2]), tol: 1e-9 }); rows.push({ name: '二维算例：$d^2(2,2)=8/1.9$', analytic: 8 / 1.9, numeric: f([2, 2]), tol: 1e-9 });
+      const e = eigSym(S); rows.push({ name: '二维算例：$\\text{SPE}_1(2,-2)=8$（Jacobi 特征分解）', analytic: 8, numeric: spe([[2, -2]], e.vec, 1)[0], tol: 1e-9 }); }
+    { const R = SC.rng(6604), X = exch(800, R), mc = meanCov(X), e = eigSym(mc.S), f = mahaFit(mc.mu, mc.S), x = X[17].map((v, j) => v - mc.mu[j]);
+      const dec = e.val.reduce((a, l, j) => { let p = 0; for (let i = 0; i < 8; i++) p += e.vec[j][i] * x[i]; return a + p * p / l; }, 0);
+      rows.push({ name: '8 维：$d^2=\\sum_j(\\bm v_j\\T\\bm z)^2/\\lambda_j$（马氏距离分解）', analytic: f(X[17]), numeric: dec, tol: 1e-7, relative: true });
+      const Av = M.range(0, 8).map(i => M.sum(M.range(0, 8).map(j => mc.S[i][j] * e.vec[0][j]))); rows.push({ name: 'Jacobi：$\\|S\\bm v_1-\\lambda_1\\bm v_1\\|=0$', analytic: 0, numeric: Math.sqrt(M.sum(Av.map((v, i) => (v - e.val[0] * e.vec[0][i]) ** 2))), tol: 1e-8 }); }
+    { const p = TST.map(v => confP(CAL, v)); rows.push({ name: '共形算例：$\\hat p$ 之和 $=0.05+0.05+0.10+0.35$', analytic: 0.55, numeric: M.sum(p), tol: 1e-12 }); rows.push({ name: '共形算例：BH($q=0.2$) 拒绝 3 个', analytic: 3, numeric: bh(p, 0.2).filter(Boolean).length, tol: 0 }); rows.push({ name: '习题 5：BH($q=0.1$) 拒绝 3 个', analytic: 3, numeric: bh([0.01, 0.01, 0.03, 0.1, 0.6], 0.1).filter(Boolean).length, tol: 0 }); }
+    { const R = SC.rng(6605); let c = 0; const N = 20000; for (let t = 0; t < N; t++) { const cal = M.range(0, 99).map(() => R.normal()), v = R.normal(); if (confP(cal, v) <= 0.1) c++; }
+      rows.push({ name: '共形 p 值有效性：$n=99$ 时 $\\P(\\hat p\\le0.1)=\\lfloor0.1\\times100\\rfloor/100$（蒙特卡洛）', analytic: 0.1, numeric: c / N, tol: 0.006 }); }
+    { const R = SC.rng(6606), runs = M.range(0, 100).map(() => confRun(R, 500, 1, 0, 0.1)); rows.push({ name: '共形 + BH：平均 FDP $\\le q\\,m_0/m=0.095$（100 次模拟；记 $\\max(0,\\overline{\\text{FDP}}-0.095-0.02)$，0.02 为蒙特卡洛余量）', analytic: 0, numeric: Math.max(0, M.mean(runs.map(r => r.fdp)) - 0.095 - 0.02), tol: 1e-12 }); }
+    rows.push({ name: '基础率：$\\pi=0.001$、TPR 0.9、FPR 0.01 时精确率 0.0826', analytic: 0.0826, numeric: 0.0009 / (0.0009 + 0.999 * 0.01), tol: 1e-4 });
+    rows.push({ name: '习题 1：FPR 上限 0.00327', analytic: 0.00327, numeric: 0.0014 * 0.7 / (0.3 * 0.998), tol: 1e-5 });
+    { const R = SC.rng(6607), z = M.range(0, 40000).map(() => R.normal()), m = med(z), s = 1.4826 * med(z.map(v => Math.abs(v - m))); rows.push({ name: '稳健尺度：正态下 $1.4826\\,\\text{MAD}\\approx\\sigma=1$', analytic: 1, numeric: s, tol: 0.02 }); }
+    { const b = 1.1, tau = 2.5, sig = 0.3, L = 4, ag = M.linspace(0, AMAX, 6001), U = ag.map(a => { const P = M.normCdf((a - tau) / sig); return b * a * (1 - P) - L * P; }); rows.push({ name: '博弈：Mills 比二分解 = 网格搜索（$b=1.1,\\tau=2.5,\\sigma=0.3,L=4$）', analytic: ag[U.indexOf(Math.max(...U))], numeric: bestA(b, tau, sig, L), tol: 2e-3 }); }
+    { const tau = 3, sig = 0.4; rows.push({ name: '正常用户误报率 $1-\\Phi(\\tau/\\sqrt{1+\\sigma^2})$（数值积分）', analytic: 1 - M.normCdf(tau / Math.sqrt(1 + sig * sig)), numeric: M.integrate(x => M.normPdf(x) * (1 - M.normCdf((tau - x) / sig)), -8, 8, 1e-11), tol: 1e-7 }); }
+    { const R = SC.rng(6608); let c = 0; const N = 60000; for (let t = 0; t < N; t++) { const a = R.normal(), b = R.normal(); if (a * a + b * b > 9.2103) c++; } rows.push({ name: '马氏阈值：正态下 $\\P(d^2\\gt\\chi^2_{2,0.99})=0.01$', analytic: 0.01, numeric: c / N, tol: 0.0015 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

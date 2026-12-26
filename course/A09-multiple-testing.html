@@ -1,0 +1,1044 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A09 多重检验与常见陷阱 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A09">
+<main>
+
+<h1>A09 多重检验与常见陷阱</h1>
+<p class="subtitle">对一个没用的策略做一次检验，误报的概率是 5%。同时检验 1000 个没用的策略，几乎必然会「发现」几十个显著的。这一章讲两件事。第一，检验做了很多次时，怎样把总的误报控制住，方法有 Bonferroni、Holm 和 BH。第二，量化研究里最常见的几个统计陷阱：p-hacking、回测选择偏差、赢家诅咒和辛普森悖论。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong>量化研究的日常是「试很多东西，挑表现最好的」：数百个因子、数千组参数、几十个市场。而 A08 的检验方法默认你只做<em>一次</em>检验，而且检验什么、用多少数据，都在看数据之前就定好了。如果做了很多次，或者边看数据边决定检验什么、什么时候停，算出来的 p 值就不能再照字面理解。</p>
+<p>本章给出两类办法：</p>
+<ul>
+  <li><strong>次数是明摆着的</strong>：检验了 1000 个策略，就按 1000 次来收紧门槛。这叫多重检验校正。</li>
+  <li><strong>次数是藏起来的</strong>：看起来只做了一次检验，其实已经偷偷做了很多次。例如每天看一眼结果、显著了就停；换很多种参数，只报告最好的一种；看完数据才决定怎么分组。要学会认出这些做法。</li>
+</ul>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>症状</th><th>对策</th><th>本章位置</th></tr></thead>
+<tbody>
+<tr><td>多重比较</td><td>检验越多，误报越多</td><td>一个误报都不想要：Bonferroni、Holm。允许少量误报：BH</td><td>3.1–3.2</td></tr>
+<tr><td>p-hacking</td><td>反复查看、换做法，直到 $p\lt0.05$</td><td>事先写下方案并公开（预注册）、固定样本量、用没见过的数据验证</td><td>3.3</td></tr>
+<tr><td>回测选择偏差</td><td>N 个策略中最好的那个，夏普很高</td><td>按试过的次数打折（Deflated Sharpe）</td><td>3.4</td></tr>
+<tr><td>赢家诅咒</td><td>被选中的策略，换一段数据表现就下滑</td><td>把估计值往 0 拉（收缩）、留出一段数据不看</td><td>3.5</td></tr>
+<tr><td>辛普森悖论</td><td>分组看和合并看，结论相反</td><td>找出同时影响两边的变量，按它分组比较</td><td>3.6</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">p 值与两类错误（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>零假设是默认成立、等着被数据推翻的说法。在本章里，它几乎总是「这个策略没有优势，真实夏普为 0」。p 值的意思是：假设零假设是真的，出现像现在这样极端、或者更极端的数据的概率。p 值低于门槛 $\alpha$ 就拒绝零假设，也就是宣布「这个策略有效」。</p>
+  <p>判断出错有两种情况。没用的策略被说成有效，叫第一类错误，也就是误报，又叫假阳性。有效的策略没被查出来，叫第二类错误，也就是漏报。有效的策略能被查出来的概率，叫功效。</p>
+  <p>本章反复用到一个事实：零假设成立时，p 值在 0 到 1 之间均匀分布。所以没用的策略里，有 5% 的 p 值会小于 0.05，有 1% 会小于 0.01。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">夏普比率和 $t$ 统计量（<a href="A06-limit-theorems.html">A06</a>）</div>
+  <p>夏普比率（Sharpe ratio）记作 $SR$，是平均超额收益除以波动。从回测里算出来的估计值，戴一顶帽子，写成 $\widehat{SR}$。A06 推导过，年化夏普的标准误约为 $1/\sqrt{\text{年数}}$：同一个策略换一段同样长的历史，算出的夏普大概会晃这么多。</p>
+  <p>估计值除以标准误就是 $t$ 统计量，所以 $t\approx\widehat{SR}\times\sqrt{\text{年数}}$。双侧检验里，$|t|$ 超过 1.96 就算在 5% 水平下显著。</p>
+  <p>例如 3 年回测的夏普是 1.1，标准误约 0.58，$t\approx1.1\times\sqrt3\approx1.91$，还没到 1.96。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">协方差、分组平均（<a href="A01-probability.html">A01</a>）和回归斜率（<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>两个变量倾向于一起变大，协方差 $\Cov(X,Y)$ 就是正的；一个变大时另一个倾向于变小，就是负的。只用 $X$ 解释 $Y$ 时，回归线的斜率是 $\Cov(X,Y)/\Var(X)$，正负号和协方差相同。A11 会推导这个式子，这里先直接用。</p>
+  <p>$\E[Y\mid G]$ 是知道属于哪一组 $G$ 之后，$Y$ 的平均值。A01 的全方差公式说：总的方差 = 各组内部方差的平均 + 各组平均值之间的方差。例如两组各占一半，组平均是 1 和 3，每组内部方差都是 1。总方差就是 $1+1=2$，后一个 1 是 1 和 3 这两个数的方差。3.6 会用到它的协方差版本。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>发现 / 假发现</td><td>discovery / false discovery</td><td>拒绝一个零假设，就是宣布一个「发现」。零假设其实是真的，这个发现就是假的，也就是误报</td></tr>
+<tr><td>族错误率</td><td>family-wise error rate, FWER</td><td>做一批检验，至少误报一个的概率</td></tr>
+<tr><td>错误发现率</td><td>false discovery rate, FDR</td><td>你宣布的「发现」里，平均有多大比例是误报</td></tr>
+<tr><td>Bonferroni 校正</td><td>Bonferroni correction</td><td>做 $m$ 次检验，就把每次的门槛除以 $m$，用来控制族错误率</td></tr>
+<tr><td>Holm 程序</td><td>Holm procedure</td><td>Bonferroni 的改进版：每拒绝一个，剩下的门槛就放宽一点，保证不变</td></tr>
+<tr><td>BH 程序</td><td>Benjamini–Hochberg</td><td>控制错误发现率的标准做法：p 值从小到大排好队，第 $i$ 个和 $iq/m$ 比。$m$ 是检验次数，$q$ 是能接受的假发现比例，例如 5%</td></tr>
+<tr><td>BY 程序</td><td>Benjamini–Yekutieli</td><td>BH 的保守版本。检验之间怎么相关都成立，代价是门槛严得多</td></tr>
+<tr><td>PRDS</td><td>positive regression dependence on a subset</td><td>一种「正相关」条件：大致说，一个检验统计量偏大时，别的也倾向于偏大</td></tr>
+<tr><td>p-hacking</td><td>p-hacking</td><td>反复换做法，直到 p 值小于 0.05，然后只报告这一次</td></tr>
+<tr><td>可选停止</td><td>optional stopping</td><td>边收集数据边看结果，显著了就停</td></tr>
+<tr><td>样本内 / 样本外</td><td>in-sample / out-of-sample</td><td>样本内是用来挑策略、调参数的数据，样本外是挑的时候没用过的数据。专门留着不看的那一份，叫留出样本</td></tr>
+<tr><td>选择偏差</td><td>selection bias</td><td>从很多结果里挑最好的，它的成绩多半偏高。因果推断（C01）里这个词是另一个意思</td></tr>
+<tr><td>Deflated Sharpe Ratio</td><td>DSR</td><td>按「一共试过多少个策略」打了折的夏普检验</td></tr>
+<tr><td>赢家诅咒</td><td>winner's curse</td><td>因为估计值最高才被选中的，估计值多半高于真实水平</td></tr>
+<tr><td>收缩</td><td>shrinkage</td><td>把不太可靠的估计往一个共同的中心拉一拉，本章是往 0 拉</td></tr>
+<tr><td>混杂变量</td><td>confounder</td><td>同时影响 $X$ 和 $Y$ 的共同原因</td></tr>
+<tr><td>中介变量</td><td>mediator</td><td>$X$ 影响 $Y$ 时，中间经过的那一环</td></tr>
+<tr><td>辛普森悖论</td><td>Simpson's paradox</td><td>每个组里的关系是一个方向，合在一起变成另一个方向</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A08：p 值、两类错误、功效；零假设下 p 值服从 $\operatorname{U}(0,1)$，也就是 0 到 1 上的均匀分布</li>
+      <li>A06：夏普比率的标准误 $\approx1/\sqrt{\text{年数}}$</li>
+      <li>A01：全概率公式、全方差公式</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>说清楚族错误率和错误发现率的差别，并亲手执行 Bonferroni、Holm、BH 程序</li>
+      <li>估算「从 N 个策略中挑最好的」会让夏普比率虚高多少</li>
+      <li>认出可选停止等 p-hacking 行为，并算出它们的危害有多大</li>
+      <li>用全协方差公式解释辛普森悖论</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：在一堆噪声里总能找到「显著」的东西</h2>
+<p>假设有 1000 个策略，全都没有任何优势。每个有 5% 的概率碰巧「显著」，所以平均会有 $1000\times5\%=50$ 个通过检验。其中大约一半是显著地赚钱，回测曲线看起来相当漂亮；另一半是显著地亏钱。它们全是运气。</p>
+<p>现在往里面混进少数真正有效的策略。通过检验的名单里，真的和假的混在一起，光看回测分不出来。问题就变成：<strong>门槛该定在哪里，才能让名单里假的尽量少，同时不错过太多真的？</strong></p>
+<p>门槛定得越高，假的越少，漏掉的真的也越多。下图比较三种定法：</p>
+<ul>
+  <li><strong>不校正</strong>：每个策略都当作只做了一次检验，用 1.96。</li>
+  <li><strong>Bonferroni</strong>：要求整份名单几乎不出现任何一个假的。门槛最高。</li>
+  <li><strong>BH</strong>：允许名单里有少量假的，平均不超过 5%。门槛居中。</li>
+</ul>
+
+<div class="viz" id="viz-zoo">
+  <p class="viz-title"><span class="viz-no">图 1</span>策略动物园：1000 个回测中，哪些是真的？</p>
+  <p class="viz-desc">这张图让你看到，三种门槛各放进来多少真策略、多少假策略。每个点是一个策略，横轴按 $t$ 统计量从小到大排队，纵轴是 $t=\widehat{SR}\sqrt{\text{年数}}$。灰点是无效策略，真实 $SR=0$；蓝点是真正有效的策略。水平线是三种门槛，上下对称各一条：不校正的 $|t|\gt1.96$、BH（FDR 5%）、Bonferroni（FWER 5%）。落在线外侧的点就是「发现」。1.96 和 Bonferroni 的门槛事先就能算出来；BH 的门槛要看这批数据才能定，画的是它放行的策略里最小的那个 $|t|$。如果 BH 一个发现都没有，图上就没有 BH 线，读数里显示「—」。FDR 和 FWER 是两种总错误率，3.1 会定义。</p>
+  <div class="controls" id="ctl-zoo"></div>
+  <div class="sc-chart" id="ch-zoo"></div>
+  <div id="ro-zoo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「有效策略比例」设为 0，看图下方的读数：不校正时有多少个「发现」？Bonferroni 呢？</li>
+      <li>把比例调回 10%，真实 $SR=1$、回测 5 年：三种门槛各发现多少个？括号里是其中假的个数，占多大比例？</li>
+      <li>把「回测年数」拉到 20 年，BH 的发现数如何变化？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>全部无效时，不校正约有 50 个「发现」，正好是 $1000\times5\%$。Bonferroni 与 BH 几乎总是 0 个：重复 100 次，大约只有 5 次会冒出误报。</li>
+      <li>有真信号时，不校正的发现中约 40% 是假的。真策略只有 100 个，能查出来的约 60 个。假策略有 900 个，每个都有 5% 的机会混进来，合起来约 45 个。BH 把假的比例平均压在 5% 以内，代价是漏掉更多真的。Bonferroni 最保守，100 个真策略平均只能找到三四个。</li>
+      <li>年数拉到 20 年，BH 的发现从十几个增加到 100 个左右。原因是真策略的 $t$ 平均约为 $SR\sqrt{\text{年数}}$，随年数变长而变大（$\propto\sqrt{\text{年数}}$）；假策略的 $t$ 始终围着 0 晃。真假拉开了距离，所有方法的功效都会提高。所以多重检验的根本解药，是更多独立的数据。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 族错误率（FWER）与 Bonferroni、Holm</h3>
+<p>只做一次检验时，误报的概率就是 $\alpha$，例如 5%。做一批检验时，「误报的概率」该怎么算，就要重新定义了。</p>
+<p>先约定记号。同时检验 $m$ 个假设 $H_1,\dots,H_m$，其中 $m_0$ 个零假设为真，也就是有 $m_0$ 个策略其实没用。检验完，数两个数：$R$ 是一共拒绝了几个，也就是宣布了几个「发现」；$V$ 是其中错误拒绝的个数，也就是假发现。$R$ 看得见，$V$ 看不见，因为我们不知道哪些策略真的没用。</p>
+<p>总的误报有两种量法：</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">FWER 与 FDR</div>
+  <p style="margin:0"><strong>族错误率</strong>（family-wise error rate）$\text{FWER}=\P(V\ge1)$：至少犯一次第一类错误的概率。<strong>错误发现率</strong>（false discovery rate）$\text{FDR}=\E\big[\frac{V}{\max(R,1)}\big]$：所有发现中假发现所占比例的期望。</p>
+</div>
+<p>两者的差别，看一个例子就清楚。某次筛选宣布了 20 个发现，其中 1 个是假的。按族错误率的标准，这次算失败，因为出现了误报。按错误发现率的标准，这次的假发现比例是 $1/20=5\%$，可以接受。「率」都是指同样的筛选重复很多次之后的平均情况。公式里的 $\max(R,1)$ 只是防止一个发现都没有时除以 0，这时比例记作 0。</p>
+<p>这一节先控制族错误率。不校正会怎样？若 $m$ 个检验独立、零假设全真，每个都用水平 $\alpha$，那么单个不误报的概率是 $1-\alpha$，全都不误报的概率是 $(1-\alpha)^m$。所以至少误报一个的概率是</p>
+<p>$$\text{FWER}=1-(1-\alpha)^m$$</p>
+<p>$\alpha=5\%$ 时，$m=5$ 就有约 23%，$m=20$ 时已达 64%，$m=100$ 时超过 99%。</p>
+<p><strong>Bonferroni 校正</strong>的办法很直接：要做 $m$ 次检验，就把每次的水平降为 $\alpha/m$。例如 20 次检验，每次的门槛从 0.05 降到 0.0025。下面证明这样做能保证 $\text{FWER}\le\alpha$。思路是：先把「至少误报一个」写成很多个事件的并集，再用各个事件的概率之和当上界，最后代入门槛 $\alpha/m$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{FWER} &= \P\Big(\bigcup_{i\in\mathcal H_0}\{p_i\le\alpha/m\}\Big) && \mathcal H_0\text{：真零假设的下标集。至少一个被误拒，就是并集} \\
+&\le \sum_{i\in\mathcal H_0}\P(p_i\le\alpha/m) && \text{并集上界（Boole 不等式），不需要独立} \\
+&= m_0\cdot\frac{\alpha}{m}\le\alpha && \text{零假设下 }p_i\sim\operatorname{U}(0,1)\text{（A08），且 }m_0\le m
+\end{aligned}
+$$
+</div>
+<p>第二行是关键。几件事至少发生一件的概率，不会超过各自概率的总和：有重叠的部分被重复计算，只会算多，不会算少。所以不管检验之间怎么相关，Bonferroni 都成立。</p>
+<p><strong>Holm 程序</strong>给出同样的保证，拒绝的却不会比 Bonferroni 少，有时更多。它的想法是：已经拒绝了几个，剩下要防的就少了几个，门槛可以跟着放宽。具体做法是把 p 值从小到大排序 $p_{(1)}\le\dots\le p_{(m)}$，下标带括号表示「第几小」。从最小的开始，若 $p_{(i)}\le\frac{\alpha}{m-i+1}$ 就拒绝，并继续看下一个；第一次不满足就停，后面的都不拒绝。</p>
+<p>门槛依次是 $\alpha/m$、$\alpha/(m-1)$、$\alpha/(m-2)$……第一步和 Bonferroni 一样，后面越来越宽，所以拒绝的永远不少于 Bonferroni。</p>
+<p>门槛放宽了，为什么 FWER 仍然不超过 $\alpha$？证明分三步：</p>
+<ol>
+  <li>假设出现了误报。看第一个被错误拒绝的真零假设，设它排在第 $j$ 位。</li>
+  <li>排在它前面的 $j-1$ 个都不是误报，也就是都真的有效。而真的有效的一共只有 $m-m_0$ 个，所以 $j-1\le m-m_0$，移项得 $m-j+1\ge m_0$。它能被拒绝，说明它的 p 值不超过 $\frac{\alpha}{m-j+1}$，因此必然 $\le\alpha/m_0$。</li>
+  <li>所以只要有误报，$m_0$ 个真零假设里就至少有一个 p 值不超过 $\alpha/m_0$。再用一次并集上界，这件事的概率不超过 $m_0\cdot\frac{\alpha}{m_0}=\alpha$。</li>
+</ol>
+
+<div class="box example">
+  <div class="box-title">10 个因子：Bonferroni 和 Holm 各手算一遍</div>
+  <p>检验 10 个因子，p 值从小到大是 0.001、0.0052、0.016、0.019、0.040、0.045、0.20、0.35、0.60、0.80。取 $\alpha=0.05$。如果不校正，前 6 个都小于 0.05，全算显著。</p>
+  <p class="step"><b>Bonferroni</b>门槛是 $0.05/10=0.005$，每个都和它比。只有 0.001 通过，拒绝 1 个。</p>
+  <p class="step"><b>Holm 第 1 步</b>最小的 0.001，门槛 $0.05/10=0.005$，通过。</p>
+  <p class="step"><b>Holm 第 2 步</b>第二小的 0.0052，门槛放宽到 $0.05/9\approx0.0056$，通过。</p>
+  <p class="step"><b>Holm 第 3 步</b>第三小的 0.016，门槛 $0.05/8=0.00625$，不通过，停下。一共拒绝 2 个，比 Bonferroni 多了 0.0052 这一个。</p>
+</div>
+
+<h3>3.2 错误发现率与 BH 程序</h3>
+<p>筛因子、筛基因时，假设有成千上万个，真信号只有一小部分。这种场景里，族错误率的要求太严格：为了不犯<em>任何</em>错误，几乎放弃了所有发现。第 2 节的图 1 里，100 个真策略用 Bonferroni 平均只能找到三四个。</p>
+<p>错误发现率换了一个目标：允许犯错，但控制错误在所有发现中的<em>比例</em>。设能接受的比例是 $q$，例如 5%。达到这个目标的标准做法是 BH 程序，名字来自提出者 Benjamini 和 Hochberg：</p>
+<div class="box thm" id="fx-2">
+  <div class="box-title">Benjamini–Hochberg（BH）程序</div>
+  <p>把 p 值排序 $p_{(1)}\le\dots\le p_{(m)}$，令 $k=\max\{i:\ p_{(i)}\le\frac{i}{m}q\}$，拒绝 $p_{(1)},\dots,p_{(k)}$ 对应的假设。</p>
+  <p>若各检验独立，则 $\text{FDR}=\frac{m_0}{m}q\le q$。若各检验满足正相关条件 PRDS，则 $\text{FDR}\le\frac{m_0}{m}q$。</p>
+  <p style="margin:0">任意相关结构下，把 $q$ 换成 $q/\sum_{i=1}^m\frac1i$，仍有 $\text{FDR}\le q$。这叫 Benjamini–Yekutieli（BY）程序。</p>
+</div>
+<p>做法是：第 $i$ 小的 p 值，和 $\frac{i}{m}q$ 比。以排名 $i$ 为横轴，这些门槛是一条从 $q/m$ 升到 $q$ 的斜线。$k$ 是<em>最后</em>一个没超过斜线的位置，它和排在它前面的全部算发现。</p>
+<p>框里的 $\frac{m_0}{m}$ 是没用的策略所占的比例，后面记作 $\pi_0$。PRDS 的全称是 positive regression dependence on a subset，大致意思是：一个检验统计量偏大时，别的也倾向于偏大。BY 不要求任何条件，代价是严得多。$m=1000$ 时，$\sum_{i=1}^m\frac1i\approx7.5$，5% 的目标要按约 0.67% 来执行。</p>
+<p>这条斜线是怎么来的？假设把 p 值的门槛定在 $t$，拒绝所有 $p\le t$ 的假设。注意，这一段里的 $t$ 不是前面的 $t$ 统计量，而是 0 到 1 之间的一个 p 值门槛，越小越严。没用的策略有 $m_0$ 个，它们的 p 值均匀分布，落在 $t$ 以下的平均有 $m_0t$ 个。我们不知道 $m_0$，但 $m_0t\le mt$，就用 $mt$ 作保守的估计。总发现个数记作 $R(t)=\#\{p_i\le t\}$，也就是 p 值不超过 $t$ 的有几个，这个数看得见。所以</p>
+<p>$$\text{假发现比例}\approx\frac{mt}{R(t)}$$</p>
+<p>把门槛恰好放在第 $i$ 小的 p 值上，$t=p_{(i)}$，这时总发现数 $R=i$。要求估计的假发现比例不超过 $q$，就是 $\frac{m\,p_{(i)}}{i}\le q$，移项得到 $p_{(i)}\le\frac{i}{m}q$。这正是 BH 的那条斜线。取满足条件的最大的 $i$，就是在比例不超标的前提下，尽量多留一些发现。</p>
+
+<div class="box example">
+  <div class="box-title">还是那 10 个因子，用 BH 再算一遍</div>
+  <p>取 $q=0.05$。第 $i$ 个门槛是 $0.05i/10=0.005i$：</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>排名 $i$</th><th>p 值</th><th>BH 门槛 $0.005i$</th><th>没超过门槛？</th></tr></thead>
+  <tbody>
+  <tr><td>1</td><td>0.001</td><td>0.005</td><td>是</td></tr>
+  <tr><td>2</td><td>0.0052</td><td>0.010</td><td>是</td></tr>
+  <tr><td>3</td><td>0.016</td><td>0.015</td><td>否</td></tr>
+  <tr><td>4</td><td>0.019</td><td>0.020</td><td>是，而且是最后一个</td></tr>
+  <tr><td>5</td><td>0.040</td><td>0.025</td><td>否</td></tr>
+  <tr><td>6</td><td>0.045</td><td>0.030</td><td>否</td></tr>
+  <tr><td>7–10</td><td>0.20 及以上</td><td>0.035–0.050</td><td>否</td></tr>
+  </tbody></table></div>
+  <p>最后一个「是」在第 4 位，所以 $k=4$，拒绝前 4 个。第 3 个自己超过了门槛，但也一起拒绝。原因是：BH 最后其实只用一个 p 值门槛，就是第 4 个的 0.019，凡是不超过 0.019 的都算发现，0.016 当然在内。那条斜线只是用来找这个门槛该放在哪里。</p>
+  <p>用假发现比例验算一下。门槛放在 0.019，10 个因子就算全都没用，平均也只有 $10\times0.019=0.19$ 个会碰巧过线。现在有 4 个过线，假的比例估计是 $0.19/4\approx4.8\%$，不到 5%。</p>
+  <p>同一组 p 值，不校正拒绝 6 个，BH 拒绝 4 个，Holm 拒绝 2 个，Bonferroni 拒绝 1 个。</p>
+</div>
+
+<div class="viz" id="viz-bh">
+  <p class="viz-title"><span class="viz-no">图 2</span>BH、Holm、Bonferroni 的拒绝边界</p>
+  <p class="viz-desc">这张图把三种程序的门槛画在一起，看谁更宽。横轴是 p 值从小到大的排名，纵轴是 p 值，取了对数。三条边界是：Bonferroni 水平线 $\alpha/m$；Holm 阶梯 $\alpha/(m-i+1)$；BH 斜线 $iq/m$，因为纵轴取了对数，看上去是弯的。三条线的用法不一样。Bonferroni 逐个比，点在线下方就拒绝。Holm 从左往右看，第一次有点跑到线上方就停。BH 找最后一个在线下方的点，它和它左边的全部拒绝。实心点是 BH 拒绝的假设，空心点没有拒绝；蓝色表示真实有效，灰色是没用的。</p>
+  <div class="controls" id="ctl-bh"></div>
+  <div class="sc-chart" id="ch-bh"></div>
+  <div id="ro-bh"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置下，看读数：三种方法各拒绝了几个？</li>
+      <li>把「信号强度」从 3 调到 5：三种方法的拒绝数，差距如何变化？</li>
+      <li>把「信号强度」调到 2.5，多点几次「重新采样」，留意有没有某个被拒绝的实心点，自己却在 BH 线的上方。这种情况很少见，平均要点十几次才碰到一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认设置下 BH 拒绝 11 个，Bonferroni 和 Holm 各 6 个。</li>
+      <li>Bonferroni 的水平线最低。Holm 阶梯的起点和它相同，然后慢慢抬升。BH 线在中间一大段都高得多，因此拒绝最多。</li>
+      <li>信号强度调到 5，三种方法的差距明显缩小。真信号的 p 值已经小到连最严的门槛都能过，用哪种方法就不太要紧了。</li>
+      <li>实心点在 BH 线上方，不是画错了。BH 看的是<em>最后</em>一个落在线下方的点，前面偶尔越过线的点也一并拒绝。没碰到也没关系，上面例子里的第 3 个因子就是这样。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>图 2 每次只看一批数据。要比较错误率，得把同样的筛选重复很多次再取平均，下图做的就是这件事。</p>
+
+<div class="viz" id="viz-rates">
+  <p class="viz-title"><span class="viz-no">图 3</span>四种做法的 FWER、FDR 与功效</p>
+  <p class="viz-desc">这张图比较四种做法各控制住了什么，又付出了什么代价。三组柱子依次是：族错误率 FWER $=\P(V\ge1)$；错误发现率 FDR $=\E[V/\max(R,1)]$；功效，也就是真策略被找出来的比例。虚线是 5%。设置是 $m=500$ 个策略，其中 $m_1$ 个真实有效，年化 $SR$ 由滑块给定。每种设置模拟 200 次。</p>
+  <div class="controls" id="ctl-rates"></div>
+  <div class="sc-chart" id="ch-rates"></div>
+  <div id="ro-rates"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「有效策略比例」保持 10%：哪种方法把 FDR 控制在 5%？哪种把 FWER 控制在 5%？</li>
+      <li>把「有效策略比例」调到 0，也就是全是噪声：这时每种方法的 FDR 与 FWER 有什么关系？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>不校正时，FDR 约 33%，三个发现里就有一个是假的；FWER 接近 1，几乎每次都有误报。</li>
+      <li>Bonferroni 与 Holm 的 FWER 在 5% 上下，这是它们的目标。它们的 FDR 更低，不到 0.5%，因为控制住 FWER 就一定控制住 FDR，第 4 节会证明。代价是功效最低，只找到约 30% 的真策略。</li>
+      <li>BH 的 FDR 约等于 $\pi_0q=0.9\times5\%=4.5\%$，和定理一致，功效升到约 67%。它的 FWER 很高，因为它本来就允许个别错误。</li>
+      <li>这里的功效比图 1 高得多，因为真策略更强。图 3 默认 $SR=1.5$，5 年的 $t$ 平均约 $1.5\times\sqrt5\approx3.35$；图 1 是 $SR=1$，平均只有约 2.24。真的找到得多，名单里假的占比就小，所以不校正的 FDR 也比图 1 的约 40% 低。</li>
+      <li>全是噪声时，每个发现都是假的，$V=R$。只要有发现，假发现比例就是 1；没有发现，比例就是 0。取平均，FDR $=\P(R\ge1)=$ FWER。所以这时 BH 也把 FWER 控制在 5% 以内。但只要混进了真策略，这个保证就没有了。这种只在零假设全真时才成立的 FWER 保证，叫「弱控制」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 p-hacking：隐式的多重检验</h3>
+<p>前两节都假设你知道自己做了几次检验。更麻烦的是，论文或报告里只写了一次检验，背后其实做了很多次。这类做法统称 p-hacking。下面三种最常见，都会让真正的误报率明显高于报告里写的 5%：</p>
+<ul>
+  <li><strong id="gl-1">可选停止</strong>（optional stopping）：每天看一次 p 值，显著就停。把每天的收益除以标准差，前 $n$ 天加起来记作 $S_n$，检验看的是 $z=\frac{S_n}{\sqrt n}$。策略没有优势时，这个量在任何一天的标准差都是 1，但它一直在随机地晃。重对数律（law of the iterated logarithm）说，时间无限长时，它会无穷多次越过任何固定门槛。所以只要愿意一直等，<em>最终几乎必然</em>「显著」。</li>
+  <li><strong id="gl-2">规格搜索</strong>（specification search）：「规格」指一次分析的全部具体设定。做法是换回看窗口、换持有期、换样本区间、剔除「异常值」，直到某一组设定显著。试 5 种窗口、4 种持有期、3 段样本，就是 $5\times4\times3=60$ 次检验。统计学家把它比作「分岔小径的花园」（garden of forking paths）：每个岔口都有得选，总有一条路通向显著。</li>
+  <li><strong>事后选择单侧 / 双侧、选择子样本</strong>：双侧 5% 检验要求 $|z|\gt1.96$，单侧只要求 $z\gt1.645$。如果先看效应是正是负，再挑那个方向做单侧检验，就等于正负两边都用了 1.645 这条线。真正的误报率是 10%，也就是把 $\alpha$ 翻倍。</li>
+</ul>
+<p>可选停止的危害最容易被低估，因为数据没动过，公式也没用错。下图把它量化出来。</p>
+
+<div class="viz" id="viz-peek">
+  <p class="viz-title"><span class="viz-no">图 4</span>可选停止：看得越频繁，假阳性越多</p>
+  <p class="viz-desc">这张图让你看到：策略毫无优势，只因为多看了几眼，误报就会多出好几倍。日收益的真实均值为 0，也就是零假设为真。左图是 10 条累计统计量 $z=S_t/\sqrt t$ 的路径，就是上面的 $z$，这里用 $t$ 表示累计到第几天。虚线是 $\pm1.96$ 门槛。在 252 天内等间隔查看 $K$ 次，查看那天如果在门槛之外，就「宣布显著」，用叉号标出。右图横轴是 $K$，纵轴是至少一次显著的概率，用 5000 条路径算出。</p>
+  <div class="controls" id="ctl-peek"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-peek-p"></div>
+    <div class="sc-chart" id="ch-peek-r"></div>
+  </div>
+  <div id="ro-peek"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「查看次数 $K$」拉到 1，也就是只在最后一天看一次：假阳性率是多少？</li>
+      <li>每月看一次（$K=12$）、每天看一次（$K=252$）呢？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$K=1$ 时约 5%，和名义水平一致。$K=12$ 时约 20%，每天看一次时约 44%。每看一次，就多一次碰巧越线的机会。</li>
+      <li>252 次查看并没有让误报率接近 100%，因为今天的累计值和昨天的只差一天，相邻两次查看高度相关，抵不上 252 次独立的检验。</li>
+      <li>把 $K$ 调到 252，左图有好几条路径在某个时刻短暂越界，后来又回落。如果在越界那一刻停止，就「发现」了一个不存在的效应。</li>
+      <li>正确做法有两种。一是预先固定样本量，到期才下结论。二是使用专门设计的序贯检验，例如用 alpha 消耗函数：把 5% 的误报额度分配到每次查看，每次只用掉一点。C03 会讲。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 回测选择偏差：最大值的期望</h3>
+<p>另一种常见的隐式多重检验，是试了很多个策略，只拿回测夏普最高的那个出来。即使所有策略都没用，最高的那个看起来也会很好。问题是：光靠运气，它平均能有多高？知道了这个数，才能判断手上的回测算不算超出运气。</p>
+<p>设 $N$ 个策略都毫无优势，回测年数相同。$N$ 就是前两节的 $m$，也就是一共试了多少个；谈回测选择时习惯写成 $N$。按 A06，每个的回测夏普近似是一次纯噪声：$\widehat{SR}_i\approx Z_i/\sqrt{\text{年数}}$，其中 $Z_i$ 是独立的标准正态。所以只要算出 $N$ 个标准正态里最大那个的平均值，再除以 $\sqrt{\text{年数}}$。</p>
+<p>先求最大值的密度。最大值不超过 $z$，等于 $N$ 个都不超过 $z$，概率是 $\Phi(z)^N$，$\Phi$ 是标准正态的分布函数。对 $z$ 求导，用链式法则，得到密度 $N\varphi(z)\Phi(z)^{N-1}$，$\varphi$ 是标准正态的密度。用 $z$ 乘以密度再积分，就是平均值：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\Big[\max_{i\le N}\widehat{SR}_i\Big] &\approx \frac{\E[\max_iZ_i]}{\sqrt{\text{年数}}},\qquad \E[\max_iZ_i]=\int z\,N\varphi(z)\Phi(z)^{N-1}\,\d z && \text{最大值的密度 }N\varphi\Phi^{N-1} \\
+\E[\max_iZ_i] &\approx (1-\gamma)\,\Phi^{-1}\Big(1-\frac1N\Big)+\gamma\,\Phi^{-1}\Big(1-\frac{1}{Ne}\Big) && \text{极值理论近似（}\gamma\approx0.5772\text{）} \\
+&\sim \sqrt{2\ln N} && N\to\infty
+\end{aligned}
+$$
+</div>
+<p>第一行是定义，积分没有简单的公式，要用计算机算。第二行是手算也能用的近似。$\Phi^{-1}(1-\frac1N)$ 是「前 $1/N$ 的门槛」：100 个里最大的，大约就在前 1% 的位置，也就是 2.33。第二项里的 $e\approx2.718$，$\Phi^{-1}(1-\frac{1}{Ne})$ 是一个更靠外的门槛，$N=100$ 时是 2.68。两者按 $1-\gamma$ 和 $\gamma$ 加权平均，$\gamma$ 是欧拉常数。这个近似来自研究最大值的极值理论，C06 会系统地讲。</p>
+<p>第三行告诉我们它长得有多慢：$N$ 很大时，大约按 $\sqrt{2\ln N}$ 增长。这只说明趋势，$N$ 不大时直接拿来用会偏高，$N=100$ 时给出 3.03，而精确值是 2.51。</p>
+
+<div class="box example">
+  <div class="box-title">100 个没用的策略，3 年回测，最好的那个有多高？</div>
+  <p class="step"><b>第 1 步</b>用近似公式算 100 个标准正态的最大值：$0.4228\times2.326+0.5772\times2.680\approx2.53$。精确积分是 2.51，差不到 1%。</p>
+  <p class="step"><b>第 2 步</b>除以 $\sqrt3\approx1.732$，换算成夏普：精确值 $2.508/1.732\approx1.45$。</p>
+  <p class="step"><b>第 3 步</b>和单个策略比较。随便拿一个没用的策略，3 年回测夏普超过 1 的概率只有约 4%。但从 100 个里挑最好的，平均就有 1.45。</p>
+</div>
+
+<p>Bailey 和 López de Prado 的 <strong>Deflated Sharpe Ratio</strong> 就是把这个「期望最大值」当作起跑线。回测夏普不是和 0 比，而是和 $\E[\max]$ 比，显著超过它才值得认真对待。B18 会给出完整公式。用它有一个前提：研究者要如实记录<em>尝试过的</em>策略数 $N$，包括被丢弃的。</p>
+
+<div class="viz" id="viz-best">
+  <p class="viz-title"><span class="viz-no">图 5</span>N 个无效策略中最好的那个</p>
+  <p class="viz-desc">这张图比较「随便拿一个没用的策略」和「从 $N$ 个没用的里挑最好的」，回测夏普差多少。横轴是回测年化夏普。灰色曲线是单个无效策略的分布 $\N(0,1/\text{年数})$；橙色柱是 $N$ 个中最大值的分布，来自 3000 次模拟。竖虚线是 $\E[\max]$ 的精确值。</p>
+  <div class="controls" id="ctl-best"></div>
+  <div class="sc-chart" id="ch-best"></div>
+  <div id="ro-best"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「策略数 $N$」从 1 拉到 100：橙色的分布移动了多少？</li>
+      <li>固定 $N=1000$，把「回测年数」从 3 年拉到 20 年，看竖虚线怎么动。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N=1$ 时橙色和灰色重合，中心在 0。$N=100$ 时整个分布右移到 1.45 附近。每个策略都没变，变的只是挑选的范围。</li>
+      <li>$N$ 每增加 10 倍，期望最大值增加的幅度越来越小，因为 $\sqrt{2\ln N}$ 增长很慢。但是 $N=1000$、3 年时，它已接近 1.9。</li>
+      <li>年数越长，单个回测越准，最大值的虚高按 $1/\sqrt{\text{年数}}$ 缩小。$N=1000$ 时，回测拉到 20 年，虚高降到约 0.72。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 赢家诅咒与收缩</h3>
+<p>上一节假设所有策略都没用。现实里总有一些真的有用。这时「被选中」本身仍然带来偏差：挑出来的策略，平均来说确实比随便拿一个要好，但没有回测显示的那么好，其中也会混着没用的。这一节算出该打几折。</p>
+<p>把观测到的成绩拆成两部分，$\hat\theta=\theta+\varepsilon$。$\theta$ 是真实水平，$\varepsilon$ 是运气。按 $\hat\theta$ 排名挑前几名，挑中的往往两样都占：真实水平偏高，$\varepsilon$ 也恰好为正。换一段新数据，真实水平还在，运气要重新抽，平均是 0，于是样本外的表现回落。这种现象也叫均值回归。</p>
+<p>要算出该打几折，得先假设各个策略的真实水平是怎么分布的。设 $\theta\sim\N(0,\tau^2)$，多数策略接近 0，$\tau$ 越大，策略之间真正的差距越大。再设运气 $\varepsilon\sim\N(0,\sigma^2)$，和 $\theta$ 独立。思路是：先写出 $\theta$ 和 $\hat\theta$ 的联合分布，再求「看到 $\hat\theta$ 之后，$\theta$ 平均是多少」。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\begin{pmatrix}\theta\\ \hat\theta\end{pmatrix} &\sim\N\left(\bm0,\begin{pmatrix}\tau^2&\tau^2\\ \tau^2&\tau^2+\sigma^2\end{pmatrix}\right) && \Cov(\theta,\theta+\varepsilon)=\tau^2\text{，因为 }\varepsilon\text{ 与 }\theta\text{ 独立} \\
+\E[\theta\mid\hat\theta] &= \frac{\tau^2}{\tau^2+\sigma^2}\,\hat\theta && \text{二元正态的条件期望（A16）：}\tfrac{\Cov(\theta,\hat\theta)}{\Var(\hat\theta)}\,\hat\theta
+\end{aligned}
+$$
+</div>
+<p>第一行的矩阵里，右下角是 $\hat\theta$ 的方差：两个独立的量相加，方差相加。第二行就是用 $\hat\theta$ 去预测 $\theta$ 的回归线，斜率等于协方差除以方差；两者的均值都是 0，所以没有截距。</p>
+<p>乘在前面的 $\frac{\tau^2}{\tau^2+\sigma^2}$ 叫收缩系数，在 0 到 1 之间，就是要打的折扣。它是「真实差距」占「看到的总差距」的比例：噪声 $\sigma^2$ 越大，折扣越狠；真实差距 $\tau^2$ 越大，折扣越轻。</p>
+<p>用到夏普比率上，$\sigma^2\approx1/\text{年数}$。设各策略真实夏普的标准差 $\tau=0.3$，回测 3 年，$\sigma^2\approx0.33$，收缩系数只有 $0.09/(0.09+0.33)\approx0.21$。一个策略回测夏普 1.5，它的真实夏普平均只有约 $0.21\times1.5\approx0.32$。</p>
+<p>这个系数还有一个好处：和怎么挑选无关。只要是根据 $\hat\theta$ 来挑，无论挑出哪些策略，用它们的 $\hat\theta$ 乘以该系数，就是对其真实效应的无偏预测，平均不会偏高也不会偏低。前提是上面的正态假设成立，各个策略相互独立，$\tau$ 也取对了。习题 6 会推导这一点。A07 讲过的最大后验估计（MAP）收缩，A13 会讲的经验贝叶斯，用的是同一个思路，这里是它们的特例。</p>
+
+<div class="viz" id="viz-curse">
+  <p class="viz-title"><span class="viz-no">图 6</span>赢家诅咒：样本内 vs 样本外</p>
+  <p class="viz-desc">这张图把每个策略的两次成绩放在一起，看挑出来的赢家换一段数据还剩多少。共 1000 个策略，真实年化夏普 $\sim\N(0,\tau^2)$，用两段独立的同长度数据各算一次夏普。横轴是第一段，也就是样本内；纵轴是第二段，也就是样本外。橙色是样本内排名前 $k$ 的策略。点线是 $y=x$，表示两次成绩一样。虚线是理论回归线 $y=\frac{\tau^2}{\tau^2+1/T}x$，斜率就是收缩系数，$T$ 是每段数据的年数。</p>
+  <div class="controls" id="ctl-curse"></div>
+  <div class="sc-chart" id="ch-curse"></div>
+  <div id="ro-curse"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置：看读数，前 50 名样本内平均夏普多少？样本外呢？</li>
+      <li>把 $\tau$ 调到 1，让策略之间的真实差异变大；或者把年数 $T$ 调长：收缩还那么严重吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>样本内前 50 名平均夏普在 1.2 以上，样本外跌到 0.3 左右。橙色点几乎都在 $y=x$ 的下方，围着虚线散开。</li>
+      <li>样本外的成绩接近收缩预测，而不是接近 0。说明被选中的策略平均来说确实略好一些，只是远没有回测显示的那么好。</li>
+      <li>$\tau$ 大或 $T$ 长时，看到的差距多半是真实差距，收缩系数向 1 靠近，样本内排名更可信。$\tau=1$、$T=3$ 时，收缩系数是 $1/(1+1/3)=0.75$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 辛普森悖论</h3>
+<p>最后一个陷阱和检验次数无关，出在数据怎么合并上：每个组里都是 A 更好，合在一起却变成 B 更好。下表是两个策略在牛市、熊市中的胜率：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th></th><th>牛市</th><th>熊市</th><th>合计</th></tr></thead>
+<tbody>
+<tr><td>策略 A</td><td>18/20 = <strong>90%</strong></td><td>30/80 = <strong>37.5%</strong></td><td>48/100 = 48%</td></tr>
+<tr><td>策略 B</td><td>70/80 = 87.5%</td><td>7/20 = 35%</td><td>77/100 = <strong>77%</strong></td></tr>
+</tbody></table></div>
+<p>A 在牛市和熊市的胜率都更高，合计却远远落后。原因是合计胜率是两种市场的加权平均，而两个策略的权重不一样。A 的 100 笔交易有 80 笔在熊市，合计是 $0.2\times90\%+0.8\times37.5\%=48\%$。B 正好相反，80 笔在牛市，合计是 $0.8\times87.5\%+0.2\times35\%=77\%$。熊市里谁的胜率都低，A 只是碰上的熊市更多。合并比较，就是把「市场环境」的差异算到了策略头上。</p>
+<p>要公平比较，让两边的权重相同就行。假设牛市、熊市各占一半，A 是 63.75%，B 是 61.25%，A 略好，和分组看的结论一致。</p>
+<p>上面比的是胜率。如果 $X$ 和 $Y$ 都是连续的数，例如信号强度和未来收益，悖论的样子是：每组里斜率为负，合并后斜率为正。它由<strong>全协方差公式</strong>给出。这个公式把总的协方差拆成两份，$G$ 表示属于哪一组。习题 7 有证明。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Cov(X,Y) &= \underbrace{\E\big[\Cov(X,Y\mid G)\big]}_{\text{组内}}+\underbrace{\Cov\big(\E[X\mid G],\,\E[Y\mid G]\big)}_{\text{组间}} && \text{与 A01 的全方差公式同理} \\
+\text{合并斜率} &= \frac{\Cov(X,Y)}{\Var(X)} && \text{组内为负、组间为正且更大时，合并斜率为正}
+\end{aligned}
+$$
+</div>
+<p>组内这一份，是各组自己的协方差再取平均，说的是「同一种市场里，信号强的时候收益高不高」。组间这一份，只看各组的平均值，说的是「信号平均更强的那种市场，收益是不是也平均更高」。合并回归看到的只有总和。两份一正一负时，总和的正负号由绝对值更大的那一份决定。</p>
+<p>那么该信分组的结果，还是合并的结果？这取决于谁影响谁，也就是因果结构：</p>
+<ul>
+  <li>$G$ 是混杂变量，同时影响 $X$ 与 $Y$，应该看组内。上面的市场环境就是这样：它既关系到哪个策略交易得更多，也影响胜率的高低。</li>
+  <li>$G$ 是中介变量，也就是 $X$ 先影响 $G$，$G$ 再影响 $Y$。这时想知道 $X$ 的总效果，合并的结论才对。按 $G$ 分组，等于把 $X$ 通过 $G$ 起的作用扣掉了。</li>
+</ul>
+<p>两种情况下，数据可以长得一模一样，统计本身无法替你决定。C01 因果推断会专门回答该控制哪些变量；B17 讲模型的可解释性时，也会提醒同一件事：解释模型不等于解释因果。</p>
+
+<div class="viz" id="viz-simpson">
+  <p class="viz-title"><span class="viz-no">图 7</span>辛普森悖论：组内负相关，合并后正相关</p>
+  <p class="viz-desc">这张图让你看到，组间的差别怎样把斜率的方向翻过来。横轴为某信号，纵轴为未来收益，三种颜色是三种市场状态：熊市、震荡、牛市。在每个状态内，信号越强收益越<em>低</em>；但信号平均更高的状态，平均收益也恰好更高。彩色实线是各个状态自己的回归线，黑色虚线是忽略状态、把所有点放在一起的合并回归线。</p>
+  <div class="controls" id="ctl-simpson"></div>
+  <div class="sc-chart" id="ch-simpson"></div>
+  <div id="ro-simpson"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「组间差异」从 0 拉到最大：合并斜率何时由负变正？</li>
+      <li>把「组内斜率」调为正：还会出现反转吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>组间差异为 0 时，三团点叠在一起，合并斜率 ≈ 组内斜率。组间差异变大，三团点沿右上方向拉开，组间那一份越来越大。默认的组内斜率下，组间差异到 0.9 左右，它就盖过了组内那一份，合并斜率变号。</li>
+      <li>组内斜率为正时不会反转。这张图里，组间那一份要么接近 0，要么为正，和组内那一份加起来还是正的。</li>
+      <li>读数中「组内项 + 组间项 = 总协方差」精确成立。全协方差公式对样本也是一个恒等式，不是近似。默认设置下，组内约 −0.82，组间约 4.01，加起来约 3.20。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a09">
+  <summary>验证：FWER 公式、最大值期望、BH 的 FDR、可选停止、收缩与习题数值</summary>
+  <p class="verify-intro muted">$\E[\max Z]$ 由数值积分精确计算；FDR 与可选停止由模拟验证；Python 参考值来自 <code>code/A09_multiple_testing.py</code>；随机项固定种子。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">各程序的强弱关系</div>
+  <ul style="margin:0">
+    <li><strong>谁拒绝得多。</strong>Bonferroni ⊆ Holm，意思是 Bonferroni 拒绝的，Holm 一定也拒绝。在相同的 $\alpha=q$ 下，还有 Holm ⊆ BH。原因是每一名的门槛，BH 都不比 Holm 严：$iq/m\ge q/(m-i+1)$，左边是 BH，右边是 Holm。所以 Holm 拒绝的最后一个，也一定过了 BH 的线；而 BH 拒绝到最后一个过线的为止，至少会拒绝到这里。这个不等式可以直接验证：两边同乘 $m(m-i+1)/q$，就变成 $i(m-i+1)\ge m$，而左边减右边等于 $(i-1)(m-i)$，不会是负数。</li>
+    <li><strong>谁的保证更强。</strong>控制 FWER ⇒ 控制 FDR，反之不成立。因为 $V/\max(R,1)\le\ind\{V\ge1\}$：没有误报时两边都是 0；有误报时右边是 1，左边是一个不超过 1 的比例。两边取平均，左边就是 FDR，右边就是 FWER。</li>
+    <li><strong>对相关性的要求。</strong>Bonferroni 与 Holm 在任意相关结构下都有效。BH 需要独立或正相关。这里的「正相关」指 3.2 的 PRDS 条件。策略收益通常正相关，但双侧检验看的是 $|t|$，这时收益正相关并不能保证满足 PRDS。好在模拟里 FDR 通常仍不超过 $q$，实践中问题一般不大。相关结构说不清、又必须有保证时，用更保守的 BY。</li>
+  </ul>
+</div>
+<div class="box prop" id="fx-4">
+  <div class="box-title">相关性的影响</div>
+  <p>同一个因子换几个参数，得到的几个版本高度相关：一个显著，别的多半也显著。这时名义上做了 $m$ 次检验，「有效检验次数」却远小于 $m$，Bonferroni 按 $m$ 次来收紧门槛，会过于保守。</p>
+  <p>更准的办法是用置换或 Bootstrap（A10）直接估计：如果所有策略都没用，最大的统计量 $\max_i|t_i|$ 会是什么分布。以 Bootstrap 为例，分三步：</p>
+  <ol>
+    <li>造出「没有效应」的数据：把每个策略的收益都减去它自己的平均值，这样每个策略的优势都变成 0。</li>
+    <li>对日期做有放回的重抽。抽到某一天，就把那一天所有策略的收益一起拿走，所以策略之间的相关性原样保留。每抽出一份数据，算出所有策略的 $|t_i|$，只记下最大的那个。</li>
+    <li>重复很多次，取这些最大值的 95% 分位数当门槛。真实数据里 $|t_i|$ 超过它的策略，才算发现。</li>
+  </ol>
+  <p style="margin:0">策略之间越相关，最大值通常越小，门槛就自动放宽，不会像 Bonferroni 那样过严。White 的 Reality Check、Hansen 的 SPA（superior predictive ability，优越预测能力）检验、Romano–Wolf 程序都属于这一类。</p>
+</div>
+<div class="box prop" id="fx-5">
+  <div class="box-title">经验法则：$t\gt3$</div>
+  <p style="margin:0">Harvey、Liu 和 Zhu（2016）统计了数百个已发表的因子。考虑多重检验后，他们建议新因子的 $t$ 统计量门槛提高到约 3.0，而非传统的 1.96。$t=3$ 对应双侧 $p\approx0.0027$，比 0.05 严了将近 20 倍。</p>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>选方法时先问一句：误报一个，代价有多大？代价很高，就控制 FWER；只是初筛，后面还会再验证，就控制 FDR。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用</th><th>不适用</th></tr></thead>
+<tbody>
+<tr><td>Bonferroni / Holm</td><td>检验数少；任何一个假阳性代价都很高，例如上线一个交易策略、监管报告</td><td>成百上千个检验的探索性筛选，功效太低，真的也找不到</td></tr>
+<tr><td>BH（FDR）</td><td>大规模筛选因子、特征、基因；可以容忍少量假发现，后续还有验证</td><td>检验之间强负相关；需要保证「一个都不能错」</td></tr>
+<tr><td>Deflated Sharpe / 最大统计量的 Bootstrap</td><td>回测选择、参数优化后的评估</td><td>不知道、或不愿承认尝试过多少个策略</td></tr>
+<tr><td>留出样本 / 样本外检验</td><td>任何看着数据做的模型选择</td><td>留出样本被反复使用。每用它挑一次，它就更像样本内</td></tr>
+<tr><td>分层分析，也就是分组比较</td><td>存在明确的混杂变量，例如市场状态、行业、规模</td><td>分层变量是 $X$ 的结果，也就是中介，分层反而引入偏差</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章是 A08 的「多次使用」版本。后面几章会从不同方向接着讲同一个问题：</p>
+<ul>
+  <li><strong>A10 重抽样</strong>：讲 Bootstrap 和置换检验这两种工具。把它们用到最大统计量 $\max_i|t_i|$ 上，也就是第 4 节的三步做法，检验之间相关时也能得到合适的门槛，通常不像 Bonferroni 那么保守。</li>
+  <li><strong>A13 贝叶斯</strong>：层次模型同时估计很多策略时，会自动把每个估计往总体平均拉，也就是 3.5 的收缩。极端的结果被拉回来，多重比较的问题就缓解了，所以通常不再另外校正。前提是这些策略可以看成来自同一个总体，而且试过的策略都放进了模型，包括失败的。它也不像 Bonferroni 或 BH 那样，直接保证误报率不超过某个数。</li>
+  <li><strong>B02 模型评估</strong>：机器学习用交叉验证与留出集来对抗「选择偏差」。它们失效的方式也和本章的 p-hacking 一样：在测试集上反复调参，等于反复检验、挑最好的一次。</li>
+  <li><strong>B18 金融机器学习</strong>：把这些工具放到金融回测的完整流程中。那里会讲组合清洗交叉验证：把历史切成很多段，轮流用不同的几段做测试，得到很多条回测路径，而不是只有一条。还会讲回测过拟合概率（probability of backtest overfitting，PBO）：样本内最好的策略，在样本外排到后一半的概率。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>A09 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B02」与「B18」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>机器学习中的「测试集泄漏」与回测中的「多次尝试」是同一个问题：用来打分的数据，也参与了挑选，所以分数偏高。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码把前面的结论逐个用模拟检查一遍，输出按编号对应：</p>
+<ul>
+  <li>[1] 1000 个无效策略里，有多少个「显著」。</li>
+  <li>[2] 不校正、Bonferroni、Holm、BH 四种做法的 FWER、FDR 与功效。</li>
+  <li>[3] 可选停止：每天看一次 p 值的误报率。</li>
+  <li>[4] 从 N 个无效策略里挑最好的，夏普虚高多少。</li>
+  <li>[5] 赢家诅咒，以及收缩预测准不准。</li>
+  <li>[6] 辛普森悖论的组内与合并斜率。</li>
+  <li>[7] 同一组 p 值，三种程序各拒绝几个。</li>
+</ul>
+<p>完整脚本见 <a href="code/A09_multiple_testing.py"><code>code/A09_multiple_testing.py</code></a>。</p>
+<pre><code class="language-python" id="code-a09">"""A09 多重检验与常见陷阱 —— Bonferroni、Holm、BH（FDR）、可选停止、回测选择偏差、赢家诅咒、辛普森悖论。
+运行：python A09_multiple_testing.py   （Python 3.13+，numpy、scipy）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats, integrate
+
+rng = np.random.default_rng(9)
+
+
+def bh(p, q):
+    """Benjamini–Hochberg：返回被拒绝的布尔数组。"""
+    m = len(p)
+    order = np.argsort(p)
+    ok = p[order] &lt;= q * np.arange(1, m + 1) / m
+    k = np.max(np.nonzero(ok)[0]) + 1 if ok.any() else 0
+    rej = np.zeros(m, bool)
+    rej[order[:k]] = True
+    return rej
+
+
+def holm(p, a):
+    m = len(p)
+    order = np.argsort(p)
+    rej = np.zeros(m, bool)
+    for i, j in enumerate(order):
+        if p[j] &gt; a / (m - i):
+            break
+        rej[j] = True
+    return rej
+
+
+def tstats(sr_ann, years, m):
+    """m 个策略、每个 years 年日收益的 t 统计量；t = SR̂·√years 的精确抽样：用均值与方差的充分统计量。"""
+    n = int(252 * years)
+    mu = np.asarray(sr_ann) / np.sqrt(252)
+    xbar = mu + rng.standard_normal(m) / np.sqrt(n)
+    s = np.sqrt(rng.chisquare(n - 1, m) / (n - 1))
+    return xbar / (s / np.sqrt(n)), n
+
+
+# ---------- 1. 1000 个毫无优势的策略 ----------
+t, n = tstats(np.zeros(1000), 3, 1000)
+p = 2 * stats.t.sf(np.abs(t), n - 1)
+print(f"[1] 1000 个真实 SR = 0 的策略（3 年）：p&lt;0.05 的有 {np.sum(p &lt; 0.05)} 个；"
+      f"Bonferroni 拒绝 {np.sum(p &lt; 0.05 / 1000)} 个；BH(q=0.05) 拒绝 {bh(p, 0.05).sum()} 个；最大年化 SR̂ = {t.max() / np.sqrt(3):.2f}")
+
+# ---------- 2. 混合：900 个无效 + 100 个 SR = 1，5 年；重复 300 次 ----------
+m, m1, reps = 1000, 100, 300
+truth = np.r_[np.zeros(m - m1), np.ones(m1)].astype(bool)
+res = {k: [] for k in ["不校正", "Bonferroni", "Holm", "BH"]}
+for _ in range(reps):
+    t, n = tstats(np.where(truth, 1.0, 0.0), 5, m)
+    p = 2 * stats.t.sf(np.abs(t), n - 1)
+    for k, rej in [("不校正", p &lt; 0.05), ("Bonferroni", p &lt; 0.05 / m), ("Holm", holm(p, 0.05)), ("BH", bh(p, 0.05))]:
+        V, R = np.sum(rej &amp; ~truth), rej.sum()
+        res[k].append((V &gt; 0, V / max(R, 1), np.sum(rej &amp; truth) / m1))
+print(f"[2] {m - m1} 个无效 + {m1} 个 SR=1 的策略（5 年），{reps} 次重复的平均：")
+for k, v in res.items():
+    v = np.array(v)
+    print(f"    {k:&lt;10} FWER {v[:, 0].mean():.3f}   FDR {v[:, 1].mean():.3f}   功效 {v[:, 2].mean():.3f}")
+
+# ---------- 3. 可选停止：每天看一次 p 值，一旦 &lt; 0.05 就宣布成功 ----------
+reps, days = 20_000, 252
+x = rng.standard_normal((reps, days))
+cs = np.cumsum(x, axis=1)
+z = cs / np.sqrt(np.arange(1, days + 1))
+for start in [1, 20]:
+    hit = np.any(np.abs(z[:, start - 1:]) &gt; 1.96, axis=1).mean()
+    print(f"[3] 零假设下每天检验（从第 {start:&gt;2} 天起看，共 252 天）：至少一次 p&lt;0.05 的概率 = {hit:.3f}")
+
+# ---------- 4. 回测 N 个策略取最好：最大夏普的期望 ----------
+years = 3
+for N in [1, 10, 100, 1000]:
+    t, n = tstats(np.zeros((2000, N)).ravel(), years, 2000 * N)
+    best = (t.reshape(2000, N) / np.sqrt(years)).max(axis=1)
+    e_max = integrate.quad(lambda x: x * N * stats.norm.pdf(x) * stats.norm.cdf(x) ** (N - 1), -10, 10)[0]
+    print(f"[4] N = {N:&gt;4} 个无效策略取最大：E[max SR̂] 模拟 {best.mean():.3f}   理论 E[max Z]/√年数 = {e_max / np.sqrt(years):.3f}")
+
+# ---------- 5. 赢家诅咒：样本内最好的 50 个策略，样本外表现 ----------
+m = 1000
+true_sr = rng.normal(0, 0.3, m)                      # 真实夏普：多数接近 0
+t_in, _ = tstats(true_sr, 3, m)
+t_out, _ = tstats(true_sr, 3, m)
+sr_in, sr_out = t_in / np.sqrt(3), t_out / np.sqrt(3)
+top = np.argsort(sr_in)[-50:]
+shrink = 0.3**2 / (0.3**2 + 1 / 3)                    # 正态–正态收缩系数 τ²/(τ² + 1/T)
+print(f"[5] 样本内前 50 名：样本内 SR̂ 均值 {sr_in[top].mean():.2f}   样本外 {sr_out[top].mean():.2f}   "
+      f"真实 SR 均值 {true_sr[top].mean():.2f}   收缩预测 {shrink * sr_in[top].mean():.2f}")
+
+# ---------- 6. 辛普森悖论：分组内负相关，合并后正相关 ----------
+k, n = 3, 200
+g = np.repeat(np.arange(k), n)
+centers = np.array([0.0, 2.0, 4.0])
+x = centers[g] + rng.standard_normal(k * n)
+y = 1.5 * centers[g] - 0.8 * (x - centers[g]) + 0.5 * rng.standard_normal(k * n)
+pooled = np.polyfit(x, y, 1)[0]
+X = np.c_[x, np.eye(k)[g]]                           # 组固定效应
+within = np.linalg.lstsq(X, y, rcond=None)[0][0]
+print(f"[6] 辛普森悖论：合并斜率 {pooled:+.3f}   组内（固定效应）斜率 {within:+.3f}（真值 −0.8）")
+
+# ---------- 7. Holm 一致地优于 Bonferroni ----------
+p = np.sort(rng.uniform(0, 0.02, 20))
+print(f"[7] 20 个 p 值（均匀于 [0, 0.02]）：Bonferroni 拒绝 {np.sum(p &lt; 0.05 / 20)}，Holm 拒绝 {holm(p, 0.05).sum()}，BH 拒绝 {bh(p, 0.05).sum()}")</code></pre>
+<div class="code-out" id="out-a09">[1] 1000 个真实 SR = 0 的策略（3 年）：p&lt;0.05 的有 49 个；Bonferroni 拒绝 0 个；BH(q=0.05) 拒绝 0 个；最大年化 SR̂ = 1.54
+[2] 900 个无效 + 100 个 SR=1 的策略（5 年），300 次重复的平均：
+    不校正        FWER 1.000   FDR 0.419   功效 0.608
+    Bonferroni FWER 0.033   FDR 0.009   功效 0.033
+    Holm       FWER 0.033   FDR 0.009   功效 0.033
+    BH         FWER 0.493   FDR 0.047   功效 0.122
+[3] 零假设下每天检验（从第  1 天起看，共 252 天）：至少一次 p&lt;0.05 的概率 = 0.443
+[3] 零假设下每天检验（从第 20 天起看，共 252 天）：至少一次 p&lt;0.05 的概率 = 0.315
+[4] N =    1 个无效策略取最大：E[max SR̂] 模拟 0.005   理论 E[max Z]/√年数 = 0.000
+[4] N =   10 个无效策略取最大：E[max SR̂] 模拟 0.875   理论 E[max Z]/√年数 = 0.888
+[4] N =  100 个无效策略取最大：E[max SR̂] 模拟 1.442   理论 E[max Z]/√年数 = 1.448
+[4] N = 1000 个无效策略取最大：E[max SR̂] 模拟 1.883   理论 E[max Z]/√年数 = 1.871
+[5] 样本内前 50 名：样本内 SR̂ 均值 1.25   样本外 0.23   真实 SR 均值 0.29   收缩预测 0.27
+[6] 辛普森悖论：合并斜率 +0.899   组内（固定效应）斜率 -0.826（真值 −0.8）
+[7] 20 个 p 值（均匀于 [0, 0.02]）：Bonferroni 拒绝 4，Holm 拒绝 6，BH 拒绝 20</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 1000 个策略全都没用，仍有 49 个「显著」，和预计的 50 个差不多。其中最好的一个，3 年回测夏普超过 1.5。</li>
+  <li>[2] BH 的 FDR 约 4.7%，接近理论值 $\pi_0q=0.9\times5\%=4.5\%$，$\pi_0$ 是无效策略的比例。但是真策略也不好找：$SR=1$、5 年时，真策略的 $t$ 平均只有 $\sqrt5\approx2.24$，刚过 1.96。门槛一收紧，大部分就被挡在外面。BH 只找到 12% 的真策略，Bonferroni 和 Holm 只有 3%。</li>
+  <li>[3] 从第 1 天起每天看，误报率是 44%。前 19 天忍住不看，从第 20 天起才每天看，也还有约 32%。</li>
+  <li>[4] 从 100 个无效策略里挑最好的，模拟的平均夏普是 1.442，理论值是 1.448，说明 3.4 的公式是准的。</li>
+  <li>[5] 样本内前 50 名，样本内夏普平均 1.25，样本外只剩约 0.23。收缩预测是 0.27，它们真实夏普的平均是 0.29，三个数很接近，都远低于 1.25。</li>
+  <li>[6] 合并斜率约 $+0.90$，组内斜率约 $-0.83$，后者接近设定的真值 $-0.8$。同一份数据，两种算法的方向相反。</li>
+  <li>[7] 20 个 p 值都在 0.02 以下，Bonferroni 拒绝 4 个，Holm 多拒绝 2 个，BH 全部拒绝。原因是 BH 只要找到最后一个过线的：第 20 名的门槛是 $20\times0.05/20=0.05$，最大的 p 值也不到 0.02，过了线，前面的就全部算发现。这也合乎直觉：如果 20 个策略都没用，p 值应该散布在 0 到 1 之间，不会全挤在 0.02 以下。所以这里「整体上都是真信号」的可能性很大。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>只报告最后成功的那次尝试。</strong>前面丢弃的 99 次似乎不必提，但它们同样计入 $N$：最好的那个夏普有多少是运气，取决于一共试了多少次。没有试验记录，任何回测夏普都无法评估。每试一次都记下来，包括失败的。</li>
+  <li><strong>「我只检验了一个假设，不用校正」。</strong>如果这个假设是看过数据之后才定下来的，例如挑了窗口、挑了资产、挑了样本期，那么没选中的那些也算试过。隐式的 $N$ 可能非常大。要么在看数据之前写好方案，要么把所有可能的选法都算进 $N$。</li>
+  <li><strong>反复使用留出样本。</strong>留出样本的价值在于没参与过任何选择。看了结果再回去调参，第二次用它时，它就变成了训练集的一部分。留出样本只在最后用一次。</li>
+  <li><strong>把 BH 的 5% 读成「每个发现有 95% 的概率为真」。</strong>FDR 是一批发现里假的平均占多少，不是单个发现的概率。p 值极小的那些，通常比平均更可信；刚好压着门槛的那些，为假的概率可能远高于 5%。例如图 1 的默认设置下，BH 的门槛是 $|t|=3.38$。看 $|t|$ 落在 3.33 到 3.43 之间的策略：900 个无效的，平均只有约 0.24 个会落进来；100 个有效的，平均约 2.07 个。假的占 $0.24/(0.24+2.07)\approx10\%$，是 5% 的两倍。靠近门槛的发现要另外验证。</li>
+  <li><strong>合并数据算出的相关，就代表 $X$ 对 $Y$ 的影响方向。</strong>辛普森悖论说明，遗漏一个分组变量，可以把关系完全反转。先想清楚有没有东西同时影响 $X$ 和 $Y$，有就分组再看。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>研究员检验了 20 个技术指标对次日收益的预测力，其中一个 $p=0.03$，他据此发表了论文，没有提另外 19 个。指出问题，并说明在 Bonferroni 与 BH（$q=5\%$）下这个结果是否仍显著。已知其余 19 个 p 值都大于 0.2。</p>
+  <details><summary>查看答案</summary>
+    <p>问题在于只报告了 20 次里最好的一次。即使 20 个指标全都无效，只要检验相互独立，至少一个 $p\lt0.05$ 的概率也有 $1-0.95^{20}\approx64\%$。所以单独报告 $p=0.03$ 严重夸大了证据。</p>
+    <p>Bonferroni：门槛 $0.05/20=0.0025$，0.03 大于它，不显著。</p>
+    <p>BH：0.03 是最小的 p 值，门槛 $1\times0.05/20=0.0025$，自己过不了。那排在后面的能不能帮它？如果后面有某个 $i$ 满足 $p_{(i)}\le iq/m$，它就会一起被拒绝。但后面的 $p_{(i)}\ge0.2$，而门槛 $iq/m$ 最大也只有 0.05，所以 $p_{(i)}\ge0.2\gt iq/m$，没有一个满足。同样不显著。</p>
+    <p>结论：这个指标的证据很弱。20 个指标全都无效时，最小的 p 值不超过 0.03 的概率是 $1-0.97^{20}\approx46\%$，碰巧就能撞上。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>$m=20$ 个独立检验、零假设全真。(a) 每个用 $\alpha=0.05$ 时，至少误报一个的概率 FWER 是多少？(b) 要把 FWER 控制在 5%，Bonferroni 的单个检验门槛是 $\alpha/m$，Šidák 的是 $1-(1-\alpha)^{1/m}$，分别是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 先算全都不误报的概率 $0.95^{20}$，再用 1 减：$1-0.95^{20}\approx0.6415$。</p>
+    <p>(b) Bonferroni 是 $0.05/20=0.0025$。Šidák 是 $1-0.95^{1/20}\approx0.002561$。</p>
+    <p>Šidák 在检验独立时使 FWER 恰为 5%，比 Bonferroni 略宽松。两者差别很小。Bonferroni 的好处是不要求检验相互独立。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>8 个因子的 p 值：0.001、0.008、0.012、0.020、0.040、0.070、0.200、0.500。在 5% 水平下分别用 Bonferroni、Holm、BH 判断哪些显著。</p>
+  <details><summary>查看答案</summary>
+    <p>p 值已经从小到大排好，一个一个和门槛比。</p>
+    <p>Bonferroni：门槛都是 $0.05/8=0.00625$，只有 0.001 通过，拒绝 1 个。</p>
+    <p>Holm：第 1 个 $0.001\le0.05/8$，拒绝。第 2 个 $0.008\gt0.05/7=0.00714$，停止。共拒绝 1 个。</p>
+    <p>BH：第 $i$ 个门槛是 $i\times0.00625$，依次为 0.00625、0.0125、0.01875、0.025、0.03125……第 4 个 $p_{(4)}=0.020\le0.025$，满足；第 5 个 $p_{(5)}=0.040\gt0.03125$，不满足，之后也都不满足。所以最大的 $k=4$，拒绝前 4 个。</p>
+    <p>同一组数据，控制 FWER 只留下 1 个因子，控制 FDR 留下 4 个。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>团队对 100 个策略各做了 5 年回测，这些策略其实全部无效。最好那个的回测年化夏普，期望大约是多少？已知 100 个独立标准正态 $Z_i$ 的最大值，期望是 $\E[\max_{i\le100}Z_i]\approx2.508$，标准差约 0.43。若某个策略是从这 100 个里挑出来的，回测夏普为 1.2，它是否「超出了运气」？</p>
+  <details><summary>查看答案</summary>
+    <p>无效策略的回测夏普近似是 $Z_i/\sqrt5$，所以最大值的期望是 $2.508/\sqrt5\approx1.12$。</p>
+    <p>1.2 只比纯运气的期望最大值高 0.08。最大值本身也会波动，标准差约 $0.43/\sqrt5\approx0.19$，0.08 还不到半个标准差。也可以直接算：夏普 1.2 对应 $z=1.2\times\sqrt5\approx2.68$，100 个都不超过它的概率是 $\Phi(2.68)^{100}$，所以最好的那个超过 1.2 的概率是 $1-\Phi(2.68)^{100}\approx31\%$。</p>
+    <p>所以没有说服力。单看这一个策略，夏普 1.2 做 5 年，$t\approx2.68$，像是很显著；算上另外 99 次尝试，它就很平常了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>Šidák 校正把每个检验的门槛定为 $c=1-(1-\alpha)^{1/m}$。证明：$m$ 个检验相互独立、零假设全真时，它的 FWER 恰为 $\alpha$。再利用伯努利不等式 $(1-x)^m\ge1-mx$（$0\le x\le1$）说明 Bonferroni 门槛 $\alpha/m$ 更严格。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：前两行先算任意门槛 $c$ 下的 FWER，再代入 Šidák 门槛；后两行用伯努利不等式比较两个门槛的大小。</p>
+    $$
+    \begin{aligned}
+    \text{FWER} &= 1-\prod_{i=1}^m\P(p_i\gt c)=1-(1-c)^m && \text{独立，所以概率相乘；}p_i\sim\operatorname{U}(0,1) \\
+    c=1-(1-\alpha)^{1/m}\ &\Rightarrow\ \text{FWER}=1-(1-\alpha)=\alpha && \text{代入后 }(1-c)^m=1-\alpha \\
+    \Big(1-\frac\alpha m\Big)^m &\ge 1-\alpha && \text{伯努利不等式，取 }x=\alpha/m \\
+    \Rightarrow\ 1-\frac\alpha m\ge(1-\alpha)^{1/m}\ &\Rightarrow\ \frac\alpha m\le1-(1-\alpha)^{1/m} && \text{两边开 }m\text{ 次方，再移项}
+    \end{aligned}
+    $$
+    <p>最后一行的左边是 Bonferroni 门槛，右边是 Šidák 门槛。Bonferroni 的更小，所以更严格。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>一个策略的真实夏普 $\theta\sim\N(0,\tau^2)$，回测估计 $\hat\theta\mid\theta\sim\N(\theta,\sigma^2)$。推导 $\E[\theta\mid\hat\theta]$，也就是看到回测成绩之后，真实夏普平均是多少。并说明为什么「按 $\hat\theta$ 选出前 $k$ 名」不会让这个公式失效。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：用贝叶斯定理写出 $\theta$ 的后验密度，整理成关于 $\theta$ 的二次函数，再读出均值。符号 $\propto$ 表示只差一个不含 $\theta$ 的倍数。</p>
+    $$
+    \begin{aligned}
+    p(\theta\mid\hat\theta) &\propto \exp\Big(-\frac{\theta^2}{2\tau^2}-\frac{(\hat\theta-\theta)^2}{2\sigma^2}\Big) && \text{先验 × 似然} \\
+    &\propto \exp\Big(-\frac12\Big(\frac{1}{\tau^2}+\frac{1}{\sigma^2}\Big)\theta^2+\frac{\hat\theta}{\sigma^2}\theta\Big) && \text{展开平方，只保留含 }\theta\text{ 的项} \\
+    \E[\theta\mid\hat\theta] &= \frac{\hat\theta/\sigma^2}{1/\tau^2+1/\sigma^2}=\frac{\tau^2}{\tau^2+\sigma^2}\hat\theta && \text{上下同乘 }\tau^2\sigma^2
+    \end{aligned}
+    $$
+    <p>第三行用到一个事实：密度正比于 $\exp(-\frac12A\theta^2+B\theta)$ 时，它是正态分布，均值是 $B/A$。这里 $A=\frac{1}{\tau^2}+\frac{1}{\sigma^2}$，$B=\hat\theta/\sigma^2$。指数里的二次函数在 $\theta=B/A$ 处最大，对 $\theta$ 求导、令导数为 0 就能得到。</p>
+    <p>再看选择的影响。策略有没有被选中，只取决于各个策略的 $\hat\theta$，而各策略相互独立时，别的策略的 $\hat\theta$ 和这个策略的 $\theta$ 无关。所以给定 $\hat\theta$ 后，再告诉你「它被选中了」，并没有增加关于 $\theta$ 的信息。$\theta$ 的条件分布不变，条件期望对选中的策略照样成立。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>$G$ 表示每个观测属于哪一组。证明全协方差公式 $\Cov(X,Y)=\E[\Cov(X,Y\mid G)]+\Cov(\E[X\mid G],\E[Y\mid G])$，并据此构造一个组内斜率为 $-1$、合并斜率为正的例子。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是：从 $\Cov(X,Y)=\E[XY]-\E X\,\E Y$ 出发，把每个期望都改成「先在组内平均，再对各组平均」。这就是 A01 的全期望公式，也叫塔性质。然后把凑得出协方差的部分归到一起。</p>
+    $$
+    \begin{aligned}
+    \Cov(X,Y) &= \E[XY]-\E X\,\E Y=\E\big[\E[XY\mid G]\big]-\E\big[\E[X\mid G]\big]\E\big[\E[Y\mid G]\big] && \text{塔性质} \\
+    &= \E\big[\Cov(X,Y\mid G)+\E[X\mid G]\E[Y\mid G]\big]-\E\big[\E[X\mid G]\big]\E\big[\E[Y\mid G]\big] && \E[XY\mid G]=\Cov(\cdot\mid G)+\text{均值之积} \\
+    &= \E[\Cov(X,Y\mid G)]+\Cov\big(\E[X\mid G],\E[Y\mid G]\big) && \text{后两项正是两个组平均的协方差}
+    \end{aligned}
+    $$
+    <p>构造例子：让 $G\in\{0,1,2\}$ 等概率，$\varepsilon\sim\N(0,1)$ 和 $G$ 独立，令 $X=2G+\varepsilon$，$Y=3G-\varepsilon$。</p>
+    <p>组内：$G$ 固定时，$X$ 和 $Y$ 里只有 $\varepsilon$ 在动，方向相反。所以组内 $\Cov=-1$，$\Var(X\mid G)=1$，斜率是 $-1$。</p>
+    <p>组间：组平均是 $2G$ 和 $3G$。$G$ 的方差是 $\frac23$，所以 $\Cov(2G,3G)=6\Var G=4$。</p>
+    <p>合起来：总 $\Cov=-1+4=3$，$\Var X=1+4\Var G=1+\frac{8}{3}$，合并斜率 $3/(11/3)\approx0.82\gt0$。每个组里 $X$ 越大 $Y$ 越小，合起来却是 $X$ 越大 $Y$ 越大。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）第 13 章：多重检验——§13.3 FWER 与 Bonferroni、Holm；§13.4 FDR 与 BH 程序；§13.5 基于重抽样的方法。</li>
+  <li><strong>ESL</strong>（2nd ed.）§18.7：特征数远大于样本数时的多重检验（FDR、BH 程序，以及另一种直接估计 FDR 的办法为什么和 BH 等价）。</li>
+  <li><strong>Murphy PML</strong>（2022）§5.5.4–5.5.5：p 值的问题与「为什么不是每个人都是贝叶斯主义者」；层次先验与经验贝叶斯见 §4.6（预习 A13）。</li>
+  <li>补充：Benjamini &amp; Hochberg (1995)；Bailey &amp; López de Prado (2014), "The Deflated Sharpe Ratio"；Harvey, Liu &amp; Zhu (2016), "…and the Cross-Section of Expected Returns"；Gelman &amp; Loken (2013), "The Garden of Forking Paths"；White (2000), "A Reality Check for Data Snooping"。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const EG = 0.5772156649015329;
+
+  /* ---------- 通用工具 ---------- */
+  // m 个策略的 t 统计量（每个 years 年日收益）：用充分统计量精确抽样
+  function simT(R, srs, years) {
+    const n = Math.round(252 * years), out = new Float64Array(srs.length);
+    for (let i = 0; i < srs.length; i++) { const xbar = srs[i] / Math.sqrt(252) + R.normal() / Math.sqrt(n), s = Math.sqrt(2 * R.gamma((n - 1) / 2, 1) / (n - 1)); out[i] = xbar / (s / Math.sqrt(n)); }
+    return { t: out, n };
+  }
+  const pTwo = (t, df) => 2 * (1 - M.tCdf(Math.abs(t), df));
+  function bh(p, q) { const m = p.length, idx = M.range(0, m).sort((a, b) => p[a] - p[b]); let k = 0; for (let i = 0; i < m; i++) if (p[idx[i]] <= q * (i + 1) / m) k = i + 1; const rej = new Array(m).fill(false); for (let i = 0; i < k; i++) rej[idx[i]] = true; return rej; }
+  function holm(p, a) { const m = p.length, idx = M.range(0, m).sort((x, y) => p[x] - p[y]), rej = new Array(m).fill(false); for (let i = 0; i < m; i++) { if (p[idx[i]] > a / (m - i)) break; rej[idx[i]] = true; } return rej; }
+  const eMaxZ = N => (N === 1 ? 0 : M.integrate(z => z * N * M.normPdf(z) * Math.pow(M.normCdf(z), N - 1), -9, 9, 1e-10));
+  const eMaxApprox = N => (1 - EG) * M.normInv(1 - 1 / N) + EG * M.normInv(1 - 1 / (N * Math.E));
+
+  /* ====================== 图 1：策略动物园 ====================== */
+  (function () {
+    const s = { m: 1000, pi1: 0.1, sr: 1, years: 5 };
+    const ro = SC.readout('ro-zoo');
+    let seeder, R, data_;
+    const gen = () => {
+      const m1 = Math.round(s.m * s.pi1), truth = M.range(0, s.m).map(i => i < m1), { t, n } = simT(R, truth.map(b => (b ? s.sr : 0)), s.years);
+      data_ = { truth, t: Array.from(t), n };
+    };
+    const rerun = () => { gen(); ch.update(); };
+    SC.slider('ctl-zoo', { label: '策略数 $m$', min: 50, max: 2000, step: 50, value: s.m, fmt: v => v.toFixed(0), onInput: v => { s.m = v; rerun(); } });
+    SC.slider('ctl-zoo', { label: '有效策略比例', min: 0, max: 0.5, step: 0.01, value: s.pi1, fmt: v => (100 * v).toFixed(0) + '%', onInput: v => { s.pi1 = v; rerun(); } });
+    SC.slider('ctl-zoo', { label: '有效策略的真实 $SR$', min: 0.25, max: 2, step: 0.05, value: s.sr, onInput: v => { s.sr = v; rerun(); } });
+    SC.slider('ctl-zoo', { label: '回测年数', min: 1, max: 20, step: 1, value: s.years, fmt: v => v.toFixed(0), onInput: v => { s.years = v; rerun(); } });
+    seeder = SC.seedControl('ctl-zoo', { seed: 1, fixed: false, onResample: Rn => { R = Rn; rerun(); } });
+    R = seeder.rng(); gen();
+    const ch = SC.chart('ch-zoo', P => {
+      const { truth, t, n } = data_, m = t.length, p = t.map(v => pTwo(v, n - 1));
+      const order = M.range(0, m).sort((a, b) => t[a] - t[b]), rank = new Array(m); order.forEach((j, r) => { rank[j] = r + 1; });
+      const rb = bh(p, 0.05), tBonf = M.tInv(1 - 0.025 / m, n - 1);
+      const kBH = rb.filter(Boolean).length, tBH = kBH ? Math.min(...t.filter((v, i) => rb[i]).map(Math.abs)) : null;
+      const cnt = rej => { let R_ = 0, V = 0; rej.forEach((r, i) => { if (r) { R_++; if (!truth[i]) V++; } }); return [R_, V]; };
+      const [r0, v0] = cnt(p.map(x => x < 0.05)), [r1, v1] = cnt(p.map(x => x < 0.05 / m)), [r2, v2] = cnt(rb);
+      ro.set(`发现数（其中假的）：不校正 $${r0}\\,(${v0})$ &nbsp;·&nbsp; BH $${r2}\\,(${v2})$ &nbsp;·&nbsp; Bonferroni $${r1}\\,(${v1})$ &nbsp;·&nbsp; 门槛 $|t|$：$1.96$、BH $${tBH ? F(tBH, 2) : '—'}$、Bonferroni $${F(tBonf, 2)}$ &nbsp;·&nbsp; 无效策略中最大的年化 $\\widehat{SR}=${F(Math.max(...t.filter((v, i) => !truth[i]).concat([-Infinity])) / Math.sqrt(s.years), 2)}$`);
+      const nullI = M.range(0, m).filter(i => !truth[i]), altI = M.range(0, m).filter(i => truth[i]);
+      const lineH = (y, col, dash, name) => ({ x: [0, m + 1], y: [y, y], line: { color: col, width: 2, dash }, name, hoverinfo: 'skip' });
+      const data = [
+        { x: nullI.map(i => rank[i]), y: nullI.map(i => t[i]), mode: 'markers', marker: { color: SC.alpha(P.ink2, 0.45), size: 5 }, name: '无效策略', hovertemplate: 't=%{y:.2f}<extra>无效</extra>' },
+        { x: altI.map(i => rank[i]), y: altI.map(i => t[i]), mode: 'markers', marker: { color: P.c[0], size: 7, line: { color: P.surface, width: 1 } }, name: '有效策略', hovertemplate: 't=%{y:.2f}<extra>有效</extra>' },
+        lineH(1.96, P.c[3], 'dot', '不校正 1.96'), lineH(-1.96, P.c[3], 'dot', null),
+        lineH(tBonf, P.c[1], 'solid', 'Bonferroni'), lineH(-tBonf, P.c[1], 'solid', null),
+      ];
+      if (tBH) data.push(lineH(tBH, P.c[2], 'dash', 'BH（q = 5%）'), lineH(-tBH, P.c[2], 'dash', null));
+      data.forEach(d => { if (d.name === null) { d.showlegend = false; } });
+      return { data, layout: { xaxis: { title: { text: '策略（按 t 统计量排序）' } }, yaxis: { title: { text: 't 统计量 = SR̂ · √年数' } } } };
+    });
+  })();
+
+  /* ====================== 图 2：BH 边界 ====================== */
+  (function () {
+    const s = { m: 50, m1: 15, mu: 3 };
+    const ro = SC.readout('ro-bh');
+    let seeder, R, d_;
+    const gen = () => { const truth = M.range(0, s.m).map(i => i < s.m1); const z = truth.map(b => (b ? s.mu : 0) + R.normal()); d_ = { truth, p: z.map(v => 2 * (1 - M.normCdf(Math.abs(v)))) }; };
+    const rerun = () => { gen(); ch.update(); };
+    SC.slider('ctl-bh', { label: '检验数 $m$', min: 10, max: 200, step: 10, value: s.m, fmt: v => v.toFixed(0), onInput: v => { s.m = v; s.m1 = Math.min(s.m1, v); rerun(); } });
+    SC.slider('ctl-bh', { label: '真信号个数 $m_1$', min: 0, max: 60, step: 1, value: s.m1, fmt: v => v.toFixed(0), onInput: v => { s.m1 = Math.min(v, s.m); rerun(); } });
+    SC.slider('ctl-bh', { label: '信号强度（$z$ 均值）', min: 1, max: 5, step: 0.1, value: s.mu, onInput: v => { s.mu = v; rerun(); } });
+    seeder = SC.seedControl('ctl-bh', { seed: 2, fixed: false, onResample: Rn => { R = Rn; rerun(); } });
+    R = seeder.rng(); gen();
+    const ch = SC.chart('ch-bh', P => {
+      const { truth, p } = d_, m = p.length, idx = M.range(0, m).sort((a, b) => p[a] - p[b]), ps = idx.map(i => p[i]), tr = idx.map(i => truth[i]);
+      const rb = bh(p, 0.05), rh = holm(p, 0.05), nb = rb.filter(Boolean).length, nh = rh.filter(Boolean).length, nbon = p.filter(x => x <= 0.05 / m).length;
+      const fdp = nb ? idx.slice(0, nb).filter(i => !truth[i]).length / nb : 0;
+      ro.set(`拒绝数：Bonferroni $${nbon}$，Holm $${nh}$，BH $${nb}$（其中假发现 $${idx.slice(0, nb).filter(i => !truth[i]).length}$，本次假发现比例 $${F(fdp, 3)}$）`);
+      const ranks = M.range(1, m + 1), sel = ranks.filter((r, j) => j < nb);
+      const ymin = Math.max(1e-12, Math.min(...ps) / 3);
+      return { data: [
+        { x: ranks, y: ranks.map(i => 0.05 * i / m), line: { color: P.c[2], width: 2.5 }, name: 'BH：iq/m', hoverinfo: 'skip' },
+        { x: ranks, y: ranks.map(i => 0.05 / (m - i + 1)), line: { color: P.c[3], width: 2, shape: 'hv' }, name: 'Holm：α/(m−i+1)', hoverinfo: 'skip' },
+        { x: [1, m], y: [0.05 / m, 0.05 / m], line: { color: P.c[1], width: 2 }, name: 'Bonferroni：α/m', hoverinfo: 'skip' },
+        { x: ranks, y: ps, mode: 'markers', marker: { color: tr.map(b => (b ? P.c[0] : P.ink2)), size: 8, symbol: ranks.map((r, j) => (j < nb ? 'circle' : 'circle-open')), line: { width: 1.5, color: tr.map(b => (b ? P.c[0] : P.ink2)) } }, name: 'p 值（实心 = BH 拒绝；蓝 = 真信号）', hovertemplate: '第 %{x} 小<br>p=%{y:.2e}<extra></extra>' },
+      ], layout: { xaxis: { title: { text: '排序位置 i' }, range: [0, Math.min(m, Math.max(30, nb * 2.5)) + 0.5] }, yaxis: { type: 'log', exponentformat: 'power', title: { text: 'p 值（对数）' }, range: [Math.log10(ymin), 0] } } };
+    });
+  })();
+
+  /* ====================== 图 3：错误率比较 ====================== */
+  function rateSim(R, m, pi1, sr, years, reps) {
+    const m1 = Math.round(m * pi1), truth = M.range(0, m).map(i => i < m1), srs = truth.map(b => (b ? sr : 0));
+    const acc = { none: [0, 0, 0], bonf: [0, 0, 0], holm: [0, 0, 0], bh: [0, 0, 0] };
+    for (let r = 0; r < reps; r++) {
+      const { t, n } = simT(R, srs, years), p = Array.from(t, v => pTwo(v, n - 1));
+      const sets = { none: p.map(x => x < 0.05), bonf: p.map(x => x < 0.05 / m), holm: holm(p, 0.05), bh: bh(p, 0.05) };
+      for (const k in sets) { let V = 0, Rr = 0, S = 0; sets[k].forEach((x, i) => { if (x) { Rr++; if (truth[i]) S++; else V++; } }); acc[k][0] += V > 0 ? 1 : 0; acc[k][1] += V / Math.max(Rr, 1); acc[k][2] += m1 ? S / m1 : 0; }
+    }
+    for (const k in acc) acc[k] = acc[k].map(v => v / reps);
+    return acc;
+  }
+  (function () {
+    const s = { pi1: 0.1, sr: 1.5, years: 5, res: null }, reps = 200, m = 500;
+    const ro = SC.readout('ro-rates');
+    let seeder;
+    const gen = R => { s.res = rateSim(R, m, s.pi1, s.sr, s.years, reps); };
+    SC.slider('ctl-rates', { label: '有效策略比例', min: 0, max: 0.5, step: 0.05, value: s.pi1, fmt: v => (100 * v).toFixed(0) + '%', onInput: v => { s.pi1 = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-rates', { label: '真实 $SR$', min: 0.5, max: 3, step: 0.1, value: s.sr, onInput: v => { s.sr = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-rates', { label: '回测年数', min: 1, max: 20, step: 1, value: s.years, fmt: v => v.toFixed(0), onInput: v => { s.years = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-rates', { seed: 3, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-rates', P => {
+      const keys = ['none', 'bonf', 'holm', 'bh'], names = { none: '不校正', bonf: 'Bonferroni', holm: 'Holm', bh: 'BH' }, cols = { none: P.c[3], bonf: P.c[1], holm: P.c[4], bh: P.c[2] }, mets = ['FWER', 'FDR', '功效'];
+      ro.set(`理论 BH 的 FDR $=\\pi_0q=${F((1 - s.pi1) * 0.05, 4)}$ &nbsp;·&nbsp; ${keys.map(k => `${names[k]}：FWER $${F(s.res[k][0], 3)}$，FDR $${F(s.res[k][1], 3)}$，功效 $${F(s.res[k][2], 3)}$`).join(' &nbsp;·&nbsp; ')}`);
+      return { data: keys.map(k => ({ type: 'bar', x: mets, y: s.res[k], name: names[k], marker: { color: cols[k] }, hovertemplate: '%{x}<br>%{y:.3f}<extra>' + names[k] + '</extra>' })),
+        layout: { barmode: 'group', bargap: 0.25, shapes: [{ type: 'line', x0: -0.5, x1: 2.5, y0: 0.05, y1: 0.05, line: { color: P.ink2, width: 1.5, dash: 'dot' } }], xaxis: { title: { text: '指标（虚线：5%）' } }, yaxis: { title: { text: '比例' }, range: [0, 1.05] } } };
+    });
+  })();
+
+  /* ====================== 图 4：可选停止 ====================== */
+  (function () {
+    const s = { K: 12, paths: null, maxAbs: null }, reps = 5000, D = 252;
+    const ro = SC.readout('ro-peek');
+    let seeder;
+    const gen = R => { s.paths = []; s.zs = []; for (let r = 0; r < reps; r++) { const z = new Float32Array(D); let c = 0; for (let t = 0; t < D; t++) { c += R.normal(); z[t] = c / Math.sqrt(t + 1); } s.zs.push(z); } };
+    const lookDays = K => M.range(1, K + 1).map(k => Math.round(k * D / K) - 1);
+    const fpr = K => { const L = lookDays(K); let h = 0; for (const z of s.zs) { for (const d of L) if (Math.abs(z[d]) > 1.96) { h++; break; } } return h / reps; };
+    SC.slider('ctl-peek', { label: '查看次数 $K$', min: 1, max: 252, step: 1, value: s.K, fmt: v => v.toFixed(0), onInput: v => { s.K = v; up(); } });
+    seeder = SC.seedControl('ctl-peek', { seed: 4, fixed: false, onResample: R => { gen(R); s.curve = null; up(); } });
+    gen(seeder.rng());
+    function up() { chP.update(); chR.update(); }
+    const Ks = [1, 2, 3, 4, 6, 12, 26, 52, 126, 252];
+    const chP = SC.chart('ch-peek-p', P => {
+      const L = lookDays(s.K), days = M.range(1, D + 1), data = [];
+      for (let j = 0; j < 10; j++) {
+        const z = s.zs[j]; let stop = null; for (const d of L) if (Math.abs(z[d]) > 1.96) { stop = d; break; }
+        data.push({ x: days, y: Array.from(z), line: { color: SC.alpha(stop !== null ? P.c[1] : P.c[0], 0.75), width: 1.4 }, showlegend: false, hoverinfo: 'skip' });
+        if (stop !== null) data.push({ x: [stop + 1], y: [z[stop]], mode: 'markers', marker: { color: P.c[1], size: 9, symbol: 'x' }, showlegend: false, hovertemplate: '第 %{x} 天宣布显著<extra></extra>' });
+      }
+      data.push({ x: [1, D], y: [1.96, 1.96], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '±1.96', hoverinfo: 'skip' }, { x: [1, D], y: [-1.96, -1.96], line: { color: P.ink2, width: 1.5, dash: 'dash' }, showlegend: false, hoverinfo: 'skip' });
+      return { data, layout: { xaxis: { title: { text: '交易日 t' } }, yaxis: { title: { text: 'z = Sₜ / √t' }, range: [-3.5, 3.5] } } };
+    });
+    const chR = SC.chart('ch-peek-r', P => {
+      if (!s.curve) s.curve = Ks.map(fpr);
+      const cur = fpr(s.K);
+      ro.set(`查看 $K=${s.K}$ 次：至少一次 $p\\lt0.05$ 的概率 $${F(cur, 3)}$（名义 0.05）&nbsp;·&nbsp; 左图 10 条路径中「宣布显著」的有 $${s.zs.slice(0, 10).filter(z => lookDays(s.K).some(d => Math.abs(z[d]) > 1.96)).length}$ 条`);
+      return { data: [
+        { x: Ks, y: s.curve, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 8 }, name: '假阳性率', hovertemplate: 'K=%{x}<br>%{y:.3f}<extra></extra>' },
+        { x: [s.K], y: [cur], mode: 'markers', marker: { color: P.c[0], size: 13, line: { color: P.surface, width: 2 } }, name: '当前 K', hoverinfo: 'skip' },
+        { x: [1, 252], y: [0.05, 0.05], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '名义 5%', hoverinfo: 'skip' },
+      ], layout: { xaxis: { type: 'log', title: { text: '查看次数 K（对数）' } }, yaxis: { title: { text: 'P(至少一次显著)' }, range: [0, 0.6] } } };
+    });
+  })();
+
+  /* ====================== 图 5：N 选 1 ====================== */
+  (function () {
+    const s = { e: 2, years: 3, mx: [] }, reps = 3000;
+    const NOf = e => Math.round(10 ** e);
+    const ro = SC.readout('ro-best');
+    let seeder;
+    const gen = R => { const N = NOf(s.e); s.mx = Array.from({ length: reps }, () => { let m = -Infinity; for (let i = 0; i < N; i++) { const z = R.normal(); if (z > m) m = z; } return m / Math.sqrt(s.years); }); };
+    SC.slider('ctl-best', { label: '策略数 $N$（对数刻度）', min: 0, max: 3, step: 0.1, value: s.e, fmt: v => `N=${NOf(v)}`, onInput: v => { s.e = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-best', { label: '回测年数', min: 1, max: 20, step: 1, value: s.years, fmt: v => v.toFixed(0), onInput: v => { s.years = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-best', { seed: 5, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-best', P => {
+      const N = NOf(s.e), sd = 1 / Math.sqrt(s.years), em = eMaxZ(N) * sd, lo = -3.5 * sd, hi = Math.max(4.5 * sd, em + 3 * sd), xs = M.linspace(lo, hi, 300), h = M.histogram(s.mx, lo, hi, 70);
+      ro.set(`$N=${N}$：$\\E[\\max\\widehat{SR}]$ 精确 $${F(em, 3)}$，模拟 $${F(M.mean(s.mx), 3)}$，近似公式 $${N > 1 ? F(eMaxApprox(N) * sd, 3) : '—'}$，$\\sqrt{2\\ln N}/\\sqrt{\\text{年数}}=${F(Math.sqrt(2 * Math.log(Math.max(N, 1))) * sd, 3)}$ &nbsp;·&nbsp; $\\P(\\max\\widehat{SR}\\gt1)=${F(s.mx.filter(v => v > 1).length / reps, 3)}$`);
+      return { data: [
+        { x: xs, y: xs.map(x => M.normPdf(x, 0, sd)), fill: 'tozeroy', fillcolor: SC.alpha(P.ink2, 0.15), line: { color: P.ink2, width: 2 }, name: '单个无效策略', hoverinfo: 'skip' },
+        { type: 'bar', x: h.centers, y: h.density, width: h.width * 0.92, marker: { color: SC.alpha(P.c[1], 0.75) }, name: `N = ${N} 中的最大值`, hovertemplate: 'SR̂≈%{x:.2f}<br>%{y:.3f}<extra></extra>' },
+      ], layout: { shapes: [{ type: 'line', x0: em, x1: em, y0: 0, y1: 1, yref: 'paper', line: { color: P.c[1], width: 2.5, dash: 'dash' } }], annotations: [{ x: em, y: 1, yref: 'paper', text: 'E[max]', showarrow: false, yanchor: 'bottom', font: { size: 11.5, color: P.ink2 } }], xaxis: { title: { text: '回测年化夏普比率' }, range: [lo, hi] }, yaxis: { title: { text: '密度' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 6：赢家诅咒 ====================== */
+  (function () {
+    const s = { tau: 0.3, years: 3, k: 50, d: null }, m = 1000;
+    const ro = SC.readout('ro-curse');
+    let seeder;
+    const gen = R => { const sd = 1 / Math.sqrt(s.years), th = Array.from({ length: m }, () => s.tau * R.normal()); s.d = { th, a: th.map(t => t + sd * R.normal()), b: th.map(t => t + sd * R.normal()) }; };
+    SC.slider('ctl-curse', { label: '真实夏普的离散度 $\\tau$', min: 0.05, max: 1, step: 0.05, value: s.tau, onInput: v => { s.tau = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-curse', { label: '每段数据年数 $T$', min: 1, max: 20, step: 1, value: s.years, fmt: v => v.toFixed(0), onInput: v => { s.years = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-curse', { label: '选前 $k$ 名', min: 5, max: 200, step: 5, value: s.k, fmt: v => v.toFixed(0), onInput: v => { s.k = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-curse', { seed: 6, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-curse', P => {
+      const { th, a, b } = s.d, idx = M.range(0, m).sort((x, y) => a[y] - a[x]), top = new Set(idx.slice(0, s.k)), sh = s.tau ** 2 / (s.tau ** 2 + 1 / s.years);
+      const ti = idx.slice(0, s.k), mi = M.mean(ti.map(i => a[i])), mo = M.mean(ti.map(i => b[i])), mt = M.mean(ti.map(i => th[i]));
+      ro.set(`前 $${s.k}$ 名：样本内平均 $${F(mi, 3)}$，样本外平均 $${F(mo, 3)}$，真实平均 $${F(mt, 3)}$ &nbsp;·&nbsp; 收缩系数 $\\frac{\\tau^2}{\\tau^2+1/T}=${F(sh, 3)}$，收缩预测 $${F(sh * mi, 3)}$`);
+      const lim = Math.max(...a.map(Math.abs), ...b.map(Math.abs)) * 1.05, oth = M.range(0, m).filter(i => !top.has(i));
+      return { data: [
+        { x: oth.map(i => a[i]), y: oth.map(i => b[i]), mode: 'markers', marker: { color: SC.alpha(P.ink2, 0.35), size: 5 }, name: '其他策略', hoverinfo: 'skip' },
+        { x: ti.map(i => a[i]), y: ti.map(i => b[i]), mode: 'markers', marker: { color: P.c[1], size: 8, line: { color: P.surface, width: 1 } }, name: `样本内前 ${s.k}`, hovertemplate: '样本内 %{x:.2f}<br>样本外 %{y:.2f}<extra></extra>' },
+        { x: [-lim, lim], y: [-lim, lim], line: { color: P.axis, width: 1.5, dash: 'dot' }, name: 'y = x', hoverinfo: 'skip' },
+        { x: [-lim, lim], y: [-lim * sh, lim * sh], line: { color: P.c[0], width: 2.5, dash: 'dash' }, name: '理论回归线', hoverinfo: 'skip' },
+      ], layout: { xaxis: { title: { text: '样本内夏普' }, range: [-lim, lim] }, yaxis: { title: { text: '样本外夏普' }, range: [-lim, lim] } } };
+    });
+  })();
+
+  /* ====================== 图 7：辛普森悖论 ====================== */
+  function covDecomp(x, y, g, k) {
+    const n = x.length, mx = M.mean(x), my = M.mean(y); let tot = 0; for (let i = 0; i < n; i++) tot += (x[i] - mx) * (y[i] - my); tot /= n;
+    let within = 0, between = 0;
+    for (let j = 0; j < k; j++) { const I = M.range(0, n).filter(i => g[i] === j), w = I.length / n, gx = M.mean(I.map(i => x[i])), gy = M.mean(I.map(i => y[i])); let c = 0; for (const i of I) c += (x[i] - gx) * (y[i] - gy); within += w * c / I.length; between += w * (gx - mx) * (gy - my); }
+    return { tot, within, between };
+  }
+  (function () {
+    const s = { sep: 2, b: -0.8, d: null }, k = 3, n = 150;
+    const ro = SC.readout('ro-simpson');
+    let seeder;
+    const gen = R => { const x = [], y = [], g = []; for (let j = 0; j < k; j++) for (let i = 0; i < n; i++) { const c = s.sep * j, e = R.normal(); x.push(c + e); y.push(1.5 * c + s.b * e + 0.5 * R.normal()); g.push(j); } s.d = { x, y, g }; };
+    SC.slider('ctl-simpson', { label: '组间差异', min: 0, max: 3, step: 0.1, value: s.sep, onInput: v => { s.sep = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-simpson', { label: '组内斜率', min: -1.5, max: 1, step: 0.1, value: s.b, onInput: v => { s.b = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-simpson', { seed: 7, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-simpson', P => {
+      const { x, y, g } = s.d, data = [], names = ['熊市', '震荡', '牛市'];
+      const slope = (xs, ys) => { const mx = M.mean(xs), my = M.mean(ys); let a = 0, b = 0; for (let i = 0; i < xs.length; i++) { a += (xs[i] - mx) * (ys[i] - my); b += (xs[i] - mx) ** 2; } return [a / b, my - a / b * mx]; };
+      let wsum = 0;
+      for (let j = 0; j < k; j++) {
+        const I = M.range(0, x.length).filter(i => g[i] === j), xs = I.map(i => x[i]), ys = I.map(i => y[i]), [b1, b0] = slope(xs, ys); wsum += b1;
+        const xr = [Math.min(...xs), Math.max(...xs)];
+        data.push({ x: xs, y: ys, mode: 'markers', marker: { color: SC.alpha(P.c[j], 0.6), size: 6 }, name: names[j], legendgroup: 'g' + j, hovertemplate: '信号 %{x:.2f}<br>收益 %{y:.2f}<extra>' + names[j] + '</extra>' });
+        data.push({ x: xr, y: xr.map(v => b0 + b1 * v), line: { color: P.c[j], width: 3 }, legendgroup: 'g' + j, showlegend: false, hoverinfo: 'skip' });
+      }
+      const [pb1, pb0] = slope(x, y), xr = [Math.min(...x), Math.max(...x)], cd = covDecomp(x, y, g, k);
+      data.push({ x: xr, y: xr.map(v => pb0 + pb1 * v), line: { color: P.ink, width: 2.5, dash: 'dash' }, name: '合并回归', hoverinfo: 'skip' });
+      ro.set(`合并斜率 $${F(pb1, 3)}$，组内平均斜率 $${F(wsum / k, 3)}$ &nbsp;·&nbsp; 协方差分解：组内 $${F(cd.within, 4)}$ + 组间 $${F(cd.between, 4)}$ = $${F(cd.within + cd.between, 4)}$（总协方差 $${F(cd.tot, 4)}$）`);
+      return { data, layout: { xaxis: { title: { text: '信号 X' } }, yaxis: { title: { text: '未来收益 Y' } } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 30, chapter: 'A08', tip: '单次检验的 p 值、$\\alpha$、功效' },
+    { id: 'a01', label: 'A01 概率基础', x: 9, y: 75, chapter: 'A01', tip: '全方差 / 全协方差公式 ⇒ 辛普森悖论' },
+    { id: 'self', label: 'A09 多重检验', x: 36, y: 50, self: true, tip: 'FWER、FDR、p-hacking、选择偏差' },
+    { id: 'a10', label: 'A10 重抽样', x: 64, y: 16, chapter: 'A10', tip: '最大统计量的 Bootstrap（Reality Check、SPA）' },
+    { id: 'a13', label: 'A13 贝叶斯', x: 64, y: 50, chapter: 'A13', tip: '层次模型的收缩：自然地处理多重比较' },
+    { id: 'b02', label: 'B02 模型评估', x: 64, y: 84, chapter: 'B02', tip: '测试集泄漏 = 隐式多重检验' },
+    { id: 'b18', label: 'B18 金融 ML', x: 90, y: 50, chapter: 'B18', tip: '回测过拟合概率（PBO）、清洗交叉验证' },
+  ], [
+    { from: 'a08', to: 'self' }, { from: 'a01', to: 'self', label: '全协方差' },
+    { from: 'self', to: 'a10' }, { from: 'self', to: 'a13', label: '收缩' }, { from: 'self', to: 'b02' }, { from: 'b02', to: 'b18' }, { from: 'self', to: 'b18' },
+  ], { height: 300 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a09', () => {
+    const rows = [];
+    rows.push({ name: '习题 2：$1-0.95^{20}$', analytic: 0.6415140775914581, numeric: 1 - 0.95 ** 20, tol: 1e-12 });
+    rows.push({ name: '习题 2：Šidák $1-0.95^{1/20}$', analytic: 0.002561, numeric: 1 - 0.95 ** (1 / 20), tol: 1e-6 });
+    // E[max Z]
+    [[10, 0.888], [100, 1.448], [1000, 1.871]].forEach(([N, v]) => rows.push({ name: `$\\E[\\max_{i\\le${N}}Z_i]/\\sqrt3$（Python ${v}）`, analytic: v, numeric: eMaxZ(N) / Math.sqrt(3), tol: 6e-4 }));
+    rows.push({ name: '$\\E[\\max_{i\\le100}Z_i]=2.5076$', analytic: 2.5076, numeric: eMaxZ(100), tol: 1e-4 });
+    rows.push({ name: '极值近似公式 vs 精确（$N=100$，误差 &lt; 1%）', analytic: eMaxZ(100), numeric: eMaxApprox(100), tol: 0.01 * eMaxZ(100) });
+    rows.push({ name: '$\\E[\\max_{i\\le2}Z_i]=1/\\sqrt\\pi$', analytic: 1 / Math.sqrt(Math.PI), numeric: eMaxZ(2), tol: 1e-9 });
+    const Rm = SC.rng(11), mx = Array.from({ length: 4000 }, () => { let m = -Infinity; for (let i = 0; i < 100; i++) m = Math.max(m, Rm.normal()); return m; });
+    rows.push({ name: '模拟 $\\max_{i\\le100}Z_i$ 的均值', analytic: eMaxZ(100), numeric: M.mean(mx), tol: 4 * 0.43 / Math.sqrt(4000) });
+    rows.push({ name: '习题 4：$2.508/\\sqrt5$', analytic: 1.12, numeric: eMaxZ(100) / Math.sqrt(5), tol: 0.005 });
+    rows.push({ name: '习题 4：$\\operatorname{sd}(\\max_{i\\le100}Z)\\approx0.43$（模拟）', analytic: 0.43, numeric: M.sd(mx), tol: 0.02 });
+    rows.push({ name: '3.4 文字：$N=100$、3 年 → 1.45', analytic: 1.45, numeric: eMaxZ(100) / Math.sqrt(3), tol: 0.005 });
+    rows.push({ name: '图 5 文字：$N=1000$、3 年 → 接近 1.9', analytic: 1.87, numeric: eMaxZ(1000) / Math.sqrt(3), tol: 0.01 });
+    // BH 的 FDR = π0 q（独立）
+    const r1 = rateSim(SC.rng(12), 500, 0.2, 1.5, 5, 400);
+    rows.push({ name: 'BH 的 FDR $=\\pi_0q=0.04$（$\\pi_1=0.2$，400 次）', analytic: 0.04, numeric: r1.bh[1], tol: 0.008 });
+    rows.push({ name: 'Bonferroni 的 FWER $\\le0.05$', analytic: 0.05, numeric: Math.max(r1.bonf[0], 0.05), tol: 4 * Math.sqrt(0.05 * 0.95 / 400) });
+    rows.push({ name: `Holm 功效 ≥ Bonferroni 功效（${r1.holm[2].toFixed(4)} vs ${r1.bonf[2].toFixed(4)}）`, analytic: 1, numeric: r1.holm[2] >= r1.bonf[2] ? 1 : 0, tol: 0 });
+    const r0 = rateSim(SC.rng(13), 500, 0, 1, 5, 400);
+    rows.push({ name: '全为零假设：BH 的 FDR = FWER（弱控制）', analytic: r0.bh[0], numeric: r0.bh[1], tol: 1e-12 });
+    rows.push({ name: '全为零假设：不校正的 FWER $=1-0.95^{500}\\approx1$', analytic: 1 - 0.95 ** 500, numeric: r0.none[0], tol: 1e-9 });
+    // Python 参考（混合）
+    const r2 = rateSim(SC.rng(14), 1000, 0.1, 1, 5, 150);
+    rows.push({ name: 'Python [2]：不校正 FDR 0.419', analytic: 0.419, numeric: r2.none[1], tol: 0.02 });
+    rows.push({ name: 'Python [2]：BH 功效 0.122', analytic: 0.122, numeric: r2.bh[2], tol: 0.015 });
+    rows.push({ name: 'Python [2]：Bonferroni 功效 0.033（理论 $\\approx\\Phi(\\sqrt5-z_{1-0.025/1000})$）', analytic: 0.033, numeric: M.normCdf(Math.sqrt(5) - M.normInv(1 - 0.025 / 1000)), tol: 0.004 });
+    // 可选停止
+    const Rp = SC.rng(15); let hits = 0, hits12 = 0; const NP = 6000;
+    for (let r = 0; r < NP; r++) { let c = 0, hit = false, hit12 = false; for (let t = 1; t <= 252; t++) { c += Rp.normal(); const z = Math.abs(c / Math.sqrt(t)); if (z > 1.96) { hit = true; if (t % 21 === 0) hit12 = true; } } if (hit) hits++; if (hit12) hits12++; }
+    rows.push({ name: '每天查看 252 次的假阳性率（Python 0.443）', analytic: 0.443, numeric: hits / NP, tol: 4 * Math.sqrt(0.44 * 0.56 / NP) });
+    rows.push({ name: '图 4 文字：每月查看（$K=12$）约 20%', analytic: 0.2, numeric: hits12 / NP, tol: 0.02 });
+    // 收缩
+    rows.push({ name: '3.5 文字：$\\tau=0.3$、3 年收缩系数 ≈ 0.21', analytic: 0.21, numeric: 0.09 / (0.09 + 1 / 3), tol: 0.005 });
+    const Rc = SC.rng(16), th = Array.from({ length: 200000 }, () => 0.3 * Rc.normal()), ob = th.map(t => t + Rc.normal() / Math.sqrt(3));
+    const sel = M.range(0, th.length).filter(i => ob[i] > 1);
+    rows.push({ name: '选择 $\\hat\\theta\\gt1$ 后：$\\E[\\theta]$ ≈ 收缩系数 × $\\E[\\hat\\theta]$', analytic: 0.09 / (0.09 + 1 / 3) * M.mean(sel.map(i => ob[i])), numeric: M.mean(sel.map(i => th[i])), tol: 0.01 });
+    // 辛普森
+    rows.push({ name: '辛普森表：A 合计 48%', analytic: 0.48, numeric: (18 + 30) / 100, tol: 1e-12 });
+    rows.push({ name: '辛普森表：B 合计 77%', analytic: 0.77, numeric: (70 + 7) / 100, tol: 1e-12 });
+    const Rs = SC.rng(17), xs = [], ys = [], gs = []; for (let i = 0; i < 300; i++) { const g = i % 3, e = Rs.normal(); xs.push(2 * g + e); ys.push(3 * g - e); gs.push(g); }
+    const cd = covDecomp(xs, ys, gs, 3);
+    rows.push({ name: '全协方差公式（样本版本精确成立）', analytic: cd.tot, numeric: cd.within + cd.between, tol: 1e-10 });
+    rows.push({ name: '习题 7：理论合并斜率 $3/(11/3)=0.818$（大样本模拟）', analytic: 9 / 11, numeric: (() => { const R2 = SC.rng(18), x = [], y = [], g = []; for (let i = 0; i < 90000; i++) { const gg = i % 3, e = R2.normal(); x.push(2 * gg + e); y.push(3 * gg - e); g.push(gg); } const c = covDecomp(x, y, g, 3); return c.tot / (M.variance(x) * (x.length - 1) / x.length); })(), tol: 0.02 });
+    // 习题 3
+    const pp = [0.001, 0.008, 0.012, 0.02, 0.04, 0.07, 0.2, 0.5];
+    rows.push({ name: '习题 3：BH 拒绝 4 个', analytic: 4, numeric: bh(pp, 0.05).filter(Boolean).length, tol: 0 });
+    rows.push({ name: '习题 3：Holm 拒绝 1 个', analytic: 1, numeric: holm(pp, 0.05).filter(Boolean).length, tol: 0 });
+    rows.push({ name: 'Python [7] 的情形：Holm 拒绝数 ≥ Bonferroni', analytic: 1, numeric: (() => { const R3 = SC.rng(19); let ok = 1; for (let r = 0; r < 200; r++) { const p = Array.from({ length: 20 }, () => 0.02 * R3.random()); if (holm(p, 0.05).filter(Boolean).length < p.filter(x => x < 0.0025).length) ok = 0; } return ok; })(), tol: 0 });
+    rows.push({ name: '4 节：BH 门槛 $iq/m\\ge q/(m-i+1)$ 对所有 $i$（$m=50$）', analytic: 1, numeric: M.range(1, 51).every(i => 0.05 * i / 50 >= 0.05 / (50 - i + 1) - 1e-15) ? 1 : 0, tol: 0 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

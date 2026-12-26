@@ -1,0 +1,2107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G09 利率与期限结构 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="G09">
+<main><h1>G09 利率与期限结构</h1>
+<p class="subtitle">交割期货的报价、借贷池的浮动利率、质押收益、永续合约的资金费率，看起来各不相关，其实都在回答同一个问题：「今天的 1 美元和 $T$ 年后的 1 美元相差多少？」传统固定收益有一套成熟的语言来回答它：贴现因子、零息与远期利率、自举法、Nelson–Siegel、主成分分析（PCA）、Vasicek 与 CIR、久期与凸性。本章先把这套语言讲到能用，再搬到加密市场，看三件事：基差隐含的期限结构、DeFi 期限利率，以及「谁是无风险利率」。</p>
+
+<div id="toc"></div>
+
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>贴现因子、零息利率、远期利率、平价利率是什么关系？</td><td>连续复利、无套利远期、平价条件</td><td>3.1</td></tr>
+<tr><td>市场上只有付息工具或稀疏的期货，怎样得到零息曲线？</td><td>自举法；远期对报价噪声的放大</td><td>3.2</td></tr>
+<tr><td>怎样用几个数描述整条曲线？怎样拟合？</td><td>Nelson–Siegel、轮廓最小二乘、加权最小二乘</td><td>3.3</td></tr>
+<tr><td>曲线每天怎样动？</td><td>PCA：水平、斜率、曲率</td><td>3.4</td></tr>
+<tr><td>从一个短利率模型能推出整条曲线吗？</td><td>Vasicek、CIR、仿射结构、Riccati 方程</td><td>3.5</td></tr>
+<tr><td>利率变动时持仓价值变多少？怎样对冲？</td><td>久期、凸性、因子对冲</td><td>3.6</td></tr>
+<tr><td>加密市场的「利率」有哪些？谁可以当无风险利率？</td><td>资金费率与基差、DeFi 利用率曲线、质押收益、违约风险</td><td>3.7</td></tr>
+<tr><td>能否从资金费率的时间序列推出基差曲线？哪里会出错？</td><td>组合：D03 的 OU 过程（会往均值回复的随机过程）+ D02 的基差 + 本章的仿射期限结构</td><td>3.8</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">复利、APR 与 APY（<a href="D02-crypto-trading-math.html">D02</a> 3.1）</div>
+  <p>同样一笔利息，有三种常见的年化说法。设每期利率是 $i$，一年有 $n$ 期：</p>
+  <ul>
+    <li><strong>APR</strong>：各期利率直接相加，不算利滚利，$\text{APR}=ni$。</li>
+    <li><strong>APY</strong>：算上利滚利，付息越来越频繁（$n\to\infty$）时，$\text{APY}=(1+i)^n-1\to e^{\text{APR}}-1$。</li>
+    <li><strong>连续复利利率</strong>：$\ln(1+\text{APY})$。好处是不同时间段的利息可以直接相加。</li>
+  </ul>
+  <p>例如 APR 10%、每天计息，APY 约 10.52%，连续复利利率约 10%。本章利率默认是<strong>连续复利年化</strong>，其他口径会注明。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">期货无套利、基差与资金费率（<a href="D02-crypto-trading-math.html">D02</a> 3.2–3.3）</div>
+  <p>想在 $T$ 时刻拥有一个币，有两条路：现在借钱买下来拿着，或者买一张到期交割的期货。两条路结果一样，成本也应该一样。记现货价 $S$、期货价 $F$、美元利率 $r$、持币收益率 $q$，无套利要求 $F=Se^{(r-q)T}$，也就是对数年化基差 $\ln(F/S)/T=r-q$。</p>
+  <p>加密市场的实际基差常高于这个值。D02 把差额叫作「杠杆需求溢价」$\pi$，写成 $F=Se^{(r-q+\pi)T}$。它是想加杠杆做多的人多付的钱。</p>
+  <p>永续合约没有到期日，靠资金费率 $f$ 贴住现货：合约偏贵时，多头定期付钱给空头。「现货多 + 永续空」与「现货多 + 期货空」都是在向做多的人出售杠杆，所以两者的预期收入应该接近。到 $T$ 为止共结算 $n_T$ 次，就有 $\E\big[\sum_{k\le n_T}f_k\big]\approx\ln(F_T/S)$：各期资金费率加起来的期望，约等于期货基差。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Ornstein–Uhlenbeck 过程（<a href="D03-stochastic-calculus.html">D03</a> 3.9）</div>
+  <p>Ornstein–Uhlenbeck（OU）过程是「带弹簧的随机游走」：离均值越远，往回拉得越狠。它的方程是</p>
+  <p>$$dX_t=\kappa(\theta-X_t)dt+\sigma dW_t.$$</p>
+  <p>$\theta$ 是长期均值，$\kappa$ 是往回拉的速度，$\sigma$ 是随机波动的大小，$W_t$ 是布朗运动。D03 解出</p>
+  <p>$$X_t=\theta+(X_0-\theta)e^{-\kappa t}+\sigma\int_0^te^{-\kappa(t-s)}dW_s.$$</p>
+  <ul>
+    <li>$X_t$ 服从正态分布，均值是 $\E X_t=\theta+(X_0-\theta)e^{-\kappa t}$：今天的偏离按指数缩小，每过一个<strong>半衰期</strong> $\ln2/\kappa$ 就减半。</li>
+    <li>时间很长之后，方差稳定在 $\sigma^2/(2\kappa)$，叫平稳方差。</li>
+    <li>每隔 $\Delta$ 看一次，它正好是 AR(1)，也就是「这一期 = 常数 + $\phi\,\times$ 上一期 + 噪声」，其中 $\phi=e^{-\kappa\Delta}$。</li>
+    <li>用最小二乘（OLS）估计 AR(1) 再换算回去，$\hat\kappa$ 平均会<strong>偏大</strong>，约大 $4/T_{\text{span}}$。$T_{\text{span}}$ 是样本覆盖的时间长度。这个偏差与采样频率几乎无关，3.8 会看到它的后果。</li>
+  </ul>
+</div>
+
+<div class="box recap">
+  <div class="box-title">风险中性定价与测度变换（<a href="D04-options-volatility.html">D04</a> 3.3、3.5；<a href="D03-stochastic-calculus.html">D03</a> 3.12）</div>
+  <p>怎样给「未来不确定的一笔钱」定价？D04 的办法是换一套概率，叫风险中性测度，记作 $\mathbb Q$。在这套概率下，所有资产的平均收益都等于无风险利率。于是没有套利机会的价格，就是「先折现、再在 $\mathbb Q$ 下取平均」。利率是常数 $r$ 时，$V_0=e^{-rT}\E_{\mathbb Q}[V_T]$。利率自己也在随机变化时，折现的倍数也是随机的，要放进期望里面：$V_0=\E_{\mathbb Q}\big[e^{-\int_0^Tr_s\,ds}V_T\big]$。</p>
+  <p>还要用到两个结论。第一，这种期望可以改成解一个偏微分方程，桥梁叫 Feynman–Kac 公式（D04 3.5）。第二，现实中的概率记作 $\mathbb P$，从 $\mathbb P$ 换到 $\mathbb Q$ 只改变漂移（平均往哪边走），不改变波动率（D03 3.12）。历史数据是在 $\mathbb P$ 下产生的，所以从时间序列估出的漂移不能直接拿来定价。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">PCA（<a href="A16-multivariate.html">A16</a> 3.3、<a href="B09-dimensionality-reduction.html">B09</a> 3.1–3.2）</div>
+  <p>很多个期限的利率一起动，背后往往只有少数几种动法。主成分分析（PCA）就是把这几种动法找出来。做法是对协方差矩阵做特征分解 $\Sigma=V\Lambda V\T$：第 $k$ 个特征向量 $\bm v_k$ 是第 $k$ 种动法的方向，特征值 $\lambda_k$ 是沿这个方向的方差，$\lambda_k/\sum_j\lambda_j$ 是它占总波动的比例。</p>
+  <p>B09 第 2 节与图 2 已展示收益率曲线变动的「水平、斜率、曲率」三个主成分。3.4 会讨论它们与 Nelson–Siegel 因子的关系，3.6 再用因子做对冲。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">正态矩母函数与加权最小二乘（<a href="A05-transformations-moments.html">A05</a> 3.4；<a href="A11-linear-regression.html">A11</a> 3.3、3.6；<a href="A12-glm.html">A12</a> 3.4）</div>
+  <p><strong>正态矩母函数。</strong>3.5 要算「累计利率 $X$ 是随机的，$e^{-X}$ 平均是多少」。如果 $X\sim\N(m,v)$，有现成公式 $\E[e^{tX}]=e^{mt+vt^2/2}$。取 $t=-1$ 得 $\E[e^{-X}]=e^{-m+v/2}$：均值带负号，方差的一半带正号。Vasicek 债券价格就是把这一个式子用上。</p>
+  <p><strong>加权最小二乘（WLS）。</strong>各个观测的噪声大小不一样，叫异方差。这时普通最小二乘（OLS）仍然无偏，但不再是方差最小的办法。补救是给噪声小的观测更大的权重：若 $\Var(\varepsilon_i)\propto1/w_i$，把每行乘以 $\sqrt{w_i}$，各行的误差方差就一样了。再对变换后的数据做 OLS，就是 WLS。A11 3.3 的高斯–马尔可夫定理说明它是线性无偏估计里方差最小的。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">利用率曲线与质押收益（<a href="E06-defi-lending.html">E06</a> 3.2；<a href="E05-crypto-mechanisms.html">E05</a> 3.5）</div>
+  <p>链上借贷池按「存款被借走了多大比例」自动定价。这个比例叫利用率：$U=B/S$，$B$ 是借出的总额，$S$ 是存入的总额。利率对利用率的曲线由两段直线拼成，中间有个拐点 $U_{\text{opt}}$：</p>
+  <ul>
+    <li>$U\le U_{\text{opt}}$ 时，借款利率 $r_b=r_0+s_1U/U_{\text{opt}}$，缓慢上升。</li>
+    <li>过了拐点，斜率陡增为 $s_2/(1-U_{\text{opt}})$，用高利率逼人还款。</li>
+  </ul>
+  <p>存款利率 $r_s=r_bU(1-\text{RF})$：只有被借走的那部分在生息，协议再留下比例为 RF 的储备。RF 叫储备因子。</p>
+  <p>质押收益是把 ETH 锁起来参与出块验证拿到的回报。E05 指出它包含三样东西：对增发稀释的补偿、罚没风险与锁定的代价，所以不能当作无风险利率。</p>
+</div>
+
+<h3>本章依赖哪些章，比它们多了什么</h3>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>前置章节</th><th>那里讲到哪里</th><th>本章多走的一步</th></tr></thead>
+<tbody>
+<tr><td>D02</td><td>单个期限的基差、资金费率的计算与统计性质</td><td>多个期限连成曲线；由资金费率的动态推出整条基差曲线</td></tr>
+<tr><td>D03</td><td>OU 过程的解、AR(1) 离散化、$\hat\kappa$ 的小样本偏差</td><td>假设短利率服从 OU，得到 Vasicek 模型；再推广到 CIR 与仿射结构</td></tr>
+<tr><td>D04</td><td>常数利率下的风险中性定价、Feynman–Kac</td><td>随机利率下的贴现、Riccati 方程、$\mathbb P$ 与 $\mathbb Q$ 之差</td></tr>
+<tr><td>A16、B09</td><td>PCA、收益率曲线的三个主成分</td><td>主成分与 Nelson–Siegel 因子描述的是同一组动法；该分析利率的水平还是变动；用因子暴露做对冲</td></tr>
+<tr><td>A11、A12</td><td>最小二乘、异方差、WLS</td><td>Nelson–Siegel 的轮廓最小二乘；短期限年化基差的异方差与按 $\tau^2$ 加权</td></tr>
+<tr><td>E06、E05</td><td>利用率曲线、质押收益的决定</td><td>利用率曲线向上弯，使期限利率高于「代入平均利用率」的值；「无风险」候选的尾部风险</td></tr>
+</tbody></table></div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>贴现因子</td><td>discount factor</td><td>$P(0,T)$：今天为「$T$ 时刻收到 1 美元」付的价格</td></tr>
+<tr><td>零息利率（即期利率）</td><td>zero-coupon (spot) rate</td><td>$z(T)=-\ln P(0,T)/T$：从今天到 $T$ 的平均利率</td></tr>
+<tr><td>远期利率</td><td>forward rate</td><td>今天就锁定的、未来 $[T_1,T_2]$ 这段时间的借贷利率</td></tr>
+<tr><td>瞬时远期利率</td><td>instantaneous forward rate</td><td>把远期的区间缩到极短，$T$ 那一瞬间的利率：$f(T)=-\partial\ln P(0,T)/\partial T$。零息利率是它从 0 到 $T$ 的平均</td></tr>
+<tr><td>平价利率</td><td>par yield</td><td>使付息债券价格恰好等于面值的票息率</td></tr>
+<tr><td>自举法</td><td>bootstrapping</td><td>由短到长，逐个用付息工具的价格解出贴现因子。和统计里的 Bootstrap（自助法，A10）不是一回事</td></tr>
+<tr><td>Nelson–Siegel 模型</td><td>Nelson–Siegel model</td><td>用水平、斜率、曲率三个因子和一个衰减尺度描述整条曲线</td></tr>
+<tr><td>轮廓最小二乘</td><td>profile least squares</td><td>衰减尺度 $\lambda$ 藏在指数里，直接估很麻烦。先把它固定住，其余参数就能用线性最小二乘直接算出；再逐个试 $\lambda$，选误差最小的</td></tr>
+<tr><td>短利率</td><td>short rate</td><td>此刻借极短时间的利率 $r_t$。短利率模型只描述它怎样变，再由此推出整条曲线</td></tr>
+<tr><td>仿射期限结构</td><td>affine term structure</td><td>$\ln P=A(\tau)-B(\tau)r$：对数债券价格是短利率的一次函数。「仿射」就是「一次项加常数」</td></tr>
+<tr><td>Feller 条件</td><td>Feller condition</td><td>CIR 中 $2\kappa\theta\ge\sigma^2$：利率不会触及 0</td></tr>
+<tr><td>久期</td><td>duration</td><td>$-\frac1P\frac{dP}{dy}$：收益率升 1 个百分点，价格大约跌百分之几</td></tr>
+<tr><td>凸性</td><td>convexity</td><td>$\frac1P\frac{d^2P}{dy^2}$：价格–收益率曲线有多弯。久期是直线近似，凸性用来补上弯的那部分</td></tr>
+<tr><td>期限溢价</td><td>term premium</td><td>长期利率中超出「预期未来短利率平均」的部分，主要来自真实概率 $\mathbb P$ 与定价概率 $\mathbb Q$ 之差</td></tr>
+<tr><td>利用率曲线</td><td>utilization (kink) rate model</td><td>DeFi 借贷池的定价规则：利用率越高利率越高，过了拐点后急升</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>D02：复利口径、基差、资金费率</li>
+      <li>D03：OU 过程、Itô 引理（随机过程的链式法则）；D04：风险中性定价</li>
+      <li>A16 / B09：PCA；A11：最小二乘与异方差</li>
+      <li>A05：矩母函数；E06：利用率曲线</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>在贴现因子、零息、远期、平价利率之间来回换算，手算自举</li>
+      <li>拟合 Nelson–Siegel，说清三个因子的含义，以及 $\lambda$ 为什么常常估不准</li>
+      <li>推导 Vasicek 与 CIR 的债券价格，解释曲线形状与凸性项</li>
+      <li>用久期、凸性与因子暴露做对冲，并知道久期对冲在什么情况下失效</li>
+      <li>把资金费率、期货基差、DeFi 利率与质押收益放进同一个期限结构框架，并识别其中的风险与估计偏差</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：同一个问题，五种报价</h2>
+<p>设想你在一家加密基金做数据工作。风控要给一笔「6 个月后才能收回的 USDC 应收款」估值，期权组要一个「无风险利率」，交易组想知道季度合约的基差贵不贵。手上的数字有：1 周到 1 年的交割期货价格、每 8 小时一次的资金费率、借贷协议上 USDC 的浮动利率（APY）、ETH 质押收益率。</p>
+<p>朴素的做法是挑一个看起来像无风险利率的数字（比如 USDC 存款 APY），对所有期限都用它贴现。这样做有三个问题。</p>
+<ul>
+  <li><strong>口径不同。</strong>有的报价是单期利率，有的是简单年化，有的是对数年化，还有的是假设当前利率一整年不变、算出来的 APY。直接比较会差出几十个基点（1 个基点是万分之一，记作 1bp）。</li>
+  <li><strong>期限不同。</strong>浮动利率只是此刻的成本，6 个月的平均成本取决于利用率怎样变。期货基差在不同到期日也差别很大。</li>
+  <li><strong>风险不同。</strong>基差背后是交易所倒闭的风险与杠杆需求。存款利率背后是协议与稳定币的风险。质押收益以 ETH 计价，还有罚没与锁定。</li>
+</ul>
+<p>固定收益的语言处理前两个问题。口径的问题，靠<strong>贴现因子</strong> $P(0,T)$ 解决：它就是「$T$ 时刻的 1 美元，今天值多少美元」，是一个价格，没有口径可言。看一个例子。三份报价都写着「10%」，都用来给 6 个月后的 100 万 USDC 估值：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>「10%」的意思</th><th>6 个月贴现因子</th><th>100 万 USDC 今天值</th></tr></thead>
+<tbody>
+<tr><td>APR，每天计息</td><td>$(1+0.10/365)^{-182.5}=0.9512$</td><td>95.12 万</td></tr>
+<tr><td>简单年化，半年付 5%</td><td>$1/1.05=0.9524$</td><td>95.24 万</td></tr>
+<tr><td>APY</td><td>$1.10^{-0.5}=0.9535$</td><td>95.35 万</td></tr>
+</tbody></table></div>
+<p>同一个「10%」，估值最多差了约 2200 美元。换算成贴现因子以后，才能放在一起比。</p>
+<p>期限的问题，靠把各个 $T$ 的贴现因子连成一条<strong>曲线</strong>解决。没有报价的期限，用插值或模型补上。有了曲线，还可以接着问：它每天怎样变动？我的持仓对它有多敏感？</p>
+<p>风险的问题没有一劳永逸的解法，但这个框架能把它量出来：同一期限上两条曲线的差，就是某种风险的价格。对方可能违约，差额叫信用利差；有人愿意为加杠杆多付钱，叫杠杆溢价；把钱锁得更久要求的补偿，叫期限溢价。</p>
+<p>和传统市场相比，加密市场有四个特点：</p>
+<ul>
+  <li>没有央行锚定的基准利率。</li>
+  <li>期限很短，交割合约通常不超过一年。</li>
+  <li>同一种「利率」在不同平台差别很大。</li>
+  <li>利率与风险往往一起升高。牛市里杠杆需求推高资金费率与基差；暴跌时它们常常变成负值，也就是期货比现货便宜，叫贴水。</li>
+</ul>
+<p>3.1–3.6 讲传统工具，3.7–3.8 再把它们放到这些特点之下检验。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 曲线的四种表示与连续复利</h3>
+<p>市场上有四种常见的报价方式。它们描述的是同一条曲线，只是问法不同：</p>
+<ul>
+  <li><strong>贴现因子</strong> $P(T)$：$T$ 年后的 1 美元，今天值多少？</li>
+  <li><strong>零息利率</strong> $z(T)$：把钱从今天一直放到 $T$，平均每年赚多少？</li>
+  <li><strong>远期利率</strong> $f$：今天就约好利率，等到将来某一段时间才真正借钱，利率该是多少？</li>
+  <li><strong>平价利率</strong> $c$：一张定期付息、到期还本的债券，票息定成多少，才刚好按面值卖出？</li>
+</ul>
+<p>贴现因子最基本，其余三个都从它算出来。记 $P(T)=P(0,T)$，$T$ 以年为单位。利率为正时 $0\lt P(T)\le1$。$P(T)$ 通常随 $T$ 递减：钱收到得越晚越不值钱。只有在远期利率为负的那一段，它才会反过来上升。</p>
+
+<div class="box def" id="fx-1">
+  <div class="box-title">贴现因子、零息利率、远期利率、平价利率</div>
+  <p>$$z(T)=-\frac{\ln P(T)}{T},\qquad f(T_1,T_2)=\frac{\ln P(T_1)-\ln P(T_2)}{T_2-T_1},\qquad f(T)=-\frac{\partial\ln P(T)}{\partial T},\qquad c(T_n)=\frac{1-P(T_n)}{\sum_{i=1}^n\delta_iP(T_i)}.$$</p>
+  <ul>
+    <li>$z$ 是连续复利的零息利率。</li>
+    <li>$f(T_1,T_2)$ 是 $[T_1,T_2]$ 这一段的远期利率，也用连续复利。$f(T)$ 是瞬时远期，也就是把这一段缩到极短。</li>
+    <li>$c(T_n)$ 是平价利率。债券在 $T_1\lt\dots\lt T_n$ 付息，每个计息区间长 $\delta_i=T_i-T_{i-1}$，每次的票息是 $c\,\delta_i$，也就是按简单利率计。</li>
+  </ul>
+  <p>如果一年复利 $m$ 次，零息利率写成 $z_m$，满足 $P=(1+z_m/m)^{-mT}$。它与连续复利的换算是 $z=m\ln(1+z_m/m)$。</p>
+</div>
+<p>第一个式子就是把 $P(T)=e^{-z(T)T}$ 倒过来解。换算口径时，同一个贴现因子会得到不同的利率数字：连续复利 5.5%，写成半年复利是 5.5763%，写成年复利是 5.6541%。复利次数越少，报出来的数字越大。</p>
+
+<p><strong>远期利率为什么是这个公式。</strong>不需要任何模型，只要没有人能空手赚到钱。思路是：用两张零息债券拼出一笔「将来的借款」，它今天不花一分钱，利率却已经锁定。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{0 时刻：买入 1 份 }T_1\text{ 零息债券，卖出 }P(T_1)/P(T_2)\text{ 份 }T_2\text{ 零息债券} && \text{净成本 }P(T_1)-\tfrac{P(T_1)}{P(T_2)}P(T_2)=0 \\
+&T_1\text{：收到 1；}\quad T_2\text{：付出 }P(T_1)/P(T_2) && \text{等于在 }T_1\text{ 借入 1，到 }T_2\text{ 归还} \\
+&\text{锁定的连续复利利率 }f\text{ 满足 }e^{f(T_2-T_1)}=\frac{P(T_1)}{P(T_2)} && \text{两边取对数，就是定义里的 }f(T_1,T_2) \\
+&f(T_1,T_2)=\frac{T_2z(T_2)-T_1z(T_1)}{T_2-T_1} && \text{代入 }\ln P(T)=-Tz(T)
+\end{aligned}
+$$
+</div>
+<p>代数字看一次。设 $P(1)=0.960789$、$P(2)=0.904837$，两者相除得 1.0618。这个组合今天净成本为 0，第 1 年末收到 1 美元，第 2 年末还 1.0618 美元。所以第二年的借款利率今天就锁定了，$\ln1.0618=6\%$。如果有人报的远期利率高于 6%，就用这个组合按 6% 借入，再按他的报价借给他，白赚差价。如果报价低于 6%，就反过来：向他借入，把组合倒过来做，按 6% 借出。</p>
+
+<p><strong>零息利率是远期利率的平均。</strong>把 0 到 $T$ 切成很多小段，每一段有自己的瞬时远期。从今天一直放到 $T$，等于把这些小段依次走完：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ln P(T) &= \ln P(0)+\int_0^T\frac{\partial\ln P(s)}{\partial s}ds=-\int_0^Tf(s)\,ds && P(0)=1\text{，它的对数是 0；再用瞬时远期的定义} \\
+z(T) &= \frac1T\int_0^Tf(s)\,ds && \text{两边除以 }-T \\
+f(T) &= \frac{d}{dT}\big[Tz(T)\big]=z(T)+T\,z'(T) && \text{反过来，对 }Tz(T)\text{ 求导（乘积法则）}
+\end{aligned}
+$$
+</div>
+<p>最后一行说：远期 = 零息 + $T\times$ 零息曲线的坡度 $z'$。道理和平均分一样：考完新的一科，平均分升了，说明新这一科的分数高于原来的平均。所以零息曲线上升（$z'\gt0$）时，远期在零息之上；下降时，远期在零息之下。</p>
+<p>还要留意坡度前面乘的 $T$。零息曲线在 10 年处的坡度只要有一点点误差，到了远期上就放大 10 倍。3.2 会看到这件事的后果。</p>
+
+<p><strong>平价利率从哪里来。</strong>按定义，付息债券的价格等于面值。面值取 1，各期票息和到期本金的现值加起来是 1：$c\sum_i\delta_iP(T_i)+P(T_n)=1$。解出 $c$，就是定义里的公式。</p>
+<p>平价利率也是远期利率的一种平均，只是用的是简单远期利率 $F_i$，而且各期权重不同。推导的思路是：先把 $1-P(T_n)$ 拆成每一期贴现因子的下降量，再把每一期的下降量写成利率。</p>
+<div class="derive">
+$$
+\begin{aligned}
+1-P(T_n) &= \sum_{i=1}^n\big[P(T_{i-1})-P(T_i)\big] && \text{中间各项前后抵消，只剩首尾；}P(T_0)=1 \\
+&= \sum_{i=1}^n\delta_iP(T_i)F_i,\qquad F_i=\frac1{\delta_i}\Big(\frac{P(T_{i-1})}{P(T_i)}-1\Big) && F_i\text{ 是 }[T_{i-1},T_i]\text{ 的简单远期利率} \\
+c(T_n) &= \sum_{i=1}^n\omega_iF_i,\qquad \omega_i=\frac{\delta_iP(T_i)}{\sum_j\delta_jP(T_j)} && \text{代入平价公式；}\omega_i\gt0,\ \sum\omega_i=1
+\end{aligned}
+$$
+</div>
+<p>等间隔付息时，权重 $\omega_i$ 随 $i$ 递减，因为越远的现金流贴现越多。曲线上升时，近端的远期比较低，权重却更大，所以平价利率被拉低，通常略低于同口径的零息利率。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：从三个零息利率算出其余三种表示</div>
+  <p class="step"><b>第 1 步</b>算贴现因子。连续复利零息利率 $z(1)=4\%$、$z(2)=5\%$、$z(3)=5.5\%$，所以 $P(1)=e^{-0.04}=0.960789$，$P(2)=e^{-0.10}=0.904837$，$P(3)=e^{-0.165}=0.847894$。</p>
+  <p class="step"><b>第 2 步</b>算 1 年期远期。$f(0,1)=4\%$；$f(1,2)=2\times5\%-1\times4\%=6\%$；$f(2,3)=3\times5.5\%-2\times5\%=6.5\%$。零息从 5% 到 5.5% 只升了 0.5 个百分点，但要把三年的平均拉到 5.5%，第三年自己得有 6.5%。</p>
+  <p class="step"><b>第 3 步</b>算年付息的平价利率。$\sum P=0.960789+0.904837+0.847894=2.713520$，$c(3)=(1-0.847894)/2.713520=5.6055\%$。同理 $c(1)=4.0811\%$，$c(2)=5.1008\%$。</p>
+  <p class="step"><b>第 4 步</b>换成同一口径再比较。3 年零息利率换成年复利是 $e^{0.055}-1=5.6541\%$，比平价利率 5.6055% 高 4.9bp。这与「曲线上升时平价略低于零息」一致。图 1 默认的前三个节点就是本例，读数和 Python [1] 都给出同样的数。</p>
+</div>
+
+<div class="viz" id="viz-rep">
+  <p class="viz-title"><span class="viz-no">图 1</span>同一条曲线的四种表示</p>
+  <p class="viz-desc">这张图让你看到：改动几个零息利率，另外三种表示会怎样跟着变。左图是零息 $z(T)$、瞬时远期 $f(T)$ 和年付息平价利率 $c(T)$（$T=1..10$），右图是贴现因子 $P(T)$。五个滑块是 1、2、3、5、10 年节点的零息利率（连续复利）。节点之间没有报价，要靠插值补上，有两种办法：「零息线性」让 $z$ 在节点之间走直线，「远期分段常数」让 $\ln P$ 在节点之间走直线。1 年以内的零息取 1 年节点的值。</p>
+  <div class="controls" id="ctl-rep"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rep-r" style="height:340px"></div>
+    <div class="sc-chart" id="ch-rep-p" style="height:340px"></div>
+  </div>
+  <div id="ro-rep"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认值：核对读数中的 $P(1..3)$、1 年远期与平价利率是否等于算例 1。</li>
+      <li>在「零息线性」和「远期分段常数」之间切换，观察左图瞬时远期曲线的形状。</li>
+      <li>把 $z(10)$ 拖到 2%。这时长端低于短端，叫曲线倒挂。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>切换插值方式时，1–3 年的贴现因子、1 年远期与平价利率不变，因为它们只用到节点。5 年和 10 年的平价要用到插值出的 $P(4)$、$P(6..9)$，两种方式会有一点差别，默认节点下只有 0.2–0.5bp。</li>
+      <li>瞬时远期的形状差别很大。「零息线性」的远期在节点处跳跃，呈锯齿状；「远期分段常数」则是一级级台阶。同样的报价，远期长什么样很大程度上由插值方式决定。</li>
+      <li>上升的区段远期在零息之上，倒挂的区段远期在零息之下。</li>
+      <li>把 $z(10)$ 拉到 2% 后，$P(10)$ 比 $P(5)$ 还大，5 到 10 年的远期利率必然有负的部分，与怎么插值无关。插值决定的是负得多厉害：「远期分段常数」是整段 −1.8%；「零息线性」从 6.3 年起转负，到 10 年处约 −5.6%。</li>
+      <li>比较平价和零息，要先换成同一口径。图上平价是年复利、零息是连续复利，直接看会差出约 $z^2/2$。把零息换成年复利 $e^z-1$ 以后：上升段平价略低（2 年 5.10% 对 5.13%）。倒挂段平价略高：10 年零息是 2.02%，平价在「零息线性」下是 2.24%，在「远期分段常数」下是 2.21%。倒挂时近端的远期较高，在平价里的权重又较大，所以把平价拉高了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) $P(2)=0.92$，2 年零息利率（连续、年复利）各是多少？(b) $z(1)=3\%$、$z(2)=4\%$，$[1,2]$ 的远期是多少？(c) 为什么说零息利率是远期利率的平均，而平价利率是另一种加权平均？</p>
+  <p><strong>答</strong>：(a) 连续复利 $-\ln0.92/2=4.169\%$；年复利 $0.92^{-1/2}-1=4.257\%$。(b) $2\times4\%-3\%=5\%$。(c) $z(T)=\frac1T\int_0^Tf$，每一小段时间的瞬时远期权重相同。平价利率平均的是简单远期 $F_i$，权重是 $\delta_iP(T_i)$：近端的现金流贴现得少，所以权重更大。</p>
+</details>
+
+<h3>3.2 自举法与远期的噪声放大</h3>
+<p>3.1 假设零息利率已经知道。可是在传统市场里，只有短端有零息工具，例如短期国库券。中长端交易的是付息国债与利率互换，它们报的是价格或平价利率。怎样从平价利率倒推出贴现因子？</p>
+<p><strong>自举法</strong>从最短的工具开始，由短到长一个一个解。每多用一个工具，只多出一个还不知道的贴现因子，所以一次解一个方程就够了。方程说的是：前面各期票息的现值，加上最后一期票息与本金的现值，等于面值。</p>
+<div class="derive">
+$$
+\begin{aligned}
+c_n\sum_{i=1}^{n-1}\delta_iP(T_i)+(1+c_n\delta_n)P(T_n) &= 1 && \text{第 }n\text{ 个平价工具：现值之和 = 面值 1} \\
+P(T_n) &= \frac{1-c_n\sum_{i\lt n}\delta_iP(T_i)}{1+c_n\delta_n} && P(T_1),\dots,P(T_{n-1})\text{ 已由前面的工具解出}
+\end{aligned}
+$$
+</div>
+<p>用解出来的贴现因子重新给每个输入工具定价，结果和市场报价完全一致。代价有两个。没有报价的期限完全由插值决定，就像图 1 那样。前面一步的误差也会带进后面每一步。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：由 1–3 年平价利率自举贴现因子</div>
+  <p class="step"><b>第 1 步</b>年付息平价利率 $c_1=4\%$、$c_2=4.5\%$、$c_3=5\%$（$\delta=1$）。1 年期只有一笔现金流 1.04，所以 $P(1)=1/1.04=0.961538$。</p>
+  <p class="step"><b>第 2 步</b>2 年期：第 1 年的票息用刚解出的 $P(1)$ 贴现，$P(2)=(1-0.045\times0.961538)/1.045=(1-0.043269)/1.045=0.915532$。</p>
+  <p class="step"><b>第 3 步</b>3 年期：前两年的票息用 $P(1)$、$P(2)$ 贴现，$P(3)=\big(1-0.05\times(0.961538+0.915532)\big)/1.05=(1-0.093854)/1.05=0.862997$。</p>
+  <p class="step"><b>第 4 步</b>换成利率。连续复利零息 $z=-\ln P/T=3.9221\%,\ 4.4125\%,\ 4.9115\%$；1 年远期 $\ln(P(1)/P(2))=4.9029\%$，$\ln(P(2)/P(3))=5.9094\%$。平价利率每年只升 50bp，远期每年升约 100bp。</p>
+  <p class="step"><b>核对</b>图 2 默认的前三个平价利率就是本例。Python [2] 给出同样的数，并用全部 5 个工具重新定价，误差在 $10^{-16}$ 量级，也就是只剩计算机的舍入误差。</p>
+</div>
+
+<p><strong>远期放大噪声。</strong>报价总有误差，例如来自买卖价差，或者各个报价不是同一时刻记下的。设每个零息利率的误差 $\varepsilon_i$ 相互独立，标准差都是 $s$。代入 3.1 的远期公式：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat f(T_{i-1},T_i)-f(T_{i-1},T_i) &= \frac{T_i\varepsilon_i-T_{i-1}\varepsilon_{i-1}}{T_i-T_{i-1}} && \text{代入 }\hat z_i=z_i+\varepsilon_i\text{，真值部分相减抵消} \\
+\operatorname{sd}\big(\hat f-f\big) &= s\,\frac{\sqrt{T_i^2+T_{i-1}^2}}{T_i-T_{i-1}} && \varepsilon_i,\varepsilon_{i-1}\text{ 独立，方差可以直接相加}
+\end{aligned}
+$$
+</div>
+<p>分子里，误差先乘上了期限 $T$；分母里，又除以很短的间隔。所以远期的误差约为零息误差的 $\sqrt2\,T/\Delta T$ 倍，其中 $\Delta T=T_i-T_{i-1}$ 是网格间隔。期限越长、网格越密，放大越厉害。</p>
+<p>Python [2] 设零息误差只有 2bp。每年一个点时，9–10 年远期的误差标准差已经是 26.9bp。改成每季度一个点，最后一段的误差涨到 111bp，与公式算出的 111.7bp 吻合。报价本身很准，推出来的远期却差了 1 个百分点以上。所以实务中很少直接报自举出来的远期，而是先对曲线做<strong>平滑</strong>，这是 3.3 的内容。</p>
+<p><strong>加密市场的对应物。</strong>每张交割合约直接给出曲线上的一个点，也就是年化基差 $\ln(F/S)/T$（D02），不需要自举。它和零息利率一样，是「对数价格比除以期限」，所以前面的远期公式可以照用。但它等于 $r-q+\pi$，不是纯粹的美元利率，不能直接拿来贴现美元。麻烦还在别处：到期日很稀疏，短期限年化基差的噪声又极大。设 $F/S$ 的相对误差是 $\delta$，年化时要除以 $T$。同样是 1bp 的误差，7 天合约年化后要乘 365/7，变成 52bp。两张短期合约之间的远期基差，几乎没有信息。</p>
+
+<div class="viz" id="viz-boot">
+  <p class="viz-title"><span class="viz-no">图 2</span>自举法与远期的噪声放大</p>
+  <p class="viz-desc">左图是自举：拖动 1–5 年的年付息平价利率，看解出的零息利率（连续复利）与 1 年远期（阶梯线）。右图是噪声实验，看报价有一点误差时，零息和远期各会歪多少。真实曲线是一条 10 年的平滑曲线，每年一个点。给每个平价报价加上独立噪声，标准差为 $\sigma_q$，再重新自举。灰色阶梯是真实远期，其他颜色的阶梯是 5 次加噪后的远期，蓝线是其中一次加噪后的零息曲线。读数中的误差标准差来自 300 次重复，图上没有全部画出。读数会比上文 Python [2] 的 26.9bp 大，默认设置下 9→10 年远期约 35bp。原因是 Python [2] 把噪声直接加在零息利率上，这里加在平价报价上，自举之后 10 年零息的误差已经从 2bp 放大到约 2.5bp。</p>
+  <div class="controls" id="ctl-boot"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-boot-l" style="height:340px"></div>
+    <div class="sc-chart" id="ch-boot-r" style="height:340px"></div>
+  </div>
+  <div id="ro-boot"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认值就是算例 2：核对 $P(1..3)$ 与远期。</li>
+      <li>把 $c_4$ 拖到 6%、$c_5$ 拖到 5%，看左图的 1 年远期。</li>
+      <li>右图把报价噪声 $\sigma_q$ 从 1bp 调到 8bp，多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$c_4=6\%$、$c_5=5\%$ 时，零息曲线只是弯了一下，远期却大幅跳动：3→4 年冲到约 9%，4→5 年跌到 1% 以下。原因是平均值只动一点，就要靠单独那一年动很多才能凑出来。</li>
+      <li>右图中，加噪后的零息曲线几乎贴着真值，远期阶梯却上下乱跳，而且越靠长端越乱。读数里 9→10 年远期的误差标准差是 10 年零息的 10 倍以上。</li>
+      <li>$\sigma_q$ 加倍，两个误差都加倍，比值基本不变。放大倍数由期限和网格决定，与噪声大小几乎无关。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) 1 年平价 3%、2 年平价 4%（年付息），求 $P(2)$。(b) 零息报价误差 1bp、每半年一个点，9.5–10 年远期的误差标准差约多少？(c) 为什么不能把 7 天和 14 天交割合约隐含的「远期基差」当作市场对第二周的预期？</p>
+  <p><strong>答</strong>：(a) $P(1)=1/1.03=0.970874$，$P(2)=(1-0.04\times0.970874)/1.04=0.924197$。(b) $1\times\sqrt{100+90.25}/0.5=27.6$bp。(c) 远期基差是 $\big[\ln(F_{14}/S)-\ln(F_7/S)\big]/\Delta T$，$\Delta T$ 只有 7 天。两个对数价格比各有 1bp 的独立误差时，相减后是 $\sqrt2$bp，再乘 365/7，年化误差约 74bp。此外，两张合约的流动性与溢价不同，也混在这个差里。</p>
+</details>
+
+<h3>3.3 Nelson–Siegel：三个因子描述一条曲线</h3>
+<p>自举法精确拟合每个报价，所以连报价里的噪声也一起拟合了。另一条路是反过来：先规定曲线只能取某一类光滑的形状，这类形状只用几个数就能定下来，再用最小二乘找出最贴近报价的那一条。</p>
+<p>最常用的是 Nelson 与 Siegel（1987）的模型，下文简称 NS。它从<strong>远期曲线</strong>出发，认为远期由三部分相加：一个常数，一个从短端开始按指数衰减的项，再加一个先升后降的「驼峰」项。</p>
+
+<div class="box def" id="fx-2">
+  <div class="box-title">Nelson–Siegel 模型</div>
+  <p>$$f(\tau)=\beta_0+\beta_1e^{-\tau/\lambda}+\beta_2\frac\tau\lambda e^{-\tau/\lambda},\qquad z(\tau)=\beta_0+\beta_1\underbrace{\frac{1-e^{-\tau/\lambda}}{\tau/\lambda}}_{\ell_1(\tau)}+\beta_2\underbrace{\Big[\frac{1-e^{-\tau/\lambda}}{\tau/\lambda}-e^{-\tau/\lambda}\Big]}_{\ell_2(\tau)}.$$</p>
+  <p>$\tau\gt0$ 是期限。$\lambda\gt0$ 是衰减的时间尺度，与 $\tau$ 同单位：$\lambda$ 越大，衰减越慢。不少文献改用衰减率 $1/\lambda$ 来写。$\beta_0,\beta_1,\beta_2\in\R$ 是三个系数，也叫因子。</p>
+  <p>$\ell_0\equiv1$、$\ell_1$、$\ell_2$ 叫载荷，说的是某个因子变动 1 个单位时，期限 $\tau$ 的利率跟着变多少。它们分别称为水平、斜率、曲率载荷。</p>
+</div>
+
+<p>左边的远期公式是假设，右边的零息公式要推出来。思路是：零息是远期的平均，所以把远期的三项各自从 0 到 $\tau$ 取平均，再看期限极短和极长时剩下什么。</p>
+<div class="derive">
+$$
+\begin{aligned}
+z(\tau) &= \frac1\tau\int_0^\tau f(s)\,ds && \text{3.1：零息是远期的平均} \\
+\frac1\tau\int_0^\tau e^{-s/\lambda}ds &= \frac{\lambda}{\tau}\big(1-e^{-\tau/\lambda}\big)=\ell_1(\tau) && \text{第二项：指数函数直接积分} \\
+\frac1\tau\int_0^\tau\frac s\lambda e^{-s/\lambda}ds &= \frac{\lambda}{\tau}\int_0^{x}ue^{-u}du=\frac1x\big(1-e^{-x}-xe^{-x}\big)=\ell_1-e^{-x} && \text{第三项：}u=s/\lambda,\ x=\tau/\lambda\text{，分部积分} \\
+\tau\to0:\ \ell_1\to1,\ \ell_2\to0 &\Rightarrow z(0^+)=\beta_0+\beta_1 && \text{期限极短时 }\ell_1=1-x/2+O(x^2) \\
+\tau\to\infty:\ \ell_1,\ell_2\to0 &\Rightarrow z(\infty)=\beta_0 && \text{期限极长时，后两项都衰减到 0}
+\end{aligned}
+$$
+</div>
+<p>常数项平均后还是 $\beta_0$，第二项平均后是 $\ell_1$，第三项平均后是 $\ell_1-e^{-x}$，也就是 $\ell_2$。零息公式就推出来了。最后两行再说明三个参数各管一段：</p>
+<ul>
+  <li>$\beta_0$ 是<strong>长端水平</strong>。期限足够长时，利率趋于它。</li>
+  <li>$\beta_0+\beta_1$ 是<strong>短端</strong>，也就是此刻的瞬时短利率。于是 $-\beta_1$ 等于「长端减短端」，它是曲线的斜率。</li>
+  <li>$\beta_2$ 管<strong>中段</strong>：$\beta_2\gt0$ 时往上鼓，$\beta_2\lt0$ 时往下凹。</li>
+</ul>
+<p>$\lambda$ 决定中段鼓在哪个期限。$\ell_2$ 在 $x=\tau/\lambda\approx1.7933$ 处取最大值 0.2984（Python [3]），所以 $\lambda=1$ 年时，曲率因子对 1.79 年附近的利率影响最大。Diebold 与 Li（2006）把衰减率固定为每月 0.0609，相当于 $\lambda=1.368$ 年，曲率峰值约在 30 个月。如果一个驼峰不够用，Svensson（1994）的扩展再加一个驼峰项。</p>
+<p>把许多天的曲线排成一张表，每行一天、每列一个期限，就得到矩阵 $Z_{t,j}=\sum_k\beta_{k,t}\ell_k(\tau_j)$。无论有多少天、多少个期限，它的秩不超过 3，因为每一行都只是三条载荷曲线的加权和。G07 3.2 讨论的低秩矩阵，这就是一个例子。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：$\beta=(6\%,-3\%,2\%)$、$\lambda=1$ 年的曲线</div>
+  <p class="step"><b>第 1 步</b>算 $\tau=2$ 处的载荷。$x=2$，$e^{-2}=0.135335$，$\ell_1=(1-0.135335)/2=0.432332$，$\ell_2=0.432332-0.135335=0.296997$。</p>
+  <p class="step"><b>第 2 步</b>零息利率：$z(2)=6\%-3\%\times0.432332+2\%\times0.296997=6\%-1.2970\%+0.5940\%=5.2970\%$。</p>
+  <p class="step"><b>第 3 步</b>远期利率：$f(2)=6\%-3\%\times0.135335+2\%\times2\times0.135335=6\%-0.4060\%+0.5413\%=6.1353\%$。它高于 $z(2)$，说明曲线还在上升。</p>
+  <p class="step"><b>第 4 步</b>换成 $\tau=0.5$：$\ell_1=0.786939$，$\ell_2=0.180408$，$z(0.5)=6\%-2.3608\%+0.3608\%=4.0000\%$。短端极限是 $\beta_0+\beta_1=3\%$，长端是 6%，这条曲线从 3% 升向 6%。</p>
+  <p class="step"><b>核对</b>图 3 的默认参数就是本例，把读数期限 $\tau^*$ 设为 2 或 0.5 即可对照。Python [3] 打印同样的载荷与利率。</p>
+</div>
+
+<div class="viz" id="viz-nsl">
+  <p class="viz-title"><span class="viz-no">图 3</span>Nelson–Siegel 的载荷与曲线分解</p>
+  <p class="viz-desc">这张图让你看到一条曲线怎样由三块拼成。左图是三个载荷 $\ell_0,\ell_1,\ell_2$ 随期限的变化，竖线标出曲率载荷的峰值 $1.7933\lambda$。右图把曲线拆成 $\beta_0$、$\beta_1\ell_1$、$\beta_2\ell_2$ 三条细线，加起来就是粗线画的零息曲线，虚线是瞬时远期。读数给出期限 $\tau^*$ 处的数值。</p>
+  <div class="controls" id="ctl-nsl"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-nsl-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-nsl-c" style="height:330px"></div>
+  </div>
+  <div id="ro-nsl"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认就是算例 3：把 $\tau^*$ 设为 2 和 0.5，核对读数。</li>
+      <li>把 $\lambda$ 从 0.3 拖到 5，看左图驼峰的位置，以及 $\ell_1$ 衰减得多快。</li>
+      <li>把 $\beta_1$ 调成正数，曲线倒挂。再把 $\beta_2$ 调成 −4%，中段凹下去。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\ell_1$ 从 1 一路衰减到 0；$\ell_2$ 从 0 升到 0.2984 再回落，峰值的竖线随 $\lambda$ 同比例移动。</li>
+      <li>$\lambda=5$ 时，在 10 年以内 $\ell_1$ 只降到 0.43，$\ell_2$ 几乎一路上升，峰值要到 9 年。一个降、一个升，加起来接近常数 $\ell_0$，期限越短越是如此。三条载荷变得难以区分，三个系数就估不准，本节末尾再讲。</li>
+      <li>零息曲线在 $\tau\to0$ 处等于 $\beta_0+\beta_1$，在长端趋于 $\beta_0$。</li>
+      <li>远期曲线的驼峰更明显，也更靠近短端。默认参数下远期约在 2.5 年见顶，零息在 10 年内一直上升。原因是零息是远期的平均，平均会把起伏抹平，也会反应得慢一些。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>拟合：轮廓最小二乘。</strong>现在手上有期限 $\tau_1,\dots,\tau_m$ 上的观测 $y_j$，它们可以是零息利率，也可以是年化基差。要找的是让加权误差平方和最小的参数：$\min_{\beta,\lambda}\sum_jw_j\big(y_j-\bm\ell(\tau_j;\lambda)\T\bm\beta\big)^2$，其中 $\bm\ell(\tau_j;\lambda)$ 把三个载荷排成一个向量，$w_j$ 是第 $j$ 个观测的权重。</p>
+<p>难点只在 $\lambda$，它藏在指数里。但只要把 $\lambda$ 固定住，三个载荷就都是已知数，剩下的是普通的线性回归，$\bm\beta$ 有现成公式。所以办法是：给一个 $\lambda$，解出最好的 $\bm\beta$，记下加权误差平方和（SSE）；换一个 $\lambda$ 再来一次；最后挑 SSE 最小的 $\lambda$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat{\bm\beta}(\lambda) &= \big(L_\lambda\T WL_\lambda\big)^{-1}L_\lambda\T W\bm y && L_\lambda\text{ 的第 }j\text{ 行为 }(1,\ell_1(\tau_j),\ell_2(\tau_j))\text{，}W=\operatorname{diag}(w_j)\text{（A11）} \\
+\text{SSE}(\lambda) &= \big\|W^{1/2}\big(\bm y-L_\lambda\hat{\bm\beta}(\lambda)\big)\big\|^2 && \text{每个 }\lambda\text{ 都配上它最好的 }\bm\beta\text{，误差就只是 }\lambda\text{ 的函数} \\
+\hat\lambda &= \argmin_\lambda\text{SSE}(\lambda),\qquad \hat{\bm\beta}=\hat{\bm\beta}(\hat\lambda) && \text{在一条线上逐点试，或用黄金分割搜索}
+\end{aligned}
+$$
+</div>
+<p>$\text{SSE}(\lambda)$ 这条曲线就叫「轮廓」。原来要同时找四个参数，现在只要沿一条线搜索 $\lambda$，每一步做一次线性回归。Python [3] 另外用 scipy 的 <code>least_squares</code> 直接拟合四个参数来对照，结果一致：$\lambda$ 分别是 0.1147 和 0.1153。</p>
+<p><strong>加密基差曲线要加权。</strong>年化基差是 $y_j=\ln(F_j/S)/\tau_j$。设 $F_j/S$ 的相对误差的标准差是 $\delta$，来源是买卖价差和报价不同步。除以 $\tau_j$ 之后，误差的标准差变成 $\delta/\tau_j$：7 天合约的噪声是 1 年合约的 52 倍。</p>
+<p>前置回顾说过，噪声越小的观测，权重应该越大。最优权重是方差的倒数（A11 3.3），也就是 $w_j\propto1/\Var(\varepsilon_j)\propto\tau_j^2$。如果每个点权重相等，拟合出的曲线会被最短的几张合约牵着走。</p>
+<p>差别有多大？Python [3] 模拟了 8 个期限（7 天到 1 年），真实参数是 $\beta=(7\%,5\%,-4\%)$、$\lambda=0.12$ 年，每种噪声大小各做 150 次。拟合曲线偏离真实曲线多少，用均方根误差（RMSE）衡量：</p>
+<ul>
+  <li>$\delta=1$bp 时，等权的 OLS 中位数为 7.3bp，加权的 WLS 为 3.5bp，误差减半。</li>
+  <li>$\delta=3$bp 时，曲线的误差是 OLS 16.3bp、WLS 11.6bp，差别不算悬殊。单看系数就差得很远：$\hat\beta_0$ 的误差标准差，OLS 达到 196bp，WLS 只有 20bp。原因是等权拟合常把 $\lambda$ 推到搜索范围的边缘，这时 $\beta_0$ 与 $\beta_1$ 可以一个很大、一个很小，互相抵消。</li>
+</ul>
+<p><strong>$\lambda$ 为什么难估准。</strong>$\lambda$ 远大于最长期限时，所有的 $x=\tau/\lambda$ 都很小，$\ell_1\approx1-x/2$、$\ell_2\approx x/2$。两者相加约等于 1，正好是 $\ell_0$。三列载荷之间几乎有固定的线性关系，这叫近似共线：同一条曲线可以用许多组差别很大的 $\bm\beta$ 拼出来。</p>
+<p>条件数衡量共线有多严重，数值越大，噪声被放大得越厉害。Python [3] 中 $\lambda=0.12$ 年时条件数是 15.7，$\lambda=3$ 年时是 1624。遇到这种情况，单个 $\beta$ 没有意义，只有拟合出的曲线可信。实务中常固定 $\lambda$，只估 $\beta$。</p>
+
+<div class="viz" id="viz-nsfit">
+  <p class="viz-title"><span class="viz-no">图 4</span>拟合加密基差曲线：等权 vs 按 $\tau^2$ 加权</p>
+  <p class="viz-desc">这张图比较两种拟合办法谁更接近真相。左图横轴是到期天数，画出 8 张交割合约的观测点、真实曲线和 OLS、WLS 两条拟合曲线，误差棒是 ±2 个标准差。右图是两种权重下的轮廓 $\text{SSE}(\lambda)/\min\text{SSE}$，两轴都是对数轴，竖线是真实的 $\lambda$。八个期限是 7、14、30、60、91、182、273、365 天，为假设值。真实年化基差曲线为 Nelson–Siegel：$\beta_0=7\%$、$\beta_2=-4\%$、$\lambda=0.12$ 年，$\beta_1$ 可调。观测 = 真值 + 噪声，噪声标准差是 $\delta/\tau$。</p>
+  <div class="controls" id="ctl-nsfit"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-nsfit-c" style="height:340px"></div>
+    <div class="sc-chart" id="ch-nsfit-p" style="height:340px"></div>
+  </div>
+  <div id="ro-nsfit"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认价格噪声 $\delta=1$bp：重新采样几次，比较 OLS 和 WLS 两条曲线在 30 天以后偏离「真实」多少。</li>
+      <li>把 $\delta$ 调到 4bp。</li>
+      <li>把真实 $\beta_1$ 调成 −4%。这时短端低于长端，是债券市场里常见的形状。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>OLS 努力去穿过 7 天、14 天这两个噪声最大的点，结果在中长端偏离真值。WLS 给它们的权重很小，几乎不理会短端噪声。</li>
+      <li>读数里有 40 次重复的 RMSE 中位数，这些重复没有画出来。$\delta$ 在 0.3bp 以上时，WLS 几乎总是低于 OLS。$\delta$ 只有 0.2bp 时两者很接近，偶尔会反过来，因为这时误差主要来自 $\lambda$ 的搜索网格不够细。优势有多大随 $\beta_1$ 而变：$\delta=1$bp 时 WLS 约为 OLS 的 35%–90%，$\delta=4$bp 时约为 30%–75%。</li>
+      <li>右图的轮廓曲线在真实 $\lambda$ 附近很平坦，意思是换一个 $\lambda$，误差几乎不变。所以一次样本的 $\hat\lambda$ 可以离真值很远，曲线拟合却仍然不错：数据本身分不清该选哪个 $\lambda$。</li>
+      <li>$\delta=4$bp 时，OLS 的 $\hat\lambda$ 大多远离真值 0.12，常贴近搜索下限 0.01，有时跑到上限 3。WLS 多数留在真值附近，但个别样本也会跑到搜索范围的任一端。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) $\beta=(5\%,2\%,0)$ 的 Nelson–Siegel 曲线是什么形状？短端、长端各是多少？(b) 为什么拟合时先固定 $\lambda$？(c) 年化基差的噪声与期限成反比，若改为拟合「未年化」的 $\ln(F/S)$，权重应该怎样设？</p>
+  <p><strong>答</strong>：(a) 单调下降，也就是倒挂。短端是 $\beta_0+\beta_1=7\%$，长端是 5%。(b) 固定 $\lambda$ 后，问题对 $\beta$ 是线性的，有现成公式，只需要再对 $\lambda$ 做一维搜索。另外 $\lambda$ 常常估不准，干脆固定它，可以避免几个 $\beta$ 一正一负地剧烈抵消。(c) 未年化的 $\tau_jy_j$ 噪声标准差都是 $\delta$，所以等权就行。它与对年化值按 $\tau_j^2$ 加权是同一个目标函数，因为 $\big(\tau_jy_j-\tau_jz(\tau_j)\big)^2=\tau_j^2\big(y_j-z(\tau_j)\big)^2$。</p>
+</details>
+
+<h3>3.4 PCA 看曲线怎样变动</h3>
+<p>Nelson–Siegel 回答「一天的曲线长什么样」。风险管理更关心另一个问题：曲线每天怎样变？几十个期限的利率一起动，背后有几种独立的动法？</p>
+<p>先看理论上该得到什么。假设 $m$ 个期限的日变动 $\Delta\bm y_t$ 由 3.3 的三个因子驱动，再加上一点测量噪声：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Delta\bm y_t &= L\,\Delta\bm\beta_t+\bm\varepsilon_t && L=(\bm\ell_0,\bm\ell_1,\bm\ell_2)\in\R^{m\times3}\text{，}\bm\varepsilon_t\text{ 为测量噪声，}\Cov=s^2I \\
+\Cov(\Delta\bm y_t) &= L\Sigma_\beta L\T+s^2I && \text{因子与噪声独立，两份协方差相加；}\Sigma_\beta=\Cov(\Delta\bm\beta_t) \\
+\text{特征值} &= \mu_k+s^2\ (k\le3),\qquad s^2\ (k\gt3) && \mu_k\text{ 是秩 3 矩阵 }L\Sigma_\beta L\T\text{ 的特征值；加 }s^2I\text{ 只把每个特征值抬高 }s^2
+\end{aligned}
+$$
+</div>
+<p>这里 $L$ 是把三条载荷曲线并排放成的矩阵，每行一个期限。从最后一行能读出两个结论。</p>
+<p><strong>第一，主成分和 Nelson–Siegel 因子说的是同一组动法。</strong>前三个主成分的方向，张成的空间就是 $L$ 各列张成的空间。也就是说，三个主成分都能写成 $\ell_0,\ell_1,\ell_2$ 的<strong>可逆线性组合</strong>，反过来也行。两者并不逐个相等：主成分之间必须互相垂直，而 $\ell_0,\ell_1,\ell_2$ 并不正交。</p>
+<p><strong>第二，弱的成分会被噪声淹没。</strong>天数有限时，第 $k$ 个成分能不能分辨出来，要看 $\mu_k$ 与噪声方差 $s^2$ 比有多大，也要看天数。$\mu_k$ 太小，这个方向就和噪声混在一起。天数 $n$ 越多，能分辨的 $\mu_k$ 越小，门槛的量级约为 $s^2\sqrt{m/n}$：8 个期限、1500 天时约 $0.07s^2$。</p>
+<p>Python [4] 用 8 个期限、1500 天的数据来检验。日因子标准差（水平、斜率、曲率）是 6、4、5bp，噪声是 0.5bp。结果有三点：</p>
+<ul>
+  <li>前 3 个主成分解释 96.58%、2.76%、0.30% 的波动，合计 99.64%。绝大部分波动只有一种动法，就是整条曲线一起升降。手写的计算与 scikit-learn 的 <code>PCA</code> 一致。</li>
+  <li>再看三个主成分的载荷，也就是特征向量在各期限上的取值。它们的变号次数是 0、1、2。不变号，表示各期限同向动，是水平；变号一次，表示一端升、另一端降，是斜率；变号两次，表示中段和两端反向动，是曲率。NS 的 $\ell_0,\ell_1,\ell_2$ 自己都不变号。主成分会变号，是因为它们必须互相垂直：第一个各处同号，与它垂直的就一定有正有负。</li>
+  <li>NS 的三个载荷投影到前 3 个主成分的空间里，长度保留了 1.0000、1.0000、0.9999，几乎没有损失，印证了第一个结论。</li>
+</ul>
+<p><strong>用水平还是用变动？</strong>收益率的水平高度持续：今天的利率和昨天几乎一样，接近随机游走。对水平做 PCA，第一个成分几乎吸收全部方差，Python [4] 里是 99.05%。这个数字主要反映样本期内利率整体往哪边漂，换一段时间就变，和 A14 讲的伪回归是同一类问题。所以分析风险、做对冲，要用<strong>变动</strong>。</p>
+<p><strong>在加密市场用 PCA 的前提。</strong>合约的期限每天缩短。今天还剩 30 天的合约，10 天后只剩 20 天。直接对各合约的基差做 PCA，会把「期限变短」也当成「曲线变动」。应该先用 3.3 的加权 NS 拟合出每天的曲线，再从曲线上读出固定期限（7、30、90、180 天）的值，最后对这些值的变动做 PCA。加密市场最长的期限只有一年，曲率成分通常很难与噪声分开。</p>
+
+<div class="viz" id="viz-pca">
+  <p class="viz-title"><span class="viz-no">图 5</span>收益率曲线变动的主成分</p>
+  <p class="viz-desc">这张图让你看到三种动法的形状，以及噪声大时第三种怎样消失。左图是前三个主成分的载荷，横轴是期限；灰色虚线是由真实协方差算出的「总体主成分」，作为标准答案。主成分的正负号可以随意翻转，这里约定前两个在 10 年处为正，曲率成分在 2–3 年处为正。右图是前 6 个主成分的解释比例，对数轴。数据是 8 个期限（0.25–10 年）的日变动，由 Nelson–Siegel 因子（$\lambda=1.5$ 年）加独立测量噪声生成，因子的日标准差可调。切到「水平」时，因子改为高度持续的 AR(1)，对收益率水平做 PCA。</p>
+  <div class="controls" id="ctl-pca"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pca-l" style="height:340px"></div>
+    <div class="sc-chart" id="ch-pca-v" style="height:340px"></div>
+  </div>
+  <div id="ro-pca"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认参数：数一数三个载荷各变号几次。</li>
+      <li>把「曲率 sd」调到 1bp、「噪声 sd」调到 2bp，多次重新采样。</li>
+      <li>把按钮从「日变动」切换到「水平」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认下三条载荷依次是「同号」「一次变号」「两次变号」，前三个成分合计超过 99%，与灰色的总体主成分几乎重合。</li>
+      <li>曲率弱、噪声大时，第三个特征值降到噪声水平附近。第三条载荷的形状随重新采样乱变，变号次数不再稳定为 2：它已经和噪声分不开，不能再当作「曲率」来解释。</li>
+      <li>「水平」模式下，前三个成分合计接近 100%（约 99.99%），第三个成分被压到 0.1% 左右。第一个成分在 96%–99.6% 之间，每次重新采样都变不少。原因是水平高度持续，1500 天的数据里真正独立的信息并不多。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么第一个主成分不完全等于「平行移动」？(b) 测量噪声方差 $s^2$ 对主成分方向有什么影响？对特征值呢？(c) 为什么对加密基差要先插值到固定期限再做 PCA？</p>
+  <p><strong>答</strong>：(a) 主成分是 $L\Sigma_\beta L\T$ 的特征向量，不是载荷本身。本章模型中因子相互独立，但载荷不正交：斜率载荷 $\ell_1$ 在每个期限都是正的，短端最大。所以斜率因子一动，各期限也会同向动一点，这部分波动并进了第一个成分，使它在短端略高。(b) $s^2I$ 不改变特征向量，只把每个特征值加 $s^2$。这是对真实协方差说的；样本有限时，接近 $s^2$ 的成分，方向的估计很不稳定。(c) 合约期限每天缩短，同一列数据代表的期限在变。不插值，就把「期限变化」当成了「曲线变动」。</p>
+</details>
+
+<h3>3.5 短利率模型：Vasicek 与 CIR</h3>
+<p>Nelson–Siegel 只描述形状。它不说曲线明天会变成什么样，也不保证各期限的价格之间没有套利机会。短利率模型换了一个思路：只描述一个量，也就是此刻借极短时间的利率 $r_t$ 怎样随机变化，再由它推出所有期限的债券价格。既然所有价格出自同一个 $r_t$、同一套定价规则，彼此之间就自动没有套利。</p>
+<p>怎样从 $r_t$ 得到债券价格？今天存 1 美元，按短利率不断滚动，到 $T$ 时变成 $e^{\int_t^Tr_sds}$。反过来，$T$ 时刻的 1 美元，折到今天是 $e^{-\int_t^Tr_sds}$。未来的 $r_s$ 是随机的，所以要在风险中性测度 $\mathbb Q$ 下取平均。这就是零息债券的价格：</p>
+$$P(t,T)=\E_{\mathbb Q}\Big[\exp\Big(-\int_t^Tr_s\,ds\Big)\,\Big|\,r_t\Big],\qquad\tau=T-t.$$
+<p><strong>Vasicek（1977）：短利率是 OU 过程。</strong>在 $\mathbb Q$ 下，$dr_t=\kappa(\theta-r_t)dt+\sigma dW_t$。$\kappa\gt0$ 是回到均值的速度，$\theta$ 是长期均值，$\sigma\gt0$ 是波动的大小。</p>
+<p>推导的路线是：先由 D03 的解写出 $r_s$，再把它从 0 到 $\tau$ 积分，得到累计利率 $\int_0^\tau r_sds$。它是许多正态冲击的加权和，所以也是正态的。于是只需要算出均值 $m$ 与方差 $v$，最后套用前置回顾里的 $\E[e^{-X}]=e^{-m+v/2}$。推导中会反复出现同一个量，先给它一个记号：$B(\tau)=(1-e^{-\kappa\tau})/\kappa$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+r_s &= \theta+(r_0-\theta)e^{-\kappa s}+\sigma\int_0^se^{-\kappa(s-u)}dW_u && \text{D03 3.9 的解} \\
+\int_0^\tau r_s\,ds &= \theta\tau+(r_0-\theta)B(\tau)+\sigma\int_0^\tau\Big(\int_u^\tau e^{-\kappa(s-u)}ds\Big)dW_u && \text{对 }s\text{ 积分，交换次序（随机 Fubini）} \\
+&= \theta\tau+(r_0-\theta)B(\tau)+\sigma\int_0^\tau B(\tau-u)\,dW_u && \text{算出括号：}\int_u^\tau e^{-\kappa(s-u)}ds=B(\tau-u) \\
+m(\tau) &:= \E\Big[\int_0^\tau r_s\,ds\Big]=\theta\tau+(r_0-\theta)B(\tau) && \text{Itô 积分的均值为 0，只剩前两项} \\
+v(\tau) &:= \Var\Big[\int_0^\tau r_s\,ds\Big]=\sigma^2\int_0^\tau B(w)^2dw=\frac{\sigma^2}{\kappa^2}\Big(\tau-B-\frac{\kappa B^2}{2}\Big) && \text{Itô 等距；换元 }w=\tau-u \\
+P(0,\tau) &= \E\big[e^{-\int r}\big]=\exp\Big(-m(\tau)+\tfrac12v(\tau)\Big) && \text{A05：}\E e^{-X}=e^{-m+v/2}
+\end{aligned}
+$$
+</div>
+<p>第二、三行的意思是：$u$ 时刻的一次冲击 $dW_u$，会影响 $u$ 之后的所有利率，但影响按 $e^{-\kappa(s-u)}$ 逐渐消退。把它对以后的影响全加起来，正好是 $B(\tau-u)$。第五行用的 Itô 等距是说：这种加权和的方差，等于系数平方的积分。同一行最后一个等号要把 $B(w)^2$ 展开逐项积分，再用 $\tfrac{1-e^{-2\kappa\tau}}{2\kappa}=B-\tfrac{\kappa B^2}{2}$ 合并，习题 5 会一步步走一遍。</p>
+<p>把 $m$ 和 $v$ 代进最后一行，整理成下面的样子：</p>
+
+<div class="box prop" id="fx-3">
+  <div class="box-title">Vasicek 债券价格与收益率曲线</div>
+  <p>$$P(0,\tau)=e^{A(\tau)-B(\tau)r_0},\quad B=\frac{1-e^{-\kappa\tau}}\kappa,\quad A=\Big(\theta-\frac{\sigma^2}{2\kappa^2}\Big)(B-\tau)-\frac{\sigma^2B^2}{4\kappa},$$</p>
+  <p>$$z(\tau)=y_\infty+(r_0-y_\infty)\frac{B(\tau)}{\tau}+\frac{\sigma^2}{4\kappa}\cdot\frac{B(\tau)^2}{\tau},\qquad y_\infty=\theta-\frac{\sigma^2}{2\kappa^2}.$$</p>
+  <p>条件：$\mathbb Q$ 下 $r$ 是常参数的 OU 过程。$B/\tau$ 正是 Nelson–Siegel 的斜率载荷（取 $\lambda=1/\kappa$）。最后一项叫<strong>凸性项</strong>，它非负，在 $\tau\to0$ 与 $\tau\to\infty$ 时都趋于 0。</p>
+</div>
+<p>第二个式子是由 $z=-\ln P/\tau$ 得到的。先写出 $\tau z=m-v/2$，代入 $m$ 和 $v$：</p>
+<p>$$\tau z=m-v/2=\theta\tau+(r_0-\theta)B-\frac{\sigma^2}{2\kappa^2}(\tau-B)+\frac{\sigma^2B^2}{4\kappa}.$$</p>
+<p>含 $\tau$ 的两项合并成 $\theta\tau-\frac{\sigma^2}{2\kappa^2}\tau=y_\infty\tau$，含 $B$ 的两项合并成 $(r_0-\theta)B+\frac{\sigma^2}{2\kappa^2}B=(r_0-y_\infty)B$，再除以 $\tau$ 就是框里的式子。三项的含义是：</p>
+<ul>
+  <li>$y_\infty$ 是长期水平，期限很长时收益率趋于它。</li>
+  <li>$(r_0-y_\infty)B/\tau$ 是今天的利率偏离长期水平的部分。期限越长，它占的分量越小。</li>
+  <li>最后一项是凸性项，它让曲线中段略微抬高。</li>
+</ul>
+<p><strong>为什么长期收益率比 $\theta$ 低？</strong>原因是 Jensen 不等式。$e^{-x}$ 是向上弯的函数，所以「先折现再平均」大于「先平均再折现」：$\E e^{-X}\gt e^{-\E X}$。用一个极端例子算：1 年期债券，这一年的累计利率一半可能是 0、一半可能是 20%，平均 10%。债券价格是 $(1+e^{-0.2})/2=0.9094$，对应的收益率是 9.50%，比平均利率低了半个百分点。利率越不确定，债券越贵，收益率越低。在 Vasicek 里，期限很长时这个差正好是 $\sigma^2/(2\kappa^2)$。</p>
+<p>有两个名字相近的量，不要混淆。框里最后那个「凸性项」是正的，但它只是凸性影响的一部分，另一部分已经放进了 $y_\infty$。两部分合起来，利率的不确定性对收益率的总影响是 $-v(\tau)/(2\tau)$，它总是负的。图 7 右图画的「凸性效应」就是这个总影响。</p>
+
+<p><strong>CIR（1985）与一般的仿射结构。</strong>Vasicek 有一个缺点：正态分布两边都没有边界，利率可以变成负数。时间很长以后，$r$ 的平稳分布是 $\N(\theta,\sigma^2/2\kappa)$，所以 $\P(r\lt0)=\Phi(-\theta\sqrt{2\kappa}/\sigma)$，其中 $\Phi$ 是标准正态的分布函数。$\kappa=1$、$\theta=5\%$、$\sigma=3\%$ 时，这个概率是 0.92%。</p>
+<p>Cox、Ingersoll 与 Ross 的改法是让波动随利率一起变小：$dr_t=\kappa(\theta-r_t)dt+\sigma\sqrt{r_t}\,dW_t$。利率接近 0 时，随机波动也接近 0，只剩向均值回复的力量把它往上推。</p>
+<p>代价是 $\int r$ 不再是正态，上面的办法用不了，要改用偏微分方程。思路是：先由「没有套利」写出债券价格必须满足的方程；再猜答案的形式仍是 $e^{A-Br}$；代进去以后，偏微分方程就变成两个只含 $\tau$ 的常微分方程。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&e^{-\int_0^tr_sds}P(t,T)\ \text{是 }\mathbb Q\text{ 鞅} && \text{无套利：贴现价格是鞅（D04）} \\
+&\partial_tP+\kappa(\theta-r)\partial_rP+\tfrac12\sigma^2r\,\partial_{rr}P-rP=0,\quad P(T,T)=1 && \text{Itô 引理（D03 3.6）后令漂移为 0} \\
+&\text{猜 }P=e^{A(\tau)-B(\tau)r}:\ \partial_tP=-(A'-B'r)P,\ \partial_rP=-BP,\ \partial_{rr}P=B^2P && \tau=T-t\text{，所以对 }t\text{ 求导要变号} \\
+&-A'+B'r-\kappa\theta B+\kappa rB+\tfrac12\sigma^2rB^2-r=0\quad\forall r && \text{代入方程，再除以 }P \\
+&B'=1-\kappa B-\tfrac12\sigma^2B^2,\qquad A'=-\kappa\theta B,\qquad A(0)=B(0)=0 && r\text{ 的系数与常数项分别为 0}
+\end{aligned}
+$$
+</div>
+<p>第一行的「鞅」是指平均而言不涨不跌的过程：折现以后，持有债券既不白赚也不白亏。不涨不跌就是漂移为 0，这就得到第二行，它叫期限结构方程。第四行要对每个可能的 $r$ 都成立，所以 $r$ 的系数和常数项必须各自为 0，于是一个方程拆成了两个。</p>
+<p>含有 $B^2$ 的这种常微分方程叫 Riccati 方程。初值 $A(0)=B(0)=0$ 来自「到期时债券就值 1」。</p>
+<p>对 Vasicek 也可以走这条路。它的扩散项是 $\frac12\sigma^2\partial_{rr}P$，不含 $r$，所以 $\frac12\sigma^2B^2$ 归到常数项，得到 $B'=1-\kappa B$、$A'=-\kappa\theta B+\frac12\sigma^2B^2$。解出来正是前面用矩母函数得到的 $A$、$B$，两条路线互相验证。</p>
+<p>这个办法能成功，靠的是漂移和方差都只含 $r$ 的一次项与常数项。满足这个条件的模型都可以这样解：</p>
+
+<div class="box thm" id="fx-4">
+  <div class="box-title">仿射期限结构（Duffie &amp; Kan 1996 的一维情形）</div>
+  <p>设 $\mathbb Q$ 下 $dr=(a+br)dt+\sqrt{c+hr}\,dW$：漂移 $a+br$ 与方差 $c+hr$ 都是 $r$ 的仿射函数，也就是「常数加一次项」，而且参数使方差非负。则 $P(t,T)=e^{A(\tau)-B(\tau)r_t}$，其中 $A$、$B$ 满足 Riccati 方程 $B'=1+bB-\frac12hB^2$，$A'=-aB+\frac12cB^2$，$A(0)=B(0)=0$。CIR 的解为</p>
+  <p>$$B(\tau)=\frac{2(e^{\gamma\tau}-1)}{(\gamma+\kappa)(e^{\gamma\tau}-1)+2\gamma},\quad e^{A(\tau)}=\Big[\frac{2\gamma e^{(\kappa+\gamma)\tau/2}}{(\gamma+\kappa)(e^{\gamma\tau}-1)+2\gamma}\Big]^{2\kappa\theta/\sigma^2},\quad\gamma=\sqrt{\kappa^2+2\sigma^2}.$$</p>
+  <p>CIR 中若 <strong>Feller 条件</strong> $2\kappa\theta\ge\sigma^2$ 成立，则从正值出发的 $r_t$ 几乎必然（概率为 1）永不触及 0。不成立时会触及 0，并立即弹回。</p>
+</div>
+<p>两个模型都是特例：Vasicek 取 $a=\kappa\theta$、$b=-\kappa$、$c=\sigma^2$、$h=0$；CIR 取 $c=0$、$h=\sigma^2$，漂移相同。CIR 的解不用背，代回 Riccati 方程就能验证；本章末尾的验证块还用数值积分（RK4 方法）对照过。Feller 条件可以这样读：往上推的力量 $\kappa\theta$ 相对波动 $\sigma^2$ 足够大，利率就碰不到 0。</p>
+
+<div class="box example">
+  <div class="box-title">算例 4：Vasicek 的 2 年期债券</div>
+  <p class="step"><b>第 1 步</b>参数 $\kappa=0.5$、$\theta=5\%$、$\sigma=1\%$、$r_0=3\%$、$\tau=2$。先算 $B=(1-e^{-1})/0.5=0.632121/0.5=1.264241$。</p>
+  <p class="step"><b>第 2 步</b>算 $A$。$\sigma^2/(2\kappa^2)=0.0001/0.5=0.0002$，所以 $y_\infty=4.98\%$。$A=0.0498\times(1.264241-2)-0.0001\times1.264241^2/2=-0.036641-0.000080=-0.036721$。</p>
+  <p class="step"><b>第 3 步</b>算价格和收益率。$\ln P=A-Br_0=-0.036721-1.264241\times0.03=-0.074648$，$P=0.928070$，收益率 $z(2)=3.7324\%$。</p>
+  <p class="step"><b>第 4 步</b>用三项分解核对。$B/\tau=0.632121$，偏离项 $(r_0-y_\infty)B/\tau=-1.98\%\times0.632121=-1.2516\%$；凸性项 $\frac{0.0001}{2}\times1.598305/2=0.0040\%$。合计 $4.98\%-1.2516\%+0.0040\%=3.7324\%$。今天利率 3%，长期约 5%，未来两年还在回升的路上，所以 2 年期收益率落在两者之间。</p>
+  <p class="step"><b>核对</b>图 7 的默认参数就是本例（读数期限 2 年）。Python [5] 用两种办法检查：数值解 Riccati 方程，结果相同；随机模拟 2 万条利率路径再取平均，得到 $0.927978\pm0.000077$，与 0.928070 相差约 1.2 个标准误。</p>
+</div>
+
+<p><strong>曲线能有哪些形状？</strong>看三项分解。$r_0$ 远低于 $y_\infty$ 时，曲线上升；远高于时，曲线下降。凸性项自己是一个先升后降的驼峰，但它很小，只有 $r_0$ 接近 $y_\infty$、第二项几乎为 0 时，才能左右形状。</p>
+<p>Python [5] 在三组参数下逐个试 $r_0$，期限从 $\tau=10^{-4}$ 到 300 年，看哪些 $r_0$ 会出现驼峰。结果都与 $[y_\infty-\sigma^2/(4\kappa^2),\ y_\infty+\sigma^2/(2\kappa^2)]$ 这个区间一致，差别在搜索网格 $10^{-5}$ 以内。$\kappa=0.5$、$\sigma=1\%$ 时，这个区间只有 3bp 宽；$\sigma=5\%$ 时宽到 75bp。</p>
+<p>可见单因子模型的形状很有限。它还有一个更大的限制：所有期限的变动都由同一个 $r_t$ 带动，因此完全相关，产生不了 3.4 里那种各自独立的斜率与曲率变动。要描述它们，就得引入多个随机因子，也就是多因子仿射模型。</p>
+<p><strong>参数从哪里来：$\mathbb P$ 与 $\mathbb Q$。</strong>上面的 $\kappa,\theta,\sigma$ 都是定价概率 $\mathbb Q$ 下的参数。它们应该由<em>截面</em>拟合，也就是用当天整条曲线上各期限的价格来反推。如果改用短利率的<em>时间序列</em>做 AR(1)（D03 的精确离散化），估计出来的是真实概率 $\mathbb P$ 下的参数。</p>
+<p>两者差在哪里？D03 3.12 说，换测度只改变漂移。设 $W^{\mathbb Q}_t=W^{\mathbb P}_t+\eta t$，$\eta$ 是常数，叫风险的市场价格：一项资产的价格随 $W$ 同向波动时，每承担一单位波动，平均比无风险利率多拿 $\eta$ 的收益。把 $dW^{\mathbb P}=dW^{\mathbb Q}-\eta\,dt$ 代入模型，得到</p>
+<p>$$dr=\kappa(\theta_{\mathbb P}-\sigma\eta/\kappa-r)dt+\sigma dW^{\mathbb Q}.$$</p>
+<p>对照原来的形式，$\theta_{\mathbb Q}=\theta_{\mathbb P}-\sigma\eta/\kappa$，而 $\sigma$ 不变。所以定价用的长期均值，和历史上真实的长期均值，可以不一样。</p>
+<p>$\eta$ 的正负号要留意。利率上升时债券下跌，债券与 $W$ 是反向的。所以持有长债要拿到正的补偿，$\eta$ 必须是负数。这时 $\theta_{\mathbb Q}\gt\theta_{\mathbb P}$，长期利率被抬高。</p>
+<p>长期利率减去「预期未来短利率的平均」，叫<strong>期限溢价</strong>。它主要来自 $\theta_{\mathbb Q}$ 与 $\theta_{\mathbb P}$ 之差。严格说，里面还混着前面讲的凸性效应 $-v(\tau)/(2\tau)$，即使 $\eta=0$ 也在，不过算例 4 的参数下 10 年处只有约 −1.4bp。</p>
+<p>用时间序列估计还有一个毛病，就是 D03 讲过的 $\hat\kappa$ 偏大。3.8 会看到它在加密场景中的后果。</p>
+
+<div class="viz" id="viz-sr">
+  <p class="viz-title"><span class="viz-no">图 6</span>Vasicek 与 CIR 的利率路径</p>
+  <p class="viz-desc">这张图比较两个模型在利率接近 0 时的表现。左图是两个模型各 25 条 5 年路径。右图是 2000 条路径在 $T=5$ 年时利率 $r_T$ 的分布，黑线是 Vasicek 的精确正态密度。两个模型用相同的 $\kappa,\theta,r_0$；CIR 的 $\sigma_{\text{CIR}}$ 单独设置，取 $\sigma_{\text{CIR}}=\sigma_V/\sqrt\theta$ 时，两者在 $r=\theta$ 处的瞬时波动相同。读数给出负利率概率（模拟与解析各一个）、Feller 条件是否满足，以及 CIR 曾低于 1bp 的路径比例。步长是 1/200 年，CIR 每一步都用非中心 $\chi^2$ 分布精确抽样，没有离散化误差。</p>
+  <div class="controls" id="ctl-sr"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sr-p" style="height:340px"></div>
+    <div class="sc-chart" id="ch-sr-h" style="height:340px"></div>
+  </div>
+  <div id="ro-sr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认参数（$\sigma_V=3\%$、$\sigma_{\text{CIR}}=0.134$）：两个模型的分布有何不同？</li>
+      <li>把 $\sigma_V$ 调到 6%，看读数里 Vasicek 的负利率概率。</li>
+      <li>把 $\sigma_{\text{CIR}}$ 调到 0.45（违反 Feller 条件），多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认下两种分布中心都在 5% 附近。Vasicek 左右对称，有一小部分落在 0 以下，解析值约 0.9%。CIR 右偏，全部为正，没有路径低于 1bp，因为利率越低，它的波动越小。</li>
+      <li>$\sigma_V=6\%$ 时，Vasicek 第 5 年为负的概率升到约 12%，模拟值与解析值在抽样误差内一致。5 年内曾经为负的路径更多，约 80%：路径有很多次机会穿过 0。</li>
+      <li>$\sigma_{\text{CIR}}=0.45$ 时，CIR 路径频繁贴到 0 再弹回，约 93% 的路径曾低于 1bp，分布在 0 附近堆积。</li>
+      <li>Feller 条件只保证碰不到 0，不保证离 0 很远。默认的 $\kappa$、$\theta$ 下，$\sigma_{\text{CIR}}$ 不超过约 0.316 就满足条件。取 $\sigma_{\text{CIR}}=0.30$ 时仍有约 30% 的路径曾低于 1bp，取 0.25 时约 3%–5%。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-yc">
+  <p class="viz-title"><span class="viz-no">图 7</span>短利率模型推出的收益率曲线</p>
+  <p class="viz-desc">这张图让你看到：只改今天的短利率和几个参数，整条曲线会怎样变。左图粗线是当前 $r_0$ 下的收益率曲线，细线是 $r_0\in\{1\%,3\%,5\%,7\%,9\%\}$ 的一族曲线，水平虚线是长端极限（Vasicek 为 $y_\infty$），圆点是用 4000 条模拟路径算出的收益率（1、2、5、10 年）。下方小图只画当前曲线，纵轴自动缩放，用来看几个 bp 的驼峰。右图是凸性效应 $z(\tau)-z_{\sigma\to0}(\tau)$，单位 bp：收益率比「直接代入预期短利率路径」低多少。CIR 的波动参数取 $\sigma/\sqrt\theta$，使它与 Vasicek 在 $\theta$ 处的瞬时波动相同。</p>
+  <div class="controls" id="ctl-yc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-yc-c" style="height:340px"></div>
+    <div class="sc-chart" id="ch-yc-x" style="height:340px"></div>
+  </div>
+  <div class="sc-chart" id="ch-yc-z" style="height:240px"></div>
+  <div id="ro-yc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认就是算例 4：核对 $\tau^*=2$ 时的 $B$、$A$、$P$ 与收益率。</li>
+      <li>把 $\sigma$ 调到 5%，再把 $r_0$ 调到 4.5% 附近。这时 $y_\infty=4.5\%$，正好在驼峰区间里。</li>
+      <li>切换到 CIR，比较右图两个模型的凸性效应。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$r_0$ 低于长端时曲线上升，高于长端时曲线下降。</li>
+      <li>驼峰很小，左图几乎看不出，要看下方小图。$\sigma=5\%$、$r_0=4.5\%$ 时，曲线先升约 10bp，约 2.5 年见顶；$r_0=4.75\%$ 时只升约 2bp，约 1 年见顶。</li>
+      <li>$\sigma=5\%$ 时，会出现驼峰的 $r_0$ 理论上是 4.25% 到 5%。$r_0$ 越靠近下端，顶点的期限越长；越靠近上端，顶点越靠近 $\tau=0$。</li>
+      <li>凸性效应总是负的，随期限与 $\sigma$ 增大。Vasicek 在 10 年处，$\sigma=1\%$ 时只有约 −1.4bp，$\sigma=5\%$ 时约 −35bp。$\sigma$ 变成 5 倍，效应变成 25 倍，因为它与 $\sigma^2$ 成正比。</li>
+      <li>模拟的圆点落在公式曲线上。$\sigma=1\%$ 时偏差在 ±3bp 内。$\sigma=5\%$ 时，每个圆点的标准误约 4–5bp，四个点里偏得最多的那个常差 5–10bp。</li>
+      <li>$r_0$ 较低时，CIR 的凸性效应比 Vasicek 小，因为 CIR 在低利率时波动小。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) Vasicek 中 $\kappa=1$、$\theta=4\%$、$\sigma=2\%$，$y_\infty$ 是多少？(b) 为什么长期收益率低于 $\theta$？(c) CIR 中 $\kappa=0.5$、$\theta=4\%$，$\sigma$ 最大为多少时 Feller 条件成立？</p>
+  <p><strong>答</strong>：(a) $4\%-0.0004/2=3.98\%$。(b) 债券价格是 $e^{-\int r}$ 的期望。$e^{-x}$ 是凸函数，所以 $\E e^{-X}\gt e^{-\E X}$：价格比「代入平均利率」算出来的高，收益率就低。不确定性越大（$\sigma$ 大、$\kappa$ 小），差得越多。(c) $\sigma^2\le2\times0.5\times0.04=0.04$，所以 $\sigma\le0.2$。</p>
+</details>
+
+<h3>3.6 久期与凸性</h3>
+<p>前面几节都在描述曲线。这一节换到持仓的角度：手里有一个债券组合，收益率变动 $\Delta y$，它的价值变多少？每次都重新定价当然可以，但我们常常只想要一个数，能马上估出「利率升 1 个百分点，大约亏多少」。这个数就是久期。</p>
+<p>先看最简单的情形：所有现金流 $\{(t_i,\mathrm{CF}_i)\}$ 都用同一个收益率 $y$（连续复利）贴现，价格是 $P(y)=\sum_i\mathrm{CF}_ie^{-yt_i}$。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">久期与凸性</div>
+  <p>$$D=-\frac1P\frac{dP}{dy}=\sum_it_iw_i,\qquad C=\frac1P\frac{d^2P}{dy^2}=\sum_it_i^2w_i,\qquad w_i=\frac{\mathrm{CF}_ie^{-yt_i}}{P},\qquad \frac{\Delta P}{P}=-D\,\Delta y+\tfrac12C\,\Delta y^2+O(\Delta y^3).$$</p>
+  <ul>
+    <li>$w_i$ 是第 $i$ 笔现金流的现值占总价的比例。现金流为正时 $w_i\gt0$，而且 $\sum w_i=1$。</li>
+    <li>$D$ 是现金流时间的加权平均，叫 Macaulay 久期：平均要等多少年才收回钱。</li>
+    <li>$C$ 是时间平方的加权平均。$C-D^2=\sum w_i(t_i-D)^2\ge0$，它是现金流时间的方差。</li>
+  </ul>
+  <p>价格对收益率的相对敏感度叫修正久期。用连续复利时，它就等于 Macaulay 久期；用年复利口径时，修正久期是 $D/(1+y)$。DV01 $=P\cdot D\cdot10^{-4}$ 把它换成钱：收益率升 1bp，大约亏多少。</p>
+</div>
+<p>为什么「平均等多久」恰好等于「价格有多敏感」？求一次导就看到了，因为 $e^{-yt_i}$ 对 $y$ 求导会带出一个 $t_i$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{dP}{dy} &= -\sum_it_i\mathrm{CF}_ie^{-yt_i}=-P\sum_it_iw_i && \text{逐项求导，每项带出 }-t_i\text{；再用 }w_i\text{ 的定义} \\
+\frac{d^2P}{dy^2} &= \sum_it_i^2\mathrm{CF}_ie^{-yt_i}=P\sum_it_i^2w_i && \text{再求一次，又带出一个 }-t_i \\
+P(y+\Delta y) &= P+P'\Delta y+\tfrac12P''\Delta y^2+\tfrac16P'''(\xi)\Delta y^3 && \text{泰勒展开，最后一项是余项} \\
+\frac{\Delta P}{P} &= -D\Delta y+\tfrac12C\Delta y^2+O(\Delta y^3) && \text{减去 }P\text{，再除以 }P
+\end{aligned}
+$$
+</div>
+<p>零息债券只有一笔现金流，所以 $D=T$、$C=T^2$。期限越长，对利率越敏感。</p>
+<p>只用久期，等于用一条切线代替价格曲线。现金流为正时 $C\gt0$，价格–收益率曲线向上弯，处处在切线之上。所以不管利率升还是降，久期近似总是<strong>低估</strong>新价格，误差约 $\frac12C\Delta y^2$。把凸性补上，误差就降到 $\Delta y^3$ 量级。</p>
+
+<div class="box example">
+  <div class="box-title">算例 5：3 年期、票息 5% 的年付息债券</div>
+  <p class="step"><b>第 1 步</b>算价格。面值 100，现金流 5、5、105，$y=5\%$（连续复利）。贴现因子 $e^{-0.05}=0.951229$、$e^{-0.10}=0.904837$、$e^{-0.15}=0.860708$；现值 4.756147、4.524187、90.374338，相加得 $P=99.654672$。</p>
+  <p class="step"><b>第 2 步</b>算久期。$D=(1\times4.756147+2\times4.524187+3\times90.374338)/99.654672=284.927534/99.654672=2.859149$。它接近 3 年，因为九成的价值在最后一笔。</p>
+  <p class="step"><b>第 3 步</b>算凸性。$C=(4.756147+4\times4.524187+9\times90.374338)/99.654672=836.221933/99.654672=8.391197$。</p>
+  <p class="step"><b>第 4 步</b>设收益率升 1 个百分点，$\Delta y=+100$bp，也就是 0.01。久期近似给出 $-2.8591\%$；加上凸性，$-2.8591\%+\frac12\times8.3912\times0.0001=-2.8172\%$；重新定价的精确值是 $-2.8176\%$。久期近似差 4.15bp，加凸性后只差 0.04bp。</p>
+  <p class="step"><b>核对</b>图 8 的默认参数就是本例；Python [6] 列出 $\pm50$ 到 $\pm300$bp 的误差。</p>
+</div>
+
+<p><strong>对冲与它的前提。</strong>久期对冲的做法是：再卖出另一张债券，使两边的 DV01 相等，利率一动，盈亏就抵消。但它只对<em>平行移动</em>有效，也就是假定所有期限的利率变动一样多。</p>
+<p>更好的做法是分因子来看。对面值 1 的零息债券，第 $k$ 个因子变动 1 个单位，$T$ 年期利率就变动 $\ell_k(T)$，价格变化是 $-T\,P(T)\,\ell_k(T)$，这叫该债券对这个因子的暴露。载荷可以用 NS 的，也可以用 PCA 的。要消掉几个因子的暴露，就需要几个对冲工具，解几个方程。</p>
+<p>Python [6] 的例子：持有 1 单位 7 年期零息债券，基准曲线与图 9 相同，$P(2)=0.9188$、$P(7)=0.7303$。久期对冲只用 2 年期，要求两边的 $T\,P(T)$ 相等，数量是 $-\frac{7P(7)}{2P(2)}=-2.78$ 单位，负号表示卖出。</p>
+<p>两因子对冲用 2 年期和 10 年期，数量记作 $n_2$、$n_{10}$，要求水平（$k=0$）和斜率（$k=1$）的总暴露都是 0：</p>
+<p>$$7P(7)\,\ell_k(7)+n_2\cdot2P(2)\,\ell_k(2)+n_{10}\cdot10P(10)\,\ell_k(10)=0,\qquad k=0,1.$$</p>
+<p>两个方程解两个未知数，得到 $n_2=-0.43$、$n_{10}=-0.68$。对冲以后，还剩多少盈亏（P&amp;L）波动？以未对冲时的标准差为 100%：</p>
+<ul>
+  <li>只有平行移动时，水平、斜率、曲率因子的日标准差依次是 6、0、0bp。久期对冲剩约 0.2%，两因子对冲剩约 0.1%。两种都很好。</li>
+  <li>三个因子都在动时，日标准差依次是 6、4、3bp。久期对冲剩 22.6%，两因子对冲剩 1.6%。</li>
+</ul>
+<p>久期对冲为什么会漏掉这么多？本例中斜率因子升 10bp 时，2 年期利率升 5.5bp，7 年期只升 2.1bp。久期对冲却假定两者升得一样多，对冲的那一边就动过头了。</p>
+<p>真实的因子载荷是不知道的，要从数据里估计。用 [4] 估计的 PCA 载荷来做，对冲比例是 $-0.34$ 和 $-0.71$，与用真实载荷算出的接近。</p>
+<p><strong>加密市场的久期。</strong>期现套利是买现货、卖期货，剩余期限为 $\tau$。期货价 $F=Se^{b\tau}$，$b$ 是年化基差，所以 $\partial F/\partial b\approx\tau S$：基差扩大 $\Delta b$，期货空头浮亏约 $S\tau\Delta b$。这里的「基差久期」就是剩余期限。6 个月的合约，年化基差升 10 个百分点，浮亏约 $0.5\times10\%=5\%$ 的名义价值。基差到期才会收敛，前提是保证金撑得到那一天（D02 3.8）。</p>
+
+<div class="viz" id="viz-dur">
+  <p class="viz-title"><span class="viz-no">图 8</span>价格–收益率曲线：久期与凸性近似</p>
+  <p class="viz-desc">这张图让你看到直线近似差在哪里，加上弯曲能补回多少。左图蓝线是精确价格曲线，橙色虚线是久期切线，绿色点线是久期 + 凸性的抛物线，竖线标出 $y+\Delta y$。右图是近似误差，即精确值减近似值，横轴是 $\Delta y$，单位是 bp of price，也就是价格的万分之一。债券每年付息，面值 100，收益率为连续复利。</p>
+  <div class="controls" id="ctl-dur"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dur-p" style="height:330px"></div>
+    <div class="sc-chart" id="ch-dur-e" style="height:330px"></div>
+  </div>
+  <div id="ro-dur"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认就是算例 5：核对 $P$、$D$、$C$ 与 +100bp 时的三个数。</li>
+      <li>把期限调到 30 年、票息调到 0，变成零息债券。</li>
+      <li>把 $\Delta y$ 从 −300 拖到 +300bp。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>久期近似的误差在 $\Delta y$ 两侧都是正的，呈抛物线，因为精确价格总在切线之上。</li>
+      <li>加凸性后，默认债券的误差小一到两个数量级。误差的符号随 $\Delta y$ 改变，因为剩下的主要是三阶项。</li>
+      <li>30 年零息的 $D=30$、$C=900$。±300bp 下，久期近似的误差达 3000–5600bp of price，即价格的 30%–56%；补上凸性后仍有约 1000–1500bp。期限很长、变动又很大时，二阶近似也不够，应该直接重新定价。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-hedge">
+  <p class="viz-title"><span class="viz-no">图 9</span>久期对冲 vs 两因子对冲</p>
+  <p class="viz-desc">这张图比较两种对冲各留下多少风险。左图是两种对冲后每日 P&amp;L 的直方图（3000 次模拟），右图是未对冲、久期对冲、两因子对冲的 P&amp;L 标准差，对数轴。持仓是 1 单位 7 年零息债券。久期对冲只用 2 年零息，使 DV01 相等；两因子对冲用 2 年 + 10 年零息，消掉水平与斜率的暴露。基准曲线是 NS：$\beta=(4.5\%,-1\%,1\%)$、$\lambda=1.5$ 年。曲线的日变动由 NS 三因子生成，标准差可调，再按变动后的曲线精确重新定价。</p>
+  <div class="controls" id="ctl-hedge"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-hedge-h" style="height:330px"></div>
+    <div class="sc-chart" id="ch-hedge-b" style="height:330px"></div>
+  </div>
+  <div id="ro-hedge"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「斜率 sd」与「曲率 sd」都调到 0，只剩平行移动。</li>
+      <li>先只加斜率（4bp），再加曲率（3bp）。</li>
+      <li>斜率和曲率调回 0，把「水平 sd」调到 30bp，看大幅平移时两种对冲的差别。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>只有平行移动、「水平 sd」在默认的 6bp 时，两种对冲后的 P&amp;L 标准差都不到未对冲的 1%。</li>
+      <li>加入斜率后，久期对冲的残余跳到未对冲的 20% 以上（4bp 时约 22%），两因子对冲仍几乎为 0。再加曲率，两因子对冲的残余升到 1%–2%，这是没有被对冲的第三个因子留下的风险。</li>
+      <li>「水平 sd」很大时，即使只有平行移动，久期对冲也会留下看得见的残余。原因是两边的 DV01 配平了，凸性带来的盈亏没有配平：7 年零息的凸性是 49，2 年零息只有 4，卖出 2.78 份也补不上。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 2 年零息债券（$y=5\%$ 连续）在 +50bp 时，久期 + 凸性近似的价格变化是多少？精确值呢？(b) 两个组合久期相同，一个是 5 年零息，一个是 1 年与 9 年零息的组合，哪个凸性大？(c) 为什么久期对冲在斜率变动下失效？</p>
+  <p><strong>答</strong>：(a) $D=2$、$C=4$：$-2\times0.005+\frac12\times4\times0.000025=-0.995\%$；精确 $e^{-0.01}-1=-0.995017\%$。(b) 1 年与 9 年的组合，两头重、中间空，叫哑铃组合。$C=\sum w_it_i^2$，平均时间相同时，时间越分散，平方的平均越大。久期都是 5，两笔现值就各占一半，凸性是 $(1+81)/2=41$，而 5 年零息只有 25。(c) 久期只衡量对「所有期限同时移动 $\Delta y$」的敏感度。斜率变动时，对冲工具（2 年）与被对冲资产（7 年）所在期限的利率变动不同，盈亏就抵消不掉。</p>
+</details>
+
+<h3>3.7 加密市场的利率：资金费率、基差、DeFi 借贷与质押</h3>
+<p>现在把前面的工具搬到加密市场。第一步是分清每个「利率」是什么东西的价格。名字都叫利率，买卖的东西却不同：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>报价</th><th>期限</th><th>它是什么的价格</th><th>主要风险</th></tr></thead>
+<tbody>
+<tr><td>永续资金费率</td><td>每 1–8 小时，浮动</td><td>做多杠杆的价格（D02 3.3）</td><td>对手风险，也就是交易所赔不出钱；符号会翻转</td></tr>
+<tr><td>交割期货年化基差</td><td>周到一年，锁定</td><td>同样是做多杠杆的价格，只是锁定到一个期限；等于 $r-q+\pi$</td><td>对手风险；保证金风险</td></tr>
+<tr><td>DeFi 浮动借贷利率</td><td>按秒累计，浮动</td><td>池内流动性的价格（E06）</td><td>合约、预言机、稳定币风险</td></tr>
+<tr><td>固定利率借贷 / 到期兑付的代币</td><td>到期日固定</td><td>直接的贴现因子：「$T$ 时兑付 1」的代币价格就是 $P(T)$</td><td>同上，而且流动性差</td></tr>
+<tr><td>质押收益率</td><td>开放，有退出排队</td><td>以 ETH 计的增发奖励与交易费等收入（E05 3.5）</td><td>ETH 价格、罚没、锁定</td></tr>
+</tbody></table></div>
+<p><strong>浮动利率怎样变成期限利率。</strong>DeFi 借款利率随利用率 $U_t$ 时刻在变。想借 $T$ 天、按浮动利率付息，这段时间的年化利率平均是多少？把每一刻的利率沿时间平均，再对各种可能的走势取期望：$R(T)=\E\big[\frac1T\int_0^Tr_b(U_t)dt\big]$。它随 $T$ 的变化，就是 DeFi 的「期限结构」。</p>
+<p>一个自然的捷径是：先估计未来的平均利用率，再查利率曲线。这个捷径会算低。原因是利用率曲线过了拐点突然变陡，是向上弯的<strong>凸函数</strong>：利用率高一点时多付的利息，比低一点时省下的多得多。写成式子就是</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E\big[r_b(U_t)\big] &\ge r_b\big(\E[U_t]\big) && \text{Jensen 不等式：}r_b\text{ 是凸函数} \\
+R(T) &= \frac1T\int_0^T\E\big[r_b(U_t)\big]dt\ \ge\ \frac1T\int_0^Tr_b\big(\E[U_t]\big)dt && \text{交换期望与积分（Fubini，}r_b\ge0\text{）}
+\end{aligned}
+$$
+</div>
+<p>第一行对每一刻都成立，沿时间平均以后仍然成立，就是第二行。如果 $U_t$ 始终待在拐点的同一侧，那一段是直线，等号成立。跨过拐点越频繁，差距越大。利用率围绕拐点波动时，如果出借方按「预期利用率」查出利率、再报成固定利率，平均来说会一直少收钱。</p>
+
+<div class="box example">
+  <div class="box-title">算例 6：两点利用率下的 Jensen 差</div>
+  <p class="step"><b>第 1 步</b>用 E06 的曲线：$U_{\text{opt}}=0.8$、$r_0=0$、$s_1=4\%$、$s_2=60\%$。利用率一半时间在 0.7，一半时间在 0.9，平均 0.8。</p>
+  <p class="step"><b>第 2 步</b>分别查利率。$r_b(0.7)=4\%\times0.7/0.8=3.5\%$，在拐点左边；$r_b(0.9)=4\%+60\%\times0.1/0.2=34\%$，在拐点右边。</p>
+  <p class="step"><b>第 3 步</b>实际付的平均利率是 $(3.5\%+34\%)/2=18.75\%$，而按平均利用率查出来是 $r_b(0.8)=4\%$。两者差 14.75 个百分点，全部来自曲线在拐点处的弯折。</p>
+  <p class="step"><b>核对</b>图 10 把中位利用率 $\bar U$ 调到 0.8，读数「两点 $\bar U\pm0.1$」一行给出同样的数。</p>
+</div>
+<p>两点的例子很极端，换成连续波动的利用率会怎样？Python [7] 让利用率在 0.75 附近随机波动。利用率只能在 0 和 1 之间，所以先做 logit 变换 $\ln\frac{U}{1-U}$，让变换后的值服从半衰期 5 天的 OU 过程，中位数与初值都对应 0.75。logit 的平稳标准差控制波动大小：</p>
+<ul>
+  <li>没有波动（0）时，30 天期限利率是 3.75%。</li>
+  <li>标准差 0.5 时升到 6.73%，1.0 时升到 11.90%。</li>
+  <li>「代入期望利用率」的捷径，在三种情形下都只给出 3.6%–3.75%，完全看不到波动的影响。</li>
+</ul>
+
+<div class="viz" id="viz-defi">
+  <p class="viz-title"><span class="viz-no">图 10</span>DeFi 利用率曲线的凸性与期限利率</p>
+  <p class="viz-desc">这张图让你看到：中位利用率不变，只是波动变大，借款成本就会上升。平均利用率其实还略微下降：默认设置下中位数是 0.75，平均是 0.725。左图蓝线是借款利率 $r_b(U)$，灰色阴影是利用率 $U$ 的平稳分布（右轴），橙点是 $\E[r_b(U)]$，绿色菱形是 $r_b(\E U)$，两点的高度差就是 Jensen 差。右图横轴是借款期限：期限利率 $R(T)$（由 2000 条模拟路径算出）、代入 $\E[U_t]$ 的利率、当前利率 $r_b(U_0)$。模型是 $U_t=1/(1+e^{-X_t})$，$X_t$ 为 OU，半衰期 5 天，长期均值使中位利用率为 $\bar U$，平稳标准差为 $s_X$。借款利率用 E06 的曲线：$U_{\text{opt}}=0.8$、$s_1=4\%$、$s_2=60\%$。</p>
+  <div class="controls" id="ctl-defi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-defi-c" style="height:340px"></div>
+    <div class="sc-chart" id="ch-defi-t" style="height:340px"></div>
+  </div>
+  <div id="ro-defi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $s_X$ 调到 0，再调到 1.2。</li>
+      <li>把中位利用率 $\bar U$ 调到 0.8，核对读数中的算例 6。</li>
+      <li>把 $\bar U$ 调到 0.55，再设 $s_X=0.3$，让利用率远离拐点。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$s_X=0$ 时没有波动，默认的 $U_0$ 下右图三条线重合。$s_X$ 越大，期限利率越高于「代入期望利用率」的利率。默认 $s_X=0.8$ 时，30 天期限利率约 10%，代入值只有约 3.6%。</li>
+      <li>利用率远离拐点、波动又小时，分布几乎都落在曲线的直线段上，Jensen 差接近 0。</li>
+      <li>在默认的 $s_X=0.8$ 下移动 $\bar U$，左图两点的差距在 $\bar U$ 靠近 0.8 时最大，因为这时利用率最频繁地跨越拐点。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>谁是「无风险利率」？</strong>传统定价默认存在一个不会违约、可以随意借贷的利率。加密市场里的每个候选，都有小概率的大亏损：</p>
+<ul>
+  <li>稳定币存款：协议可能出事，稳定币可能脱锚，也就是不再值 1 美元。</li>
+  <li>期现套利：基差是锁定的，但背后的交易所可能违约。</li>
+  <li>质押收益：以 ETH 计价。可以同时做空永续合约，把 ETH 价格的涨跌对冲掉，但罚没、退出排队与锁定的风险还在，又新引入了交易所风险与资金费率的波动。</li>
+</ul>
+<p>Python [7] 用一组纯属假设的参数，比较持有 1 年后的美元收益（按简单利率计）。以期现套利为例。交易所绝不违约时，它锁定 10%，标准差为 0，看起来就是无风险利率。改成违约概率 2%、违约时损失 60%，均值只降到约 8.6%（$0.98\times10\%-0.02\times60\%$），1% 分位却变成 −60%：最差的 1% 情形里，要亏掉六成。至于没有对冲的质押，标准差约 80%，它根本是一种风险资产。</p>
+<p>还有一个结构性差别：<strong>利率与风险正相关</strong>。杠杆需求旺盛、资金费率与基差高的时候，往往也是清算风险最高的时候。暴跌时，基差转为贴水，借贷池的利用率冲过拐点。</p>
+<p>实务上怎么办？期权定价常用同期限期货隐含的利率，因为对冲期权时用的就是期货。给别人欠你的钱估值时，再加上交易所或协议的信用利差（G10）。</p>
+
+<div class="viz" id="viz-rf">
+  <p class="viz-title"><span class="viz-no">图 11</span>「无风险利率」候选的 1 年美元收益</p>
+  <p class="viz-desc">这张图让你看到：光看平均收益，看不出哪个候选会大亏；要看最坏的那 1%。左图是四个候选 1 年收益的箱线图，纵轴截在 −100% 到 150%；右图是均值与 1% 分位。结果来自 4000 次模拟，全部参数为假设，收益按简单利率计，年化 10% 即一年收益 10%。</p>
+  <ul class="viz-desc">
+    <li>稳定币存款：图 10 的模型（$\bar U=0.75$、$s_X=0.8$）下 1 年的平均存款利率，储备因子 10%；发生协议事件时损失 30%。</li>
+    <li>期现套利：锁定年化 10%；交易所违约时损失 60%。</li>
+    <li>质押 + 永续空头：3% 质押收益加上 1 年累计资金费率，资金费率为 OU，长期均值 10%、平稳标准差 8%、半衰期 10 天；交易所违约时损失 60%。</li>
+    <li>未对冲质押：3% 质押收益 × ETH 价格，年化波动为 $\sigma_{\text{ETH}}$，平均涨幅设为 0。</li>
+  </ul>
+  <div class="controls" id="ctl-rf"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rf-b" style="height:340px"></div>
+    <div class="sc-chart" id="ch-rf-q" style="height:340px"></div>
+  </div>
+  <div id="ro-rf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「交易所违约概率」和「协议事件概率」都设为 0。</li>
+      <li>把交易所违约概率从 0.5% 调到 2%，看右图的 1% 分位。</li>
+      <li>把 $\sigma_{\text{ETH}}$ 从 40% 调到 100%。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>两个概率都为 0 时，期现套利在左图上缩成一条线（标准差 0），稳定币存款与「质押+永续空」的 1% 分位仍为正。</li>
+      <li>交易所违约概率超过 1%（例如 2%）后，依赖交易所的两个候选，1% 分位直接跳到 −60%，均值却只下降一点。只看均值，看不出尾部风险。</li>
+      <li>概率恰好是 1% 时，模拟中的违约次数有时多于 1%、有时少于 1%，所以 1% 分位随重新采样在 −60% 与正值之间跳动。协议事件概率为 1% 时，稳定币存款也这样在 −30% 与正值之间跳动。</li>
+      <li>未对冲质押的标准差随 $\sigma_{\text{ETH}}$ 一起变大，远大于其他候选。以 ETH 计的「收益率」，对美元投资者不是利率。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 某借贷池当前利用率 0.8、借款利率 4%，有人愿以年化 5% 的固定利率借给你 3 个月，划算吗？(b) 为什么不能直接用 ETH 质押收益率代入 Black–Scholes？(c) 期权定价应该用什么利率？</p>
+  <p><strong>答</strong>：(a) 取决于未来 3 个月利用率的波动。若利用率经常冲过拐点，浮动借款的期望成本 $R(T)$ 可以远高于 5%（Jensen），固定 5% 可能很划算。若利用率稳定，浮动更便宜。(b) 它以 ETH 计价，还含有罚没、锁定与稀释的补偿，既不是美元无风险利率，也不是对冲成本。(c) 用与对冲工具一致的利率：同期限期货（或永续 + 资金费率）隐含的「美元–币」利差，也就是看涨看跌平价中出现的那个 $r-q$。</p>
+</details>
+
+<h3>3.8 组合：资金费率 OU（D03）+ 基差（D02）+ 仿射期限结构</h3>
+<p>这一节把三样东西接起来：D03 的 OU 过程与 AR(1) 估计，D02 的「累计资金费率 ≈ 期货基差」，以及 3.5 的仿射期限结构。要回答两个问题：<strong>能否从资金费率的历史推出基差曲线？市场基差高出来的部分，是不是「期限溢价」？</strong></p>
+<p>设年化资金费率 $f_t$ 在真实概率 $\mathbb P$ 下服从 OU：$df=\kappa(\theta-f)dt+\sigma dW$。持有「现货多 + 永续空」$T$ 天，累计收到 $\frac1{365}\int_0^Tf_tdt$。除以 365，是因为 $f_t$ 是年化的，时间却按天算。这笔收入事先不知道。持有「现货多 + 期货空」，收到 $\ln(F_T/S)$，今天就锁定。两边都乘以 $365/T$ 换成年化：前者变成 $\frac1T\int_0^Tf_tdt$，也就是这段时间资金费率的平均；后者就是年化基差。</p>
+<p>两笔生意性质相近，收入也应该接近。所以年化基差里有一部分，就是预期资金费率的平均，记作 $b^{\text{exp}}$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+b^{\text{exp}}(T) &= \frac1T\E\Big[\int_0^Tf_t\,dt\Big]=\frac1T\int_0^T\big[\theta+(f_0-\theta)e^{-\kappa t}\big]dt && \text{代入 D03 的 OU 条件均值；期望与积分可以交换（Fubini）} \\
+&= \theta+(f_0-\theta)\frac{1-e^{-\kappa T}}{\kappa T}=\theta+(f_0-\theta)\frac{B(T)}{T} && \text{与 Vasicek 收益率的前两项形式相同} \\
+b^{\text{mkt}}(T) &= b^{\text{exp}}(T)+\pi(T) && \pi(T)\text{：期限溢价（对手风险、资本占用、}\mathbb P\text{ 与 }\mathbb Q\text{ 之差）}
+\end{aligned}
+$$
+</div>
+<p>第二行的读法：今天的资金费率 $f_0$ 偏离长期均值 $\theta$，这个偏离会慢慢消退。期限越长，平均下来偏离剩得越少，基差越接近 $\theta$。最后一行是说，市场上看到的基差还包含一份补偿：资金被占用，对方还可能违约。</p>
+<p>这里的 $\pi(T)$ 和前置回顾里的 $\pi$ 不是同一个量。D02 的 $\pi$ 是基差比 $r-q$ 高出的部分，叫杠杆需求溢价。这里的 $\pi(T)$ 是基差比「预期资金费率的平均」高出的部分，叫期限溢价。</p>
+<p>与 Vasicek 不同，这里没有凸性项。资金费率是一笔一笔直接相加的现金流，先求和再取平均、先取平均再求和，结果一样。债券价格则要算 $\E e^{-X}$，中间隔着一个弯曲的指数函数。</p>
+
+<div class="box example">
+  <div class="box-title">算例 7：资金费率 30%、半衰期 10 天时的基差曲线</div>
+  <p class="step"><b>第 1 步</b>长期均值 $\theta=10\%$（相当于每 8 小时 0.0091%），今天 $f_0=30\%$，半衰期 10 天，所以 $\kappa=\ln2/10=0.069315$ / 天。</p>
+  <p class="step"><b>第 2 步</b>$T=30$ 天恰为 3 个半衰期：$e^{-\kappa T}=2^{-3}=0.125$，$\kappa T=2.07944$，$B/T=0.875/2.07944=0.420787$。平均下来，今天的偏离还剩 42%：$b^{\text{exp}}(30)=10\%+20\%\times0.420787=18.4157\%$。</p>
+  <p class="step"><b>第 3 步</b>$T=90$ 天为 9 个半衰期：$e^{-\kappa T}=2^{-9}=0.001953$，$B/T=0.998047/6.23832=0.159987$，$b^{\text{exp}}(90)=13.1997\%$，离长期均值近多了。</p>
+  <p class="step"><b>第 4 步</b>若误把半衰期估成 6 天，30 天为 15.5904%，90 天为 11.9235%。30 天的预期基差被低估 2.8 个百分点，因为模型以为资金费率会更快回落。</p>
+  <p class="step"><b>核对</b>图 12 的默认参数复现这些数，见读数中的「真实」。Python [8] 还用 2 万条模拟路径核对了 90 天的值，得到 13.17% ± 0.03%。</p>
+</div>
+
+<p><strong>估计会出什么错。</strong>实际操作是：用过去 $N$ 天的日数据做 AR(1)，得到 $\hat\kappa,\hat\theta$；代入上式，得到估计的预期基差曲线；再用市场基差减去它，差额当作期限溢价。Python [8] 模拟了这套流程，每个 $N$ 重复 400 次。真实值是：半衰期 10 天、$\theta=10\%$、平稳标准差 8%、今天 $f_0=30\%$。真实溢价假设为 $\pi(T)=3\%\times(1-e^{-T/60})$，期限越长越高，最多到 3%。$T=90$ 时 $e^{-1.5}=0.223$，所以 $\pi(90)=2.33\%$。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>样本长度 $N$（天）</th><th>$\hat\kappa/\kappa$ 均值（中位数）</th><th>半衰期估计中位数</th><th>30 天预期基差的误差：均值 / 标准差</th><th>90 天期限溢价估计：均值（标准差）</th></tr></thead>
+<tbody>
+<tr><td>60</td><td>2.26（1.91）</td><td>5.2 天</td><td>−3.10% / 4.95%</td><td>3.63%（5.40%）</td></tr>
+<tr><td>120</td><td>1.56（1.40）</td><td>7.1 天</td><td>−1.88% / 3.38%</td><td>3.31%（3.35%）</td></tr>
+<tr><td>365</td><td>1.16（1.14）</td><td>8.8 天</td><td>−0.67% / 2.02%</td><td>2.63%（2.03%）</td></tr>
+<tr><td>730</td><td>1.09（1.08）</td><td>9.2 天</td><td>−0.35% / 1.58%</td><td>2.42%（1.51%）</td></tr>
+</tbody></table></div>
+<p>从表里能看出三件事。</p>
+<ol>
+  <li><strong>近端基差被系统性低估。</strong>短样本的 $\hat\kappa$ 平均偏大，60 天时是真值的两倍多。前置回顾给过偏差的大小，约 $4/T_{\text{span}}$：60 天时约为 $4/60=0.067$，和真值 0.069 差不多大。$\hat\kappa$ 偏大，模型就以为高资金费率会很快回落，30 天预期基差平均低了 3.1 个百分点。这里 $f_0$ 高于 $\theta$，所以是低估；$f_0$ 低于 $\theta$ 时方向相反（习题 8）。</li>
+  <li><strong>这个偏差被记到「期限溢价」头上。</strong>60 天样本的溢价估计平均是 3.63%，真值只有 2.33%。它的标准差是 5.40%，比溢价本身还大。这种波动主要来自另一个参数：长期均值 $\hat\theta$ 没估准。算例 7 里 90 天的 $B/T$ 只有 0.16，所以 $\hat\theta$ 每错 1 个百分点，90 天预期基差就跟着错约 0.84 个百分点。而几个月里资金费率只来回了几次，平均值本身就不稳定。只有半年以内的数据，几乎无法把真正的溢价和这两种估计误差分开。</li>
+  <li><strong>拉长样本有帮助，但有代价。</strong>两年的数据能把偏差降到几十个基点。可是两年里市场环境很可能已经变过（C05 的体制切换），「参数一直不变」这个假设本身就成问题。</li>
+</ol>
+<p><strong>组合时新出现的陷阱。</strong>几样工具单独用都没问题，接在一起时要小心下面四点：</p>
+<ol>
+  <li><strong>$\mathbb P$ 参数被当成 $\mathbb Q$ 参数。</strong>资金费率历史给出的是预期，市场基差里还包含溢价。只有 $\hat\kappa$ 和 $\hat\theta$ 都足够准时，两者之差才能解释为溢价。期限越长，$\hat\theta$ 越要紧。</li>
+  <li><strong>短期限年化基差的噪声。</strong>用 7 天、14 天合约校准时，要按 $\tau^2$ 加权（3.3）。</li>
+  <li><strong>资金费率不是高斯 OU。</strong>D02 的公式里有一个钳制：永续价格比现货高出的比例（D02 也叫溢价，和这里的期限溢价是两回事）落在某个区间内时，资金费率恰好等于固定的利率项 $I$。所以真实的资金费率有很大概率正好取这一个值，极端行情里又会跳跃。近端的预期基差受这种非线性影响最大。</li>
+  <li><strong>溢价随市场状态变化。</strong>资金费率高时，交易所与清算的风险也高，溢价 $\pi(T)$ 会随 $f_0$ 变化，不是只由期限决定。</li>
+</ol>
+
+<div class="viz" id="viz-comb">
+  <p class="viz-title"><span class="viz-no">图 12</span>从资金费率历史推出基差曲线</p>
+  <p class="viz-desc">这张图让你看到：历史数据短，推出来的基差曲线会错多少、往哪边错。左图是资金费率（年化）的一段历史，水平线是真实的 $\theta$（灰）与估计的 $\hat\theta$（橙）。右图横轴是期限，画出今天资金费率为 $f_0$ 时的预期基差曲线：黑线用真实参数，橙线用本次估计的参数，橙色带是 150 次重复估计的 10%–90% 区间。蓝点是「市场」基差 = 真实预期 + 期限溢价 $\pi(T)=\pi_\infty(1-e^{-T/60})$ + 噪声，噪声来自 1bp 的价格误差，年化时除以 $T$。资金费率按日模拟为 OU，长期均值 10%、平稳标准差 8%、半衰期可调，用最近 $N$ 天做 AR(1) 得到 $\hat\kappa,\hat\theta$。</p>
+  <div class="controls" id="ctl-comb"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-comb-p" style="height:340px"></div>
+    <div class="sc-chart" id="ch-comb-c" style="height:340px"></div>
+  </div>
+  <div id="ro-comb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认（$N=120$ 天、半衰期 10 天、$f_0=30\%$、$\pi_\infty=3\%$）：核对读数中「真实」的 30、90 天值（算例 7）。</li>
+      <li>把 $N$ 拖到 730 天，再拖回 60 天，多次重新采样，看右图橙色带的宽窄和位置。</li>
+      <li>把 $f_0$ 调到 10%（等于长期均值）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N$ 小时橙色带很宽，且大部分落在黑线下方。原因是 $\hat\kappa$ 偏大，模型预期资金费率回落得太快。读数中 $\hat\kappa/\kappa$ 的中位数在 $N=60$ 时约 1.7–2.1，$N=730$ 时约 1.0–1.1。</li>
+      <li>期限溢价的估计是「市场 − 估计曲线」。估计曲线偏低，溢价就偏高：$N$ 小时它平均高于真值，单次估计离真值可以差好几个百分点。</li>
+      <li>$f_0=\theta$ 时，真实曲线是水平线。资金费率已经在长期均值上，回落得快还是慢就不重要了，回复速度不再造成系统偏差。剩下的误差完全来自 $\hat\theta$：估计曲线从 $f_0$ 平滑走向 $\hat\theta$。$N$ 不少于 120 天时，150 次重复的 30 天平均误差基本在 ±0.5 个百分点内；$N$ 只有 60 天时，偶尔会到 1 个百分点左右。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 为什么基差公式里没有 Vasicek 那样的凸性项？(b) 资金费率等于长期均值时，回复速度的估计误差还重要吗？(c) 想估计期限溢价，除了拉长样本还有什么办法？</p>
+  <p><strong>答</strong>：(a) 基差对应的是 $\int f$ 的期望，资金费率在里面只是相加。债券价格是 $\E e^{-\int r}$，指数函数的凸性才产生 $\frac12\Var$ 项。(b) 几乎不重要。$b^{\text{exp}}=\theta+(f_0-\theta)B/T$ 中，回复速度只乘以 $f_0-\theta$，它接近 0 时回复速度就不起作用，误差主要来自 $\hat\theta$。(c) 有三种办法：</p>
+  <ul>
+    <li>把多个币种、多家交易所的数据放在一起做部分池化（G01）：各自的估计向总平均靠拢，合起来估计共同的回复速度。</li>
+    <li>修正 $\hat\kappa$ 的偏差，用解析公式或参数 Bootstrap（D03、A10）。</li>
+    <li>改用截面：直接用当天的基差曲线拟合，把 $\kappa$ 当作 $\mathbb Q$ 参数。但要承认，只看一天的曲线分不清 $\mathbb P$ 与 $\mathbb Q$。</li>
+  </ul>
+  <p>只把采样频率提高、不拉长时间跨度，帮助不大：$\hat\kappa$ 的偏差取决于样本覆盖了多长时间。</p>
+</details>
+
+<details class="verify" id="verify-g09">
+  <summary>验证：算例 1–7、零息 = 远期平均、自举重新定价、远期噪声公式、NS 极限与曲率峰值、轮廓拟合、PCA、Vasicek / CIR 闭式解（Riccati、蒙特卡洛）、负利率概率、久期与凸性、泰勒误差阶、对冲暴露、OU 平均资金费率、Jensen 差</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛行使用固定种子）；Python 参考值来自 <code>code/G09_term_structure.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-6">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>四种表示。</strong>贴现因子是价格，与复利口径无关。零息是远期的平均：$z(T)=\frac1T\int_0^Tf$，反过来 $f=z+Tz'$。平价利率是简单远期以 $\delta_iP(T_i)$ 加权的平均。</li>
+    <li><strong>自举法</strong>由短到长逐个解出贴现因子，并精确重新定价。代价是放大噪声：零息误差独立同方差时，远期误差约为零息误差的 $\sqrt{T_i^2+T_{i-1}^2}/\Delta T$ 倍，网格越密、期限越长越严重。</li>
+    <li><strong>Nelson–Siegel。</strong>$\beta_0$ 管长端，$\beta_0+\beta_1$ 管短端，$\beta_2$ 管中段的驼峰，曲率载荷的峰值在 $\tau=1.7933\lambda$。固定 $\lambda$ 时是线性回归，$\lambda$ 自己常常估不准。年化基差的噪声 $\propto1/\tau$，应按 $\tau^2$ 加权。</li>
+    <li><strong>PCA。</strong>曲线日变动的前三个主成分与 NS 载荷张成同一子空间，互为可逆线性组合。曲率成分相对噪声足够强时才稳定。要分析变动，不要分析水平。</li>
+    <li><strong>短利率模型。</strong>Vasicek：$P=e^{-m+v/2}$，$y_\infty=\theta-\sigma^2/(2\kappa^2)$，允许负利率。CIR：Riccati 方程有闭式解，Feller 条件下利率保持为正。</li>
+    <li><strong>两套概率。</strong>$\mathbb P$ 与 $\mathbb Q$ 只差漂移。时间序列估计的 $\hat\kappa$ 平均偏大，把它当作定价参数会误判期限溢价。</li>
+    <li><strong>久期与凸性。</strong>$\Delta P/P\approx-D\Delta y+\frac12C\Delta y^2$。现金流为正时，久期近似总低估价格。久期对冲只对平行移动有效，因子对冲还能处理斜率与曲率。</li>
+    <li><strong>加密市场。</strong>利用率曲线的凸性使期限利率高于「代入期望利用率」的值。没有真正的无风险利率，而且利率与风险往往同时升高。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>自举法</td><td>有流动性好的付息工具，而且需要精确重新定价</td><td>报价无误差</td><td>噪声放大到远期；远期呈锯齿状</td><td>平滑样条、NS / Svensson</td></tr>
+<tr><td>Nelson–Siegel（WLS）</td><td>期限稀疏；加密基差曲线</td><td>曲线至多一个驼峰；知道各期限噪声的相对大小</td><td>$\lambda$ 不可识别；噪声大的短端没有降权</td><td>固定 $\lambda$；让因子随时间变的动态 NS + 卡尔曼滤波（C04）</td></tr>
+<tr><td>PCA 因子</td><td>风险分解、因子对冲</td><td>固定期限的变动近似平稳</td><td>对水平做 PCA；合约期限逐日缩短却没有插值；曲率被噪声淹没</td><td>NS 因子；对离群值稳健的协方差估计</td></tr>
+<tr><td>Vasicek</td><td>教学、需要解析公式的近似</td><td>常参数 OU；单因子</td><td>负利率不合理；曲线形状不够丰富</td><td>CIR、多因子仿射、HJM（直接给整条远期曲线建模）</td></tr>
+<tr><td>CIR</td><td>需要正利率；违约强度建模</td><td>Feller 条件（要求严格为正时）</td><td>利率有跳跃；把 $\mathbb P$ 参数直接用来定价</td><td>带跳的仿射模型；体制切换（C05）</td></tr>
+<tr><td>久期 / 凸性对冲</td><td>小幅、近似平行的移动</td><td>二阶近似足够</td><td>斜率与曲率变动；大幅变动</td><td>因子对冲、全额重新定价</td></tr>
+<tr><td>基差曲线 + OU</td><td>加密期权的贴现率、预期基差</td><td>线性回复；溢价可以分离出来</td><td>短样本的 $\hat\kappa$ 偏大、$\hat\theta$ 不稳；溢价随市场状态变化</td><td>截面拟合；部分池化（G01）</td></tr>
+<tr><td>DeFi 期限利率</td><td>固定利率借贷、估计浮动借款成本</td><td>利率曲线的参数稳定</td><td>协议治理修改参数；利用率到 100%，存款取不出来</td><td>情景分析（E06 的挤兑）</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p><strong>往前看</strong>，本章是 D02–D04 加上「期限」这个维度。D02 的基差是曲线上的一个点。D03 的 OU 过程在这里成为短利率。D04 的风险中性定价，在利率随机时变成了期限结构方程。统计工具来自 A 部分：A05 的矩母函数、A11 的加权最小二乘、A16 / B09 的 PCA、A14 / D03 的 AR(1) 估计偏差。</p>
+<p><strong>往旁边看</strong>，G07 把许多天的 NS 曲线看作一个低秩矩阵。动态 Nelson–Siegel 把 $\beta_t$ 当作看不见的状态，用卡尔曼滤波估计（C04）。没有闭式解的利率模型，可以用 G05 的蒙特卡洛来算；想给曲线拟合加上无套利约束，可以用 G08 的凸优化。</p>
+<p><strong>往后看</strong>，G10 的违约强度模型用的是同一套数学。把短利率 $r_s$ 换成违约强度 $\lambda_s$（注意它不是 NS 的 $\lambda$），债券价格 $\E[e^{-\int r_sds}]$ 就变成生存概率 $\E[e^{-\int\lambda_sds}]$，只差一个字母。CIR 是常用的强度模型，因为强度不能为负。信用利差则是有违约风险和无违约风险两条利率曲线之差。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>G09 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「D03」「A05」与「G10」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>D03 提供 OU 的解与 AR(1) 偏差；A05 的正态矩母函数给出 Vasicek 价格；G10 的生存概率与债券价格是同一个公式。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>八节依次对应 3.1–3.8 的算例与模拟，并用 scipy 的 <code>least_squares</code>、<code>solve_ivp</code> 与 scikit-learn 的 <code>PCA</code> 交叉核对。只用 numpy / scipy / scikit-learn，单线程 CPU 时间约 5–15 秒（视机器负载）。完整脚本见 <a href="code/G09_term_structure.py"><code>code/G09_term_structure.py</code></a>。</p>
+<pre><code class="language-python" id="code-g09">"""G09 利率与期限结构：贴现因子 / 零息利率 / 远期利率 / 平价利率、自举法与远期的噪声放大、
+Nelson–Siegel（载荷、轮廓最小二乘、加权）、PCA 看曲线变动、Vasicek 与 CIR（仿射债券价格：闭式 vs 常微分方程 vs 蒙特卡洛）、
+久期与凸性（近似误差、久期对冲 vs 两因子对冲）、DeFi 利用率曲线的凸性与期限利率、「无风险利率」候选的风险、
+组合：资金费率 OU（D03）→ 期货基差曲线（D02）→ 估计偏差与期限溢价。
+
+只用 numpy / scipy / scikit-learn。全部数据由模拟生成，参数只取量级，不代表任何真实市场或某一天的行情。
+约定：时间以年为单位（加密部分以天为单位时会注明），利率为连续复利年化，除非特别说明。
+"""
+import time
+import numpy as np
+from scipy import integrate, optimize, stats
+from sklearn.decomposition import PCA
+
+np.set_printoptions(precision=4, suppress=True)
+T0 = time.time()
+
+
+def ns_load(tau, lam):
+    """Nelson–Siegel 载荷矩阵 [1, (1−e^{−x})/x, (1−e^{−x})/x − e^{−x}]，x = τ/λ（λ 为时间尺度，单位与 τ 相同）。"""
+    tau = np.atleast_1d(np.asarray(tau, float))
+    x = tau / lam
+    l1 = np.where(x &gt; 1e-8, -np.expm1(-x) / np.maximum(x, 1e-300), 1 - x / 2)
+    return np.column_stack([np.ones_like(x), l1, l1 - np.exp(-x)])
+
+
+def ns_yield(tau, b, lam):
+    return ns_load(tau, lam) @ np.asarray(b)
+
+
+def ns_fwd(tau, b, lam):
+    x = np.asarray(tau, float) / lam
+    return b[0] + b[1] * np.exp(-x) + b[2] * x * np.exp(-x)
+
+
+def ns_fit(tau, y, w=None, lams=np.geomspace(0.01, 3.0, 160)):
+    """轮廓最小二乘：对每个 λ 做（加权）线性最小二乘，取残差平方和最小的 λ。返回 (β, λ, 轮廓)。"""
+    w = np.ones_like(y) if w is None else w
+    sw = np.sqrt(w)
+    best, prof = None, []
+    for lam in lams:
+        X = ns_load(tau, lam)
+        b, *_ = np.linalg.lstsq(X * sw[:, None], y * sw, rcond=None)
+        sse = np.sum(w * (y - X @ b) ** 2)
+        prof.append(sse)
+        if best is None or sse &lt; best[0]:
+            best = (sse, b, lam)
+    return best[1], best[2], np.array(prof)
+
+
+# ---------------------------------------------------------------
+print("[1] 曲线的四种表示（算例 1）")
+T = np.array([1.0, 2.0, 3.0])
+z = np.array([0.04, 0.05, 0.055])
+P = np.exp(-z * T)
+f1 = -np.diff(np.log(np.r_[1.0, P]))            # 1 年期远期 f(T−1, T)
+par = np.array([(1 - P[k]) / P[: k + 1].sum() for k in range(3)])
+print(f"    零息利率 z = {z}（连续复利）")
+A6 = lambda a: "[" + ", ".join(f"{v:.6f}" for v in a) + "]"
+print(f"    贴现因子 P(T) = e^(−zT) = {A6(P)}")
+print(f"    1 年远期 f(0,1), f(1,2), f(2,3) = {A6(f1)}  （= T·z(T) 之差）")
+print(f"    年付息平价利率 c(T) = (1−P(T)) / ΣP = {A6(par)}")
+print(f"    检查：3 年平价债券价格 = c·ΣP + P(3) = {par[2] * P.sum() + P[2]:.10f}")
+print(f"    3 年零息利率换算：年复利 {np.exp(z[2]) - 1:.6f}，半年复利 {2 * (np.exp(z[2] / 2) - 1):.6f}，连续 {z[2]}")
+b_ns, lam_ns = np.array([0.06, -0.03, 0.02]), 1.0
+for tau in [0.5, 2.0, 10.0]:
+    avg = integrate.quad(lambda s: ns_fwd(s, b_ns, lam_ns), 0, tau)[0] / tau
+    print(f"    NS 曲线 τ={tau:&gt;4}：零息 {ns_yield(tau, b_ns, lam_ns)[0]:.8f}，瞬时远期的平均 (1/τ)∫f = {avg:.8f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 自举法（算例 2）与远期的噪声放大")
+parq = np.array([0.04, 0.045, 0.05, 0.0525, 0.055])
+Pb = []
+for c in parq:
+    Pb.append((1 - c * sum(Pb)) / (1 + c))
+Pb = np.array(Pb)
+Tb = np.arange(1, 6.0)
+zb = -np.log(Pb) / Tb
+fb = -np.diff(np.log(np.r_[1.0, Pb]))
+print(f"    平价利率（年付息）{parq}")
+print(f"    自举贴现因子 {A6(Pb)}")
+print(f"    零息利率（连续） {A6(zb)}")
+print(f"    1 年远期        {A6(fb)}")
+print(f"    重新定价误差 max|c·ΣP + P_n − 1| = {max(abs(parq[k] * Pb[: k + 1].sum() + Pb[k] - 1) for k in range(5)):.2e}")
+rng = np.random.default_rng(2)
+s = 0.0002                                     # 零息利率报价噪声 2bp
+for name, grid in [("年度网格 1..10", np.arange(1, 11.0)), ("季度网格 0.25..10", np.arange(1, 41) / 4)]:
+    eps = s * rng.standard_normal((20000, len(grid)))
+    Tz = grid * eps                               # T·z 的误差
+    fe = np.diff(np.c_[np.zeros(20000), Tz], axis=1) / np.diff(np.r_[0.0, grid])
+    th = s * np.sqrt(grid ** 2 + np.r_[0.0, grid[:-1]] ** 2) / np.diff(np.r_[0.0, grid])
+    print(f"    {name}：零息误差 sd 2.0bp；最后一段远期误差 sd 模拟 {fe[:, -1].std() * 1e4:.1f}bp，公式 {th[-1] * 1e4:.1f}bp")
+
+# ---------------------------------------------------------------
+print("\n[3] Nelson–Siegel：算例 3、曲率载荷的峰值、轮廓拟合与加权")
+for tau in [0.5, 2.0]:
+    L = ns_load(tau, 1.0)[0]
+    print(f"    算例 3 τ={tau}：载荷 {A6(L)}，零息 {L @ b_ns:.6f}，瞬时远期 {ns_fwd(tau, b_ns, 1.0):.6f}")
+xm = optimize.minimize_scalar(lambda x: -ns_load(x, 1.0)[0, 2], bounds=(0.1, 10), method="bounded").x
+print(f"    曲率载荷在 x = τ/λ = {xm:.4f} 处最大，峰值 {ns_load(xm, 1.0)[0, 2]:.4f}")
+print(f"    Diebold–Li 的衰减率 0.0609/月 ⇒ λ = {1 / 0.0609 / 12:.3f} 年，曲率峰值在 {xm / 0.0609:.1f} 个月")
+days = np.array([7, 14, 30, 60, 91, 182, 273, 365.0])
+tau_c = days / 365
+b_true, lam_true = np.array([0.07, 0.05, -0.04]), 0.12
+y_true = ns_yield(tau_c, b_true, lam_true)
+print(f"    模拟的加密基差曲线（年化，连续）：{(y_true * 100).round(3)} %")
+X0 = ns_load(tau_c, lam_true)
+bh, lh, _ = ns_fit(tau_c, y_true)
+print(f"    无噪声时轮廓拟合：β = {bh.round(5)}，λ = {lh:.4f}（真值 {b_true}, {lam_true}）")
+fine = np.linspace(7, 365, 200) / 365
+yf_true = ns_yield(fine, b_true, lam_true)
+for delta_bp in [0.5, 1.0, 3.0]:
+    err = {"OLS": [], "WLS": []}
+    b0e = {"OLS": [], "WLS": []}
+    for rep in range(150):
+        yo = y_true + delta_bp * 1e-4 / tau_c * rng.standard_normal(len(tau_c))
+        for nm, w in [("OLS", None), ("WLS", tau_c ** 2)]:
+            b_, l_, _ = ns_fit(tau_c, yo, w, lams=np.geomspace(0.02, 1.5, 50))
+            err[nm].append(np.sqrt(np.mean((ns_yield(fine, b_, l_) - yf_true) ** 2)))
+            b0e[nm].append(b_[0] - b_true[0])
+    print(f"    δ={delta_bp}bp：曲线 RMSE 中位数 OLS {np.median(err['OLS']) * 1e4:.1f}bp，"
+          f"WLS(w=τ²) {np.median(err['WLS']) * 1e4:.1f}bp；β0 误差 sd OLS {np.std(b0e['OLS']) * 1e4:.0f}bp，WLS {np.std(b0e['WLS']) * 1e4:.0f}bp")
+yo = y_true + 1e-4 / tau_c * np.random.default_rng(31).standard_normal(len(tau_c))
+bw_, lw_, _ = ns_fit(tau_c, yo, tau_c ** 2)
+res = optimize.least_squares(lambda p: (ns_yield(tau_c, p[:3], p[3]) - yo) * tau_c, x0=[0.05, 0.0, 0.0, 0.3],
+                             bounds=([-1, -1, -1, 0.005], [1, 1, 1, 5]))
+print(f"    同一组数据：轮廓 WLS β={bw_.round(4)}, λ={lw_:.4f}；scipy least_squares β={res.x[:3].round(4)}, λ={res.x[3]:.4f}")
+for lam in [0.02, 0.12, 0.5, 3.0]:
+    print(f"    λ={lam:&lt;5}：设计矩阵条件数 {np.linalg.cond(ns_load(tau_c, lam)):.1f}")
+
+# ---------------------------------------------------------------
+print("\n[4] PCA 看曲线变动（B09 / A16 回顾）")
+mats = np.array([0.25, 0.5, 1, 2, 3, 5, 7, 10.0])
+Lm = ns_load(mats, 1.5)
+fsd = np.array([6.0, 4.0, 5.0]) * 1e-4          # 水平 / 斜率 / 曲率的日变动 sd（量级假设）
+n = 1500
+dB = rng.standard_normal((n, 3)) * fsd
+dY = dB @ Lm.T + 0.5e-4 * rng.standard_normal((n, len(mats)))
+C = np.cov(dY, rowvar=False)
+ev, V = np.linalg.eigh(C)
+ev, V = ev[::-1], V[:, ::-1]
+V = V * np.sign(V[-1])                         # 符号约定：长端为正
+share = ev / ev.sum()
+print(f"    日变动：前 6 个主成分解释比例 {share[:6].round(4)}，前 3 个合计 {share[:3].sum():.4f}")
+sk = PCA(3).fit(dY)
+print(f"    scikit-learn PCA 解释比例 {sk.explained_variance_ratio_.round(4)}（与手写 eigh 一致）")
+sc = [int(np.sum(np.diff(np.sign(V[:, k])) != 0)) for k in range(3)]
+print(f"    前 3 个载荷的变号次数 {sc}（水平 0、斜率 1、曲率 2）")
+Q, _ = np.linalg.qr(V[:, :3])
+proj = [np.linalg.norm(Q.T @ Lm[:, j]) / np.linalg.norm(Lm[:, j]) for j in range(3)]
+print(f"    NS 载荷在前 3 个主成分空间内的投影比例 {np.round(proj, 4)}")
+Bl = np.zeros((n, 3))
+phi = np.array([0.998, 0.99, 0.98])
+for t in range(1, n):
+    Bl[t] = phi * Bl[t - 1] + dB[t]
+Yl = np.array([0.04, -0.01, 0.01]) + Bl
+lev = Yl @ Lm.T + 0.5e-4 * rng.standard_normal((n, len(mats)))
+el = np.linalg.eigvalsh(np.cov(lev, rowvar=False))[::-1]
+print(f"    水平（持续性 φ = {phi}）：前 3 个成分解释比例 {(el / el.sum())[:3].round(4)}")
+
+# ---------------------------------------------------------------
+print("\n[5] 短利率模型：Vasicek 与 CIR")
+
+
+def vas_AB(tau, k, th, sg):
+    B = -np.expm1(-k * tau) / k
+    A = (th - sg ** 2 / (2 * k ** 2)) * (B - tau) - sg ** 2 * B ** 2 / (4 * k)
+    return A, B
+
+
+def cir_AB(tau, k, th, sg):
+    g = np.sqrt(k * k + 2 * sg * sg)
+    e = np.expm1(g * tau)
+    den = (g + k) * e + 2 * g
+    B = 2 * e / den
+    A = 2 * k * th / sg ** 2 * (np.log(2 * g) + (k + g) * tau / 2 - np.log(den))
+    return A, B
+
+
+def riccati(tau, k, th, sg, model):
+    def rhs(t, v):
+        A, B = v
+        if model == "vas":
+            return [-k * th * B + 0.5 * sg ** 2 * B ** 2, 1 - k * B]
+        return [-k * th * B, 1 - k * B - 0.5 * sg ** 2 * B ** 2]
+    sol = integrate.solve_ivp(rhs, [0, tau], [0.0, 0.0], rtol=1e-11, atol=1e-13)
+    return sol.y[0, -1], sol.y[1, -1]
+
+
+k, th, sg, r0, tau = 0.5, 0.05, 0.01, 0.03, 2.0
+A, B = vas_AB(tau, k, th, sg)
+Pv = np.exp(A - B * r0)
+print(f"    算例 4（Vasicek κ={k}, θ={th}, σ={sg}, r0={r0}, τ={tau}）：B={B:.6f}，A={A:.6f}，P={Pv:.6f}，收益率 {-np.log(Pv) / tau:.6f}")
+Ao, Bo = riccati(tau, k, th, sg, "vas")
+print(f"    Riccati 常微分方程数值解：A={Ao:.8f}，B={Bo:.8f}")
+m_int = th * tau + (r0 - th) * B
+v_int = sg ** 2 / k ** 2 * (tau - B - k * B ** 2 / 2)
+print(f"    ∫r 的均值 {m_int:.6f}、方差 {v_int:.3e}；exp(−均值 + 方差/2) = {np.exp(-m_int + v_int / 2):.6f}")
+npth, dt = 20000, 1 / 250
+steps = int(tau / dt)
+ph, sd_step = np.exp(-k * dt), sg * np.sqrt((1 - np.exp(-2 * k * dt)) / (2 * k))
+r = np.full(npth, r0)
+I = np.zeros(npth)
+for _ in range(steps):
+    rn = th + (r - th) * ph + sd_step * rng.standard_normal(npth)
+    I += 0.5 * (r + rn) * dt
+    r = rn
+D = np.exp(-I)
+print(f"    蒙特卡洛（{npth} 条路径，精确 OU 转移 + 梯形积分）：P = {D.mean():.6f} ± {D.std() / np.sqrt(npth):.6f}；Var(∫r) = {I.var():.3e}")
+print(f"    长端极限 y∞ = θ − σ²/(2κ²) = {th - sg ** 2 / (2 * k ** 2):.6f}；τ=200 时的收益率 {-(vas_AB(200, k, th, sg)[0] - vas_AB(200, k, th, sg)[1] * r0) / 200:.6f}")
+kc, thc, sc_ = 1.0, 0.05, 0.03
+print(f"    Vasicek（κ={kc}, θ={thc}, σ={sc_}）平稳分布 N(θ, σ²/2κ)：P(r&lt;0) = Φ(−θ/sd∞) = {stats.norm.cdf(-thc / (sc_ / np.sqrt(2 * kc))):.4%}")
+sgc = sc_ / np.sqrt(thc)
+print(f"    匹配 θ 处瞬时波动的 CIR：σ = σ_V/√θ = {sgc:.4f}；Feller 2κθ = {2 * kc * thc:.3f} vs σ² = {sgc ** 2:.4f}")
+for sg_test in [sgc, 0.45]:
+    rr = np.full(4000, thc)
+    hit = np.zeros(4000, bool)
+    for _ in range(5 * 1000):
+        rp = np.maximum(rr, 0)
+        rr = rr + kc * (thc - rp) * 1e-3 + sg_test * np.sqrt(rp * 1e-3) * rng.standard_normal(4000)
+        hit |= rr &lt;= 1e-5
+    print(f"    CIR σ={sg_test:.3f}（Feller {'满足' if 2 * kc * thc &gt;= sg_test ** 2 else '不满足'}）：5 年内触及 0 的路径比例 {hit.mean():.3f}（全截断 Euler，dt = 1/1000）")
+k2, th2, sg2, r02 = 0.5, 0.05, 0.1, 0.03
+Ac, Bc = cir_AB(tau, k2, th2, sg2)
+Aco, Bco = riccati(tau, k2, th2, sg2, "cir")
+rr = np.full(npth, r02)
+I = np.zeros(npth)
+dtc = 1 / 1000
+for _ in range(int(tau / dtc)):
+    rp = np.maximum(rr, 0)
+    rn = rr + k2 * (th2 - rp) * dtc + sg2 * np.sqrt(rp * dtc) * rng.standard_normal(npth)
+    I += 0.5 * (rp + np.maximum(rn, 0)) * dtc
+    rr = rn
+Dc = np.exp(-I)
+print(f"    CIR（κ={k2}, θ={th2}, σ={sg2}, r0={r02}, τ=2）：闭式 P={np.exp(Ac - Bc * r02):.6f}；Riccati {np.exp(Aco - Bco * r02):.6f}；"
+      f"蒙特卡洛 {Dc.mean():.6f} ± {Dc.std() / np.sqrt(npth):.6f}")
+taus = np.linspace(0.05, 30, 600)
+for r0s in [0.01, 0.045, 0.049, 0.09]:
+    Av, Bv = vas_AB(taus, k, th, sg)
+    yv = -(Av - Bv * r0s) / taus
+    dy = np.diff(yv)
+    shape = "单调上升" if np.all(dy &gt; 0) else "单调下降" if np.all(dy &lt; 0) else "先升后降（驼峰）" if dy[0] &gt; 0 else "先降后升"
+    print(f"    Vasicek r0={r0s:.3f}：{shape}，y(0.05)={yv[0]:.4f}，y(30)={yv[-1]:.4f}")
+
+yinf = lambda k_, th_, s_: th_ - s_ ** 2 / (2 * k_ ** 2)
+for (k_, th_, s_) in [(0.5, 0.05, 0.01), (0.5, 0.05, 0.05), (1.0, 0.05, 0.03)]:
+    yi = yinf(k_, th_, s_)
+    grid = yi + np.linspace(-0.01, 0.01, 2001)
+    hump = []
+    taus_h = np.geomspace(1e-4, 300, 800)          # 从极短期限搜到极长期限：区间两端的驼峰顶点分别趋于 τ→0 与 τ→∞
+    Av, Bv = vas_AB(taus_h, k_, th_, s_)
+    for r0s in grid:
+        dy = np.diff(-(Av - Bv * r0s) / taus_h)
+        if dy[0] &gt; 0 and dy[-1] &lt; 0:
+            hump.append(r0s)
+    print(f"    κ={k_}, θ={th_}, σ={s_}：y∞={yi:.5f}；驼峰出现在 r0 ∈ [{min(hump):.5f}, {max(hump):.5f}]，"
+          f"即 y∞ − {yi - min(hump):.5f} 到 y∞ + {max(hump) - yi:.5f}（σ²/4κ² = {s_ ** 2 / (4 * k_ ** 2):.5f}，σ²/2κ² = {s_ ** 2 / (2 * k_ ** 2):.5f}）")
+
+# ---------------------------------------------------------------
+print("\n[6] 久期与凸性（算例 5）与对冲")
+cf_t = np.array([1.0, 2.0, 3.0])
+cf = np.array([5.0, 5.0, 105.0])
+price = lambda y: np.sum(cf * np.exp(-y * cf_t))
+y0 = 0.05
+P0 = price(y0)
+w = cf * np.exp(-y0 * cf_t) / P0
+Dm, Cx = np.sum(w * cf_t), np.sum(w * cf_t ** 2)
+print(f"    现金流现值 {(cf * np.exp(-y0 * cf_t)).round(6)}，价格 {P0:.6f}")
+print(f"    久期 D = Σ t·w = {Dm:.6f}；凸性 C = Σ t²·w = {Cx:.6f}")
+h = 1e-4
+print(f"    数值差分：−P'/P = {-(price(y0 + h) - price(y0 - h)) / (2 * h) / P0:.6f}，P''/P = {(price(y0 + h) - 2 * P0 + price(y0 - h)) / h ** 2 / P0:.6f}")
+for dy in [-0.03, -0.01, -0.005, 0.005, 0.01, 0.02, 0.03]:
+    ex = price(y0 + dy) / P0 - 1
+    a1, a2 = -Dm * dy, -Dm * dy + 0.5 * Cx * dy ** 2
+    print(f"    Δy={dy * 1e4:+5.0f}bp：精确 {ex:+.6f} | D 近似 {a1:+.6f}（精确−近似 {(ex - a1) * 1e4:+6.2f}bp）| "
+          f"D+C 近似 {a2:+.6f}（{(ex - a2) * 1e4:+6.3f}bp）")
+mh = np.array([2.0, 7.0, 10.0])
+y_base = ns_yield(mh, [0.045, -0.01, 0.01], 1.5)
+Pz = np.exp(-y_base * mh)
+Lh = ns_load(mh, 1.5)
+expo = -(mh * Pz)[:, None] * Lh                # 每单位因子变动的价格变化（零息债券，面值 1）
+h_dur = -expo[1, 0] / expo[0, 0]               # 只用 2 年期，匹配平行移动（DV01）
+hh = np.linalg.solve(expo[[0, 2]][:, :2].T, -expo[1, :2])   # 2 年 + 10 年，匹配水平与斜率
+print(f"    多 1 单位 7 年零息（价格 {Pz[1]:.4f}）；久期对冲 2 年 {h_dur:+.4f}；两因子对冲 2 年 {hh[0]:+.4f}、10 年 {hh[1]:+.4f}")
+
+
+def pnl_sd(sd_bp, nsim=20000, seed=6):
+    g = np.random.default_rng(seed)
+    dBs = g.standard_normal((nsim, 3)) * np.array(sd_bp) * 1e-4
+    dyy = dBs @ Lh.T
+    Pn = np.exp(-(y_base + dyy) * mh)
+    dP = Pn - Pz
+    un = dP[:, 1]
+    du = dP[:, 1] + h_dur * dP[:, 0]
+    tw = dP[:, 1] + hh[0] * dP[:, 0] + hh[1] * dP[:, 2]
+    return un.std(), du.std(), tw.std()
+
+
+for sdv in [(6, 0, 0), (6, 4, 0), (6, 4, 3), (6, 8, 3)]:
+    u_, d_, t_ = pnl_sd(sdv)
+    print(f"    因子日 sd (L,S,C)={sdv}bp：P&amp;L sd×1e4 未对冲 {u_ * 1e4:.2f} | 久期 {d_ * 1e4:.2f}（{d_ / u_:.1%}）| "
+          f"两因子 {t_ * 1e4:.2f}（{t_ / u_:.1%}）")
+pcs = PCA(2).fit(dY).components_.T            # 用 [4] 的模拟历史估计的前 2 个主成分载荷
+Lpc = np.array([np.interp(mh, mats, pcs[:, j]) for j in range(2)]).T
+expo_pc = -(mh * Pz)[:, None] * Lpc
+hp = np.linalg.solve(expo_pc[[0, 2]].T, -expo_pc[1])
+print(f"    PCA 前 2 个载荷的两因子对冲：2 年 {hp[0]:+.4f}、10 年 {hp[1]:+.4f}")
+
+# ---------------------------------------------------------------
+print("\n[7] 加密市场的利率：DeFi 利用率曲线的凸性、「无风险利率」候选")
+
+
+def rb(U, Uo=0.8, r0_=0.0, s1=0.04, s2=0.60):
+    U = np.asarray(U, float)
+    return np.where(U &lt;= Uo, r0_ + s1 * U / Uo, r0_ + s1 + s2 * (U - Uo) / (1 - Uo))
+
+
+print(f"    算例 6：r_b(0.7)={rb(0.7):.4f}，r_b(0.9)={rb(0.9):.4f}，两点平均 {(rb(0.7) + rb(0.9)) / 2:.4f}，而 r_b(0.8)={rb(0.8):.4f}")
+
+
+def util_paths(g, n, days, U0, Ubar, sx, hl=5.0, sub=4):
+    kx = np.log(2) / hl
+    m = np.log(Ubar / (1 - Ubar))
+    dtd = 1 / sub
+    ph_ = np.exp(-kx * dtd)
+    st = sx * np.sqrt(1 - ph_ ** 2)
+    x = np.full(n, np.log(U0 / (1 - U0)))
+    out = np.empty((days * sub, n))
+    for t in range(days * sub):
+        x = m + (x - m) * ph_ + st * g.standard_normal(n)
+        out[t] = 1 / (1 + np.exp(-x))
+    return out
+
+
+g7 = np.random.default_rng(7)
+for sx in [0.0, 0.5, 1.0]:
+    U = util_paths(g7, 4000, 180, 0.75, 0.75, sx)
+    for Td in [30, 180]:
+        Ut = U[: Td * 4]
+        term = rb(Ut).mean()
+        plug = rb(Ut.mean(axis=1)).mean()
+        print(f"    s_X={sx}, T={Td:&gt;3}：R(T)={term:.4f} | 代入 E[U_t] {plug:.4f} | r_b(U0)={rb(0.75):.4f}")
+# 「无风险利率」候选：1 年后的美元收益（全部为假设参数）
+N = 20000
+g8 = np.random.default_rng(8)
+U = util_paths(g8, N, 365, 0.75, 0.75, 0.8, sub=1)
+supply = (rb(U) * U * 0.9).mean(axis=0)          # 存款利率 = r_b·U·(1−RF)，RF = 10%
+kf, thf, sdf = np.log(2) / 10, 0.10, 0.08
+ff = np.full(N, thf)
+acc = np.zeros(N)
+for _ in range(365):
+    ff = thf + (ff - thf) * np.exp(-kf) + sdf * np.sqrt(1 - np.exp(-2 * kf)) * g8.standard_normal(N)
+    acc += ff / 365
+for px, pd_ in [(0.0, 0.0), (0.02, 0.01)]:
+    evx = g8.random(N) &lt; px
+    evd = g8.random(N) &lt; pd_
+    cands = {
+        "稳定币存款（浮动）": np.where(evd, -0.3, supply),
+        "期现套利（锁定 10%）": np.where(evx, -0.6, 0.10),
+        "质押 + 永续空头": np.where(evx, -0.6, 0.03 + acc),
+        "质押（美元计，未对冲）": 1.03 * np.exp(-0.7 ** 2 / 2 + 0.7 * g8.standard_normal(N)) - 1,
+    }
+    print(f"    交易所违约 {px:.0%}、协议事件 {pd_:.0%}：")
+    for nm, v in cands.items():
+        print(f"      {nm:&lt;12} 均值 {v.mean():+.4f}  sd {v.std():.4f}  q1% {np.quantile(v, 0.01):+.4f}")
+
+# ---------------------------------------------------------------
+print("\n[8] 组合：资金费率 OU（D03）→ 期货基差曲线（D02）→ 估计偏差与期限溢价")
+
+
+def basis_curve(Td, f0, th_, kd):
+    """期望平均资金费率（年化）= θ + (f0 − θ)(1 − e^{−κT})/(κT)，T 以天计。"""
+    x = kd * np.asarray(Td, float)
+    return th_ + (f0 - th_) * (-np.expm1(-x)) / x
+
+
+hl, thf, sdf, f0 = 10.0, 0.10, 0.08, 0.30
+kd = np.log(2) / hl
+print(f"    算例 7（θ=10%，f0=30%，半衰期 {hl:.0f} 天）：30 天 {basis_curve(30, f0, thf, kd):.4%}，90 天 {basis_curve(90, f0, thf, kd):.4%}")
+print(f"    若估计的半衰期为 6 天：30 天 {basis_curve(30, f0, thf, np.log(2) / 6):.4%}，90 天 {basis_curve(90, f0, thf, np.log(2) / 6):.4%}")
+g9 = np.random.default_rng(9)
+M = 20000
+ff = np.full(M, f0)
+acc = np.zeros(M)
+for _ in range(90):
+    fn = thf + (ff - thf) * np.exp(-kd) + sdf * np.sqrt(1 - np.exp(-2 * kd)) * g9.standard_normal(M)
+    acc += 0.5 * (ff + fn)
+    ff = fn
+print(f"    蒙特卡洛：90 天平均资金费率 {acc.mean() / 90:.4%} ± {acc.std() / 90 / np.sqrt(M):.4%}（公式 {basis_curve(90, f0, thf, kd):.4%}）")
+
+
+def fit_ou(x):
+    X = np.c_[np.ones(len(x) - 1), x[:-1]]
+    c, ph_ = np.linalg.lstsq(X, x[1:], rcond=None)[0]
+    ph_ = min(max(ph_, 1e-4), 0.9999)
+    return -np.log(ph_), c / (1 - ph_)
+
+
+prem = lambda Td: 0.03 * (1 - np.exp(-np.asarray(Td) / 60))   # 假设的期限溢价：90 天约 2.3%
+print("    f0 = 30%；用过去 N 天日数据做 AR(1) 再代入基差公式：")
+print("    样本长度 N 天 | κ̂/κ 均值（中位数） | 半衰期估计中位数 | 30 天隐含基差误差（均值, sd） | 90 天期限溢价估计（真值 "
+      f"{prem(90):.2%}）")
+for Nd in [60, 120, 365, 730]:
+    kr, e30, pr = [], [], []
+    for rep in range(400):
+        x = np.empty(Nd + 1)
+        x[0] = thf + sdf * g9.standard_normal()
+        for t in range(Nd):
+            x[t + 1] = thf + (x[t] - thf) * np.exp(-kd) + sdf * np.sqrt(1 - np.exp(-2 * kd)) * g9.standard_normal()
+        kh, thh = fit_ou(x)
+        kr.append(kh / kd)
+        e30.append(basis_curve(30, f0, thh, kh) - basis_curve(30, f0, thf, kd))
+        obs90 = basis_curve(90, f0, thf, kd) + prem(90)
+        pr.append(obs90 - basis_curve(90, f0, thh, kh))
+    kr = np.array(kr)
+    print(f"    {Nd:&gt;4} | {kr.mean():.2f}（{np.median(kr):.2f}） | {np.median(np.log(2) / (kr * kd)):.1f} 天 | "
+          f"{np.mean(e30):+.4f}, {np.std(e30):.4f} | {np.mean(pr):+.4f}（sd {np.std(pr):.4f}）")
+
+print(f"\n总运行时间 {time.time() - T0:.1f} 秒")</code></pre>
+<p>运行输出：</p>
+<div class="code-out" id="out-g09">[1] 曲线的四种表示（算例 1）
+    零息利率 z = [0.04  0.05  0.055]（连续复利）
+    贴现因子 P(T) = e^(−zT) = [0.960789, 0.904837, 0.847894]
+    1 年远期 f(0,1), f(1,2), f(2,3) = [0.040000, 0.060000, 0.065000]  （= T·z(T) 之差）
+    年付息平价利率 c(T) = (1−P(T)) / ΣP = [0.040811, 0.051008, 0.056055]
+    检查：3 年平价债券价格 = c·ΣP + P(3) = 1.0000000000
+    3 年零息利率换算：年复利 0.056541，半年复利 0.055763，连续 0.055
+    NS 曲线 τ= 0.5：零息 0.04000000，瞬时远期的平均 (1/τ)∫f = 0.04000000
+    NS 曲线 τ= 2.0：零息 0.05296997，瞬时远期的平均 (1/τ)∫f = 0.05296997
+    NS 曲线 τ=10.0：零息 0.05899914，瞬时远期的平均 (1/τ)∫f = 0.05899914
+
+[2] 自举法（算例 2）与远期的噪声放大
+    平价利率（年付息）[0.04   0.045  0.05   0.0525 0.055 ]
+    自举贴现因子 [0.961538, 0.915532, 0.862997, 0.813441, 0.762613]
+    零息利率（连续） [0.039221, 0.044125, 0.049115, 0.051621, 0.054201]
+    1 年远期        [0.039221, 0.049029, 0.059094, 0.059138, 0.064522]
+    重新定价误差 max|c·ΣP + P_n − 1| = 1.11e-16
+    年度网格 1..10：零息误差 sd 2.0bp；最后一段远期误差 sd 模拟 26.9bp，公式 26.9bp
+    季度网格 0.25..10：零息误差 sd 2.0bp；最后一段远期误差 sd 模拟 110.9bp，公式 111.7bp
+
+[3] Nelson–Siegel：算例 3、曲率载荷的峰值、轮廓拟合与加权
+    算例 3 τ=0.5：载荷 [1.000000, 0.786939, 0.180408]，零息 0.040000，瞬时远期 0.047869
+    算例 3 τ=2.0：载荷 [1.000000, 0.432332, 0.296997]，零息 0.052970，瞬时远期 0.061353
+    曲率载荷在 x = τ/λ = 1.7933 处最大，峰值 0.2984
+    Diebold–Li 的衰减率 0.0609/月 ⇒ λ = 1.368 年，曲率峰值在 29.4 个月
+    模拟的加密基差曲线（年化，连续）：[11.333 10.762  9.74   8.561  7.922  7.3    7.168  7.121] %
+    无噪声时轮廓拟合：β = [ 0.0699  0.0501 -0.0394]，λ = 0.1188（真值 [ 0.07  0.05 -0.04], 0.12）
+    δ=0.5bp：曲线 RMSE 中位数 OLS 4.5bp，WLS(w=τ²) 1.9bp；β0 误差 sd OLS 12bp，WLS 3bp
+    δ=1.0bp：曲线 RMSE 中位数 OLS 7.3bp，WLS(w=τ²) 3.5bp；β0 误差 sd OLS 14bp，WLS 5bp
+    δ=3.0bp：曲线 RMSE 中位数 OLS 16.3bp，WLS(w=τ²) 11.6bp；β0 误差 sd OLS 196bp，WLS 20bp
+    同一组数据：轮廓 WLS β=[ 0.0698  0.051  -0.0387], λ=0.1147；scipy least_squares β=[ 0.0698  0.0508 -0.0388], λ=0.1153
+    λ=0.02 ：设计矩阵条件数 25.1
+    λ=0.12 ：设计矩阵条件数 15.7
+    λ=0.5  ：设计矩阵条件数 63.5
+    λ=3.0  ：设计矩阵条件数 1624.2
+
+[4] PCA 看曲线变动（B09 / A16 回顾）
+    日变动：前 6 个主成分解释比例 [0.9658 0.0276 0.003  0.0008 0.0008 0.0007]，前 3 个合计 0.9964
+    scikit-learn PCA 解释比例 [0.9658 0.0276 0.003 ]（与手写 eigh 一致）
+    前 3 个载荷的变号次数 [0, 1, 2]（水平 0、斜率 1、曲率 2）
+    NS 载荷在前 3 个主成分空间内的投影比例 [1.     1.     0.9999]
+    水平（持续性 φ = [0.998 0.99  0.98 ]）：前 3 个成分解释比例 [0.9905 0.0091 0.0004]
+
+[5] 短利率模型：Vasicek 与 CIR
+    算例 4（Vasicek κ=0.5, θ=0.05, σ=0.01, r0=0.03, τ=2.0）：B=1.264241，A=-0.036721，P=0.928070，收益率 0.037324
+    Riccati 常微分方程数值解：A=-0.03672071，B=1.26424112
+    ∫r 的均值 0.074715、方差 1.345e-04；exp(−均值 + 方差/2) = 0.928070
+    蒙特卡洛（20000 条路径，精确 OU 转移 + 梯形积分）：P = 0.927978 ± 0.000077；Var(∫r) = 1.368e-04
+    长端极限 y∞ = θ − σ²/(2κ²) = 0.049800；τ=200 时的收益率 0.049603
+    Vasicek（κ=1.0, θ=0.05, σ=0.03）平稳分布 N(θ, σ²/2κ)：P(r&lt;0) = Φ(−θ/sd∞) = 0.9211%
+    匹配 θ 处瞬时波动的 CIR：σ = σ_V/√θ = 0.1342；Feller 2κθ = 0.100 vs σ² = 0.0180
+    CIR σ=0.134（Feller 满足）：5 年内触及 0 的路径比例 0.000（全截断 Euler，dt = 1/1000）
+    CIR σ=0.450（Feller 不满足）：5 年内触及 0 的路径比例 0.940（全截断 Euler，dt = 1/1000）
+    CIR（κ=0.5, θ=0.05, σ=0.1, r0=0.03, τ=2）：闭式 P=0.928223；Riccati 0.928223；蒙特卡洛 0.928188 ± 0.000140
+    Vasicek r0=0.010：单调上升，y(0.05)=0.0105，y(30)=0.0472
+    Vasicek r0=0.045：单调上升，y(0.05)=0.0451，y(30)=0.0495
+    Vasicek r0=0.049：单调上升，y(0.05)=0.0490，y(30)=0.0498
+    Vasicek r0=0.090：单调下降，y(0.05)=0.0895，y(30)=0.0525
+    κ=0.5, θ=0.05, σ=0.01：y∞=0.04980；驼峰出现在 r0 ∈ [0.04971, 0.04999]，即 y∞ − 0.00009 到 y∞ + 0.00019（σ²/4κ² = 0.00010，σ²/2κ² = 0.00020）
+    κ=0.5, θ=0.05, σ=0.05：y∞=0.04500；驼峰出现在 r0 ∈ [0.04251, 0.04999]，即 y∞ − 0.00249 到 y∞ + 0.00499（σ²/4κ² = 0.00250，σ²/2κ² = 0.00500）
+    κ=1.0, θ=0.05, σ=0.03：y∞=0.04955；驼峰出现在 r0 ∈ [0.04933, 0.04999]，即 y∞ − 0.00022 到 y∞ + 0.00044（σ²/4κ² = 0.00022，σ²/2κ² = 0.00045）
+
+[6] 久期与凸性（算例 5）与对冲
+    现金流现值 [ 4.7561  4.5242 90.3743]，价格 99.654672
+    久期 D = Σ t·w = 2.859149；凸性 C = Σ t²·w = 8.391197
+    数值差分：−P'/P = 2.859149，P''/P = 8.391197
+    Δy= -300bp：精确 +0.089665 | D 近似 +0.085774（精确−近似 +38.91bp）| D+C 近似 +0.089551（+1.146bp）
+    Δy= -100bp：精确 +0.029015 | D 近似 +0.028591（精确−近似  +4.24bp）| D+C 近似 +0.029011（+0.042bp）
+    Δy=  -50bp：精确 +0.014401 | D 近似 +0.014296（精确−近似  +1.05bp）| D+C 近似 +0.014401（+0.005bp）
+    Δy=  +50bp：精确 -0.014191 | D 近似 -0.014296（精确−近似  +1.04bp）| D+C 近似 -0.014191（-0.005bp）
+    Δy= +100bp：精确 -0.028176 | D 近似 -0.028591（精确−近似  +4.15bp）| D+C 近似 -0.028172（-0.041bp）
+    Δy= +200bp：精确 -0.055537 | D 近似 -0.057183（精确−近似 +16.46bp）| D+C 近似 -0.055505（-0.327bp）
+    Δy= +300bp：精确 -0.082108 | D 近似 -0.085774（精确−近似 +36.66bp）| D+C 近似 -0.081998（-1.096bp）
+    多 1 单位 7 年零息（价格 0.7303）；久期对冲 2 年 -2.7819；两因子对冲 2 年 -0.4317、10 年 -0.6772
+    因子日 sd (L,S,C)=(6, 0, 0)bp：P&amp;L sd×1e4 未对冲 30.75 | 久期 0.07（0.2%）| 两因子 0.02（0.1%）
+    因子日 sd (L,S,C)=(6, 4, 0)bp：P&amp;L sd×1e4 未对冲 31.07 | 久期 6.93（22.3%）| 两因子 0.02（0.1%）
+    因子日 sd (L,S,C)=(6, 4, 3)bp：P&amp;L sd×1e4 未对冲 31.25 | 久期 7.05（22.6%）| 两因子 0.50（1.6%）
+    因子日 sd (L,S,C)=(6, 8, 3)bp：P&amp;L sd×1e4 未对冲 32.15 | 久期 13.91（43.3%）| 两因子 0.50（1.6%）
+    PCA 前 2 个载荷的两因子对冲：2 年 -0.3441、10 年 -0.7082
+
+[7] 加密市场的利率：DeFi 利用率曲线的凸性、「无风险利率」候选
+    算例 6：r_b(0.7)=0.0350，r_b(0.9)=0.3400，两点平均 0.1875，而 r_b(0.8)=0.0400
+    s_X=0.0, T= 30：R(T)=0.0375 | 代入 E[U_t] 0.0375 | r_b(U0)=0.0375
+    s_X=0.0, T=180：R(T)=0.0375 | 代入 E[U_t] 0.0375 | r_b(U0)=0.0375
+    s_X=0.5, T= 30：R(T)=0.0673 | 代入 E[U_t] 0.0369 | r_b(U0)=0.0375
+    s_X=0.5, T=180：R(T)=0.0714 | 代入 E[U_t] 0.0370 | r_b(U0)=0.0375
+    s_X=1.0, T= 30：R(T)=0.1190 | 代入 E[U_t] 0.0359 | r_b(U0)=0.0375
+    s_X=1.0, T=180：R(T)=0.1242 | 代入 E[U_t] 0.0357 | r_b(U0)=0.0375
+    交易所违约 0%、协议事件 0%：
+      稳定币存款（浮动）    均值 +0.0807  sd 0.0190  q1% +0.0422
+      期现套利（锁定 10%） 均值 +0.1000  sd 0.0000  q1% +0.1000
+      质押 + 永续空头    均值 +0.1301  sd 0.0220  q1% +0.0798
+      质押（美元计，未对冲）  均值 +0.0242  sd 0.8019  q1% -0.8436
+    交易所违约 2%、协议事件 1%：
+      稳定币存款（浮动）    均值 +0.0766  sd 0.0437  q1% -0.3000
+      期现套利（锁定 10%） 均值 +0.0863  sd 0.0968  q1% -0.6000
+      质押 + 永续空头    均值 +0.1159  sd 0.1033  q1% -0.6000
+      质押（美元计，未对冲）  均值 +0.0320  sd 0.8100  q1% -0.8410
+
+[8] 组合：资金费率 OU（D03）→ 期货基差曲线（D02）→ 估计偏差与期限溢价
+    算例 7（θ=10%，f0=30%，半衰期 10 天）：30 天 18.4157%，90 天 13.1997%
+    若估计的半衰期为 6 天：30 天 15.5904%，90 天 11.9235%
+    蒙特卡洛：90 天平均资金费率 13.1737% ± 0.0278%（公式 13.1997%）
+    f0 = 30%；用过去 N 天日数据做 AR(1) 再代入基差公式：
+    样本长度 N 天 | κ̂/κ 均值（中位数） | 半衰期估计中位数 | 30 天隐含基差误差（均值, sd） | 90 天期限溢价估计（真值 2.33%）
+      60 | 2.26（1.91） | 5.2 天 | -0.0310, 0.0495 | +0.0363（sd 0.0540）
+     120 | 1.56（1.40） | 7.1 天 | -0.0188, 0.0338 | +0.0331（sd 0.0335）
+     365 | 1.16（1.14） | 8.8 天 | -0.0067, 0.0202 | +0.0263（sd 0.0203）
+     730 | 1.09（1.08） | 9.2 天 | -0.0035, 0.0158 | +0.0242（sd 0.0151）
+
+总运行时间 29.7 秒</div>
+<p>输出各节对应正文：[1] → 3.1；[2] → 3.2；[3] → 3.3；[4] → 3.4；[5] → 3.5；[6] → 3.6；[7] → 3.7；[8] → 3.8 的表。</p>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>混用口径。</strong>看到两个都叫「年化」的利率，就直接比大小。APR、APY、简单年化与对数年化的算法不同，直接比较会差出几十个基点。先统一换算成贴现因子或连续复利，再比较。</li>
+  <li><strong>相信原始远期。</strong>把自举出的远期，或相邻短期合约隐含的远期基差，当作市场的预期。它们主要是被放大的噪声。应该先平滑曲线；拟合年化基差时按 $\tau^2$ 加权。</li>
+  <li><strong>把因子系数当作稳定的经济量。</strong>看到某个 $\beta$ 或第三主成分今天变了，就去找经济原因。可是 NS 的 $\lambda$ 常常估不准，几个 $\beta$ 会大幅抵消；噪声大时，PCA 曲率成分的形状也不稳定。应该看拟合出的整条曲线，或固定 $\lambda$ 再比较。做 PCA 要用变动，对收益率水平做，得到的是趋势。</li>
+  <li><strong>用时间序列参数直接定价。</strong>从历史利率估出参数，就代进债券定价公式。历史给出的是 $\mathbb P$ 参数，定价要用 $\mathbb Q$ 参数，短样本的 $\hat\kappa$ 还偏大。定价应该用当天的截面来拟合；市场与模型之差，也不能直接当作期限溢价。</li>
+  <li><strong>把某个加密「利率」当作无风险利率，或用当前浮动利率代表期限利率。</strong>每个候选都有与市场相关的尾部风险，要把违约的损失单独算进去。利用率会波动，曲线又有凸性，期限成本往往高于按典型利用率查出的利率，要对利用率的分布取平均。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>连续复利零息利率 $z(1)=3\%$、$z(2)=4.5\%$。求贴现因子 $P(1)$、$P(2)$、$[1,2]$ 的远期利率与 2 年年付息平价利率，并说明平价利率为何低于 2 年零息的年复利口径。</p>
+  <details><summary>查看答案</summary>
+    <p>先算贴现因子：$P(1)=e^{-0.03}=0.970446$，$P(2)=e^{-0.09}=0.913931$。</p>
+    <p>远期是 $2\times4.5\%-3\%=6\%$。平价利率是 $c(2)=(1-0.913931)/(0.970446+0.913931)=4.5675\%$。2 年零息的年复利口径是 $e^{0.045}-1=4.6028\%$。</p>
+    <p>平价利率更低，因为它是两年简单远期的加权平均，近端（3% 左右）的权重更大。曲线上升时近端低，平均就被拉低。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>年付息平价利率：1 年 5%、2 年 6%。用自举法求贴现因子 $P(1)$、$P(2)$，再求 2 年连续复利零息利率与 $[1,2]$ 远期。</p>
+  <details><summary>查看答案</summary>
+    <p>由短到长逐个解。$P(1)=1/1.05=0.952381$；第 1 年的票息用 $P(1)$ 贴现，$P(2)=(1-0.06\times0.952381)/1.06=0.889488$。</p>
+    <p>再换成利率：$z(2)=-\ln0.889488/2=5.8555\%$；远期 $\ln(0.952381/0.889488)=6.8319\%$。平价利率只升了 1 个百分点，第二年的远期却比第一年高了约 2 个百分点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>Nelson–Siegel 的零息曲线是 $z(\tau)=\beta_0+\beta_1\ell_1+\beta_2\ell_2$，其中 $\ell_1=\frac{1-e^{-\tau/\lambda}}{\tau/\lambda}$，$\ell_2=\ell_1-e^{-\tau/\lambda}$。用 $f=\frac{d}{d\tau}[\tau z]$ 验证它的远期公式。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是把 $\tau z$ 拆成三项，分别求导。</p>
+    <ul>
+      <li>$\tau\beta_0$ 的导数是 $\beta_0$。</li>
+      <li>$\tau\ell_1=\lambda(1-e^{-\tau/\lambda})$，导数是 $e^{-\tau/\lambda}$。</li>
+      <li>$\tau\ell_2=\lambda(1-e^{-\tau/\lambda})-\tau e^{-\tau/\lambda}$，导数是 $e^{-\tau/\lambda}-e^{-\tau/\lambda}+\frac\tau\lambda e^{-\tau/\lambda}=\frac\tau\lambda e^{-\tau/\lambda}$。后两项来自对 $\tau e^{-\tau/\lambda}$ 用乘积法则。</li>
+    </ul>
+    <p>乘上各自的系数再相加，得 $f=\beta_0+\beta_1e^{-\tau/\lambda}+\beta_2\frac\tau\lambda e^{-\tau/\lambda}$，就是定义里的远期公式。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>Nelson–Siegel 曲线的参数为 $\beta=(8\%,-2\%,1\%)$、$\lambda=0.5$ 年，求 1 年期零息利率 $z(1)$ 与瞬时远期 $f(1)$。</p>
+  <details><summary>查看答案</summary>
+    <p>$x=\tau/\lambda=2$，与算例 3 的第 1 步相同，所以载荷直接用：$\ell_1=0.432332$，$\ell_2=0.296997$。$z(1)=8\%-0.8647\%+0.2970\%=7.4323\%$。</p>
+    <p>$f(1)=8\%-2\%e^{-2}+1\%\times2e^{-2}=8\%$：斜率与曲率两项恰好抵消，这一点的远期正好等于长端水平。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>Vasicek 模型中，$r$ 的回复速度为 $\kappa$、波动为 $\sigma$，$B(\tau)=(1-e^{-\kappa\tau})/\kappa$。证明累计利率的方差 $\Var\big[\int_0^\tau r_sds\big]=\frac{\sigma^2}{\kappa^2}\big(\tau-B-\frac{\kappa B^2}2\big)$，并说明 $\tau\to\infty$ 时它约为 $\sigma^2\tau/\kappa^2$ 的含义。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是从 3.5 的积分式出发，把 $B(w)^2$ 展开，逐项积分。</p>
+    <p>方差 $=\sigma^2\int_0^\tau B(w)^2dw=\frac{\sigma^2}{\kappa^2}\int_0^\tau(1-2e^{-\kappa w}+e^{-2\kappa w})dw=\frac{\sigma^2}{\kappa^2}\big[\tau-2B+\frac{1-e^{-2\kappa\tau}}{2\kappa}\big]$。</p>
+    <p>方括号里最后一项也能用 $B$ 表示。由 $e^{-\kappa\tau}=1-\kappa B$，得 $1-e^{-2\kappa\tau}=\kappa B(2-\kappa B)$，所以最后一项 $=B-\kappa B^2/2$。与 $-2B$ 合并，就是要证的式子。</p>
+    <p>$\tau$ 很大时 $B\to1/\kappa$，不再增长，方差 $\approx\sigma^2\tau/\kappa^2$。也就是说，累计利率的方差按 $\tau$ 线性增长，和独立增量加起来一样，「有效波动」为 $\sigma/\kappa$。原因是利率有均值回复，相隔很远的两段时间几乎互不相关。</p>
+    <p>它对收益率的影响是：方差使 $\tau z$ 少了 $v/2\approx\sigma^2\tau/(2\kappa^2)$，除以 $\tau$，就得到 $y_\infty=\theta-\sigma^2/(2\kappa^2)$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>2 年期、面值 100、票息 6%、年付息的债券，收益率 $y=5\%$（连续）。求价格、久期与凸性，以及收益率上升 50bp 时，用久期 + 凸性近似的价格变化比例。</p>
+  <details><summary>查看答案</summary>
+    <p>两笔现金流的现值是 $6e^{-0.05}=5.707376$、$106e^{-0.1}=95.912767$，价格 $P=101.620143$。</p>
+    <p>久期 $D=(5.707376+2\times95.912767)/P=1.943836$；凸性 $C=(5.707376+4\times95.912767)/P=3.831509$。</p>
+    <p>近似的变化比例是 $-1.943836\times0.005+\frac12\times3.831509\times0.000025=-0.967129\%$；精确值是 $-0.967145\%$。变动只有 50bp 时，二阶近似已经非常准。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>某协议把利用率曲线的第二段（拐点以上）斜率从 60% 提高到 150%，其他不变。对 (a) 当前借款利率、(b) 浮动借款 3 个月的期望成本、(c) 出借方愿意报的 3 个月固定利率，各有什么影响？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 若当前利用率低于拐点，不变，因为那一段曲线没有动。</p>
+    <p>(b) 若利用率的走势不变，成本增加：利用率越过拐点的那部分时间要付更高的利率，曲线在拐点处更弯，Jensen 差变大。不过，更陡的斜率也会让借款人更快还款，利用率更快回到拐点下方（E06 的均衡调整）。净效果取决于利用率怎样变动。</p>
+    <p>(c) 固定利率应反映 (b) 中的期望成本，再加上对不确定性的补偿，一般会上升。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 8</div>
+  <p>资金费率（年化）服从 OU：长期均值 $\theta=8\%$、半衰期 5 天，今天 $f_0=-10\%$（贴水）。60 天的预期年化基差是多少？若市场 60 天基差为 7.5%，隐含的期限溢价是多少？这个结论可靠吗？</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.8 的公式 $b^{\text{exp}}(T)=\theta+(f_0-\theta)B/T$。60 天 = 12 个半衰期，$e^{-\kappa T}=2^{-12}=0.000244$，$\kappa T=12\ln2=8.3178$，$B/T=0.999756/8.3178=0.120195$。所以 $b^{\text{exp}}=8\%-18\%\times0.120195=5.8365\%$，隐含溢价 $7.5\%-5.84\%=1.66\%$。</p>
+    <p>这个结论不可靠。若「5 天」来自短样本，$\hat\kappa$ 往往偏大，真实的半衰期可能更长。那样资金费率从 −10% 回升得更慢，真实的预期基差更低。例如真实半衰期是 10 天时，预期基差为 3.74%，隐含溢价 3.76%，远大于 1.66%。</p>
+    <p>所以在 $f_0\lt\theta$ 时，$\hat\kappa$ 偏大会让隐含溢价系统性偏低，与 3.8 中 $f_0\gt\theta$ 的情形方向相反。这说的是平均；单次估计的误差两个方向都可能（见 3.8 表中的标准差）。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li>Hull, <em>Options, Futures, and Other Derivatives</em>：利率、零息曲线、自举、久期与凸性、短利率模型的标准讲法。Tuckman &amp; Serrat, <em>Fixed Income Securities: Tools for Today's Markets</em>：贴现因子、远期、久期、因子对冲的实务视角。</li>
+  <li>Brigo &amp; Mercurio, <em>Interest Rate Models — Theory and Practice</em>：Vasicek、CIR、仿射与多因子模型的系统推导。Diebold &amp; Rudebusch (2013) <em>Yield Curve Modeling and Forecasting: The Dynamic Nelson–Siegel Approach</em>。</li>
+  <li>Nelson &amp; Siegel (1987) Parsimonious modeling of yield curves，<em>Journal of Business</em>；Svensson (1994) Estimating and interpreting forward interest rates: Sweden 1992–1994，NBER Working Paper；Diebold &amp; Li (2006) Forecasting the term structure of government bond yields，<em>Journal of Econometrics</em>；Gürkaynak, Sack &amp; Wright (2007) The U.S. Treasury yield curve: 1961 to the present，<em>Journal of Monetary Economics</em>。</li>
+  <li>McCulloch (1971) Measuring the term structure of interest rates，<em>Journal of Business</em>；Fama &amp; Bliss (1987) The information in long-maturity forward rates，<em>American Economic Review</em>。</li>
+  <li>Litterman &amp; Scheinkman (1991) Common factors affecting bond returns，<em>Journal of Fixed Income</em>。</li>
+  <li>Vasicek (1977) An equilibrium characterization of the term structure，<em>Journal of Financial Economics</em>；Cox, Ingersoll &amp; Ross (1985) A theory of the term structure of interest rates，<em>Econometrica</em>；Duffie &amp; Kan (1996) A yield-factor model of interest rates，<em>Mathematical Finance</em>。</li>
+  <li>加密部分：资金费率与基差见 D02 的延伸阅读；利用率曲线见 E06；质押收益见 E05。本章的加密模拟参数均为量级假设。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const pc = (x, d = 4) => F(100 * x, d) + '\\%';
+  const bp = (x, d = 1) => F(1e4 * x, d) + '\\text{bp}';
+  /* ---------- 小工具 ---------- */
+  function nsLoad(t, lam) { const x = t / lam, l1 = x > 1e-8 ? -Math.expm1(-x) / x : 1 - x / 2; return [1, l1, l1 - Math.exp(-x)]; }
+  const nsY = (t, b, lam) => { const L = nsLoad(t, lam); return b[0] + b[1] * L[1] + b[2] * L[2]; };
+  const nsF = (t, b, lam) => { const x = t / lam; return b[0] + b[1] * Math.exp(-x) + b[2] * x * Math.exp(-x); };
+  function solve(A, y) { const n = y.length, a = A.map((r, i) => Array.from(r).concat([y[i]])); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c] / a[c][c]; for (let k = c; k <= n; k++) a[r][k] -= f * a[c][k]; } } return a.map((r, i) => r[n] / r[i]); }
+  function wls(X, y, w) { const p = X[0].length, A = Array.from({ length: p }, () => new Array(p).fill(0)), c = new Array(p).fill(0);
+    for (let i = 0; i < y.length; i++) for (let a = 0; a < p; a++) { c[a] += w[i] * X[i][a] * y[i]; for (let b = 0; b < p; b++) A[a][b] += w[i] * X[i][a] * X[i][b]; }
+    const b = solve(A, c); let sse = 0; for (let i = 0; i < y.length; i++) { let f = 0; for (let a = 0; a < p; a++) f += X[i][a] * b[a]; sse += w[i] * (y[i] - f) ** 2; } return { b, sse }; }
+  const LAMS = Array.from({ length: 80 }, (_, i) => 0.01 * Math.pow(300, i / 79));
+  function nsFit(ts, ys, ws, lams = LAMS) { let best = null; const prof = []; for (const lam of lams) { const o = wls(ts.map(t => nsLoad(t, lam)), ys, ws); prof.push(o.sse); if (!best || o.sse < best.sse) best = { b: o.b, lam, sse: o.sse }; } best.prof = prof; return best; }
+  /* 对称矩阵 Jacobi 特征分解：返回降序特征值与对应特征向量 */
+  function eigSym(S) { const n = S.length, A = S.map(r => r.slice()), V = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i === j ? 1 : 0)));
+    for (let sw = 0; sw < 100; sw++) { let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] ** 2; if (off < 1e-30) break;
+      for (let p = 0; p < n - 1; p++) for (let q = p + 1; q < n; q++) { if (Math.abs(A[p][q]) < 1e-300) continue; const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < n; k++) { const akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
+        for (let k = 0; k < n; k++) { const apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
+        for (let k = 0; k < n; k++) { const vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; } } }
+    const idx = M.range(0, n).sort((a, b) => A[b][b] - A[a][a]); return { vals: idx.map(i => A[i][i]), vecs: idx.map(i => V.map(r => r[i])) }; }
+  function covMat(Y) { const n = Y.length, m = Y[0].length, mu = new Array(m).fill(0); Y.forEach(r => r.forEach((v, j) => (mu[j] += v / n))); const C = Array.from({ length: m }, () => new Array(m).fill(0));
+    for (const r of Y) for (let a = 0; a < m; a++) { const da = r[a] - mu[a]; for (let b = a; b < m; b++) C[a][b] += da * (r[b] - mu[b]); } for (let a = 0; a < m; a++) for (let b = a; b < m; b++) { C[a][b] /= n - 1; C[b][a] = C[a][b]; } return C; }
+  function vasAB(tau, k, th, s) { const B = -Math.expm1(-k * tau) / k; return [(th - s * s / (2 * k * k)) * (B - tau) - s * s * B * B / (4 * k), B]; }
+  function cirAB(tau, k, th, s) { const g = Math.sqrt(k * k + 2 * s * s), e = Math.expm1(g * tau), den = (g + k) * e + 2 * g; return [2 * k * th / (s * s) * (Math.log(2 * g) + (k + g) * tau / 2 - Math.log(den)), 2 * e / den]; }
+  function riccati(tau, k, th, s, model, n = 4000) { const rhs = (A, B) => (model === 'vas' ? [-k * th * B + 0.5 * s * s * B * B, 1 - k * B] : [-k * th * B, 1 - k * B - 0.5 * s * s * B * B]); let A = 0, B = 0; const h = tau / n;
+    for (let i = 0; i < n; i++) { const k1 = rhs(A, B), k2 = rhs(A + h / 2 * k1[0], B + h / 2 * k1[1]), k3 = rhs(A + h / 2 * k2[0], B + h / 2 * k2[1]), k4 = rhs(A + h * k3[0], B + h * k3[1]); A += h / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]); B += h / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]); } return [A, B]; }
+  const rb = (U, Uo = 0.8, s1 = 0.04, s2 = 0.6) => (U <= Uo ? s1 * U / Uo : s1 + s2 * (U - Uo) / (1 - Uo));
+  const basisExp = (T, f0, th, kd) => { const x = kd * T; return th + (f0 - th) * (-Math.expm1(-x)) / x; };
+  function fitAR1(x) { const n = x.length - 1; let sx = 0, sy = 0, sxx = 0, sxy = 0; for (let t = 0; t < n; t++) { sx += x[t]; sy += x[t + 1]; sxx += x[t] * x[t]; sxy += x[t] * x[t + 1]; }
+    let ph = (sxy - sx * sy / n) / (sxx - sx * sx / n); const c = (sy - ph * sx) / n; ph = Math.min(Math.max(ph, 1e-4), 0.9999); return { k: -Math.log(ph), th: c / (1 - ph), phi: ph }; }
+  const signChanges = v => { let c = 0; for (let i = 1; i < v.length; i++) if (Math.sign(v[i]) !== Math.sign(v[i - 1]) && v[i] !== 0) c++; return c; };
+  const stepXY = (Ts, fs) => { const x = [], y = []; fs.forEach((f, i) => { x.push(i === 0 ? 0 : Ts[i - 1], Ts[i]); y.push(f, f); }); return { x, y }; };
+
+  /* ====================== 图 1：四种表示 ====================== */
+  (function () {
+    const s = { z: [4, 5, 5.5, 5.8, 6], mode: 'lin' }, Tn = [1, 2, 3, 5, 10];
+    const ro = SC.readout('ro-rep');
+    SC.segmented('ctl-rep', { label: '插值', options: [{ value: 'lin', label: '零息线性' }, { value: 'pwc', label: '远期分段常数' }], value: 'lin', onChange: v => { s.mode = v; upd(); } });
+    Tn.forEach((T, i) => SC.slider('ctl-rep', { label: `$z(${T})$`, min: 0, max: 10, step: 0.05, value: s.z[i], fmt: v => v.toFixed(2) + '%', onInput: v => { s.z[i] = v; upd(); } }));
+    function zf(T) { const z = s.z.map(v => v / 100); if (T <= 1) return [z[0], z[0]];
+      let i = 1; while (i < 4 && T > Tn[i]) i++; const a = Tn[i - 1], b = Tn[i], za = z[i - 1], zb = z[i];
+      if (s.mode === 'lin') { const sl = (zb - za) / (b - a), zz = za + sl * (T - a); return [zz, zz + T * sl]; }
+      const fs = (b * zb - a * za) / (b - a); return [(a * za + fs * (T - a)) / T, fs]; }
+    const grid = M.linspace(0.02, 10, 500), P = T => Math.exp(-zf(T)[0] * T);
+    function parY(n) { let sp = 0; for (let i = 1; i <= n; i++) sp += P(i); return (1 - P(n)) / sp; }
+    let chP;
+    const chR = SC.chart('ch-rep-r', Pl => { const zz = grid.map(zf), pars = M.range(1, 11).map(parY);
+      const P1 = [1, 2, 3].map(P), f1 = [Math.log(1 / P1[0]), Math.log(P1[0] / P1[1]), Math.log(P1[1] / P1[2])];
+      ro.set(`$P(1),P(2),P(3)=${F(P1[0], 6)},\\ ${F(P1[1], 6)},\\ ${F(P1[2], 6)}$ &nbsp;·&nbsp; 1 年远期 $f(0,1),f(1,2),f(2,3)=${pc(f1[0])},\\ ${pc(f1[1])},\\ ${pc(f1[2])}$ &nbsp;·&nbsp; 平价 $c(1),c(2),c(3)=${pc(pars[0])},\\ ${pc(pars[1])},\\ ${pc(pars[2])}$ &nbsp;·&nbsp; 10 年：$z=${pc(zf(10)[0])}$，$c=${pc(pars[9])}$`);
+      return { data: [{ x: grid, y: zz.map(v => 100 * v[0]), mode: 'lines', line: { color: Pl.c[0], width: 2.5 }, name: '零息 z(T)' },
+        { x: grid, y: zz.map(v => 100 * v[1]), mode: 'lines', line: { color: Pl.c[1], width: 2 }, name: '瞬时远期 f(T)' },
+        { x: M.range(1, 11), y: pars.map(v => 100 * v), mode: 'lines+markers', line: { color: Pl.c[2], width: 1.5, dash: 'dot' }, marker: { size: 7 }, name: '平价 c(T)' },
+        { x: Tn, y: s.z, mode: 'markers', marker: { size: 10, color: Pl.c[0], symbol: 'diamond' }, name: '节点' }],
+        layout: { xaxis: { title: { text: '期限 T（年）' } }, yaxis: { title: { text: '利率（%，连续复利 / 平价为年复利）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    chP = SC.chart('ch-rep-p', Pl => ({ data: [{ x: grid, y: grid.map(P), mode: 'lines', line: { color: Pl.c[0], width: 2.5 }, name: 'P(T)' }, { x: Tn, y: Tn.map(P), mode: 'markers', marker: { size: 9, color: Pl.c[0], symbol: 'diamond' }, name: '节点' }],
+      layout: { showlegend: false, xaxis: { title: { text: '期限 T（年）' } }, yaxis: { title: { text: '贴现因子 P(T)' } } } }));
+    function upd() { chR.update(); chP.update(); }
+  })();
+
+  /* ====================== 图 2：自举 ====================== */
+  function boot(par) { const P = []; let acc = 0; for (const c of par) { const p = (1 - c * acc) / (1 + c); P.push(p); acc += p; } return P; }
+  (function () {
+    const s = { par: [4, 4.5, 5, 5.25, 5.5], sq: 2 }; let R = null, Z = null;
+    const ro = SC.readout('ro-boot');
+    s.par.forEach((v, i) => SC.slider('ctl-boot', { label: `$c_${i + 1}$`, min: 0, max: 10, step: 0.05, value: v, fmt: x => x.toFixed(2) + '%', onInput: x => { s.par[i] = x; chL.update(); } }));
+    SC.slider('ctl-boot', { label: '报价噪声 $\\sigma_q$', min: 0, max: 10, step: 0.5, value: s.sq, fmt: v => v.toFixed(1) + 'bp', onInput: v => { s.sq = v; chR.update(); } });
+    const sc = SC.seedControl('ctl-boot', { seed: 22, onResample: r => { draw(r); chR.update(); } });
+    const T10 = M.range(1, 11), bt = [0.055, -0.015, 0.005], Pt = T10.map(T => Math.exp(-nsY(T, bt, 2) * T));
+    const parT = T10.map((T, i) => { let sp = 0; for (let j = 0; j <= i; j++) sp += Pt[j]; return (1 - Pt[i]) / sp; });
+    const fT = Pt.map((p, i) => Math.log((i ? Pt[i - 1] : 1) / p)), zT = Pt.map((p, i) => -Math.log(p) / T10[i]);
+    function draw(r) { Z = Array.from({ length: 300 }, () => T10.map(() => r.normal())); }
+    draw(sc.rng());
+    const chL = SC.chart('ch-boot-l', Pl => { const par = s.par.map(v => v / 100), P = boot(par), T5 = [1, 2, 3, 4, 5], z = P.map((p, i) => -Math.log(p) / T5[i]), f = P.map((p, i) => Math.log((i ? P[i - 1] : 1) / p)), st = stepXY(T5, f);
+      ro.set(`左：$P(1..5)=${P.map(v => F(v, 6)).join(',\\ ')}$ &nbsp;·&nbsp; 零息 $${z.map(v => pc(v)).join(',\\ ')}$ &nbsp;·&nbsp; 1 年远期 $${f.map(v => pc(v)).join(',\\ ')}$` + (R ? `<br>${R}` : ''));
+      return { data: [{ x: T5, y: s.par, mode: 'markers', marker: { size: 10, color: Pl.c[2], symbol: 'diamond' }, name: '平价 c（输入）' }, { x: T5, y: z.map(v => 100 * v), mode: 'lines+markers', line: { color: Pl.c[0], width: 2.5 }, name: '零息 z' }, { x: st.x, y: st.y.map(v => 100 * v), mode: 'lines', line: { color: Pl.c[1], width: 2.5 }, name: '1 年远期' }],
+        layout: { xaxis: { title: { text: '期限（年）' }, range: [0, 5.3] }, yaxis: { title: { text: '利率（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chR = SC.chart('ch-boot-r', Pl => { const runs = Z.map(e => { const P = boot(parT.map((c, i) => c + s.sq * 1e-4 * e[i])); return { z: P.map((p, i) => -Math.log(p) / T10[i]), f: P.map((p, i) => Math.log((i ? P[i - 1] : 1) / p)) }; });
+      const ez = runs.map(o => o.z[9] - zT[9]), ef = runs.map(o => o.f[9] - fT[9]), ef2 = runs.map(o => o.f[1] - fT[1]), sz = M.sd(ez, 0), sf = M.sd(ef, 0);
+      R = `右（300 次）：10 年零息误差 sd $${F(sz * 1e4, 2)}$bp，9→10 年远期误差 sd $${F(sf * 1e4, 2)}$bp（比值 $${F(sz > 0 ? sf / sz : NaN, 3)}$），1→2 年远期误差 sd $${F(M.sd(ef2, 0) * 1e4, 2)}$bp`;
+      chL && chL.update();
+      const tr = stepXY(T10, fT), data = [{ x: tr.x, y: tr.y.map(v => 100 * v), mode: 'lines', line: { color: Pl.ink2, width: 3 }, name: '真实远期' }];
+      runs.slice(0, 5).forEach((o, k) => { const st = stepXY(T10, o.f); data.push({ x: st.x, y: st.y.map(v => 100 * v), mode: 'lines', line: { color: SC.alpha(Pl.c[(k + 1) % 8], 0.75), width: 1.5 }, name: k ? undefined : '加噪后的远期', showlegend: !k }); });
+      data.push({ x: T10, y: zT.map(v => 100 * v), mode: 'lines', line: { color: Pl.ink, width: 1.5, dash: 'dash' }, name: '真实零息' }, { x: T10, y: runs[0].z.map(v => 100 * v), mode: 'lines+markers', line: { color: Pl.c[0], width: 2 }, name: '加噪后的零息' });
+      return { data, layout: { xaxis: { title: { text: '期限（年）' } }, yaxis: { title: { text: '利率（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    chL.update();
+  })();
+
+  /* ====================== 图 3：NS 载荷 ====================== */
+  (function () {
+    const s = { lam: 1, b0: 6, b1: -3, b2: 2, ts: 2 }; const ro = SC.readout('ro-nsl');
+    [['lam', '$\\lambda$（年）', 0.2, 5, 0.05, v => v.toFixed(2)], ['b0', '$\\beta_0$', -2, 10, 0.1, v => v.toFixed(1) + '%'], ['b1', '$\\beta_1$', -8, 8, 0.1, v => v.toFixed(1) + '%'], ['b2', '$\\beta_2$', -8, 8, 0.1, v => v.toFixed(1) + '%'], ['ts', '读数期限 $\\tau^*$', 0.1, 10, 0.1, v => v.toFixed(1)]]
+      .forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-nsl', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; chL.update(); chC.update(); } }));
+    const g = M.linspace(0.01, 10, 400);
+    const chL = SC.chart('ch-nsl-l', Pl => { const L = g.map(t => nsLoad(t, s.lam)), pk = 1.79328 * s.lam;
+      return { data: [{ x: g, y: L.map(v => v[0]), mode: 'lines', line: { color: Pl.ink2, width: 2 }, name: 'ℓ₀ 水平' }, { x: g, y: L.map(v => v[1]), mode: 'lines', line: { color: Pl.c[0], width: 2.5 }, name: 'ℓ₁ 斜率' }, { x: g, y: L.map(v => v[2]), mode: 'lines', line: { color: Pl.c[1], width: 2.5 }, name: 'ℓ₂ 曲率' }],
+        layout: { shapes: pk <= 10 ? [{ type: 'line', x0: pk, x1: pk, yref: 'paper', y0: 0, y1: 1, line: { color: Pl.c[1], dash: 'dot' } }] : [], xaxis: { title: { text: '期限 τ（年）' } }, yaxis: { title: { text: '载荷' }, range: [-0.05, 1.08] }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chC = SC.chart('ch-nsl-c', Pl => { const b = [s.b0 / 100, s.b1 / 100, s.b2 / 100], L = g.map(t => nsLoad(t, s.lam)), Ls = nsLoad(s.ts, s.lam);
+      ro.set(`$\\tau^*=${F(s.ts, 2)}$：$\\ell_1=${F(Ls[1], 6)}$，$\\ell_2=${F(Ls[2], 6)}$ &nbsp;·&nbsp; $z(\\tau^*)=${pc(nsY(s.ts, b, s.lam))}$，$f(\\tau^*)=${pc(nsF(s.ts, b, s.lam))}$ &nbsp;·&nbsp; 短端 $\\beta_0+\\beta_1=${pc(b[0] + b[1], 2)}$，长端 $\\beta_0=${pc(b[0], 2)}$ &nbsp;·&nbsp; 曲率峰值 $1.7933\\lambda=${F(1.79328 * s.lam, 3)}$ 年`);
+      return { data: [{ x: g, y: g.map(() => 100 * b[0]), mode: 'lines', line: { color: Pl.ink2, width: 1.2 }, name: 'β₀' }, { x: g, y: L.map(v => 100 * b[1] * v[1]), mode: 'lines', line: { color: Pl.c[0], width: 1.2 }, name: 'β₁ℓ₁' }, { x: g, y: L.map(v => 100 * b[2] * v[2]), mode: 'lines', line: { color: Pl.c[1], width: 1.2 }, name: 'β₂ℓ₂' },
+        { x: g, y: g.map(t => 100 * nsY(t, b, s.lam)), mode: 'lines', line: { color: Pl.c[2], width: 3.5 }, name: '零息 z' }, { x: g, y: g.map(t => 100 * nsF(t, b, s.lam)), mode: 'lines', line: { color: Pl.c[6], width: 2, dash: 'dash' }, name: '远期 f' }],
+        layout: { shapes: [{ type: 'line', x0: s.ts, x1: s.ts, yref: 'paper', y0: 0, y1: 1, line: { color: Pl.ink2, dash: 'dot' } }], xaxis: { title: { text: '期限 τ（年）' } }, yaxis: { title: { text: '利率（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 4：NS 拟合加密基差 ====================== */
+  (function () {
+    const days = [7, 14, 30, 60, 91, 182, 273, 365], ts = days.map(d => d / 365), lamT = 0.12;
+    const s = { d: 1, b1: 5 }; let E = null, EM = null; const ro = SC.readout('ro-nsfit');
+    SC.slider('ctl-nsfit', { label: '价格噪声 $\\delta$', min: 0.2, max: 5, step: 0.1, value: s.d, fmt: v => v.toFixed(1) + 'bp', onInput: v => { s.d = v; all(); } });
+    SC.slider('ctl-nsfit', { label: '真实 $\\beta_1$', min: -6, max: 8, step: 0.5, value: s.b1, fmt: v => v.toFixed(1) + '%', onInput: v => { s.b1 = v; all(); } });
+    const sc = SC.seedControl('ctl-nsfit', { seed: 31, onResample: r => { draw(r); all(); } });
+    function draw(r) { E = ts.map(() => r.normal()); EM = Array.from({ length: 40 }, () => ts.map(() => r.normal())); }
+    draw(sc.rng());
+    const fine = M.linspace(7, 365, 60).map(d => d / 365), wW = ts.map(t => t * t), wO = ts.map(() => 1);
+    let cur = null;
+    function compute() { const bt = [0.07, s.b1 / 100, -0.04], yt = ts.map(t => nsY(t, bt, lamT)), yf = fine.map(t => nsY(t, bt, lamT));
+      const rm = (b, lam) => Math.sqrt(M.mean(fine.map((t, i) => (nsY(t, b, lam) - yf[i]) ** 2)));
+      const yo = ts.map((t, i) => yt[i] + s.d * 1e-4 / t * E[i]), o = nsFit(ts, yo, wO), w = nsFit(ts, yo, wW);
+      const mc = EM.map(e => { const y = ts.map((t, i) => yt[i] + s.d * 1e-4 / t * e[i]), a = nsFit(ts, y, wO), b = nsFit(ts, y, wW); return [rm(a.b, a.lam), rm(b.b, b.lam)]; });
+      cur = { bt, yo, o, w, ro: rm(o.b, o.lam), rw: rm(w.b, w.lam), mo: M.quantile(mc.map(v => v[0]), 0.5), mw: M.quantile(mc.map(v => v[1]), 0.5) }; }
+    function all() { compute(); chC.update(); chP.update(); }
+    compute();
+    const g = M.linspace(5, 365, 200);
+    const chC = SC.chart('ch-nsfit-c', Pl => { const c = cur;
+      const fb = (o) => `$\\hat\\beta=(${o.b.map(v => F(100 * v, 2)).join(',\\ ')})\\%$，$\\hat\\lambda=${F(o.lam, 3)}$`;
+      ro.set(`OLS：${fb(c.o)}，曲线 RMSE $${F(c.ro * 1e4, 1)}$bp &nbsp;·&nbsp; WLS：${fb(c.w)}，RMSE $${F(c.rw * 1e4, 1)}$bp &nbsp;·&nbsp; 40 次隐藏重复的 RMSE 中位数：OLS $${F(c.mo * 1e4, 1)}$bp，WLS $${F(c.mw * 1e4, 1)}$bp`);
+      return { data: [{ x: days, y: c.yo.map(v => 100 * v), mode: 'markers', marker: { size: 8, color: Pl.c[0] }, error_y: { type: 'data', array: ts.map(t => 200 * s.d * 1e-4 / t), color: SC.alpha(Pl.c[0], 0.5) }, name: '观测' },
+        { x: g, y: g.map(d => 100 * nsY(d / 365, c.bt, lamT)), mode: 'lines', line: { color: Pl.ink, width: 2 }, name: '真实' },
+        { x: g, y: g.map(d => 100 * nsY(d / 365, c.o.b, c.o.lam)), mode: 'lines', line: { color: Pl.c[1], width: 2.5, dash: 'dash' }, name: 'OLS' },
+        { x: g, y: g.map(d => 100 * nsY(d / 365, c.w.b, c.w.lam)), mode: 'lines', line: { color: Pl.c[2], width: 2.5 }, name: 'WLS (w=τ²)' }],
+        layout: { xaxis: { title: { text: '到期天数' } }, yaxis: { title: { text: '年化基差（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chP = SC.chart('ch-nsfit-p', Pl => { const c = cur, mo = Math.min(...c.o.prof), mw = Math.min(...c.w.prof);
+      return { data: [{ x: LAMS, y: c.o.prof.map(v => v / mo), mode: 'lines', line: { color: Pl.c[1], width: 2.5, dash: 'dash' }, name: 'OLS' }, { x: LAMS, y: c.w.prof.map(v => v / mw), mode: 'lines', line: { color: Pl.c[2], width: 2.5 }, name: 'WLS' }],
+        layout: { shapes: [{ type: 'line', x0: lamT, x1: lamT, yref: 'paper', y0: 0, y1: 1, line: { color: Pl.ink2, dash: 'dot' } }], xaxis: { type: 'log', dtick: 1, title: { text: 'λ（年，对数轴）' } }, yaxis: { type: 'log', dtick: 1, title: { text: 'SSE(λ) / 最小 SSE' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 5：PCA ====================== */
+  const MATS = [0.25, 0.5, 1, 2, 3, 5, 7, 10], LM = MATS.map(t => nsLoad(t, 1.5));
+  (function () {
+    const s = { sl: 6, ss: 4, scv: 5, ns: 0.5, n: 1500, mode: 'chg' }; let ZB = null, ZE = null; const ro = SC.readout('ro-pca');
+    SC.segmented('ctl-pca', { label: '对象', options: [{ value: 'chg', label: '日变动' }, { value: 'lev', label: '水平' }], value: 'chg', onChange: v => { s.mode = v; all(); } });
+    [['sl', '水平 sd', 0, 10, 0.5], ['ss', '斜率 sd', 0, 10, 0.5], ['scv', '曲率 sd', 0, 10, 0.5], ['ns', '噪声 sd', 0.1, 4, 0.1]].forEach(([k, lb, mn, mx, st]) => SC.slider('ctl-pca', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: v => v.toFixed(1) + 'bp', onInput: v => { s[k] = v; all(); } }));
+    SC.slider('ctl-pca', { label: '天数 $n$', min: 100, max: 2000, step: 100, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; all(); } });
+    const sc = SC.seedControl('ctl-pca', { seed: 4, onResample: r => { draw(r); all(); } });
+    function draw(r) { ZB = Array.from({ length: 2000 }, () => [r.normal(), r.normal(), r.normal()]); ZE = Array.from({ length: 2000 }, () => MATS.map(() => r.normal())); }
+    draw(sc.rng());
+    const orient = (vecs) => { const o = vecs.slice(0, 3).map(v => v.slice()); if (o[0][7] < 0) o[0] = o[0].map(x => -x); if (o[1][7] < 0) o[1] = o[1].map(x => -x); if (o[2][3] + o[2][4] < 0) o[2] = o[2].map(x => -x); return o; };
+    let cur = null;
+    function compute() { const sd = [s.sl, s.ss, s.scv].map(v => v * 1e-4), phi = [0.998, 0.99, 0.98], Y = []; let b = [0, 0, 0];
+      for (let t = 0; t < s.n; t++) { const d = sd.map((v, k) => v * ZB[t][k]); if (s.mode === 'lev') b = b.map((x, k) => phi[k] * x + d[k]); const f = s.mode === 'lev' ? b : d;
+        Y.push(MATS.map((_, j) => f[0] * LM[j][0] + f[1] * LM[j][1] + f[2] * LM[j][2] + s.ns * 1e-4 * ZE[t][j])); }
+      const eg = eigSym(covMat(Y)), tot = M.sum(eg.vals), V3 = orient(eg.vecs);
+      const Csig = MATS.map((_, a) => MATS.map((_, c) => { let v = 0; for (let k = 0; k < 3; k++) v += sd[k] ** 2 * LM[a][k] * LM[c][k]; return v + (a === c ? (s.ns * 1e-4) ** 2 : 0); }));
+      const ref = orient(eigSym(Csig).vecs);
+      const proj = [0, 1, 2].map(k => { const l = LM.map(r => r[k]), nl = Math.sqrt(M.sum(l.map(x => x * x))); let p2 = 0; for (const v of V3) { const d = M.sum(l.map((x, j) => x * v[j])); p2 += d * d; } return Math.sqrt(p2) / nl; });
+      cur = { share: eg.vals.map(v => v / tot), V3, ref, proj }; }
+    function all() { compute(); chL.update(); chV.update(); }
+    compute();
+    const chL = SC.chart('ch-pca-l', Pl => { const c = cur, cols = [Pl.c[0], Pl.c[1], Pl.c[2]], data = [];
+      c.ref.forEach((v, k) => data.push({ x: MATS, y: v, mode: 'lines', line: { color: Pl.ink2, width: 1.2, dash: 'dash' }, name: '总体主成分', showlegend: k === 0 }));
+      c.V3.forEach((v, k) => data.push({ x: MATS, y: v, mode: 'lines+markers', line: { color: cols[k], width: 2.5 }, name: ['PC1', 'PC2', 'PC3'][k] }));
+      ro.set(`前 3 个成分解释 $${c.share.slice(0, 3).map(v => F(100 * v, 2)).join('\\%,\\ ')}\\%$（合计 $${F(100 * M.sum(c.share.slice(0, 3)), 2)}\\%$）&nbsp;·&nbsp; 变号次数 $${c.V3.map(signChanges).join(',\\ ')}$ &nbsp;·&nbsp; NS 载荷在前 3 个成分空间内的投影比例 $${c.proj.map(v => F(v, 4)).join(',\\ ')}$`);
+      return { data, layout: { xaxis: { title: { text: '期限（年）' } }, yaxis: { title: { text: '载荷' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chV = SC.chart('ch-pca-v', Pl => ({ data: [{ type: 'bar', x: ['1', '2', '3', '4', '5', '6'], y: cur.share.slice(0, 6).map(v => 100 * v), marker: { color: Pl.c[0] }, text: cur.share.slice(0, 6).map(v => (100 * v).toFixed(2) + '%'), textposition: 'outside', cliponaxis: false, name: '解释比例' }],
+      layout: { showlegend: false, xaxis: { title: { text: '主成分' } }, yaxis: { type: 'log', dtick: 1, title: { text: '解释比例（%，对数轴）' } } } }));
+  })();
+
+  /* ====================== 图 6：Vasicek / CIR 路径 ====================== */
+  (function () {
+    const s = { k: 1, th: 5, sv: 3, sc: 0.134, r0: 5 }; let seedR = null, cur = null; const ro = SC.readout('ro-sr');
+    [['k', '$\\kappa$', 0.1, 3, 0.05, v => v.toFixed(2)], ['th', '$\\theta$', 1, 10, 0.25, v => v.toFixed(2) + '%'], ['sv', '$\\sigma_V$', 0.5, 8, 0.25, v => v.toFixed(2) + '%'], ['sc', '$\\sigma_{\\text{CIR}}$', 0.02, 0.6, 0.002, v => v.toFixed(3)], ['r0', '$r_0$', 0, 12, 0.25, v => v.toFixed(2) + '%']]
+      .forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-sr', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; all(); } }));
+    const sc = SC.seedControl('ctl-sr', { seed: 6, onResample: r => { seedR = r.seed; all(); } });
+    seedR = sc.seed();
+    function compute() { const R = SC.rng(seedR), k = s.k, th = s.th / 100, sv = s.sv / 100, sg = s.sc, r0 = s.r0 / 100, dt = 1 / 200, nS = 1000, nP = 2000;
+      const ph = Math.exp(-k * dt), sdv = sv * Math.sqrt((1 - ph * ph) / (2 * k)), cc = sg * sg * (1 - ph) / (4 * k), dfc = 4 * k * th / (sg * sg); const pv = [], pc_ = [], tv = [], tc = []; let negAny = 0, hit = 0, minC = Infinity;
+      for (let p = 0; p < nP; p++) { let rv = r0, rc = r0, neg = false, h = false; const keep = p < 25, av = keep ? [rv] : null, ac = keep ? [rc] : null;
+        for (let i = 1; i <= nS; i++) { rv = th + (rv - th) * ph + sdv * R.normal(); if (rv < 0) neg = true; /* CIR 精确转移：r' = c·χ²_ν(λ)，χ²_ν(λ) 用泊松混合：N~Poisson(λ/2)，χ²_{ν+2N} = 2·Gamma(ν/2+N) */ const lam = rc * ph / cc, Np = lam > 0 ? R.poisson(lam / 2) : 0; rc = cc * 2 * R.gamma(dfc / 2 + Np); if (rc < 1e-4) h = true; if (rc < minC) minC = rc;
+          if (keep && i % 5 === 0) { av.push(rv); ac.push(Math.max(rc, 0)); } }
+        if (keep) { pv.push(av); pc_.push(ac); } tv.push(rv); tc.push(Math.max(rc, 0)); negAny += neg; hit += h; }
+      const m5 = th + (r0 - th) * Math.exp(-5 * k), s5 = sv * Math.sqrt((1 - Math.exp(-10 * k)) / (2 * k));
+      cur = { pv, pc: pc_, tv, tc, m5, s5, pNegMC: M.mean(tv.map(v => (v < 0 ? 1 : 0))), pNeg: M.normCdf(0, m5, s5), negAny: negAny / nP, hit: hit / nP, feller: 2 * k * th >= sg * sg, fl: 2 * k * th, s2: sg * sg }; }
+    function all() { compute(); chP.update(); chH.update(); }
+    compute();
+    const tg = M.range(0, 201).map(i => i * 5 / 200);
+    const chP = SC.chart('ch-sr-p', Pl => { const data = [];
+      cur.pv.forEach((a, i) => data.push({ x: tg, y: a.map(v => 100 * v), mode: 'lines', line: { color: SC.alpha(Pl.c[0], 0.45), width: 1 }, name: 'Vasicek', showlegend: i === 0 }));
+      cur.pc.forEach((a, i) => data.push({ x: tg, y: a.map(v => 100 * v), mode: 'lines', line: { color: SC.alpha(Pl.c[1], 0.45), width: 1 }, name: 'CIR', showlegend: i === 0 }));
+      return { data, layout: { shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: Pl.ink2, width: 1 } }], xaxis: { title: { text: '时间（年）' } }, yaxis: { title: { text: '短利率 r（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chH = SC.chart('ch-sr-h', Pl => { const c = cur, xs = M.linspace(Math.min(-0.02, c.m5 - 4 * c.s5), c.m5 + 4.5 * c.s5, 200);
+      ro.set(`Vasicek：$r_5\\sim\\N(${pc(c.m5, 2)},\\ (${pc(c.s5, 2)})^2)$，$\\P(r_5\\lt0)$ 解析 $${pc(c.pNeg, 2)}$，模拟 $${pc(c.pNegMC, 2)}$；5 年内曾为负的路径 $${pc(c.negAny, 1)}$ &nbsp;·&nbsp; CIR（精确转移）：Feller $2\\kappa\\theta=${F(c.fl, 4)}\\ ${c.feller ? '\\ge' : '\\lt'}\\ \\sigma^2=${F(c.s2, 4)}$（${c.feller ? '满足' : '不满足'}），5 年内（每 1/200 年观察）曾低于 1bp 的路径 $${pc(c.hit, 1)}$`);
+      return { data: [{ type: 'histogram', x: c.tv.map(v => 100 * v), histnorm: 'probability density', opacity: 0.55, marker: { color: Pl.c[0] }, name: 'Vasicek r₅', nbinsx: 50 }, { type: 'histogram', x: c.tc.map(v => 100 * v), histnorm: 'probability density', opacity: 0.55, marker: { color: Pl.c[1] }, name: 'CIR r₅', nbinsx: 50 },
+        { x: xs.map(v => 100 * v), y: xs.map(v => M.normPdf ? 0.01 * M.normPdf(v, c.m5, c.s5) : 0), mode: 'lines', line: { color: Pl.ink, width: 2 }, name: 'Vasicek 解析密度' }],
+        layout: { barmode: 'overlay', shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: Pl.ink2, dash: 'dot' } }], xaxis: { title: { text: 'r₅（%）' } }, yaxis: { title: { text: '密度（每 1%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 7：收益率曲线 ====================== */
+  (function () {
+    const s = { m: 'vas', k: 0.5, th: 5, sg: 1, r0: 3, ts: 2 }; let seedR = null, mc = null; const ro = SC.readout('ro-yc');
+    SC.segmented('ctl-yc', { label: '模型', options: [{ value: 'vas', label: 'Vasicek' }, { value: 'cir', label: 'CIR' }], value: 'vas', onChange: v => { s.m = v; runMC(); all(); } });
+    [['k', '$\\kappa$', 0.1, 2, 0.05, v => v.toFixed(2)], ['th', '$\\theta$', 1, 10, 0.25, v => v.toFixed(2) + '%'], ['sg', '$\\sigma$', 0.2, 6, 0.1, v => v.toFixed(1) + '%'], ['r0', '$r_0$', 0, 12, 0.05, v => v.toFixed(2) + '%'], ['ts', '读数期限 $\\tau^*$', 0.25, 30, 0.25, v => v.toFixed(2)]]
+      .forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-yc', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; if (k !== 'ts') runMC(); all(); } }));
+    const sc = SC.seedControl('ctl-yc', { seed: 7, onResample: r => { seedR = r.seed; runMC(); all(); } });
+    seedR = sc.seed();
+    let zinfo = '';
+    const par = () => { const th = s.th / 100, sg = s.sg / 100; return { k: s.k, th, sg: s.m === 'vas' ? sg : sg / Math.sqrt(th) }; };
+    const AB = (tau, p) => (s.m === 'vas' ? vasAB(tau, p.k, p.th, p.sg) : cirAB(tau, p.k, p.th, p.sg));
+    const zOf = (tau, r0, p) => { const [A, B] = AB(tau, p); return -(A - B * r0) / tau; };
+    const z0Of = (tau, r0, p) => p.th + (r0 - p.th) * (-Math.expm1(-p.k * tau)) / (p.k * tau);
+    const Tm = [1, 2, 5, 10];
+    function runMC() { const R = SC.rng(seedR), p = par(), r0 = s.r0 / 100, dt = 0.01, nP = 4000, I = new Float64Array(nP), out = {}; let r = new Float64Array(nP).fill(r0);
+      const ph = Math.exp(-p.k * dt), sdv = p.sg * Math.sqrt((1 - ph * ph) / (2 * p.k));
+      for (let i = 1; i <= 1000; i++) { for (let j = 0; j < nP; j++) { const a = r[j]; let b; if (s.m === 'vas') b = p.th + (a - p.th) * ph + sdv * R.normal(); else { const ap = Math.max(a, 0); b = a + p.k * (p.th - ap) * dt + p.sg * Math.sqrt(ap * dt) * R.normal(); }
+          I[j] += 0.5 * (s.m === 'vas' ? a + b : Math.max(a, 0) + Math.max(b, 0)) * dt; r[j] = b; }
+        if (Tm.includes(i * dt) || Tm.some(T => Math.abs(T - i * dt) < 1e-9)) { let m = 0; for (let j = 0; j < nP; j++) m += Math.exp(-I[j]); out[Math.round(i * dt)] = m / nP; } }
+      mc = out; }
+    runMC();
+    const g = M.linspace(0.05, 30, 240);
+    function all() { chZ.update(); chC.update(); chX.update(); }
+    const gz = M.linspace(0, 1, 400).map(u => 0.002 * Math.pow(15000, u));
+    const chZ = SC.chart('ch-yc-z', Pl => { const p = par(), r0 = s.r0 / 100, zz = gz.map(t => 100 * zOf(t, r0, p));
+      let ip = 0; zz.forEach((v, i) => { if (v > zz[ip]) ip = i; }); const hump = ip > 0 && ip < zz.length - 1, mn = Math.min(...zz);
+            zinfo = hump ? `当前曲线有驼峰：$z(0^+)=${F(zz[0], 3)}\\%$，在 $\\tau=${F(gz[ip], 2)}$ 年见顶 $${F(zz[ip], 3)}\\%$，$z(30)=${F(zz[zz.length - 1], 3)}\\%$，起伏 $${F(100 * (zz[ip] - Math.max(zz[0], zz[zz.length - 1])), 1)}$bp` : `当前曲线单调（$z(0^+)=${F(zz[0], 3)}\\%$，$z(30)=${F(zz[zz.length - 1], 3)}\\%$）`;
+      return { data: [{ x: gz, y: zz, mode: 'lines', line: { color: Pl.c[0], width: 3 }, name: '当前曲线（纵轴自动缩放）' }].concat(hump ? [{ x: [gz[ip]], y: [zz[ip]], mode: 'markers', marker: { size: 9, color: Pl.c[1] }, name: '顶点' }] : []),
+        layout: { xaxis: { title: { text: '期限 τ（年）' } }, yaxis: { title: { text: '零息收益率（%）' } }, legend: { orientation: 'h', y: 1.2 } } }; });
+    const chC = SC.chart('ch-yc-c', Pl => { const p = par(), r0 = s.r0 / 100, yinf = s.m === 'vas' ? p.th - p.sg ** 2 / (2 * p.k * p.k) : 2 * p.k * p.th / (p.k + Math.sqrt(p.k * p.k + 2 * p.sg * p.sg)), data = [];
+      [0.01, 0.03, 0.05, 0.07, 0.09].forEach((rr, i) => data.push({ x: g, y: g.map(t => 100 * zOf(t, rr, p)), mode: 'lines', line: { color: SC.alpha(Pl.ink2, 0.5), width: 1 }, name: 'r₀ = 1%…9%', showlegend: i === 0 }));
+      data.push({ x: g, y: g.map(t => 100 * zOf(t, r0, p)), mode: 'lines', line: { color: Pl.c[0], width: 3 }, name: '当前 r₀' }, { x: Tm, y: Tm.map(T => -100 * Math.log(mc[T]) / T), mode: 'markers', marker: { size: 9, color: Pl.c[1] }, name: '蒙特卡洛' });
+      const [A, B] = AB(s.ts, p), P = Math.exp(A - B * r0);
+      ro.set(`${s.m === 'vas' ? 'Vasicek' : 'CIR'}（$\\sigma${s.m === 'vas' ? '' : '_{\\text{CIR}}'}=${F(p.sg, 4)}$）&nbsp;·&nbsp; $\\tau^*=${F(s.ts, 2)}$：$B=${F(B, 6)}$，$A=${F(A, 6)}$，$P=${F(P, 6)}$，$z=${pc(-Math.log(P) / s.ts)}$ &nbsp;·&nbsp; 长端极限 $${pc(yinf, 3)}$ &nbsp;·&nbsp; 蒙特卡洛 − 闭式（1/2/5/10 年）：$${Tm.map(T => F(1e4 * (-Math.log(mc[T]) / T - zOf(T, r0, p)), 2)).join(',\\ ')}$bp<br>下图：${zinfo}`);
+      return { data, layout: { shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 100 * yinf, y1: 100 * yinf, line: { color: Pl.c[2], dash: 'dash' } }], xaxis: { title: { text: '期限 τ（年）' } }, yaxis: { title: { text: '零息收益率（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chX = SC.chart('ch-yc-x', Pl => { const p = par(), r0 = s.r0 / 100;
+      const other = s.m === 'vas' ? { k: p.k, th: p.th, sg: p.sg / Math.sqrt(p.th) } : { k: p.k, th: p.th, sg: p.sg * Math.sqrt(p.th) };
+      const zO = (t) => { const [A, B] = s.m === 'vas' ? cirAB(t, other.k, other.th, other.sg) : vasAB(t, other.k, other.th, other.sg); return -(A - B * r0) / t; };
+      return { data: [{ x: g, y: g.map(t => 1e4 * (zOf(t, r0, p) - z0Of(t, r0, p))), mode: 'lines', line: { color: Pl.c[0], width: 3 }, name: s.m === 'vas' ? 'Vasicek（当前）' : 'CIR（当前）' }, { x: g, y: g.map(t => 1e4 * (zO(t) - z0Of(t, r0, p))), mode: 'lines', line: { color: Pl.c[1], width: 1.5, dash: 'dash' }, name: s.m === 'vas' ? 'CIR（匹配波动）' : 'Vasicek（匹配波动）' }],
+        layout: { xaxis: { title: { text: '期限 τ（年）' } }, yaxis: { title: { text: '凸性效应（bp）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 8：久期与凸性 ====================== */
+  (function () {
+    const s = { c: 5, n: 3, y: 5, dy: 100 }; const ro = SC.readout('ro-dur');
+    [['c', '票息', 0, 12, 0.25, v => v.toFixed(2) + '%'], ['n', '期限（年）', 1, 30, 1, v => v.toFixed(0)], ['y', '收益率 $y$', 0.5, 15, 0.25, v => v.toFixed(2) + '%'], ['dy', '$\\Delta y$', -300, 300, 10, v => v.toFixed(0) + 'bp']]
+      .forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-dur', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; chP.update(); chE.update(); } }));
+    const price = (y) => { let p = 0; for (let t = 1; t <= s.n; t++) p += (s.c + (t === s.n ? 100 : 0)) * Math.exp(-y * t); return p; };
+    const stats_ = () => { const y = s.y / 100, P = price(y); let D = 0, C = 0; for (let t = 1; t <= s.n; t++) { const w = (s.c + (t === s.n ? 100 : 0)) * Math.exp(-y * t) / P; D += t * w; C += t * t * w; } return { y, P, D, C }; };
+    const chP = SC.chart('ch-dur-p', Pl => { const o = stats_(), ys = M.linspace(Math.max(-0.01, o.y - 0.06), o.y + 0.06, 200), d = s.dy / 1e4, ex = price(o.y + d) / o.P - 1, a1 = -o.D * d, a2 = a1 + 0.5 * o.C * d * d;
+      ro.set(`$P=${F(o.P, 6)}$，$D=${F(o.D, 6)}$，$C=${F(o.C, 6)}$ &nbsp;·&nbsp; $\\Delta y=${F(s.dy, 0)}$bp：精确 $${pc(ex)}$；久期近似 $${pc(a1)}$（精确−近似 $${F(1e4 * (ex - a1), 2)}$bp）；久期 + 凸性 $${pc(a2)}$（精确−近似 $${F(1e4 * (ex - a2), 3)}$bp）`);
+      return { data: [{ x: ys.map(v => 100 * v), y: ys.map(price), mode: 'lines', line: { color: Pl.c[0], width: 3 }, name: '精确 P(y)' }, { x: ys.map(v => 100 * v), y: ys.map(v => o.P * (1 - o.D * (v - o.y))), mode: 'lines', line: { color: Pl.c[1], width: 2, dash: 'dash' }, name: '久期' }, { x: ys.map(v => 100 * v), y: ys.map(v => o.P * (1 - o.D * (v - o.y) + 0.5 * o.C * (v - o.y) ** 2)), mode: 'lines', line: { color: Pl.c[2], width: 2, dash: 'dot' }, name: '久期 + 凸性' },
+        { x: [100 * (o.y + d)], y: [price(o.y + d)], mode: 'markers', marker: { size: 10, color: Pl.c[0] }, showlegend: false }],
+        layout: { shapes: [{ type: 'line', x0: 100 * (o.y + d), x1: 100 * (o.y + d), yref: 'paper', y0: 0, y1: 1, line: { color: Pl.ink2, dash: 'dot' } }], xaxis: { title: { text: '收益率 y（%）' } }, yaxis: { title: { text: '价格' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chE = SC.chart('ch-dur-e', Pl => { const o = stats_(), g = M.linspace(-300, 300, 121);
+      const e1 = g.map(b => { const d = b / 1e4; return 1e4 * (price(o.y + d) / o.P - 1 + o.D * d); }), e2 = g.map((b, i) => { const d = b / 1e4; return e1[i] - 1e4 * 0.5 * o.C * d * d; });
+      return { data: [{ x: g, y: e1, mode: 'lines', line: { color: Pl.c[1], width: 2.5 }, name: '精确 − 久期近似' }, { x: g, y: e2, mode: 'lines', line: { color: Pl.c[2], width: 2.5 }, name: '精确 − (久期+凸性)' }],
+        layout: { shapes: [{ type: 'line', x0: s.dy, x1: s.dy, yref: 'paper', y0: 0, y1: 1, line: { color: Pl.ink2, dash: 'dot' } }], xaxis: { title: { text: 'Δy（bp）' } }, yaxis: { title: { text: '误差（bp of price）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 9：对冲 ====================== */
+  const HM = [2, 7, 10], HB = [0.045, -0.01, 0.01], HL = HM.map(t => nsLoad(t, 1.5)), HY = HM.map(t => nsY(t, HB, 1.5)), HP = HM.map((t, i) => Math.exp(-HY[i] * t));
+  const HE = HM.map((t, i) => HL[i].map(l => -t * HP[i] * l));
+  const hDur = -HE[1][0] / HE[0][0], h2f = solve([[HE[0][0], HE[2][0]], [HE[0][1], HE[2][1]]], [-HE[1][0], -HE[1][1]]);
+  function hedgePnL(Z, sd) { return Z.map(z => { const d = [0, 1, 2].map(k => sd[k] * 1e-4 * z[k]), dP = HM.map((t, i) => Math.exp(-(HY[i] + d[0] * HL[i][0] + d[1] * HL[i][1] + d[2] * HL[i][2]) * t) - HP[i]);
+    return [dP[1], dP[1] + hDur * dP[0], dP[1] + h2f[0] * dP[0] + h2f[1] * dP[2]]; }); }
+  (function () {
+    const s = { l: 6, sl: 4, c: 3 }; let Z = null, cur = null; const ro = SC.readout('ro-hedge');
+    [['l', '水平 sd', 0, 40, 1], ['sl', '斜率 sd', 0, 10, 0.5], ['c', '曲率 sd', 0, 10, 0.5]].forEach(([k, lb, mn, mx, st]) => SC.slider('ctl-hedge', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: v => v.toFixed(1) + 'bp', onInput: v => { s[k] = v; all(); } }));
+    const sc = SC.seedControl('ctl-hedge', { seed: 9, onResample: r => { Z = Array.from({ length: 3000 }, () => [r.normal(), r.normal(), r.normal()]); all(); } });
+    { const r = sc.rng(); Z = Array.from({ length: 3000 }, () => [r.normal(), r.normal(), r.normal()]); }
+    function compute() { const P = hedgePnL(Z, [s.l, s.sl, s.c]); cur = { P, sd: [0, 1, 2].map(k => M.sd(P.map(v => v[k]), 0)) }; }
+    function all() { compute(); chH.update(); chB.update(); }
+    compute();
+    const chH = SC.chart('ch-hedge-h', Pl => ({ data: [{ type: 'histogram', x: cur.P.map(v => 1e4 * v[1]), opacity: 0.6, marker: { color: Pl.c[1] }, name: '久期对冲', nbinsx: 60 }, { type: 'histogram', x: cur.P.map(v => 1e4 * v[2]), opacity: 0.6, marker: { color: Pl.c[2] }, name: '两因子对冲', nbinsx: 60 }],
+      layout: { barmode: 'overlay', xaxis: { title: { text: '日 P&L（面值的 1e−4）' } }, yaxis: { title: { text: '次数' } }, legend: { orientation: 'h', y: 1.15 } } }));
+    const chB = SC.chart('ch-hedge-b', Pl => { const sd = cur.sd;
+      ro.set(`对冲比例：久期 2 年 $${F(hDur, 4)}$；两因子 2 年 $${F(h2f[0], 4)}$、10 年 $${F(h2f[1], 4)}$ &nbsp;·&nbsp; P&amp;L 标准差（$10^{-4}$）：未对冲 $${F(1e4 * sd[0], 3)}$，久期 $${F(1e4 * sd[1], 3)}$（$${F(100 * sd[1] / sd[0], 2)}\\%$），两因子 $${F(1e4 * sd[2], 3)}$（$${F(100 * sd[2] / sd[0], 2)}\\%$）`);
+      return { data: [{ type: 'bar', x: ['未对冲', '久期对冲', '两因子对冲'], y: sd.map(v => Math.max(1e4 * v, 1e-4)), marker: { color: [Pl.ink2, Pl.c[1], Pl.c[2]] }, text: sd.map(v => (1e4 * v).toFixed(3)), textposition: 'outside', cliponaxis: false }],
+        layout: { showlegend: false, yaxis: { type: 'log', dtick: 1, title: { text: 'P&L 标准差（1e−4，对数轴）' } } } }; });
+  })();
+
+  /* ====================== 图 10：DeFi 期限利率 ====================== */
+  function utilPaths(R, n, days, U0, Ubar, sx, sub = 4, hl = 5) { const kx = Math.log(2) / hl, m = Math.log(Ubar / (1 - Ubar)), ph = Math.exp(-kx / sub), st = sx * Math.sqrt(1 - ph * ph);
+    const x = new Float64Array(n).fill(Math.log(U0 / (1 - U0))), meanU = new Float64Array(days), cumRb = new Float64Array(days), rbAvg = new Float64Array(n);
+    for (let d = 0; d < days; d++) { let mu = 0, mr = 0; for (let k = 0; k < sub; k++) for (let j = 0; j < n; j++) { x[j] = m + (x[j] - m) * ph + st * R.normal(); const U = 1 / (1 + Math.exp(-x[j])); mu += U; const r = rb(U); mr += r; rbAvg[j] += r; }
+      meanU[d] = mu / (n * sub); cumRb[d] = mr / (n * sub); }
+    return { meanU, cumRb, rbAvg }; }
+  (function () {
+    const s = { ub: 0.75, sx: 0.8, u0: 0.75 }; let seedR = null, cur = null; const ro = SC.readout('ro-defi');
+    [['ub', '中位利用率 $\\bar U$', 0.5, 0.9, 0.01, v => v.toFixed(2)], ['sx', '$s_X$', 0, 1.5, 0.05, v => v.toFixed(2)], ['u0', '$U_0$', 0.3, 0.97, 0.01, v => v.toFixed(2)]].forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-defi', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; all(); } }));
+    const sc = SC.seedControl('ctl-defi', { seed: 10, onResample: r => { seedR = r.seed; all(); } });
+    seedR = sc.seed();
+    function compute() { const o = utilPaths(SC.rng(seedR), 2000, 180, s.u0, s.ub, s.sx), T = M.range(1, 181), term = [], plug = []; let a = 0, b = 0;
+      for (let d = 0; d < 180; d++) { a += o.cumRb[d]; b += rb(o.meanU[d]); term.push(a / (d + 1)); plug.push(b / (d + 1)); }
+      const m = Math.log(s.ub / (1 - s.ub)), zg = M.linspace(-6, 6, 1201), w = zg.map(z => M.normPdf(z, 0, 1)), sw = M.sum(w);
+      const EU = s.sx > 0 ? M.sum(zg.map((z, i) => w[i] / (1 + Math.exp(-(m + s.sx * z))))) / sw : s.ub, ER = s.sx > 0 ? M.sum(zg.map((z, i) => w[i] * rb(1 / (1 + Math.exp(-(m + s.sx * z)))))) / sw : rb(s.ub);
+      cur = { T, term, plug, EU, ER, m }; }
+    function all() { compute(); chC.update(); chT.update(); }
+    compute();
+    const ug = M.linspace(0.005, 0.995, 199);
+    const chC = SC.chart('ch-defi-c', Pl => { const c = cur, dens = ug.map(u => (s.sx > 0 ? M.normPdf((Math.log(u / (1 - u)) - c.m) / s.sx, 0, 1) / (s.sx * u * (1 - u)) : 0));
+      return { data: [{ x: ug, y: ug.map(u => 100 * rb(u)), mode: 'lines', line: { color: Pl.c[0], width: 3 }, name: '借款利率 r_b(U)' }, { x: ug, y: dens, yaxis: 'y2', mode: 'lines', fill: 'tozeroy', line: { color: SC.alpha(Pl.ink2, 0.6), width: 1 }, fillcolor: SC.alpha(Pl.ink2, 0.15), name: 'U 的平稳密度' },
+        { x: [c.EU], y: [100 * c.ER], mode: 'markers', marker: { size: 12, color: Pl.c[1] }, name: 'E[r_b(U)]' }, { x: [c.EU], y: [100 * rb(c.EU)], mode: 'markers', marker: { size: 12, color: Pl.c[2], symbol: 'diamond' }, name: 'r_b(E U)' }],
+        layout: { xaxis: { title: { text: '利用率 U' } }, yaxis: { title: { text: '年化利率（%）' }, range: [0, 70] }, yaxis2: { overlaying: 'y', side: 'right', showgrid: false, title: { text: '密度' }, rangemode: 'tozero' }, legend: { orientation: 'h', y: 1.15 }, margin: { r: 56 } } }; });
+    const chT = SC.chart('ch-defi-t', Pl => { const c = cur, lo = Math.max(s.ub - 0.1, 0), hi = Math.min(s.ub + 0.1, 1);
+      ro.set(`平稳分布：$\\E[r_b(U)]=${pc(c.ER, 2)}$，$r_b(\\E U)=${pc(rb(c.EU), 2)}$（$\\E U=${F(c.EU, 3)}$）&nbsp;·&nbsp; 从 $U_0$ 出发：$R(30)=${pc(c.term[29], 2)}$，$R(180)=${pc(c.term[179], 2)}$；代入 $\\E U_t$：$${pc(c.plug[29], 2)}$、$${pc(c.plug[179], 2)}$；当前 $r_b(U_0)=${pc(rb(s.u0), 2)}$<br>两点 $\\bar U\\pm0.1$：$r_b(${F(lo, 2)})=${pc(rb(lo), 2)}$，$r_b(${F(hi, 2)})=${pc(rb(hi), 2)}$，平均 $${pc((rb(lo) + rb(hi)) / 2, 2)}$，而 $r_b(\\bar U)=${pc(rb(s.ub), 2)}$`);
+      return { data: [{ x: c.T, y: c.term.map(v => 100 * v), mode: 'lines', line: { color: Pl.c[1], width: 3 }, name: '期限利率 R(T)' }, { x: c.T, y: c.plug.map(v => 100 * v), mode: 'lines', line: { color: Pl.c[2], width: 2, dash: 'dash' }, name: '代入 E[U_t]' }, { x: [1, 180], y: [100 * rb(s.u0), 100 * rb(s.u0)], mode: 'lines', line: { color: Pl.ink2, width: 1.5, dash: 'dot' }, name: '当前 r_b(U₀)' }],
+        layout: { xaxis: { title: { text: '期限 T（天）' } }, yaxis: { title: { text: '年化利率（%）' }, rangemode: 'tozero' }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 11：无风险候选 ====================== */
+  (function () {
+    const s = { px: 1, pd: 1, se: 70 }; let D = null, cur = null; const ro = SC.readout('ro-rf'); const N = 4000;
+    [['px', '交易所违约概率', 0, 10, 0.1, v => v.toFixed(1) + '%'], ['pd', '协议事件概率', 0, 10, 0.1, v => v.toFixed(1) + '%'], ['se', '$\\sigma_{\\text{ETH}}$', 30, 120, 5, v => v.toFixed(0) + '%']].forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-rf', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; all(); } }));
+    const sc = SC.seedControl('ctl-rf', { seed: 11, onResample: r => { draw(r); all(); } });
+    function draw(R) { const kx = Math.log(2) / 5, m = Math.log(3), ph = Math.exp(-kx), st = 0.8 * Math.sqrt(1 - ph * ph), kf = Math.log(2) / 10, pf = Math.exp(-kf), sf = 0.08 * Math.sqrt(1 - pf * pf);
+      const sup = new Float64Array(N), fund = new Float64Array(N);
+      for (let j = 0; j < N; j++) { let x = m, f = 0.10, a = 0, b = 0; for (let d = 0; d < 365; d++) { x = m + (x - m) * ph + st * R.normal(); const U = 1 / (1 + Math.exp(-x)); a += rb(U) * U * 0.9; f = 0.10 + (f - 0.10) * pf + sf * R.normal(); b += f; } sup[j] = a / 365; fund[j] = b / 365; }
+      D = { sup, fund, ux: Array.from({ length: N }, () => R.random()), ud: Array.from({ length: N }, () => R.random()), ze: Array.from({ length: N }, () => R.normal()) }; }
+    draw(sc.rng());
+    const names = ['稳定币存款', '期现套利', '质押+永续空', '质押（未对冲）'];
+    function compute() { const px = s.px / 100, pd = s.pd / 100, se = s.se / 100;
+      const v = [D.sup.map((x, j) => (D.ud[j] < pd ? -0.3 : x)), D.ux.map(u => (u < px ? -0.6 : 0.10)), D.fund.map((x, j) => (D.ux[j] < px ? -0.6 : 0.03 + x)), D.ze.map(z => 1.03 * Math.exp(-se * se / 2 + se * z) - 1)];
+      cur = v.map(a => ({ a, mean: M.mean(a), sd: M.sd(a, 0), q: M.quantile(a, 0.01) })); }
+    function all() { compute(); chB.update(); chQ.update(); }
+    compute();
+    const chB = SC.chart('ch-rf-b', Pl => ({ data: cur.map((o, i) => ({ type: 'box', y: o.a.map(x => 100 * x), name: names[i], boxpoints: false, marker: { color: Pl.c[i] }, line: { width: 1.5 } })),
+      layout: { showlegend: false, yaxis: { title: { text: '1 年美元收益（%）' }, range: [-100, 150] } } }));
+    const chQ = SC.chart('ch-rf-q', Pl => { ro.set(cur.map((o, i) => `${names[i]}：均值 $${pc(o.mean, 2)}$，sd $${pc(o.sd < 1e-10 ? 0 : o.sd, 2)}$，1% 分位 $${pc(o.q, 1)}$`).join(' &nbsp;·&nbsp; '));
+      return { data: [{ type: 'bar', x: names, y: cur.map(o => 100 * o.mean), name: '均值', marker: { color: Pl.c[0] } }, { type: 'bar', x: names, y: cur.map(o => 100 * o.q), name: '1% 分位', marker: { color: Pl.c[7] } }],
+        layout: { barmode: 'group', yaxis: { title: { text: '%' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+  })();
+
+  /* ====================== 图 12：组合 ====================== */
+  (function () {
+    const s = { N: 120, hl: 10, f0: 30, pi: 3 }, th = 0.10, sdf = 0.08, obsD = [7, 14, 30, 60, 90, 180]; let Zp = null, Zm = null, Zo = null, cur = null; const ro = SC.readout('ro-comb');
+    [['N', '样本长度 $N$（天）', 30, 730, 10, v => v.toFixed(0)], ['hl', '半衰期（天）', 3, 30, 1, v => v.toFixed(0)], ['f0', '今天 $f_0$', -20, 60, 1, v => v.toFixed(0) + '%'], ['pi', '溢价 $\\pi_\\infty$', 0, 6, 0.25, v => v.toFixed(2) + '%']].forEach(([k, lb, mn, mx, st, fm]) => SC.slider('ctl-comb', { label: lb, min: mn, max: mx, step: st, value: s[k], fmt: fm, onInput: v => { s[k] = v; all(); } }));
+    const sc = SC.seedControl('ctl-comb', { seed: 12, onResample: r => { draw(r); all(); } });
+    function draw(r) { Zp = Array.from({ length: 731 }, () => r.normal()); Zm = Array.from({ length: 150 }, () => Array.from({ length: 731 }, () => r.normal())); Zo = obsD.map(() => r.normal()); }
+    draw(sc.rng());
+    const path = (Z, N, kd) => { const ph = Math.exp(-kd), st = sdf * Math.sqrt(1 - ph * ph), x = [th + sdf * Z[0]]; for (let t = 1; t <= N; t++) x.push(th + (x[t - 1] - th) * ph + st * Z[t]); return x; };
+    const prem = T => (s.pi / 100) * (1 - Math.exp(-T / 60));
+    const Tg = M.range(1, 181);
+    function compute() { const kd = Math.log(2) / s.hl, f0 = s.f0 / 100, x = path(Zp, s.N, kd), e = fitAR1(x);
+      const est = Zm.map(Z => fitAR1(path(Z, s.N, kd))), curves = est.map(o => Tg.map(T => basisExp(T, f0, o.th, o.k)));
+      const lo = Tg.map((_, i) => M.quantile(curves.map(c => c[i]), 0.1)), hi = Tg.map((_, i) => M.quantile(curves.map(c => c[i]), 0.9));
+      const obs = obsD.map((T, i) => basisExp(T, f0, th, kd) + prem(T) + 1e-4 * 365 / T * Zo[i]);
+      const kr = est.map(o => o.k / kd), e30 = est.map(o => basisExp(30, f0, o.th, o.k) - basisExp(30, f0, th, kd));
+      cur = { kd, f0, x, e, lo, hi, obs, kr, e30 }; }
+    function all() { compute(); chP.update(); chC.update(); }
+    compute();
+    const chP = SC.chart('ch-comb-p', Pl => { const c = cur, t = c.x.map((_, i) => i - s.N);
+      return { data: [{ x: t, y: c.x.map(v => 100 * v), mode: 'lines', line: { color: Pl.c[0], width: 1.5 }, name: '资金费率（年化）' }, { x: [t[0], 0], y: [100 * th, 100 * th], mode: 'lines', line: { color: Pl.ink2, dash: 'dash' }, name: 'θ' }, { x: [t[0], 0], y: [100 * c.e.th, 100 * c.e.th], mode: 'lines', line: { color: Pl.c[1], width: 2 }, name: 'θ̂' }],
+        layout: { xaxis: { title: { text: '天（0 = 今天）' } }, yaxis: { title: { text: '年化资金费率（%）' } }, legend: { orientation: 'h', y: 1.15 } } }; });
+    const chC = SC.chart('ch-comb-c', Pl => { const c = cur, tru = Tg.map(T => basisExp(T, c.f0, th, c.kd)), est = Tg.map(T => basisExp(T, c.f0, c.e.th, c.e.k));
+      const m90 = c.obs[4], pE = m90 - basisExp(90, c.f0, c.e.th, c.e.k);
+      ro.set(`真实 $\\kappa=${F(c.kd, 4)}$/天，本次 $\\hat\\kappa=${F(c.e.k, 4)}$（$\\hat\\kappa/\\kappa=${F(c.e.k / c.kd, 2)}$，半衰期估计 $${F(Math.LN2 / c.e.k, 1)}$ 天），$\\hat\\theta=${pc(c.e.th, 2)}$ &nbsp;·&nbsp; 30 天：真实 $${pc(basisExp(30, c.f0, th, c.kd))}$，估计 $${pc(basisExp(30, c.f0, c.e.th, c.e.k))}$ &nbsp;·&nbsp; 90 天：真实 $${pc(basisExp(90, c.f0, th, c.kd))}$，估计 $${pc(basisExp(90, c.f0, c.e.th, c.e.k))}$，市场 $${pc(m90, 2)}$ &nbsp;·&nbsp; 90 天溢价：真值 $${pc(prem(90), 2)}$，本次估计 $${pc(pE, 2)}$<br>150 次重复：$\\hat\\kappa/\\kappa$ 中位数 $${F(M.quantile(c.kr, 0.5), 2)}$，30 天预期基差误差均值 $${pc(M.mean(c.e30), 2)}$`);
+      return { data: [{ x: Tg, y: c.hi.map(v => 100 * v), mode: 'lines', line: { width: 0, color: SC.alpha(Pl.c[1], 0.2) }, showlegend: false, hoverinfo: 'skip' }, { x: Tg, y: c.lo.map(v => 100 * v), mode: 'lines', fill: 'tonexty', fillcolor: SC.alpha(Pl.c[1], 0.2), line: { width: 0, color: SC.alpha(Pl.c[1], 0.2) }, name: '估计 10%–90%' },
+        { x: Tg, y: tru.map(v => 100 * v), mode: 'lines', line: { color: Pl.ink, width: 2.5 }, name: '真实预期基差' }, { x: Tg, y: est.map(v => 100 * v), mode: 'lines', line: { color: Pl.c[1], width: 2.5 }, name: '本次估计' },
+        { x: obsD, y: c.obs.map(v => 100 * v), mode: 'markers', marker: { size: 9, color: Pl.c[0] }, name: '市场基差' }],
+        layout: { xaxis: { title: { text: '期限 T（天）' } }, yaxis: { title: { text: '年化基差（%）' } }, legend: { orientation: 'h', y: 1.18 } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'd02', label: 'D02 交易机制', x: 9, y: 10, chapter: 'D02', tip: '基差、资金费率、复利口径：曲线上的单个点' },
+    { id: 'd03', label: 'D03 随机微积分', x: 9, y: 30, chapter: 'D03', tip: 'OU 的解、AR(1) 离散化与 κ̂ 的上偏' },
+    { id: 'd04', label: 'D04 期权', x: 9, y: 50, chapter: 'D04', tip: '风险中性定价、Feynman–Kac' },
+    { id: 'a05', label: 'A05 矩母函数', x: 9, y: 70, chapter: 'A05', tip: '正态 MGF：E e^{−X} = e^{−m+v/2} 给出 Vasicek 价格' },
+    { id: 'b09', label: 'B09 降维', x: 9, y: 90, chapter: 'B09', tip: '收益率曲线的三个主成分' },
+    { id: 'self', label: 'G09 期限结构', x: 47, y: 50, self: true, tip: '零息 / 远期、NS、PCA、Vasicek / CIR、久期、加密利率' },
+    { id: 'a11', label: 'A11 线性回归', x: 47, y: 10, chapter: 'A11', tip: '异方差与加权最小二乘：短期限年化基差' },
+    { id: 'e06', label: 'E06 DeFi 借贷', x: 47, y: 90, chapter: 'E06', tip: '利用率曲线的凸性使期限利率高于代入值' },
+    { id: 'c04', label: 'C04 卡尔曼', x: 85, y: 10, chapter: 'C04', tip: '动态 Nelson–Siegel 的状态空间估计' },
+    { id: 'g07', label: 'G07 低秩方法', x: 85, y: 28, chapter: 'G07', tip: '曲线面板是近似秩 3 的矩阵' },
+    { id: 'g10', label: 'G10 信用风险', x: 85, y: 46, chapter: 'G10', tip: '生存概率 E e^{−∫λ} 与债券价格同构；CIR 强度' },
+    { id: 'g01', label: 'G01 混合模型', x: 85, y: 64, chapter: 'G01', tip: '跨币种部分池化估计回复速度' },
+    { id: 'e05', label: 'E05 链上机制', x: 85, y: 82, chapter: 'E05', tip: '质押收益率不是无风险利率' },
+  ], [
+    { from: 'd02', to: 'self' }, { from: 'd03', to: 'self' }, { from: 'd04', to: 'self' }, { from: 'a05', to: 'self' }, { from: 'b09', to: 'self' }, { from: 'a11', to: 'self' }, { from: 'e06', to: 'self' },
+    { from: 'self', to: 'c04' }, { from: 'self', to: 'g07' }, { from: 'self', to: 'g10' }, { from: 'self', to: 'g01' }, { from: 'e05', to: 'self' },
+  ], { height: 360 });
+
+  /* ====================== 验证块 ====================== */
+  SC.verify('verify-g09', () => {
+    const rows = [];
+    // 算例 1
+    { const z = [0.04, 0.05, 0.055], P = z.map((v, i) => Math.exp(-v * (i + 1))), par3 = (1 - P[2]) / M.sum(P);
+      rows.push({ name: '算例 1：$P(3)=e^{-0.165}=0.847894$', analytic: 0.847894, numeric: P[2], tol: 5e-7 });
+      rows.push({ name: '算例 1：$f(1,2)=\\ln(P(1)/P(2))=6\\%$', analytic: 0.06, numeric: Math.log(P[0] / P[1]), tol: 1e-12 });
+      rows.push({ name: '算例 1：平价 $c(3)=5.6055\\%$；且平价债券价格 $=1$', analytic: 1, numeric: par3 * M.sum(P) + P[2], tol: 1e-12, note: `$c(3)=${F(100 * par3, 4)}\\%$` });
+      const pw = [1, 2, 3].map(n => { let sp = 0, num = 0; for (let i = 1; i <= n; i++) { sp += P[i - 1]; num += P[i - 1] * ((i > 1 ? P[i - 2] : 1) / P[i - 1] - 1); } return num / sp; });
+      rows.push({ name: '平价利率 = 简单远期的加权平均（$c(3)$）', analytic: par3, numeric: pw[2], tol: 1e-12 }); }
+    // 零息 = 远期平均
+    { const b = [0.06, -0.03, 0.02], tau = 7, avg = M.integrate(t => nsF(t, b, 1), 0, tau, 1e-12) / tau;
+      rows.push({ name: 'NS：$z(7)=\\frac17\\int_0^7f(s)ds$（数值积分）', analytic: nsY(tau, b, 1), numeric: avg, tol: 1e-9 }); }
+    // 算例 2
+    { const P = boot([0.04, 0.045, 0.05, 0.0525, 0.055]);
+      rows.push({ name: '算例 2：自举 $P(3)=0.862997$', analytic: 0.862997, numeric: P[2], tol: 5e-7 });
+      rows.push({ name: '自举：5 年平价工具重新定价 $=1$', analytic: 1, numeric: 0.055 * M.sum(P) + P[4], tol: 1e-12 }); }
+    // 远期噪声公式
+    { const R = SC.rng(9001), s = 2e-4, n = 20000, e = []; for (let i = 0; i < n; i++) { const a = R.normal() * s, b = R.normal() * s; e.push((10 * a - 9 * b) / 1); }
+      rows.push({ name: '远期噪声：$\\operatorname{sd}=s\\sqrt{10^2+9^2}=26.9$bp（$s=2$bp，蒙特卡洛）', analytic: s * Math.sqrt(181), numeric: M.sd(e, 0), tol: 0.02, relative: true }); }
+    // NS 性质
+    { const b = [0.06, -0.03, 0.02];
+      rows.push({ name: 'NS 短端极限 $z(0^+)=\\beta_0+\\beta_1$', analytic: 0.03, numeric: nsY(1e-7, b, 1), tol: 1e-8 });
+      let a = 0.5, c = 5; const g = (Math.sqrt(5) - 1) / 2; for (let i = 0; i < 200; i++) { const x1 = c - g * (c - a), x2 = a + g * (c - a); if (nsLoad(x1, 1)[2] > nsLoad(x2, 1)[2]) c = x2; else a = x1; }
+      rows.push({ name: '曲率载荷峰值位置 $x=\\tau/\\lambda=1.7933$（黄金分割）', analytic: 1.7933, numeric: (a + c) / 2, tol: 1e-4 });
+      rows.push({ name: '算例 3：$z(2)=5.2970\\%$', analytic: 0.05297, numeric: nsY(2, b, 1), tol: 5e-8 });
+      const ts = [7, 14, 30, 60, 91, 182, 273, 365].map(d => d / 365), bt = [0.07, 0.05, -0.04], fit = nsFit(ts, ts.map(t => nsY(t, bt, 0.12)), ts.map(() => 1), M.linspace(0.08, 0.16, 801));
+      rows.push({ name: '无噪声轮廓拟合恢复 $\\lambda=0.12$', analytic: 0.12, numeric: fit.lam, tol: 1e-4 });
+      rows.push({ name: '无噪声轮廓拟合恢复 $\\beta_2=-4\\%$', analytic: -0.04, numeric: fit.b[2], tol: 5e-4 }); }
+    // PCA
+    { const C = MATS.map((_, a) => MATS.map((_, c) => { let v = 0; [36, 16, 25].forEach((s2, k) => (v += s2 * 1e-8 * LM[a][k] * LM[c][k])); return v + (a === c ? 0.25e-8 : 0); })), eg = eigSym(C);
+      rows.push({ name: 'PCA：特征值之和 = 协方差矩阵的迹', analytic: M.sum(C.map((r, i) => r[i])), numeric: M.sum(eg.vals), tol: 1e-14 });
+      rows.push({ name: 'PCA：第 4–8 个特征值 = 噪声方差 $s^2$', analytic: 0.25e-8, numeric: M.mean(eg.vals.slice(3)), tol: 1e-14 });
+      const proj = (() => { const l = LM.map(r => r[2]); let p2 = 0; for (const v of eg.vecs.slice(0, 3)) { const d = M.sum(l.map((x, j) => x * v[j])); p2 += d * d; } return Math.sqrt(p2 / M.sum(l.map(x => x * x))); })();
+      rows.push({ name: 'PCA：曲率载荷完全落在前 3 个主成分的空间内（总体）', analytic: 1, numeric: proj, tol: 1e-10 }); }
+    // Vasicek
+    { const [A, B] = vasAB(2, 0.5, 0.05, 0.01), P = Math.exp(A - B * 0.03), [Ao, Bo] = riccati(2, 0.5, 0.05, 0.01, 'vas');
+      rows.push({ name: '算例 4：Vasicek $P=0.928070$', analytic: 0.92807, numeric: P, tol: 5e-7 });
+      rows.push({ name: 'Vasicek 闭式 vs Riccati 方程 RK4', analytic: P, numeric: Math.exp(Ao - Bo * 0.03), tol: 1e-10 });
+      const R = SC.rng(9002), n = 6000, dt = 1 / 200, ph = Math.exp(-0.5 * dt), sd = 0.01 * Math.sqrt((1 - ph * ph) / 1); let sum = 0; const Is = [];
+      for (let p = 0; p < n; p++) { let r = 0.03, I = 0; for (let i = 0; i < 400; i++) { const rn = 0.05 + (r - 0.05) * ph + sd * R.normal(); I += 0.5 * (r + rn) * dt; r = rn; } sum += Math.exp(-I); Is.push(I); }
+      rows.push({ name: 'Vasicek 债券价格：蒙特卡洛（6000 条路径）', analytic: P, numeric: sum / n, tol: 4e-4, note: '容差约为 4 个标准误' });
+      const v = 0.0001 / 0.25 * (2 - B - 0.5 * B * B / 2);
+      rows.push({ name: '$\\Var\\int_0^2r\\,ds=\\frac{\\sigma^2}{\\kappa^2}(\\tau-B-\\kappa B^2/2)$（蒙特卡洛）', analytic: v, numeric: M.variance(Is, 1), tol: 0.06, relative: true });
+      const [A2, B2] = vasAB(400, 0.5, 0.05, 0.01);
+      rows.push({ name: 'Vasicek 长端：$z(400)\\to y_\\infty=4.98\\%$（$O(1/\\tau)$ 收敛）', analytic: 0.0498, numeric: -(A2 - B2 * 0.03) / 400, tol: 1e-4 });
+      const zz = M.linspace(0.05, 30, 300).map(t => { const [a, b] = vasAB(t, 1, 0.05, 0.03); return -(a - b * 0.05) / t; });
+      rows.push({ name: 'Vasicek 分解式 $z=y_\\infty+(r_0-y_\\infty)B/\\tau+\\frac{\\sigma^2}{4\\kappa}B^2/\\tau$（$\\tau=3$）', analytic: (() => { const [a, b] = vasAB(3, 1, 0.05, 0.03); return -(a - b * 0.05) / 3; })(), numeric: (() => { const b = -Math.expm1(-3) / 1, yi = 0.05 - 0.0009 / 2; return yi + (0.05 - yi) * b / 3 + 0.0009 / 4 * b * b / 3; })(), tol: 1e-12, note: `曲线点数 ${zz.length}` });
+      const R2 = SC.rng(9003), N2 = 20000; let neg = 0; for (let i = 0; i < N2; i++) if (0.05 + 0.03 / Math.sqrt(2) * R2.normal() < 0) neg++;
+      rows.push({ name: '平稳分布 $\\P(r\\lt0)=\\Phi(-\\theta\\sqrt{2\\kappa}/\\sigma)=0.92\\%$（抽样）', analytic: M.normCdf(-0.05 * Math.sqrt(2) / 0.03, 0, 1), numeric: neg / N2, tol: 0.0015 }); }
+    // CIR
+    { const [A, B] = cirAB(2, 0.5, 0.05, 0.1), [Ao, Bo] = riccati(2, 0.5, 0.05, 0.1, 'cir'), P = Math.exp(A - B * 0.03);
+      rows.push({ name: 'CIR 闭式 vs Riccati 方程 RK4（$P=0.928223$）', analytic: P, numeric: Math.exp(Ao - Bo * 0.03), tol: 1e-10 });
+      const R = SC.rng(9004), n = 6000, dt = 1 / 400; let sum = 0; for (let p = 0; p < n; p++) { let r = 0.03, I = 0; for (let i = 0; i < 800; i++) { const rp = Math.max(r, 0), rn = r + 0.5 * (0.05 - rp) * dt + 0.1 * Math.sqrt(rp * dt) * R.normal(); I += 0.5 * (rp + Math.max(rn, 0)) * dt; r = rn; } sum += Math.exp(-I); }
+      rows.push({ name: 'CIR 债券价格：蒙特卡洛（全截断 Euler）', analytic: P, numeric: sum / n, tol: 6e-4 });
+      const g = Math.sqrt(0.25 + 0.02), [A3] = cirAB(600, 0.5, 0.05, 0.1), [A4] = cirAB(300, 0.5, 0.05, 0.1);
+      rows.push({ name: 'CIR 长端：$-dA/d\\tau\\to2\\kappa\\theta/(\\kappa+\\gamma)$（$\\tau=300$ 到 600 的差商）', analytic: 2 * 0.5 * 0.05 / (0.5 + g), numeric: -(A3 - A4) / 300, tol: 1e-8 }); }
+    // 久期与凸性
+    { const cf = [5, 5, 105], pr = y => cf.reduce((a, c, i) => a + c * Math.exp(-y * (i + 1)), 0), P = pr(0.05), D = cf.reduce((a, c, i) => a + (i + 1) * c * Math.exp(-0.05 * (i + 1)), 0) / P, C = cf.reduce((a, c, i) => a + (i + 1) ** 2 * c * Math.exp(-0.05 * (i + 1)), 0) / P, h = 1e-4;
+      rows.push({ name: '算例 5：$D=2.859149$', analytic: 2.859149, numeric: D, tol: 5e-7 });
+      rows.push({ name: '久期 = $-P\'/P$（中心差分）', analytic: D, numeric: -(pr(0.05 + h) - pr(0.05 - h)) / (2 * h) / P, tol: 1e-6 });
+      rows.push({ name: '凸性 = $P\'\'/P$（二阶差分）', analytic: C, numeric: (pr(0.05 + h) - 2 * P + pr(0.05 - h)) / (h * h) / P, tol: 1e-4 });
+      const err = d => Math.abs(pr(0.05 + d) / P - 1 + D * d - 0.5 * C * d * d);
+      rows.push({ name: '久期 + 凸性近似的误差是三阶：$\\text{err}(2h)/\\text{err}(h)\\approx8$（$h=50$bp）', analytic: 8, numeric: err(0.01) / err(0.005), tol: 0.3 });
+      const pl = hedgePnL([[1, 0, 0]], [1, 0, 0])[0];
+      rows.push({ name: '久期对冲：1bp 平行移动下的 P&amp;L 只剩二阶的凸性差（$10^{-4}$ 单位）', analytic: 0, numeric: pl[1] * 1e4, tol: 0.005, note: `未对冲 ${(pl[0] * 1e4).toFixed(4)}（$10^{-4}$）` });
+      const ps = hedgePnL([[0, 1, 0]], [0, 1, 0])[0];
+      rows.push({ name: '两因子对冲：1bp 斜率变动下的 P&amp;L（二阶小量）', analytic: 0, numeric: ps[2] * 1e4, tol: 1e-3, note: `久期对冲 ${(ps[1] * 1e4).toFixed(4)}（$10^{-4}$）` }); }
+    // 组合与 DeFi
+    { const kd = Math.LN2 / 10;
+      rows.push({ name: '算例 7：30 天预期基差 $18.4157\\%$', analytic: 0.184157, numeric: basisExp(30, 0.3, 0.1, kd), tol: 5e-7 });
+      const R = SC.rng(9005), n = 8000, ph = Math.exp(-kd), st = 0.08 * Math.sqrt(1 - ph * ph); let sum = 0; for (let p = 0; p < n; p++) { let f = 0.3, a = 0; for (let t = 0; t < 90; t++) { const fn = 0.1 + (f - 0.1) * ph + st * R.normal(); a += 0.5 * (f + fn); f = fn; } sum += a / 90; }
+      rows.push({ name: '90 天平均资金费率：公式 vs 蒙特卡洛（8000 条，日步梯形）', analytic: basisExp(90, 0.3, 0.1, kd), numeric: sum / n, tol: 1e-3, note: '日步梯形积分有约 $3\\times10^{-4}$ 的离散化偏差' });
+      rows.push({ name: '算例 6：$\\tfrac12[r_b(0.7)+r_b(0.9)]=18.75\\%$ vs $r_b(0.8)=4\\%$', analytic: 0.1875, numeric: 0.5 * (rb(0.7) + rb(0.9)), tol: 1e-12, note: `差 ${(100 * (0.5 * (rb(0.7) + rb(0.9)) - rb(0.8))).toFixed(2)} 个百分点` });
+      const R2 = SC.rng(9006), us = Array.from({ length: 40000 }, () => 1 / (1 + Math.exp(-(Math.log(3) + 0.8 * R2.normal())))), gapMC = M.mean(us.map(u => rb(u))) - rb(M.mean(us));
+      const zg = M.linspace(-8, 8, 4001), wq = zg.map(z => M.normPdf(z)), sw = M.sum(wq), uq = zg.map(z => 1 / (1 + Math.exp(-(Math.log(3) + 0.8 * z)))), Erq = M.sum(uq.map((u, i) => wq[i] * rb(u))) / sw, Euq = M.sum(uq.map((u, i) => wq[i] * u)) / sw;
+      rows.push({ name: 'Jensen 差 $\\E[r_b(U)]-r_b(\\E U)$：数值积分 vs 蒙特卡洛（logit 正态，$s_X=0.8$）', analytic: Erq - rb(Euq), numeric: gapMC, tol: 0.003, note: `$\\E[r_b(U)]=${F(100 * Erq, 2)}\\%$，$r_b(\\E U)=${F(100 * rb(Euq), 2)}\\%$` }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

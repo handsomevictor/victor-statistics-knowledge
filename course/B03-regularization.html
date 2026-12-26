@@ -1,0 +1,1071 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B03 正则化线性模型 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B03">
+<main>
+
+<h1>B03 正则化线性模型：Ridge、Lasso 与 ElasticNet</h1>
+<p class="subtitle">金融预测里，预测变量往往很多，彼此相关，信号又弱。这时最小二乘（OLS）算出的系数波动很大，换一批数据就变样，很难拿来用。正则化的办法是在损失后面加一个惩罚项，不让系数随便变大：接受一点偏差，换来方差大幅下降。本章讲两种最基本的惩罚，$L_2$（Ridge）与 $L_1$（Lasso），以及它们的组合 ElasticNet。我们会看它们怎么算、图像是什么样、从贝叶斯角度怎么理解、什么时候选哪个，最后看 Lasso「自动选变量」有多不可靠。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>三种方法都是「最小二乘 + 惩罚」，区别只在惩罚怎么算。下表中 $\lambda$ 是惩罚的强度，$\lambda$ 越大，系数被压得越小。Ridge 和 ElasticNet 两行的 $\lambda$ 用了不同的尺度，差一个固定的倍数，第 3 节会给出换算。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>惩罚</th><th>解</th><th>主要效果</th></tr></thead>
+<tbody>
+<tr><td>Ridge（岭回归）</td><td>$\lambda\|\bm\beta\|_2^2$，系数的平方和</td><td>有现成公式：$(X\T X+\lambda I)^{-1}X\T\bm y$</td><td>变量高度相关时系数仍然稳定；系数变小，但不会变成 0</td></tr>
+<tr><td>Lasso</td><td>$\lambda\|\bm\beta\|_1$，系数的绝对值之和</td><td>没有现成公式，用坐标下降或 LARS 算法求</td><td>一部分系数正好变成 0，等于顺便选了变量</td></tr>
+<tr><td>ElasticNet</td><td>$\lambda[\alpha\|\bm\beta\|_1+\tfrac{1-\alpha}2\|\bm\beta\|_2^2]$，两种惩罚混合</td><td>坐标下降</td><td>也能产生 0，而且相关的变量倾向于一起入选、一起出局</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">最小二乘与它的公式（<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>设计矩阵 $X$ 一行是一个观测，一列是一个变量，共 $n$ 行 $p$ 列。最小二乘找让残差平方和 $\|\bm y-X\bm\beta\|^2$ 最小的 $\bm\beta$。这个平方和对 $\bm\beta$ 的梯度是 $-2X\T(\bm y-X\bm\beta)$，令它为 0，解出 $\hat{\bm\beta}=(X\T X)^{-1}X\T\bm y$。</p>
+  <p>只有一个变量、不带截距时，公式就是 $\sum x_iy_i/\sum x_i^2$。例如 $x=(1,2)$，$y=(2,3)$，斜率是 $(1\times2+2\times3)/(1+4)=8/5=1.6$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">共线性：两个变量几乎一样时会怎样（<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>两个变量高度相关，叫<strong>共线性</strong>。这时数据能告诉你「两个系数加起来是多少」，却分不清各自是多少。真系数是 $(1,1)$，算出来可能是 $(3,-1)$，换一批数据又变成 $(-0.5,2.5)$：和都是 2，对拟合几乎没有影响。A11 用方差膨胀因子（VIF）衡量单个系数的方差因此放大了多少倍。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">特征值、主成分与奇异值分解（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>把数据画成散点云，它在有的方向上散得开，在有的方向上挤成一条窄带。这些互相垂直的方向叫<strong>主成分方向</strong>，记作 $\bm v_1,\bm v_2,\dots$。$X\T X$ 的特征值 $d_j^2$ 衡量数据沿 $\bm v_j$ 散得多开。</p>
+  <p>例如 100 个观测、两个标准化变量，相关系数 0.95。散得最开的方向是「两个一起变」，特征值 $100\times(1+0.95)=195$；最窄的方向是「一个升一个降」，特征值 $100\times(1-0.95)=5$。</p>
+  <p><strong id="gl-3">奇异值分解</strong>（SVD）把这些信息写成一个式子 $X=UDV\T$：$V$ 的各列是 $\bm v_j$；$D$ 是对角矩阵，对角线上是 $d_j$，也叫奇异值；$U$ 的第 $j$ 列 $\bm u_j$ 记录每个观测在第 $j$ 个方向上的位置，整列的长度缩放成 1，各列彼此垂直。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">偏差–方差与有效自由度（<a href="B01-learning-framework.html">B01</a>）</div>
+  <p>预测误差 = 去不掉的噪声 + 偏差² + 方差。偏差是「平均来说偏了多少」，方差是「换一批数据会晃多少」。后两项之和可以靠选模型来减小，叫<strong>可约误差</strong>。</p>
+  <p>很多方法的拟合值都能写成 $\hat{\bm y}=H\bm y$。$H$ 对角线之和，也就是迹 $\operatorname{tr}H$，叫<strong>有效自由度</strong>：模型实际用掉了几个参数。有 $p$ 个系数的 OLS 正好是 $p$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">交叉验证与 1-SE 规则（<a href="B02-model-evaluation.html">B02</a>）</div>
+  <p>$K$ 折交叉验证（CV）把数据分成 $K$ 份，轮流留一份当考题，其余用来拟合，最后把 $K$ 次考试的误差平均。误差最小的设置不一定真的最好，因为这个平均数自己也有波动。1-SE 规则因此更保守：凡是误差不超过「最小值 + 1 个标准误（SE）」的设置都算差不多好，在里面挑最简单的那个。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>正则化</td><td>regularization</td><td>在损失后面加一项惩罚，不让系数太大或太多，防止过拟合</td></tr>
+<tr><td>ElasticNet（EN）</td><td>elastic net</td><td>弹性网：Lasso 和 Ridge 的惩罚按比例混在一起。图的读数里简写成 EN</td></tr>
+<tr><td>收缩</td><td>shrinkage</td><td>把不太可靠的估计往 0（或某个中心）拉一拉，多一点偏差，少很多方差</td></tr>
+<tr><td>L1 / L2 范数</td><td>L1 / L2 norm</td><td>量一个向量有多大的两种办法。对 $(3,-4)$：L1 是绝对值之和，等于 7；L2 是平方和开根号，等于 5</td></tr>
+<tr><td>稀疏 / 稠密</td><td>sparse / dense</td><td>稀疏：绝大部分系数是 0，只有少数几个不是。稠密：几乎每个系数都不是 0，但都不大</td></tr>
+<tr><td>标准化</td><td>standardize</td><td>每个变量减去均值、除以标准差，变成均值 0、方差 1</td></tr>
+<tr><td>正交设计</td><td>orthogonal design</td><td>各个变量互不相关的理想情形，每个系数可以分开算</td></tr>
+<tr><td>次梯度</td><td>subgradient</td><td>函数有尖角、没有导数时的替代品：尖角处所有「不穿过曲线的切线」的斜率</td></tr>
+<tr><td>软阈值</td><td>soft thresholding</td><td>绝对值不到门槛的变成 0，超过门槛的往 0 的方向减掉一个门槛</td></tr>
+<tr><td>最优子集 / 硬阈值</td><td>best subset / hard thresholding</td><td>最优子集直接按「用了几个变量」收费。在正交设计下它就是硬阈值：不到门槛的删掉，超过的原样保留</td></tr>
+<tr><td>坐标下降</td><td>coordinate descent</td><td>每次只调整一个系数，其余先不动，一轮一轮循环到不再变化</td></tr>
+<tr><td>正则化路径</td><td>regularization path</td><td>$\lambda$ 从大到小变化时，每个系数走出的曲线</td></tr>
+<tr><td>热启动</td><td>warm start</td><td>算下一个 $\lambda$ 时，从上一个 $\lambda$ 的解出发，而不是从头开始</td></tr>
+<tr><td>LARS</td><td>least angle regression</td><td>最小角回归：一种沿着整条 Lasso 路径从一个转折点直接跳到下一个的算法</td></tr>
+<tr><td>KKT 条件</td><td>Karush–Kuhn–Tucker</td><td>最优解必须满足的一组条件，可以用来检查算出来的解对不对</td></tr>
+<tr><td>标准误（SE）</td><td>standard error</td><td>估计值自己的标准差：换一批样本，估计值大概会晃多少</td></tr>
+<tr><td>LOOCV / GCV</td><td>leave-one-out / generalized cross-validation</td><td>留一交叉验证：每次只留一个观测当考题。GCV（广义交叉验证）是它的简化版</td></tr>
+<tr><td>MAP</td><td>maximum a posteriori</td><td>最大后验估计：把先验和数据合在一起，取可能性最大的那个参数值</td></tr>
+<tr><td>分组效应</td><td>grouping effect</td><td>高度相关的变量得到相近的系数，一起入选或一起出局</td></tr>
+<tr><td>稳定性选择</td><td>stability selection</td><td>反复重抽数据、反复选变量，只相信经常被选中的那些</td></tr>
+<tr><td>选择后推断</td><td>post-selection inference</td><td>先用数据挑变量、再用同一份数据做检验时，把「挑过」这件事算进去的方法</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A11：OLS、帽子矩阵、多重共线性与 VIF</li>
+      <li>A13：先验，以及后验众数（MAP）</li>
+      <li>B01：偏差–方差分解、有效自由度 $\operatorname{tr}H$；B02：交叉验证与 1-SE 规则</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>推导 Ridge 的公式，说清它在哪些方向上收缩得多，并算出有效自由度</li>
+      <li>用次梯度推导 Lasso 的软阈值与 KKT 条件，手写坐标下降</li>
+      <li>用约束区域的图说明 $L_1$ 为什么会产生零系数</li>
+      <li>按信号是稀疏还是稠密、变量相关不相关来选方法，并用 CV 选 $\lambda$</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：50 个因子、10 年月度数据</h2>
+<p>你想用 50 个候选因子（估值、动量、质量、宏观……）预测下个月的行业收益，手上有 120 个月的数据。加上截距，最小二乘要估 51 个参数，平均每个参数只分到 2 个多观测。</p>
+<p>更麻烦的是，很多因子彼此高度相关，例如几种动量定义、几种估值比率。最小二乘可能给其中一个很大的正系数，给另一个很大的负系数。在手上的数据里，两者互相抵消，还顺便拟合了一些噪声，看起来很好。换到新数据上，抵消得不再那么准，预测就剧烈摆动。</p>
+<p>正则化的想法很朴素：<strong>系数越大，付的代价越大</strong>。除非数据强烈要求某个系数很大，否则就把它拉向 0。代价有两种算法，结果很不一样：</p>
+<ul>
+  <li><strong>平方代价（Ridge）：</strong>系数从 2 降到 1，代价从 4 降到 1，省了 3；从 0.2 降到 0.1，只省 0.03。大系数很贵，小系数几乎免费。所以 Ridge 会把系数往 0 拉，但没有动力把一个已经很小的系数压到恰好为 0。对相关的因子，它倾向于平分权重。</li>
+  <li><strong>绝对值代价（Lasso）：</strong>系数从 2 降到 1 省 1，从 0.2 降到 0.1 省 0.1：不管系数多小，每降一点省下的都一样多。如果保留一个系数带来的拟合改善抵不过这份代价，它就会一路降到 0。于是一部分变量被自动剔除。</li>
+</ul>
+<p>两种办法都是把最小二乘的估计往 0 拉，这叫<strong id="gl-4">收缩</strong>（shrinkage）。A13 里把各组均值往总体均值拉，用的是同一个思想：用一点偏差，换来大量的稳定性。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+<p>做正则化之前，先把每个预测变量<strong>标准化</strong>成均值 0、方差 1，再把响应 $\bm y$ 减去均值。原因是惩罚只看系数的数字大小，而这个数字取决于单位。把某个收益率变量从小数改成百分数，它的数值变大 100 倍，系数就变小 100 倍，受到的惩罚也跟着变轻，Lasso 选出的变量可能就不一样了。标准化之后，每个系数都表示「这个变量变动一个标准差，$\bm y$ 变多少」，放在一起惩罚才公平。</p>
+<p>截距不参与惩罚。它只表示 $\bm y$ 的平均水平，没有理由往 0 拉。</p>
+<p>下面这个目标函数把三种方法写在了一起。第一项是残差平方和除以 $2n$，衡量拟合得好不好。除以 $n$ 是取平均，这样样本变多时不用跟着改 $\lambda$。除以 2 只是为了计算方便：平方求导会带出一个 2，正好约掉；$L_2$ 惩罚前面的 $\tfrac12$ 也是这个原因。第二项是惩罚：</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">ElasticNet 目标函数（Ridge 与 Lasso 为特例）</div>
+  <p style="margin:0">$$\hat{\bm\beta}=\arg\min_{\bm\beta}\ \frac1{2n}\|\bm y-X\bm\beta\|_2^2+\lambda\Big[\alpha\|\bm\beta\|_1+\frac{1-\alpha}{2}\|\bm\beta\|_2^2\Big],\qquad\lambda\ge0,\ \alpha\in[0,1].$$ $\lambda$ 是惩罚的总强度，$\alpha$ 决定两种惩罚各占多少：$\alpha=0$ 为 Ridge，$\alpha=1$ 为 Lasso。</p>
+</div>
+<p><strong>注意 $\lambda$ 有两种尺度。</strong>上面这种写法是 glmnet（R 语言里最常用的正则化软件包）的尺度，scikit-learn 的 <code>Lasso</code> 和 <code>ElasticNet</code> 也用它。只是名字不同：scikit-learn 的参数 <code>alpha</code> 是惩罚强度，也就是本章的 $\lambda$；本章的比例 $\alpha$ 在那里叫 <code>l1_ratio</code>。</p>
+<p>scikit-learn 的 <code>Ridge(alpha)</code> 用的是另一种尺度，它最小化的是 $\|\bm y-X\bm\beta\|^2+\text{alpha}\|\bm\beta\|^2$，残差平方和前面没有 $1/(2n)$。把上面的目标乘以 $2n$ 再对比，就得到换算关系 $\text{alpha}=n\lambda$。例如 $n=100$ 时，glmnet 尺度的 0.2 等于 scikit-learn 尺度的 20。</p>
+<p>本章两种都会遇到。看到一个 $\lambda$ 时，先查清是哪种尺度，再比大小：</p>
+<ul>
+  <li><strong>scikit-learn 的 Ridge 尺度：</strong>3.1 节、图 1、第 4 节的 Ridge 部分，因为这时公式最干净。3.5 节的两种先验，以及第 5 节表格里的 $\lambda=\sigma^2/\tau^2$，也用它。</li>
+  <li><strong>glmnet 尺度：</strong>3.2 节、3.3 节、3.6 节、第 4 节的 Lasso 部分，以及图 2 到图 6。这些地方的 Ridge 也用 glmnet 尺度。</li>
+  <li><strong>两种都有：</strong>图 7 和第 7 节的代码。Ridge 用 scikit-learn 尺度，Lasso 和 ElasticNet 用 glmnet 尺度。只有 Python [3] 例外，那里的 Ridge 是 $z/(1+\lambda)$，用的是 glmnet 尺度。</li>
+</ul>
+
+<h3>3.1 Ridge：闭式解与 SVD 收缩</h3>
+<p>共线性让最小二乘的系数大起大落。Ridge 加上平方惩罚之后，解仍然有现成公式。更有意思的是，借助奇异值分解可以看清它到底压缩了什么：专门压缩数据最说不清的那些方向。</p>
+<p>推导的思路是：先对目标求梯度、令它为 0，解出系数；再把 $X=UDV\T$ 代进去，看拟合值在每个主成分方向上变成了原来的多少倍；最后把这些倍数加起来，得到有效自由度。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\nabla_{\bm\beta}\Big[\|\bm y-X\bm\beta\|^2+\lambda\|\bm\beta\|^2\Big] &= -2X\T(\bm y-X\bm\beta)+2\lambda\bm\beta=\bm0 && \text{这里用 }\|\cdot\|^2+\lambda\|\cdot\|^2\text{ 的尺度} \\
+(X\T X+\lambda I)\bm\beta &= X\T\bm y && \text{除以 2，把含 }\bm\beta\text{ 的项移到左边} \\
+\hat{\bm\beta}^{\text{ridge}} &= (X\T X+\lambda I)^{-1}X\T\bm y && \lambda\gt0\text{ 时总可逆，即使 }p\gt n \\
+X\T X+\lambda I &= VD^2V\T+\lambda VV\T=V(D^2+\lambda I)V\T && \text{代入 SVD；}VV\T=I\ (p\le n) \\
+X=UDV\T\ \Rightarrow\ X\hat{\bm\beta}^{\text{ridge}} &= UD(D^2+\lambda I)^{-1}DU\T\bm y=\sum_{j=1}^p\bm u_j\,\frac{d_j^2}{d_j^2+\lambda}\,\bm u_j\T\bm y && V\T V=I\text{，消掉} \\
+\mathrm{df}(\lambda) &= \operatorname{tr}H_\lambda=\sum_{j=1}^p\frac{d_j^2}{d_j^2+\lambda} && \text{有效自由度从 }p\ (\lambda=0)\text{ 降到 }0\ (\lambda\to\infty)
+\end{aligned}
+$$
+</div>
+<p>为什么 $\lambda>0$ 就一定可逆？$X\T X$ 的特征值 $d_j^2$ 都不小于 0，加上 $\lambda I$ 之后每个特征值都变成 $d_j^2+\lambda$，全部大于 0。没有 0 特征值的矩阵就能求逆。第四行代入 SVD 时用了 $U\T U=I$ 和 $VV\T=I$。后一个只在 $p\le n$ 时成立，不过 $p\gt n$ 时最后两行的结论不变，只是求和变成 $n$ 项。</p>
+<p>最重要的是第五行，它说的是拟合值。$\bm u_j\T\bm y$ 是 $\bm y$ 在第 $j$ 个方向上的分量。最小二乘把每个分量原样保留，相当于都乘 1。Ridge 则乘以一个<strong>收缩因子</strong> $d_j^2/(d_j^2+\lambda)$，它在 0 和 1 之间。数据散得开的方向 $d_j^2$ 大，因子接近 1，几乎不动；散得窄的方向 $d_j^2$ 小，因子接近 0，被压得最厉害。</p>
+<p>最后一行的有效自由度，就是把这些因子加起来。原因是 $H_\lambda=U\,\mathrm{diag}\big(\frac{d_j^2}{d_j^2+\lambda}\big)U\T$，求迹时可以交换相乘的顺序，$\operatorname{tr}(AB)=\operatorname{tr}(BA)$，于是 $U\T U=I$ 消掉，只剩对角线之和。</p>
+<p>而散得窄的方向，正是最小二乘出问题的地方。最小二乘系数的方差是 $\sigma^2(X\T X)^{-1}$，代入 SVD，可以按方向拆开：</p>
+$$\Var(\hat{\bm\beta}^{\text{OLS}})=\sigma^2\sum_j\bm v_j\bm v_j\T/d_j^2$$
+<p>第 $j$ 个方向贡献的方差是 $\sigma^2/d_j^2$，$d_j^2$ 越小，方差越大。两个变量几乎相同时，「一个升一个降」的情形在数据里很少出现，所以这个方向最说不清。Ridge 压得最狠的恰好就是它，这就是 Ridge 能对付共线性的原因。</p>
+
+<div class="box example">
+  <div class="box-title">两个高度相关的变量，把 Ridge 的收缩算一遍</div>
+  <p>两个标准化变量，$n=100$，相关系数 0.95，真系数 $(1,1)$，噪声标准差 $\sigma=2$。Ridge 取 $\lambda=20$。</p>
+  <p class="step"><b>第 1 步：两个方向的特征值。</b>「一起变」方向是 $100\times1.95=195$，「一升一降」方向是 $100\times0.05=5$。</p>
+  <p class="step"><b>第 2 步：最小二乘在两个方向上的方差 $\sigma^2/d_j^2$。</b>一起变：$4/195\approx0.021$；一升一降：$4/5=0.8$。后一个方向的方差是前一个的 39 倍。</p>
+  <p class="step"><b>第 3 步：Ridge 的收缩因子。</b>一起变：$195/(195+20)\approx0.907$，只打了九折；一升一降：$5/(5+20)=0.2$，压到两成。有效自由度是 $0.907+0.2\approx1.11$：名义上有两个系数，实际只用掉了 1.11 个参数。</p>
+  <p class="step"><b>第 4 步：偏差。</b>真系数 $(1,1)$ 完全在「一起变」方向上，所以平均来说只被缩成 $(0.907,0.907)$，偏差不大。</p>
+  <p class="step"><b>第 5 步：单个系数的波动。</b>两个方向是 $(1,1)/\sqrt2$ 和 $(1,-1)/\sqrt2$，$1/\sqrt2$ 的平方是 $\tfrac12$。所以每个系数从两个方向各分到一半的方差，也就是两个方向方差的平均。最小二乘是 $(4/195+4/5)/2\approx0.41$，标准差约 0.64。Ridge 把每个方向先乘上收缩因子，方差要乘因子的平方：$(0.907^2\times4/195+0.2^2\times4/5)/2\approx0.024$，标准差约 0.16，只有最小二乘的四分之一。</p>
+  <p>Python [6] 模拟了同样的设定 2000 次，得到的均值约 0.90，标准差 0.155，和手算一致。</p>
+</div>
+
+<p>下面的命题把「多一点偏差、少很多方差」写成公式。「固定设计」的意思是把 $X$ 当作给定的，只有噪声是随机的。</p>
+<div class="box prop" id="fx-2">
+  <div class="box-title">Ridge 的偏差与方差（固定设计）</div>
+  <p>系数的均值：$\E\hat{\bm\beta}^{\text{ridge}}=(X\T X+\lambda I)^{-1}X\T X\bm\beta$。它不等于 $\bm\beta$，而是偏向 0，所以 Ridge 有偏。</p>
+  <p>系数的方差：$\Var\hat{\bm\beta}^{\text{ridge}}=\sigma^2(X\T X+\lambda I)^{-1}X\T X(X\T X+\lambda I)^{-1}\preceq\Var\hat{\bm\beta}^{\text{OLS}}$。</p>
+  <p>拟合值的偏差与方差（对 $n$ 个观测取平均）：</p>
+  $$\text{偏差}^2=\frac1n\sum_j\big(\frac{\lambda}{d_j^2+\lambda}\big)^2d_j^2(\bm v_j\T\bm\beta)^2,\qquad \text{方差}=\frac{\sigma^2}n\sum_j\big(\frac{d_j^2}{d_j^2+\lambda}\big)^2.$$
+  <p style="margin:0">总存在某个 $\lambda\gt0$ 使 Ridge 的均方误差（MSE）严格小于 OLS（Hoerl &amp; Kennard 1970）。</p>
+</div>
+<p>方差那一行的 $\preceq$ 用来比较两个方差矩阵：不管看哪个系数，还是几个系数的哪种组合，Ridge 的方差都不会比最小二乘大。</p>
+<p>拟合值的两个式子可以这样读。第 $j$ 个方向保留了 $\frac{d_j^2}{d_j^2+\lambda}$，丢掉了 $\frac{\lambda}{d_j^2+\lambda}$。保留的部分带来方差，丢掉的部分带来偏差。真信号在这个方向上越强，也就是 $\bm v_j\T\bm\beta$ 越大，丢掉它的代价越高。</p>
+<p>为什么最后一句敢说「总存在」？看 $\lambda$ 从 0 刚开始增大的那一刻。偏差² 这时大约和 $\lambda^2$ 成正比，几乎还是 0；方差却按 $\lambda$ 的一次方下降，马上就见效。所以迈出的第一小步总是划算的。但它没有说 $\lambda$ 越大越好，走过头，偏差就会反超。图 1 把这个过程画了出来。</p>
+
+<div class="viz" id="viz-bvr">
+  <p class="viz-title"><span class="viz-no">图 1</span>Ridge 的偏差–方差权衡（解析公式）</p>
+  <p class="viz-desc">这张图让你看到：$\lambda$ 从小到大，偏差怎样上升、方差怎样下降，两者之和在哪里最小。横轴是 $\lambda$（scikit-learn 尺度，对数刻度），纵轴是误差的大小。曲线直接按上面的公式算出，读数里的「期望误差」是样本内预测误差 $\sigma^2+\text{偏差}^2+\text{方差}$。设置：$n=100$，$p=10$ 个标准化预测变量，第 $i$ 个和第 $j$ 个的相关系数是 $\rho^{|i-j|}$，真系数 $\bm\beta=(3,-2,1.5,0.5,0,\dots,0)$，噪声标准差 $\sigma$。</p>
+  <div class="controls" id="ctl-bvr"></div>
+  <div class="sc-chart" id="ch-bvr"></div>
+  <div id="ro-bvr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「相关性 $\rho$」先调到 0，再调到 0.95，比较读数里「改善」了百分之多少的可约误差。</li>
+      <li>把 $\rho$ 调回 0.8，再把「噪声 $\sigma$」从 1 调到 8：最优的 $\lambda^*$ 往哪边移动？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>偏差² 随 $\lambda$ 一直上升，方差一直下降，两者之和在中间某个 $\lambda^*$ 处最小，而且低于标着 OLS 的那条水平虚线。</li>
+      <li>共线性越强，Ridge 帮的忙越大：默认种子下，$\rho=0$ 时只减少 5.6% 的可约误差，$\rho=0.95$ 时减少 38.5%。水平虚线本身没有动：拟合值的方差是 $p\sigma^2/n$，和 $\rho$ 无关，共线性放大的是单个系数的方差。改善变大，是因为变量越相关，窄方向越多，里面又没有多少信号，压掉它们几乎不损失什么。</li>
+      <li>噪声越大，$\lambda^*$ 越大：数据越不可信，越该往 0 拉。</li>
+      <li>读数中的有效自由度 $\mathrm{df}(\lambda^*)$ 小于 $p=10$，而且 $\rho$ 或 $\sigma$ 越大降得越多。$\sigma=3$ 时，$\rho=0$ 约为 9.4，$\rho=0.95$ 约为 6.2。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 Lasso：次梯度、软阈值与坐标下降</h3>
+<p>Ridge 让系数变小，却不会变成 0：50 个因子进去，50 个因子出来。如果想要一个只含少数变量的模型，就要换成绝对值惩罚。麻烦在于 $|\beta_j|$ 在 0 处有个尖角，没有导数，「求导等于 0」的老办法用不上。</p>
+<p>替代品是<strong id="gl-1">次梯度</strong>（subgradient）。在光滑的地方，切线只有一条，次梯度就是导数。在尖角处，能画出很多条碰到这个点、又不穿过曲线的直线，它们的斜率全都算次梯度，所以是一个区间。对 $|\beta|$ 来说：$\beta\ne0$ 时，$\partial|\beta|=\{\operatorname{sign}\beta\}$，也就是 $+1$ 或 $-1$；$\beta=0$ 时，是整个区间 $[-1,1]$。最优条件也跟着改成：次梯度里<strong>包含 0</strong>。</p>
+<p>先看最简单的情形：各个变量互不相关，也就是正交设计 $X\T X/n=I$。这时 $(X\T X)^{-1}=I/n$，第 $j$ 个系数的最小二乘解就是 $z_j=\bm x_j\T\bm y/n$。把目标函数里的平方展开：</p>
+$$\tfrac1{2n}\|\bm y-X\bm\beta\|^2=\tfrac1{2n}\|\bm y\|^2-\sum_jz_j\beta_j+\tfrac12\sum_j\beta_j^2=\sum_j\tfrac12(z_j-\beta_j)^2+\text{常数}$$
+<p>第一个等号用到了正交设计：$\bm\beta\T\tfrac{X\T X}n\bm\beta=\sum_j\beta_j^2$，不同系数之间没有交叉项。第二个等号是配方，多出来的 $z_j^2$ 和 $\bm\beta$ 无关，归进常数。右边每一项只含一个系数，惩罚 $\lambda\sum_j|\beta_j|$ 也是这样，所以每个系数可以分开求，互不影响。</p>
+<p>下面的思路是：对一个系数写出最优条件，分「正、负、零」三种情况解出来，再合成一个式子。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\min_{\beta_j}\ \tfrac12(z_j-\beta_j)^2+\lambda|\beta_j| &\ \Rightarrow\ 0\in\beta_j-z_j+\lambda\,\partial|\beta_j| && \text{一维的最优性条件} \\
+\beta_j\gt0:\ \beta_j=z_j-\lambda\ (\text{需 }z_j\gt\lambda);\quad \beta_j\lt0:\ \beta_j &= z_j+\lambda\ (\text{需 }z_j\lt-\lambda);\quad \beta_j=0:\ |z_j|\le\lambda && \text{分三种情况} \\
+\hat\beta_j^{\text{lasso}} &= S(z_j,\lambda)=\operatorname{sign}(z_j)\,(|z_j|-\lambda)_+ && \text{合起来就是软阈值} \\
+\hat\beta_j^{\text{ridge}}=\frac{z_j}{1+\lambda},\qquad \hat\beta_j^{\text{subset}} &= z_j\,\mathbb 1\{|z_j|\gt\sqrt{2\lambda}\},\qquad \hat\beta_j^{\text{EN}}=\frac{S(z_j,\lambda\alpha)}{1+\lambda(1-\alpha)} && \text{对比另外三种}
+\end{aligned}
+$$
+</div>
+<p>第二行的三种情况，来自次梯度的三种取值：$\beta_j$ 为正时取 $+1$，为负时取 $-1$，为 0 时可以取 $[-1,1]$ 里的任何数。$\beta_j=0$ 时，条件变成 $z_j$ 落在 $[-\lambda,\lambda]$ 里，也就是 $|z_j|\le\lambda$。</p>
+<p>第三行的 $S$ 叫<strong id="gl-5">软阈值</strong>（soft thresholding）函数，$(\cdot)_+$ 表示负数一律当作 0。读法很简单：绝对值不到 $\lambda$ 的变成 0，超过的往 0 的方向减掉 $\lambda$。</p>
+<p>最后一行是另外三种方法在同样情形下的答案。Ridge 是所有系数除以同一个数，这和 3.1 节的收缩因子是一回事：正交设计下每个 $d_j^2$ 都等于 $n$，把 $\lambda$ 换成 glmnet 尺度，$n/(n+n\lambda)=1/(1+\lambda)$。ElasticNet（公式里简写为 EN）先做软阈值，再按比例缩小。</p>
+<p>最优子集按「用了几个变量」收费，每用一个付 $\lambda$。留下这个变量，就取 $\beta_j=z_j$，拟合损失是 0，只付 $\lambda$。删掉它，不用付费，但拟合损失是 $\tfrac12z_j^2$。所以只有 $\tfrac12z_j^2\gt\lambda$，也就是 $|z_j|\gt\sqrt{2\lambda}$ 时才值得留。这叫硬阈值：不到门槛的删掉，超过的原样保留。</p>
+
+<div class="box example">
+  <div class="box-title">为什么 0.8 会被压成 0，而 3 不会</div>
+  <p>取 $\lambda=1$，目标是让 $\tfrac12(z-\beta)^2+|\beta|$ 最小。</p>
+  <p class="step"><b>$z=0.8$：</b>停在 $\beta=0$，目标是 $\tfrac12\times0.8^2=0.32$。往 0.8 的方向挪一点到 $\beta=0.1$，拟合好了一些，但要付 0.1 的惩罚，目标变成 $\tfrac12\times0.7^2+0.1=0.345$，反而更大。所以留在 0。</p>
+  <p class="step"><b>$z=3$：</b>不收缩（$\beta=3$）时目标是 3；取 $\beta=3-1=2$，目标是 $\tfrac12\times1^2+2=2.5$，更小。所以减掉 1，停在 2。</p>
+  <p>在 0 附近，每挪 1 单位，拟合的收益是 $|z|$，惩罚的代价是 $\lambda$。收益抵不过代价，系数就不离开 0。</p>
+</div>
+
+<p>真实数据里变量是相关的，系数之间会互相影响，不能再分开算。办法是一次只动一个：先固定其他系数，只优化 $\beta_j$，这又变成了上面的一维问题。区别只是 $z_j$ 要换一下：先从 $\bm y$ 里扣掉其他变量已经解释的部分，再看剩下的和 $\bm x_j$ 有多大关系。这样一个一个轮着更新，就是<strong id="gl-2">坐标下降</strong>（coordinate descent; Friedman, Hastie &amp; Tibshirani 2010, glmnet）。</p>
+<p>下面前两行是更新的步骤，后两行是用来检查和起步的两个结论：</p>
+<div class="derive">
+$$
+\begin{aligned}
+z_j &= \frac1n\bm x_j\T\bm r^{(-j)}=\frac1n\bm x_j\T\bm r+\beta_j && \bm r^{(-j)}=\bm y-\textstyle\sum_{k\ne j}\bm x_k\beta_k,\ \tfrac1n\|\bm x_j\|^2=1 \\
+\beta_j &\leftarrow \frac{S(z_j,\lambda\alpha)}{1+\lambda(1-\alpha)},\qquad \bm r\leftarrow\bm r-\bm x_j(\beta_j^{\text{新}}-\beta_j^{\text{旧}}) && \text{轮流更新，直到不再变化} \\
+\text{KKT：}\ \tfrac1n\bm x_j\T(\bm y-X\hat{\bm\beta}) &= \lambda\operatorname{sign}(\hat\beta_j)\ (\hat\beta_j\ne0),\qquad \big|\tfrac1n\bm x_j\T(\bm y-X\hat{\bm\beta})\big|\le\lambda\ (\hat\beta_j=0) && \text{Lasso 最优性条件（}\alpha=1\text{）} \\
+\lambda_{\max} &= \max_j\big|\tfrac1n\bm x_j\T\bm y\big|/\alpha && \lambda\ge\lambda_{\max}\text{ 时 }\hat{\bm\beta}=\bm0
+\end{aligned}
+$$
+</div>
+<p>第一行里，$\bm r=\bm y-X\bm\beta$ 是当前的残差，$\bm r^{(-j)}$ 是不算第 $j$ 个变量时的残差。两者只差 $\bm x_j\beta_j$，所以手上有 $\bm r$ 就能马上得到 $z_j$，不用重算。一次只动一个系数，会不会卡在半路？不会，因为有两点保证。第一，目标函数是凸的，像一只碗，没有假的最低点。第二，带尖角的惩罚是每个系数各算各的，再加起来，所以不会出现「单独动哪个都没有改善，几个一起动才有改善」的死角。</p>
+<p>第三行是 KKT 条件，也就是最优解必须满足的条件。先看它量的是什么。$\tfrac1n\bm x_j\T\bm r$ 是变量 $j$ 与残差的协方差，下面叫它「与残差的相关程度」。残差没有除以自己的标准差，所以它可以大于 1，不是相关系数。它也是挪动 $\beta_j$ 的收益：$\beta_j$ 每挪一点，拟合就按这个速度改善。</p>
+<p>入选变量的相关程度，绝对值<em>恰好</em>等于 $\lambda$：收益和惩罚的代价打平，才会停在那里；收益更大就该继续挪，更小就该退回来。未入选变量的不超过 $\lambda$：收益抵不过代价，所以留在 0。用这个条件可以检查算法有没有算对，Python [2] 就是这么做的。</p>
+<p>第四行回答从哪里开始。所有系数都是 0 时，残差就是 $\bm y$ 自己。如果没有一个变量与 $\bm y$ 的相关程度超过 $\lambda\alpha$，那么谁也进不来，全是 0 就是最优解。这里的门槛写成 $\lambda\alpha$，是因为 ElasticNet 里只有 $L_1$ 那一份能把系数留在 0；Lasso 的 $\alpha=1$，门槛就是 $\lambda$。</p>
+
+<div class="box example">
+  <div class="box-title">两个变量，手算几轮坐标下降</div>
+  <p>两个标准化变量，相关系数 0.4，$\tfrac1n\bm x_1\T\bm y=2.32$，$\tfrac1n\bm x_2\T\bm y=1.6$，Lasso 取 $\lambda=0.6$。这正是图 3 的默认设置。两个系数都从 0 开始。</p>
+  <p class="step"><b>第 1 步：更新 $\beta_1$。</b>$\beta_2=0$，没有要扣的，$z_1=2.32$，软阈值后 $\beta_1=2.32-0.6=1.72$。</p>
+  <p class="step"><b>第 2 步：更新 $\beta_2$。</b>先扣掉变量 1 已经解释的部分，$\bm r^{(-2)}=\bm y-\bm x_1\beta_1$，所以 $z_2=\tfrac1n\bm x_2\T\bm y-\tfrac1n\bm x_2\T\bm x_1\,\beta_1$。变量标准化过，$\tfrac1n\bm x_2\T\bm x_1$ 就是两个变量的相关系数 0.4。代入得 $z_2=1.6-0.4\times1.72=0.912$，软阈值后 $\beta_2=0.312$。</p>
+  <p class="step"><b>第 3 步：再来一轮。</b>$z_1=2.32-0.4\times0.312\approx2.195$，$\beta_1\approx1.595$；$z_2=1.6-0.4\times1.595=0.962$，$\beta_2\approx0.362$。</p>
+  <p class="step"><b>第 4 步：继续下去，</b>停在 $(1.571,\,0.371)$，和图 3 的读数相同。</p>
+  <p class="step"><b>第 5 步：用 KKT 检查。</b>变量 1 与残差的相关程度是 $2.32-1.571-0.4\times0.371\approx0.6$，变量 2 是 $1.6-0.4\times1.571-0.371\approx0.6$，都恰好等于 $\lambda$，说明算对了。</p>
+</div>
+
+<p>实践中不会只算一个 $\lambda$。通常从 $\lambda_{\max}$ 开始，让 $\lambda$ 一格一格变小，每次都从上一个解出发，这叫热启动（warm start）。相邻两个 $\lambda$ 的解差得很少，更新几轮就够，所以算完整条<strong>正则化路径</strong>的代价，和单独求一次解相当。</p>
+
+<div class="viz" id="viz-shrink">
+  <p class="viz-title"><span class="viz-no">图 2</span>正交设计下的收缩函数</p>
+  <p class="viz-desc">同一个最小二乘估计，交给不同的方法，会变成多少？横轴是 OLS 估计 $z$，纵轴是各方法给出的 $\hat\beta(z)$。灰色对角线是 OLS，也就是不收缩；一条曲线离对角线越远，收缩得越多。</p>
+  <div class="controls" id="ctl-shrink"></div>
+  <div class="sc-chart" id="ch-shrink"></div>
+  <div id="ro-shrink"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\lambda=1$，看读数：$z=0.8$ 与 $z=3$ 时，各方法分别给出多少？</li>
+      <li>把「ElasticNet $\alpha$」从 0 慢慢拉到 1，看 ElasticNet 那条线怎样从 Ridge 过渡到 Lasso。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Ridge 是一条斜率 $1/(1+\lambda)$ 的直线：不管 $z$ 大小，都打同样的折扣，所以从不归零。$z=3$ 也被打成 1.5。</li>
+      <li>Lasso 在 $|z|\le\lambda$ 时为 0，在外面整条线平移 $\lambda$。小系数被清零，大系数也总是少了 $\lambda$，$z=3$ 变成 2。这份低估就是 Lasso 的偏差。</li>
+      <li>最优子集是硬阈值：要么全留，要么全删，曲线在门槛处断开、直接跳上去。数据稍微一变，$z$ 从门槛下面挪到上面，估计值就从 0 跳到 1.4 以上。这就是它不稳定、方差大的原因。</li>
+      <li>ElasticNet 夹在 Ridge 和 Lasso 之间。$\alpha=0$ 时它就是 Ridge 的直线。$\alpha$ 变大，中间等于 0 的平段变宽，因为门槛是 $\lambda\alpha$；平段外面也变陡，因为斜率是 $1/(1+\lambda(1-\alpha))$，$\lambda=1$ 时从 $1/2$ 升到 1。$\alpha=1$ 时它和 Lasso 重合。默认 $\alpha=0.5$ 时，$z=0.8$ 变成 0.2，$z=3$ 变成约 1.67。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 几何：约束形式与「角」</h3>
+<p>上一节用算式说明了 Lasso 为什么会产生 0。换成图来看会更直观，不过先要把「加惩罚」换一种说法：给系数一个<strong>预算</strong> $t$，在预算之内把拟合做到最好。$P(\bm\beta)$ 代表惩罚，例如 Lasso 的 $\|\bm\beta\|_1$。两种说法是等价的：惩罚形式的每个 $\lambda$，都对应一个预算 $t$，得到同一个解。这是拉格朗日对偶的结论，$\lambda$ 相当于预算的价格：$\lambda$ 越高，预算 $t$ 越小。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\min_{\bm\beta}\ \tfrac1{2n}\|\bm y-X\bm\beta\|^2+\lambda P(\bm\beta)\quad &\Leftrightarrow\quad \min_{\bm\beta}\ \tfrac1{2n}\|\bm y-X\bm\beta\|^2\ \ \text{s.t.}\ P(\bm\beta)\le t && t=P(\hat{\bm\beta}_\lambda) \\
+\tfrac1{2n}\|\bm y-X\bm\beta\|^2 &= \tfrac12(\bm\beta-\hat{\bm\beta}^{\text{OLS}})\T\tfrac{X\T X}{n}(\bm\beta-\hat{\bm\beta}^{\text{OLS}})+\text{常数} && \text{等高线是以 OLS 为中心的椭圆}
+\end{aligned}
+$$
+</div>
+<p>第二行把 $\bm y-X\bm\beta$ 拆成两段：OLS 的残差，加上 $X(\hat{\bm\beta}^{\text{OLS}}-\bm\beta)$。OLS 的残差和 $X$ 的每一列都垂直，所以平方展开时交叉项是 0，只剩一个常数和一个二次型。含义是：离 OLS 点越远，损失越大，损失相同的点连成一圈椭圆。</p>
+<p>于是解可以这样找：<strong>从 OLS 点出发，让椭圆一圈圈向外扩大，第一次碰到约束区域的地方就是解。</strong></p>
+<ul>
+  <li>$L_2$ 的约束区域是圆，边界处处光滑。椭圆可能碰到边界上的任何一点，几乎不会恰好落在坐标轴上，所以两个系数都不是 0。</li>
+  <li>$L_1$ 的约束区域是菱形，<strong>顶点在坐标轴上</strong>。尖角向外突出，椭圆很容易先碰到它。碰在顶点，就有一个系数恰好为 0。</li>
+</ul>
+<p>变量更多时，菱形变成高维的「交叉多面体」。落在它的棱、顶点或其他低维的边界上，至少有一个系数为 0；位置的维数越低，为 0 的系数越多，落在顶点上就只剩一个系数不为 0。变量越多，这样的位置越多，稀疏解也就越普遍。</p>
+
+<div class="viz" id="viz-geo">
+  <p class="viz-title"><span class="viz-no">图 3</span>$L_1$ / $L_2$ 约束区域与损失等高线的切点</p>
+  <p class="viz-desc">这张图让你看到解是怎样落到坐标轴上的。横轴、纵轴是两个系数 $\beta_1$、$\beta_2$。黑色叉号是 OLS 估计 $\hat{\bm\beta}^{\text{OLS}}$；椭圆是损失 $\tfrac12(\bm\beta-\hat{\bm\beta}^{\text{OLS}})\T\Sigma(\bm\beta-\hat{\bm\beta}^{\text{OLS}})$ 的等高线，其中 $\Sigma=X\T X/n$，两个变量的相关系数是 $\rho$；阴影是约束区域 $P(\bm\beta)\le t$。橙点是正则化解，经过它的粗椭圆刚好与约束区域相切。虚点线是 $\lambda$ 从 0 到 $\infty$ 时解走过的轨迹。</p>
+  <div class="controls" id="ctl-geo"></div>
+  <div class="sc-chart" id="ch-geo" style="height:470px"></div>
+  <div id="ro-geo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「Lasso（L1）」，把 $\lambda$ 从 0 慢慢拉大：解在什么时候跑到横轴上？之后往哪里走？</li>
+      <li>切换到「Ridge（L2）」，用同样的 $\lambda$：解会落在轴上吗？</li>
+      <li>切回 Lasso，保持 $\hat\beta_2^{\text{OLS}}=0.8$，把「相关 $\rho$」从 0.4 调到 −0.7，再从 0 拉大 $\lambda$：$\beta_2$ 归零得更早还是更晚？</li>
+      <li>把 $\rho$ 留在 −0.7，把 $\hat\beta_2^{\text{OLS}}$ 调到接近 0，再看一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认设置下，Lasso 的 $\lambda$ 到 1.12 时，椭圆碰到菱形的顶点，较小的那个系数 $\beta_2$ 恰好为 0，轨迹在这里折了一下。之后解沿着横轴走向原点，$\lambda=2.32$ 时到达。Ridge 的轨迹是一条光滑曲线，两个系数一直不为 0，只有 $\lambda\to\infty$ 才到原点。</li>
+      <li>$\rho$ 改变椭圆的方向，也就改变归零的早晚。$\rho=-0.7$ 时，$\lambda=0.24$ 就让 $\beta_2$ 归零了。这时 $x_1$ 高的时候 $x_2$ 往往低，$x_1+x_2$ 变化不大。两个系数又都是正的，把它们同时减小一点，拟合值只少掉一小份 $x_1+x_2$，几乎不变差，惩罚却省了两份。所以两个系数都降得很快，较小的 $\beta_2$ 很早就归零。$\hat\beta_2^{\text{OLS}}$ 本来就接近 0 时，归零更早。</li>
+      <li>只有两个标准化变量时，先归零的总是 OLS 系数绝对值较小的那个。变量更多时就不一定了，还要看它和别的变量怎么相关，图 4 里就有例子。</li>
+      <li>ElasticNet 的约束区域是「圆角菱形」：顶点仍然是尖的，所以仍能产生 0；边是向外弯的。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.4 正则化路径与 $\lambda$ 的选择</h3>
+<p>到这里，给定 $\lambda$ 就能算出系数。剩下的问题是 $\lambda$ 取多大。它决定模型有多复杂，地位和 B01 里多项式的阶数一样：太小会过拟合，太大会欠拟合。通常的办法是用 K 折交叉验证（B02），对一串 $\lambda$ 都算出 CV 误差，再从两个候选里挑一个：</p>
+<ul>
+  <li>$\lambda_{\min}$：CV 误差最小的那个。</li>
+  <li>$\lambda_{1\text{SE}}$：误差不超过「最小值 + 1 个标准误」的 $\lambda$ 里最大的那个，模型更简单，也更保守。</li>
+</ul>
+<p>Ridge 还有一条捷径。留一交叉验证（LOOCV）本来要拟合 $n$ 次，每次去掉一个观测。但对 OLS 和 $\lambda$ 固定的 Ridge，拟合值能写成 $\hat{\bm y}=H\bm y$，而且去掉一个观测的影响可以精确算出来。所以拟合一次就能得到同样的答案：</p>
+$$\mathrm{CV}_n=\frac1n\sum(e_i/(1-H_{ii}))^2$$
+<p>$e_i$ 是第 $i$ 个观测的残差，$H_{ii}$ 是它的杠杆值，也就是它对自己的拟合值有多大影响。影响越大，残差就被自己压得越小，除以 $1-H_{ii}$ 正好把这部分补回来。广义交叉验证（GCV）再简化一步，把每个 $H_{ii}$ 都换成它们的平均数 $\operatorname{tr}H/n$。scikit-learn 的 <code>RidgeCV</code> 默认就用留一法的这条捷径，Python [5] 里的 <code>RidgeCV</code> 算的就是精确的留一误差，不是 GCV。</p>
+<p>对 Lasso，要先想清楚目的是<em>预测</em>还是<em>选变量</em>。以预测为目标选出的 $\lambda_{\min}$ 往往偏小，会放进不少噪声变量。原因是 Lasso 只有一个旋钮，却管着两件事：$\lambda$ 大，噪声变量才挡得住；可是 $\lambda$ 一大，真变量的系数也被压低了，预测变差。交叉验证只看预测，于是宁可把 $\lambda$ 调小，代价是混进噪声变量。如果目的是选变量，有三种补救办法：</p>
+<ul>
+  <li>改用更大的 $\lambda_{1\text{SE}}$。</li>
+  <li><strong id="gl-6">自适应 Lasso</strong>（adaptive lasso）：先做一次初步估计，初步系数大的变量少罚一点，小的多罚一点。</li>
+  <li><strong>relaxed Lasso / post-Lasso OLS</strong>：先用 Lasso 选变量，再只用选中的变量做一次不带惩罚的 OLS，把 $\lambda$ 造成的低估去掉。</li>
+</ul>
+
+<div class="viz" id="viz-path">
+  <p class="viz-title"><span class="viz-no">图 4</span>正则化路径与交叉验证</p>
+  <p class="viz-desc">这张图让你看到：惩罚一点点放松时，变量怎样一个个进入模型，以及交叉验证会停在哪里。两张图共用横轴 $\lambda$，左边惩罚最强，越往右越弱。上图的纵轴是系数：四条粗实线是真正有用的变量，细虚线是噪声变量；两条竖线是 10 折 CV 选出的 $\lambda_{\min}$（蓝）与 $\lambda_{1\text{SE}}$（绿）。下图是 CV 误差，误差棒是 ± 1 个标准误（SE）。设置：$n=100$，$p=10$，相关系数 $\rho^{|i-j|}$，真系数 $(3,-2,1.5,0.5,0,\dots,0)$，$\sigma=3$，用坐标下降加热启动计算。</p>
+  <div class="controls" id="ctl-path"></div>
+  <div class="sc-chart" id="ch-path"></div>
+  <div class="sc-chart" id="ch-pathcv" style="height:250px"></div>
+  <div id="ro-path"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选 Lasso，从左往右看：哪个变量先离开 0？$\beta_2$ 的真值是 −2，绝对值排第二，它是第二个进来的吗？</li>
+      <li>切换到 Ridge：路径的样子有什么不同？</li>
+      <li>切回 Lasso，把「相关性 $\rho$」调到 0.9，看 $\beta_2$ 在 $\lambda_{\min}$ 处是多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Lasso 的变量一个一个进入，$\beta_1$ 最先。$\lambda_{\min}$ 处通常会混进几个噪声变量：默认种子下留了 7 个，而真正有用的只有 4 个；$\lambda_{1\text{SE}}$ 更稀疏，留了 5 个。</li>
+      <li>$\beta_2$ 很晚才进来，甚至排在一个噪声变量后面。因为谁先进来，看的是变量与残差的相关程度，不是真系数的大小，而一开始残差就是 $\bm y$ 自己。$x_2$ 自己的作用是 −2，但它和 $x_1$、$x_3$、$x_4$ 正相关，又沾上了它们的正作用。默认 $\rho=0.5$，相关系数是 $\rho^{|i-j|}$：和相邻的 $x_1$、$x_3$ 是 0.5，和隔一位的 $x_4$ 是 0.25。每个变量的作用乘上相关系数再相加，得到 $-2+0.5\times3+0.5\times1.5+0.25\times0.5=0.375$。$x_1$ 用同样的办法算，是 $3-0.5\times2+0.25\times1.5+0.125\times0.5\approx2.44$。相比之下，$x_2$ 看上去几乎没用。要等 $x_1$ 的系数长大，把这份遮挡扣掉，$x_2$ 的负作用才显出来。</li>
+      <li>Lasso 的系数是 $\lambda$ 的分段线性函数：由一段段直线接成，变量进出时才转折。这里横轴取了对数，所以直线段看上去是弯的。</li>
+      <li>Ridge 的路径是光滑曲线，所有变量一开始就都在，没有一个被删除。惩罚加强时，系数整体向 0 靠拢，但单个系数中途可能变大或变号，例如 $\beta_2$ 在 $\lambda$ 很大时是正的。</li>
+      <li>$\rho=0.9$ 时，Lasso 的路径会交叉，进入的顺序也不再与真系数大小一致。默认种子下，真值为 −2 的 $\beta_2$ 在 $\lambda_{\min}$ 处还是 0。换几次种子，偶尔还能看到系数中途变号。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 贝叶斯解释</h3>
+<p>惩罚项看上去像是硬加上去的。A13 的贝叶斯观点给了它一个来历：惩罚就是<strong>先验</strong>，也就是看数据之前对系数大小的判断。看过数据之后，把先验和似然乘起来，得到后验。后验最高的那个点叫后验众数，也叫最大后验估计（MAP）。</p>
+<p>思路是：写出后验，取负对数。正态似然变成残差平方和，先验变成惩罚项，让后验最大就等于让「残差平方和 + 惩罚」最小。下面的 $C$ 是与 $\bm\beta$ 无关的常数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm y\mid\bm\beta\sim\N(X\bm\beta,\sigma^2I),\quad \beta_j\iid\N(0,\tau^2) &\ \Rightarrow\ -\log p(\bm\beta\mid\bm y)=\frac{1}{2\sigma^2}\|\bm y-X\bm\beta\|^2+\frac{1}{2\tau^2}\|\bm\beta\|^2+C && \text{高斯先验} \\
+\hat{\bm\beta}^{\text{MAP}} &= \hat{\bm\beta}^{\text{ridge}}\ \text{（尺度 }\|\cdot\|^2+\lambda\|\cdot\|^2\text{），}\ \lambda=\sigma^2/\tau^2 && \text{众数 = 均值} \\
+\beta_j\iid\text{Laplace}(0,b):\ p(\beta_j) &\propto e^{-|\beta_j|/b}\ \Rightarrow\ \hat{\bm\beta}^{\text{MAP}}=\hat{\bm\beta}^{\text{lasso}},\ \lambda_{\|\cdot\|^2}=2\sigma^2/b && \text{拉普拉斯先验}
+\end{aligned}
+$$
+</div>
+<p>后两行里的 $\lambda$，都是把负对数后验乘以 $2\sigma^2$、让残差平方和前面的系数变成 1 之后读出来的。第三行的下标 $\|\cdot\|^2$ 提醒的就是这个尺度。高斯先验下，后验也是正态分布，左右对称，所以最高点就是均值。</p>
+<p>$\lambda=\sigma^2/\tau^2$ 是噪声的方差除以先验的方差，后者表示你允许系数有多大。设噪声 $\sigma=2$。如果你相信系数大多在 ±1 以内，可取 $\tau=0.5$，得到 $\lambda=4/0.25=16$。如果你相信系数都很小，$\tau=0.1$，$\lambda$ 就升到 400。先验越紧，或者数据越吵，$\lambda$ 越大，也就越不听数据的。拉普拉斯先验里的 $b$ 是分布的宽度，作用和 $\tau$ 一样：$b$ 越小，先验越相信系数贴近 0，$\lambda=2\sigma^2/b$ 越大。</p>
+<p>两种先验说的是两种世界。Ridge 对应高斯先验：所有系数都小，彼此差不多，也就是稠密。Lasso 对应拉普拉斯先验：在 0 处有个尖峰，尾部比高斯厚，意思是大多数系数接近 0，少数可以比较大。</p>
+<p>不过，Lasso 的稀疏只属于后验的<em>众数</em>。拉普拉斯先验并没有说「系数有一定概率恰好等于 0」，所以后验均值一般不会是 0。想让先验真正表达稀疏，要用更复杂的形式。spike-and-slab 先验是「一部分概率恰为 0，另一部分概率从一个宽分布里抽」。horseshoe（马蹄）先验在 0 处的峰更高、尾部更厚。</p>
+
+<h3>3.6 共线性下的行为：Ridge 平分，Lasso 二选一，ElasticNet 成组</h3>
+<p>两个预测变量几乎相同，$\bm x_1\approx\bm x_2$，例如两种动量定义。数据只能确定 $\beta_1+\beta_2$，分不清各自是多少，所以 OLS 单个系数的方差极大。加上惩罚后，惩罚会替数据决定怎么分。假设两个系数之和固定为 2，看看三种分法各要付多少惩罚：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>$(\beta_1,\beta_2)$</th><th>Ridge：$\beta_1^2+\beta_2^2$</th><th>Lasso：$|\beta_1|+|\beta_2|$</th></tr></thead>
+<tbody>
+<tr><td>$(1,1)$</td><td>2，最便宜</td><td>2</td></tr>
+<tr><td>$(1.5,0.5)$</td><td>2.5</td><td>2</td></tr>
+<tr><td>$(2,0)$</td><td>4</td><td>2</td></tr>
+</tbody></table></div>
+<ul>
+  <li><strong>Ridge 平分。</strong>两个系数之和固定时，平方和在 $\beta_1=\beta_2$ 处最小。</li>
+  <li><strong>Lasso 二选一。</strong>只要两个系数同号，绝对值之和都一样，惩罚没有偏好。两个变量完全相同时，解不唯一。几乎相同时，解极不稳定：哪个变量在这批数据里碰巧和 $\bm y$ 更相关，权重就偏向哪个，换一批数据，结果可能反过来。另一个会不会正好被压到 0，要看两个变量有多像：越像，被清零的次数越多。</li>
+  <li><strong>ElasticNet 成组。</strong>混进来的 $L_2$ 部分让目标严格凸，也就是碗底只有一个点，解唯一，而且偏向平分。这叫<strong>分组效应</strong>。</li>
+</ul>
+<p>Zou 与 Hastie（2005）给出了两个系数之差的上界。换算成本章的尺度，它是：</p>
+$$|\hat\beta_i-\hat\beta_j|\le\frac{\|\bm y\|_2}{\sqrt n\,\lambda(1-\alpha)}\sqrt{2(1-\rho_{ij})}$$
+<p>只看最后一个因子就够了：两个变量的相关系数 $\rho_{ij}$ 越接近 1，右边越接近 0，两个系数就必须越接近。分母里的 $1-\alpha$ 说明这靠的是 $L_2$ 那部分。$\alpha=1$ 时退回 Lasso，分母变成 0，这个保证就没有了。</p>
+
+<div class="viz" id="viz-coll">
+  <p class="viz-title"><span class="viz-no">图 5</span>两个高度相关的预测变量：系数估计的抽样分布</p>
+  <p class="viz-desc">同一个实验重复 300 次，每次算出一对系数 $(\hat\beta_1,\hat\beta_2)$，画成一个点。点云越散，说明估计越不稳定。灰点为 OLS，彩色点为所选方法，黑色叉号为真值 $(1,1)$，虚线上的点都满足 $\beta_1+\beta_2=2$。设置：$n=100$，两个标准化预测变量相关系数 $\rho$，噪声 $\sigma=2$，$\lambda$ 用 glmnet 尺度。</p>
+  <div class="controls" id="ctl-coll"></div>
+  <div class="sc-chart" id="ch-coll" style="height:460px"></div>
+  <div id="ro-coll"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\rho=0.95$，只看灰点：OLS 的点云是什么形状？为什么沿 $\beta_1+\beta_2=2$ 这条线拉长？</li>
+      <li>依次点 Ridge、Lasso、ElasticNet，比较彩色点云的大小，看有没有点落在坐标轴上。</li>
+      <li>选 Lasso，把 $\rho$ 从 0.95 调到 0.99，看读数里「恰有一个系数为 0 的比例」。</li>
+      <li>把 $\rho$ 调到 0，再把三种方法比较一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>OLS 的点云沿虚线拉得很长。两个系数之和 $\beta_1+\beta_2$ 估得很准，两者之差 $\beta_1-\beta_2$ 却几乎无法确定：把一个调高、另一个调低同样多，拟合几乎不变。</li>
+      <li>Ridge 把点云压成一个小团。$\lambda=0.5$ 时中心约在 $(0.8,0.8)$，比真值低，这是偏差；单个系数的标准差从 0.61 降到 0.10 左右，约为 OLS 的六分之一。</li>
+      <li>Lasso 的点云仍然很散：它在两个相关变量之间怎么分，全看这批数据的噪声。$\rho=0.95$ 时约 21% 的点落在坐标轴上，也就是一个系数恰为 0；其余的点两个系数都留下了，只是常常分得很不均匀。$\rho=0.99$ 时两个变量更像，这个比例升到约六成。</li>
+      <li>ElasticNet 的点云几乎和 Ridge 一样紧，也几乎不把单个变量清零。</li>
+      <li>$\rho=0$ 时，OLS 的点云是圆的，本来就不散。这时惩罚省下的方差有限，偏差却更大了：Lasso 的两个系数平均只剩约 0.5，真值是 1。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>图 5 说明，换一批数据，Lasso 选出的变量可能就变了。可是手上只有一批数据时，怎么知道选出来的结果稳不稳？可以用自助法（A10）：从手上的数据里有放回地重抽很多次，每次都重新选一遍，数一数每个变量被选中的比例。这就是 Meinshausen 与 Bühlmann 稳定性选择的思路。</p>
+
+<div class="viz" id="viz-stab">
+  <p class="viz-title"><span class="viz-no">图 6</span>变量选择的稳定性：自助法下的入选频率</p>
+  <p class="viz-desc">横轴是 20 个变量，柱高是 100 个自助样本里这个变量系数非零的比例，虚线是 0.8。变量 1–3 高度相关，组内相关系数 $\rho_g$，真系数都是 1；变量 4、5 与其他变量独立，真系数也是 1；变量 6–20 是噪声。设置：$n=80$，$p=20$，每次用固定的 $\lambda$ 拟合 Lasso 或 ElasticNet。</p>
+  <div class="controls" id="ctl-stab"></div>
+  <div class="sc-chart" id="ch-stab"></div>
+  <div id="ro-stab"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选 Lasso，$\rho_g=0.95$：变量 1–3 的柱子和变量 4、5 比，哪个高？多按几次「重新采样」，看它们怎么变。</li>
+      <li>换成 ElasticNet（$\alpha=0.3$），看变量 1–3，也看看噪声变量。</li>
+      <li>回到 Lasso，把 $\lambda$ 从 0.45 减到 0.1：噪声变量的入选频率怎样变化？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Lasso 几乎每次都选中独立的真变量 4、5。相关的变量 1–3 也都是真的，却常常漏掉其中一个：平均每次入选约 2.4 个，各自的频率明显低于 1。换一批数据，被漏掉的又是另一个。所以「哪个因子重要」的结论会随样本而变。</li>
+      <li>ElasticNet 让整个组一起入选，频率都接近 1。但噪声变量也多了，因为 $\alpha=0.3$ 时，能产生 0 的 $L_1$ 部分只剩三成。要公平比较，应该把它的 $\lambda$ 也调大。</li>
+      <li>$\lambda$ 小时，噪声变量也常被选中：默认种子下，$\lambda$ 从 0.45 减到 0.1，噪声变量的平均入选频率从 0.13 升到 0.67。只有在 $\lambda$ 不太小、入选频率仍然很高（如 &gt; 0.8）的变量，才值得解读。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 稠密 vs 稀疏：没有通用的赢家</h3>
+<p>那么到底用 Ridge 还是 Lasso？这取决于真相是什么样：</p>
+<ul>
+  <li>少数变量有大效应，其余没用，也就是稀疏的世界，Lasso 更合适。</li>
+  <li>很多变量各有一点小效应，也就是稠密的世界，Ridge 更合适。</li>
+</ul>
+<p>事先不知道是哪一种怎么办？Hastie、Tibshirani 与 Friedman 提出过一个原则，叫「bet on sparsity」（押注稀疏）。理由是：变量数远多于观测数（$p\gg n$）时，如果真相是稀疏的，Lasso 能做好；如果是稠密的，什么方法都做不好。既然如此，不妨假设稀疏。</p>
+<p>金融收益预测却通常更接近稠密的弱信号，大量因子各自贡献一点。这也是为什么在金融里，往「等权组合」（每个因子权重一样）收缩、用 Ridge，或者先做主成分再回归（PCA 回归），常常比用 Lasso 挑因子更稳健。</p>
+
+<div class="viz" id="viz-dense">
+  <p class="viz-title"><span class="viz-no">图 7</span>稀疏信号与稠密信号：样本外 $R^2$ 随 $\lambda$ 的变化</p>
+  <p class="viz-desc">同样的数据量、同样强的信号，只改变信号的分布方式，看谁预测得更好。横轴从左到右惩罚由强到弱。两种方法的 $\lambda$ 尺度不同，所以各用各的一串 $\lambda$，横轴只表示排在自己那一串的什么位置。同一个横坐标上，两条曲线的 $\lambda$ 并不相等，所以只比较各自的最高点。纵轴是测试集上的 $R^2$，每条曲线是 8 次模拟的平均。$R^2=0$ 表示和直接猜平均数一样好，负数表示还不如猜平均数。设置：$n=100$ 个训练观测、2000 个测试观测，$p=80$ 个独立预测变量，信号方差 5、噪声方差 4，所以再好的模型也只能达到 $R^2=5/9\approx0.556$。稀疏：5 个系数为 1，其余为 0。稠密：80 个系数都从 $\N(0,5/80)$ 里抽。OLS 的 $R^2$ 太低，没有画出来，见读数。</p>
+  <div class="controls" id="ctl-dense"></div>
+  <div class="sc-chart" id="ch-dense"></div>
+  <div id="ro-dense"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「稀疏」：Ridge 与 Lasso 的曲线，最高点各是多少？</li>
+      <li>切换到「稠密」，再比一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>OLS 的样本外 $R^2$ 远低于 0，默认约 −1.27。用 100 个观测估 80 个系数，方差完全压倒了信号。</li>
+      <li>稀疏时 Lasso 明显更好：最高 0.43，Ridge 只有 0.24。稠密时反过来，Ridge 约 0.27，Lasso 约 0.18，因为 Lasso 只挑出少数变量，丢掉了大量小信号。</li>
+      <li>两种方法都达不到上限 0.556。要达到上限，得把每个系数都估得一点不差。这里只有 100 个观测，却有 80 个系数要估，信息不够。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b03">
+  <summary>验证：Ridge 闭式解 = 坐标下降 = SVD 形式、有效自由度、Lasso 软阈值与 KKT、$\lambda_{\max}$、偏差–方差公式、MAP 等价、分组效应、习题数值</summary>
+  <p class="verify-intro muted">页面内的坐标下降、线性代数与蒙特卡洛结果对照解析公式（固定种子）；Python 参考值来自 <code>code/B03_regularization.py</code>（numpy / scikit-learn）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">Ridge</div>
+  <ul style="margin:0">
+    <li><strong>解唯一，$p\gt n$ 时也照样能算。</strong>拟合值是各个 $y_i$ 的加权和，权重只取决于 $X$ 和 $\lambda$，这类方法叫线性平滑器。有效自由度是 $\mathrm{df}=\sum d_j^2/(d_j^2+\lambda)$。</li>
+    <li><strong>$\lambda\to0^+$ 时，收敛到最小范数 OLS 解。</strong>变量比观测多时，能完美拟合数据的系数有无穷多组，最小范数解是其中 $\|\bm\beta\|_2$ 最小的一组。B01 讲双下降时用的就是它。</li>
+    <li><strong>对旋转不变。</strong>把 $X$ 的各列做正交变换，也就是换一套互相垂直的坐标轴，预测不变。所以 Ridge 不「挑」变量，它只认主成分方向，在这些方向上收缩。</li>
+  </ul>
+</div>
+<div class="box prop" id="fx-4">
+  <div class="box-title">Lasso</div>
+  <ul style="margin:0">
+    <li><strong>目标是凸的，但不一定严格凸。</strong>$p\le n$ 且 $X$ 各列线性无关时，它严格凸，碗底只有一个点，解唯一。$p\gt n$，或者有的列能由其他列算出来时，碗底可能是平的一段，系数的解可能不止一个，不过拟合值总是唯一的。即使 $p\gt n$，只要 $X$ 的各列没有特殊的巧合关系（一般位置条件），解也唯一。$p\gt n$ 时，最多选出 $n$ 个变量。</li>
+    <li><strong>有效自由度就是非零系数个数的期望，</strong>$\E[\#\{j:\hat\beta_j\ne0\}]$（Zou, Hastie &amp; Tibshirani 2007）。前提是误差独立同正态分布、$\lambda$ 固定。Lasso 的拟合值不能写成 $H\bm y$，所以这里的有效自由度用更一般的定义 $\sum_i\Cov(\hat y_i,y_i)/\sigma^2$，也就是拟合值跟着数据走的程度；对 OLS 和 Ridge，它正好等于 $\operatorname{tr}H$。这个结果有点意外：从很多变量里挑，用掉的自由度本该比留下的个数多；但留下的系数又被收缩了，用掉的变少。两者恰好抵消。</li>
+    <li><strong>想选对变量，需要「不可表示条件」</strong>（irrepresentable condition）：噪声变量与真变量的相关不能太强，否则样本再多也可能选错。金融因子之间的高相关常常违反它。</li>
+    <li><strong>入选的系数偏向 0，</strong>正交设计下，大系数的偏差约为 $\lambda$。对入选变量做检验或置信区间，要用选择后推断（post-selection inference）。直接用 OLS 的标准误是错的，因为它没有算上「变量是挑出来的」这件事。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>推荐</th><th>理由</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>很多变量各有一点小效应（稠密）</td><td>Ridge</td><td>所有方向都收缩，不丢掉任何一个小信号。如果系数互不相关，都来自均值 0、方差 $\tau^2$ 的分布，那么取 $\lambda=\sigma^2/\tau^2$ 的 Ridge 是最优的线性收缩</td><td>所有变量都会留下，得不到小模型</td></tr>
+<tr><td>少数变量有强效应（稀疏），又需要能解释的小模型</td><td>Lasso / 自适应 Lasso</td><td>自动选变量</td><td>相关的变量之间随意取舍，换一批数据就可能换一组</td></tr>
+<tr><td>相关变量成组，例如多种动量定义、行业哑变量</td><td>ElasticNet、组 Lasso（整组一起留或一起删）</td><td>分组效应：相关的变量一起进出</td><td>ElasticNet 多一个要选的参数 $\alpha$；组 Lasso 要事先分好组</td></tr>
+<tr><td>只关心预测，$n$ 远大于 $p$ 且共线性不强</td><td>OLS 或轻度 Ridge</td><td>OLS 拟合值的方差是 $p\sigma^2/n$，这时本来就小，用偏差去换没多少好处</td><td>$n$ 只比 $p$ 大一点时不行：图 7 里 $n=100$、$p=80$，OLS 还不如猜平均数。仍应做样本外检验</td></tr>
+<tr><td>需要对系数做推断，例如显著性、置信区间</td><td>OLS 配稳健标准误；变量是挑出来的，就用选择后推断</td><td>正则化估计有偏，通常的标准误公式不能用</td><td>「Lasso 选出变量，再报告 OLS 的 p 值」是错误做法</td></tr>
+<tr><td>非线性关系、交互作用</td><td>树模型、核方法（B05–B07）</td><td>线性模型表达不了</td><td>也可以先造出平方项、交互项等特征，再用正则化线性模型</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>先看前面学过的：</p>
+<ul>
+  <li><strong>A11 的 OLS：</strong>Ridge 只比它多一个 $\lambda I$。</li>
+  <li><strong>A16 的主成分分析（PCA）：</strong>把变量换成主成分，只留最宽的几个再做回归，叫 PCA 回归。它和 Ridge 都对付数据的窄方向。PCA 回归把小主成分直接丢掉，是「硬」的；Ridge 按宽窄打折，是「软」的。</li>
+  <li><strong>A16 的 Ledoit–Wolf 收缩：</strong>把协方差矩阵往一个简单的目标拉，和 Ridge 把系数往 0 拉，是同一个思想。</li>
+  <li><strong>A13 的先验：</strong>给了两种惩罚概率上的解释，见 3.5 节。</li>
+</ul>
+<p>再看后面会遇到的，惩罚的思想反复出现：</p>
+<ul>
+  <li><strong>B04 逻辑回归：</strong>把平方损失换成对数损失，惩罚照样加。</li>
+  <li><strong>B05 SVM（支持向量机）：</strong>用 hinge 损失，只罚分错的点和离边界太近的点，再加 $L_2$ 惩罚。同一章的核岭回归（kernel ridge）是 Ridge 的非线性版本，它和 B10 的高斯过程也对得上，见图 8。</li>
+  <li><strong>B07 提升树：</strong>学习率小、提前停止训练（早停），都能限制模型的复杂度。它们不是写在目标里的惩罚项，所以叫隐式正则化。XGBoost（一种常用的提升树软件）还在目标里直接加了惩罚：罚叶子的个数，再对叶子上的数值加一个 Ridge 那样的平方惩罚。</li>
+  <li><strong>B11 权重衰减（weight decay）：</strong>神经网络里的 Ridge，每一步都把权重按比例缩小一点。这个等价只对普通的（随机）梯度下降成立，用 Adam 时两者不同，B11 会讲。</li>
+  <li><strong>B12 dropout：</strong>训练时随机关掉一部分单元。用在线性模型上，近似于 Ridge。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B03 在全课中的位置</p>
+  <p class="viz-desc">把鼠标停在节点上，可以看到它和本章的联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>把鼠标停在「A16」与「B10」上：Ridge 分别与它们的哪个概念等价或相近？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A16：Ledoit–Wolf 收缩，以及用 PCA 的主成分做回归，都和 Ridge 思想相近。B10：核函数相同，而且核岭回归的 $\lambda$ 等于高斯过程的噪声方差时，核岭回归的预测 = 高斯过程的后验均值，这是严格相等。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码把前面的公式逐条核对一遍：Ridge 的几种算法是否一致，手写的坐标下降和 scikit-learn 是否相同，偏差–方差公式和模拟是否吻合。后半部分再看三件实际的事：交叉验证选出多少变量，共线性下系数稳不稳，稀疏和稠密信号下谁预测得好。完整脚本见 <a href="code/B03_regularization.py"><code>code/B03_regularization.py</code></a>。</p>
+<pre><code class="language-python" id="code-b03">"""B03 正则化线性模型 —— Ridge（闭式解、SVD 收缩、有效自由度、偏差–方差）、Lasso（坐标下降、软阈值）、ElasticNet、
+用交叉验证选 λ、共线性下的稳定性、稠密 vs 稀疏信号。
+运行：python B03_regularization.py   （Python 3.13+，numpy、scikit-learn）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from sklearn.linear_model import ElasticNet, Lasso, LassoCV, LinearRegression, Ridge, RidgeCV
+
+rng = np.random.default_rng(103)
+
+
+def standardize(X):
+    return (X - X.mean(0)) / X.std(0)
+
+
+# ---------- 1. Ridge：闭式解 vs sklearn；SVD 收缩因子与有效自由度 ----------
+n, p = 100, 8
+C = 0.7 ** np.abs(np.subtract.outer(np.arange(p), np.arange(p)))       # AR(1) 型相关
+X = standardize(rng.standard_normal((n, p)) @ np.linalg.cholesky(C).T)
+beta = np.array([1.5, -1.0, 0, 0, 0.8, 0, 0, 0])
+y = X @ beta + rng.standard_normal(n); y = y - y.mean()
+lam = 10.0
+b_ridge = np.linalg.solve(X.T @ X + lam * np.eye(p), X.T @ y)
+b_sk = Ridge(alpha=lam, fit_intercept=False).fit(X, y).coef_
+U, d, Vt = np.linalg.svd(X, full_matrices=False)
+b_svd = Vt.T @ (d / (d**2 + lam) * (U.T @ y))
+df = np.sum(d**2 / (d**2 + lam))
+H = X @ np.linalg.solve(X.T @ X + lam * np.eye(p), X.T)
+print(f"[1] Ridge λ = {lam}：闭式解与 sklearn 的最大差 {np.abs(b_ridge - b_sk).max():.1e}   与 SVD 形式的差 {np.abs(b_ridge - b_svd).max():.1e}")
+print(f"    收缩因子 d²/(d²+λ)：" + " ".join(f"{v:.3f}" for v in d**2 / (d**2 + lam)) + f"   有效自由度 df = {df:.3f} = tr(H) = {np.trace(H):.3f}")
+
+# ---------- 2. Lasso：手写坐标下降（软阈值） vs sklearn ----------
+def soft(z, g):
+    return np.sign(z) * np.maximum(np.abs(z) - g, 0)
+def enet_cd(X, y, lam, alpha=1.0, iters=2000, tol=1e-12):
+    """min (1/2n)‖y − Xβ‖² + λ[α‖β‖₁ + (1−α)/2 ‖β‖²]，X 已标准化（每列 (1/n)Σx² = 1）"""
+    n, p = X.shape; b = np.zeros(p); r = y.copy()
+    for _ in range(iters):
+        bmax = 0
+        for j in range(p):
+            z = X[:, j] @ r / n + b[j]
+            bj = soft(z, lam * alpha) / (1 + lam * (1 - alpha))
+            r += X[:, j] * (b[j] - bj); bmax = max(bmax, abs(bj - b[j])); b[j] = bj
+        if bmax &lt; tol:
+            break
+    return b
+lam = 0.1
+b_cd = enet_cd(X, y, lam)
+b_sk = Lasso(alpha=lam, fit_intercept=False, tol=1e-12, max_iter=100_000).fit(X, y).coef_
+print(f"[2] Lasso λ = {lam}：手写坐标下降 " + " ".join(f"{v:+.3f}" for v in b_cd) + f"   与 sklearn 的最大差 {np.abs(b_cd - b_sk).max():.1e}")
+b_en = enet_cd(X, y, lam, alpha=0.5)
+b_en_sk = ElasticNet(alpha=lam, l1_ratio=0.5, fit_intercept=False, tol=1e-12, max_iter=100_000).fit(X, y).coef_
+print(f"    ElasticNet α = 0.5：与 sklearn 的最大差 {np.abs(b_en - b_en_sk).max():.1e}   非零个数 Lasso {np.sum(b_cd != 0)}，EN {np.sum(b_en != 0)}")
+# KKT 条件：非零系数 (1/n)x_jᵀr = λ sign(β_j)，零系数 |(1/n)x_jᵀr| ≤ λ
+g = X.T @ (y - X @ b_cd) / n
+print(f"    KKT：非零系数处 |(1/n)xⱼᵀr| = " + " ".join(f"{abs(v):.4f}" for v in g[b_cd != 0]) + f"（应等于 λ = {lam}）；零系数处最大 {np.abs(g[b_cd == 0]).max():.4f} ≤ λ")
+lam_max = np.abs(X.T @ y).max() / n
+print(f"    使全部系数为 0 的最小 λ：λ_max = max|xⱼᵀy|/n = {lam_max:.4f}   λ_max 处 Lasso 非零个数 {np.sum(enet_cd(X, y, lam_max * 1.0001) != 0)}")
+
+# ---------- 3. 正交设计下的收缩函数 ----------
+z = np.array([-3, -1, -0.3, 0.3, 1, 3.0])
+print(f"[3] 正交设计，λ = 1：OLS {z}  Ridge(z/(1+λ)) {z / 2}  Lasso(软阈值) {soft(z, 1)}  最优子集(硬阈值 √2λ) {np.where(np.abs(z) &gt; np.sqrt(2), z, 0)}")
+
+# ---------- 4. Ridge 的偏差–方差（固定设计）：公式 vs 蒙特卡洛 ----------
+sig = 1.0
+for lam in [0.0, 10.0, 100.0]:
+    A = np.linalg.inv(X.T @ X + lam * np.eye(p))
+    bias = A @ X.T @ X @ beta - beta
+    cov = sig**2 * A @ X.T @ X @ A
+    bias2_th = np.mean((X @ bias) ** 2); var_th = np.trace(X @ cov @ X.T) / n
+    B = np.array([A @ X.T @ (X @ beta + sig * rng.standard_normal(n)) for _ in range(20_000)])
+    bias2_mc = np.mean((X @ (B.mean(0) - beta)) ** 2); var_mc = np.mean(np.var(B @ X.T, axis=0))
+    print(f"[4] λ = {lam:&gt;5}：拟合值的偏差² 理论 {bias2_th:.4f} 模拟 {bias2_mc:.4f}   方差 理论 {var_th:.4f}（= σ²·tr(H²)/n） 模拟 {var_mc:.4f}")
+
+# ---------- 5. 交叉验证选 λ ----------
+Xb = standardize(rng.standard_normal((200, 30)) @ np.linalg.cholesky(0.5 * np.eye(30) + 0.5).T)
+bb = np.r_[np.array([2, -1.5, 1, 0.8, -0.6]), np.zeros(25)]
+yb = Xb @ bb + 2 * rng.standard_normal(200)
+cv = LassoCV(cv=10, random_state=0).fit(Xb, yb)
+mse = cv.mse_path_.mean(1); se = cv.mse_path_.std(1) / np.sqrt(10)
+k = np.argmin(mse); lam_1se = cv.alphas_[np.where(mse &lt;= mse[k] + se[k])[0][0]]
+rc = RidgeCV(alphas=np.logspace(-2, 4, 60)).fit(Xb, yb)
+print(f"[5] n = 200, p = 30（5 个真非零，等相关 0.5）：LassoCV λ_min = {cv.alpha_:.4f}（非零 {np.sum(cv.coef_ != 0)} 个）   "
+      f"1-SE λ = {lam_1se:.4f}（非零 {np.sum(Lasso(alpha=lam_1se).fit(Xb, yb).coef_ != 0)} 个）   RidgeCV（留一误差）λ = {rc.alpha_:.2f}")
+
+# ---------- 6. 共线性：OLS vs Ridge 的系数稳定性；Lasso vs EN 的分组效应 ----------
+rho = 0.95
+est = {"OLS": [], "Ridge(λ=20)": [], "Lasso(λ=0.5)": [], "EN(λ=0.5, α=0.5)": []}
+for _ in range(2000):
+    z1 = rng.standard_normal(100); z2 = rho * z1 + np.sqrt(1 - rho**2) * rng.standard_normal(100)
+    Xc = standardize(np.c_[z1, z2]); yc = Xc @ np.array([1.0, 1.0]) + 2 * rng.standard_normal(100); yc -= yc.mean()
+    est["OLS"].append(np.linalg.lstsq(Xc, yc, rcond=None)[0])
+    est["Ridge(λ=20)"].append(np.linalg.solve(Xc.T @ Xc + 20 * np.eye(2), Xc.T @ yc))
+    est["Lasso(λ=0.5)"].append(enet_cd(Xc, yc, 0.5))
+    est["EN(λ=0.5, α=0.5)"].append(enet_cd(Xc, yc, 0.5, 0.5))
+print(f"[6] 两个高度相关（ρ = {rho}）的预测变量，真系数 (1, 1)，2000 次模拟：")
+for k_, v in est.items():
+    v = np.array(v)
+    print(f"    {k_:&lt;17} 均值 ({v[:, 0].mean():.3f}, {v[:, 1].mean():.3f})   标准差 ({v[:, 0].std():.3f}, {v[:, 1].std():.3f})   "
+          f"β₁ + β₂ 标准差 {v.sum(1).std():.3f}   有一个系数恰为 0 的比例 {np.mean(np.any(v == 0, axis=1)):.3f}")
+
+# ---------- 7. 稠密 vs 稀疏信号：OLS、Ridge、Lasso 的样本外 R² ----------
+n7, p7 = 100, 80
+for kind in ["稀疏（5 个大系数）", "稠密（80 个小系数）"]:
+    r2 = {"OLS": [], "Ridge": [], "Lasso": []}
+    for _ in range(30):
+        b7 = np.r_[np.full(5, 1.0), np.zeros(p7 - 5)] if kind.startswith("稀疏") else rng.standard_normal(p7) * np.sqrt(5 / p7)
+        Xtr, Xte = rng.standard_normal((n7, p7)), rng.standard_normal((2000, p7))
+        ytr = Xtr @ b7 + 2 * rng.standard_normal(n7); yte = Xte @ b7 + 2 * rng.standard_normal(2000)
+        for name, m in [("OLS", LinearRegression()), ("Ridge", RidgeCV(alphas=np.logspace(-2, 4, 40))), ("Lasso", LassoCV(cv=5, alphas=40))]:
+            pred = m.fit(Xtr, ytr).predict(Xte)
+            r2[name].append(1 - np.mean((yte - pred) ** 2) / np.var(yte))
+    print(f"[7] {kind}，n = {n7}，p = {p7}，信噪比 5/4：样本外 R² " + "   ".join(f"{k_} {np.mean(v):+.3f}" for k_, v in r2.items()) + f"   （理论上限 {5 / 9:.3f}）")</code></pre>
+<div class="code-out" id="out-b03">[1] Ridge λ = 10.0：闭式解与 sklearn 的最大差 2.2e-16   与 SVD 形式的差 1.7e-15
+    收缩因子 d²/(d²+λ)：0.975 0.946 0.891 0.842 0.795 0.692 0.660 0.643   有效自由度 df = 6.445 = tr(H) = 6.445
+[2] Lasso λ = 0.1：手写坐标下降 +1.304 -0.708 -0.000 -0.000 +0.616 +0.000 -0.000 -0.000   与 sklearn 的最大差 1.1e-16
+    ElasticNet α = 0.5：与 sklearn 的最大差 5.9e-13   非零个数 Lasso 3，EN 5
+    KKT：非零系数处 |(1/n)xⱼᵀr| = 0.1000 0.1000 0.1000（应等于 λ = 0.1）；零系数处最大 0.0818 ≤ λ
+    使全部系数为 0 的最小 λ：λ_max = max|xⱼᵀy|/n = 1.1691   λ_max 处 Lasso 非零个数 0
+[3] 正交设计，λ = 1：OLS [-3.  -1.  -0.3  0.3  1.   3. ]  Ridge(z/(1+λ)) [-1.5  -0.5  -0.15  0.15  0.5   1.5 ]  Lasso(软阈值) [-2. -0. -0.  0.  0.  2.]  最优子集(硬阈值 √2λ) [-3.  0.  0.  0.  0.  3.]
+[4] λ =   0.0：拟合值的偏差² 理论 0.0000 模拟 0.0000   方差 理论 0.0800（= σ²·tr(H²)/n） 模拟 0.0796
+[4] λ =  10.0：拟合值的偏差² 理论 0.0647 模拟 0.0646   方差 理论 0.0531（= σ²·tr(H²)/n） 模拟 0.0531
+[4] λ = 100.0：拟合值的偏差² 理论 0.7285 模拟 0.7287   方差 理论 0.0153（= σ²·tr(H²)/n） 模拟 0.0154
+[5] n = 200, p = 30（5 个真非零，等相关 0.5）：LassoCV λ_min = 0.0880（非零 13 个）   1-SE λ = 0.1767（非零 7 个）   RidgeCV（留一误差）λ = 11.24
+[6] 两个高度相关（ρ = 0.95）的预测变量，真系数 (1, 1)，2000 次模拟：
+    OLS               均值 (0.991, 1.008)   标准差 (0.657, 0.659)   β₁ + β₂ 标准差 0.195   有一个系数恰为 0 的比例 0.000
+    Ridge(λ=20)       均值 (0.904, 0.909)   标准差 (0.155, 0.155)   β₁ + β₂ 标准差 0.176   有一个系数恰为 0 的比例 0.000
+    Lasso(λ=0.5)      均值 (0.737, 0.753)   标准差 (0.506, 0.509)   β₁ + β₂ 标准差 0.193   有一个系数恰为 0 的比例 0.264
+    EN(λ=0.5, α=0.5)  均值 (0.770, 0.774)   标准差 (0.137, 0.137)   β₁ + β₂ 标准差 0.172   有一个系数恰为 0 的比例 0.000
+[7] 稀疏（5 个大系数），n = 100，p = 80，信噪比 5/4：样本外 R² OLS -1.471   Ridge +0.225   Lasso +0.427   （理论上限 0.556）
+[7] 稠密（80 个小系数），n = 100，p = 80，信噪比 5/4：样本外 R² OLS -1.419   Ridge +0.251   Lasso +0.145   （理论上限 0.556）</div>
+<p>读输出：</p>
+<ul>
+  <li><strong>[1] Ridge 的三种算法结果相同，</strong>差别只在计算机的舍入误差。8 个方向的收缩因子从 0.98 降到 0.64，最窄的方向压得最多。加起来就是有效自由度，和直接算 $H$ 的迹结果相同：$\mathrm{df}=6.45=\operatorname{tr}H$。</li>
+  <li><strong>[2] 手写的坐标下降与 scikit-learn 一致。</strong>Lasso 选出 3 个变量，恰好是真正有用的 3 个，而且系数都比真值更靠近 0。ElasticNet 用同样的 $\lambda$ 选出 5 个，因为 $\alpha=0.5$ 时能产生 0 的 $L_1$ 部分只有一半。KKT 条件也成立：入选变量与残差的相关程度恰为 $\lambda=0.1$，未入选的最大只有 0.08。</li>
+  <li><strong>[3] 正交设计下各方法的收缩，</strong>就是图 2 里几条曲线上的点。</li>
+  <li><strong>[4] 偏差² 与方差的公式，和 2 万次模拟吻合。</strong>这里还有一个提醒：正则化不是越强越好。这份数据信号强、噪声小（$\sigma=1$），$\lambda=10$ 时的可约误差是 $0.065+0.053=0.118$，反而高于 OLS 的 $0.080$。所以 $\lambda$ 必须由数据来选。在图 1 里把 $\sigma$ 调小，可以看到同样的现象。</li>
+  <li><strong>[5] 以预测为目标的 Lasso 会多选。</strong>真正有用的变量只有 5 个，$\lambda_{\min}$ 选了 13 个，1-SE 规则选了 7 个。</li>
+  <li><strong>[6] 强相关时，看单个系数稳不稳。</strong>OLS 的标准差是 0.66，Ridge 只有 0.16，ElasticNet 是 0.14。但这不说明 ElasticNet 比 Ridge 更稳，只是这里它的惩罚更重：Ridge 的 $\lambda=20$ 换成 glmnet 尺度是 0.2，ElasticNet 用的是 0.5。代价是系数平均被压到 0.77，Ridge 是 0.90。Lasso 有 26% 的次数把其中一个系数清零，ElasticNet 从不清零。</li>
+  <li><strong>[7] 没有通用的赢家。</strong>稀疏信号下，Lasso 的样本外 $R^2$ 是 0.43，胜过 Ridge 的 0.23；稠密信号下反过来，Ridge 0.25，Lasso 0.15。OLS 两次都是负数，还不如直接猜平均数。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>不标准化就做正则化。</strong>惩罚只看系数的数字大小。一个变量的数值越大，它的系数就越小，受到的惩罚也越轻，这和它重不重要没有关系。线性模型做正则化之前必须标准化，树模型不需要。</li>
+  <li><strong>惩罚截距。</strong>截距只表示 $\bm y$ 的平均水平。惩罚它，预测会被拉向 0，而不是拉向样本均值。应该让截距不参与惩罚，或者先把 $\bm y$ 中心化。</li>
+  <li><strong>把 Lasso 选出的变量当作「真正重要」的变量。</strong>在相关的变量之间，Lasso 的选择是随意的，会随样本而变（图 5、图 6）。解读之前，先用重抽样看看每个变量的入选频率。</li>
+  <li><strong>对 Lasso 选出的模型报告 OLS 的 p 值。</strong>这些变量之所以入选，就是因为它们在这份数据里看起来有用。再用同一份数据检验，p 值会严重偏小，和 B01 讲的多重选择是同一个问题。应该用选择后推断，或者留一份没用过的数据来检验。</li>
+  <li><strong>先用全部数据标准化，再做 CV。</strong>这样算出的均值和标准差里已经含有验证折的信息，等于偷看了考题。应该只在训练折里算均值和标准差，再用到验证折上。</li>
+  <li><strong>选完 $\lambda$ 后，直接把 CV 误差当作最终成绩。</strong>选 $\lambda$ 本身也是拟合：从很多 $\lambda$ 里挑出误差最小的，这个误差自然偏乐观。报告最终表现，需要嵌套 CV 或独立的测试集（B02）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>用两个变量预测股票收益：市值，单位是百万美元，标准差约 50 000；动量，单位是小数，标准差约 0.3。不标准化，直接做 Lasso，会发生什么？</p>
+  <details><summary>查看答案</summary>
+    <p>先比较两个系数的数字大小。假设两者的预测效果一样强，也就是各自变动一个标准差，收益的变化相同。市值的一个标准差是 50 000，所以它的系数必须非常小；动量的一个标准差只有 0.3，它的系数就大得多。</p>
+    <p>$L_1$ 惩罚只看系数的数字大小，所以几乎不惩罚市值，却严重惩罚动量。动量会被优先清零，而这与它的真实重要性无关。标准化之后，每个系数都表示「变动一个标准差的效应」，惩罚才可比。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>各个变量互不相关，即正交设计 $X\T X/n=I$，三个系数的 OLS 估计为 $\bm z=(3,-1.2,0.4)$，惩罚强度 $\lambda=1$（glmnet 尺度）。分别求 Ridge、Lasso、ElasticNet（$\alpha=0.5$）与最优子集（硬阈值 $\sqrt{2\lambda}$）的估计。</p>
+  <details><summary>查看答案</summary>
+    <p>正交设计下每个系数单独算，直接套 3.2 节的收缩公式。$S$ 是软阈值函数。</p>
+    <ul>
+      <li>Ridge 除以 $1+\lambda=2$：$\bm z/2=(1.5,-0.6,0.2)$。</li>
+      <li>Lasso 往 0 减掉 1，不到 1 的变成 0：$S(\bm z,1)=(2,-0.2,0)$。</li>
+      <li>ElasticNet 先减掉 $\lambda\alpha=0.5$，再除以 $1+\lambda(1-\alpha)=1.5$：$S(\bm z,0.5)/1.5=(2.5,-0.7,0)/1.5\approx(1.667,-0.467,0)$。</li>
+      <li>最优子集的门槛是 $\sqrt2\approx1.414$，只保留 $|z|\gt1.414$ 的，保留的不缩小：$(3,0,0)$。</li>
+    </ul>
+    <p>同一组数据，留下的变量个数分别是 3、2、2、1。大系数 3 被 Ridge 压得最多，最优子集则完全没动它。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>设 $X$ 的奇异值分解为 $X=UDV\T$，$d_j$ 是 $D$ 对角线上的奇异值。证明 Ridge 估计可以写成 $\hat{\bm\beta}^{\text{ridge}}=V\,\mathrm{diag}\big(\frac{d_j}{d_j^2+\lambda}\big)U\T\bm y$，并说明 $\lambda\to0^+$ 时它收敛到伪逆解 $X^+\bm y$，也就是能让残差平方和最小的系数里 $\|\bm\beta\|_2$ 最小的那一组。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把 SVD 代入 $(X\T X+\lambda I)^{-1}X\T\bm y$，让两边的 $V$ 消掉，只剩对角矩阵；对角矩阵可以逐个元素取极限。</p>
+    $$
+    \begin{aligned}
+    X\T X+\lambda I &= VD^2V\T+\lambda VV\T=V(D^2+\lambda I)V\T && V\text{ 正交（}p\le n\text{ 时）} \\
+    \hat{\bm\beta} &= V(D^2+\lambda I)^{-1}V\T\cdot VDU\T\bm y=V(D^2+\lambda I)^{-1}DU\T\bm y && X\T=VDU\T\text{，}V\T V=I \\
+    \lambda\to0^+ &:\ \frac{d_j}{d_j^2+\lambda}\to\begin{cases}1/d_j,&d_j\gt0\\0,&d_j=0\end{cases}\ \Rightarrow\ \hat{\bm\beta}\to VD^+U\T\bm y=X^+\bm y && \text{最小范数最小二乘解}
+    \end{aligned}
+    $$
+    <p>$D^+$ 是把 $D$ 里不为 0 的 $d_j$ 换成 $1/d_j$、为 0 的保持 0。关键在 $d_j=0$ 的方向：数据在那里完全没有信息，OLS 会出现 $1/0$，Ridge 给出的却是 $0/\lambda=0$，也就是在没有信息的方向上不给系数。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>正交设计下，记第 $j$ 个系数的 OLS 估计为 $z_j$，$S(z,g)=\operatorname{sign}(z)(|z|-g)_+$ 是软阈值函数，$\lambda$ 用 glmnet 尺度。用次梯度条件推导 ElasticNet 的解 $\hat\beta_j=S(z_j,\lambda\alpha)/(1+\lambda(1-\alpha))$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路和 3.2 节推导 Lasso 时一样：写出「次梯度包含 0」，再分 $\beta_j$ 不为 0 和等于 0 两种情况。多出来的平方惩罚是光滑的，直接求导即可。</p>
+    $$
+    \begin{aligned}
+    0 &\in \beta_j-z_j+\lambda\alpha\,\partial|\beta_j|+\lambda(1-\alpha)\beta_j && \text{一维目标 }\tfrac12(z_j-\beta_j)^2+\lambda[\alpha|\beta_j|+\tfrac{1-\alpha}2\beta_j^2] \\
+    \beta_j\ne0:\ (1+\lambda(1-\alpha))\beta_j &= z_j-\lambda\alpha\operatorname{sign}(\beta_j) && \text{需 }|z_j|\gt\lambda\alpha\text{ 且符号一致} \\
+    \beta_j=0 &\Leftrightarrow |z_j|\le\lambda\alpha && \text{次梯度区间包含 0} \\
+    \Rightarrow\ \hat\beta_j &= \frac{\operatorname{sign}(z_j)(|z_j|-\lambda\alpha)_+}{1+\lambda(1-\alpha)} && \text{先软阈值，再按比例收缩}
+    \end{aligned}
+    $$
+    <p>两种惩罚分工很清楚：$L_1$ 部分在分子上，决定谁变成 0；$L_2$ 部分在分母上，把留下来的再按比例缩小。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>$X\T X$ 的特征值为 $100,10,1$（即 $d_j^2$），Ridge 的 $\lambda=10$，用 $\|\cdot\|^2+\lambda\|\cdot\|^2$ 的尺度。求三个方向的收缩因子与 Ridge 的有效自由度。</p>
+  <details><summary>查看答案</summary>
+    <p>收缩因子是 $d_j^2/(d_j^2+\lambda)$，三个方向分别为 $100/110\approx0.909$，$10/20=0.5$，$1/11\approx0.091$。</p>
+    <p>加起来就是有效自由度，$\mathrm{df}\approx1.500$。名义上有 3 个系数，实际只用掉 1.5 个参数：最强的方向几乎原样保留，中间的打对折，最弱的几乎被完全压掉。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>数据满足 $\bm y\mid\bm\beta\sim\N(X\bm\beta,\sigma^2I)$，系数的先验是 $\bm\beta\sim\N(\bm0,\tau^2I)$。证明后验均值等于 $\lambda=\sigma^2/\tau^2$ 的 Ridge 估计，并给出后验协方差。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：写出后验的对数，它是 $\bm\beta$ 的二次函数，所以后验一定是正态。正态分布的对数密度展开后是 $-\tfrac12\bm\beta\T\Sigma^{-1}\bm\beta+\bm\beta\T\Sigma^{-1}\bm\mu+\text{常数}$，对照二次项和一次项，就能读出协方差和均值。</p>
+    $$
+    \begin{aligned}
+    \log p(\bm\beta\mid\bm y) &= -\tfrac1{2\sigma^2}\|\bm y-X\bm\beta\|^2-\tfrac1{2\tau^2}\|\bm\beta\|^2+C && \text{贝叶斯公式取对数} \\
+    &= -\tfrac12\bm\beta\T\Big(\tfrac{X\T X}{\sigma^2}+\tfrac{I}{\tau^2}\Big)\bm\beta+\tfrac{1}{\sigma^2}\bm\beta\T X\T\bm y+C' && \text{展开平方，合并 }\bm\beta\text{ 的二次项和一次项} \\
+    \Sigma_{\text{post}} &= \sigma^2(X\T X+\lambda I)^{-1},\quad \bm\mu_{\text{post}}=(X\T X+\lambda I)^{-1}X\T\bm y && \lambda=\sigma^2/\tau^2\text{，对照两项的系数}
+    \end{aligned}
+    $$
+    <p>最后一行：二次项里的矩阵是 $\Sigma_{\text{post}}^{-1}=(X\T X+\lambda I)/\sigma^2$，取逆得到协方差；一次项 $X\T\bm y/\sigma^2$ 等于 $\Sigma_{\text{post}}^{-1}\bm\mu_{\text{post}}$，两边乘以 $\Sigma_{\text{post}}$ 得到均值，它正是 Ridge 的公式。贝叶斯的好处是多给了一个协方差，能说出每个系数还有多不确定。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>在标准化数据上，三个变量与 $\bm y$ 的相关程度是 $\frac1n X\T\bm y=(0.4,-0.9,0.2)$。$\lambda_{\max}$ 是让所有系数都为 0 的最小 $\lambda$（glmnet 尺度）。(a) Lasso 的 $\lambda_{\max}$ 是多少？$\lambda$ 从大往小调，第一个进入的变量是哪个？(b) ElasticNet（$\alpha=0.5$）的 $\lambda_{\max}$？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：所有系数都是 0 时，残差就是 $\bm y$，$z_j$ 就是题目给的三个数。只要 $|z_j|$ 都不超过门槛 $\lambda\alpha$，就没有变量能进来。</p>
+    <p>(a) Lasso 的 $\alpha=1$，$\lambda_{\max}=\max|\cdot|=0.9$，变量 2 先进入，系数为负。</p>
+    <p>(b) 进入条件是 $|z_j|\gt\lambda\alpha$，所以 $\lambda_{\max}=0.9/0.5=1.8$。惩罚里只有一半是 $L_1$，所以总强度要加倍，才能把所有系数压成 0。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>一项研究用 Lasso 在 100 个因子中选出了「12 个定价因子」，并据此宣称其他 88 个因子是冗余的。从本章的角度，这个结论有哪些问题？</p>
+  <details><summary>查看答案</summary>
+    <p>至少有四个问题。</p>
+    <ol>
+      <li><strong>选择不稳定。</strong>因子之间高度相关，Lasso 在它们之间的取舍是随意的（图 5、图 6），换一段样本可能选出另一组 12 个。应该报告每个因子在重抽样中的入选频率。</li>
+      <li><strong>没选中不等于没用。</strong>它只说明在给定的 $\lambda$ 下，这个因子额外带来的改善抵不过惩罚。CV 选 $\lambda$ 时看的是预测，既常常多选噪声因子，也可能漏掉弱因子。</li>
+      <li><strong>系数和 p 值不能直接用。</strong>入选因子的系数被收缩过，偏小；p 值要用选择后推断来算。</li>
+      <li><strong>稀疏假设本身可能就是错的。</strong>如果真相是稠密的，很多因子各有一点小贡献，那么「只有 12 个有用」从一开始就不成立（图 7）。</li>
+    </ol>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§6.2 收缩方法（Ridge、Lasso、约束区域图、贝叶斯解释、简单特例 §6.2.2 的软阈值）；§6.2.3 选择调节参数；§6.3 降维方法（PCR、PLS）；§6.4 高维问题。</li>
+  <li><strong>ESL</strong>（2nd ed.）§3.4 收缩方法（§3.4.1 Ridge 与 SVD、有效自由度；§3.4.2 Lasso；§3.4.3 讨论：子集、Ridge、Lasso 的比较与表 3.4；§3.4.4 LARS）；§3.8 Lasso 与相关路径算法（§3.8.6 路径坐标优化）；§16.2.2「bet on sparsity」原则；§18.4 用 L1 正则化的高维线性分类。</li>
+  <li><strong>Murphy PML</strong>（2022）§11.3 Ridge 回归；§11.4 Lasso（§11.4.3–11.4.4 软阈值、正则化路径、§11.4.8 ElasticNet）；§11.4.6 变量选择一致性。</li>
+  <li>补充：Hastie, Tibshirani &amp; Wainwright, <em>Statistical Learning with Sparsity</em>（2015）；Zou &amp; Hastie (2005) ElasticNet；Meinshausen &amp; Bühlmann (2010) 稳定性选择；Kozak, Nagel &amp; Santosh (2020) <em>Shrinking the cross-section</em>（金融因子的稠密 vs 稀疏之争）。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ---------- 线性代数与求解器 ---------- */
+  const soft = (z, g) => Math.sign(z) * Math.max(Math.abs(z) - g, 0);
+  function solve(A, b) { const n = A.length, a = A.map((r, i) => [...r, b[i]]); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; for (let r = c + 1; r < n; r++) { const f = a[r][c] / a[c][c]; for (let j = c; j <= n; j++) a[r][j] -= f * a[c][j]; } } const x = new Array(n); for (let i = n - 1; i >= 0; i--) { let s = a[i][n]; for (let j = i + 1; j < n; j++) s -= a[i][j] * x[j]; x[i] = s / a[i][i]; } return x; }
+  function jacobiEig(Ain) { const n = Ain.length, A = Ain.map(r => r.slice()), V = M.range(0, n).map(i => M.range(0, n).map(j => (i === j ? 1 : 0))); for (let sw = 0; sw < 60; sw++) { let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] ** 2; if (off < 1e-22) break; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) { if (Math.abs(A[p][q]) < 1e-300) continue; const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c; for (let k = 0; k < n; k++) { const x = A[k][p], y = A[k][q]; A[k][p] = c * x - s * y; A[k][q] = s * x + c * y; } for (let k = 0; k < n; k++) { const x = A[p][k], y = A[q][k]; A[p][k] = c * x - s * y; A[q][k] = s * x + c * y; } for (let k = 0; k < n; k++) { const x = V[k][p], y = V[k][q]; V[k][p] = c * x - s * y; V[k][q] = s * x + c * y; } } } const ord = M.range(0, n).sort((a, b) => A[b][b] - A[a][a]); return { values: ord.map(i => A[i][i]), vectors: ord.map(i => V.map(r => r[i])) }; }
+  function chol(A) { const n = A.length, L = M.range(0, n).map(() => new Array(n).fill(0)); for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) { let s = A[i][j]; for (let k = 0; k < j; k++) s -= L[i][k] * L[j][k]; L[i][j] = i === j ? Math.sqrt(s) : s / L[j][j]; } return L; }
+  /* 生成相关预测变量并标准化（每列均值 0，(1/n)Σx² = 1） */
+  function standardize(X) { const n = X.length, p = X[0].length; for (let j = 0; j < p; j++) { let m = 0; for (let i = 0; i < n; i++) m += X[i][j]; m /= n; let v = 0; for (let i = 0; i < n; i++) v += (X[i][j] - m) ** 2; const sd = Math.sqrt(v / n); for (let i = 0; i < n; i++) X[i][j] = (X[i][j] - m) / sd; } return X; }
+  function genX(R, n, C) { const L = chol(C), p = C.length; return standardize(Array.from({ length: n }, () => { const z = Array.from({ length: p }, () => R.normal()); return L.map(row => row.reduce((s, v, k) => s + v * z[k], 0)); })); }
+  const ar1 = (p, rho) => M.range(0, p).map(i => M.range(0, p).map(j => rho ** Math.abs(i - j)));
+  const center = y => { const m = M.mean(y); return y.map(v => v - m); };
+  const matvec = (X, b) => X.map(r => r.reduce((s, v, j) => s + v * b[j], 0));
+  /* glmnet 尺度的坐标下降：min (1/2n)‖y − Xβ‖² + λ[α‖β‖₁ + (1−α)/2‖β‖²] */
+  function enet(X, y, lam, alpha = 1, b0 = null, iters = 1000, tol = 1e-9) { const n = X.length, p = X[0].length, b = b0 ? b0.slice() : new Array(p).fill(0), r = y.map((v, i) => v - X[i].reduce((s, x, j) => s + x * b[j], 0)); for (let it = 0; it < iters; it++) { let mx = 0; for (let j = 0; j < p; j++) { let z = 0; for (let i = 0; i < n; i++) z += X[i][j] * r[i]; z = z / n + b[j]; const bj = soft(z, lam * alpha) / (1 + lam * (1 - alpha)), d = bj - b[j]; if (d !== 0) { for (let i = 0; i < n; i++) r[i] -= X[i][j] * d; b[j] = bj; } mx = Math.max(mx, Math.abs(d)); } if (mx < tol) break; } return b; }
+  function ridgeSk(X, y, lam) { const p = X[0].length, A = M.range(0, p).map(i => M.range(0, p).map(j => X.reduce((s, r) => s + r[i] * r[j], 0) + (i === j ? lam : 0))), c = M.range(0, p).map(j => X.reduce((s, r, i) => s + r[j] * y[i], 0)); return solve(A, c); }
+  function shuffle(R, n) { const a = M.range(0, n); for (let i = n - 1; i > 0; i--) { const j = Math.floor(R.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+  const BETA10 = [3, -2, 1.5, 0.5, 0, 0, 0, 0, 0, 0];
+
+  /* ====================== 图 1：Ridge 偏差–方差 ====================== */
+  (function () {
+    const s = { rho: 0.8, sig: 3, eig: null }, n = 100, lams = M.range(0, 81).map(i => 10 ** (-2 + i * 0.075));
+    const ro = SC.readout('ro-bvr');
+    let seeder;
+    const gen = R => { const X = genX(R, n, ar1(10, s.rho)), XtX = M.range(0, 10).map(i => M.range(0, 10).map(j => X.reduce((t, r) => t + r[i] * r[j], 0))); s.eig = jacobiEig(XtX); };
+    SC.slider('ctl-bvr', { label: '相关性 $\\rho$', min: 0, max: 0.98, step: 0.01, value: s.rho, onInput: v => { s.rho = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-bvr', { label: '噪声 $\\sigma$', min: 0.5, max: 8, step: 0.25, value: s.sig, onInput: v => { s.sig = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-bvr', { seed: 3, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const bv = lam => { const d2 = s.eig.values, vb = s.eig.vectors.map(v => v.reduce((t, x, j) => t + x * BETA10[j], 0)); let b2 = 0, va = 0, df = 0; d2.forEach((d, k) => { b2 += (lam / (d + lam)) ** 2 * d * vb[k] ** 2 / n; va += s.sig ** 2 / n * (d / (d + lam)) ** 2; df += d / (d + lam); }); return { b2, va, df, tot: s.sig ** 2 + b2 + va }; };
+    const ch = SC.chart('ch-bvr', P => {
+      const r = lams.map(bv), k = r.reduce((bi, v, i, a) => (v.tot < a[bi].tot ? i : bi), 0), ols = bv(0);
+      ro.set(`最优 $\\lambda^*=${F(lams[k], 3)}$：期望误差 $${F(r[k].tot, 4)}$（OLS：$${F(ols.tot, 4)}$，改善 $${F(100 * (1 - (r[k].tot - s.sig ** 2) / (ols.tot - s.sig ** 2)), 1)}\\%$ 的可约误差），$\\mathrm{df}(\\lambda^*)=${F(r[k].df, 2)}$ &nbsp;·&nbsp; $X\\T X$ 特征值范围 $[${F(s.eig.values[9], 2)},\\ ${F(s.eig.values[0], 1)}]$ &nbsp;·&nbsp; OLS 方差 $p\\sigma^2/n=${F(10 * s.sig ** 2 / n, 4)}$`);
+      return { data: [
+        { x: lams, y: r.map(v => v.b2), line: { color: P.c[0], width: 3 }, name: '偏差²', hovertemplate: 'λ=%{x:.3g}<br>%{y:.4f}<extra>偏差²</extra>' },
+        { x: lams, y: r.map(v => v.va), line: { color: P.c[1], width: 3 }, name: '方差', hovertemplate: 'λ=%{x:.3g}<br>%{y:.4f}<extra>方差</extra>' },
+        { x: lams, y: r.map(v => v.tot - s.sig ** 2), line: { color: P.c[2], width: 3.5 }, name: '偏差² + 方差（可约误差）', hovertemplate: 'λ=%{x:.3g}<br>%{y:.4f}<extra>可约误差</extra>' },
+        { x: [lams[0], lams[80]], y: [ols.va, ols.va], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: 'OLS（λ = 0）', hoverinfo: 'skip' },
+        { x: [lams[k]], y: [r[k].tot - s.sig ** 2], mode: 'markers', marker: { color: P.c[2], size: 13, line: { color: P.surface, width: 2 } }, name: 'λ*', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'λ（对数，scikit-learn 尺度）' }, type: 'log', tickvals: [0.01, 0.1, 1, 10, 100, 1000, 10000], ticktext: ['0.01', '0.1', '1', '10', '100', '1000', '10⁴'] }, yaxis: { title: { text: '拟合值的误差分量（对数）' }, type: 'log', tickvals: [0.001, 0.01, 0.1, 1, 10], ticktext: ['0.001', '0.01', '0.1', '1', '10'] } } };
+    });
+  })();
+
+  /* ====================== 图 2：收缩函数 ====================== */
+  (function () {
+    const s = { lam: 1, alpha: 0.5 };
+    const ro = SC.readout('ro-shrink');
+    SC.slider('ctl-shrink', { label: '$\\lambda$', min: 0, max: 2.5, step: 0.05, value: s.lam, onInput: v => { s.lam = v; ch.update(); } });
+    SC.slider('ctl-shrink', { label: 'ElasticNet $\\alpha$', min: 0, max: 1, step: 0.05, value: s.alpha, onInput: v => { s.alpha = v; ch.update(); } });
+    const fns = () => ({ ridge: z => z / (1 + s.lam), lasso: z => soft(z, s.lam), subset: z => (Math.abs(z) > Math.sqrt(2 * s.lam) ? z : 0), en: z => soft(z, s.lam * s.alpha) / (1 + s.lam * (1 - s.alpha)) });
+    const ch = SC.chart('ch-shrink', P => {
+      const f = fns(), zs = M.linspace(-3, 3, 1201);
+      ro.set(`$\\lambda=${s.lam}$：$z=0.8$ → Ridge $${F(f.ridge(0.8), 3)}$，Lasso $${F(f.lasso(0.8), 3)}$，子集 $${F(f.subset(0.8), 3)}$，EN $${F(f.en(0.8), 3)}$ &nbsp;·&nbsp; $z=3$ → Ridge $${F(f.ridge(3), 3)}$，Lasso $${F(f.lasso(3), 3)}$，子集 $${F(f.subset(3), 3)}$，EN $${F(f.en(3), 3)}$`);
+      return { data: [
+        { x: [-3, 3], y: [-3, 3], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: 'OLS', hoverinfo: 'skip' },
+        { x: zs, y: zs.map(f.ridge), line: { color: P.c[0], width: 3 }, name: 'Ridge z/(1+λ)' },
+        { x: zs, y: zs.map(f.lasso), line: { color: P.c[1], width: 3 }, name: 'Lasso 软阈值' },
+        { x: zs, y: zs.map(f.subset), line: { color: P.c[3], width: 2.5, dash: 'dash' }, name: '最优子集 硬阈值' },
+        { x: zs, y: zs.map(f.en), line: { color: P.c[2], width: 2.5, dash: 'dashdot' }, name: `ElasticNet α=${s.alpha}` },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'OLS 估计 z' }, range: [-3, 3] }, yaxis: { title: { text: '正则化估计 β̂(z)' }, range: [-3, 3] } } };
+    });
+  })();
+
+  /* ====================== 图 3：几何 ====================== */
+  function sol2(b, rho, lam, alpha) { let x = [0, 0]; for (let it = 0; it < 4000; it++) { const old = x.slice(); for (let j = 0; j < 2; j++) { const k = 1 - j, c = b[j] - rho * (x[k] - b[k]); x[j] = soft(c, lam * alpha) / (1 + lam * (1 - alpha)); } if (Math.abs(old[0] - x[0]) + Math.abs(old[1] - x[1]) < 1e-13) break; } return x; }
+  (function () {
+    const s = { b1: 2, b2: 0.8, rho: 0.4, lam: 0.6, kind: 'lasso' };
+    const ro = SC.readout('ro-geo');
+    const alphaOf = () => ({ ridge: 0, lasso: 1, en: 0.5 }[s.kind]);
+    SC.segmented('ctl-geo', { label: '惩罚', options: [{ value: 'lasso', label: 'Lasso（L1）' }, { value: 'ridge', label: 'Ridge（L2）' }, { value: 'en', label: 'ElasticNet α=0.5' }], value: s.kind, onChange: v => { s.kind = v; ch.update(); } });
+    SC.slider('ctl-geo', { label: '$\\lambda$', min: 0, max: 2.5, step: 0.02, value: s.lam, onInput: v => { s.lam = v; ch.update(); } });
+    SC.slider('ctl-geo', { label: '$\\hat\\beta_1^{\\text{OLS}}$', min: -2.5, max: 2.5, step: 0.05, value: s.b1, onInput: v => { s.b1 = v; ch.update(); } });
+    SC.slider('ctl-geo', { label: '$\\hat\\beta_2^{\\text{OLS}}$', min: -2.5, max: 2.5, step: 0.05, value: s.b2, onInput: v => { s.b2 = v; ch.update(); } });
+    SC.slider('ctl-geo', { label: '相关 $\\rho$', min: -0.9, max: 0.9, step: 0.05, value: s.rho, onInput: v => { s.rho = v; ch.update(); } });
+    const ch = SC.chart('ch-geo', P => {
+      const a = alphaOf(), b = [s.b1, s.b2], x = sol2(b, s.rho, s.lam, a), pen = v => a * (Math.abs(v[0]) + Math.abs(v[1])) + (1 - a) / 2 * (v[0] ** 2 + v[1] ** 2), c = pen(x), th = M.linspace(0, 2 * Math.PI, 361);
+      const rOf = t => { const l1 = Math.abs(Math.cos(t)) + Math.abs(Math.sin(t)); if (a === 0) return Math.sqrt(2 * c); if (a === 1) return c / l1; const A = (1 - a) / 2, B = a * l1; return (-B + Math.sqrt(B * B + 4 * A * c)) / (2 * A); };
+      const reg = th.map(t => [rOf(t) * Math.cos(t), rOf(t) * Math.sin(t)]);
+      const loss = v => { const d0 = v[0] - b[0], d1 = v[1] - b[1]; return 0.5 * (d0 * d0 + 2 * s.rho * d0 * d1 + d1 * d1); };
+      const ell = L => { const l1 = 1 + s.rho, l2 = 1 - s.rho, r = Math.sqrt(2 * L); return th.map(t => { const u = r * Math.cos(t) / Math.sqrt(l1), w = r * Math.sin(t) / Math.sqrt(l2); return [b[0] + (u + w) / Math.SQRT2, b[1] + (u - w) / Math.SQRT2]; }); };
+      const L0 = loss(x), path = M.linspace(0, 6, 160).map(l => sol2(b, s.rho, l, a)), zero = x.map(v => Math.abs(v) < 1e-10);
+      const data = [{ x: reg.map(p => p[0]), y: reg.map(p => p[1]), fill: 'toself', fillcolor: SC.alpha(P.c[0], 0.18), line: { color: P.c[0], width: 2 }, name: '约束区域 P(β) ≤ t', hoverinfo: 'skip' }];
+      [0.25, 0.5, 2, 4].forEach((f, i) => { const e = ell(L0 * f + 1e-9); data.push({ x: e.map(p => p[0]), y: e.map(p => p[1]), line: { color: SC.alpha(P.ink2, 0.45), width: 1 }, name: '损失等高线', showlegend: i === 0, hoverinfo: 'skip' }); });
+      const e0 = ell(L0 + 1e-12); data.push({ x: e0.map(p => p[0]), y: e0.map(p => p[1]), line: { color: P.c[1], width: 2.5 }, name: '经过解的等高线', hoverinfo: 'skip' });
+      data.push({ x: path.map(p => p[0]), y: path.map(p => p[1]), line: { color: SC.alpha(P.c[2], 0.8), width: 2, dash: 'dot' }, name: '解的轨迹（λ: 0 → ∞）', hoverinfo: 'skip' });
+      data.push({ x: [b[0]], y: [b[1]], mode: 'markers', marker: { symbol: 'x', size: 12, color: P.ink }, name: 'OLS', hoverinfo: 'skip' });
+      data.push({ x: [x[0]], y: [x[1]], mode: 'markers', marker: { color: P.c[1], size: 14, line: { color: P.surface, width: 2 } }, name: '正则化解', hovertemplate: '(%{x:.3f}, %{y:.3f})<extra></extra>' });
+      ro.set(`解 $\\hat{\\bm\\beta}=(${F(x[0], 3)},\\ ${F(x[1], 3)})$${zero[0] || zero[1] ? `，<b>${zero[0] && zero[1] ? '两个系数都' : (zero[0] ? '$\\beta_1$' : '$\\beta_2$')} 恰为 0</b>` : ''} &nbsp;·&nbsp; 约束预算 $t=P(\\hat{\\bm\\beta})=${F(c, 3)}$ &nbsp;·&nbsp; 损失 $${F(L0, 4)}$ &nbsp;·&nbsp; 把两个系数都压成 0 的最小 $\\lambda$：$${F(Math.max(Math.abs(b[0] + s.rho * b[1]), Math.abs(b[1] + s.rho * b[0])) / Math.max(a, 1e-9), 3)}$${a === 0 ? '（Ridge 不会）' : ''}`);
+      return { data, layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'β₁' }, range: [-3, 3], zeroline: true, zerolinewidth: 1.5, constrain: 'domain' }, yaxis: { title: { text: 'β₂' }, range: [-3, 3], zeroline: true, zerolinewidth: 1.5, scaleanchor: 'x' } } };
+    });
+  })();
+
+  /* ====================== 图 4：正则化路径 + CV ====================== */
+  function pathFit(X, y, alpha, lams) { let b = null; return lams.map(l => (b = enet(X, y, l, alpha, b))); }
+  function cvPath(R, X, y, alpha, lams, K = 10) { const n = X.length, perm = shuffle(R, n), errs = lams.map(() => []); for (let k = 0; k < K; k++) { const te = perm.filter((_, i) => i % K === k), tr = perm.filter((_, i) => i % K !== k), Xtr = tr.map(i => X[i]), ytr = tr.map(i => y[i]), my = M.mean(ytr), P = pathFit(Xtr, ytr.map(v => v - my), alpha, lams); P.forEach((b, j) => errs[j].push(M.mean(te.map(i => (y[i] - my - X[i].reduce((s, v, q) => s + v * b[q], 0)) ** 2)))); } return errs.map(e => ({ m: M.mean(e), se: M.sd(e) / Math.sqrt(K) })); }
+  (function () {
+    const s = { kind: 'lasso', rho: 0.5 }, n = 100;
+    const ro = SC.readout('ro-path');
+    let seeder;
+    const alphaOf = () => ({ ridge: 0, lasso: 1, en: 0.5 }[s.kind]);
+    const gen = R => { s.X = genX(R, n, ar1(10, s.rho)); s.y = center(matvec(s.X, BETA10).map(v => v + 3 * R.normal())); s.R = R; comp(); };
+    const comp = () => { const a = alphaOf(), lmax = Math.max(...M.range(0, 10).map(j => Math.abs(s.X.reduce((t, r, i) => t + r[j] * s.y[i], 0)) / n)) / Math.max(a, 0.01); s.lams = M.range(0, 60).map(i => lmax * 10 ** (-3 * i / 59)); s.P = pathFit(s.X, s.y, a, s.lams); s.cv = cvPath(SC.rng(77), s.X, s.y, a, s.lams); };
+    SC.segmented('ctl-path', { label: '方法', options: [{ value: 'lasso', label: 'Lasso' }, { value: 'ridge', label: 'Ridge' }, { value: 'en', label: 'ElasticNet α=0.5' }], value: s.kind, onChange: v => { s.kind = v; comp(); up(); } });
+    SC.slider('ctl-path', { label: '相关性 $\\rho$', min: 0, max: 0.95, step: 0.05, value: s.rho, onInput: v => { s.rho = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-path', { seed: 5, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chP.update(); chC.update(); }
+    const sel = () => { const k = s.cv.reduce((bi, v, i, a) => (v.m < a[bi].m ? i : bi), 0), k1 = s.cv.findIndex(v => v.m <= s.cv[k].m + s.cv[k].se); return { k, k1 }; };
+    const chP = SC.chart('ch-path', P => {
+      const { k, k1 } = sel(), data = [], top = Math.max(...s.P.flat().map(Math.abs)) * 1.1, nz = b => b.filter(v => Math.abs(v) > 1e-10).length;
+      for (let j = 0; j < 10; j++) data.push({ x: s.lams, y: s.P.map(b => b[j]), line: { color: j < 4 ? P.c[j] : SC.alpha(P.ink2, 0.6), width: j < 4 ? 3 : 1.5, dash: j < 4 ? 'solid' : 'dash' }, name: j < 4 ? `β${j + 1}（真值 ${BETA10[j]}）` : '噪声变量', showlegend: j <= 4, hovertemplate: `β${j + 1}<br>λ=%{x:.3g}<br>%{y:.3f}<extra></extra>` });
+      data.push({ x: [s.lams[k], s.lams[k]], y: [-top, top], line: { color: P.c[0], width: 1.5, dash: 'dash' }, name: 'λ_min', hoverinfo: 'skip' });
+      data.push({ x: [s.lams[k1], s.lams[k1]], y: [-top, top], line: { color: P.c[2], width: 1.5, dash: 'dash' }, name: 'λ_1SE', hoverinfo: 'skip' });
+      ro.set(`$\\lambda_{\\min}=${F(s.lams[k], 4)}$：非零系数 ${nz(s.P[k])} 个，$\\hat{\\bm\\beta}_{1:4}=(${s.P[k].slice(0, 4).map(v => F(v, 2)).join(',')})$ &nbsp;·&nbsp; $\\lambda_{1\\text{SE}}=${F(s.lams[k1], 4)}$：非零 ${nz(s.P[k1])} 个，$\\hat{\\bm\\beta}_{1:4}=(${s.P[k1].slice(0, 4).map(v => F(v, 2)).join(',')})$ &nbsp;·&nbsp; 真值 $(3,-2,1.5,0.5)$`);
+      return { data, layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: 'λ（对数，glmnet 尺度；从左到右正则化减弱）' }, type: 'log', autorange: 'reversed', dtick: 1 }, yaxis: { title: { text: '系数 β̂ⱼ(λ)' }, range: [-top, top] } } };
+    });
+    const chC = SC.chart('ch-pathcv', P => {
+      const { k, k1 } = sel();
+      return { data: [
+        { x: s.lams, y: s.cv.map(v => v.m), mode: 'lines+markers', line: { color: P.c[0], width: 2 }, marker: { size: 4 }, error_y: { type: 'data', array: s.cv.map(v => v.se), color: SC.alpha(P.c[0], 0.5), thickness: 1 }, name: '10 折 CV MSE', hovertemplate: 'λ=%{x:.3g}<br>%{y:.3f}<extra></extra>' },
+        { x: [s.lams[k]], y: [s.cv[k].m], mode: 'markers', marker: { color: P.c[0], size: 12, line: { color: P.surface, width: 2 } }, name: 'λ_min', hoverinfo: 'skip' },
+        { x: [s.lams[k1]], y: [s.cv[k1].m], mode: 'markers', marker: { color: P.c[2], size: 12, symbol: 'diamond', line: { color: P.surface, width: 2 } }, name: 'λ_1SE', hoverinfo: 'skip' },
+      ], layout: { showlegend: false, margin: { t: 10 }, xaxis: { title: { text: 'λ（对数）' }, type: 'log', autorange: 'reversed', dtick: 1 }, yaxis: { title: { text: 'CV MSE' } } } };
+    });
+  })();
+
+  /* ====================== 图 5：共线性 ====================== */
+  function collSim(R, rho, method, lam, reps = 300, n = 100) { const out = [], ols = []; for (let r = 0; r < reps; r++) { const X = genX(R, n, [[1, rho], [rho, 1]]), y = center(X.map(x => x[0] + x[1] + 2 * R.normal())); ols.push(enet(X, y, 0, 0)); if (method === 'ridge') out.push(enet(X, y, lam, 0)); else if (method === 'lasso') out.push(enet(X, y, lam, 1)); else out.push(enet(X, y, lam, 0.5)); } return { out, ols }; }
+  (function () {
+    const s = { rho: 0.95, method: 'lasso', lam: 0.5, res: null };
+    const ro = SC.readout('ro-coll');
+    let seeder;
+    const gen = R => { s.res = collSim(R, s.rho, s.method, s.lam); };
+    SC.segmented('ctl-coll', { label: '方法', options: [{ value: 'ridge', label: 'Ridge' }, { value: 'lasso', label: 'Lasso' }, { value: 'en', label: 'ElasticNet α=0.5' }], value: s.method, onChange: v => { s.method = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-coll', { label: '相关 $\\rho$', min: 0, max: 0.99, step: 0.01, value: s.rho, onInput: v => { s.rho = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-coll', { label: '$\\lambda$（glmnet 尺度）', min: 0.02, max: 1.5, step: 0.02, value: s.lam, onInput: v => { s.lam = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-coll', { seed: 6, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-coll', P => {
+      const o = s.res.out, b = s.res.ols, sd = (a, j) => M.sd(a.map(v => v[j])), z = o.filter(v => v[0] === 0 || v[1] === 0).length / o.length, nm = { ridge: 'Ridge', lasso: 'Lasso', en: 'ElasticNet' }[s.method];
+      ro.set(`OLS：均值 $(${F(M.mean(b.map(v => v[0])), 3)},${F(M.mean(b.map(v => v[1])), 3)})$，标准差 $(${F(sd(b, 0), 3)},${F(sd(b, 1), 3)})$ &nbsp;·&nbsp; ${nm}：均值 $(${F(M.mean(o.map(v => v[0])), 3)},${F(M.mean(o.map(v => v[1])), 3)})$，标准差 $(${F(sd(o, 0), 3)},${F(sd(o, 1), 3)})$ &nbsp;·&nbsp; 恰有一个系数为 0 的比例 $${F(z, 3)}$`);
+      return { data: [
+        { x: b.map(v => v[0]), y: b.map(v => v[1]), mode: 'markers', marker: { color: SC.alpha(P.ink2, 0.35), size: 5 }, name: 'OLS', hovertemplate: '(%{x:.2f}, %{y:.2f})<extra>OLS</extra>' },
+        { x: o.map(v => v[0]), y: o.map(v => v[1]), mode: 'markers', marker: { color: SC.alpha(P.c[s.method === 'ridge' ? 0 : s.method === 'lasso' ? 1 : 2], 0.6), size: 6 }, name: nm, hovertemplate: `(%{x:.2f}, %{y:.2f})<extra>${nm}</extra>` },
+        { x: [1], y: [1], mode: 'markers', marker: { symbol: 'x', size: 14, color: P.ink, line: { width: 2 } }, name: '真值 (1, 1)', hoverinfo: 'skip' },
+        { x: [-1, 3], y: [3, -1], line: { color: SC.alpha(P.ink2, 0.5), width: 1, dash: 'dot' }, name: 'β₁ + β₂ = 2', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'β̂₁' }, range: [-1, 3], zeroline: true, constrain: 'domain' }, yaxis: { title: { text: 'β̂₂' }, range: [-1, 3], zeroline: true, scaleanchor: 'x' } } };
+    });
+  })();
+
+  /* ====================== 图 6：稳定性选择 ====================== */
+  function stabSim(R, rhoG, alpha, lam, B = 100, n = 80, p = 20) { const C = M.range(0, p).map(i => M.range(0, p).map(j => (i === j ? 1 : (i < 3 && j < 3 ? rhoG : 0)))), X = genX(R, n, C), beta = M.range(0, p).map(j => (j < 5 ? 1 : 0)), y = center(matvec(X, beta).map(v => v + 2 * R.normal())), freq = new Array(p).fill(0); for (let b = 0; b < B; b++) { const idx = Array.from({ length: n }, () => Math.floor(R.random() * n)), Xb = standardize(idx.map(i => X[i].slice())), yb = center(idx.map(i => y[i])), bh = enet(Xb, yb, lam, alpha); bh.forEach((v, j) => { if (Math.abs(v) > 1e-10) freq[j] += 1 / B; }); } return freq; }
+  (function () {
+    const s = { method: 'lasso', rhoG: 0.95, lam: 0.45, freq: null };
+    const ro = SC.readout('ro-stab');
+    let seeder;
+    const gen = R => { s.freq = stabSim(R, s.rhoG, s.method === 'lasso' ? 1 : 0.3, s.lam); };
+    SC.segmented('ctl-stab', { label: '方法', options: [{ value: 'lasso', label: 'Lasso' }, { value: 'en', label: 'ElasticNet α=0.3' }], value: s.method, onChange: v => { s.method = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-stab', { label: '组内相关 $\\rho_g$', min: 0, max: 0.99, step: 0.01, value: s.rhoG, onInput: v => { s.rhoG = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-stab', { label: '$\\lambda$（glmnet 尺度）', min: 0.05, max: 0.8, step: 0.01, value: s.lam, onInput: v => { s.lam = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-stab', { seed: 7, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-stab', P => {
+      const f = s.freq, cols = f.map((_, j) => (j < 3 ? P.c[1] : j < 5 ? P.c[0] : SC.alpha(P.ink2, 0.5)));
+      ro.set(`相关组（变量 1–3）入选频率 $(${f.slice(0, 3).map(v => F(v, 2)).join(',')})$，平均每次入选 $${F(f.slice(0, 3).reduce((a, b) => a + b, 0), 2)}$ 个 &nbsp;·&nbsp; 独立真变量 4、5：$(${f.slice(3, 5).map(v => F(v, 2)).join(',')})$ &nbsp;·&nbsp; 噪声变量平均 $${F(M.mean(f.slice(5)), 3)}$，最高 $${F(Math.max(...f.slice(5)), 2)}$`);
+      return { data: [
+        { type: 'bar', x: M.range(1, 21), y: f, marker: { color: cols }, name: '入选频率', hovertemplate: '变量 %{x}<br>%{y:.2f}<extra></extra>', showlegend: false },
+        { x: [0.5, 20.5], y: [0.8, 0.8], line: { color: P.c[2], width: 1.5, dash: 'dash' }, name: '阈值 0.8', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '变量（1–3 相关组，4–5 独立真变量，6–20 噪声）' }, dtick: 1 }, yaxis: { title: { text: '自助样本中的入选频率' }, range: [0, 1.05] } } };
+    });
+  })();
+
+  /* ====================== 图 7：稠密 vs 稀疏 ====================== */
+  function denseSim(R, kind, reps = 8, n = 100, p = 80, nte = 2000) { const lr = M.range(0, 25).map(i => 10 ** (3.5 - 4.5 * i / 24)), ll = M.range(0, 25).map(i => 10 ** (0.4 - 2.6 * i / 24)), rr = lr.map(() => 0), rl = ll.map(() => 0); let rols = 0; const I = M.range(0, p).map(i => M.range(0, p).map(j => (i === j ? 1 : 0))); for (let r = 0; r < reps; r++) { const beta = kind === 'sparse' ? M.range(0, p).map(j => (j < 5 ? 1 : 0)) : M.range(0, p).map(() => R.normal() * Math.sqrt(5 / p)), Xr = Array.from({ length: n }, () => Array.from({ length: p }, () => R.normal())), Xte = Array.from({ length: nte }, () => Array.from({ length: p }, () => R.normal())), ytr = matvec(Xr, beta).map(v => v + 2 * R.normal()), yte = matvec(Xte, beta).map(v => v + 2 * R.normal()), vte = M.variance(yte), mu = M.range(0, p).map(j => M.mean(Xr.map(x => x[j]))), sd = M.range(0, p).map(j => Math.sqrt(M.mean(Xr.map(x => (x[j] - mu[j]) ** 2)))), Xs = Xr.map(x => x.map((v, j) => (v - mu[j]) / sd[j])), ym = M.mean(ytr), yc = ytr.map(v => v - ym), r2 = b => { const bb = b.map((v, j) => v / sd[j]), c = ym - bb.reduce((s, v, j) => s + v * mu[j], 0); return 1 - M.mean(yte.map((y, i) => (y - c - Xte[i].reduce((s, v, j) => s + v * bb[j], 0)) ** 2)) / vte; }; const G = M.range(0, p).map(i => M.range(0, p).map(j => Xs.reduce((s, x) => s + x[i] * x[j], 0))), c = M.range(0, p).map(j => Xs.reduce((s, x, i) => s + x[j] * yc[i], 0)); rols += r2(solve(G, c)) / reps; lr.forEach((l, k) => { rr[k] += r2(solve(G.map((row, i) => row.map((v, j) => v + (i === j ? l : 0))), c)) / reps; }); let b = null; ll.forEach((l, k) => { b = enet(Xs, yc, l, 1, b, 500, 1e-7); rl[k] += r2(b) / reps; }); void I; } return { lr, ll, rr, rl, rols }; }
+  (function () {
+    const s = { kind: 'sparse', res: null };
+    const ro = SC.readout('ro-dense');
+    let seeder;
+    const gen = R => { s.res = denseSim(R, s.kind); };
+    SC.segmented('ctl-dense', { label: '真实信号', options: [{ value: 'sparse', label: '稀疏（5 个系数 = 1）' }, { value: 'dense', label: '稠密（80 个小系数）' }], value: s.kind, onChange: v => { s.kind = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-dense', { seed: 9, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-dense', P => {
+      const r = s.res, br = Math.max(...r.rr), bl = Math.max(...r.rl);
+      ro.set(`最佳样本外 $R^2$：Ridge $${F(br, 3)}$（$\\lambda=${F(r.lr[r.rr.indexOf(br)], 3)}$，scikit-learn 尺度），Lasso $${F(bl, 3)}$（$\\lambda=${F(r.ll[r.rl.indexOf(bl)], 3)}$，glmnet 尺度）&nbsp;·&nbsp; OLS $${F(r.rols, 3)}$ &nbsp;·&nbsp; 理论上限 $0.556$ &nbsp;·&nbsp; ${br > bl ? 'Ridge 胜出' : 'Lasso 胜出'}`);
+      return { data: [
+        { x: r.rr.map((_, i) => i / 24), y: r.rr, mode: 'lines+markers', line: { color: P.c[0], width: 3 }, marker: { size: 6 }, name: 'Ridge', hovertemplate: 'λ=%{text}<br>R²=%{y:.3f}<extra>Ridge</extra>', text: r.lr.map(v => v.toPrecision(3)) },
+        { x: r.rl.map((_, i) => i / 24), y: r.rl, mode: 'lines+markers', line: { color: P.c[1], width: 3 }, marker: { size: 6 }, name: 'Lasso', hovertemplate: 'λ=%{text}<br>R²=%{y:.3f}<extra>Lasso</extra>', text: r.ll.map(v => v.toPrecision(3)) },
+        { x: [0, 1], y: [0.556, 0.556], line: { color: P.c[2], width: 1.5, dash: 'dash' }, name: '理论上限 5/9', hoverinfo: 'skip' },
+        { x: [0, 1], y: [0, 0], line: { color: P.ink2, width: 1, dash: 'dot' }, name: 'R² = 0', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '正则化强度（从强到弱，各自 λ 网格的相对位置）' }, tickvals: [0, 0.5, 1], ticktext: ['强', '中', '弱'] }, yaxis: { title: { text: '样本外 R²' }, range: [Math.max(-0.3, Math.min(...r.rr, ...r.rl) - 0.05), 0.62] } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 15, chapter: 'A11', tip: 'OLS + λI = Ridge；共线性与 VIF' },
+    { id: 'a13', label: 'A13 贝叶斯', x: 9, y: 50, chapter: 'A13', tip: '高斯 / 拉普拉斯先验的 MAP' },
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 85, chapter: 'A16', tip: 'PCA 回归、Ledoit–Wolf 收缩：和 Ridge 思想相近' },
+    { id: 'b01', label: 'B01 学习框架', x: 36, y: 15, chapter: 'B01', tip: '偏差–方差；最小范数解' },
+    { id: 'self', label: 'B03 正则化', x: 36, y: 55, self: true, tip: 'Ridge、Lasso、ElasticNet' },
+    { id: 'b04', label: 'B04 分类基础', x: 66, y: 12, chapter: 'B04', tip: '正则化逻辑回归' },
+    { id: 'b05', label: 'B05 SVM 与核', x: 66, y: 38, chapter: 'B05', tip: 'hinge + L2；核岭回归' },
+    { id: 'b10', label: 'B10 高斯过程', x: 66, y: 64, chapter: 'B10', tip: '核相同、λ = 噪声方差时，核岭回归 = GP 后验均值' },
+    { id: 'b11', label: 'B11 优化方法', x: 66, y: 90, chapter: 'B11', tip: '用普通 SGD 时，权重衰减 = L2 惩罚；用 Adam 时两者不同' },
+    { id: 'b18', label: 'B18 金融 ML', x: 92, y: 50, chapter: 'B18', tip: '因子选择的过拟合' },
+  ], [
+    { from: 'a11', to: 'self' }, { from: 'a13', to: 'self' }, { from: 'a16', to: 'self' }, { from: 'b01', to: 'self' },
+    { from: 'self', to: 'b04' }, { from: 'self', to: 'b05' }, { from: 'self', to: 'b10' }, { from: 'self', to: 'b11' }, { from: 'self', to: 'b18' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b03', () => {
+    const rows = [], n = 100, R = SC.rng(301), X = genX(R, n, ar1(8, 0.7)), beta = [1.5, -1, 0, 0, 0.8, 0, 0, 0], y = center(matvec(X, beta).map(v => v + R.normal()));
+    { const lam = 10, br = ridgeSk(X, y, lam), bc = enet(X, y, lam / n, 0, null, 20000, 1e-14); rows.push({ name: 'Ridge：闭式解 = 坐标下降（$\\lambda_{\\text{glmnet}}=\\lambda/n$）', analytic: 0, numeric: Math.max(...br.map((v, j) => Math.abs(v - bc[j]))), tol: 1e-8 });
+      const XtX = M.range(0, 8).map(i => M.range(0, 8).map(j => X.reduce((t, r) => t + r[i] * r[j], 0))), e = jacobiEig(XtX), df = e.values.reduce((t, d) => t + d / (d + lam), 0), H = M.range(0, n).map(i => 0), Ainv = M.range(0, 8).map(j => solve(XtX.map((r, a) => r.map((v, b) => v + (a === b ? lam : 0))), M.range(0, 8).map(k => (k === j ? 1 : 0))));
+      let tr = 0; X.forEach(x => { const z = M.range(0, 8).map(j => Ainv[j].reduce((t, v, k) => t + v * x[k], 0)); tr += x.reduce((t, v, j) => t + v * z[j], 0); }); void H;
+      rows.push({ name: '有效自由度 $\\sum d_j^2/(d_j^2+\\lambda)=\\operatorname{tr}H$', analytic: df, numeric: tr, tol: 1e-9 });
+      const vb = e.vectors.map(v => v.reduce((t, x, j) => t + x * y.reduce((s, yy, i) => s + X[i][j] * yy, 0), 0)), bs = M.range(0, 8).map(j => e.vectors.reduce((t, v, k) => t + v[j] * vb[k] / (e.values[k] + lam), 0));
+      rows.push({ name: 'SVD 形式 $V(D^2+\\lambda I)^{-1}DU\\T\\bm y$ = 闭式解', analytic: 0, numeric: Math.max(...bs.map((v, j) => Math.abs(v - br[j]))), tol: 1e-10 }); }
+    { const lam = 0.1, b = enet(X, y, lam, 1, null, 20000, 1e-14), g = M.range(0, 8).map(j => X.reduce((t, r, i) => t + r[j] * (y[i] - r.reduce((s, v, k) => s + v * b[k], 0)), 0) / n), nzm = Math.max(...g.filter((_, j) => b[j] !== 0).map(v => Math.abs(Math.abs(v) - lam))), zm = Math.max(0, ...g.filter((_, j) => b[j] === 0).map(Math.abs));
+      rows.push({ name: 'Lasso KKT：非零系数处 $|\\tfrac1n\\bm x_j\\T\\bm r|=\\lambda$', analytic: 0, numeric: nzm, tol: 1e-8 });
+      rows.push({ name: 'Lasso KKT：零系数处 $|\\tfrac1n\\bm x_j\\T\\bm r|\\le\\lambda$', analytic: 1, numeric: zm <= lam + 1e-9 ? 1 : 0, tol: 0, note: zm.toFixed(4) });
+      rows.push({ name: 'Python [2]：Lasso 选出 3 个变量（同设定、不同随机数）', analytic: 3, numeric: b.filter(v => v !== 0).length, tol: 2 });
+      const lmax = Math.max(...M.range(0, 8).map(j => Math.abs(X.reduce((t, r, i) => t + r[j] * y[i], 0)) / n));
+      rows.push({ name: '$\\lambda\\ge\\lambda_{\\max}$ 时全为 0', analytic: 0, numeric: enet(X, y, lmax * 1.0001, 1).filter(v => v !== 0).length, tol: 0 });
+      rows.push({ name: '$\\lambda$ 略小于 $\\lambda_{\\max}$ 时恰有 1 个非零', analytic: 1, numeric: enet(X, y, lmax * 0.999, 1).filter(v => v !== 0).length, tol: 0 }); }
+    { const R2 = SC.rng(302), n2 = 50, Z = genX(R2, n2, ar1(4, 0)), Q = (function () { const A = Z.map(r => r.slice()); for (let j = 0; j < 4; j++) { for (let k = 0; k < j; k++) { const d = A.reduce((t, r) => t + r[j] * r[k], 0) / n2; A.forEach(r => (r[j] -= d * r[k])); } const s = Math.sqrt(A.reduce((t, r) => t + r[j] ** 2, 0) / n2); A.forEach(r => (r[j] /= s)); } return A; })(), yq = center(Q.map(r => 2 * r[0] - 0.7 * r[1] + 0.2 * r[2] + R2.normal())), z = M.range(0, 4).map(j => Q.reduce((t, r, i) => t + r[j] * yq[i], 0) / n2), lam = 0.5;
+      rows.push({ name: '正交设计：Lasso = 软阈值 $S(z,\\lambda)$', analytic: 0, numeric: Math.max(...enet(Q, yq, lam, 1, null, 5000, 1e-14).map((v, j) => Math.abs(v - soft(z[j], lam)))), tol: 1e-9 });
+      rows.push({ name: '正交设计：Ridge = $z/(1+\\lambda)$', analytic: 0, numeric: Math.max(...enet(Q, yq, lam, 0, null, 5000, 1e-14).map((v, j) => Math.abs(v - z[j] / (1 + lam)))), tol: 1e-9 });
+      rows.push({ name: '正交设计：EN = $S(z,\\lambda\\alpha)/(1+\\lambda(1-\\alpha))$', analytic: 0, numeric: Math.max(...enet(Q, yq, lam, 0.4, null, 5000, 1e-14).map((v, j) => Math.abs(v - soft(z[j], lam * 0.4) / (1 + lam * 0.6)))), tol: 1e-9 }); }
+    { const lam = 10, sig = 1, XtX = M.range(0, 8).map(i => M.range(0, 8).map(j => X.reduce((t, r) => t + r[i] * r[j], 0))), e = jacobiEig(XtX), vb = e.vectors.map(v => v.reduce((t, x, j) => t + x * beta[j], 0)), b2 = e.values.reduce((t, d, k) => t + (lam / (d + lam)) ** 2 * d * vb[k] ** 2, 0) / n, va = e.values.reduce((t, d) => t + sig * sig * (d / (d + lam)) ** 2, 0) / n, R3 = SC.rng(303), mu = matvec(X, beta), reps = 3000, fits = [];
+      for (let r = 0; r < reps; r++) { const yy = mu.map(m => m + sig * R3.normal()); fits.push(matvec(X, ridgeSk(X, yy, lam))); }
+      const fm = M.range(0, n).map(i => M.mean(fits.map(f => f[i]))), b2mc = M.mean(fm.map((v, i) => (v - mu[i]) ** 2)), vamc = M.mean(M.range(0, n).map(i => M.mean(fits.map(f => (f[i] - fm[i]) ** 2))));
+      rows.push({ name: 'Ridge 偏差² 公式 vs 模拟（λ = 10）', analytic: b2, numeric: b2mc, tol: 0.004 });
+      rows.push({ name: 'Ridge 方差 $\\frac{\\sigma^2}n\\sum(d^2/(d^2+\\lambda))^2$ vs 模拟', analytic: va, numeric: vamc, tol: 0.003 }); }
+    { const R4 = SC.rng(304), n4 = 30, X4 = genX(R4, n4, ar1(5, 0.5)), y4 = center(matvec(X4, [1, 0.5, 0, -0.5, 0]).map(v => v + R4.normal())), sig2 = 1, tau2 = 0.25, br = ridgeSk(X4, y4, sig2 / tau2);
+      let b = new Array(5).fill(0); const grad = bb => M.range(0, 5).map(j => -X4.reduce((t, r, i) => t + r[j] * (y4[i] - r.reduce((s, v, k) => s + v * bb[k], 0)), 0) / sig2 + bb[j] / tau2); for (let it = 0; it < 20000; it++) { const g = grad(b); b = b.map((v, j) => v - 0.004 * g[j]); }
+      rows.push({ name: '习题 6：高斯先验 MAP（梯度上升）= Ridge（$\\lambda=\\sigma^2/\\tau^2$）', analytic: 0, numeric: Math.max(...b.map((v, j) => Math.abs(v - br[j]))), tol: 1e-6 }); }
+    { const R5 = SC.rng(305), n5 = 100, base = Array.from({ length: n5 }, () => R5.normal()), X5 = standardize(base.map(v => [v, v, R5.normal()])), y5 = center(X5.map(x => x[0] + 0.5 * x[2] + R5.normal())), be = enet(X5, y5, 0.2, 0.5, null, 20000, 1e-14);
+      rows.push({ name: 'ElasticNet 分组效应：两个相同变量得到相同系数', analytic: be[0], numeric: be[1], tol: 1e-8 }); }
+    { const r = collSim(SC.rng(306), 0.95, 'lasso', 0.5, 1500), z = r.out.filter(v => v[0] === 0 || v[1] === 0).length / r.out.length;
+      rows.push({ name: 'Python [6]：Lasso 清零一个系数的比例 ≈ 0.26', analytic: 0.264, numeric: z, tol: 0.05 });
+      rows.push({ name: 'Python [6]：OLS 系数标准差 ≈ 0.66', analytic: 0.657, numeric: M.sd(r.ols.map(v => v[0])), tol: 0.05 }); }
+    { const z = [3, -1.2, 0.4];
+      rows.push({ name: '习题 2：Lasso $S(\\bm z,1)=(2,-0.2,0)$', analytic: 0, numeric: Math.max(...z.map((v, j) => Math.abs(soft(v, 1) - [2, -0.2, 0][j]))), tol: 1e-12 });
+      rows.push({ name: '习题 2：EN $\\beta_1=2.5/1.5$', analytic: 2.5 / 1.5, numeric: soft(3, 0.5) / 1.5, tol: 1e-12 });
+      rows.push({ name: '习题 5：$\\mathrm{df}=100/110+10/20+1/11=1.5$', analytic: 1.5, numeric: 100 / 110 + 0.5 + 1 / 11, tol: 1e-12 }); }
+    { const pts = [[2, 0.8], [-1.5, 0.3], [0.5, -2]].map(b => sol2(b, 0.4, 0.6, 1)); const ok = pts.every((x, i) => { const b = [[2, 0.8], [-1.5, 0.3], [0.5, -2]][i], g = [(x[0] - b[0]) + 0.4 * (x[1] - b[1]), 0.4 * (x[0] - b[0]) + (x[1] - b[1])]; return [0, 1].every(j => (x[j] !== 0 ? Math.abs(g[j] + 0.6 * Math.sign(x[j])) < 1e-8 : Math.abs(g[j]) <= 0.6 + 1e-9)); });
+      rows.push({ name: '图 3：二维解满足 KKT（切点条件）', analytic: 1, numeric: ok ? 1 : 0, tol: 0 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

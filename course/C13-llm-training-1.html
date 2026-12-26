@@ -1,0 +1,1810 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C13 大语言模型训练 I · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C13">
+<main><h1>C13 大语言模型训练 I：分词、困惑度、缩放律、SFT 与 LoRA</h1>
+<p class="subtitle">大语言模型（large language model，LLM）的训练分几道工序。先把文本切成小单位，叫分词。再用大量文本训练模型「预测下一个小单位是什么」，叫预训练。然后用「指令—回答」的示范教它听指令，叫监督微调（SFT）。最后按人的偏好调整，叫对齐，放在 C14 讲。本章讲前三步，回答六个问题：分词算法 BPE 在做什么；预训练用的交叉熵为什么就是极大似然；困惑度怎么读；缩放律怎样决定模型与数据的大小；SFT 为什么只在回答上算损失；LoRA 为什么只训练不到 1% 的参数就够用。每个结论都配有能手算、能拖动验证的小例子。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>模型看到的「词」是什么？新词、中文、代码怎么处理？</td><td>子词分词：BPE、字节级 BPE</td><td>3.1</td></tr>
+<tr><td>预训练到底在优化什么？</td><td>链式法则分解、交叉熵 = 负对数似然 = 熵 + KL</td><td>3.2</td></tr>
+<tr><td>损失 2.1 和 1.9 差多少？困惑度怎么读？</td><td>困惑度、每字符比特数、n-gram 基线</td><td>3.3</td></tr>
+<tr><td>同一个模型为什么有时死板、有时胡说？</td><td>温度、top-k、top-p 采样</td><td>3.4</td></tr>
+<tr><td>更多数据、更大模型能把损失降到多少？算力该怎么分？</td><td>数据管线、缩放律、不可约损失、Chinchilla 最优分配</td><td>3.5</td></tr>
+<tr><td>怎样把「续写机器」变成「听指令的助手」？</td><td>监督微调、对话模板、损失掩码</td><td>3.6</td></tr>
+<tr><td>只有一张显卡，怎样微调一个大模型？</td><td>LoRA 低秩更新、与降秩回归 / SVD 的关系</td><td>3.7</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">概率的链式法则（<a href="A01-probability.html">A01</a>）</div>
+  <p>一整串东西同时出现的概率很难直接写出来。链式法则把它拆开：先看第一个的概率，再看「已知第一个，第二个是什么」的概率，这样一个接一个乘下去。</p>
+  <p>$$p(x_1,\dots,x_T)=p(x_1)\,p(x_2\mid x_1)\cdots p(x_T\mid x_1,\dots,x_{T-1})=\prod_{t=1}^Tp(x_t\mid x_{\lt t})$$</p>
+  <p>$x_{\lt t}$ 表示第 $t$ 个之前的所有内容，也叫<strong>前缀</strong>。这一步<em>没有任何假设</em>，只是反复使用 $p(a,b)=p(a)\,p(b\mid a)$。马尔可夫假设则更进一步，规定只看最近几个。A14 的自回归（AR）模型对观测值本身用这种假设，C05 的隐马尔可夫模型把它用在看不见的状态上。语言模型要做的，就是给每个 $p(x_t\mid x_{\lt t})$ 建模。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">极大似然估计（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>参数该取什么值？选让手上这批数据出现的可能性最大的那个：$\hat\theta=\argmax_\theta\sum_i\log p_\theta(x^{(i)})$。加个负号再除以样本数，最大化就变成最小化<strong>平均负对数似然</strong>（negative log-likelihood，NLL）：$-\frac1n\sum_i\log p_\theta(x^{(i)})$。</p>
+  <p>模型形式写对时，样本越多，估计越接近真值，而且大样本下几乎是最精确的（一致且渐近有效）。模型形式写错时，它收敛到「离真实分布最近」的那组参数。「近」用下一框的 KL 散度来量，也就是使 $\mathrm{KL}(p_{\text{data}}\,\|\,p_\theta)$ 最小（B16）。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">熵、交叉熵与 KL 散度（<a href="B06-decision-trees.html">B06</a>、<a href="B16-generative-models.html">B16</a>）</div>
+  <p>三个量都在回答「平均有多意外」。一件事的概率是 $p$，它发生时的意外程度记为 $-\log p$：越罕见越意外。</p>
+  <p><strong>熵</strong>是真实分布自带的平均意外程度：$H(p)=-\sum_xp(x)\log p(x)$。$V$ 个结果一样可能时 $H=\log V$，结果确定时 $H=0$。B06 用它选决策树的分裂。</p>
+  <p><strong>交叉熵</strong>是真实分布为 $p$、你却按 $q$ 来预测时的平均意外程度：$H(p,q)=-\sum_xp(x)\log q(x)$。</p>
+  <p><strong>KL 散度</strong>（Kullback–Leibler divergence）是因为用错分布而多出来的部分：$\mathrm{KL}(p\|q)=\sum_xp(x)\log\frac{p(x)}{q(x)}\ge0$，只有 $p=q$ 时才是 0（Gibbs 不等式）。</p>
+  <p>算一个：硬币是公平的，你却认为正面概率是 0.9。熵是 $\ln2=0.693$，交叉熵是 $-0.5\ln0.9-0.5\ln0.1=1.204$，多出的 0.511 就是 KL。</p>
+  <p>单位由对数的底决定：自然对数的单位叫 nat，以 2 为底的叫 bit，$1\text{ nat}\approx1.443\text{ bit}$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">softmax 与多类交叉熵（<a href="A12-glm.html">A12</a>、<a href="B04-classification.html">B04</a>）</div>
+  <p>神经网络最后一层给每个类别打一个分，分数可正可负，叫 <strong>logits</strong>，记为 $z\in\R^V$。softmax 把分数变成加起来等于 1 的概率：$q_j=e^{z_j}/\sum_ke^{z_k}$。</p>
+  <p>若正确类别是 $y$，损失就是 $-\log q_y$：给正确类别的概率越低，损失越大。损失对分数的梯度是 $\partial(-\log q_y)/\partial z_j=q_j-\mathbb 1\{j=y\}$，也就是「预测概率减去正确答案」。正确答案写成一个向量，正确类别处是 1、其余是 0，这叫 one-hot。例如分数 $(2,1,0)$ 对应概率约 $(0.665,0.245,0.090)$；若第一类正确，梯度约为 $(-0.335,0.245,0.090)$。训练沿梯度的反方向走，所以第一类的分数上升，其余下降。</p>
+  <p>语言模型的输出层就是一个 $V$ 类的 softmax 分类器。这里的 $V$ 是词表大小，数万到数十万。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">自回归 Transformer 与因果掩码（<a href="B15-transformer.html">B15</a>、<a href="B14-sequence-models.html">B14</a>）</div>
+  <p>大语言模型的主干是解码器 Transformer。它把文本看成一串 token，也就是切分好的小单位，并在每个位置预测下一个 token。预测时不能偷看答案，所以第 $t$ 个位置只能看到位置 $\le t$ 的内容。这条限制叫<strong>因果掩码</strong>，做法是把注意力分数矩阵的上三角设为 $-\infty$，经过 softmax 后权重就成了 0。</p>
+  <p>好处是一次前向传播就给出全部 $T$ 个位置的预测，一条序列相当于 $T$ 个训练样本。B14 的循环神经网络（RNN）也可以用同样的目标来训练，只是改用循环状态来汇总 $x_{\lt t}$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">SVD 与最优低秩近似（<a href="B09-dimensionality-reduction.html">B09</a>、<a href="A16-multivariate.html">A16</a>）</div>
+  <p>一个大矩阵能不能用很少的数来近似？奇异值分解（SVD）把矩阵 $M\in\R^{d\times k}$ 拆成一层一层相加：$M=U\Sigma V^\top=\sum_i\sigma_iu_iv_i^\top$。每一层 $u_iv_i^\top$ 由一列乘一行得到，奇异值 $\sigma_1\ge\sigma_2\ge\dots\ge0$ 是各层的重要程度。这里的 $V$ 是矩阵，和词表大小无关。</p>
+  <p>矩阵的<strong>秩</strong>是真正独立的行或列有几个，也就是不为 0 的层数。Eckart–Young 定理说：想用秩 $\le r$ 的矩阵来近似 $M$，最好的办法就是只留最重要的 $r$ 层，$M_r=\sum_{i\le r}\sigma_iu_iv_i^\top$。这时误差 $\|M-M_r\|_F^2$（所有元素之差的平方和）最小，等于丢掉的那些层的 $\sum_{i>r}\sigma_i^2$。</p>
+  <p>秩 $r$ 的矩阵可以写成 $BA$，其中 $B\in\R^{d\times r}$ 又高又窄，$A\in\R^{r\times k}$ 又矮又宽，一共只要 $r(d+k)$ 个数。例如 $100\times80$ 的矩阵有 8 000 个数，秩为 2 时只要 $2\times180=360$ 个。这是 LoRA 的出发点。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">随机梯度下降与 Adam（<a href="B11-optimization.html">B11</a>、<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>数据太多，不能每走一步都看完全部。随机梯度下降（SGD）每步只抽一小批数据 $B$，用它们估计梯度：$g_t=\nabla_\theta\frac1{|B|}\sum_{i\in B}\ell_i(\theta)$。梯度由反向传播（B12）算出。</p>
+  <p>Adam 在此基础上给每个参数记两笔账：梯度的滑动平均 $m_t$（一阶矩）和梯度平方的滑动平均 $v_t$（二阶矩）。更新是 $\theta\leftarrow\theta-\eta\,\hat m_t/(\sqrt{\hat v_t}+\epsilon)$，其中 $\eta$ 是学习率，带帽子的量是修正了初期偏差的版本，$\epsilon$ 是防止除以 0 的小数。</p>
+  <p>这两笔账很占地方。训练全部参数时，显存大约要装下「参数 + 梯度 + 两个优化器状态」。LoRA 要省掉的主要就是后面三项。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>词元 / token</td><td>token</td><td>模型读写的最小单位，大约是一个词或词的一部分，也可以小到一个字或一个字节。本章统一叫 token</td></tr>
+<tr><td>词表</td><td>vocabulary</td><td>模型认识的全部 token，个数记为 $V$</td></tr>
+<tr><td>字节对编码</td><td>byte-pair encoding (BPE)</td><td>从单个字符开始，反复把最常挨在一起的两块合成一块，得到词表</td></tr>
+<tr><td>字节级 BPE</td><td>byte-level BPE</td><td>不从字符、而从 256 种字节开始合并，所以任何文字都能表示，没有未知词</td></tr>
+<tr><td>自回归语言模型</td><td>autoregressive LM</td><td>看着前面的内容，一个一个预测下一个 token：$p_\theta(x_t\mid x_{\lt t})$</td></tr>
+<tr><td>交叉熵损失</td><td>cross-entropy loss</td><td>每个 token 的平均负对数似然：模型给正确 token 的概率越低，损失越大</td></tr>
+<tr><td>困惑度</td><td>perplexity (PPL)</td><td>$e^{\text{交叉熵}}$。模型平均在多少个候选里犹豫，越小越好</td></tr>
+<tr><td>温度</td><td>temperature</td><td>生成文本时把 logits 除以 $T$。$T$ 小则更保守，$T$ 大则更随机</td></tr>
+<tr><td>top-k / top-p 采样</td><td>top-k / nucleus sampling</td><td>只在最可能的 $k$ 个候选中抽，或只在累计概率刚达到 $p$ 的那几个候选中抽</td></tr>
+<tr><td>缩放律</td><td>scaling law</td><td>一条经验规律：模型参数量 $N$、数据量 $D$、算力 $C$ 变大时，损失按幂函数的形状越降越慢</td></tr>
+<tr><td>不可约损失</td><td>irreducible loss</td><td>文本本身的不确定性（熵）造成的损失，再好的模型也降不掉</td></tr>
+<tr><td>计算最优</td><td>compute-optimal</td><td>训练算力 $C\approx6ND$ 给定时，让损失最小的那组 $(N,D)$</td></tr>
+<tr><td>监督微调</td><td>supervised fine-tuning (SFT)</td><td>用「提示 + 标准回答」的示范继续训练，让模型学会按要求回答</td></tr>
+<tr><td>损失掩码</td><td>loss masking</td><td>给每个 token 的损失标上 1 或 0。提示部分标 0，不计入损失</td></tr>
+<tr><td>LoRA</td><td>low-rank adaptation</td><td>不动原来的大矩阵 $W_0$，只训练两个很窄的小矩阵 $B$、$A$，把 $\Delta W=\frac\alpha rBA$ 加上去，$\frac\alpha r$ 是固定的缩放系数</td></tr>
+<tr><td>秩</td><td>rank $r$</td><td>改变量 $\Delta W$ 里真正独立的行或列有几个，也就是小矩阵有多窄。常取 4–64</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01 链式法则；A07 极大似然</li>
+      <li>B06 / B16：熵、KL 散度；A12 / B04：softmax 与交叉熵</li>
+      <li>B15 Transformer 与因果掩码</li>
+      <li>B09 SVD 与 Eckart–Young；B11 SGD / Adam</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手算 BPE，解释中文与英文 token 数的差异</li>
+      <li>推导「交叉熵 = NLL = 熵 + KL」，正确比较困惑度</li>
+      <li>用 $E+B/D^\beta$ 拟合损失曲线并理解外推风险</li>
+      <li>用拉格朗日乘子推出 Chinchilla 的 $N^*$、$D^*$</li>
+      <li>解释 SFT 的损失掩码与不同平均方式的差别</li>
+      <li>计算 LoRA 的参数量，理解它与降秩回归、截断 SVD 的关系，以及秩该取多大</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：教一个模型读交易所公告</h2>
+<p>一个团队想让语言模型读交易所公告和新闻，判断「对某个代币是利好还是利空」，并用中文解释理由。他们可以从零训练一个模型，也可以拿一个 70 亿参数的开源模型来改。不管走哪条路，都会碰到五个问题。</p>
+<p><strong>文本怎样变成数字？</strong>模型只能处理数字，所以先要把文本切成小块，每块给一个编号。按空格切成词，问题是新代币名、缩写、合约地址层出不穷，中文又没有空格。词表要么上百万，要么总有词不认识。按单个字符切，词表很小，但同一段话会切成好几倍多的块，算起来慢得多。折中的办法是看数据说话：常见的词整个算一块，罕见的词拆成几个常见的片段，例如 <code>rebalancing</code> 拆成 <code>rebalanc</code> + <code>ing</code>。切出来的每一块叫一个 token。3.1 节讲具体怎么切。</p>
+<p><strong>模型学的是什么？</strong>预训练只做一件事：遮住后文，预测下一个 token。这个任务会逼着模型学到内容。想猜准「某代币被下架，其价格」后面是什么词，就得知道下架通常意味着下跌。3.2 节会说明，这个任务等价于让整段文本的出现概率最大，也就是 A07 的极大似然。</p>
+<p>训练日志里会看到一个数叫「损失」，例如从 2.1 降到 1.9。它可以换算成更好懂的说法：$e^{2.1}\approx8.2$，$e^{1.9}\approx6.7$。原来每一步平均要在 8.2 个候选之间犹豫，现在是 6.7 个，少了 1.5 个。这个换算后的数叫困惑度，3.3 节会讲。</p>
+<p><strong>模型训多大？</strong>假设算力预算固定，有两种花法：70 亿参数的模型读 1 万亿个 token，或者 300 亿参数的模型读 2 000 亿个 token。训练算力大致正比于「参数量 × token 数」，两种花法的乘积分别是 $7\times10^{21}$ 和 $6\times10^{21}$，差不多。哪种好？2022 年一项名为 Chinchilla 的研究发现，参数与数据应大致同比例增长，此前许多大模型都是个头大、读得太少。3.5 节会把它写成一个「总预算不变、求损失最小」的优化问题，并解出答案。</p>
+<p><strong>怎样让它听话？</strong>刚预训练完的模型只会续写。你问「这条公告是利好吗？」，它可能接着再写出十个类似的问题。解决办法是给它看示范：一条提示，配一条理想的回答，在这样的数据上继续训练。训练时只在回答部分算损失，因为要教的是怎么<em>回答</em>，不是怎么<em>提问</em>。这一步叫监督微调，见 3.6 节。</p>
+<p><strong>显存不够怎么办？</strong>同时更新几十亿个参数，一张显卡装不下。一个省钱的办法叫 LoRA：原来的参数全部冻住不动，在每个大矩阵旁边加两个很窄的小矩阵，只训练小矩阵。如果任务需要的改变本来就不复杂，只有几个主要方向，训练不到 1% 的参数就够了。B09 见过类似的事：几个主成分就能重构整条收益率曲线。3.7 节讲细节。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 分词：BPE</h3>
+<p>第一道工序是把文本切成 token。两种最直接的切法都有毛病。</p>
+<ul>
+  <li><strong>按词切</strong>：训练语料里没有的词，只能记成一个「未知」符号，内容就丢了。而且 trade、trader、trading 在模型眼里是三个互不相关的编号，各学各的。</li>
+  <li><strong>按字符切</strong>：几乎没有未知词，只有训练时没见过的字符才认不出，本节后面会解决。真正的毛病是序列太长，会变成原来的五六倍。自注意力要让每个位置和其他位置两两比较，这部分计算量随长度的平方增长：长度变成 5 倍，计算量就变成 25 倍。</li>
+</ul>
+<p><strong>子词分词</strong>取两者之间，切多细由<em>数据</em>决定：经常出现的字符串合成一整块，少见的就拆开。字节对编码（byte-pair encoding，BPE）是最常用的做法。它从单个字符开始，每次找出「最常挨在一起的两块」，把这两块合成一块，如此重复。</p>
+
+<div class="box def" id="fx-1">
+  <div class="box-title">BPE 训练算法（Sennrich, Haddow &amp; Birch 2016，源自 Gage 1994 的压缩算法）</div>
+  <p>输入：先按空格（或正则规则）粗切出来的词 $w$，以及每个词出现的次数 $f_w$，合起来记作 $\{(w,f_w)\}$；还有想合并的次数 $M$。</p>
+  <p>1. 把每个词写成一串字符，词尾加一个结束符（本章记作 <code>_</code>，论文中为 <code>&lt;/w&gt;</code>）。最初的词表就是全部单个字符。</p>
+  <p>2. 重复 $M$ 次下面三件事。</p>
+  <p>（一）对每一对<em>相邻的符号</em> $(a,b)$，数它在语料里一共出现多少次：$c(a,b)=\sum_wf_w\cdot\#\{(a,b)\text{ 在 }w\text{ 中相邻出现}\}$。也就是「在一个词里出现几次」乘以「这个词出现几次」，再对所有词相加。</p>
+  <p>（二）选出现次数最多的一对。本章规定，并列时取字典序最小的一对。</p>
+  <p>（三）把这一对记进合并表，把合成的新符号 $ab$ 加进词表，再把所有词里相邻的 $a,b$ 都换成 $ab$。</p>
+  <p>3. 编码新文本：先拆成单个字符，再按合并表的<em>顺序</em>，一条一条地应用合并规则。词表大小 = 基础字符数 + $M$。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">手算：Sennrich 论文中的玩具语料</div>
+  <p class="step"><b>第 1 步</b>语料里有四个词：low 出现 5 次，lower 2 次，newest 6 次，widest 3 次。写成字符，括号里是次数：<code>l o w _</code>(5)、<code>l o w e r _</code>(2)、<code>n e w e s t _</code>(6)、<code>w i d e s t _</code>(3)。</p>
+  <p class="step"><b>第 2 步</b>数相邻对。$(e,s)$ 出现在 newest 和 widest 中，$6+3=9$ 次；$(s,t)$ 和 $(t,\_)$ 也都是 9 次。$(w,e)$ 在 lower 中 2 次、newest 中 6 次，共 8 次。$(l,o)$ 与 $(o,w)$ 都是 $5+2=7$ 次。三个 9 并列，按字典序取 $(e,s)$，得到新符号 <code>es</code>。</p>
+  <p class="step"><b>第 3 步</b>合并后 newest 变成 <code>n e w es t _</code>，widest 变成 <code>w i d es t _</code>。重新数一遍，$(es,t)$ 和 $(t,\_)$ 都是 9 次，并列最大，按字典序取 $(es,t)$，合成 <code>est</code>。再数一遍，$(est,\_)=9$ 最大，合成 <code>est_</code>。</p>
+  <p class="step"><b>第 4 步</b>接下来 $(l,o)=7$ 与 $(o,w)=7$ 并列，取 <code>lo</code>；然后 $(lo,w)=7$，合成 <code>low</code>。此后依次是 <code>ew</code>(6)、<code>ewest_</code>(6)、<code>newest_</code>(6)、<code>low_</code>(5)、<code>dest_</code>(3)。</p>
+  <p class="step"><b>第 5 步</b>一共合并 10 次之后，常见的 newest 与 low 各自成为一个 token。少见的 lower 切成 <code>low e r _</code>。训练中从未出现的 lowest 切成 <code>low est_</code>，两块都有意义：一个是词根，一个是最高级词尾。Python [1] 逐步打印了每次合并的候选与频数；图 1 可以单步重放。</p>
+</div>
+
+<div class="viz" id="viz-bpe-toy">
+  <p class="viz-title"><span class="viz-no">图 1</span>BPE 的合并过程（玩具语料）</p>
+  <p class="viz-desc">这张图让你一步一步看 BPE 怎样合并。每根横柱是一对相邻符号，长度是这一对目前出现的次数，只画前 10 名；橙色的是下一步要合并的那一对。下方读数列出已学到的合并规则、四个词当前的切法，以及两个新词 lowest 和 newer 的切法。</p>
+  <div class="controls" id="ctl-bpe-toy"></div>
+  <div class="sc-chart" id="ch-bpe-toy" style="height:320px"></div>
+  <div id="ro-bpe-toy"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「单步」逐次合并，对照上面的手算算例。</li>
+      <li>把「已合并次数」拖到 10，看 lower 与新词 lowest、newer 怎样被切分。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>前三步的最高频数都是 9，依次合并出 <code>es</code>、<code>est</code>、<code>est_</code>；第 4、5 步得到 <code>lo</code>、<code>low</code>。这和手算一样，并列时都取字典序最小的。</li>
+      <li>每合并一次，被合并的那一对就从图上消失，带新符号的对冒出来。原来的次数没有丢，只是记到了更长的符号名下。</li>
+      <li>合并 10 次后，lowest 切成 <code>low</code> + <code>est_</code>。训练中没见过的词，也能用见过的片段拼出来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>算法里的结束符有什么用？它把「词尾的 est」和「词中间的 est」区分开，拼回原文时也靠它知道词在哪里断开。GPT-2 以来的分词器改成把空格并进下一个词的开头，效果相同。</p>
+<p>BPE 是<strong>贪心</strong>的：每一步只挑眼前最频繁的一对，不保证最后切出来的 token 数最少。同类工具还有几种，读论文时会遇到：</p>
+<ul>
+  <li><strong>Unigram 分词</strong>（Kudo 2018）方向相反：先准备一个很大的词表，再按似然一步步删掉用处最小的。</li>
+  <li><strong>SentencePiece</strong>（Kudo &amp; Richardson 2018）是一个工具，内含 BPE 与 Unigram 两种算法。它不依赖空格，所以常用于中文、日文。</li>
+  <li><strong>WordPiece</strong> 是 BERT 用的分词。它不直接比较次数，而是比较 $c(a,b)/(c(a)c(b))$，其中 $c(a)$、$c(b)$ 是两块各自出现的次数。这个比值高，说明两块「一出现就挨在一起」，而不只是各自都很常见。</li>
+</ul>
+
+<p>玩具语料只有四个词。下面换一个有词形变化、中英混合的语料。它由一套随机造句规则生成，共 2 000 句；Python 与网页用同一个随机数发生器，得到的句子逐字相同。约 40% 是中文句子。中文没有空格，所以按空格粗切之后，每个中文句子整体算一个「词」。</p>
+<div class="viz" id="viz-bpe-corpus">
+  <p class="viz-title"><span class="viz-no">图 2</span>合并次数 vs 序列长度：英文与中文</p>
+  <p class="viz-desc">这张图比较：合并次数增加时，英文和中文谁先被「压短」。左图横轴是在 2 000 句训练语料上学到的合并次数，纵轴是另外 400 句测试语料里平均每个 token 含几个字符，越高表示压得越短；英文与中文各一条线。右图是当前合并次数下几个例子的切法，每个色块是一个 token。</p>
+  <div class="controls" id="ctl-bpe-corpus"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bpe-curve"></div>
+    <div class="sc-chart" id="ch-bpe-seg"></div>
+  </div>
+  <div id="ro-bpe-corpus"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「合并次数」从 0 拖到 50、100、200、400，看左图两条曲线。</li>
+      <li>停在 200，读右图中 rebalancing、hedgers 与中文句子的切分。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>最早的几十次合并几乎都给了英文片段，如 <code>he</code>、<code>the_</code>、<code>er</code>、<code>ing_</code>。原因是英文只有二十几个字母，反复组合，相邻对的次数远高于任何一对汉字。所以中文那条线在前 50 次合并中完全不动，之后才慢慢上升。</li>
+      <li>合并 200 次时，英文平均每词从 6.5 个 token 降到约 1.6 个，只剩四分之一；中文平均每句从 14.8 个降到约 8.4 个，还剩一半多。一个按词算，一个按句算，所以不能直接比 1.6 和 8.4，要看各自压缩了多少。词表的名额有限，先被高频语言占走，少数语言的文本就更长、更贵。以英文为主的真实分词器对中文也有类似的偏向。</li>
+      <li>合并到 400 次时，中文每句只剩约 3 个 token，常用短语乃至半句话都合成了一个。这是因为造句规则简单，句子重复太多。真实语料会先去重，BPE 学到的多是常用词与短语。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>字节级 BPE。</strong>以字符为起点还留着一个漏洞：没见过的字符，比如生僻汉字、新表情符号，仍然无法编码。GPT-2（Radford 等 2019）改从字节开始合并。计算机里的任何文字都存成一串字节（UTF-8 编码），字节只有 256 种，所以永远不会有未知 token。GPT-2 的词表大小是 50 257。代价是一个汉字占 3 个字节，要靠合并才能拼回一个整体，罕见汉字可能要占 2–3 个 token。</p>
+<p>分词方案在训练之前就定死了。<em>之后的损失、困惑度、上下文长度、计费都以 token 为单位</em>，所以换一个分词器，这些数字全都会变。</p>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) BPE 合并 $M$ 次后词表有多大？(b) 为什么说 BPE 不会出现未知词，又在什么情况下仍会出现？(c) 一段中文在英文为主的分词器下 token 数偏多，有哪些实际后果？</p>
+  <p><strong>答</strong>：(a) 基础符号数 + $M$，因为每次合并恰好新增一个符号。有些实现还会删去不再单独出现的旧符号，那样会小一点。(b) 只要一个词由认识的基础符号组成，最坏也能退回到一个一个符号来表示，所以不会有未知词。但若基础符号是字符，训练中没出现过的字符仍然未知；字节级 BPE 以 256 个字节为基础，才彻底消除这个问题。(c) 同样的内容占用更多上下文窗口，推理更慢，按 token 计费更贵；训练时每个 token 承载的信息也更少。</p>
+</details>
+
+<h3>3.2 语言模型的目标：交叉熵就是极大似然</h3>
+<p>分词之后，一段文本是一串 token $x_{1:T}=(x_1,\dots,x_T)$。每个 $x_t$ 是词表里的编号，$x_t\in\{1,\dots,V\}$，$V$ 为词表大小，$T$ 为序列长度。我们想知道一段文本出现的概率有多大。</p>
+<p><strong>朴素做法</strong>是把整段文本看作一个「类别」，数它出现过几次，直接估计 $p(x_{1:T})$。这行不通：可能的序列有 $V^T$ 种，几乎每段文本都只出现一次，没法数。链式法则把这个不可能的问题拆成 $T$ 个分类问题：每次只问「看到前面这些，下一个 token 是哪个」。而且这 $T$ 个问题可以共用同一个网络、同一套参数。</p>
+
+<div class="box def" id="fx-2">
+  <div class="box-title">自回归语言模型与训练目标</div>
+  <p>模型 $p_\theta(x_t\mid x_{\lt t})$ 是一个神经网络：输入前缀 $x_{\lt t}=(x_1,\dots,x_{t-1})$，输出 $V$ 个 token 各自的概率。$\theta$ 是网络的全部参数；第一个位置没有前文，$x_{\lt 1}$ 为空或一个起始符。预训练要最小化语料上每个 token 的平均负对数似然：</p>
+  $$\mathcal L(\theta)=-\frac1{T}\sum_{t=1}^{T}\log p_\theta(x_t\mid x_{\lt t}),$$
+  <p>这里把整个语料看成一条很长的序列，所以 $T$ 就是语料中 token 的总数。语料太大，实际训练时每步只抽一小批来估计这个平均数。$\mathcal L$ 叫做（每 token 的）交叉熵损失，单位为 nat。</p>
+</div>
+<p>式子可以这样读：在每个位置，看模型给「实际出现的那个 token」多大概率，取负对数，再对所有位置取平均。给的概率越接近 1，损失越接近 0；给的概率越小，损失越大。</p>
+<p>下面说明，最小化 $\mathcal L$ 就是在做极大似然。思路是：先用链式法则把整段文本的概率拆成乘积，再取对数变成求和，最后加负号、除以 $T$。后两行代入 softmax 的定义，算出每个位置的损失和梯度，看清楚网络到底收到什么信号。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p_\theta(x_{1:T}) &= \prod_{t=1}^{T}p_\theta(x_t\mid x_{\lt t}) && \text{链式法则（A01），没有任何近似} \\
+\log p_\theta(x_{1:T}) &= \sum_{t=1}^{T}\log p_\theta(x_t\mid x_{\lt t}) && \text{取对数，乘积变求和} \\
+\argmax_\theta\ \log p_\theta(x_{1:T}) &= \argmin_\theta\ \Big[-\frac1T\sum_{t=1}^{T}\log p_\theta(x_t\mid x_{\lt t})\Big]=\argmin_\theta\mathcal L(\theta) && \text{乘以负数 }-1/T\text{，求最大变成求最小} \\
+-\log p_\theta(x_t\mid x_{\lt t}) &= -\log\mathrm{softmax}(z_t)_{x_t}=-z_{t,x_t}+\log\textstyle\sum_{j=1}^{V}e^{z_{t,j}} && z_t\in\R^V\text{：第 }t\text{ 个位置输出的 logits} \\
+\frac{\partial\big(-\log p_\theta(x_t\mid x_{\lt t})\big)}{\partial z_{t,j}} &= \mathrm{softmax}(z_t)_j-\mathbb 1\{j=x_t\} && \text{上一行对 }z_{t,j}\text{ 求导（A12 / B04）}
+\end{aligned}
+$$
+</div>
+<p>第三行是主要结论：「预测下一个 token」就是<strong>对文本联合分布做极大似然</strong>。第四、五行说明，每个位置就是一次 $V$ 类的 softmax 分类，梯度是「模型给的概率减去正确答案的 one-hot」。</p>
+
+<p>训练得再好，损失能不能一直降到 0？要回答这个问题，得看数据很多时，这个平均数趋向什么。设文本来自未知的真实分布 $p$。为了少写字，把前缀记作 $h=x_{\lt t}$，前缀之后的真实概率记作 $p(\cdot\mid h)$，模型给的概率记作 $q_\theta(\cdot\mid h)$。推导分两段：前四行说明损失趋向交叉熵，并把交叉熵拆成「熵 + KL」；最后一行说明 KL 不会是负数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L(\theta) &= -\frac1T\sum_{t=1}^{T}\log q_\theta(x_t\mid x_{\lt t})\ \xrightarrow{T\to\infty}\ \E_{h}\,\E_{x\sim p(\cdot\mid h)}\big[-\log q_\theta(x\mid h)\big] && \text{大数定律（对平稳遍历的文本）} \\
+\E_{x\sim p}\big[-\log q(x)\big] &= -\sum_xp(x)\log q(x) =: H(p,q) && \text{交叉熵的定义（省略条件 }h\text{）} \\
+&= -\sum_xp(x)\log p(x)+\sum_xp(x)\log\frac{p(x)}{q(x)} && \text{加减 }\textstyle\sum_xp(x)\log p(x)\text{，合并对数} \\
+&= H(p)+\mathrm{KL}(p\,\|\,q) && \text{熵与 KL 的定义} \\
+\mathrm{KL}(p\,\|\,q) &= -\sum_xp(x)\log\frac{q(x)}{p(x)}\ \ge\ -\log\sum_xp(x)\frac{q(x)}{p(x)} = -\log\sum_x q(x)\ \ge\ 0 && \text{Jensen（}-\log\text{ 是凸函数）；}\textstyle\sum_x q\le1
+\end{aligned}
+$$
+</div>
+<p>第一行用了大数定律：样本平均趋向期望。条件「平稳遍历」是说，语料的统计规律前后一致，而且一段足够长的文本就能代表整体。有了这个条件，沿着文本取平均才等于对真实分布取期望。最后一行用 Jensen 不等式：对凸函数，「先变换再平均」不小于「先平均再变换」。求和只对 $p(x)\gt 0$ 的 $x$ 进行，所以那里 $q$ 加起来可能不到 1。</p>
+<p>这一串算下来，结论是：<strong>损失 = 数据的熵 + 模型与真实分布的 KL。</strong></p>
+<ul>
+  <li><strong>熵 $H(p)$ 降不下去。</strong>它是语言本身的不确定性。「今天比特币价格」后面接「上涨」还是「下跌」本来就说不准，再好的模型也没办法。3.5 节的「不可约损失」$E$ 就是从这里来的。</li>
+  <li><strong>KL 可以缩小。</strong>更好的模型、更多的数据，减少的都是这一部分。</li>
+</ul>
+<p>KL 的方向也有影响。$\mathrm{KL}(p\|q)$ 按真实概率 $p$ 加权，如果某个续写真的会出现（$p\gt 0$），模型却给它几乎为 0 的概率（$q\to0$），惩罚会趋于无穷。所以极大似然训练出来的模型宁可「都沾一点」，尽量覆盖所有可能的续写，B16 把这叫模式覆盖。副作用是，不太好的续写也分到了一些概率。3.4 节生成文本时要用温度与截断，这是原因之一。</p>
+
+<div class="viz" id="viz-ce">
+  <p class="viz-title"><span class="viz-no">图 3</span>交叉熵 = 熵 + KL，以及它的样本估计</p>
+  <p class="viz-desc">这张图让你看两件事：模型偏离真实分布时，损失怎样上升；用有限样本算出的损失，又会抖动多少。假设词表只有 4 个 token，真实分布是 $p=(0.5,0.25,0.15,0.10)$。模型 $q=(1-\lambda)p+\lambda r$ 是真实分布与一个「错误」分布 $r$ 的混合，$\lambda$ 越大错得越多。左图比较 $p$ 与 $q$。右图横轴是 $\lambda$，实线是 $H(p,q)$，虚线是 $H(p)$，两线之差就是 KL。圆点是从 $p$ 抽 $n$ 个 token 算出的平均 $-\log q$，相当于训练日志里的「损失」。</p>
+  <div class="controls" id="ctl-ce"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ce-bar"></div>
+    <div class="sc-chart" id="ch-ce-curve"></div>
+  </div>
+  <div id="ro-ce"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「偏移 λ」从 0 拖到 1，错误分布 $r$ 分别选「均匀」与「反向」。</li>
+      <li>把「样本量 n」调到 20，多点几次「重新采样」；再调到 20 000 左右。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\lambda=0$ 时 $q=p$，交叉熵等于熵 $1.208$ nats，KL 为 0。往任何方向偏，交叉熵都上升。读数中 $H(p)+\mathrm{KL}$ 与 $H(p,q)$ 始终相等。</li>
+      <li>选「反向」时曲线升得比「均匀」快得多。「反向」把概率从常见 token 挪到罕见 token，而常见 token 出现得多，在那里把 $q$ 压小，代价最高。</li>
+      <li>$n=20$ 时圆点上下乱跳。以 $\lambda=0$ 处为例，真值是 1.208，圆点常落在 1.1–1.3 之间，比熵 $H(p)$ 还低也很常见，这只是运气。$n=20\,000$ 时圆点与曲线几乎重合。所以在很小的验证集上，损失的微小差异不可信。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 困惑度：把损失翻译成「有几个候选」</h3>
+<p>损失 1.38 nats 是好是坏？单看这个数没有感觉。困惑度把它换成一个更直观的问法：模型每一步相当于在几个一样可能的候选里猜？</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">困惑度</div>
+  <p>模型在一段 $T$ 个 token 的文本上的困惑度（perplexity，PPL）定义为平均负对数似然的指数：</p>
+  $$\mathrm{PPL}=\exp\Big(-\frac1T\sum_{t=1}^T\log p_\theta(x_t\mid x_{\lt t})\Big)=\Big(\prod_{t=1}^Tp_\theta(x_t\mid x_{\lt t})\Big)^{-1/T}.$$
+  <p>第二个等号说：把每一步给正确 token 的概率取几何平均（连乘后开 $T$ 次方），再取倒数，就是困惑度。取值范围是 $[1,\infty)$，1 表示每一步都百分之百猜对。</p>
+  <p>若模型每一步都把概率平均分给 $k$ 个候选，正确答案又总在其中，则 $\mathrm{PPL}=k$。所以困惑度可以读作「等效的分支数」。对全部 $V$ 个 token 均匀猜测的模型，$\mathrm{PPL}=V$。</p>
+</div>
+<p>下面三行依次推出：定义里的两种写法为什么相等；为什么平均分给 $k$ 个候选时困惑度正好是 $k$；以及怎样换算成「每个字符平均要几个比特」（bits per character，bpc）。第三行的分子是整段文本的总比特数，等于 $T\cdot\log_2\mathrm{PPL}$，只是把分母从 token 数换成了字符数。这个量在比较不同分词器时要用。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\exp\Big(-\frac1T\sum_t\log p_t\Big) &= \exp\Big(\log\prod_tp_t^{-1/T}\Big)=\Big(\prod_tp_t\Big)^{-1/T} && \text{对数之和等于乘积的对数；}p_t:=p_\theta(x_t\mid x_{\lt t}) \\
+p_t\equiv\frac1k\ \ \forall t\ &\Rightarrow\ \mathrm{PPL}=\Big(k^{-T}\Big)^{-1/T}=k && \text{均匀分在 }k\text{ 个候选上，}T\text{ 个 }1/k\text{ 相乘} \\
+\text{每字符比特数 (bpc)} &= \frac{\sum_t-\log_2p_t}{\#\text{字符}}=\frac{T}{\#\text{字符}}\cdot\log_2\mathrm{PPL} && \text{总比特数不变，只换分母}
+\end{aligned}
+$$
+</div>
+<div class="box example">
+  <div class="box-title">手算：一个 4-token 句子的困惑度</div>
+  <p class="step"><b>第 1 步</b>句子被切成「比特币 | 价格 | 再次 | 上涨」。模型依次给出 $p(\text{比特币})=0.20$、$p(\text{价格}\mid\text{比特币})=0.50$、$p(\text{再次}\mid\cdots)=0.10$、$p(\text{上涨}\mid\cdots)=0.40$。</p>
+  <p class="step"><b>第 2 步</b>每个 token 的负对数似然：$-\ln0.2=1.6094$，$-\ln0.5=0.6931$，$-\ln0.1=2.3026$，$-\ln0.4=0.9163$，合计 $5.5215$。</p>
+  <p class="step"><b>第 3 步</b>平均 $\mathcal L=5.5215/4=1.3804$ nats，换成比特是 $1.3804/\ln2=1.9914$ bits。</p>
+  <p class="step"><b>第 4 步</b>$\mathrm{PPL}=e^{1.3804}=3.976$。换个算法验算：$(0.2\times0.5\times0.1\times0.4)^{-1/4}=0.004^{-1/4}=3.976$。意思是，模型平均像在约 4 个一样可能的候选里猜。</p>
+  <p class="step"><b>第 5 步</b>再看一个严重的错误有多大影响。若第 3 个 token 的概率从 0.1 降到 0.001，平均 NLL 变为 $(1.6094+0.6931+6.9078+0.9163)/4=2.5317$，PPL 升到 $12.6$。只错一个，困惑度就涨到原来的三倍多。图 4 中可以复现这些数，Python [3] 也算了一遍。</p>
+</div>
+<div class="viz" id="viz-ppl">
+  <p class="viz-title"><span class="viz-no">图 4</span>困惑度是几何平均：一个 token 的错误能有多大影响</p>
+  <p class="viz-desc">这张图让你动手改每个 token 的概率，看困惑度怎么变。四个滑块是模型给句子中每个正确 token 的条件概率。柱子是每个 token 的 $-\ln p_t$，虚线是平均值 $\mathcal L$。读数给出 PPL 和每 token 比特数；「词表 V」只用来算一个参照：在整个词表上均匀乱猜的模型，困惑度是多少。</p>
+  <div class="controls" id="ctl-ppl"></div>
+  <div class="sc-chart" id="ch-ppl" style="height:300px"></div>
+  <div id="ro-ppl"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认值 0.20、0.50、0.10、0.40，读 PPL（应为 3.976）。</li>
+      <li>把「p(再次)」拖到 0.001。</li>
+      <li>把四个概率都设为 0.25。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认值的 PPL 为 3.976，与手算一致。</li>
+      <li>「再次」的概率降到 0.001 时，它的柱子高达 6.9，PPL 跳到 12.6。原因是 $p\to0$ 时，$-\log p$ 会一直涨，没有上限。所以困惑度对「自信地猜错」极其敏感。</li>
+      <li>四个都是 0.25 时 PPL 恰好为 4：在 4 个候选中均匀地猜，等效分支数就是 4。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>困惑度只能在同一分词器、同一测试集上比较。</strong>困惑度是「每个 token」的平均，token 切得大小不同，平均就没法比。看一个例子：同一段 400 个字符的文本，分词器 A 切成 100 个 token，B 切成 160 个；两个模型给整段文本的概率相同，总共都是 240 比特。A 平均每个 token 2.4 比特，困惑度 $2^{2.4}\approx5.3$；B 平均 1.5 比特，困惑度 $2^{1.5}\approx2.8$。B 的困惑度低得多，可是两个模型其实一样好，都是每字符 0.6 比特。所以跨分词器应比较每字符或每字节的比特数，也就是上面推导的第三行。习题 8 会再练一次。</p>
+
+<p><strong>可以完全手算的语言模型：n-gram。</strong>神经网络出现之前，语言模型是数出来的。n-gram 模型假设只有最近 $n-1$ 个 token 有用，$p(x_t\mid x_{\lt t})\approx p(x_t\mid x_{t-n+1:t-1})$，然后在语料里数次数。例如 $n=3$ 时，只看前两个，数「这两个后面接 $x$」占多大比例。麻烦在于：没见过的组合次数是 0，概率也成了 0，测试时一遇到，损失就是无穷大。解决办法是给每种可能都先垫上 $k\gt 0$ 次，叫<strong>加 $k$ 平滑</strong>：</p>
+$$\hat p(x\mid h)=\frac{c(h,x)+k}{c(h)+kV},$$
+<p>$c(h,x)$ 是上下文 $h$ 后面接 $x$ 的次数，$c(h)$ 是 $h$ 出现的总次数。分子多垫了 $k$，$V$ 种可能一共多垫 $kV$，所以分母也要加上 $kV$，概率才会加起来等于 1。$k\to0$ 就是直接用频率，也就是极大似然估计；$k=1$ 叫 Laplace 平滑。从贝叶斯的角度看，垫上去的次数就是 A13 中 Dirichlet 先验的参数，平滑后的概率就是后验均值。</p>
+<p>$k$ 不能随便取大。设字符表有 $V=104$ 个字符，某个上下文出现过 10 次，后面每次都接同一个字符。$k=0.01$ 时，这个字符的概率是 $10.01/11.04\approx0.91$；$k=1$ 时只剩 $11/114\approx0.10$，其余约九成都分给了从没出现过的字符。</p>
+<p>数次数和训练神经网络是什么关系？Python [4] 用梯度下降训练了一个最简单的 softmax 模型：只看前一个字符，每种前一字符有自己的一行 logits。它的训练交叉熵一路降到 1.711，而直接数频率得到的下界是 1.708。也就是说，两条路走到同一个地方，因为最小化交叉熵就是极大似然。神经网络的好处是把计数表换成了一个能举一反三的函数，没见过的上下文也能给出合理的预测。</p>
+
+<div class="viz" id="viz-ngram">
+  <p class="viz-title"><span class="viz-no">图 5</span>n-gram 的阶数、平滑与训练数据量</p>
+  <p class="viz-desc">这张图要看：往前多看几个字符，预测会不会一直变好。语料是上面那套随机造的句子，模型是字符级 $n$-gram。横轴是阶数 $n=1,\dots,7$，纵轴是困惑度（对数刻度）。蓝线是训练集，橙线是 400 句测试集。灰色虚线是在全部字符里均匀乱猜的模型，$\mathrm{PPL}=V=104$，用作参照。</p>
+  <div class="controls" id="ctl-ngram"></div>
+  <div class="sc-chart" id="ch-ngram" style="height:320px"></div>
+  <div id="ro-ngram"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「训练句数」选 2 000，「平滑 k」分别取 1 与 0.01。</li>
+      <li>「训练句数」改为 200，「平滑 k」取 0.01。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=0.01$ 时，从只数单个字符（$n=1$）到看前两个字符（$n=3$），测试困惑度从 30 多骤降到 2 点几。上下文是最重要的信息来源。</li>
+      <li>$k=1$ 时最佳阶数为 4，再高反而变差。上下文越长，每种上下文出现的次数越少，垫上去的 $kV=104$ 次就盖过了真实的计数。换成 $k=0.01$，测试困惑度一直降到 $n=6$ 附近才持平。</li>
+      <li>只有 200 句、$k=0.01$ 时，阶数一高，蓝线继续降，橙线却回升，测试困惑度在 $n=4$ 处最低。这是过拟合：模型记住了训练句子，换一批就不灵。模型多复杂，要看有多少数据；3.5 节的缩放律就是定量回答这个问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 解码：温度、top-k 与 top-p</h3>
+<p>训练好的模型在每一步给出的是一张概率表，不是一个词。生成文本时还要决定<em>怎样</em>从表里取一个 token，这一步叫<strong>解码</strong>。两种朴素的取法各有毛病：</p>
+<ul>
+  <li><strong>贪心</strong>：总取概率最大的那个。好处是结果可复现。坏处是容易陷入重复循环，而且「每步最可能」不等于「整句最可能」。</li>
+  <li><strong>严格按 $p_\theta$ 采样</strong>：概率多大，就以多大的机会抽到。3.2 节说过，极大似然训练出的模型给许多不太好的 token 也留了概率。文本一长，迟早会抽到一个，后面的内容就被带偏。</li>
+</ul>
+<p>实践中是在两者之间调节。第一个旋钮叫<strong>温度</strong> $T$：采样前先把所有 logits 除以 $T$，再做 softmax。这里的 $T$ 是温度，和前面表示序列长度的 $T$ 无关。下面第一行是定义，第二行算出它的作用，后两行看两个极端。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p_T(j) &= \frac{e^{z_j/T}}{\sum_ke^{z_k/T}} && T\gt 0\text{ 为温度；}T=1\text{ 就是原分布} \\
+\frac{p_T(i)}{p_T(j)} &= \exp\Big(\frac{z_i-z_j}{T}\Big)=\Big(\frac{p_1(i)}{p_1(j)}\Big)^{1/T} && \text{分母约掉；概率之比变成 }1/T\text{ 次方} \\
+T\to0:\ p_T &\to \mathbb 1\{j=\argmax_kz_k\} && \text{最大的 logit 占据全部概率（贪心）} \\
+T\to\infty:\ p_T &\to 1/V && \text{比值趋于 1，所有候选一样可能（均匀）}
+\end{aligned}
+$$
+</div>
+<p>第二行最有用。设两个候选的 logits 是 3.0 和 2.2，原来的概率之比是 $e^{0.8}\approx2.23$。温度降到 0.5，比值变成平方，约 4.95，领先者更占优势。温度升到 2，比值变成平方根，约 1.49，差距缩小。所以<strong>温度低更保守，温度高更随机</strong>。</p>
+<p>第二类旋钮是<strong>截断</strong>：直接扔掉不太可能的候选，剩下的重新调整成加起来等于 1，再采样。</p>
+<ul>
+  <li><strong>top-k</strong> 只保留概率最高的 $k$ 个，个数固定。</li>
+  <li><strong>top-p</strong>（也叫 nucleus 采样，Holtzman 等 2020）从概率最高的开始往下加，加到累计概率首次达到 $p$ 就停。模型很有把握时可能只留一两个，没把握时会留很多，个数随分布自动调整。</li>
+</ul>
+<p>温度改变分布的形状，截断去掉长长的尾巴。两者都只影响生成，不影响训练与困惑度。B15 图 6 演示过温度对生成文本的影响，这里看分布本身。</p>
+<div class="viz" id="viz-temp">
+  <p class="viz-title"><span class="viz-no">图 6</span>温度与截断如何改变下一 token 的分布</p>
+  <p class="viz-desc">这张图把「调温度」和「截断」对概率表的影响画出来。上下文是「比特币价格今天……」，后面有 10 个候选，logits 依次为 $(3.0,2.2,1.5,1.0,0.4,0.0,-0.5,-1.0,-1.5,-2.0)$。横轴是候选，纵轴是概率。灰色柱是原分布（$T=1$、不截断），彩色柱是调整后的分布。读数给出调整后分布的熵 $H$、等效候选数 $e^H$，以及按它抽 50 次的结果。等效候选数与困惑度的读法相同：相当于在几个一样可能的候选里选。</p>
+  <div class="controls" id="ctl-temp"></div>
+  <div class="sc-chart" id="ch-temp" style="height:320px"></div>
+  <div id="ro-temp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「温度 T」依次取 0.1、0.5、1、1.5、3，读熵与最大概率。</li>
+      <li>温度回到 1，把 top-p 从 1 降到 0.9、0.5；再把 top-p 调回 1，试 top-k = 3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>温度越低，概率越集中。$T=0.1$ 时「上涨」的概率接近 1，等于贪心。$T=1$ 时「上涨」占 0.50，熵 1.48 nats，相当于约 4.4 个候选。$T=3$ 时接近均匀，相当于约 8.8 个。</li>
+      <li>$T=1$、top-p = 0.9 时只保留 4 个候选，截掉的 6 个尾部 token 合计约 10% 的概率。top-p = 0.5 时只剩「上涨」一个，因为它自己的概率 0.5004 就已经超过 0.5。</li>
+      <li>多次重新采样：$T=0.3$ 时 50 次绝大多数是「上涨」。$T=3$ 时各种词都会出现，包括原本概率只有 0.3% 的「归零」。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2–3.4</summary>
+  <p>(a) 一个模型的验证损失是 2.3 nats/token，困惑度约是多少？换成 bits 是多少？(b) 为什么训练损失不可能低于数据的熵（在期望意义下）？(c) 温度 $T$ 会改变模型的困惑度吗？</p>
+  <p><strong>答</strong>：(a) $e^{2.3}\approx10$；$2.3/\ln2\approx3.32$ bits。(b) 期望损失 $=H(p)+\mathrm{KL}(p\|q)$，而 KL $\ge0$。「期望」两个字不能省：样本很少时，平均值可以碰巧低于 $H(p)$，图 3 的 $n=20$ 就是这样；模型把训练集背下来，训练损失也会低于它。但在测试集上，期望损失不可能低于 $H(p)$。(c) 不会。困惑度按模型本身的分布（$T=1$）计算，与解码时用什么温度无关。如果硬要把 $T\ne1$ 的分布当作模型去评估，困惑度一般会变差，因为极大似然训练调的就是 $T=1$ 的那个分布。</p>
+</details>
+
+<h3>3.5 预训练数据与缩放律</h3>
+<p>训练一个大模型很贵，不能先训完再看效果。开工前要回答三个问题：数据从哪里来，规模加大后损失能降到多少，有限的算力怎样分给「更大的模型」和「更多的数据」。</p>
+<p><strong>数据从哪里来。</strong>预训练语料以网页抓取（如 Common Crawl）为主体，加上书籍、百科、论文与代码。原始网页不能直接用，要经过一条处理管线：抽取正文、识别语言、过滤低质量内容、过滤有害内容与个人信息，以及<strong>去重</strong>。去重很重要：Lee 等（2022）发现，去重后训练的模型更少逐字复述训练文本，而且用更少的步数就能达到相同或更好的效果。</p>
+<p>还要检查<strong>测试集污染</strong>，也就是评测题目混进了训练语料。那样分数再高，也只说明模型背过答案，不说明它会做新题。B18 讲的数据泄漏是同一个问题。如果高质量数据不够，可以把同一份数据多读几遍：Muennighoff 等（2023）发现，重复约 4 轮以内，效果与全用新数据相差无几，再多则收益迅速递减。</p>
+
+<p><strong>规模加大后损失能降到多少。</strong>常见的做法是先训几个小模型，再往大处外推。把损失和数据量都取对数画图，早期的点近似在一条直线上，于是有人直接把直线延长。这样会出错：3.2 节说过，损失有一个降不下去的底，就是数据的熵，而直线会一直往下穿过这个底。真实曲线的形状是「幂律 + 常数」：</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">缩放律（Kaplan 等 2020；Hoffmann 等 2022）</div>
+  <p>设模型架构与训练方法固定。测试损失 $L$ 随数据量 $D$（训练 token 数）和参数量 $N$（不含嵌入层）近似满足下面三个式子。前两个是只变一个量、另一个量足够大不成为瓶颈时的情形，第三个是两个量都变。</p>
+  $$L(D)\approx E+\frac{B}{D^{\beta}},\qquad L(N)\approx E+\frac{A}{N^{\alpha}},\qquad L(N,D)\approx E+\frac{A}{N^{\alpha}}+\frac{B}{D^{\beta}},$$
+  <p>其中 $E$ 为不可约损失（数据本身的熵），$A,B\gt 0$ 为尺度系数，$\alpha,\beta\gt 0$ 为指数（经验上远小于 1）。训练一个 $N$ 参数的稠密 Transformer 看 $D$ 个 token，算力约为 $C\approx6ND$ FLOPs。FLOPs 是浮点运算的次数。「稠密」是说每个 token 都要用到全部参数；有的模型每次只启用一部分参数，就不能直接套这个公式。</p>
+</div>
+<p>第三个式子把损失分成三份：文本本身的不确定性 $E$，模型不够大造成的 $A/N^\alpha$，数据不够多造成的 $B/D^\beta$。指数决定降得多快。例如 $\beta=0.28$ 时，数据加到 10 倍，第三份只降到原来的 $10^{-0.28}\approx52\%$。</p>
+<p>两篇论文用的公式不同。Kaplan 等（2020）的主要拟合是不带 $E$ 的纯幂律，如 $L(N)\propto N^{-0.076}$、$L(D)\propto D^{-0.095}$，作者也指出趋势最终必然变平。Hoffmann 等（2022）的拟合则明确包含 $E$。</p>
+<p>算力公式里的 6 是这样来的。每处理一个 token，每个参数在前向传播中约做一次乘法和一次加法，共 2 次运算。反向传播要分别对激活和权重求梯度，各约 2 次，共 4 次。加起来是 6。这里忽略了注意力中与序列长度相关的运算。</p>
+
+<p><strong>幂律从哪里来？</strong>一个解释是「长尾」。文本里的知识，比如事实、搭配、语法现象，出现频率差别极大：少数很常见，绝大多数很罕见。这种分布叫 <strong>Zipf 分布</strong>，第 $i$ 常见的条目，频率与 $i^{-s}$ 成正比。常见的条目很快就学会了，剩下的越来越罕见，要读更多文本才能碰到，所以进步越来越慢。Hutter（2021）证明了 Zipf 分布的特征会产生幂律学习曲线。</p>
+<p>用一个玩具来验证。它足够简单，损失可以直接算出来，不必真的训练。这台「文本生成器」每次做两步。先抽一个上下文，也就是前缀：一共有 $K=3\,000$ 种，第 $i$ 常见的那种，概率 $\pi_i\propto i^{-s}$。再接一个 token，词表只有 $V=8$ 个：以概率 $1-\varepsilon$ 接一个固定的「正确」token，以概率 $\varepsilon$ 随机接其余 $V-1=7$ 个之一。负责预测的模型，是 3.3 节的加 $k$ 计数模型，$k=0.5$。</p>
+<p>下面的前两行算不可约损失 $E$，也就是下一个 token 的熵：一个正确 token 占 $1-\varepsilon$，其余 7 个各占 $\varepsilon/7$。</p>
+<p>后两行说明，超出 $E$ 的部分为什么是幂律。其中一大块来自没见过的上下文，$s=2$ 时约占一半。在那里模型只能乱猜，损失是 $\ln V$，而学会之后的损失只有 $E$。剩下的来自只见过几次、还没学准的上下文，式子里用「$\cdots$」表示。这一块按同样的幂次下降，不影响指数，所以下面只算前一块。</p>
+<p>没见过的概率这样算：抽一次没抽到上下文 $i$ 的概率是 $1-\pi_i$，连抽 $D$ 次都没抽到，就是 $(1-\pi_i)^D\approx e^{-D\pi_i}$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+E=H(X\mid\text{上下文}) &= -(1-\varepsilon)\ln(1-\varepsilon)-(V-1)\cdot\frac{\varepsilon}{V-1}\ln\frac{\varepsilon}{V-1} && \text{每种上下文的条件分布相同} \\
+&= -0.8\ln0.8-0.2\ln\frac{0.2}{7}=0.1785+0.7111=0.8896\text{ nats} && \text{代入 }\varepsilon=0.2,\ V=8 \\
+L(D)-E &\approx \sum_i\pi_i\,\P(\text{上下文 }i\text{ 在 }D\text{ 个样本中没出现})\cdot(\ln V-\text{已学会时的损失})+\cdots && \text{只写没见过的，其余归入 }\cdots \\
+\sum_i\pi_ie^{-D\pi_i} &\propto D^{-(1-1/s)} && \pi_i\propto i^{-s}\text{，把求和近似为积分}
+\end{aligned}
+$$
+</div>
+<p>最后一行的指数可以粗略地看出来。读了 $D$ 个样本，概率小于约 $1/D$ 的上下文多半还没见过。由 $i^{-s}\lt 1/D$ 得 $i\gt D^{1/s}$，也就是排名在 $D^{1/s}$ 之后的那些。它们的总概率约为 $\int_{D^{1/s}}^\infty i^{-s}\,di$，积分得 $\frac{1}{s-1}D^{(1-s)/s}$，指数正是 $-(1-1/s)$。这里要求 $s\gt 1$，而且上下文的种类多到学不完。</p>
+<p>所以学习曲线是 $E$ 加一个指数约为 $1-1/s$ 的幂律。$s$ 越接近 1，罕见条目占的比重越大（尾巴越厚），学得越慢。用 Python [6] 的数看，$D$ 从 $10^2$ 加到 $10^4$，数据多了 100 倍：$s=2$ 时，超出 $E$ 的部分从 0.147 降到 0.0145，约十分之一，与理论的 $100^{-0.5}$ 相符；$s=1.3$ 时从 0.493 降到 0.106，只降到约五分之一，确实学得更慢。不过按理论，$100^{-0.231}\approx0.35$，应该只降到约三分之一。实际比理论降得快，原因下面解释。</p>
+<p>实际工作中没人告诉你 $E$，只能从曲线拟合。Python [6] 先用数值方法算出每个 $D$ 的期望损失：每种上下文出现几次，按泊松分布取平均；出现 $n$ 次时，后面各个 token 的次数直接用平均值代入。后一步是近似，会把损失算低一些，但不改变指数。然后用 <code>curve_fit</code> 拟合 $E+BD^{-\beta}$，结果一好一坏：</p>
+<ul>
+  <li>$s=2$ 时拟合很准：$\hat E=0.8893$（真值 0.8896），$\hat\beta=0.500$。</li>
+  <li>$s=1.3$ 时 $\hat E=0.846$，明显偏低，$\hat\beta=0.277$，也不等于理论的 0.231。问题出在曲线的形状，下面解释。</li>
+</ul>
+<p>幂律要靠源源不断的罕见上下文来维持，而这个玩具的名单到第 3 000 名就截止了，更罕见的上下文都不存在。影响有多大，要看 $s$。</p>
+<p>$s=1.3$ 时尾巴很厚，名单截断影响很大，超出 $E$ 的部分一开始就比幂律降得快。拟合用的是 $D\le3\times10^6$ 的点，而到 $D=10^6$，3 000 种上下文已经几乎全见过，曲线掉得更急。用一条幂律去迎合前慢后快的曲线，只能把底 $E$ 压低。</p>
+<p>$s=2$ 时，排在后面的上下文罕见得多，到 $D=10^6$ 还有约六成的种类没见过，所以曲线一直很像幂律。</p>
+<p>教训是：$E$ 是靠「曲线真的是幂律」这个假设推出来的。形状不符时，拟合线在普通坐标的图上看着还贴着数据，$\hat E$ 却已经错了。所以拟合之后要看残差：如果连着好几个点都偏在同一边，就说明曲线不是这个形状。</p>
+
+<div class="viz" id="viz-scale">
+  <p class="viz-title"><span class="viz-no">图 7</span>学习曲线：幂律 + 不可约损失</p>
+  <p class="viz-desc">这张图要看：从有限的实验外推，能不能猜对损失的底。左图横轴是训练 token 数 $D$，纵轴是测试损失。圆点是期望测试损失 $L(D)$，橙线是拟合的 $E+BD^{-\beta}$，灰色虚线是真实的 $E$，绿色点线是忽略 $E$、在双对数坐标里直接外推的直线。右图是超额损失 $L-E_{\text{真}}$，两轴都取对数；如果是幂律，点就落在直线上，虚线是理论斜率。「实验噪声」给每个点乘上随机误差，模拟每次训练结果的波动。</p>
+  <div class="controls" id="ctl-scale"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-scale-l"></div>
+    <div class="sc-chart" id="ch-scale-r"></div>
+  </div>
+  <div id="ro-scale"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「Zipf 指数 s」取 2 与 1.3 对比：读拟合的 $\hat E$、$\hat\beta$ 与理论指数 $1-1/s$。</li>
+      <li>$s$ 回到 2，把「数据噪声 ε」从 0.2 调到 0.05 或 0.5，看 $E$ 的变化。</li>
+      <li>把「实验噪声」调到 1%，多次「重新采样」，看 $\hat E$ 的稳定性。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$s=2$ 时，右图的点几乎贴着虚线，确实是幂律。所以拟合很准：$\hat E$ 与真值相差不到 0.001，$\hat\beta\approx0.5=1-1/s$。</li>
+      <li>$s=1.3$ 时，右图的点在 $D$ 大处急转直下，离开了直线。原因就是上面说的：3 000 种上下文快见全了，没有新的可学。拟合线只能用偏低的 $\hat E$ 来凑，左图的橙线因此穿到灰线下方。</li>
+      <li>忽略 $E$ 的绿线外推到更大的 $D$ 时跌破灰线，预言了不可能达到的损失。</li>
+      <li>$\varepsilon$ 越大，$E$ 越高，但 $s=2$ 时 $\hat\beta$ 仍约为 0.5。文本更难预测，只抬高了底，不改变学习的快慢。</li>
+      <li>加入 1% 的实验噪声后，$\hat E$ 随重新采样跳动。$s=2$ 时大约在真值 $\pm0.01$ 内；$s=1.3$ 时波动大一倍以上，而且几乎每次都偏低。实验范围有限时，外推不可约损失本来就很难。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>算力怎样分配：Chinchilla。</strong>参数越多，读每个 token 越贵，同样的预算能读的 token 就越少。所以这是一个取舍：总算力 $6ND=C$ 固定，选 $N$ 和 $D$，让 $L(N,D)=E+A/N^\alpha+B/D^\beta$ 最小。思路是：先用拉格朗日乘子把「有约束的最小化」变成「对 $N$、$D$ 求导等于 0」，得到最优点要满足的平衡条件；再把 $D=C/(6N)$ 代进去，解出 $N$ 和 $D$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\min_{N,D}\ &E+AN^{-\alpha}+BD^{-\beta}\quad\text{s.t.}\quad 6ND=C && \text{目标与约束} \\
+\mathcal J(N,D,\lambda) &= E+AN^{-\alpha}+BD^{-\beta}+\lambda(6ND-C) && \text{拉格朗日函数，}\lambda\text{ 为乘子} \\
+\partial_N\mathcal J=0:\ \ \alpha AN^{-\alpha-1} &= 6\lambda D\ \Rightarrow\ \alpha AN^{-\alpha}=6\lambda ND && \text{移项，两边乘 }N \\
+\partial_D\mathcal J=0:\ \ \beta BD^{-\beta-1} &= 6\lambda N\ \Rightarrow\ \beta BD^{-\beta}=6\lambda ND && \text{移项，两边乘 }D \\
+\alpha AN^{-\alpha} &= \beta BD^{-\beta} && \text{右边相同，边际收益相等} \\
+D^{\beta} &= \frac{\beta B}{\alpha A}N^{\alpha} && \text{整理，把 }D\text{ 用 }N\text{ 表示} \\
+D &= \frac{C}{6N}\ \Rightarrow\ \Big(\frac{C}{6}\Big)^{\beta}N^{-\beta}=\frac{\beta B}{\alpha A}N^{\alpha} && \text{约束代入上一行} \\
+N^{\alpha+\beta} &= \frac{\alpha A}{\beta B}\Big(\frac C6\Big)^{\beta} && \text{两边乘 }\frac{\alpha A}{\beta B}N^{\beta} \\
+N^* &= G\Big(\frac C6\Big)^{\frac{\beta}{\alpha+\beta}},\qquad D^*=G^{-1}\Big(\frac C6\Big)^{\frac{\alpha}{\alpha+\beta}},\qquad G=\Big(\frac{\alpha A}{\beta B}\Big)^{\frac1{\alpha+\beta}} && \text{开方，再用 }D=C/(6N)
+\end{aligned}
+$$
+</div>
+<p>第五行的「边际收益相等」最值得记住。把参数量加 1%，$A/N^\alpha$ 这一项大约降 $\alpha AN^{-\alpha}\times1\%$。算力不变，数据就得减约 1%，$B/D^\beta$ 这一项大约升 $\beta BD^{-\beta}\times1\%$。降的比升的多，说明还该加参数；降的比升的少，就该加数据。两者一样大时，怎么挪都不再划算，这就是最优点。</p>
+<p>最后一行给出算力增加时两边怎样分。两个指数 $\frac{\beta}{\alpha+\beta}$ 与 $\frac{\alpha}{\alpha+\beta}$ 之和为 1。若 $\alpha=\beta$，$N^*$、$D^*$ 都按 $C^{1/2}$ 增长：算力加到 4 倍，参数和数据各加到 2 倍，每参数的 token 数 $D^*/N^*$ 保持不变。</p>
+<p>Hoffmann 等（2022）用三种方法估计最优分配：</p>
+<ul>
+  <li><strong>方法 1</strong>：选几种模型大小，每种都画一条「损失随训练算力下降」的曲线。再对每个算力，看哪种大小的损失最低。这些最低点连成的下边界叫<strong>包络线</strong>。</li>
+  <li><strong>方法 2</strong>：固定算力 $C$，换不同的 $N$ 试，看哪个损失最低。同一算力的曲线叫 IsoFLOP 曲线。</li>
+  <li><strong>方法 3</strong>：拟合上面的公式，得到 $E=1.69$、$A=406.4$、$B=410.7$、$\alpha=0.34$、$\beta=0.28$，再代入闭式解。</li>
+</ul>
+<p>方法 1、2 都得到 $N^*$、$D^*$ 随 $C$ 增长的指数约 0.5，计算最优约为<strong>每参数 20 个 token</strong>。研究者据此训练了 Chinchilla：700 亿参数、1.4 万亿 token。它在大多数评测上胜过算力相近的 Gopher，而 Gopher 有 2 800 亿参数，只读了 3 000 亿 token。</p>
+
+<div class="box example">
+  <div class="box-title">手算：Chinchilla 的算力与最优分配</div>
+  <p class="step"><b>第 1 步</b>先比算力。Chinchilla：$C=6ND=6\times7\times10^{10}\times1.4\times10^{12}=5.88\times10^{23}$ FLOPs，$D/N=20$。Gopher：$6\times2.8\times10^{11}\times3\times10^{11}=5.04\times10^{23}$，$D/N\approx1.07$。两者算力差不多，但 Gopher 每个参数只读了约 1 个 token。</p>
+  <p class="step"><b>第 2 步</b>用方法 3 的拟合值算 Chinchilla 这个算力下的最优分配。先算两个常数：$G=(0.34\times406.4/(0.28\times410.7))^{1/0.62}=(138.18/115.00)^{1.613}=1.3447$；$\beta/(\alpha+\beta)=0.28/0.62=0.4516$。这里要多留一位小数，因为下一步的底数很大，指数差一点，结果就差不少。</p>
+  <p class="step"><b>第 3 步</b>$C/6=9.8\times10^{22}$，$N^*=1.3447\times(9.8\times10^{22})^{0.4516}=3.25\times10^{10}$，$D^*=C/(6N^*)=3.02\times10^{12}$，$D^*/N^*\approx93$。</p>
+  <p class="step"><b>第 4 步</b>把三种配置代入损失公式。Chinchilla：$L(7\times10^{10},1.4\times10^{12})=1.9366$。最优：$L(N^*,D^*)=1.9300$。Gopher：$L(2.8\times10^{11},3\times10^{11})=1.9933$。按这个公式，Chinchilla 离最优只差 0.007，而 Gopher 差 0.06。</p>
+  <p class="step"><b>第 5 步</b>第 3 步的 $D^*/N^*\approx93$ 与「20 token/参数」对不上，这不是算错。方法 3 的结论与方法 1、2 本身就有出入，Besiroglu 等（2024）重新拟合论文数据时也指出了这一点。工程上常用的是「约 20 token/参数」这个经验法则。分配有些偏差也不要紧，因为最优点附近损失很平：Python [7] 算过，$N$ 取最优值的一半或两倍，损失只增加约 0.005。</p>
+</div>
+
+<div class="viz" id="viz-chin">
+  <p class="viz-title"><span class="viz-no">图 8</span>等损失线、等算力线与切点</p>
+  <p class="viz-desc">这张图把上面的取舍画成地图。左图横轴是参数量 $N$，纵轴是数据量 $D$，都取以 10 为底的对数。曲线是 $L(N,D)$ 的等高线，同一条线上损失相同，越往右上损失越低；$E,A,B$ 取 Hoffmann 等的拟合值，$\alpha,\beta$ 可调。橙色直线是等算力线 $6ND=C$，线上每一点花的算力一样多。星号是这条线上损失最低的点，红色点线是算力变化时星号走过的路。虚线是 $D=20N$，圆点是 Chinchilla 与 Gopher。右图是沿着等算力线走一遍看到的损失，也就是 IsoFLOP 曲线。</p>
+  <div class="controls" id="ctl-chin"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-chin-c" style="height:380px"></div>
+    <div class="sc-chart" id="ch-chin-u" style="height:380px"></div>
+  </div>
+  <div id="ro-chin"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把算力 $\log_{10}C$ 从 20 拖到 25，看星号沿哪个方向移动。</li>
+      <li>把 $\beta$ 调到与 $\alpha$ 相等（0.34），再拖动算力，看 $D^*/N^*$ 是否变化。</li>
+      <li>两个指数调回默认的 0.34、0.28，取 $\log_{10}C=23.77$（Chinchilla 的算力），比较两个圆点所在的等高线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>星号落在等算力线与等高线刚好相切的地方。如果两线是相交的，沿着等算力线再挪一点就能到损失更低的等高线，说明还不是最优。</li>
+      <li>算力增加时，星号沿一条直线向右上移动。默认参数下这条路比 $D=20N$ 更陡：$D^*/N^*$ 从 $C=10^{20}$ 的 40 增到 $10^{25}$ 的 122。这是因为 $\alpha\gt\beta$，$D^*$ 的指数比 $N^*$ 的大。</li>
+      <li>$\alpha=\beta$ 时，最优路径与 $D=20N$ 平行，$D^*/N^*$ 停在约 1.03，不随算力变化。</li>
+      <li>Chinchilla 的点几乎在最优等高线上（1.9366，最优是 1.9299），Gopher 落在更高的等高线上（1.9933）。右图 U 形的底部很平，说明分配不必精确。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="box warn">
+  <div class="box-title">「计算最优」不等于「部署最优」</div>
+  <p>Chinchilla 只考虑<em>训练</em>算力。模型训练只有一次，上线后却可能被调用千万次，而每次调用的成本与 $N$ 成正比。这时推理成本更重要，常见的做法是训练更小的模型，喂远多于 20 token/参数的数据，业内叫「过度训练」。</p>
+  <p>另外，数据质量、学习率调度、架构一变，整条曲线都会移动。在一种设置下拟合的 $E$、$\alpha$、$\beta$，不能搬到另一种设置去用。</p>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 训练一个 $7\times10^9$ 参数的模型看 $2\times10^{12}$ 个 token，大约要多少 FLOPs？(b) 为什么不带常数项的幂律外推会过于乐观？(c) 若 $\alpha=0.34$、$\beta=0.28$，算力增加到 100 倍，$N^*$ 增加到多少倍？</p>
+  <p><strong>答</strong>：(a) 用 $C\approx6ND$：$6\times7\times10^9\times2\times10^{12}=8.4\times10^{22}$。(b) 真实损失有下界 $E$（数据的熵）。纯幂律假设损失可以无限下降，外推到大 $D$ 时会跌破 $E$，就像图 7 的绿线。(c) $N^*$ 的指数是 $\beta/(\alpha+\beta)=0.452$，所以是 $100^{0.452}\approx8.0$ 倍。$D^*$ 是 $100^{0.548}\approx12.5$ 倍，两者之积为 100，正好等于算力的倍数。</p>
+</details>
+
+<h3>3.6 监督微调（SFT）与损失掩码</h3>
+<p>预训练模型学到的是互联网文本的分布。给它一个问题，它会续写网页上问题后面常见的内容，那未必是答案。要让它学会回答，就得给它看示范。</p>
+<p><strong>监督微调</strong>（supervised fine-tuning，SFT，也叫指令微调）就是在「提示—回答」对上继续训练，这些示范由人撰写或筛选。几项代表性的研究：</p>
+<ul>
+  <li><strong>InstructGPT</strong>（Ouyang 等 2022）先做 SFT，再做基于人类反馈的强化学习（RLHF，C14 讲）。</li>
+  <li><strong>FLAN</strong>（Wei 等 2022）在大量写成指令形式的任务上微调，模型对没训练过的新任务也做得更好，而且不需要在提示里给例子（零样本）。</li>
+  <li><strong>LIMA</strong>（Zhou 等 2023）只用约 1 000 条精选示范，就得到了不错的助手。这支持一种看法：知识主要来自预训练，SFT 主要教格式与风格。</li>
+</ul>
+<p>具体怎么训练？每条数据按固定的<strong>对话模板</strong>拼成一个序列，如 <code>[用户] 什么是止损？ [助手] 预先设定的卖出价位…… [EOS]</code>。方括号里的是特殊 token，标出谁在说话；<code>[EOS]</code> 是结束符，表示「说完了」。目标仍是预测下一个 token 的交叉熵，只多了一样东西：给每个 token 配一个开关 $m_t\in\{0,1\}$，叫<strong>掩码</strong>，决定它算不算进损失。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">带损失掩码的 SFT 目标</div>
+  <p>一批有 $B$ 条样本，$b=1,\dots,B$。第 $b$ 条序列的第 $t$ 个 token 若属于回答（含结束符），$m_{b,t}=1$；若属于提示或模板，$m_{b,t}=0$。按 token 平均的 SFT 损失为</p>
+  $$\mathcal L_{\text{SFT}}(\theta)=-\frac{\sum_{b}\sum_tm_{b,t}\log p_\theta(x_{b,t}\mid x_{b,\lt t})}{\sum_b\sum_tm_{b,t}}.$$
+  <p>分子只把回答 token 的对数概率加起来，分母是回答 token 的总数。所以它就是条件似然 $p_\theta(\text{回答}\mid\text{提示})=\prod_{t\in\text{回答}}p_\theta(x_t\mid x_{\lt t})$ 取负对数后的平均。</p>
+  <p>提示仍然输入模型、参与前向传播，因为回答要以它为条件。它只是不计入损失。</p>
+</div>
+<p>加不加掩码，差别在哪里？把整条序列的对数概率按位置分成提示和回答两段，就看清楚了：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\log p_\theta(\text{提示},\text{回答}) &= \underbrace{\sum_{t\in\text{提示}}\log p_\theta(x_t\mid x_{\lt t})}_{\log p_\theta(\text{提示})}+\underbrace{\sum_{t\in\text{回答}}\log p_\theta(x_t\mid x_{\lt t})}_{\log p_\theta(\text{回答}\mid\text{提示})} && \text{链式法则，按位置分成两段} \\
+\text{不掩码} &\Rightarrow \text{同时拟合提示的分布 }p(\text{提示})\text{ 与条件分布} && \text{两段都要：联合似然} \\
+\text{掩码} &\Rightarrow \max_\theta\ \textstyle\sum_b\log p_\theta(\text{回答}_b\mid\text{提示}_b) && \text{只留第二段：条件似然}
+\end{aligned}
+$$
+</div>
+<p>为什么不想拟合 $p(\text{提示})$？有三个理由：</p>
+<ul>
+  <li>上线后提示由用户给出，模型不需要会写提示。</li>
+  <li>用户会问什么很难预测，这部分损失很高。不掩码的话，它在损失和梯度中占很大比重，冲淡了回答的学习信号。</li>
+  <li>提示里可能带着长文档，比如一篇要总结的新闻。不掩码就等于继续在这些文档上做预训练。</li>
+</ul>
+<p>另一个细节是<strong>怎样取平均</strong>。按 token 平均，也就是上面的公式，每个回答 token 权重相同，长回答因为 token 多，对梯度的影响更大。另一种是先在每条样本内部平均，再对样本平均，这样每条样本权重相同，短回答里的每个 token 就分到更大的权重。</p>
+
+<div class="box example">
+  <div class="box-title">手算：两条样本的 SFT 损失</div>
+  <p class="step"><b>第 1 步</b>样本 A：提示 6 个 token，负对数似然（NLL）之和 16.4；回答 7 个 token，和 4.7。样本 B：提示 3 个 token，和 6.6；回答 12 个 token，和 7.9。</p>
+  <p class="step"><b>第 2 步</b>不掩码：$(16.4+4.7+6.6+7.9)/(6+7+3+12)=35.6/28=1.2714$。提示 token 只占 $9/28=32\%$ 的权重，却贡献了 $23.0/35.6=65\%$ 的损失。</p>
+  <p class="step"><b>第 3 步</b>掩码、按 token 平均：$(4.7+7.9)/(7+12)=12.6/19=0.6632$。</p>
+  <p class="step"><b>第 4 步</b>掩码、按样本平均：$(4.7/7+7.9/12)/2=(0.6714+0.6583)/2=0.6649$。这时 A 的每个回答 token 权重是 $\frac12\times\frac17=1/14=0.0714$，B 的是 $\frac12\times\frac1{12}=1/24=0.0417$。</p>
+  <p class="step"><b>第 5 步</b>这里两种平均的结果很接近，因为两条回答的平均 NLL 本来就差不多；真正不同的是每个 token 的权重。Python [8] 复现了这些数，图 9 中可以切换。</p>
+</div>
+
+<div class="viz" id="viz-sft">
+  <p class="viz-title"><span class="viz-no">图 9</span>SFT 的损失掩码与平均方式</p>
+  <p class="viz-desc">这张图要看：不掩码时，提示会抢走多少学习信号。图上是两条对话样本，每根柱子是一个 token，高度是它的 NLL（示意数值）。灰色是提示，蓝色是回答，被掩码的画成空心。「样本 A 的附加文档长度」会在 A 的提示里插入一段新闻，每个 token 的 NLL 设为 2.5。整段新闻在图上只画成一根柱子，算损失时仍按实际的 token 数算。</p>
+  <div class="controls" id="ctl-sft"></div>
+  <div class="sc-chart" id="ch-sft" style="height:340px"></div>
+  <div id="ro-sft"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次点「不掩码」「掩码·按 token 平均」「掩码·按样本平均」，对照手算。</li>
+      <li>选「不掩码」，把「样本 A 的附加文档长度」从 0 拖到 100。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>三种设定下的批次损失分别为 1.2714、0.6632、0.6649，与手算一致。</li>
+      <li>不掩码时，文档加到 100 个 token，提示在梯度权重中的占比从 32% 升到 85%，每个回答 token 的权重从 0.036 降到 0.008。因为总权重是 1，新增的 100 个 token 把它分走了，学习信号大多用来「复述新闻」。加上掩码后，提示的占比恒为 0，批次损失也不随文档长度变化。</li>
+      <li>按样本平均时，回答更短的样本 A 中每个 token 的权重更大：两条样本各占一半，A 的一半只由 7 个 token 来分。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 掩码后提示 token 还参与前向传播吗？(b) 为什么结束符 <code>[EOS]</code> 要计入损失？(c) 一个数据集里大部分回答只有一两个 token（如分类标签），按 token 平均与按样本平均有区别吗？</p>
+  <p><strong>答</strong>：(a) 参与。提示是条件，决定了回答各位置的内部状态，只是「预测提示自己」的那部分损失权重为 0。(b) 模型必须学会何时停止。不训练 <code>[EOS]</code>，生成时就会一直续写下去。(c) 要看长度差多少。如果回答长度几乎都相同，两种平均几乎一样；如果少数回答特别长，按 token 平均时它们会占去大部分权重，两种平均就不同了。</p>
+</details>
+
+<h3>3.7 LoRA：低秩适配</h3>
+<p>SFT 要更新模型的参数。最直接的做法是<strong>全量微调</strong>，也就是所有参数都更新。它有两个困难。</p>
+<p>一是装不下。以 70 亿参数的模型为例，参数用 16 位（2 字节）存，占 14 GB；梯度同样 14 GB；Adam 要给每个参数存两个 32 位（4 字节）的状态，共 56 GB。加起来 84 GB，还没算前向传播的中间结果（激活）。而且每个任务都要另存一份完整的模型。二是容易过拟合：用几千条示范去估计几十亿个参数的改变量，数据远远不够。</p>
+<p>出路是减少要学的参数。Aghajanyan 等（2020）发现，微调并不需要在所有方向上改动参数，随机挑一个维数很低的子空间，只在里面调整，效果就很接近了。Hu 等（2021）据此假设：微调前后，权重矩阵的<em>改变量</em> $\Delta W$ 只有几个真正独立的方向，也就是秩很低。既然如此，干脆一开始就只允许低秩的改变。这个方法叫 LoRA（low-rank adaptation）：</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">LoRA（Hu 等 2021）</div>
+  <p>对一个预训练的权重矩阵 $W_0\in\R^{d\times k}$（例如注意力中的 $W_q$、$W_v$），冻结 $W_0$，把前向计算改为</p>
+  $$h=W_0x+\frac{\alpha}{r}BAx,\qquad B\in\R^{d\times r},\ A\in\R^{r\times k},\ r\ll\min(d,k).$$
+  <p>只训练 $A$、$B$。初始化时，$A$ 的元素取小的随机数（高斯），$B=0$。改变量是 $\Delta W=\frac\alpha rBA$，所以训练开始时 $\Delta W=0$，模型与预训练模型完全相同。</p>
+  <p>$\alpha$ 是一个常数缩放，除以 $r$ 是为了改变 $r$ 时基本不必重新调学习率。训练完成后，可以把 $W=W_0+\frac\alpha rBA$ 合并成一个矩阵，推理时没有任何额外延迟。</p>
+</div>
+<p>公式里，$x$ 是这一层的输入，$h$ 是输出。$W_0x$ 是原来的结果，$\frac\alpha rBAx$ 是学出来的修正：输入先经过 $A$ 压缩成 $r$ 个数，再由 $B$ 展开回 $d$ 个数。这里的 $\alpha$、$A$、$B$ 与 3.5 节的指数和系数没有关系，$B$ 也不是 3.6 节的样本条数，只是文献里恰好用了同样的字母。</p>
+<p>两个窄矩阵怎样省参数？看一个 $3\times3$、秩为 1 的例子：</p>
+$$\begin{pmatrix}1\\2\\0\end{pmatrix}\begin{pmatrix}3&amp;0&amp;1\end{pmatrix}=\begin{pmatrix}3&amp;0&amp;1\\6&amp;0&amp;2\\0&amp;0&amp;0\end{pmatrix}$$
+<p>右边有 9 个数，左边只用了 6 个。代价是右边不能随便填：每一行都必须是 $(3,0,1)$ 的倍数。矩阵越大，省得越多。</p>
+<p>下面前四行算一般情况下能省多少，后两行算梯度，解释为什么要让 $B=0$ 而 $A$ 随机。其中 $G$ 是全量微调时会用到的梯度矩阵，也就是把整个改变量 $\Delta W$ 当作自由参数，损失对它的导数。它和 3.5 节的常数 $G$ 无关。$\delta$ 是损失对这一层输出 $h$ 的梯度，乘上输入 $x^\top$，再对各样本求和，就得到 $G$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\#\text{参数}(\Delta W\text{ 全量}) &= dk && \text{每个元素一个参数} \\
+\#\text{参数}(BA) &= dr+rk=r(d+k) && B\text{ 有 }d\times r\text{ 个，}A\text{ 有 }r\times k\text{ 个} \\
+\frac{r(d+k)}{dk} &= r\Big(\frac1k+\frac1d\Big)\ \overset{d=k}{=}\ \frac{2r}{d} && \text{两者相除得到占比；方阵时化简} \\
+d=k=4096,\ r=8:\ \ \frac{2\times8}{4096} &= 0.39\% && 65\,536\text{ vs }16\,777\,216 \\
+\frac{\partial\mathcal L}{\partial B} = \frac{\alpha}{r}\,G\,A^\top,\quad \frac{\partial\mathcal L}{\partial A} &= \frac{\alpha}{r}\,B^\top G && G:=\partial\mathcal L/\partial(\Delta W)=\textstyle\sum\delta\,x^\top\text{，推导见下} \\
+B=0\ \Rightarrow\ \frac{\partial\mathcal L}{\partial A} &= 0,\quad \frac{\partial\mathcal L}{\partial B}=\frac\alpha r GA^\top\ne0 && \text{第一步只有 }B\text{ 更新，之后 }A\text{ 才开始变化}
+\end{aligned}
+$$
+</div>
+<p>第五行用的是链式法则，只看一个元素就清楚了。改变量的每个元素是 $\Delta W_{ij}=\frac\alpha r\sum_mB_{im}A_{mj}$。把 $B_{im}$ 加大一点点，第 $i$ 行的每个 $\Delta W_{ij}$ 都跟着变，变化量是 $B_{im}$ 变化量的 $\frac\alpha rA_{mj}$ 倍。而 $\Delta W_{ij}$ 每变 1 单位，损失变 $G_{ij}$。把整行的影响加起来：</p>
+$$\frac{\partial\mathcal L}{\partial B_{im}}=\frac\alpha r\sum_jG_{ij}A_{mj}$$
+<p>右边正是矩阵 $\frac\alpha rGA^\top$ 的第 $i$ 行第 $m$ 列。对 $A$ 用同样的办法，得到 $\frac\alpha rB^\top G$。</p>
+<p>所以 $B$ 的梯度里乘着 $A$，$A$ 的梯度里乘着 $B$。如果两个都从 0 开始，两个梯度就都是 0，训练永远不会开始（习题 7）。让 $B=0$、$A$ 随机，正好两全：乘积是 0，起点就是预训练模型；$B$ 的梯度又不是 0，训练能动起来。</p>
+<p>实际效果如何？Hu 等（2021）报告，对 GPT-3 175B（1 750 亿参数），LoRA 把可训练参数降到约万分之一，GPU 显存需求降到约三分之一，效果与全量微调相当或更好。秩低到 1–8 时往往已经足够。QLoRA（Dettmers 等 2023）更进一步：反正 $W_0$ 不更新，就把它压缩成每个数只用 4 位来存，这叫<strong>量化</strong>。这样，单张 48 GB 显卡就能微调 650 亿参数的模型。</p>
+
+<p><strong>统计视角：LoRA 是降秩回归。</strong>LoRA 为什么在数据少时反而更好？下面只看一个线性层，把微调写成回归问题，答案就清楚了。</p>
+<p>先换一种排法。前面写 $h=W_0x$ 时只有一个样本，$x$ 和 $h$ 都是竖着的向量。回归的习惯是把 $n$ 个样本横着放，每行一个：输入排成 $X\in\R^{n\times k}$，希望的输出排成 $Y\in\R^{n\times d}$。竖的变成横的，$h=W_0x$ 就写成 $h^\top=x^\top W_0^\top$。所以 $n$ 个样本合起来，原来的权重给出的输出是 $XW_0^\top$，离 $Y$ 还差一块残差 $R=Y-XW_0^\top$。微调就是找一个 $\Delta W$，让 $X\Delta W^\top$ 去拟合 $R$。</p>
+<ul>
+  <li><strong>全量微调</strong>对 $\Delta W$ 没有限制，就是多个输出的最小二乘（OLS）：$d$ 个输出各做一次回归，每次估计 $k$ 个系数，一共 $dk$ 个参数。</li>
+  <li><strong>LoRA</strong> 要求 $\Delta W$ 的秩不超过 $r$，它能达到的最好结果就是秩约束下的最小二乘。统计里早有这个问题，叫<strong>降秩回归</strong>（Izenman 1975）。</li>
+</ul>
+<p>降秩回归有现成的解，前提是 $X$ 列满秩：没有哪一列能由其他列拼出来（A11）。这要求样本数 $n$ 不少于 $k$，这时 OLS 的解才唯一。解分两步。</p>
+<p><strong>第一步，不管秩，先做 OLS。</strong>得到系数 $\hat\Delta_{\text{OLS}}\in\R^{d\times k}$ 和拟合值 $\hat R=X\hat\Delta_{\text{OLS}}^\top$。</p>
+<p><strong>第二步，只保留最重要的 $r$ 个方向。</strong>对 $\hat R$ 做 SVD，取前 $r$ 层的 $v_i$（右奇异向量），并排成矩阵 $V_r\in\R^{d\times r}$。它们是输出空间里 $\hat R$ 变化最大的 $r$ 个方向。把 $\hat R$ 投影到这些方向上，其余的丢掉，得到 $\hat RV_rV_r^\top=X\hat\Delta_{\text{OLS}}^\top V_rV_r^\top$。这就是 $\hat R$ 的 SVD 只留前 $r$ 层的结果。我们要找的 $\Delta W$ 应该让 $X\Delta W^\top$ 等于它。两边对照，得 $\Delta W^\top=\hat\Delta_{\text{OLS}}^\top V_rV_r^\top$；再转置，就得到最好的改变量：</p>
+$$\widehat{\Delta W}=V_r\,\big(V_r^\top\hat\Delta_{\text{OLS}}\big)$$
+<p>左边的 $V_r$ 是 $d\times r$，括号里是 $r\times k$，正好对应 LoRA 的 $B$ 和 $A$，缩放 $\frac\alpha r$ 并进其中一个就行。</p>
+<p>为什么可以这样分步？OLS 的残差与所有 $X$ 能拟合出来的东西都正交，所以总误差等于「OLS 本身的误差」加上「与 $\hat R$ 的距离」。前一部分改不了，剩下的问题是用秩 $r$ 的矩阵去逼近 $\hat R$，这正是 Eckart–Young 定理回答的。如果没有 $X$，直接去逼近一个已知的 $\Delta W$，那就是普通的截断 SVD。</p>
+<p>于是 B01 的偏差—方差权衡又出现了。$r$ 太小，表达不了真实的改变，偏差大；$r$ 太大，要用有限的样本估计太多参数，方差大。下面两张图分别看这两面：图 10 看秩不够时丢掉多少，图 11 看样本有限时秩该取多大。</p>
+
+<div class="viz" id="viz-lora-svd">
+  <p class="viz-title"><span class="viz-no">图 10</span>LoRA 的参数量与截断 SVD 的近似误差</p>
+  <p class="viz-desc">左图看省了多少：横轴是秩 $r$，纵轴是可训练参数的个数（两轴都是对数刻度），一条是全量参数 $dk$，一条是 LoRA 参数 $r(d+k)$。右图看丢了多少：拿一个 $40\times40$ 的 $\Delta W$，只保留前 $r$ 层。柱子是第 $i$ 个奇异值的平方占全部平方和的比重 $\sigma_i^2/\sum\sigma^2$，图例里叫「能量占比」，越高说明这一层承担的改变越多。橙线是截断后剩下的相对误差，也就是被丢掉的那些柱子的高度之和。$\Delta W$ 的奇异值按 $3\rho^{i}$ 衰减，再加一点小噪声；$\rho$ 越小，重要的方向越少。奇异值由网页中的 Jacobi 方法数值计算。</p>
+  <div class="controls" id="ctl-lora-svd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lora-p"></div>
+    <div class="sc-chart" id="ch-lora-e"></div>
+  </div>
+  <div id="ro-lora-svd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $d=k=4096$，把「秩 r」从 1 拖到 64，读参数占比。</li>
+      <li>「奇异值衰减 ρ」取 0.6 与 0.95 对比：要把误差降到 5%，需要多大的 $r$？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$d=k=4096$、$r=8$ 时 LoRA 参数占全量的 0.39%，$r=64$ 时也只有 3.1%。LoRA 参数随 $r$ 成比例增长，全量是一条水平线。</li>
+      <li>$\rho=0.6$ 时奇异值迅速衰减，$r=4$–$5$ 就把误差降到 5% 左右。$\rho=0.95$ 时改变分散在很多方向上，需要 $r\approx27$。所以 LoRA 有效是有前提的：真实的改变量要「近似低秩」。</li>
+      <li>读数中「数值误差」与 Eckart–Young 的「尾部奇异值平方和」完全相等，印证了那条定理。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-rrr">
+  <p class="viz-title"><span class="viz-no">图 11</span>秩的偏差—方差权衡：样本少时 LoRA 胜过全量微调</p>
+  <p class="viz-desc">这张图要找：给定样本量，秩取多大测试误差最小。横轴是秩 $r$，$r=30$ 就是全量微调（OLS）；纵轴是均方误差（对数刻度）。蓝线是训练误差，橙线是测试误差，星号是测试误差最低的秩。每个秩用降秩回归直接算出 LoRA 目标的全局最优，5 次重复取平均。模拟设置：线性层 $30\to30$，真实改变量是一个秩 $r^*$ 的矩阵，加上小的满秩扰动，输出噪声的标准差是 $\sigma$。</p>
+  <div class="controls" id="ctl-rrr"></div>
+  <div class="sc-chart" id="ch-rrr" style="height:340px"></div>
+  <div id="ro-rrr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「样本量 n」取 40：找测试误差最低的 $r$，与 $r=30$ 比较。</li>
+      <li>把 $n$ 加大到 1000。</li>
+      <li>$n$ 调回 40，改变「真实秩 r*」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>训练误差随 $r$ 一路下降，测试误差却是 U 形，最低点在 $r=r^*$。$n=40$、$r^*=3$ 时，全量微调的测试误差是最优秩的约 7 倍。原因是全量微调要估计 900 个参数：30 个输出，每个输出有 30 个系数，却只有 40 个样本。样本只比系数多一点，严重过拟合。</li>
+      <li>$n=1000$ 时右侧不再翘起，最优秩接近 30，全量微调最好。数据充足时方差很小，连那一点满秩扰动也能估准，低秩约束反而碍事。Python [9] 的结果与此一致。</li>
+      <li>最低点跟着 $r^*$ 移动。秩应当匹配任务所需的改变量，不是越小越好。</li>
+    </ul></div>
+  </div>
+</div>
+<p>降秩回归给出的是 LoRA 目标的<em>全局</em>最优。实际训练 LoRA 用的是梯度下降，而目标里有乘积 $BA$，不是凸函数，理论上可能走不到最低点。Python [9] 试了一次：用 Adam 从 $B=0$ 出发训练 4 000 步，训练误差与全局最优在四位小数上相同。不过这只是一个线性层。真实网络有非线性、有很多层，「改变量低秩」是经验上好用的假设，不是定理。</p>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 对 $d=4096$、$k=11008$ 的矩阵用 $r=8$ 的 LoRA，参数占比多少？(b) 合并 $W_0+\frac\alpha rBA$ 后，推理速度与原模型相比如何？(c) 为什么样本很少时低秩约束反而能提高测试表现？</p>
+  <p><strong>答</strong>：(a) $8\times(4096+11008)/(4096\times11008)=120\,832/45\,088\,768\approx0.27\%$。(b) 完全相同，因为合并后仍是一个 $d\times k$ 矩阵。(c) 参数从 $dk$ 个降到 $r(d+k)$ 个，估计的方差大幅降低。只要真实改变量近似低秩，因此增加的偏差很小，总误差就下降了（图 11）。</p>
+</details>
+
+<details class="verify" id="verify-c13">
+  <summary>验证：BPE 合并序列与 Python 一致、交叉熵 = 熵 + KL、困惑度算例、n-gram 困惑度、温度、缩放律拟合、Chinchilla 闭式解与数值最优、SFT 损失、LoRA 参数量与 Eckart–Young、降秩回归</summary>
+  <p class="verify-intro muted">页面内的解析公式与 JS 数值计算对照；Python 参考值来自 <code>code/C13_llm1.py</code>（语料由同一个 mulberry32 随机数发生器生成，两边逐字相同）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-7">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>分词</strong>：BPE 每次合并最频繁的相邻对，是贪心算法。词表大小 = 基础符号数 + 合并次数。「每 token 损失」里的 token 有多大，由分词决定。</li>
+    <li><strong>预训练目标</strong>：下一 token 的交叉熵，就是整段文本联合分布的平均负对数似然。它的期望等于 $H(p)+\mathrm{KL}(p\|q_\theta)$，前一项降不掉，能缩小的只有后一项。</li>
+    <li><strong>困惑度</strong>：$\mathrm{PPL}=e^{\mathcal L}$，等于正确 token 概率的几何平均的倒数，读作等效分支数。分词器不同时，要比每字符比特数。</li>
+    <li><strong>解码</strong>：温度把概率之比变成它的 $1/T$ 次方，top-k / top-p 截掉长尾。两者只影响生成，不影响训练。</li>
+    <li><strong>缩放律</strong>：损失随 $D$、$N$ 按「常数 + 幂律」下降。忽略那个常数，外推就过于乐观。</li>
+    <li><strong>算力分配</strong>：在 $C\approx6ND$ 约束下，$N^*\propto C^{\beta/(\alpha+\beta)}$，$D^*\propto C^{\alpha/(\alpha+\beta)}$，最优点两项边际收益相等。经验法则约 20 token/参数，在最优点附近，损失对分配不敏感。</li>
+    <li><strong>SFT</strong>：优化条件似然 $\log p(\text{回答}\mid\text{提示})$，用损失掩码实现。</li>
+    <li><strong>LoRA</strong>：只训练 $r(d+k)$ 个参数。$B=0$ 保证起点不变；训练后可以合并，没有推理开销。在线性层上，它的全局最优就是降秩回归，秩的大小控制偏差—方差权衡。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>BPE / 字节级 BPE</td><td>通用文本、多语言、代码</td><td>训练分词器的语料能代表使用场景</td><td>少数语言、数字、专业符号被切得过碎</td><td>Unigram（SentencePiece）、扩充词表、数字按位切分</td></tr>
+<tr><td>困惑度评估</td><td>同一分词器下比较模型、监控训练</td><td>测试集与训练集不重叠、无污染</td><td>跨分词器比较；以为困惑度低就一定有用</td><td>每字节比特数；直接在下游任务上评测（C14）</td></tr>
+<tr><td>缩放律外推</td><td>决定训练规模与数据量，提前预测损失</td><td>架构、数据分布和超参数的设定规则都不变</td><td>忽略不可约损失；外推跨越多个数量级；数据质量改变</td><td>多做几个规模的小实验、带 $E$ 的拟合、Bootstrap 置信区间（A10）</td></tr>
+<tr><td>Chinchilla 分配</td><td>训练算力是主要约束</td><td>损失公式的形式正确、数据足够多</td><td>推理成本占大头时，应改用更小的模型、更多的数据；高质量数据不足</td><td>按推理预算选 $N$，数据受限时重复数据约 4 轮</td></tr>
+<tr><td>SFT</td><td>有高质量示范，需要模型遵循格式、风格或指令</td><td>示范质量高、覆盖目标场景</td><td>示范中的错误也被学去；只教会格式，教不会新知识</td><td>偏好优化（C14 的 RLHF / DPO）、检索增强（C15）</td></tr>
+<tr><td>LoRA</td><td>显存有限、多任务各存一组小矩阵、数据较少</td><td>所需的改变量近似低秩</td><td>需要学大量新知识（如新语言）；秩太小欠拟合</td><td>更大的秩、全量微调、QLoRA（把冻结的原模型量化）</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>这一章的零件大多来自前面的章节：</p>
+<ul>
+  <li><strong>训练目标</strong>是 A07 的极大似然；把损失拆成两部分，用到 B06 的熵与 B16 的 KL。</li>
+  <li><strong>网络</strong>是 B15 的因果 Transformer，每个位置做一次 A12 / B04 的 softmax 分类，用 B11 的 Adam 训练。</li>
+  <li><strong>加 $k$ 平滑</strong>是 A13 中 Dirichlet 先验的后验均值。</li>
+  <li><strong>缩放律外推</strong>与 C06 的尾部外推处境相同：都是在数据没覆盖到的地方做预测。</li>
+  <li><strong>LoRA</strong> 是 B09 的低秩近似与降秩回归的应用，秩的选择是 B01 的偏差—方差权衡。</li>
+</ul>
+<p>下一章 <a href="C14-llm-training-2.html">C14</a> 在 SFT 模型上加入人类偏好，内容包括：用 Bradley–Terry 模型从「哪个回答更好」的比较中学出一个奖励模型；带 KL 惩罚的强化学习（用 C12 的 PPO）；以及跳过奖励模型的 DPO。C15 讨论怎样把文本变成向量（embedding），以及检索增强生成。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 12</span>C13 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A07」「B09」与「C14」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A07：交叉熵损失 = 极大似然；B09：LoRA = 低秩近似；C14：在 SFT 之后用偏好数据继续对齐。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码把本章的主要结论各验证一遍，分九段：手写 BPE（[1]、[2]）；交叉熵 = 熵 + KL，以及困惑度算例（[3]）；字符级 n-gram 与用梯度下降训练的 softmax 二元模型（[4]）；温度与 top-p（[5]）；缩放律拟合（[6]）；Chinchilla 的闭式最优与数值最小化（[7]）；SFT 损失掩码（[8]）；LoRA 参数量、截断 SVD 与降秩回归（[9]）。全部只用 numpy / scipy / scikit-learn，运行约 7 秒。完整脚本见 <a href="code/C13_llm1.py"><code>code/C13_llm1.py</code></a>。</p>
+<pre><code class="language-python" id="code-c13">"""C13 大语言模型训练 I：BPE 分词、交叉熵与困惑度、n-gram 与 softmax 语言模型、温度、
+数据缩放律（含不可约损失）、Chinchilla 计算最优分配、SFT 的损失掩码、LoRA 的低秩更新。
+
+只用 numpy / scipy / scikit-learn（没有 torch）。语料由一个小型随机文法生成，
+随机数发生器与网页 common.js 中的 mulberry32 逐位相同，因此网页与本脚本得到同一份语料、同一串 BPE 合并。
+"""
+import math
+from collections import Counter, defaultdict
+
+import numpy as np
+from scipy import optimize, stats
+from sklearn.linear_model import LinearRegression
+
+np.set_printoptions(precision=4, suppress=True)
+MASK = 0xFFFFFFFF
+
+
+class Mulberry32:
+    """与 SC.rng(seed) 相同的 32 位伪随机数发生器。"""
+    def __init__(self, seed):
+        self.a = (seed &amp; MASK) or 1
+
+    def random(self):
+        self.a = (self.a + 0x6D2B79F5) &amp; MASK
+        a = self.a
+        t = ((a ^ (a &gt;&gt; 15)) * (1 | a)) &amp; MASK
+        t = ((t + (((t ^ (t &gt;&gt; 7)) * (61 | t)) &amp; MASK)) &amp; MASK) ^ t
+        return ((t ^ (t &gt;&gt; 14)) &amp; MASK) / 4294967296
+
+    def int(self, n):
+        return int(self.random() * n)
+
+    def choice(self, xs):
+        return xs[self.int(len(xs))]
+
+
+# ---------------- 小型随机文法：英文（有词形变化）+ 中文（无空格） ----------------
+SUBJ = ["the trader", "a trader", "traders", "the buyer", "buyers", "the seller", "sellers", "the market maker",
+        "market makers", "the fund", "funds", "the analyst", "analysts", "the miner", "miners"]
+VPAST = ["bought", "sold", "traded", "hedged", "priced", "watched", "tracked", "shorted", "rebalanced", "liquidated"]
+VING = ["buying", "selling", "trading", "hedging", "pricing", "watching", "tracking", "shorting", "rebalancing", "liquidating"]
+OBJ = ["bitcoin", "ether", "tokens", "stablecoins", "futures", "options", "the newest tokens", "the riskiest options",
+       "cheaper futures", "the lowest bids", "the highest offers", "liquid pairs", "volatile pairs"]
+TIME = ["after the rally", "before the crash", "during the selloff", "when prices were lower",
+        "when volatility was higher", "as liquidity was thinning", "while the market was falling",
+        "while the market was rising", "at the open", "near the close"]
+ADJ = ["cheaper", "riskier", "safer", "higher", "lower", "faster", "slower", "more volatile", "less liquid"]
+ZS = ["交易员", "做市商", "基金", "分析师", "矿工", "散户", "机构", "量化基金"]
+ZT = ["在上涨之后", "在暴跌之前", "在抛售期间", "在价格较低时", "在波动率较高时", "在流动性变差时", "在开盘时", "在收盘前"]
+ZV = ["买入了", "卖出了", "对冲了", "减持了", "增持了", "观察了", "做空了", "清算了"]
+ZO = ["比特币", "以太坊", "稳定币", "期货", "期权", "现货", "永续合约", "新代币"]
+
+
+def sentence(R):
+    if R.random() &lt; 0.4:
+        return R.choice(ZS) + R.choice(ZT) + R.choice(ZV) + R.choice(ZO)
+    k = R.int(4)
+    if k == 0:
+        return f"{R.choice(SUBJ)} {R.choice(VPAST)} {R.choice(OBJ)} {R.choice(TIME)}"
+    if k == 1:
+        return f"{R.choice(SUBJ)} started {R.choice(VING)} {R.choice(OBJ)} {R.choice(TIME)}"
+    if k == 2:
+        return f"{R.choice(SUBJ)} kept {R.choice(VING)} {R.choice(OBJ)}"
+    return f"{R.choice(OBJ)} looked {R.choice(ADJ)} {R.choice(TIME)}"
+
+
+def corpus(seed, n):
+    R = Mulberry32(seed)
+    return [sentence(R) for _ in range(n)]
+
+
+# ---------------- BPE（Sennrich et al. 2016）：从字符开始，反复合并最频繁的相邻对 ----------------
+EOW = "_"   # 词尾标记（论文中写作 &lt;/w&gt;）
+
+
+def word_freqs(sents):
+    return Counter(w for s in sents for w in s.split(" "))
+
+
+def bpe_train(freqs, n_merges, verbose=0):
+    words = {tuple(w) + (EOW,): f for w, f in freqs.items()}
+    merges = []
+    for step in range(n_merges):
+        pairs = Counter()
+        for sym, f in words.items():
+            for a, b in zip(sym, sym[1:]):
+                pairs[(a, b)] += f
+        if not pairs:
+            break
+        best = min(pairs, key=lambda p: (-pairs[p], p))      # 频数最大；并列时取字典序最小的对
+        if pairs[best] &lt; 2:
+            break
+        if step &lt; verbose:
+            top = sorted(pairs.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+            print(f"    #{step + 1}: {best[0]}+{best[1]} → {best[0] + best[1]} ({pairs[best]})；"
+                  f"top-4 {[(a + '·' + b, c) for (a, b), c in top]}")
+        merges.append(best)
+        words = {merge_word(sym, best): f for sym, f in words.items()}
+    return merges, words
+
+
+def merge_word(sym, pair):
+    out, i = [], 0
+    while i &lt; len(sym):
+        if i &lt; len(sym) - 1 and sym[i] == pair[0] and sym[i + 1] == pair[1]:
+            out.append(sym[i] + sym[i + 1]); i += 2
+        else:
+            out.append(sym[i]); i += 1
+    return tuple(out)
+
+
+def bpe_encode(word, merges):
+    sym = tuple(word) + (EOW,)
+    for p in merges:
+        sym = merge_word(sym, p)
+    return sym
+
+
+print("[1] 手算 BPE：Sennrich 等（2016）的玩具语料 low×5, lower×2, newest×6, widest×3（_ 为词尾标记）")
+toy = {"low": 5, "lower": 2, "newest": 6, "widest": 3}
+merges_toy, words_toy = bpe_train(toy, 10, verbose=10)
+print("    10 次合并后的切分：", {"".join(k): " ".join(k) for k in words_toy})
+print("    未见过的词：lowest →", " ".join(bpe_encode("lowest", merges_toy)), "；  newer →", " ".join(bpe_encode("newer", merges_toy)))
+
+# ---------------------------------------------------------------
+print("\n[2] 在文法语料上训练 BPE（2 000 句，约 40% 为中文；按空格预切分，中文整句是一个「词」）")
+train_s = corpus(13, 2000)
+test_s = corpus(14, 400)
+fr = word_freqs(train_s)
+base = sorted({c for w in fr for c in w} | {EOW})
+print(f"    训练句子示例：{train_s[0]!r}；{train_s[3]!r}")
+print(f"    不同的「词」{len(fr)} 个，词出现总次数 {sum(fr.values())}，基础字符表 {len(base)} 个（含 _）")
+merges_all, _ = bpe_train(fr, 400)
+print(f"    前 12 次合并：{[a + b for a, b in merges_all[:12]]}")
+test_fr = word_freqs(test_s)
+n_chars = sum(f * (len(w) + 1) for w, f in test_fr.items())
+for m in [0, 25, 50, 100, 200, 400]:
+    mg = merges_all[:m]
+    ntok = sum(f * len(bpe_encode(w, mg)) for w, f in test_fr.items())
+    en = [(w, f) for w, f in test_fr.items() if w.isascii()]
+    zh = [(w, f) for w, f in test_fr.items() if not w.isascii()]
+    tpe = sum(f * len(bpe_encode(w, mg)) for w, f in en) / sum(f for _, f in en)
+    tpz = sum(f * len(bpe_encode(w, mg)) for w, f in zh) / sum(f for _, f in zh)
+    print(f"    merges={m:&gt;3}  vocab={len(base) + m:&gt;3}  test tokens={ntok:&gt;5}  chars/token={n_chars / ntok:.2f}  "
+          f"EN tokens/word={tpe:.2f}  ZH tokens/sent={tpz:.2f}")
+for w in ["rebalancing", "hedgers", "交易员在暴跌之前买入了比特币"]:
+    print(f"    {w} → {' | '.join(bpe_encode(w, merges_all[:200]))}")
+print(f"    UTF-8：一个汉字 {len('币'.encode())} 字节，一个英文字母 {len('a'.encode())} 字节")
+
+# ---------------------------------------------------------------
+print("\n[3] 交叉熵 = 熵 + KL；困惑度的手算")
+p = np.array([0.5, 0.25, 0.15, 0.10]); q = np.array([0.4, 0.3, 0.2, 0.1])
+H = -(p * np.log(p)).sum(); KL = (p * np.log(p / q)).sum(); CE = -(p * np.log(q)).sum()
+print(f"    p = {p}，q = {q}")
+print(f"    H(p) = {H:.4f}，KL(p‖q) = {KL:.4f}，H(p,q) = {CE:.4f}，H + KL = {H + KL:.4f}（nats）")
+rng = np.random.default_rng(13)
+for n in [100, 10_000, 1_000_000]:
+    x = rng.choice(4, size=n, p=p)
+    print(f"    n = {n:&gt;7}：样本平均 −log q = {-np.log(q[x]).mean():.4f}（→ {CE:.4f}）")
+probs = np.array([0.20, 0.50, 0.10, 0.40])
+nll = -np.log(probs)
+print(f"    4-token 句子「比特币 | 价格 | 再次 | 上涨」，模型给出的条件概率 {probs}")
+print(f"    每个 token 的 −log p：{nll}，平均 {nll.mean():.4f} nats = {nll.mean() / np.log(2):.4f} bits")
+print(f"    PPL = exp(平均 NLL) = {np.exp(nll.mean()):.4f} = (∏p)^(-1/4) = {np.prod(probs) ** -0.25:.4f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 字符级 n-gram 语言模型（加 k 平滑），训练 2 000 句 / 测试 400 句")
+BOS = "\n"
+chars = sorted({c for s in train_s + test_s for c in s} | {BOS})
+V = len(chars)
+
+
+def ngram_ppl(order, k, train, test):
+    cnt, ctx = Counter(), Counter()
+    for s in train:
+        t = BOS * (order - 1) + s + BOS
+        for i in range(order - 1, len(t)):
+            h = t[i - order + 1:i]
+            cnt[(h, t[i])] += 1; ctx[h] += 1
+
+    def ce(data):
+        tot, n = 0.0, 0
+        for s in data:
+            t = BOS * (order - 1) + s + BOS
+            for i in range(order - 1, len(t)):
+                h = t[i - order + 1:i]
+                tot -= math.log((cnt[(h, t[i])] + k) / (ctx[h] + k * V)); n += 1
+        return tot / n
+    return math.exp(ce(train)), math.exp(ce(test)), len(ctx)
+
+
+print(f"    字符表 V = {V}（均匀模型的困惑度 = {V}）")
+for k in [1.0, 0.01]:
+    row = []
+    for order in range(1, 8):
+        tr, te, nc = ngram_ppl(order, k, train_s, test_s)
+        row.append(f"n={order}: {tr:.2f}/{te:.2f}")
+    print(f"    k = {k}（train/test PPL）：" + "  ".join(row))
+small = train_s[:200]
+row = []
+for order in range(1, 8):
+    tr, te, _ = ngram_ppl(order, 0.01, small, test_s)
+    row.append(f"n={order}: {tr:.2f}/{te:.2f}")
+print("    200 句，k = 0.01：" + "  ".join(row))
+
+# softmax 二元模型：梯度下降最小化交叉熵，收敛到计数的 MLE
+idx = {c: i for i, c in enumerate(chars)}
+C2 = np.zeros((V, V))
+for s in train_s:
+    t = BOS + s + BOS
+    for a, b in zip(t, t[1:]):
+        C2[idx[a], idx[b]] += 1
+Wl = np.zeros((V, V)); N2 = C2.sum()
+row_n = C2.sum(1, keepdims=True)
+for it in range(3000):
+    Pm = np.exp(Wl - Wl.max(1, keepdims=True)); Pm /= Pm.sum(1, keepdims=True)
+    Wl -= 40.0 * (row_n * Pm - C2) / N2                       # ∂CE/∂logits = (q − 经验频率) × 行权重
+loss_gd = -(C2 * np.log(Pm + 1e-300)).sum() / N2
+Pmle = np.where(row_n &gt; 0, C2 / np.maximum(row_n, 1), 1 / V)
+H_cond = -(C2[C2 &gt; 0] * np.log(Pmle[C2 &gt; 0])).sum() / N2
+print(f"    softmax 二元模型（logits 矩阵 {V}×{V}，梯度下降 3000 步）训练交叉熵 {loss_gd:.4f}；计数 MLE 的条件经验熵 {H_cond:.4f}"
+      f"（下界，差 {loss_gd - H_cond:.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[5] 温度：p_T ∝ exp(z/T)。一个下一 token 的 logits 例子")
+z = np.array([3.0, 2.2, 1.5, 1.0, 0.4, 0.0, -0.5, -1.0, -1.5, -2.0])
+for T in [0.1, 0.5, 1.0, 1.5, 3.0]:
+    pT = np.exp(z / T - (z / T).max()); pT /= pT.sum()
+    Hn = -(pT * np.log(pT)).sum()
+    cs = np.cumsum(np.sort(pT)[::-1]); k90 = int(np.searchsorted(cs, 0.9) + 1)
+    print(f"    T = {T:&lt;4}：max p = {pT.max():.3f}，H = {Hn:.3f} nats，e^H = {np.exp(Hn):.2f}，top-p=0.9 保留 {k90} 个")
+
+# ---------------------------------------------------------------
+print("\n[6] 数据缩放：Zipf 分布的上下文 + 有噪声的下一 token；加 k 计数模型的期望测试损失 L(D)")
+K, Vz, eps, kz = 3000, 8, 0.2, 0.5
+H_true = -(1 - eps) * np.log(1 - eps) - eps * np.log(eps / (Vz - 1))
+
+
+def loss_given_n(n):
+    qc = (n * (1 - eps) + kz) / (n + Vz * kz)
+    qo = (n * eps / (Vz - 1) + kz) / (n + Vz * kz)
+    return -(1 - eps) * np.log(qc) - eps * np.log(qo)
+
+
+def expected_loss(D, s):
+    pi = np.arange(1, K + 1) ** (-s); pi /= pi.sum()
+    lam = D * pi; out = np.empty(K)
+    for c in range(K):
+        if lam[c] &lt; 40:
+            ns = np.arange(0, int(lam[c] + 12 * math.sqrt(lam[c]) + 15))
+            w = stats.poisson.pmf(ns, lam[c]); out[c] = (w * loss_given_n(ns)).sum()
+        else:
+            out[c] = loss_given_n(lam[c])
+    return (pi * out).sum()
+
+
+Ds = np.logspace(2, 6.5, 14)
+print(f"    K = {K} 个上下文（频率 ∝ 秩^(−s)），V = {Vz}，噪声 ε = {eps}：不可约损失 = 条件熵 H = {H_true:.4f} nats")
+for s in [1.3, 2.0]:
+    Ls = np.array([expected_loss(D, s) for D in Ds])
+    f = lambda D, E, B, b: E + B * D ** (-b)
+    (E_, B_, b_), _ = optimize.curve_fit(f, Ds, Ls, p0=[1, 10, 0.5], maxfev=20000)
+    lr = LinearRegression().fit(np.log(Ds)[:, None], np.log(Ls))
+    print(f"    s = {s}：L(D) 在 D = 1e2, 1e4, 1e6 处 = {Ls[0]:.4f}, {expected_loss(1e4, s):.4f}, {expected_loss(1e6, s):.4f}")
+    print(f"           拟合 E + B·D^(−β)：E = {E_:.4f}（真值 {H_true:.4f}），β = {b_:.3f}（未见上下文的理论指数 1 − 1/s = {1 - 1 / s:.3f}）")
+    print(f"           忽略 E 的对数直线：斜率 {lr.coef_[0]:.3f}，外推 L(1e9) = "
+          f"{np.exp(lr.predict([[np.log(1e9)]]))[0]:.4f}（&lt; H = {H_true:.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[7] Chinchilla：L(N, D) = E + A/N^α + B/D^β，约束 C = 6ND（Hoffmann et al. 2022 的参数化拟合）")
+E0, A0, B0, al, be = 1.69, 406.4, 410.7, 0.34, 0.28
+Lnd = lambda N, D: E0 + A0 / N ** al + B0 / D ** be
+G = (al * A0 / (be * B0)) ** (1 / (al + be))
+a_exp, b_exp = be / (al + be), al / (al + be)
+print(f"    闭式解：N* = G·(C/6)^{a_exp:.3f}，D* = G⁻¹·(C/6)^{b_exp:.3f}，G = (αA/(βB))^(1/(α+β)) = {G:.4f}")
+for C in [1e20, 1e22, 5.88e23, 1e25]:
+    Nst = G * (C / 6) ** a_exp; Dst = (C / 6) ** b_exp / G
+    res = optimize.minimize_scalar(lambda lN: Lnd(np.exp(lN), C / (6 * np.exp(lN))), bounds=(10, 35), method="bounded")
+    print(f"    C = {C:.2e}：N* = {Nst:.3e}（数值最小化 {np.exp(res.x):.3e}），D* = {Dst:.3e}，D*/N* = {Dst / Nst:.1f}，L* = {Lnd(Nst, Dst):.4f}")
+print(f"    Chinchilla（N = 70e9, D = 1.4e12）：C = 6ND = {6 * 70e9 * 1.4e12:.3e}，D/N = {1.4e12 / 70e9:.0f}，L = {Lnd(70e9, 1.4e12):.4f}")
+print(f"    Gopher    （N = 280e9, D = 300e9）：C = 6ND = {6 * 280e9 * 300e9:.3e}，D/N = {300e9 / 280e9:.2f}，L = {Lnd(280e9, 300e9):.4f}")
+C = 5.88e23; Nst = G * (C / 6) ** a_exp
+for f_ in [0.5, 2.0]:
+    Nn = Nst * f_; print(f"    N = {f_}·N*：损失增加 {Lnd(Nn, C / (6 * Nn)) - Lnd(Nst, C / (6 * Nst)):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[8] SFT 的损失掩码：只在回答 token 上计算交叉熵")
+exA = dict(prompt=[4.1, 3.6, 2.9, 3.3, 2.2, 0.3], resp=[1.2, 0.8, 0.4, 0.9, 1.1, 0.2, 0.1])
+exB = dict(prompt=[3.8, 2.5, 0.3], resp=[0.9, 1.5, 0.7, 0.3, 0.5, 0.6, 0.8, 1.0, 0.4, 0.6, 0.5, 0.1])
+for nm, ex in [("A", exA), ("B", exB)]:
+    print(f"    样本 {nm}：提示 {len(ex['prompt'])} 个 token（NLL 和 {sum(ex['prompt']):.1f}），回答 {len(ex['resp'])} 个 token（NLL 和 {sum(ex['resp']):.1f}）")
+allp = exA["prompt"] + exB["prompt"]; allr = exA["resp"] + exB["resp"]
+print(f"    不掩码（所有 token 平均）：{(sum(allp) + sum(allr)) / (len(allp) + len(allr)):.4f}；提示 token 占梯度权重 {len(allp) / (len(allp) + len(allr)):.3f}，"
+      f"占损失 {sum(allp) / (sum(allp) + sum(allr)):.3f}")
+print(f"    掩码、按 token 平均：{sum(allr) / len(allr):.4f}；"
+      f"掩码、先按样本平均再平均：{(np.mean(exA['resp']) + np.mean(exB['resp'])) / 2:.4f}"
+      f"（样本 A 每个回答 token 的权重 {1 / (2 * len(exA['resp'])):.4f}，B 为 {1 / (2 * len(exB['resp'])):.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[9] LoRA：W = W₀ + (α/r)·B·A，B ∈ R^{d×r} 初始化为 0，A ∈ R^{r×k} 随机")
+for d, k in [(4096, 4096), (4096, 11008)]:
+    for r in [8, 64]:
+        print(f"    d×k = {d}×{k}，r = {r}：全量 {d * k:,}，LoRA {r * (d + k):,}（{r * (d + k) / (d * k):.4%}）")
+rng = np.random.default_rng(1313)
+dd = 40
+U, _ = np.linalg.qr(rng.standard_normal((dd, dd))); Vq, _ = np.linalg.qr(rng.standard_normal((dd, dd)))
+sv = 3.0 * 0.6 ** np.arange(dd)                      # 奇异值几何衰减
+dW = U @ np.diag(sv) @ Vq.T + 0.02 * rng.standard_normal((dd, dd))
+Us, ss, Vts = np.linalg.svd(dW)
+print(f"    40×40 的 ΔW（奇异值 3·0.6^i + 噪声）：前 6 个奇异值 {ss[:6]}")
+for r in [1, 2, 4, 8, 16]:
+    approx = Us[:, :r] @ np.diag(ss[:r]) @ Vts[:r]
+    err = np.linalg.norm(dW - approx) ** 2 / np.linalg.norm(dW) ** 2
+    print(f"    r = {r:&gt;2}：‖ΔW − ΔW_r‖²/‖ΔW‖² = {err:.5f}，Σ_(i&gt;r) σᵢ²/Σσᵢ² = {(ss[r:] ** 2).sum() / (ss ** 2).sum():.5f}，参数 {r * 2 * dd}/{dd * dd}")
+
+# 降秩回归 = 无正则 LoRA 目标的全局最优；样本少时全量微调过拟合
+din, dout, rstar = 30, 30, 3
+
+
+def rrr(X, R, r):
+    Bols = np.linalg.lstsq(X, R, rcond=None)[0]                # din×dout
+    Fv = X @ Bols
+    _, _, Vt = np.linalg.svd(Fv, full_matrices=False)
+    return Bols @ Vt[:r].T @ Vt[:r]
+
+
+def lora_task(n, seed):
+    g = np.random.default_rng(seed)
+    dW = g.standard_normal((din, rstar)) @ g.standard_normal((rstar, dout)) / math.sqrt(rstar)
+    dW += 0.05 * g.standard_normal((din, dout))
+    X = g.standard_normal((n, din)); Xt = g.standard_normal((2000, din))
+    return X, X @ dW + 1.0 * g.standard_normal((n, dout)), Xt, Xt @ dW, dW
+
+
+print(f"    降秩回归：d_in = d_out = {din}，真实 ΔW = 秩 {rstar} + 小的满秩扰动，噪声 σ = 1；测试 MSE（每个输出维度，不含噪声）")
+for n in [40, 100, 1000]:
+    errs = {r: [] for r in [1, 2, 3, 5, 10, 30]}
+    for rep in range(20):
+        X, R, Xt, Ft, _ = lora_task(n, 100 * n + rep)
+        for r in errs:
+            errs[r].append(np.mean((Xt @ rrr(X, R, r) - Ft) ** 2))
+    print(f"      n = {n:&gt;4}：" + "  ".join(f"r={r}: {np.mean(v):.3f}" for r, v in errs.items()))
+
+# 梯度下降训练 LoRA（B = 0 初始化）能否到达降秩回归的最优值？
+X, R, Xt, Ft, _ = lora_task(200, 7)
+r = 3; g = np.random.default_rng(0)
+A = g.standard_normal((din, r)) * 0.1; Bm = np.zeros((r, dout)); n = len(X)
+mA, vA, mB, vB = 0 * A, 0 * A, 0 * Bm, 0 * Bm
+for t in range(1, 4001):
+    E_ = X @ A @ Bm - R
+    gA = X.T @ E_ @ Bm.T * 2 / n; gB = A.T @ X.T @ E_ * 2 / n
+    for P_, G_, m_, v_ in [(A, gA, mA, vA), (Bm, gB, mB, vB)]:
+        m_ *= 0.9; m_ += 0.1 * G_; v_ *= 0.999; v_ += 0.001 * G_ ** 2
+        P_ -= 0.01 * (m_ / (1 - 0.9 ** t)) / (np.sqrt(v_ / (1 - 0.999 ** t)) + 1e-8)
+    if t == 1:
+        print(f"    Adam 训练 LoRA（r = 3，n = 200，B 初始为 0）")
+tr_gd = np.mean((X @ A @ Bm - R) ** 2); tr_rrr = np.mean((X @ rrr(X, R, r) - R) ** 2)
+print(f"    4000 步后训练 MSE {tr_gd:.4f}，降秩回归 {tr_rrr:.4f}；测试 MSE {np.mean((Xt @ A @ Bm - Ft) ** 2):.4f} vs {np.mean((Xt @ rrr(X, R, r) - Ft) ** 2):.4f}")</code></pre>
+<div class="code-out" id="out-c13">[1] 手算 BPE：Sennrich 等（2016）的玩具语料 low×5, lower×2, newest×6, widest×3（_ 为词尾标记）
+    #1: e+s → es (9)；top-4 [('e·s', 9), ('s·t', 9), ('t·_', 9), ('w·e', 8)]
+    #2: es+t → est (9)；top-4 [('es·t', 9), ('t·_', 9), ('l·o', 7), ('o·w', 7)]
+    #3: est+_ → est_ (9)；top-4 [('est·_', 9), ('l·o', 7), ('o·w', 7), ('e·w', 6)]
+    #4: l+o → lo (7)；top-4 [('l·o', 7), ('o·w', 7), ('e·w', 6), ('n·e', 6)]
+    #5: lo+w → low (7)；top-4 [('lo·w', 7), ('e·w', 6), ('n·e', 6), ('w·est_', 6)]
+    #6: e+w → ew (6)；top-4 [('e·w', 6), ('n·e', 6), ('w·est_', 6), ('low·_', 5)]
+    #7: ew+est_ → ewest_ (6)；top-4 [('ew·est_', 6), ('n·ew', 6), ('low·_', 5), ('d·est_', 3)]
+    #8: n+ewest_ → newest_ (6)；top-4 [('n·ewest_', 6), ('low·_', 5), ('d·est_', 3), ('i·d', 3)]
+    #9: low+_ → low_ (5)；top-4 [('low·_', 5), ('d·est_', 3), ('i·d', 3), ('w·i', 3)]
+    #10: d+est_ → dest_ (3)；top-4 [('d·est_', 3), ('i·d', 3), ('w·i', 3), ('e·r', 2)]
+    10 次合并后的切分： {'low_': 'low_', 'lower_': 'low e r _', 'newest_': 'newest_', 'widest_': 'w i dest_'}
+    未见过的词：lowest → low est_ ；  newer → n ew e r _
+
+[2] 在文法语料上训练 BPE（2 000 句，约 40% 为中文；按空格预切分，中文整句是一个「词」）
+    训练句子示例：'a trader started buying bitcoin after the rally'；'the fund priced cheaper futures when prices were lower'
+    不同的「词」790 个，词出现总次数 10250，基础字符表 103 个（含 _）
+    前 12 次合并：['he', 's_', 'the', 'the_', 'er', 'in', 't_', 'ke', 'd_', 'g_', 'ing_', 'er_']
+    merges=  0  vocab=103  test tokens=14209  chars/token=1.00  EN tokens/word=6.49  ZH tokens/sent=14.76
+    merges= 25  vocab=128  test tokens= 9792  chars/token=1.45  EN tokens/word=4.07  ZH tokens/sent=14.76
+    merges= 50  vocab=153  test tokens= 8238  chars/token=1.72  EN tokens/word=3.22  ZH tokens/sent=14.76
+    merges=100  vocab=203  test tokens= 6308  chars/token=2.25  EN tokens/word=2.28  ZH tokens/sent=13.34
+    merges=200  vocab=303  test tokens= 4228  chars/token=3.36  EN tokens/word=1.57  ZH tokens/sent=8.44
+    merges=400  vocab=503  test tokens= 2281  chars/token=6.23  EN tokens/word=1.00  ZH tokens/sent=2.84
+    rebalancing → rebalanc | ing_
+    hedgers → he | d | g | ers_
+    交易员在暴跌之前买入了比特币 → 交易员在 | 暴跌之前 | 买入 | 了 | 比 | 特 | 币_
+    UTF-8：一个汉字 3 字节，一个英文字母 1 字节
+
+[3] 交叉熵 = 熵 + KL；困惑度的手算
+    p = [0.5  0.25 0.15 0.1 ]，q = [0.4 0.3 0.2 0.1]
+    H(p) = 1.2080，KL(p‖q) = 0.0228，H(p,q) = 1.2308，H + KL = 1.2308（nats）
+    n =     100：样本平均 −log q = 1.2949（→ 1.2308）
+    n =   10000：样本平均 −log q = 1.2259（→ 1.2308）
+    n = 1000000：样本平均 −log q = 1.2309（→ 1.2308）
+    4-token 句子「比特币 | 价格 | 再次 | 上涨」，模型给出的条件概率 [0.2 0.5 0.1 0.4]
+    每个 token 的 −log p：[1.6094 0.6931 2.3026 0.9163]，平均 1.3804 nats = 1.9914 bits
+    PPL = exp(平均 NLL) = 3.9764 = (∏p)^(-1/4) = 3.9764
+
+[4] 字符级 n-gram 语言模型（加 k 平滑），训练 2 000 句 / 测试 400 句
+    字符表 V = 104（均匀模型的困惑度 = 104）
+    k = 1.0（train/test PPL）：n=1: 33.25/34.40  n=2: 6.16/6.14  n=3: 3.19/3.21  n=4: 2.81/2.87  n=5: 3.04/3.13  n=6: 3.40/3.54  n=7: 3.80/4.01
+    k = 0.01（train/test PPL）：n=1: 33.25/34.41  n=2: 5.53/5.48  n=3: 2.36/2.36  n=4: 1.67/1.69  n=5: 1.53/1.55  n=6: 1.47/1.53  n=7: 1.44/1.53
+    200 句，k = 0.01：n=1: 31.73/34.65  n=2: 5.56/5.65  n=3: 2.40/2.61  n=4: 1.72/2.05  n=5: 1.60/2.11  n=6: 1.56/2.32  n=7: 1.55/2.58
+    softmax 二元模型（logits 矩阵 104×104，梯度下降 3000 步）训练交叉熵 1.7110；计数 MLE 的条件经验熵 1.7084（下界，差 0.0026）
+
+[5] 温度：p_T ∝ exp(z/T)。一个下一 token 的 logits 例子
+    T = 0.1 ：max p = 1.000，H = 0.003 nats，e^H = 1.00，top-p=0.9 保留 1 个
+    T = 0.5 ：max p = 0.782，H = 0.715 nats，e^H = 2.04，top-p=0.9 保留 2 个
+    T = 1.0 ：max p = 0.500，H = 1.478 nats，e^H = 4.38，top-p=0.9 保留 4 个
+    T = 1.5 ：max p = 0.359，H = 1.846 nats，e^H = 6.33，top-p=0.9 保留 6 个
+    T = 3.0 ：max p = 0.215，H = 2.171 nats，e^H = 8.77，top-p=0.9 保留 8 个
+
+[6] 数据缩放：Zipf 分布的上下文 + 有噪声的下一 token；加 k 计数模型的期望测试损失 L(D)
+    K = 3000 个上下文（频率 ∝ 秩^(−s)），V = 8，噪声 ε = 0.2：不可约损失 = 条件熵 H = 0.8896 nats
+    s = 1.3：L(D) 在 D = 1e2, 1e4, 1e6 处 = 1.3827, 0.9960, 0.8915
+           拟合 E + B·D^(−β)：E = 0.8460（真值 0.8896），β = 0.277（未见上下文的理论指数 1 − 1/s = 0.231）
+           忽略 E 的对数直线：斜率 -0.042，外推 L(1e9) = 0.6468（&lt; H = 0.8896）
+    s = 2.0：L(D) 在 D = 1e2, 1e4, 1e6 处 = 1.0368, 0.9041, 0.8908
+           拟合 E + B·D^(−β)：E = 0.8893（真值 0.8896），β = 0.500（未见上下文的理论指数 1 − 1/s = 0.500）
+           忽略 E 的对数直线：斜率 -0.012，外推 L(1e9) = 0.8090（&lt; H = 0.8896）
+
+[7] Chinchilla：L(N, D) = E + A/N^α + B/D^β，约束 C = 6ND（Hoffmann et al. 2022 的参数化拟合）
+    闭式解：N* = G·(C/6)^0.452，D* = G⁻¹·(C/6)^0.548，G = (αA/(βB))^(1/(α+β)) = 1.3447
+    C = 1.00e+20：N* = 6.449e+08（数值最小化 6.449e+08），D* = 2.585e+10，D*/N* = 40.1，L* = 2.5998
+    C = 1.00e+22：N* = 5.160e+09（数值最小化 5.160e+09），D* = 3.230e+11，D*/N* = 62.6，L* = 2.1386
+    C = 5.88e+23：N* = 3.249e+10（数值最小化 3.249e+10），D* = 3.016e+12，D*/N* = 92.8，L* = 1.9300
+    C = 1.00e+25：N* = 1.168e+11（数值最小化 1.168e+11），D* = 1.427e+13，D*/N* = 122.1，L* = 1.8453
+    Chinchilla（N = 70e9, D = 1.4e12）：C = 6ND = 5.880e+23，D/N = 20，L = 1.9366
+    Gopher    （N = 280e9, D = 300e9）：C = 6ND = 5.040e+23，D/N = 1.07，L = 1.9933
+    N = 0.5·N*：损失增加 0.0056
+    N = 2.0·N*：损失增加 0.0054
+
+[8] SFT 的损失掩码：只在回答 token 上计算交叉熵
+    样本 A：提示 6 个 token（NLL 和 16.4），回答 7 个 token（NLL 和 4.7）
+    样本 B：提示 3 个 token（NLL 和 6.6），回答 12 个 token（NLL 和 7.9）
+    不掩码（所有 token 平均）：1.2714；提示 token 占梯度权重 0.321，占损失 0.646
+    掩码、按 token 平均：0.6632；掩码、先按样本平均再平均：0.6649（样本 A 每个回答 token 的权重 0.0714，B 为 0.0417）
+
+[9] LoRA：W = W₀ + (α/r)·B·A，B ∈ R^{d×r} 初始化为 0，A ∈ R^{r×k} 随机
+    d×k = 4096×4096，r = 8：全量 16,777,216，LoRA 65,536（0.3906%）
+    d×k = 4096×4096，r = 64：全量 16,777,216，LoRA 524,288（3.1250%）
+    d×k = 4096×11008，r = 8：全量 45,088,768，LoRA 120,832（0.2680%）
+    d×k = 4096×11008，r = 64：全量 45,088,768，LoRA 966,656（2.1439%）
+    40×40 的 ΔW（奇异值 3·0.6^i + 噪声）：前 6 个奇异值 [3.0225 1.8138 1.0991 0.6596 0.418  0.2842]
+    r =  1：‖ΔW − ΔW_r‖²/‖ΔW‖² = 0.38345，Σ_(i&gt;r) σᵢ²/Σσᵢ² = 0.38345，参数 80/1600
+    r =  2：‖ΔW − ΔW_r‖²/‖ΔW‖² = 0.16140，Σ_(i&gt;r) σᵢ²/Σσᵢ² = 0.16140，参数 160/1600
+    r =  4：‖ΔW − ΔW_r‖²/‖ΔW‖² = 0.05051，Σ_(i&gt;r) σᵢ²/Σσᵢ² = 0.05051，参数 320/1600
+    r =  8：‖ΔW − ΔW_r‖²/‖ΔW‖² = 0.02633，Σ_(i&gt;r) σᵢ²/Σσᵢ² = 0.02633，参数 640/1600
+    r = 16：‖ΔW − ΔW_r‖²/‖ΔW‖² = 0.01001，Σ_(i&gt;r) σᵢ²/Σσᵢ² = 0.01001，参数 1280/1600
+    降秩回归：d_in = d_out = 30，真实 ΔW = 秩 3 + 小的满秩扰动，噪声 σ = 1；测试 MSE（每个输出维度，不含噪声）
+      n =   40：r=1: 15.223  r=2: 5.800  r=3: 0.461  r=5: 1.099  r=10: 2.276  r=30: 3.370
+      n =  100：r=1: 14.391  r=2: 5.202  r=3: 0.135  r=5: 0.204  r=10: 0.324  r=30: 0.440
+      n = 1000：r=1: 14.008  r=2: 5.071  r=3: 0.067  r=5: 0.058  r=10: 0.043  r=30: 0.031
+    Adam 训练 LoRA（r = 3，n = 200，B 初始为 0）
+    4000 步后训练 MSE 1.0190，降秩回归 1.0190；测试 MSE 0.1017 vs 0.1017</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 合并顺序与手算一致。[2] 词表名额先给了英文：合并 200 次时，英文每词的 token 数只剩原来的四分之一，中文每句还剩一半多。[3] $H+\mathrm{KL}=H(p,q)$；四个 token 的句子困惑度是 3.976。</li>
+  <li>[4] 平滑太重会毁掉高阶模型，$k=1$ 时最佳阶数只有 4；数据太少会过拟合，200 句时高阶的测试困惑度回升。用梯度下降训练的 softmax 二元模型，交叉熵比直接计数只高 0.003，两种办法殊途同归。[5] 温度从 0.1 升到 3，等效候选数从 1 增加到约 8.8。</li>
+  <li>[6] 曲线确实是幂律时（$s=2$），拟合的 $\hat E$ 与真值只差 0.0003；形状不符时（$s=1.3$），$\hat E$ 偏低 0.04 左右。不带 $E$ 的纯幂律外推，两种情形都跌破了 $E$。[7] 闭式 $N^*$ 与数值最小化一致；$N$ 偏离最优 2 倍，损失只增加约 0.005。</li>
+  <li>[8] 三种 SFT 损失是 1.2714、0.6632、0.6649。[9] 截断误差等于尾部奇异值平方和（除以总平方和）。$n=40$ 时，秩 3 的测试误差是 0.46，全量微调是 3.37，低秩约束的好处很大。Adam 训练的 LoRA 达到了降秩回归的全局最优。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>跨分词器比较困惑度。</strong>看到模型 B 的困惑度更低，就说 B 更好。可是困惑度按 token 平均，token 切得碎，数字自然就低。应比较每字符或每字节的比特数，或直接比较下游任务。</li>
+  <li><strong>把损失的微小下降当成进步。</strong>损失是用有限样本算的，本身有噪声（图 3）。下降还可能来自测试集污染，或对重复数据的记忆。要在去重、无污染的验证集上看，并确认下降超过了噪声的范围。</li>
+  <li><strong>用不带常数项的幂律外推。</strong>以为双对数图上的直线可以一直延长。损失有下界 $E$，直线外推会高估大规模下的收益（图 7）。应该用带 $E$ 的公式拟合，并且对外推结果留有余地。</li>
+  <li><strong>把 Chinchilla 最优当作唯一正确的规模。</strong>它只算了训练的账。推理成本高、或高质量数据不够时，最优选择会变，要按自己的约束重新算。</li>
+  <li><strong>SFT 时对提示也算损失，或忘了训练结束符。</strong>前一种错误让长提示主导梯度，后一种让模型停不下来。应该把提示的掩码设为 0，把回答连同结束符设为 1。</li>
+  <li><strong>认为 LoRA 的秩越小越好或越大越好。</strong>秩太小表达不了需要的改变，太大又会过拟合（图 11）。应该用验证集来选；要学大量新知识时，秩要取大一些。</li>
+  <li><strong>把温度当作训练超参数。</strong>温度只在解码时使用，不改变模型。评估困惑度要用模型本身的分布，也就是 $T=1$。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>语料：hug ×10、pug ×5、pun ×12、bun ×4、hugs ×5（词尾加结束符 <code>_</code>）。按「频数最大、并列取字典序最小」的规则做 4 次 BPE 合并，写出每次合并的对与频数，以及 hugs 最终的切分。再用这些合并规则编码新词 bugs。</p>
+  <details><summary>查看答案</summary>
+    <p>每次都重新数一遍相邻对，挑最大的合并。</p>
+    <p>第 1 次：$(u,g)$ 出现在 hug、pug、hugs 中，$10+5+5=20$ 次，最大，得到 <code>ug</code>。</p>
+    <p>第 2 次：$(n,\_)$ 与 $(u,n)$ 都出现在 pun、bun 中，都是 $12+4=16$ 次。并列时比较首字符，$n\lt u$，所以合并出 <code>n_</code>。</p>
+    <p>第 3 次：$(u,n\_)=16$ 最大，得到 <code>un_</code>。</p>
+    <p>第 4 次：$(h,ug)=15$ 与 $(ug,\_)=15$ 并列。$h\lt ug$，得到 <code>hug</code>。</p>
+    <p>所以 hugs 切分为 <code>hug s _</code>。bugs 里没有 hug，只能用上 <code>ug</code> 这条规则，编码为 <code>b ug s _</code>。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>模型给一个 4-token 句子里各个正确 token 的条件概率为 0.25、0.6、0.05、0.5。求平均负对数似然（NLL，单位 nats）和困惑度。若这 4 个 token 一共 10 个字符，每字符比特数是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>先求每个 token 的 $-\ln p$，平均后取指数得困惑度；再把总和换成比特，除以字符数。</p>
+    <p>$-\ln$ 值依次为 1.3863、0.5108、2.9957、0.6931，和为 5.5860，平均 1.3965，$\mathrm{PPL}=e^{1.3965}=4.04$。总比特数 $5.5860/\ln2=8.059$，除以 10 个字符得 0.806 bpc。</p>
+    <p>也就是说，模型每一步相当于在约 4 个候选里猜，平均每个字符花 0.8 比特。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>$p$ 和 $q$ 是同一组结果上的两个概率分布，交叉熵 $H(p,q)=-\sum_jp_j\log q_j$。证明：固定 $p$，让 $q$ 在所有概率分布（概率单纯形）中变动，$H(p,q)$ 在 $q=p$ 处最小。并说明这与「极大似然估计的多项分布概率是样本频率」的关系。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>办法一：用分解。</strong>$H(p,q)=H(p)+\mathrm{KL}(p\|q)$。$H(p)$ 与 $q$ 无关，$\mathrm{KL}\ge0$ 且仅在 $q=p$ 时为 0，所以最小点就是 $q=p$。</p>
+    <p><strong>办法二：用拉格朗日乘子。</strong>约束是 $q$ 加起来等于 1，所以求解 $\min-\sum p_j\log q_j+\lambda(\sum q_j-1)$。对 $q_j$ 求导，令 $-p_j/q_j+\lambda=0$，得 $q_j=p_j/\lambda$。两边对 $j$ 求和，左边是 1，右边是 $1/\lambda$，所以 $\lambda=1$，$q_j=p_j$。</p>
+    <p><strong>与极大似然的关系。</strong>把 $p$ 取成经验分布 $\hat p$，也就是样本频率，$H(\hat p,q)$ 正好是多项分布的平均负对数似然。它在 $q=\hat p$ 处最小，所以极大似然估计就是样本频率。n-gram 用计数来估计概率，道理就在这里。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>3.5 节用拉格朗日乘子，在算力 $6ND=C$ 固定时最小化损失 $L=E+AN^{-\alpha}+BD^{-\beta}$。改用「代入法」重做：令 $D=C/(6N)$，把 $L$ 写成只含 $N$ 的函数，对 $\log N$ 求导求最小值，得到同样的 $N^*$。再证明 $\alpha=\beta$ 时 $D^*/N^*$ 与 $C$ 无关。</p>
+  <details><summary>查看答案</summary>
+    <p>代入后 $L(N)=E+AN^{-\alpha}+B(6N/C)^{\beta}$。令 $u=\log N$，则 $N=e^u$，$N$ 的幂对 $u$ 求导只是乘上指数：</p>
+    <p>$$dL/du=-\alpha AN^{-\alpha}+\beta B(6N/C)^{\beta}=0$$</p>
+    <p>因为 $(6N/C)^\beta=D^{-\beta}$，这就是 $\alpha AN^{-\alpha}=\beta BD^{-\beta}$，与拉格朗日条件相同。把 $N$ 集中到一边，得 $N^{\alpha+\beta}=\frac{\alpha A}{\beta B}(C/6)^{\beta}$，所以 $N^*=G(C/6)^{\beta/(\alpha+\beta)}$，其中 $G=\big(\frac{\alpha A}{\beta B}\big)^{1/(\alpha+\beta)}$。</p>
+    <p>二阶导 $\alpha^2AN^{-\alpha}+\beta^2BD^{-\beta}\gt 0$，确实是最小值。</p>
+    <p>$\alpha=\beta$ 时两个指数都是 1/2：$N^*=G(C/6)^{1/2}$，$D^*=G^{-1}(C/6)^{1/2}$。相除后 $C$ 约掉，$D^*/N^*=G^{-2}=(B/A)^{1/\alpha}$，与 $C$ 无关。含义是：算力再多，每个参数该读的 token 数也不变。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>训练算力预算 $C=10^{24}$ FLOPs，算力公式为 $C\approx6ND$（$N$ 是参数量，$D$ 是训练 token 数）。按「每参数 20 个 token」的经验法则，模型应有多少参数、训练多少 token？</p>
+  <details><summary>查看答案</summary>
+    <p>两个条件解两个未知数。把 $D=20N$ 代入算力公式，$C=6N\cdot20N=120N^2$，所以 $N=\sqrt{10^{24}/120}=9.13\times10^{10}$，约 910 亿参数；$D=1.83\times10^{12}$，约 1.8 万亿 token。注意 $N$ 与 $C$ 的平方根成正比，算力加到 4 倍，模型只该大一倍。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>一个 32 层的模型，隐藏维度 4096。在每层注意力的 $W_q$ 与 $W_v$（都是 $4096\times4096$ 的矩阵）上加秩 $r=8$ 的 LoRA。可训练参数一共多少？与这些矩阵的全量参数相比占多少？</p>
+  <details><summary>查看答案</summary>
+    <p>先算一个矩阵，再乘以矩阵的个数。每个矩阵要 $r(d+k)=8\times(4096+4096)=65\,536$ 个参数，32 层、每层 2 个，共 $32\times2\times65\,536=4\,194\,304$（约 420 万）。这些矩阵的全量参数是 $32\times2\times4096^2=1.07\times10^9$，占比 $0.39\%$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>LoRA 的改变量是 $\frac\alpha rBA$。若把 $A$ 与 $B$ 都初始化为 0 会怎样？若都随机初始化又会怎样？</p>
+  <details><summary>查看答案</summary>
+    <p><strong>都为 0</strong>：记 $G$ 为损失对整个改变量的梯度，则 $\partial\mathcal L/\partial B=\frac\alpha rGA^\top=0$，$\partial\mathcal L/\partial A=\frac\alpha rB^\top G=0$。两个梯度恒为 0，参数永远不动。这个点并不是最优解，只是一个梯度为 0 的鞍点。</p>
+    <p><strong>都随机</strong>：训练开始时 $\Delta W=\frac\alpha rBA\ne0$，模型一上来就被随机扰动，偏离了预训练的起点。这相当于先注入噪声，再花力气去修复。</p>
+    <p>$B=0$、$A$ 随机，既保证起点不变，又让梯度可以流动。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>两个模型在同一份测试文本上评测，分词器不同。模型 A 平均每 token 4 个字符，测试困惑度 12；模型 B 平均每 token 2.5 个字符，困惑度 6。哪个模型对文本的建模更好？</p>
+  <details><summary>查看答案</summary>
+    <p>分词器不同，困惑度不能直接比，要换算成每字符比特数。每 token 的比特数是 $\log_2\mathrm{PPL}$，再除以每 token 的字符数：A 为 $\log_212/4=0.896$，B 为 $\log_26/2.5=1.034$。</p>
+    <p>A 更好。描述同样的文本，A 用的总比特数更少，尽管 A 的每 token 困惑度是 B 的两倍。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Murphy PML</strong> 第 1 卷 <em>An Introduction</em>（2022）第 4 章（MLE）、第 6 章（信息论）、第 15 章（序列模型、Transformer 与语言模型）；第 2 卷 <em>Advanced Topics</em>（2023）第 22 章（自回归模型）。<strong>ESL / ISLR</strong> 不涉及语言模型；ISLR 2e 第 10 章（深度学习）可作背景，降秩回归见 ESL §3.7。</li>
+  <li>Sennrich, Haddow &amp; Birch (2016) Neural Machine Translation of Rare Words with Subword Units；Kudo (2018) Subword Regularization（Unigram）；Kudo &amp; Richardson (2018) SentencePiece；Radford et al. (2019) Language Models are Unsupervised Multitask Learners（字节级 BPE）。</li>
+  <li>Jurafsky &amp; Martin <em>Speech and Language Processing</em>（第 3 版草稿）第 3 章：n-gram、平滑与困惑度的经典讲解。</li>
+  <li>Kaplan et al. (2020) Scaling Laws for Neural Language Models；Hoffmann et al. (2022) Training Compute-Optimal Large Language Models（Chinchilla）；Besiroglu et al. (2024) Chinchilla Scaling: A Replication Attempt；Muennighoff et al. (2023) Scaling Data-Constrained Language Models；Hutter (2021) Learning Curve Theory。</li>
+  <li>Lee et al. (2022) Deduplicating Training Data Makes Language Models Better；Holtzman et al. (2020) The Curious Case of Neural Text Degeneration（top-p）。</li>
+  <li>Ouyang et al. (2022) Training Language Models to Follow Instructions with Human Feedback（InstructGPT）；Wei et al. (2022) Finetuned Language Models Are Zero-Shot Learners（FLAN）；Zhou et al. (2023) LIMA: Less Is More for Alignment。</li>
+  <li>Hu et al. (2021) LoRA: Low-Rank Adaptation of Large Language Models；Aghajanyan et al. (2020) Intrinsic Dimensionality Explains the Effectiveness of Language Model Fine-Tuning；Dettmers et al. (2023) QLoRA；Izenman (1975) Reduced-Rank Regression for the Multivariate Linear Model。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const LN2 = Math.LN2;
+
+  /* ====================== 文法语料（与 Python 的 Mulberry32 逐位相同） ====================== */
+  const SUBJ = ['the trader', 'a trader', 'traders', 'the buyer', 'buyers', 'the seller', 'sellers', 'the market maker', 'market makers', 'the fund', 'funds', 'the analyst', 'analysts', 'the miner', 'miners'];
+  const VPAST = ['bought', 'sold', 'traded', 'hedged', 'priced', 'watched', 'tracked', 'shorted', 'rebalanced', 'liquidated'];
+  const VING = ['buying', 'selling', 'trading', 'hedging', 'pricing', 'watching', 'tracking', 'shorting', 'rebalancing', 'liquidating'];
+  const OBJ = ['bitcoin', 'ether', 'tokens', 'stablecoins', 'futures', 'options', 'the newest tokens', 'the riskiest options', 'cheaper futures', 'the lowest bids', 'the highest offers', 'liquid pairs', 'volatile pairs'];
+  const TIME = ['after the rally', 'before the crash', 'during the selloff', 'when prices were lower', 'when volatility was higher', 'as liquidity was thinning', 'while the market was falling', 'while the market was rising', 'at the open', 'near the close'];
+  const ADJ = ['cheaper', 'riskier', 'safer', 'higher', 'lower', 'faster', 'slower', 'more volatile', 'less liquid'];
+  const ZS = ['交易员', '做市商', '基金', '分析师', '矿工', '散户', '机构', '量化基金'];
+  const ZT = ['在上涨之后', '在暴跌之前', '在抛售期间', '在价格较低时', '在波动率较高时', '在流动性变差时', '在开盘时', '在收盘前'];
+  const ZV = ['买入了', '卖出了', '对冲了', '减持了', '增持了', '观察了', '做空了', '清算了'];
+  const ZO = ['比特币', '以太坊', '稳定币', '期货', '期权', '现货', '永续合约', '新代币'];
+  function sentence(R) {
+    if (R.random() < 0.4) { const a = R.choice(ZS), b = R.choice(ZT), c = R.choice(ZV), d = R.choice(ZO); return a + b + c + d; }
+    const k = R.int(4);
+    if (k === 0) { const a = R.choice(SUBJ), b = R.choice(VPAST), c = R.choice(OBJ), d = R.choice(TIME); return `${a} ${b} ${c} ${d}`; }
+    if (k === 1) { const a = R.choice(SUBJ), b = R.choice(VING), c = R.choice(OBJ), d = R.choice(TIME); return `${a} started ${b} ${c} ${d}`; }
+    if (k === 2) { const a = R.choice(SUBJ), b = R.choice(VING), c = R.choice(OBJ); return `${a} kept ${b} ${c}`; }
+    const a = R.choice(OBJ), b = R.choice(ADJ), c = R.choice(TIME); return `${a} looked ${b} ${c}`;
+  }
+  const corpus = (seed, n) => { const R = SC.rng(seed); return M.range(0, n).map(() => sentence(R)); };
+  const TRAIN = corpus(13, 2000), TEST = corpus(14, 400);
+  const wordFreqs = (sents) => { const m = new Map(); sents.forEach(s => s.split(' ').forEach(w => m.set(w, (m.get(w) || 0) + 1))); return m; };
+  const isAscii = (w) => /^[\x00-\x7f]*$/.test(w);
+
+  /* ====================== BPE（整数符号；并列时按字典序取最小的对） ====================== */
+  const EOW = '_';
+  function bpeTrain(freqs, nMerges, extra) {
+    const sym = [], id = new Map();
+    const sid = (s) => { if (!id.has(s)) { id.set(s, sym.length); sym.push(s); } return id.get(s); };
+    const enc = (w) => Array.from(w).concat([EOW]).map(sid);
+    const words = [...freqs].map(([w, f]) => ({ s: enc(w), f }));
+    const ex = (extra || []).map(([w, f, tag]) => ({ s: enc(w), f, tag }));
+    const merges = [], snaps = [], stats = [];
+    const record = () => { if (!extra) return; const st = {}; ex.forEach(e => { st[e.tag] = (st[e.tag] || 0) + e.f * e.s.length; }); stats.push(st); };
+    record();
+    for (let step = 0; step < nMerges; step++) {
+      const pairs = new Map();
+      for (const w of words) for (let i = 0; i < w.s.length - 1; i++) { const key = w.s[i] * 100000 + w.s[i + 1]; pairs.set(key, (pairs.get(key) || 0) + w.f); }
+      if (!pairs.size) break;
+      let best = -1, bc = -1;
+      for (const [k, c] of pairs) {
+        if (c > bc) { best = k; bc = c; }
+        else if (c === bc) { const a1 = sym[Math.floor(k / 100000)], b1 = sym[k % 100000], a0 = sym[Math.floor(best / 100000)], b0 = sym[best % 100000]; if (a1 < a0 || (a1 === a0 && b1 < b0)) best = k; }
+      }
+      if (bc < 2) break;
+      const a = Math.floor(best / 100000), b = best % 100000, ab = sid(sym[a] + sym[b]);
+      if (!extra) snaps.push({ pairs: [...pairs].map(([k, c]) => [sym[Math.floor(k / 100000)], sym[k % 100000], c]), best: [sym[a], sym[b], bc], words: words.map(w => w.s.map(i => sym[i])) });
+      merges.push([sym[a], sym[b]]);
+      const mw = (s) => { const o = []; for (let i = 0; i < s.length; i++) { if (i < s.length - 1 && s[i] === a && s[i + 1] === b) { o.push(ab); i++; } else o.push(s[i]); } return o; };
+      words.forEach(w => { w.s = mw(w.s); }); ex.forEach(e => { e.s = mw(e.s); });
+      record();
+    }
+    return { merges, snaps, stats, finalWords: words.map(w => w.s.map(i => sym[i])), freqs: words.map(w => w.f) };
+  }
+  function bpeEncode(word, merges, m) {
+    let s = Array.from(word).concat([EOW]);
+    for (let j = 0; j < Math.min(m, merges.length); j++) { const [a, b] = merges[j], o = []; for (let i = 0; i < s.length; i++) { if (i < s.length - 1 && s[i] === a && s[i + 1] === b) { o.push(a + b); i++; } else o.push(s[i]); } s = o; }
+    return s;
+  }
+
+  /* ====================== 图 1：玩具 BPE ====================== */
+  const TOY = new Map([['low', 5], ['lower', 2], ['newest', 6], ['widest', 3]]);
+  const toyRes = bpeTrain(TOY, 10);
+  (function () {
+    const s = { m: 0 };
+    const ro = SC.readout('ro-bpe-toy');
+    const words = ['low', 'lower', 'newest', 'widest'];
+    let sl;
+    const anim = SC.animator('ctl-bpe-toy', { step: () => { if (s.m >= 10) return false; s.m++; sl.set(s.m, false); ch.update(); return s.m < 10; }, reset: () => { s.m = 0; sl.set(0, false); ch.update(); }, interval: 900 });
+    sl = SC.slider('ctl-bpe-toy', { label: '已合并次数', min: 0, max: 10, step: 1, value: 0, onInput: v => { s.m = v; ch.update(); } });
+    const ch = SC.chart('ch-bpe-toy', P => {
+      const m = s.m, cur = m < toyRes.snaps.length ? toyRes.snaps[m] : null;
+      const segs = words.map(w => bpeEncode(w, toyRes.merges, m).join(' '));
+      const learned = toyRes.merges.slice(0, m).map(([a, b]) => `<code>${a}+${b}</code>`).join(' → ') || '（尚无）';
+      ro.set(`已学到的合并（词表 $${11 + m}$ 个符号）：${learned}<br>当前切分：${words.map((w, i) => `${w}×${TOY.get(w)}：<code>${segs[i]}</code>`).join('；')}<br>新词：lowest → <code>${bpeEncode('lowest', toyRes.merges, m).join(' ')}</code>；newer → <code>${bpeEncode('newer', toyRes.merges, m).join(' ')}</code>${cur ? ` &nbsp;·&nbsp; 下一步合并：<code>${cur.best[0]}+${cur.best[1]}</code>（频数 ${cur.best[2]}）` : ' &nbsp;·&nbsp; 已完成 10 次合并'}`);
+      if (!cur) return { data: [{ type: 'bar', x: [], y: [] }], layout: { xaxis: { title: { text: '相邻对的频数' } }, annotations: [{ text: '10 次合并已完成', xref: 'paper', yref: 'paper', x: 0.5, y: 0.5, showarrow: false, font: { size: 16, color: P.ink2 } }] } };
+      const top = cur.pairs.slice().sort((p, q) => q[2] - p[2] || (p[0] < q[0] ? -1 : p[0] > q[0] ? 1 : p[1] < q[1] ? -1 : 1)).slice(0, 10).reverse();
+      return { data: [{ type: 'bar', orientation: 'h', y: top.map(p => `${p[0]} · ${p[1]}`), x: top.map(p => p[2]), marker: { color: top.map(p => (p[0] === cur.best[0] && p[1] === cur.best[1] ? P.c[1] : P.c[0])) }, text: top.map(p => String(p[2])), textposition: 'outside', hovertemplate: '%{y}: %{x}<extra></extra>' }],
+        layout: { showlegend: false, margin: { l: 110 }, xaxis: { title: { text: '相邻对的加权频数' }, range: [0, 11] }, yaxis: { type: 'category' } } };
+    });
+  })();
+
+  /* ====================== 图 2：语料上的 BPE ====================== */
+  const FR = wordFreqs(TRAIN), FRT = wordFreqs(TEST);
+  const testExtra = [...FRT].map(([w, f]) => [w, f, isAscii(w) ? 'en' : 'zh']);
+  const nEnWords = M.sum(testExtra.filter(e => e[2] === 'en').map(e => e[1])), nZhWords = M.sum(testExtra.filter(e => e[2] === 'zh').map(e => e[1]));
+  const nTestChars = M.sum(testExtra.map(e => e[1] * (Array.from(e[0]).length + 1)));
+  const nEnChars = M.sum(testExtra.filter(e => e[2] === 'en').map(e => e[1] * (e[0].length + 1))), nZhChars = nTestChars - nEnChars;
+  const corpRes = bpeTrain(FR, 400, testExtra);
+  const baseVocab = new Set([EOW]); FR.forEach((f, w) => Array.from(w).forEach(c => baseVocab.add(c)));
+  (function () {
+    const s = { m: 200 };
+    const ro = SC.readout('ro-bpe-corpus');
+    SC.slider('ctl-bpe-corpus', { label: '合并次数', min: 0, max: 400, step: 5, value: s.m, onInput: v => { s.m = v; chC.update(); chS.update(); } });
+    const ms = M.range(0, corpRes.stats.length);
+    const chC = SC.chart('ch-bpe-curve', P => {
+      const en = ms.map(m => nEnChars / corpRes.stats[m].en), zh = ms.map(m => nZhChars / corpRes.stats[m].zh), st = corpRes.stats[s.m];
+      ro.set(`合并 $${s.m}$ 次：词表 $${baseVocab.size + s.m}$ &nbsp;·&nbsp; 测试集 token 数 $${st.en + st.zh}$（字符级为 $${corpRes.stats[0].en + corpRes.stats[0].zh}$） &nbsp;·&nbsp; 英文平均每词 $${F(st.en / nEnWords, 2)}$ 个 token，中文平均每句 $${F(st.zh / nZhWords, 2)}$ 个 token &nbsp;·&nbsp; 最近学到的合并：${corpRes.merges.slice(Math.max(0, s.m - 6), s.m).map(p => `<code>${p[0] + p[1]}</code>`).join(' ') || '—'}`);
+      return { data: [{ x: ms, y: en, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '英文' }, { x: ms, y: zh, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '中文' }, { x: [s.m, s.m], y: [1, 7], mode: 'lines', line: { color: P.ink2, dash: 'dot' }, showlegend: false, hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '合并次数' } }, yaxis: { title: { text: '平均每个 token 的字符数（含词尾符）' }, range: [0.8, 7] } } };
+    });
+    const EX = ['rebalancing', 'hedgers', 'liquidity', '交易员在暴跌之前买入了比特币', '量化基金在开盘时做空了永续合约'];
+    const chS = SC.chart('ch-bpe-seg', P => {
+      const segs = EX.map(w => bpeEncode(w, corpRes.merges, s.m)), mx = Math.max(...segs.map(v => v.length)), lab = EX.map((w, i) => `${w.length > 8 ? w.slice(0, 7) + '…' : w}（${segs[i].length}）`);
+      const data = M.range(0, mx).map(j => ({ type: 'bar', orientation: 'h', y: lab, x: segs.map(v => (j < v.length ? Array.from(v[j]).length : 0)), text: segs.map(v => (j < v.length ? v[j] : '')), textposition: 'inside', insidetextanchor: 'middle', textfont: { size: 11, color: '#fff' }, marker: { color: j % 2 ? P.c[0] : P.c[2], line: { color: P.surface, width: 1.5 } }, hovertemplate: '%{text}<extra></extra>', showlegend: false }));
+      return { data, layout: { barmode: 'stack', margin: { l: 150 }, xaxis: { title: { text: '字符位置（每个色块是一个 token）' } }, yaxis: { autorange: 'reversed' } } };
+    });
+  })();
+
+  /* ====================== 图 3：交叉熵 = 熵 + KL ====================== */
+  const Hent = (p) => -M.sum(p.map(v => (v > 0 ? v * Math.log(v) : 0)));
+  const CEf = (p, q) => -M.sum(p.map((v, i) => (v > 0 ? v * Math.log(q[i]) : 0)));
+  const KLf = (p, q) => M.sum(p.map((v, i) => (v > 0 ? v * Math.log(v / q[i]) : 0)));
+  (function () {
+    const p = [0.5, 0.25, 0.15, 0.10], RR = { uni: [0.25, 0.25, 0.25, 0.25], rev: [0.10, 0.15, 0.25, 0.5] };
+    const s = { lam: 0.3, r: 'uni', n: 200 };
+    const ro = SC.readout('ro-ce');
+    let R0;
+    SC.slider('ctl-ce', { label: '偏移 λ', min: 0, max: 1, step: 0.01, value: s.lam, fmt: v => v.toFixed(2), onInput: v => { s.lam = v; up(); } });
+    SC.segmented('ctl-ce', { label: '错误分布 r', options: [{ value: 'uni', label: '均匀' }, { value: 'rev', label: '反向' }], value: s.r, onChange: v => { s.r = v; up(); } });
+    SC.slider('ctl-ce', { label: '样本量 n（对数）', min: 1, max: 4.5, step: 0.05, value: Math.log10(s.n), fmt: v => String(Math.round(10 ** v)), onInput: v => { s.n = Math.round(10 ** v); up(); } });
+    const seeder = SC.seedControl('ctl-ce', { seed: 31, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const qOf = (lam) => p.map((v, i) => (1 - lam) * v + lam * RR[s.r][i]);
+    const draw = (R, n, q) => { let t = 0; for (let i = 0; i < n; i++) { const u = R.random(); let c = 0, j = 0; while (j < 3 && u > c + p[j]) { c += p[j]; j++; } t -= Math.log(q[j]); } return t / n; };
+    function up() { chB.update(); chC.update(); }
+    const chB = SC.chart('ch-ce-bar', P => { const q = qOf(s.lam), lab = ['token 1', 'token 2', 'token 3', 'token 4'];
+      return { data: [{ type: 'bar', x: lab, y: p, name: '真实 p', marker: { color: P.c[0] } }, { type: 'bar', x: lab, y: q, name: '模型 q', marker: { color: P.c[1] } }], layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, yaxis: { title: { text: '概率' }, range: [0, 0.65] } } }; });
+    const chC = SC.chart('ch-ce-curve', P => { const ls = M.linspace(0, 1, 101), ce = ls.map(l => CEf(p, qOf(l))), H = Hent(p), q = qOf(s.lam), R = SC.rng(R0);
+      const pts = M.linspace(0, 1, 11).map(l => draw(R, s.n, qOf(l))), R2 = SC.rng(R0 + 7), mc = draw(R2, s.n, q);
+      ro.set(`$\\lambda=${F(s.lam, 2)}$：$H(p)=${F(H, 4)}$，$\\mathrm{KL}(p\\|q)=${F(KLf(p, q), 4)}$，$H(p)+\\mathrm{KL}=${F(H + KLf(p, q), 4)}$，$H(p,q)=${F(CEf(p, q), 4)}$ nats &nbsp;·&nbsp; 从 $p$ 抽 $n=${s.n}$ 个 token 的平均 $-\\log q$：$${F(mc, 4)}$`);
+      return { data: [{ x: ls, y: ce, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'H(p,q)' }, { x: [0, 1], y: [H, H], mode: 'lines', line: { color: P.c[0], dash: 'dash' }, name: 'H(p)' }, { x: M.linspace(0, 1, 11), y: pts, mode: 'markers', marker: { color: P.ink2, size: 7 }, name: `样本平均（n=${s.n}）` }, { x: [s.lam], y: [CEf(p, q)], mode: 'markers', marker: { color: P.c[1], size: 12, symbol: 'diamond' }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'λ' } }, yaxis: { title: { text: 'nats / token' }, range: [0.9, s.r === 'rev' ? 2.2 : 1.6] } } }; });
+  })();
+
+  /* ====================== 图 4：困惑度 ====================== */
+  (function () {
+    const toks = ['比特币', '价格', '再次', '上涨'], s = { p: [0.2, 0.5, 0.1, 0.4], V: 50000 };
+    const ro = SC.readout('ro-ppl');
+    toks.forEach((t, i) => SC.slider('ctl-ppl', { label: `p(${t})`, min: 0.001, max: 1, step: 0.001, value: s.p[i], fmt: v => v.toFixed(3), onInput: v => { s.p[i] = v; ch.update(); } }));
+    SC.segmented('ctl-ppl', { label: '词表 V', options: [{ value: 1000, label: '1 000' }, { value: 50000, label: '50 000' }], value: s.V, onChange: v => { s.V = +v; ch.update(); } });
+    const ch = SC.chart('ch-ppl', P => { const nll = s.p.map(v => -Math.log(v)), L = M.mean(nll), ppl = Math.exp(L);
+      ro.set(`每个 token 的 $-\\ln p$：${nll.map(v => `$${F(v, 4)}$`).join('、')} &nbsp;·&nbsp; 平均 $\\mathcal L=${F(L, 4)}$ nats $=${F(L / LN2, 4)}$ bits &nbsp;·&nbsp; $\\mathrm{PPL}=e^{\\mathcal L}=${F(ppl, 4)}$ &nbsp;·&nbsp; 几何平均概率 $${F(1 / ppl, 4)}$ &nbsp;·&nbsp; 均匀模型 $\\mathrm{PPL}=V=${s.V}$（$\\ln V=${F(Math.log(s.V), 3)}$）`);
+      return { data: [{ type: 'bar', x: toks, y: nll, marker: { color: nll.map(v => (v > 3 ? P.c[7] : P.c[0])) }, text: nll.map(v => v.toFixed(3)), textposition: 'outside', hovertemplate: '%{x}: −ln p = %{y:.4f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: L, y1: L, line: { color: P.c[1], dash: 'dash', width: 2 } }], annotations: [{ xref: 'paper', x: 1, y: L, text: `平均 ${L.toFixed(3)}`, showarrow: false, xanchor: 'right', yanchor: 'bottom', font: { color: P.c[1] } }], yaxis: { title: { text: '−ln p（nats）' }, range: [0, 7.8] } } }; });
+  })();
+
+  /* ====================== 图 5：n-gram ====================== */
+  const BOS = '\n';
+  const CHARS = new Set([BOS]); TRAIN.concat(TEST).forEach(s => Array.from(s).forEach(c => CHARS.add(c)));
+  const VC = CHARS.size;
+  function ngramTables(train, test, maxN) {
+    const out = [];
+    for (let n = 1; n <= maxN; n++) {
+      const cnt = new Map(), ctx = new Map(), pad = BOS.repeat(n - 1);
+      const iter = (data, fn) => data.forEach(s => { const t = Array.from(pad + s + BOS); for (let i = n - 1; i < t.length; i++) { const h = t.slice(i - n + 1, i).join(''); fn(h, t[i]); } });
+      iter(train, (h, x) => { const k = h + '\u0002' + x; cnt.set(k, (cnt.get(k) || 0) + 1); ctx.set(h, (ctx.get(h) || 0) + 1); });
+      const arr = (data) => { const a = [], b = []; iter(data, (h, x) => { a.push(cnt.get(h + '\u0002' + x) || 0); b.push(ctx.get(h) || 0); }); return [a, b]; };
+      out.push({ tr: arr(train), te: arr(test) });
+    }
+    return out;
+  }
+  const pplOf = ([a, b], k) => { let t = 0; for (let i = 0; i < a.length; i++) t -= Math.log((a[i] + k) / (b[i] + k * VC)); return Math.exp(t / a.length); };
+  const NG = { 2000: ngramTables(TRAIN, TEST, 7) };
+  (function () {
+    const s = { k: 0.01, nt: 2000 };
+    const ro = SC.readout('ro-ngram');
+    SC.slider('ctl-ngram', { label: '平滑 k（对数）', min: -3, max: 0.3, step: 0.05, value: -2, fmt: v => SC.fmt(10 ** v, 3), onInput: v => { s.k = 10 ** v; ch.update(); } });
+    SC.segmented('ctl-ngram', { label: '训练句数', options: [{ value: 200, label: '200' }, { value: 2000, label: '2 000' }], value: s.nt, onChange: v => { s.nt = +v; if (!NG[s.nt]) NG[s.nt] = ngramTables(TRAIN.slice(0, s.nt), TEST, 7); ch.update(); } });
+    const ch = SC.chart('ch-ngram', P => { const T = NG[s.nt], ns = M.range(1, 8), tr = T.map(t => pplOf(t.tr, s.k)), te = T.map(t => pplOf(t.te, s.k)), best = te.indexOf(Math.min(...te));
+      ro.set(`字符表 $V=${VC}$ &nbsp;·&nbsp; $k=${F(s.k, 3)}$，训练 $${s.nt}$ 句：测试困惑度最低的阶数 $n=${best + 1}$（$${F(te[best], 3)}$） &nbsp;·&nbsp; 各阶训练 / 测试：${ns.map(n => `$${F(tr[n - 1], 2)}/${F(te[n - 1], 2)}$`).join('、')}`);
+      return { data: [{ x: ns, y: tr, mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: '训练集' }, { x: ns, y: te, mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '测试集' }, { x: [1, 7], y: [VC, VC], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: `均匀模型（V=${VC}）` }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'n-gram 的阶数 n' }, dtick: 1 }, yaxis: { title: { text: '困惑度（对数）' }, type: 'log', range: [0, Math.log10(150)] } } }; });
+  })();
+
+  /* ====================== 图 6：温度 ====================== */
+  const ZL = [3.0, 2.2, 1.5, 1.0, 0.4, 0.0, -0.5, -1.0, -1.5, -2.0], ZW = ['上涨', '下跌', '震荡', '突破', '回落', '企稳', '暴涨', '暴跌', '横盘', '归零'];
+  const softT = (z, T) => { const m = Math.max(...z), e = z.map(v => Math.exp((v - m) / T)), s = M.sum(e); return e.map(v => v / s); };
+  function decodeDist(T, topk, topp) { const p = softT(ZL, T), o = M.range(0, p.length).sort((i, j) => p[j] - p[i]); let keep = new Set(o.slice(0, topk)); let c = 0; const kp = new Set(); for (const i of o) { kp.add(i); c += p[i]; if (topp < 1 && c >= topp - 1e-12) break; } keep = new Set([...keep].filter(i => kp.has(i))); const z = M.sum([...keep].map(i => p[i])); return { p, q: p.map((v, i) => (keep.has(i) ? v / z : 0)), kept: keep.size, cut: Math.max(0, 1 - z) }; }
+  (function () {
+    const s = { T: 1, k: 10, pp: 1 };
+    const ro = SC.readout('ro-temp');
+    let R0;
+    SC.slider('ctl-temp', { label: '温度 T', min: 0.05, max: 3, step: 0.05, value: s.T, fmt: v => v.toFixed(2), onInput: v => { s.T = v; ch.update(); } });
+    SC.segmented('ctl-temp', { label: 'top-k', options: [{ value: 10, label: '全部' }, { value: 5, label: '5' }, { value: 3, label: '3' }, { value: 1, label: '1' }], value: s.k, onChange: v => { s.k = +v; ch.update(); } });
+    SC.slider('ctl-temp', { label: 'top-p', min: 0.3, max: 1, step: 0.05, value: s.pp, fmt: v => v.toFixed(2), onInput: v => { s.pp = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-temp', { seed: 61, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-temp', P => { const d = decodeDist(s.T, s.k, s.pp), H = Hent(d.q), R = SC.rng(R0), cnt = ZW.map(() => 0);
+      for (let i = 0; i < 50; i++) { const u = R.random(); let c = 0, j = 0; while (j < 9 && u > c + d.q[j]) { c += d.q[j]; j++; } cnt[j]++; }
+      ro.set(`调整后：最大概率 $${F(Math.max(...d.q), 3)}$，熵 $H=${F(H, 3)}$ nats，等效候选数 $e^H=${F(Math.exp(H), 2)}$，保留 $${d.kept}$ 个候选（截掉的概率 $${F(d.cut, 3)}$） &nbsp;·&nbsp; 抽 50 次：${ZW.map((w, i) => (cnt[i] ? `${w}×${cnt[i]}` : '')).filter(Boolean).join('，')}`);
+      const p1 = softT(ZL, 1);
+      return { data: [{ type: 'bar', x: ZW, y: p1, name: '原分布（T = 1）', marker: { color: SC.alpha(P.ink2, 0.35) } }, { type: 'bar', x: ZW, y: d.q, name: '调整后', marker: { color: P.c[0] }, text: d.q.map(v => (v > 0.005 ? v.toFixed(3) : '')), textposition: 'outside' }],
+        layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '候选的下一个 token' } }, yaxis: { title: { text: '概率' }, range: [0, 1.1] } } }; });
+  })();
+
+  /* ====================== 图 7：缩放律 ====================== */
+  const KZ = 3000, VZ = 8, KS = 0.5;
+  function expLoss(D, sZ, eps) {
+    const w = M.range(1, KZ + 1).map(i => i ** -sZ), W = M.sum(w);
+    const lg = (n) => { const qc = (n * (1 - eps) + KS) / (n + VZ * KS), qo = (n * eps / (VZ - 1) + KS) / (n + VZ * KS); return -(1 - eps) * Math.log(qc) - eps * Math.log(qo); };
+    let tot = 0;
+    for (let c = 0; c < KZ; c++) { const pi = w[c] / W, lam = D * pi; let v;
+      if (lam < 40) { v = 0; const nmax = Math.floor(lam + 12 * Math.sqrt(lam) + 15); for (let n = 0; n < nmax; n++) v += Math.exp(n * Math.log(lam) - lam - M.lgamma(n + 1)) * lg(n); }
+      else v = lg(lam);
+      tot += pi * v; }
+    return tot;
+  }
+  const Htrue = (eps) => -(1 - eps) * Math.log(1 - eps) - eps * Math.log(eps / (VZ - 1));
+  function solve3(A, b) { const m = A.map((r, i) => r.concat([b[i]])); for (let i = 0; i < 3; i++) { let p = i; for (let j = i + 1; j < 3; j++) if (Math.abs(m[j][i]) > Math.abs(m[p][i])) p = j; [m[i], m[p]] = [m[p], m[i]]; for (let j = i + 1; j < 3; j++) { const f = m[j][i] / m[i][i]; for (let k = i; k < 4; k++) m[j][k] -= f * m[i][k]; } } const x = [0, 0, 0]; for (let i = 2; i >= 0; i--) { let t = m[i][3]; for (let k = i + 1; k < 3; k++) t -= m[i][k] * x[k]; x[i] = t / m[i][i]; } return x; }
+  /* Levenberg–Marquardt 拟合 L = E + B·D^(−β)（与 scipy curve_fit 相同的最小二乘目标） */
+  function fitPow(Ds, Ls, p0 = [1, 10, 0.5]) {
+    let p = p0.slice(), lam = 1e-3;
+    const sse = (q) => M.sum(Ds.map((D, i) => (q[0] + q[1] * D ** -q[2] - Ls[i]) ** 2));
+    let cur = sse(p);
+    for (let it = 0; it < 2000; it++) {
+      const J = Ds.map(D => [1, D ** -p[2], -p[1] * D ** -p[2] * Math.log(D)]), r = Ds.map((D, i) => p[0] + p[1] * D ** -p[2] - Ls[i]);
+      const JTJ = [0, 1, 2].map(a => [0, 1, 2].map(b => M.sum(J.map(j => j[a] * j[b])))), g = [0, 1, 2].map(a => M.sum(J.map((j, i) => j[a] * r[i])));
+      const A = JTJ.map((row, a) => row.map((v, b) => v + (a === b ? lam * v : 0))), dlt = solve3(A, g.map(v => -v)), np = p.map((v, i) => v + dlt[i]), ns = sse(np);
+      if (Number.isFinite(ns) && ns < cur) { const rel = (cur - ns) / Math.max(cur, 1e-300); p = np; cur = ns; lam = Math.max(lam / 3, 1e-12); if (rel < 1e-14) break; } else { lam *= 4; if (lam > 1e12) break; }
+    }
+    return { E: p[0], B: p[1], b: p[2], sse: cur };
+  }
+  const DS = M.linspace(2, 6.5, 14).map(v => 10 ** v);
+  (function () {
+    const s = { s: 2, eps: 0.2, noise: 0 };
+    const ro = SC.readout('ro-scale');
+    let R0, base;
+    const recompute = () => { base = DS.map(D => expLoss(D, s.s, s.eps)); };
+    SC.slider('ctl-scale', { label: 'Zipf 指数 s', min: 1.1, max: 3, step: 0.1, value: s.s, fmt: v => v.toFixed(1), onInput: v => { s.s = v; recompute(); up(); } });
+    SC.slider('ctl-scale', { label: '数据噪声 ε', min: 0.05, max: 0.5, step: 0.05, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; recompute(); up(); } });
+    SC.slider('ctl-scale', { label: '实验噪声（相对）', min: 0, max: 0.02, step: 0.001, value: s.noise, fmt: v => (100 * v).toFixed(1) + '%', onInput: v => { s.noise = v; up(); } });
+    const seeder = SC.seedControl('ctl-scale', { seed: 71, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    recompute();
+    let Ls, fit, lin;
+    function comp() { const R = SC.rng(R0); Ls = base.map(v => v * (1 + s.noise * R.normal())); fit = fitPow(DS, Ls);
+      const x = DS.map(Math.log), y = Ls.map(Math.log), mx = M.mean(x), my = M.mean(y), b1 = M.sum(x.map((v, i) => (v - mx) * (y[i] - my))) / M.sum(x.map(v => (v - mx) ** 2)); lin = { a: my - b1 * mx, b: b1 }; }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-scale-l', P => { const H = Htrue(s.eps), xs = M.linspace(2, 9, 120).map(v => 10 ** v);
+      ro.set(`真实不可约损失 $E=H=${F(H, 4)}$ &nbsp;·&nbsp; 拟合 $E+BD^{-\\beta}$：$\\hat E=${F(fit.E, 4)}$，$\\hat\\beta=${F(fit.b, 3)}$（未见上下文的理论指数 $1-1/s=${F(1 - 1 / s.s, 3)}$） &nbsp;·&nbsp; 忽略 $E$ 的直线：斜率 $${F(lin.b, 3)}$，外推到 $D=10^9$ 得 $${F(Math.exp(lin.a + lin.b * Math.log(1e9)), 4)}$${Math.exp(lin.a + lin.b * Math.log(1e9)) < H ? '（低于 $E$，不可能）' : ''} &nbsp;·&nbsp; $L(10^4)=${F(expLoss(1e4, s.s, s.eps), 4)}$`);
+      return { data: [{ x: DS, y: Ls, mode: 'markers', marker: { color: P.c[0], size: 8 }, name: '期望测试损失' }, { x: xs, y: xs.map(D => fit.E + fit.B * D ** -fit.b), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '拟合 E + B/D^β' }, { x: xs, y: xs.map(D => Math.exp(lin.a + lin.b * Math.log(D))), mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dot' }, name: '纯幂律（忽略 E）' }, { x: [xs[0], xs[xs.length - 1]], y: [H, H], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实 E' }],
+        layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '训练 token 数 D（对数）' }, type: 'log' }, yaxis: { title: { text: '测试损失（nats）' } } } }; });
+    const chR = SC.chart('ch-scale-r', P => { const H = Htrue(s.eps), ex = Ls.map(v => v - H), b = 1 - 1 / s.s, ref = DS.map(D => ex[0] * (D / DS[0]) ** -b);
+      return { data: [{ x: DS, y: ex.map(v => (v > 0 ? v : null)), mode: 'markers+lines', marker: { color: P.c[0], size: 7 }, line: { color: P.c[0] }, name: 'L − E（真）' }, { x: DS, y: ref, mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '斜率 −(1 − 1/s)' }],
+        layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: 'D（对数）' }, type: 'log' }, yaxis: { title: { text: '超额损失（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 8：Chinchilla ====================== */
+  const CH = { E: 1.69, A: 406.4, B: 410.7 };
+  const chinOpt = (C, al, be) => { const G = (al * CH.A / (be * CH.B)) ** (1 / (al + be)), N = G * (C / 6) ** (be / (al + be)), D = (C / 6) ** (al / (al + be)) / G; return { N, D, G }; };
+  const Lnd = (N, D, al, be) => CH.E + CH.A / N ** al + CH.B / D ** be;
+  (function () {
+    const s = { lc: 23.77, al: 0.34, be: 0.28 };
+    const ro = SC.readout('ro-chin');
+    SC.slider('ctl-chin', { label: '算力 log₁₀C', min: 19, max: 26, step: 0.01, value: s.lc, fmt: v => v.toFixed(2), onInput: v => { s.lc = v; up(); } });
+    SC.slider('ctl-chin', { label: 'α', min: 0.2, max: 0.5, step: 0.01, value: s.al, fmt: v => v.toFixed(2), onInput: v => { s.al = v; up(); } });
+    SC.slider('ctl-chin', { label: 'β', min: 0.2, max: 0.5, step: 0.01, value: s.be, fmt: v => v.toFixed(2), onInput: v => { s.be = v; up(); } });
+    function up() { chC.update(); chU.update(); }
+    const gx = M.linspace(7, 13, 90), gy = M.linspace(8, 15, 90);
+    const chC = SC.chart('ch-chin-c', P => { const C = 10 ** s.lc, o = chinOpt(C, s.al, s.be), L = Lnd(o.N, o.D, s.al, s.be), lc6 = Math.log10(C / 6);
+      const Z = gy.map(y => gx.map(x => Lnd(10 ** x, 10 ** y, s.al, s.be)));
+      const path = M.linspace(19, 26, 30).map(lc => chinOpt(10 ** lc, s.al, s.be));
+      ro.set(`$C=${F(C, 3)}$ FLOPs：$N^*=${F(o.N, 3)}$，$D^*=${F(o.D, 3)}$，$D^*/N^*=${F(o.D / o.N, 1)}$，$L^*=${F(L, 4)}$ &nbsp;·&nbsp; 最优点处 $\\alpha A/N^\\alpha=${F(s.al * CH.A / o.N ** s.al, 4)}$，$\\beta B/D^\\beta=${F(s.be * CH.B / o.D ** s.be, 4)}$（相等） &nbsp;·&nbsp; Chinchilla（$7\\times10^{10}$，$1.4\\times10^{12}$）$L=${F(Lnd(7e10, 1.4e12, s.al, s.be), 4)}$，Gopher（$2.8\\times10^{11}$，$3\\times10^{11}$）$L=${F(Lnd(2.8e11, 3e11, s.al, s.be), 4)}$`);
+      return { data: [{ type: 'contour', x: gx, y: gy, z: Z, colorscale: SC.sequentialScale(P), reversescale: true, contours: { start: 1.8, end: 4, size: 0.1, coloring: 'heatmap', showlabels: true, labelfont: { size: 10, color: P.ink } }, line: { width: 0.6, color: SC.alpha(P.ink, 0.35) }, showscale: false, hovertemplate: 'log N=%{x:.2f}, log D=%{y:.2f}<br>L=%{z:.4f}<extra></extra>' },
+        { x: [7, 13], y: [lc6 - 7, lc6 - 13], mode: 'lines', line: { color: P.c[1], width: 3 }, name: '等算力线 6ND = C' },
+        { x: [7, 13], y: [7 + Math.log10(20), 13 + Math.log10(20)], mode: 'lines', line: { color: P.ink, dash: 'dash', width: 1.5 }, name: 'D = 20N' },
+        { x: path.map(o2 => Math.log10(o2.N)), y: path.map(o2 => Math.log10(o2.D)), mode: 'lines', line: { color: P.c[7], width: 2, dash: 'dot' }, name: '最优路径' },
+        { x: [Math.log10(o.N)], y: [Math.log10(o.D)], mode: 'markers', marker: { symbol: 'star', size: 18, color: P.c[3], line: { color: P.ink, width: 1 } }, name: '最优点' },
+        { x: [Math.log10(7e10), Math.log10(2.8e11)], y: [Math.log10(1.4e12), Math.log10(3e11)], mode: 'markers+text', text: ['Chinchilla', 'Gopher'], textposition: 'top center', textfont: { color: P.ink }, marker: { size: 10, color: [P.c[2], P.c[4]], line: { color: P.ink, width: 1 } }, name: '实际模型' }],
+        layout: { legend: { orientation: 'h', y: 1.2, font: { size: 11 } }, xaxis: { title: { text: 'log₁₀ N（参数）' }, range: [7, 13] }, yaxis: { title: { text: 'log₁₀ D（token）' }, range: [8, 15] } } }; });
+    const chU = SC.chart('ch-chin-u', P => { const C = 10 ** s.lc, o = chinOpt(C, s.al, s.be), xs = M.linspace(Math.log10(o.N) - 1.5, Math.log10(o.N) + 1.5, 120), ys = xs.map(x => Lnd(10 ** x, C / (6 * 10 ** x), s.al, s.be));
+      return { data: [{ x: xs, y: ys, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '固定 C 的损失' }, { x: [Math.log10(o.N)], y: [Lnd(o.N, o.D, s.al, s.be)], mode: 'markers', marker: { symbol: 'star', size: 16, color: P.c[3], line: { color: P.ink, width: 1 } }, name: 'N*' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'log₁₀ N（D = C / 6N）' } }, yaxis: { title: { text: 'L(N, C/6N)' } } } }; });
+  })();
+
+  /* ====================== 图 9：SFT 掩码 ====================== */
+  const SFT = {
+    A: { p: [['[用户]', 4.1], ['什么', 3.6], ['是', 2.9], ['止损', 3.3], ['？', 2.2], ['[助手]', 0.3]], r: [['预先', 1.2], ['设定', 0.8], ['的', 0.4], ['卖出', 0.9], ['价位', 1.1], ['。', 0.2], ['[EOS]', 0.1]] },
+    B: { p: [['[用户]', 3.8], ['杠杆？', 2.5], ['[助手]', 0.3]], r: [['杠杆', 0.9], ['是', 1.5], ['用', 0.7], ['借来', 0.3], ['的', 0.5], ['资金', 0.6], ['放大', 0.8], ['仓位', 1.0], ['，', 0.4], ['盈亏', 0.6], ['同比放大', 0.5], ['[EOS]', 0.1]] },
+  };
+  function sftLoss(mode, doc) {
+    const ex = ['A', 'B'].map(k => ({ k, p: SFT[k].p.map(t => t[1]).concat(k === 'A' ? M.range(0, doc).map(() => 2.5) : []), r: SFT[k].r.map(t => t[1]) }));
+    const all = ex.flatMap(e => e.p.length + e.r.length), totTok = M.sum(all);
+    if (mode === 'none') { const L = M.sum(ex.map(e => M.sum(e.p) + M.sum(e.r))) / totTok, np = M.sum(ex.map(e => e.p.length)); return { L, share: np / totTok, wA: 1 / totTok, wB: 1 / totTok }; }
+    if (mode === 'tok') { const nr = M.sum(ex.map(e => e.r.length)); return { L: M.sum(ex.map(e => M.sum(e.r))) / nr, share: 0, wA: 1 / nr, wB: 1 / nr }; }
+    return { L: M.mean(ex.map(e => M.mean(e.r))), share: 0, wA: 1 / (2 * ex[0].r.length), wB: 1 / (2 * ex[1].r.length) };
+  }
+  (function () {
+    const s = { mode: 'none', doc: 0 };
+    const ro = SC.readout('ro-sft');
+    SC.segmented('ctl-sft', { label: '损失', options: [{ value: 'none', label: '不掩码' }, { value: 'tok', label: '掩码·按 token 平均' }, { value: 'seq', label: '掩码·按样本平均' }], value: s.mode, onChange: v => { s.mode = v; ch.update(); } });
+    SC.slider('ctl-sft', { label: '样本 A 的附加文档长度', min: 0, max: 100, step: 5, value: s.doc, onInput: v => { s.doc = v; ch.update(); } });
+    const ch = SC.chart('ch-sft', P => { const r = sftLoss(s.mode, s.doc), xs = [], ys = [], cols = [], lines = [], hov = [];
+      const push = (lab, v, role, k) => { const masked = s.mode !== 'none' && role === 'p'; xs.push(lab); ys.push(v); const c = role === 'p' ? P.ink2 : P.c[0]; cols.push(masked ? SC.alpha(c, 0.08) : c); lines.push(c); hov.push(`${role === 'p' ? '提示' : '回答'}${masked ? '（掩码，权重 0）' : `，每 token 权重 ${(s.mode === 'none' ? r.wA : k === 'A' ? r.wA : r.wB).toFixed(4)}`}`); };
+      ['A', 'B'].forEach(k => { SFT[k].p.forEach((t, i) => { push(`${k}${i + 1} ${t[0]}`, t[1], 'p', k); if (k === 'A' && i === 4 && s.doc > 0) push(`A 文档×${s.doc}`, 2.5, 'p', k); }); SFT[k].r.forEach((t, i) => push(`${k}${SFT[k].p.length + i + 1} ${t[0]}`, t[1], 'r', k)); });
+      ro.set(`批次损失 $${F(r.L, 4)}$ &nbsp;·&nbsp; 提示 token 占梯度权重 $${F(r.share, 3)}$ &nbsp;·&nbsp; 一个回答 token 的权重：样本 A $${F(r.wA, 4)}$，样本 B $${F(r.wB, 4)}$${s.doc ? ` &nbsp;·&nbsp; 附加文档 ${s.doc} 个 token（图中合并为一根柱子）` : ''}`);
+      return { data: [{ type: 'bar', x: xs, y: ys, marker: { color: cols, line: { color: lines, width: 1.5 } }, customdata: hov, hovertemplate: '%{x}: NLL %{y}<br>%{customdata}<extra></extra>' }],
+        layout: { showlegend: false, margin: { b: 110 }, xaxis: { tickangle: -60, tickfont: { size: 10.5 }, type: 'category' }, yaxis: { title: { text: '每个 token 的 NLL' }, range: [0, 4.6] } } }; });
+  })();
+
+  /* ====================== 线性代数小工具 ====================== */
+  const zeros = (r, c) => M.range(0, r).map(() => new Array(c).fill(0));
+  const matmul = (A, B) => { const n = A.length, m = B[0].length, k = B.length, C = zeros(n, m); for (let i = 0; i < n; i++) for (let t = 0; t < k; t++) { const a = A[i][t]; if (a === 0) continue; const Bt = B[t], Ci = C[i]; for (let j = 0; j < m; j++) Ci[j] += a * Bt[j]; } return C; };
+  const tr = (A) => A[0].map((_, j) => A.map(r => r[j]));
+  const fro2 = (A) => M.sum(A.map(r => M.sum(r.map(v => v * v))));
+  /* 对称矩阵的 Jacobi 特征分解：返回按特征值降序的 {vals, vecs(列)} */
+  function symEig(S0) {
+    const n = S0.length, S = S0.map(r => r.slice()), V = M.range(0, n).map(i => M.range(0, n).map(j => (i === j ? 1 : 0)));
+    for (let sweep = 0; sweep < 60; sweep++) {
+      let off = 0; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) off += S[i][j] ** 2;
+      if (off < 1e-22 * (1 + fro2(S))) break;
+      for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) {
+        if (Math.abs(S[p][q]) < 1e-300) continue;
+        const th = (S[q][q] - S[p][p]) / (2 * S[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), sn = t * c;
+        for (let k = 0; k < n; k++) { const a = S[k][p], b = S[k][q]; S[k][p] = c * a - sn * b; S[k][q] = sn * a + c * b; }
+        for (let k = 0; k < n; k++) { const a = S[p][k], b = S[q][k]; S[p][k] = c * a - sn * b; S[q][k] = sn * a + c * b; }
+        for (let k = 0; k < n; k++) { const a = V[k][p], b = V[k][q]; V[k][p] = c * a - sn * b; V[k][q] = sn * a + c * b; }
+      }
+    }
+    const o = M.range(0, n).sort((i, j) => S[j][j] - S[i][i]);
+    return { vals: o.map(i => S[i][i]), vecs: o.map(i => V.map(r => r[i])) };
+  }
+  const gauss = (R, r, c, sc = 1) => M.range(0, r).map(() => M.range(0, c).map(() => sc * R.normal()));
+  function orth(R, n) { const Q = []; for (let j = 0; j < n; j++) { let v = M.range(0, n).map(() => R.normal()); for (const q of Q) { const d = M.sum(v.map((x, i) => x * q[i])); v = v.map((x, i) => x - d * q[i]); } const nv = Math.sqrt(M.sum(v.map(x => x * x))); Q.push(v.map(x => x / nv)); } return tr(Q); }
+  /* 截断误差：||W − W V_r V_rᵀ||²（V_r 为 WᵀW 的前 r 个特征向量） */
+  function truncErr(W, vecs, r) { const Vr = vecs.slice(0, r), P = matmul(matmul(W, tr(Vr)), Vr); return fro2(W.map((row, i) => row.map((v, j) => v - P[i][j]))); }
+
+  /* ====================== 图 10：LoRA 参数量与截断 SVD ====================== */
+  (function () {
+    const s = { d: 12, k: 12, r: 8, rho: 0.6 };
+    const ro = SC.readout('ro-lora-svd');
+    let W, eig, errs;
+    SC.slider('ctl-lora-svd', { label: 'd = 2^', min: 8, max: 14, step: 1, value: s.d, fmt: v => String(2 ** v), onInput: v => { s.d = v; chP.update(); } });
+    SC.slider('ctl-lora-svd', { label: 'k = 2^', min: 8, max: 14, step: 1, value: s.k, fmt: v => String(2 ** v), onInput: v => { s.k = v; chP.update(); } });
+    SC.slider('ctl-lora-svd', { label: '秩 r', min: 1, max: 64, step: 1, value: s.r, onInput: v => { s.r = v; chP.update(); chE.update(); } });
+    SC.slider('ctl-lora-svd', { label: '奇异值衰减 ρ', min: 0.3, max: 0.98, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; build(); chE.update(); } });
+    const seeder = SC.seedControl('ctl-lora-svd', { seed: 101, fixed: false, onResample: R => { basis(R); build(); chE.update(); } });
+    let U0, V0, NZ;
+    function basis(R) { U0 = orth(R, 40); V0 = orth(R, 40); NZ = gauss(R, 40, 40, 0.02); }
+    basis(seeder.rng());
+    function build() {
+      W = U0.map((row, i) => row.map((_, j) => { let t = 0; for (let a = 0; a < 40; a++) t += U0[i][a] * 3 * s.rho ** a * V0[j][a]; return t + NZ[i][j]; }));
+      eig = symEig(matmul(tr(W), W)); const tot = fro2(W); errs = M.range(0, 41).map(r => (r === 0 ? 1 : truncErr(W, eig.vecs, r) / tot)); }
+    build();
+    const chP = SC.chart('ch-lora-p', P => { const d = 2 ** s.d, k = 2 ** s.k, rs = M.range(1, 257), full = d * k, lora = r => r * (d + k);
+      return { data: [{ x: rs, y: rs.map(() => full), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: `全量 d·k = ${full.toLocaleString()}` }, { x: rs, y: rs.map(lora), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'LoRA r(d + k)' }, { x: [s.r], y: [lora(s.r)], mode: 'markers', marker: { color: P.c[0], size: 11 }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '秩 r' }, type: 'log' }, yaxis: { title: { text: '可训练参数（对数）' }, type: 'log' } } }; });
+    const chE = SC.chart('ch-lora-e', P => { const tot = M.sum(eig.vals), en = eig.vals.map(v => v / tot), rr = Math.min(s.r, 40), tail = M.sum(eig.vals.slice(rr)) / tot, d = 2 ** s.d, k = 2 ** s.k, r95 = errs.findIndex(e => e < 0.05);
+      ro.set(`$d\\times k=${d}\\times${k}$，$r=${s.r}$：LoRA 参数 $${(s.r * (d + k)).toLocaleString()}$，占全量的 $${F(100 * s.r * (d + k) / (d * k), 3)}\\%$ &nbsp;·&nbsp; $40\\times40$ 的 $\\Delta W$，秩 $${rr}$ 截断：数值误差 $\\|\\Delta W-\\Delta W_r\\|_F^2/\\|\\Delta W\\|_F^2=${F(errs[rr], 5)}$，Eckart–Young 尾部 $\\sum_{i>r}\\sigma_i^2/\\sum\\sigma_i^2=${F(tail, 5)}$ &nbsp;·&nbsp; 误差降到 5% 以下需要 $r\\ge${r95}$`);
+      return { data: [{ type: 'bar', x: M.range(1, 41), y: en, name: '能量占比 σᵢ²/Σσ²', marker: { color: SC.alpha(P.c[0], 0.5) } }, { x: M.range(0, 41), y: errs, mode: 'lines+markers', marker: { size: 4 }, line: { color: P.c[1], width: 2.5 }, name: '秩 r 截断的相对误差' }, { x: [rr], y: [errs[rr]], mode: 'markers', marker: { color: P.c[1], size: 12, symbol: 'diamond' }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '秩 r / 奇异值序号 i' } }, yaxis: { title: { text: '比例' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 11：降秩回归 ====================== */
+  function cholSolve(A, B) { const n = A.length, L = zeros(n, n); for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) { let t = A[i][j]; for (let k = 0; k < j; k++) t -= L[i][k] * L[j][k]; L[i][j] = i === j ? Math.sqrt(Math.max(t, 1e-300)) : t / L[j][j]; }
+    const m = B[0].length, Y = zeros(n, m), X = zeros(n, m); for (let c = 0; c < m; c++) { for (let i = 0; i < n; i++) { let t = B[i][c]; for (let k = 0; k < i; k++) t -= L[i][k] * Y[k][c]; Y[i][c] = t / L[i][i]; } for (let i = n - 1; i >= 0; i--) { let t = Y[i][c]; for (let k = i + 1; k < n; k++) t -= L[k][i] * X[k][c]; X[i][c] = t / L[i][i]; } } return X; }
+  /* 返回各秩 r=1..d 的训练 / 测试 MSE */
+  function rrrCurve(X, Rm, Xt, Ft) { const d = X[0].length, Bols = cholSolve(matmul(tr(X), X), matmul(tr(X), Rm)), Fv = matmul(X, Bols), Fto = matmul(Xt, Bols), { vecs } = symEig(matmul(tr(Fv), Fv));
+    const ptr = zeros(X.length, d), pte = zeros(Xt.length, d), trE = [], teE = [];
+    for (let r = 0; r < d; r++) { const v = vecs[r], a = Fv.map(row => M.sum(row.map((x, j) => x * v[j]))), b = Fto.map(row => M.sum(row.map((x, j) => x * v[j])));
+      for (let i = 0; i < X.length; i++) for (let j = 0; j < d; j++) ptr[i][j] += a[i] * v[j];
+      for (let i = 0; i < Xt.length; i++) for (let j = 0; j < d; j++) pte[i][j] += b[i] * v[j];
+      trE.push(fro2(ptr.map((row, i) => row.map((x, j) => x - Rm[i][j]))) / (X.length * d)); teE.push(fro2(pte.map((row, i) => row.map((x, j) => x - Ft[i][j]))) / (Xt.length * d)); }
+    return { trE, teE, Bols }; }
+  function rrrTask(R, n, rs, sig, d = 30) { const dW0 = matmul(gauss(R, d, rs), gauss(R, rs, d)).map(r => r.map(v => v / Math.sqrt(rs))), E = gauss(R, d, d, 0.05), dW = dW0.map((r, i) => r.map((v, j) => v + E[i][j]));
+    const X = gauss(R, n, d), Xt = gauss(R, 500, d), Ft = matmul(Xt, dW), Rm = matmul(X, dW).map(r => r.map(v => v + sig * R.normal())); return { X, Rm, Xt, Ft }; }
+  (function () {
+    const s = { n: 40, rs: 3, sig: 1 };
+    const ro = SC.readout('ro-rrr');
+    let R0;
+    SC.slider('ctl-rrr', { label: '样本量 n', min: 40, max: 1000, step: 10, value: s.n, onInput: v => { s.n = v; ch.update(); } });
+    SC.slider('ctl-rrr', { label: '真实秩 r*', min: 1, max: 8, step: 1, value: s.rs, onInput: v => { s.rs = v; ch.update(); } });
+    SC.slider('ctl-rrr', { label: '噪声 σ', min: 0.2, max: 2, step: 0.1, value: s.sig, fmt: v => v.toFixed(1), onInput: v => { s.sig = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-rrr', { seed: 111, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-rrr', P => { const R = SC.rng(R0), reps = 5, trS = new Array(30).fill(0), teS = new Array(30).fill(0);
+      for (let k = 0; k < reps; k++) { const T = rrrTask(R, s.n, s.rs, s.sig), c = rrrCurve(T.X, T.Rm, T.Xt, T.Ft); c.trE.forEach((v, i) => (trS[i] += v / reps)); c.teE.forEach((v, i) => (teS[i] += v / reps)); }
+      const rs = M.range(1, 31), best = teS.indexOf(Math.min(...teS));
+      ro.set(`$n=${s.n}$，$r^*=${s.rs}$：测试误差最低的秩 $r=${best + 1}$（$${F(teS[best], 3)}$） &nbsp;·&nbsp; $r=r^*$：$${F(teS[s.rs - 1], 3)}$ &nbsp;·&nbsp; 全量微调 $r=30$：$${F(teS[29], 3)}$（是最优的 $${F(teS[29] / teS[best], 2)}$ 倍） &nbsp;·&nbsp; 参数：秩 $r$ 为 $60r$，全量 $900$`);
+      return { data: [{ x: rs, y: trS, mode: 'lines+markers', marker: { size: 5 }, line: { color: P.c[0], width: 2 }, name: '训练 MSE（含噪声）' }, { x: rs, y: teS, mode: 'lines+markers', marker: { size: 5 }, line: { color: P.c[1], width: 2.5 }, name: '测试 MSE（对真实信号）' }, { x: [best + 1], y: [teS[best]], mode: 'markers', marker: { symbol: 'star', size: 15, color: P.c[3], line: { color: P.ink, width: 1 } }, name: '最优秩' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.rs, x1: s.rs, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: 'LoRA 的秩 r（r = 30 即全量微调）' } }, yaxis: { title: { text: '均方误差（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 12：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 10, chapter: 'A07', tip: '交叉熵损失 = 平均负对数似然：预训练就是极大似然' },
+    { id: 'b06', label: 'B06 决策树', x: 9, y: 36, chapter: 'B06', tip: '熵 H(p)：不可约损失的来源' },
+    { id: 'b16', label: 'B16 生成模型', x: 9, y: 62, chapter: 'B16', tip: 'MLE ⇔ 最小化 KL(p‖q)，模式覆盖' },
+    { id: 'b11', label: 'B11 优化方法', x: 9, y: 88, chapter: 'B11', tip: 'Adam 的状态占用显存：LoRA 省掉的部分' },
+    { id: 'self', label: 'C13 LLM 训练 I', x: 47, y: 50, self: true, tip: 'BPE、交叉熵与困惑度、缩放律、SFT、LoRA' },
+    { id: 'b15', label: 'B15 Transformer', x: 47, y: 10, chapter: 'B15', tip: '因果 Transformer：每个位置一个 V 类 softmax' },
+    { id: 'b09', label: 'B09 降维', x: 47, y: 90, chapter: 'B09', tip: 'SVD 与 Eckart–Young：LoRA 是低秩近似' },
+    { id: 'c14', label: 'C14 LLM 训练 II', x: 86, y: 22, chapter: 'C14', tip: '在 SFT 之后：奖励模型、RLHF、DPO、评估' },
+    { id: 'c12', label: 'C12 强化学习', x: 86, y: 50, chapter: 'C12', tip: 'PPO：RLHF 中使用的策略优化方法' },
+    { id: 'c15', label: 'C15 表示与检索', x: 86, y: 78, chapter: 'C15', tip: 'embedding 与检索增强生成（RAG）' },
+  ], [
+    { from: 'a07', to: 'self' }, { from: 'b06', to: 'self' }, { from: 'b16', to: 'self' }, { from: 'b11', to: 'self' },
+    { from: 'b15', to: 'self' }, { from: 'b09', to: 'self' }, { from: 'self', to: 'c14' }, { from: 'c12', to: 'c14' }, { from: 'self', to: 'c15' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c13', () => {
+    const rows = [], R = SC.rng(1301);
+    const pyToy = ['es', 'est', 'est_', 'lo', 'low', 'ew', 'ewest_', 'newest_', 'low_', 'dest_'];
+    rows.push({ name: 'Python [1]：玩具语料 10 次合并一致', analytic: 10, numeric: toyRes.merges.filter((m, i) => m[0] + m[1] === pyToy[i]).length, tol: 0 });
+    rows.push({ name: '3.1 算例：lowest → low + est_（token 数 2）', analytic: 2, numeric: bpeEncode('lowest', toyRes.merges, 10).length, tol: 0 });
+    { const ex1 = bpeTrain(new Map([['hug', 10], ['pug', 5], ['pun', 12], ['bun', 4], ['hugs', 5]]), 4); rows.push({ name: '习题 1：合并 ug、n_、un_、hug', analytic: 4, numeric: ex1.merges.filter((m, i) => m[0] + m[1] === ['ug', 'n_', 'un_', 'hug'][i]).length, tol: 0 }); }
+    const pyM = ['he', 's_', 'the', 'the_', 'er', 'in', 't_', 'ke', 'd_', 'g_', 'ing_', 'er_'];
+    rows.push({ name: 'Python [2]：前 12 次合并一致', analytic: 12, numeric: corpRes.merges.slice(0, 12).filter((m, i) => m[0] + m[1] === pyM[i]).length, tol: 0 });
+    rows.push({ name: 'Python [2]：基础字符表 103 个', analytic: 103, numeric: baseVocab.size, tol: 0 });
+    [[0, 14209], [100, 6308], [200, 4228], [400, 2281]].forEach(([m, v]) => rows.push({ name: `Python [2]：${m} 次合并后 token 数`, analytic: v, numeric: corpRes.stats[m].en + corpRes.stats[m].zh, tol: 0 }));
+    { const p = [0.5, 0.25, 0.15, 0.10], q = [0.4, 0.3, 0.2, 0.1]; rows.push({ name: '$H(p,q)=H(p)+\\mathrm{KL}(p\\|q)$（Python [3]：1.2308）', analytic: CEf(p, q), numeric: Hent(p) + KLf(p, q), tol: 1e-12 }); rows.push({ name: 'Python [3]：$H(p,q)=1.2308$', analytic: 1.2308, numeric: CEf(p, q), tol: 5e-5 });
+      let t = 0; const n = 200000; for (let i = 0; i < n; i++) { const u = R.random(); let c = 0, j = 0; while (j < 3 && u > c + p[j]) { c += p[j]; j++; } t -= Math.log(q[j]); } rows.push({ name: '大数定律：样本平均 $-\\log q\\to H(p,q)$', analytic: CEf(p, q), numeric: t / n, tol: 0.006 });
+      rows.push({ name: '$\\min(0,\\mathrm{KL})=0$', analytic: 0, numeric: Math.min(0, KLf(p, q)), tol: 0 }); }
+    { const pr = [0.2, 0.5, 0.1, 0.4]; rows.push({ name: '3.3 算例：$\\mathrm{PPL}=e^{\\bar{\\mathcal L}}=3.9764$', analytic: 3.9764, numeric: Math.exp(-M.mean(pr.map(Math.log))), tol: 5e-5 }); rows.push({ name: '3.3：$e^{\\bar{\\mathcal L}}=(\\prod p_t)^{-1/T}$', analytic: Math.exp(-M.mean(pr.map(Math.log))), numeric: (0.2 * 0.5 * 0.1 * 0.4) ** -0.25, tol: 1e-12 }); rows.push({ name: '3.3：$p_3=0.001$ 时 PPL = 12.6', analytic: 12.6, numeric: Math.exp(-M.mean([0.2, 0.5, 0.001, 0.4].map(Math.log))), tol: 0.05 });
+      rows.push({ name: '均匀 7 选 1：PPL = 7', analytic: 7, numeric: Math.exp(-Math.log(1 / 7)), tol: 1e-12 }); rows.push({ name: '习题 2：PPL = 4.04', analytic: 4.04, numeric: Math.exp(-M.mean([0.25, 0.6, 0.05, 0.5].map(Math.log))), tol: 0.005 }); }
+    rows.push({ name: 'Python [4]：字符表 $V=104$', analytic: 104, numeric: VC, tol: 0 });
+    rows.push({ name: 'Python [4]：$k=0.01$、3 阶 2.36', analytic: 2.36, numeric: pplOf(NG[2000][2].te, 0.01), tol: 0.006 });
+    rows.push({ name: 'Python [4]：$k=1$、4 阶 2.87', analytic: 2.87, numeric: pplOf(NG[2000][3].te, 1), tol: 0.006 });
+    rows.push({ name: 'Python [4]：1 阶训练 33.25', analytic: 33.25, numeric: pplOf(NG[2000][0].tr, 1), tol: 0.006 });
+    { const p1 = softT(ZL, 1), p5 = softT(ZL, 0.5); rows.push({ name: 'Python [5]：熵 1.478', analytic: 1.478, numeric: Hent(p1), tol: 6e-4 }); rows.push({ name: 'Python [5]：$T=0.5$ 最大概率', analytic: 0.782, numeric: Math.max(...p5), tol: 6e-4 }); rows.push({ name: '温度：$p_T(i)/p_T(j)=(p_1(i)/p_1(j))^{1/T}$（$T=0.5$）', analytic: (p1[0] / p1[3]) ** 2, numeric: p5[0] / p5[3], tol: 1e-9 }); rows.push({ name: 'top-p = 0.9 保留 4 个', analytic: 4, numeric: decodeDist(1, 10, 0.9).kept, tol: 0 }); }
+    rows.push({ name: '3.5：$E=H=0.8896$', analytic: 0.8896, numeric: Htrue(0.2), tol: 5e-5 });
+    rows.push({ name: 'Python [6]：$s=1.3$ 时 $L(10^4)=0.9960$', analytic: 0.9960, numeric: expLoss(1e4, 1.3, 0.2), tol: 5e-5 });
+    { const f2 = fitPow(DS, DS.map(D => expLoss(D, 2, 0.2))); rows.push({ name: 'Python [6]：$s=2$，$\\hat E$', analytic: 0.8893, numeric: f2.E, tol: 5e-4 }); rows.push({ name: 'Python [6]：$s=2$ 拟合 $\\hat\\beta=0.500$', analytic: 0.5, numeric: f2.b, tol: 2e-3 });
+      const f13 = fitPow(DS, DS.map(D => expLoss(D, 1.3, 0.2))); rows.push({ name: 'Python [6]：$s=1.3$，$\\hat E$', analytic: 0.846, numeric: f13.E, tol: 2e-3 }); }
+    { const C = 5.88e23, o = chinOpt(C, 0.34, 0.28); let lo = 15, hi = 30; for (let i = 0; i < 200; i++) { const m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3, f = x => Lnd(Math.exp(x), C / (6 * Math.exp(x)), 0.34, 0.28); if (f(m1) < f(m2)) hi = m2; else lo = m1; }
+      rows.push({ name: '闭式 $N^*$ = 三分搜索', analytic: o.N, numeric: Math.exp((lo + hi) / 2), tol: 1e-6, relative: true });
+      rows.push({ name: 'Python [7]：$C=5.88\\times10^{23}$ 时 $N^*=3.249\\times10^{10}$', analytic: 3.249e10, numeric: o.N, tol: 2e-4, relative: true });
+      rows.push({ name: 'Python [7]：$D^*/N^*=92.8$', analytic: 92.8, numeric: o.D / o.N, tol: 0.06 });
+      rows.push({ name: '拉格朗日条件 $\\alpha A N^{-\\alpha}=\\beta B D^{-\\beta}$（比值 = 1）', analytic: 1, numeric: (0.34 * 406.4 / o.N ** 0.34) / (0.28 * 410.7 / o.D ** 0.28), tol: 1e-9 });
+      rows.push({ name: '约束 $6N^*D^*=C$', analytic: C, numeric: 6 * o.N * o.D, tol: 1e-12, relative: true });
+      rows.push({ name: 'Python [7]：Chinchilla $L$', analytic: 1.9366, numeric: Lnd(7e10, 1.4e12, 0.34, 0.28), tol: 5e-5 });
+      rows.push({ name: 'Python [7]：Gopher $L$', analytic: 1.9933, numeric: Lnd(2.8e11, 3e11, 0.34, 0.28), tol: 5e-5 });
+      rows.push({ name: '算例：$G=1.3447$', analytic: 1.3447, numeric: o.G, tol: 5e-5 });
+      rows.push({ name: '习题 5：$N=\\sqrt{10^{24}/120}=9.13\\times10^{10}$', analytic: 9.13e10, numeric: Math.sqrt(1e24 / 120), tol: 1e-3, relative: true }); }
+    rows.push({ name: 'Python [8]：不掩码 1.2714', analytic: 1.2714, numeric: sftLoss('none', 0).L, tol: 5e-5 });
+    rows.push({ name: 'Python [8]：按 token 0.6632', analytic: 0.6632, numeric: sftLoss('tok', 0).L, tol: 5e-5 });
+    rows.push({ name: 'Python [8]：按样本 0.6649', analytic: 0.6649, numeric: sftLoss('seq', 0).L, tol: 5e-5 });
+    rows.push({ name: 'Python [8]：提示权重 0.321', analytic: 0.321, numeric: sftLoss('none', 0).share, tol: 5e-4 });
+    rows.push({ name: 'LoRA 参数 65 536', analytic: 65536, numeric: 8 * (4096 + 4096), tol: 0 });
+    rows.push({ name: 'LoRA 比例 $2r/d=0.390625\\%$', analytic: 2 * 8 / 4096, numeric: 8 * 8192 / 4096 ** 2, tol: 1e-15 });
+    rows.push({ name: '习题 6：$32\\times2\\times8\\times8192=4\\,194\\,304$', analytic: 4194304, numeric: 32 * 2 * 8 * (4096 + 4096), tol: 0 });
+    { const W = gauss(R, 12, 9), e = symEig(matmul(tr(W), W)), tot = fro2(W); rows.push({ name: 'Eckart–Young：截断误差 = 尾部特征值和', analytic: M.sum(e.vals.slice(3)) / tot, numeric: truncErr(W, e.vecs, 3) / tot, tol: 1e-9 }); rows.push({ name: 'Jacobi：特征值之和 = $\\|W\\|_F^2$', analytic: tot, numeric: M.sum(e.vals), tol: 1e-9, relative: true }); }
+    { const T = rrrTask(R, 80, 3, 1, 12), c = rrrCurve(T.X, T.Rm, T.Xt, T.Ft), e = symEig(matmul(tr(c.Bols), c.Bols)), r = 3, Bt = matmul(matmul(c.Bols, tr(e.vecs.slice(0, r))), e.vecs.slice(0, r)), trT = fro2(matmul(T.X, Bt).map((row, i) => row.map((v, j) => v - T.Rm[i][j]))) / (80 * 12);
+      rows.push({ name: '降秩回归训练误差 ≤ 截断 OLS', analytic: 0, numeric: Math.min(0, trT - c.trE[r - 1]), tol: 1e-12 });
+      rows.push({ name: '满秩时降秩回归 = OLS', analytic: fro2(matmul(T.X, c.Bols).map((row, i) => row.map((v, j) => v - T.Rm[i][j]))) / (80 * 12), numeric: c.trE[11], tol: 1e-10 }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

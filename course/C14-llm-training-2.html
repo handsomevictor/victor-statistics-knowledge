@@ -1,0 +1,1902 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C14 大语言模型训练 II · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C14">
+<main><h1>C14 大语言模型训练 II：偏好、奖励模型、RLHF、DPO 与评估</h1>
+<p class="subtitle">预训练加监督微调（C13）得到的模型会「说话」，但不一定说人们想听的话。让人写标准答案很贵，让人<em>比较</em>两个回答却便宜得多。这一章讲怎样把「A 比 B 好」变成训练信号。先从比较里学出一个打分器；再训练模型去拿高分，同时不许它离原来的模型太远，这套做法叫 RLHF（基于人类反馈的强化学习）。然后推导 DPO（直接偏好优化）：同一个目标有现成的最优解，把它代回去，打分器和强化学习都可以省掉。最后讲怎样可靠地比较两个模型：胜率的误差有多大，多个模型怎样排名，用模型当裁判会有什么偏差，测试题泄漏了会怎样。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>方法</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>「A 比 B 好」这种数据怎样变成一个数值奖励？</td><td>随机效用模型、Bradley–Terry、特征差上的逻辑回归</td><td>3.1</td></tr>
+<tr><td>有了奖励，模型应该改成什么样？</td><td>「多拿奖励、少偏离原模型」的目标和它的最优解（吉布斯策略）；抽 $n$ 个挑最好的（best-of-$n$）</td><td>3.2</td></tr>
+<tr><td>为什么奖励越优化越「不对劲」？</td><td>奖励过度优化（Goodhart 定律）、奖励随偏离程度变化的曲线</td><td>3.3</td></tr>
+<tr><td>最优解写得出来却算不出来，怎样训练语言模型？</td><td>策略梯度、PPO 的截断目标、逐 token 的 KL 惩罚、KL 的估计量</td><td>3.4</td></tr>
+<tr><td>能否不训练奖励模型、不做强化学习？</td><td>DPO：把奖励写成策略的函数，代入 Bradley–Terry</td><td>3.5</td></tr>
+<tr><td>怎样可靠地比较两个模型？</td><td>胜率与置信区间、Elo 与 Bradley–Terry 评分、裁判偏差、污染、配对 bootstrap</td><td>3.6</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">逻辑回归与交叉熵（<a href="B04-classification.html">B04</a>）</div>
+  <p>逻辑回归用来预测「是或否」的概率。它先把各个特征加权求和，得到一个分数，再用一条 S 形曲线把分数压到 $(0,1)$ 之间：</p>
+  $$\P(Y=1\mid\bm x)=\sigma(\bm w^\top\bm x),\qquad \sigma(z)=\dfrac1{1+e^{-z}}$$
+  <p>$\sigma$ 叫 sigmoid 函数。分数是 0 时概率为 0.5，分数是 3 时约为 0.95。后面会反复用到它的两条性质：$\sigma(-z)=1-\sigma(z)$，$\sigma'(z)=\sigma(z)(1-\sigma(z))$。</p>
+  <p>权重 $\bm w$ 用极大似然来估，也就是让实际发生的结果在模型里的概率尽量大。取对数再加负号，就成了要最小化的损失，叫交叉熵。下面左边是 $n$ 个样本的损失，右边是它的梯度：</p>
+  $$\ell(\bm w)=-\sum_{i=1}^n\Big[y_i\log\sigma(\bm w^\top\bm x_i)+(1-y_i)\log\big(1-\sigma(\bm w^\top\bm x_i)\big)\Big],\qquad \nabla\ell=-\sum_i\big(y_i-\sigma(\bm w^\top\bm x_i)\big)\bm x_i .$$
+  <p>梯度里的每一项是「实际结果减去预测概率」，再乘以特征：猜得越错，推得越用力。这个损失是碗形的（凸函数），可以用牛顿法找到碗底；牛顿法同时看坡度和弯曲程度，通常几步就到。有一种例外叫<em>线性可分</em>：某个加权分数能把「是」和「否」完全分开。这时权重越大损失越小，没有尽头，极大似然估计不存在。</p>
+  <p>3.1 节的奖励模型就是一个逻辑回归，只有两处特别：输入是两个回答的<em>特征之差</em>，而且<em>没有截距</em>。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">极大似然估计（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>极大似然估计（MLE）回答的问题是：哪个参数值最能解释手上的数据？观测相互独立时，整批数据出现的可能性是各个概率的乘积 $L(\theta)=\prod_i p(x_i;\theta)$，叫似然。MLE 就是让它最大的参数：$\hat\theta=\argmax_\theta\log L(\theta)$。如果模型写对了，样本又足够多，$\hat\theta$ 近似服从正态分布，方差约为 $I(\theta)^{-1}/n$。$I(\theta)$ 是 Fisher 信息，量的是对数似然在最高点附近有多尖：越尖，估得越准。</p>
+  <p>本章还要用到<strong>可识别性</strong>。如果两个参数值给出完全相同的分布，那么数据再多也分不出它们，这时参数「不可识别」。Bradley–Terry 的奖励就有这个问题：所有奖励同时加上一个常数，胜率一点都不变，所以奖励只能确定到相差一个常数。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">KL 散度（<a href="B09-dimensionality-reduction.html">B09</a> 定义、<a href="B16-generative-models.html">B16</a> 在证据下界 ELBO 中使用）</div>
+  <p>KL 散度量的是两个分布差多远。本章用它回答：训练后的模型，离原来的模型有多远？对同一集合上的两个分布 $p,q$：</p>
+  $$\mathrm{KL}(p\,\|\,q)=\sum_y p(y)\log\frac{p(y)}{q(y)}=\E_{y\sim p}\Big[\log\frac{p(y)}{q(y)}\Big]\ \ge 0$$
+  <p>它是「两个概率之比的对数」的平均，按 $p$ 来平均。只有 $p=q$ 时才等于 0。这个结论叫 Gibbs 不等式，由 $\log$ 的凹性和 Jensen 不等式得到。</p>
+  <p>它不对称。例如 $p=(0.5,0.5)$，$q=(0.9,0.1)$，那么 $\mathrm{KL}(p\|q)=0.5\log\frac{0.5}{0.9}+0.5\log\frac{0.5}{0.1}\approx0.51$，反过来 $\mathrm{KL}(q\|p)\approx0.37$。$\mathrm{KL}(p\|q)$ 对一种情况罚得特别重：$p$ 常去的地方，$q$ 几乎从不去。</p>
+  <p><strong>链式法则</strong>：如果结果分两步产生，$p(a,b)=p(a)p(b\mid a)$，那么总差距等于第一步的差距，加上第二步差距的平均：</p>
+  $$\mathrm{KL}(p(a,b)\|q(a,b))=\mathrm{KL}(p(a)\|q(a))+\E_{a\sim p}\,\mathrm{KL}\big(p(b\mid a)\|q(b\mid a)\big)$$
+  <p>语言模型一个 token 接一个 token 地写，所以整句的 KL 也能这样拆到每个 token 上。3.4 节的逐 token KL 惩罚靠的就是这条法则。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">策略梯度与 PPO（<a href="C12-reinforcement-learning.html">C12</a>）、得分函数估计（<a href="B16-generative-models.html">B16</a>）</div>
+  <p>强化学习里，做决定的规则叫策略。$\pi_\theta(a\mid s)$ 是在状态 $s$ 下选动作 $a$ 的概率，$\theta$ 是可以调的参数。目标是让平均总奖励最大：$J(\theta)=\E_{\tau\sim\pi_\theta}[R(\tau)]$，其中 $\tau$ 是一整串动作，$R(\tau)$ 是它的总奖励。策略梯度的想法是：拿到高奖励的动作，以后更常做。写成公式：</p>
+  $$\nabla_\theta J=\E_{\tau\sim\pi_\theta}\big[(R(\tau)-b)\,\nabla_\theta\log\pi_\theta(\tau)\big]$$
+  <p>$\nabla_\theta\log\pi_\theta(\tau)$ 指出「怎样调参数能让这串动作更常出现」，前面的系数决定调多少。右边只是一个平均，抽一些样本就能估计，不用对奖励求导。这个办法叫得分函数估计，也叫 REINFORCE。</p>
+  <p>$b$ 叫<strong>基线</strong>，可以取任何不依赖于动作的数，例如平均奖励。减去它不改变梯度的期望，因为 $\E[\nabla\log\pi_\theta]=\sum\pi_\theta\nabla\log\pi_\theta=\nabla\sum\pi_\theta=0$：概率加起来永远是 1，导数是 0。基线选得好，梯度的方差会小很多。</p>
+  <p>PPO 解决的是样本浪费的问题。普通策略梯度每批样本只用一次，PPO 想多用几次。它给样本乘上新旧策略的概率之比 $\rho=\pi_\theta/\pi_{\text{old}}$，来修正「样本是旧策略抽的」这件事；再把 $\rho$ 截断在 $[1-\epsilon,1+\epsilon]$，以防一步走太远。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">语言模型与 SFT（<a href="C13-llm-training-1.html">C13</a>）</div>
+  <p>语言模型一次写一个 token，每个 token 的概率取决于提示 $x$ 和前面已经写出的部分 $y_{\lt t}$。整句的概率是逐个相乘：</p>
+  $$\pi_\theta(y\mid x)=\prod_{t=1}^{T}\pi_\theta(y_t\mid x,y_{\lt t})$$
+  <p>取对数后乘积变成求和：$\log\pi_\theta(y\mid x)=\sum_t\log\pi_\theta(y_t\mid x,y_{\lt t})$。监督微调（supervised fine-tuning，SFT）用「提示 + 理想回答」的示范，让这个对数概率尽量大。</p>
+  <p>SFT 得到的模型在本章叫<strong>参考策略</strong>，记作 $\pi_{\text{ref}}$。RLHF 和 DPO 都从它出发，并用 KL 散度把新策略拴在它附近。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">比例的区间与 bootstrap（<a href="A08-interval-testing.html">A08</a>、<a href="A10-resampling.html">A10</a>）</div>
+  <p>胜率和准确率都是比例。$n$ 次独立试验中成功 $k$ 次，估计值是 $\hat p=k/n$，标准误（SE）是 $\sqrt{\hat p(1-\hat p)/n}$，95% 区间是 $\hat p\pm1.96\,\text{SE}$，叫 Wald 区间。$\hat p$ 靠近 0 或 1 时它不准，改用 Wilson 区间。</p>
+  <p>Bootstrap（自助法）不需要标准误的公式。做法是从手上的 $n$ 个样本里有放回地抽 $n$ 个，重算一次统计量；重复 $B$ 次，取结果的 2.5% 与 97.5% 分位数作为区间。如果两个量是在同一批样本上测的，就叫配对，这时要对<em>每个样本的差</em>做 bootstrap，不要把两边分开重抽。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Gumbel 分布（<a href="C06-extreme-value.html">C06</a>）</div>
+  <p>在 C06 里，Gumbel 分布描述的是「一大批数里的最大值」：尾部像指数分布那样衰减时，最大值经过平移和缩放，近似服从它。标准 Gumbel 的分布函数是 $F(x)=\exp(-e^{-x})$，密度是 $f(x)=e^{-x}\exp(-e^{-x})$。</p>
+  <p>本章只用它的一个性质：两个独立的标准 Gumbel 变量相减，差服从标准 logistic 分布，分布函数正好是 $\sigma(x)$。3.1 节会把它推出来，用来解释胜率为什么是 S 形曲线。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>策略</td><td>policy</td><td>本章里就是语言模型：给定提示，它写出各种回答的概率</td></tr>
+<tr><td>偏好数据</td><td>preference data</td><td>一堆比较记录，每条是 $(x,y_w,y_l)$：对提示 $x$，人们觉得 $y_w$ 比 $y_l$ 好</td></tr>
+<tr><td>奖励模型</td><td>reward model (RM)</td><td>从偏好数据里学出来的打分器，给一个提示和一个回答打一个实数分 $r_\phi(x,y)$</td></tr>
+<tr><td>Bradley–Terry 模型</td><td>Bradley–Terry model (BT)</td><td>胜率只取决于两个分数之差：$\P(y_1\succ y_2)=\sigma(r(y_1)-r(y_2))$。$\succ$ 读作「被认为好于」</td></tr>
+<tr><td>随机效用模型</td><td>random utility model</td><td>人对每个选项的感受 = 真实价值 + 当时的随机波动，然后选感受更好的那个</td></tr>
+<tr><td>参考策略</td><td>reference policy $\pi_{\text{ref}}$</td><td>优化的起点，也就是 SFT 模型；KL 惩罚量的就是离它多远</td></tr>
+<tr><td>KL 惩罚系数</td><td>KL coefficient $\beta$</td><td>偏离参考策略的「单价」。$\beta>0$，越大，新策略越不愿离开 $\pi_{\text{ref}}$</td></tr>
+<tr><td>吉布斯策略</td><td>Gibbs / Boltzmann policy</td><td>「多拿奖励、少偏离」这个目标的最优解：把参考概率按奖励放大，$\pi^*\propto\pi_{\text{ref}}\,e^{r/\beta}$</td></tr>
+<tr><td>配分函数</td><td>partition function $Z$</td><td>让吉布斯策略加起来等于 1 的除数，$Z=\sum_y\pi_{\text{ref}}(y)e^{r(y)/\beta}$</td></tr>
+<tr><td>best-of-$n$</td><td>best-of-$n$ (BoN) sampling</td><td>不训练模型，从 $\pi_{\text{ref}}$ 抽 $n$ 个回答，输出奖励最高的那个</td></tr>
+<tr><td>奖励过度优化</td><td>reward overoptimization / reward hacking</td><td>拼命追打分器的高分，真实质量反而下降。也叫奖励黑客</td></tr>
+<tr><td>RLHF</td><td>reinforcement learning from human feedback</td><td>先做 SFT，再从人的偏好里学一个打分器，最后用强化学习训练模型去拿高分，同时扣掉 KL 惩罚</td></tr>
+<tr><td>PPO</td><td>proximal policy optimization</td><td>一种策略梯度方法：同一批样本用几次，并截断新旧概率之比，防止一次改太多</td></tr>
+<tr><td>DPO</td><td>direct preference optimization</td><td>跳过打分器和强化学习，直接用成对的「更好 / 更差」回答训练模型</td></tr>
+<tr><td>隐式奖励</td><td>implicit reward</td><td>DPO 没有单独的打分器，但训练后的策略相当于在给回答打分：$\hat r_\theta(x,y)=\beta\log\dfrac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$</td></tr>
+<tr><td>胜率</td><td>win rate</td><td>两个模型对比时，一方获胜的比例；平局记半场</td></tr>
+<tr><td>Elo 评分</td><td>Elo rating</td><td>来自国际象棋的评分：每打一局就按「结果有多意外」调整双方的分数</td></tr>
+<tr><td>LLM 裁判</td><td>LLM-as-a-judge</td><td>让一个强的语言模型代替人，判断两个回答哪个更好</td></tr>
+<tr><td>位置偏差</td><td>position bias</td><td>裁判偏爱某个位置的回答，例如总偏向先看到的那个</td></tr>
+<tr><td>基准污染</td><td>benchmark contamination</td><td>测试题出现在训练数据里，考高分是因为见过题</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B04、A07、B09 / B16、C12、C13、A08 / A10（见上方回顾）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>从偏好数据拟合一个奖励模型，并检查它好不好</li>
+      <li>推导「多拿奖励、少偏离」的最优策略，解释 $\beta$ 的作用与奖励过度优化</li>
+      <li>写出带 KL 惩罚的策略梯度与 PPO 的截断目标，推出 DPO</li>
+      <li>为胜率、评分、准确率给出置信区间，识别裁判偏差与污染</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：比较比打分容易，但比较也会骗人</h2>
+<p>设想一个加密市场研究助手。用户问：「这周 ETH 资金费率为什么转负？」资金费率是永续合约里多空双方定期互付的费用，转负表示做空的一方在付钱。回答 A 很短，指出前期多头太拥挤，现在正在去杠杆。回答 B 长三倍，罗列了十个原因，其中两个是错的。</p>
+<p>如果让分析师给两个回答各打 1–10 分，每个人的尺度都不同：一个人的 6 分，可能是另一个人的 8 分。但如果只问「哪个更好」，大多数人会选 A。比较比打分稳定得多，所以本章从比较出发。</p>
+<p>手上有了一堆「A 比 B 好」，怎样用来训练模型？先看两个直接的办法，看看它们缺了什么。</p>
+<p><strong>朴素做法一：把被偏好的回答当示范，再做一次监督微调。</strong>问题是它丢掉了「比什么好、好多少」。A 完胜 B，和 A 勉强胜过 B，在它眼里是一样的。落选的回答本来能告诉模型「不要这样写」，这份信息也全部浪费了。</p>
+<p><strong>朴素做法二：从比较里学一个打分器，再让模型不受限制地追高分。</strong>问题是打分器只看过有限的数据，它只是近似正确。回答在常见的长度范围内，长一点往往确实更完整，打分器就可能学到「越长越好」。模型拼命追分，就会写出冗长堆砌的回答：打分器给高分，人却更不满意。这种现象叫 Goodhart 定律：一个指标一旦成了目标，就不再是好指标。</p>
+<p>本章的方法针对这两点来改。</p>
+<ul>
+  <li><strong>让分数之差有意义。</strong>两个回答的分数差决定谁赢的概率：差得多，几乎总是高分的赢；差得少，接近抛硬币。单独一条比较只说了谁赢，但比较攒多了，就能看出赢的比例：十次赢九次的，分差应该大；十次赢六次的，分差应该小。这样「好多少」也被学进去了。见 3.1 节。</li>
+  <li><strong>给「追高分」加一条代价。</strong>新模型离原来的模型越远，扣得越多。打分器只见过原模型常写的那类回答，在那附近才可信，所以不能让新模型跑得太远。见 3.2 到 3.4 节。</li>
+</ul>
+<p>评估模型时，问题正好反过来。训练时比的是两个回答，评估时比的是两个模型。假设在 200 个提示上，新模型的胜率是 58%。单是抽样误差就有大约 ±7 个百分点。判断谁赢的人或模型叫裁判。如果裁判还偏爱第一个出现的回答，而新模型又总排在第一个，那么这 58% 可能什么都说明不了。3.6 节讲怎样算出误差，怎样发现并减小这类偏差。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+<p>先约定记号。$x$ 是提示，也就是用户的问题。$y$ 是回答，也就是一串 token。$\pi(y\mid x)$ 是策略，也就是语言模型：给定提示 $x$，它写出回答 $y$ 的概率。</p>
+<p>真实的回答多到数不清，没法逐个算概率。为了能精确计算，本章的图和例子都固定一个提示，并假设只有<strong>有限个候选回答</strong>，例如 3 个或 8 个。这时策略就是几个加起来等于 1 的概率。公式对真实的语言模型同样成立，只是求和要遍及指数级多的 token 序列，算不完，只能靠采样来估计。</p>
+
+<h3>3.1 偏好数据与 Bradley–Terry 奖励模型</h3>
+<p>手上有的是一堆「这个回答比那个好」，想要的是一个能给任何回答打分的函数。中间缺一条规则：两个分数怎样决定谁赢。这一节先定下这条规则，再用它从比较数据里反推分数。</p>
+<p>偏好数据集写成 $\mathcal D=\{(x_i,y_{w,i},y_{l,i})\}_{i=1}^N$，一共 $N$ 条比较。下标 $w$ 表示胜者（winner），$l$ 表示负者（loser）。收集数据时不一定要一对一对地问。InstructGPT 是 OpenAI 用人的反馈训练出来的语言模型（Ouyang 等 2022），本章会多次拿它做例子。它让标注者对同一提示的 $K$ 个回答排序，$K$ 在 4 到 9 之间。排好一次，任意两个回答谁好谁差就都知道了，等于一次得到 $\binom K2$ 个成对比较。例如 $K=4$ 时是 6 个。</p>
+<p>分数怎样决定胜负？最常用的规则是 Bradley–Terry 模型，简称 BT 模型。它说：胜率只看两个分数之差，差得越多，高分的一方越可能赢，但从来不是必胜。</p>
+
+<div class="box def" id="fx-1">
+  <div class="box-title">Bradley–Terry 模型（Bradley &amp; Terry 1952）</div>
+  <p>每个回答有一个实数奖励 $r(x,y)$（取值于整个实数轴，只有差值有意义），$y_1$ 被偏好于 $y_2$ 的概率为</p>
+  $$\P(y_1\succ y_2\mid x)=\frac{e^{r(x,y_1)}}{e^{r(x,y_1)}+e^{r(x,y_2)}}=\sigma\big(r(x,y_1)-r(x,y_2)\big).$$
+  <p>等价地，胜负的对数几率等于奖励之差：$\log\frac{\P(y_1\succ y_2)}{\P(y_2\succ y_1)}=r(y_1)-r(y_2)$。</p>
+</div>
+
+<p>两种写法是同一个东西：把分式的分子和分母同时除以 $e^{r(x,y_1)}$，就得到 $1/(1+e^{-(r_1-r_2)})$，这正是 sigmoid 函数。最后一行的「对数几率」，是赢的概率除以输的概率，再取对数。</p>
+<p>读几个数：分数相同，胜率是 0.5；高 1 分，约 0.73；高 3 分，约 0.95。</p>
+
+<p>为什么偏偏是 sigmoid 这条曲线？有一个很自然的来历，叫<strong>随机效用模型</strong>，出自 McFadden 的离散选择理论。人看到回答 $y$ 时的感受是 $U(y)=r(y)+\varepsilon_y$：$r(y)$ 是回答真实的好坏，$\varepsilon_y$ 是此刻的随机波动，例如心情、疲劳、看漏了一句。他选感受 $U$ 更大的那个。如果各个 $\varepsilon$ 相互独立，都服从标准 Gumbel 分布，得到的恰好是 BT 模型。</p>
+<p>下面来推。思路是：先把第一个回答的波动 $\varepsilon_1$ 固定住，算第二个回答比不过它的概率；再对 $\varepsilon_1$ 的所有可能取值求平均，这是一个积分；最后换元，把积分算出来。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(y_1\succ y_2) &= \P\big(r_1+\varepsilon_1>r_2+\varepsilon_2\big)=\P\big(\varepsilon_2<\Delta+\varepsilon_1\big) && \text{移项，}\Delta=r_1-r_2\text{，}r_i=r(y_i) \\
+&= \int_{-\infty}^{\infty} f(\varepsilon)\,F(\Delta+\varepsilon)\,\d\varepsilon && \text{固定 }\varepsilon_1=\varepsilon\text{，}\varepsilon_2\text{ 小于 }\Delta+\varepsilon\text{ 的概率是 }F(\Delta+\varepsilon)\text{；再按密度 }f(\varepsilon)\text{ 平均} \\
+&= \int_{-\infty}^{\infty} e^{-\varepsilon}e^{-e^{-\varepsilon}}\cdot e^{-e^{-\Delta}e^{-\varepsilon}}\,\d\varepsilon && \text{代入 Gumbel 的 }f(\varepsilon)=e^{-\varepsilon}e^{-e^{-\varepsilon}},\ F(z)=e^{-e^{-z}} \\
+&= \int_{-\infty}^{\infty} e^{-\varepsilon}\exp\!\big(-e^{-\varepsilon}(1+e^{-\Delta})\big)\,\d\varepsilon && \text{后两个指数相乘，指数相加，提出 }e^{-\varepsilon} \\
+&= \int_{0}^{\infty}\exp\!\big(-u(1+e^{-\Delta})\big)\,\d u && \text{换元 }u=e^{-\varepsilon},\ \d u=-e^{-\varepsilon}\d\varepsilon\text{；上下限互换，抵掉负号} \\
+&= \frac{1}{1+e^{-\Delta}}=\sigma(r_1-r_2) && \textstyle\int_0^\infty e^{-cu}\d u=1/c\text{，这里 }c=1+e^{-\Delta}
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，结论是：只要人的随机波动是独立的标准 Gumbel 噪声，选 $y_1$ 的概率就正好是 $\sigma(r_1-r_2)$。</p>
+<p>如果把噪声换成正态分布 $\N(0,1)$ 呢？两份独立噪声之差的方差是 2，所以胜率变成 $\Phi(\Delta/\sqrt2)$，$\Phi$ 是标准正态的分布函数。这叫 Thurstone 模型，1927 年就有了。两条曲线形状几乎一样。大家用 sigmoid，是因为它的似然正好是逻辑回归，有现成的算法。</p>
+
+<p><strong>怎样从数据里反推奖励。</strong>用一个带参数 $\phi$ 的模型 $r_\phi$ 来打分。好的参数应该让「标注者实际做出的选择」在 BT 模型下的概率尽量大，这就是极大似然。取对数、加负号，得到要最小化的损失。下面先写一般形式，再看最简单的线性情形：奖励是几个特征的加权和，$\bm\varphi(x,y)$ 是回答的特征，$\bm w$ 是权重。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L_{\text{RM}}(\phi) &= -\sum_{i=1}^N\log\P(y_{w,i}\succ y_{l,i}\mid x_i) && \text{各偏好对独立，概率相乘，取对数后相加} \\
+&= -\sum_{i=1}^N\log\sigma\big(r_\phi(x_i,y_{w,i})-r_\phi(x_i,y_{l,i})\big) && \text{代入 BT 模型：胜者的分减负者的分} \\
+\text{若 }r_\phi(x,y)=\bm w^\top\bm\varphi(x,y):\quad &= -\sum_{i=1}^N\log\sigma\big(\bm w^\top\bm d_i\big),\quad \bm d_i=\bm\varphi(x_i,y_{w,i})-\bm\varphi(x_i,y_{l,i}) && \text{两个加权和相减，等于对特征差加权} \\
+\nabla_{\bm w}\mathcal L_{\text{RM}} &= -\sum_{i=1}^N\big(1-\sigma(\bm w^\top\bm d_i)\big)\,\bm d_i && \text{链式法则，}\tfrac{\d}{\d z}\log\sigma(z)=1-\sigma(z)
+\end{aligned}
+$$
+</div>
+<p>第三行就是一个逻辑回归：输入是特征差 $\bm d_i$，没有截距，标签全是 1，因为我们总是拿胜者减负者。标签全是 1 看着别扭，也可以随机挑一半的数据改成「负者减胜者、标签 0」。因为 $1-\sigma(-z)=\sigma(z)$，每一项的似然不变，结果完全一样。</p>
+<p>第四行的梯度可以这样读：每条比较都把 $\bm w$ 往特征差 $\bm d_i$ 的方向推，力度是 $1-\sigma(\bm w^\top\bm d_i)$。模型已经很有把握猜对的，几乎不推；猜错的，推得最用力。</p>
+<p>真实的奖励模型也是这个结构，只是特征不用人来设计。它是一个语言模型，最后一层换成一个只输出一个数的线性层；$\bm\varphi$ 是语言模型读完提示和回答之后，最后一层内部的那个向量。InstructGPT 的奖励模型有 60 亿（6B）个参数。</p>
+
+<div class="box warn">
+  <div class="box-title">奖励只确定到一个常数，尺度与噪声纠缠</div>
+  <p><strong>不能跨提示比较奖励。</strong>给同一个提示 $x$ 的所有回答都加上同一个数，变成 $r(x,y)+c(x)$，分数之差不变，偏好概率也不变。数据分不出这两种奖励。所以「这个问题的回答得 3 分，那个问题的回答得 1 分」没有意义。没有截距也是这个原因：加了也估不出来。</p>
+  <p><strong>奖励的大小混进了标注噪声。</strong>假设真实的偏好概率是 $\sigma\big((r_1-r_2)/\tau\big)$，$\tau$ 表示标注者有多随意。数据只能告诉我们 $r/\tau$ 这个整体。例如真实分差是 1.5：$\tau=1$ 时学到的分差约为 1.5，$\tau=3$ 时只有约 0.5。标注越嘈杂，学到的奖励尺度越小。3.2 节的公式里会出现 $r/\beta$，也就是奖励除以 $\beta$。奖励的尺度小一半，$\beta$ 也要减半，效果才一样。所以 $\beta$ 取多大，只有和奖励的尺度放在一起看才有意义。</p>
+</div>
+
+<div class="box example">
+  <div class="box-title">逐步算例 1：一个偏好对的 BT 概率、损失与梯度</div>
+  <p class="step"><b>第 1 步</b>奖励模型给出 $r_A=1.2$，$r_B=0.4$。差 $\Delta=0.8$，$\P(A\succ B)=\sigma(0.8)=1/(1+e^{-0.8})=1/(1+0.4493)=0.6900$。模型认为 A 有 69% 的机会被选中。</p>
+  <p class="step"><b>第 2 步</b>标注者选了 A：这一对的损失是 $-\log0.6900=0.3711$。如果标注者选了 B，损失是 $-\log(1-0.6900)=-\log0.3100=1.1711$，是选 A 时的三倍多。模型越有把握地猜错，损失越大。</p>
+  <p class="step"><b>第 3 步</b>选 A 时的梯度：$\partial\mathcal L/\partial r_A=-(1-0.6900)=-0.3100$，$\partial\mathcal L/\partial r_B=+0.3100$。梯度下降往梯度的反方向走，所以 $r_A$ 被推高，$r_B$ 被压低。力度是 $1-\sigma(\Delta)$：模型原来越有把握选 A，推得越轻。</p>
+  <p class="step"><b>第 4 步</b>用模拟核对（Python [1]）。生成 40 万次随机效用 $U=r+\text{Gumbel}$，A 胜出的比例是 $\P(U_A>U_B)=0.6894$，和 0.6900 吻合。把噪声换成正态，比例是 0.7142，和理论值 $\Phi(0.8/\sqrt2)=0.7142$ 一致。在图 1 中把 $\Delta$ 调到 0.8 可以读到同样的理论值。</p>
+</div>
+
+<div class="viz" id="viz-bt">
+  <p class="viz-title"><span class="viz-no">图 1</span>随机效用 → Bradley–Terry</p>
+  <p class="viz-desc">这张图让你看到：给两个分数各加一份随机波动，再比大小，胜率就自动落在一条 S 形曲线上。左图：横轴是奖励差 $\Delta$，纵轴是 A 被选中的概率。实线是 Gumbel 噪声的理论曲线 $\sigma(\Delta)$，虚线是正态噪声的理论曲线 $\Phi(\Delta/\sqrt2)$，圆点是用所选噪声实际模拟的结果，每点 4 000 次。右图：把 $\Delta$ 固定在当前值，两个效用 $U_i=r_i+\varepsilon_i$ 之差 $U_A-U_B$ 的直方图。大于 0（$>0$）的橙色部分是 A 胜，它占的面积就是 $\P(A\succ B)$。</p>
+  <div class="controls" id="ctl-bt"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bt-c"></div>
+    <div class="sc-chart" id="ch-bt-h"></div>
+  </div>
+  <div id="ro-bt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「奖励差」$\Delta$ 调到 0.8，读出模拟概率与损失，和算例 1 对照。</li>
+      <li>把噪声从「Gumbel」切换到「正态」，看圆点落到哪条曲线上。</li>
+      <li>把 $\Delta$ 调到 0，再调到 3，看胜率和损失怎样变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>选 Gumbel 噪声，圆点落在实线 $\sigma(\Delta)$ 上；选正态噪声，圆点落在虚线上。胜率曲线的形状由噪声的分布决定。两条曲线差别很小，正态那条在 $\Delta$ 适中时略陡：$\Delta=0.8$ 时是 0.714，对 0.690。</li>
+      <li>$\Delta=0$ 时胜率是 0.5，损失是 $\log2=0.693$，等于抛硬币。$\Delta=3$ 时胜率约 0.95，也就是说大约每 20 次仍有 1 次选了较差的那个。偏好数据天生带噪声，奖励模型的准确率不可能是 100%。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>怎样判断奖励模型好不好？</strong>留出一批没参与训练的偏好对，看两件事。第一是<em>准确率</em>：模型打分高的那个，是不是标注者选的那个。第二是<em>校准</em>：模型说「A 有 70% 的机会赢」的那些对，是不是真有七成是 A 赢。</p>
+<p>准确率有一个天花板，由标注噪声决定。假设一对回答的真实胜率是 $p=\sigma(\Delta r^*)$，$\Delta r^*$ 是真实奖励之差。就算你知道 $p=0.7$，最好的做法也只是每次都猜胜率高的那个，猜对的机会是 70%。对所有的对取平均，上限是 $\P(\text{对})=\E[\max(p,1-p)]$。</p>
+<p>Python [2] 里这个上限是 0.779。用 1000 对数据（$N=1000$）训练，准确率已经是 0.772，再多数据也越不过上限。所以「准确率只有 70% 多」本身不说明模型差。</p>
+<p>真实数据里 $p$ 不知道，这个上限算不出来，通常拿两个标注者之间的一致率做参照。但一致率不等于上限，它更低。还是 $p=0.7$ 的例子：上限是 0.7；两个标注者各自独立判断，都受噪声影响，选得相同的机会只有 $0.7^2+0.3^2=0.58$。所以好的奖励模型，准确率超过标注者之间的一致率是正常的，不代表已经到顶。</p>
+
+<div class="viz" id="viz-rm">
+  <p class="viz-title"><span class="viz-no">图 2</span>拟合奖励模型：准确率天花板与校准</p>
+  <p class="viz-desc">这张图让你看到：数据越多，奖励估得越准，但准确率停在上限。左图：每个点是一个回答，横轴是真实奖励，纵轴是学到的奖励，两者都减去了各自的平均值；虚线是理想结果 $\hat r=r^*/\tau$。右图：4 000 个留出对的校准图，按预测概率分成 10 箱，点落在对角线上表示校准良好。模拟设置：300 个候选回答，每个有 4 维特征 $\bm\varphi$，真实奖励 $r^*=\bm w_*^\top\bm\varphi$，$\bm w_*=(1,-0.6,0.8,0)$。随机抽 $N$ 对，按 $\sigma\big((r^*_1-r^*_2)/\tau\big)$ 生成标签，用牛顿法拟合无截距的逻辑回归。读数里的 ECE 是期望校准误差：各箱里「预测概率」与「实际比例」差多少，取加权平均，越接近 0 越好。</p>
+  <div class="controls" id="ctl-rm"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rm-s"></div>
+    <div class="sc-chart" id="ch-rm-c"></div>
+  </div>
+  <div id="ro-rm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「偏好对数」$N$ 从 30 增加到 5 000，看测试准确率离上限有多远。每个 $N$ 多点几次「重新采样」。</li>
+      <li>把「标注噪声」$\tau$ 从 1 调到 3，再调到 0.3，看读数里的 $\hat{\bm w}$ 和上限。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N$ 小时，左图的点围绕虚线散得很开，准确率通常明显低于上限，右图的点也常常偏离对角线，因为几十对数据估不准 4 个权重。$N$ 增大后，点贴近虚线，准确率逼近上限，校准点落到对角线附近。准确率偶尔会比上限高出千分之几，例如默认设置下是 0.789 对 0.786。这是测试集有限造成的抽样误差，不是模型真的越过了上限。</li>
+      <li>$\tau$ 变大时，上限下降，$\hat{\bm w}$ 整体缩小约 $\tau$ 倍。标注者更随意，好回答和差回答的胜率都更接近一半，模型就以为它们的差距更小。$\tau=0.3$ 时反过来：上限升高，$\hat{\bm w}$ 放大到真实权重的 $1/0.3\approx3.3$ 倍左右。所以学到的奖励尺度不只反映质量差，也反映标注噪声。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) 奖励模型给两个回答打分 2.0 和 2.0，模型认为偏好概率是多少？给 2.0 和 −1.0 呢？(b) 为什么奖励模型里不放截距？(c) 奖励模型在留出集上准确率 0.72，能否断言它「很差」？</p>
+  <p><strong>答</strong>：(a) 分差是 0，$\sigma(0)=0.5$；分差是 3，$\sigma(3)=0.953$。(b) 截距给两个回答加上同一个数，相减时消掉，对似然没有影响，所以估不出来，也用不着。(c) 不能。准确率的上限是 $\E[\max(p,1-p)]$，由标注噪声决定，上限本身可能就只有 0.7 几。可以拿标注者之间的一致率做参照，并看校准是否良好。注意一致率比这个上限低，准确率超过它并不奇怪。</p>
+</details>
+
+<h3>3.2 KL 正则化的目标与闭式最优策略</h3>
+<p>有了奖励模型，接下来要改的是策略。最直接的目标是让平均奖励 $\E_{y\sim\pi}[r(x,y)]$ 最大。这个目标有两个毛病。第一，最优解是每次都输出奖励最高的那一个回答，毫无多样性。第二，奖励模型只见过 $\pi_{\text{ref}}$ 常写的那类回答，只在那附近可信；策略跑远了，追到的高分可能是假的。</p>
+<p>补救办法是给偏离定一个价钱：新策略离 $\pi_{\text{ref}}$ 越远，扣得越多，距离用 KL 散度来量。Ziegler 等（2019）这样做，InstructGPT 沿用了它。这种「在目标里加一项惩罚」的做法统称正则化。</p>
+
+<div class="box def" id="fx-2">
+  <div class="box-title">KL 正则化的奖励最大化</div>
+  $$\max_{\pi}\ J(\pi)=\E_{y\sim\pi(\cdot\mid x)}\big[r(x,y)\big]-\beta\,\mathrm{KL}\big(\pi(\cdot\mid x)\,\|\,\pi_{\text{ref}}(\cdot\mid x)\big),\qquad \beta>0 .$$
+  <p>实际目标还要对提示 $x$ 取期望；由于每个 $x$ 的问题互不相关，下面固定一个 $x$ 并省略它。$\beta$ 越大，越不愿意离开参考策略。</p>
+</div>
+
+<p>第一项是平均奖励，第二项是罚款，$\beta$ 是罚款的单价。这个问题的最优解可以直接写成公式（闭式解），做法只有三步。先取参考策略给每个回答的概率；再乘上一个随奖励增长的倍数 $e^{r/\beta}$；最后除以总和，让概率加起来等于 1。奖励每多 $\beta$ 这么多，相对权重就多乘一个 $e\approx2.72$。</p>
+
+<div class="box thm" id="fx-3">
+  <div class="box-title">闭式最优解：吉布斯策略</div>
+  <p>若 $\pi_{\text{ref}}(y)>0$ 对所有 $y$ 成立，$J$ 的唯一最大值点为</p>
+  $$\pi^*(y)=\frac{1}{Z}\,\pi_{\text{ref}}(y)\exp\!\Big(\frac{r(y)}{\beta}\Big),\qquad Z=\sum_{y}\pi_{\text{ref}}(y)\exp\!\Big(\frac{r(y)}{\beta}\Big),$$
+  <p>且最优值 $J(\pi^*)=\beta\log Z$。更一般地，对任意 $\pi$：$J(\pi)=\beta\log Z-\beta\,\mathrm{KL}(\pi\,\|\,\pi^*)$。</p>
+</div>
+
+<p>最后那个等式的意思是：任何一个策略比最优差多少，正好等于 $\beta$ 乘以它到 $\pi^*$ 的 KL 散度。「吉布斯」这个名字来自统计物理，和 A13 的 Gibbs 采样是两回事。</p>
+
+<p><strong>第一种推导：求导。</strong>我们要在「概率加起来等于 1」的约束下找 $J$ 的最高点。思路是：先把 $J$ 写成求和；再用拉格朗日乘子处理约束 $\sum_y\pi(y)=1$，也就是给约束配一个价格 $\lambda$，放进目标里；然后令导数为 0，解出 $\pi(y)$；最后用约束定出常数。概率不能为负的约束 $\pi(y)\ge0$ 不用管，因为解出来的是一个正数乘以指数，自动为正。</p>
+<div class="derive">
+$$
+\begin{aligned}
+J(\pi) &= \sum_y\pi(y)r(y)-\beta\sum_y\pi(y)\log\frac{\pi(y)}{\pi_{\text{ref}}(y)} && \text{期望与 KL 都写成求和} \\
+\mathcal{L}(\pi,\lambda) &= J(\pi)+\lambda\Big(1-\sum_y\pi(y)\Big) && \lambda\text{：「总和等于 1」这个约束的乘子} \\
+\frac{\partial\mathcal L}{\partial\pi(y)} &= r(y)-\beta\Big(\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}+1\Big)-\lambda=0 && \text{乘积求导：}\tfrac{\d}{\d p}\,p\log\tfrac{p}{q}=\log\tfrac pq+1 \\
+\log\frac{\pi(y)}{\pi_{\text{ref}}(y)} &= \frac{r(y)}{\beta}-\frac{\lambda+\beta}{\beta} && \text{移项，两边除以 }\beta \\
+\pi(y) &= \pi_{\text{ref}}(y)\,e^{r(y)/\beta}\cdot e^{-(\lambda+\beta)/\beta} && \text{两边取指数；最后一个因子与 }y\text{ 无关} \\
+\sum_y\pi(y)=1\ \Rightarrow\ e^{-(\lambda+\beta)/\beta} &= \frac1Z,\quad \pi^*(y)=\frac{\pi_{\text{ref}}(y)e^{r(y)/\beta}}{Z} && \text{总和必须是 1，所以那个因子只能是 }1/Z \\
+\frac{\partial^2 J}{\partial\pi(y)^2} &= -\frac{\beta}{\pi(y)}\lt 0,\ \ \text{交叉偏导为 0} && J\text{ 严格凹，只有一个顶点，所以它就是全局最大}
+\end{aligned}
+$$
+</div>
+<p><strong>第二种推导：不用求导。</strong>直接计算任意策略 $\pi$ 到 $\pi^*$ 的 KL 散度，会发现目标 $J(\pi)$ 就藏在里面。而 KL 散度不会小于 0，由此就能看出 $J$ 最大能到多少。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathrm{KL}(\pi\,\|\,\pi^*) &= \sum_y\pi(y)\log\frac{\pi(y)}{\pi_{\text{ref}}(y)e^{r(y)/\beta}/Z} && \text{代入 }\pi^*\text{ 的公式} \\
+&= \sum_y\pi(y)\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}-\frac1\beta\sum_y\pi(y)r(y)+\log Z && \text{把 }\log\text{ 拆成三项；}\textstyle\sum_y\pi(y)=1\text{，所以 }\log Z\text{ 可以提出来} \\
+&= \frac1\beta\Big(\beta\,\mathrm{KL}(\pi\|\pi_{\text{ref}})-\E_\pi[r]\Big)+\log Z=-\frac{J(\pi)}{\beta}+\log Z && \text{括号里正好是 }-J(\pi) \\
+\Rightarrow\ J(\pi) &= \beta\log Z-\beta\,\mathrm{KL}(\pi\,\|\,\pi^*)\ \le\ \beta\log Z && \mathrm{KL}\ge0\text{，等号当且仅当 }\pi=\pi^*
+\end{aligned}
+$$
+</div>
+<p>所以没有哪个策略的目标值能超过 $\beta\log Z$，只有 $\pi^*$ 能达到它。</p>
+<p>$\pi^*$ 是 $\pi_{\text{ref}}$ 的<strong>指数倾斜</strong>：原来的概率还在，只是按奖励的高低重新加权。看两个极端。罚款很重（$\beta\to\infty$）时，倍数 $e^{r/\beta}$ 都接近 1，$\pi^*\to\pi_{\text{ref}}$，几乎不动。罚款很轻（$\beta\to0$）时，概率全部集中到奖励最高的回答上。另外，如果某个回答原来的概率是 0，也就是 $\pi_{\text{ref}}(y)=0$，它在 $\pi^*$ 中仍是 0，因为 0 乘任何倍数都是 0。</p>
+<p>这个形式和 A13 的贝叶斯公式一样，都是「原来的看法 × 新证据，再归一」：$\pi_{\text{ref}}$ 相当于先验，$e^{r/\beta}$ 相当于似然，$\pi^*$ 相当于后验。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例 2：3 个回答的最优策略</div>
+  <p class="step"><b>第 1 步</b>参考策略 $\pi_{\text{ref}}=(0.5,\ 0.3,\ 0.2)$，奖励 $r=(0,\ 1,\ 2)$，$\beta=1$。奖励最高的回答 3，原来只有 20% 的机会被说出来。</p>
+  <p class="step"><b>第 2 步</b>每个概率乘上自己的倍数：$\pi_{\text{ref}}e^{r}=(0.5\times1,\ 0.3\times2.7183,\ 0.2\times7.3891)=(0.5,\ 0.8155,\ 1.4778)$。加起来，$Z=2.7933$。</p>
+  <p class="step"><b>第 3 步</b>除以总和：$\pi^*=(0.5,\ 0.8155,\ 1.4778)/2.7933=(0.179,\ 0.292,\ 0.529)$。奖励最高的回答从 20% 升到 53%，但另外两个仍保留不少概率。</p>
+  <p class="step"><b>第 4 步</b>核对最优值。平均奖励 $\E_{\pi^*}[r]=0.292+2\times0.529=1.350$。偏离程度 $\mathrm{KL}(\pi^*\|\pi_{\text{ref}})=0.179\log\frac{0.179}{0.5}+0.292\log\frac{0.292}{0.3}+0.529\log\frac{0.529}{0.2}=0.323$。两者相减，$J=1.350-0.323=1.027=\log2.7933$，正是 $\beta\log Z$。</p>
+  <p class="step"><b>第 5 步</b>再用另一条路核对。Python [3] 不用公式，让 BFGS 去找使 $J$ 最大的三个概率，结果与闭式相差约 $2\times10^{-6}$。BFGS 是一种通用的数值优化算法。图 3 中 $\beta=1$ 时的柱子就是这组数。</p>
+</div>
+
+<div class="viz" id="viz-gibbs">
+  <p class="viz-title"><span class="viz-no">图 3</span>指数倾斜：$\beta$ 控制离开参考策略多远</p>
+  <p class="viz-desc">这张图让你看到 $\beta$ 是一个旋钮：调小它，奖励变高，偏离也变大。例子还是 3 个回答，$\pi_{\text{ref}}=(0.5,0.3,0.2)$，奖励 $(0,1,r_3)$。左图：参考策略 $\pi_{\text{ref}}$ 与最优策略 $\pi^*$ 给每个回答的概率。右图：横轴是 $\beta$（对数刻度），三条线分别是平均奖励 $\E_{\pi^*}[r]$、偏离程度 $\mathrm{KL}(\pi^*\|\pi_{\text{ref}})$ 和最优目标值 $J^*=\beta\log Z$，竖线标出当前的 $\beta$。</p>
+  <div class="controls" id="ctl-gibbs"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gibbs-b"></div>
+    <div class="sc-chart" id="ch-gibbs-c"></div>
+  </div>
+  <div id="ro-gibbs"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $\beta=1$、$r_3=2$，核对算例 2 的三个概率。</li>
+      <li>把 $\beta$ 拖到 0.05，再拖到 10，看左图的柱子。</li>
+      <li>把 $r_3$ 调到 0，这时回答 1 和回答 3 的奖励相同。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\beta$ 很小时，几乎全部概率都到了奖励最高的回答上，KL 趋于 $\log(1/0.2)=1.61$。这里的 0.2 是 $\pi_{\text{ref}}$ 给最佳回答的概率：原来越少说这句话，要变成只说这句话，付出的 KL 就越大。$\beta$ 很大时，$\pi^*$ 几乎等于 $\pi_{\text{ref}}$。</li>
+      <li>右图中 $\E[r]$ 与 KL 都随 $\beta$ 增大而下降：罚款越重，偏离越少，能拿到的奖励也越少。读数中 $\E[r]-\beta\,\mathrm{KL}$ 始终等于 $\beta\log Z$，和定理一致。</li>
+      <li>$r_3=0$ 时，回答 1 与 3 在 $\pi^*$ 中的概率之比始终等于 $\pi_{\text{ref}}$ 中的比 $0.5:0.2$。它们乘的是同一个倍数，所以倾斜只改变<em>奖励不同</em>的回答之间的比例。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>best-of-$n$：不训练也能提高奖励。</strong>从 $\pi_{\text{ref}}$ 抽 $n$ 个回答，用奖励模型打分，只输出分数最高的那个。这样得到的输出分布也偏离了 $\pi_{\text{ref}}$。偏离了多少？同样的偏离，它拿到的奖励比吉布斯策略多还是少？</p>
+<p>先算每个回答被选中的概率。假设各个回答的奖励互不相同，记 $F(y)$ 为「从 $\pi_{\text{ref}}$ 随机抽一个回答，奖励不超过 $r(y)$」的概率。可以把它理解为回答 $y$ 的名次，用 0 到 1 之间的数表示：越好越大，最好的是 1。抽 $n$ 个，全都不超过 $r(y)$ 的概率是 $F(y)^n$；全都严格低于 $r(y)$ 的概率记作 $F(y^-)^n$。两者相减，就是「最好的那个恰好是 $y$」的概率：$F(y)^n-F(y^-)^n$。</p>
+<p>用算例 2 的三个回答试一次，$n=2$。名次是 $0.5$、$0.8$、$1$，所以被选中的概率是 $0.5^2=0.25$，$0.8^2-0.5^2=0.39$，$1-0.8^2=0.36$。最好的回答从 20% 升到 36%。</p>
+<p>候选回答非常多、名次可以看成连续变化时，KL 有一个简单的公式。思路是：把每个回答换成它的名次 $U$。随机抽一个回答，名次在 0 到 1 之间均匀分布；抽 $n$ 个取最好的，名次会向 1 靠拢。best-of-$n$ 只按名次挑，所以两个分布的 KL 就等于两个名次分布的 KL。</p>
+<div class="derive">
+$$
+\begin{aligned}
+U &= F(Y)\sim U(0,1)\ \text{（}Y\sim\pi_{\text{ref}}\text{）},\quad \text{最大者的 }U_{\max}\text{ 的密度 }=nu^{n-1} && n\text{ 个名次都不超过 }u\text{ 的概率是 }u^n\text{，求导得密度} \\
+\mathrm{KL}(\pi_{\text{BoN}}\,\|\,\pi_{\text{ref}}) &= \int_0^1 nu^{n-1}\log\big(nu^{n-1}\big)\,\d u && \text{均匀分布的密度是 1，所以密度之比就是 }nu^{n-1} \\
+&= \log n+(n-1)\int_0^1 nu^{n-1}\log u\,\d u=\log n-\frac{n-1}{n} && \text{拆开 }\log\text{；分部积分得 }\textstyle\int_0^1 nu^{n-1}\log u\,\d u=-\frac1n
+\end{aligned}
+$$
+</div>
+<p>结论是：候选非常多时，偏离程度只取决于 $n$，而且增长很慢。$n$ 较大时它约为 $\log n-1$，$n$ 每翻一倍，KL 只多约 $\log2\approx0.69$。候选有限时，一段名次对应同一个回答，差别会被抹平一些，所以真实的 KL 不会超过这个公式。上面三个回答的例子里，精确值是 0.141，公式给 $\log2-\frac12=0.193$。Python [4] 用 50 个回答，$n=64$ 时精确值 3.071，公式 3.175。</p>
+<p>再看奖励。在 KL 不超过某个值的所有策略里，平均奖励最高的是吉布斯策略。原因就在 $J$ 的定义里：吉布斯策略让「奖励 $-\beta\,$KL」最大，如果另一个策略的 KL 不比它大，罚款不比它多，那么奖励也不可能比它高。所以把「KL 是多少、奖励能有多高」画成一条曲线，吉布斯策略就是这条曲线的上边界，叫前沿；best-of-$n$ 落在前沿之下，至多碰到它。Python [4] 里，同样是 KL = 0.636，best-of-4 的期望奖励是 0.634，吉布斯策略是 0.669，差得不多。</p>
+<p>best-of-$n$ 简单稳健，常被拿来当 RLHF 的比较基准。代价是每次回答都要生成 $n$ 遍，推理成本乘以 $n$。</p>
+
+<div class="viz" id="viz-frontier">
+  <p class="viz-title"><span class="viz-no">图 4</span>奖励–KL 前沿：KL 正则化最优策略 vs best-of-$n$</p>
+  <p class="viz-desc">这张图让你看到：付出同样的偏离，吉布斯策略拿到的奖励最多，best-of-$n$ 差得不远。左图：横轴是离参考策略的 KL，纵轴是期望奖励。实线是 $\beta$ 从 30 变到 0.02 时吉布斯策略走过的点 $(\mathrm{KL},\E[r])$；圆点是 best-of-$n$（$n=1,2,\dots,128$），KL 按离散分布精确计算；星号是当前的 $\beta$。右图：当前 $\beta$ 下 50 个回答的 $\pi_{\text{ref}}$ 与 $\pi^*$，按奖励从低到高排列。模拟设置：50 个候选回答，奖励 $r\sim\N(0,1)$；参考策略 $\pi_{\text{ref}}\sim\text{Dirichlet}(2,\dots,2)$，也就是随机生成 50 个加起来等于 1 的概率。</p>
+  <div class="controls" id="ctl-frontier"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-fr-f"></div>
+    <div class="sc-chart" id="ch-fr-p"></div>
+  </div>
+  <div id="ro-frontier"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>拖动 $\beta$，看左图的星号沿实线移动，右图的概率怎样向右边集中。</li>
+      <li>多次点「重新采样」，看 best-of-$n$ 的圆点有没有跑到实线上方。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>圆点始终在实线上或实线之下。这是上面证明的结论，不靠运气，换哪组样本都一样。两者差距通常不大，所以 best-of-$n$ 是一个很强的比较基准。</li>
+      <li>实线先陡后平：起初付出一点 KL 就能换来很多奖励，之后每单位 KL 换来的越来越少。KL 也有上限 $\log\big(1/\pi_{\text{ref}}(y_{\text{best}})\big)$，对应「只说最好的那一句」。读数中的公式 $\log n-(n-1)/n$ 在 $n$ 小时与精确 KL 几乎相同，$n$ 大时偏大，因为候选只有 50 个，偏离不可能无限增长。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 奖励过度优化：Goodhart 定律</h3>
+<p>上一节假设奖励是对的。实际优化的是奖励模型 $\hat r$，它是用有限、有噪声的数据训练出来的，只是真实奖励的一个<em>代理</em>。离开 $\pi_{\text{ref}}$ 常产生的区域，这个代理可能朝一个方向一直错下去。这一节看它错了会怎样。</p>
+<p>Gao、Schulman &amp; Hilton（2023）做过一个干净的实验。他们用一个大的「黄金」奖励模型充当人类，给回答打标签；再用这些标签训练一个较小的代理奖励模型；然后对代理做优化，用 best-of-$n$ 或强化学习（RL）；最后用黄金模型测真实质量。结果是：代理奖励一路上升，黄金奖励先升后降。代理模型越大、数据越多，峰值越高，来得越晚。</p>
+<p>他们还给黄金奖励的曲线找到了简单的公式。以 $d=\sqrt{\mathrm{KL}}$ 表示偏离的距离，best-of-$n$ 符合 $d(\alpha-\gamma d)$，RL 符合 $d(\alpha-\gamma\log d)$。$\alpha$ 和 $\gamma$ 是从实验数据拟合出来的系数，两种方法各有各的值。两个公式都是 $\alpha$ 那一项让奖励上升，$\gamma$ 那一项在 $d$ 变大后把它拉下来。</p>
+
+<p>为什么会先升后降？看一个能算出精确答案的小例子。假设一个回答只有两个特征：质量 $q$ 和「长度」$\ell$。都用标准化后的数来表示，0 是平均水平，2 是比平均高两个标准差。在 $\pi_{\text{ref}}$ 下，$(q,\ell)\sim\N(\bm 0,I)$。</p>
+<p>真实奖励是 $r^*=q+\ell-c_2\ell^2$：适度加长有益，太长有害。取 $c_2=0.5$，长度那部分在 $\ell=0,1,2,3$ 时分别是 $0$、$0.5$、$0$、$-1.5$，过了 $\ell=1$ 就往下走。奖励模型却只有线性特征，画不出这个弯，只能学到「越长越好」。Python [5] 拟合得到 $\hat r=aq+b\ell$，$a=0.84$，$b=0.74$。真实奖励里这两个系数都是 1，学到的却偏小，主要是因为漏掉了 $\ell^2$ 那部分。在奖励模型看来，它造成的胜负变化像是额外的标注噪声，而 3.1 节说过，噪声越大，学到的奖励尺度越小。</p>
+<p>现在让策略按这个代理去优化。思路是：先写出吉布斯策略，发现它只是把正态分布的中心往高分方向平移；再分别算出偏离程度、代理奖励和真实奖励；最后把三者都写成距离 $d$ 的函数。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\pi_t(q,\ell) &\propto \N(q;0,1)\,\N(\ell;0,1)\,e^{t(aq+b\ell)} && \text{吉布斯策略，记 }t=1/\beta\text{：}t\text{ 越大，优化得越狠} \\
+&\propto e^{-(q-ta)^2/2}\,e^{-(\ell-tb)^2/2} && \text{配方：}-\tfrac{q^2}2+taq=-\tfrac{(q-ta)^2}{2}+\tfrac{t^2a^2}{2}\text{，}\ell\text{ 同理} \\
+\Rightarrow\ q\sim\N(ta,1),\ \ \ell &\sim\N(tb,1) && \text{方差不变，只有均值被推走} \\
+\mathrm{KL}(\pi_t\|\pi_{\text{ref}}) &= \tfrac12t^2(a^2+b^2),\qquad d=\sqrt{\mathrm{KL}}=t\sqrt{(a^2+b^2)/2} && \mathrm{KL}\big(\N(\mu,1)\|\N(0,1)\big)=\mu^2/2\text{，两个方向相加} \\
+\E_{\pi_t}[\hat r] &= t(a^2+b^2)=\sqrt2\,\sqrt{a^2+b^2}\;d && \text{代理奖励 }a\E[q]+b\E[\ell]\text{ 是 }d\text{ 的线性函数，一直上升} \\
+\E_{\pi_t}[r^*] &= ta+tb-c_2(1+t^2b^2) && \E[\ell^2]=\Var(\ell)+(\E\ell)^2=1+t^2b^2 \\
+&= -c_2+\underbrace{\tfrac{\sqrt2(a+b)}{\sqrt{a^2+b^2}}}_{\alpha}\,d-\underbrace{\tfrac{2c_2b^2}{a^2+b^2}}_{\gamma}\,d^2 && \text{代入 }t=d\sqrt{2/(a^2+b^2)}
+\end{aligned}
+$$
+</div>
+<p>结论是：代理奖励是一条向上的直线；真实奖励的增量是 $d(\alpha-\gamma d)$，一条先升后降的抛物线。形式和 Gao 等为 best-of-$n$ 拟合的相同，只是这里的 $\alpha$、$\gamma$ 直接由 $a$、$b$、$c_2$ 算出。峰值在 $d^*=\alpha/(2\gamma)$。</p>
+<p>代入 Python [5] 的数。$\beta\approx0.35$ 时真实奖励到达最高点 1.79，这时 $\mathrm{KL}\approx5.3$，回答的平均长度已经被推到 2 以上。继续放松到 $\beta=0.25$，代理奖励从 3.64 升到 5.04，看起来更好了，真实奖励却降到 1.45。</p>
+<p>问题出在哪里？让奖励模型多一个 $\ell^2$ 特征，它就能学到「太长有害」。同样取 $\beta=0.25$，真实奖励是 4.25，没有下降。所以在这个例子里，过度优化的根源是<em>代理有系统性的错误</em>：它不知道太长有害，优化把这个错误放大了。数据太少造成的随机误差也会被优化利用，不过数据越多，这一部分越小。</p>
+
+<div class="viz" id="viz-goodhart">
+  <p class="viz-title"><span class="viz-no">图 5</span>奖励过度优化：代理一路上升，真实奖励先升后降</p>
+  <p class="viz-desc">这张图让你看到：只盯着代理奖励，看不出真实质量已经在下降。左图：横轴是偏离的距离 $\sqrt{\mathrm{KL}}$，两条线是吉布斯策略的代理奖励与真实奖励，都用上面的公式直接算出；竖线是当前的 $\beta$，三角是真实奖励的峰值。右图：当前 $\beta$ 下「长度」$\ell$ 的分布，与 $\pi_{\text{ref}}$ 下的分布对比；灰色虚线是真实奖励里和长度有关的部分 $\ell-c_2\ell^2$，看右轴。模拟设置：真实奖励 $r^*=q+\ell-c_2\ell^2$；奖励模型在 $N$ 个由 $\pi_{\text{ref}}$ 产生的偏好对上用 BT 拟合，默认只有线性特征。</p>
+  <div class="controls" id="ctl-goodhart"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-gh-r"></div>
+    <div class="sc-chart" id="ch-gh-l"></div>
+  </div>
+  <div id="ro-goodhart"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置下，把 $\beta$ 从 2 慢慢减小到 0.2，看左图竖线处两条曲线的高低，同时看右图的分布往哪边移。</li>
+      <li>把 $c_2$ 调到 0，这时真实奖励本身就是线性的；再调到 1。</li>
+      <li>把 $c_2$ 调回 0.5，勾选「奖励模型加入 $\ell^2$ 特征」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>代理奖励沿直线上升，真实奖励先升后降。看右图就知道原因：$\ell$ 的分布一路右移，被推到虚线 $\ell-c_2\ell^2$ 的下坡段。刚开始，质量 $q$ 的提高还补得上；过了峰值就补不上了，而代理还在给长回答加分。</li>
+      <li>$c_2=0$ 时没有峰值：奖励模型的形式是对的，学到的系数也接近真实值，优化越多越好。$c_2$ 越大，峰值来得越早，也越低：代理与真实的差距越大，能安全优化的距离就越短。</li>
+      <li>加入 $\ell^2$ 特征后，奖励模型给 $\ell^2$ 学到了负系数，真实奖励曲线在图示范围内一直上升，贴近代理。这时 KL 惩罚要防的只剩有限数据带来的统计误差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>加大 KL 惩罚，效果相当于「提前停止」：不让策略走太远。但它不知道峰值在哪里，$\beta$ 取多少合适得靠别的信息。常用的对策有三类：</p>
+<ul>
+  <li><strong>独立监控。</strong>留出一批人类评估，用它看真实质量，据此选 $\beta$。</li>
+  <li><strong>重训奖励模型。</strong>用新策略写的回答收集新的偏好，再训练奖励模型，这样反复几轮。策略走到哪里，打分器就在哪里补课。</li>
+  <li><strong>让奖励模型更难被钻空子。</strong>训练好几个奖励模型，综合它们的打分；对长度这类已知偏差，直接在分数里校正。</li>
+</ul>
+
+<details class="quiz"><summary>自测 3.2–3.3</summary>
+  <p>(a) 在算例 2 中把 $\beta$ 换成 0.5，最佳回答的概率是多少？(b) KL 正则化最优策略能否给 $\pi_{\text{ref}}(y)=0$ 的回答正概率？(c) 「代理奖励一直在涨，所以训练很成功」错在哪里？</p>
+  <p><strong>答</strong>：(a) 倍数变成 $e^{r/0.5}=e^{2r}$，权重是 $(0.5,\ 0.3e^2,\ 0.2e^4)=(0.5,\ 2.217,\ 10.92)$，最佳回答的概率是 $10.92/13.64=0.801$，与 Python [3] 一致。罚款减半，它从 53% 升到 80%。(b) 不能。$\pi^*\propto\pi_{\text{ref}}e^{r/\beta}$，零乘以任何数仍为零；如果硬给它正概率，KL 就是无穷大。(c) 代理奖励上涨是意料之中的事，因为优化的就是它。真实质量可能早已越过峰值开始下降，必须用独立的评估来判断，例如人类评估，或实验里的黄金模型。</p>
+</details>
+
+<h3>3.4 RLHF 的优化：策略梯度、PPO 与逐 token 的 KL 惩罚</h3>
+<p>3.2 节的最优解写得很清楚，但对真实的语言模型用不上：$Z$ 要对所有可能的回答求和，算不出来。能做的只有<em>采样</em>：让当前的策略 $\pi_\theta$ 写一批回答，看它们得多少分，再据此调整参数 $\theta$。</p>
+<p>InstructGPT 的流程分三步：</p>
+<ol>
+  <li>用示范数据做 SFT，得到 $\pi_{\text{ref}}$。</li>
+  <li>收集偏好数据，训练奖励模型 $r_\phi$。</li>
+  <li>从 $\pi_{\text{ref}}$ 出发，用 PPO 最大化 $\E_x\E_{y\sim\pi_\theta}[r_\phi(x,y)]-\beta\,\mathrm{KL}(\pi_\theta\|\pi_{\text{ref}})$，也就是 3.2 节的目标，再对提示取平均。</li>
+</ol>
+<p>他们在第三步还混入了一点预训练的目标，防止模型忘掉原来的本事，这个版本叫 PPO-ptx。从人的比较里学奖励，这个思路更早来自 Christiano 等（2017），用在 Atari 游戏与机器人控制上；Ziegler 等（2019）、Stiennon 等（2020）把它用到语言模型上。</p>
+
+<p><strong>带 KL 的策略梯度。</strong>要让目标 $J(\theta)$ 变大，得知道它对 $\theta$ 的梯度。和普通策略梯度不同的地方在于，罚款那一项里也有 $\pi_\theta$，求导时会多出一块。先把目标写成一个求和：</p>
+$$J(\theta)=\sum_y\pi_\theta(y)\big[r(y)-\beta\log\frac{\pi_\theta(y)}{\pi_{\text{ref}}(y)}\big]$$
+<p>思路是：$\theta$ 出现在两个地方，用乘积法则分开求导；第一块可以写成对样本的平均；第二块，也就是多出来的那块，会等于 0。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\nabla_\theta J &= \sum_y\nabla_\theta\pi_\theta(y)\Big[r(y)-\beta\log\frac{\pi_\theta(y)}{\pi_{\text{ref}}(y)}\Big]+\sum_y\pi_\theta(y)\Big[-\beta\,\nabla_\theta\log\pi_\theta(y)\Big] && \text{乘积法则；}r\text{ 和 }\pi_{\text{ref}}\text{ 不依赖 }\theta \\
+&= \sum_y\pi_\theta(y)\nabla_\theta\log\pi_\theta(y)\,R_\theta(y)-\beta\sum_y\nabla_\theta\pi_\theta(y) && \text{两处都用 }\nabla\pi=\pi\nabla\log\pi\text{；记 }R_\theta(y)=r(y)-\beta\log\tfrac{\pi_\theta(y)}{\pi_{\text{ref}}(y)} \\
+&= \E_{y\sim\pi_\theta}\big[R_\theta(y)\,\nabla_\theta\log\pi_\theta(y)\big]-\beta\,\nabla_\theta\textstyle\sum_y\pi_\theta(y) && \text{第一项按定义是期望；第二项先求和再求导} \\
+&= \E_{y\sim\pi_\theta}\big[(R_\theta(y)-b)\,\nabla_\theta\log\pi_\theta(y)\big] && \textstyle\sum_y\pi_\theta=1\text{，导数为 0；再减去任意基线 }b
+\end{aligned}
+$$
+</div>
+<p>结论很省事：把每个回答的 KL 罚款从它的奖励里扣掉，得到 $R_\theta(y)$，再照常做 REINFORCE 就行。</p>
+<p>这样走下去，会不会真的走到 3.2 节的吉布斯策略？在有限个回答的玩具里可以直接验证。设有 $K$ 个回答，$\theta$ 是给每个回答的一个打分（logit），概率由 softmax 得到：$\pi_\theta=\text{softmax}(\theta)$。这时</p>
+$$\nabla_\theta\log\pi_\theta(y)=\bm e_y-\pi_\theta$$
+<p>$\bm e_y$ 是第 $y$ 个位置为 1、其余为 0 的向量。这个式子来自 $\log\pi_\theta(y)=\theta_y-\log\sum_j e^{\theta_j}$：第一项只和 $\theta_y$ 有关，导数是 1；第二项里的 $\log\sum_j e^{\theta_j}$ 对 $\theta_k$ 求导，得到 $e^{\theta_k}/\sum_j e^{\theta_j}$，正好是 $\pi_\theta(k)$。</p>
+<p>把它代入上面的期望，只看第 $k$ 个分量。$\bm e_y$ 只在抽到 $y=k$ 时等于 1，平均下来贡献 $\pi_\theta(k)R_\theta(k)$。$-\pi_\theta(k)$ 不管抽到哪个回答都在，平均下来贡献 $-\pi_\theta(k)\,\E_{\pi_\theta}[R_\theta]$。两份合起来，梯度的第 $k$ 个分量是 $\pi_\theta(k)\big(R_\theta(k)-\E_{\pi_\theta}[R_\theta]\big)$。也就是说，扣完罚款后高于平均的回答，打分往上调；低于平均的，往下调。</p>
+<p>用算例 2 试一步。起点是 $\pi_{\text{ref}}=(0.5,0.3,0.2)$，还没有偏离，罚款为 0，$R_\theta$ 就是奖励 $(0,1,2)$，平均是 0.7。三个分量是 $0.5\times(0-0.7)=-0.35$，$0.3\times(1-0.7)=0.09$，$0.2\times(2-0.7)=0.26$：回答 1 往下调，回答 2、3 往上调。</p>
+<p>什么时候停下来？梯度全为 0，也就是所有回答扣完罚款后的奖励都相等，等于同一个常数。把 $R_\theta(k)$ 的定义写开，移项，得到 $\log\frac{\pi_\theta(k)}{\pi_{\text{ref}}(k)}=\frac{r(k)}{\beta}-\text{常数}$，这正是吉布斯策略。</p>
+
+<p><strong>逐 token 的 KL 惩罚。</strong>真实的语言模型是一个 token 一个 token 写的，罚款也可以逐个 token 地扣。记 $s_t=(x,y_{\lt t})$ 为写第 $t$ 个 token 时的状态，也就是提示加上已经写出的部分。整句的对数概率是各个 token 的对数概率之和，所以整句的对数比也是各个 token 的对数比之和。于是每写一个 token，就给它一份即时奖励：</p>
+$$r_t=-\beta\log\frac{\pi_\theta(y_t\mid s_t)}{\pi_{\text{ref}}(y_t\mid s_t)}+\mathbb 1\{t=T\}\,r_\phi(x,y),\qquad \sum_{t=1}^Tr_t=R_\theta(y).$$
+<p>第一部分是这个 token 该付的罚款。第二部分是奖励模型的分数，要等整句写完才能打，所以只在最后一个 token（$t=T$）给出。全部加起来，正好是上面的 $R_\theta(y)$。</p>
+<p>对样本取平均，各个 token 的对数比之和的期望就是整句的 KL，这就是前置回顾里的链式法则：</p>
+$$\E\big[\sum_t\log\frac{\pi_\theta(y_t|s_t)}{\pi_{\text{ref}}(y_t|s_t)}\big]=\mathrm{KL}(\pi_\theta(\cdot|x)\|\pi_{\text{ref}}(\cdot|x))$$
+<p>Python [6] 用一个两步的小序列核对过，两种算法都得到 0.1663。</p>
+<p>拆开之后，写一段回答就成了 C12 里标准的逐步决策问题，可以用那里的工具来解。先训练一个<strong>价值函数</strong>，它预测：从状态 $s_t$ 接着写下去，平均还能拿到多少奖励。再算每个 token 的<strong>优势</strong> $\hat A_t$：写下这个 token 之后实际拿到的奖励，减去价值函数的预测。优势为正，说明这个 token 比平均水平好，以后应该更常写；为负则相反。下面的 PPO 用的就是这个优势。</p>
+
+<p><strong>PPO：同一批样本多用几次。</strong>让大模型写一批回答很贵，只用一次就扔掉太浪费。但走了一步之后，策略已经变了，手上的样本还是旧策略写的，再用就不准。PPO 的办法有两部分：用概率之比 $\rho_t$ 修正新旧策略的差别；某个样本已经朝该去的方向走得够远时，就让它停止用力，免得一批旧样本把策略带得太远。</p>
+
+<div class="box def" id="fx-4">
+  <div class="box-title">PPO-clip 目标（Schulman 等 2017）</div>
+  <p>用旧策略 $\pi_{\text{old}}$ 采一批样本，估计每个动作的优势 $\hat A_t$（比平均好多少）。对 $\theta$ 最大化</p>
+  $$L^{\text{CLIP}}(\theta)=\E_{t}\Big[\min\big(\rho_t\hat A_t,\ \operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)\,\hat A_t\big)\Big],\qquad \rho_t=\frac{\pi_\theta(a_t\mid s_t)}{\pi_{\text{old}}(a_t\mid s_t)},$$
+  <p>$\epsilon$ 通常取 0.1–0.3。同一批样本可以做多个 epoch 的梯度上升，然后再采新样本。</p>
+</div>
+
+<p>在语言模型里，动作 $a_t$ 就是写下的那个 token。$\operatorname{clip}(\rho_t,1-\epsilon,1+\epsilon)$ 的意思是：$\rho_t$ 超出这个范围，就用最近的端点代替。一个 epoch 指把这批样本完整用一遍。</p>
+<p>下面分两段看这个目标为什么合理。前两行说明乘上 $\rho$ 为什么能用旧样本，后两行说明截断在「好动作」和「坏动作」上各做了什么。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E_{a\sim\pi_\theta}[A(a)] &= \sum_a\pi_{\text{old}}(a)\frac{\pi_\theta(a)}{\pi_{\text{old}}(a)}A(a)=\E_{a\sim\pi_{\text{old}}}\big[\rho(a)A(a)\big] && \text{重要性采样：乘除 }\pi_{\text{old}}\text{，用旧样本估计新策略的期望} \\
+\nabla_\theta\E_{\pi_{\text{old}}}[\rho A]\Big|_{\theta=\theta_{\text{old}}} &= \E_{\pi_{\text{old}}}\Big[\frac{\nabla_\theta\pi_\theta}{\pi_{\text{old}}}A\Big]_{\theta=\theta_{\text{old}}}=\E_{\pi_{\text{old}}}\big[\nabla_\theta\log\pi_\theta\,A\big] && \text{在起点 }\theta_{\text{old}}\text{ 处，梯度和策略梯度相同} \\
+\hat A>0:\quad \min\big(\rho\hat A,\operatorname{clip}(\rho)\hat A\big) &= \hat A\min(\rho,\ 1+\epsilon) && \rho>1+\epsilon\text{ 时目标变平，梯度为 0} \\
+\hat A\lt 0:\quad \min\big(\rho\hat A,\operatorname{clip}(\rho)\hat A\big) &= \hat A\max(\rho,\ 1-\epsilon) && \hat A\text{ 是负数，提出来后 }\min\text{ 变 }\max\text{；}\rho\lt 1-\epsilon\text{ 时梯度为 0}
+\end{aligned}
+$$
+</div>
+<p>用数字说一遍。$\epsilon=0.2$，一个好动作原来的概率是 0.10。这一轮里，它的概率升到 0.12，也就是 1.2 倍之后，这个样本就不再推了。坏动作降到原来的 0.8 倍以下，也不再推。如果 $\rho$ 往错误的方向走，例如好动作的概率反而下降，$\min$ 取的是没有截断的那一项，梯度照常把它拉回来。</p>
+<p>截断不是硬性的上限。它只是让这个样本停止用力，其他样本的梯度仍可能把 $\rho$ 带得更远，所以实际的 epoch 数也不能太多。</p>
+<p>因为总是取两者中较小的一个，$L^{\text{CLIP}}$ 不会高于没有截断的目标，是一个偏保守的估计。为什么要保守？新旧策略差得越远，$\rho$ 越极端，少数几个样本就能左右整个平均，估计的方差会急剧变大。截断让每一轮更新大致停在旧样本还可信的范围里。</p>
+
+<div class="viz" id="viz-pg">
+  <p class="viz-title"><span class="viz-no">图 6</span>带 KL 惩罚的策略梯度收敛到吉布斯策略</p>
+  <p class="viz-desc">这张图让你看到：只靠采样，不知道 $Z$，策略也能走到 3.2 节的最优解。左图：横轴是第几批样本，每条实线是一个回答的概率怎样变化，虚线是用公式直接算出的 $\pi^*$。右图：当前策略离 $\pi^*$ 有多远，用总变差距离（TV）来量，$\mathrm{TV}(\pi_t,\pi^*)=\frac12\sum|\pi_t-\pi^*|$，也就是有多少概率放错了地方，纵轴是对数刻度。模拟设置：5 个回答，$\pi_{\text{ref}}=(0.35,0.25,0.20,0.12,0.08)$，奖励 $r=(0,0.5,1,1.5,2)$。softmax 策略从 $\pi_{\text{ref}}$ 出发，每批采 $B$ 个回答，每个回答的奖励是 $r(y)-\beta\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}$，共 300 批。PPO 对每批做 4 个 epoch，$\epsilon=0.2$。</p>
+  <div class="controls" id="ctl-pg"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pg-p"></div>
+    <div class="sc-chart" id="ch-pg-t"></div>
+  </div>
+  <div id="ro-pg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换三种算法，比较右图中 TV 下降得多快，最后停在什么水平。</li>
+      <li>选「REINFORCE（带基线）」，把「批量」$B$ 从 64 减到 8。</li>
+      <li>改变 $\beta$：虚线是目标，会随之移动，看三种算法能不能追上新的 $\pi^*$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>三种算法的轨迹都走向虚线。PPO 的 TV 下降得最快，因为每批样本用了 4 次，相同的批数里走了更多步。</li>
+      <li>默认设置下，300 批时两种 REINFORCE 还没有完全收敛。去掉基线或减小批量，轨迹会更抖，TV 通常也略高，因为梯度估计的噪声更大。Python [6] 跑得更久，基线的好处更清楚：最后 100 步的平均 TV，无基线是 0.025，带基线是 0.003。</li>
+      <li>$\beta$ 越小，$\pi^*$ 离起点 $\pi_{\text{ref}}$ 越远，要走的路越长。把 $\beta$ 调到 0.1，两种 REINFORCE 到第 300 批时离虚线更远；PPO 走的步数多，追得最近。把 $\beta$ 调到 1 以上，要走的路短得多，三种算法都能走到虚线，只是无基线的那种到了之后还会在附近抖。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-clip">
+  <p class="viz-title"><span class="viz-no">图 7</span>PPO 的截断目标</p>
+  <p class="viz-desc">这张图画的是单个样本的目标，让你看清它什么时候停止用力。左图：横轴是重要性比率 $\rho$，实线是 $L^{\text{CLIP}}$，虚线是没有截断的 $\rho\hat A$，这里取 $|\hat A|=1$。右图：实线的斜率 $\partial L^{\text{CLIP}}/\partial\rho$。斜率为 0 的区间，就是「这个样本不再推动参数」的区间。</p>
+  <div class="controls" id="ctl-clip"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-clip-l"></div>
+    <div class="sc-chart" id="ch-clip-g"></div>
+  </div>
+  <div id="ro-clip"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在 $\hat A=+1$（好动作，$\hat A>0$）与 $\hat A=-1$（坏动作，$\hat A\lt 0$）之间切换。</li>
+      <li>把 $\epsilon$ 从 0.2 调到 0.05，再调到 0.5，看平的那一段从哪里开始。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>好动作：$\rho>1+\epsilon$ 后曲线变平、梯度为 0，$\rho\lt1$ 的一侧不截断。坏动作恰好相反，$\rho\lt1-\epsilon$ 后变平。截断只在「已经朝正确方向走够了」时生效，走错方向时照常纠正。「不再推动」只针对这一个样本，1.2 倍不是硬性上限：其他样本仍可能把 $\rho$ 带得更远。</li>
+      <li>$\epsilon$ 越小，平的那一段来得越早：每轮改得更少，更稳，但需要更多轮。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>KL 怎样估计？</strong>训练时要一直盯着策略离 $\pi_{\text{ref}}$ 有多远，但 KL 是对所有回答的求和，同样算不出来，只能从样本估计。设 $y\sim\pi$ 是当前策略写的一个回答，记 $u=\pi_{\text{ref}}(y)/\pi(y)$，两个概率都由模型直接给出。Schulman（2020）比较了三种只用一个样本就能算的估计量：</p>
+<ul>
+  <li>$k_1$ 直接照 KL 的定义，取对数比。平均起来正好对，但单个样本可能是负数，而 KL 本身不可能为负。</li>
+  <li>$k_3$ 在 $k_1$ 上加一个平均为 0 的量 $u-1$，仍然平均正确，而且每个样本都不为负。这种「加一个均值已知的量来抵消随机误差」的技巧叫控制变量。</li>
+  <li>$k_2$ 是对数比平方的一半。它是 $k_3$ 的近似：两个策略接近时 $u$ 接近 1，把 $k_3$ 按 $\log u$ 泰勒展开，第一个不为 0 的项就是 $\tfrac12(\log u)^2$。$k_2$ 从不为负，两个策略很接近时够用；离得远了，平均起来有明显的偏差。</li>
+</ul>
+<div class="derive">
+$$
+\begin{aligned}
+k_1 &= -\log u=\log\frac{\pi(y)}{\pi_{\text{ref}}(y)},\qquad \E_\pi[k_1]=\mathrm{KL}(\pi\|\pi_{\text{ref}}) && \text{这就是 KL 的定义，所以无偏} \\
+\E_\pi[u] &= \sum_y\pi(y)\frac{\pi_{\text{ref}}(y)}{\pi(y)}=\sum_y\pi_{\text{ref}}(y)=1 && \pi(y)\text{ 约掉；要求 }\pi_{\text{ref}}\text{ 会说的话 }\pi\text{ 也都会说} \\
+k_3 &= (u-1)-\log u,\qquad \E_\pi[k_3]=\E_\pi[u]-1+\E_\pi[k_1]=\mathrm{KL} && \E_\pi[u]-1=0\text{，所以仍然无偏} \\
+k_3 &\ge 0 && \text{因为 }\log u\le u-1\text{ 对所有 }u>0\text{ 成立} \\
+k_2 &= \tfrac12(\log u)^2,\quad \E_\pi[k_2]\ne\mathrm{KL}\text{（一般）} && \text{恒非负；}\pi\approx\pi_{\text{ref}}\text{ 时，和 }k_3\text{ 只差 }(\log u)^3\text{ 起的更小的项}
+\end{aligned}
+$$
+</div>
+<p>看一个样本。假设这个回答在参考策略里的概率是当前策略的 1.5 倍，$u=1.5$。那么 $k_1=-\log1.5\approx-0.41$，是负的；$k_3=0.5-0.41\approx0.09$，是正的。</p>
+<p>RLHF 的逐 token 罚款用 $k_1$：逐个 token 的对数比加起来，正好是整句的 $k_1$。$k_3$ 常用于监控。有些算法直接把它写进损失，作为 KL 惩罚项，例如组相对策略优化（group relative policy optimization，GRPO）。GRPO 对同一个提示写一组回答，用组内的平均奖励当基线，省掉了价值函数。</p>
+
+<div class="viz" id="viz-klest">
+  <p class="viz-title"><span class="viz-no">图 8</span>KL 的三个估计量</p>
+  <p class="viz-desc">这张图比较三种估计量：平均起来准不准，单次波动大不大。左图：$k_1$ 与 $k_3$ 估计值的直方图，竖线是真值。右图：三个估计量的均值，误差棒是 ± 1 个标准差。模拟设置：用图 6 的 5 个回答，$\pi=\pi^*_\beta$ 是吉布斯策略，估计的目标是 $\mathrm{KL}(\pi\|\pi_{\text{ref}})$。每次估计取 $m$ 个样本的平均，重复 3 000 次。</p>
+  <div class="controls" id="ctl-klest"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-kl-h"></div>
+    <div class="sc-chart" id="ch-kl-b"></div>
+  </div>
+  <div id="ro-klest"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $m=1$，$\beta=0.5$，看左图里 $k_1$ 有多少落在 0 的左边。</li>
+      <li>把 $\beta$ 调到 3，这时 $\pi$ 离 $\pi_{\text{ref}}$ 很近，比较 $k_1$ 与 $k_3$ 的误差棒。再把 $\beta$ 调到 0.2。</li>
+      <li>把 $\beta$ 调回 0.5，把 $m$ 调到 32。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\beta$ 不太小时，$k_1$ 与 $k_3$ 的均值都贴着真值；$k_2$ 在 KL 较大时明显偏离。默认设置下，$k_1$ 有四分之一以上的单样本估计是负数，$k_3$ 从来没有。</li>
+      <li>$\beta$ 大、KL 小时，$k_3$ 的标准差远小于 $k_1$，控制变量起了作用。$\beta$ 很小时情况反过来：$\pi$ 几乎不说某些回答，偶尔说一次，$u=\pi_{\text{ref}}/\pi$ 就极大，$k_3$ 的标准差可能远大于 $k_1$，均值也随每次重新采样乱跳。</li>
+      <li>$m$ 增大，标准差按 $1/\sqrt m$ 缩小，偏差却不变。$k_2$ 错的那部分，多采样也消不掉。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 为什么 KL 惩罚项求导后「多出来的」$-\beta\E[\nabla\log\pi_\theta]$ 可以丢掉？(b) PPO 中某个样本 $\hat A=+2$，当前 $\rho=1.35$，$\epsilon=0.2$，它对梯度有贡献吗？(c) 逐 token 的 KL 惩罚加起来为什么等于序列 KL 的一个无偏估计？</p>
+  <p><strong>答</strong>：(a) 因为它等于 0：$\E_\pi[\nabla\log\pi]=\sum\nabla\pi=\nabla1=0$，概率总和永远是 1，不随参数变。(b) 没有。这是好动作，而 $\rho>1+\epsilon=1.2$，已经走够了，目标被截断为常数 $1.2\times2$，导数是 0。(c) 序列的对数概率是逐 token 对数概率之和，所以逐 token 的对数比加起来就是整句的对数比，也就是 $k_1$，它的期望是序列 KL。也可以由 KL 的链式法则得到。</p>
+</details>
+
+<h3>3.5 DPO：把奖励模型藏进策略里</h3>
+<p>RLHF 能用，但很麻烦。训练时要同时维护四个模型：策略、参考策略、奖励模型、价值函数，而且 PPO 对超参数敏感。能不能省掉一些？</p>
+<p>Rafailov 等（2023）注意到，3.2 节的闭式解把奖励和最优策略一一对应起来：知道奖励，就知道最优策略；反过来，知道最优策略，也能反推出奖励。既然如此，偏好数据的似然里本来写着奖励的地方，可以直接换成策略。这样就能在偏好对上直接训练策略，不需要奖励模型，也不需要强化学习。这个方法叫直接偏好优化（DPO）。</p>
+<p>推导的思路是：先从闭式解里把奖励 $r$ 解出来，写成策略的函数；再算两个回答的奖励之差；最后代入 BT 模型。</p>
+
+<div class="derive">
+$$
+\begin{aligned}
+\pi^*(y\mid x) &= \frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\exp\!\Big(\frac{r(x,y)}{\beta}\Big) && \text{3.2 的闭式解，对每个 }x\text{ 成立} \\
+\log\pi^*(y\mid x) &= \log\pi_{\text{ref}}(y\mid x)+\frac{r(x,y)}{\beta}-\log Z(x) && \text{两边取对数} \\
+r(x,y) &= \beta\log\frac{\pi^*(y\mid x)}{\pi_{\text{ref}}(y\mid x)}+\beta\log Z(x) && \text{移项解出 }r\text{：奖励成了最优策略的函数} \\
+r(x,y_w)-r(x,y_l) &= \beta\log\frac{\pi^*(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\beta\log\frac{\pi^*(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)} && \beta\log Z(x)\text{ 与 }y\text{ 无关，相减时消掉} \\
+\P(y_w\succ y_l\mid x) &= \sigma\Big(\beta\log\frac{\pi^*(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\beta\log\frac{\pi^*(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big) && \text{代入 BT：偏好概率里不再有奖励} \\
+\mathcal L_{\text{DPO}}(\theta) &= -\E_{(x,y_w,y_l)\sim\mathcal D}\Big[\log\sigma\Big(\beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)}-\beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\Big)\Big] && \text{用要训练的 }\pi_\theta\text{ 代替 }\pi^*\text{，做极大似然}
+\end{aligned}
+$$
+</div>
+<p>关键在第四行。$Z(x)$ 是整个问题里唯一算不出来的东西，而比较只看奖励之差，它一减就没了。剩下的只有四个对数概率：策略和参考模型，各自给胜者和负者的概率。把句子送进模型算一遍就能得到，不用采样。</p>
+<p>损失在推什么也看得出来：相对于参考模型，让胜者的概率涨得比负者多。</p>
+
+<div class="box thm" id="fx-5">
+  <div class="box-title">DPO 的隐式奖励与等价性</div>
+  <p>定义<strong>隐式奖励</strong> $\hat r_\theta(x,y)=\beta\log\dfrac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$。DPO 损失就是以 $\hat r_\theta$ 为奖励的 BT 负对数似然。反过来，任何奖励 $r$ 都与 $r(x,y)-\beta\log Z(x)$ 给出相同的偏好概率与相同的吉布斯策略，而后者恰好是 $\pi^*$ 的隐式奖励。因此，若策略类能表示任意分布，<em>DPO 的最小化者 = 先用 BT 拟合奖励、再求 KL 正则化最优策略</em>，隐式奖励与 BT 奖励只差一个依赖于 $x$ 的常数。</p>
+</div>
+
+<p>定理说的是：两条路通向同一个地方。一条是 RLHF 的路，先学打分器，再求最优策略；另一条是 DPO，一步到位。「策略类能表示任意分布」是说模型足够灵活，想给每个回答多大的概率都做得到。Python [7] 用 8 个回答核对过：隐式奖励减去 BT 奖励，在 8 个回答上是同一个数，标准差只有 $5\times10^{-7}$；两条路得到的策略，概率最多相差 $10^{-7}$ 量级。</p>
+
+<p><strong>DPO 的梯度。</strong>训练时每个样本推多大力？记 $h_\theta=\hat r_\theta(x,y_w)-\hat r_\theta(x,y_l)$，即胜者与负者的隐式奖励之差，它越大，说明模型排得越对。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\nabla_\theta\big[-\log\sigma(h_\theta)\big] &= -\big(1-\sigma(h_\theta)\big)\nabla_\theta h_\theta=-\sigma(-h_\theta)\nabla_\theta h_\theta && \tfrac{\d}{\d h}\log\sigma(h)=1-\sigma(h)=\sigma(-h) \\
+\nabla_\theta h_\theta &= \beta\big(\nabla_\theta\log\pi_\theta(y_w\mid x)-\nabla_\theta\log\pi_\theta(y_l\mid x)\big) && \pi_{\text{ref}}\text{ 不随 }\theta\text{ 变，导数为 0} \\
+\nabla_\theta\mathcal L_{\text{DPO}} &= -\beta\,\E_{\mathcal D}\Big[\underbrace{\sigma\big(\hat r_\theta(y_l)-\hat r_\theta(y_w)\big)}_{\text{权重：隐式奖励排错的程度}}\big(\nabla\log\pi_\theta(y_w)-\nabla\log\pi_\theta(y_l)\big)\Big] && \text{代入上一行，对数据取平均}
+\end{aligned}
+$$
+</div>
+<p>括号里的部分让胜者更常出现、负者更少出现。前面的权重 $\sigma(-h_\theta)$ 决定用多大力：排错得厉害，接近 1；已经排对而且差距很大，接近 0，这个样本就不再推了。对比之下，如果只拿胜者做 SFT，权重恒为 1：它不看负者，就算胜者早已远远排在负者前面，也不会因此推得轻一些。Rafailov 等报告说，去掉这个权重会使模型退化。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例 3：一个偏好对的 DPO 损失</div>
+  <p class="step"><b>第 1 步</b>$\beta=0.1$。参考模型给两个回答的概率相同，$\pi_{\text{ref}}(y_w)=\pi_{\text{ref}}(y_l)=0.25$。训练若干步后，胜者升到 $\pi_\theta(y_w)=0.30$，负者降到 $\pi_\theta(y_l)=0.20$。</p>
+  <p class="step"><b>第 2 步</b>算隐式奖励。胜者：$\hat r(y_w)=0.1\log(0.30/0.25)=0.1\times0.1823=0.01823$。负者：$\hat r(y_l)=0.1\log(0.20/0.25)=0.1\times(-0.2231)=-0.02231$。差 $h=0.04055$。</p>
+  <p class="step"><b>第 3 步</b>损失 $-\log\sigma(0.04055)=-\log0.5101=0.6731$，只比起点的 $\log2=0.6931$ 小一点。梯度权重 $\sigma(-0.04055)=0.4899$，和起点的 0.5 几乎一样，还在用力推。</p>
+  <p class="step"><b>第 4 步</b>概率已经动了不少，损失为什么几乎没降？因为 $\beta$ 很小，概率的对数变化折算成奖励时，要乘上 0.1。要让损失明显下降，两个对数比之差得达到 $1/\beta=10$ 的量级。这就是小 $\beta$ 的含义：允许离参考模型更远。图 9 中设 $\beta=0.1$、$\rho_w=1.2$、$\rho_l=0.8$ 可读到同样的数。</p>
+</div>
+
+<div class="viz" id="viz-dpoloss">
+  <p class="viz-title"><span class="viz-no">图 9</span>DPO 损失与梯度权重随偏好差的变化</p>
+  <p class="viz-desc">这张图让你看到：$\beta$ 决定策略要偏离多远，损失才会「满意」。横轴是两个对数比之差 $u=\log\frac{\pi_\theta(y_w)}{\pi_{\text{ref}}(y_w)}-\log\frac{\pi_\theta(y_l)}{\pi_{\text{ref}}(y_l)}$，隐式奖励差是 $h=\beta u$。左图：损失 $-\log\sigma(\beta u)$。右图：梯度权重 $\sigma(-\beta u)$。粗线是当前的 $\beta$，浅色线是 $\beta=0.05,0.2,1$，供对照；右图顶上的点线是 SFT 的权重，恒为 1。圆点是当前位置，由两个概率之比决定：胜者的 $\rho_w=\pi_\theta(y_w)/\pi_{\text{ref}}(y_w)$，和负者的 $\rho_l=\pi_\theta(y_l)/\pi_{\text{ref}}(y_l)$。这里的分母是参考策略，和 PPO 里除以旧策略的 $\rho$ 不同。</p>
+  <div class="controls" id="ctl-dpoloss"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dl-l"></div>
+    <div class="sc-chart" id="ch-dl-w"></div>
+  </div>
+  <div id="ro-dpoloss"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $\beta=0.1$，$\rho_w=1.2$，$\rho_l=0.8$，核对算例 3。</li>
+      <li>保持 $\rho_w$、$\rho_l$ 不变，把 $\beta$ 从 0.1 调到 1，看损失和权重怎样变。</li>
+      <li>把 $\rho_l$ 调到大于 $\rho_w$，也就是策略相对参考模型更偏爱负者。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>损失随 $u$ 一直下降，是一条凸曲线。$u\to+\infty$ 时趋于 0，但永远到不了 0。</li>
+      <li>$\beta$ 越大，曲线在横轴方向上越「窄」：同样的概率变化，损失降得更多，权重也更快衰减到 0。所以 $\beta$ 大时策略更早「满足」，停在离参考模型更近的地方。</li>
+      <li>$\rho_l>\rho_w$ 时 $u\lt0$，权重超过 0.5。这个样本排错了，得到的推力比排对的样本大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-dpo">
+  <p class="viz-title"><span class="viz-no">图 10</span>DPO 直接从偏好对学出与 RLHF 相同的策略</p>
+  <p class="viz-desc">这张图把定理里的两条路各走一遍，看终点是不是同一个。左图：每个回答的概率，比较 $\pi_{\text{ref}}$、DPO 学到的策略、把 BT 奖励代入闭式解得到的 RLHF 策略；短横线是用真实奖励算出的吉布斯策略。右图：每个点是一个回答，横轴是 BT 奖励，纵轴是 DPO 隐式奖励；虚线的斜率是 1，截距是两者的平均差。模拟设置：8 个回答，真实奖励 $r^*=(-1,-0.5,0,0.3,0.6,1,1.4,2)$，参考策略 $\pi_{\text{ref}}\sim\text{Dirichlet}(3)$ 随机生成。随机抽 $N$ 对，按 BT 生成偏好。DPO 对 8 个 logit 做 3 000 步梯度下降，BT 奖励用牛顿法求极大似然。</p>
+  <div class="controls" id="ctl-dpo"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dpo-p"></div>
+    <div class="sc-chart" id="ch-dpo-r"></div>
+  </div>
+  <div id="ro-dpo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置下，比较左图中「DPO」和「BT 奖励 + 闭式 RLHF」两种柱子，再看右图的点离虚线多远。</li>
+      <li>改变 $\beta$：策略变了，右图的点还在不在一条斜率为 1 的直线上？</li>
+      <li>把「偏好对数」$N$ 调到 200，看这两种柱子离短横线多远。</li>
+      <li>勾选「确定性偏好」，这时标注者总是选真实奖励高的那个。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>两种柱子几乎完全重合，右图的点全部落在虚线上：两条路到达同一个策略。改变 $\beta$ 也一样。</li>
+      <li>$N$ 小时，两种柱子一起偏离短横线，因为几百对数据估出的 BT 奖励本身有误差。但两者依然一致：它们共享同样的误差。等价说的是「两个估计量相同」，不是「DPO 更准」。</li>
+      <li>勾选「确定性偏好」后，奖励高的永远赢，数据「可分」，BT 的极大似然不存在：分差拉得越大，损失越小，没有尽头。DPO 的隐式奖励差于是随训练步数一直增大，几乎全部概率都压到最佳回答上。$\beta$ 取多少都拦不住，它的正则作用失效了。这时右图的横轴换成真实奖励，因为 BT 奖励已经算不出来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="box warn">
+  <div class="box-title">DPO 与 RLHF 不完全等价的地方</div>
+  <p>等价性要求策略类无限丰富、数据覆盖所有回答。现实中这两条都做不到，差别有三处。</p>
+  <p><strong>DPO 只看现成的数据。</strong>数据里没出现过的回答，隐式奖励是多少全靠模型自己类推。PPO 边训练边采样，策略实际写出什么，就能得到什么的反馈。</p>
+  <p><strong>偏好接近确定时，DPO 停不下来。</strong>它会把隐式奖励差推向无穷，KL 正则名存实亡。Python [7] 里训练到 1 万步，差还在按 $\log t$ 的速度增长，$t$ 是步数。Azar 等（2023）的 IPO 换用平方损失，让这个差有一个有限的目标值，避免了这个问题。</p>
+  <p><strong>胜者的概率也可能下降。</strong>损失只约束两个对数比<em>之差</em>。胜者和负者的概率一起降，只要负者降得更多，损失照样变小。</p>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) DPO 推导中哪一步让无法计算的 $Z(x)$ 消失？(b) DPO 训练需要几个模型同时在内存中？(c) 若 $\pi_\theta=\pi_{\text{ref}}$，DPO 损失与梯度权重是多少？</p>
+  <p><strong>答</strong>：(a) 算奖励之差的那一步。$\beta\log Z(x)$ 对同一提示的两个回答相同，相减时消掉，而 BT 只需要差。(b) 两个：训练中的 $\pi_\theta$ 与冻结的 $\pi_{\text{ref}}$。$\pi_{\text{ref}}$ 的对数概率还可以预先算好存起来，那样只剩一个。不需要奖励模型与价值函数。(c) 两个对数比都是 0，所以 $h=0$，损失是 $\log2=0.693$，权重是 $0.5$。</p>
+</details>
+
+<h3>3.6 评估：给语言模型的比较加上误差棒</h3>
+<p>新模型比旧模型好吗？好多少？这一节讲怎样回答，以及答案有多可靠。常见的数字有三种：两个模型对比的<strong>胜率</strong>，由人或 LLM 裁判来判；许多模型一起排名的<strong>评分</strong>，用 Elo 或 BT；有标准答案的题目上的<strong>基准准确率</strong>。</p>
+<p>每个数字都是从有限的提示或题目估计出来的，都该带置信区间。除了随机误差，还有三件事会让结论出错：裁判有偏好，测试题泄漏，题目之间不独立。</p>
+
+<p><strong>胜率。</strong>在第 $i$ 个提示上，新模型赢了记 $s_i=1$，平局记 $\tfrac12$，输了记 $0$，也就是 $s_i\in\{1,\tfrac12,0\}$。胜率是平均分 $\hat w=\bar s$，标准误是 $\text{SE}=\text{sd}(s)/\sqrt n$。例如 $n=200$、胜率约 0.5 时，SE 约 0.035，95% 区间是上下 7 个百分点。所以「58% 胜率」离 50% 只有两个多标准误，勉强显著。</p>
+
+<p><strong>Elo：每打一局就调一次分。</strong>要比较的不止两个模型时，不可能让每两个都打很多局，就需要一套评分把所有对局的信息合起来。国际象棋用的是 Elo 评分。它先用两人的分差预测 A 的期望得分，以 $10$ 为底、$400$ 分为尺度：$E_A=1/\big(1+10^{(R_B-R_A)/400}\big)$。分数相同，期望是 0.5；高 400 分，赢和输的机会是 10 比 1，期望约 0.91。</p>
+<p>打完一局，看实际得分 $S_A$ 比预期高多少，按比例调分：$R_A\leftarrow R_A+K(S_A-E_A)$。$K$ 决定一局能改动多少分。赢了弱者，本来就在意料之中，加分很少；赢了强者，加分很多。</p>
+<p>这和前面的 BT 模型有什么关系？下面证明两件事。第一，Elo 的期望得分就是换了单位的 BT 胜率。第二，每局调分，就是只用这一局的数据，沿 BT 对数似然的上坡方向走一步。每次只用一小份数据走一步，正是随机梯度下降（SGD）的做法。</p>
+<div class="derive">
+$$
+\begin{aligned}
+E_A &= \frac{1}{1+10^{-(R_A-R_B)/400}}=\frac{1}{1+e^{-(R_A-R_B)\ln10/400}}=\sigma\big(c(R_A-R_B)\big) && \text{用 }10^x=e^{x\ln10}\text{；}c=\ln10/400\text{ 只是换单位} \\
+\ell(R) &= S_A\log E_A+(1-S_A)\log(1-E_A) && \text{一局的 BT 对数似然，}S_A\in\{0,\tfrac12,1\} \\
+\frac{\partial\ell}{\partial R_A} &= c\,(S_A-E_A),\qquad \frac{\partial\ell}{\partial R_B}=-c\,(S_A-E_A) && \text{逻辑回归的梯度：实际减去预测，再乘以输入 }\pm c \\
+R_A &\leftarrow R_A+\eta\,c\,(S_A-E_A)=R_A+K(S_A-E_A) && \text{走一步，学习率 }\eta=K/c
+\end{aligned}
+$$
+</div>
+<p>看清这一点，Elo 的毛病也就清楚了。学习率固定，分数就不会停下来，而是在极大似然的答案附近一直抖，$K$ 越大抖得越厉害。最后的分数还依赖对局的<em>顺序</em>，因为最近几局的影响最大。棋手的实力会变，记住近况、淡忘过去是优点。模型的实力是固定的，就没有理由让顺序影响结果。</p>
+<p>更好的做法是把全部对局放在一起，做一次 BT 极大似然。它就是一个逻辑回归：每局一行，A 的那一列填 $+1$，B 的那一列填 $-1$，合起来就是 $\pm1$ 的设计矩阵。再用 bootstrap 给出每个评分的区间。Chatbot Arena（Zheng 等 2023；Chiang 等 2024）正是这样做的。</p>
+
+<div class="box example">
+  <div class="box-title">逐步算例 4：一次 Elo 更新</div>
+  <p class="step"><b>第 1 步</b>$R_A=1500$，$R_B=1600$。A 的期望得分 $E_A=1/(1+10^{100/400})=1/(1+1.7783)=0.3599$，A 是弱的一方。</p>
+  <p class="step"><b>第 2 步</b>A 爆冷获胜（$S_A=1$），取 $K=32$：$R_A'=1500+32\times(1-0.3599)=1520.48$，$R_B'=1600-20.48=1579.52$。A 涨多少，B 就跌多少，总分不变。</p>
+  <p class="step"><b>第 3 步</b>若 A 输了：$R_A'=1500+32\times(0-0.3599)=1488.48$，只跌约 11.5 分。意料之中的结果只带来小的调整。</p>
+  <p class="step"><b>第 4 步</b>用 BT 的写法核对第 1 步：$\sigma\big(c\times(-100)\big)=\sigma(-0.5756)=0.3599$，相同。</p>
+</div>
+
+<p><strong>LLM 裁判的偏差。</strong>请人来判很慢，现在常用一个强的语言模型当裁判。Zheng 等（2023）发现，GPT-4 裁判与人类的一致率超过 80%，和人与人之间的一致率相当。但它有三种偏好：<em>位置偏差</em>，偏爱某个位置的回答；<em>冗长偏差</em>，偏爱长的回答；<em>自我增强偏差</em>，偏爱自己写的回答。</p>
+<p>以位置偏差为例，看看它有多大影响，又该怎么办。设 A 的回答比 B 好 $\delta$，没有偏差的裁判选 A 的概率是 $\sigma(\delta)$。有偏差的裁判给排在第一个的回答多加了 $b$ 分。A 排第一时，裁判选 A 的概率是 $\sigma(\delta+b)$。B 排第一时，加分的是 B：B 减 A 的分差本来是 $-\delta$，加上 $b$ 分变成 $-\delta+b$，所以裁判选 B 的概率是 $\sigma(-\delta+b)$。如果 A 总排第一，A 的胜率会被抬高。常用的办法是交换顺序再判一次，两次取平均。下面算一算这样能消掉多少偏差。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[s_i\mid\text{A 在前}] &= \sigma(\delta_i+b) && \text{A 胜 = 裁判选了第一个} \\
+\E[s_i\mid\text{B 在前}] &= 1-\sigma(-\delta_i+b)=\sigma(\delta_i-b) && \text{A 胜 = 裁判没选第一个；}1-\sigma(z)=\sigma(-z) \\
+\E[\text{两种顺序平均}] &= \tfrac12\big[\sigma(\delta_i+b)+\sigma(\delta_i-b)\big] && \text{一次偏高，一次偏低，大部分抵消} \\
+\delta_i=0:\quad \tfrac12\big[\sigma(b)+\sigma(-b)\big] &= \tfrac12 && \text{两个回答一样好时，恰好无偏} \\
+\tfrac12\big[\sigma(\delta+b)+\sigma(\delta-b)\big] &\approx \sigma(\delta)+\tfrac{b^2}{2}\sigma''(\delta) && \text{各自在 }\delta\text{ 处泰勒展开；}\pm b\,\sigma'(\delta)\text{ 正负抵消，剩下 }b^2\text{ 项}
+\end{aligned}
+$$
+</div>
+<p>结论是：交换位置能消掉偏差的主要部分，但消不干净，剩下的偏差是 $O(b^2)$：$b$ 不大时，它约和 $b$ 的平方成正比。它往哪边偏？$\sigma''$ 在 $\delta>0$ 时为负，在 $\delta\lt0$ 时为正，所以在每个提示上，都是把 A 的胜率拉向 0.5，让两个回答看起来更接近。</p>
+<p>代入一个提示看看：$\delta=0.5$，$b=0.8$。真实胜率是 0.622。A 在前是 0.786，B 在前是 0.426，两者平均 0.606，只比真实值低一点。</p>
+<p>Python [8] 用 300 个提示模拟，也取 $b=0.8$。A 的真实胜率是 0.571。A 总在前，测出来是 0.730；B 总在前，测出来是 0.417。同一对模型，只因为顺序不同，结论就反了。两种顺序平均是 0.573，很接近真实值。取平均还有另一种说法：两种顺序的裁决一致才判胜负，不一致就判平。平局记半场时，两种说法算出的是同一个数：两次都选 A 得 1 分，一次选 A、一次选 B 得半分，两次都选 B 得 0 分。</p>
+
+<div class="viz" id="viz-judge">
+  <p class="viz-title"><span class="viz-no">图 11</span>胜率、置信区间与裁判的位置偏差</p>
+  <p class="viz-desc">这张图让你看到：裁判有位置偏差时，置信区间再窄也没用，它会围着一个错的数。左图：做一次评估，三种评法各自的估计与 95% 区间，虚线是真实胜率 $w$。右图：同样的评估重复 400 次，估计值的分布。三种评法是：A 总在前；每个提示随机决定顺序；两种顺序各评一次取平均。模拟设置：$n$ 个提示，第 $i$ 个提示上 A 比 B 好 $\delta_i\sim\N(\mu,1)$，抽好之后就固定；真实胜率 $w=\frac1n\sum\sigma(\delta_i)$，也就是无偏裁判的期望。裁判选第一个出现的回答的概率为 $\sigma(\text{质量差}+b)$，$b>0$ 表示偏爱第一个位置。</p>
+  <div class="controls" id="ctl-judge"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-jd-e"></div>
+    <div class="sc-chart" id="ch-jd-b"></div>
+  </div>
+  <div id="ro-judge"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设「位置偏差」$b=0$：三种评法的区间都盖住虚线吗？记下读数里的「顺序不一致率」。</li>
+      <li>把 $b$ 调到 0.8，再调到 2，看左图的点怎样移动，读数里的覆盖率怎样变。</li>
+      <li>把「提示数」$n$ 从 300 调到 1 000，看覆盖率变高还是变低。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$b=0$ 时三种评法都无偏，95% 区间的覆盖率接近或高于 95%。略高的原因是：这里提示是固定的，而区间还留出了「换一批提示」的不确定性，所以稍宽。</li>
+      <li>$b=0.8$ 时，「A 总在前」一直高估 A，覆盖率跌到 0 附近。增大 $n$ 只会让区间更窄，更自信地错。「随机顺序」与「两种顺序平均」的期望相同，都消掉了大半偏差；两种顺序平均每个提示多判了一次，波动更小。</li>
+      <li>$b=2$ 时，剩下的那点向 0.5 的收缩不能再忽略。默认设置下，「两种顺序平均」的覆盖率掉到一半左右；「随机顺序」的区间更宽，掉得少一些。$n=1000$ 时两者都更低，因为偏差没变，区间却变窄了。交换位置只能减小偏差，不能消除它。</li>
+      <li>「顺序不一致率」是交换顺序后裁决翻转的比例，不需要知道真实答案就能测。它随 $b$ 上升，但 $b=0$ 时也不是 0，默认设置下约四成，因为裁判每次判断本来就带随机性。所以不能单看它有多大。更直接的检查是：两种顺序合起来，裁判有多少次选了第一个？没有位置偏差时应该是一半；Python [8] 的数据算出来约 66%。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-elo">
+  <p class="viz-title"><span class="viz-no">图 12</span>Elo 在线更新 vs Bradley–Terry 极大似然</p>
+  <p class="viz-desc">这张图让你看到：同样一批对局，只换一下先后顺序，Elo 就会给出不同的评分。左图：每个模型的 Elo 结果画成箱线，菱形是 BT 极大似然，横线是真值。右图：按其中一种顺序，Elo 评分随对局怎样变化。模拟设置：6 个模型的真实评分（Elo 单位）为 0、40、80、120、200、300，随机配对进行 $N$ 局对战，按 BT 决定胜负。同一组对局按 40 种不同顺序喂给 Elo，初始全为 1000，最后以模型 1 为 0 点对齐。</p>
+  <div class="controls" id="ctl-elo"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-elo-b"></div>
+    <div class="sc-chart" id="ch-elo-t"></div>
+  </div>
+  <div id="ro-elo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「Elo 的 $K$」从 4 调到 32，再调到 64，看箱子有多宽。</li>
+      <li>把 $K$ 调回 32，把「对局数」从 3 000 增加到 10 000，看箱子和菱形各有什么变化。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$K$ 越大，Elo 的箱子越宽。仅仅改变对局顺序，评分就差出几十分，相邻模型的排名可能颠倒。BT 极大似然只有一个值，不依赖顺序。</li>
+      <li>增加对局数，BT 的误差随之缩小，Elo 的抖动几乎不变：它总是最看重最近的对局，抖动的大小由 $K$ 决定，不由数据量决定。</li>
+      <li>$K$ 很小时抖动也小，但每局只挪一点点，需要很多对局才能从初始值走到位。把 $K$ 调到 4、对局数调到 500，箱子很窄，却离真值横线很远。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>基准准确率。</strong>题目有标准答案时，直接数答对的比例：$\hat p=k/n$，$\text{SE}=\sqrt{\hat p(1-\hat p)/n}$。$n=200$、$\hat p=0.6$ 时，95% 区间是 $\pm0.068$，将近 7 个百分点。排行榜上差 1–2 个百分点，往往说明不了谁更好。</p>
+<p>有一个办法能提高灵敏度，还不用加题。两个模型答的是<em>同一组题</em>：难题两个都容易错，简单题两个都容易对，它们的对错是正相关的。所以应该逐题相减，再看差的平均，这叫配对分析。它把「题目有难有易」这份共同的波动减掉了。下面算出能省多少，其中 $a_i$、$b_i$ 是模型 A、B 在第 $i$ 题上的得分，和前面的位置偏差 $b$ 无关。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bar d &= \frac1n\sum_{i=1}^n(b_i-a_i)=\hat p_B-\hat p_A && a_i,b_i\in\{0,1\}\text{：第 }i\text{ 题答错记 0，答对记 1} \\
+\Var(\bar d) &= \frac{1}{n}\Var(b_i-a_i)=\frac1n\big(\sigma_A^2+\sigma_B^2-2\sigma_{AB}\big) && \text{各题独立；差的方差 = 方差之和减去两倍协方差} \\
+\text{不配对公式 }\tfrac1n(\sigma_A^2+\sigma_B^2) &> \Var(\bar d)\ \iff\ \sigma_{AB}>0 && \text{正相关时，不配对的公式多算了 }2\sigma_{AB}
+\end{aligned}
+$$
+</div>
+<p>Python [10] 里，两个模型在 200 道题上的对错相关系数是 0.43，B 比 A 高 0.115。不配对的 SE 是 0.047，配对的是 0.036；差除以 SE，不配对是 $z=2.44$，配对是 $z=3.23$。同一份数据，配对分析给出更强的证据。</p>
+<p>还可以想得更简单：两个模型都对或都错的题，分不出谁好；有差异信息的，只有一对一错的题。McNemar 检验就只看这些题。如果两个模型一样好，这些题里「B 对 A 错」应该占一半，即 $\P(\text{B 对}\mid\text{不一致})=\frac12$。Python [10] 里一对一错的题有 53 道，B 对的占 38 道，$p$ 值是 0.0022。</p>
+<p>题目成簇时还要再小心一层。例如 10 道题出自同一篇文章，读懂了就全对，它们不能当成 10 个独立的观测，否则 SE 会偏小。这时用聚类 SE，它允许同一簇内的对错相关。Miller（2024）系统整理了这些做法。</p>
+
+<p><strong>污染。</strong>如果测试题出现在训练数据里，模型可能只是背过答案。设真实准确率是 $p$，比例 $c$ 的题泄漏了，泄漏题的准确率是 $p_{\text{leak}}$，那么测出来的平均是 $\E[\hat p]=c\,p_{\text{leak}}+(1-c)\,p$，虚高 $c(p_{\text{leak}}-p)$。例如 $p=0.6$，20% 的题泄漏，泄漏题几乎全对（0.98），测出来平均是 0.676，虚高 0.076，比上面说的「排行榜上差 1–2 个百分点」大得多。</p>
+<p>这是偏差，不是随机误差，再多题也消除不了。检测的办法有两种。一是找出疑似泄漏的题，看它们和训练数据有没有连续好几个词都一样的片段，这叫 n-gram 重叠；再比较疑似泄漏与干净两部分的准确率。二是把题目换个说法重写，难度不变，看准确率会不会明显下降。</p>
+
+<div class="viz" id="viz-acc">
+  <p class="viz-title"><span class="viz-no">图 13</span>$n$ 道题上的准确率：bootstrap 区间、配对比较与污染</p>
+  <p class="viz-desc">这张图让你看到两件事：配对能让同样的数据更灵敏；污染造成的虚高，区间反映不出来。左图：三个模型的准确率与 2 000 次 bootstrap 的 95% 百分位区间，横线是题库总体上的期望准确率。右图：B − A 的 bootstrap 分布。配对是两个模型用同一组重抽的题，不配对是各自独立重抽。模拟设置：题目难度 $d_i\sim\N(0,2^2)$，模型答对的概率 $\sigma(\text{能力}-d_i)$。这里的 $d_i$ 是难度，和上面的平均差 $\bar d$ 不是一回事。A 的能力 0.8，B 的能力 $0.8+\Delta$，C 与 A 能力相同，但比例 $c$ 的题目被泄漏，这些题答对的概率为 0.98。</p>
+  <div class="controls" id="ctl-acc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-acc-e"></div>
+    <div class="sc-chart" id="ch-acc-d"></div>
+  </div>
+  <div id="ro-acc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设 $n=200$，$\Delta=0.5$：比较右图两个分布的宽窄，看读数里两个区间是否包含 0。</li>
+      <li>把「题目数」$n$ 加到 2 000，看区间缩短多少。</li>
+      <li>把「C 的污染比例」$c$ 调到 0.3，看左图里 C 的区间还能不能盖住它自己的横线。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>配对的分布比不配对的窄，因为题目难度让两个模型的对错正相关，相减时抵消了一部分。默认设置下两个区间都不含 0，但配对区间是 $[0.075,\ 0.215]$，下端离 0 更远；不配对是 $[0.055,\ 0.235]$。多点几次「重新采样」，会遇到配对区间不含 0、不配对区间却含 0 的情况：同一份数据，配对分析更可能把真实的差异判为显著。</li>
+      <li>$n$ 增大 10 倍，区间缩小约 $\sqrt{10}\approx3.2$ 倍，不是 10 倍。</li>
+      <li>C 平均高出 A 约 $c\times(0.98-p)$。$n$ 大时，C 的区间完全不包含它的真实能力，也就是和 A 同高的那条横线。污染是偏差，bootstrap 只能量随机误差，对它无能为力。读数把 C 在泄漏题与干净题上的准确率分开列出，一比就露馅。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 两个模型在 500 道题上准确率为 71.2% 与 72.4%，能说后者更好吗？还缺什么信息？(b) 为什么 Elo 的 $K$ 取小值也不能替代 BT 极大似然？(c) 交换顺序各评一次后，位置偏差还剩下什么？</p>
+  <p><strong>答</strong>：(a) 不能。不配对的 SE 约 $\sqrt{2\times0.72\times0.28/500}=0.028$，差只有 0.012，还不到一个 SE。缺的是逐题的对错。有了它就能做配对分析或 McNemar 检验，可能更灵敏，但还要看两个模型一对一错的题有多少。(b) 小 $K$ 减小了顺序造成的抖动，但收敛很慢，仍依赖初值与顺序。BT 极大似然一次用上全部数据，并有现成的置信区间。(c) 期望里与 $b$ 成正比的偏差抵消了，残余的 $O(b^2)$ 项把胜率拉向 0.5。此外，裁判的随机性仍然留在方差里。</p>
+</details>
+
+<details class="verify" id="verify-c14">
+  <summary>验证：BT、吉布斯策略、best-of-$n$、高斯倾斜、策略梯度、KL 估计量、DPO、Elo、位置偏差、配对、污染</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C14_llm2.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-6">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>Bradley–Terry 模型</strong>：$\P(y_1\succ y_2)=\sigma(r_1-r_2)$，等价于「感受 = 奖励 + 独立 Gumbel 噪声，选感受更好的」。奖励是特征的加权和时，拟合就是对特征差做无截距的逻辑回归。奖励只确定到一个常数，尺度里混着标注噪声。</li>
+    <li><strong>奖励模型的准确率有上限</strong> $\E[\max(p,1-p)]$，由标注噪声决定。除准确率外还应检查校准。</li>
+    <li><strong>KL 正则化目标</strong> $\E_\pi[r]-\beta\,\mathrm{KL}(\pi\|\pi_{\text{ref}})$ 的唯一最优解是吉布斯策略 $\pi^*\propto\pi_{\text{ref}}e^{r/\beta}$，最优值是 $\beta\log Z$。任何策略比最优差多少，由 $J(\pi)=\beta\log Z-\beta\,\mathrm{KL}(\pi\|\pi^*)$ 给出。同样的 KL 预算下，吉布斯策略的期望奖励最大；best-of-$n$ 在它的前沿之下，至多碰到。</li>
+    <li><strong>过度优化（Goodhart）</strong>：优化的是代理奖励。代理随 KL 一直上升，真实奖励可能先升后降。KL 惩罚相当于提前停止，但不知道峰值在哪。</li>
+    <li><strong>带 KL 的策略梯度</strong>：把 $-\beta\log\frac{\pi_\theta}{\pi_{\text{ref}}}$ 加到奖励里，再做 REINFORCE。整句的 KL 按链式法则拆成逐 token 的惩罚。PPO-clip 截断新旧概率之比，让一批样本可以安全地多用几次。</li>
+    <li><strong>DPO</strong>：把 $r=\beta\log\frac{\pi^*}{\pi_{\text{ref}}}+\beta\log Z$ 代入 BT，$Z$ 相消，得到只含策略对数概率的损失。策略足够灵活、数据覆盖所有回答时，它与「BT 奖励模型 + KL 正则化 RL」给出同一个策略。偏好接近确定时会过拟合。</li>
+    <li><strong>评估中的每个数字都是估计</strong>：胜率、准确率要给区间；比较两个模型用配对分析；评分用 BT 极大似然，不用依赖顺序的在线 Elo；LLM 裁判要交换位置；污染是不随 $n$ 消失的偏差。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>BT 奖励模型</td><td>有成对偏好，需要可复用的打分器</td><td>每个回答的好坏能用一个数概括，胜负只看差</td><td>偏好因人而异；学到长度等虚假特征；遇到没见过的回答类型时不准</td><td>多头奖励模型：对有用、准确、安全等分别打分；Plackett–Luce：直接对整个排序建模</td></tr>
+<tr><td>RLHF（PPO + KL）</td><td>奖励模型可靠、算力充足</td><td>奖励模型在策略到达的区域足够准确</td><td>策略钻奖励模型的空子；训练不稳定</td><td>best-of-$n$；DPO；多轮重训奖励模型</td></tr>
+<tr><td>best-of-$n$</td><td>推理成本可以接受、想要稳健的提升</td><td>奖励模型可用</td><td>$n$ 大时同样过度优化；推理成本高</td><td>拒绝采样微调：把 best-of-$n$ 选出的回答当示范，训练回模型里</td></tr>
+<tr><td>DPO</td><td>只有离线偏好数据</td><td>BT 模型成立；数据覆盖策略会产生的回答</td><td>偏好接近确定时过拟合；数据里的回答和策略会写的不是一类</td><td>IPO：换成平方损失；迭代 DPO：用新策略的回答收集偏好再训；RLHF</td></tr>
+<tr><td>胜率（人或 LLM 裁判）</td><td>开放式任务，没有标准答案</td><td>裁判无系统偏差；提示有代表性</td><td>裁判偏爱某个位置、长回答或自己的回答；提示太少</td><td>交换位置；控制长度；多裁判；人工抽检</td></tr>
+<tr><td>Elo / BT 评分</td><td>许多模型，每两个之间只有少量对局</td><td>实力固定；BT 成立；对局随机配对</td><td>在线 Elo 依赖顺序；来投票的用户和他们的提示不代表真实使用</td><td>BT 极大似然 + bootstrap 区间；按类别分开算</td></tr>
+<tr><td>基准准确率</td><td>有标准答案的任务</td><td>题目独立、无污染</td><td>题目成簇使 SE 低估；污染</td><td>聚类 SE；配对比较；新编 / 私有测试集</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>奖励模型</strong>是 B04 的逻辑回归加 A07 的极大似然。胜率为什么是 S 形，由 C06 的 Gumbel 分布通过随机效用模型来解释。</li>
+  <li><strong>吉布斯策略</strong>与 A13 的贝叶斯公式形式相同：参考策略是先验，$e^{r/\beta}$ 是似然。目标「平均奖励减 KL」也与 B16 中证据下界（evidence lower bound，ELBO）的「期望减 KL」结构相同。ELBO 是数据对数似然的一个下界，把它往上推，就能间接提高似然。</li>
+  <li><strong>RLHF 的优化</strong>来自 C12。固定一个提示、只有有限个回答的玩具，可以看成 C11 的老虎机加上一项 KL 惩罚：一个回答就是一个动作，选一次就结束。</li>
+  <li><strong>参考策略</strong>由 C13 的监督微调提供。</li>
+  <li><strong>评估</strong>用到 A08 的比例区间、A10 的 bootstrap 与 C03 的 A/B 测试思想。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>C14 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B04」「C12」与「A13」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B04：奖励模型就是逻辑回归；C12：RLHF 的优化器；A13：吉布斯策略与贝叶斯后验形式相同。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码按正文的顺序分成 10 段，完整脚本见 <a href="code/C14_llm2.py"><code>code/C14_llm2.py</code></a>。</p>
+<ul>
+  <li>[1]–[2] 奖励模型：手算 BT 概率并用随机效用模拟核对；对特征差做逻辑回归，手写牛顿法与 sklearn 对照，再看校准。</li>
+  <li>[3]–[5] 最优策略：3 个回答的吉布斯策略与数值最大化对照；奖励–KL 前沿与 best-of-$n$；高斯玩具上的奖励过度优化。</li>
+  <li>[6]–[7] 训练方法：REINFORCE 与 PPO-clip 收敛到闭式解，逐 token KL 与 KL 的估计量；DPO 的隐式奖励与 BT 奖励等价。</li>
+  <li>[8]–[10] 评估：位置偏差，Elo 与 BT，配对 bootstrap 与污染。</li>
+</ul>
+<pre><code class="language-python" id="code-c14">"""C14 大语言模型训练 II：Bradley–Terry 奖励模型、KL 正则化的最优策略、奖励过度优化、
+策略梯度 / PPO 加 KL 惩罚、DPO、LLM 评估的统计学（胜率、Elo / BT 评分、位置偏差、bootstrap、污染）。
+
+玩具设定：一个「策略」就是有限个候选回答上的概率分布（相当于固定一个提示 x 的情形），
+回答用少量特征描述，人类偏好由隐藏的真实奖励按 Bradley–Terry 模型生成。
+只用 numpy / scipy / sklearn。
+"""
+import numpy as np
+from scipy import optimize, stats
+from scipy.special import expit, logsumexp
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(14)
+np.set_printoptions(precision=4, suppress=True)
+
+
+def gibbs(logp_ref, r, beta):
+    """KL 正则化目标的闭式最优策略 π*(y) ∝ π_ref(y) exp(r(y)/β)。返回 (π*, log Z)。"""
+    a = logp_ref + r / beta
+    lz = logsumexp(a)
+    return np.exp(a - lz), lz
+
+
+def kl(p, q):
+    m = p &gt; 0
+    return float(np.sum(p[m] * (np.log(p[m]) - np.log(q[m]))))
+
+
+# ---------------------------------------------------------------
+print("[1] 手算：Bradley–Terry 概率、损失与梯度（r_A = 1.2, r_B = 0.4，标注者选了 A）")
+rA, rB = 1.2, 0.4
+p = expit(rA - rB)
+print(f"    P(A ≻ B) = σ(0.8) = {p:.4f}；损失 −log σ(0.8) = {-np.log(p):.4f}；∂损失/∂r_A = −(1−p) = {-(1 - p):.4f}，∂/∂r_B = {1 - p:.4f}")
+print(f"    若标注者选了 B：损失 −log σ(−0.8) = {-np.log(1 - p):.4f}")
+n = 400_000
+gA, gB = rng.gumbel(size=n), rng.gumbel(size=n)
+print(f"    随机效用 U = r + Gumbel 噪声：模拟 P(U_A &gt; U_B) = {np.mean(rA + gA &gt; rB + gB):.4f}（logistic 理论 {p:.4f}）")
+zA, zB = rng.standard_normal(n), rng.standard_normal(n)
+print(f"    若噪声为 N(0,1)（Thurstone）：模拟 {np.mean(rA + zA &gt; rB + zB):.4f}，理论 Φ(0.8/√2) = {stats.norm.cdf(0.8 / np.sqrt(2)):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[2] 奖励模型：特征差上的逻辑回归（无截距）")
+d = 4
+w_true = np.array([1.0, -0.6, 0.8, 0.0])
+K = 300
+Phi = rng.standard_normal((K, d))          # 每个候选回答的特征
+
+
+def make_pairs(n, rng, temp=1.0):
+    i = rng.integers(0, K, n); j = rng.integers(0, K, n)
+    keep = i != j; i, j = i[keep], j[keep]
+    dX = Phi[i] - Phi[j]
+    pij = expit(dX @ w_true / temp)
+    y = (rng.random(len(i)) &lt; pij).astype(int)   # 1 = 第一个回答被偏好
+    return dX, y, pij
+
+
+def newton_bt(dX, y, iters=30, ridge=1e-8):
+    w = np.zeros(dX.shape[1])
+    for _ in range(iters):
+        p_ = expit(dX @ w)
+        g = dX.T @ (y - p_) - ridge * w
+        H = (dX * (p_ * (1 - p_))[:, None]).T @ dX + ridge * np.eye(len(w))
+        w = w + np.linalg.solve(H, g)
+    return w
+
+
+Xte, yte, pte = make_pairs(20000, rng)
+bayes_acc = np.mean(np.maximum(pte, 1 - pte))
+print(f"    准确率上限 E[max(p,1−p)] = {bayes_acc:.4f}")
+for N in [50, 200, 1000, 5000]:
+    X, y, _ = make_pairs(N, rng)
+    w = newton_bt(X, y)
+    acc = np.mean((Xte @ w &gt; 0) == (yte == 1))
+    ll = -np.mean(yte * np.log(expit(Xte @ w)) + (1 - yte) * np.log(1 - expit(Xte @ w)))
+    print(f"    N={N:&gt;5} 对：ŵ = {w}，测试准确率 {acc:.4f}，测试对数损失 {ll:.4f}")
+X, y, _ = make_pairs(1000, rng)
+w_nt = newton_bt(X, y)
+sk = LogisticRegression(C=np.inf, fit_intercept=False, tol=1e-10, max_iter=1000).fit(X, y)
+print(f"    N=1000：手写牛顿法 ŵ = {w_nt}；sklearn LogisticRegression ŵ = {sk.coef_[0]}，最大差 {np.max(np.abs(w_nt - sk.coef_[0])):.2e}")
+pp = expit(Xte @ w_nt)
+bins = np.linspace(0, 1, 11); idx = np.clip(np.digitize(pp, bins) - 1, 0, 9)
+ece = sum(np.mean(idx == b) * abs(pp[idx == b].mean() - yte[idx == b].mean()) for b in range(10) if np.any(idx == b))
+print(f"    校准：ECE = {ece:.4f}；p̂ ≥ 0.9 的箱：预测 {pp[idx == 9].mean():.3f}，实际 {yte[idx == 9].mean():.3f}")
+r_hat = Phi @ w_nt; r_true = Phi @ w_true
+print(f"    corr(r̂, r*) = {np.corrcoef(r_hat, r_true)[0, 1]:.4f}（截距在差分中消掉，不可识别）")
+
+# ---------------------------------------------------------------
+print("\n[3] 手算：KL 正则化的最优策略（3 个回答，π_ref = (0.5, 0.3, 0.2)，r = (0, 1, 2)）")
+pref3 = np.array([0.5, 0.3, 0.2]); r3 = np.array([0.0, 1.0, 2.0])
+for beta in [0.5, 1.0, 2.0, 10.0]:
+    pi, lz = gibbs(np.log(pref3), r3, beta)
+    J = pi @ r3 - beta * kl(pi, pref3)
+    print(f"    β={beta:&gt;4}：π* = {pi}，E[r] = {pi @ r3:.4f}，KL(π*‖π_ref) = {kl(pi, pref3):.4f}，目标值 {J:.4f} = β·log Z = {beta * lz:.4f}")
+pi1, _ = gibbs(np.log(pref3), r3, 1.0)
+print(f"    β=1 逐项：π_ref·e^r = {pref3 * np.exp(r3)}，Z = {np.sum(pref3 * np.exp(r3)):.4f}")
+obj = lambda th: -(np.exp(th - logsumexp(th)) @ r3 - 1.0 * kl(np.exp(th - logsumexp(th)), pref3))
+res = optimize.minimize(obj, np.zeros(3), method="BFGS")
+print(f"    数值最大化（softmax 参数化，BFGS）：π = {np.exp(res.x - logsumexp(res.x))}，与闭式的最大差 {np.max(np.abs(np.exp(res.x - logsumexp(res.x)) - pi1)):.1e}")
+
+# ---------------------------------------------------------------
+print("\n[4] 奖励–KL 前沿：KL 正则化最优策略 vs best-of-n（50 个回答）")
+K4 = 50
+r4 = rng.standard_normal(K4)
+lp4 = np.log(rng.dirichlet(np.ones(K4) * 2))
+print("    β       KL      E[r]   |   n    KL(精确)  log n−(n−1)/n   E[r]")
+o = np.argsort(r4); F = np.cumsum(np.exp(lp4[o]))
+for beta, nn in zip([2.0, 1.0, 0.5, 0.25, 0.1], [2, 4, 8, 16, 64]):
+    pi, _ = gibbs(lp4, r4, beta)
+    Fprev = np.concatenate([[0], F[:-1]])
+    pbon = np.zeros(K4); pbon[o] = F ** nn - Fprev ** nn          # n 个样本中最大者的分布
+    print(f"    {beta:&lt;5} {kl(pi, np.exp(lp4)):7.3f}  {pi @ r4:6.3f}   | {nn:&gt;3}  {kl(pbon, np.exp(lp4)):7.3f}   {np.log(nn) - (nn - 1) / nn:7.3f}     {pbon @ r4:6.3f}")
+for nn in [4, 16]:
+    pbon = np.zeros(K4); Fprev = np.concatenate([[0], F[:-1]]); pbon[o] = F ** nn - Fprev ** nn
+    kb = kl(pbon, np.exp(lp4))
+    bet = optimize.brentq(lambda b: kl(gibbs(lp4, r4, b)[0], np.exp(lp4)) - kb, 1e-3, 100)
+    print(f"    同样的 KL = {kb:.3f}：BoN(n={nn}) 的 E[r] = {pbon @ r4:.4f}，KL 正则化最优策略（β={bet:.3f}）的 E[r] = {gibbs(lp4, r4, bet)[0] @ r4:.4f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 奖励过度优化（Goodhart）：回答特征 (q, ℓ) ~ π_ref = N(0, I)，真实奖励 r* = q + ℓ − 0.5ℓ²")
+c1, c2 = 1.0, 0.5
+n5 = 2000
+Z5 = rng.standard_normal((2 * n5, 2))                  # 从 π_ref 抽回答，两两组成偏好对
+Fa, Fb = Z5[:n5], Z5[n5:]
+rtrue = lambda F: F[:, 0] + c1 * F[:, 1] - c2 * F[:, 1] ** 2
+y5 = (rng.random(n5) &lt; expit(rtrue(Fa) - rtrue(Fb))).astype(int)
+a5, b5 = newton_bt(Fa - Fb, y5)
+print(f"    线性代理：r̂ = {a5:.3f}·q + {b5:.3f}·ℓ")
+
+
+def tilt(t, a, b, c=0.0):
+    """π_t ∝ π_ref · exp(t·r̂)，r̂ = a q + b ℓ + c ℓ²（t = 1/β）。q 方向：N(ta, 1)；ℓ 方向：精度 1−2tc 的正态。"""
+    lam = 1 - 2 * t * c
+    mq, ml, vl = t * a, t * b / lam, 1 / lam
+    KL = mq ** 2 / 2 + (vl + ml ** 2 - 1 + np.log(lam)) / 2
+    Etrue = mq + c1 * ml - c2 * (vl + ml ** 2)
+    Eprox = a * mq + b * ml + c * (vl + ml ** 2)
+    return KL, Eprox, Etrue, ml
+
+
+ts = np.linspace(0, 4, 401)
+G = np.array([tilt(t, a5, b5) for t in ts])
+k_star = np.argmax(G[:, 2]); d = np.sqrt(G[:, 0])
+for t in [0, 0.5, 1.5, ts[k_star], 4.0]:
+    KL_, Ep, Et, ml = tilt(t, a5, b5)
+    print(f"    β={1 / t if t &gt; 0 else np.inf:6.3f}：KL={KL_:6.3f}，√KL={np.sqrt(KL_):5.3f}，代理奖励 {Ep:6.3f}，真实奖励 {Et:6.3f}，平均 ℓ {ml:5.3f}"
+          + ("  ← 真实奖励最高" if t == ts[k_star] else ""))
+print(f"    代理单调上升：{bool(np.all(np.diff(G[:, 1]) &gt; 0))}；真实奖励峰值在 KL ≈ {G[k_star, 0]:.2f}（β ≈ {1 / ts[k_star]:.2f}）")
+coef = np.polyfit(d, G[:, 2] - G[0, 2], 2)
+print(f"    真实奖励增量 = {coef[1]:.3f}·d − {-coef[0]:.3f}·d²，d = √KL（残差 {np.max(np.abs(np.polyval(coef, d) - (G[:, 2] - G[0, 2]))):.1e}）")
+# 蒙特卡洛核对闭式：从 π_ref 抽大量样本、按 exp(t·r̂) 重加权
+t0 = 0.5; S = rng.standard_normal((400000, 2)); lw = t0 * (a5 * S[:, 0] + b5 * S[:, 1]); wgt = np.exp(lw - lw.max()); wgt /= wgt.sum()
+print(f"    重加权 MC（β=2）：真实奖励 {wgt @ rtrue(S):.3f}（闭式 {tilt(t0, a5, b5)[2]:.3f}），KL {np.sum(wgt * np.log(wgt * len(wgt))):.3f}（闭式 {tilt(t0, a5, b5)[0]:.3f}）")
+F5q = np.column_stack([Fa, Fa[:, 1] ** 2]) - np.column_stack([Fb, Fb[:, 1] ** 2])
+a5q, b5q, c5q = newton_bt(F5q, y5)
+print(f"    加入 ℓ²：r̂ = {a5q:.3f}q + {b5q:.3f}ℓ {c5q:+.3f}ℓ²；β=0.25 时真实奖励 {tilt(4.0, a5q, b5q, c5q)[2]:.3f}（线性代理 {tilt(4.0, a5, b5)[2]:.3f}）")
+
+# ---------------------------------------------------------------
+print("\n[6] 策略梯度 + KL 惩罚：REINFORCE 与 PPO-clip 收敛到闭式最优 π*（5 个回答，β = 0.5）")
+pref6 = np.array([0.35, 0.25, 0.20, 0.12, 0.08]); r6 = np.array([0.0, 0.5, 1.0, 1.5, 2.0]); beta6 = 0.5
+pistar6, lz6 = gibbs(np.log(pref6), r6, beta6)
+print(f"    闭式 π* = {pistar6}，最优目标值 β log Z = {beta6 * lz6:.4f}")
+
+
+def softmax(t): e = np.exp(t - t.max()); return e / e.sum()
+
+
+def run_reinforce(rng, T=600, B=64, lr=0.15, baseline=True):
+    th = np.log(pref6).copy(); tv = []
+    for t in range(T):
+        pi = softmax(th); ys = rng.choice(5, size=B, p=pi)
+        R = r6[ys] - beta6 * (np.log(pi[ys]) - np.log(pref6[ys]))     # 奖励减去 KL 惩罚（单步 = 整个序列）
+        A = R - R.mean() if baseline else R
+        g = np.zeros(5)
+        for y_, a_ in zip(ys, A):
+            g += a_ * (np.eye(5)[y_] - pi)                                # ∇θ log softmax = e_y − π
+        th += lr * g / B; tv.append(0.5 * np.abs(softmax(th) - pistar6).sum())
+    return softmax(th), np.array(tv)
+
+
+def run_ppo(rng, T=150, B=64, lr=0.15, epochs=4, eps=0.2):
+    th = np.log(pref6).copy(); tv = []
+    for t in range(T):
+        old = softmax(th); ys = rng.choice(5, size=B, p=old)
+        R = r6[ys] - beta6 * (np.log(old[ys]) - np.log(pref6[ys])); A = R - R.mean()
+        for _ in range(epochs):
+            pi = softmax(th); rho = pi[ys] / old[ys]
+            active = ((A &gt; 0) &amp; (rho &lt; 1 + eps)) | ((A &lt; 0) &amp; (rho &gt; 1 - eps))   # 未被截断的样本才有梯度
+            g = np.zeros(5)
+            for y_, a_, rh, ac in zip(ys, A, rho, active):
+                if ac: g += a_ * rh * (np.eye(5)[y_] - pi)
+            th += lr * g / B
+        tv.append(0.5 * np.abs(softmax(th) - pistar6).sum())
+    return softmax(th), np.array(tv)
+
+
+pi_rf, tv_rf = run_reinforce(np.random.default_rng(1))
+pi_rf0, tv_rf0 = run_reinforce(np.random.default_rng(1), baseline=False)
+pi_pp, tv_pp = run_ppo(np.random.default_rng(1))
+print(f"    REINFORCE（带基线，600 步）：π = {pi_rf}，TV(π, π*) = {tv_rf[-1]:.4f}；最后 100 步平均 TV {tv_rf[-100:].mean():.4f}")
+print(f"    REINFORCE（不带基线）：最后 100 步平均 TV {tv_rf0[-100:].mean():.4f}")
+print(f"    PPO-clip（150 轮 × 4 个 epoch）：π = {pi_pp}，TV(π, π*) = {tv_pp[-1]:.4f}")
+# 逐 token KL：两步「序列」，词表 3
+p1 = np.array([0.5, 0.3, 0.2]); q1 = np.array([0.4, 0.4, 0.2])
+P2 = np.array([[0.6, 0.2, 0.2], [0.1, 0.8, 0.1], [0.3, 0.3, 0.4]]); Q2 = np.array([[0.4, 0.3, 0.3], [0.3, 0.4, 0.3], [0.3, 0.3, 0.4]])
+joint_p = (p1[:, None] * P2).ravel(); joint_q = (q1[:, None] * Q2).ravel()
+chain = kl(p1, q1) + sum(p1[a] * kl(P2[a], Q2[a]) for a in range(3))
+y1 = rng.choice(3, size=200000, p=p1); y2 = np.array([rng.choice(3, p=P2[a]) for a in y1[:20000]])
+tok = np.log(p1[y1[:20000]] / q1[y1[:20000]]) + np.log(P2[y1[:20000], y2] / Q2[y1[:20000], y2])
+print(f"    逐 token KL 求和：序列 KL = {kl(joint_p, joint_q):.4f}；链式法则 KL(第1步) + E[KL(第2步)] = {chain:.4f}；采样的逐 token 对数比之和的均值 {tok.mean():.4f}")
+# KL 估计量（Schulman 2020）：y ~ π，ratio = π_ref/π
+ys = rng.choice(5, size=100000, p=pistar6); ratio = pref6[ys] / pistar6[ys]
+k1, k2, k3 = -np.log(ratio), 0.5 * np.log(ratio) ** 2, (ratio - 1) - np.log(ratio)
+print(f"    KL(π*‖π_ref) 真值 {kl(pistar6, pref6):.4f}；单样本估计量均值 / 标准差：k1 {k1.mean():.4f}/{k1.std():.3f}（{np.mean(k1 &lt; 0):.0%} 的样本为负），"
+      f"k2 {k2.mean():.4f}/{k2.std():.3f}（有偏），k3 {k3.mean():.4f}/{k3.std():.3f}（无偏且 ≥ 0）")
+
+# ---------------------------------------------------------------
+print("\n[7] DPO：直接从偏好对优化策略；隐式奖励 β log(π_θ/π_ref) 与 BT 奖励只差一个常数")
+y_w, y_l = 0.30, 0.20
+m = 0.1 * (np.log(0.30 / 0.25) - np.log(0.20 / 0.25))
+print(f"    手算一对：β=0.1，π_θ(y_w)=0.30、π_ref(y_w)=0.25，π_θ(y_l)=0.20、π_ref(y_l)=0.25：隐式奖励差 = 0.1·(log1.2 − log0.8) = {m:.5f}，"
+      f"损失 −log σ = {-np.log(expit(m)):.4f}，梯度权重 σ(−差) = {expit(-m):.4f}")
+K7 = 8
+r7 = np.array([-1.0, -0.5, 0.0, 0.3, 0.6, 1.0, 1.4, 2.0])
+lpref7 = np.log(rng.dirichlet(np.ones(K7) * 3))
+n7 = 3000
+a7 = rng.integers(0, K7, n7); b7 = rng.integers(0, K7, n7); keep = a7 != b7; a7, b7 = a7[keep], b7[keep]
+win_a = rng.random(len(a7)) &lt; expit(r7[a7] - r7[b7])
+W7 = np.where(win_a, a7, b7); L7 = np.where(win_a, b7, a7)
+
+
+def bt_nll(rr):
+    return -np.sum(np.log(expit(rr[W7] - rr[L7]))) + 1e-9 * np.sum(rr ** 2)
+
+
+r_bt = optimize.minimize(bt_nll, np.zeros(K7), method="L-BFGS-B").x
+for beta in [0.1, 1.0]:
+    def dpo_loss(th, beta=beta):
+        lp = th - logsumexp(th)
+        h = beta * ((lp[W7] - lpref7[W7]) - (lp[L7] - lpref7[L7]))
+        return -np.sum(np.log(expit(h)))
+    def dpo_grad(th, beta=beta):
+        lp = th - logsumexp(th); pi = np.exp(lp)
+        h = beta * ((lp[W7] - lpref7[W7]) - (lp[L7] - lpref7[L7])); wgt = expit(-h) * beta
+        g = np.zeros(K7); np.add.at(g, W7, -wgt); np.add.at(g, L7, wgt)
+        return g - pi * g.sum()                               # 链式法则穿过 log-softmax
+    th = optimize.minimize(dpo_loss, lpref7.copy(), jac=dpo_grad, method="L-BFGS-B", options={"gtol": 1e-10, "maxiter": 5000}).x
+    lp = th - logsumexp(th); r_impl = beta * (lp - lpref7)
+    diff = r_impl - r_bt
+    pi_rlhf, _ = gibbs(lpref7, r_bt, beta)
+    print(f"    β={beta}：隐式奖励 − BT 奖励 = {diff}（标准差 {diff.std():.1e}，即只差常数）；"
+          f"DPO 策略与「BT 奖励 + 闭式 RLHF」策略的最大差 {np.max(np.abs(np.exp(lp) - pi_rlhf)):.1e}")
+print(f"    BT 奖励（中心化）{r_bt - r_bt.mean()}；真实奖励（中心化）{r7 - r7.mean()}")
+# 确定性偏好下 DPO 的隐式奖励差会一直增大
+lr_, h = 1.0, 0.0
+traj = []
+for t in range(1, 10001):
+    h += lr_ * expit(-h)          # 对差 h 做梯度下降：∂(−log σ(h))/∂h = −σ(−h)
+    if t in (10, 100, 1000, 10000): traj.append(h)
+print(f"    确定性偏好：隐式奖励差在 10/100/1000/10000 步后 = {np.round(traj, 2)}（按 log t 增长）")
+
+# ---------------------------------------------------------------
+print("\n[8] 评估 I：胜率与置信区间、LLM 裁判的位置偏差")
+n8 = 300
+delta = rng.normal(0.25, 1.0, n8)                    # 每个提示上 A 比 B 好多少（潜在质量差）
+true_wr = expit(delta).mean()
+
+
+def judge(first_minus_second, b, rng):
+    """裁判：P(选第一个) = σ(质量差 + b)，b &gt; 0 表示偏爱第一个位置。"""
+    return (rng.random(len(first_minus_second)) &lt; expit(first_minus_second + b)).astype(float)
+
+
+b = 0.8
+sA = judge(delta, b, rng)                 # A 总在第一位：A 胜 = 选了第一个
+sB = 1 - judge(-delta, b, rng)            # B 总在第一位：A 胜 = 选了第二个
+both = (sA + sB) / 2                      # 两种顺序各评一次取平均
+print(f"    真实胜率（无偏差裁判的期望）= {true_wr:.4f}")
+for nm, s in [("A 总在前", sA), ("B 总在前", sB), ("两种顺序平均", both)]:
+    se = s.std(ddof=1) / np.sqrt(n8)
+    boot = np.array([rng.choice(s, n8).mean() for _ in range(2000)])
+    print(f"    {nm:&lt;8}：胜率 {s.mean():.4f}，正态 95% CI [{s.mean() - 1.96 * se:.4f}, {s.mean() + 1.96 * se:.4f}]，bootstrap [{np.quantile(boot, 0.025):.4f}, {np.quantile(boot, 0.975):.4f}]")
+print(f"    顺序不一致率 = {np.mean(sA != sB):.3f}")
+print(f"    期望值：A 总在前 {expit(delta + b).mean():.4f}，B 总在前 {(1 - expit(-delta + b)).mean():.4f}，平均 {(0.5 * (expit(delta + b) + expit(delta - b))).mean():.4f}（被拉向 0.5）")
+cov = {k: 0 for k in ["A 总在前", "两种顺序平均"]}
+for rep in range(1000):
+    sa = judge(delta, b, rng); sb = 1 - judge(-delta, b, rng)
+    for k, s in [("A 总在前", sa), ("两种顺序平均", (sa + sb) / 2)]:
+        se = s.std(ddof=1) / np.sqrt(n8); cov[k] += abs(s.mean() - true_wr) &lt;= 1.96 * se
+print(f"    95% CI 覆盖率（1000 次）：A 总在前 {cov['A 总在前'] / 1000:.3f}，两种顺序平均 {cov['两种顺序平均'] / 1000:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[9] 评估 II：Elo 在线更新 vs Bradley–Terry 极大似然")
+EA = 1 / (1 + 10 ** ((1600 - 1500) / 400))
+print(f"    手算：R_A=1500, R_B=1600，E_A = 1/(1+10^(100/400)) = {EA:.4f}；A 胜、K=32：R_A' = 1500 + 32×(1−{EA:.4f}) = {1500 + 32 * (1 - EA):.2f}，R_B' = {1600 - 32 * (1 - EA):.2f}")
+true_elo = np.array([0, 40, 80, 120, 200, 300], float)
+Mm = len(true_elo); N9 = 3000
+ia = rng.integers(0, Mm, N9); ib = (ia + rng.integers(1, Mm, N9)) % Mm
+pa = 1 / (1 + 10 ** ((true_elo[ib] - true_elo[ia]) / 400))
+wa = (rng.random(N9) &lt; pa).astype(float)
+
+
+def elo_run(order, Kf):
+    R = np.full(Mm, 1000.0)
+    for t in order:
+        a, b_ = ia[t], ib[t]; e = 1 / (1 + 10 ** ((R[b_] - R[a]) / 400))
+        R[a] += Kf * (wa[t] - e); R[b_] -= Kf * (wa[t] - e)
+    return R - R[0]
+
+
+def bt_mle(idx):
+    X = np.zeros((len(idx), Mm)); X[np.arange(len(idx)), ia[idx]] = 1; X[np.arange(len(idx)), ib[idx]] = -1
+    lr = LogisticRegression(C=np.inf, fit_intercept=False, tol=1e-10, max_iter=2000).fit(X[:, 1:], wa[idx])   # 模型 0 作为基准（评分 0）
+    return np.concatenate([[0], lr.coef_[0]]) * 400 / np.log(10)
+
+
+for Kf in [4, 32]:
+    Rs = np.array([elo_run(rng.permutation(N9), Kf) for _ in range(100)])
+    print(f"    Elo（K={Kf:&gt;2}）100 种对局顺序：平均 {Rs.mean(0).round(1)}，顺序造成的标准差 {Rs.std(0).round(1)}")
+bt = bt_mle(np.arange(N9))
+boot = np.array([bt_mle(rng.integers(0, N9, N9)) for _ in range(200)])
+print(f"    BT 极大似然（与顺序无关）：{bt.round(1)}，bootstrap 标准误 {boot.std(0).round(1)}；真实 {true_elo}")
+print(f"    BT 排名与真实排名的 Spearman 相关 {stats.spearmanr(bt, true_elo)[0]:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[10] 评估 III：n 道题上的准确率——bootstrap CI、配对比较、污染")
+n10 = 200
+diff = rng.normal(0, 2.0, n10)                          # 题目难度
+pA, pB = expit(0.8 - diff), expit(1.3 - diff)           # 两个模型在每道题上答对的概率
+cA = (rng.random(n10) &lt; pA).astype(float); cB = (rng.random(n10) &lt; pB).astype(float)
+accA, accB = cA.mean(), cB.mean()
+seA = np.sqrt(accA * (1 - accA) / n10)
+bootA = np.array([rng.choice(cA, n10).mean() for _ in range(5000)])
+print(f"    模型 A：准确率 {accA:.3f}，正态 CI ±{1.96 * seA:.3f}，bootstrap 95% CI [{np.quantile(bootA, 0.025):.3f}, {np.quantile(bootA, 0.975):.3f}]")
+d_ = cB - cA
+se_unp = np.sqrt(cA.var(ddof=1) / n10 + cB.var(ddof=1) / n10); se_pair = d_.std(ddof=1) / np.sqrt(n10)
+idx = rng.integers(0, n10, (5000, n10)); bd = (cB[idx] - cA[idx]).mean(1)
+print(f"    B − A = {accB - accA:+.3f}：不配对 SE {se_unp:.4f}，配对 SE {se_pair:.4f}（对错相关 {np.corrcoef(cA, cB)[0, 1]:.2f}）")
+print(f"    配对 bootstrap 95% CI [{np.quantile(bd, 0.025):+.3f}, {np.quantile(bd, 0.975):+.3f}]；不配对 z = {(accB - accA) / se_unp:.2f}，配对 z = {(accB - accA) / se_pair:.2f}")
+b01, b10 = np.sum((cA == 1) &amp; (cB == 0)), np.sum((cA == 0) &amp; (cB == 1))
+print(f"    McNemar：A对B错 {b01}、A错B对 {b10}，精确 p = {stats.binomtest(int(b10), int(b01 + b10), 0.5).pvalue:.4f}")
+# 多次重复：理论 SE 与覆盖
+sims_new, sims_fix = [], []
+for rep in range(2000):
+    dd = rng.normal(0, 2.0, n10)                         # 每次从题库重新抽 200 道题
+    a_ = (rng.random(n10) &lt; expit(0.8 - dd)).astype(float); b_ = (rng.random(n10) &lt; expit(1.3 - dd)).astype(float)
+    sims_new.append(b_.mean() - a_.mean())
+    a_ = (rng.random(n10) &lt; pA).astype(float); b_ = (rng.random(n10) &lt; pB).astype(float)   # 固定这 200 道题，只重复作答
+    sims_fix.append(b_.mean() - a_.mean())
+print(f"    差的标准差（2000 次）：重抽题目 {np.std(sims_new):.4f}，固定题目 {np.std(sims_fix):.4f}")
+leak = rng.random(n10) &lt; 0.2                            # 20% 的题出现在模型 C 的训练数据中
+pC = np.where(leak, 0.98, pA)
+cC = (rng.random(n10) &lt; pC).astype(float)
+print(f"    污染：C 与 A 能力相同，{leak.sum()} 题泄漏；C 总准确率 {cC.mean():.3f}（A {accA:.3f}），泄漏题 {cC[leak].mean():.3f}，干净题 {cC[~leak].mean():.3f}")
+print(f"    期望 0.2×0.98 + 0.8×p ≈ {0.2 * 0.98 + 0.8 * pA.mean():.3f}，虚高 {0.2 * 0.98 + 0.8 * pA.mean() - pA.mean():.3f}")</code></pre>
+<div class="code-out" id="out-c14">[1] 手算：Bradley–Terry 概率、损失与梯度（r_A = 1.2, r_B = 0.4，标注者选了 A）
+    P(A ≻ B) = σ(0.8) = 0.6900；损失 −log σ(0.8) = 0.3711；∂损失/∂r_A = −(1−p) = -0.3100，∂/∂r_B = 0.3100
+    若标注者选了 B：损失 −log σ(−0.8) = 1.1711
+    随机效用 U = r + Gumbel 噪声：模拟 P(U_A &gt; U_B) = 0.6894（logistic 理论 0.6900）
+    若噪声为 N(0,1)（Thurstone）：模拟 0.7142，理论 Φ(0.8/√2) = 0.7142
+
+[2] 奖励模型：特征差上的逻辑回归（无截距）
+    准确率上限 E[max(p,1−p)] = 0.7787
+    N=   50 对：ŵ = [ 1.63   -0.2853  1.012   0.0617]，测试准确率 0.7569，测试对数损失 0.5185
+    N=  200 对：ŵ = [ 1.0171 -0.4092  0.8037 -0.0663]，测试准确率 0.7692，测试对数损失 0.4726
+    N= 1000 对：ŵ = [ 1.0602 -0.5512  0.8876 -0.0112]，测试准确率 0.7723，测试对数损失 0.4682
+    N= 5000 对：ŵ = [ 1.0475 -0.6099  0.8098 -0.0188]，测试准确率 0.7732，测试对数损失 0.4668
+    N=1000：手写牛顿法 ŵ = [ 0.8703 -0.5293  0.736  -0.0068]；sklearn LogisticRegression ŵ = [ 0.8703 -0.5293  0.736  -0.0068]，最大差 3.75e-08
+    校准：ECE = 0.0144；p̂ ≥ 0.9 的箱：预测 0.946，实际 0.957
+    corr(r̂, r*) = 0.9997（截距在差分中消掉，不可识别）
+
+[3] 手算：KL 正则化的最优策略（3 个回答，π_ref = (0.5, 0.3, 0.2)，r = (0, 1, 2)）
+    β= 0.5：π* = [0.0367 0.1626 0.8008]，E[r] = 1.7641，KL(π*‖π_ref) = 0.9155，目标值 1.3064 = β·log Z = 1.3064
+    β= 1.0：π* = [0.179  0.2919 0.5291]，E[r] = 1.3501，KL(π*‖π_ref) = 0.3228，目标值 1.0272 = β·log Z = 1.0272
+    β= 2.0：π* = [0.325  0.3215 0.3534]，E[r] = 1.0284，KL(π*‖π_ref) = 0.0835，目标值 0.8613 = β·log Z = 0.8613
+    β=10.0：π* = [0.4648 0.3082 0.2271]，E[r] = 0.7623，KL(π*‖π_ref) = 0.0031，目标值 0.7309 = β·log Z = 0.7309
+    β=1 逐项：π_ref·e^r = [0.5    0.8155 1.4778]，Z = 2.7933
+    数值最大化（softmax 参数化，BFGS）：π = [0.179  0.2919 0.5291]，与闭式的最大差 1.6e-06
+
+[4] 奖励–KL 前沿：KL 正则化最优策略 vs best-of-n（50 个回答）
+    β       KL      E[r]   |   n    KL(精确)  log n−(n−1)/n   E[r]
+    2.0     0.073   0.147   |   2    0.193     0.193      0.303
+    1.0     0.251   0.387   |   4    0.636     0.636      0.634
+    0.5     0.770   0.741   |   8    1.203     1.204      0.888
+    0.25    1.860   1.123   |  16    1.830     1.835      1.092
+    0.1     3.124   1.343   |  64    3.071     3.175      1.336
+    同样的 KL = 0.636：BoN(n=4) 的 E[r] = 0.6343，KL 正则化最优策略（β=0.567）的 E[r] = 0.6692
+    同样的 KL = 1.830：BoN(n=16) 的 E[r] = 1.0925，KL 正则化最优策略（β=0.254）的 E[r] = 1.1157
+
+[5] 奖励过度优化（Goodhart）：回答特征 (q, ℓ) ~ π_ref = N(0, I)，真实奖励 r* = q + ℓ − 0.5ℓ²
+    线性代理：r̂ = 0.844·q + 0.740·ℓ
+    β=   inf：KL= 0.000，√KL=0.000，代理奖励  0.000，真实奖励 -0.500，平均 ℓ 0.000
+    β= 2.000：KL= 0.157，√KL=0.397，代理奖励  0.629，真实奖励  0.223，平均 ℓ 0.370
+    β= 0.667：KL= 1.416，√KL=1.190，代理奖励  1.888，真实奖励  1.259，平均 ℓ 1.110
+    β= 0.346：KL= 5.258，√KL=2.293，代理奖励  3.639，真实奖励  1.790，平均 ℓ 2.138  ← 真实奖励最高
+    β= 0.250：KL=10.072，√KL=3.174，代理奖励  5.036，真实奖励  1.454，平均 ℓ 2.960
+    代理单调上升：True；真实奖励峰值在 KL ≈ 5.26（β ≈ 0.35）
+    真实奖励增量 = 1.996·d − 0.435·d²，d = √KL（残差 5.7e-15）
+    重加权 MC（β=2）：真实奖励 0.220（闭式 0.223），KL 0.157（闭式 0.157）
+    加入 ℓ²：r̂ = 0.969q + 0.976ℓ -0.542ℓ²；β=0.25 时真实奖励 4.246（线性代理 1.454）
+
+[6] 策略梯度 + KL 惩罚：REINFORCE 与 PPO-clip 收敛到闭式最优 π*（5 个回答，β = 0.5）
+    闭式 π* = [0.0377 0.0732 0.1592 0.2596 0.4704]，最优目标值 β log Z = 1.1142
+    REINFORCE（带基线，600 步）：π = [0.0404 0.0729 0.1581 0.2588 0.4698]，TV(π, π*) = 0.0027；最后 100 步平均 TV 0.0033
+    REINFORCE（不带基线）：最后 100 步平均 TV 0.0247
+    PPO-clip（150 轮 × 4 个 epoch）：π = [0.0405 0.0729 0.1582 0.2589 0.4696]，TV(π, π*) = 0.0028
+    逐 token KL 求和：序列 KL = 0.1663；链式法则 KL(第1步) + E[KL(第2步)] = 0.1663；采样的逐 token 对数比之和的均值 0.1655
+    KL(π*‖π_ref) 真值 0.8233；单样本估计量均值 / 标准差：k1 0.8225/1.121（27% 的样本为负），k2 0.9661/0.719（有偏），k3 0.8203/1.109（无偏且 ≥ 0）
+
+[7] DPO：直接从偏好对优化策略；隐式奖励 β log(π_θ/π_ref) 与 BT 奖励只差一个常数
+    手算一对：β=0.1，π_θ(y_w)=0.30、π_ref(y_w)=0.25，π_θ(y_l)=0.20、π_ref(y_l)=0.25：隐式奖励差 = 0.1·(log1.2 − log0.8) = 0.04055，损失 −log σ = 0.6731，梯度权重 σ(−差) = 0.4899
+    β=0.1：隐式奖励 − BT 奖励 = [-1.2451 -1.2451 -1.2451 -1.2451 -1.2451 -1.2451 -1.2451 -1.2451]（标准差 5.3e-07，即只差常数）；DPO 策略与「BT 奖励 + 闭式 RLHF」策略的最大差 8.6e-08
+    β=1.0：隐式奖励 − BT 奖励 = [-0.3729 -0.3729 -0.3729 -0.3729 -0.3729 -0.3729 -0.3729 -0.3729]（标准差 1.1e-07，即只差常数）；DPO 策略与「BT 奖励 + 闭式 RLHF」策略的最大差 3.9e-08
+    BT 奖励（中心化）[-1.5363 -0.9304 -0.411  -0.3218  0.3093  0.4832  0.9055  1.5016]；真实奖励（中心化）[-1.475 -0.975 -0.475 -0.175  0.125  0.525  0.925  1.525]
+    确定性偏好：隐式奖励差在 10/100/1000/10000 步后 = [2.26 4.59 6.91 9.21]（按 log t 增长）
+
+[8] 评估 I：胜率与置信区间、LLM 裁判的位置偏差
+    真实胜率（无偏差裁判的期望）= 0.5711
+    A 总在前   ：胜率 0.7300，正态 95% CI [0.6797, 0.7803]，bootstrap [0.6767, 0.7800]
+    B 总在前   ：胜率 0.4167，正态 95% CI [0.3608, 0.4725]，bootstrap [0.3600, 0.4733]
+    两种顺序平均  ：胜率 0.5733，正态 95% CI [0.5333, 0.6133]，bootstrap [0.5350, 0.6167]
+    顺序不一致率 = 0.480
+    期望值：A 总在前 0.7195，B 总在前 0.4098，平均 0.5647（被拉向 0.5）
+    95% CI 覆盖率（1000 次）：A 总在前 0.000，两种顺序平均 0.970
+
+[9] 评估 II：Elo 在线更新 vs Bradley–Terry 极大似然
+    手算：R_A=1500, R_B=1600，E_A = 1/(1+10^(100/400)) = 0.3599；A 胜、K=32：R_A' = 1500 + 32×(1−0.3599) = 1520.48，R_B' = 1579.52
+    Elo（K= 4）100 种对局顺序：平均 [  0.   44.4  75.7 138.6 226.6 308.3]，顺序造成的标准差 [ 0.  21.5 23.8 22.2 23.6 16.9]
+    Elo（K=32）100 种对局顺序：平均 [  0.   53.3  85.6 155.8 235.  322.3]，顺序造成的标准差 [ 0.  74.1 81.5 73.3 71.7 76.4]
+    BT 极大似然（与顺序无关）：[  0.   43.1  77.8 139.9 223.8 310.2]，bootstrap 标准误 [ 0.  16.4 13.6 15.7 15.  16.4]；真实 [  0.  40.  80. 120. 200. 300.]
+    BT 排名与真实排名的 Spearman 相关 1.000
+
+[10] 评估 III：n 道题上的准确率——bootstrap CI、配对比较、污染
+    模型 A：准确率 0.600，正态 CI ±0.068，bootstrap 95% CI [0.530, 0.665]
+    B − A = +0.115：不配对 SE 0.0472，配对 SE 0.0356（对错相关 0.43）
+    配对 bootstrap 95% CI [+0.045, +0.185]；不配对 z = 2.44，配对 z = 3.23
+    McNemar：A对B错 15、A错B对 38，精确 p = 0.0022
+    差的标准差（2000 次）：重抽题目 0.0367，固定题目 0.0366
+    污染：C 与 A 能力相同，45 题泄漏；C 总准确率 0.690（A 0.600），泄漏题 0.978，干净题 0.606
+    期望 0.2×0.98 + 0.8×p ≈ 0.699，虚高 0.070</div>
+<p>读输出时可以重点看这几处。[1] 和 [3] 复现算例 1 与算例 2。[2] 准确率逼近上限 0.779，手写牛顿法与 sklearn 一致。[5] 代理奖励一路上升，真实奖励达峰后下降。[6] 两种策略梯度都收敛到 $\pi^*$。[7] 隐式奖励与 BT 奖励只差常数。[8]–[10] 分别给出位置偏差的大小、Elo 对顺序的依赖，以及配对 SE 与污染造成的虚高。</p>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把奖励分数当作绝对质量。</strong>BT 奖励只有同一个提示下的差值有意义，尺度还受标注噪声影响。所以不同提示、不同奖励模型的分数不能直接比，只能比同一个提示下的几个回答。</li>
+  <li><strong>看到代理奖励上升就认为训练成功。</strong>训练优化的就是代理奖励，它上升是意料之中的事，过度优化时也照样上升。要用独立评估监控真实质量。</li>
+  <li><strong>以为 KL 惩罚能防止奖励黑客。</strong>它只限制了偏离的距离。在允许的距离内，策略仍会去利用奖励模型的系统误差；$\beta$ 选得太小时照样越过峰值。$\beta$ 要靠真实质量的评估来选。</li>
+  <li><strong>以为 DPO 没有奖励模型，就不受奖励误差影响。</strong>它隐含地拟合同一个 BT 奖励，偏好数据里有什么偏差，它就学到什么偏差，而且没有在线纠错的机会。数据的质量和覆盖面同样要检查。</li>
+  <li><strong>报告评估结果不带误差棒。</strong>200 道题上的 2 个百分点、300 个提示上的 55% 胜率，通常都不显著。比较两个模型时用配对分析，题目成簇时用聚类 SE。</li>
+  <li><strong>用 LLM 裁判却不交换位置、不控制长度。</strong>位置偏差可以把一个 57% 的真实胜率报告成 73%（Python [8]）。增加样本量救不了，只会错得更自信。要两种顺序各评一次，并让两边的长度可比。</li>
+  <li><strong>用在线 Elo 给固定的模型排名。</strong>结果依赖对局顺序与 $K$。应对全部对局做 BT 极大似然，并给 bootstrap 区间。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>奖励模型给回答 A、B 的分数为 $r_A=0.3$，$r_B=1.8$。按 Bradley–Terry 模型，胜率是分数差的 sigmoid。(a) 模型认为 A 被偏好的概率是多少？(b) 标注者选了 A，这一对的损失（负对数似然 $\mathcal L$）与对 $r_A$ 的梯度是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 先算分差，再代入 sigmoid：$\sigma(0.3-1.8)=\sigma(-1.5)=1/(1+e^{1.5})=0.1824$。</p>
+    <p>(b) 损失是「实际发生的结果」的概率取负对数：$-\log0.1824=1.7014$。梯度 $\partial\mathcal L/\partial r_A=-(1-0.1824)=-0.8176$。模型本来认为 A 只有 18% 的机会，错得很自信，所以梯度的大小接近上限 1，会用力把 $r_A$ 往上推。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>证明：若两个独立随机变量 $\varepsilon_1,\varepsilon_2$ 服从标准 Gumbel 分布，则 $\varepsilon_1-\varepsilon_2$ 的分布函数为 $\sigma(x)$。标准 Gumbel 的分布函数是 $F(x)=\exp(-e^{-x})$，密度是 $f(x)=e^{-x}\exp(-e^{-x})$。并据此说明：若标注者对回答 $i$ 的感受是奖励 $r_i$ 加上 $\tau$ 倍的 Gumbel 噪声，BT 概率变为 $\sigma\big((r_1-r_2)/\tau\big)$，因此数据分不出 $r$ 与 $\tau$ 各是多少。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>差的分布。</strong>先算 $\varepsilon_2-\varepsilon_1$。固定 $\varepsilon_1$，对它取平均，$\P(\varepsilon_2-\varepsilon_1\le x)$ 就写成 $\P(\varepsilon_2\le x+\varepsilon_1)=\int f(\varepsilon)F(x+\varepsilon)\d\varepsilon=\sigma(x)$。这个积分和 3.1 节推导里的完全相同，把 $\Delta$ 换成 $x$ 即可。两个变量独立同分布，交换下标不影响分布，所以 $\varepsilon_1-\varepsilon_2$ 同分布。</p>
+    <p><strong>加上 $\tau$。</strong>噪声为 $\tau\varepsilon$ 时，移项再除以 $\tau$：$\P(r_1+\tau\varepsilon_1>r_2+\tau\varepsilon_2)=\P(\varepsilon_2-\varepsilon_1\lt(r_1-r_2)/\tau)=\sigma((r_1-r_2)/\tau)$。</p>
+    <p><strong>含义。</strong>似然只依赖 $r/\tau$。把奖励和噪声同时放大 $c$ 倍，$(r,\tau)$ 与 $(cr,c\tau)$ 给出相同的分布，数据分不出来，所以只能估计 $r/\tau$，一般直接取 $\tau=1$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>有 3 个候选回答，参考策略给它们的概率是 $\pi_{\text{ref}}=(0.25,\ 0.25,\ 0.5)$，奖励 $r=(1,\ 0,\ 0)$，KL 惩罚系数 $\beta=0.5$。最优策略是 $\pi^*\propto\pi_{\text{ref}}e^{r/\beta}$，$Z$ 是归一化用的总和。求 $\pi^*$、$\E_{\pi^*}[r]$、$\mathrm{KL}(\pi^*\|\pi_{\text{ref}})$，并验证目标值 $J=\E_{\pi^*}[r]-\beta\,\mathrm{KL}$ 满足 $J=\beta\log Z$。</p>
+  <details><summary>查看答案</summary>
+    <p>奖励除以 $\beta$ 是 $(2,0,0)$，所以权重是 $(0.25e^{2},\ 0.25,\ 0.5)=(1.8473,\ 0.25,\ 0.5)$，总和 $Z=2.5973$。除以总和，$\pi^*=(0.7112,\ 0.0963,\ 0.1925)$。</p>
+    <p>只有回答 1 有奖励，$\E[r]=0.7112$。$\mathrm{KL}=0.7112\log\frac{0.7112}{0.25}+0.0963\log\frac{0.0963}{0.25}+0.1925\log\frac{0.1925}{0.5}=0.7436-0.0919-0.1837=0.4680$。</p>
+    <p>验证：$J=0.7112-0.5\times0.4680=0.4772$，$\beta\log Z=0.5\log2.5973=0.4772$，相等。有奖励的回答从 25% 升到 71%；另外两个没有奖励，概率之比仍是原来的 1 比 2。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>回答的长度特征 $\ell$ 在参考策略 $\pi_{\text{ref}}$ 下服从 $\ell\sim\N(0,1)$。代理奖励是 $\hat r=b\ell+c\ell^2$，其中 $c\lt0$，也就是太长会扣分。记 $t=1/\beta$，吉布斯策略是 $\pi_t\propto\pi_{\text{ref}}e^{t\hat r}$。求 $\pi_t$ 下 $\ell$ 的分布与 $\mathrm{KL}(\pi_t\|\pi_{\text{ref}})$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：指数上仍然是 $\ell$ 的二次函数，所以还是正态分布，配方就能读出均值和方差。</p>
+    <p>把 $\ell^2$ 的项合在一起：$\pi_t(\ell)\propto\exp\big(-\tfrac12\ell^2+tb\ell+tc\ell^2\big)=\exp\big(-\tfrac{\lambda}2\ell^2+tb\ell\big)$，$\lambda=1-2tc>0$。配方得 $\ell\sim\N\big(tb/\lambda,\ 1/\lambda\big)$。</p>
+    <p>再用两个正态的 KL 公式，$\mathrm{KL}\big(\N(m,s^2)\|\N(0,1)\big)=\tfrac12\big(s^2+m^2-1-\log s^2\big)$，代入 $m=tb/\lambda$、$s^2=1/\lambda$，得 $\tfrac12\big(1/\lambda+t^2b^2/\lambda^2-1+\log\lambda\big)$。</p>
+    <p>和 3.3 节的线性代理相比，$\lambda>1$，所以均值不再随 $t$ 无限增大，最多到 $b/(-2c)$，正是代理奖励最高的长度；方差也变小了。这就是图 5 勾选「加入 $\ell^2$ 特征」时用的公式。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>「表格」策略指给 $K$ 个回答各设一个自由的参数：$\pi_\theta=\text{softmax}(\theta)$。DPO 损失是以隐式奖励 $\hat r(k)=\beta\log\frac{\pi_\theta(k)}{\pi_{\text{ref}}(k)}$ 为奖励的 Bradley–Terry 负对数似然。证明 DPO 损失只依赖于 $\theta_i-\theta_j$ 之差；并说明为什么 DPO 的最小化者 $\theta$ 满足 $\beta(\theta_k-\log\pi_{\text{ref}}(k))=\hat r_{\text{BT}}(k)+\text{常数}$，其中 $\hat r_{\text{BT}}$ 是直接用 BT 模型拟合出的奖励。</p>
+  <details><summary>查看答案</summary>
+    <p><strong>只依赖差。</strong>softmax 取对数是 $\theta_i-\log\sum e^\theta$，后一项对所有回答相同，相减时消掉：$\log\pi_\theta(i)-\log\pi_\theta(j)=\theta_i-\theta_j$。所以隐式奖励差是 $\hat r(i)-\hat r(j)=\beta(\theta_i-\log\pi_{\text{ref}}(i))-\beta(\theta_j-\log\pi_{\text{ref}}(j))$，而 DPO 损失只用到这个差。</p>
+    <p><strong>最小值点。</strong>令 $\tilde r_k=\beta(\theta_k-\log\pi_{\text{ref}}(k))$，DPO 损失就是以 $\tilde r$ 为参数的表格 BT 负对数似然。$\theta$ 可以自由取值，任何一组 $\tilde r$ 都有对应的 $\theta$，也就是说 $\theta\mapsto\tilde r$ 是满射。所以在 $\theta$ 上求最小，等于在 $\tilde r$ 上求最小，得到的就是 BT 的极大似然 $\hat r_{\text{BT}}$。BT 奖励只确定到一个常数，所以等式右边多一个常数。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>Elo 评分中，A 现在 $R_A=1700$ 分，B 现在 $R_B=1500$ 分，每局调整的力度 $K=16$。A 的期望得分是 $E_A=1/(1+10^{(R_B-R_A)/400})$，赛后加上 $K$ 乘以「实际得分减期望得分」。A 输了，求双方新评分；如果改为平局呢？</p>
+  <details><summary>查看答案</summary>
+    <p>先算期望得分：$E_A=1/(1+10^{-200/400})=1/(1+0.3162)=0.7597$。</p>
+    <p>A 输了，实际得分是 0：$R_A'=1700+16\times(0-0.7597)=1687.84$。A 跌的分全给 B，$R_B'=1512.16$。</p>
+    <p>平局，实际得分是 0.5：$R_A'=1700+16\times(0.5-0.7597)=1695.84$，$R_B'=1504.16$。A 没有输，分数还是跌了，因为按分差它本该赢得更多。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>在 200 个提示上比较新旧模型：新模型赢 110 次、平 20 次、输 70 次。求胜率（平局记半场）及其正态近似 95% 区间。</p>
+  <details><summary>查看答案</summary>
+    <p>每个提示的得分 $s$ 是 1、0.5 或 0，胜率就是平均分：$\hat w=(110+0.5\times20)/200=0.600$。</p>
+    <p>方差用「平方的平均减去平均的平方」：$\overline{s^2}=(110\times1+20\times0.25)/200=0.575$，$\Var(s)=0.575-0.36=0.215$，$\text{SE}=\sqrt{0.215/200}=0.0328$。</p>
+    <p>区间是 $0.600\pm1.96\times0.0328=[0.536,\ 0.664]$，不含 0.5，可以说新模型更好。若把平局丢掉，只算 110/180=0.611，得到的是另一个量：比 0.600 高，样本量 $n$ 也从 200 变成 180。报告时要说清楚平局怎么算。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>你的团队用 RLHF 训练一个研究助手，奖励模型的分数在训练中一路上升，但用户反馈说回答越来越长、越来越「套话」。用本章的概念解释发生了什么，并给出至少三项对策。</p>
+  <details><summary>查看答案</summary>
+    <p>这是奖励过度优化。在训练奖励模型的数据里，长一点的回答往往更好，奖励模型就学到了「越长越好」，并把它外推到很长的回答上，这正是 3.3 节的机制。策略在 KL 惩罚允许的范围内利用了这个错误：代理奖励一路上升，真实质量在下降。</p>
+    <p>对策可以从几个环节入手：</p>
+    <ul>
+      <li>用独立评估监控真实质量，一旦下降就加大 $\beta$ 或提前停止。</li>
+      <li>用当前策略的输出收集新的偏好，重训奖励模型。</li>
+      <li>显式控制长度，例如在奖励里扣除长度的影响。</li>
+      <li>训练多个奖励模型，取偏保守的打分。</li>
+      <li>评估时让两边长度可比，并交换位置，免得裁判也被长度和位置误导。</li>
+    </ul>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR / ESL</strong> 不涉及 RLHF 与偏好学习；逻辑回归见 ISLR 第 4 章、ESL §4.4。<strong>Murphy PML</strong> 第 1 卷第 10 章（逻辑回归）、§6.2（KL 散度）；Sutton &amp; Barto <em>Reinforcement Learning</em>（第 2 版）第 13 章（策略梯度）。</li>
+  <li>Bradley &amp; Terry (1952) Rank Analysis of Incomplete Block Designs: I. The Method of Paired Comparisons，<em>Biometrika</em>；Thurstone (1927) A Law of Comparative Judgment；Luce (1959) <em>Individual Choice Behavior</em>。</li>
+  <li>Christiano, Leike, Brown, Martic, Legg &amp; Amodei (2017) Deep Reinforcement Learning from Human Preferences；Ziegler 等 (2019) Fine-Tuning Language Models from Human Preferences；Stiennon 等 (2020) Learning to Summarize from Human Feedback。</li>
+  <li>Ouyang 等 (2022) Training Language Models to Follow Instructions with Human Feedback（InstructGPT）。</li>
+  <li>Schulman, Wolski, Dhariwal, Radford &amp; Klimov (2017) Proximal Policy Optimization Algorithms；Schulman (2020) Approximating KL Divergence（博客）。</li>
+  <li>Rafailov, Sharma, Mitchell, Ermon, Manning &amp; Finn (2023) Direct Preference Optimization: Your Language Model is Secretly a Reward Model；Azar 等 (2023) A General Theoretical Paradigm to Understand Learning from Human Preferences（IPO）。</li>
+  <li>Gao, Schulman &amp; Hilton (2023) Scaling Laws for Reward Model Overoptimization。</li>
+  <li>Zheng 等 (2023) Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena；Chiang 等 (2024) Chatbot Arena: An Open Platform for Evaluating LLMs by Human Preference；Miller (2024) Adding Error Bars to Evals: A Statistical Approach to Language Model Evaluations。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const sig = x => 1 / (1 + Math.exp(-x));
+  const lse = a => { const m = Math.max(...a); return m + Math.log(M.sum(a.map(v => Math.exp(v - m)))); };
+  function gibbs(lp, r, b) { const a = lp.map((v, i) => v + r[i] / b), z = lse(a); return { pi: a.map(v => Math.exp(v - z)), lz: z }; }
+  const kl = (p, q) => M.sum(p.map((v, i) => (v > 0 ? v * Math.log(v / q[i]) : 0)));
+  const dot = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0);
+  const gumbel = R => -Math.log(-Math.log(1 - R.random() * (1 - 1e-15)));
+  /* 线性方程组（部分主元高斯消元） */
+  function solve(A, b) { const n = b.length, a = A.map((r, i) => r.concat([b[i]]));
+    for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]];
+      for (let r = c + 1; r < n; r++) { const f = a[r][c] / a[c][c]; for (let k = c; k <= n; k++) a[r][k] -= f * a[c][k]; } }
+    const x = new Array(n).fill(0); for (let r = n - 1; r >= 0; r--) { let s = a[r][n]; for (let k = r + 1; k < n; k++) s -= a[r][k] * x[k]; x[r] = s / a[r][r]; } return x; }
+  /* 无截距逻辑回归（牛顿法）：X 每行一个特征差，y ∈ {0,1}（可为分数） */
+  function logitNewton(X, y, ridge = 1e-8, iters = 25) { const d = X[0].length; let w = new Array(d).fill(0);
+    for (let it = 0; it < iters; it++) { const g = w.map(v => -ridge * v), H = M.range(0, d).map(i => M.range(0, d).map(j => (i === j ? ridge : 0)));
+      for (let n = 0; n < X.length; n++) { const x = X[n], p = sig(dot(w, x)), e = y[n] - p, s = p * (1 - p); for (let i = 0; i < d; i++) { g[i] += e * x[i]; for (let j = 0; j < d; j++) H[i][j] += s * x[i] * x[j]; } }
+      const st = solve(H, g); w = w.map((v, i) => v + st[i]); if (Math.max(...st.map(Math.abs)) < 1e-10) break; }
+    return w; }
+  const softmax = th => { const m = Math.max(...th), e = th.map(v => Math.exp(v - m)), s = M.sum(e); return e.map(v => v / s); };
+  const sample = (R, p) => { let u = R.random(), c = 0; for (let i = 0; i < p.length; i++) { c += p[i]; if (u < c) return i; } return p.length - 1; };
+  const tv = (p, q) => 0.5 * M.sum(p.map((v, i) => Math.abs(v - q[i])));
+  const logGrid = (a, b, n) => M.linspace(Math.log(a), Math.log(b), n).map(Math.exp);
+
+  /* ====================== 图 1：随机效用 → BT ====================== */
+  (function () {
+    const s = { d: 0.8, noise: 'gumbel' };
+    const ro = SC.readout('ro-bt');
+    let R0;
+    SC.slider('ctl-bt', { label: '奖励差 $\\Delta=r_A-r_B$', min: -4, max: 4, step: 0.1, value: s.d, fmt: v => v.toFixed(1), onInput: v => { s.d = v; chH.update(); chC.update(); } });
+    SC.segmented('ctl-bt', { label: '噪声', options: [{ value: 'gumbel', label: 'Gumbel' }, { value: 'normal', label: '正态' }], value: s.noise, onChange: v => { s.noise = v; up(); } });
+    const seeder = SC.seedControl('ctl-bt', { seed: 141, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const eps = R => (s.noise === 'gumbel' ? gumbel(R) : R.normal());
+    let pts;
+    function comp() { const R = SC.rng(R0); pts = M.linspace(-4, 4, 17).map(d => { let k = 0; for (let i = 0; i < 4000; i++) if (d + eps(R) > eps(R)) k++; return [d, k / 4000]; }); }
+    function up() { comp(); chC.update(); chH.update(); }
+    comp();
+    const chC = SC.chart('ch-bt-c', P => { const xs = M.linspace(-4, 4, 161);
+      return { data: [{ x: xs, y: xs.map(sig), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'σ(Δ)（Gumbel → logistic）' }, { x: xs, y: xs.map(d => M.normCdf(d / Math.SQRT2)), mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dash' }, name: 'Φ(Δ/√2)（正态 → probit）' }, { x: pts.map(p => p[0]), y: pts.map(p => p[1]), mode: 'markers', marker: { size: 7, color: P.c[1] }, name: '模拟' }, { x: [s.d], y: [sig(s.d)], mode: 'markers', marker: { size: 13, symbol: 'diamond-open', color: P.ink, line: { width: 2 } }, name: '当前 Δ' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '奖励差 Δ = r_A − r_B' } }, yaxis: { title: { text: 'P(A ≻ B)' }, range: [0, 1] } } }; });
+    const chH = SC.chart('ch-bt-h', P => { const R = SC.rng(R0 + 7), u = M.range(0, 20000).map(() => s.d + eps(R) - eps(R)), pos = u.filter(v => v > 0), sim = pos.length / u.length, th = s.noise === 'gumbel' ? sig(s.d) : M.normCdf(s.d / Math.SQRT2);
+      ro.set(`$\\Delta=${F(s.d, 1)}$ &nbsp;·&nbsp; 模拟 $\\P(U_A>U_B)=${F(sim, 4)}$（${s.noise === 'gumbel' ? 'logistic 理论 $\\sigma(\\Delta)' : 'Thurstone 理论 $\\Phi(\\Delta/\\sqrt2)'}=${F(th, 4)}$） &nbsp;·&nbsp; BT 模型：$\\sigma(\\Delta)=${F(sig(s.d), 4)}$，选 A 时损失 $-\\log\\sigma(\\Delta)=${F(-Math.log(sig(s.d)), 4)}$，选 B 时 $${F(-Math.log(1 - sig(s.d)), 4)}$，$\\partial\\mathcal L/\\partial r_A=-(1-\\sigma)=${F(-(1 - sig(s.d)), 4)}$`);
+      return { data: [{ type: 'histogram', x: u.filter(v => v <= 0), xbins: { start: -12, end: 12, size: 0.25 }, marker: { color: SC.alpha(P.c[0], 0.55) }, name: 'B 胜（U_A − U_B ≤ 0）' }, { type: 'histogram', x: pos, xbins: { start: -12, end: 12, size: 0.25 }, marker: { color: SC.alpha(P.c[1], 0.75) }, name: 'A 胜' }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'U_A − U_B' }, range: [-9, 9] }, yaxis: { title: { text: '次数（共 20 000）' } } } }; });
+  })();
+
+  /* ====================== 图 2：奖励模型 ====================== */
+  (function () {
+    const wT = [1, -0.6, 0.8, 0], K = 300, s = { N: 1000, tau: 1 };
+    const ro = SC.readout('ro-rm');
+    let PHI, R0, TE;
+    const Ns = [30, 50, 100, 200, 500, 1000, 2000, 5000];
+    SC.slider('ctl-rm', { label: '偏好对数 $N$', min: 0, max: Ns.length - 1, step: 1, value: Ns.indexOf(s.N), fmt: v => String(Ns[v]), onInput: v => { s.N = Ns[v]; up(); } });
+    SC.slider('ctl-rm', { label: '标注噪声 $\\tau$', min: 0.3, max: 3, step: 0.1, value: s.tau, fmt: v => v.toFixed(1), onInput: v => { s.tau = v; up(); } });
+    const seeder = SC.seedControl('ctl-rm', { seed: 142, fixed: false, onResample: R => { init(R); up(); } });
+    function pairs(R, n) { const out = []; while (out.length < n) { const i = R.int(K), j = R.int(K); if (i === j) continue; const d = PHI[i].map((v, k) => v - PHI[j][k]), p = sig(dot(wT, d) / s.tau); out.push({ d, p, y: R.random() < p ? 1 : 0 }); } return out; }
+    function init(R) { PHI = M.range(0, K).map(() => M.range(0, 4).map(() => R.normal())); R0 = Math.floor(R.random() * 1e9); }
+    init(seeder.rng());
+    let W, stats;
+    function comp() { const R = SC.rng(R0), tr = pairs(R, s.N); TE = pairs(SC.rng(R0 + 1), 4000); W = logitNewton(tr.map(p => p.d), tr.map(p => p.y), 1e-6);
+      const pr = TE.map(p => sig(dot(W, p.d))), acc = M.mean(TE.map((p, i) => ((pr[i] > 0.5) === (p.y === 1) ? 1 : 0))), bayes = M.mean(TE.map(p => Math.max(p.p, 1 - p.p)));
+      const bins = M.range(0, 10).map(() => ({ p: 0, y: 0, n: 0 })); pr.forEach((v, i) => { const b = Math.min(9, Math.floor(v * 10)); bins[b].p += v; bins[b].y += TE[i].y; bins[b].n++; });
+      const ece = M.sum(bins.map(b => (b.n ? (b.n / pr.length) * Math.abs(b.p / b.n - b.y / b.n) : 0)));
+      const rt = PHI.map(f => dot(wT, f)), rh = PHI.map(f => dot(W, f));
+      stats = { acc, bayes, bins, ece, rt: rt.map(v => v - M.mean(rt)), rh: rh.map(v => v - M.mean(rh)) }; }
+    function up() { comp(); chS.update(); chC.update(); }
+    comp();
+    const chS = SC.chart('ch-rm-s', P => { const lo = Math.min(...stats.rt), hi = Math.max(...stats.rt);
+      ro.set(`$\\hat{\\bm w}=(${W.map(v => F(v, 2)).join(',\\ ')})$，$\\bm w_*/\\tau=(${wT.map(v => F(v / s.tau, 2)).join(',\\ ')})$ &nbsp;·&nbsp; 测试准确率 $${F(stats.acc, 3)}$，上限 $\\E[\\max(p,1-p)]=${F(stats.bayes, 3)}$ &nbsp;·&nbsp; ECE $${F(stats.ece, 3)}$ &nbsp;·&nbsp; $\\operatorname{corr}(\\hat r,r^*)=${F(M.corr(stats.rh, stats.rt), 4)}$`);
+      return { data: [{ x: stats.rt, y: stats.rh, mode: 'markers', marker: { size: 5, color: SC.alpha(P.c[0], 0.6) }, name: '回答', hovertemplate: 'r*=%{x:.2f}, r̂=%{y:.2f}<extra></extra>' }, { x: [lo, hi], y: [lo / s.tau, hi / s.tau], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'r̂ = r*/τ' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '真实奖励 r*（中心化）' } }, yaxis: { title: { text: '学到的奖励 r̂（中心化）' } } } }; });
+    const chC = SC.chart('ch-rm-c', P => { const b = stats.bins.filter(v => v.n > 0);
+      return { data: [{ x: [0, 1], y: [0, 1], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '完美校准', hoverinfo: 'skip' }, { x: b.map(v => v.p / v.n), y: b.map(v => v.y / v.n), mode: 'markers+lines', marker: { size: b.map(v => 5 + 14 * Math.sqrt(v.n / 4000)), color: P.c[1] }, line: { color: P.c[1] }, name: '各箱', text: b.map(v => `n=${v.n}`), hovertemplate: '预测 %{x:.3f}，实际 %{y:.3f}，%{text}<extra></extra>' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '预测的偏好概率' }, range: [0, 1] }, yaxis: { title: { text: '实际被偏好的比例' }, range: [0, 1] } } }; });
+  })();
+
+  /* ====================== 图 3：吉布斯策略（3 个回答） ====================== */
+  const PREF3 = [0.5, 0.3, 0.2];
+  (function () {
+    const s = { lb: 0, r3: 2 };
+    const ro = SC.readout('ro-gibbs');
+    SC.slider('ctl-gibbs', { label: '$\\beta$（对数刻度）', min: -1.3, max: 1, step: 0.01, value: s.lb, fmt: v => (10 ** v).toFixed(v < -0.5 ? 3 : 2), onInput: v => { s.lb = v; up(); } });
+    SC.slider('ctl-gibbs', { label: '第 3 个回答的奖励 $r_3$', min: 0, max: 4, step: 0.1, value: s.r3, fmt: v => v.toFixed(1), onInput: v => { s.r3 = v; up(); } });
+    function up() { chB.update(); chC.update(); }
+    const chB = SC.chart('ch-gibbs-b', P => { const b = 10 ** s.lb, r = [0, 1, s.r3], g = gibbs(PREF3.map(Math.log), r, b), pi = g.pi, Er = dot(pi, r), K = kl(pi, PREF3);
+      ro.set(`$\\beta=${F(b, 3)}$ &nbsp;·&nbsp; $\\pi_{\\text{ref}}e^{r/\\beta}=(${PREF3.map((p, i) => F(p * Math.exp(r[i] / b), 4)).join(',\\ ')})$，$Z=${F(Math.exp(g.lz), 4)}$ &nbsp;·&nbsp; $\\pi^*=(${pi.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; $\\E[r]=${F(Er, 4)}$，$\\mathrm{KL}=${F(K, 4)}$，$\\E[r]-\\beta\\,\\mathrm{KL}=${F(Er - b * K, 4)}$，$\\beta\\log Z=${F(b * g.lz, 4)}$`);
+      const lab = ['回答 1（r=0）', '回答 2（r=1）', `回答 3（r=${s.r3.toFixed(1)}）`];
+      return { data: [{ type: 'bar', x: lab, y: PREF3, name: 'π_ref', marker: { color: SC.alpha(P.ink2, 0.5) } }, { type: 'bar', x: lab, y: pi, name: 'π*', marker: { color: P.c[1] }, text: pi.map(v => v.toFixed(3)), textposition: 'outside' }],
+        layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, yaxis: { title: { text: '概率' }, range: [0, 1.1] } } }; });
+    const chC = SC.chart('ch-gibbs-c', P => { const bs = logGrid(0.03, 30, 150), r = [0, 1, s.r3], rows = bs.map(b => { const g = gibbs(PREF3.map(Math.log), r, b); return [dot(g.pi, r), kl(g.pi, PREF3), b * g.lz]; });
+      return { data: [{ x: bs, y: rows.map(v => v[0]), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'E[r]' }, { x: bs, y: rows.map(v => v[1]), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'KL(π*‖π_ref)' }, { x: bs, y: rows.map(v => v[2]), mode: 'lines', line: { color: P.c[2], width: 2, dash: 'dot' }, name: 'J* = β log Z' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: 10 ** s.lb, x1: 10 ** s.lb, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { type: 'log', title: { text: 'β（对数刻度）' } }, yaxis: { title: { text: '值' } } } }; });
+  })();
+
+  /* ====================== 图 4：奖励–KL 前沿 ====================== */
+  (function () {
+    const K = 50, s = { lb: -0.3 };
+    const ro = SC.readout('ro-frontier');
+    let r, lp, pref, BON;
+    SC.slider('ctl-frontier', { label: '$\\beta$（对数刻度）', min: -1.7, max: 1.47, step: 0.01, value: s.lb, fmt: v => (10 ** v).toFixed(3), onInput: v => { s.lb = v; chF.update(); chP.update(); } });
+    const seeder = SC.seedControl('ctl-frontier', { seed: 144, fixed: false, onResample: R => { init(R); chF.update(); chP.update(); } });
+    function init(R) { r = M.range(0, K).map(() => R.normal()); const g = M.range(0, K).map(() => R.gamma(2)), sg = M.sum(g); pref = g.map(v => v / sg); lp = pref.map(Math.log);
+      const o = M.range(0, K).sort((a, b) => r[a] - r[b]), cdf = M.cumsum(o.map(i => pref[i]));
+      BON = M.range(1, 129).map(n => { const p = new Array(K).fill(0); o.forEach((i, k) => { p[i] = Math.pow(Math.min(1, cdf[k]), n) - (k ? Math.pow(Math.min(1, cdf[k - 1]), n) : 0); }); return { n, kl: kl(p, pref), er: dot(p, r) }; }); }
+    init(seeder.rng());
+    const chF = SC.chart('ch-fr-f', P => { const bs = logGrid(0.02, 30, 200), fr = bs.map(b => { const pi = gibbs(lp, r, b).pi; return [kl(pi, pref), dot(pi, r)]; }), b = 10 ** s.lb, cur = gibbs(lp, r, b).pi, ck = kl(cur, pref), ce = dot(cur, r);
+      const near = BON.reduce((a, v) => (Math.abs(v.kl - ck) < Math.abs(a.kl - ck) ? v : a)), nb = gibbs(lp, r, (function () { let lo = 0.005, hi = 1000; for (let i = 0; i < 80; i++) { const m = Math.sqrt(lo * hi); if (kl(gibbs(lp, r, m).pi, pref) > near.kl) lo = m; else hi = m; } return Math.sqrt(lo * hi); })()).pi;
+      ro.set(`当前 $\\beta=${F(b, 3)}$：$\\mathrm{KL}=${F(ck, 3)}$，$\\E[r]=${F(ce, 3)}$ &nbsp;·&nbsp; KL 最接近的 best-of-$${near.n}$：精确 $\\mathrm{KL}=${F(near.kl, 3)}$（公式 $\\log n-\\frac{n-1}{n}=${F(Math.log(near.n) - (near.n - 1) / near.n, 3)}$），$\\E[r]=${F(near.er, 3)}$；同 KL 的吉布斯策略 $\\E[r]=${F(dot(nb, r), 3)}$ &nbsp;·&nbsp; KL 上限 $${F(-lp[r.indexOf(Math.max(...r))], 3)}$`);
+      return { data: [{ x: fr.map(v => v[0]), y: fr.map(v => v[1]), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'KL 正则化最优（吉布斯）' }, { x: BON.map(v => v.kl), y: BON.map(v => v.er), mode: 'markers', marker: { size: 6, color: P.c[0] }, name: 'best-of-n', text: BON.map(v => 'n=' + v.n), hovertemplate: '%{text}: KL=%{x:.3f}, E[r]=%{y:.3f}<extra></extra>' }, { x: [ck], y: [ce], mode: 'markers', marker: { size: 16, symbol: 'star', color: P.c[2] }, name: '当前 β' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'KL(π ‖ π_ref)' } }, yaxis: { title: { text: '期望奖励 E[r]' } } } }; });
+    const chP = SC.chart('ch-fr-p', P => { const o = M.range(0, K).sort((a, b) => r[a] - r[b]), pi = gibbs(lp, r, 10 ** s.lb).pi;
+      return { data: [{ type: 'bar', x: o.map(i => r[i]), y: o.map(i => pref[i]), name: 'π_ref', marker: { color: SC.alpha(P.ink2, 0.45) }, width: 0.05 }, { type: 'bar', x: o.map(i => r[i]), y: o.map(i => pi[i]), name: 'π*', marker: { color: SC.alpha(P.c[1], 0.8) }, width: 0.05 }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '回答的奖励 r' } }, yaxis: { title: { text: '概率' } } } }; });
+  })();
+
+  /* ====================== 图 5：Goodhart ====================== */
+  function tiltGauss(t, a, b, c, c1, c2) { const lam = 1 - 2 * t * c, mq = t * a, ml = t * b / lam, vl = 1 / lam;
+    return { KL: mq * mq / 2 + (vl + ml * ml - 1 + Math.log(lam)) / 2, prox: a * mq + b * ml + c * (vl + ml * ml), tru: mq + c1 * ml - c2 * (vl + ml * ml), ml, vl }; }
+  (function () {
+    const c1 = 1, s = { c2: 0.5, N: 2000, quad: false, lb: Math.log10(0.5) };
+    const ro = SC.readout('ro-goodhart');
+    let R0, W;
+    SC.slider('ctl-goodhart', { label: '$\\beta$（对数刻度）', min: -1, max: 1, step: 0.01, value: s.lb, fmt: v => (10 ** v).toFixed(3), onInput: v => { s.lb = v; up(); } });
+    SC.slider('ctl-goodhart', { label: '真实奖励的 $\\ell^2$ 惩罚 $c_2$', min: 0, max: 1, step: 0.05, value: s.c2, fmt: v => v.toFixed(2), onInput: v => { s.c2 = v; fit(); up(); } });
+    SC.slider('ctl-goodhart', { label: '奖励模型的偏好对数 $N$', min: 100, max: 5000, step: 100, value: s.N, onInput: v => { s.N = v; fit(); up(); } });
+    SC.checkbox('ctl-goodhart', { label: '奖励模型加入 $\\ell^2$ 特征', value: s.quad, onChange: v => { s.quad = v; fit(); up(); } });
+    const seeder = SC.seedControl('ctl-goodhart', { seed: 145, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); fit(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function fit() { const R = SC.rng(R0), X = [], y = [], rt = (q, l) => q + c1 * l - s.c2 * l * l;
+      for (let i = 0; i < s.N; i++) { const qa = R.normal(), la = R.normal(), qb = R.normal(), lb = R.normal(); X.push(s.quad ? [qa - qb, la - lb, la * la - lb * lb] : [qa - qb, la - lb]); y.push(R.random() < sig(rt(qa, la) - rt(qb, lb)) ? 1 : 0); }
+      const w = logitNewton(X, y, 1e-6); W = { a: w[0], b: w[1], c: s.quad ? w[2] : 0 }; }
+    fit();
+    const tcap = t => (W.c > 0 ? Math.min(t, 0.95 / (2 * W.c)) : t);
+    let G;
+    function curve() { const tmax = W.c > 0 ? Math.min(10, 0.95 / (2 * W.c)) : 10; const ts = M.linspace(0, tmax, 400); G = ts.map(t => Object.assign({ t }, tiltGauss(t, W.a, W.b, W.c, c1, s.c2))); }
+    function up() { curve(); chR.update(); chL.update(); }
+    curve();
+    const chR = SC.chart('ch-gh-r', P => { const d = G.map(g => Math.sqrt(Math.max(0, g.KL))), kp = G.reduce((a, g, i) => (g.tru > G[a].tru ? i : a), 0), t = tcap(1 / 10 ** s.lb), cur = tiltGauss(t, W.a, W.b, W.c, c1, s.c2), dc = Math.sqrt(cur.KL), peakAtEnd = kp === G.length - 1;
+      ro.set(`奖励模型：$\\hat r=${F(W.a, 3)}q${W.b >= 0 ? '+' : ''}${F(W.b, 3)}\\ell${s.quad ? `${W.c >= 0 ? '+' : ''}${F(W.c, 3)}\\ell^2` : ''}$ &nbsp;·&nbsp; 当前 $\\beta=${F(1 / t, 3)}$：$\\mathrm{KL}=${F(cur.KL, 3)}$，代理奖励 $${F(cur.prox, 3)}$，真实奖励 $${F(cur.tru, 3)}$，$\\E[\\ell]=${F(cur.ml, 3)}$ &nbsp;·&nbsp; ${peakAtEnd ? '真实奖励在图示范围内单调上升（无峰值）' : `真实奖励峰值 $${F(G[kp].tru, 3)}$，在 $\\mathrm{KL}=${F(G[kp].KL, 2)}$（$\\beta\\approx${F(1 / G[kp].t, 3)}$）`}`);
+      const dmax = Math.min(Math.max(...d), 6), keep = d.map(v => v <= dmax + 1e-9);
+      return { data: [{ x: d.filter((_, i) => keep[i]), y: G.filter((_, i) => keep[i]).map(g => g.prox), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '代理奖励 E[r̂]' }, { x: d.filter((_, i) => keep[i]), y: G.filter((_, i) => keep[i]).map(g => g.tru), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '真实奖励 E[r*]' }, ...(peakAtEnd || d[kp] > dmax ? [] : [{ x: [d[kp]], y: [G[kp].tru], mode: 'markers', marker: { size: 12, symbol: 'triangle-down', color: P.c[1] }, name: '真实奖励峰值' }])],
+        layout: { legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: dc, x1: dc, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '√KL(π ‖ π_ref)' }, range: [0, dmax] }, yaxis: { title: { text: '期望奖励' } } } }; });
+    const chL = SC.chart('ch-gh-l', P => { const t = tcap(1 / 10 ** s.lb), cur = tiltGauss(t, W.a, W.b, W.c, c1, s.c2), xs = M.linspace(-4, 8, 300);
+      return { data: [{ x: xs, y: xs.map(x => M.normPdf(x)), mode: 'lines', line: { color: P.ink2, width: 2 }, fill: 'tozeroy', fillcolor: SC.alpha(P.ink2, 0.12), name: 'π_ref 下的 ℓ' }, { x: xs, y: xs.map(x => M.normPdf(x, cur.ml, Math.sqrt(cur.vl))), mode: 'lines', line: { color: P.c[1], width: 2.5 }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[1], 0.15), name: '当前策略下的 ℓ' }, { x: xs, y: xs.map(x => c1 * x - s.c2 * x * x), mode: 'lines', yaxis: 'y2', line: { color: P.ink2, dash: 'dot', width: 1.5 }, name: 'ℓ − c₂ℓ²（右轴）' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '长度特征 ℓ' } }, yaxis: { title: { text: '密度' }, range: [0, 0.6] }, yaxis2: { overlaying: 'y', side: 'right', range: [-6, 3], showgrid: false, title: { text: '真实奖励中 ℓ 的部分' } }, margin: { r: 60 } } }; });
+  })();
+
+  /* ====================== 图 6：策略梯度 ====================== */
+  const PREF6 = [0.35, 0.25, 0.20, 0.12, 0.08], R6 = [0, 0.5, 1, 1.5, 2];
+  function runPG(R, algo, beta, lr, B, T) { const tgt = gibbs(PREF6.map(Math.log), R6, beta).pi; let th = PREF6.map(Math.log); const traj = [softmax(th)], tvs = [tv(softmax(th), tgt)];
+    for (let it = 0; it < T; it++) { const old = softmax(th), ys = M.range(0, B).map(() => sample(R, old)), Rw = ys.map(y => R6[y] - beta * Math.log(old[y] / PREF6[y])), mR = M.mean(Rw), A = Rw.map(v => (algo === 'rf0' ? v : v - mR));
+      if (algo === 'ppo') { for (let ep = 0; ep < 4; ep++) { const pi = softmax(th), g = new Array(5).fill(0); ys.forEach((y, k) => { const rho = pi[y] / old[y]; if ((A[k] > 0 && rho < 1.2) || (A[k] < 0 && rho > 0.8)) for (let j = 0; j < 5; j++) g[j] += A[k] * rho * ((j === y ? 1 : 0) - pi[j]); }); th = th.map((v, j) => v + lr * g[j] / B); } }
+      else { const g = new Array(5).fill(0); ys.forEach((y, k) => { for (let j = 0; j < 5; j++) g[j] += A[k] * ((j === y ? 1 : 0) - old[j]); }); th = th.map((v, j) => v + lr * g[j] / B); }
+      const p = softmax(th); traj.push(p); tvs.push(tv(p, tgt)); }
+    return { traj, tvs, tgt }; }
+  (function () {
+    const s = { algo: 'rf', beta: 0.5, lr: 0.15, B: 64 }, T = 300;
+    const ro = SC.readout('ro-pg');
+    let R0, O;
+    SC.segmented('ctl-pg', { label: '算法', options: [{ value: 'rf', label: 'REINFORCE（带基线）' }, { value: 'rf0', label: 'REINFORCE（无基线）' }, { value: 'ppo', label: 'PPO-clip（4 epoch）' }], value: s.algo, onChange: v => { s.algo = v; up(); } });
+    SC.slider('ctl-pg', { label: '$\\beta$', min: 0.1, max: 2, step: 0.05, value: s.beta, fmt: v => v.toFixed(2), onInput: v => { s.beta = v; up(); } });
+    SC.slider('ctl-pg', { label: '学习率', min: 0.02, max: 0.5, step: 0.01, value: s.lr, fmt: v => v.toFixed(2), onInput: v => { s.lr = v; up(); } });
+    SC.slider('ctl-pg', { label: '批量 $B$', min: 8, max: 256, step: 8, value: s.B, onInput: v => { s.B = v; up(); } });
+    const seeder = SC.seedControl('ctl-pg', { seed: 146, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { O = runPG(SC.rng(R0), s.algo, s.beta, s.lr, s.B, T); }
+    function up() { comp(); chP.update(); chT.update(); }
+    comp();
+    const chP = SC.chart('ch-pg-p', P => { const it = M.range(0, T + 1), fin = O.traj[T];
+      ro.set(`闭式 $\\pi^*=(${O.tgt.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; 300 批后 $\\pi=(${fin.map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; $\\mathrm{TV}(\\pi_T,\\pi^*)=${F(O.tvs[T], 4)}$，最后 50 批平均 $${F(M.mean(O.tvs.slice(-50)), 4)}$ &nbsp;·&nbsp; 首次 $\\mathrm{TV}\\lt0.02$：${(function () { const k = O.tvs.findIndex(v => v < 0.02); return k < 0 ? '未达到' : `第 ${k} 批`; })()}`);
+      return { data: [...M.range(0, 5).map(j => ({ x: it, y: O.traj.map(p => p[j]), mode: 'lines', line: { color: P.c[j], width: 1.8 }, name: `回答 ${j + 1}（r=${R6[j]}）` })), ...M.range(0, 5).map(j => ({ x: [0, T], y: [O.tgt[j], O.tgt[j]], mode: 'lines', line: { color: P.c[j], dash: 'dash', width: 1 }, showlegend: false, hoverinfo: 'skip' }))],
+        layout: { legend: { orientation: 'h', y: 1.18 }, xaxis: { title: { text: '采样批次' } }, yaxis: { title: { text: 'π_t(y)' }, range: [0, 1] } } }; });
+    const chT = SC.chart('ch-pg-t', P => ({ data: [{ x: M.range(0, T + 1), y: O.tvs.map(v => Math.max(v, 1e-4)), mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'TV' }], layout: { showlegend: false, xaxis: { title: { text: '采样批次' } }, yaxis: { type: 'log', title: { text: 'TV(π_t, π*)' }, range: [-3.5, 0] } } }));
+  })();
+
+  /* ====================== 图 7：PPO 截断 ====================== */
+  (function () {
+    const s = { eps: 0.2, sgn: 1 };
+    const ro = SC.readout('ro-clip');
+    SC.segmented('ctl-clip', { label: '优势', options: [{ value: 1, label: '$\\hat A=+1$' }, { value: -1, label: '$\\hat A=-1$' }], value: s.sgn, onChange: v => { s.sgn = +v; up(); } });
+    SC.slider('ctl-clip', { label: '$\\epsilon$', min: 0.05, max: 0.5, step: 0.01, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; up(); } });
+    const Lc = (r, A, e) => Math.min(r * A, Math.min(Math.max(r, 1 - e), 1 + e) * A);
+    function up() { chL.update(); chG.update(); }
+    const xs = M.linspace(0, 2.5, 501);
+    const chL = SC.chart('ch-clip-l', P => { const A = s.sgn, e = s.eps;
+      ro.set(A > 0 ? `$\\hat A>0$：$L^{\\text{CLIP}}=\\min(\\rho,\\ ${F(1 + e, 2)})$，$\\rho>${F(1 + e, 2)}$ 时梯度为 0（好动作的概率超过原来的 $${F(1 + e, 2)}$ 倍后，这个样本不再推动）；$\\rho\\lt1$ 时不截断` : `$\\hat A\\lt0$：$L^{\\text{CLIP}}=-\\max(\\rho,\\ ${F(1 - e, 2)})$，$\\rho\\lt${F(1 - e, 2)}$ 时梯度为 0（坏动作的概率低于原来的 $${F(1 - e, 2)}$ 倍后，这个样本不再推动）；$\\rho>1$ 时不截断`);
+      return { data: [{ x: xs, y: xs.map(r => r * A), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '未截断 ρÂ' }, { x: xs, y: xs.map(r => Lc(r, A, e)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'L^CLIP' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [1 - e, 1, 1 + e].map((x, i) => ({ type: 'line', x0: x, x1: x, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: i === 1 ? 'dot' : 'dash', width: 1 } })), xaxis: { title: { text: '重要性比率 ρ = π_θ / π_old' } }, yaxis: { title: { text: '目标值' } } } }; });
+    const chG = SC.chart('ch-clip-g', P => { const A = s.sgn, e = s.eps, g = xs.map(r => (Lc(r + 1e-4, A, e) - Lc(r - 1e-4, A, e)) / 2e-4);
+      return { data: [{ x: xs, y: g.map(v => Math.round(v * 1000) / 1000), mode: 'lines', line: { color: P.c[0], width: 3, shape: 'hv' }, name: '∂L/∂ρ' }], layout: { showlegend: false, xaxis: { title: { text: 'ρ' } }, yaxis: { title: { text: '∂L^CLIP / ∂ρ' }, range: [-1.4, 1.4] } } }; });
+  })();
+
+  /* ====================== 图 8：KL 估计量 ====================== */
+  (function () {
+    const s = { beta: 0.5, m: 1 };
+    const ro = SC.readout('ro-klest');
+    let R0, D;
+    SC.slider('ctl-klest', { label: '$\\beta$（决定 $\\pi$ 离 $\\pi_{\\text{ref}}$ 多远）', min: 0.2, max: 5, step: 0.1, value: s.beta, fmt: v => v.toFixed(1), onInput: v => { s.beta = v; up(); } });
+    SC.slider('ctl-klest', { label: '每次估计的样本数 $m$', min: 1, max: 64, step: 1, value: s.m, onInput: v => { s.m = v; up(); } });
+    const seeder = SC.seedControl('ctl-klest', { seed: 148, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const pi = gibbs(PREF6.map(Math.log), R6, s.beta).pi, R = SC.rng(R0), est = [[], [], []];
+      for (let rep = 0; rep < 3000; rep++) { let a = 0, b = 0, c = 0; for (let k = 0; k < s.m; k++) { const y = sample(R, pi), u = PREF6[y] / pi[y], lu = Math.log(u); a += -lu; b += 0.5 * lu * lu; c += u - 1 - lu; } est[0].push(a / s.m); est[1].push(b / s.m); est[2].push(c / s.m); }
+      D = { pi, est, truth: kl(pi, PREF6) }; }
+    function up() { comp(); chH.update(); chB.update(); }
+    comp();
+    const chH = SC.chart('ch-kl-h', P => { const all = D.est[0].concat(D.est[2]), lo = M.quantile(all, 0.002), hi = M.quantile(all, 0.998), sz = Math.max((hi - lo) / 60, 1e-3);
+      ro.set(`真值 $\\mathrm{KL}(\\pi\\|\\pi_{\\text{ref}})=${F(D.truth, 4)}$ &nbsp;·&nbsp; 均值 / 标准差：$k_1$ $${F(M.mean(D.est[0]), 4)}$ / $${F(M.sd(D.est[0]), 3)}$，$k_2$ $${F(M.mean(D.est[1]), 4)}$ / $${F(M.sd(D.est[1]), 3)}$，$k_3$ $${F(M.mean(D.est[2]), 4)}$ / $${F(M.sd(D.est[2]), 3)}$ &nbsp;·&nbsp; $k_1\\lt0$ 的比例 $${F(M.mean(D.est[0].map(v => (v < 0 ? 1 : 0))), 3)}$，$k_3\\lt0$ 的比例 $${F(M.mean(D.est[2].map(v => (v < 0 ? 1 : 0))), 3)}$`);
+      return { data: [{ type: 'histogram', x: D.est[0], xbins: { start: lo, end: hi, size: sz }, marker: { color: SC.alpha(P.c[0], 0.5) }, name: 'k₁ = log(π/π_ref)' }, { type: 'histogram', x: D.est[2], xbins: { start: lo, end: hi, size: sz }, marker: { color: SC.alpha(P.c[1], 0.55) }, name: 'k₃ = (u−1) − log u' }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.15 }, shapes: [{ type: 'line', x0: D.truth, x1: D.truth, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash', width: 2 } }], xaxis: { title: { text: 'KL 的估计值' } }, yaxis: { title: { text: '次数（共 3 000）' } } } }; });
+    const chB = SC.chart('ch-kl-b', P => { const nm = ['k₁', 'k₂', 'k₃'];
+      return { data: [{ type: 'bar', x: nm, y: D.est.map(e => M.mean(e)), error_y: { type: 'data', array: D.est.map(e => M.sd(e)), color: P.ink2, thickness: 1.5 }, marker: { color: [P.c[0], P.c[2], P.c[1]] }, text: D.est.map(e => M.mean(e).toFixed(3)), textposition: 'inside' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.truth, y1: D.truth, line: { color: P.ink, dash: 'dash', width: 2 } }], yaxis: { title: { text: '均值 ± 1 个标准差' } } } }; });
+  })();
+
+  /* ====================== 图 9：DPO 损失 ====================== */
+  (function () {
+    const s = { beta: 0.1, rw: 1.2, rl: 0.8 };
+    const ro = SC.readout('ro-dpoloss');
+    SC.slider('ctl-dpoloss', { label: '$\\beta$', min: 0.01, max: 1, step: 0.01, value: s.beta, fmt: v => v.toFixed(2), onInput: v => { s.beta = v; up(); } });
+    SC.slider('ctl-dpoloss', { label: '$\\rho_w=\\pi_\\theta(y_w)/\\pi_{\\text{ref}}(y_w)$', min: 0.1, max: 3, step: 0.05, value: s.rw, fmt: v => v.toFixed(2), onInput: v => { s.rw = v; up(); } });
+    SC.slider('ctl-dpoloss', { label: '$\\rho_l=\\pi_\\theta(y_l)/\\pi_{\\text{ref}}(y_l)$', min: 0.1, max: 3, step: 0.05, value: s.rl, fmt: v => v.toFixed(2), onInput: v => { s.rl = v; up(); } });
+    function up() { chL.update(); chW.update(); }
+    const us = M.linspace(-15, 15, 601), refs = [0.05, 0.2, 1];
+    const cur = () => Math.log(s.rw) - Math.log(s.rl);
+    const chL = SC.chart('ch-dl-l', P => { const u = cur(), h = s.beta * u;
+      ro.set(`$u=\\log${F(s.rw, 2)}-\\log${F(s.rl, 2)}=${F(u, 4)}$，隐式奖励 $\\hat r(y_w)=${F(s.beta * Math.log(s.rw), 5)}$、$\\hat r(y_l)=${F(s.beta * Math.log(s.rl), 5)}$，差 $h=\\beta u=${F(h, 5)}$ &nbsp;·&nbsp; 损失 $-\\log\\sigma(h)=${F(-Math.log(sig(h)), 4)}$ &nbsp;·&nbsp; 梯度权重 $\\sigma(-h)=${F(sig(-h), 4)}$ &nbsp;·&nbsp; 损失降到 0.1 需要 $u\\approx${F(Math.log(1 / (Math.exp(0.1) - 1)) / s.beta, 1)}$`);
+      return { data: [...refs.map((b, i) => ({ x: us, y: us.map(v => -Math.log(sig(b * v))), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.35), width: 1.2 }, name: 'β=' + b, showlegend: i === 0, legendgroup: 'ref', hoverinfo: 'skip' })), { x: us, y: us.map(v => -Math.log(sig(s.beta * v))), mode: 'lines', line: { color: P.c[1], width: 3 }, name: `当前 β=${s.beta.toFixed(2)}` }, { x: [u], y: [-Math.log(sig(h))], mode: 'markers', marker: { size: 12, color: P.c[0] }, name: '当前 (ρ_w, ρ_l)' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'u = log ρ_w − log ρ_l' } }, yaxis: { title: { text: 'DPO 损失 −log σ(βu)' }, range: [0, 4] } } }; });
+    const chW = SC.chart('ch-dl-w', P => { const u = cur();
+      return { data: [...refs.map((b, i) => ({ x: us, y: us.map(v => sig(-b * v)), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.35), width: 1.2 }, showlegend: false, hoverinfo: 'skip' })), { x: us, y: us.map(v => sig(-s.beta * v)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: '当前 β' }, { x: [u], y: [sig(-s.beta * u)], mode: 'markers', marker: { size: 12, color: P.c[0] }, name: '当前位置' }, { x: [-15, 15], y: [1, 1], mode: 'lines', line: { color: P.c[2], dash: 'dot' }, name: 'SFT（恒为 1）' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: 'u = log ρ_w − log ρ_l' } }, yaxis: { title: { text: '梯度权重 σ(−βu)' }, range: [0, 1.08] } } }; });
+  })();
+
+  /* ====================== 图 10：DPO = BT + 闭式 RLHF ====================== */
+  const R7 = [-1, -0.5, 0, 0.3, 0.6, 1, 1.4, 2], K7 = 8;
+  function btTable(C, N, ridge) { /* C[i][j]：i 胜 j 的次数；以回答 0 为基准做牛顿法 */
+    let r = new Array(K7).fill(0);
+    for (let it = 0; it < 40; it++) { const g = new Array(K7).fill(0), H = M.range(0, K7).map(() => new Array(K7).fill(0));
+      for (let i = 0; i < K7; i++) for (let j = 0; j < K7; j++) { if (!C[i][j]) continue; const p = sig(r[i] - r[j]), c = C[i][j] / N; g[i] += c * (1 - p); g[j] -= c * (1 - p); const w = c * p * (1 - p); H[i][i] += w; H[j][j] += w; H[i][j] -= w; H[j][i] -= w; }
+      const idx = M.range(1, K7), Hs = idx.map(i => idx.map(j => H[i][j] + (i === j ? ridge : 0))), gs = idx.map(i => g[i] - ridge * r[i]), st = solve(Hs, gs); idx.forEach((i, k) => (r[i] += st[k])); if (Math.max(...st.map(Math.abs)) < 1e-12) break; }
+    return r; }
+  function dpoTable(C, N, lpref, beta, T) { /* 对 logit θ 做梯度下降；学习率按 Hessian 上界选取 */
+    let th = lpref.slice(); const deg = M.range(0, K7).map(i => M.sum(M.range(0, K7).map(j => (C[i][j] + C[j][i]) / N))), lr = 2 / (beta * beta * Math.max(...deg) * 0.5 + 1e-12) * 0.9; const hist = [];
+    for (let it = 0; it < T; it++) { const g = new Array(K7).fill(0); let loss = 0;
+      for (let i = 0; i < K7; i++) for (let j = 0; j < K7; j++) { if (!C[i][j]) continue; const h = beta * ((th[i] - lpref[i]) - (th[j] - lpref[j])), c = C[i][j] / N, w = sig(-h); loss += -c * Math.log(sig(h)); g[i] -= c * beta * w; g[j] += c * beta * w; }
+      th = th.map((v, k) => v - lr * g[k]); if (it % 50 === 0 || it === T - 1) hist.push([it, loss]); }
+    const lp = (function () { const z = lse(th); return th.map(v => v - z); })();
+    return { pi: lp.map(Math.exp), rimp: lp.map((v, k) => beta * (v - lpref[k])), hist }; }
+  (function () {
+    const s = { N: 3000, beta: 0.5, det: false };
+    const ro = SC.readout('ro-dpo');
+    let R0, lpref, D;
+    const Ns = [200, 500, 1000, 3000, 10000];
+    SC.slider('ctl-dpo', { label: '偏好对数 $N$', min: 0, max: Ns.length - 1, step: 1, value: Ns.indexOf(s.N), fmt: v => String(Ns[v]), onInput: v => { s.N = Ns[v]; up(); } });
+    SC.slider('ctl-dpo', { label: '$\\beta$', min: 0.1, max: 2, step: 0.05, value: s.beta, fmt: v => v.toFixed(2), onInput: v => { s.beta = v; up(); } });
+    SC.checkbox('ctl-dpo', { label: '确定性偏好（总是选真实奖励高的）', value: s.det, onChange: v => { s.det = v; up(); } });
+    const seeder = SC.seedControl('ctl-dpo', { seed: 1410, fixed: false, onResample: R => { init(R); up(); } });
+    function init(R) { const g = M.range(0, K7).map(() => R.gamma(3)), sg = M.sum(g); lpref = g.map(v => Math.log(v / sg)); R0 = Math.floor(R.random() * 1e9); }
+    init(seeder.rng());
+    function comp() { const R = SC.rng(R0), C = M.range(0, K7).map(() => new Array(K7).fill(0)); let n = 0;
+      while (n < s.N) { const a = R.int(K7), b = R.int(K7); if (a === b) continue; const u = R.random(), aw = s.det ? R7[a] > R7[b] : u < sig(R7[a] - R7[b]); if (aw) C[a][b]++; else C[b][a]++; n++; }
+      const dpo = dpoTable(C, s.N, lpref, s.beta, 3000);
+      let rbt = null, prl = null; if (!s.det) { rbt = btTable(C, s.N, 1e-9); prl = gibbs(lpref, rbt, s.beta).pi; }
+      D = { dpo, rbt, prl, ptrue: gibbs(lpref, R7, s.beta).pi }; }
+    function up() { comp(); chP.update(); chR.update(); }
+    comp();
+    const chP = SC.chart('ch-dpo-p', P => { const lab = M.range(0, K7).map(k => `r*=${R7[k]}`), pref = lpref.map(Math.exp);
+      const data = [{ type: 'bar', x: lab, y: pref, name: 'π_ref', marker: { color: SC.alpha(P.ink2, 0.45) } }, { type: 'bar', x: lab, y: D.dpo.pi, name: 'DPO', marker: { color: P.c[1] } }];
+      if (D.prl) data.push({ type: 'bar', x: lab, y: D.prl, name: 'BT 奖励 + 闭式 RLHF', marker: { color: P.c[2] } });
+      data.push({ x: lab, y: D.ptrue, mode: 'markers', marker: { size: 10, symbol: 'line-ew-open', color: P.ink, line: { width: 2.5 } }, name: '真实奖励的吉布斯策略' });
+      return { data, layout: { barmode: 'group', legend: { orientation: 'h', y: 1.15 }, yaxis: { title: { text: '概率' }, range: [0, 1] }, xaxis: { title: { text: '回答（按真实奖励）' } } } }; });
+    const chR = SC.chart('ch-dpo-r', P => { const ri = D.dpo.rimp, last = D.dpo.hist[D.dpo.hist.length - 1][1];
+      if (s.det) { const spread = Math.max(...ri) - Math.min(...ri);
+        ro.set(`确定性偏好：BT 极大似然不存在 &nbsp;·&nbsp; 3 000 步后隐式奖励极差 $${F(spread, 2)}$（还在增大），损失 $${F(last, 4)}$ &nbsp;·&nbsp; 最佳回答概率：DPO $${F(D.dpo.pi[K7 - 1], 3)}$，真实奖励的吉布斯策略 $${F(D.ptrue[K7 - 1], 3)}$`);
+        return { data: [{ x: R7, y: ri, mode: 'markers+lines', marker: { size: 10, color: P.c[1] }, line: { color: P.c[1] }, name: 'DPO 隐式奖励' }, { x: R7, y: R7.map(v => v - M.mean(R7) + M.mean(ri)), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '真实奖励（平移）' }],
+          layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '真实奖励 r*' } }, yaxis: { title: { text: '隐式奖励 β log(π_θ/π_ref)' } } } }; }
+      const diff = ri.map((v, k) => v - D.rbt[k]), c = M.mean(diff), lo = Math.min(...D.rbt), hi = Math.max(...D.rbt);
+      ro.set(`隐式奖励 − BT 奖励：均值 $${F(c, 4)}$，标准差 $${F(M.sd(diff), 2)}$（只差一个常数） &nbsp;·&nbsp; $\\max|\\pi_{\\text{DPO}}-\\pi_{\\text{RLHF}}|=${F(Math.max(...D.dpo.pi.map((v, k) => Math.abs(v - D.prl[k]))), 2)}$ &nbsp;·&nbsp; BT 奖励与真实奖励（均中心化）的最大差 $${F(Math.max(...D.rbt.map((v, k) => Math.abs(v - M.mean(D.rbt) - (R7[k] - M.mean(R7))))), 3)}$ &nbsp;·&nbsp; DPO 损失 $${F(last, 4)}$`);
+      return { data: [{ x: D.rbt, y: ri, mode: 'markers', marker: { size: 11, color: P.c[1] }, name: '8 个回答', text: R7.map(v => 'r*=' + v), hovertemplate: '%{text}: BT %{x:.3f}, DPO %{y:.3f}<extra></extra>' }, { x: [lo, hi], y: [lo + c, hi + c], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '斜率 1 + 常数' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'BT 极大似然奖励' } }, yaxis: { title: { text: 'DPO 隐式奖励 β log(π_θ/π_ref)' } } } }; });
+  })();
+
+  /* ====================== 图 11：胜率与位置偏差 ====================== */
+  (function () {
+    const s = { mu: 0.25, b: 0.8, n: 300 };
+    const ro = SC.readout('ro-judge');
+    let R0;
+    SC.slider('ctl-judge', { label: '平均质量差 $\\mu$', min: -1, max: 1, step: 0.05, value: s.mu, fmt: v => v.toFixed(2), onInput: v => { s.mu = v; up(); } });
+    SC.slider('ctl-judge', { label: '位置偏差 $b$', min: 0, max: 2, step: 0.1, value: s.b, fmt: v => v.toFixed(1), onInput: v => { s.b = v; up(); } });
+    SC.slider('ctl-judge', { label: '提示数 $n$', min: 50, max: 1000, step: 50, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-judge', { seed: 1411, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const PROT = ['A 总在前', '随机顺序', '两种顺序平均'];
+    let D;
+    function evalOnce(R, dl) { const sA = [], sR = [], sAv = []; let flip = 0;
+      dl.forEach(d => { const a = R.random() < sig(d + s.b) ? 1 : 0, bb = R.random() < sig(-d + s.b) ? 0 : 1; sA.push(a); sAv.push((a + bb) / 2); if (a !== bb) flip++; sR.push(R.random() < 0.5 ? (R.random() < sig(d + s.b) ? 1 : 0) : (R.random() < sig(-d + s.b) ? 0 : 1)); });
+      return { est: [sA, sR, sAv].map(v => ({ m: M.mean(v), se: M.sd(v) / Math.sqrt(v.length) })), flip: flip / dl.length }; }
+    function comp() { const R = SC.rng(R0), dl = M.range(0, s.n).map(() => s.mu + R.normal()), w = M.mean(dl.map(sig)), one = evalOnce(R, dl), reps = M.range(0, 400).map(() => evalOnce(R, dl));
+      D = { w, one, reps, cov: [0, 1, 2].map(k => M.mean(reps.map(r => (Math.abs(r.est[k].m - w) <= 1.96 * r.est[k].se ? 1 : 0)))) }; }
+    function up() { comp(); chE.update(); chB.update(); }
+    comp();
+    const chE = SC.chart('ch-jd-e', P => { const e = D.one.est;
+      ro.set(`真实胜率 $w=${F(D.w, 3)}$ &nbsp;·&nbsp; ${PROT.map((p, k) => `${p}：$${F(e[k].m, 3)}\\pm${F(1.96 * e[k].se, 3)}$`).join('；')} &nbsp;·&nbsp; 400 次重复的 95% 区间覆盖率：${PROT.map((p, k) => `$${F(D.cov[k], 3)}$`).join('、')} &nbsp;·&nbsp; 顺序不一致率 $${F(D.one.flip, 3)}$ &nbsp;·&nbsp; 两种顺序平均的期望 $${F(M.mean(D.reps.map(r => r.est[2].m)), 3)}$`);
+      return { data: [{ x: PROT, y: e.map(v => v.m), mode: 'markers', marker: { size: 13, color: [P.c[0], P.c[2], P.c[1]] }, error_y: { type: 'data', array: e.map(v => 1.96 * v.se), color: P.ink2, thickness: 2, width: 8 }, name: '估计 ± 1.96 SE' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.w, y1: D.w, line: { color: P.ink, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.5, y1: 0.5, line: { color: P.ink2, dash: 'dot', width: 1 } }], yaxis: { title: { text: 'A 的胜率' }, range: [0, 1] } } }; });
+    const chB = SC.chart('ch-jd-b', P => ({ data: [0, 1, 2].map(k => ({ type: 'box', y: D.reps.map(r => r.est[k].m), name: PROT[k], marker: { color: [P.c[0], P.c[2], P.c[1]][k], size: 3 }, boxpoints: false })),
+      layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.w, y1: D.w, line: { color: P.ink, dash: 'dash' } }], yaxis: { title: { text: '400 次评估的胜率估计' }, range: [0, 1] } } }));
+  })();
+
+  /* ====================== 图 12：Elo vs BT ====================== */
+  const TRUE_ELO = [0, 40, 80, 120, 200, 300];
+  function btElo(games, Mm) { /* games: [a, b, sa]；以模型 0 为基准的 BT 极大似然，返回 Elo 单位 */
+    const c = Math.log(10) / 400; let r = new Array(Mm).fill(0);
+    for (let it = 0; it < 30; it++) { const g = new Array(Mm).fill(0), H = M.range(0, Mm).map(() => new Array(Mm).fill(0));
+      games.forEach(([a, b, sa]) => { const p = sig(r[a] - r[b]), e = sa - p, w = p * (1 - p); g[a] += e; g[b] -= e; H[a][a] += w; H[b][b] += w; H[a][b] -= w; H[b][a] -= w; });
+      const idx = M.range(1, Mm), st = solve(idx.map(i => idx.map(j => H[i][j] + (i === j ? 1e-9 : 0))), idx.map(i => g[i])); idx.forEach((i, k) => (r[i] += st[k])); if (Math.max(...st.map(Math.abs)) < 1e-10) break; }
+    return r.map(v => v / c); }
+  (function () {
+    const Mm = 6, s = { K: 32, N: 3000 };
+    const ro = SC.readout('ro-elo');
+    let R0, D;
+    SC.slider('ctl-elo', { label: 'Elo 的 $K$', min: 1, max: 64, step: 1, value: s.K, onInput: v => { s.K = v; up(); } });
+    SC.slider('ctl-elo', { label: '对局数 $N$', min: 500, max: 10000, step: 500, value: s.N, onInput: v => { s.N = v; up(); } });
+    const seeder = SC.seedControl('ctl-elo', { seed: 1412, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function elo(games, order, K, track) { const R = new Array(Mm).fill(1000), tr = track ? [] : null;
+      order.forEach((t, k) => { const [a, b, sa] = games[t], e = 1 / (1 + 10 ** ((R[b] - R[a]) / 400)); R[a] += K * (sa - e); R[b] -= K * (sa - e); if (track && k % 20 === 0) tr.push(R.map(v => v - R[0])); });
+      return track ? tr : R.map(v => v - R[0]); }
+    function comp() { const R = SC.rng(R0), games = M.range(0, s.N).map(() => { const a = R.int(Mm), b = (a + 1 + R.int(Mm - 1)) % Mm, p = 1 / (1 + 10 ** ((TRUE_ELO[b] - TRUE_ELO[a]) / 400)); return [a, b, R.random() < p ? 1 : 0]; });
+      const runs = M.range(0, 40).map(() => elo(games, R.shuffle(M.range(0, s.N)), s.K, false)), bt = btElo(games, Mm), track = elo(games, M.range(0, s.N), s.K, true);
+      D = { runs, bt, track }; }
+    function up() { comp(); chB.update(); chT.update(); }
+    comp();
+    const chB = SC.chart('ch-elo-b', P => { const lab = M.range(0, Mm).map(k => `模型 ${k + 1}`), sds = M.range(1, Mm).map(k => M.sd(D.runs.map(r => r[k]))), rm = arr => Math.sqrt(M.mean(M.range(1, Mm).map(k => (arr[k] - TRUE_ELO[k]) ** 2)));
+      ro.set(`Elo（$K=${s.K}$）在 40 种顺序下的平均标准差 $${F(M.mean(sds), 1)}$ 分 &nbsp;·&nbsp; 与真值的均方根误差：Elo（平均每种顺序）$${F(M.mean(D.runs.map(rm)), 1)}$，BT 极大似然 $${F(rm(D.bt), 1)}$ &nbsp;·&nbsp; BT 估计 $(${D.bt.map(v => F(v, 0)).join(',\\ ')})$`);
+      return { data: [...M.range(0, Mm).map(k => ({ type: 'box', x: D.runs.map(() => lab[k]), y: D.runs.map(r => r[k]), name: 'Elo（40 种顺序）', legendgroup: 'elo', showlegend: k === 0, marker: { color: P.c[0], size: 3 }, boxpoints: 'all', jitter: 0.4, pointpos: 0 })), { x: lab, y: D.bt, mode: 'markers', marker: { size: 13, symbol: 'diamond', color: P.c[1] }, name: 'BT 极大似然' }, { x: lab, y: TRUE_ELO, mode: 'markers', marker: { size: 22, symbol: 'line-ew', line: { width: 3, color: P.ink } }, name: '真值' }],
+        layout: { legend: { orientation: 'h', y: 1.15 }, yaxis: { title: { text: '评分（相对模型 1，Elo 单位）' } } } }; });
+    const chT = SC.chart('ch-elo-t', P => ({ data: M.range(1, Mm).map(k => ({ x: D.track.map((_, i) => i * 20), y: D.track.map(r => r[k]), mode: 'lines', line: { color: P.c[k % P.c.length], width: 1.5 }, name: `模型 ${k + 1}` })).concat(M.range(1, Mm).map(k => ({ x: [0, s.N], y: [TRUE_ELO[k], TRUE_ELO[k]], mode: 'lines', line: { color: P.c[k % P.c.length], dash: 'dot', width: 1 }, showlegend: false, hoverinfo: 'skip' }))),
+      layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { title: { text: '对局序号' } }, yaxis: { title: { text: 'Elo（相对模型 1）' } } } }));
+  })();
+
+  /* ====================== 图 13：准确率、配对与污染 ====================== */
+  (function () {
+    const s = { n: 200, gap: 0.5, c: 0.2 };
+    const ro = SC.readout('ro-acc');
+    let R0, D;
+    SC.slider('ctl-acc', { label: '题目数 $n$', min: 50, max: 2000, step: 50, value: s.n, onInput: v => { s.n = v; up(); } });
+    SC.slider('ctl-acc', { label: 'B 的能力优势 $\\Delta$', min: 0, max: 1, step: 0.05, value: s.gap, fmt: v => v.toFixed(2), onInput: v => { s.gap = v; up(); } });
+    SC.slider('ctl-acc', { label: 'C 的污染比例 $c$', min: 0, max: 0.5, step: 0.05, value: s.c, fmt: v => v.toFixed(2), onInput: v => { s.c = v; up(); } });
+    const seeder = SC.seedControl('ctl-acc', { seed: 1413, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const popAcc = ab => M.integrate(d => sig(ab - d) * M.normPdf(d, 0, 2), -14, 14, 1e-8);
+    function comp() { const R = SC.rng(R0), n = s.n, d = M.range(0, n).map(() => 2 * R.normal()), leak = d.map(() => R.random() < s.c);
+      const a = d.map(v => (R.random() < sig(0.8 - v) ? 1 : 0)), b = d.map(v => (R.random() < sig(0.8 + s.gap - v) ? 1 : 0)), cc = d.map((v, i) => (R.random() < (leak[i] ? 0.98 : sig(0.8 - v)) ? 1 : 0));
+      const B = 2000, bootA = [], bootB = [], bootC = [], dPair = [], dUnp = [];
+      for (let k = 0; k < B; k++) { let sa = 0, sb = 0, sc = 0, sb2 = 0; for (let i = 0; i < n; i++) { const j = R.int(n), j2 = R.int(n); sa += a[j]; sb += b[j]; sc += cc[j]; sb2 += b[j2]; } bootA.push(sa / n); bootB.push(sb / n); bootC.push(sc / n); dPair.push((sb - sa) / n); dUnp.push((sb2 - sa) / n); }
+      const ci = v => [M.quantile(v, 0.025), M.quantile(v, 0.975)], n10 = M.sum(a.map((v, i) => (v === 1 && b[i] === 0 ? 1 : 0))), n01 = M.sum(a.map((v, i) => (v === 0 && b[i] === 1 ? 1 : 0)));
+      const nl = M.sum(leak.map(Number)), accLeak = nl ? M.sum(cc.filter((_, i) => leak[i])) / nl : NaN, accClean = M.sum(cc.filter((_, i) => !leak[i])) / Math.max(1, n - nl);
+      D = { acc: [M.mean(a), M.mean(b), M.mean(cc)], ci: [ci(bootA), ci(bootB), ci(bootC)], pop: [popAcc(0.8), popAcc(0.8 + s.gap), popAcc(0.8)], dPair, dUnp, ciP: ci(dPair), ciU: ci(dUnp), n10, n01, rho: M.corr(a, b), accLeak, accClean, nl }; }
+    function up() { comp(); chE.update(); chD.update(); }
+    comp();
+    const chE = SC.chart('ch-acc-e', P => { const lab = ['A', 'B', 'C（污染）'];
+      ro.set(`准确率：A $${F(D.acc[0], 3)}$ $[${F(D.ci[0][0], 3)},${F(D.ci[0][1], 3)}]$，B $${F(D.acc[1], 3)}$，C $${F(D.acc[2], 3)}$ &nbsp;·&nbsp; B − A $=${F(D.acc[1] - D.acc[0], 3)}$：配对区间 $[${F(D.ciP[0], 3)},\\ ${F(D.ciP[1], 3)}]$（SE $${F(M.sd(D.dPair), 4)}$），不配对 $[${F(D.ciU[0], 3)},\\ ${F(D.ciU[1], 3)}]$（SE $${F(M.sd(D.dUnp), 4)}$），对错相关系数 $${F(D.rho, 2)}$ &nbsp;·&nbsp; McNemar：A 对 B 错 ${D.n10}、A 错 B 对 ${D.n01} &nbsp;·&nbsp; C：${D.nl} 道泄漏题上 $${Number.isFinite(D.accLeak) ? F(D.accLeak, 3) : '—'}$，干净题上 $${F(D.accClean, 3)}$；期望虚高 $c(0.98-p)\\approx${F(s.c * (0.98 - D.pop[0]), 3)}$`);
+      return { data: [{ x: lab, y: D.acc, mode: 'markers', marker: { size: 13, color: [P.c[0], P.c[1], P.c[2]] }, error_y: { type: 'data', symmetric: false, array: D.ci.map((c, k) => c[1] - D.acc[k]), arrayminus: D.ci.map((c, k) => D.acc[k] - c[0]), color: P.ink2, thickness: 2, width: 8 }, name: '估计与 bootstrap 区间' }, { x: lab, y: D.pop, mode: 'markers', marker: { size: 26, symbol: 'line-ew', line: { width: 3, color: P.ink } }, name: '真实能力（题库总体）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, yaxis: { title: { text: '准确率' }, range: [0.3, 1] } } }; });
+    const chD = SC.chart('ch-acc-d', P => ({ data: [{ type: 'histogram', x: D.dUnp, nbinsx: 50, marker: { color: SC.alpha(P.c[0], 0.45) }, name: '不配对' }, { type: 'histogram', x: D.dPair, nbinsx: 50, marker: { color: SC.alpha(P.c[1], 0.6) }, name: '配对' }],
+      layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash' } }], xaxis: { title: { text: 'bootstrap 的 B − A' } }, yaxis: { title: { text: '次数（共 2 000）' } } } }));
+  })();
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b04', label: 'B04 分类基础', x: 9, y: 12, chapter: 'B04', tip: '奖励模型 = 特征差上的无截距逻辑回归' },
+    { id: 'a07', label: 'A07 点估计', x: 9, y: 38, chapter: 'A07', tip: 'BT 的极大似然；奖励的可识别性（只确定到常数）' },
+    { id: 'b16', label: 'B16 生成模型', x: 9, y: 64, chapter: 'B16', tip: 'KL 散度；得分函数（REINFORCE）梯度' },
+    { id: 'c13', label: 'C13 LLM 训练 I', x: 9, y: 90, chapter: 'C13', tip: 'SFT 模型 = 参考策略；序列对数概率 = 逐 token 之和' },
+    { id: 'self', label: 'C14 LLM 训练 II', x: 45, y: 50, self: true, tip: 'BT 奖励模型、KL 正则化、PPO、DPO、评估' },
+    { id: 'c12', label: 'C12 强化学习', x: 80, y: 10, chapter: 'C12', tip: '策略梯度、基线、PPO-clip' },
+    { id: 'a13', label: 'A13 贝叶斯统计', x: 80, y: 34, chapter: 'A13', tip: '吉布斯策略 ∝ 先验 × e^{r/β}，与后验同构' },
+    { id: 'a10', label: 'A10 重抽样', x: 80, y: 58, chapter: 'A10', tip: '胜率、准确率、BT 评分的 bootstrap 区间' },
+    { id: 'c03', label: 'C03 实验设计', x: 80, y: 82, chapter: 'C03', tip: '模型评估就是 A/B 测试：配对、功效、多重比较' },
+  ], [
+    { from: 'b04', to: 'self' }, { from: 'a07', to: 'self' }, { from: 'b16', to: 'self' }, { from: 'c13', to: 'self' },
+    { from: 'c12', to: 'self' }, { from: 'a13', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'self', to: 'c03' },
+  ], { height: 330 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c14', () => {
+    const rows = [], R = SC.rng(1414);
+    rows.push({ name: '算例 1：$\\sigma(0.8)=0.6900$', analytic: 0.69, numeric: sig(0.8), tol: 5e-5 });
+    rows.push({ name: '算例 1：0.3711 + 1.1711', analytic: 0.3711 + 1.1711, numeric: -Math.log(sig(0.8)) - Math.log(1 - sig(0.8)), tol: 2e-4 });
+    { let k = 0; const B = 200000; for (let i = 0; i < B; i++) if (1.2 + gumbel(R) > 0.4 + gumbel(R)) k++; rows.push({ name: 'Gumbel：$\\P(U_A>U_B)=\\sigma(0.8)$（模拟）', analytic: sig(0.8), numeric: k / B, tol: 0.004 }); }
+    rows.push({ name: '$\\int f(\\varepsilon)F(0.8+\\varepsilon)\\d\\varepsilon=\\sigma(0.8)$', analytic: sig(0.8), numeric: M.integrate(e => Math.exp(-e - Math.exp(-e)) * Math.exp(-Math.exp(-0.8 - e)), -8, 40, 1e-11), tol: 1e-7 });
+    { let k = 0; const B = 200000; for (let i = 0; i < B; i++) if (0.8 + R.normal() > R.normal()) k++; rows.push({ name: 'Thurstone：$\\Phi(0.8/\\sqrt2)$', analytic: M.normCdf(0.8 / Math.SQRT2), numeric: k / B, tol: 0.004 }); }
+    const g1 = gibbs(PREF3.map(Math.log), [0, 1, 2], 1);
+    rows.push({ name: '算例 2：$Z=2.7933$', analytic: 2.7933, numeric: Math.exp(g1.lz), tol: 5e-5 });
+    [0.179, 0.2919, 0.5291].forEach((v, i) => rows.push({ name: `算例 2：$\\pi^*_${i + 1}=${v}$`, analytic: v, numeric: g1.pi[i], tol: 6e-4 }));
+    rows.push({ name: '算例 2：$J=\\beta\\log Z$', analytic: g1.lz, numeric: dot(g1.pi, [0, 1, 2]) - kl(g1.pi, PREF3), tol: 1e-12 });
+    { let best = -Infinity; for (let k = 0; k < 4000; k++) { const g = [R.gamma(0.5), R.gamma(0.5), R.gamma(0.5)], sg = M.sum(g), p = g.map(v => v / sg); best = Math.max(best, dot(p, [0, 1, 2]) - kl(p, PREF3)); } rows.push({ name: '随机策略的 $J\\le\\beta\\log Z$：$\\min(0,\\beta\\log Z-\\max J)$', analytic: 0, numeric: Math.min(0, g1.lz - best), tol: 0 }); }
+    { const p = [0.2, 0.5, 0.3], g = gibbs(PREF3.map(Math.log), [0, 1, 2], 0.7); rows.push({ name: '$J(\\pi)=\\beta\\log Z-\\beta\\,\\mathrm{KL}(\\pi\\|\\pi^*)$', analytic: 0.7 * g.lz - 0.7 * kl(p, g.pi), numeric: dot(p, [0, 1, 2]) - 0.7 * kl(p, PREF3), tol: 1e-12 }); }
+    rows.push({ name: '自测 3.2 (a)：0.801', analytic: 0.8008, numeric: gibbs(PREF3.map(Math.log), [0, 1, 2], 0.5).pi[2], tol: 1e-4 });
+    { const n = 8; rows.push({ name: 'BoN：$\\mathrm{KL}=\\log n-(n-1)/n$（$n=8$）', analytic: Math.log(n) - (n - 1) / n, numeric: M.integrate(u => (u > 0 ? n * u ** (n - 1) * Math.log(n * u ** (n - 1)) : 0), 1e-12, 1, 1e-11), tol: 1e-6 }); }
+    { const a = 0.844, b = 0.74, t = 0.5, w = []; const S = M.range(0, 200000).map(() => [R.normal(), R.normal()]); let sw = 0, sr = 0; S.forEach(([q, l]) => { const e = Math.exp(t * (a * q + b * l)); sw += e; sr += e * (q + l - 0.5 * l * l); }); const cf = tiltGauss(t, a, b, 0, 1, 0.5); rows.push({ name: '高斯倾斜的 $\\E[r^*]$ vs 重加权 MC', analytic: cf.tru, numeric: sr / sw, tol: 0.02 }); rows.push({ name: '$\\mathrm{KL}=t^2(a^2+b^2)/2$', analytic: t * t * (a * a + b * b) / 2, numeric: cf.KL, tol: 1e-12 }); }
+    { const a = 0.844, b = 0.74, c2 = 0.5, al = Math.SQRT2 * (a + b) / Math.sqrt(a * a + b * b), ga = 2 * c2 * b * b / (a * a + b * b), t = 1.7, cf = tiltGauss(t, a, b, 0, 1, c2), d = Math.sqrt(cf.KL); rows.push({ name: '$\\E[r^*]=-c_2+\\alpha d-\\gamma d^2$', analytic: -c2 + al * d - ga * d * d, numeric: cf.tru, tol: 1e-10 }); }
+    { const c = -0.3, b = 0.9, t = 0.8, cf = tiltGauss(t, 0, b, c, 1, 0.5), lam = 1 - 2 * t * c, m = t * b / lam, sd = Math.sqrt(1 / lam), Z = M.integrate(l => M.normPdf(l) * Math.exp(t * (b * l + c * l * l)), -15, 15, 1e-12); rows.push({ name: '习题 4：KL 闭式 vs 数值积分', analytic: cf.KL, numeric: M.integrate(l => { const p = M.normPdf(l) * Math.exp(t * (b * l + c * l * l)) / Z; return p > 0 ? p * Math.log(p / M.normPdf(l)) : 0; }, -15, 15, 1e-12), tol: 1e-7 }); rows.push({ name: '习题 4：均值 $tb/\\lambda$', analytic: m, numeric: M.integrate(l => l * M.normPdf(l) * Math.exp(t * (b * l + c * l * l)) / Z, -15, 15, 1e-12), tol: 1e-7 }); }
+    { const beta = 0.5, ps = gibbs(PREF6.map(Math.log), R6, beta).pi, Rw = R6.map((r, k) => r - beta * Math.log(ps[k] / PREF6[k])), mR = dot(ps, Rw); rows.push({ name: '$\\pi^*$ 处梯度 $\\max_k|\\pi_k(R_k-\\E R)|$', analytic: 0, numeric: Math.max(...ps.map((p, k) => Math.abs(p * (Rw[k] - mR)))), tol: 1e-12 }); rows.push({ name: '$\\pi^*_5=0.4704$', analytic: 0.4704, numeric: ps[4], tol: 1e-4 }); }
+    { const O = runPG(SC.rng(77), 'rf', 0.5, 0.15, 64, 400); rows.push({ name: 'REINFORCE：$\\min(0,0.03-\\mathrm{TV}_{400})$', analytic: 0, numeric: Math.min(0, 0.03 - O.tvs[400]), tol: 0 }); }
+    { const p1 = [0.5, 0.3, 0.2], q1 = [0.4, 0.4, 0.2], P2 = [[0.6, 0.2, 0.2], [0.1, 0.8, 0.1], [0.3, 0.3, 0.4]], Q2 = [[0.4, 0.3, 0.3], [0.3, 0.4, 0.3], [0.3, 0.3, 0.4]], jp = [], jq = [];
+      p1.forEach((a, i) => P2[i].forEach((b, j) => { jp.push(a * b); jq.push(q1[i] * Q2[i][j]); })); rows.push({ name: 'KL 链式法则（0.1663）', analytic: kl(jp, jq), numeric: kl(p1, q1) + M.sum(p1.map((a, i) => a * kl(P2[i], Q2[i]))), tol: 1e-12 }); }
+    { const pi = gibbs(PREF6.map(Math.log), R6, 0.5).pi, u = PREF6.map((v, k) => v / pi[k]); rows.push({ name: '$\\E_\\pi[k_3]=\\mathrm{KL}$', analytic: kl(pi, PREF6), numeric: dot(pi, u.map(v => v - 1 - Math.log(v))), tol: 1e-12 }); rows.push({ name: '$\\E_\\pi[k_1]=\\mathrm{KL}=0.8233$', analytic: 0.8233, numeric: dot(pi, u.map(v => -Math.log(v))), tol: 1e-4 }); }
+    { const h = 0.1 * (Math.log(1.2) - Math.log(0.8)); rows.push({ name: '算例 3：$h=0.04055$', analytic: 0.04055, numeric: h, tol: 1e-5 }); rows.push({ name: '算例 3：损失 0.6731', analytic: 0.6731, numeric: -Math.log(sig(h)), tol: 1e-4 }); rows.push({ name: '算例 3：权重 0.4899', analytic: 0.4899, numeric: sig(-h), tol: 1e-4 }); }
+    { const lp = [0.1, 0.2, 0.15, 0.1, 0.15, 0.1, 0.1, 0.1].map(Math.log), C = M.range(0, K7).map(() => new Array(K7).fill(0)); let n = 0; while (n < 4000) { const a = R.int(K7), b = R.int(K7); if (a === b) continue; if (R.random() < sig(R7[a] - R7[b])) C[a][b]++; else C[b][a]++; n++; }
+      const rb = btTable(C, 4000, 1e-9), dp = dpoTable(C, 4000, lp, 0.5, 4000), df = dp.rimp.map((v, k) => v - rb[k]); rows.push({ name: '$\\operatorname{sd}(\\hat r_{\\text{DPO}}-\\hat r_{\\text{BT}})$', analytic: 0, numeric: M.sd(df), tol: 2e-3 }); rows.push({ name: '$\\max|\\pi_{\\text{DPO}}-\\pi_{\\text{RLHF}}|$', analytic: 0, numeric: Math.max(...dp.pi.map((v, k) => Math.abs(v - gibbs(lp, rb, 0.5).pi[k]))), tol: 2e-3 }); }
+    { const EA = 1 / (1 + 10 ** (100 / 400)); rows.push({ name: '算例 4：$E_A=0.3599$', analytic: 0.3599, numeric: EA, tol: 1e-4 }); rows.push({ name: '算例 4：$R_A\'=1520.48$', analytic: 1520.48, numeric: 1500 + 32 * (1 - EA), tol: 0.005 }); rows.push({ name: '$E_A=\\sigma(c\\Delta R)$', analytic: EA, numeric: sig(-100 * Math.log(10) / 400), tol: 1e-12 }); }
+    { const EA = 1 / (1 + 10 ** (-200 / 400)); rows.push({ name: '习题 6：1687.84', analytic: 1687.84, numeric: 1700 + 16 * (0 - EA), tol: 0.005 }); rows.push({ name: '习题 6：1695.84', analytic: 1695.84, numeric: 1700 + 16 * (0.5 - EA), tol: 0.005 }); }
+    { const games = []; for (let i = 0; i < 6000; i++) { const a = R.int(6), b = (a + 1 + R.int(5)) % 6; games.push([a, b, R.random() < 1 / (1 + 10 ** ((TRUE_ELO[b] - TRUE_ELO[a]) / 400)) ? 1 : 0]); } const bt = btElo(games, 6); rows.push({ name: 'BT 评分误差 $\\le60$：$\\max(0,\\text{err}-60)$', analytic: 0, numeric: Math.max(0, Math.max(...bt.map((v, k) => Math.abs(v - TRUE_ELO[k]))) - 60), tol: 0 }); }
+    rows.push({ name: '$\\tfrac12[\\sigma(b)+\\sigma(-b)]=\\tfrac12$', analytic: 0.5, numeric: 0.5 * (sig(1.3) + sig(-1.3)), tol: 1e-15 });
+    { const d = 0.6, b = 0.3, d2 = sig(d) * (1 - sig(d)) * (1 - 2 * sig(d)); rows.push({ name: '残余 $\\approx\\frac{b^2}{2}\\sigma\'\'(\\delta)$', analytic: sig(d) + b * b / 2 * d2, numeric: 0.5 * (sig(d + b) + sig(d - b)), tol: 2e-4 }); }
+    { const s = [...Array(110).fill(1), ...Array(20).fill(0.5), ...Array(70).fill(0)]; rows.push({ name: '习题 7：SE 0.0328', analytic: 0.0328, numeric: M.sd(s, 0) / Math.sqrt(200), tol: 1e-4 }); }
+    { const a = M.range(0, 500).map(() => R.random() < 0.6 ? 1 : 0), b = a.map(v => (R.random() < (v ? 0.85 : 0.3) ? 1 : 0)), d = a.map((v, i) => b[i] - v); rows.push({ name: '$\\Var(b-a)=\\sigma_A^2+\\sigma_B^2-2\\sigma_{AB}$', analytic: M.variance(a) + M.variance(b) - 2 * M.cov(a, b), numeric: M.variance(d), tol: 1e-12 }); }
+    { const c = 0.2, pc = 0.63; let s = 0; const B = 200000; for (let i = 0; i < B; i++) s += R.random() < (R.random() < c ? 0.98 : pc) ? 1 : 0; rows.push({ name: '$\\E[\\hat p]=c\\,p_{\\text{leak}}+(1-c)p$', analytic: c * 0.98 + (1 - c) * pc, numeric: s / B, tol: 0.004 }); }
+    rows.push({ name: '习题 1：1.7014', analytic: 1.7014, numeric: -Math.log(sig(-1.5)), tol: 1e-4 });
+    { const g = gibbs([0.25, 0.25, 0.5].map(Math.log), [1, 0, 0], 0.5); rows.push({ name: '习题 3：$\\pi^*_1=0.7112$', analytic: 0.7112, numeric: g.pi[0], tol: 1e-4 }); rows.push({ name: '习题 3：$\\mathrm{KL}=0.4680$', analytic: 0.468, numeric: kl(g.pi, [0.25, 0.25, 0.5]), tol: 1e-4 }); rows.push({ name: '习题 3：$J=\\beta\\log Z=0.4772$', analytic: 0.4772, numeric: 0.5 * g.lz, tol: 1e-4 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

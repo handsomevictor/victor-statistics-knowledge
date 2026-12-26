@@ -1,0 +1,2084 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D09 稳健统计与分位数回归 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="D09">
+<main>
+
+<h1>D09 稳健统计与分位数回归：别让一个坏 tick 决定你的结论</h1>
+<p class="subtitle">加密市场的数据里有两种「极端值」。一种是数据错误：某家交易所的撮合引擎打出一笔错价成交，宕机恢复时推送了过期报价，API 弄错了价格的单位或小数位。另一种是真实的极端行情：闪崩、连环强平、稳定币脱锚。样本均值、标准差、回归斜率、样本协方差有一个共同的弱点：一个点就能把它们拖到任意远的地方。本章先回答「一个点能有多大影响」，工具是影响函数和崩溃点。然后介绍两类办法。一类给每个点的影响封顶，叫 M 估计。另一类只听彼此最吻合的那一半数据，所以能扛住将近一半的坏数据：用在回归上叫最小截尾二乘（LTS），用在协方差上叫最小协方差行列式（MCD）。最后讲分位数回归，目的不是<em>抵抗</em>尾部，而是<em>直接建模</em>尾部。全章反复提醒一件事：稳健方法适合处理第一种极端值；对第二种，删掉或降权就是在低估风险。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>一个离群点对估计量的影响有多大？</td><td>敏感度曲线、影响函数（IF）</td><td>2、3.1</td></tr>
+<tr><td>多少比例的坏数据会让估计彻底失效？</td><td>崩溃点</td><td>3.2</td></tr>
+<tr><td>稳健要付出多少效率代价？</td><td>渐近相对效率：中位数 $2/\pi$、Huber 95%</td><td>3.3</td></tr>
+<tr><td>怎样稳健地估计波动？</td><td>MAD 与 1.4826、四分位距（IQR）、Qn / Sn</td><td>3.4</td></tr>
+<tr><td>怎样用同一个框架造出稳健估计量？怎么算？</td><td>M 估计、ψ 函数、IRLS、Huber 与 Tukey</td><td>3.5–3.6</td></tr>
+<tr><td>回归中的离群点和杠杆点</td><td>Huber 回归、LTS、MM 估计、随机抽样一致（RANSAC）</td><td>3.7</td></tr>
+<tr><td>多元数据：稳健协方差与多维异常</td><td>MCD、FAST-MCD 的 C 步、稳健马氏距离</td><td>3.8</td></tr>
+<tr><td>直接建模条件分位数（尾部）</td><td>检查函数、线性规划、推断、分位数交叉</td><td>3.9–3.10</td></tr>
+<tr><td>条件 VaR；稳健方法何时不该用</td><td>分位数回归 VaR、CAViaR、回测</td><td>3.11–3.12</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">极大似然、Fisher 信息与渐近相对效率（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p>要比较两个估计方法谁更准，就看样本很多时谁的方差小。这个框给出比较的工具。</p>
+  <p>最大似然估计（maximum likelihood estimation，MLE）选的是让手上这批数据出现可能性最大的参数：$\hat\theta=\argmax_\theta\sum_i\log f(x_i;\theta)$。模型正确时，它的误差在大样本下近似正态：$\sqrt n(\hat\theta-\theta)\to\N(0,I(\theta)^{-1})$。其中 $I(\theta)=\E[(\partial_\theta\log f)^2]$ 是单个观测的 Fisher 信息：信息越多，方差越小。</p>
+  <p>两个相合估计量（样本越多越靠近真值）之间的<strong>渐近相对效率</strong>（asymptotic relative efficiency，ARE），就是大样本方差之比：$\text{ARE}(\hat\theta_2:\hat\theta_1)=V_1/V_2$。例如 ARE = 0.637，意思是 $\hat\theta_2$ 要用约 $1/0.637\approx1.57$ 倍的样本，才能和 $\hat\theta_1$ 一样准。A07 给过一个结论：正态下中位数相对均值的 ARE 是 $2/\pi$，$t_3$ 下反过来，均值要用约 1.6 倍的样本才追得上中位数。本章用影响函数把它推导出来。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">损失函数：平方、绝对值、Huber、pinball（<a href="B01-learning-framework.html">B01</a>）</div>
+  <p>用一个常数 $c$ 去预测 $y$，残差是 $r=y-c$。怎么惩罚残差，决定了最好的 $c$ 是什么：</p>
+  <ul>
+    <li>平方损失 $r^2$：最好的 $c$ 是均值。</li>
+    <li>绝对损失 $|r|$：最好的 $c$ 是中位数。</li>
+    <li>Huber 损失介于两者之间：$|r|\le\delta$ 时取 $r^2/2$，之外取 $\delta|r|-\delta^2/2$。小残差按平方罚，大残差按绝对值罚。B01 提到「通常 $\delta=1.345$ 个标准差」，本章会推导这个数从哪来。</li>
+    <li>pinball 损失 $L_\tau(r)=\max\{\tau r,(\tau-1)r\}$：最好的 $c$ 是 $\tau$ 分位数。</li>
+  </ul>
+  <p>本章把这些损失统一写成一个函数 $\rho$。让 $\rho$ 的总和最小，得到的估计叫 M 估计。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">OLS、帽子矩阵与杠杆（<a href="A11-linear-regression.html">A11</a>）</div>
+  <p>最小二乘（ordinary least squares，OLS）的系数是 $\hat{\bm\beta}=(X\T X)^{-1}X\T\bm y$。拟合值可以写成 $\hat{\bm y}=H\bm y$，其中 $H=X(X\T X)^{-1}X\T$ 叫帽子矩阵。</p>
+  <p>对角线上的元素叫第 $i$ 个点的杠杆值，回归含常数项时 $h_{ii}=H_{ii}\in[1/n,1]$。它说的是这个点的 $x$ 离数据中心有多远。它还有一个更直接的意思：$y_i$ 变动 1，自己的拟合值 $\hat y_i$ 就变动 $h_{ii}$。杠杆接近 1 的点，几乎能让回归线跟着自己走。Cook 距离把残差和杠杆合在一起，衡量删去这个点之后系数变化多大。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">马氏距离与 $\chi^2$ 校准（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>一个点在二维或更高维里「离中心多远才算异常」？直接量距离不行，因为各个方向的波动不同，变量之间还相关。马氏距离先按协方差把尺度调匀，再量距离：$d^2(\bm x)=(\bm x-\bm\mu)\T\Sigma^{-1}(\bm x-\bm\mu)$。</p>
+  <p>若 $\bm X\sim\N_p(\bm\mu,\Sigma)$，调匀之后就是 $p$ 个独立标准正态的平方和，所以 $d^2\sim\chi^2_p$。这给出一条判断异常的线：$d^2>\chi^2_{p,0.975}$。正常点只有 2.5% 会越过它。</p>
+  <p>A16 的「何时不用」表提醒过一个问题：异常点本身会污染 $\hat\Sigma$，距离也就跟着不准。这时要换成稳健的协方差，例如本章 3.8 的 MCD。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Bootstrap（<a href="A10-resampling.html">A10</a>）</div>
+  <p>想知道一个估计值换一批样本会晃多少，但手上只有一批样本。Bootstrap（自助法）的办法是：拿经验分布 $\hat F_n$ 代替真实分布 $F$，从手上的样本里有放回地抽 $n$ 个，重算一次统计量；这样重复 $B$ 次，用这 $B$ 个 $\hat\theta^*$ 的标准差当标准误。数据前后相关时（时间序列），要成块地抽，叫块 Bootstrap。</p>
+  <p>用到回归上有两种抽法，这是本章新加的内容。第一种重抽残差，前提是每个观测的噪声一样大（同方差）。第二种把整行 $(x_i,y_i)$ 一起重抽，叫配对 Bootstrap，噪声大小不一（异方差）时也能用。本章的分位数回归用第二种。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">VaR、回测与 EWMA 波动率（<a href="C06-extreme-value.html">C06</a>、<a href="A15-time-series-2.html">A15</a>）</div>
+  <p><strong>VaR（在险价值）</strong>回答：亏损超过多少，只有 $\tau$（例如 1%）的可能？用收益 $r$ 表示，它是收益分布的 $\tau$ 分位数取负号：$\text{VaR}_\tau=-F_r^{-1}(\tau)$。</p>
+  <p><strong>回测</strong>就是数一数，实际亏损超过 VaR 的天数对不对。超过的那天记 1，叫一次突破：$I_t=\ind\{r_t\lt-\text{VaR}_t\}$。$n$ 天里突破 $x$ 次，实际比例是 $\hat\pi=x/n$。Kupiec 检验比较 $\hat\pi$ 和目标 $\tau$ 差得多不多：$\text{LR}_{\text{uc}}=-2\log\frac{(1-\tau)^{n-x}\tau^x}{(1-\hat\pi)^{n-x}\hat\pi^x}\stackrel{H_0}{\approx}\chi^2_1$。这个数越大、p 值越小，越说明 VaR 报得不准。</p>
+  <p><strong>波动率模型</strong>说的是今天的波动怎么由昨天决定。RiskMetrics 的指数加权（EWMA）是 $\sigma_t^2=\lambda\sigma_{t-1}^2+(1-\lambda)r_{t-1}^2$，日频取 $\lambda=0.94$：94% 靠昨天的方差，6% 靠昨天的涨跌。昨天的波动率是 3%、实际跌了 6%，今天就是 $\sqrt{0.94\times9+0.06\times36}\approx3.26\%$。GARCH(1,1) 再加一个保底的常数：$\sigma_t^2=\omega+\alpha r_{t-1}^2+\beta\sigma_{t-1}^2$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">分布函数与分位数函数（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>分布函数 $F(x)=\P(X\le x)$ 由数值查概率，分位数函数反过来，由概率查数值：$F^{-1}(\tau)=\inf\{x:F(x)\ge\tau\}$，$\tau\in(0,1)$。$F$ 连续时，两者代来代去会回到原处：$F(F^{-1}(\tau))=\tau$。</p>
+  <p>如果分位数 $q$ 处的密度 $f(q)>0$，对 $\tau$ 求导得 $\frac{d}{d\tau}F^{-1}(\tau)=1/f(F^{-1}(\tau))$。这个量叫<strong>稀疏度</strong>（sparsity）：分位数处的数据越稀，它越大，$\tau$ 动一点点，分位数就跑很远。以标准正态为例，中位数处的稀疏度约 2.5，5% 分位数处约 9.7。它在分位数估计的方差里会反复出现。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>稳健统计</td><td>robust statistics</td><td>数据和假设的模型稍有出入（混进少量坏数据、尾巴比较厚）时，结果仍然可靠的统计方法</td></tr>
+<tr><td>污染模型</td><td>contamination model</td><td>$F_\varepsilon=(1-\varepsilon)F+\varepsilon G$：大部分数据来自正常的分布 $F$，比例为 $\varepsilon$ 的一小部分来自别的分布 $G$，$G$ 可以是任何样子</td></tr>
+<tr><td>敏感度曲线</td><td>sensitivity curve</td><td>往样本里加入一个点 $x$，估计值变了多少，再乘以样本量 $n$</td></tr>
+<tr><td>影响函数</td><td>influence function (IF)</td><td>往数据里掺进极小比例的数值 $x$，估计值变多少，按掺进去的比例折算</td></tr>
+<tr><td>总误差敏感度</td><td>gross-error sensitivity</td><td>$\gamma^*=\sup_x|\text{IF}(x)|$：最坏的一个点能有多大影响。无穷大就是没有上限</td></tr>
+<tr><td>崩溃点</td><td>breakdown point</td><td>至少要坏掉多大比例的数据，才能把估计值带到任意远。均值是 0，中位数是 50%</td></tr>
+<tr><td>中位数绝对偏差</td><td>median absolute deviation (MAD)</td><td>$\operatorname{med}_i|x_i-\operatorname{med}(x)|$：每个点离中位数多远，再取这些距离的中位数。数据是正态时，乘 1.4826 就是 $\sigma$ 的估计</td></tr>
+<tr><td>M 估计</td><td>M-estimator</td><td>选一个罚残差的函数 $\rho$，让 $\sum\rho(\text{残差}/s)$ 最小，$s$ 是数据的波动尺度。均值、中位数、MLE 都是特例</td></tr>
+<tr><td>ψ 函数 / 权重函数</td><td>psi / weight function</td><td>$\psi=\rho'$ 是残差为 $u$ 的点对结果的拉力，$w(u)=\psi(u)/u$ 是它分到的权重。拉力封顶，影响就封顶</td></tr>
+<tr><td>迭代重加权最小二乘</td><td>IRLS</td><td>iteratively reweighted least squares：先按当前权重做一次加权最小二乘，再按新残差改权重，反复做到不再变化。用来计算 M 估计</td></tr>
+<tr><td>再降 ψ</td><td>redescending ψ</td><td>残差很大时，$\psi$ 反而回落到 0，极端点完全不起作用。Tukey biweight 是代表</td></tr>
+<tr><td>杠杆点</td><td>leverage point</td><td>自变量 $x$ 特别极端的点。如果它同时不符合其他点的回归关系，就叫「坏杠杆点」</td></tr>
+<tr><td>最小截尾二乘</td><td>least trimmed squares (LTS)</td><td>只让拟合得最好的 $h$ 个点（约一半）说话：把最小的 $h$ 个残差平方加起来求最小。崩溃点约 50%</td></tr>
+<tr><td>最小协方差行列式</td><td>minimum covariance determinant (MCD)</td><td>找最紧凑的 $h$ 个点（协方差的行列式最小），用它们估计均值与协方差</td></tr>
+<tr><td>C 步</td><td>concentration step</td><td>按当前估计算出每个点的距离，取最近的 $h$ 个点重新估计。每做一次，目标值只会变小或不变</td></tr>
+<tr><td>检查函数</td><td>check function / pinball loss</td><td>$\rho_\tau(u)=u(\tau-\ind\{u\lt0\})$：残差为正按 $\tau$ 罚，为负按 $1-\tau$ 罚。让它的平均最小的数，就是 $\tau$ 分位数。检查损失、pinball 损失是同一个东西</td></tr>
+<tr><td>分位数回归</td><td>quantile regression</td><td>不预测平均值，而是预测「给定 $x$，有 $\tau$ 的可能比它更低」的那个数 $Q_\tau(Y\mid x)=x\T\beta(\tau)$。做法是让检查损失最小</td></tr>
+<tr><td>稀疏度</td><td>sparsity function</td><td>$s(\tau)=1/f(F^{-1}(\tau))$：分位数附近的数据有多稀。越稀，分位数估得越不准</td></tr>
+<tr><td>分位数交叉</td><td>quantile crossing</td><td>每个 $\tau$ 单独估计，结果在某些 $x$ 处顺序颠倒，例如 25% 分位数反而高过 30% 分位数</td></tr>
+<tr><td>CAViaR</td><td>conditional autoregressive VaR</td><td>让今天的 VaR 由昨天的 VaR 和昨天的涨跌递推出来的模型，参数直接用检查损失估计。由 Engle 和 Manganelli 提出</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A03 / A07：分位数函数、MLE、Fisher 信息、相对效率</li>
+      <li>A11：OLS、杠杆；A16：协方差矩阵、马氏距离</li>
+      <li>B01：损失函数与经验风险最小化</li>
+      <li>A10：Bootstrap；A15 / C06：GARCH、EWMA、VaR 回测</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>推导均值、中位数、分位数、M 估计的影响函数，并据此算渐近方差</li>
+      <li>说清「影响有上限」和「崩溃点高」不是一回事，判断一个估计量能扛多少坏数据</li>
+      <li>手算 MAD 与 Huber 估计的 IRLS 迭代，解释 1.4826 与 1.345 的来历</li>
+      <li>用 LTS / MCD 处理杠杆点和多维异常，理解 C 步为什么收敛</li>
+      <li>拟合分位数回归、解释不同 $\tau$ 上的系数、给出可靠的标准误，用它做条件 VaR 并回测</li>
+      <li>判断什么时候<em>不该</em>用稳健方法</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一个坏 tick 能做什么</h2>
+<p>你在分析 BTC 与 ETH 的 1 分钟收益，样本是 500 分钟。先看正常时候的波动有多大。BTC 年化波动约 60%，一年有 525 600 分钟，折算下来每分钟的标准差约 $0.6/\sqrt{525600}\approx8.3$ bp（1 bp 是万分之一）。ETH 按 75% 算，约 10.3 bp。两者的相关系数是 0.8。</p>
+<p>某一分钟，一家交易所的 BTC 成交价错印高了 5%，可能是有人按错了数字，也可能是撮合出错。下一分钟价格恢复正常。这种错误的报价就叫坏 tick（tick 是一笔最小的报价或成交记录）。算成收益，它变成相邻的两个数：$+500$ bp 和 $-500$ bp。</p>
+<p>两个点只占样本的 0.4%，结果会差多少？Python [1] 算了一遍。均值几乎没变，前后都是 0.112 bp，因为 $+500$ 和 $-500$ 正好抵消。其他几个常用的数就没这么幸运了：标准差从 8.05 bp 跳到 32.65 bp；ETH 对 BTC 的回归斜率 β 从 0.93 掉到 0.08；普通的（Pearson）相关系数从 0.76 掉到 0.25。</p>
+<p>如果你按 β 来对冲，手里每有 1 美元 ETH，本来该卖空 0.93 美元 BTC；现在算出来只卖空 0.08 美元，等于没有对冲。更麻烦的是，这些统计量不会给出任何警告。</p>
+<p>同一份数据里，另一些统计量几乎不动：中位数、用中位数算出来的波动率（MAD，3.4 节）、只看排名的 Spearman 相关，还有本章要讲的 Huber 估计。</p>
+<p>这个例子引出本章的三条主线：</p>
+<ol>
+  <li><strong>一个点的影响有多大，需要一把尺子。</strong>这把尺子就是影响函数。</li>
+  <li><strong>不怕坏点，可能要付出代价。</strong>中位数对少数几个点不敏感，但数据干净时，它没有均值准。这是效率问题。</li>
+  <li><strong>怎么对待可疑的点，做法不止一种。</strong>均值把它当作和别人一样的信息。中位数只看它在左边还是右边，不管多远。Huber 估计给它的发言权封顶。Tukey 估计在它太远时直接让它闭嘴。</li>
+</ol>
+<p>图 1 让你亲手拖动这个点。图里没有画 Tukey，它从图 2 开始出现；另外多画了一种办法，10% 截尾均值：从小到大排好，两头各去掉 10% 的点，剩下的求平均。</p>
+
+<div class="viz" id="viz-tick">
+  <p class="viz-title"><span class="viz-no">图 1</span>拖动一个坏 tick：均值、中位数、Huber、截尾均值</p>
+  <p class="viz-desc">看一个点能把四种「中心」估计推动多远。数据是 $n$ 个正常的 BTC 1 分钟收益（$\N(0,8.3^2)$ bp），加上一个值为 $x_0$ 的点。左图画出数据和四个估计（竖线）。右图是敏感度曲线：横轴是新点的位置 $x_0$，纵轴是 $\text{SC}(x_0)=(n+1)\,[T(\text{样本}\cup\{x_0\})-T(\text{样本})]$，也就是「加入这个点，估计移动了多少」再乘以样本量。乘样本量是因为点越多，单个点的作用越小，乘回来才能在不同的 $n$ 之间比较。竖虚线标出当前的 $x_0$。</p>
+  <div class="controls" id="ctl-tick"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tick-d" style="height:340px"></div>
+    <div class="sc-chart" id="ch-tick-s" style="height:340px"></div>
+  </div>
+  <div id="ro-tick"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「坏 tick 的值 $x_0$」从 0 拖到 +80 bp，再拖到 −80 bp，看左图哪几条竖线跟着跑。</li>
+      <li>把「正常样本数 $n$」从 20 改为 100，看右图敏感度曲线的形状是否改变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均值的敏感度曲线是一条斜线，$\text{SC}=x_0-\bar x$：点放得越远，影响越大，没有上限。读数里的标准差也一样，随 $|x_0|$ 一直变大。</li>
+      <li>中位数的曲线是一个台阶：$x_0$ 从中位数的一边换到另一边时跳一下，之后放得再远也不变，因为中位数只看它在哪一边。Huber 的曲线中间是斜线，两端是平的：近处的点按均值的方式算，远处的点影响封顶。10% 截尾均值和 Huber 很像，$x_0$ 一旦远到被截掉，曲线就变平。</li>
+      <li>$n$ 从 20 变到 100 时，均值、Huber、截尾均值的曲线形状基本不变，后两者的平台大致在 ±11 到 ±17 bp。乘上 $n+1$ 之后，它们会稳定到一条固定的曲线，也就是下一节的影响函数。中位数例外：台阶高度随样本大幅跳动，从不到 ±1 到 ±20 bp 以上都可能出现。原因是中位数移动多少，取决于排在正中间的那几个点碰巧隔得多开。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 影响函数</h3>
+<p>图 1 里，每换一批样本，敏感度曲线就会变一点。我们想要一把不随样本变的尺子：对某种估计方法，在 $x$ 处多出一点点数据，结果会变多少？</p>
+<p>要这样问，先换一个角度看估计量：把它看成一台机器，放进去一整个分布，吐出一个数。这种「输入是分布、输出是数」的函数叫<strong>泛函</strong>，记作 $T(F)$。均值这台机器是 $T(F)=\int y\,dF(y)$，也就是把每个取值按出现的概率加权平均；$\tau$ 分位数这台机器是 $T(F)=F^{-1}(\tau)$。平时算的样本均值、样本分位数，就是把真实分布 $F$ 换成手上数据的分布 $\hat F_n$ 再放进去，每个数据点占 $1/n$。$\hat F_n$ 叫经验分布。</p>
+<p>现在在 $x$ 处掺一点数据。拿出比例 $\varepsilon$ 的份额，全部放在 $x$ 这一个数上，剩下的 $1-\varepsilon$ 仍按 $F$ 分布。「全部放在 $x$ 上」的分布叫点质量，记作 $\delta_x$。估计值的变化除以 $\varepsilon$，再让 $\varepsilon$ 趋于 0，就是影响函数。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">影响函数（Hampel 1974）</div>
+  $$\text{IF}(x;T,F)=\lim_{\varepsilon\to0^+}\frac{T\big((1-\varepsilon)F+\varepsilon\delta_x\big)-T(F)}{\varepsilon}=\frac{d}{d\varepsilon}T(F_{\varepsilon,x})\Big|_{\varepsilon=0}.$$
+  <p>$\varepsilon\in[0,1)$ 是污染比例，$\delta_x$ 是 $x$ 处的点质量。图 1 的敏感度曲线是它在有限样本下的版本：$n$ 个点里有 1 个是掺进去的，相当于取 $\varepsilon=1/n$。</p>
+  <p>总误差敏感度 $\gamma^*=\sup_x|\text{IF}(x)|$ 是最坏的那个 $x$ 造成的影响。$\gamma^*\lt\infty$，也就是影响有上限的估计量，称为 B-稳健。</p>
+</div>
+<p>影响函数可以当作单价来用：掺进比例 $\varepsilon$ 的数值 $x$，估计值大约移动 $\varepsilon\times\text{IF}(x)$。下面算两个最常用的估计量。</p>
+<p><strong>均值。</strong>思路是先写出掺了 $\varepsilon$ 之后的均值，再对 $\varepsilon$ 求导：</p>
+<div class="derive">
+$$
+\begin{aligned}
+T(F_{\varepsilon,x}) &= \int y\,d\big[(1-\varepsilon)F+\varepsilon\delta_x\big](y)=(1-\varepsilon)\mu+\varepsilon x && \text{分别求平均再相加；}\delta_x\text{ 的平均是 }x \\
+\frac{d}{d\varepsilon}T(F_{\varepsilon,x}) &= x-\mu && \text{对 }\varepsilon\text{ 求导} \\
+\Rightarrow\ \text{IF}(x;\text{均值},F) &= x-\mu && x\text{ 越远影响越大，没有上限：}\gamma^*=\infty
+\end{aligned}
+$$
+</div>
+<p>均值的影响就是 $x$ 到中心的距离。掺进 1% 的数值 $x=\mu+30$，均值就移动 $0.01\times30=0.3$。放到 300，就移动 3。</p>
+<p><strong>$\tau$ 分位数。</strong>设 $F$ 在 $q=F^{-1}(\tau)$ 处有正的密度 $f(q)$。这次没有现成的式子可以直接求导，思路是：掺了数据之后，新的分位数 $q_\varepsilon$ 左边仍然要正好占 $\tau$，也就是 $F_{\varepsilon,x}(q_\varepsilon)=\tau$；对这个等式两边求导，解出 $q_\varepsilon$ 的变化速度 $\dot q_\varepsilon$（字母上的点表示对 $\varepsilon$ 求导）。其中 $\ind\{x\le q_\varepsilon\}$ 是指示函数：$x$ 落在 $q_\varepsilon$ 左边记 1，右边记 0。</p>
+<div class="derive">
+$$
+\begin{aligned}
+(1-\varepsilon)F(q_\varepsilon)+\varepsilon\,\ind\{x\le q_\varepsilon\} &= \tau && \text{掺了之后，}q_\varepsilon\text{ 左边的总份额仍是 }\tau \\
+-F(q_\varepsilon)+(1-\varepsilon)f(q_\varepsilon)\,\dot q_\varepsilon+\ind\{x\le q_\varepsilon\} &= 0 && \text{对 }\varepsilon\text{ 求导；}x\ne q\text{ 时指示函数不变，导数为 0} \\
+-\tau+f(q)\,\dot q_0+\ind\{x\le q\} &= 0 && \text{令 }\varepsilon=0\text{：}q_0=q,\ F(q)=\tau \\
+\Rightarrow\ \text{IF}(x;F^{-1}(\tau),F) &= \frac{\tau-\ind\{x\le q\}}{f(q)} && \text{解出 }\dot q_0\text{，它就是 IF} \\
+\text{中位数（}\tau=\tfrac12\text{）：}\ \text{IF}(x) &= \frac{\operatorname{sign}(x-m)}{2f(m)} && x\text{ 在右边分子是 }+\tfrac12\text{，在左边是 }-\tfrac12
+\end{aligned}
+$$
+</div>
+<p>这一串算下来，分位数的影响函数只取两个值：$x$ 在 $q$ 左边是一个数，在右边是另一个数。它只关心 $x$ 在哪一边（$x\le q$ 还是 $x>q$），不关心远近，所以有上限。</p>
+<p>但有上限不等于影响小。上限是 $\max(\tau,1-\tau)/f(q)$，分母是分位数那里的密度。尾部的数据很稀，$f(q)$ 很小，上限就很大。所以<em>极端分位数的估计天然很不稳定</em>，VaR 估计噪声大，根源就在这里。</p>
+<p>影响函数还有第二个用处：算估计量的方差。每个数据点都把估计值推动一点，推动的大小由 IF 给出。把 $n$ 个点的推动加起来取平均，就是估计误差。下面的定理把这句话写准确。</p>
+
+<div class="box thm" id="fx-2">
+  <div class="box-title">IF 与渐近方差</div>
+  <p>在正则条件下（分布和 $T$ 都足够光滑），估计误差可以写成 $n$ 个影响的平均，再加一个更小的零头。这叫 von Mises 展开，相当于泛函版的一阶泰勒展开：</p>
+  $$T(\hat F_n)=T(F)+\frac1n\sum_{i=1}^n\text{IF}(X_i;T,F)+o_p(n^{-1/2}).$$
+  <p>$o_p(n^{-1/2})$ 表示比 $1/\sqrt n$ 更快地趋于 0，样本多时可以忽略。影响函数的平均是 0：$\E_F[\text{IF}(X)]=0$。于是误差就是一堆独立、均值为 0 的量的平均，由中心极限定理：</p>
+  $$\sqrt n\big(T(\hat F_n)-T(F)\big)\xrightarrow{d}\N\big(0,\ V(T,F)\big),\qquad V(T,F)=\E_F\big[\text{IF}(X;T,F)^2\big].$$
+</div>
+<p>式子里的 $V$ 叫渐近方差，样本量为 $n$ 时，估计量的方差大约是 $V/n$。这样，「稳健」和「准」就能用同一个函数来看：IF 的形状决定抗干扰能力，IF 平方后的平均决定方差。</p>
+<p>用前面的两个结果各算一次。中位数的 $\text{IF}^2$ 是常数，所以 $V=\E[1/(4f(m)^2)]=1/(4f(m)^2)$。$\tau$ 分位数是 $V=\tau(1-\tau)/f(q)^2$，因为 $\ind\{X\le q\}$ 是一个以概率 $\tau$ 取 1 的 0/1 变量，方差是 $\tau(1-\tau)$，也就是 $\E[(\tau-\ind\{X\le q\})^2]=\tau(1-\tau)$。</p>
+
+<div class="box example">
+  <div class="box-title">手算：中位数与 5% 分位数在某点的影响函数</div>
+  <p>设 1 分钟收益标准化后服从 $\N(0,1)$。</p>
+  <p class="step"><b>第 1 步</b>中位数 $m=0$，$f(0)=\varphi(0)=1/\sqrt{2\pi}=0.39894$。在 $x=3$：$\text{IF}=\frac{+1}{2\times0.39894}=1.2533$。在 $x=30$ 也是 1.2533，中位数不在乎是 3 还是 30。均值就不同了：$\text{IF}(3)=3$、$\text{IF}(30)=30$。这些数的用法：掺进 1% 的 $x=3$，中位数大约移动 0.0125，均值移动 0.03。</p>
+  <p class="step"><b>第 2 步</b>换回原单位（$\sigma=8.3$ bp）：数据放大 $\sigma$ 倍，影响也放大 $\sigma$ 倍，$\text{IF}=\sigma\sqrt{\pi/2}=8.3\times1.2533=10.40$ bp。</p>
+  <p class="step"><b>第 3 步</b>5% 分位数（VaR 的对象）：$q=\Phi^{-1}(0.05)=-1.6449$，$f(q)=\varphi(1.6449)=0.10314$。$x=-3$ 落在 $q$ 左侧：$\text{IF}=\frac{0.05-1}{0.10314}=-9.211$；$x=+3$：$\text{IF}=\frac{0.05}{0.10314}=0.485$。同一个尾部的点，对 5% 分位数的影响是对中位数的 7 倍多。</p>
+  <p class="step"><b>第 4 步</b>渐近方差：中位数 $V=1.2533^2=\pi/2=1.571$；5% 分位数 $V=0.05\times0.95/0.10314^2=4.466$，是中位数的 2.8 倍。同样多的数据，估 5% 分位数要比估中位数不准得多。</p>
+  <p class="step"><b>核对</b>Python [3] 直接往 2000 个「理想」样本点里加一个 $x=3$，加完 $n=2001$。「理想」是指这些点按标准正态的分位数均匀取出，没有抽样误差。结果是，中位数的敏感度是 $1.254$，均值是 $3.000$，和公式一致。它又模拟了很多批 $n=201$ 的样本，得到 $n\Var(\text{中位数})=1.587$，接近 1.571。在图 2 中把 $x$ 拖到 3，再选 $\tau=0.05$ 把 $x$ 拖到 −3，可以读出同样的 IF。</p>
+</div>
+
+<div class="viz" id="viz-if">
+  <p class="viz-title"><span class="viz-no">图 2</span>影响函数：均值、中位数、分位数、Huber、Tukey</p>
+  <p class="viz-desc">这张图把五种估计量的影响函数画在一起，看谁封顶、谁不封顶。横轴是掺进去的点的位置 $x$，纵轴是它的影响 $\text{IF}(x)$。数据分布取 $F=\N(0,1)$，尺度已知（$s=1$）。Huber 与 Tukey 的 IF 为 $\psi(x)/\E[\psi']$，3.5 节会推导。勾选「叠加敏感度曲线」后，散点是用一个 $n=200$ 的样本直接算出来的敏感度，可以看它和理论曲线差多少。读数给出当前 $x$ 处各估计量的 IF、最大影响 $\gamma^*$，以及相对均值的效率 $1/\E[\text{IF}^2]$。</p>
+  <div class="controls" id="ctl-if"></div>
+  <div class="sc-chart" id="ch-if" style="height:380px"></div>
+  <div id="ro-if"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「读数位置 $x$」拖到 3，对照算例第 1 步；把「分位数 $\tau$」设为 0.05、$x$ 拖到 −3，对照第 3 步。</li>
+      <li>把 Huber 的 $k$ 从 0.5 调到 3，把 Tukey 的 $c$ 从 3 调到 8，看读数里 $\gamma^*$ 变小时，效率怎么变。</li>
+      <li>保持「叠加敏感度曲线」勾选，多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均值是一条没有尽头的直线。中位数是 $\pm1.2533$ 的台阶。Huber 中间是斜线，到 $\pm k/(2\Phi(k)-1)$ 就被截平。Tukey 先升后降，$|x|>c$ 后回落到 0：太远的点完全不算数，这种形状叫「再降」。</li>
+      <li>$k$ 越小，Huber 越接近中位数：单个点的最大影响 $\gamma^*$ 变小，正态下的效率也变低。抗干扰和准确要取舍。$k=1.345$ 时效率恰为 0.950，这是最常用的折中。</li>
+      <li>Tukey 大体也是这样：$c$ 从 3 调到 8，效率从约 0.77 升到 0.99，$\gamma^*$ 从约 1.67 升到 2.52。但 $c$ 不是越小越稳健。小于约 3.5 以后，被完全丢掉的点太多，效率和 $\gamma^*$ 都会变差。</li>
+      <li>$\tau$ 越小，分位数 IF 的左台阶越深，$\tau=0.01$ 时约 −37，效率也越低。原因是尾部的密度 $f(q)$ 更小。</li>
+      <li>重新采样时，Huber 的散点紧贴理论曲线：三次采样的平台为 ±1.57 到 ±1.80，理论值 ±1.64。中位数的散点也是台阶，高度却大幅跳动，我们见到约 0.5 到 2.4，理论值 1.25。$n=200$ 对中位数来说还不够多，它的敏感度曲线收敛得很慢。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 崩溃点</h3>
+<p>影响函数描述的是<em>无穷小</em>的污染：只掺进一点点坏数据。实际中坏数据可能成批出现。交易所宕机 10 分钟，这 10 分钟推送的全是过期报价。这时要问另一个问题：坏数据至少要占到多大比例，才能让估计值完全失控？这个比例叫崩溃点。它越高，估计越扛得住。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">有限样本替换崩溃点</div>
+  $$\varepsilon^*_n(T;\bm x)=\min\Big\{\frac mn:\ \sup_{\tilde{\bm x}}\big\|T(\tilde{\bm x})\big\|=\infty\Big\},$$
+  <p>$\bm x$ 是原来的 $n$ 个数据，$\tilde{\bm x}$ 取遍「把 $\bm x$ 中任意 $m$ 个点换成任意值」得到的样本。式子的意思是：换掉 $m$ 个点就能把估计值推到无穷远，这样的 $m$ 最小是几，再除以 $n$。</p>
+  <p>对标准差这类量波动大小的估计量，还要求不能被压到 0，那也是失效，叫「内爆」。$n$ 很大时的极限叫渐近崩溃点：$\varepsilon^*=\lim_n\varepsilon^*_n$。</p>
+</div>
+<p>先看一个能心算的例子。5 家交易所报价 100、101、102、103、104，中位数是 102。坏掉 2 家，把最低的两个换成天价，中位数变成 104，偏了一点，但仍是一家正常交易所的价格。坏掉 3 家，中位数就落在天价上。所以 $n=5$ 时中位数的崩溃点是 $3/5$。均值坏掉 1 家就失控，崩溃点是 $1/5$。同样的道理用到一般的 $n$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{均值：}&\ \varepsilon^*_n=1/n\to0 && \text{换掉 1 个点为 }M\text{，均值}\ge(M-\textstyle\sum_{\text{其余}}|x_i|)/n\to\infty \\
+\text{中位数（}n=2j+1\text{）：}&\ \varepsilon^*_n=(j+1)/n\to\tfrac12 && \text{只换 }j\text{ 个时好点仍占多数，中位数跑不出好点的范围} \\
+\alpha\text{ 截尾均值：}&\ \varepsilon^*_n=(\lfloor\alpha n\rfloor+1)/n\to\alpha && \text{每端只截掉 }\lfloor\alpha n\rfloor\text{ 个，再多一个就混进平均里} \\
+\text{SD：}0;\quad\text{MAD：}&\ \to\tfrac12 && \text{MAD 取了两次中位数，每次都能扛住将近一半}
+\end{aligned}
+$$
+</div>
+<p><strong>影响有上限，不等于崩溃点高。</strong>10% 截尾均值的 IF 有上限，但坏数据占到 20% 就能让它崩溃，因为每端只截 10%，剩下的坏数据进了平均。</p>
+<p><strong>尺度估计的弱点会传给位置估计。</strong>Huber 估计要先知道「多远算远」，这个尺度本身也要从数据里估。用 MAD 估尺度，Huber 的崩溃点是 50%。用标准差估，崩溃点是 0：坏点放得越远，标准差就越大，封顶的那条线也跟着抬高，等于没有封顶。</p>
+<p><strong>崩溃之前，估计值已经在慢慢偏。</strong>数据是标准正态，把比例 $\varepsilon$ 的点推到 $+\infty$。这时中位数 $m$ 左边全是好点，要占总数的一半，也就是 $(1-\varepsilon)\Phi(m)=\frac12$。解出来，中位数的极限偏差是 $\Phi^{-1}\big(\frac1{2(1-\varepsilon)}\big)$。$\varepsilon=0.1,0.2,0.4$ 时分别是 0.140、0.319、0.967：没有失控，但也不是 0。</p>
+<p>Python [5] 用 $n=200$ 验证，坏点都放在 50，真值是 0：</p>
+<ul>
+  <li>$\varepsilon=0.1$：均值已经跑到 5.02。10% 截尾均值 0.26、Huber 0.25、中位数 0.14，都只偏了一点。Tukey 只有 0.03，因为它完全不理会那么远的点。</li>
+  <li>$\varepsilon=0.2$：截尾均值崩溃到 6.50。中位数 0.45、Huber 0.59、Tukey 0.06，都还站得住。</li>
+</ul>
+
+<div class="viz" id="viz-bd">
+  <p class="viz-title"><span class="viz-no">图 3</span>崩溃点实验：污染比例滑块</p>
+  <p class="viz-desc">一点点增加坏数据，看每种估计在哪里垮掉。数据是 $n=100$ 个 $\N(0,1)$，其中比例 $\varepsilon$ 的点换成位置 $L$ 附近的坏报价，真值始终是 0。左图是当前 $\varepsilon$ 下的数据直方图与各估计。右图横轴是 $\varepsilon$，纵轴是各估计值，用的是同一组基础样本，竖虚线标出当前的 $\varepsilon$。Huber 与 Tukey 都用 MAD 估尺度、从中位数出发迭代，做法见 3.6。</p>
+  <div class="controls" id="ctl-bd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bd-h" style="height:340px"></div>
+    <div class="sc-chart" id="ch-bd-c" style="height:340px"></div>
+  </div>
+  <div id="ro-bd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「污染比例 $\varepsilon$」从 0 逐步加到 0.45，看右图哪条线先翘起来。</li>
+      <li>把「坏报价位置 $L$」从 10 加到 100，看哪条曲线随 $L$ 一起变高。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均值一开始就往上走，大约等于 $\varepsilon L$，$L$ 越大走得越高。10% 截尾均值在 $\varepsilon\le0.1$ 时贴近 0，因为坏点全被截掉；越过 0.1 后也开始直线上升（$L=50$、$\varepsilon=0.2$ 时约 6.5），到 0.49 时与均值重合。</li>
+      <li>中位数缓慢上升，$\varepsilon=0.45$ 时偏离通常在 1–2 之间，0.49 时约 1.5–2.6，而且不随 $L$ 变化。坏点放得再远，中位数也只知道它们在右边。这就是「崩溃点 50%」的样子：有偏差，但有限。</li>
+      <li>$L\ge50$ 时，Tukey 直到 0.49 都贴近 0，因为坏点太远，权重为 0。$L=10$ 时坏点离主体不够远，Tukey 分不清它们，在 $\varepsilon\approx0.4$ 也被拉走（约 0.6–3）。</li>
+      <li>Huber 的偏差反而比中位数大：$L=50$、$\varepsilon=0.4$ 时约 2.2–3.4，中位数约 0.8–1.3；0.49 时 Huber 通常在 7–10 之间。主要原因是坏点一多，MAD 也被撑大，每个坏点能施加的最大拉力（$k$ 乘以尺度）跟着变大。就算尺度不变，Huber 的偏差也比中位数大一点：$\varepsilon=0.4$ 时，理论值约 1.25 对 0.97。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.2</summary>
+  <p>(a) $n=9$ 时中位数的有限样本崩溃点是多少？(b) $\N(0,1)$ 下 95% 分位数在 $x=4$ 处的 IF 是多少？(c) 为什么「影响有上限」不等于「能扛 20% 的坏数据」？</p>
+  <p><strong>答</strong>：(a) 要换掉 5 个点，坏点才占多数，才能把中位数带走，所以是 $5/9$。(b) $q=1.6449$，$f(q)=0.10314$。$x=4$ 在 $q$ 右边，指示函数为 0，IF 是 $(0.95-0)/0.10314=9.21$。(c) IF 只描述掺进一点点坏数据时的变化速度，管不到成批的坏数据。截尾均值的 IF 有上限，但坏点比例超过截尾比例时，坏点会进入被平均的部分。</p>
+</details>
+
+<h3>3.3 效率：稳健要付出多少代价</h3>
+<p>既然中位数不怕坏点，为什么不处处都用它？因为数据干净时，它没有均值准。如果数据真的是正态的，均值是最优的：它就是 MLE，方差达到了无偏估计能达到的最小值（Cramér–Rao 下界）。这时用任何稳健估计都会损失一些精度。损失多少，可以用 3.1 的定理 $V=\E[\text{IF}^2]$ 精确算出来。</p>
+<p>思路是：先写出均值和中位数的渐近方差，代入正态密度，两者相除得到 ARE；再换成厚尾的 $t_\nu$ 分布，做同样的事。</p>
+<div class="derive">
+$$
+\begin{aligned}
+V(\text{均值},F) &= \E[(X-\mu)^2]=\sigma^2 && \text{IF}=x-\mu \\
+V(\text{中位数},F) &= \frac1{4f(m)^2} && \text{IF}^2\text{ 处处等于这个常数，与 }x\text{ 无关} \\
+\text{正态：}f(m) &= \frac1{\sigma\sqrt{2\pi}}\ \Rightarrow\ V(\text{中位数})=\frac{2\pi\sigma^2}4=\frac{\pi\sigma^2}2 && \text{把正态在中心处的密度代入上一行} \\
+\text{ARE}(\text{中位数}:\text{均值}) &= \frac{\sigma^2}{\pi\sigma^2/2}=\frac2\pi\approx0.637 && \text{中位数要多 57\% 的样本才一样准} \\
+t_\nu\text{：}\ \text{ARE} &= \frac{\nu}{\nu-2}\cdot4f_\nu(0)^2,\quad f_\nu(0)=\frac{\Gamma(\frac{\nu+1}2)}{\sqrt{\nu\pi}\,\Gamma(\frac\nu2)} && \text{均值的 }V\text{ 是 }\Var(t_\nu)=\tfrac{\nu}{\nu-2}\ (\nu>2) \\
+\nu=3\text{：}\ f_3(0) &= 0.3676,\quad\text{ARE}=3\times4\times0.3676^2=1.621 && \text{中位数反而好 62\%}
+\end{aligned}
+$$
+</div>
+<p>ARE 大于 1，就是中位数比均值准。自由度 $\nu$ 越小，尾巴越厚。$\nu=5$ 时 ARE = 0.961，均值略好；$\nu=4$ 时 1.125，中位数略好。分界大约在 $\nu\approx4.7$。</p>
+<p>这和加密市场有直接关系。C06 提到，加密货币日收益的尾部指数通常在 2.5–4，尾部指数对 $t_\nu$ 来说就是 $\nu$。在这个范围内，用稳健估计不是牺牲效率，而是<em>提高</em>效率。</p>
+<p>混进少量坏数据时，差距更大。设 90% 的数据来自 $\N(0,1)$，10% 的波动大 10 倍，写成 $0.9\,\N(0,1)+0.1\,\N(0,10^2)$。总方差是 $0.9\times1+0.1\times100$，也就是 $\sigma^2=10.9$，几乎全由那 10% 撑起来。中心处的密度却没怎么变，$f(0)=(0.9+0.01)/\sqrt{2\pi}=0.3630$。代入公式，中位数的 ARE $=10.9\times4\times0.3630^2=5.75$：均值要用 5.75 倍的数据才追得上中位数。</p>
+<p>有没有两头都占的办法？Python [4] 在 $n=100$ 下模拟了 4000 次，报的是 Var(均值)/Var(估计量)，大于 1 就是比均值好：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>数据来自</th><th>中位数</th><th>10% 截尾均值</th><th>Huber</th><th>Tukey</th></tr></thead>
+<tbody>
+<tr><td>正态</td><td>0.659</td><td>0.956</td><td>0.960</td><td>0.954</td></tr>
+<tr><td>$t_3$</td><td>1.510</td><td>1.752</td><td>1.775</td><td>1.787</td></tr>
+<tr><td>污染正态</td><td>5.76</td><td>7.31</td><td>7.40</td><td>8.83</td></tr>
+</tbody></table></div>
+<p>中位数在正态下损失三成多，另外三种只损失约 5%，厚尾或有污染时却比均值好得多。这正是 Huber 与 Tukey 的设计目标：花 5% 的保费，买一份对坏数据的保险。</p>
+<p>$t_3$ 那一行的模拟值比理论值低：中位数 1.51 对 1.62，Huber 1.78 对 1.89。理论值要样本无穷多才成立，尾巴这么厚时，$n=100$ 还不够大。</p>
+
+<div class="viz" id="viz-eff">
+  <p class="viz-title"><span class="viz-no">图 4</span>效率比较：正态、$t_\nu$、污染正态</p>
+  <p class="viz-desc">比较各种估计相对均值有多准，高于 1 说明比均值更好。左图是 $n=50$、1000 次模拟得到的相对效率 Var(均值)/Var(估计量)，其中 Var(均值) 用真值 $\sigma^2/n$；菱形是理论上的渐近值，图里只画了中位数与 Huber 的。模拟次数有限，柱子的高度约有 ±5% 的误差。右图是渐近效率随分布参数的变化：选 $t_\nu$ 时横轴为 $\nu$，选污染正态时横轴为 $\varepsilon$，水平虚线为 1。</p>
+  <div class="controls" id="ctl-eff"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-eff-b" style="height:340px"></div>
+    <div class="sc-chart" id="ch-eff-c" style="height:340px"></div>
+  </div>
+  <div id="ro-eff"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「正态」下看四根柱子，记下中位数与 Huber 的效率。</li>
+      <li>切到「$t_\nu$」，把 $\nu$ 从 30 调到 3。</li>
+      <li>切到「污染正态」，把 $\varepsilon$ 从 0 一直调到 0.3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>正态下中位数约 0.64，Huber、Tukey、截尾均值都在 0.9 以上。中位数只用了「在哪一边」的信息，丢掉的最多。</li>
+      <li>$\nu$ 下降到 4–5 附近时，中位数越过 1。$\nu=3$ 时所有稳健估计都明显优于均值，Huber 的渐近值约 1.89。尾巴越厚，均值越容易被少数极端值带着晃。</li>
+      <li>污染正态下，只要混进一点坏数据，所有稳健估计的效率就很快升到均值的几倍。Tukey 通常最高，因为它把波动大 10 倍的点几乎完全剔除。但效率不会一直往上走。10% 截尾均值在 $\varepsilon$ 超过约 0.15 后明显下降，因为坏点多到两端各截 10% 也截不完。Huber 在 $\varepsilon$ 超过约 0.2 后也略微回落，因为坏点把 MAD 撑大，封顶的线跟着抬高。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 尺度的稳健估计：MAD、IQR、Qn</h3>
+<p>前面估的都是「中心在哪里」。风险管理更常用的是「波动有多大」，而样本标准差比均值还脆弱。它的 IF 是 $\frac{(x-\mu)^2-\sigma^2}{2\sigma}$，随距离的平方增长。取 $\mu=0$、$\sigma=1$：一个 $x=3$ 的点影响是 4，一个 $x=10$ 的点影响是 49.5。</p>
+<p>最常用的稳健替代是中位数绝对偏差（median absolute deviation，MAD）。做法是把标准差里的两次平均都换成中位数：先找中位数，量每个点离它多远，再取这些距离的中位数。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">MAD 与一致性常数</div>
+  $$\text{MAD}(\bm x)=\operatorname{med}_i\big|x_i-\operatorname{med}_j x_j\big|,\qquad\hat\sigma_{\text{MAD}}=1.4826\cdot\text{MAD},\qquad1.4826=1/\Phi^{-1}(0.75).$$
+</div>
+<p>为什么要乘 1.4826？MAD 量的是「一半的点落在多大范围内」，标准差量的是另一件事，两者差一个倍数。下面算出正态分布下这个倍数是多少。正态分布的中位数就是 $\mu$，所以距离从 $\mu$ 量起。思路是：写出「一半的点落在 $\pm c$ 以内」这个条件，再解出 $c$ 和 $\sigma$ 的关系。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&X\sim\N(\mu,\sigma^2)\text{，求总体 MAD }c\text{：}\ \P(|X-\mu|\le c)=\tfrac12 && \text{一半的点落在 }\pm c\text{ 以内} \\
+&\P(|X-\mu|\le c)=\P(|Z|\le c/\sigma)=2\Phi(c/\sigma)-1 && \text{令 }Z=(X-\mu)/\sigma\text{，正态左右对称} \\
+&2\Phi(c/\sigma)-1=\tfrac12\ \Rightarrow\ \Phi(c/\sigma)=\tfrac34\ \Rightarrow\ c=\sigma\,\Phi^{-1}(0.75)=0.67449\,\sigma && \text{查标准正态的 75\% 分位数} \\
+&\Rightarrow\ \sigma=c/0.67449=1.4826\,c && \text{所以 MAD 乘以 1.4826，就是 }\sigma\text{ 的估计}
+\end{aligned}
+$$
+</div>
+<p><strong>四分位距（interquartile range，IQR）</strong>用同样的道理：75% 分位数减去 25% 分位数，正态下是 $\text{IQR}=Q_{0.75}-Q_{0.25}=2\times0.67449\sigma=1.349\sigma$，所以 $\text{IQR}/1.349$ 也估计 $\sigma$。</p>
+<p>MAD 和 IQR 简单，但各有缺点。MAD 的崩溃点是 50%，IQR 只有 25%。两者在正态下的效率都只有约 37%，要用标准差约 2.7 倍的数据才一样准。Python [6] 在 $n=100$ 时得到 MAD 0.381、IQR 0.387。MAD 还隐含了对称假设：它以中位数为中心，把左右两边的距离混在一起量。</p>
+<p>Rousseeuw 和 Croux（1993）提出两个改进。它们不需要先找中心，直接看点与点之间的距离，崩溃点都是 50%：</p>
+<ul>
+  <li>$S_n=1.1926\,\operatorname{med}_i\operatorname{med}_j|x_i-x_j|$：对每个点，算它到其他点距离的中位数，再对所有点取一次中位数。效率约 58%。</li>
+  <li>$Q_n=2.2219\,\{|x_i-x_j|;i\lt j\}_{(k)}$：把所有两两距离从小到大排好，取第 $k$ 个，大约在 25% 的位置。这里 $k=\binom{h}{2}$、$h=\lfloor n/2\rfloor+1$。效率约 82%。</li>
+</ul>
+<p>Python [6] 中 $n=100$ 的 Qn 效率为 0.715，低于理论的 0.82。样本不大时，它还需要额外的修正因子。</p>
+<p>混进坏报价后差别才明显。Python [6] 让一部分分钟收益的波动变成 10 倍，真值始终是 1。坏报价占 10%（$\varepsilon=0.10$）时，标准差已经涨到 3.22，几种稳健估计都在 1 附近：MAD 1.11，IQR/1.349 为 1.10，Qn 1.23。</p>
+<p>它们也都比 1 大一点，不是完全没有偏差。坏数据越多，排在「一半位置」的那个距离就越往外挪，稳健尺度也会被抬高一些。</p>
+
+<div class="viz" id="viz-scale">
+  <p class="viz-title"><span class="viz-no">图 5</span>MAD vs SD：坏报价比例增加时</p>
+  <p class="viz-desc">坏报价变多时，看哪种波动估计还守得住真值 1。横轴是坏报价比例 $\varepsilon$，纵轴是 $\sigma$ 的估计。每个 $\varepsilon$ 下模拟 200 个样本，每个样本 $n$ 个点；坏报价的波动是正常的 $\lambda$ 倍。线是 200 次结果的中位数，带是 10%–90% 分位范围：带越宽，说明换一批样本结果晃得越厉害。</p>
+  <div class="controls" id="ctl-scale"></div>
+  <div class="sc-chart" id="ch-scale" style="height:360px"></div>
+  <div id="ro-scale"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>看 $\varepsilon=0$ 处三条带的宽度。</li>
+      <li>把「坏报价的波动倍数 $\lambda$」从 10 调到 30，再调到 3，看哪条线跟着动。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\varepsilon=0$ 时三条线都在 1 附近，但 MAD 与 IQR 的带明显比 SD 宽。平均来说都对，单次的结果却更飘，这就是 37% 效率的样子。</li>
+      <li>$\varepsilon$ 稍大于 0，SD 就迅速离开 1，$\lambda$ 越大离得越远，大约是 $\sqrt{1-\varepsilon+\varepsilon\lambda^2}$。MAD 与 IQR 只缓慢上升，几乎不受 $\lambda$ 影响，因为它们只看排在一半、四分之一位置的点，不管最远的点有多远。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3–3.4</summary>
+  <p>(a) 正态下用中位数代替均值，为达到同样精度样本量要乘多少？(b) 若 BTC 1 分钟收益（bp）的 MAD 为 5.6，对应的 $\hat\sigma$ 是多少？年化（按 525 600 分钟）是多少？(c) 为什么在 $t_3$ 下中位数比均值更好？</p>
+  <p><strong>答</strong>：(a) $\pi/2\approx1.57$。(b) $1.4826\times5.6=8.30$ bp。年化要乘分钟数的平方根：$8.30\times\sqrt{525600}\approx6.0\times10^3$ bp $=60\%$。前提是分钟收益近似正态，否则 MAD 与 SD 估计的不是同一个量。(c) $t_3$ 的方差是 3，由极少数极端值撑起来，均值受它们拖累。中位数的方差只取决于中心附近的密度 $f(0)$，而 $t_3$ 在 0 附近的密度并不低。</p>
+</details>
+
+<h3>3.5 M 估计：用 ψ 函数统一 MLE、Huber 与 Tukey</h3>
+<p>到这里有两个极端。均值准，但一个坏点就能毁掉它；中位数不怕坏点，但数据干净时不够准。能不能造一个中间的估计？</p>
+<p>线索在两者怎么「罚」残差。均值是让 $\sum(x_i-\mu)^2$ 最小的 $\mu$，中位数是让 $\sum|x_i-\mu|$ 最小的 $\mu$。平方罚大残差罚得特别狠，所以均值拼命迁就远处的点。Huber（1964）的想法是：选一个中间形状的罚法 $\rho$，残差小的时候像平方，保住精度；残差大的时候像绝对值，保住稳健。这样造出来的估计都叫 M 估计，M 取自「最大似然型（maximum likelihood type）」。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">位置的 M 估计</div>
+  $$\hat\mu=\argmin_\mu\sum_{i=1}^n\rho\Big(\frac{x_i-\mu}{s}\Big)\quad\Longleftrightarrow\quad\sum_{i=1}^n\psi\Big(\frac{x_i-\mu}{s}\Big)=0,\qquad\psi=\rho',\quad w(u)=\frac{\psi(u)}{u}.$$
+  <p>$s\gt0$ 是数据的波动尺度，除以它，结果就不依赖单位，怎么估见 3.6。$u=(x-\mu)/s$ 是标准化残差：离中心有几个 $s$。</p>
+  <p>左边是「让总惩罚最小」，右边是「求导等于 0」。$\rho$ 是碗形（凸）时，两边说的是同一件事。Tukey 的 $\rho$ 不是碗形，右边可能有好几个解，本节末尾会讲怎么处理。</p>
+</div>
+<p>三个函数各管一件事。$\rho(u)$ 是惩罚。$\psi(u)$ 是惩罚的斜率，可以看成这个点对估计值的拉力，右边的点往右拉，左边的点往左拉，拉力抵消的地方就是 $\hat\mu$。$w(u)$ 是权重：把 M 估计看成加权平均时，这个点分到多少份量。下表列出四种选择。LS（least squares）是最小二乘，LAD（least absolute deviations）是最小绝对偏差。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>估计</th><th>$\rho(u)$</th><th>$\psi(u)$</th><th>$w(u)$</th><th>对应的 MLE</th></tr></thead>
+<tbody>
+<tr><td>均值（LS）</td><td>$u^2/2$</td><td>$u$</td><td>1</td><td>正态</td></tr>
+<tr><td>中位数（LAD）</td><td>$|u|$</td><td>$\operatorname{sign}(u)$</td><td>$1/|u|$</td><td>拉普拉斯</td></tr>
+<tr><td>Huber</td><td>$\begin{cases}u^2/2,&|u|\le k\\k|u|-k^2/2,&|u|>k\end{cases}$</td><td>$\max(-k,\min(k,u))$</td><td>$\min(1,k/|u|)$</td><td>中间正态、两端拉普拉斯</td></tr>
+<tr><td>Tukey biweight</td><td>$\begin{cases}\frac{c^2}6\big[1-(1-u^2/c^2)^3\big],&|u|\le c\\c^2/6,&|u|>c\end{cases}$</td><td>$u(1-u^2/c^2)^2\,\ind\{|u|\le c\}$</td><td>$(1-u^2/c^2)^2\,\ind\{|u|\le c\}$</td><td>无（$e^{-\rho}$ 的面积是无穷大）</td></tr>
+</tbody></table></div>
+<p>看一个远处的点，$u=5$，也就是离中心 5 个 $s$。均值给它权重 1，和别人一样。Huber（$k=1.345$）给 $1.345/5=0.27$。Tukey（$c=4.685$）给 0，因为 5 已经超过 $c$。再看一个不太远的点，$u=2$：Huber 和 Tukey 都给约 0.67。</p>
+<p><strong>与 MLE 的联系（A07、B01）。</strong>若 $\rho=-\log f+\text{常数}$，让 $\sum\rho$ 最小就是让似然最大，M 估计就是 $f$ 的 MLE。所以很多罚法背后都有一个对数据的假设：平方对应正态，绝对值对应拉普拉斯分布。Tukey 是例外，原因见下一段。</p>
+<p>Huber 的 $\rho$ 对应的密度是 $f(u)=(1-\varepsilon)\frac1{\sqrt{2\pi}}e^{-\rho(u)}$：中间一段是正态，$|u|\gt k$ 之外换成下降得更慢的指数（拉普拉斯）尾。Tukey 的 $e^{-\rho}$ 在远处是常数，面积是无穷大，不能当概率密度，所以它不是任何分布的 MLE。</p>
+<p>为什么偏偏选这个形状？Huber 证明它有一个最优性质。设数据大部分是正态，比例 $\varepsilon$ 来自任意的坏分布 $G$，所有这样的混合合起来写成 $\{(1-\varepsilon)\Phi+\varepsilon G\}$，叫 $\varepsilon$-污染邻域。你不知道 $G$ 是什么，只能防最坏的情况。上面那个密度正是邻域里最难对付的一个，它的 Fisher 信息最小，所以叫「最不利分布」。针对它做 MLE，得到的 Huber 估计在整个邻域上最坏的渐近方差最小（这个结论要求 $G$ 左右对称）。这种「让最坏的情况尽量好」的做法叫极小极大（minimax）。</p>
+<p>$k$ 与 $\varepsilon$ 是一一对应的，由密度的总面积为 1 决定：</p>
+$$\frac{2\varphi(k)}k-2\Phi(-k)=\frac\varepsilon{1-\varepsilon}.$$
+<p>习题 5 会推导它。Python [7] 算出，$k=1.345$ 对应 $\varepsilon=0.058$：选这个 $k$，相当于准备应付约 6% 的坏数据。</p>
+
+<p><strong>渐近方差。</strong>M 估计没有现成的公式，只知道它满足「拉力抵消」的方程，怎么求方差？思路是：在真值 $\mu$ 附近把方程用一阶泰勒展开拉直，解出 $\hat\mu-\mu$。结果是一个平均除以另一个平均，分子用中心极限定理，分母用大数定律。设尺度已知（$s=1$）、$F$ 关于 $\mu$ 对称：</p>
+<div class="derive">
+$$
+\begin{aligned}
+0 &= \frac1n\sum_i\psi(x_i-\hat\mu) && \text{拉力正好抵消} \\
+&\approx \frac1n\sum_i\psi(x_i-\mu)-(\hat\mu-\mu)\,\frac1n\sum_i\psi'(x_i-\mu) && \text{在真值 }\mu\text{ 处一阶泰勒展开} \\
+\sqrt n(\hat\mu-\mu) &\approx \frac{n^{-1/2}\sum_i\psi(x_i-\mu)}{n^{-1}\sum_i\psi'(x_i-\mu)} && \text{解出 }\hat\mu-\mu\text{，两边乘 }\sqrt n \\
+&\xrightarrow{d}\N\Big(0,\ \frac{\E[\psi^2]}{(\E[\psi'])^2}\Big) && \text{分子趋于正态，分母趋于常数} \\
+\text{IF}(x) &= \frac{\psi(x-\mu)}{\E[\psi']} && \text{与 }V=\E[\text{IF}^2]\text{ 一致}
+\end{aligned}
+$$
+</div>
+<p>最后一步用了两个定理。分子是 $n$ 个独立量之和除以 $\sqrt n$，由对称性 $\E\psi=0$，中心极限定理（CLT）说它近似正态。分母是平均值，大数定律（LLN）说它靠近一个常数。Slutsky 定理允许把这个常数直接代进去。</p>
+<p>结论是：M 估计的 IF 就是 $\psi$ 本身，只差一个常数倍。<strong>选 $\psi$ 就是选影响函数</strong>，$\psi$ 有上限，影响就有上限。尺度不是 1 而是 $s$ 时，方差乘以 $s^2$，并且 $\psi$ 作用于 $u=x/s$，这里的 $x$ 从中心 $\mu$ 量起。</p>
+<p><strong>1.345 从哪来。</strong>$k$ 越小越稳健，越大越接近均值，总要选一个。常用的标准是：如果数据真的是正态，效率不能低于 95%。所以要算出效率怎么随 $k$ 变。由上面的结论，只需要在 $\N(0,1)$ 下算两个期望，$\E[\psi']$ 和 $\E[\psi^2]$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\psi'] &= \P(|Z|\le k)=2\Phi(k)-1 && \psi\text{ 的斜率中间是 1，两端是 0} \\
+\E[\psi^2] &= \int_{-k}^kz^2\varphi(z)\,dz+2k^2\Phi(-k) && \text{中间 }\psi=z\text{，两端 }\psi=\pm k \\
+\int_{-k}^kz^2\varphi\,dz &= \big[-z\varphi(z)\big]_{-k}^k+\int_{-k}^k\varphi\,dz=2\Phi(k)-1-2k\varphi(k) && \text{分部积分，用到 }\varphi'(z)=-z\varphi(z) \\
+\text{效率}(k) &= \frac{1/V(\text{Huber})}{1/V(\text{均值})}=\frac{(2\Phi(k)-1)^2}{2\Phi(k)-1-2k\varphi(k)+2k^2\Phi(-k)} && \text{均值的 }V=1\text{，相除就是效率} \\
+k=1.345\text{：}&\ \frac{0.82137^2}{0.82137-0.43435+0.32314}=\frac{0.67466}{0.71016}=0.9500 && \text{代入 }k\text{，正好 95\%}
+\end{aligned}
+$$
+</div>
+<p>所以 1.345 不是经验数字，它就是「正态下恰好保留 95% 效率」的那个 $k$。Python [7] 反过来解 $\text{效率}(k)=0.95$，得到 1.3450。Tukey 的 4.685 也是这样来的，是 95% 效率对应的 $c$。想更稳健，可以取 $k=1$，效率降到 0.903；想更准，取 $k=2$，效率是 0.990。</p>
+<p><strong>Tukey 的代价。</strong>Tukey 能完全不理会远处的点，代价是 $\sum\rho$ 不再是碗形（凸）的，可能有好几个坑。「拉力抵消」的方程也就可能有几个解，从不同的地方出发，会停在不同的坑里。标准做法是从一个扛得住坏点的起点出发：估位置时用中位数加 MAD，做回归时用 3.7 节的 S 估计或 LTS。这正是 3.7 节 MM 估计的思路。</p>
+
+<div class="viz" id="viz-psi">
+  <p class="viz-title"><span class="viz-no">图 6</span>ρ、ψ 与权重函数；调参常数与正态效率</p>
+  <p class="viz-desc">四种估计各自怎么对待远处的点，为稳健又付出多少代价，都在这两张图里。左图的横轴是标准化残差 $u$，用按钮切换纵轴：惩罚 $\rho$、拉力 $\psi$ 或权重 $w$。右图是 Huber 与 Tukey 在正态下的渐近效率怎么随调参常数变化，Huber 曲线的横轴读作 $k$，Tukey 曲线的横轴读作 $c$。圆点为当前取值，虚线为 0.95。</p>
+  <div class="controls" id="ctl-psi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-psi-f" style="height:340px"></div>
+    <div class="sc-chart" id="ch-psi-e" style="height:340px"></div>
+  </div>
+  <div id="ro-psi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用左上的按钮在「$\psi(u)$」与「权重 $w(u)$」之间切换，比较 $|u|=5$ 处四种估计给出的权重。</li>
+      <li>把 $k$ 调到 1.345、$c$ 调到 4.685，读出两者的效率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>LS 的 $\psi$ 是没有尽头的直线，权重恒为 1，再远的点也一视同仁。LAD 的 $\psi$ 只有 $\pm1$，权重 $1/|u|$ 在 0 附近冲到无穷大。Huber 在 $|u|\le k$ 内权重为 1，外面按 $k/|u|$ 衰减，但不会到 0。Tukey 在 $|u|>c$ 时权重为 0。</li>
+      <li>常数越大，效率越高，因为估计越接近均值。$k=1.345$、$c=4.685$ 处都恰好达到 0.95。读数里的最不利污染比例 $\varepsilon$ 随 $k$ 增大而减小：$k$ 越大，说明你预期的坏数据越少。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 IRLS 与尺度的同时估计</h3>
+<p>M 估计的方程 $\sum\psi(u_i)=0$ 解不出现成的公式：权重取决于 $\mu$，$\mu$ 又取决于权重。办法是来回算。先猜一个 $\mu$，算出每个点的权重；用这些权重求加权平均，得到新的 $\mu$；再算权重，直到不再变化。这叫迭代重加权最小二乘（iteratively reweighted least squares，IRLS）。</p>
+<p>它的依据是把 $\psi(u)=w(u)\,u$ 代入估计方程，方程就变成一个加权平均：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sum_i\psi(u_i) &= \sum_iw(u_i)\,u_i=\frac1s\sum_iw_i\,(x_i-\mu)=0 && \psi(u)=w(u)u\text{，}w_i=w\big((x_i-\mu)/s\big) \\
+\Rightarrow\ \mu &= \frac{\sum_iw_ix_i}{\sum_iw_i} && \text{先把 }w_i\text{ 当作已知数，解出 }\mu \\
+\mu^{(t+1)} &= \frac{\sum_iw_i^{(t)}x_i}{\sum_iw_i^{(t)}},\quad w_i^{(t)}=w\Big(\frac{x_i-\mu^{(t)}}{s}\Big) && \text{用当前 }\mu^{(t)}\text{ 算权重，再求加权平均}
+\end{aligned}
+$$
+</div>
+<p>这样来回算，会不会越算越差？只要尺度 $s$ 固定，就不会：每走一步，总惩罚 $\sum\rho$ 都只会变小或不变。证明的思路是：在当前位置造一个二次函数，它处处不低于真正的目标，只在当前位置和目标相等；走到这个二次函数的最低点，真正的目标也必然不会上升。</p>
+<p>二次函数怎么造？令 $g(v)=\rho(\sqrt v)$（$v=u^2\ge0$），也就是把惩罚看成残差平方的函数。对 Huber 与 Tukey，$g'(v)=\psi(\sqrt v)/(2\sqrt v)=w(\sqrt v)/2$，残差越大权重越小，所以它随 $v$ 单调不增。斜率越来越小，说明 $g$ 是凹函数，整条曲线都在切线下方。用在当前点 $v_0=u_0^2$ 的切线上：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\rho(u) &= g(u^2)\le g(u_0^2)+\tfrac12w(u_0)\,(u^2-u_0^2) && \text{凹函数在切线下方，切线斜率是 }\tfrac12w(u_0) \\
+\sum_i\rho(u_i(\mu)) &\le \underbrace{\sum_i\Big[\rho(u_i^{(t)})+\tfrac12w_i^{(t)}\big(u_i(\mu)^2-(u_i^{(t)})^2\big)\Big]}_{Q(\mu\mid\mu^{(t)})} && \text{对所有点相加；}\mu=\mu^{(t)}\text{ 时取等号} \\
+\mu^{(t+1)} &= \argmin_\mu Q(\mu\mid\mu^{(t)})=\frac{\sum w_i^{(t)}x_i}{\sum w_i^{(t)}} && Q\text{ 是二次函数，最低点就是加权平均} \\
+\textstyle\sum\rho(u_i(\mu^{(t+1)})) &\le Q(\mu^{(t+1)}\mid\mu^{(t)})\le Q(\mu^{(t)}\mid\mu^{(t)})=\textstyle\sum\rho(u_i(\mu^{(t)})) && \text{目标}\le Q\text{；}Q\text{ 取最小；起点处相等}
+\end{aligned}
+$$
+</div>
+<p>最后一行从左读到右：新位置的目标不超过 $Q$，$Q$ 在新位置最小，在旧位置又等于旧目标，所以目标没有上升。这种论证叫优化–最小化（majorize–minimize）。它的缩写也是 MM，但和 3.7 节的 MM 估计是两回事。</p>
+<p>Huber 的 $\rho$ 是凸的，只有一个最低点，尺度固定时，IRLS 从任何起点出发都会走到那里。Tukey 只保证目标值下降，可能停在局部的坑里。</p>
+<p><strong>尺度也要从数据里估。</strong>$\psi$ 作用于 $u=(x-\mu)/s$，阈值 $k=1.345$ 的意思是「1.345 个 $s$」。所以 $s$ 必须与数据同单位，而且本身要稳健，否则崩溃点会被它拉低。三种常见做法：</p>
+<ol>
+  <li><strong>先算好，不再动。</strong>取 $s=1.4826\,\text{MAD}$，整个迭代中固定。做法简单，崩溃点 50%。本章的位置估计（图 7 与 Python [2]）用它。本章的 Huber <em>回归</em>（图 8 与 Python [8]）稍有不同：从 OLS 起步，每轮用当前残差的 $1.4826\,\text{MAD}$ 重估尺度。尺度在变，上面「总惩罚不会上升」的保证就不适用了。</li>
+  <li><strong>和位置一起解。</strong>Huber 的「Proposal 2」联立两个方程：$\sum\psi(u_i)=0$ 定 $\mu$，$\frac1n\sum\psi(u_i)^2=\E_\Phi[\psi(Z)^2]$ 定 $s$。第二个方程要求 $\psi^2$ 的样本平均，等于数据真是标准正态时该有的值。</li>
+  <li><strong>写进同一个目标一起优化。</strong>sklearn 的 <code>HuberRegressor</code> 用的是 Owen（2007）的目标：
+  $$\min_{\bm w,\sigma}\sum_i\big[\sigma+H_\epsilon\big(\frac{y_i-\bm x_i\T\bm w}\sigma\big)\sigma\big]+\alpha\|\bm w\|^2$$
+  这里 $\bm w$ 是回归系数，不是权重；$\sigma$ 是尺度；最后一项是岭回归那样的惩罚。$H_\epsilon$ 是阈值为 $\epsilon$（默认 1.35）的 Huber 函数，二次部分写成 $z^2$ 而不是 $z^2/2$。它的好处是对系数与尺度联合起来是凸的，不会卡在局部的坑里。</li>
+</ol>
+
+<div class="box example">
+  <div class="box-title">手算：7 个 1 分钟收益的均值、中位数、MAD 与 Huber 估计</div>
+  <p>数据（bp）：$-4,\,-2,\,0,\,1,\,3,\,7,\,40$，最后一个是坏 tick。$k=1.345$。</p>
+  <p class="step"><b>第 1 步</b>均值 $=45/7=6.4286$；中位数 = 第 4 个 = 1。坏 tick 把均值拉得很偏：7 个点里有 5 个在均值左边。</p>
+  <p class="step"><b>第 2 步</b>$|x_i-1|=5,3,1,0,2,6,39$，排序后是 $0,1,2,3,5,6,39$，正中间的是 3，所以 MAD = 3。$s=1.4826\times3=4.4478$，Huber 阈值 $ks=1.345\times4.4478=5.9823$：残差绝对值超过 5.98 bp 的点被降权。</p>
+  <p class="step"><b>第 3 步</b>第 1 次迭代，$\mu^{(0)}=1$：残差 $-5,-3,-1,0,2,6,39$。前五个 $|r|\le5.9823$，权重 1；$r=6$ 的权重 $5.9823/6=0.9970$；$r=39$ 的权重 $5.9823/39=0.1534$。$\sum w_ix_i=(-4-2+0+1+3)+0.9970\times7+0.1534\times40=-2+6.979+6.136=11.115$，$\sum w_i=5+0.9970+0.1534=6.1504$，$\mu^{(1)}=11.115/6.1504=1.8072$。</p>
+  <p class="step"><b>第 4 步</b>第 2 次迭代，$\mu^{(1)}=1.8072$：残差 $-5.807,-3.807,-1.807,-0.807,1.193,5.193,38.193$。只有最后一个超过阈值，$w=5.9823/38.193=0.1566$。$\mu^{(2)}=\frac{5+0.1566\times40}{6+0.1566}=\frac{11.265}{6.1566}=1.8298$。</p>
+  <p class="step"><b>第 5 步</b>第 3 次：$w_7=5.9823/38.170=0.1567$，$\mu^{(3)}=11.269/6.1567=1.8304$，之后不再变化。停下来的地方同时满足两个式子：$\mu=\frac{5+40w}{6+w}$（位置由权重决定）和 $w=\frac{5.9823}{40-\mu}$（权重由位置决定）。</p>
+  <p class="step"><b>第 6 步</b>对比：均值 6.43、中位数 1、Huber 1.83、两端各去 1 个的截尾均值 $(−2+0+1+3+7)/5=1.80$；Tukey biweight（$c=4.685$，$cs=20.84$）给坏 tick 权重 0，得 0.74。坏 tick 在均值里算 1 个完整的点，在 Huber 里只算约 0.16 个，在 Tukey 里不算。图 7 默认就是这组数据，Python [2] 输出同样的三步。</p>
+</div>
+
+<div class="viz" id="viz-irls">
+  <p class="viz-title"><span class="viz-no">图 7</span>IRLS 迭代过程</p>
+  <p class="viz-desc">把上面的手算一步步演出来：权重怎么变，估计值怎么跟着走。数据是算例的 7 个点，坏 tick 的值可调；尺度固定为 $s=1.4826\,\text{MAD}$，从中位数出发。左图画出第 $t$ 步所用的权重：点越大、标注的数字越大，权重越高。竖虚线是这一步之前的 $\mu^{(t-1)}$，竖实线是这一步算出的 $\mu^{(t)}$。右图的横轴是迭代次数，纵轴是 Huber 与 Tukey 的 $\mu^{(t)}$，水平虚线标出均值与中位数。</p>
+  <div class="controls" id="ctl-irls"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-irls-p" style="height:330px"></div>
+    <div class="sc-chart" id="ch-irls-t" style="height:330px"></div>
+  </div>
+  <div id="ro-irls"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用默认数据把「迭代步 $t$」从 1 拖到 3，对照算例第 3–5 步的数字。</li>
+      <li>切换到 Tukey，再把「坏 tick 的值」从 40 调到 15。看右图中 Huber 与 Tukey 两条线最后停在哪里。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Huber：第 1 步得 1.8072，第 2 步 1.8298，第 3 步 1.8304，之后不动；坏 tick 的权重约 0.15–0.16。</li>
+      <li>Tukey：坏 tick 太远（$|r|>cs$），权重为 0。估计收敛到 0.74，比 Huber 更接近中位数，也接近去掉坏 tick 后 6 个点的平均 0.83。</li>
+      <li>坏 tick 调到 15 时，它不再算「远」，Tukey 给它正的权重，估计从 0.74 升到 1.67。Huber 的最终值仍是 1.8304，与 40 时完全相同。原因是只要坏 tick 比估计值高出 $ks\approx5.98$ 以上（这里就是大于约 $1.83+5.98=7.81$），它的拉力就被截在 $k$，放在 15 还是 40 没有区别。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5–3.6</summary>
+  <p>(a) 写出 Huber 估计在 $k\to\infty$ 与 $k\to0$ 时的极限。(b) 为什么 IRLS 用中位数做起点，而不用均值？(c) 某 M 估计的 $\psi(u)=\tanh(u)$，它的权重函数是什么？影响有界吗？</p>
+  <p><strong>答</strong>：(a) $k\to\infty$ 时没有点被降权，就是均值。$k\to0$ 时拉力只剩方向，$\psi\propto\operatorname{sign}$，就是中位数。(b) Huber 是凸的，起点不影响结果，只影响速度。Tukey 不是凸的，起点决定停在哪个坑里：均值可能已被坏点拉走，从它出发，可能把坏点当成主体。(c) $w(u)=\tanh(u)/u$。因为 $|\psi|\le1$，影响有上限。</p>
+</details>
+
+<h3>3.7 稳健回归：杠杆点、LTS 与 MM</h3>
+<p>第 2 节里坏 tick 毁掉的不只是标准差，还有对冲用的回归斜率。把 M 估计搬到回归上，能不能救回来？只要把「离中心多远」换成「离回归线多远」：$\hat{\bm\beta}=\argmin\sum_i\rho(r_i/s)$，残差 $r_i=y_i-\bm x_i\T\bm\beta$。求导得到估计方程 $\sum_i\psi(r_i/s)\bm x_i=\bm0$。解法照旧是 IRLS，只是每一步从求加权平均，变成解一个加权最小二乘：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sum_iw_i\,r_i\,\bm x_i &= \bm0,\quad w_i=w(r_i/s) && \psi(u)=w(u)u \\
+\bm\beta^{(t+1)} &= (X\T W^{(t)}X)^{-1}X\T W^{(t)}\bm y && \text{加权最小二乘，}W=\operatorname{diag}(w_i)\text{ 把权重排在对角线上} \\
+\text{IF}\big((\bm x,y)\big) &= \psi\Big(\frac{y-\bm x\T\bm\beta}{s}\Big)\,s\,\big(\E[\psi'\,\bm x\bm x\T]\big)^{-1}\bm x && \text{和 3.5 一样的泰勒展开，多乘一个 }\bm x
+\end{aligned}
+$$
+</div>
+<p>最后一行是关键。影响由两部分相乘：$\psi$ 管残差，有上限；末尾的 $\bm x$ 却没有上限。一个在 $x$ 方向很远的点叫<strong>杠杆点</strong>，它仍然有无限的影响力。</p>
+<p>更糟的是，坏杠杆点会「隐身」。它把回归线拉向自己，自己的残差就变小，权重接近 1，看上去反而是个好点。所以 Huber 回归的崩溃点仍是 $1/n$：只要 $x$ 放得足够远，一个点就能毁掉它。这在加密数据里很常见：某交易所把 BTC 错印成 +20%，而 ETH 当时正常。用 BTC 解释 ETH 时，这个点在自变量方向上是极端值。第 2 节毁掉 β 的那对坏 tick，就是这种杠杆点。</p>
+<p><strong>LTS（最小截尾二乘，Rousseeuw 1984）</strong>换了一个思路：不给每个点打折，而是干脆只听一半点的意见。对任意一条候选线，把残差平方从小到大排好，只加最小的 $h$ 个；让这个和最小的线，就是 LTS：</p>
+$$\hat{\bm\beta}_{\text{LTS}}=\argmin_{\bm\beta}\sum_{i=1}^hr^2_{(i)}(\bm\beta),\qquad h=\Big\lfloor\frac{n+p+1}2\Big\rfloor,$$
+<p>其中 $r^2_{(1)}\le\cdots\le r^2_{(n)}$ 是排序后的残差平方，$p$ 为系数个数，$h$ 比 $n$ 的一半稍多。</p>
+<p>为什么崩溃点约 50%？设坏点有 $m\lt n-h$ 个。任何 $h$ 个点里都至少有 $h-m$ 个好点，而 $h-m\gt 2h-n\ge p$（$h=\lfloor(n+p+1)/2\rfloor$ 时 $2h-n\ge p$）。$p$ 个好点就足以把一条线「钉住」。如果系数跑到无穷大，这些好点的残差平方会跟着爆炸，这条线的目标值不可能最小。所以 LTS 的估计<em>有界</em>。</p>
+<p>有界不等于接近真值。被选中的 $h$ 个点不一定全是好点：一簇坏点加上部分好点，可能凑出更小的目标值，图 8 里会看到这种情况。</p>
+<p><strong>怎么算。</strong>不可能把所有的 $h$ 点组合都试一遍。FAST-LTS 算法反复做一个动作，叫 C 步（concentration step，集中步）：用当前的线算残差，取最小的 $h$ 个点，拿它们重新拟合一条线。下面说明为什么每做一次，目标只会变小或不变：</p>
+<div class="derive">
+$$
+\begin{aligned}
+&H_{\text{new}}=\{h\text{ 个使 }r_i^2(\bm\beta_{\text{old}})\text{ 最小的点}\},\quad\bm\beta_{\text{new}}=\text{OLS}(H_{\text{new}}) && \text{一次 C 步：先挑点，再重拟合} \\
+&\sum_{i\in H_{\text{new}}}r_i^2(\bm\beta_{\text{new}})\le\sum_{i\in H_{\text{new}}}r_i^2(\bm\beta_{\text{old}})\le\sum_{i\in H_{\text{old}}}r_i^2(\bm\beta_{\text{old}}) && \text{两个不等号的理由见下}
+\end{aligned}
+$$
+</div>
+<p>第一个不等号：在 $H_{\text{new}}$ 这些点上，重新拟合的 OLS 残差平方和最小，不会比旧的线差。第二个不等号：旧的线不变，$H_{\text{new}}$ 挑的是残差最小的 $h$ 个点，总和不会比旧的那组大。</p>
+<p>目标值只降不升，而 $h$ 点子集的个数有限，所以走有限步就会停。但停下来的地方只是局部最优，实际做法是从很多组随机抽的 $p$ 个点出发，各跑一遍，取最好的。</p>
+<p>LTS 的代价是不准：崩溃点做到 50% 时，正态下的效率只有约 7%。下面两种方法各有取舍。</p>
+<ul>
+  <li><strong>MM 估计</strong>（Yohai 1987）把稳健和准确分成两步拿。第一步用一个崩溃点高的方法，得到起点和稳健的尺度 $\hat s$。常用的是 S 估计：选一条线，让残差的某种稳健尺度最小；也可以用 LTS。第二步固定 $\hat s$，从这个起点出发，做 Tukey $c=4.685$ 的 M 估计。崩溃点继承自第一步，50%；效率由第二步决定，95%。</li>
+  <li><strong>RANSAC</strong>（random sample consensus，随机抽样一致）来自计算机视觉。反复随机抽几个点拟合一条线，数一数有多少点离线足够近，这些点叫「内点」；取内点最多的那条线，再用它的内点重新拟合。它很管用，但「足够近」的阈值要人为设定，sklearn 默认用 $y$ 的 MAD。它也没有正式的统计性质。</li>
+</ul>
+<p>Python [8] 用 $n=100$ 个点比较这些方法，真实 β = 1.2。数据干净时，OLS 得到的截距和斜率是 (+0.05, 1.227)。然后分别放进两种坏点：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>10 个 $y$ 方向离群（ETH 错误报价 +25%）：截距, 斜率</th><th>10 个坏杠杆点（BTC 错印 +20%、ETH 不动）：斜率</th></tr></thead>
+<tbody>
+<tr><td>OLS</td><td>+2.40, 1.119</td><td>0.236</td></tr>
+<tr><td>Huber（手写）</td><td>+0.30, 1.175</td><td>0.220</td></tr>
+<tr><td>Huber（sklearn）</td><td>+0.24, 1.166</td><td>0.212</td></tr>
+<tr><td>RANSAC</td><td>−0.23, 1.173</td><td>1.147</td></tr>
+<tr><td>LTS</td><td>−0.57, 1.132</td><td>1.132</td></tr>
+</tbody></table></div>
+<p>坏在 $y$ 方向时，OLS 的截距被抬到 +2.40，Huber 基本挡住了。坏在 $x$ 方向时，<strong>Huber 对杠杆点无能为力</strong>，斜率和 OLS 一样掉到 0.2 左右，RANSAC 与 LTS 的斜率仍在 1.13 以上。</p>
+
+<div class="viz" id="viz-reg">
+  <p class="viz-title"><span class="viz-no">图 8</span>OLS vs Huber vs LTS：拖动坏点的位置</p>
+  <p class="viz-desc">把一簇坏点拖到不同方向，看哪条线跟着跑。横轴是 BTC 日收益（%），纵轴是 ETH 日收益（%），共 60 个点，真实 $\beta=1.2$（灰虚线）。其中 $m$ 个是坏点，聚集在 $(x_b,y_b)$ 附近（叉号）。蓝线是 OLS。橙线是 Huber，从 OLS 起步、每轮用残差 MAD 重估尺度。绿线是 LTS，用 FAST-LTS 算，$h=\lfloor(n+3)/2\rfloor$。点越透明，Huber 最终给它的权重越小。</p>
+  <div class="controls" id="ctl-reg"></div>
+  <div class="sc-chart" id="ch-reg" style="height:400px"></div>
+  <div id="ro-reg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认是杠杆点（$x_b=20$，$y_b=0$）。把「坏点 BTC 收益 $x_b$」拖到 0、「坏点 ETH 收益 $y_b$」拖到 25，就变成 $y$ 方向离群。</li>
+      <li>回到杠杆点，把坏点个数 $m$ 从 1 加到 15。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$y$ 方向离群（$x_b\approx0$）：OLS 主要是截距被抬高。Huber 与 LTS 都接近真实线，因为坏点离线很远，Huber 给它们的权重很小。</li>
+      <li>杠杆点（$x_b=20$），坏点越多，Huber 越像 OLS。$m=1$ 时 OLS 斜率已降到约 0.5–0.75，Huber 还能抵抗一部分（大约 0.9–1.25）：单独一个坏点放在 20 还不够远，没能把线拉到身边，残差大，权重小。$m=3$ 时 Huber 通常已降到 0.5–0.9。$m=6$ 时一般与 OLS 几乎重合（约 0.1–0.3），坏点权重接近 1：坏点把线拉到身边，残差变小，就不再被降权。</li>
+      <li>LTS 在 $m\le9$ 时通常保持在约 0.9–1.6。$m=12$（20%）与 $m=15$（25%）时，它<em>可能</em>被带偏到斜率约 0。有的样本会偏、有的不会，多重新采样几次就能看到。原因是坏点簇加上 $x$ 接近 0 的正常点，能凑出一条残差更小的水平线。这和「崩溃点约 50%」不矛盾：崩溃点只保证系数不会跑到无穷大，不保证它接近真值。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.8 稳健协方差：MCD 与稳健马氏距离</h3>
+<p>组合优化（D05）与多维异常检测（A16）都要先估协方差矩阵，而样本协方差的崩溃点是 0。它还有一个更隐蔽的问题，叫<strong>掩蔽效应</strong>：异常点把自己藏起来。一簇异常点会把 $\hat\Sigma$ 撑大，画出来的 97.5% 椭圆跟着变大，恰好把这簇点也包了进去。再用经典马氏距离去查，就认不出它们。</p>
+<p>要打破这个循环，得先找到一批可信的点，只用它们估协方差。什么样的点可信？挤得最紧的那一半。</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">最小协方差行列式（MCD，Rousseeuw 1984）</div>
+  <p>在所有大小为 $h$ 的子集 $H$ 中，找样本协方差 $S_H$ 行列式最小的那个，用它的均值和协方差：$\hat{\bm\mu}_{\text{MCD}}=\bar{\bm x}_H$，$\hat\Sigma_{\text{MCD}}=c_h\,S_H$。$c_h$ 是一个放大系数，因为只取中间一半的点，协方差会偏小。$h=\lfloor(n+p+1)/2\rfloor$ 时崩溃点约 50%。</p>
+  <p>为什么看行列式？$\det S_H$ 正比于数据椭球体积的平方，行列式越小，点挤得越紧。所以 MCD 找的是「最紧凑的一半数据」。</p>
+</div>
+<p>子集太多，同样不能一个个试。MCD 也用 C 步：先随便选 $h$ 个点，算出均值和协方差；量所有点的马氏距离，取最近的 $h$ 个；再重算。</p>
+<p><strong>C 步定理</strong>（Rousseeuw–Van Driessen 1999）保证每一步都不会变差。给定子集 $H_1$ 及其均值和协方差 $(T_1,S_1)$，计算所有点的距离 $d_1^2(i)=(\bm x_i-T_1)\T S_1^{-1}(\bm x_i-T_1)$，取最小的 $h$ 个组成 $H_2$，它的均值和协方差是 $(T_2,S_2)$，则 $\det S_2\le\det S_1$。</p>
+<p>证明的思路是：先算出 $H_1$ 的距离总和正好是 $hp$，$H_2$ 挑的是最近的点，总和不会超过它；再把「距离总和小」翻译成「行列式小」。中间要借用一个过渡矩阵 $\tilde S$：点用新的 $H_2$，中心仍用旧的 $T_1$。迹 $\operatorname{tr}$ 是矩阵对角线之和。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sum_{i\in H_1}d_1^2(i) &= \operatorname{tr}\Big(S_1^{-1}\sum_{i\in H_1}(\bm x_i-T_1)(\bm x_i-T_1)\T\Big)=\operatorname{tr}(S_1^{-1}\,hS_1)=hp && \operatorname{tr}(AB)=\operatorname{tr}(BA) \\
+\sum_{i\in H_2}d_1^2(i) &\le hp && H_2\text{ 取的是最小的 }h\text{ 个距离} \\
+\tilde S &= \tfrac1h\textstyle\sum_{i\in H_2}(\bm x_i-T_1)(\bm x_i-T_1)\T,\quad\operatorname{tr}(S_1^{-1}\tilde S)\le p && \text{上一行除以 }h\text{，写成迹} \\
+\det(S_1^{-1}\tilde S) &\le \Big(\tfrac1p\operatorname{tr}(S_1^{-1}\tilde S)\Big)^p\le1 && \text{几何平均}\le\text{算术平均} \\
+S_2 &= \tilde S-(T_2-T_1)(T_2-T_1)\T\preceq\tilde S\ \Rightarrow\ \det S_2\le\det\tilde S\le\det S_1 && T_2=\bar{\bm x}_{H_2}
+\end{aligned}
+$$
+</div>
+<p>第一行：每个距离是一个数，数等于它自己的迹，换序之后，中间求和的部分正好是 $h$ 乘以 $H_1$ 的协方差 $S_1$。第四行：行列式是特征值的乘积，迹是特征值的和，所以几何平均不超过算术平均，就变成行列式不超过迹的平均的 $p$ 次方。第五行：把中心从旧的 $T_1$ 换成 $H_2$ 自己的均值 $T_2$，散布只会变小。</p>
+<p>最后一行里，$A\preceq B$ 的意思是 $B-A$ 半正定：不管看哪个方向，$A$ 的波动都不比 $B$ 大。所以行列式也不比 $B$ 的大。第四行的 $\det(S_1^{-1}\tilde S)\le1$ 就是 $\det\tilde S\le\det S_1$，接起来就得到定理。</p>
+<p><strong>FAST-MCD 算法</strong>把 C 步组织起来：从数百个随机的 $p+1$ 点子集出发，各做两次 C 步；保留行列式最小的 10 个，继续迭代到不再变化；取其中最好的。得到的结果还要做两步修正：</p>
+<ol>
+  <li><strong>放大到正确的尺度。</strong>最紧凑的 $h$ 个点，协方差当然偏小。办法是乘以 $c=\operatorname{med}_id^2(i)/\chi^2_{p,0.5}$，让距离平方的中位数和正态数据应有的中位数（$\chi^2_p$ 的中位数）一致。这叫一致性修正。</li>
+  <li><strong>多用一些好点，提高效率。</strong>只用一半的点太浪费。现在有了可信的距离，就把 $d^2\le\chi^2_{p,0.975}$ 的点都留下，重算均值与协方差。去掉了最外面的 2.5%，协方差又会略微偏小，再乘以截断正态的修正因子 $0.975/F_{\chi^2_{p+2}}(\chi^2_{p,0.975})$，$p=2$ 时为 1.1045。这叫重加权。</li>
+</ol>
+<p>sklearn 的 <code>MinCovDet</code> 流程类似，也是 FAST-MCD 加重加权。不同的是，它对原始估计的一致性修正用一个解析公式算出的因子（Croux–Haesbroeck 型），而不是上面的 $\operatorname{med}_id^2/\chi^2_{p,0.5}$。</p>
+<p>Python [9] 给出一个例子。BTC、ETH 的日波动是 3.2% 和 4.0%，相关 0.8。500 天里有 10%，也就是 50 天，来自同一个故障数据源，报的是 BTC 约 +5%、ETH 约 −5%。单看一个币，5% 的涨跌很平常；奇怪的是方向相反，两个平时一起动的币不该这样。</p>
+<ul>
+  <li><strong>相关系数</strong>：真值 0.8。经典估计被拉低到 0.549，手写 FAST-MCD 是 0.820，sklearn MinCovDet 是 0.808。</li>
+  <li><strong>找异常</strong>：以 $\chi^2_{2,0.975}=7.378$ 为界，经典马氏距离在 50 个异常中只标出 7 个，这就是掩蔽；稳健距离 50 个全部标出。</li>
+  <li><strong>最小方差组合里 BTC 的权重</strong>：真值 1.000，因为这组参数下 $\sigma_{12}=\sigma_1^2$，加入 ETH 降不了风险。经典估计给 0.740，误以为两个币能互相分散；MCD 给 1.066，更接近真值。权重超过 1 的意思是：BTC 买到 106.6%，同时卖空 6.6% 的 ETH。</li>
+</ul>
+
+<div class="viz" id="viz-mcd">
+  <p class="viz-title"><span class="viz-no">图 9</span>MCD 椭圆 vs 经典协方差椭圆</p>
+  <p class="viz-desc">看异常簇怎么骗过经典椭圆，又怎么被稳健椭圆抓出来。数据是 300 个 (BTC, ETH) 日收益，比例 $\varepsilon$ 的点来自 $(d,-d)$ 附近的异常簇（叉号）。左图画出两种方法的 97.5% 椭圆：经典是蓝虚线，MCD 重加权是橙实线；橙色点的稳健距离超过 $\sqrt{\chi^2_{2,0.975}}=2.72$。右图每个点的横坐标是经典马氏距离，纵坐标是稳健马氏距离，两条虚线都在 2.72。落在左上角的点，就是经典方法漏掉、稳健方法抓到的。</p>
+  <div class="controls" id="ctl-mcd"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mcd-s" style="height:360px"></div>
+    <div class="sc-chart" id="ch-mcd-d" style="height:360px"></div>
+  </div>
+  <div id="ro-mcd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「异常比例 $\varepsilon$」从 0 加到 0.25。</li>
+      <li>把「异常簇位置 $d$」从 3 调到 10。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\varepsilon=0$ 时两个椭圆几乎重合。$\varepsilon$ 增大后，经典椭圆被拉向异常簇、变圆，经典相关迅速下降：$\varepsilon=0.1$ 时约 0.44–0.53，0.25 时约 0.14–0.26。MCD 在 $\varepsilon=0.1$ 时基本不动，相关大致保持在 0.7–0.85。</li>
+      <li>$\varepsilon=0.25$ 时 MCD 也不保险：粗略地说，三到四成的样本里它会被异常簇带走，相关变成负值。原因是异常簇挤得很紧，加上主体的一部分，本身就能组成行列式更小的 $h$ 子集。</li>
+      <li>右图中，异常点的稳健距离很大，经典距离却常常低于 2.72，这就是掩蔽。$\varepsilon$ 越大，被经典方法漏掉的越多，因为椭圆被撑得更大。</li>
+      <li>$d$ 很小时异常簇与主体重叠，两种方法都难以区分（此时它们本来也不太影响协方差）。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7–3.8</summary>
+  <p>(a) 为什么 Huber 回归不能抵抗杠杆点，而 LTS 可以？(b) C 步证明中哪一步用到了「取最小的 $h$ 个」？(c) 用 MCD 估计的协方差做最小方差组合，在什么情况下是危险的？</p>
+  <p><strong>答</strong>：(a) Huber 只看残差大不大，坏杠杆点把线拉近后，自己的残差并不大，就不会被降权。LTS 只看拟合最好的 $h$ 个点：坏点少于 $n-h$ 时，每个 $h$ 子集都至少含 $h-m$ 个好点，系数跑到无穷大的线会让这些好点的残差平方爆炸，不可能中选，所以 LTS 估计有界。但它仍可能被拉到一条错误的线上（图 8）。(b) $\sum_{H_2}d_1^2\le\sum_{H_1}d_1^2=hp$。(c) 当「异常」其实是真实的市场压力日时，例如崩盘时相关性上升，MCD 会把它们剔除，低估危机中的协方差，组合会显得比实际更分散（见 3.12）。</p>
+</details>
+
+<h3>3.9 分位数回归：检查函数与线性规划</h3>
+<p>到目前为止，尾部是要被抵抗的东西。现在换一个角度：我们恰恰<em>关心</em>尾部。例如你想知道，资金费率高的时候（多头很拥挤），次日收益最坏的 5% 会差到什么程度。</p>
+<p>OLS 回答不了。它估的是「给定 $x$，$y$ 平均是多少」，只说分布的中心怎么移动。分位数回归估的是「给定 $x$，$y$ 有 5% 的可能低于多少」。把 5% 换成 25%、50%、95%，各画一条线，就能看到整个分布怎么随 $x$ 变形。</p>
+<p>做法和 OLS 一样，都是让损失最小，只是换一种罚法：正残差和负残差罚得不一样重。</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">检查函数与分位数回归（Koenker–Bassett 1978）</div>
+  $$\rho_\tau(u)=u\,\big(\tau-\ind\{u\lt0\}\big)=\begin{cases}\tau u,&u\ge0\\(\tau-1)u,&u\lt0\end{cases},\qquad\hat{\bm\beta}(\tau)=\argmin_{\bm\beta}\sum_{i=1}^n\rho_\tau(y_i-\bm x_i\T\bm\beta),\quad\tau\in(0,1).$$
+</div>
+<p>$\rho_\tau$ 叫检查函数，它给出的损失叫检查损失，也就是 pinball 损失。取 $\tau=0.05$ 算两个残差。你报的 5% 分位数是 −5%。实际跌到 −7%，残差是 −2，罚 $0.95\times2=1.9$。实际是 −3%，残差是 +2，只罚 $0.05\times2=0.1$。同样差 2 个百分点，跌破的代价是没跌破的 19 倍，所以线会被压到很低的位置，直到跌破的点只剩约 5%。</p>
+<p><strong>为什么最小化它得到分位数？</strong>B01 只给了结论，这里推导。先看没有 $x$ 的情形，只选一个数 $q$ 去预测 $Y$。思路是写出平均损失，对 $q$ 求导，令导数为 0：</p>
+<div class="derive">
+$$
+\begin{aligned}
+R(q) &= \E\rho_\tau(Y-q)=\tau\int_q^\infty(y-q)\,dF(y)+(1-\tau)\int_{-\infty}^q(q-y)\,dF(y) && \text{按 }y\text{ 在 }q\text{ 的哪边拆开} \\
+R'(q) &= -\tau\big(1-F(q)\big)+(1-\tau)F(q) && \text{端点处 }y=q\text{，没有贡献} \\
+&= F(q)-\tau && \text{化简} \\
+R'(q)=0\ &\Rightarrow\ F(q)=\tau\ \Rightarrow\ q^*=F^{-1}(\tau) && R''(q)=f(q)\ge0\text{，是最小值} \\
+\text{条件版本：}\ &\min_g\E\big[\rho_\tau(Y-g(X))\big]\Rightarrow g^*(x)=Q_\tau(Y\mid X=x) && \text{对每个 }x\text{ 分别最小化}
+\end{aligned}
+$$
+</div>
+<p>导数那一行可以这样理解。把 $q$ 往右移一点，右边的点离得近了，每个少罚 $\tau$，这些点占比例 $1-F(q)$；左边的点离得远了，每个多罚 $1-\tau$，占比例 $F(q)$。两边打平的位置，就是 $F(q)=\tau$。</p>
+<p>用到有限的样本上，结论是：<strong>大约 $\tau$ 比例的点落在拟合线下方</strong>。准确的说法是，设 $N_-$、$N_0$ 分别为负残差与零残差的个数，最优解满足 $N_-\le n\tau\le N_-+N_0$。它来自对截距的次梯度条件。检查函数在 0 处有尖角，没有普通的导数，次梯度就是尖角处的替代品。</p>
+<p><strong>怎么算：线性规划。</strong>检查函数有尖角，没有 OLS 那样的现成公式。但它是由两段直线拼成的，这类问题可以改写成线性规划（linear programming，LP）：目标和约束都是线性的，有成熟的求解器。改写的办法是把每个残差拆成正的部分和负的部分，$y_i-\bm x_i\T\bm\beta=u_i^+-u_i^-$，$u_i^\pm\ge0$。残差是 5，就写成 $5-0$；是 −1，就写成 $0-1$。正的部分按 $\tau$ 罚，负的部分按 $1-\tau$ 罚：</p>
+$$\min_{\bm\beta\in\R^p,\ \bm u^\pm\in\R^n_{\ge0}}\ \tau\,\bm 1\T\bm u^++(1-\tau)\,\bm 1\T\bm u^-\quad\text{s.t.}\quad X\bm\beta+\bm u^+-\bm u^-=\bm y.$$
+<p>最优时每个点的两部分至少有一个是 0，也就是 $u_i^+u_i^-=0$，因为同时为正只会白白增加惩罚。这时目标正好等于 $\sum\rho_\tau(r_i)$。</p>
+<p>线性规划有一个有用的性质。满足约束的区域是一个多面体，最优解总可以在它的某个顶点上取到。对这个问题，顶点对应「有 $p$ 个残差为 0」，原因见自测 3.9–3.10 (b)。所以<strong>分位数回归线一定可以选成恰好穿过 $p$ 个数据点</strong>，一元回归就是穿过两个点。这给了手算的办法：把所有穿过两个点的线都试一遍。</p>
+<p>Python 用 <code>scipy.optimize.linprog</code> 求解，它调用的求解器叫 HiGHS；再与 sklearn 的 <code>QuantileRegressor(alpha=0)</code> 对照。</p>
+
+<div class="box example">
+  <div class="box-title">手算：5 个点的中位数回归（$\tau=0.5$）</div>
+  <p>$x$ = 前一日的某个信号（1–5），$y$ = 当日收益（%）：$(1,3),(2,0),(3,1),(4,4),(5,12)$。最后一天是一次大涨。</p>
+  <p class="step"><b>第 1 步</b>$\tau=0.5$ 时 $\rho_{0.5}(u)=|u|/2$：目标是让绝对残差之和的一半最小。候选线穿过两个点，共 $\binom52=10$ 条。</p>
+  <p class="step"><b>第 2 步</b>过点 2 与点 4：斜率 $(4-0)/(4-2)=2$，截距 $0-2\times2=-4$，线 $\hat y=-4+2x$。残差 $3-(-2)=5$，$0$，$1-2=-1$，$0$，$12-6=6$。检查损失 $=\frac12(5+1+6)=6.0$。</p>
+  <p class="step"><b>第 3 步</b>对比两条候选：过点 1 与点 3（$\hat y=4-x$）的残差 $0,-2,0,4,13$，损失 9.5；过点 3 与点 4（$\hat y=-8+3x$）的残差 $8,2,0,0,5$，损失 7.5。逐一枚举 10 条，最小的是 6.0。</p>
+  <p class="step"><b>第 4 步</b>检查上下的点数：线下方有 $N_-=1$ 个点（点 3），线上有 $N_0=2$ 个点（点 2、4），$n\tau=2.5$，满足 $1\le2.5\le3$。</p>
+  <p class="step"><b>第 5 步</b>对比 OLS：$\hat y=-2.6+2.2x$，它被最后一天的大涨往上拉，检查损失是 7.0。把最后一天的 12 改成 120，OLS 斜率会从 2.2 变成 23.8；中位数回归的斜率仍是 2，因为残差的符号没有变。Python [10] 用 LP 与 sklearn 都得到 $(-4,2)$、损失 6.0。图 10 选「5 点算例」、把 $\tau$ 设为 0.5 可以复现。</p>
+</div>
+
+<p><strong>系数的解释。</strong>$\beta_j(\tau)=\partial Q_\tau(Y\mid\bm x)/\partial x_j$：其他变量不变，$x_j$ 增加一个单位，$Y$ 的 $\tau$ 分位数移动多少。每个 $\tau$ 有自己的一组系数。</p>
+<p>不同 $\tau$ 的斜率为什么会不一样？看一个常用的模型：$Y=\bm x\T\bm\alpha+(\bm x\T\bm\gamma)\,\varepsilon$，其中 $\bm x\T\bm\gamma>0$。在本节和 3.10 节，$\varepsilon$ 不再是污染比例，而是随机噪声，它与 $\bm x$ 独立，分布函数是 $F_\varepsilon$。这叫位置–尺度模型：$\bm x\T\bm\alpha$ 决定中心在哪里，$\bm x\T\bm\gamma$ 决定波动有多大，两样都随 $\bm x$ 变。它的分位数是：</p>
+<div class="derive">
+$$
+\begin{aligned}
+Q_\tau(Y\mid\bm x) &= \bm x\T\bm\alpha+(\bm x\T\bm\gamma)\,F_\varepsilon^{-1}(\tau) && \bm x\text{ 固定时，}Y\text{ 只是 }\varepsilon\text{ 放大再平移，分位数跟着变} \\
+\Rightarrow\ \bm\beta(\tau) &= \bm\alpha+\bm\gamma\,F_\varepsilon^{-1}(\tau) && \text{把 }\bm x\text{ 前面的系数合并}
+\end{aligned}
+$$
+</div>
+<p>如果波动不随 $x$ 变（同方差，$\bm\gamma$ 只有截距分量），所有分位数线平行，只有截距不同。如果 $x$ 越大波动越大（异方差），各条线往右会离得越来越远：和中位数线相比，低分位数的线偏向下，高分位数的线偏向上，张开成一把「扇子」。</p>
+<p>本章用一个模拟来演示。$x$ 是资金费率 $f$，单位是 bp / 8 小时，多数在 0–10，拥挤时 20 以上。$y$ 是次日收益（%），$y=0.02f+(2.5+0.10f)\varepsilon$，$\varepsilon$ 是缩放到方差为 1 的 $t_5$。按上面的公式，真实斜率是 $\beta_1(\tau)=0.02+0.10\,q_\tau$，$q_\tau$ 是 $\varepsilon$ 的 $\tau$ 分位数：</p>
+<ul>
+  <li>$\tau=0.05$：$q_\tau=-1.561$，$\beta_1=-0.136$。资金费率每高 1 bp，最坏 5% 的门槛再低 0.136 个百分点。</li>
+  <li>$\tau=0.5$：$\beta_1=0.02$。中位数几乎不动。</li>
+  <li>$\tau=0.95$：$\beta_1=0.176$。最好 5% 的门槛反而更高。</li>
+</ul>
+<p>把 $f$ 从 0 加到 20 bp：中位数只从 0 变到 0.4%，5% 分位数却从 −3.90% 降到 −6.62%，95% 分位数从 3.90% 升到 7.42%。拥挤的多头意味着两侧都拉得更开，例如发生连环强平。OLS 只能给出 0.02 这一个数，看不到这一切。</p>
+<p>这里的数字是模拟时设定的，用来说明方法，不要当作经验事实。真实市场中资金费率与尾部的关系，需要用数据检验。</p>
+<p>分位数回归还有两个与稳健性相关的性质：</p>
+<ol>
+  <li><strong>只挡 $y$ 方向的坏点。</strong>它只看残差的正负号，所以 $y$ 方向的坏点放得多远都没关系。但坏点不能太多：估 5% 分位数时，要是超过 5% 的点错成极低的价格，线就会被带走。而且 $x$ 方向的杠杆点照样能把线拉走，崩溃点仍是 $1/n$，和 Huber 回归一样。</li>
+  <li><strong>取对数时，分位数跟着一起换算。</strong>对任何单调递增的函数 $h$，有 $Q_\tau(h(Y)\mid\bm x)=h(Q_\tau(Y\mid\bm x))$：先取对数再求分位数，等于先求分位数再取对数。原因是单调变换不改变排名。所以对数收益的分位数可以直接换算成简单收益的分位数。均值没有这个性质。要注意，这说的是分位数本身，不是直线的系数：一条直线取对数之后，一般就不再是直线了。</li>
+</ol>
+
+<div class="viz" id="viz-qr">
+  <p class="viz-title"><span class="viz-no">图 10</span>分位数回归扇形</p>
+  <p class="viz-desc">看不同分位数的线怎么张开成扇子。横轴是资金费率 $f$，纵轴是次日收益。「资金费率模拟」有 $n$ 天，次日收益 $=0.02f+(2.5+0.10f)\varepsilon$。橙线是当前 $\tau$ 的分位数回归，细线是 $\tau=0.05,0.25,0.5,0.75,0.95$ 的扇形，灰虚线为 OLS。「5 点算例」用上面的手算数据。网页里的求解器是近似的：先做迭代重加权，再在残差最小的若干点对上精确搜索。</p>
+  <div class="controls" id="ctl-qr"></div>
+  <div class="sc-chart" id="ch-qr" style="height:400px"></div>
+  <div id="ro-qr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选「5 点算例」、$\tau=0.5$：从读数里找到 $(\hat\beta_0,\hat\beta_1)$ 与检查损失，对照手算；再把 $\tau$ 调到 0.2 与 0.8。</li>
+      <li>选「资金费率模拟」，把 $\tau$ 从 0.05 拖到 0.95；多次重新采样。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>5 点算例在 $\tau=0.5$ 时得到 $\hat y=-4+2x$、损失 6.0，负 / 零 / 正残差为 1 / 2 / 2。调节 $\tau$ 时，线不是慢慢转，而是待着不动，到某个值突然跳到另一对点上，因为最优的线总可以取成穿过两个点的。$\tau\le0.2$ 和 $\tau=0.6$ 是例外：这时最优的线不止一条，图上显示的那条可能没有正好穿过两个数据点。$\tau=0.2$ 的情形见习题 6。</li>
+      <li>资金费率模拟中扇形向右张开：低 $\tau$ 的斜率为负、高 $\tau$ 的为正，中位数线与 OLS 都接近水平。这正是「资金费率越高、波动越大」的样子。重新采样时，斜率估计在真值附近波动，极端的 $\tau$（如 0.01）波动更大，因为那里没几个点。</li>
+      <li>资金费率模拟中，线下方的点所占的比例 $N_-/n$ 紧贴 $\tau$，这就是前面的 $N_-\le n\tau\le N_-+N_0$。5 点算例贴不了这么近：点太少，线上的 2 个点就占了 40%。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.10 分位数回归的推断与分位数交叉</h3>
+<p>Python [10] 用 1500 天的模拟数据估 5% 分位数的斜率，得到 −0.11，而真值是 −0.136。实际中不知道真值，怎么判断估计值有多准？需要标准误。推导的路线和 3.5 节的 M 估计一样：方差 = 拉力的方差，除以拉力变化速度的平方。只有一处不同。这里的拉力是 $\psi_\tau(u)=\tau-\ind\{u\lt0\}$，它是一个台阶，不能求导。办法是先取平均再求导，因为平均之后就变光滑了：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\bm 0 &\approx \frac1n\sum_i\psi_\tau\big(y_i-\bm x_i\T\hat{\bm\beta}\big)\bm x_i && \text{拉力近似抵消，误差 }O(p/n) \\
+\frac{\partial}{\partial\bm b}\E\big[\psi_\tau(Y-\bm x\T\bm b)\bm x\big]\Big|_{\bm b=\bm\beta(\tau)} &= -\E\big[f_{Y\mid\bm x}(\bm x\T\bm\beta(\tau))\,\bm x\bm x\T\big]=-D_1 && \text{先平均，再求导} \\
+\Var\big[\psi_\tau(Y-\bm x\T\bm\beta(\tau))\bm x\big] &= \tau(1-\tau)\,\E[\bm x\bm x\T]=\tau(1-\tau)D_0 && \text{0/1 变量的方差} \\
+\sqrt n\big(\hat{\bm\beta}(\tau)-\bm\beta(\tau)\big) &\xrightarrow{d}\N\big(\bm 0,\ \tau(1-\tau)\,D_1^{-1}D_0D_1^{-1}\big) && \text{三明治形状} \\
+\text{iid 误差：}D_1 &= f_\varepsilon\big(F_\varepsilon^{-1}(\tau)\big)D_0\ \Rightarrow\ \Var=\frac{\tau(1-\tau)}{f_\varepsilon(F_\varepsilon^{-1}(\tau))^2}D_0^{-1} && \text{密度与 }\bm x\text{ 无关}
+\end{aligned}
+$$
+</div>
+<p>第一行：最优的线上，拉力应当抵消。但 $\psi_\tau$ 是台阶，调不到正好为 0：线恰好穿过约 $p$ 个点，这 $p$ 个点会留下零头，除以 $n$ 之后是 $O(p/n)$，样本多时可以忽略。第二行：给定 $\bm x$，拉力的平均是 $\tau-F_{Y\mid\bm x}(\bm x\T\bm b)$，对 $\bm b$ 求导就出现密度 $f_{Y\mid\bm x}$。第三行：$\psi_\tau$ 是一个减去均值的 0/1 变量，方差是 $\tau(1-\tau)$。</p>
+<p>从前三行到第四行，还有和 3.5 节一样的「拉直」一步。在 $\hat{\bm\beta}(\tau)$ 处，拉力的平均约为 0。换到离它很近的真值 $\bm\beta(\tau)$ 处，平均就变成约 $D_1(\hat{\bm\beta}(\tau)-\bm\beta(\tau))$，其中 $D_1$ 来自第二行的导数。解出估计误差，两边乘 $\sqrt n$：</p>
+$$\sqrt n\big(\hat{\bm\beta}(\tau)-\bm\beta(\tau)\big)\approx D_1^{-1}\cdot\frac1{\sqrt n}\sum_i\psi_\tau(u_i)\,\bm x_i,\qquad u_i=y_i-\bm x_i\T\bm\beta(\tau).$$
+<p>右边那个和由中心极限定理近似正态，方差就是第三行的 $\tau(1-\tau)D_0$。前面乘了矩阵 $D_1^{-1}$，方差就要左右各乘一次，得到第四行。它是三明治形状：两片面包是 $D_1^{-1}$，中间夹着 $D_0$。</p>
+<p>$D_0=\E[\bm x\bm x\T]$ 只和自变量有关。$D_1$ 是同样的平均，但每个点多乘了分位数那里的密度：密度越低的地方，这个点提供的信息越少。最后一行是简单情形，方差里出现稀疏度 $s(\tau)=1/f_\varepsilon(F_\varepsilon^{-1}(\tau))$ 的平方。去掉 $x$ 只留常数项，就回到样本分位数的 $\tau(1-\tau)/f(q)^2$，与 3.1 的 $\E[\text{IF}^2]$ 一致。</p>
+<p>实际用时，难点在密度不知道，要估。三种办法：</p>
+<ul>
+  <li><strong>iid（稀疏度）法</strong>：假设每个点的噪声都来自同一个分布，与 $\bm x$ 无关，只需估一个稀疏度 $s(\tau)$。做法是看 $\tau$ 左右各挪 $h$，残差的分位数变了多少：$\hat s=\frac{\hat Q_u(\tau+h)-\hat Q_u(\tau-h)}{2h}$，这叫 Siddiqui 差商。这里的 $h$ 叫带宽，和 LTS、MCD 里的点数 $h$ 无关。$h$ 太小，差商受噪声影响大；太大，又量到了别处的密度。常用 Hall–Sheather 规则，它按样本量和 $\tau$ 算出一个折中的 $h$。这个方法只在误差与 $\bm x$ 独立时正确。</li>
+  <li><strong>核三明治（Powell）</strong>：直接估 $D_1$，只看贴着拟合线、残差不超过 $h_n$ 的那些点：$\hat D_1=\frac1{2nh_n}\sum_i\ind\{|\hat u_i|\le h_n\}\bm x_i\bm x_i\T$。某一带的点越密，说明那里的密度越高。它允许密度随 $\bm x$ 变化，所以异方差时也能用。</li>
+  <li><strong>配对 Bootstrap</strong>：完全不估密度。把整行 $(\bm x_i,y_i)$ 有放回地重抽，每次重解一遍 LP，看斜率晃多少。异方差时也能用，代价是计算量。时间序列要换成块 Bootstrap。</li>
+</ul>
+<p>选错了有什么后果？Python [10] 用异方差的资金费率模型，$n=1500$。「真值」是把实验重复 100 次，直接看斜率的标准差：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>斜率的标准误</th><th>真值</th><th>iid</th><th>核三明治</th><th>配对 Bootstrap</th></tr></thead>
+<tbody>
+<tr><td>$\tau=0.05$</td><td>0.0415</td><td>0.0280</td><td>0.0443</td><td>0.0483</td></tr>
+<tr><td>$\tau=0.5$</td><td>0.0142</td><td>0.0121</td><td>0.0165</td><td>0.0153</td></tr>
+</tbody></table></div>
+<p>iid 公式在下尾低估了约三分之一，会让你把噪声当成发现。原因是：资金费率高的日子波动更大，分位数附近的点更稀，而这些日子离 $x$ 的中心最远，恰恰对斜率影响最大。iid 公式却假设它们和其他日子一样。</p>
+<p><strong>分位数交叉。</strong>有 25% 的可能低于 −2%，却有 30% 的可能低于 −2.5%，这在逻辑上说不通。但每个 $\tau$ 是单独求解的，没有任何东西保证 $\hat Q_{0.25}(x)\le\hat Q_{0.30}(x)$ 对所有 $x$ 成立。两条估计出来的直线斜率略有不同，延长下去就会相交。样本小、两个 $\tau$ 挨得近、$x$ 在边缘或超出数据范围时，最容易发生。Python [10] 用 $n=60$ 分别拟合 $\tau=0.25$ 与 0.30，在 $f\in[-3,30]$ 上出现交叉的样本占 0.525，超过一半。</p>
+<p>三种补救办法：</p>
+<ul>
+  <li><strong>重排</strong>（rearrangement，Chernozhukov–Fernández-Val–Galichon 2010）：在每个 $x$ 上，把估计出的几个分位数从小到大重新排序。结果一定单调。把所有 $\tau$ 合起来看，它离真实分位数曲线的总误差也不会比重排前更大。</li>
+  <li><strong>联合估计</strong>：几个 $\tau$ 一起估，加上不许交叉的约束。</li>
+  <li><strong>换一个天然不交叉的模型</strong>，例如位置–尺度模型。</li>
+</ul>
+
+<div class="viz" id="viz-qrc">
+  <p class="viz-title"><span class="viz-no">图 11</span>系数随 $\tau$ 的曲线与置信带</p>
+  <p class="viz-desc">看资金费率的影响在分布的不同位置有多不一样，以及估得有多准。横轴是 $\tau=0.05,0.10,\dots,0.95$，纵轴是资金费率的斜率 $\hat\beta_1(\tau)$，带是 95% 置信区间，算法可选。黑虚线为真实的 $\beta_1(\tau)$。灰色水平线与灰带是 OLS 斜率及其 95% 区间，用的是允许噪声大小不一的 HC0 标准误。选「同方差」时，波动固定为 3，不随 $f$ 变。求解器与图 10 相同。为控制计算量，Bootstrap 的每次重拟合省掉了最后的精确搜索，斜率与精确解可相差约 0.02（$n=400$、$\tau=0.05$），极端 $\tau$ 或小样本时更大。</p>
+  <div class="controls" id="ctl-qrc"></div>
+  <div class="sc-chart" id="ch-qrc" style="height:380px"></div>
+  <div id="ro-qrc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「同方差」与「异方差」之间切换。</li>
+      <li>选「异方差」，依次点「iid（稀疏度）」「核三明治」「配对 Bootstrap」，比较 $\tau=0.05$ 处区间的宽度；再把「天数 $n$」从 400 调到 2000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>同方差时，$\hat\beta_1(\tau)$ 在 0.02 附近水平波动，与 OLS 一致：资金费率只移动整个分布，不改变形状。异方差时，曲线从左下到右上，穿过 OLS 的水平线。OLS 只抓住了中间，两头完全错过。</li>
+      <li>只看一个样本，三种方法谁的区间最窄并不固定，因为标准误本身也是估出来的。但平均而言，异方差下 iid 偏窄，因为它没有考虑资金费率高的日子里，分位数附近的点更稀。上面 Python [10] 的表就是一个例子：$\tau=0.05$ 的真值是 0.0415，iid 只给出 0.0280，核三明治 0.0443，Bootstrap 0.0483。</li>
+      <li>三种区间都在两端变宽，因为尾部的数据稀，稀疏度大。$n$ 从 400 调到 2000 时区间明显收窄：核三明治的半宽大致从 0.1–0.4 降到 0.06–0.08，对应的真实 95% 半宽约 0.16 与 0.07。小样本时，连半宽本身都很不稳定。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.9–3.10</summary>
+  <p>(a) $\tau=0.9$ 时，一个残差为 +2 的点和一个残差为 −2 的点各贡献多少检查损失？(b) 为什么分位数回归解一定能穿过 $p$ 个数据点？(c) 若误差 iid 且 $\varepsilon\sim\N(0,1)$，$\tau=0.5$ 与 $\tau=0.05$ 的斜率方差之比是多少？</p>
+  <p><strong>答</strong>：(a) 正残差罚 $0.9\times2=1.8$，负残差罚 $0.1\times2=0.2$。(b) LP 的最优值可以在顶点取得。这个 LP 有 $n$ 个等式约束，每个数据点一个，所以顶点处最多有 $n$ 个变量不为 0。$p$ 个回归系数占掉 $p$ 个名额，$2n$ 个非负变量 $u_i^+$、$u_i^-$ 里最多只剩 $n-p$ 个不为 0。残差不为 0 的点至少要用掉一个名额，所以这样的点最多 $n-p$ 个。剩下至少 $p$ 个点的 $u_i^+=u_i^-=0$，残差正好是 0，线就穿过它们。(c) 用 $\tau(1-\tau)/f(q)^2$ 相除，$D_0^{-1}$ 消掉了：$\frac{0.25/\varphi(0)^2}{0.0475/\varphi(1.645)^2}=\frac{1.571}{4.466}=0.352$。5% 分位数的斜率方差约为中位数的 2.8 倍。</p>
+</details>
+
+<h3>3.11 金融应用：条件 VaR 的分位数回归</h3>
+<p>VaR 本身就是一个条件分位数：知道到昨天为止的一切，今天的收益有 $\tau$ 的可能低于多少？写成公式是 $-\text{VaR}_t(\tau)=Q_\tau(r_t\mid\mathcal F_{t-1})$，$\mathcal F_{t-1}$ 是到昨天为止的信息。</p>
+<p>传统做法分两步。第一步用 GARCH 或 EWMA 估计今天的波动率 $\sigma_t$。第二步<em>假设</em>收益除以波动率之后服从某个分布，通常是正态，再取它的分位数。问题出在第二步：真实的尾巴比正态厚，假设错了，1% 这种极端水平的 VaR 就报低了。5% 水平上差别很小，正态甚至会略微报高。</p>
+<p>分位数回归把第二步的假设换成估计。设 $r_t=\sigma_tz_t$，$z_t$ 独立同分布（iid），那么</p>
+$$Q_\tau(r_t\mid\mathcal F_{t-1})=\sigma_t\,F_z^{-1}(\tau)\quad\Rightarrow\quad\text{用 }r_t=\beta_0+\beta_1\hat\sigma_t+u_t\text{ 做 }\tau\text{ 分位数回归}，$$
+<p>左边说，收益的分位数等于波动率乘以 $z$ 的分位数 $F_z^{-1}(\tau)$，是波动率的一条直线。所以拿波动率当自变量做分位数回归，$\hat\beta_1$ 直接估计 $F_z^{-1}(\tau)$，不需要知道 $z$ 是正态还是 $t$。</p>
+<p><strong>CAViaR</strong>（conditional autoregressive VaR，条件自回归 VaR，Engle–Manganelli 2004）更进一步，连波动率模型也省了，让分位数自己递推。例如对称绝对值形式 $q_t=\beta_0+\beta_1q_{t-1}+\beta_2|r_{t-1}|$：今天的分位数取决于昨天的分位数，和昨天涨跌了多少。参数用 $\min\sum_t\rho_\tau(r_t-q_t(\bm\beta))$ 估计。递推使目标不再是凸的，要从多个起点做数值优化。</p>
+<p><strong>与回测的联系。</strong>模型正确时，每天突破的概率都是 $\tau$，而且用昨天的信息猜不出今天会不会突破，也就是 $\E[I_t-\tau\mid\mathcal F_{t-1}]=0$。分位数回归的一阶条件是它的弱化版：只保证 $I_t-\tau$ 平均约为 0，并且和回归里用到的自变量不相关，管不到没放进回归的信息。Kupiec 检验（C06）只看突破的总次数，看不出突破是不是扎堆。Engle–Manganelli 的动态分位数（dynamic quantile，DQ）检验补上了这一点：拿 $I_t-\tau$ 对前几天的突破与 $q_t$ 做回归，检验系数是否全为 0。如果前几天突破能预测今天突破，系数就不是 0。</p>
+<p>另外两章的方法可以和它配合：</p>
+<ul>
+  <li><strong>C06 的极值理论（extreme value theory，EVT）</strong>擅长 $\tau=0.1\%$ 这种极端水平。这时窗口内只有寥寥几个观测，而分位数回归的 IF 正比于 $1/f(q)$，估计会非常不稳。二者可以结合，例如先用 GARCH 去掉波动率的变化，再用广义帕累托分布（GPD）拟合尾部；或者用极值分位数回归。</li>
+  <li><strong>C07 的共形分位数回归（conformalized quantile regression，CQR）</strong>给分位数回归加上覆盖率保证。它以分位数回归的上下界为起点，在一批没参与训练的校准数据上，看真实值越界了多少：$E_i=\max\{\hat q_{\text{lo}}(x_i)-y_i,\ y_i-\hat q_{\text{hi}}(x_i)\}$，再按这个量修正区间。这个保证要求数据可交换，也就是打乱顺序不影响分布。收益序列做不到，需要 C07 的自适应共形（adaptive conformal inference，ACI）。</li>
+</ul>
+<p>Python [11] 比较四种 1% VaR。数据用 GARCH(1,1)-$t_5$ 模拟 BTC 日收益，$\alpha=0.08$、$\beta=0.90$，长期年化波动 60%，按 365 天折算即日波动 3.14%。分位数回归用过去 500 天的数据估计，每 20 天重估一次。四种方法都在 2500 个样本外日上检验。目标突破率是 1%，Kupiec 的 p 值越小，越说明突破率不对。</p>
+<p>表里的「路径」，是用一组随机数模拟出来的一段收益序列。表中的突破率和 Kupiec 检验来自同一条路径；最后一列另外模拟 8 条路径，把突破率取平均，受运气的影响更小，比较方法时以它为准：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>怎么做</th><th>突破率</th><th>Kupiec 检验</th><th>8 条路径平均</th></tr></thead>
+<tbody>
+<tr><td>历史模拟</td><td>取过去 250 天收益的 1% 分位数</td><td>1.68%</td><td>$p=0.002$</td><td>1.45%</td></tr>
+<tr><td>正态 + EWMA</td><td>EWMA 波动率乘以正态分位数</td><td>1.52%</td><td>$p=0.015$</td><td>1.88%</td></tr>
+<tr><td>分位数回归</td><td>对 EWMA 的 $\hat\sigma_t$ 做分位数回归</td><td>1.36%</td><td>$p=0.086$</td><td>1.28%</td></tr>
+<tr><td>清洗后的历史模拟</td><td>先压掉极端日，再做历史模拟</td><td>2.44%</td><td>$p\lt0.001$</td><td>2.02%</td></tr>
+</tbody></table></div>
+<p>分位数回归最接近目标。清洗后的历史模拟最差，突破率是目标的两倍多：把极端日当坏数据处理掉，等于把要估计的东西删了。$\tau=5\%$ 时四种方法都在 4.6%–4.9%，没什么差别，因为 5% 分位数还不算很深的尾部。</p>
+
+<div class="viz" id="viz-var">
+  <p class="viz-title"><span class="viz-no">图 12</span>条件 VaR 回测：命中率</p>
+  <p class="viz-desc">检查四种 VaR 报得准不准：理想情况下，实际亏损超过 VaR 的天数正好占目标比例。数据是 GARCH(1,1)-$t_\nu$ 模拟的 2000 天 BTC 日收益，长期日波动 3.14%，前 500 天为初始窗口，后 1500 天样本外。左图画最后 500 天的收益与所选方法的 $-\text{VaR}$，叉号为突破。右图是四种方法的突破率，虚线为目标。四种方法与上表相同：历史模拟用 250 天；EWMA 取 $\lambda=0.94$；分位数回归是 $r_t\sim\hat\sigma^{\text{EWMA}}_t$，用 500 天滚动窗口、每 20 天重估，求解器与图 10 相同；「清洗」是缩尾，把超出中位数 $\pm3\hat\sigma_{\text{MAD}}$ 的收益压回这条边界，$\hat\sigma_{\text{MAD}}=1.4826\,\text{MAD}$。</p>
+  <div class="controls" id="ctl-var"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-var-t" style="height:350px"></div>
+    <div class="sc-chart" id="ch-var-b" style="height:350px"></div>
+  </div>
+  <div id="ro-var"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>选目标 1%，把「残差 $t_\nu$ 的自由度」设为 $\nu=4$，重新采样 4–5 次，记录右图各方法的突破率。</li>
+      <li>把 $\nu$ 调到 30（接近正态），看清洗还有没有坏处；再切换到 $\tau=5\%$。</li>
+      <li>左图选「历史模拟」，看叉号是散开的还是扎堆的。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\nu=4$、$\tau=1\%$：清洗后的历史模拟大约在 1.9%–3.2%，大多数时候最高，因为它把真正的大跌日压小了。正态 + EWMA 大约 1.4%–2.5%，也偏高，因为正态的尾巴太薄。分位数回归（约 1.0%–1.9%）与 250 天历史模拟（约 1.2%–1.7%）都较接近 1%。</li>
+      <li>单条路径上谁更近，因样本而异，排序偶尔会颠倒。1500 天里预计只有 15 次突破，突破率的标准误就有约 0.26 个百分点。要比较方法，得像 Python [11] 那样多跑几条路径再平均，那里分位数回归更近。</li>
+      <li>$\nu=30$ 时清洗不再造成损失，它与历史模拟几乎相同，因为接近正态时很少有日子会超出 3 倍 MAD 尺度。正态 + EWMA 与分位数回归都在目标附近波动，大约 0.6%–2.1% 与 0.9%–1.6%。</li>
+      <li>$\tau=5\%$ 时各方法在 4.4%–7% 之间，历史模拟一般偏高（5.2%–7%）。相对目标最多偏到约 1.4 倍，而 1% 时最多约 3 倍。尾部的假设主要影响极端分位数。</li>
+      <li>历史模拟的 VaR 曲线反应迟缓：波动率已经上升，它还在用过去 250 天的平静数据，于是突破成串出现。这种扎堆 Kupiec 检验看不到，DQ 检验能看到。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.12 何时不该用稳健方法</h3>
+<p>稳健统计的整套工具都基于一个假设：离群点是<em>污染</em>，来自另一个我们不关心的分布 $G$。在金融中，这个假设经常不成立。2020 年 3 月、2022 年的连环清算中，BTC 单日跌幅远超「3 个 MAD」。那不是数据错误，那就是风险本身。下面三种场合要特别小心：</p>
+<ul>
+  <li><strong>风险度量（VaR、期望损失 ES、保证金、压力测试）</strong>：尾部事件就是要估计的对象。「清洗后历史模拟」把极端日压小后，1% VaR 的突破率在 Python [11] 中达到 2.44%。期望损失（expected shortfall，ES）会低估得更严重，因为它正是超过 VaR 的那些日子的平均亏损。用 MAD 代替 SD 再乘以正态分位数，也会系统性地低估厚尾分布的 1% 分位数。</li>
+  <li><strong>相关性与组合</strong>：危机中各资产一起跌，相关性上升（A16 的尾部依赖）。MCD 把这些日子当作离群剔除，得到的是「正常时期的协方差」。组合在最需要分散化的时候，反而看起来最分散。</li>
+  <li><strong>收益来源</strong>：许多加密策略的盈亏集中在少数几天，例如趋势策略的大赚日、卖波动率策略的大亏日。用中位数或 Huber 估计这类策略的期望收益，会把真正决定盈亏的日子降权。</li>
+</ul>
+<p><strong>加密市场与传统市场的差别。</strong>在美国股票市场，坏 tick 大多在进入数据库前就被处理掉了。各交易所的成交汇总到统一行情（consolidated tape）。全国最优买卖价（national best bid and offer，NBBO）给出一个公认的参考价。明显错误的成交可以由交易所按规则撤销（clearly erroneous trade）。个股有涨跌幅区间（limit up–limit down，LULD），整个市场还有熔断。</p>
+<p>加密市场没有这些。它 7×24 交易，交易所分散，没有统一行情。单个交易所的「插针」（价格瞬间跳开又回来）通常不会被取消，在那家交易所上它就是真实成交，可能触发强平并引起连锁清算。所以加密数据的使用者要自己判断什么算坏数据。指数与标记价格通常取多个交易所价格的中位数，这本身就是稳健的位置估计。两类市场的共同点是厚尾与波动聚集。</p>
+<p>合理的流程是<strong>先检测、再判断、后决定</strong>：</p>
+<ol>
+  <li><strong>检测</strong>：用稳健方法（MAD、MCD、LTS 残差）<em>找出</em>异常点。</li>
+  <li><strong>判断</strong>：结合数据来源，看它是哪一种。坏 tick 的特征是各交易所价格不一致、成交量为零、下一分钟回到原价。真实行情的特征是各交易所一致，伴随强平与成交量放大。</li>
+  <li><strong>决定</strong>：坏 tick 修正或删除。真实行情保留，并用分位数回归、EVT 这类<em>直接建模尾部</em>的方法处理。</li>
+</ol>
+<p>还有一个用法：同一个量，经典方法和稳健方法都算一遍。两者差很多，本身就是一个有价值的信号，说明结论取决于少数几个点。</p>
+
+<details class="quiz"><summary>自测 3.11–3.12</summary>
+  <p>(a) 若 $r_t=\sigma_tz_t$，$z\sim$ 标准化 $t_5$，用正态分位数计算 1% VaR 会怎样？(b) 分位数回归 VaR 的一阶条件与回测有什么关系？(c) 举一个应该用稳健方法、一个不该用的加密市场场景。</p>
+  <p><strong>答</strong>：(a) 标准化 $t_5$ 的 1% 分位数为 $-2.606$，正态为 $-2.326$。用正态算，VaR 低估约 11%，实际突破率会高于 1%。(b) 一阶条件说，样本内突破比例 ≈ $\tau$，并且突破与回归变量不相关。回测要求的正是这两点：突破的总次数对，而且突破不能被预测。后一点一阶条件只保证了一部分，它只管回归里用到的那些变量。(c) 应该用：把多个交易所的成交价合成指数价格时，用中位数剔除单个交易所的错价。不该用：估计永续合约的强平风险或保证金时，把闪崩日降权。</p>
+</details>
+
+<details class="verify" id="verify-d09">
+  <summary>验证：手算算例（MAD、Huber IRLS、中位数与分位数的 IF、5 点分位数回归）、渐近方差与效率、1.4826 / 1.345 / 4.685、最不利分布、崩溃偏差、C 步单调性、MCD、分位数回归的一阶条件与渐近方差</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛行使用固定种子）；Python 参考值来自 <code>code/D09_robust.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-8">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li>影响函数 $\text{IF}(x)=\frac{d}{d\varepsilon}T((1-\varepsilon)F+\varepsilon\delta_x)$ 说的是一个点能推动估计多少，平方后取平均就是渐近方差 $V=\E[\text{IF}^2]$。均值是 $x-\mu$，没有上限；$\tau$ 分位数是 $(\tau-\ind\{x\le q\})/f(q)$，有上限，但在尾部很大；M 估计是 $\psi(x)/\E\psi'$。</li>
+    <li>崩溃点说的是坏多少数据会彻底失控。均值、SD、OLS、样本协方差为 0；中位数、MAD、LTS、MCD 约 50%；$\alpha$ 截尾均值为 $\alpha$。影响有上限不等于崩溃点高。尺度估计的崩溃点会传给位置估计。</li>
+    <li>效率说的是数据干净时要付多少代价。正态下中位数 $2/\pi$，MAD 约 37%，Huber（$k=1.345$）与 Tukey（$c=4.685$）95%。数据厚尾（$t_\nu$，$\nu\lesssim4.7$）或有污染时，稳健估计反而更准。</li>
+    <li>$1.4826=1/\Phi^{-1}(0.75)$，乘上它，MAD 在正态下就是 $\sigma$ 的估计。Huber 估计是「中间正态、两端拉普拉斯」分布的 MLE，在污染邻域上让最坏的情况尽量好（minimax）。</li>
+    <li>IRLS 反复做加权平均 $\mu\leftarrow\sum w_ix_i/\sum w_i$。因为 $g(v)=\rho(\sqrt v)$ 是凹函数，尺度固定时，目标值每步都不会上升。尺度也要从数据里估，而且本身必须稳健。</li>
+    <li>回归 M 估计挡不住杠杆点。LTS 只听拟合得最好的一半点，MCD 只听挤得最紧的一半点。两者都用 C 步计算，目标值单调不增，崩溃点约 50%。MM 估计同时拿到 50% 崩溃点与 95% 效率。</li>
+    <li>分位数回归让检查损失最小。$\E\rho_\tau(Y-q)$ 的导数为 $F(q)-\tau$，所以最小点是 $\tau$ 分位数。它是线性规划，解可以取成穿过 $p$ 个点。渐近方差 $\tau(1-\tau)D_1^{-1}D_0D_1^{-1}$，iid 时含稀疏度 $1/f(F^{-1}(\tau))$。异方差下用核三明治或配对 Bootstrap。注意分位数交叉。</li>
+    <li>VaR 是条件分位数，用分位数回归或 CAViaR 估计，不需要假设残差分布。极端点本身就是你要的信号时，不要降权。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>中位数 / MAD</td><td>快速、稳健的中心与波动；多交易所价格合成</td><td>对称（MAD）；主体占多数</td><td>数据干净、正态时不够准；分布偏向一边时，中位数不等于均值</td><td>Huber、Qn</td></tr>
+<tr><td>Huber M 估计</td><td>大体正态、少量离群</td><td>稳健的尺度；离群主要在 $y$ 方向</td><td>杠杆点；坏数据接近一半</td><td>MM、LTS</td></tr>
+<tr><td>Tukey biweight</td><td>离群点应被完全忽略</td><td>要有好的起点</td><td>可能有多个解；起点本身被坏点带偏</td><td>MM 估计（用 S 估计当起点）</td></tr>
+<tr><td>LTS / MM 回归</td><td>可能有杠杆点（$x$ 方向坏数据）</td><td>坏点少于约一半</td><td>LTS 效率低；计算量随 $p$ 增大</td><td>先 LTS 诊断，再 MM</td></tr>
+<tr><td>MCD</td><td>稳健协方差、多维异常检测</td><td>$n\gg p$（样本远多于变量）；主体的点云近似椭圆形</td><td>$p$ 接近 $n$；危机日被当成离群</td><td>收缩估计（D05）、正则化 MCD</td></tr>
+<tr><td>分位数回归</td><td>关心尾部 / 整个条件分布；异方差</td><td>分位数对 $x$ 线性</td><td>$\tau$ 太极端，数据太少；杠杆点；分位数交叉</td><td>EVT（C06）、CQR（C07）、分布回归</td></tr>
+<tr><td>稳健清洗后做风险度量</td><td>只在确认是数据错误时</td><td>能区分错误与真实行情</td><td>把真实的极端行情当离群，低估 VaR / ES</td><td>直接建模尾部</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章的工具分别从前面几章长出来，又被后面几章用到。</p>
+<ul>
+  <li><strong>A07 极大似然</strong>：M 估计是它的推广，$\rho=-\log f$ 时就是 MLE。影响函数给出的渐近方差是 $\E\psi^2/(\E\psi')^2$，当 $\psi$ 取得分函数（对数似然的导数）时，就是 Fisher 信息的倒数。</li>
+  <li><strong>B01 损失函数</strong>：Huber 损失与 pinball 损失在这里分别成为 M 估计与分位数回归的 $\rho$。B07 的梯度提升可以直接用它们。</li>
+  <li><strong>A11 线性回归</strong>：杠杆值解释了回归 M 估计为什么失效，LTS 与 MM 是 OLS 的稳健替代。</li>
+  <li><strong>A16 与 D05 协方差</strong>：换上 MCD，马氏距离就变成稳健距离。D05 的协方差估计可以把 MCD 与收缩结合，但要留意 3.12 的提醒。</li>
+  <li><strong>A10 Bootstrap</strong>：为分位数回归提供不用估密度的标准误。</li>
+  <li><strong>C10 秩方法</strong>（Wilcoxon、Hodges–Lehmann）：另一族稳健方法，只用数据的排名，比较优劣时用的也是本章的 ARE。</li>
+  <li><strong>C06 极值理论与 C07 共形预测</strong>：C06 的 EVT 负责最极端的分位数，C07 的 CQR 在分位数回归上加覆盖率保证。</li>
+  <li><strong>D10 变点检测</strong>：累积和（CUSUM）一类的报警统计量对单个离群点敏感。先用本章的 MAD 做稳健标准化，可以减少把单个坏 tick 误报为变点。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>D09 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A07」「B01」与「C07」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A07：M 估计是 MLE 的推广；B01：Huber 与 pinball 损失；C07：CQR 以分位数回归为基础。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这个脚本把本章的每个结论都算了一遍，输出的编号对应正文里的 Python [n]：</p>
+<ul>
+  <li>[1]–[2]：坏 tick 对各统计量的影响；7 点算例的 MAD 与 Huber IRLS。</li>
+  <li>[3]–[5]：影响函数、敏感度曲线与渐近方差；正态 / $t_3$ / 污染正态下的效率；崩溃点。</li>
+  <li>[6]–[7]：MAD、IQR、Qn；Huber 与 Tukey 的效率与最不利分布。</li>
+  <li>[8]–[9]：手写 Huber 回归、FAST-LTS，与 sklearn <code>HuberRegressor</code>、<code>RANSACRegressor</code> 对照；手写 FAST-MCD，与 sklearn <code>MinCovDet</code> 对照。</li>
+  <li>[10]–[11]：分位数回归的 LP 解法，与 sklearn <code>QuantileRegressor</code> 对照，三种标准误与交叉；条件 VaR 回测。</li>
+</ul>
+<p>完整脚本见 <a href="code/D09_robust.py"><code>code/D09_robust.py</code></a>，运行约 50 秒。</p>
+<pre><code class="language-python" id="code-d09">"""D09 稳健统计与分位数回归：坏 tick 的影响、影响函数、崩溃点、效率、MAD、M 估计（IRLS）、
+稳健回归（Huber / LTS / RANSAC）、MCD 稳健协方差、分位数回归（LP、推断、交叉）、条件 VaR 回测。
+
+只用 numpy / scipy / scikit-learn。所有数据都是模拟的；参数量级：
+  BTC 年化波动率约 50–80%（按 365 天年化，日波动约 2.6–4.2%），ETH 略高；BTC–ETH 日收益相关约 0.7–0.9；
+  永续合约资金费率常见 ±1 bp / 8h 量级，牛市拥挤时可到 +10~+30 bp。
+"""
+import warnings
+import numpy as np
+from scipy import stats, optimize, integrate, sparse
+from sklearn.linear_model import HuberRegressor, RANSACRegressor, LinearRegression, QuantileRegressor
+from sklearn.covariance import MinCovDet
+
+warnings.filterwarnings("ignore")
+rng = np.random.default_rng(9)
+np.set_printoptions(precision=4, suppress=True)
+K_HUB, C_TUK = 1.345, 4.685
+MADC = 1 / stats.norm.ppf(0.75)          # 1.4826
+
+
+def mad(x):
+    x = np.asarray(x, float)
+    return MADC * np.median(np.abs(x - np.median(x)))
+
+
+def huber_loc(x, k=K_HUB, s=None, iters=100, path=False):
+    """Huber 位置 M 估计：尺度固定为 MAD，从中位数出发做 IRLS。"""
+    x = np.asarray(x, float); m = np.median(x); s = mad(x) if s is None else s; out = [m]
+    for _ in range(iters):
+        r = (x - m) / s
+        w = np.minimum(1.0, k / np.maximum(np.abs(r), 1e-12))
+        m_new = np.sum(w * x) / np.sum(w); out.append(m_new)
+        if abs(m_new - m) &lt; 1e-12 * s: m = m_new; break
+        m = m_new
+    return (m, out) if path else m
+
+
+def tukey_loc(x, c=C_TUK, iters=200):
+    x = np.asarray(x, float); m = np.median(x); s = mad(x)
+    for _ in range(iters):
+        u = (x - m) / (c * s); w = np.where(np.abs(u) &lt; 1, (1 - u ** 2) ** 2, 0.0)
+        m_new = np.sum(w * x) / np.sum(w)
+        if abs(m_new - m) &lt; 1e-12 * s: break
+        m = m_new
+    return m
+
+
+def trim_mean(x, a=0.1): return stats.trim_mean(x, a)
+
+
+# ---------------------------------------------------------------
+print("[1] 一个坏 tick 能做什么：500 分钟的 BTC / ETH 1 分钟收益（bp）")
+n = 500
+sb, se_, rho = 8.3, 10.3, 0.8          # 60% / 75% 年化 → 每分钟 0.6/sqrt(525600) ≈ 8.3 bp
+L = np.linalg.cholesky([[sb ** 2, rho * sb * se_], [rho * sb * se_, se_ ** 2]])
+Z = rng.standard_normal((n, 2)) @ L.T
+btc, eth = Z[:, 0].copy(), Z[:, 1]
+bad = btc.copy(); bad[250] += 500; bad[251] -= 500   # 某一分钟的成交价错印 +5%，下一分钟回到正常：一对 ±500 bp 的收益
+
+
+def summary(b, e):
+    beta = np.polyfit(b, e, 1)[0]
+    return [np.mean(b), np.std(b, ddof=1), np.median(b), mad(b), huber_loc(b), np.corrcoef(b, e)[0, 1],
+            stats.spearmanr(b, e)[0], beta]
+
+
+names = ["均值", "标准差", "中位数", "MAD·1.4826", "Huber", "Pearson 相关", "Spearman 相关", "OLS β(ETH~BTC)"]
+c0, c1 = summary(btc, eth), summary(bad, eth)
+for nm, a, b in zip(names, c0, c1):
+    print(f"    {nm:&lt;16} 干净 {a:+9.4f}    含坏 tick {b:+9.4f}")
+print("    注意：±500 的一对收益互相抵消，均值几乎不变；但标准差、相关、β 被这两个点主导。")
+
+# ---------------------------------------------------------------
+print("\n[2] 手算算例：7 个 1 分钟收益（bp），最后一个是坏 tick")
+x7 = np.array([-4, -2, 0, 1, 3, 7, 40.0])
+print(f"    均值 {x7.mean():.4f}，标准差 {x7.std(ddof=1):.4f}，中位数 {np.median(x7):.1f}")
+dev = np.abs(x7 - np.median(x7))
+print(f"    |x − 中位数| = {dev}，MAD = {np.median(dev):.1f}，s = 1.4826 × MAD = {mad(x7):.4f}")
+m_h, p_h = huber_loc(x7, path=True)
+print(f"    Huber（k = 1.345，阈值 k·s = {K_HUB * mad(x7):.4f}）IRLS 路径：{np.round(p_h[:6], 4)}，收敛到 {m_h:.4f}")
+s7 = mad(x7)
+for it in range(3):
+    m = p_h[it]; r = x7 - m; w = np.minimum(1, K_HUB * s7 / np.abs(np.where(r == 0, 1e-12, r)))
+    print(f"      第 {it + 1} 步：μ = {m:.4f}，权重 {np.round(w, 4)} → μ = Σwx/Σw = {np.sum(w * x7):.4f}/{np.sum(w):.4f} = {np.sum(w * x7) / np.sum(w):.4f}")
+print(f"    1/7 截尾均值（两端各去 1 个）{x7[1:-1].mean():.4f}；Tukey biweight {tukey_loc(x7):.4f}（坏 tick 权重为 0）")
+
+# ---------------------------------------------------------------
+print("\n[3] 影响函数与敏感度曲线（F = N(0,1)）")
+phi0 = stats.norm.pdf(0)
+print(f"    中位数 IF(3) = sign(3)/(2φ(0)) = {1 / (2 * phi0):.4f}；均值 IF(3) = 3")
+q05 = stats.norm.ppf(0.05)
+print(f"    5% 分位数 IF(−3) = (0.05 − 1)/φ(q₀.₀₅) = {(0.05 - 1) / stats.norm.pdf(q05):.4f}；IF(+3) = 0.05/φ(q) = {0.05 / stats.norm.pdf(q05):.4f}")
+z = stats.norm.ppf((np.arange(1, 2001) - 0.5) / 2000)   # 「理想」样本：分位点
+for nm, T in [("均值", np.mean), ("中位数", np.median), ("Huber", huber_loc)]:
+    sc = [(2001) * (T(np.r_[z, x0]) - T(z)) for x0 in [-3, 1, 3, 10]]
+    print(f"    敏感度曲线 SC(x) = n[T(x₁..x_(n−1), x) − T(x₁..x_(n−1))]，n = 2001，{nm}：x = −3, 1, 3, 10 → {np.round(sc, 3)}")
+avar_med = integrate.quad(lambda x: (1 / (2 * phi0)) ** 2 * stats.norm.pdf(x), -np.inf, np.inf)[0]
+meds = np.median(rng.standard_normal((20000, 201)), axis=1)
+print(f"    渐近方差 = ∫IF² dF：中位数 π/2 = {avar_med:.4f}；蒙特卡洛 n·Var(中位数)（n = 201）= {201 * meds.var():.4f}")
+
+# ---------------------------------------------------------------
+print("\n[4] 效率：Var(均值)/Var(估计量)，n = 100，各 4000 次（Var(均值) 用真值 σ²/n，厚尾下蒙特卡洛的样本方差太不稳定）")
+def huber_avar(F_pdf, k, s, lo=-np.inf, hi=np.inf):
+    """对称分布、尺度固定为 s 时 Huber 的渐近方差 s²E[ψ²]/(E[ψ'])²。"""
+    Eps2 = integrate.quad(lambda x: np.clip(x / s, -k, k) ** 2 * F_pdf(x), lo, hi, limit=200)[0]
+    Edps = integrate.quad(lambda x: F_pdf(x), -k * s, k * s)[0]
+    return s ** 2 * Eps2 / Edps ** 2
+dists = {
+    "正态": (lambda r, sz: r.standard_normal(sz), 1.0, stats.norm.pdf),
+    "t3": (lambda r, sz: r.standard_t(3, sz), 3.0, lambda x: stats.t.pdf(x, 3)),
+    "污染正态 10%×N(0,10²)": (lambda r, sz: np.where(r.random(sz) &lt; 0.1, 10, 1) * r.standard_normal(sz), 0.9 + 0.1 * 100,
+                         lambda x: 0.9 * stats.norm.pdf(x) + 0.1 * stats.norm.pdf(x, scale=10)),
+}
+for dn, (gen, var_mean, pdf) in dists.items():
+    X = gen(rng, (4000, 100))
+    vm = var_mean / 100
+    est = {"中位数": np.median(X, 1), "10% 截尾": stats.trim_mean(X, 0.1, axis=1),
+           "Huber": np.array([huber_loc(r) for r in X]), "Tukey": np.array([tukey_loc(r) for r in X])}
+    s_inf = MADC * optimize.brentq(lambda m: integrate.quad(pdf, -m, m)[0] - 0.5, 1e-6, 50)
+    a_med = var_mean * 4 * pdf(0) ** 2
+    a_hub = var_mean / huber_avar(pdf, K_HUB, s_inf)
+    print(f"    {dn:&lt;22} " + "  ".join(f"{k} {vm / v.var():.3f}" for k, v in est.items())
+          + f"   ｜解析：中位数 {a_med:.3f}，Huber {a_hub:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 崩溃点：n = 200 个 N(0,1)，把比例 ε 的点替换为 50（坏 tick）")
+base = rng.standard_normal(200)
+print("     ε     均值    10%截尾   中位数    Huber    Tukey     SD     MAD")
+for eps in [0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.45]:
+    x = base.copy(); m_ = int(round(eps * 200)); x[:m_] = 50 + 0.1 * rng.standard_normal(m_)
+    print(f"    {eps:4.2f}  {x.mean():7.3f}  {trim_mean(x):7.3f}  {np.median(x):7.3f}  {huber_loc(x):7.3f}  {tukey_loc(x):7.3f}  {x.std(ddof=1):6.2f}  {mad(x):6.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 尺度的稳健估计")
+print(f"    MAD 一致性常数 1/Φ⁻¹(0.75) = 1/{stats.norm.ppf(0.75):.6f} = {MADC:.6f}；IQR 常数 2Φ⁻¹(0.75) = {2 * stats.norm.ppf(0.75):.5f}")
+def qn(x):
+    x = np.asarray(x); n_ = len(x); d = np.abs(x[:, None] - x[None, :])[np.triu_indices(n_, 1)]
+    h = n_ // 2 + 1; kk = h * (h - 1) // 2
+    return 2.2219 * np.partition(d, kk - 1)[kk - 1]
+X = rng.standard_normal((3000, 100))
+sd_v = X.std(1, ddof=1).var()
+mad_v = np.array([mad(r) for r in X]).var(); iqr_v = (stats.iqr(X, axis=1) / 1.34898).var(); qn_v = np.array([qn(r) for r in X]).var()
+print(f"    正态下相对 SD 的效率（n = 100）：MAD {sd_v / mad_v:.3f}（渐近 0.368），IQR {sd_v / iqr_v:.3f}，Qn {sd_v / qn_v:.3f}（渐近 0.82）")
+print("    污染：比例 ε 的分钟收益来自 10 倍波动（交易所宕机后的异常报价），真实 σ = 1")
+for eps in [0, 0.02, 0.05, 0.1, 0.2]:
+    Xc = np.where(rng.random((500, 200)) &lt; eps, 10, 1) * rng.standard_normal((500, 200))
+    print(f"      ε = {eps:4.2f}：SD 中位 {np.median(Xc.std(1, ddof=1)):.3f}，MAD {np.median([mad(r) for r in Xc]):.3f}，"
+          f"IQR/1.349 {np.median(stats.iqr(Xc, axis=1)) / 1.34898:.3f}，Qn {np.median([qn(r) for r in Xc[:200]]):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[7] M 估计：ψ 函数、正态效率、Huber 是哪个分布的 MLE")
+def eff_huber(k):
+    Edps = 2 * stats.norm.cdf(k) - 1
+    Eps2 = Edps - 2 * k * stats.norm.pdf(k) + 2 * k ** 2 * stats.norm.sf(k)
+    return Edps ** 2 / Eps2
+def eff_tukey(c):
+    psi = lambda u: u * (1 - (u / c) ** 2) ** 2
+    dpsi = lambda u: (1 - (u / c) ** 2) * (1 - 5 * (u / c) ** 2)
+    Eps2 = integrate.quad(lambda u: psi(u) ** 2 * stats.norm.pdf(u), -c, c)[0]
+    Ed = integrate.quad(lambda u: dpsi(u) * stats.norm.pdf(u), -c, c)[0]
+    return Ed ** 2 / Eps2
+for k in [0.5, 1.0, 1.345, 2.0]:
+    print(f"    Huber k = {k:&lt;5}：正态效率 (Eψ')²/Eψ² = {eff_huber(k):.4f}")
+print(f"    解 eff_huber(k) = 0.95 → k = {optimize.brentq(lambda k: eff_huber(k) - 0.95, 0.5, 3):.4f}；Tukey c = 4.685 效率 {eff_tukey(4.685):.4f}"
+      f"（解 0.95 → c = {optimize.brentq(lambda c: eff_tukey(c) - 0.95, 3, 7):.4f}）")
+eps_lf = 1 - 1 / (1 + 2 * stats.norm.pdf(K_HUB) / K_HUB - 2 * stats.norm.sf(K_HUB))
+print(f"    最不利分布 f(x) = (1−ε)φ(x) 在 |x| ≤ k、拉普拉斯尾在 |x| &gt; k：k = 1.345 对应 ε = {eps_lf:.4f}")
+f_lf = lambda x: (1 - eps_lf) / np.sqrt(2 * np.pi) * np.exp(-np.where(np.abs(x) &lt;= K_HUB, x ** 2 / 2, K_HUB * np.abs(x) - K_HUB ** 2 / 2))
+print(f"    它的积分 = {integrate.quad(f_lf, -np.inf, np.inf)[0]:.6f}（= 1，确是密度）；−log f = ρ_Huber + 常数，所以 Huber 估计 = 该分布的 MLE")
+
+# ---------------------------------------------------------------
+print("\n[8] 稳健回归：ETH 日收益 ~ BTC 日收益（%），真实 β = 1.2，n = 100")
+def huber_reg(X, y, k=K_HUB, iters=200):
+    Xd = np.c_[np.ones(len(y)), X]; b = np.linalg.lstsq(Xd, y, rcond=None)[0]
+    r = y - Xd @ b; s = MADC * np.median(np.abs(r - np.median(r)))
+    for _ in range(iters):
+        r = y - Xd @ b; w = np.minimum(1, k * s / np.maximum(np.abs(r), 1e-12))
+        b_new = np.linalg.solve(Xd.T @ (w[:, None] * Xd), Xd.T @ (w * y))
+        s = MADC * np.median(np.abs(r))          # 尺度同步更新：残差的 MAD（中心取 0）
+        if np.max(np.abs(b_new - b)) &lt; 1e-10: b = b_new; break
+        b = b_new
+    return b
+def lts(X, y, h=None, starts=300, r_=None):
+    """FAST-LTS：随机 p 点子集 → C 步（取残差平方最小的 h 个点重拟合）直到不变。"""
+    r_ = r_ or np.random.default_rng(0); n_ = len(y); Xd = np.c_[np.ones(n_), X]; p = Xd.shape[1]
+    h = h or (n_ + p + 1) // 2; best = (np.inf, None)
+    for _ in range(starts):
+        idx = r_.choice(n_, p, replace=False)
+        try: b = np.linalg.solve(Xd[idx], y[idx])
+        except np.linalg.LinAlgError: continue
+        for _ in range(50):
+            H = np.argsort((y - Xd @ b) ** 2)[:h]; b_new = np.linalg.lstsq(Xd[H], y[H], rcond=None)[0]
+            if np.allclose(b_new, b): break
+            b = b_new
+        obj = np.sort((y - Xd @ b) ** 2)[:h].sum()
+        if obj &lt; best[0]: best = (obj, b)
+    return best[1]
+xb = 3.2 * rng.standard_normal(100); ye = 1.2 * xb + 1.8 * rng.standard_normal(100)
+scen = {}
+y1 = ye.copy(); y1[:10] = 25 + rng.standard_normal(10); scen["10 个 y 方向离群（ETH 错误报价 +25%）"] = (xb, y1)
+x2 = xb.copy(); y2 = ye.copy(); x2[:10] = 20 + rng.standard_normal(10); y2[:10] = rng.standard_normal(10)
+scen["10 个坏杠杆点（BTC 错印 +20%，ETH 不动）"] = (x2, y2)
+for sn, (X_, y_) in scen.items():
+    ols = np.polyfit(X_, y_, 1)[::-1]; hb = huber_reg(X_, y_)
+    skm = HuberRegressor(epsilon=1.35, alpha=0).fit(X_[:, None], y_); sk = [skm.intercept_, skm.coef_[0]]
+    rsm = RANSACRegressor(LinearRegression(), random_state=0).fit(X_[:, None], y_).estimator_; rs = [rsm.intercept_, rsm.coef_[0]]
+    lt = lts(X_, y_)
+    print(f"    {sn}（截距, 斜率）：")
+    print("      " + "，".join(f"{k} ({v[0]:+.2f}, {v[1]:.3f})" for k, v in [("OLS", ols), ("Huber 手写", hb), ("sklearn Huber", sk), ("RANSAC", rs), ("LTS", lt)]))
+print("    干净数据 OLS（截距, 斜率）= (%+.2f, %.3f)" % tuple(np.polyfit(xb, ye, 1)[::-1]))
+
+# ---------------------------------------------------------------
+print("\n[9] 稳健协方差：MCD（手写 FAST-MCD C 步 vs sklearn MinCovDet）")
+def c_step(X, H, h):
+    mu = X[H].mean(0); S = np.cov(X[H].T, bias=True)
+    d = np.einsum("ij,jk,ik-&gt;i", X - mu, np.linalg.inv(S), X - mu)
+    return np.argsort(d)[:h], np.linalg.det(S), mu, S
+def fast_mcd(X, starts=200, r_=None):
+    r_ = r_ or np.random.default_rng(1); n_, p = X.shape; h = (n_ + p + 1) // 2; cands = []
+    for _ in range(starts):
+        H = r_.choice(n_, p + 1, replace=False)
+        for _ in range(2): H, det, mu, S = c_step(X, H, h)
+        cands.append((det, H))
+    best = (np.inf,)
+    for det, H in sorted(cands, key=lambda c: c[0])[:10]:
+        dets = []
+        for _ in range(100):
+            H_new, det, mu, S = c_step(X, H, h); dets.append(det)
+            if set(H_new) == set(H): break
+            H = H_new
+        if det &lt; best[0]: best = (det, mu, S, dets)
+    det, mu, S, dets = best
+    d = np.einsum("ij,jk,ik-&gt;i", X - mu, np.linalg.inv(S), X - mu)
+    S = S * np.median(d) / stats.chi2.ppf(0.5, p)                    # 一致性修正：让距离的中位数 = χ²_p 的中位数
+    return mu, S, dets
+n9, eps9 = 500, 0.10
+sig = np.array([[3.2 ** 2, 0.8 * 3.2 * 4.0], [0.8 * 3.2 * 4.0, 4.0 ** 2]])   # BTC 3.2%、ETH 4.0% 日波动，相关 0.8
+R9 = rng.multivariate_normal([0, 0], sig, n9)
+m9 = int(eps9 * n9); R9[:m9] = rng.multivariate_normal([5, -5], 0.5 * np.eye(2), m9)   # 同一故障数据源的一簇异常观测：BTC ≈ +5%、ETH ≈ −5%
+mu_r, S_r, dets = fast_mcd(R9)
+mcd = MinCovDet(random_state=0).fit(R9)
+cor = lambda S: S[0, 1] / np.sqrt(S[0, 0] * S[1, 1])
+print(f"    真实相关 0.800；经典样本相关 {np.corrcoef(R9.T)[0, 1]:.3f}；手写 FAST-MCD {cor(S_r):.3f}；sklearn MinCovDet（含重加权）{cor(mcd.covariance_):.3f}")
+print(f"    最优起点上 C 步的协方差行列式（单调不增，{len(dets)} 步收敛）：{np.round(dets[:4], 3)} … {dets[-1]:.3f}")
+d_cl = np.einsum("ij,jk,ik-&gt;i", R9 - R9.mean(0), np.linalg.inv(np.cov(R9.T)), R9 - R9.mean(0))
+d_rb = mcd.mahalanobis(R9); cut = stats.chi2.ppf(0.975, 2)
+print(f"    χ²₂ 的 97.5% 分位 {cut:.3f}：经典马氏距离标记 {np.sum(d_cl &gt; cut)} 个（其中真异常 {np.sum(d_cl[:m9] &gt; cut)} / {m9}），稳健距离标记 {np.sum(d_rb &gt; cut)} 个（真异常 {np.sum(d_rb[:m9] &gt; cut)} / {m9}）")
+def w_minvar(S): return (S[1, 1] - S[0, 1]) / (S[0, 0] + S[1, 1] - 2 * S[0, 1])
+print(f"    两资产最小方差组合中 BTC 的权重：真实 {w_minvar(sig):.3f}，经典 {w_minvar(np.cov(R9.T)):.3f}，MCD {w_minvar(mcd.covariance_):.3f}")
+
+# ---------------------------------------------------------------
+print("\n[10] 分位数回归")
+def qr_lp(X, y, tau):
+    """线性规划：min τ·1'u⁺ + (1−τ)·1'u⁻，s.t. Xβ + u⁺ − u⁻ = y，u± ≥ 0，β 自由。"""
+    n_, p = X.shape
+    c = np.r_[np.zeros(p), tau * np.ones(n_), (1 - tau) * np.ones(n_)]
+    A = sparse.hstack([sparse.csr_matrix(X), sparse.eye(n_), -sparse.eye(n_)]).tocsr()
+    res = optimize.linprog(c, A_eq=A, b_eq=y, bounds=[(None, None)] * p + [(0, None)] * (2 * n_), method="highs")
+    return res.x[:p], res.fun
+check = lambda u, t: np.sum(u * (t - (u &lt; 0)))
+x5 = np.arange(1, 6.0); y5 = np.array([3, 0, 1, 4, 12.0]); X5 = np.c_[np.ones(5), x5]
+b5, f5 = qr_lp(X5, y5, 0.5)
+print(f"    5 点算例 τ = 0.5：LP 解 β̂ = {b5}，检查损失 {f5:.4f}；sklearn QuantileRegressor {QuantileRegressor(quantile=0.5, alpha=0, solver='highs').fit(x5[:, None], y5).intercept_:.4f}, "
+      f"{QuantileRegressor(quantile=0.5, alpha=0, solver='highs').fit(x5[:, None], y5).coef_[0]:.4f}")
+ols5 = np.polyfit(x5, y5, 1)
+print(f"    残差 {y5 - X5 @ b5}；OLS 线 截距 {ols5[1]:.2f} 斜率 {ols5[0]:.2f}，其检查损失 {check(y5 - X5 @ ols5[::-1], 0.5):.4f}")
+# 资金费率 → 次日收益：位置–尺度模型
+def sim_funding(r_, n_):
+    f = np.clip(r_.gamma(1.2, 6.0, n_) - 3.0, -5, 40)         # bp / 8h：多数在 0–10，偶尔拥挤到 20+
+    eps = r_.standard_t(5, n_) * np.sqrt(3 / 5)               # 标准化 t5
+    return f, 0.02 * f + (2.5 + 0.10 * f) * eps
+f10, r10 = sim_funding(rng, 1500); Xf = np.c_[np.ones(len(f10)), f10]
+taus = [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]
+qt = lambda t: stats.t.ppf(t, 5) * np.sqrt(3 / 5)
+print(f"    资金费率（bp/8h）→ 次日收益（%），n = 1500；真实 Q_τ = (2.5 q_τ) + (0.02 + 0.10 q_τ)·f")
+print("      τ      β̂₀     真值    β̂₁      真值    SE_iid   SE_核    SE_boot(B=100)")
+Bb = 100; bidx = rng.integers(0, len(f10), (Bb, len(f10)))
+for t in taus:
+    b, _ = qr_lp(Xf, r10, t); u = r10 - Xf @ b; n_ = len(u)
+    line = f"    {t:5.2f}  {b[0]:+7.3f}  {2.5 * qt(t):+7.3f}  {b[1]:+7.4f}  {0.02 + 0.10 * qt(t):+7.4f}"
+    if t in (0.05, 0.25, 0.5, 0.75, 0.95):
+        # Hall–Sheather 带宽 + Siddiqui 差商估计稀疏度 s(τ) = 1/f(F⁻¹(τ))
+        hs = n_ ** (-1 / 3) * stats.norm.ppf(0.975) ** (2 / 3) * ((1.5 * stats.norm.pdf(stats.norm.ppf(t)) ** 2) / (2 * stats.norm.ppf(t) ** 2 + 1)) ** (1 / 3)
+        spars = (np.quantile(u, t + hs) - np.quantile(u, t - hs)) / (2 * hs)
+        se_iid = np.sqrt(t * (1 - t) * spars ** 2 * np.diag(np.linalg.inv(Xf.T @ Xf)))
+        # Powell 核三明治：D1 = (1/n) Σ 1{|u_i| &lt; h}/(2h) x_i x_iᵀ
+        hn = (stats.norm.ppf(t + hs) - stats.norm.ppf(t - hs)) * min(u.std(), stats.iqr(u) / 1.34)
+        D1 = (Xf * ((np.abs(u) &lt; hn) / (2 * hn))[:, None]).T @ Xf / n_; D0 = Xf.T @ Xf / n_
+        se_k = np.sqrt(t * (1 - t) * np.diag(np.linalg.inv(D1) @ D0 @ np.linalg.inv(D1)) / n_)
+        bs = np.array([qr_lp(Xf[ii], r10[ii], t)[0] for ii in bidx])        # 配对 bootstrap：整行 (f, r) 有放回抽样
+        line += f"   {se_iid[1]:.4f}   {se_k[1]:.4f}   {bs[:, 1].std(ddof=1):.4f}"
+    print(line)
+mc = np.array([[qr_lp(np.c_[np.ones(1500), ff], rr, t)[0][1] for t in (0.05, 0.5)] for ff, rr in (sim_funding(rng, 1500) for _ in range(100))])
+print(f"    蒙特卡洛真值（100 个独立样本）：斜率的标准差 τ=0.05 {mc[:, 0].std(ddof=1):.4f}，τ=0.50 {mc[:, 1].std(ddof=1):.4f}")
+print("    （iid 公式假设残差密度不随 f 变化；这里尺度随 f 增大，它忽略了高 f 处密度更低、估计更不准。）")
+qrs = QuantileRegressor(quantile=0.05, alpha=0, solver="highs").fit(f10[:, None], r10)
+print(f"    sklearn QuantileRegressor(τ=0.05)：截距 {qrs.intercept_:+.4f}，斜率 {qrs.coef_[0]:+.4f}（与 LP 一致）")
+# 分位数交叉：小样本分别拟合
+cross = 0; Rr = 200; grid = np.linspace(-3, 30, 50)
+for _ in range(Rr):
+    fs, rs_ = sim_funding(rng, 60); Xs = np.c_[np.ones(60), fs]
+    b1, _ = qr_lp(Xs, rs_, 0.25); b2, _ = qr_lp(Xs, rs_, 0.30)
+    cross += np.any(np.c_[np.ones(50), grid] @ b1 &gt; np.c_[np.ones(50), grid] @ b2)
+print(f"    分位数交叉：n = 60，τ = 0.25 与 0.30 分别拟合，在 f ∈ [−3, 30] 上出现交叉的比例 {cross / Rr:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[11] 条件 VaR：GARCH(1,1)-t5 模拟的 BTC 日收益，滚动 500 天窗口，每 20 天重估")
+def garch_t(r_, T, omega, a, b, nu=5):
+    s2 = omega / (1 - a - b); r = np.empty(T); sig = np.empty(T)
+    for t in range(T):
+        sig[t] = np.sqrt(s2); r[t] = sig[t] * r_.standard_t(nu) * np.sqrt((nu - 2) / nu); s2 = omega + a * r[t] ** 2 + b * s2
+    return r, sig
+sd_d = 0.60 / np.sqrt(365) * 100                          # 年化 60%（365 天）→ 日 3.14%
+def ewma(r, lam=0.94):
+    v = np.empty(len(r)); v[0] = r[:50].var()
+    for t in range(1, len(r)): v[t] = lam * v[t - 1] + (1 - lam) * r[t - 1] ** 2
+    return np.sqrt(v)                                      # v[t] 只用到 t−1 为止的信息
+def kupiec(x, n_, p):
+    pi = x / n_; l0 = (n_ - x) * np.log(1 - p) + x * np.log(p)
+    l1 = (n_ - x) * np.log(1 - pi) + (x * np.log(pi) if x &gt; 0 else 0)
+    return stats.chi2.sf(-2 * (l0 - l1), 1)
+def backtest(r_, tau, T=3000, W=500):
+    r, sig = garch_t(r_, T, sd_d ** 2 * 0.02, 0.08, 0.90); s = ewma(r)
+    q = {k: np.full(T, np.nan) for k in ["历史模拟", "正态+EWMA", "分位数回归(EWMA)", "清洗后历史模拟"]}
+    for t0 in range(W, T, 20):
+        win = slice(t0 - W, t0); rw, sw = r[win], s[win]
+        bq, _ = qr_lp(np.c_[np.ones(W), sw], rw, tau)
+        for t in range(t0, min(t0 + 20, T)):
+            q["历史模拟"][t] = np.quantile(r[t - 250:t], tau)
+            q["正态+EWMA"][t] = stats.norm.ppf(tau) * s[t]
+            q["分位数回归(EWMA)"][t] = bq[0] + bq[1] * s[t]
+            w250 = r[t - 250:t]; med, md = np.median(w250), mad(w250)      # 「清洗」：缩尾到中位数 ± 3·MAD（把极端日当成坏数据）
+            q["清洗后历史模拟"][t] = np.quantile(np.clip(w250, med - 3 * md, med + 3 * md), tau)
+    return r[W:], {k: v[W:] for k, v in q.items()}
+for tau in [0.01, 0.05]:
+    r_out, Q = backtest(rng, tau); n_ = len(r_out)
+    print(f"    τ = {tau:.2f}（{n_} 个样本外日）：")
+    for k, qq in Q.items():
+        h = r_out &lt; qq
+        print(f"      {k:&lt;16} 突破率 {100 * h.mean():5.2f}%（目标 {100 * tau:.0f}%），Kupiec p = {kupiec(h.sum(), n_, tau):.3f}，平均 VaR {-np.mean(qq):.2f}%")
+Rb = 8; hit = np.zeros((Rb, 4))
+for i in range(Rb):
+    r_out, Q = backtest(rng, 0.01)
+    hit[i] = [np.mean(r_out &lt; qq) for qq in Q.values()]
+print(f"    τ = 0.01 重复 {Rb} 条路径的平均突破率：" + "，".join(f"{k} {100 * v:.2f}%" for k, v in zip(Q.keys(), hit.mean(0))))</code></pre>
+<div class="code-out" id="out-d09">[1] 一个坏 tick 能做什么：500 分钟的 BTC / ETH 1 分钟收益（bp）
+    均值               干净   +0.1119    含坏 tick   +0.1119
+    标准差              干净   +8.0532    含坏 tick  +32.6497
+    中位数              干净   -0.0103    含坏 tick   +0.0169
+    MAD·1.4826       干净   +8.6103    含坏 tick   +8.6102
+    Huber            干净   +0.1607    含坏 tick   +0.1693
+    Pearson 相关       干净   +0.7617    含坏 tick   +0.2545
+    Spearman 相关      干净   +0.7415    含坏 tick   +0.7462
+    OLS β(ETH~BTC)   干净   +0.9320    含坏 tick   +0.0768
+    注意：±500 的一对收益互相抵消，均值几乎不变；但标准差、相关、β 被这两个点主导。
+
+[2] 手算算例：7 个 1 分钟收益（bp），最后一个是坏 tick
+    均值 6.4286，标准差 15.2190，中位数 1.0
+    |x − 中位数| = [ 5.  3.  1.  0.  2.  6. 39.]，MAD = 3.0，s = 1.4826 × MAD = 4.4478
+    Huber（k = 1.345，阈值 k·s = 5.9823）IRLS 路径：[1.     1.8072 1.8298 1.8304 1.8304 1.8304]，收敛到 1.8304
+      第 1 步：μ = 1.0000，权重 [1.     1.     1.     1.     1.     0.997  0.1534] → μ = Σwx/Σw = 11.1150/6.1504 = 1.8072
+      第 2 步：μ = 1.8072，权重 [1.     1.     1.     1.     1.     1.     0.1566] → μ = Σwx/Σw = 11.2654/6.1566 = 1.8298
+      第 3 步：μ = 1.8298，权重 [1.     1.     1.     1.     1.     1.     0.1567] → μ = Σwx/Σw = 11.2691/6.1567 = 1.8304
+    1/7 截尾均值（两端各去 1 个）1.8000；Tukey biweight 0.7404（坏 tick 权重为 0）
+
+[3] 影响函数与敏感度曲线（F = N(0,1)）
+    中位数 IF(3) = sign(3)/(2φ(0)) = 1.2533；均值 IF(3) = 3
+    5% 分位数 IF(−3) = (0.05 − 1)/φ(q₀.₀₅) = -9.2112；IF(+3) = 0.05/φ(q) = 0.4848
+    敏感度曲线 SC(x) = n[T(x₁..x_(n−1), x) − T(x₁..x_(n−1))]，n = 2001，均值：x = −3, 1, 3, 10 → [-3.  1.  3. 10.]
+    敏感度曲线 SC(x) = n[T(x₁..x_(n−1), x) − T(x₁..x_(n−1))]，n = 2001，中位数：x = −3, 1, 3, 10 → [-1.254  1.254  1.254  1.254]
+    敏感度曲线 SC(x) = n[T(x₁..x_(n−1), x) − T(x₁..x_(n−1))]，n = 2001，Huber：x = −3, 1, 3, 10 → [-1.639  1.217  1.639  1.639]
+    渐近方差 = ∫IF² dF：中位数 π/2 = 1.5708；蒙特卡洛 n·Var(中位数)（n = 201）= 1.5865
+
+[4] 效率：Var(均值)/Var(估计量)，n = 100，各 4000 次（Var(均值) 用真值 σ²/n，厚尾下蒙特卡洛的样本方差太不稳定）
+    正态                     中位数 0.659  10% 截尾 0.956  Huber 0.960  Tukey 0.954   ｜解析：中位数 0.637，Huber 0.950
+    t3                     中位数 1.510  10% 截尾 1.752  Huber 1.775  Tukey 1.787   ｜解析：中位数 1.621，Huber 1.890
+    污染正态 10%×N(0,10²)      中位数 5.763  10% 截尾 7.312  Huber 7.395  Tukey 8.834   ｜解析：中位数 5.746，Huber 7.525
+
+[5] 崩溃点：n = 200 个 N(0,1)，把比例 ε 的点替换为 50（坏 tick）
+     ε     均值    10%截尾   中位数    Huber    Tukey     SD     MAD
+    0.00    0.017    0.034   -0.005    0.033    0.028    1.09   1.057
+    0.05    2.503    0.124    0.048    0.123    0.023   10.96   1.143
+    0.10    5.016    0.256    0.140    0.245    0.029   15.07   1.213
+    0.20   10.035    6.504    0.448    0.587    0.058   20.05   1.462
+    0.30   15.075   12.781    0.809    1.243    0.125   22.93   1.865
+    0.40   20.054   18.989    1.118    2.813    0.098   24.52   2.965
+    0.45   22.569   22.118    1.459    4.690    0.115   24.90   4.055
+
+[6] 尺度的稳健估计
+    MAD 一致性常数 1/Φ⁻¹(0.75) = 1/0.674490 = 1.482602；IQR 常数 2Φ⁻¹(0.75) = 1.34898
+    正态下相对 SD 的效率（n = 100）：MAD 0.381（渐近 0.368），IQR 0.387，Qn 0.715（渐近 0.82）
+    污染：比例 ε 的分钟收益来自 10 倍波动（交易所宕机后的异常报价），真实 σ = 1
+      ε = 0.00：SD 中位 0.997，MAD 0.989，IQR/1.349 0.984，Qn 1.016
+      ε = 0.02：SD 中位 1.588，MAD 1.012，IQR/1.349 1.011，Qn 1.051
+      ε = 0.05：SD 中位 2.389，MAD 1.054，IQR/1.349 1.048，Qn 1.121
+      ε = 0.10：SD 中位 3.217，MAD 1.106，IQR/1.349 1.097，Qn 1.226
+      ε = 0.20：SD 中位 4.529，MAD 1.256，IQR/1.349 1.250，Qn 1.484
+
+[7] M 估计：ψ 函数、正态效率、Huber 是哪个分布的 MLE
+    Huber k = 0.5  ：正态效率 (Eψ')²/Eψ² = 0.7921
+    Huber k = 1.0  ：正态效率 (Eψ')²/Eψ² = 0.9031
+    Huber k = 1.345：正态效率 (Eψ')²/Eψ² = 0.9500
+    Huber k = 2.0  ：正态效率 (Eψ')²/Eψ² = 0.9897
+    解 eff_huber(k) = 0.95 → k = 1.3450；Tukey c = 4.685 效率 0.9500（解 0.95 → c = 4.6851）
+    最不利分布 f(x) = (1−ε)φ(x) 在 |x| ≤ k、拉普拉斯尾在 |x| &gt; k：k = 1.345 对应 ε = 0.0579
+    它的积分 = 1.000000（= 1，确是密度）；−log f = ρ_Huber + 常数，所以 Huber 估计 = 该分布的 MLE
+
+[8] 稳健回归：ETH 日收益 ~ BTC 日收益（%），真实 β = 1.2，n = 100
+    10 个 y 方向离群（ETH 错误报价 +25%）（截距, 斜率）：
+      OLS (+2.40, 1.119)，Huber 手写 (+0.30, 1.175)，sklearn Huber (+0.24, 1.166)，RANSAC (-0.23, 1.173)，LTS (-0.57, 1.132)
+    10 个坏杠杆点（BTC 错印 +20%，ETH 不动）（截距, 斜率）：
+      OLS (-0.55, 0.236)，Huber 手写 (-0.60, 0.220)，sklearn Huber (-0.73, 0.212)，RANSAC (-0.16, 1.147)，LTS (-0.57, 1.132)
+    干净数据 OLS（截距, 斜率）= (+0.05, 1.227)
+
+[9] 稳健协方差：MCD（手写 FAST-MCD C 步 vs sklearn MinCovDet）
+    真实相关 0.800；经典样本相关 0.549；手写 FAST-MCD 0.820；sklearn MinCovDet（含重加权）0.808
+    最优起点上 C 步的协方差行列式（单调不增，15 步收敛）：[10.178 10.008  9.871  9.846] … 9.775
+    χ²₂ 的 97.5% 分位 7.378：经典马氏距离标记 14 个（其中真异常 7 / 50），稳健距离标记 58 个（真异常 50 / 50）
+    两资产最小方差组合中 BTC 的权重：真实 1.000，经典 0.740，MCD 1.066
+
+[10] 分位数回归
+    5 点算例 τ = 0.5：LP 解 β̂ = [-4.  2.]，检查损失 6.0000；sklearn QuantileRegressor -4.0000, 2.0000
+    残差 [ 5.  0. -1.  0.  6.]；OLS 线 截距 -2.60 斜率 2.20，其检查损失 7.0000
+    资金费率（bp/8h）→ 次日收益（%），n = 1500；真实 Q_τ = (2.5 q_τ) + (0.02 + 0.10 q_τ)·f
+      τ      β̂₀     真值    β̂₁      真值    SE_iid   SE_核    SE_boot(B=100)
+     0.01   -6.238   -6.516  -0.2154  -0.2406
+     0.05   -3.686   -3.902  -0.1112  -0.1361   0.0280   0.0443   0.0483
+     0.25   -1.498   -1.407  -0.0312  -0.0363   0.0119   0.0138   0.0162
+     0.50   -0.024   +0.000  +0.0217  +0.0200   0.0121   0.0165   0.0153
+     0.75   +1.407   +1.407  +0.0502  +0.0763   0.0135   0.0180   0.0180
+     0.95   +3.778   +3.902  +0.1536  +0.1761   0.0293   0.0217   0.0262
+     0.99   +7.173   +6.516  +0.1912  +0.2806
+    蒙特卡洛真值（100 个独立样本）：斜率的标准差 τ=0.05 0.0415，τ=0.50 0.0142
+    （iid 公式假设残差密度不随 f 变化；这里尺度随 f 增大，它忽略了高 f 处密度更低、估计更不准。）
+    sklearn QuantileRegressor(τ=0.05)：截距 -3.6865，斜率 -0.1112（与 LP 一致）
+    分位数交叉：n = 60，τ = 0.25 与 0.30 分别拟合，在 f ∈ [−3, 30] 上出现交叉的比例 0.525
+
+[11] 条件 VaR：GARCH(1,1)-t5 模拟的 BTC 日收益，滚动 500 天窗口，每 20 天重估
+    τ = 0.01（2500 个样本外日）：
+      历史模拟             突破率  1.68%（目标 1%），Kupiec p = 0.002，平均 VaR 7.21%
+      正态+EWMA          突破率  1.52%（目标 1%），Kupiec p = 0.015，平均 VaR 6.30%
+      分位数回归(EWMA)      突破率  1.36%（目标 1%），Kupiec p = 0.086，平均 VaR 6.56%
+      清洗后历史模拟          突破率  2.44%（目标 1%），Kupiec p = 0.000，平均 VaR 6.07%
+    τ = 0.05（2500 个样本外日）：
+      历史模拟             突破率  4.88%（目标 5%），Kupiec p = 0.782，平均 VaR 4.56%
+      正态+EWMA          突破率  4.76%（目标 5%），Kupiec p = 0.579，平均 VaR 4.65%
+      分位数回归(EWMA)      突破率  4.56%（目标 5%），Kupiec p = 0.306，平均 VaR 4.59%
+      清洗后历史模拟          突破率  4.88%（目标 5%），Kupiec p = 0.782，平均 VaR 4.56%
+    τ = 0.01 重复 8 条路径的平均突破率：历史模拟 1.45%，正态+EWMA 1.88%，分位数回归(EWMA) 1.28%，清洗后历史模拟 2.02%</div>
+<p>读输出时，重点看这几处：</p>
+<ul>
+  <li>[1] 一对 ±500 bp 的坏 tick 放进去，均值不变，但标准差从 8.05 涨到 32.65，相关从 0.76 掉到 0.25，β 从 0.93 掉到 0.08。中位数、MAD、Huber、Spearman 几乎不变。</li>
+  <li>[2] 与算例一致：1.8072 → 1.8298 → 1.8304。</li>
+  <li>[3] 中位数 IF(3) = 1.2533，5% 分位数 IF(−3) = −9.211，直接加点算出的敏感度曲线与它们吻合。</li>
+  <li>[4] 正态下 Huber 的效率是 0.96，中位数只有 0.66。$t_3$ 与污染正态下，所有稳健估计都优于均值。</li>
+  <li>[5] 截尾均值在 $\varepsilon$ 超过 0.1 后崩溃，Tukey 最稳。</li>
+  <li>[6] MAD 的常数是 1.482602。污染 10% 时，SD 是 3.22，MAD 是 1.11，真值是 1。</li>
+  <li>[7] $k=1.345$、$c=4.685$ 都对应 95% 效率；最不利分布的 $\varepsilon=0.058$。</li>
+  <li>[8] 有杠杆点时，OLS 与 Huber 的斜率约 0.2，LTS 与 RANSAC 约 1.13–1.15，真值是 1.2。</li>
+  <li>[9] 真实相关是 0.8，经典估计 0.549，MCD 0.81–0.82。经典距离只标出 7/50 个异常。</li>
+  <li>[10] 5 点算例得到 $(-4,2)$。异方差下 iid 标准误偏小。$n=60$ 时约一半的样本出现分位数交叉。</li>
+  <li>[11] 1% VaR：分位数回归最接近目标，清洗后的历史模拟突破最多。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「先删掉 3σ 以外的点再算」。</strong>判定离群用的 $\sigma$ 本身已被离群点撑大，离群点就藏起来了（掩蔽）。拿 3.6 的 7 个点来说，坏 tick 是 40，均值 6.43，标准差 15.22，它离均值只有 2.2 个标准差，3σ 规则查不出来。换成中位数和 MAD，它离中心 8.8 个尺度，一眼就能看出来。另外，删点之后再用经典公式算标准误，会低估不确定性。应该用 MAD 或 MCD 判定，删除前先确认是不是数据错误。</li>
+  <li><strong>以为 Huber 回归能抵抗所有离群点。</strong>它只挡得住 $y$ 方向的离群点。$x$ 方向的杠杆点能把线拉到自己身边，残差变小，就不会被降权。分位数回归也一样。可能有杠杆点时，用 LTS 或 MM，或者先用稳健的方法查一遍哪些点的 $x$ 特别远。</li>
+  <li><strong>忘记尺度。</strong>残差不除以稳健尺度，直接用 $k=1.345$，等于把阈值设在「1.345 个单位」。单位是 bp 还是 %，结论就不一样了。应该先算 $s=1.4826\,\text{MAD}$，再用 $r/s$ 去比。</li>
+  <li><strong>MAD 不乘 1.4826 就当 $\sigma$ 用。</strong>MAD 本身约是 $0.674\sigma$，直接代入正态 VaR 公式，会把波动低估三分之一。要先乘 1.4826。</li>
+  <li><strong>用 iid 公式给分位数回归算标准误。</strong>它假设每个点的噪声一样大，而金融数据几乎总是异方差，这时它在尾部严重偏小。用核三明治，或配对 / 块 Bootstrap。</li>
+  <li><strong>把稳健估计用于尾部风险。</strong>极端日不是噪声，是要估计的对象。缩尾、降权、MCD 剔除都会低估 VaR、ES 与危机相关性。应该保留真实的极端日，直接建模尾部。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>某多交易所 BTC 指数取 5 家交易所价格的均值。一家交易所的 API 报出比其他家高 30% 的价格。比较均值、中位数、去掉最高最低后的均值三种合成方式；如果 5 家中有 3 家同时出错呢？</p>
+  <details><summary>查看答案</summary>
+    <p>先看 1 家出错。设其他 4 家报 100，这家报 130，均值是 106，被拉高约 6%。中位数仍是 100；去掉最高最低后，130 已被去掉，也不受影响。</p>
+    <p>再看 3 家出错。如果 3 家往同一个方向错，例如都报 130，5 个价格是 100、100、130、130、130。中位数是 130，落在错误价格上。去掉一个最高、一个最低，剩下 100、130、130，均值是 120，也被错误价格主导。坏数据占 60%，超过了中位数 50% 的崩溃点。</p>
+    <p>崩溃点说的是最坏的情况。如果 3 家有高有低，例如 130、130、70，中位数碰巧还是 100，但不能指望这种运气。</p>
+    <p>任何只看价格的估计量，都无法区分「多数是错的」与「多数是对的」。这时需要外部信息，例如交易所可靠性、成交量。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>数据 $2,\,3,\,3,\,4,\,5,\,6,\,30$。求均值、中位数、MAD、$\hat\sigma_{\text{MAD}}$，以及以中位数为起点、尺度取 $s=\hat\sigma_{\text{MAD}}$ 的 Huber 估计（$k=1.345$）第一次 IRLS 迭代的结果。残差 $|r|\le ks$ 的点权重为 1，其余的权重为 $ks/|r|$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是先求中心和尺度，再算每个点的权重，最后求加权平均。</p>
+    <p>均值 $53/7=7.571$；中位数 4。各点离中位数的距离 $|x-4|=2,1,1,0,1,2,26$，排序后正中间的是 1，所以 MAD = 1，$s=1.4826$，阈值 $ks=1.9941$。</p>
+    <p>残差 $-2,-1,-1,0,1,2,26$。$r=\pm2$ 刚过阈值，权重 $1.9941/2=0.9970$；$r=26$ 的权重是 $1.9941/26$，约 $0.0767$；其余为 1。</p>
+    <p>$\sum wx=0.997\times2+3+3+4+5+0.997\times6+0.0767\times30=7.976+15+2.301=25.277$，$\sum w=0.997\times2+4+0.0767=6.0707$，$\mu^{(1)}=4.164$。均值被 30 拉到 7.57，Huber 只比中位数高一点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>$\alpha$ 截尾均值是把数据两端各去掉比例 $\alpha$ 后求平均。设 $F$ 关于 0 对称，推导它的影响函数，并说明它与 Huber 的 IF 的相似之处。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是写出截尾均值的积分，掺进一点 $x$，看积分和两个端点各怎么变。记 $q=F^{-1}(1-\alpha)$，由对称性，左端点是 $-q$。截尾均值 $=\frac1{1-2\alpha}\int_{F^{-1}(\alpha)}^{F^{-1}(1-\alpha)}y\,dF$。</p>
+    <p>对 $\varepsilon$ 求导有两份贡献。第一份来自中间被平均的数据：$x$ 落在 $[-q,q]$ 内时，它自己进入平均，贡献 $x\ind\{|x|\le q\}$；原来的截尾均值由对称性等于 0，所以没有别的项。第二份来自积分端点的移动。</p>
+    <p>端点移动一点，积分就多出或少掉「端点的值 × 那里的密度 × 移动的距离」，移动的距离由分位数的 IF 给出：</p>
+    <ul>
+      <li>右端点 $q$ 是 $1-\alpha$ 分位数，贡献 $q f(q)\cdot\frac{(1-\alpha)-\ind\{x\le q\}}{f(q)}=q\big[(1-\alpha)-\ind\{x\le q\}\big]$，密度约掉了。</li>
+      <li>左端点 $-q$ 是 $\alpha$ 分位数。它的值是负的，又是积分下限，要再加一个负号，两个负号抵消，贡献 $q\big[\alpha-\ind\{x\le-q\}\big]$。</li>
+    </ul>
+    <p>两个端点相加，是 $q\big[1-\ind\{x\le q\}-\ind\{x\le-q\}\big]$。$x$ 在中间时，方括号是 $1-1-0=0$，只剩第一份贡献 $x$。$x$ 在 $|x|>q$ 时，只剩端点的贡献：右边是 $1-0-0=1$，左边是 $1-1-1=-1$，正好是 $\pm q$。再除以 $1-2\alpha$，结果是</p>
+    $$\text{IF}(x)=\frac{\max(-q,\min(q,x))}{1-2\alpha}.$$
+    <p>它在 $[-q,q]$ 内是斜率 $1/(1-2\alpha)$ 的直线，外面被截平，与 Huber 的 IF 形状相同（$k$ 对应 $q$）。这就是图 1 中两条敏感度曲线相似的原因。区别在于截尾均值的崩溃点只有 $\alpha$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>$X\sim$ 拉普拉斯（密度 $\frac12e^{-|x|}$，方差 2）。求中位数相对均值的 ARE，也就是两者渐近方差之比 $V(\text{均值})/V(\text{中位数})$。</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.3 的公式 $V(\text{中位数})=1/(4f(m)^2)$。这里 $f(0)=1/2$，所以 $V(\text{中位数})=1/(4\times1/4)=1$。均值的 $V(\text{均值})=2$ 就是方差。ARE $=2$：数据来自拉普拉斯时，中位数只要一半的样本就和均值一样准。原因是中位数正是拉普拉斯的 MLE，达到 Cramér–Rao 下界。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>Huber 的惩罚是 $\rho(u)=u^2/2$（$|u|\le k$）和 $k|u|-k^2/2$（$|u|>k$），对应的密度是 $f(u)=(1-\varepsilon)\frac1{\sqrt{2\pi}}e^{-\rho(u)}$。$\varphi$、$\Phi$ 是标准正态的密度与分布函数。证明 $k$ 与 $\varepsilon$ 满足 $\frac{2\varphi(k)}k-2\Phi(-k)=\frac\varepsilon{1-\varepsilon}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是把密度的面积分成中间和两尾，加起来等于 1。</p>
+    <p>代入 $\rho$，密度是：$|u|\le k$ 时 $f(u)=(1-\varepsilon)\varphi(u)$；$|u|>k$ 时 $(1-\varepsilon)\varphi(k)e^{-k(|u|-k)}$。两段在 $k$ 处接得上。</p>
+    <p>中间的面积是 $(1-\varepsilon)(2\Phi(k)-1)$。两尾的面积是 $2(1-\varepsilon)\varphi(k)\int_k^\infty e^{-k(u-k)}du=2(1-\varepsilon)\varphi(k)/k$。</p>
+    <p>令总和为 1，两边除以 $1-\varepsilon$：$2\Phi(k)-1+2\varphi(k)/k=1/(1-\varepsilon)$。两边减 1，右边变成 $\varepsilon/(1-\varepsilon)$；左边用 $2\Phi(k)-2=-2\Phi(-k)$，就是要证的式子。它说明定了污染比例，$k$ 也就定了：坏数据越多，$k$ 越小。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>对 5 点算例 $(1,3),(2,0),(3,1),(4,4),(5,12)$ 求 $\tau=0.2$ 的检查损失（正残差乘 0.2，负残差的绝对值乘 0.8，再全部相加）。分别用线 $\hat y=-4+2x$ 与过点 2、3 的线 $\hat y=-2+x$。哪条更好？</p>
+  <details><summary>查看答案</summary>
+    <p>$\hat y=-4+2x$：残差 $5,0,-1,0,6$，损失 $0.2\times11+0.8\times1=3.0$。$\hat y=-2+x$：残差 $4,0,0,2,9$，损失 $0.2\times15=3.0$。两者相等。还有第三条，过点 3、4 的 $\hat y=-8+3x$：残差 $8,2,0,0,5$，损失 $0.2\times15=3.0$，也相等。</p>
+    <p>所以这时最优解不唯一。把每条线看成平面上的一个点（截距, 斜率），这三条线就是三个点：$(-4,2)$、$(-2,1)$、$(-8,3)$。以它们为顶点画一个三角形，里面的每个点都是最优解，检查损失恒为 3.0。</p>
+    <p>为什么处处相等？取三角形内部的线 $\hat y=a+bx$，只有点 3 在线下方，残差 $1-a-3b$ 是负的。先把 5 个残差都乘 0.2 加起来。点 3 本该罚 0.8 倍的绝对值，所以还要减去一个 $1-a-3b$。因为 $\sum y_i=20$、$\sum x_i=15$，损失是 $0.2\,(20-5a-15b)-(1-a-3b)=4-a-3b-1+a+3b=3$，$a$ 和 $b$ 正好都消掉了。</p>
+    <p>$a$ 消掉，是因为 $n\tau=1$ 等于线下方的点数，这和偶数个数据的中位数类似：正中间两个数之间的任何一个都可以。$b$ 消掉，是因为 $\tau\sum x_i=3$ 又碰巧等于点 3 的 $x$。回归里只有 $n\tau$ 是整数还不够：$\tau=0.4$ 时 $n\tau=2$，最优解仍是唯一的。</p>
+    <p>图 10 在 $\tau=0.2$ 显示的 $(-4.0187,\,1.9959)$ 就是三角形内部的一点，损失同样是 3。它不穿过任何两个数据点，因为网页用的是近似求解器，停在了不是顶点的地方。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>在位置–尺度模型 $Y=\alpha_0+\alpha_1x+(\gamma_0+\gamma_1x)\varepsilon$ 下，$\varepsilon$ 与 $x$ 独立，分布函数为 $F$。证明不同 $\tau$ 的条件分位数线不会在 $\{x:\gamma_0+\gamma_1x>0\}$ 上交叉；并说明估计出的线为什么仍可能交叉。</p>
+  <details><summary>查看答案</summary>
+    <p>给定 $x$，$Y$ 是 $\varepsilon$ 放大 $\gamma_0+\gamma_1x$ 倍再平移，所以 $Q_\tau(Y\mid x)=\alpha_0+\alpha_1x+(\gamma_0+\gamma_1x)F^{-1}(\tau)$。取 $\tau_1\lt\tau_2$，两条线之差为 $(\gamma_0+\gamma_1x)(F^{-1}(\tau_2)-F^{-1}(\tau_1))>0$：放大倍数是正的，分位数随 $\tau$ 增大。所以真实的线不会交叉。</p>
+    <p>估计时每个 $\tau$ 单独求解，没有用到这个结构。抽样误差可能让 $\hat Q_{\tau_1}(x)>\hat Q_{\tau_2}(x)$，在 $x$ 的边缘和尾部的 $\tau$ 最容易发生。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>风险经理建议：「先用 MCD 剔除 5% 的异常日，再用剩下的数据估计投资组合的 99% VaR。」99% VaR 就是本章的 1% VaR，对应 $\tau=1\%$：亏损有 99% 的可能不超过它。评价这个建议，并给出改进方案。</p>
+  <details><summary>查看答案</summary>
+    <p>问题在于先剔除、后估计。如果被剔除的是真实的大波动日，99% VaR 正是由它们决定的，剔除后 VaR 被严重低估，和图 12 的「清洗后历史模拟」一样。</p>
+    <p>改进分三步。第一，用 MCD 标记异常日后，逐一核查数据来源，只修正确认的数据错误。第二，保留全部真实观测，用条件模型（GARCH、分位数回归或 EVT）估计 VaR。第三，MCD 的结果可以用于监控，例如把「今天的稳健距离异常大」当作预警，而不是用于剔除。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ESL</strong>（2nd ed.）§10.6「Loss Functions and Robustness」：平方、绝对、Huber 损失在回归与分类中的稳健性比较。<strong>ISLR</strong> 不覆盖本章内容。<strong>Murphy PML</strong> 第 1 卷在线性回归部分讨论了稳健线性回归（Laplace、Student $t$、Huber 似然）。</li>
+  <li>Huber &amp; Ronchetti (2009) <em>Robust Statistics</em>, 2nd ed.；Hampel, Ronchetti, Rousseeuw &amp; Stahel (1986) <em>Robust Statistics: The Approach Based on Influence Functions</em>；Maronna, Martin, Yohai &amp; Salibián-Barrera (2019) <em>Robust Statistics: Theory and Methods (with R)</em>, 2nd ed.</li>
+  <li>Rousseeuw &amp; Leroy (1987) <em>Robust Regression and Outlier Detection</em>：LTS、LMS、MCD。</li>
+  <li>Koenker (2005) <em>Quantile Regression</em>：分位数回归的标准教材，含 LP 算法、推断、交叉问题。</li>
+  <li>原始论文：Huber (1964) Robust Estimation of a Location Parameter，<em>Ann. Math. Statist.</em>；Hampel (1974) The Influence Curve and Its Role in Robust Estimation，<em>JASA</em>；Koenker &amp; Bassett (1978) Regression Quantiles，<em>Econometrica</em>；Yohai (1987) High Breakdown-Point and High Efficiency Robust Estimates for Regression，<em>Ann. Statist.</em>；Rousseeuw &amp; Croux (1993) Alternatives to the Median Absolute Deviation，<em>JASA</em>；Rousseeuw &amp; Van Driessen (1999) A Fast Algorithm for the Minimum Covariance Determinant Estimator，<em>Technometrics</em>。</li>
+  <li>Engle &amp; Manganelli (2004) CAViaR: Conditional Autoregressive Value at Risk by Regression Quantiles，<em>JBES</em>；Chernozhukov, Fernández-Val &amp; Galichon (2010) Quantile and Probability Curves without Crossing，<em>Econometrica</em>；Romano, Patterson &amp; Candès (2019) Conformalized Quantile Regression，<em>NeurIPS</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const MADC = 1.482602218505602, KH = 1.345, CT = 4.685;
+  const phi = x => M.normPdf(x), Phi = x => M.normCdf(x);
+  const sortA = a => Float64Array.from(a).sort();
+  const med = a => { const s = sortA(a), n = s.length; return n % 2 ? s[(n - 1) / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]); };
+  const madS = a => { const m = med(a); return MADC * med(a.map(v => Math.abs(v - m))); };
+  const trimMean = (a, al) => { const s = sortA(a), g = Math.floor(al * s.length + 1e-9); let t = 0; for (let i = g; i < s.length - g; i++) t += s[i]; return t / (s.length - 2 * g); };
+  const sdv = a => Math.sqrt(M.variance(a, 1));
+  const qtl = (a, p) => { const s = sortA(a), pos = (s.length - 1) * p, lo = Math.floor(pos), hi = Math.ceil(pos); return s[lo] + (s[hi] - s[lo]) * (pos - lo); };
+  const clip = (u, k) => Math.max(-k, Math.min(k, u));
+  function huberLoc(x, k = KH, s0 = null, iters = 300) { const s = s0 ?? madS(x); let m = med(x); const path = [m]; if (!(s > 0)) return { m, path, s };
+    for (let it = 0; it < iters; it++) { let sw = 0, swx = 0; for (const v of x) { const r = Math.abs(v - m) / s, w = r <= k ? 1 : k / r; sw += w; swx += w * v; } const mn = swx / sw; path.push(mn); if (Math.abs(mn - m) < 1e-12 * s) { m = mn; break; } m = mn; }
+    return { m, path, s }; }
+  function tukeyLoc(x, c = CT, s0 = null, iters = 300) { const s = s0 ?? madS(x); let m = med(x); const path = [m]; if (!(s > 0)) return { m, path, s };
+    for (let it = 0; it < iters; it++) { let sw = 0, swx = 0; for (const v of x) { const u = (v - m) / (c * s), w = Math.abs(u) < 1 ? (1 - u * u) ** 2 : 0; sw += w; swx += w * v; } if (!(sw > 0)) break; const mn = swx / sw; path.push(mn); if (Math.abs(mn - m) < 1e-12 * s) { m = mn; break; } m = mn; }
+    return { m, path, s }; }
+  /* Huber / Tukey 在 N(0,1) 下的量（尺度 = 1） */
+  const effHuber = k => { const a = 2 * Phi(k) - 1; return a * a / (a - 2 * k * phi(k) + 2 * k * k * (1 - Phi(k))); };
+  const psiT = (u, c) => (Math.abs(u) < c ? u * (1 - (u / c) ** 2) ** 2 : 0);
+  const dpsiT = (u, c) => (Math.abs(u) < c ? (1 - (u / c) ** 2) * (1 - 5 * (u / c) ** 2) : 0);
+  const tukeyMoments = c => ({ Ed: M.integrate(u => dpsiT(u, c) * phi(u), -c, c, 1e-10), Ep2: M.integrate(u => psiT(u, c) ** 2 * phi(u), -c, c, 1e-10) });
+  const effTukey = c => { const t = tukeyMoments(c); return t.Ed * t.Ed / t.Ep2; };
+  const epsLF = k => { const r = 2 * phi(k) / k - 2 * (1 - Phi(k)); return r / (1 + r); };
+  /* 简单线性回归工具 */
+  function ols(x, y, w) { let S0 = 0, S1 = 0, S2 = 0, T0 = 0, T1 = 0; for (let i = 0; i < x.length; i++) { const wi = w ? w[i] : 1; S0 += wi; S1 += wi * x[i]; S2 += wi * x[i] * x[i]; T0 += wi * y[i]; T1 += wi * x[i] * y[i]; } const det = S0 * S2 - S1 * S1; return [(S2 * T0 - S1 * T1) / det, (S0 * T1 - S1 * T0) / det]; }
+  const chk = (x, y, a, b, tau) => { let L = 0; for (let i = 0; i < x.length; i++) { const u = y[i] - a - b * x[i]; L += u >= 0 ? tau * u : (tau - 1) * u; } return L; };
+  /* 分位数回归（一个自变量）：IRLS 近似 + 在残差最小的点对中搜索 LP 顶点 */
+  function qrFit(x, y, tau, polish = true, iters = 50) {
+    const n = x.length; let [a, b] = ols(x, y); const del = 1e-7 * (madS(y) || 1);
+    const w = new Float64Array(n);
+    for (let it = 0; it < iters; it++) { for (let i = 0; i < n; i++) { const r = y[i] - a - b * x[i]; w[i] = (r >= 0 ? tau : 1 - tau) / Math.max(Math.abs(r), del); } [a, b] = ols(x, y, w); }
+    let best = { a, b, L: chk(x, y, a, b, tau) };
+    if (!polish) return best;
+    for (let round = 0; round < 4; round++) {
+      const r = M.range(0, n).map(i => Math.abs(y[i] - best.a - best.b * x[i])), K = Math.min(n, 14);
+      const idx = M.range(0, n).sort((i, j) => r[i] - r[j]).slice(0, K); let imp = false;
+      for (let p = 0; p < K; p++) for (let q = p + 1; q < K; q++) { const i = idx[p], j = idx[q]; if (Math.abs(x[i] - x[j]) < 1e-12) continue;
+        const bb = (y[j] - y[i]) / (x[j] - x[i]), aa = y[i] - bb * x[i], L = chk(x, y, aa, bb, tau); if (L < best.L - 1e-12) { best = { a: aa, b: bb, L }; imp = true; } }
+      if (!imp) break; }
+    return best; }
+  function solve2(A, y) { const d = A[0][0] * A[1][1] - A[0][1] * A[1][0]; return [(A[1][1] * y[0] - A[0][1] * y[1]) / d, (A[0][0] * y[1] - A[1][0] * y[0]) / d]; }
+  const inv2 = A => { const d = A[0][0] * A[1][1] - A[0][1] * A[1][0]; return [[A[1][1] / d, -A[0][1] / d], [-A[1][0] / d, A[0][0] / d]]; };
+  const mul2 = (A, B) => [[A[0][0] * B[0][0] + A[0][1] * B[1][0], A[0][0] * B[0][1] + A[0][1] * B[1][1]], [A[1][0] * B[0][0] + A[1][1] * B[1][0], A[1][0] * B[0][1] + A[1][1] * B[1][1]]];
+  /* 分位数回归的三种标准误（斜率） */
+  function qrSE(x, y, tau, fit, kind, R) {
+    const n = x.length, u = x.map((v, i) => y[i] - fit.a - fit.b * v);
+    const z = M.normInv(tau), hs = Math.pow(n, -1 / 3) * Math.pow(M.normInv(0.975), 2 / 3) * Math.pow(1.5 * phi(z) ** 2 / (2 * z * z + 1), 1 / 3);
+    const lo = Math.max(tau - hs, 0.001), hi = Math.min(tau + hs, 0.999);
+    let Sx = 0, Sxx = 0; x.forEach(v => { Sx += v; Sxx += v * v; }); const D0 = [[1, Sx / n], [Sx / n, Sxx / n]], D0i = inv2(D0);
+    if (kind === 'iid') { const sp = (qtl(u, hi) - qtl(u, lo)) / (hi - lo); return Math.sqrt(tau * (1 - tau) * sp * sp * D0i[1][1] / n); }
+    if (kind === 'kernel') { const iq = qtl(u, 0.75) - qtl(u, 0.25), hn = (M.normInv(hi) - M.normInv(lo)) * Math.min(sdv(u), iq / 1.34);
+      const D1 = [[0, 0], [0, 0]]; for (let i = 0; i < n; i++) if (Math.abs(u[i]) < hn) { const c = 1 / (2 * hn * n); D1[0][0] += c; D1[0][1] += c * x[i]; D1[1][1] += c * x[i] * x[i]; } D1[1][0] = D1[0][1];
+      const D1i = inv2(D1), V = mul2(mul2(D1i, D0), D1i); return Math.sqrt(tau * (1 - tau) * V[1][1] / n); }
+    const B = 100, bs = []; for (let bI = 0; bI < B; bI++) { const xx = new Array(n), yy = new Array(n); for (let i = 0; i < n; i++) { const j = R.int(n); xx[i] = x[j]; yy[i] = y[j]; } bs.push(qrFit(xx, yy, tau, false, 40).b); }
+    return sdv(bs); }
+  const tq5 = tau => M.tInv(tau, 5) * Math.sqrt(0.6);       // 标准化 t5 的分位数
+  function simFunding(R, n, het = true) { const f = [], r = []; for (let i = 0; i < n; i++) { const fi = Math.min(40, Math.max(-5, R.gamma(1.2, 6) - 3)); const e = R.studentT(5) * Math.sqrt(0.6); f.push(fi); r.push(0.02 * fi + (het ? 2.5 + 0.10 * fi : 3.0) * e); } return { f, r }; }
+  const kupiec = (x, n, p) => { const pi = x / n, l0 = (n - x) * Math.log(1 - p) + x * Math.log(p), l1 = (n - x) * Math.log(1 - pi) + (x > 0 ? x * Math.log(pi) : 0); const lr = Math.max(0, -2 * (l0 - l1)); return 1 - M.chi2Cdf(lr, 1); };
+  /* 二维：均值、协方差、马氏距离、MCD */
+  function meanCov(X, idx, w) { const I = idx || M.range(0, X.length); let sw = 0, m0 = 0, m1 = 0; I.forEach(i => { const wi = w ? w[i] : 1; sw += wi; m0 += wi * X[i][0]; m1 += wi * X[i][1]; }); m0 /= sw; m1 /= sw;
+    let a = 0, b = 0, c = 0; I.forEach(i => { const wi = w ? w[i] : 1, d0 = X[i][0] - m0, d1 = X[i][1] - m1; a += wi * d0 * d0; b += wi * d0 * d1; c += wi * d1 * d1; }); return { mu: [m0, m1], S: [[a / sw, b / sw], [b / sw, c / sw]] }; }
+  const det2 = S => S[0][0] * S[1][1] - S[0][1] * S[1][0];
+  const mahal = (X, mu, S) => { const Si = inv2(S); return X.map(p => { const d0 = p[0] - mu[0], d1 = p[1] - mu[1]; return d0 * d0 * Si[0][0] + 2 * d0 * d1 * Si[0][1] + d1 * d1 * Si[1][1]; }); };
+  const CHI2_975 = -2 * Math.log(0.025), CHI2_50 = -2 * Math.log(0.5);
+  function cstep(X, H, h) { const mc = meanCov(X, H); if (!(det2(mc.S) > 1e-14)) return null; const d = mahal(X, mc.mu, mc.S); const o = M.range(0, X.length).sort((i, j) => d[i] - d[j]); return { H: o.slice(0, h), det: det2(mc.S), mu: mc.mu, S: mc.S }; }
+  function fastMCD(X, R, starts = 100) {
+    const n = X.length, h = Math.floor((n + 3) / 2); const cands = [];
+    for (let s = 0; s < starts; s++) { let H = []; while (H.length < 3) { const j = R.int(n); if (!H.includes(j)) H.push(j); } let c = null; for (let t = 0; t < 2; t++) { const c2 = cstep(X, H, h); if (!c2) break; c = c2; H = c2.H; } if (c) cands.push({ H, det: det2(meanCov(X, H).S) }); }
+    cands.sort((a, b) => a.det - b.det); let best = null;
+    for (const cd of cands.slice(0, 10)) { let H = cd.H; const dets = []; for (let t = 0; t < 100; t++) { const c = cstep(X, H, h); dets.push(c.det); const same = c.H.slice().sort((a, b) => a - b).join() === H.slice().sort((a, b) => a - b).join(); H = c.H; if (same) break; }
+      const mc = meanCov(X, H), dt = det2(mc.S); if (!best || dt < best.det) best = { det: dt, mu: mc.mu, S: mc.S, dets }; }
+    const d0 = mahal(X, best.mu, best.S), cf = med(d0) / CHI2_50, Sraw = best.S.map(r => r.map(v => v * cf));
+    const draw = mahal(X, best.mu, Sraw), w = draw.map(v => (v <= CHI2_975 ? 1 : 0)), rw = meanCov(X, null, w);
+    const fac = 0.975 / M.chi2Cdf(CHI2_975, 4), Srw = rw.S.map(r => r.map(v => v * fac));
+    return { mu: rw.mu, S: Srw, muRaw: best.mu, Sraw, dets: best.dets }; }
+  const corr2 = S => S[0][1] / Math.sqrt(S[0][0] * S[1][1]);
+  function ellipse(mu, S, r2) { const a = S[0][0], b = S[0][1], c = S[1][1], l11 = Math.sqrt(a), l21 = b / l11, l22 = Math.sqrt(Math.max(c - l21 * l21, 1e-12)), r = Math.sqrt(r2), xs = [], ys = [];
+    for (let t = 0; t <= 100; t++) { const th = 2 * Math.PI * t / 100, u = r * Math.cos(th), v = r * Math.sin(th); xs.push(mu[0] + l11 * u); ys.push(mu[1] + l21 * u + l22 * v); } return { x: xs, y: ys }; }
+  /* LTS（一个自变量）：随机两点起点 + C 步 */
+  function ltsFit(x, y, R, starts = 150) { const n = x.length, h = Math.floor((n + 3) / 2); let best = null; const objs = [];
+    for (let s = 0; s < starts; s++) { const i = R.int(n); let j = R.int(n); if (j === i || Math.abs(x[i] - x[j]) < 1e-9) continue; let b = (y[j] - y[i]) / (x[j] - x[i]), a = y[i] - b * x[i]; const path = [];
+      for (let t = 0; t < 50; t++) { const r2 = x.map((v, k) => (y[k] - a - b * v) ** 2), H = M.range(0, n).sort((p, q) => r2[p] - r2[q]).slice(0, h); path.push(H.reduce((acc, k) => acc + r2[k], 0)); const nb = ols(H.map(k => x[k]), H.map(k => y[k])); if (Math.abs(nb[0] - a) < 1e-12 && Math.abs(nb[1] - b) < 1e-12) break; a = nb[0]; b = nb[1]; }
+      const r2 = x.map((v, k) => (y[k] - a - b * v) ** 2).sort((p, q) => p - q), obj = r2.slice(0, h).reduce((s1, v) => s1 + v, 0); objs.push(path);
+      if (!best || obj < best.obj) best = { a, b, obj }; }
+    best.paths = objs; return best; }
+  function huberReg(x, y, k = KH) { let [a, b] = ols(x, y); let r = x.map((v, i) => y[i] - a - b * v); let s = madS(r), w = r.map(() => 1);
+    for (let it = 0; it < 200; it++) { r = x.map((v, i) => y[i] - a - b * v); w = r.map(v => Math.min(1, k * s / Math.max(Math.abs(v), 1e-12))); const nb = ols(x, y, w); s = MADC * med(r.map(Math.abs)); const done = Math.abs(nb[0] - a) < 1e-10 && Math.abs(nb[1] - b) < 1e-10; a = nb[0]; b = nb[1]; if (done) break; }
+    r = x.map((v, i) => y[i] - a - b * v); w = r.map(v => Math.min(1, k * s / Math.max(Math.abs(v), 1e-12))); return { a, b, w, s }; }
+
+  /* ====================== 图 1：拖动一个坏 tick ====================== */
+  (function () {
+    const s = { x0: 40, n: 20 };
+    const ro = SC.readout('ro-tick');
+    let R0;
+    SC.slider('ctl-tick', { label: '坏 tick 的值 $x_0$（bp）', min: -80, max: 80, step: 1, value: s.x0, fmt: v => v.toFixed(0), onInput: v => { s.x0 = v; up(); } });
+    SC.slider('ctl-tick', { label: '正常样本数 $n$', min: 10, max: 100, step: 5, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-tick', { seed: 91, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ests = [['均值', x => M.mean(x)], ['中位数', med], ['Huber', x => huberLoc(x).m], ['10% 截尾均值', x => trimMean(x, 0.1)]];
+    const grid = M.linspace(-80, 80, 161);
+    let base, jit, b0, sc;
+    function comp() { const R = SC.rng(R0); base = M.range(0, s.n).map(() => R.normal(0, 8.3)); jit = M.range(0, s.n + 1).map(() => R.random());
+      b0 = ests.map(([, f]) => f(base)); sc = ests.map(([, f], j) => grid.map(g => (s.n + 1) * (f(base.concat([g])) - b0[j]))); }
+    function up() { chD.update(); chS.update(); }
+    comp();
+    const chD = SC.chart('ch-tick-d', P => { const x = base.concat([s.x0]), v = ests.map(([, f]) => f(x));
+      ro.set(ests.map(([k], j) => `${k} $${F(v[j], 3)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 标准差 $${F(sdv(x), 3)}$（无坏点 $${F(sdv(base), 3)}$） &nbsp;·&nbsp; $1.4826\\,$MAD $${F(madS(x), 3)}$（无坏点 $${F(madS(base), 3)}$）`);
+      return { data: [
+        { x: base, y: base.map((_, i) => jit[i]), mode: 'markers', marker: { color: P.ink2, size: 8, opacity: 0.7 }, name: '正常样本', hovertemplate: '%{x:.1f} bp<extra></extra>' },
+        { x: [s.x0], y: [0.5], mode: 'markers', marker: { color: P.c[7], size: 14, symbol: 'x' }, name: '坏 tick', hovertemplate: '%{x:.0f} bp<extra></extra>' },
+        ...ests.map(([k], j) => ({ x: [v[j], v[j]], y: [-0.15, 1.15], mode: 'lines', line: { color: P.c[j], width: 2.5, dash: j === 3 ? 'dot' : 'solid' }, name: k })) ],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '1 分钟收益（bp）' }, range: [-85, 85] }, yaxis: { showticklabels: false, range: [-0.3, 1.3], zeroline: false } } }; });
+    const chS = SC.chart('ch-tick-s', P => ({ data: ests.map(([k], j) => ({ x: grid, y: sc[j], mode: 'lines', line: { color: P.c[j], width: 2.5, dash: j === 3 ? 'dot' : 'solid' }, name: k })),
+      layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', x0: s.x0, x1: s.x0, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], dash: 'dash' } }], xaxis: { title: { text: '新加入点的值 x₀（bp）' } }, yaxis: { title: { text: '敏感度曲线 SC(x₀)（bp）' } } } }));
+  })();
+
+  /* ====================== 图 2：影响函数 ====================== */
+  (function () {
+    const s = { k: KH, c: CT, tau: 0.05, x: 3, emp: true };
+    const ro = SC.readout('ro-if');
+    let R0;
+    SC.slider('ctl-if', { label: 'Huber $k$', min: 0.5, max: 3, step: 0.005, value: s.k, fmt: v => v.toFixed(3), onInput: v => { s.k = v; ch.update(); } });
+    SC.slider('ctl-if', { label: 'Tukey $c$', min: 2, max: 8, step: 0.005, value: s.c, fmt: v => v.toFixed(3), onInput: v => { s.c = v; ch.update(); } });
+    SC.slider('ctl-if', { label: '分位数 $\\tau$', min: 0.01, max: 0.5, step: 0.01, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; ch.update(); } });
+    SC.slider('ctl-if', { label: '读数位置 $x$', min: -6, max: 6, step: 0.1, value: s.x, fmt: v => v.toFixed(1), onInput: v => { s.x = v; ch.update(); } });
+    SC.checkbox('ctl-if', { label: '叠加敏感度曲线（$n=200$）', value: s.emp, onChange: v => { s.emp = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-if', { seed: 92, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const xs = M.linspace(-6, 6, 481);
+    const ch = SC.chart('ch-if', P => {
+      const a = 2 * Phi(s.k) - 1, tm = tukeyMoments(s.c), q = M.normInv(s.tau), fq = phi(q);
+      const IF = [x => x, x => Math.sign(x) / (2 * phi(0)), x => clip(x, s.k) / a, x => psiT(x, s.c) / tm.Ed, x => (s.tau - (x <= q ? 1 : 0)) / fq];
+      const names = ['均值', '中位数', `Huber k=${s.k.toFixed(3)}`, `Tukey c=${s.c.toFixed(3)}`, `${s.tau.toFixed(2)} 分位数`];
+      const cols = [P.c[0], P.c[1], P.c[2], P.c[6], P.c[7]];
+      const data = IF.map((f, j) => ({ x: xs, y: xs.map(f), mode: 'lines', line: { color: cols[j], width: 2.5, shape: j === 1 || j === 4 ? 'hv' : 'linear' }, name: names[j] }));
+      if (s.emp) { const R = SC.rng(R0), n = 200, z = M.range(0, n).map(() => R.normal()), g = M.linspace(-6, 6, 49);
+        const T = [x => med(x), x => huberLoc(x, s.k, 1).m, x => qtl(x, s.tau)], ci = [1, 2, 4];
+        T.forEach((t, j) => { const t0 = t(z); data.push({ x: g, y: g.map(v => (n + 1) * (t(z.concat([v])) - t0)), mode: 'markers', marker: { color: cols[ci[j]], size: 6, symbol: 'circle-open' }, name: '敏感度：' + names[ci[j]] }); }); }
+      const gH = s.k / a, gT = s.c / Math.sqrt(5) * 0.64 / tm.Ed, gQ = Math.max(s.tau, 1 - s.tau) / fq;
+      const eM = 2 / Math.PI, eH = effHuber(s.k), eT = tm.Ed * tm.Ed / tm.Ep2, eQ = fq * fq / (s.tau * (1 - s.tau));
+      ro.set(`在 $x=${F(s.x, 1)}$：均值 $${F(IF[0](s.x), 4)}$，中位数 $${F(IF[1](s.x), 4)}$，Huber $${F(IF[2](s.x), 4)}$，Tukey $${F(IF[3](s.x), 4)}$，$${F(s.tau, 2)}$ 分位数 $${F(IF[4](s.x), 4)}$<br>`
+        + `$\\gamma^*$：均值 $\\infty$，中位数 $1.2533$，Huber $${F(gH, 4)}$，Tukey $${F(gT, 4)}$，分位数 $${F(gQ, 3)}$ &nbsp;·&nbsp; 正态效率 $1/\\E[\\text{IF}^2]$：中位数 $${F(eM, 3)}$，Huber $${F(eH, 4)}$，Tukey $${F(eT, 4)}$，分位数 $${F(eQ, 3)}$`);
+      const lo = Math.min(-7, (s.tau - 1) / fq * 1.1), hi = Math.max(7, s.tau / fq * 1.1);
+      return { data, layout: { legend: { orientation: 'h', y: 1.16 }, shapes: [{ type: 'line', x0: s.x, x1: s.x, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: 'x（标准化收益）' } }, yaxis: { title: { text: 'IF(x)' }, range: [lo, hi] } } }; });
+  })();
+
+  /* ====================== 图 3：崩溃点 ====================== */
+  (function () {
+    const s = { eps: 0.1, L: 50 };
+    const ro = SC.readout('ro-bd');
+    let R0;
+    SC.slider('ctl-bd', { label: '污染比例 $\\varepsilon$', min: 0, max: 0.49, step: 0.01, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; chH.update(); chC.update(); } });
+    SC.slider('ctl-bd', { label: '坏报价位置 $L$', min: 10, max: 100, step: 5, value: s.L, fmt: v => v.toFixed(0), onInput: v => { s.L = v; comp(); chH.update(); chC.update(); } });
+    const seeder = SC.seedControl('ctl-bd', { seed: 93, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); chH.update(); chC.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const n = 100, epsG = M.range(0, 50).map(i => i / 100);
+    const ests = [['均值', x => M.mean(x)], ['10% 截尾', x => trimMean(x, 0.1)], ['中位数', med], ['Huber', x => huberLoc(x).m], ['Tukey', x => tukeyLoc(x).m]];
+    let base, noise, curves;
+    const dataAt = e => { const x = base.slice(), m = Math.round(e * n); for (let i = 0; i < m; i++) x[i] = s.L + 0.1 * noise[i]; return x; };
+    function comp() { const R = SC.rng(R0); base = M.range(0, n).map(() => R.normal()); noise = M.range(0, n).map(() => R.normal()); curves = ests.map(([, f]) => epsG.map(e => f(dataAt(e)))); }
+    comp();
+    const chH = SC.chart('ch-bd-h', P => { const x = dataAt(s.eps), v = ests.map(([, f]) => f(x));
+      ro.set(`$\\varepsilon=${F(s.eps, 2)}$（${Math.round(s.eps * n)} 个坏点）：` + ests.map(([k], j) => `${k} $${F(v[j], 3)}$`).join('，') + ` &nbsp;·&nbsp; SD $${F(sdv(x), 3)}$，$1.4826\\,$MAD $${F(madS(x), 3)}$`);
+      return { data: [{ type: 'histogram', x, xbins: { start: -5, end: s.L + 5, size: 0.5 }, marker: { color: SC.alpha(P.ink2, 0.5) }, name: '数据', hoverinfo: 'skip' },
+        ...ests.map(([k], j) => ({ x: [v[j], v[j]], y: [0, 14], mode: 'lines', line: { color: P.c[j], width: 2.5 }, name: k }))],
+        layout: { legend: { orientation: 'h', y: 1.16 }, bargap: 0, xaxis: { title: { text: '值' }, range: [-5, s.L + 5] }, yaxis: { title: { text: '个数' }, range: [0, 15] } } }; });
+    const chC = SC.chart('ch-bd-c', P => ({ data: ests.map(([k], j) => ({ x: epsG, y: curves[j], mode: 'lines', line: { color: P.c[j], width: 2.5 }, name: k })),
+      layout: { legend: { orientation: 'h', y: 1.16 }, shapes: [{ type: 'line', x0: s.eps, x1: s.eps, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '污染比例 ε' } }, yaxis: { title: { text: '估计值' } } } }));
+  })();
+
+  /* ====================== 图 4：效率比较 ====================== */
+  (function () {
+    const s = { dist: 'normal', nu: 3, eps: 0.1 };
+    const ro = SC.readout('ro-eff');
+    let R0;
+    SC.segmented('ctl-eff', { label: '分布', options: [{ value: 'normal', label: '正态' }, { value: 't', label: '$t_\\nu$' }, { value: 'contam', label: '污染正态' }], value: s.dist, onChange: v => { s.dist = v; up(); } });
+    SC.slider('ctl-eff', { label: '$\\nu$', min: 2.5, max: 30, step: 0.5, value: s.nu, fmt: v => v.toFixed(1), onInput: v => { s.nu = v; up(); } });
+    SC.slider('ctl-eff', { label: '污染比例 $\\varepsilon$（10 倍波动）', min: 0, max: 0.3, step: 0.01, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; up(); } });
+    const seeder = SC.seedControl('ctl-eff', { seed: 94, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function fam(dist, nu, eps) {
+      if (dist === 't') return { pdf: x => M.tPdf(x, nu), cdf: x => M.tCdf(x, nu), v: nu / (nu - 2), gen: R => R.studentT(nu) };
+      if (dist === 'contam') return { pdf: x => (1 - eps) * phi(x) + eps * phi(x / 10) / 10, cdf: x => (1 - eps) * Phi(x) + eps * Phi(x / 10), v: 1 - eps + 100 * eps, gen: R => (R.random() < eps ? 10 : 1) * R.normal() };
+      return { pdf: phi, cdf: Phi, v: 1, gen: R => R.normal() }; }
+    function areAn(fm) { const aMed = fm.v * 4 * fm.pdf(0) ** 2;
+      let lo = 0, hi = 50; for (let i = 0; i < 80; i++) { const m = (lo + hi) / 2; if (2 * fm.cdf(m) - 1 < 0.5) lo = m; else hi = m; } const sInf = MADC * (lo + hi) / 2, ks = KH * sInf;
+      const Ed = 2 * fm.cdf(ks) - 1, Ep2 = M.integrate(x => (x / sInf) ** 2 * fm.pdf(x), -ks, ks, 1e-10) + KH * KH * 2 * (1 - fm.cdf(ks));
+      return { med: aMed, hub: fm.v / (sInf * sInf * Ep2 / (Ed * Ed)) }; }
+    function up() { chB.update(); chC.update(); }
+    const names = ['中位数', '10% 截尾', 'Huber', 'Tukey'];
+    const chB = SC.chart('ch-eff-b', P => { const fm = fam(s.dist, s.nu, s.eps), R = SC.rng(R0), n = 50, Rp = 1000, E = [[], [], [], []];
+      for (let r = 0; r < Rp; r++) { const x = M.range(0, n).map(() => fm.gen(R)); E[0].push(med(x)); E[1].push(trimMean(x, 0.1)); E[2].push(huberLoc(x).m); E[3].push(tukeyLoc(x).m); }
+      const eff = E.map(e => (fm.v / n) / M.variance(e, 1)), an = areAn(fm);
+      const aT = areAn(fam('t', s.nu, s.eps)), aC = areAn(fam('contam', s.nu, s.eps));
+      ro.set(`模拟效率（$n=50$）：` + names.map((k, j) => `${k} $${F(eff[j], 3)}$`).join('，') + ` &nbsp;·&nbsp; 渐近：中位数 $${F(an.med, 3)}$，Huber $${F(an.hub, 3)}$<br>参考：$t_{${F(s.nu, 1)}}$ 下渐近 中位数 $${F(aT.med, 3)}$ / Huber $${F(aT.hub, 3)}$；污染 $\\varepsilon=${F(s.eps, 2)}$ 下 中位数 $${F(aC.med, 3)}$ / Huber $${F(aC.hub, 3)}$`);
+      return { data: [{ type: 'bar', x: names, y: eff, marker: { color: [P.c[1], P.c[3], P.c[2], P.c[6]] }, text: eff.map(v => v.toFixed(2)), textposition: 'inside', insidetextanchor: 'middle', name: '模拟' },
+        { x: ['中位数', 'Huber'], y: [an.med, an.hub], mode: 'markers', marker: { symbol: 'diamond', size: 13, color: P.ink }, name: '渐近值' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: 'Var(均值) / Var(估计量)' }, range: [0, 1.18 * Math.max(...eff, an.med, an.hub)] } } }; });
+    const nuG = M.range(5, 61).map(i => i / 2), epG = M.range(0, 31).map(i => i / 100);
+    const curT = nuG.map(nu => areAn(fam('t', nu, 0))), curC = epG.map(e => areAn(fam('contam', 3, e)));
+    const chC = SC.chart('ch-eff-c', P => { const isC = s.dist === 'contam', xg = isC ? epG : nuG, cur = isC ? curC : curT, xm = isC ? s.eps : s.nu, am = areAn(fam(isC ? 'contam' : 't', s.nu, s.eps));
+      return { data: [{ x: xg, y: cur.map(c => c.med), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '中位数（渐近）' }, { x: xg, y: cur.map(c => c.hub), mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: 'Huber（渐近）' },
+        { x: [xm, xm], y: [am.med, am.hub], mode: 'markers', marker: { size: 10, color: [P.c[1], P.c[2]] }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: isC ? '污染比例 ε（10 倍波动）' : 't 分布自由度 ν' } }, yaxis: { title: { text: '相对均值的渐近效率' } } } }; });
+  })();
+
+  /* ====================== 图 5：MAD vs SD ====================== */
+  (function () {
+    const s = { n: 100, lam: 10 };
+    const ro = SC.readout('ro-scale');
+    let R0;
+    SC.slider('ctl-scale', { label: '样本量 $n$', min: 20, max: 300, step: 10, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; ch.update(); } });
+    SC.slider('ctl-scale', { label: '坏报价的波动倍数 $\\lambda$', min: 2, max: 30, step: 1, value: s.lam, fmt: v => v.toFixed(0), onInput: v => { s.lam = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-scale', { seed: 95, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const epsG = M.range(0, 16).map(i => i * 0.02);
+    const ch = SC.chart('ch-scale', P => { const R = SC.rng(R0), Rp = 200, est = [[], [], []];
+      epsG.forEach(e => { const a = [[], [], []]; for (let r = 0; r < Rp; r++) { const x = M.range(0, s.n).map(() => (R.random() < e ? s.lam : 1) * R.normal()); a[0].push(sdv(x)); a[1].push(madS(x)); a[2].push((qtl(x, 0.75) - qtl(x, 0.25)) / 1.34898); }
+        a.forEach((v, j) => est[j].push([qtl(v, 0.1), qtl(v, 0.5), qtl(v, 0.9)])); });
+      const names = ['样本标准差', '1.4826·MAD', 'IQR / 1.349'], cols = [P.c[0], P.c[1], P.c[2]], data = [];
+      est.forEach((e, j) => { data.push({ x: epsG.concat(epsG.slice().reverse()), y: e.map(v => v[2]).concat(e.map(v => v[0]).reverse()), fill: 'toself', mode: 'lines', line: { width: 0 }, fillcolor: SC.alpha(cols[j], 0.18), hoverinfo: 'skip', showlegend: false });
+        data.push({ x: epsG, y: e.map(v => v[1]), mode: 'lines+markers', line: { color: cols[j], width: 2.5 }, marker: { size: 5 }, name: names[j] }); });
+      data.push({ x: epsG, y: epsG.map(e => Math.sqrt(1 - e + e * s.lam * s.lam)), mode: 'lines', line: { color: P.ink2, dash: 'dot' }, name: '混合分布的真实 SD' });
+      const w0 = est.map(e => e[0][2] - e[0][0]), i10 = 5;
+      ro.set(`$\\varepsilon=0$ 时 10%–90% 带宽：SD $${F(w0[0], 3)}$，MAD $${F(w0[1], 3)}$，IQR $${F(w0[2], 3)}$ &nbsp;·&nbsp; $\\varepsilon=0.10$ 时中位数：SD $${F(est[0][i10][1], 3)}$，MAD $${F(est[1][i10][1], 3)}$，IQR $${F(est[2][i10][1], 3)}$（主体真实 σ = 1）`);
+      return { data, layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '坏报价比例 ε' } }, yaxis: { title: { text: 'σ 的估计' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 6：ρ、ψ、权重 ====================== */
+  (function () {
+    const s = { f: 'psi', k: KH, c: CT };
+    const ro = SC.readout('ro-psi');
+    SC.segmented('ctl-psi', { label: '函数', options: [{ value: 'rho', label: '$\\rho(u)$' }, { value: 'psi', label: '$\\psi(u)$' }, { value: 'w', label: '权重 $w(u)$' }], value: s.f, onChange: v => { s.f = v; chF.update(); } });
+    SC.slider('ctl-psi', { label: 'Huber $k$', min: 0.2, max: 3, step: 0.005, value: s.k, fmt: v => v.toFixed(3), onInput: v => { s.k = v; chF.update(); chE.update(); } });
+    SC.slider('ctl-psi', { label: 'Tukey $c$', min: 1.5, max: 8, step: 0.005, value: s.c, fmt: v => v.toFixed(3), onInput: v => { s.c = v; chF.update(); chE.update(); } });
+    const us = M.linspace(-8, 8, 641);
+    const fns = () => { const k = s.k, c = s.c; return {
+      rho: [u => u * u / 2, u => Math.abs(u), u => (Math.abs(u) <= k ? u * u / 2 : k * Math.abs(u) - k * k / 2), u => (Math.abs(u) <= c ? c * c / 6 * (1 - (1 - (u / c) ** 2) ** 3) : c * c / 6)],
+      psi: [u => u, u => Math.sign(u), u => clip(u, k), u => psiT(u, c)],
+      w: [() => 1, u => Math.min(1 / Math.abs(u), 3), u => Math.min(1, k / Math.abs(u)), u => (Math.abs(u) < c ? (1 - (u / c) ** 2) ** 2 : 0)] }; };
+    const chF = SC.chart('ch-psi-f', P => { const f = fns()[s.f], names = ['LS（均值）', 'LAD（中位数）', 'Huber', 'Tukey'], cols = [P.c[0], P.c[1], P.c[2], P.c[6]];
+      const yr = s.f === 'rho' ? [0, 12] : s.f === 'psi' ? [-5, 5] : [0, 1.6];
+      return { data: f.map((g, j) => ({ x: us, y: us.map(g), mode: 'lines', line: { color: cols[j], width: 2.5 }, name: names[j] })),
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '标准化残差 u' } }, yaxis: { title: { text: s.f === 'rho' ? 'ρ(u)' : s.f === 'psi' ? 'ψ(u)' : 'w(u)（LAD 截在 3）' }, range: yr } } }; });
+    const kG = M.linspace(0.2, 3.5, 67), cG = M.linspace(1.5, 8, 66), eHk = kG.map(effHuber), eTc = cG.map(effTukey);
+    const chE = SC.chart('ch-psi-e', P => { const eH = effHuber(s.k), eT = effTukey(s.c);
+      ro.set(`Huber $k=${F(s.k, 3)}$：正态效率 $${F(eH, 4)}$，$\\gamma^*=k/(2\\Phi(k)-1)=${F(s.k / (2 * Phi(s.k) - 1), 4)}$，最不利分布的污染比例 $\\varepsilon=${F(epsLF(s.k), 4)}$ &nbsp;·&nbsp; Tukey $c=${F(s.c, 3)}$：正态效率 $${F(eT, 4)}$`);
+      return { data: [{ x: kG, y: eHk, mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: 'Huber：横轴 = k' }, { x: cG, y: eTc, mode: 'lines', line: { color: P.c[6], width: 2.5 }, name: 'Tukey：横轴 = c' },
+        { x: [s.k, s.c], y: [eH, eT], mode: 'markers', marker: { size: 11, color: [P.c[2], P.c[6]] }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '调参常数（k 或 c）' } }, yaxis: { title: { text: '正态下的渐近效率' }, range: [0.3, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 7：IRLS ====================== */
+  const X7 = [-4, -2, 0, 1, 3, 7, 40];
+  function irlsSteps(x, kind, T = 10) { const s = madS(x); let m = med(x); const steps = [];
+    for (let t = 0; t < T; t++) { const w = x.map(v => { const r = Math.abs(v - m) / s; return kind === 'huber' ? (r <= KH ? 1 : KH / r) : (r < CT ? (1 - (r / CT) ** 2) ** 2 : 0); });
+      const sw = M.sum(w), swx = M.sum(w.map((wi, i) => wi * x[i])); steps.push({ m0: m, w, sw, swx, m1: swx / sw }); m = swx / sw; } return { s, steps }; }
+  (function () {
+    const s = { kind: 'huber', t: 1, bad: 40 };
+    const ro = SC.readout('ro-irls');
+    SC.segmented('ctl-irls', { label: '估计', options: [{ value: 'huber', label: 'Huber $k=1.345$' }, { value: 'tukey', label: 'Tukey $c=4.685$' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.slider('ctl-irls', { label: '迭代步 $t$', min: 1, max: 8, step: 1, value: s.t, fmt: v => v.toFixed(0), onInput: v => { s.t = v; up(); } });
+    SC.slider('ctl-irls', { label: '坏 tick 的值（bp）', min: 10, max: 100, step: 1, value: s.bad, fmt: v => v.toFixed(0), onInput: v => { s.bad = v; up(); } });
+    function up() { chP.update(); chT.update(); }
+    const data = () => X7.slice(0, 6).concat([s.bad]);
+    const chP = SC.chart('ch-irls-p', P => { const x = data(), R = irlsSteps(x, s.kind), st = R.steps[s.t - 1];
+      ro.set(`$s=1.4826\\times\\text{MAD}=${F(R.s, 4)}$，阈值 $${s.kind === 'huber' ? 'k' : 'c'}s=${F((s.kind === 'huber' ? KH : CT) * R.s, 4)}$ &nbsp;·&nbsp; 第 ${s.t} 步：$\\mu^{(${s.t - 1})}=${F(st.m0, 4)}$，权重 $(${st.w.map(v => v.toFixed(4)).join(',\\ ')})$，$\\mu^{(${s.t})}=\\sum w_ix_i/\\sum w_i=${F(st.swx, 4)}/${F(st.sw, 4)}=${F(st.m1, 4)}$`);
+      const yy = x.map((_, i) => (i === 6 ? 0 : [0.5, 0, -0.5][i % 3]));
+      return { data: [{ x, y: yy, mode: 'markers+text', marker: { size: st.w.map(w => 8 + 22 * w), color: st.w.map(w => (w < 0.5 ? P.c[7] : P.c[0])), line: { width: 1, color: P.ink2 } }, text: st.w.map(w => w.toFixed(3)), textposition: yy.map(v => (v < 0 ? 'bottom center' : 'top center')), hovertemplate: 'x=%{x}<br>权重 %{text}<extra></extra>', name: '数据（大小 = 权重）' }],
+        layout: { showlegend: false, shapes: [
+          { type: 'line', x0: st.m0, x1: st.m0, y0: -1, y1: 1, line: { color: P.c[2], dash: 'dash', width: 2 } },
+          { type: 'line', x0: st.m1, x1: st.m1, y0: -1, y1: 1, line: { color: P.c[2], width: 3 } },
+          { type: 'line', x0: M.mean(x), x1: M.mean(x), y0: -1, y1: 1, line: { color: P.c[1], dash: 'dot', width: 2 } }],
+          annotations: [{ x: st.m1, y: -0.9, text: `μ⁽${s.t}⁾ = ${st.m1.toFixed(4)}`, showarrow: false, font: { color: P.c[2] }, xanchor: 'left' }, { x: M.mean(x), y: 0.85, text: '均值', showarrow: false, font: { color: P.c[1] }, xanchor: 'left' }],
+          xaxis: { title: { text: '1 分钟收益（bp）' }, range: [-8, Math.max(45, s.bad + 6)] }, yaxis: { showticklabels: false, range: [-1, 1], zeroline: false } } }; });
+    const chT = SC.chart('ch-irls-t', P => { const x = data(), H = irlsSteps(x, 'huber'), T = irlsSteps(x, 'tukey'), it = M.range(0, 11);
+      const pH = [H.steps[0].m0].concat(H.steps.map(v => v.m1)), pT = [T.steps[0].m0].concat(T.steps.map(v => v.m1)), cur = s.kind === 'huber' ? pH : pT;
+      return { data: [{ x: it, y: pH, mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, name: 'Huber' }, { x: it, y: pT, mode: 'lines+markers', line: { color: P.c[6], width: 2.5 }, name: 'Tukey' },
+        { x: [s.t], y: [cur[s.t]], mode: 'markers', marker: { size: 15, color: 'rgba(0,0,0,0)', line: { width: 2.5, color: P.c[7] } }, name: '当前步' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: M.mean(x), y1: M.mean(x), line: { color: P.c[1], dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: med(x), y1: med(x), line: { color: P.ink2, dash: 'dash' } }],
+          annotations: [{ xref: 'paper', x: 0.98, y: M.mean(x), text: '均值', showarrow: false, yshift: 9, xanchor: 'right', font: { color: P.c[1] } }, { xref: 'paper', x: 0.98, y: med(x), text: '中位数', showarrow: false, yshift: -9, xanchor: 'right', font: { color: P.ink2 } }],
+          xaxis: { title: { text: '迭代次数 t' }, dtick: 1 }, yaxis: { title: { text: 'μ⁽ᵗ⁾（bp）' } } } }; });
+  })();
+
+  /* ====================== 图 8：稳健回归 ====================== */
+  (function () {
+    const s = { m: 6, xb: 20, yb: 0 };
+    const ro = SC.readout('ro-reg');
+    let R0;
+    SC.slider('ctl-reg', { label: '坏点个数 $m$', min: 0, max: 15, step: 1, value: s.m, fmt: v => v.toFixed(0), onInput: v => { s.m = v; ch.update(); } });
+    SC.slider('ctl-reg', { label: '坏点 BTC 收益 $x_b$（%）', min: -10, max: 30, step: 1, value: s.xb, fmt: v => v.toFixed(0), onInput: v => { s.xb = v; ch.update(); } });
+    SC.slider('ctl-reg', { label: '坏点 ETH 收益 $y_b$（%）', min: -20, max: 30, step: 1, value: s.yb, fmt: v => v.toFixed(0), onInput: v => { s.yb = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-reg', { seed: 98, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-reg', P => { const R = SC.rng(R0), n = 60, x = [], y = [];
+      for (let i = 0; i < n; i++) { const xi = 3.2 * R.normal(); x.push(xi); y.push(1.2 * xi + 1.8 * R.normal()); }
+      const nz = M.range(0, 2 * n).map(() => R.normal());
+      for (let i = 0; i < s.m; i++) { x[i] = s.xb + 0.8 * nz[i]; y[i] = s.yb + 0.8 * nz[n + i]; }
+      const o = ols(x, y), h = huberReg(x, y), l = ltsFit(x, y, SC.rng(R0 + 7)), xr = [-12, 32];
+      const wb = s.m ? M.mean(h.w.slice(0, s.m)) : NaN;
+      ro.set(`斜率（真值 1.2）：OLS $${F(o[1], 3)}$，Huber $${F(h.b, 3)}$，LTS $${F(l.b, 3)}$ &nbsp;·&nbsp; 截距：OLS $${F(o[0], 2)}$，Huber $${F(h.a, 2)}$，LTS $${F(l.a, 2)}$` + (s.m ? ` &nbsp;·&nbsp; 坏点在 Huber 中的平均权重 $${F(wb, 3)}$（正常点 $${F(M.mean(h.w.slice(s.m)), 3)}$）` : ''));
+      return { data: [
+        { x: x.slice(s.m), y: y.slice(s.m), mode: 'markers', marker: { color: P.ink2, size: 8, opacity: h.w.slice(s.m).map(w => 0.25 + 0.75 * w) }, name: '正常日' },
+        { x: x.slice(0, s.m), y: y.slice(0, s.m), mode: 'markers', marker: { color: P.c[7], size: 11, symbol: 'x', opacity: h.w.slice(0, s.m).map(w => 0.35 + 0.65 * w) }, name: '坏点' },
+        { x: xr, y: xr.map(v => 1.2 * v), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 1.5 }, name: '真实 β=1.2' },
+        { x: xr, y: xr.map(v => o[0] + o[1] * v), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'OLS' },
+        { x: xr, y: xr.map(v => h.a + h.b * v), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'Huber' },
+        { x: xr, y: xr.map(v => l.a + l.b * v), mode: 'lines', line: { color: P.c[2], width: 2.5, dash: 'dot' }, name: 'LTS' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'BTC 日收益（%）' }, range: xr }, yaxis: { title: { text: 'ETH 日收益（%）' }, range: [-25, 40] } } }; });
+  })();
+
+  /* ====================== 图 9：MCD ====================== */
+  (function () {
+    const s = { eps: 0.1, d: 5 };
+    const ro = SC.readout('ro-mcd');
+    let R0;
+    SC.slider('ctl-mcd', { label: '异常比例 $\\varepsilon$', min: 0, max: 0.3, step: 0.01, value: s.eps, fmt: v => v.toFixed(2), onInput: v => { s.eps = v; up(); } });
+    SC.slider('ctl-mcd', { label: '异常簇位置 $d$（%）', min: 2, max: 10, step: 0.5, value: s.d, fmt: v => v.toFixed(1), onInput: v => { s.d = v; up(); } });
+    const seeder = SC.seedControl('ctl-mcd', { seed: 99, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    let D;
+    function comp() { const R = SC.rng(R0), n = 300, X = [], s1 = 3.2, s2 = 4.0, rho = 0.8;
+      for (let i = 0; i < n; i++) { const z1 = R.normal(), z2 = R.normal(); X.push([s1 * z1, s2 * (rho * z1 + Math.sqrt(1 - rho * rho) * z2)]); }
+      const nz = M.range(0, 2 * n).map(() => R.normal()), m = Math.round(s.eps * n);
+      for (let i = 0; i < m; i++) X[i] = [s.d + 0.707 * nz[i], -s.d + 0.707 * nz[n + i]];
+      const cl = meanCov(X); cl.S = cl.S.map(r => r.map(v => v * n / (n - 1)));
+      const mc = fastMCD(X, SC.rng(R0 + 3)), dC = mahal(X, cl.mu, cl.S), dR = mahal(X, mc.mu, mc.S);
+      D = { X, m, cl, mc, dC, dR }; }
+    function up() { comp(); chS.update(); chD.update(); }
+    comp();
+    const wmv = S => (S[1][1] - S[0][1]) / (S[0][0] + S[1][1] - 2 * S[0][1]);
+    const chS = SC.chart('ch-mcd-s', P => { const { X, m, cl, mc, dR, dC } = D, flag = dR.map(v => v > CHI2_975), eC = ellipse(cl.mu, cl.S, CHI2_975), eR = ellipse(mc.mu, mc.S, CHI2_975);
+      const nf = flag.filter(Boolean).length, tf = flag.slice(0, m).filter(Boolean).length, cf = dC.slice(0, m).filter(v => v > CHI2_975).length;
+      ro.set(`相关：真实 $0.800$，经典 $${F(corr2(cl.S), 3)}$，MCD $${F(corr2(mc.S), 3)}$ &nbsp;·&nbsp; 稳健距离标记 ${nf} 个（真异常 ${tf}/${m}），经典距离标出真异常 ${cf}/${m} &nbsp;·&nbsp; 最小方差组合 BTC 权重：真实 $1.000$，经典 $${F(wmv(cl.S), 3)}$，MCD $${F(wmv(mc.S), 3)}$`);
+      const ix = M.range(0, X.length);
+      return { data: [
+        { x: ix.filter(i => i >= m && !flag[i]).map(i => X[i][0]), y: ix.filter(i => i >= m && !flag[i]).map(i => X[i][1]), mode: 'markers', marker: { color: P.ink2, size: 6, opacity: 0.6 }, name: '正常' },
+        { x: ix.filter(i => i >= m && flag[i]).map(i => X[i][0]), y: ix.filter(i => i >= m && flag[i]).map(i => X[i][1]), mode: 'markers', marker: { color: P.c[1], size: 7 }, name: '正常但被标记' },
+        { x: ix.filter(i => i < m).map(i => X[i][0]), y: ix.filter(i => i < m).map(i => X[i][1]), mode: 'markers', marker: { color: ix.filter(i => i < m).map(i => (flag[i] ? P.c[1] : P.c[7])), size: 9, symbol: 'x' }, name: '异常簇' },
+        { x: eC.x, y: eC.y, mode: 'lines', line: { color: P.c[0], width: 2.5, dash: 'dash' }, name: '经典 97.5%' },
+        { x: eR.x, y: eR.y, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'MCD 97.5%' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'BTC 日收益（%）' }, range: [-14, 14] }, yaxis: { title: { text: 'ETH 日收益（%）' }, range: [-17, 17] } } }; });
+    const chD = SC.chart('ch-mcd-d', P => { const { m, dC, dR } = D, c = Math.sqrt(CHI2_975), ix = M.range(0, dC.length);
+      return { data: [{ x: ix.filter(i => i >= m).map(i => Math.sqrt(dC[i])), y: ix.filter(i => i >= m).map(i => Math.sqrt(dR[i])), mode: 'markers', marker: { color: P.ink2, size: 6, opacity: 0.6 }, name: '正常' },
+        { x: ix.filter(i => i < m).map(i => Math.sqrt(dC[i])), y: ix.filter(i => i < m).map(i => Math.sqrt(dR[i])), mode: 'markers', marker: { color: P.c[7], size: 9, symbol: 'x' }, name: '异常簇' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', x0: c, x1: c, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: c, y1: c, line: { color: P.c[1], dash: 'dash' } }],
+          xaxis: { title: { text: '经典马氏距离' } }, yaxis: { title: { text: '稳健（MCD）马氏距离' } } } }; });
+  })();
+
+  /* ====================== 图 10：分位数回归扇形 ====================== */
+  const EX5x = [1, 2, 3, 4, 5], EX5y = [3, 0, 1, 4, 12];
+  (function () {
+    const s = { data: 'sim', tau: 0.05, n: 1000, fan: true };
+    const ro = SC.readout('ro-qr');
+    let R0;
+    SC.segmented('ctl-qr', { label: '数据', options: [{ value: 'sim', label: '资金费率模拟' }, { value: 'ex', label: '5 点算例' }], value: s.data, onChange: v => { s.data = v; ch.update(); } });
+    SC.slider('ctl-qr', { label: '$\\tau$', min: 0.01, max: 0.99, step: 0.01, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; ch.update(); } });
+    SC.slider('ctl-qr', { label: '天数 $n$（模拟）', min: 200, max: 3000, step: 100, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; ch.update(); } });
+    SC.checkbox('ctl-qr', { label: '显示扇形（τ = 0.05…0.95）', value: s.fan, onChange: v => { s.fan = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-qr', { seed: 910, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const ch = SC.chart('ch-qr', P => {
+      const ex = s.data === 'ex', S = ex ? { f: EX5x, r: EX5y } : simFunding(SC.rng(R0), s.n), x = S.f, y = S.r, n = x.length;
+      const fit = qrFit(x, y, s.tau), o = ols(x, y), xr = ex ? [0, 6] : [-6, 42];
+      const u = x.map((v, i) => y[i] - fit.a - fit.b * v), tol = 1e-9 * (1 + Math.abs(fit.a)), Nm = u.filter(v => v < -tol).length, N0 = u.filter(v => Math.abs(v) <= tol).length;
+      let txt = `$\\tau=${F(s.tau, 2)}$：$\\hat\\beta_0=${F(fit.a, 4)}$，$\\hat\\beta_1=${F(fit.b, 4)}$，检查损失 $${F(fit.L, 4)}$ &nbsp;·&nbsp; 负 / 零 / 正残差 $${Nm}/${N0}/${n - Nm - N0}$，$n\\tau=${F(n * s.tau, 2)}$，$N_-/n=${F(Nm / n, 3)}$`;
+      if (ex) txt += ` &nbsp;·&nbsp; OLS $\\hat y=${F(o[0], 2)}+${F(o[1], 2)}x$ 的检查损失 $${F(chk(x, y, o[0], o[1], s.tau), 4)}$`;
+      else txt += ` &nbsp;·&nbsp; 真值 $\\beta_0=${F(2.5 * tq5(s.tau), 3)}$，$\\beta_1=${F(0.02 + 0.10 * tq5(s.tau), 4)}$；OLS 斜率 $${F(o[1], 4)}$`;
+      ro.set(txt);
+      const data = [{ x, y, mode: ex ? 'markers+text' : 'markers', text: ex ? x.map((_, i) => `点 ${i + 1}`) : undefined, textposition: 'top left', marker: { color: P.ink2, size: ex ? 11 : 4, opacity: ex ? 1 : 0.45 }, name: ex ? '数据' : '每日 (f, r)', hoverinfo: 'x+y' }];
+      if (s.fan) [0.05, 0.25, 0.5, 0.75, 0.95].forEach((t, j) => { const fj = qrFit(x, y, t); data.push({ x: xr, y: xr.map(v => fj.a + fj.b * v), mode: 'lines', line: { color: SC.alpha(P.c[0], 0.35 + 0.1 * j), width: 1.5 }, name: `τ=${t}`, showlegend: j === 0 || j === 4 }); });
+      data.push({ x: xr, y: xr.map(v => o[0] + o[1] * v), mode: 'lines', line: { color: P.ink2, dash: 'dash', width: 2 }, name: 'OLS' });
+      data.push({ x: xr, y: xr.map(v => fit.a + fit.b * v), mode: 'lines', line: { color: P.c[1], width: 3.5 }, name: `τ=${s.tau.toFixed(2)}` });
+      return { data, layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: ex ? 'x（信号）' : '资金费率 f（bp / 8h）' }, range: xr }, yaxis: { title: { text: ex ? 'y（收益 %）' : '次日收益（%）' }, range: ex ? [-6, 14] : [-20, 20] } } }; });
+  })();
+
+  /* ====================== 图 11：系数随 τ 与置信带 ====================== */
+  (function () {
+    const s = { dgp: 'het', ci: 'kernel', n: 800 };
+    const ro = SC.readout('ro-qrc');
+    let R0;
+    SC.segmented('ctl-qrc', { label: '数据', options: [{ value: 'het', label: '异方差' }, { value: 'homo', label: '同方差' }], value: s.dgp, onChange: v => { s.dgp = v; ch.update(); } });
+    SC.segmented('ctl-qrc', { label: '区间', options: [{ value: 'iid', label: 'iid（稀疏度）' }, { value: 'kernel', label: '核三明治' }, { value: 'boot', label: '配对 Bootstrap' }], value: s.ci, onChange: v => { s.ci = v; ch.update(); } });
+    SC.slider('ctl-qrc', { label: '天数 $n$', min: 200, max: 2000, step: 100, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-qrc', { seed: 911, onResample: R => { R0 = Math.floor(R.random() * 1e9); ch.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const taus = M.range(1, 20).map(i => i / 20);
+    const ch = SC.chart('ch-qrc', P => { const S = simFunding(SC.rng(R0), s.n, s.dgp === 'het'), x = S.f, y = S.r, n = x.length, Rb = SC.rng(R0 + 11);
+      const fits = taus.map(t => qrFit(x, y, t)), se = taus.map((t, i) => qrSE(x, y, t, fits[i], s.ci, Rb));
+      const o = ols(x, y), e = x.map((v, i) => y[i] - o[0] - o[1] * v); let Sx = 0, Sxx = 0; x.forEach(v => { Sx += v; Sxx += v * v; });
+      const XtXi = inv2([[n, Sx], [Sx, Sxx]]); let m00 = 0, m01 = 0, m11 = 0; x.forEach((v, i) => { const e2 = e[i] * e[i]; m00 += e2; m01 += e2 * v; m11 += e2 * v * v; });
+      const Vhc = mul2(mul2(XtXi, [[m00, m01], [m01, m11]]), XtXi), seO = Math.sqrt(Vhc[1][1]);
+      const truth = taus.map(t => (s.dgp === 'het' ? 0.02 + 0.10 * tq5(t) : 0.02));
+      const f5 = fits[0], hw = ['iid', 'kernel', 'boot'].map(k => 1.96 * qrSE(x, y, 0.05, f5, k, SC.rng(R0 + 13)));
+      ro.set(`$\\tau=0.05$：$\\hat\\beta_1=${F(f5.b, 4)}$（真值 $${F(truth[0], 4)}$），95% 区间半宽：iid $${F(hw[0], 4)}$，核三明治 $${F(hw[1], 4)}$，配对 Bootstrap $${F(hw[2], 4)}$ &nbsp;·&nbsp; $\\tau=0.5$：$\\hat\\beta_1=${F(fits[9].b, 4)}$ &nbsp;·&nbsp; $\\tau=0.95$：$\\hat\\beta_1=${F(fits[18].b, 4)}$（真值 $${F(truth[18], 4)}$） &nbsp;·&nbsp; OLS $${F(o[1], 4)}\\pm${F(1.96 * seO, 4)}$`);
+      const lo = fits.map((f, i) => f.b - 1.96 * se[i]), hi = fits.map((f, i) => f.b + 1.96 * se[i]);
+      return { data: [
+        { x: [0, 1, 1, 0], y: [o[1] - 1.96 * seO, o[1] - 1.96 * seO, o[1] + 1.96 * seO, o[1] + 1.96 * seO], fill: 'toself', mode: 'lines', line: { width: 0 }, fillcolor: SC.alpha(P.ink2, 0.15), hoverinfo: 'skip', showlegend: false },
+        { x: [0, 1], y: [o[1], o[1]], mode: 'lines', line: { color: P.ink2, width: 2 }, name: 'OLS 斜率' },
+        { x: taus.concat(taus.slice().reverse()), y: hi.concat(lo.slice().reverse()), fill: 'toself', mode: 'lines', line: { width: 0 }, fillcolor: SC.alpha(P.c[1], 0.22), hoverinfo: 'skip', showlegend: false },
+        { x: taus, y: fits.map(f => f.b), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '分位数回归 β̂₁(τ)' },
+        { x: taus, y: truth, mode: 'lines', line: { color: P.ink, dash: 'dash', width: 1.5 }, name: '真实 β₁(τ)' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'τ' }, range: [0, 1] }, yaxis: { title: { text: '资金费率的斜率（% / bp）' }, range: [-0.45, 0.45] } } }; });
+  })();
+
+  /* ====================== 图 12：条件 VaR 回测 ====================== */
+  (function () {
+    const s = { tau: 0.01, nu: 4, show: 'qr' };
+    const ro = SC.readout('ro-var');
+    let R0;
+    SC.segmented('ctl-var', { label: 'VaR 水平', options: [{ value: 0.01, label: '1%' }, { value: 0.05, label: '5%' }], value: s.tau, onChange: v => { s.tau = +v; up(); } });
+    SC.slider('ctl-var', { label: '残差 $t_\\nu$ 的自由度', min: 3, max: 30, step: 1, value: s.nu, fmt: v => v.toFixed(0), onInput: v => { s.nu = v; up(); } });
+    SC.select('ctl-var', { label: '左图显示', options: [{ value: 'qr', label: '分位数回归' }, { value: 'hs', label: '历史模拟' }, { value: 'norm', label: '正态 + EWMA' }, { value: 'clean', label: '清洗后历史模拟' }], value: s.show, onChange: v => { s.show = v; chT.update(); } });
+    const seeder = SC.seedControl('ctl-var', { seed: 912, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const KEYS = ['hs', 'norm', 'qr', 'clean'], NAMES = { hs: '历史模拟', norm: '正态 + EWMA', qr: '分位数回归', clean: '清洗后历史模拟' };
+    let D;
+    function comp() { const R = SC.rng(R0), T = 2000, W = 500, sd = 0.6 / Math.sqrt(365) * 100, a = 0.08, b = 0.90, om = sd * sd * (1 - a - b), nu = s.nu;
+      const r = [], sg = []; let s2 = sd * sd; for (let t = 0; t < T; t++) { sg.push(Math.sqrt(s2)); r.push(Math.sqrt(s2) * R.studentT(nu) * Math.sqrt((nu - 2) / nu)); s2 = om + a * r[t] * r[t] + b * s2; }
+      const ew = new Array(T); ew[0] = M.variance(r.slice(0, 50), 0); for (let t = 1; t < T; t++) ew[t] = 0.94 * ew[t - 1] + 0.06 * r[t - 1] * r[t - 1]; const se = ew.map(Math.sqrt);
+      const q = { hs: [], norm: [], qr: [], clean: [] }, zq = M.normInv(s.tau); let fq = null;
+      for (let t = W; t < T; t++) { if ((t - W) % 20 === 0) fq = qrFit(se.slice(t - W, t), r.slice(t - W, t), s.tau);
+        const w250 = r.slice(t - 250, t), md = med(w250), mdv = madS(w250);
+        q.hs.push(qtl(w250, s.tau)); q.norm.push(zq * se[t]); q.qr.push(fq.a + fq.b * se[t]); q.clean.push(qtl(w250.map(v => Math.min(md + 3 * mdv, Math.max(md - 3 * mdv, v))), s.tau)); }
+      const ro_ = r.slice(W), res = {}; KEYS.forEach(k => { const h = ro_.map((v, i) => v < q[k][i]); const x = h.filter(Boolean).length; res[k] = { h, x, rate: x / ro_.length, p: kupiec(x, ro_.length, s.tau), avg: -M.mean(q[k]) }; });
+      D = { r: ro_, q, res }; }
+    function up() { comp(); chT.update(); chB.update(); }
+    comp();
+    const chT = SC.chart('ch-var-t', P => { const N = D.r.length, i0 = N - 500, idx = M.range(i0, N), k = s.show, h = D.res[k].h;
+      return { data: [{ x: idx, y: idx.map(i => D.r[i]), mode: 'lines', line: { color: SC.alpha(P.ink2, 0.6), width: 1 }, name: '日收益' },
+        { x: idx, y: idx.map(i => D.q[k][i]), mode: 'lines', line: { color: P.c[1], width: 2 }, name: `−VaR（${NAMES[k]}）` },
+        { x: idx.filter(i => h[i]), y: idx.filter(i => h[i]).map(i => D.r[i]), mode: 'markers', marker: { color: P.c[7], size: 9, symbol: 'x' }, name: '突破' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '样本外第几天' } }, yaxis: { title: { text: '日收益（%）' } } } }; });
+    const chB = SC.chart('ch-var-b', P => { const N = D.r.length;
+      ro.set(`样本外 ${N} 天，目标突破率 ${(100 * s.tau).toFixed(0)}%：` + KEYS.map(k => `${NAMES[k]} ${D.res[k].x} 次（$${F(100 * D.res[k].rate, 2)}\\%$，Kupiec $p=${F(D.res[k].p, 3)}$，平均 VaR $${F(D.res[k].avg, 2)}\\%$）`).join('；'));
+      return { data: [{ type: 'bar', x: KEYS.map(k => NAMES[k]), y: KEYS.map(k => 100 * D.res[k].rate), marker: { color: [P.c[0], P.c[3], P.c[1], P.c[7]] }, text: KEYS.map(k => (100 * D.res[k].rate).toFixed(2) + '%'), textposition: 'outside' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 100 * s.tau, y1: 100 * s.tau, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '突破率（%）' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a07', label: 'A07 点估计', x: 10, y: 12, chapter: 'A07', tip: 'M 估计是 MLE 的推广；ARE 与 Fisher 信息' },
+    { id: 'b01', label: 'B01 学习框架', x: 10, y: 37, chapter: 'B01', tip: 'Huber 损失与 pinball（检查）损失' },
+    { id: 'a11', label: 'A11 线性回归', x: 10, y: 63, chapter: 'A11', tip: '杠杆值解释 M 回归为什么失效' },
+    { id: 'a16', label: 'A16 多元统计', x: 10, y: 88, chapter: 'A16', tip: '马氏距离 → MCD 稳健距离' },
+    { id: 'a10', label: 'A10 重抽样', x: 46, y: 12, chapter: 'A10', tip: '配对 Bootstrap 给分位数回归标准误' },
+    { id: 'self', label: 'D09 稳健·分位数', x: 46, y: 50, self: true, tip: '影响函数、崩溃点、M 估计、LTS / MCD、分位数回归' },
+    { id: 'c10', label: 'C10 非参数统计', x: 46, y: 88, chapter: 'C10', tip: '秩方法与 ARE：另一族稳健方法' },
+    { id: 'c06', label: 'C06 极值理论', x: 85, y: 12, chapter: 'C06', tip: '极端分位数交给 EVT；VaR 回测' },
+    { id: 'c07', label: 'C07 共形预测', x: 85, y: 37, chapter: 'C07', tip: 'CQR：在分位数回归上加覆盖率保证' },
+    { id: 'd05', label: 'D05 组合与协方差', x: 85, y: 63, chapter: 'D05', tip: '稳健协方差用于组合；危机日不要剔除' },
+    { id: 'd10', label: 'D10 变点检测', x: 85, y: 88, chapter: 'D10', tip: 'CUSUM 对坏 tick 敏感，需要稳健标准化' },
+  ], [
+    { from: 'a07', to: 'self' }, { from: 'b01', to: 'self' }, { from: 'a11', to: 'self' }, { from: 'a16', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'c10', to: 'self' },
+    { from: 'self', to: 'c06' }, { from: 'self', to: 'c07' }, { from: 'self', to: 'd05' }, { from: 'self', to: 'd10' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-d09', () => {
+    const rows = [], R = SC.rng(9009);
+    const hp = huberLoc(X7), s7 = madS(X7);
+    rows.push({ name: '算例 1：均值 $45/7=6.4286$', analytic: 45 / 7, numeric: M.mean(X7), tol: 1e-12 });
+    rows.push({ name: '算例 1：$s=1.4826\\times\\text{MAD}=1.4826\\times3$', analytic: 1.482602 * 3, numeric: s7, tol: 1e-5 });
+    rows.push({ name: '算例 1：IRLS 第 1 步 $\\mu^{(1)}=11.115/6.1504=1.8072$', analytic: 1.8072, numeric: hp.path[1], tol: 1e-4 });
+    rows.push({ name: '算例 1：IRLS 第 2 步 $\\mu^{(2)}=1.8298$', analytic: 1.8298, numeric: hp.path[2], tol: 1e-4 });
+    { let m = 1; for (let i = 0; i < 200; i++) { const w = KH * s7 / (40 - m); m = (5 + 40 * w) / (6 + w); } rows.push({ name: '算例 1：不动点 $\\mu=\\frac{5+40w}{6+w}$，$w=\\frac{ks}{40-\\mu}$ = IRLS 极限', analytic: m, numeric: hp.m, tol: 1e-9 }); }
+    rows.push({ name: '算例 1：Tukey biweight = 0.7404（Python [2]）', analytic: 0.7404, numeric: tukeyLoc(X7).m, tol: 1e-4 });
+    { const e = 1e-7; rows.push({ name: '中位数 IF(3) $=1/(2\\varphi(0))=1.2533$（数值求导 $\\Phi^{-1}(\\frac{1/2}{1-\\varepsilon})/\\varepsilon$）', analytic: 1 / (2 * phi(0)), numeric: M.normInv(0.5 / (1 - e)) / e, tol: 1e-3 });
+      const q = M.normInv(0.05); rows.push({ name: '5% 分位数 IF(−3) $=(0.05-1)/\\varphi(q)=-9.211$（数值求导）', analytic: -0.95 / phi(q), numeric: (M.normInv((0.05 - e) / (1 - e)) - q) / e, tol: 2e-3 }); }
+    { const eps = 1e-4, Eclip = m => M.integrate(x => clip(x - m, KH) * phi(x), -12, 12, 1e-12); let lo = 0, hi = 0.01; for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if ((1 - eps) * Eclip(m) + eps * clip(3 - m, KH) > 0) lo = m; else hi = m; }
+      rows.push({ name: 'Huber IF(3) $=k/(2\\Phi(k)-1)=1.6375$（解污染后的估计方程）', analytic: KH / (2 * Phi(KH) - 1), numeric: (lo + hi) / 2 / eps, tol: 2e-3 }); }
+    { const z = M.range(0, 400).map(() => R.normal()), x0 = 7.3; rows.push({ name: '均值的敏感度曲线 $=x_0-\\bar x$（精确）', analytic: x0 - M.mean(z), numeric: 401 * (M.mean(z.concat([x0])) - M.mean(z)), tol: 1e-9 }); }
+    { const n = 201, md = [], mh = [], mn = []; for (let r = 0; r < 3000; r++) { const z = M.range(0, n).map(() => R.normal()); md.push(med(z)); mh.push(huberLoc(z, KH, 1).m); mn.push(M.mean(z)); }
+      rows.push({ name: '蒙特卡洛 $n\\Var(\\text{中位数})\\approx\\E[\\text{IF}^2]=\\pi/2$（$n=201$）', analytic: Math.PI / 2, numeric: n * M.variance(md, 1), tol: 0.12 });
+      rows.push({ name: '蒙特卡洛 $n\\Var(\\text{Huber})\\approx\\E\\psi^2/(\\E\\psi\')^2=1/0.95$（尺度已知）', analytic: 1 / 0.95, numeric: n * M.variance(mh, 1), tol: 0.08 });
+      rows.push({ name: '蒙特卡洛 ARE(中位数:均值) $\\approx2/\\pi$', analytic: 2 / Math.PI, numeric: M.variance(mn, 1) / M.variance(md, 1), tol: 0.05 }); }
+    rows.push({ name: 'Huber 效率闭式 = 数值积分 $(\\E\\psi\')^2/\\E\\psi^2$（$k=1.345$）', analytic: effHuber(KH), numeric: (2 * Phi(KH) - 1) ** 2 / (M.integrate(z => clip(z, KH) ** 2 * phi(z), -15, 15, 1e-12)), tol: 1e-6 });
+    rows.push({ name: '$k=1.345$ 的正态效率 = 0.95', analytic: 0.95, numeric: effHuber(KH), tol: 5e-4 });
+    rows.push({ name: 'Tukey $c=4.685$ 的正态效率 = 0.95（数值积分）', analytic: 0.95, numeric: effTukey(CT), tol: 5e-4 });
+    rows.push({ name: '最不利分布：$k=1.345\\Rightarrow\\varepsilon=0.0579$，密度积分 = 1', analytic: 1, numeric: (1 - epsLF(KH)) * M.integrate(u => Math.exp(-(Math.abs(u) <= KH ? u * u / 2 : KH * Math.abs(u) - KH * KH / 2)) / Math.sqrt(2 * Math.PI), -60, 60, 1e-12), tol: 1e-6 });
+    rows.push({ name: 'MAD 常数 $1/\\Phi^{-1}(0.75)=1.4826$', analytic: 1.4826, numeric: 1 / M.normInv(0.75), tol: 1e-4 });
+    { const v = M.range(0, 300).map(() => madS(M.range(0, 1000).map(() => 2.5 * R.normal()))); rows.push({ name: '$1.4826\\,$MAD 在 $\\N(0,2.5^2)$ 下相合（300 × $n$=1000 的平均）', analytic: 2.5, numeric: M.mean(v), tol: 0.02 }); }
+    { const n = 400, md = []; for (let r = 0; r < 2000; r++) md.push(med(M.range(0, n).map(() => R.studentT(3)))); rows.push({ name: '$t_3$：$n\\Var(\\text{中位数})\\approx1/(4f_3(0)^2)=1.850$', analytic: 1 / (4 * M.tPdf(0, 3) ** 2), numeric: n * M.variance(md, 1), tol: 0.15 }); }
+    rows.push({ name: '$t_3$：ARE(中位数:均值) $=3\\times4f_3(0)^2=1.621$', analytic: 1.621, numeric: 3 * 4 * M.tPdf(0, 3) ** 2, tol: 1e-3 });
+    { const n = 20000, z = M.range(0, n).map((_, i) => (i < 0.2 * n ? 1e6 : R.normal())); rows.push({ name: '崩溃前的偏差：20% 坏点在 $+\\infty$，中位数 $\\to\\Phi^{-1}(0.625)=0.3186$', analytic: M.normInv(1 / (2 * 0.8)), numeric: med(z), tol: 0.03 }); }
+    { const f = qrFit(EX5x, EX5y, 0.5); rows.push({ name: '算例 3：中位数回归斜率 = 2（过点 2、4）', analytic: 2, numeric: f.b, tol: 1e-12 }); rows.push({ name: '算例 3：截距 = −4，检查损失 = 6', analytic: -4 + 6, numeric: f.a + f.L, tol: 1e-12 });
+      const o = ols(EX5x, EX5y); rows.push({ name: '算例 3：OLS 线 $-2.6+2.2x$ 的检查损失 = 7', analytic: 7, numeric: chk(EX5x, EX5y, o[0], o[1], 0.5), tol: 1e-12 }); }
+    { let best = Infinity; for (let i = 0; i < 5; i++) for (let j = i + 1; j < 5; j++) { const b = (EX5y[j] - EX5y[i]) / (EX5x[j] - EX5x[i]); best = Math.min(best, chk(EX5x, EX5y, EX5y[i] - b * EX5x[i], b, 0.2)); }
+      rows.push({ name: '习题 6：$\\tau=0.2$ 时两条线损失都是 3.0，且等于枚举的最优值', analytic: chk(EX5x, EX5y, -4, 2, 0.2) + chk(EX5x, EX5y, -2, 1, 0.2), numeric: 2 * best, tol: 1e-12 }); }
+    { const z = M.range(0, 101).map(() => R.normal()), tau = 0.3; let a = -4, b = 4; const L = c => z.reduce((s1, v) => s1 + (v - c >= 0 ? tau * (v - c) : (tau - 1) * (v - c)), 0);
+      for (let i = 0; i < 200; i++) { const m1 = a + (b - a) * 0.382, m2 = a + (b - a) * 0.618; if (L(m1) < L(m2)) b = m2; else a = m1; }
+      rows.push({ name: '检查损失的最小值点 = 第 $\\lceil n\\tau\\rceil=31$ 个次序统计量', analytic: sortA(z)[30], numeric: (a + b) / 2, tol: 1e-6 }); }
+    { const tau = 0.2, q = 0.5, Rq = c => M.integrate(y => (y - c >= 0 ? tau * (y - c) : (tau - 1) * (y - c)) * phi(y), -12, 12, 1e-12), h = 1e-4; rows.push({ name: '$\\frac{d}{dq}\\E\\rho_\\tau(Z-q)=\\Phi(q)-\\tau$（$q=0.5,\\tau=0.2$，数值求导）', analytic: Phi(q) - tau, numeric: (Rq(q + h) - Rq(q - h)) / (2 * h), tol: 1e-5 }); }
+    { const n = 400, x = M.linspace(0, 1, n), tau = 0.25, bs = []; for (let r = 0; r < 300; r++) { const y = x.map(v => 1 + 2 * v + R.normal()); bs.push(qrFit(x, y, tau).b); }
+      const Sxx = M.sum(x.map(v => (v - M.mean(x)) ** 2)), th = Math.sqrt(tau * (1 - tau)) / phi(M.normInv(tau)) / Math.sqrt(Sxx);
+      rows.push({ name: '分位数回归 iid 渐近标准误 $\\sqrt{\\tau(1-\\tau)}\\,s(\\tau)\\sqrt{(X^\\top X)^{-1}_{22}}$ vs 蒙特卡洛（$\\tau=0.25$）', analytic: th, numeric: sdv(bs), tol: 0.12 * th }); }
+    { const S = simFunding(R, 4000), f = qrFit(S.f, S.r, 0.9); rows.push({ name: '位置–尺度模型：$\\hat\\beta_1(0.9)\\approx0.02+0.10\\,q_{0.9}$（$n=4000$）', analytic: 0.02 + 0.10 * tq5(0.9), numeric: f.b, tol: 0.03 }); }
+    { const n = 400, X = []; for (let i = 0; i < n; i++) { const z1 = R.normal(), z2 = R.normal(); X.push(i < 40 ? [5 + 0.7 * z1, -5 + 0.7 * z2] : [3.2 * z1, 4 * (0.8 * z1 + 0.6 * z2)]); }
+      const mc = fastMCD(X, SC.rng(77)); let inc = 0; for (let i = 1; i < mc.dets.length; i++) if (mc.dets[i] > mc.dets[i - 1] * (1 + 1e-12)) inc++;
+      rows.push({ name: 'C 步定理：最优起点上行列式单调不增（增加次数）', analytic: 0, numeric: inc, tol: 0 });
+      rows.push({ name: 'MCD 在 10% 异常簇下恢复相关 0.8', analytic: 0.8, numeric: corr2(mc.S), tol: 0.06 }); }
+    { const x = M.range(0, 80).map(() => 3 * R.normal()), y = x.map(v => 1.2 * v + R.normal()); for (let i = 0; i < 12; i++) { x[i] = 20 + R.normal(); y[i] = R.normal(); } const l = ltsFit(x, y, SC.rng(5), 150); let inc = 0; l.paths.forEach(p => { for (let i = 1; i < p.length; i++) if (p[i] > p[i - 1] * (1 + 1e-12)) inc++; });
+      rows.push({ name: 'LTS 的 C 步：截尾残差平方和单调不增（增加次数）', analytic: 0, numeric: inc, tol: 0 }); rows.push({ name: 'LTS 抵抗 15% 坏杠杆点：斜率 ≈ 1.2', analytic: 1.2, numeric: l.b, tol: 0.2 }); }
+    rows.push({ name: '$\\chi^2_{2,0.975}=-2\\ln0.025=7.378$', analytic: CHI2_975, numeric: M.chi2Inv(0.975, 2), tol: 1e-4 });
+    rows.push({ name: '重加权修正因子 $0.975/F_{\\chi^2_4}(7.378)=1.1045$', analytic: 0.975 / (1 - Math.exp(-CHI2_975 / 2) * (1 + CHI2_975 / 2)), numeric: 0.975 / M.chi2Cdf(CHI2_975, 4), tol: 1e-6 });
+    { const x = [2, 3, 3, 4, 5, 6, 30]; rows.push({ name: '习题 2：Huber 第一次 IRLS $\\mu^{(1)}=4.164$', analytic: 4.164, numeric: huberLoc(x).path[1], tol: 1e-3 }); }
+    rows.push({ name: '自测 3.9–3.10 (c)：方差比 $\\frac{0.25/\\varphi(0)^2}{0.0475/\\varphi(1.645)^2}=0.352$', analytic: 0.352, numeric: (0.25 / phi(0) ** 2) / (0.0475 / phi(M.normInv(0.05)) ** 2), tol: 1e-3 });
+    rows.push({ name: '自测 3.11 (c)：标准化 $t_5$ 的 1% 分位数 $-2.606$', analytic: -2.606, numeric: tq5(0.01), tol: 1e-3 });
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

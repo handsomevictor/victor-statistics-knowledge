@@ -1,0 +1,2174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G12 大模型与智能体的统计评测 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="G12">
+<main><h1>G12 大模型与智能体的统计评测：给每一个分数加上误差棒</h1>
+<p class="subtitle">「新模型在内部基准上高了 1.2 个百分点」「评审说新模型胜率 58%」「智能体完成 20 步任务的成功率 36%」——这些数字都是估计。题目是有限的，模型的回答带随机性，做评审的大模型有自己的偏好，人工标注又很贵。C14 讲过评估的基础，本章接着往下走，回答四类问题：一个分数有多准，两个或一群模型怎么比，评审的打分能不能信，智能体的多步任务该怎么测、预算该怎么花。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>500 道题的准确率有多准？同一篇文档出的 10 道题算几道？同一模型跑两次为什么分数不同？</td><td>二项标准误、聚类稳健标准误、设计效应、全方差分解</td><td>3.1</td></tr>
+<tr><td>两个模型谁更好？为什么同一组题上比较更省题？</td><td>配对差、McNemar、配对 bootstrap、样本量公式</td><td>3.2</td></tr>
+<tr><td>代码题采样 $n$ 次，怎样无偏地估计「试 $k$ 次至少对一次」？</td><td>pass@k 的无偏估计量、Jensen 偏差</td><td>3.3</td></tr>
+<tr><td>十几个模型、几个基准一起比，排行榜第一名靠得住吗？</td><td>赢家诅咒、多重比较、模型置信集</td><td>3.4</td></tr>
+<tr><td>模型见过考题吗？怎样检测，怎样避免被改写题的难度骗到？</td><td>污染偏差、原题 vs 改写题、双重差分</td><td>3.5</td></tr>
+<tr><td>成对对战的评分和名次有多不确定？</td><td>Bradley–Terry 极大似然、Fisher 信息（图拉普拉斯）、名次 bootstrap</td><td>3.6</td></tr>
+<tr><td>大模型当评审：偏差、与人类的一致性、能否用少量人工标注校正？</td><td>长度偏差与长度控制、Cohen $\kappa$、预测驱动推断（PPI / PPI++）</td><td>3.7</td></tr>
+<tr><td>智能体的多步任务为什么这么脆弱？预算有限时跑多少任务、每个任务跑几次？</td><td>成功率连乘、异质性与 Jensen、pass^k、两阶段抽样的最优分配</td><td>3.8</td></tr>
+<tr><td>把这些放在一起做一次发布决策，会出现哪些新陷阱？</td><td>配对 + 聚类 + PPI；评审偏爱、非随机标注</td><td>3.9</td></tr>
+</tbody></table></div>
+
+<p><strong>本章依赖哪些章、比它们多了什么。</strong>C14 的 3.6 节已经讲了胜率的标准误、Elo 与 Bradley–Terry（BT）评分、位置偏差、配对差与污染偏差。A08 讲了二项区间与功效，C03 讲了设计效应与 CUPED，A09 讲了多重检验，E10 讲了模型置信集。这些在下面的回顾框里各用几句话带一遍。本章新增九样东西：</p>
+<ol>
+  <li><em>两层随机性</em>（换题 vs 重跑）的方差分解与聚类标准误；</li>
+  <li>McNemar 检验与配对设计的样本量；</li>
+  <li>pass@k 无偏性的证明；</li>
+  <li>把模型置信集用在排行榜上；</li>
+  <li>用双重差分检测污染；</li>
+  <li>BT 评分的 Fisher 信息与名次的不确定性；</li>
+  <li>评审的长度偏差、$\kappa$ 的患病率悖论、预测驱动推断；</li>
+  <li>智能体的连乘脆弱性、pass^k 与预算分配；</li>
+  <li>一个组合起来的发布决策。</li>
+</ol>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">二项比例的标准误与 Wilson 区间（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>标准误（standard error，SE）回答：换一批题，准确率大概会晃多少。$n$ 道独立的题，每道答对的概率都是 $p$，答对的总数 $X\sim\text{Bin}(n,p)$。准确率 $\hat p=X/n$ 的标准误是</p>
+  $$\text{SE}=\sqrt{\hat p(1-\hat p)/n}$$
+  <p>最常用的是 Wald 区间 $\hat p\pm z\,\text{SE}$，95% 时 $z=1.96$。$n=500$、$\hat p=0.7$ 时，半宽约 0.04，也就是上下 4 个百分点。</p>
+  <p>$p$ 接近 0 或 1，或者 $n$ 很小时，Wald 区间套住真值的次数不够。这时改用 Wilson 区间：把所有满足 $|\hat p-p|\le z\sqrt{p(1-p)/n}$ 的 $p$ 收进来。它的标准误用的是待检验的 $p$，不是估计值 $\hat p$，这是 score 检验的做法。结果是区间的中心被拉向 1/2。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">全方差公式（<a href="A01-probability.html">A01</a>）</div>
+  <p>数据分组时，总的波动可以拆成两份：组内的，和组与组之间的。</p>
+  $$\Var(Y)=\E[\Var(Y\mid Q)]+\Var(\E[Y\mid Q])$$
+  <p>第一项是各组组内方差的平均，第二项是各组均值的方差。本章里「组」就是一道题：第一项来自同一道题重跑，第二项来自题和题不一样难。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">设计效应与聚类稳健标准误（<a href="C03-experiment-design.html">C03</a>、<a href="G01-mixed-models.html">G01</a>）</div>
+  <p>同一组里的数据彼此相关时，它们带来的信息比看上去少。设有 $K$ 组，每组 $m$ 个单位，同组两个单位的相关系数是 $\rho$。全体均值的方差，是把所有单位当作独立时的 $\text{DE}=1+(m-1)\rho$ 倍。这个倍数叫设计效应，有效样本量是 $Km/\text{DE}$。例如每组 10 个、$\rho=0.2$，设计效应是 2.8，500 个数据只抵得上约 179 个。</p>
+  <p>聚类稳健标准误不需要知道 $\rho$。它先把同一组的残差加起来，再平方；普通做法是逐个残差平方。同组的残差同向时，先加再平方会更大，相关性就算进去了。组数少时它会低估，G01 的 3.7 节讲过原因和补救办法。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">配对差、Bradley–Terry、Elo 与位置偏差（<a href="C14-llm-training-2.html">C14</a>）</div>
+  <p><strong>S 形函数。</strong>本章的 $\sigma(x)=1/(1+e^{-x})$ 把任意实数变成 0 到 1 之间的概率，$\text{logit}$ 是它的反函数。$\sigma$ 后面不跟括号时，例如 $\sigma$、$\sigma_u$，仍然是标准差；它们的平方，例如 $\sigma_b^2$，才是方差。</p>
+  <p><strong>配对差。</strong>两个模型做同一组 $n$ 道题，平均差的方差是 $\Var(\bar d)=\frac1n(\sigma_A^2+\sigma_B^2-2\sigma_{AB})$。两个模型的对错正相关时，要减掉一项，所以更灵敏。</p>
+  <p><strong>Bradley–Terry（BT）。</strong>每个模型有一个实力分 $\theta_i$，$i$ 胜 $j$ 的概率只看分差：$\P(i\succ j)=\sigma(\theta_i-\theta_j)$。估计它就是做一个逻辑回归，每场对战一行，两个参赛者的列填 $+1$ 和 $-1$，所以说设计矩阵是 $\pm1$。</p>
+  <p><strong>Elo。</strong>每打一场就调一次分：$R_A\leftarrow R_A+K(S_A-E_A)$，$S_A$ 是实际得分，$E_A$ 是预期得分。它相当于每次只用一场对战，沿 BT 的对数似然走一小步，也就是随机梯度下降。所以结果依赖对局的先后顺序。</p>
+  <p><strong>位置偏差。</strong>做裁判的大模型偏爱排在前面的回答时，选第一个的概率是 $\sigma(\delta+b)$，$\delta$ 是真实的质量差，$b$ 是偏爱的程度。交换顺序再判一次、取平均，剩下的偏差是 $O(b^2)$。</p>
+  <p><strong>污染。</strong>比例 $c$ 的考题泄漏进训练数据时，$\E[\hat p]$ 会高出 $c(p_{\text{leak}}-p)$，$p_{\text{leak}}$ 是泄漏题上的答对概率。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">Bootstrap（<a href="A10-resampling.html">A10</a>）与功效、样本量（<a href="A08-interval-testing.html">A08</a>、<a href="C03-experiment-design.html">C03</a>）</div>
+  <p>Bootstrap（自助法）用来估计一个统计量会晃多少。从样本中有放回地重抽 $n$ 个，重算统计量，重复很多次，看它怎么变。数据成组相关时，要重抽独立的单位，也就是整组、整块地抽。</p>
+  <p>功效是真有差别时能查出来的概率。双侧 $z$ 检验的功效 $\approx\Phi\big(|\Delta|\sqrt n/\sigma-z_{1-\alpha/2}\big)$：$\Delta$ 是真实的差，$\sigma$ 是单个数据的标准差，$\Phi$ 是标准正态的分布函数。反过来，要有 80% 的功效，双侧 5% 时需要的样本量是</p>
+  $$n=(z_{0.975}+z_{0.8})^2\sigma^2/\Delta^2\approx7.85\,\sigma^2/\Delta^2$$
+  <p>差别缩小一半，样本量要变成 4 倍。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">多重检验、最大值的期望与赢家诅咒（<a href="A09-multiple-testing.html">A09</a>）；模型置信集（<a href="E10-forecast-evaluation.html">E10</a>）</div>
+  <p>检验做多了，总有几个「显著」是碰巧。Holm 方法控制族错误率，也就是至少误报一个的概率。BH 方法控制错误发现率（FDR），也就是宣布的发现里误报所占比例的期望。</p>
+  <p>从 $N$ 个估计里挑最大的，挑中的那个往往既强又走运，所以 $\E[\max_i\hat\theta_i]\ge\max_i\theta_i$。被选中者的估计系统性偏高，这叫赢家诅咒。</p>
+  <p>模型置信集（model confidence set，MCS）不硬选第一名，而是给出一组「分不出高下」的模型。本章用它的 $T_{\max}$ 版本：反复检验剩下的模型是否一样好；不是，就剔除平均损失相对最差的那个。最后剩下的集合，渐近地以至少 $1-\alpha$ 的概率包含最好的模型。</p>
+</div>
+<div class="box recap">
+  <div class="box-title">CUPED / 控制变量（<a href="C03-experiment-design.html">C03</a>）；温度（<a href="C13-llm-training-1.html">C13</a>）</div>
+  <p>CUPED 借一个相关的量来减小波动。以正相关为例：$X$ 的均值已知，这次的 $X$ 偏高了，$Y$ 多半也跟着偏高。按比例 $\lambda$ 把这份偏高扣掉，就是 $\tilde Y=Y-\lambda(X-\E X)$。均值不变，波动变小。取 $\lambda^*=\Cov(Y,X)/\Var(X)$ 时方差最小，降为 $(1-\rho^2)\Var(Y)$，$\rho$ 是两者的相关系数。</p>
+  <p>语言模型一个词一个词地抽。解码温度 $T$ 在算概率之前，把每个候选词的打分（logits）除以 $T$。$T\to0$ 时总是选打分最高的词，叫贪心解码，结果是确定的；$T$ 越大，抽样越分散。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>估计目标</td><td>estimand</td><td>评估真正想知道的量，例如题库总体上的期望准确率</td></tr>
+<tr><td>题间 / 题内方差</td><td>between / within-item variance</td><td>题间方差 $\sigma_b^2=\Var(p_i)$：题和题的难度不同；题内方差 $\sigma_w^2=\E[p_i(1-p_i)]$：同一道题重跑，对错会变</td></tr>
+<tr><td>聚类标准误</td><td>cluster-robust SE</td><td>按「文档 / 任务族」把残差先求和再平方的标准误，允许同一篇文档的题互相关联</td></tr>
+<tr><td>McNemar 检验</td><td>McNemar's test</td><td>只用「一个对一个错」的题检验两个模型是否一样好</td></tr>
+<tr><td>pass@k</td><td>pass@k</td><td>同一道题独立试 $k$ 次至少成功一次的概率</td></tr>
+<tr><td>pass^k</td><td>pass^k</td><td>同一道题独立试 $k$ 次全部成功的概率，衡量可靠性</td></tr>
+<tr><td>赢家诅咒</td><td>winner's curse</td><td>按观测值挑出的第一名，其观测值系统性高于真实值</td></tr>
+<tr><td>数据污染</td><td>data contamination</td><td>评测题目（或其答案）出现在训练数据中</td></tr>
+<tr><td>改写题</td><td>rewritten / perturbed items</td><td>保持考点、改变表述的等价题，用来与原题对比</td></tr>
+<tr><td>Fisher 信息矩阵</td><td>Fisher information matrix</td><td>数据对参数约束得多紧，越大估得越准；数学上是对数似然的负二阶导的期望。BT 中它是一个加权图拉普拉斯（3.6 节解释）</td></tr>
+<tr><td>大模型评审</td><td>LLM-as-a-judge</td><td>用一个大模型给回答打分，或在两个回答中选一个；C14 里叫裁判</td></tr>
+<tr><td>长度控制胜率</td><td>length-controlled win rate</td><td>用回归扣掉长度差的影响后，在「等长」处的评审胜率</td></tr>
+<tr><td>灵敏度 / 特异度</td><td>sensitivity / specificity, $Se$ / $Sp$</td><td>灵敏度：人工判通过的回答里，评审也判通过的比例；特异度：人工判不通过的回答里，评审也判不通过的比例</td></tr>
+<tr><td>Cohen $\kappa$</td><td>Cohen's kappa</td><td>扣除偶然一致后的一致性：$(p_o-p_e)/(1-p_e)$</td></tr>
+<tr><td>预测驱动推断</td><td>prediction-powered inference (PPI)</td><td>评审在大量样本上的均值 + 少量人工标注上的「人工 − 评审」校正</td></tr>
+<tr><td>校正项</td><td>rectifier</td><td>PPI 中的 $\frac1n\sum(Y_i-f_i)$，用来抵消评审的平均偏差</td></tr>
+<tr><td>两阶段抽样</td><td>two-stage sampling</td><td>先抽任务、再在每个任务内重复试验</td></tr>
+<tr><td>最小可检测差</td><td>minimum detectable effect (MDE)</td><td>给定功效与显著性水平下能可靠检出的最小差异</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A08 二项区间与功效；A01 全方差公式；A10 bootstrap</li>
+      <li>C03 设计效应、CUPED；G01 聚类稳健标准误</li>
+      <li>C14 BT、Elo、位置偏差、配对差；C13 温度</li>
+      <li>A09 多重检验与赢家诅咒；E10 模型置信集</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>给基准准确率配上正确的标准误（成簇、重复采样），说清楚它覆盖的是哪种不确定性</li>
+      <li>用配对设计与 McNemar 比较模型，估算需要多少题</li>
+      <li>证明并使用 pass@k、pass^k 的无偏估计量</li>
+      <li>用 MCS 与 BT 的 Fisher 信息报告排行榜的不确定性</li>
+      <li>用双重差分检测污染，用长度控制、$\kappa$ 与 PPI 处理评审</li>
+      <li>为智能体评估分配预算，计算最小可检测差</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：评估是一次抽样调查</h2>
+<p>设想你负责一个「链上研报助手」：它读合约、流水和公告回答分析师的问题，并能调用工具完成多步任务。现在要决定是否换用新版本的底层模型。手上有三组数字：</p>
+<ul>
+  <li>内部基准 500 道题，旧模型 71.2%，新模型 72.4%；</li>
+  <li>用另一个大模型当评审，在 300 个问题上比较新旧回答，判新模型胜率 58%；</li>
+  <li>智能体在 50 个 20 步任务上的成功率从 30% 升到 36%。</li>
+</ul>
+<p>三个数都偏向新模型。该换吗？先对它们问五个问题：</p>
+<ol>
+  <li><strong>换一批题会怎样？</strong>500 道题来自 50 篇研报，同一篇的 10 道题往往一起答对、一起答错。它们提供的信息，可能远少于 500 道互不相干的题。</li>
+  <li><strong>重跑一次会怎样？</strong>模型的回答带随机性，温度大于 0 时，同一道题这次对、下次可能错。</li>
+  <li><strong>评审可信吗？</strong>它可能偏爱更长的回答，或者和自己风格相近的回答。</li>
+  <li><strong>考题泄漏了吗？</strong>公开的基准可能进了训练数据，高分也许是背出来的。</li>
+  <li><strong>任务够多吗？</strong>只有 50 个任务，每个成功率的标准误约 0.07。两个智能体各测一遍，差的标准误约 0.09，6 个百分点的提升远不显著。</li>
+</ol>
+<p>从统计的角度看，<strong>评估就是一次抽样调查</strong>。总体是「你关心的所有问题」，样本是基准里的题目，测量工具是评分器，可以是规则、评审或人。题目怎么抽，决定分数会晃多少；评分器准不准，决定分数会偏多少；预算决定不确定性能压到多小。本章的模型与评审全是模拟的，参数只取示意量级，不对应任何真实模型或基准。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 基准准确率：两层随机性与成簇的题目</h3>
+<p>一个准确率为什么会晃？有两个原因：换一批题会晃，同一批题重跑也会晃。这一节先把两种晃动分开算，再处理第三个麻烦：同一篇文档出的题互相关联。</p>
+<p>先说清楚要估计什么。题库中的题 $q$ 来自某个总体，例如「分析师会问的所有问题」。对一道固定的题，模型以温度 $T$ 采样，答对的概率记为 $p(q)\in[0,1]$。贪心解码时回答是确定的，要么总对，要么总错，$p(q)\in\{0,1\}$。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">评估的估计目标与两层随机性</div>
+  <p>估计目标 $\theta=\E_q[p(q)]$：从题目总体随机抽一道题、让模型回答一次，答对的概率。基准随机抽 $n$ 道题 $q_1,\dots,q_n$，每道题独立采样 $K$ 次，$Y_{ik}\in\{0,1\}$ 是第 $i$ 题第 $k$ 次的对错，准确率是 $\hat\theta=\frac1{nK}\sum_{i,k}Y_{ik}$。记 $p_i=p(q_i)$，</p>
+  $$\sigma_b^2=\Var_q(p_i)\ \ (\text{题间方差}),\qquad \sigma_w^2=\E_q[p_i(1-p_i)]\ \ (\text{题内方差}).$$
+</div>
+<p>题间方差 $\sigma_b^2$ 量的是题和题的难度差多少。题内方差 $\sigma_w^2$ 量的是同一道题重跑时对错变多少：$p_i=0.5$ 的题最不稳定，贡献 0.25；$p_i$ 是 0 或 1 的题完全稳定，贡献 0。</p>
+<p>拿一个题库算一下。一半是容易题，$p_i=0.9$；一半是难题，$p_i=0.1$。总体准确率 $\theta=0.5$。每道题离 0.5 都是 0.4，所以 $\sigma_b^2=0.4^2=0.16$；每道题的 $p_i(1-p_i)$ 都是 0.09，所以 $\sigma_w^2=0.09$。两者加起来是 0.25，正好等于 $0.5\times0.5$。下面会看到，这不是巧合。</p>
+<p>现在推导 $\hat\theta$ 的方差。思路是：先把题目固定住，只看重跑带来的波动；再用全方差公式，加上换题带来的波动；最后验证两份方差之和是多少。下面 $p_{1:n}$ 表示抽到的 $n$ 道题的 $p_1,\dots,p_n$，$\bar p$ 是它们的平均。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\hat\theta\mid p_{1:n}] &= \tfrac1n\textstyle\sum_ip_i,\qquad \Var(\hat\theta\mid p_{1:n})=\frac{1}{n^2}\sum_i\frac{p_i(1-p_i)}{K} && \text{题目固定时，第 }i\text{ 题是 }K\text{ 次独立抛硬币的平均} \\
+\Var(\hat\theta) &= \E\big[\Var(\hat\theta\mid p_{1:n})\big]+\Var\big(\E[\hat\theta\mid p_{1:n}]\big) && \text{全方差公式（A01）：重跑的波动 + 换题的波动} \\
+&= \frac{\sigma_w^2}{nK}+\frac{\sigma_b^2}{n} && \text{第一项：}n\text{ 个期望为 }\sigma_w^2/K\text{ 的数相加，再除以 }n^2 \\
+&&& \text{第二项：题目独立抽取，}\Var(\bar p)=\sigma_b^2/n \\
+\sigma_b^2+\sigma_w^2 &= \E[p_i^2]-\theta^2+\theta-\E[p_i^2]=\theta(1-\theta) && \text{展开两个定义，}\E[p_i^2]\text{ 抵消} \\
+&&& \text{所以 }K=1\text{ 时回到二项方差 }\theta(1-\theta)/n
+\end{aligned}
+$$
+</div>
+<p>结论是：准确率的方差由两份组成。题间那份只随题数 $n$ 减小；题内那份随总采样次数 $nK$ 减小。由此有两个推论。</p>
+<p><strong>第一，重跑只能压缩题内项。</strong>重跑次数再多，$K\to\infty$，方差也只能降到 $\sigma_b^2/n$。用上面的题库抽 100 道题：每题跑 1 次，标准误是 0.050；每题跑 5 次，0.042；跑无数次，也还有 0.040。贪心解码更极端，$\sigma_w^2=0$，重跑毫无用处，不确定性全部来自「抽到了哪些题」。</p>
+<p><strong>第二，「跑 5 次取平均 ± 5 次的标准差」只报告了题内项。</strong>它回答的是「同一批题重跑会差多少」，没有回答「换一批题会差多少」。想把结论推广到题库总体，必须用包含 $\sigma_b^2$ 的标准误。只有一种例外：基准里的题就是你关心的全部，例如一套固定的回归测试集。这时题内项就是全部不确定性。</p>
+<p>看模拟之前，先交代题目是怎么造的。本章的模拟大多用同一个简单模型：每个模型有一个能力 $a$，每道题有一个难度 $d$，答对的概率是 $\sigma(a-d)$。能力等于难度时，答对的概率是一半；能力高出 1，约 0.73；高出 2，约 0.88。能力和难度用的这种单位，叫 logit 尺度。温度 $T$ 的作用是把 $a-d$ 除以 $T$：$T$ 越大，答对的概率越靠近一半，每次的结果越随机。</p>
+<p>Python [2] 模拟了 500 道题，难度的标准差为 2，也就是题和题差得很大。温度 $T=0.1$ 时，每题跑 1 次，重跑的标准差只有 0.006，而总标准误是 0.022。只报前一个，误差棒的长度还不到应有的三分之一。温度升到 $T=2$，题内方差占了大头，这时重跑就有用：$K=5$ 把总标准误从 0.022 降到 0.013。</p>
+
+<p><strong>成簇的题目。</strong>上面假设题目是一道一道独立抽的。实际的基准常常从文档、代码库、对话中批量出题。同一篇研报的 10 道题共享背景知识，模型要么读懂了这篇研报、多数都对，要么整体答错。这样的题不能当作 10 份独立的证据。</p>
+<p>设有 $G$ 篇文档，第 $g$ 篇有 $m_g$ 道题，$n=\sum_gm_g$，文档之间独立，每题只答一次。思路是：把误差按文档加总成 $S_g$，因为不同文档的 $S_g$ 互相独立，方差可以直接相加；再看一个 $S_g$ 的方差有多大。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\theta-\theta &= \frac1n\sum_{g=1}^G\sum_{i\in g}(Y_i-\theta)=\frac1n\sum_{g=1}^GS_g && S_g\text{：第 }g\text{ 篇所有题的 }Y_i-\theta\text{ 之和} \\
+\Var(\hat\theta) &= \frac{1}{n^2}\sum_g\Var(S_g) && \text{不同文档独立，协方差为 0} \\
+\Var(S_g) &= mv+m(m-1)\rho v=mv\big[1+(m-1)\rho\big] && \text{设每篇都是 }m\text{ 题；}v=\theta(1-\theta)\text{ 是一题的方差，} \\
+&&& \rho\text{ 是同篇两题的相关：}m\text{ 个方差 + }m(m-1)\text{ 个协方差} \\
+\Var(\hat\theta) &= \frac{\theta(1-\theta)}{n}\big[1+(m-1)\rho\big] && G\text{ 篇相加，}Gm=n\text{；方括号就是设计效应（C03）} \\
+\widehat{\Var}_{\text{CR}}(\hat\theta) &= \frac{G}{G-1}\cdot\frac1{n^2}\sum_g\Big(\sum_{i\in g}(Y_i-\hat\theta)\Big)^2 && \text{实际计算：用 }\hat\theta\text{ 代替 }\theta\text{，用平方代替方差；} \\
+&&& G/(G-1)\text{ 是小样本修正}
+\end{aligned}
+$$
+</div>
+<p>最后一行就是聚类稳健方差（cluster-robust，下标 CR）。它好用在两点：不需要知道 $\rho$，也允许各篇题数不同。代价是文档要足够多。它把每篇文档当作一个数据点，组数少于二三十时往往偏小（G01 的 3.7 节）。</p>
+<p>不理会成簇，后果有多大？下面把「假装所有题独立」简称 iid（独立同分布）。Python [1] 让 50 篇文档各出 10 道题（$m=10$），文档效应的标准差为 1，也就是有的文档整体难、有的整体容易。iid 标准误平均是 0.021，号称 95% 的区间只套住真值 85%。聚类标准误是 0.029，覆盖率 0.95。换成 20 篇 × 20 题，iid 的覆盖率只剩 0.73。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：4 篇文档 × 3 道题的聚类标准误</div>
+  <p>对错（按文档分组）：$(1,1,1)$、$(0,0,1)$、$(1,1,0)$、$(0,0,0)$。</p>
+  <p class="step"><b>第 1 步</b>准确率 $\hat\theta=6/12=0.5$。假装 12 道题独立：$\text{SE}_{\text{iid}}=\sqrt{0.5\times0.5/12}=\sqrt{0.020833}=0.1443$。</p>
+  <p class="step"><b>第 2 步</b>按文档把残差加起来。每篇的和是 $\sum_{i\in g}(Y_i-0.5)=(\text{答对数})-1.5$，四篇依次是 $1.5,\ -0.5,\ 0.5,\ -1.5$。平方和 $2.25+0.25+0.25+2.25=5$。</p>
+  <p class="step"><b>第 3 步</b>$\widehat\Var_{\text{CR}}=5/12^2=0.034722$，$\text{SE}=0.1863$。再乘小样本修正：方差乘 $4/3$，标准误变成 $0.2152$。</p>
+  <p class="step"><b>第 4 步</b>两种方差相除，得到设计效应（不加修正）$0.034722/0.020833=1.667$。也就是说，12 道题只相当于约 7.2 道独立题。按 $\text{DE}=1+(m-1)\rho$ 反推，$1+2\rho=1.667$，$\rho\approx0.33$。Python [1] 给出相同的数；图 1 的「算例」模式可以复现。</p>
+</div>
+
+<div class="viz" id="viz-clu">
+  <p class="viz-title"><span class="viz-no">图 1</span>准确率的区间：题数、成簇与覆盖率</p>
+  <p class="viz-desc">这张图让你看到：同一篇文档出的题越多，「假装独立」的区间就越靠不住。左图把「重新出一套基准」独立重复 40 次，每次画出 $\hat\theta$ 和两种 95% 区间，灰色是 iid 区间，橙色是聚类区间。虚线是题库总体准确率；区间没套住它时，中心点标成红色。右图是两种区间的覆盖率随每篇题数 $m$ 的变化，每点 300 次模拟。模拟设置：题目难度 $d=u_g+e_{gi}$，$u_g\sim\N(0,\sigma_u^2)$ 是整篇文档共有的难度，$e_{gi}\sim\N(0,1.5^2)$ 是每道题自己的难度；模型能力 1.0，答对概率 $\sigma(1-d)$。</p>
+  <div class="controls" id="ctl-clu"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-clu-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-clu-r" style="height:330px"></div>
+  </div>
+  <div id="ro-clu"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「每篇题数 $m$」调到 1，再调回 10，比较左图灰色和橙色区间的长度；多次点「重新采样」。</li>
+      <li>把「文档效应 $\sigma_u$」调到 0，再调到 2，看右图两条线分开多少。</li>
+      <li>$\sigma_u=1$ 时把「文档数 $G$」降到 10。</li>
+      <li>切到「算例」，对照上面的手算。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$m=1$ 时每篇只有一题，没有成簇的问题，两种区间几乎重合，覆盖率都在 95% 附近。$m$ 增大后，灰色区间明显偏窄，因为它把同一篇的 $m$ 道题都当成了独立的证据。右图里，iid 的覆盖率逐步下降，$\sigma_u=1$、$m=20$ 时约 0.7–0.8；聚类的覆盖率保持在 0.91–0.97。</li>
+      <li>$\sigma_u=0$ 时同篇的题不再相关，两条覆盖率曲线重合。$\sigma_u=2$ 时相关更强，iid 的覆盖率在 $m=20$ 处跌到约 0.5–0.6。</li>
+      <li>$G=10$ 时聚类区间的覆盖率也只有约 0.86–0.94，因为组数少，聚类标准误偏小；$G=50$ 时回到 0.93–0.97。聚类标准误不是万能的，它要靠足够多的文档。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-var">
+  <p class="viz-title"><span class="viz-no">图 2</span>重跑 vs 换题：方差分解与温度</p>
+  <p class="viz-desc">这张图比较两种晃动：同一批题重跑，和换一批题再跑。左图是准确率的分布，蓝色是同一批题重跑 250 次，橙色是每次换一批新题再跑，每题都采样 $K$ 次。右图是三种标准误随温度的变化：题内（重跑）$\sqrt{\sigma_w^2/(nK)}$、题间 $\sqrt{\sigma_b^2/n}$、总 SE。模拟设置：$n$ 道题，难度 $d_i\sim\N(0,2^2)$，能力 0.5；温度 $T$ 下单次答对概率 $p_i=\sigma\big((0.5-d_i)/T\big)$。$T$ 小时，这个概率接近 0 或 1，也就是几乎每次都给同样的答案。</p>
+  <div class="controls" id="ctl-var"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-var-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-var-r" style="height:320px"></div>
+  </div>
+  <div id="ro-var"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>设「温度 $T$」$=0.1$、「每题采样 $K$」$=1$，比较左图两个分布的宽度。</li>
+      <li>把 $T$ 调到 2，再把 $K$ 从 1 加到 20，看读数里的总 SE。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$T=0.1$ 时，蓝色分布比橙色窄好几倍：读数中重跑 SD（标准差）约为总 SE 的 0.25–0.35 倍。温度低，重跑几乎不变，不确定性主要来自抽题。此时增加 $K$ 几乎不改变总 SE。</li>
+      <li>$T$ 增大时，每道题的结果更随机，题内方差上升、题间方差下降，两者之和恒为 $\bar p(1-\bar p)$。$T=2$ 时把 $K$ 加到 20，总 SE 从约 0.022 降到约 0.010（$n=500$）。再往下就降不动了，剩下的基本是题间项。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) 贪心解码的模型在 1 000 道独立题上答对 700 道，有人重跑 5 次都是 700，于是报告 SE = 0。错在哪里？(b) 一个基准 800 道题来自 40 篇文档，估计 $\rho=0.1$，有效题数是多少？(c) 什么情况下只报告题内（重跑）方差是合理的？</p>
+  <p><strong>答</strong>：(a) 贪心解码时 $\sigma_w^2=0$，重跑当然不变。但要推断题库总体，还有「抽到哪些题」的不确定性，SE 是 $\sqrt{0.7\times0.3/1000}=0.0145$。(b) 每篇 $m=20$ 题，$\text{DE}=1+19\times0.1=2.9$，有效题数 $800/2.9\approx276$。(c) 你关心的就是这批固定的题，不打算推广到题目总体时。例如一个不会再扩充的回归测试集，问的是「这次部署在这批题上会不会比上次差」。</p>
+</details>
+
+<h3>3.2 配对比较：只有「一个对一个错」的题才有信息</h3>
+<p>两个模型做同一组 $n$ 道题，谁更好？最省事的做法是各算一个准确率，再当作两份独立的数据去比。这样会浪费信息：两份成绩来自同一张考卷，题难则两个一起错，题易则两个一起对，这部分共同的起伏和谁更好无关。正确的做法是逐题相减。</p>
+<p>第 $i$ 题的对错记为 $(a_i,b_i)$，1 是对，0 是错。按对错组合数一数：$n_{11}$（都对）、$n_{00}$（都错）、$n_{10}$（A 对 B 错）、$n_{01}$（A 错 B 对），对应的概率是 $p_{11},p_{00},p_{10},p_{01}$。</p>
+<p>下面先算准确率之差的标准误，再推出 McNemar 检验。检验的想法是：如果两个模型一样好，那么「一个对一个错」的题里，该有一半归 A，一半归 B，就像抛公平硬币。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat p_B-\hat p_A &= \frac{n_{01}-n_{10}}{n} && \text{都对、都错的题相减得 0} \\
+\Var(b_i-a_i) &= \E[(b_i-a_i)^2]-\big(\E[b_i-a_i]\big)^2=p_{10}+p_{01}-(p_{01}-p_{10})^2 && (b_i-a_i)^2\text{ 只在两者不一致时等于 1} \\
+\widehat{\text{SE}}_{\text{配对}} &= \frac1n\sqrt{(n_{10}+n_{01})-(n_{01}-n_{10})^2/n} && \text{概率换成样本比例，除以 }n\text{，再开方} \\
+H_0:p_{10}=p_{01}\ \Rightarrow\ n_{01}\mid(n_{10}+n_{01}) &\sim \text{Bin}\big(n_{10}+n_{01},\tfrac12\big) && \text{给定不一致的题数，每道归哪边是公平硬币} \\
+z_{\text{McN}} &= \frac{n_{01}-n_{10}}{\sqrt{n_{10}+n_{01}}} && \text{记 }n_d=n_{10}+n_{01}\text{，}n_{01}\text{ 的均值 }n_d/2\text{、方差 }n_d/4\text{；} \\
+&&& (n_{01}-n_d/2)\big/\sqrt{n_d/4}\text{，分子分母同乘 2}
+\end{aligned}
+$$
+</div>
+<p>结论是：都对和都错的题，无论有多少，都不进入 McNemar 统计量。只看不一致的题偏向哪边。不一致的题数 $n_d$ 只有几十以内时，正态近似不够准，直接用二项分布算 $p$ 值，叫精确二项检验。</p>
+<p><strong>算一次。</strong>500 道题，A 对 350、B 对 370，$n_{10}=40$、$n_{01}=60$，准确率差 0.04。</p>
+<ul>
+  <li>配对标准误 $=\sqrt{100-400/500}/500=0.0199$，$z=2.01$。</li>
+  <li>McNemar 的分子是 20、分母是 $\sqrt{100}$，$z=2.00$，$p=0.046$。它和上面的 2.01 差一点，是因为 McNemar 在「两个模型一样好」的假设下算方差，这时 $p_{01}-p_{10}=0$，不用减去差的平方那一项。精确二项 $p=0.057$。两个 $p$ 值分在 0.05 的两边，说明证据就在显著的边缘。</li>
+  <li>误当作两个独立样本：$\text{SE}=\sqrt{0.7\times0.3/500+0.74\times0.26/500}=0.0284$，$z=1.41$，$p=0.16$，远不显著。</li>
+</ul>
+<p>数据完全一样，只是分析方法不同（Python [3]）。</p>
+<p><strong>需要多少题。</strong>用回顾框里的样本量公式，80% 功效、双侧 5% 时，每个模型要做 $n\approx7.85\,\sigma_D^2/\Delta_p^2$ 道题，$\Delta_p$ 是准确率之差。两种做法只差在 $\sigma_D^2$：配对时 $\sigma_D^2=p_{10}+p_{01}-(p_{01}-p_{10})^2$，不配对时 $\sigma_D^2=p_A(1-p_A)+p_B(1-p_B)$。两者之比是</p>
+<div class="derive">
+$$
+\frac{n_{\text{不配对}}}{n_{\text{配对}}}=\frac{\sigma_A^2+\sigma_B^2}{\sigma_A^2+\sigma_B^2-2\rho\,\sigma_A\sigma_B}\approx\frac1{1-\rho}\qquad(\sigma_A\approx\sigma_B,\ \rho=\Corr(a_i,b_i))
+$$
+</div>
+<p>$\sigma_A^2=p_A(1-p_A)$ 是 A 的对错的方差，B 同理；$\rho$ 是两个模型的对错有多相关。$\rho=0.5$ 时，配对只需要一半的题。</p>
+<p>什么时候 $\rho$ 大？题目难度差得多的时候：难题两个都错，易题两个都对。Python [3] 让两个模型的能力差 0.2（logit 尺度），换成准确率，只差 2 到 4 个百分点。难度的标准差是 0.5 时，对错相关只有 0.05，配对几乎不省题；标准差是 2 时，相关 0.39，不配对要用 1.63 倍的题；标准差是 3 时，相关 0.54，要用 2.16 倍。</p>
+<p>不想套公式，可以用配对 bootstrap：重抽的是<em>题目</em>，抽到一道题，两个模型在这道题上的对错一起带走。题目成簇时，重抽的是文档。</p>
+
+<div class="viz" id="viz-pair">
+  <p class="viz-title"><span class="viz-no">图 3</span>配对 vs 独立：功效与所需题数</p>
+  <p class="viz-desc">这张图让你看到配对能省多少题。左图是双侧 5% 检验的功效随题数 $n$ 的变化：一条线是 McNemar（配对），一条是两比例 $z$ 检验（不配对）。线是正态近似的理论值，点是每个 $n$ 做 150 次模拟的结果，虚线是 80%。右图是不配对与配对所需题数之比随「难度 SD $s$」的变化（理论），圆点是当前的 $s$。模拟设置：题目难度 $d_i\sim\N(0,s^2)$，A 的能力 0.8、B 的能力 $0.8+\Delta$，答对概率 $\sigma(\text{能力}-d_i)$，两者在同一组题上作答。</p>
+  <div class="controls" id="ctl-pair"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pair-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-pair-r" style="height:320px"></div>
+  </div>
+  <div id="ro-pair"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$s=2$、$\Delta=0.2$：读出两种检验达到 80% 功效大约需要多少题。</li>
+      <li>把「难度 SD $s$」调到 0.3，再调到 3，看左图两条线的距离和右图的圆点。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$s=2$、$\Delta=0.2$ 时，读数给出 80% 功效约需 2 700–2 800 题（配对）与 4 400–4 500 题（不配对）。$s\ge1$ 时配对曲线都在不配对之上。模拟点散落在理论线附近，每点只有 150 次，偏离多在 ±0.1 以内。</li>
+      <li>$s$ 很小时两条曲线几乎重合，比值约 1.0–1.1，McNemar 甚至可能略低一点。题目难度都差不多，两个模型的对错几乎不相关，配对没有共同的起伏可以抵消。$s=3$ 时比值超过 2：难度差异越大，配对越划算。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) 1 000 道题，$n_{10}=30$、$n_{01}=50$，求 McNemar 的 $z$。(b) 为什么 McNemar 完全不看「都对」的题，却比两比例检验更灵敏？(c) 两个模型在不同的随机子集上评估（各 500 题），还能配对吗？</p>
+  <p><strong>答</strong>：(a) $z=20/\sqrt{80}=2.24$，$p\approx0.025$。(b) 都对、都错的题说明不了谁更好。不配对的检验却把题目难易造成的起伏算进了误差，配对把这部分共同的起伏消掉了，误差更小。(c) 不能，只有共同的题才能配对。所以能让两个模型做同一批题时，就应该这样设计。</p>
+</details>
+
+<h3>3.3 pass@k：多次采样的无偏估计</h3>
+<p>代码生成常报告 pass@k：每道题允许试 $k$ 次，只要有一次通过单元测试就算解出。直接的测法是每道题真的试 $k$ 次，但这样很嘈杂。更好的测法是多试几次，比如试 10 次，再推算「试 5 次至少过一次」的概率。这一节讲怎样推算才不偏。</p>
+<p>注意这一节的记号换了：$n$ 是<em>每道题的采样次数</em>，不是题数。对题 $i$，单次通过概率记为 $p_i$。$k$ 次全失败的概率是 $(1-p_i)^k$，所以至少过一次的概率是 1 减去它。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">pass@k 与 pass^k</div>
+  $$\text{pass@}k=\E_i\big[1-(1-p_i)^k\big],\qquad \text{pass}^k=\E_i\big[p_i^{\,k}\big].$$
+  <p>前者衡量「多试几次能不能做出来」，后者衡量「每次都做对」的可靠性（3.8 节）。两者在 $k=1$ 时都等于 $\theta$。</p>
+</div>
+<p>$\E_i$ 表示对所有题取平均。举一道 $p_i=0.5$ 的题：试 2 次，至少过一次的概率是 0.75，两次都过的概率只有 0.25。</p>
+<p>每道题采样 $n\ge k$ 次，$c_i$ 次通过。最容易想到的做法是把 $\hat p_i=c_i/n$ 代入，算 $1-(1-\hat p_i)^k$。这样算是有偏的。下面这个估计量才无偏，它数的是组合：从 $n$ 次采样里任取 $k$ 次，有多大比例全是失败。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">pass@k 的无偏估计量（Chen et al. 2021）</div>
+  $$\widehat{\text{pass@}k}_i=1-\frac{\binom{n-c_i}{k}}{\binom nk}\quad(n-c_i\lt k\text{ 时取 }1),\qquad \E\big[\widehat{\text{pass@}k}_i\big]=1-(1-p_i)^k.$$
+  <p>条件：同一道题的 $n$ 次采样独立同分布（同一温度、同一提示），$k\le n$。</p>
+</div>
+<p>$\binom nk$ 是从 $n$ 次里挑 $k$ 次的挑法总数，$\binom{n-c_i}{k}$ 是全挑到失败的挑法数。失败不足 $k$ 次时，怎么挑都会挑到一次通过，所以取 1。</p>
+<p>证明的思路是：先造一个无偏、但很粗糙的估计 $W$，做法是从 $n$ 次采样里随机挑 $k$ 次，看有没有通过；再把所有挑法平均，消掉「挑到哪几次」的随机性，得到的正是上面的公式。最后两行用 Jensen 不等式说明朴素做法往哪边偏。</p>
+<p>Jensen 不等式（<a href="A05-transformations-moments.html">A05</a>）说：对碗形的函数，也就是凸函数，先代入再平均，不会小于先平均再代入。例如 1 和 3，平方的平均是 5，平均的平方是 4。对倒扣的碗，也就是凹函数，方向相反。</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{从 }n\text{ 次采样中均匀随机取一个 }k\text{ 元子集 }S\text{，令 }W=\ind\{S\text{ 中至少一次通过}\} && W\text{ 只取 0 或 1，相当于真的「试 }k\text{ 次」} \\
+&\E[W]=1-(1-p_i)^k && \text{挑的时候不看结果，挑出的 }k\text{ 次仍是独立的抛硬币} \\
+&\P(W=0\mid c_i)=\binom{n-c_i}{k}\Big/\binom nk && \text{已知有 }c_i\text{ 次通过，}S\text{ 全落在 }n-c_i\text{ 个失败中的概率} \\
+&\E\big[\E[W\mid c_i]\big]=\E[W]\ \Rightarrow\ 1-\binom{n-c_i}{k}\Big/\binom nk\ \text{无偏} && \text{全期望公式；估计量就是 }\E[W\mid c_i] \\
+&\E\big[(1-\hat p_i)^k\big]\ge\big(1-\E\hat p_i\big)^k=(1-p_i)^k && (1-x)^k\text{ 是凸函数，用 Jensen 不等式；}\E\hat p_i=p_i \\
+&\Rightarrow\ \E\big[1-(1-\hat p_i)^k\big]\le1-(1-p_i)^k && \text{朴素估计偏低，}k=1\text{ 时取等号}
+\end{aligned}
+$$
+</div>
+<p>第四行还带来一个好处。把 $W$ 换成它在 $c_i$ 下的条件期望，均值不变，方差不会变大，这叫 Rao–Blackwell 定理。道理是：随机挑一组 $k$ 次，只用了部分数据；把所有挑法平均，就用上了全部数据。</p>
+<p>朴素估计偏多少？$k=2$ 时可以直接写出来。方差公式倒过来用，平方的期望等于方差加均值的平方：$\E[(1-\hat p)^2]=\Var(\hat p)+(1-p)^2=p(1-p)/n+(1-p)^2$。所以朴素估计偏低 $p(1-p)/n$。采样次数 $n$ 越大，偏得越少，但不会完全消失。</p>
+<p>另一个常见错误是<strong>先合并再算</strong>：把所有题的通过率平均成 $\bar p$，再算 $1-(1-\bar p)^k$。设想只有两道题，一道必过，一道必不过。试多少次，结果都是一半的题解出，pass@5 是 0.5。先合并则得到 $\bar p=0.5$，$1-0.5^5\approx0.97$，好像几乎全能解出。一般地，$1-(1-p)^k$ 是凹函数，所以 $\E_i[1-(1-p_i)^k]\le1-(1-\bar p)^k$，题目难度差得越多，偏高得越离谱。</p>
+<p>Python [4] 用一个两极分化的题库比较三种做法：题目 $p_i\sim\text{Beta}(0.3,0.7)$，这个分布的大部分题要么很容易、要么很难；每题采样 10 次，$k=5$。真值是 0.534。无偏估计平均 0.534，朴素估计 0.505，先合并再算 0.830。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：$n=5$ 次采样、$c=2$ 次通过，估计 pass@2</div>
+  <p class="step"><b>第 1 步</b>无偏估计。5 次里挑 2 次有 10 种挑法，3 次失败里挑 2 次有 3 种，$\binom{3}{2}/\binom52=3/10$，$\widehat{\text{pass@}2}=1-0.3=0.7$。</p>
+  <p class="step"><b>第 2 步</b>朴素估计：$\hat p=0.4$，$1-0.6^2=0.64$。</p>
+  <p class="step"><b>第 3 步</b>哪个更对？设真实 $p=0.4$，真值 $1-0.6^2=0.64$。把 $c\sim\text{Bin}(5,0.4)$ 的各种可能按概率平均：无偏估计的期望恰为 0.64；朴素估计的期望 $1-[0.36+0.4\times0.6/5]=1-0.408=0.592$，偏低 0.048。</p>
+  <p class="step"><b>第 4 步</b>只看这一次，无偏估计（0.7）反而离真值更远。无偏说的是平均，单题的估计很嘈杂，基准要在很多题上平均才准。Python [4] 与图 4 的读数（取 $n=5$、$k=2$）给出相同的数。</p>
+</div>
+
+<div class="viz" id="viz-passk">
+  <p class="viz-title"><span class="viz-no">图 4</span>pass@k：无偏、朴素与「先合并」</p>
+  <p class="viz-desc">这张图比较三种估计各偏多少。左图是在一个模拟基准上，三种估计随 $k$ 的变化，黑线是真值 $1-\text{B}(\alpha,\beta+k)/\text{B}(\alpha,\beta)$，其中 $\text{B}(\cdot,\cdot)$ 是贝塔函数。右图把整套基准重复模拟 400 次，看当前 $k$ 下无偏估计和朴素估计各自的分布，虚线是真值。模拟设置：200 道题，单次通过率 $p_i\sim\text{Beta}$，有三种题库可选，每题采样 $n$ 次。</p>
+  <div class="controls" id="ctl-passk"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-passk-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-passk-r" style="height:320px"></div>
+  </div>
+  <div id="ro-passk"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「混合」题库，$n=10$，把 $k$ 从 1 拉到 10。</li>
+      <li>把 $n$ 加到 50（$k$ 保持 10），看右图两个分布的距离。</li>
+      <li>$n=5$、$k=2$，对照算例 2 的读数。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$k=1$ 时三种估计重合，因为都等于通过次数的比例。$k$ 增大后，「朴素」落在真值下方，「先合并再算」远在上方：混合题库 $k=10$ 时约 0.97，真值约 0.62。「无偏」在真值上下波动。左图只是一个基准，有抽样误差，$k$ 接近 $n$ 时可达 ±0.1。</li>
+      <li>右图中无偏估计的分布以真值为中心，朴素估计整体左移，$n=10$、$k=10$ 时偏低约 0.05。$n=50$ 时朴素估计的偏差缩小到约 0.01，但仍在。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) $n=10$、$c=0$ 时 pass@5 的无偏估计是多少？$c=6$ 呢？(b) 为什么不能用 $n=k$ 次采样直接报告「$k$ 次里有没有通过」的平均？它无偏吗？(c) 报告 pass@k 时还应附上什么？</p>
+  <p><strong>答</strong>：(a) $c=0$ 时为 0。$c=6$ 时 $n-c=4\lt5$，失败只有 4 次，任何 5 次里都含一次通过，取 1。(b) 它无偏，就是证明里的 $W$，但方差大，所以不划算。每题多采几次，$n\gt k$，再用无偏估计，相当于把 $W$ 的所有挑法平均，方差更小。(c) $n$、温度、题数与标准误。各题独立时，标准误可以用各题估计值的样本标准差 $/\sqrt{\text{题数}}$ 近似。</p>
+</details>
+
+<h3>3.4 多个模型、多个基准：排行榜第一名靠得住吗</h3>
+<p>12 个模型在同一组 $N$ 道题上评测，相邻两名的真实准确率只差零点几个百分点。按观测准确率排序，取第一，会犯 A09 讲过的两个错误：</p>
+<ul>
+  <li><strong>赢家诅咒</strong>：$\E[\hat\theta_{(1)}]\ge\max_m\theta_m$，$\hat\theta_{(1)}$ 是榜首的观测准确率。能排第一，多半沾了点运气，所以它的分数偏高。</li>
+  <li><strong>把排序当成确定的</strong>：观测第一不一定是真第一。</li>
+</ul>
+<p>第一名大概高估多少？这里的「高估」，是榜首的观测准确率减去它自己的总体准确率，下面的表和图 5 也这样算。榜首自己的总体准确率不会超过 $\max_m\theta_m$，所以由上面的不等式，这个高估量平均也不会小于 0。</p>
+<p>先考虑最简单的情形：所有模型其实一样强。把第 $m$ 个模型的误差 $\varepsilon_m$ 拆成两部分：大家共有的 $Z_0$，来自「这批题整体偏难或偏易」；各自的 $Z_m$。$Z_0$ 和各个 $Z_m$ 是互相独立的标准正态，前面乘的系数写在第三行的右栏。共有部分让所有人一起升降，不影响谁排第一，只有各自的部分会制造「幸运的第一名」。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\theta_m &= \theta_m+\varepsilon_m,\quad \varepsilon_m\approx\N\big(0,\theta_m(1-\theta_m)/N\big) && \text{二项误差的正态近似；同一组题，}\varepsilon_m\text{ 之间正相关} \\
+\E\big[\max_m\hat\theta_m\big] &\ge \max_m\E[\hat\theta_m]=\max_m\theta_m && \max\text{ 是凸函数，用 Jensen 不等式} \\
+\text{全相同 }\theta\text{ 时：}\E\big[\max_m\hat\theta_m\big]-\theta &\approx \sqrt{\tfrac{\theta(1-\theta)(1-\rho)}N}\ \E\big[\max_mZ_m\big] && \varepsilon_m=\sqrt{\theta(1-\theta)/N}\,(\sqrt\rho\,Z_0+\sqrt{1-\rho}\,Z_m)\text{；} \\
+&&& \rho\text{ 是两个模型对错的相关，}\E Z_0=0
+\end{aligned}
+$$
+</div>
+<p>代数字看看。12 个独立标准正态的最大值，平均是 1.63。取 $\theta=0.67$、$\rho=0.4$、$N=500$，根号那一项是 0.0163，乘起来约 0.027。12 个完全一样的模型，榜首也会凭运气平均高出约 2.7 个百分点。$\rho$ 越大，这个数越小，所以让所有模型做同一组题，既减轻赢家诅咒，也让配对比较更灵敏。</p>
+<p>那该怎么报告？12 个模型两两比较有 66 对，可以用 Holm 方法校正（A09）。不过我们真正想问的是「哪些模型可能是最好的」，E10 的<strong>模型置信集</strong>（MCS）回答得更直接。用在这里只需说明两点。损失取 $1-Y_{mi}$，$Y_{mi}$ 是第 $m$ 个模型在第 $i$ 题的对错，答错记 1 分损失。Bootstrap 重抽的是<em>题目</em>，抽到一道题，所有模型在这题上的对错一起带走，这样才保留它们之间的相关；题目成簇时重抽文档。</p>
+<p>Python [5] 的 12 个模型，总体准确率从 0.648 到 0.689，相邻差约 0.004。题数不同，榜首的可靠程度差得很远：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>题数</th><th>观测第一 = 真第一的概率</th><th>第一名平均高估</th></tr></thead>
+<tbody>
+<tr><td>$N=500$</td><td>0.26</td><td>0.023</td></tr>
+<tr><td>$N=2000$</td><td>0.48</td><td>0.008</td></tr>
+<tr><td>$N=10\,000$</td><td>0.75</td><td>0.002</td></tr>
+</tbody></table></div>
+<p>500 道题时，高估的 0.023 比相邻两名的差距大好几倍，榜首基本说明不了什么。再看 MCS：2 000 题的一次模拟里，90% 的 MCS 留下 10 个模型；10 000 题的一次里，只剩真第一。集合很大，意思是数据分不出高下，这本身就是应当报告的结论。</p>
+<p>还有一种更隐蔽的挑选：在多个基准、多种指标里，只报告对新模型最有利的那个。这就是 A09 讲的 p-hacking，应当事先定好主要指标。</p>
+
+<div class="viz" id="viz-board">
+  <p class="viz-title"><span class="viz-no">图 5</span>排行榜：赢家诅咒与模型置信集</p>
+  <p class="viz-desc">这张图让你看到：题数不够时，榜首有多不可靠。左图是一次评测，柱子是观测准确率，黑点是题库总体准确率。橙色柱子留在 90% MCS 里（按题 bootstrap 200 次），灰色柱子已被剔除。右图横轴是题数，每点 80 次模拟：左轴是「观测第一 = 真第一」的概率，右轴是第一名平均高估了多少。模拟设置：12 个模型的能力为 $1.0+\text{差距}\times\frac{m-1}{11}$（$m=1,\dots,12$），第 12 个最强；题目难度 $\N(0,2^2)$。</p>
+  <div class="controls" id="ctl-board"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-board-l" style="height:330px"></div>
+    <div class="sc-chart" id="ch-board-r" style="height:330px"></div>
+  </div>
+  <div id="ro-board"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「能力差距」0.3，把「题数 $N$」从 500 调到 10 000，每档重新采样几次。</li>
+      <li>把差距调到 0（12 个模型完全一样）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>题数 500 时 MCS 通常包含 8–12 个模型；题数 10 000 时缩小到 1–5 个，并几乎总包含真第一（第 12 个）。题越多，误差越小，才能看清零点几个百分点的差距。</li>
+      <li>右图「观测第一 = 真第一」的概率大体随题数上升，500 题约 0.15–0.35，10 000 题约 0.6–0.85。高估量随题数下降，500 题约 0.015–0.03。</li>
+      <li>差距为 0 时，选对的概率在 1/12≈0.08 附近波动，每点只有 80 次，所以会在约 0.02–0.17 之间跳。这时高估量最大：第一名完全是噪声选出来的。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 排行榜上第一名比第二名高 0.3 个百分点（2 000 题），能宣称「显著领先」吗？(b) 为什么 MCS 的 bootstrap 要让所有模型共用同一组重抽的题目？(c) 新模型在 6 个基准中的 2 个上显著更好，这个结论需要怎样修正？</p>
+  <p><strong>答</strong>：(a) 一般不能。即使配对，2 000 题上 0.3 个百分点的差通常不显著。而且「第一」是挑出来的，比较本身已经受了选择的影响。应报告配对差的区间或 MCS。(b) 模型间的相关来自共同的题目。各自重抽会把相关破坏掉，差值的方差就被高估了。(c) 这是 6 次检验，用 Holm 校正。如果这 6 个基准是事后挑的，还要考虑没报告的基准。</p>
+</details>
+
+<h3>3.5 数据污染：偏差、检测与「改写题更难」的陷阱</h3>
+<p>如果考题出现在训练数据里，模型可能是背答案，不是会做。这种污染带来的是偏差，不是方差，出再多的题也消除不了（C14）。这一节先算分数会虚高多少，再讲怎样检测，以及检测本身的一个陷阱。</p>
+<p>设题库中比例 $c$ 的题泄漏，模型对泄漏题「记住答案」的强度为 $\lambda\in[0,1]$。它本来答对的概率是 $p_i$；答不出的那部分 $1-p_i$ 里，有 $\lambda$ 的比例靠记忆补上。所以泄漏题的答对概率从 $p_i$ 变为 $p_i+\lambda(1-p_i)$。例如 $p_i=0.4$、$\lambda=0.7$，就从 0.4 升到 0.82。</p>
+<p>怎样检测？一个自然的想法是：把每道题改写一遍，保留考点、换掉表述。会做的模型两版都会；靠背的模型，在改写版上会露馅。原题的分数减去改写题的分数，就反映了污染。</p>
+<p>陷阱在于，改写题本身可能更难。这样没有污染的模型，分数也会下降。解决办法是再找一个确认没见过这些题的参照模型，看它在改写后下降多少，把这份下降扣掉。这就是双重差分（difference-in-differences，DiD）。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\hat\theta_{\text{原题}}]-\theta &= c\cdot\E\big[\lambda(1-p_i)\big]=c\,\lambda\,(1-\theta) && \text{设泄漏与难度无关；}\E[p_i]=\theta \\
+\text{检测思路：}D_i &= Y_i^{\text{原}}-Y_i^{\text{改写}} && \text{改写题换了表述，记忆帮不上忙} \\
+\E[D_i] &= c\,\lambda(1-\theta)+\underbrace{\E\big[p_i-p_i^{\text{改写}}\big]}_{\text{改写本身的难度变化 }\delta_T} && \text{污染的虚高 + 改写让准确率掉的分；改写题更难时 }\delta_T\gt0\text{，} \\
+&&& \text{没有污染也会「检出」} \\
+D_i^{\text{DiD}} &= \big(Y_i^{\text{原}}-Y_i^{\text{改写}}\big)_{\text{被测}}-\big(Y_i^{\text{原}}-Y_i^{\text{改写}}\big)_{\text{参照}} && \text{参照模型确认没见过这些题，例如训练截止早于题目发布} \\
+\E[D_i^{\text{DiD}}] &= c\,\lambda(1-\theta)+(\delta_T-\delta_R) && \delta_R\text{：改写让参照模型的准确率掉了多少；需要 }\delta_T\approx\delta_R
+\end{aligned}
+$$
+</div>
+<p>第一行说明，污染 10% 不等于虚高 10 个百分点。只有本来会答错的题才可能被记忆「救回」，还要乘上记忆强度。</p>
+<p>最后一行的条件是：改写让两个模型的准确率掉得一样多，$\delta_T\approx\delta_R$。这就是 G02 讲过的双重差分的「平行趋势」假设，搬到评测里的版本。</p>
+<p>这里要分清两个量。$\delta_T$、$\delta_R$ 是准确率掉了多少；图 6 里不带下标的 $\delta$ 是题目难度加了多少，单位是 logit。难度加得一样多，准确率不一定掉得一样多，所以参照模型的能力要与被测模型接近。按图 6 的题库，难度都加 0.3，能力 1.0 的模型掉 4.3 个百分点；能力 3.0 的模型大部分题本来就稳对，只掉 2.5 个。两者相减，凭空多出约 1.8 个百分点的「污染」。</p>
+<p>Python [6] 用 1 000 道题检验两种做法。被测模型能力 1.0，参照模型 1.2，改写题对所有模型都难 0.3，$\lambda=0.7$。</p>
+<ul>
+  <li><strong>没有污染时</strong>，单侧 5% 的检验应该只误报 5%。只比较原题和改写题，误报率高达 0.81：十次里有八次「检出」了并不存在的污染。双重差分是 0.047，正常。</li>
+  <li><strong>有污染时</strong>，$c=0.05,0.1,0.2$，双重差分的检出率是 0.17、0.29、0.68，对应的分数虚高是 0.013、0.025、0.050，与理论值 $c\times0.247$ 相符。代价是功效：减去参照，也多了一份参照的噪声，小比例的污染很难检出。</li>
+  <li><strong>参照模型太强时</strong>，平行趋势不成立。参照能力是 2.0 和 3.0 时，即使没有污染，双重差分也会误报 0.09 和 0.23。</li>
+</ul>
+<p>还有别的检测思路，可以分成两类。一类直接找泄漏的痕迹：查考题和训练语料有没有大段重复的词串（n-gram 重叠）；或者事先在题库里埋一段独一无二的字符串，叫金丝雀字符串，看模型能不能背出来。另一类和双重差分一样靠比较：比较训练截止时间之前和之后发布的题；打乱选择题的选项，看分数掉不掉；或者做成员推断，看模型给考题文本的概率是不是异常高。后一类方法统计上都是「有对照的检验」，对照不干净就会误报。</p>
+
+<div class="viz" id="viz-contam">
+  <p class="viz-title"><span class="viz-no">图 6</span>污染：虚高的分数与两种检测</p>
+  <p class="viz-desc">这张图让你看到：改写题更难时，只比原题和改写题会冤枉干净的模型。左图是两个模型在原题与改写题上的准确率与 95% 区间，虚线是被测模型在干净题库上的总体准确率。右图是单侧 5% 检验的拒绝率随污染比例 $c$ 的变化，每点 150 次模拟。一条线只比较原题 vs 改写，另一条是减去参照的双重差分。$c=0$ 处的拒绝率就是误报率，应该在 5% 附近。模拟设置：$n$ 道题，难度 $\N(0,2^2)$；被测模型能力 1.0，比例 $c$ 的题泄漏（答对概率 $p+\lambda(1-p)$）；参照模型能力 1.2，干净。每道题另有一个改写版本，难度比原题高 $\delta$（logit 尺度），对所有模型都一样。</p>
+  <div class="controls" id="ctl-contam"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-contam-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-contam-r" style="height:320px"></div>
+  </div>
+  <div id="ro-contam"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「改写更难 $\delta$」调到 0（$\delta=0$）：右图两条线在 $c=0$ 处是多少？</li>
+      <li>把 $\delta$ 调到 0.3，再看 $c=0$ 处。</li>
+      <li>把「题数 $n$」从 1 000 加到 3 000。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\delta=0$ 时两条曲线在 $c=0$ 处都在 5% 附近，每点只有 150 次，所以会在约 0–0.12 之间跳。这时改写题和原题一样难，只比原题 vs 改写就够了，它少一份参照的噪声，功效更高。</li>
+      <li>$\delta=0.3$ 时，只比原题 vs 改写在 $c=0$ 处就有约 0.7–0.9 的拒绝率：改写题本身更难，这个难度差被误当成了污染。双重差分仍在 5% 附近。</li>
+      <li>增加题数后双重差分的功效上升。左图中被测模型的原题准确率平均高出虚线约 $c\lambda(1-\theta)$，单次抽样的误差约 ±0.03，所以某一次可能看不出来。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) 为什么「污染比例 10%」不等于「分数虚高 10 个百分点」？(b) 改写题由另一个大模型生成，它可能比原题更容易，这会让单比较的检验犯什么错？(c) 按发布时间切分题目时需要注意什么？</p>
+  <p><strong>答</strong>：(a) 虚高量是 $c\lambda(1-\theta)$：只有本来会答错的泄漏题才可能被「救回」，还要乘记忆强度。$\theta=0.7$、$\lambda=0.7$ 时只有 2.1 个百分点。(b) 这时 $\delta_T\lt0$，原题 − 改写的期望被拉低，真有污染也可能看不出来，这是漏报。双重差分同样能修正。(c) 新旧题目的难度、主题分布可能不同，新题上分数低，未必是因为旧题泄漏。要用一个确定干净的参照模型做双重差分，或者让两批题的难度匹配。</p>
+</details>
+
+<h3>3.6 Bradley–Terry 排名的不确定性</h3>
+<p>有时没有标准答案，只能让两个模型的回答当面比，由人或评审选一个，再用 Bradley–Terry（BT）模型把所有对战合成一个评分表。C14 讲了怎么估计；这里回答：估计出的评分和名次有多不确定？</p>
+<p>注意记号：这一节的 $\theta_i$ 是第 $i$ 个模型的实力分，不再是准确率；$K$ 是模型的个数。第 $t$ 场对战是 $(i_t,j_t)$，$y_t=1$ 表示 $i_t$ 获胜，$\P(y_t=1)=\sigma(\theta_{i_t}-\theta_{j_t})$。</p>
+<p>要得到标准误，走三步：写出对数似然；算它的二阶导，得到 Fisher 信息 $\mathcal I$，也就是对战数据对评分约束得有多紧；再把 $\mathcal I$ 反过来，就近似得到估计值的方差，对战场次越多越准。难处在最后一步：$\mathcal I$ 不能直接求逆，要先定一个零点。下面 $\bm e_i$ 是第 $i$ 个位置为 1、其余为 0 的向量，$\bm1$ 是全 1 向量。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(\bm\theta) &= \textstyle\sum_t\big[y_t\log\sigma(\theta_{i_t}-\theta_{j_t})+(1-y_t)\log\sigma(\theta_{j_t}-\theta_{i_t})\big] && \text{BT 对数似然（C14）} \\
+\nabla\ell &= \textstyle\sum_t(y_t-\pi_t)(\bm e_{i_t}-\bm e_{j_t}),\quad \pi_t=\sigma(\theta_{i_t}-\theta_{j_t}) && \text{逻辑回归的梯度：实际减预测，再乘以输入} \\
+\mathcal I(\bm\theta) &= -\E\big[\nabla^2\ell\big]=\textstyle\sum_t\pi_t(1-\pi_t)(\bm e_{i_t}-\bm e_{j_t})(\bm e_{i_t}-\bm e_{j_t})\T && \text{再求一次导，}\sigma'=\sigma(1-\sigma)\text{；每场加一个小矩阵} \\
+\mathcal I_{ii} &= \textstyle\sum_{j}w_{ij},\quad \mathcal I_{ij}=-w_{ij},\quad w_{ij}=n_{ij}\,\pi_{ij}(1-\pi_{ij}) && \text{把同一对选手的场次合并，}n_{ij}\text{ 是 }i,j\text{ 的对战次数；} \\
+&&& \text{这种矩阵叫加权图拉普拉斯} \\
+\mathcal I\bm 1 &= \bm 0 && \text{每行相加为 0：所有 }\theta\text{ 加同一常数，似然不变} \\
+\widehat{\Cov}(\hat{\bm\theta}) &= \mathcal I^{+}=(\mathcal I+\bm1\bm1\T/K)^{-1}-\bm1\bm1\T/K && \text{约定 }\textstyle\sum\theta_k=0\text{；对战图连通时，} \\
+&&& \mathcal I\text{ 只在 }\bm1\text{ 这个方向上没有信息}
+\end{aligned}
+$$
+</div>
+<p>第四行的矩阵可以这样看。把模型画成点，打过的两个模型之间连一条线，线的粗细是 $w_{ij}$，也就是这两个模型之间积累了多少信息。这张图叫对战图。矩阵的对角线是每个点连出的线的总粗细，非对角线是负的 $w_{ij}$。</p>
+<p>最后两行处理零点的问题。对战只告诉我们谁比谁强多少，不告诉绝对分数，所以 $\mathcal I$ 在「所有人一起加分」这个方向上信息为 0，普通的逆不存在。约定所有评分加起来等于 0，就能用伪逆 $\mathcal I^+$ 代替。算法是：先加上 $\bm1\bm1\T/K$，把缺信息的方向补上，求逆之后再减掉。</p>
+<p>两个模型时可以手算，不需要矩阵。A 胜 B 60 场，共 100 场，$\hat\theta_A-\hat\theta_B=\text{logit}(0.6)=0.405$。对战图上只有一条线，粗细是 $w_{AB}=100\times0.6\times0.4=24$，这就是数据里关于分差的全部信息。信息的倒数是方差，$\Var=1/\big(100\times0.6\times0.4\big)=1/24$，SE 是 0.204。用上面的伪逆公式算分差的方差，结果一样。换成常见的 Elo 单位，乘 $400/\ln10=173.7$，95% 区间是 $70\pm70$ 分。打了 100 场，只能说「A 大概率更强」，说不准强多少。</p>
+<p>从 $w_{ij}=n_{ij}\,\pi_{ij}(1-\pi_{ij})$ 还能看出两件事：</p>
+<ul>
+  <li>信息量由<strong>对战图</strong>决定。只和一个对手打过的模型，与其他模型只能通过这个对手间接比较，误差会一段一段累加。</li>
+  <li><strong>接近的对手信息更多</strong>。胜率 50% 时，$\pi(1-\pi)=0.25$，最大；胜率 95% 时只有 0.0475，一场的信息不到前者的五分之一。结果早就知道的比赛，看了也学不到什么。所以竞技场倾向于让评分接近的模型对战。</li>
+</ul>
+<p>评分有误差，名次就更不确定：相邻模型的评分区间重叠时，名次可能交换。名次的不确定性可以用 bootstrap 估计：重抽对战、重新拟合，记录每个模型落在各名次的频率。</p>
+<p>Python [7] 模拟了 8 个模型，相邻差 30 Elo，随机打 2 000 场，把整个过程重复 600 次。Fisher 信息给出的标准误约 14 Elo，和重复模拟的实际波动 13.6–14.2 一致，95% 区间的覆盖率是 0.954。每个评分的区间都没问题，但 8 个名次完全正确的概率只有 0.55。拟合用手写的 Newton 法，与 sklearn 的最大差 $8\times10^{-10}$。</p>
+<p>和在线 Elo 对照一下。同一组对局换 60 种顺序喂给 Elo（$K=32$，这里的 $K$ 是每局调分的幅度），最强模型最终评分的标准差是 51。数据一场没变，只是顺序不同，分数就差出这么多。BT 没有这份抖动，只有 Fisher 标准误 14.7 刻画的抽样误差；Elo 是两份都有，而且顺序带来的抖动不随数据量减小（C14 的图 12）。</p>
+
+<div class="viz" id="viz-bt">
+  <p class="viz-title"><span class="viz-no">图 7</span>Bradley–Terry 评分与名次的不确定性</p>
+  <p class="viz-desc">这张图让你看到：评分估得不错，名次仍然可能是乱的。左图是 BT 极大似然评分与 95% Fisher 区间，所有评分的平均定为 0，叉号是真值。右图是对战 bootstrap 100 次的名次分布：一行一个模型，第 $r$ 列是「排第 $r$ 名」的频率，第 1 名最强。名次越确定，颜色越集中在对角线上。模拟设置：$K$ 个模型，真实评分相邻相差「间距」Elo，随机配对 $N$ 场。</p>
+  <div class="controls" id="ctl-bt"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bt-l" style="height:340px"></div>
+    <div class="sc-chart" id="ch-bt-r" style="height:340px"></div>
+  </div>
+  <div id="ro-bt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>8 个模型、间距 30、2 000 场：看右图对角线的颜色有多集中。</li>
+      <li>把「对战数 $N$」加到 20 000；再把「间距」降到 10。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>2 000 场时区间半宽约 27–29 Elo，和间距 30 差不多，所以相邻模型的区间明显重叠。右图的颜色在对角线两侧散开。读数里的「全序正确」，是指所有模型的名次一个都没排错。它在 bootstrap 里的频率只有约 0.05–0.5，每次重新采样差别很大。这个频率低于 Python [7] 的真实概率 0.55，因为重抽又叠加了一层噪声。</li>
+      <li>对战数增加 10 倍，区间缩小约 $\sqrt{10}$ 倍，半宽约 8–10 Elo，全序正确的频率多在 0.9 以上。间距降到 10，和半宽又差不多了，即使 20 000 场名次也常常交换。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 为什么 BT 只能估计评分差？在 Fisher 信息里怎样体现？(b) 想用最少的对战确定两个评分接近的模型谁更强，应该让它们直接对战，还是各自与一个很弱的模型对战？(c) 报告「模型 X 排名第 3」时应附上什么？</p>
+  <p><strong>答</strong>：(a) 所有 $\theta$ 加同一常数，胜率不变。对应到 Fisher 信息，就是 $\mathcal I\bm1=\bm0$，$\mathcal I$ 奇异、不能求逆，需要加一个约束，例如总和为 0，或固定一个参照模型的分数。(b) 直接对战。$\pi\approx0.5$ 时每场信息 $\pi(1-\pi)\approx0.25$ 最大。与很弱的模型打，几乎总赢，$\pi(1-\pi)$ 接近 0，看不出两者的差别。(c) 名次的 bootstrap 区间，例如「第 2–5 名」；或评分区间，以及与相邻模型之差的区间。</p>
+</details>
+
+<h3>3.7 大模型当评审：偏差、一致性与预测驱动推断</h3>
+<p>开放式的回答没有标准答案，请人来判又贵又慢，所以常让一个大模型当评审。它判得快，但会不会判歪？这一节分三步：先看一种典型的偏差，偏爱长回答；再看怎样衡量评审与人的一致程度；最后讲怎样用少量人工标注，把评审的偏差校正掉。</p>
+<p><strong>(1) 长度偏差。</strong>C14 推导了位置偏差与交换顺序。另一个常见偏差是偏爱更长的回答。设第 $i$ 个提示上 A 比 B 的真实质量差 $\delta_i$，人类判断 A 胜的概率为 $\sigma(\delta_i)$。两个回答的长度差是 $\Delta L_i$，已经标准化，1 表示长一个标准差。评审除了看质量，还给长回答加分，$\gamma$ 是加分的力度。</p>
+<p>下面三件事依次是：评审会把 A 的胜率抬高多少；怎样用回归把长度的影响扣掉；扣掉的到底是什么。$V_i=1$ 表示评审判 A 胜。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(V_i=1\mid\delta_i,\Delta L_i) &= \sigma(\delta_i+\gamma\,\Delta L_i) && \gamma\gt0\text{：评审偏爱长回答} \\
+\E[V_i]-\E[\sigma(\delta_i)] &\approx \gamma\,\E\big[\sigma'(\delta_i)\,\Delta L_i\big] && \text{在 }\gamma=0\text{ 处一阶展开；质量与长度无关、} \\
+&&& \text{A 平均更长（}\E\Delta L\gt0\text{）时，评审高估 A} \\
+\text{长度控制：拟合 }\text{logit}\,\P(V=1\mid\Delta L) &= \alpha+\beta\,\Delta L,\quad \widehat w_{\text{LC}}=\sigma(\hat\alpha) && \text{把长度差设为 0，只剩截距，就是「等长」时的胜率} \\
+\delta_i &= \mu+\beta_q\,\Delta L_i+\varepsilon_i && \beta_q\text{：长度与真实质量的关联；}\beta_q\gt0\text{ 表示详细的回答确实更好} \\
+\hat\beta &\approx \gamma+\beta_q\ \ (\text{按 }\varepsilon\text{ 平均后有衰减}) && \text{第四行代入第一行，}\Delta L\text{ 的总系数是 }\gamma+\beta_q
+\end{aligned}
+$$
+</div>
+<p>第二行说评审把 A 的胜率抬高了多少。$\sigma'$ 是 S 形曲线的斜率，总是正的。质量与长度无关时，右边可以拆成 $\gamma\,\E[\sigma'(\delta_i)]\,\E[\Delta L_i]$。所以偏爱越强（$\gamma$ 越大）、A 平均写得越长，抬高得越多；两个模型平均一样长时，偏差约为 0。</p>
+<p>最后一行是关键：回归只看得到「长的更容易赢」，分不清这是评审偏心，还是长的确实更好。它把两者一起扣掉了。所以长度控制估计的是「<em>如果两个回答一样长</em>，A 的胜率」。$\beta_q=0$ 时，长度和质量无关，它就近似等于人类胜率。$\beta_q\gt0$ 时，A 靠写得更详细赢来的那部分真本事，也被扣掉了。</p>
+<p>式子里的「衰减」，是说拟合出的斜率会比 $\gamma+\beta_q$ 小一些。每个提示还有自己的质量差 $\varepsilon_i$，回归看不到它。把许多条左右错开的 S 形曲线平均起来，得到的曲线更平缓。所以图 8 里 $\gamma=0.5$、$\beta_q=0$ 时，读数的 $\hat\beta$ 一般低于 0.5。</p>
+<p>Python [8] 模拟了 4 000 个提示：$\mu=0.2$，A 平均长 1 个标准差，$\gamma=0.5$。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>长度与质量的关联</th><th>人类胜率</th><th>评审原始胜率</th><th>长度控制胜率</th></tr></thead>
+<tbody>
+<tr><td>$\beta_q=0$</td><td>0.541</td><td>0.636</td><td>0.540</td></tr>
+<tr><td>$\beta_q=0.5$</td><td>0.637</td><td>0.707</td><td>0.540</td></tr>
+</tbody></table></div>
+<p>第一行，长度控制把虚高的 0.636 拉回了真值附近。第二行，人类真的更喜欢 A，长度控制却仍然报 0.540。该用哪个，是产品决策：用户就要更详细的回答时，扣掉长度反而错了。</p>
+
+<div class="viz" id="viz-len">
+  <p class="viz-title"><span class="viz-no">图 8</span>评审的长度偏差与长度控制</p>
+  <p class="viz-desc">这张图让你看到长度控制在什么时候有用、什么时候扣过头。左图横轴是长度差 $\Delta L$，按它分箱：橙点是评审判 A 胜的比例，蓝点是人类胜率 $\sigma(\delta)$ 的箱内均值，橙线是对评审结果做的逻辑回归。竖虚线处两个回答一样长。右图比较四种胜率，有误差的画了 95% 区间：人类真实胜率、评审原始胜率、长度控制胜率、「等长时」的真实胜率。模拟设置：3 000 个提示，$\Delta L\sim\N(\ell,1)$，真实质量差 $\delta=0.2+\beta_q\Delta L+\varepsilon$，评审判 A 胜的概率 $\sigma(\delta+\gamma\Delta L)$。</p>
+  <div class="controls" id="ctl-len"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-len-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-len-r" style="height:320px"></div>
+  </div>
+  <div id="ro-len"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\gamma=0.5$、$\ell=1$、$\beta_q=0$：比较右图四根柱子。</li>
+      <li>把「质量–长度关联 $\beta_q$」调到 0.5；再把「A 平均更长 $\ell$」调到 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\beta_q=0$ 时评审原始胜率高出人类胜率约 0.08–0.11，长度控制胜率回到人类胜率附近，差约 0.035 以内。左图也看得出原因：橙点随 $\Delta L$ 上升，蓝点基本是平的。</li>
+      <li>$\beta_q=0.5$ 时蓝点也开始上升，人类胜率升到约 0.63–0.64，长度控制仍停在约 0.51–0.56。它估计的是「等长时」的胜率，不是用户实际感受的胜率。</li>
+      <li>$\ell=0$ 时两个模型平均一样长，评审原始胜率与人类胜率接近，差约 0.02 以内。评审仍然偏爱长回答，但有时帮 A、有时帮 B，平均下来基本抵消。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>(2) 与人类的一致性：Cohen $\kappa$。</strong>评审与人工在同一批回答上各给「通过 / 不通过」，两者有多一致？直接数一致的比例 $p_o$ 会高估，因为碰巧也会一致。设两个人都随手判，各自有 90% 判「通过」，互不参考。他们一致的概率仍有 $0.9\times0.9+0.1\times0.1=0.82$。$\kappa$ 的办法是把这份偶然一致 $p_e$ 扣掉，再看剩下的空间里做到了多少。</p>
+<div class="box def" id="fx-4">
+  <div class="box-title">Cohen $\kappa$（Cohen 1960）</div>
+  $$\kappa=\frac{p_o-p_e}{1-p_e},\qquad p_o=\sum_kp_{kk},\qquad p_e=\sum_kp_{k\cdot}\,p_{\cdot k},$$
+  <p>$p_{kk}$ 是两位评分者都判为第 $k$ 类的比例，$p_{k\cdot}$、$p_{\cdot k}$ 是两人各自判为第 $k$ 类的比例。$\kappa=1$ 完全一致；$\kappa=0$ 与「按各自的比例独立乱判」一样；也可以为负。</p>
+</div>
+<p>$\kappa$ 有一个容易误读的地方：同一个评审，换一批回答，$\kappa$ 可能差很多。为了看清这一点，用两个数描述评审本身。灵敏度 $Se$ 是人工判通过时它也判通过的概率，特异度 $Sp$ 是人工判不通过时它也判不通过的概率。再设人类通过率是 $\pi$，把 $\kappa$ 写成这三个数的函数，然后让 $\pi$ 靠近 1。</p>
+<div class="derive">
+$$
+\begin{aligned}
+p_e &= \P(\text{人}=1)\P(\text{评}=1)+\P(\text{人}=0)\P(\text{评}=0) && \text{若两者独立，一致的概率：都通过 + 都不通过} \\
+\text{设人类通过率 }\pi,\ \text{评审灵敏度 }Se,\ \text{特异度 }Sp:\quad p_o &= \pi Se+(1-\pi)Sp && \text{人判通过时一致的概率是 }Se\text{，判不通过时是 }Sp \\
+j &= \pi Se+(1-\pi)(1-Sp),\quad p_e=\pi j+(1-\pi)(1-j) && j\text{：评审的通过率} \\
+\pi\to1:\ p_o &\to Se,\quad p_e\to j\to Se,\quad \kappa\to0 && Se\lt1\text{ 时，分子 }p_o-p_e\to0\text{，分母 }\to1-Se\gt0
+\end{aligned}
+$$
+</div>
+<p>评审本身没有变，只是几乎所有回答都通过了，$\kappa$ 就趋于 0。这叫<strong>患病率悖论</strong>，名字来自医学诊断，那里的 $\pi$ 是患病的比例。原因是，$\pi$ 接近 1 时，只要总说「通过」就能和人高度一致，偶然一致 $p_e$ 很高，留给评审证明自己的空间很小。</p>
+<p>Python [9] 取 $Se=Sp=0.9$。人类通过率是 0.5、0.9、0.98 时，一致率 $p_o$ 都是 0.9，$\kappa$ 却从 0.80 降到 0.59，再到 0.24。所以 $\kappa$ 不是评审的固有属性。比较不同任务上的 $\kappa$ 时，要同时报告 $Se$、$Sp$ 与通过率。</p>
+<p>另外，$\kappa$ 高不代表评审给出的<em>通过率</em>无偏。下面算例里的评审 $\kappa=0.6$，却把通过率高估了 10 个百分点。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：100 个回答上的 Cohen $\kappa$</div>
+  <p>人工与评审的判定（行：人工；列：评审）：通过 / 通过 45，通过 / 不通过 5，不通过 / 通过 15，不通过 / 不通过 35。</p>
+  <p class="step"><b>第 1 步</b>一致的有两格：$p_o=(45+35)/100=0.80$。</p>
+  <p class="step"><b>第 2 步</b>各自的通过率：人工 $50/100=0.5$，评审 $60/100=0.6$。偶然一致 $p_e=0.5\times0.6+0.5\times0.4=0.50$。</p>
+  <p class="step"><b>第 3 步</b>$\kappa=(0.80-0.50)/(1-0.50)=0.60$：偶然之外还有 0.50 的空间，评审做到了 0.30。sklearn 的 <code>cohen_kappa_score</code> 给出同样的值（Python [9]）。</p>
+  <p class="step"><b>第 4 步</b>评审的 $Se=45/50=0.9$，$Sp=35/50=0.7$。它更常把不通过的放过去，所以通过率 0.6 比人工 0.5 高 0.1。图 9 中设 $\pi=0.5$、$Se=0.9$、$Sp=0.7$，读数的理论值 $p_o=0.8$、$p_e=0.5$、$\kappa=0.6$ 与此一致。</p>
+</div>
+
+<div class="viz" id="viz-kappa">
+  <p class="viz-title"><span class="viz-no">图 9</span>Cohen $\kappa$ 与患病率悖论</p>
+  <p class="viz-desc">这张图让你看到：评审不变，只改变通过率，$\kappa$ 就会大起大落。左图横轴是人类通过率 $\pi$，三条线是 $p_o$、$p_e$ 与 $\kappa$ 的理论值；带误差线的圆点，是当前 $\pi$ 下用 $n$ 条样本算出的一个 $\hat\kappa$ 与它的 bootstrap 95% 区间。右图是这次样本的 2×2 表。评审的灵敏度 $Se$、特异度 $Sp$ 可以调。</p>
+  <div class="controls" id="ctl-kappa"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-kappa-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-kappa-r" style="height:320px"></div>
+  </div>
+  <div id="ro-kappa"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$Se=Sp=0.9$，把「人类通过率 $\pi$」从 0.5 拉到 0.98。</li>
+      <li>设 $\pi=0.5$、$Se=0.9$、$Sp=0.7$，对照算例 3。</li>
+      <li>把「样本量 $n$」从 1 000 降到 100，看误差线变长多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p_o$ 是一条直线，$Se=Sp$ 时是水平的。$p_e$ 在两端升高，把 $\kappa$ 压下去：$\kappa$ 在 $\pi=0.5$ 处最高（0.8），向两端跌向 0；$\pi=0.98$ 时理论 $\kappa\approx0.24$。</li>
+      <li>$n=100$ 时，$\hat\kappa$ 的区间半宽在 $\pi=0.5$ 处约 0.1–0.16，$\pi=0.05$ 或 0.95 时宽到 0.2–0.35。$n=1000$ 时分别约 0.03–0.05 与 0.08–0.1。通过率越极端，少的那一类样本越少，$\kappa$ 越难估准。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>(3) 用少量人工标注校正评审：预测驱动推断。</strong>我们想知道人工意义下的通过率 $\theta=\E[Y]$，$Y$ 是人工标签，$f$ 是评审打分，都是 0 或 1。手上有两份样本：</p>
+<ul>
+  <li>$n$ 条同时有人工标签和评审打分的，贵，所以少。只用它，$\Var(Y)/n$ 很大。</li>
+  <li>$N$ 条只有评审打分 $f_j$ 的，便宜，所以多。只用它，波动很小，但 $\E[f]\ne\theta$，有偏。</li>
+</ul>
+<p>Angelopoulos 等（2023）的预测驱动推断（prediction-powered inference，PPI）把两份合起来用。先用大样本算出评审的通过率；再用小样本估计「人工比评审平均高多少」，加上去。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">预测驱动推断（PPI）与 PPI++</div>
+  $$\hat\theta_{\text{PP}}=\underbrace{\frac1N\sum_{j=1}^Nf_j}_{\text{评审在大样本上}}+\underbrace{\frac1n\sum_{i=1}^n(Y_i-f_i)}_{\text{校正项}},\qquad \Var(\hat\theta_{\text{PP}})=\frac{\Var(f)}N+\frac{\Var(Y-f)}n.$$
+  <p>PPI++（Angelopoulos, Duchi &amp; Zrnic 2023）给评审加一个权重 $\lambda$：</p>
+  $$\hat\theta_\lambda=\frac\lambda N\sum f_j+\frac1n\sum(Y_i-\lambda f_i),\qquad \lambda^*=\dfrac{\Cov(Y,f)}{(1+n/N)\Var(f)}.$$
+  <p>对任意固定的 $\lambda$，$\hat\theta_\lambda$ 都无偏；用同批标注估计的 $\hat\lambda$ 带来 $O(1/n)$ 偏差。$\lambda^*$ 是让方差最小的取值。</p>
+  <p>条件：(1) 标注集是从同一总体中<strong>随机</strong>抽取的，与未标注样本同分布，也就是 C09 的完全随机缺失；(2) 两组样本独立；(3) 评审 $f$ 固定，不在标注集上训练或调参。</p>
+</div>
+<p>校正项的方差是 $\Var(Y-f)/n$。评审和人工越一致，$Y-f$ 就越经常是 0，方差越小。所以评审越准，PPI 越省人工。</p>
+<p>$\lambda$ 表示多信任评审。$\lambda=0$ 完全不用评审，就是只用人工；$\lambda=1$ 就是 PPI。下面先验证无偏，再写出方差，最后对 $\lambda$ 求导找最小点。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\hat\theta_{\text{PP}}] &= \E[f]+\E[Y]-\E[f]=\theta && \text{两组样本同分布，所以两个 }\E[f]\text{ 相同，正好抵消} \\
+\Var(\hat\theta_{\text{PP}}) &= \frac{\Var(f)}{N}+\frac{\Var(Y-f)}{n} && \text{两组样本独立，方差相加；各自是 iid 均值} \\
+\Var(\hat\theta_\lambda) &= \frac{\lambda^2\Var(f)}{N}+\frac{\Var(Y)-2\lambda\Cov(Y,f)+\lambda^2\Var(f)}{n} && \text{把 }f\text{ 换成 }\lambda f\text{，再展开 }\Var(Y-\lambda f) \\
+\frac{\partial}{\partial\lambda}:\ \frac{2\lambda\Var(f)}N+\frac{-2\Cov(Y,f)+2\lambda\Var(f)}n &= 0\ \Rightarrow\ \lambda^*=\frac{\Cov(Y,f)}{(1+n/N)\Var(f)} && \text{关于 }\lambda\text{ 是开口向上的抛物线，导数为 0 处最小；} \\
+&&& \text{两边乘 }n/2\text{ 再整理} \\
+N\to\infty:\ \Var(\hat\theta_{\lambda^*}) &= \frac{\Var(Y)}n\big(1-\Corr(Y,f)^2\big) && \text{此时 }\lambda^*=\Cov(Y,f)/\Var(f)\text{，代回第三行}
+\end{aligned}
+$$
+</div>
+<p>最后一行和 C03 的 CUPED 一模一样。这不是巧合：评审分数就是那个相关的量。大样本上的均值 $\frac1N\sum f_j$ 告诉我们 $\E[f]$ 是多少，于是可以把标注集上评审碰巧偏高或偏低的部分扣掉。所以 PPI++ 就是 CUPED，只是 $N$ 有限时 $\E[f]$ 也要估计；PPI 则是把系数固定为 1 的版本。</p>
+<p>系数固定为 1 有代价。只有 $\Var(f)/N+\Var(Y-f)/n\lt\Var(Y)/n$ 时，PPI 才比只用人工好；评审很差时，它反而添乱。PPI++ 的 $\lambda^*$ 会自动退到接近 0，渐近意义下不比只用人工差。</p>
+<p>Python [10] 取真通过率 0.6，评审 $Se=0.9$、$Sp=0.8$，所以评审通过率是 0.62，偏高 0.02。200 条人工，5 000 条评审，重复 3 000 次：</p>
+<ul>
+  <li>只用人工：估计值的标准差 0.035，覆盖率约 0.95。没有偏，但波动大。</li>
+  <li>只用评审：标准差只有 0.007，覆盖率却只有 0.17。偏差 0.02 是标准误的三倍，区间很窄，却围着一个错的数。</li>
+  <li>PPI 和 PPI++：标准差 0.027 和 0.025，覆盖率都在 0.95 以上。既校正了偏差，又比只用人工稳。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">算例 4：用算例 3 的 100 条标注做 PPI</div>
+  <p>另有 $N=2000$ 条只有评审打分的回答，评审通过率 0.60。</p>
+  <p class="step"><b>第 1 步</b>校正项。标注集上 $Y-f$ 有三种取值：人过评不过是 $+1$，5 次；人不过评过是 $-1$，15 次；其余 80 次是 0。均值 $(5-15)/100=-0.10$。$\hat\theta_{\text{PP}}=0.60-0.10=0.50$：评审把通过率高估了 0.1，校正项把它拉回来。</p>
+  <p class="step"><b>第 2 步</b>方差（分母用 $n$）。$(Y-f)^2$ 在 20 条不一致上等于 1，所以 $\Var(Y-f)=\E[(Y-f)^2]-(-0.1)^2=0.20-0.01=0.19$；$\Var(f)=0.6\times0.4=0.24$。$\Var(\hat\theta_{\text{PP}})=0.24/2000+0.19/100=0.00012+0.0019=0.00202$，SE $=0.0449$。</p>
+  <p class="step"><b>第 3 步</b>只用人工：$\Var(Y)=0.25$，SE $=\sqrt{0.25/100}=0.0500$。要让只用人工也达到 0.00202 的方差，需要 $100\times0.0025/0.00202=124$ 条标注。也就是说，$\kappa=0.6$ 的评审只「多给」了约 24% 的标注量。</p>
+  <p class="step"><b>第 4 步</b>PPI++：两者都通过的比例是 0.45，$\Cov(Y,f)=0.45-0.5\times0.6=0.15$，$\lambda^*=0.15/(0.24\times1.05)=0.595$，只给评审约六成的信任，SE 降到 0.0401（Python [10]）。图 10 中设 $\theta=0.5$、$Se=0.9$、$Sp=0.7$、$n=100$、$N=2000$，读数的理论 SE（0.0449、0.0500）与此一致。</p>
+</div>
+
+<div class="viz" id="viz-ppi">
+  <p class="viz-title"><span class="viz-no">图 10</span>评审偏差与 PPI 校正</p>
+  <p class="viz-desc">这张图比较四种估计：只用人工、只用评审、PPI、PPI++。左图是一次模拟中各自的 95% 区间，虚线是真值 $\theta$。右图是 400 次模拟的结果：柱高是覆盖率（左轴），菱形是平均区间宽度（右轴）。好的方法应该覆盖率接近 95%，宽度又小。模拟设置：人工标签 $Y\sim\text{Bern}(\theta)$，也就是以概率 $\theta$ 取 1；评审 $f$ 在 $Y=1$ 时以概率 $Se$ 判通过，在 $Y=0$ 时以概率 $1-Sp$ 判通过。$n$ 条有人工标注，$N$ 条只有评审。</p>
+  <div class="controls" id="ctl-ppi"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ppi-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-ppi-r" style="height:320px"></div>
+  </div>
+  <div id="ro-ppi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置下多次重新采样，看「只用评审」的区间。</li>
+      <li>把 $Se$、$Sp$ 都调到 0.6（很差的评审）；再都调到 0.98。</li>
+      <li>把「人工标注 $n$」从 200 降到 50。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「只用评审」的区间很窄，却经常不覆盖虚线，覆盖率约 0.1–0.25。它的偏差不随样本量减小。其余三种覆盖率都在 0.93–0.97。</li>
+      <li>评审很好（0.98）时，$Y-f$ 几乎总是 0，PPI 的区间宽度只有「只用人工」的约 0.3–0.4。评审很差（0.6）时，PPI 比只用人工更宽，约 1.3 倍，因为校正项把评审的噪声也加了进来。PPI++ 会调低 $\lambda$，与只用人工相当。</li>
+      <li>$n=50$ 时所有基于人工的区间都变宽，但 PPI++ 相对只用人工的优势（宽度之比）基本不变。只要评审样本 $N$ 比 $n$ 多得多，这个比值就主要由评审和人工的相关决定，和 $n$ 关系不大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 评审的 $\kappa=0.85$，可以直接用它的通过率当作人工通过率吗？(b) 为了省钱，只把评审「拿不准」的样本送人工标注，然后做 PPI，有什么问题？(c) 为什么 PPI++ 不会比只用人工差？</p>
+  <p><strong>答</strong>：(a) 不行，$\kappa$ 高不意味着 $\E[f]=\E[Y]$。$Se\ne Sp$ 或通过率偏离 0.5 时，评审通过率可以有明显偏差，而它的 SE 很小，区间会自信地错（图 10）。(b) 标注集不再是随机样本。评审在这些回答上的平均偏差，一般和在全体回答上的不一样，$\E[Y-f\mid\text{被标注}]\ne\E[Y-f]$，校正项有偏。所以不能直接套 PPI。要修正，得让每条回答都有机会被抽中，只是拿不准的机会大一些；再按抽中概率的倒数给权重，机会越小的权重越大。这就是逆概率加权，这类方法叫主动推断。有的回答完全没有机会被抽中时，加权也补不回来。(c) $\lambda=0$ 就是只用人工。$\lambda^*$ 是在包含 0 的整条直线上最小化方差，最小值不会超过 $\lambda=0$ 处的值。实际的 $\lambda$ 是估计出来的，会带来一点误差，但样本大时这点误差可以忽略。</p>
+</details>
+
+<h3>3.8 智能体：多步任务、轨迹方差与评估预算</h3>
+<p>智能体完成一个任务要连续做对很多步：调用工具、读结果、决定下一步。这带来三个新问题。一步的小失误怎样放大成整个任务的失败？同一个任务这次成、下次不成，该怎么衡量可靠？每跑一次都要花钱，预算怎么分配？</p>
+<p><strong>多步连乘。</strong>先看最简单的情形：每步独立地以概率 $p$ 成功，任何一步失败，整个任务就失败。那么 $L$ 步全部成功的概率是 $p^L$。下面依次看：每步能力提高一点，任务成功率提高多少；任务有难有易时怎样；失败能重试时怎样。</p>
+<div class="derive">
+$$
+\begin{aligned}
+P_L &= p^L && L\text{ 步全部成功} \\
+\frac{\partial\ln P_L}{\partial p} &= \frac Lp && \ln P_L=L\ln p\text{，对 }p\text{ 求导；对数的变化就是相对变化，} \\
+&&& \text{所以 }p\text{ 提高 }\Delta p\text{，成功率相对提高约 }L\Delta p/p \\
+\text{任务间异质：}p_t\sim\text{Beta}(a,b):\ \E[p_t^L] &= \prod_{j=0}^{L-1}\frac{a+j}{a+b+j}\ \ge\ \Big(\frac a{a+b}\Big)^L && \text{Beta 分布的 }L\text{ 阶矩；}x^L\text{ 是凸函数，用 Jensen 不等式} \\
+\text{失败被发现并重试一次（概率 }r\text{）}:\ p' &= p+(1-p)\,r\,p && \text{第一次就成，或者：失败、被发现、重试成功}
+\end{aligned}
+$$
+</div>
+<p>第一条结论是连乘很残酷。先看 $L/p$，图 11 的读数把它叫「敏感度」。$L=20$、$p=0.95$ 时它约是 21：每步成功率提高 1 个百分点，任务成功率相对提高约 21%。这是在原来的基础上多两成，不是多 21 个百分点。步数越多，放大得越厉害。再看两个具体的数。20 步的任务，每步 $p=0.95$，整个任务的成功率只有 $P=0.358$；每步 $p=0.99$，整个任务是 0.818。每步只差 4 个百分点，任务层面差了 46 个。所以步数不同的基准，成功率不能直接比。</p>
+<p>第二条结论出乎意料：平均能力相同，任务难易不齐时，平均成功率反而<em>更高</em>。拿两类任务算一下，一半每步必成，一半每步 0.9，平均每步也是 0.95。20 步之后，前一半全成功，后一半只剩 $0.9^{20}\approx0.12$，平均是 0.56，高于 $0.95^{20}=0.358$。容易的任务整条成功，失败集中在难任务上。Python [11] 让步成功率服从均值 0.95、集中度 20 的 Beta 分布，20 步任务的平均成功率是 0.487。集中度就是 $a+b$，越大，各任务越相似。</p>
+<p>第三条结论：能发现错误并重试，很值。只要一半的失败能被发现并重试一次，也就是 $r=0.5$，有效步成功率就从 0.95 升到 0.974，20 步成功率从 0.358 升到 0.587。</p>
+<p><strong>轨迹方差与 pass^k。</strong>同一个任务跑几次，走的路径（轨迹）不同，有时成、有时不成。这就是 3.1 节的题内方差，在智能体这里也叫轨迹方差。设任务 $t$ 的成功概率是 $q_t$。用户会反复用它做同样的事，更关心「每次都成」，也就是 pass^k $=\E[q_t^k]$，连续 $k$ 次都成功的概率。</p>
+<p>它的无偏估计和 3.3 节同理：跑 $n$ 次、成功 $c_t$ 次，从中挑 $k$ 次、全挑到成功的比例 $\binom{c_t}{k}/\binom nk$，就是 $q_t^k$ 的无偏估计。</p>
+<p>Python [11] 的 20 步任务，$k=1$ 时，pass@k 和 pass^k 都是 0.49。到 $k=8$，pass@k 升到 0.88，pass^k 降到 0.11。同一个智能体，给它 8 次机会，多半能成一次；要求 8 次都成，就很难。「能做出来」和「靠得住」是两回事。</p>
+<p><strong>预算：跑多少任务、每个任务跑几次。</strong>3.1 节说重跑只能压缩题内项，好像总该多跑新任务。但准备一个新任务要搭环境、写评分器、人工核对，可能比重跑贵得多。所以要权衡。</p>
+<p>设 $n$ 个任务、每个跑 $K$ 次，方差还是 $\Var(\hat\theta)=\sigma_b^2/n+\sigma_w^2/(nK)$。准备一个任务的成本是 $c_0$，每跑一次的成本是 $c_1$，包括模型读写 token（文字的最小计费单位）和调用工具的费用。总预算 $C=n(c_0+Kc_1)$。</p>
+<p>思路是：预算固定时，$K$ 定了，$n$ 也就定了。所以把 $n$ 换掉，方差就只是 $K$ 的函数，再求导找最小点。</p>
+<div class="derive">
+$$
+\begin{aligned}
+V(K) &= \frac{c_0+Kc_1}{C}\Big(\sigma_b^2+\frac{\sigma_w^2}K\Big) && \text{提出 }1/n\text{，代入 }n=C/(c_0+Kc_1) \\
+&= \frac1C\Big(c_0\sigma_b^2+c_1\sigma_w^2+Kc_1\sigma_b^2+\frac{c_0\sigma_w^2}K\Big) && \text{展开；第三项随 }K\text{ 变大，第四项随 }K\text{ 变小} \\
+V'(K) &= \frac1C\Big(c_1\sigma_b^2-\frac{c_0\sigma_w^2}{K^2}\Big)=0\ \Rightarrow\ K^*=\sqrt{\frac{c_0}{c_1}\cdot\frac{\sigma_w^2}{\sigma_b^2}} && V''\gt0\text{，所以是唯一的最小点；} \\
+&&& \text{这是 Cochran 两阶段抽样的经典结果} \\
+q_t\sim\text{Beta}(\text{均值 }\bar q,\ \text{集中度 }\phi):\ \sigma_b^2 &= \frac{\bar q(1-\bar q)}{\phi+1},\quad \sigma_w^2=\frac{\bar q(1-\bar q)\,\phi}{\phi+1} && \text{Beta 的方差；两者之和是 }\bar q(1-\bar q)\text{（3.1 节）}
+\end{aligned}
+$$
+</div>
+<p>$K^*$ 是两个比值相乘再开方。准备任务相对越贵，也就是 $c_0/c_1$ 越大，越该重复；同一任务的结果越随机，也就是 $\sigma_w^2/\sigma_b^2$ 越大，也越该重复。若任务是现成的，$c_0\approx0$，$K^*\to0$；$K$ 至少是 1，所以每个任务跑一次，尽量多覆盖任务。</p>
+<p>预算够不够，要看能检出多小的差别。最小可检测差（MDE）是有 80% 的把握、在双侧 5% 水平上能查出来的最小差别。两个智能体独立评估，差的方差是 $2V$，所以 $\text{MDE}=(z_{0.975}+z_{0.8})\sqrt{2V}\approx3.96\sqrt V$。在同一批任务上配对，通常会更小。</p>
+
+<div class="box example">
+  <div class="box-title">算例 5：2 000 单位预算的分配</div>
+  <p>任务成功率 $q_t\sim\text{Beta}$（均值 0.45、集中度 $\phi=2$：任务两极分化），$c_0=5$、$c_1=1$、$C=2000$。</p>
+  <p class="step"><b>第 1 步</b>两份方差。$\bar q(1-\bar q)=0.2475$；$\sigma_b^2=0.2475/3=0.0825$，$\sigma_w^2=0.2475\times2/3=0.165$。</p>
+  <p class="step"><b>第 2 步</b>最优重复次数。$K^*=\sqrt{5\times0.165/0.0825}=\sqrt{10}=3.16$，取 $K=3$。每个任务总共花 $5+3$，所以 $n=2000/(5+3)=250$ 个任务。</p>
+  <p class="step"><b>第 3 步</b>标准误。$V=0.0825/250+0.165/750=0.00033+0.00022=0.00055$，SE $=0.0235$。对比 $K=1$：$n=\lfloor2000/6\rfloor=333$，$V=0.2475/333=0.000743$，SE $=0.0273$；$K=8$：$n=153$，SE $=0.0260$。重复太少或太多都更差。</p>
+  <p class="step"><b>第 4 步</b>MDE：$K=3$ 时 $3.96\times\sqrt{0.00055}=0.093$。即使最优分配，2 000 单位也只能可靠检出 9 个百分点以上的差。Python [12] 用模拟核对过：$K=1,3,8$ 时，标准误依次是 0.0265、0.0235、0.0260，与第 3 步的理论值接近。图 12 设 $C=2000$、$c_0=5$、$\phi=2$ 可以复现。</p>
+</div>
+
+<div class="viz" id="viz-agent">
+  <p class="viz-title"><span class="viz-no">图 11</span>智能体：步数、异质性与可靠性</p>
+  <p class="viz-desc">这张图让你看到两件事：成功率随步数掉得多快，「能做出来」和「每次都成」差多远。左图是任务成功率随步数 $L$ 的变化：实线为当前设置的理论值，虚线为 $p^L$，圆点为 300 个任务各跑一次的模拟。右图是「右图步数 $L$」给定时，pass@k 与 pass^k 随 $k$ 的变化，线为真值，点为 300 个任务 × 10 次试验的无偏估计。模拟设置：每个任务的步成功率 $p_t$ 服从均值为 $p$ 的 Beta 分布，异质性选「无」时所有任务相同；失败的步以概率 $r$ 被发现并重试一次。</p>
+  <div class="controls" id="ctl-agent"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-agent-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-agent-r" style="height:320px"></div>
+  </div>
+  <div id="ro-agent"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>异质性「无」、$r=0$：把「每步成功率 $p$」从 0.95 调到 0.99。</li>
+      <li>异质性切到「强」；再把「重试概率 $r$」调到 0.5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p=0.95$ 时 20 步成功率约 0.36，50 步不到 0.08；$p=0.99$ 时 20 步约 0.82。每多一步就多乘一个小于 1 的数，步数越多，每步的小差别放得越大。模拟点（300 个任务）多在理论线 ±0.06 以内，偶尔到 0.09。</li>
+      <li>异质性「强」时实线高于虚线，20 步约 0.49 vs 0.36。右图 pass@k 随 $k$ 上升、pass^k 随 $k$ 下降；异质性越强，两条线都变得越慢。$L=20$ 时，强异质性的 pass^10 约 0.09，无异质性时接近 0。原因是任务分化了：有些任务几乎总能成功，撑住了 pass^k；有些几乎总是失败，多试几次也没用，拖住了 pass@k。</li>
+      <li>$r=0.5$ 时（无异质性）20 步成功率升到约 0.59。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-budget">
+  <p class="viz-title"><span class="viz-no">图 12</span>评估预算：任务数 × 重复次数</p>
+  <p class="viz-desc">这张图帮你看：同样的钱，每个任务跑几次最划算。左图是固定预算下，标准误随每任务重复次数 $K$ 的变化，线为理论，点为 120 次模拟，竖线为 $K^*$。右图是最小可检测差随预算的变化（两个独立智能体、80% 功效），一条线是 $K=1$，一条是 $K=\text{round}(K^*)$，也就是把 $K^*$ 取整。模拟设置：任务成功率 $q_t\sim\text{Beta}$（均值 0.45、集中度 $\phi$），每个任务准备成本 $c_0$、每次运行成本 1，总预算 $C$。</p>
+  <div class="controls" id="ctl-budget"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-budget-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-budget-r" style="height:320px"></div>
+  </div>
+  <div id="ro-budget"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$C=2000$、$c_0=5$、$\phi=2$：对照算例 5。</li>
+      <li>把「任务准备成本 $c_0$」调到 0，再调到 40。</li>
+      <li>把「集中度 $\phi$」调到 20（任务间差异小）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>标准误曲线是 U 形，最低点在 $K^*$ 附近。$K$ 太小，钱花在准备任务上；$K$ 太大，任务数太少。$c_0=5$、$\phi=2$ 时 $K^*=3.16$，SE 约 0.0235，模拟点与理论线的差多在 0.004 以内。</li>
+      <li>$c_0=0$ 时曲线单调上升，$K=1$ 最好；$c_0=40$ 时 $K^*\approx8.9$。$\phi$ 增大时，各任务的成功率更接近，不确定性主要来自任务内的随机性，$K^*$ 增大。</li>
+      <li>右图两条线都按 $1/\sqrt C$ 下降：想把可检测的差缩小一半，预算要变成 4 倍。最优 $K$ 与 $K=1$ 的差距取决于 $c_0$；2 000 单位预算下 MDE 约 0.09–0.11。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 一个 30 步任务，要让成功率达到 0.5，每步成功率至少多少（独立同质）？(b) 为什么报告智能体结果时应同时给出 pass@1 与 pass^k？(c) 任务都是现成的、每次运行很贵，应该怎样分配预算？</p>
+  <p><strong>答</strong>：(a) 解 $p^{30}=0.5$，$p=0.5^{1/30}=0.9772$。(b) pass@1 是平均成功率，pass^k 反映同一任务上能不能次次成功。部署后用户反复用同一类任务，失败一次就可能失去信任。两者的差距揭示了「轨迹方差」。(c) $c_0\approx0$ 时 $K^*\to0$：每个任务只跑一次，把预算用在尽量多的任务上。只有需要估计 pass^k 或题内方差本身时才重复。</p>
+</details>
+
+<h3>3.9 组合：一次发布决策——配对 + 聚类 + PPI</h3>
+<p>回到第 2 节：要比较旧智能体 A 与新智能体 B，决定是否发布。把前面的工具一起用上：</p>
+<ul>
+  <li><strong>配对</strong>（3.2 节）：两个智能体在<strong>同一批任务</strong>上各跑一次。</li>
+  <li><strong>聚类</strong>（3.1 节）：任务来自 60 个任务族，每族 10 个，共 600 个。同族的任务相关，标准误按族算。</li>
+  <li><strong>PPI</strong>（3.7 节）：评审给全部 600 对打分，人工只核对随机抽取的 15 个族。</li>
+</ul>
+<p>估计目标是任务总体上的提升 $\Delta=\E[Y_B-Y_A]$。做法是先对每个任务取配对差：人工的差 $y_d=Y_B-Y_A$，评审的差 $f_d=f_B-f_A$。然后把 $y_d$ 当作 3.7 节的 $Y$、$f_d$ 当作 $f$，直接套 PPI。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\Delta &= \frac1{|\mathcal U|}\sum_{t\in\mathcal U}f_{d,t}+\frac1{|\mathcal L|}\sum_{t\in\mathcal L}\big(y_{d,t}-f_{d,t}\big) && \mathcal L\text{：被标注族的任务；}\mathcal U\text{：其余族的任务；} \\
+&&& \text{评审的平均差 + 校正项} \\
+\E[\hat\Delta] &= \E[f_d]+\E[y_d]-\E[f_d]=\Delta && \text{族是随机抽的，}\mathcal L\text{ 与 }\mathcal U\text{ 同分布，两个 }\E[f_d]\text{ 抵消} \\
+\widehat\Var(\hat\Delta) &= \widehat\Var_{\text{CR}}\big(\bar f_{d,\mathcal U}\big)+\widehat\Var_{\text{CR}}\big(\overline{(y_d-f_d)}_{\mathcal L}\big) && \text{两组族互相独立，方差相加；} \\
+&&& \text{每部分按族聚类（3.1 节）}
+\end{aligned}
+$$
+</div>
+<p>组合起来，出现了几个单独使用时看不到的陷阱：</p>
+<ul>
+  <li><strong>评审偏爱新模型。</strong>评审和 B 可能同源，也就是出自同一家公司、同一个模型系列。大模型往往偏爱和自己风格相近的回答，这叫自我偏好。这里把它设成对 B 的失败额外宽松 $b$：B 失败时，评审误判为通过的概率，比 A 失败时高出 $b$。只看评审的配对差，会把偏爱算成提升。所以校正项要在<em>差</em>上计算，用 $y_d-f_d$，这样两个模型上的偏差都校正到了。分别校正两个通过率再相减也可以，但不能只校正一个。</li>
+  <li><strong>配对削弱了聚类，但不消除它。</strong>「这一族任务整体难」对 A 和 B 都一样，在 $Y_B-Y_A$ 中大部分抵消。剩下的是「提升本身随族变化」的部分，例如 B 对某些链特别好。提升越不均匀，聚类标准误与 iid 标准误的差别越大。</li>
+  <li><strong>标注集必须随机。</strong>如果只核对「评审认为 B 退步最多」的族，被标注的族就不能代表全体。PPI 要求的是 C09 的完全随机缺失，也就是谁被标注和什么都无关；这里谁被标注取决于评审的打分，条件不成立，PPI 不再无偏。</li>
+  <li><strong>族数少。</strong>只有 15 个被标注族，聚类标准误偏小（G01 的 3.7 节）。可以把 1.96 换成自由度 14 的 $t$ 分布的分位数 2.14，也就是用 $t_{14}$，或者用族级 bootstrap。如果成功率、成本、时延几个指标同时决策，还要做 Holm 校正（A09）。</li>
+</ul>
+<p>Python [13] 把这些陷阱放在一起模拟。提升的族间标准差是 0.8（logit 尺度），真实提升 $\Delta=0.047$，评审对 B 额外宽松 0.15。随机挑 15 个族标注时：</p>
+<ul>
+  <li>只用评审，估计的均值是 0.094，把提升夸大了一倍，覆盖率只有 0.55。</li>
+  <li>只用人工，按族聚类，覆盖率 0.92。没有偏，稍低于 0.95 是因为只有 15 个族。</li>
+  <li>PPI 的均值是 0.045，偏差校正了。用聚类标准误，覆盖率 0.94；用 iid 标准误，0.93。</li>
+</ul>
+<p>也要看到，PPI 在这里没有省下多少人工：它的标准差是 0.057，只用人工是 0.060。原因有两个。第一，评审对两个智能体各判一次，两次的错都进了 $f_d$，所以校正项 $y_d-f_d$ 的波动虽然比 $y_d$ 小，但小得有限。第二，评审的均值只来自其余 45 个族，不像 3.7 节那样有几千条。这个均值自己也在晃，又把省下的波动抵掉了一大半。这里用 PPI，主要是为了不被评审的偏爱带歪。</p>
+<p>如果只标注评审判为退步最多的族，结果就全错了，而且两种方法错的方向相反：</p>
+<ul>
+  <li>只用人工，均值是 −0.151。被挑中的族，有的是 B 真的差一些，更多的是 B 这一次碰巧失败得多。这和 3.4 节的赢家诅咒是同一回事，只是这里挑的是最差的。拿它们代表全体，提升就成了退步。</li>
+  <li>PPI，均值是 0.214，错在两处。第一，最差的族都被挑走了，剩下的族里，评审的平均差被抬得很高。第二，校正项的方向反了。评审偏爱 B，校正项本来应该是负的，把估计往下拉。可是挑的是评审给 B 打分最低的族，其中不少是评审碰巧把 B 判低了。在这些族里，人工的差反而比评审的差高，$y_d-f_d$ 平均成了正数，又把估计往上推。</li>
+</ul>
+<p>两者的覆盖率都跌到约 0.1 或更低。</p>
+
+<div class="viz" id="viz-combo">
+  <p class="viz-title"><span class="viz-no">图 13</span>组合：评审偏爱、聚类与非随机标注</p>
+  <p class="viz-desc">这张图让你依次打开上面的几个陷阱，看哪种方法还站得住。左图是一次模拟中四种方法的 95% 区间，虚线为总体真实提升 $\Delta$。右图是 300 次模拟的结果，柱高是覆盖率，菱形是平均区间宽度（右轴）。模拟设置：60 个任务族 × 10 个任务；A 的能力 0.3，B 的能力 $0.6+v_g$，$v_g\sim\N(0,s_v^2)$ 为提升的族间差异；族效应 $\N(0,1)$。评审 $Se=0.9$、$Sp=0.85$，对 B 的失败判通过的概率增加 $b$。人工标注 $G_L$ 个族。</p>
+  <div class="controls" id="ctl-combo"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-combo-l" style="height:320px"></div>
+    <div class="sc-chart" id="ch-combo-r" style="height:320px"></div>
+  </div>
+  <div id="ro-combo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认设置（$b=0.15$）：比较「只用评审」与 PPI 的覆盖率；再把「评审偏爱 B 的程度 $b$」调到 0。</li>
+      <li>把「提升的族间差异 $s_v$」调到 2，比较两种 PPI 标准误。</li>
+      <li>勾选「只标注评审判为退步最多的族」。</li>
+      <li>取消勾选，把「人工标注的族数 $G_L$」降到 5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$b=0.15$ 时只用评审的覆盖率约 0.45–0.65，其余方法在 0.88–0.97。$b=0$ 时只用评审区间最窄，覆盖率回升到约 0.85–0.93，但仍低于 0.95。原因有两个。第一，没有偏爱，评审也会判错，这些错让两个智能体看起来更接近：$Se+Sp-1=0.75$，把提升压小了约 25%（自测 3.9）。第二，这里用的是 iid 标准误，没算进同族任务的相关，区间本来就偏窄。</li>
+      <li>$s_v=2$ 时 PPI（iid SE）的覆盖率比聚类 SE 低约 0.02–0.09，平均宽度也更窄，因为它没算进「提升随族变化」这份波动。$s_v=0$ 时两者几乎相同。</li>
+      <li>勾选非随机标注后，只用人工与两种 PPI 的覆盖率都跌到 0.25 以下。这是偏差，任何标准误都修正不了。</li>
+      <li>$G_L=5$ 时只用人工与 PPI（聚类 SE）的覆盖率掉到约 0.83–0.92，反而低于 iid SE（约 0.91–0.95）：族太少时聚类方差本身估不准。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.9</summary>
+  <p>(a) 为什么要让被标注的族与提供评审均值的族互不重叠？(b) 评审对两个智能体的偏差相同（都宽松 0.1），只用评审的配对差还有偏吗？(c) 能不能先看评审结果，发现 B 更好后再决定标注多少？</p>
+  <p><strong>答</strong>：(a) 这样两部分独立，方差直接相加；若重叠，还要计入协方差。</p>
+  <p>(b) 仍然有偏，来源有二。先看一个智能体，不算宽松。它真成功时，评审以概率 $Se$ 判通过；真失败时，以概率 $1-Sp$ 判通过。所以评审给的通过率是 $Se\,\E[Y]+(1-Sp)(1-\E[Y])=(1-Sp)+(Se+Sp-1)\E[Y]$。两个智能体相减，常数 $1-Sp$ 抵消。再加上宽松带来的部分，就是 $\E[f_B-f_A]=(Se+Sp-1)\Delta+\text{宽松项}$。</p>
+  <p>第一，评审会判错，$Se+Sp-1\lt1$，把真实差按比例压小，这里是 $0.75\times0.0465=0.0349$，偏低约 25%。第二，宽松只作用于失败的结果，而两个模型的失败率不同，所以宽松项 $b\times(\text{失败率}_B-\text{失败率}_A)$ 也不为 0。B 失败得少，占的便宜也少，$b=0.1$ 时又减掉 $0.1\times0.0465$，合起来约 0.030。PPI 的校正项两者都能处理。</p>
+  <p>(c) 不能。标注量随结果而定，是一种「偷看」（C03），固定样本量的区间不再有它声称的覆盖率。想边看边决定，要用专门为此设计的方法。成组序贯检验（C03）事先定好看几次，每次用更严的门槛；置信序列（F04）随时看都有效。</p>
+</details>
+
+<details class="verify" id="verify-g12">
+  <summary>验证：聚类方差与设计效应、方差分解、McNemar、pass@k / pass^k 的无偏性、BT 的 Fisher 信息、Elo、$\kappa$、PPI 与 PPI++、多步成功率、最优重复次数</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值 / 蒙特卡洛结果对照（蒙特卡洛用固定种子）；Python 参考值来自 <code>code/G12_llm_evaluation.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-6">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>先定估计目标</strong>：是题库总体，还是这批固定的题。$\Var(\hat\theta)=\sigma_b^2/n+\sigma_w^2/(nK)$，$\sigma_b^2+\sigma_w^2=\theta(1-\theta)$。重跑只压缩题内项，贪心解码时重跑无用。</li>
+    <li><strong>题目成簇</strong>时方差乘以 $1+(m-1)\rho$。用按文档求和的聚类稳健方差，并保证文档数足够多。</li>
+    <li><strong>同一组题上比较用配对</strong>：$\Var(b_i-a_i)=p_{10}+p_{01}-(p_{01}-p_{10})^2$，McNemar 只看不一致的题。所需题数约为不配对的 $1-\rho$ 倍。</li>
+    <li><strong>多次采样</strong>：pass@k 的无偏估计是 $1-\binom{n-c}k/\binom nk$，pass^k 的无偏估计是 $\binom ck/\binom nk$。算 pass@k 时，朴素代入偏低，「先合并再算」偏高。</li>
+    <li><strong>排行榜第一名有赢家诅咒</strong>。用配对 bootstrap 的模型置信集（MCS）报告「分不出来的一组」；多基准、多指标要做多重比较校正。</li>
+    <li><strong>污染是偏差</strong> $c\lambda(1-\theta)$，加题消不掉。原题 vs 改写的比较需要干净参照做双重差分，前提是改写让两个模型的准确率掉得一样多。</li>
+    <li><strong>BT 的 Fisher 信息是加权图拉普拉斯</strong>：只能估计差值，每场对战在实力接近时信息最多。名次的不确定性远大于评分区间给人的印象。</li>
+    <li><strong>评审的偏差</strong>（位置、长度、自我偏好）会被大样本放大成「自信的错误」。长度控制改变了估计目标；$\kappa$ 依赖通过率；PPI / PPI++ 用少量随机人工标注校正偏差，评审够准时区间也比只用人工更窄，本质是 CUPED。</li>
+    <li><strong>多步任务</strong>的成功率 $p^L$ 对每步的能力极敏感；任务难易不齐时，平均成功率高于 $(\E p)^L$。pass@k 与 pass^k 随 $k$ 反向变化。预算分配 $K^*=\sqrt{(c_0/c_1)(\sigma_w^2/\sigma_b^2)}$。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>二项 / Wilson 区间</td><td>独立题目、单次采样</td><td>题目从总体独立抽取</td><td>题目成簇；多次采样时只算重跑的波动，忽略题间方差</td><td>聚类标准误、方差分解</td></tr>
+<tr><td>聚类稳健标准误</td><td>题目按文档 / 任务族成簇</td><td>族之间独立；族数足够多（≳30）</td><td>族数少时偏小；族的定义不对</td><td>族级 bootstrap、$t_{G-1}$ 分位数、混合模型（G01）</td></tr>
+<tr><td>McNemar / 配对 bootstrap</td><td>两个模型在同一组题上</td><td>题目独立（或按族重抽）</td><td>题目不同；不一致题太少时用正态近似</td><td>精确二项检验、聚类配对差</td></tr>
+<tr><td>pass@k / pass^k 无偏估计</td><td>每题多次独立采样</td><td>同一题的采样 iid，$k\le n$</td><td>采样之间有依赖（同一会话、缓存）；$n$ 小时方差大</td><td>增大 $n$；报告题间标准误</td></tr>
+<tr><td>模型置信集（MCS）/ Holm</td><td>多个模型、多个基准</td><td>bootstrap 单位独立</td><td>事后挑基准；把排名当确定的</td><td>事先写定主要指标；报告名次区间</td></tr>
+<tr><td>原题 vs 改写 + 双重差分</td><td>怀疑污染，有干净参照模型</td><td>改写让两个模型的准确率掉得一样多</td><td>参照能力差太远；参照也被污染</td><td>时间切分、成员推断、n-gram 重叠</td></tr>
+<tr><td>BT 极大似然 + Fisher / bootstrap</td><td>成对偏好、竞技场</td><td>BT 模型成立，没有强烈的「A 胜 B、B 胜 C、C 又胜 A」；对战图连通</td><td>评审或用户群体变了；各场对战的提示分布不同</td><td>分层 BT、带协变量的 BT；Elo 只用来跟踪变化</td></tr>
+<tr><td>长度控制胜率</td><td>评审有长度偏好</td><td>长度与真实质量无关（否则改变估计目标）</td><td>详细回答确实更好时过度校正</td><td>人工标注 + PPI</td></tr>
+<tr><td>PPI / PPI++</td><td>大量评审打分 + 少量人工</td><td>标注集随机抽取；评审固定；两组独立</td><td>专挑某类样本标注；评审在标注集上调过</td><td>只用人工；逆概率加权的主动推断</td></tr>
+<tr><td>两阶段预算分配</td><td>任务准备成本高、运行有随机性</td><td>$\sigma_b^2$、$\sigma_w^2$ 能从试跑中估出来</td><td>只关心固定任务集时目标不同</td><td>序贯评估：边跑边看、随时可停（F04 置信序列）</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章几乎没有新的估计量，大多是把前面学过的工具用到评测上：</p>
+<ul>
+  <li>方差分解来自 A01 与 G01，聚类标准误来自 C03 与 G01，配对与功效来自 A08。</li>
+  <li>pass@k 的无偏化就是 Rao–Blackwell，G05 的 3.5 节在蒙特卡洛里用过同一个想法：能对随机性取平均，就不要只抽一次。</li>
+  <li>多模型比较来自 A09 与 E10，污染检测是 C02、G02 的双重差分。</li>
+  <li>PPI 是 C03 的 CUPED，标注集为什么必须随机来自 C09，边看边停的序贯评估可接 F04。</li>
+</ul>
+<p>本章每个「覆盖率 0.95」都是模拟出来的，自己也带着误差。模拟次数该取多少、误差怎么报告，G13 再谈。</p>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>G12 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C14」「C03」「G02」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C14：BT、Elo、位置偏差与配对差的起点；C03：设计效应与 CUPED，后者就是 PPI；G02：污染检测中的双重差分与「平行趋势」。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>脚本包含本章所有模拟：聚类标准误、方差分解、McNemar 与功效、pass@k、MCS、污染检测、BT（手写 Newton 与 sklearn 逻辑回归对照）、长度控制、$\kappa$（与 sklearn 对照）、PPI / PPI++、智能体与预算、组合案例。只用 numpy / scipy / scikit-learn，单线程约 7 秒。完整脚本见 <a href="code/G12_llm_evaluation.py"><code>code/G12_llm_evaluation.py</code></a>。</p>
+<pre><code class="language-python" id="code-g12">"""G12 大模型与智能体的统计评测：基准准确率的抽样误差（二项 / 聚类标准误）、多次采样的方差分解、
+配对比较（McNemar、配对 bootstrap）与功效、pass@k 的无偏估计、多模型排行榜的赢家诅咒与模型置信集、
+数据污染的影响与检测、Bradley–Terry 极大似然与排名不确定性、大模型评审的长度偏差、Cohen κ、
+预测驱动推断（PPI / PPI++）、智能体多步任务的成功率、评估预算的最优分配，以及一个组合案例。
+
+不调用任何外部 API，所有「模型」「题目」「评审」都是模拟的；只用 numpy / scipy / scikit-learn。
+"""
+import numpy as np
+from scipy import stats, special, integrate
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import cohen_kappa_score
+
+rng = np.random.default_rng(20261211)
+sig = special.expit
+Z975 = stats.norm.ppf(0.975)
+
+
+def pop_acc(a, s):
+    """题目难度 z ~ N(0, s²) 时，能力 a 的模型在题库总体上的期望准确率 E[σ(a − z)]。"""
+    return integrate.quad(lambda z: sig(a - z) * stats.norm.pdf(z, 0, s), -12 * s - 5, 12 * s + 5)[0]
+
+
+def cluster_var(y, g):
+    """均值的聚类稳健方差 (1/n²) Σ_g (Σ_{i∈g} (y_i − ȳ))²（不加小样本修正）。"""
+    r = y - y.mean()
+    sums = np.bincount(g, weights=r)
+    return (sums ** 2).sum() / len(y) ** 2
+
+
+# ======================================================================
+print("[1] 聚类标准误：同一文档的题目不独立")
+y = np.array([1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0], float)
+g = np.repeat(np.arange(4), 3)
+p = y.mean()
+v_iid = p * (1 - p) / len(y)
+v_cr = cluster_var(y, g)
+print(f"  算例：12 题 / 4 篇文档，p̂ = {p:.3f}；iid SE = {np.sqrt(v_iid):.4f}，聚类 SE = {np.sqrt(v_cr):.4f}，"
+      f"乘 G/(G−1) 后 {np.sqrt(v_cr * 4 / 3):.4f}；设计效应 = {v_cr / v_iid:.3f}")
+a, su, se_ = 1.0, 1.0, 1.5
+truth = pop_acc(a, np.hypot(su, se_))
+for G, m in [(50, 1), (50, 10), (20, 20)]:
+    R = 4000
+    u = rng.normal(0, su, (R, G, 1))
+    d = u + rng.normal(0, se_, (R, G, m))
+    Y = (rng.random((R, G, m)) &lt; sig(a - d)).astype(float).reshape(R, -1)
+    gg = np.repeat(np.arange(G), m)
+    ph = Y.mean(1)
+    si = np.sqrt(ph * (1 - ph) / (G * m))
+    sc = np.sqrt(np.array([cluster_var(Y[r], gg) for r in range(R)]) * G / (G - 1))
+    ci = lambda s: np.mean(np.abs(ph - truth) &lt;= Z975 * s)
+    print(f"  G={G:3d} 篇 × m={m:2d} 题：总体准确率 {truth:.4f}，SD(p̂) = {ph.std():.4f}；"
+          f"iid SE 均值 {si.mean():.4f}（覆盖率 {ci(si):.3f}），聚类 SE 均值 {sc.mean():.4f}（覆盖率 {ci(sc):.3f}）")
+
+# ======================================================================
+print("\n[2] 多次采样（温度 / 种子）的方差分解：Var = σ_b²/n + σ_w²/(nK)")
+n, a2 = 500, 0.5
+dq = rng.normal(0, 2, n)
+for T in [0.1, 0.5, 1.0, 2.0]:
+    pi = sig((a2 - dq) / T)
+    sb2, sw2 = pi.var(), np.mean(pi * (1 - pi))
+    for K in [1, 5]:
+        reruns = (rng.random((2000, K, n)) &lt; pi).mean((1, 2))
+        print(f"  T={T:3.1f} K={K}：p̄={pi.mean():.3f}，σ_b²={sb2:.4f}，σ_w²={sw2:.4f}（和 = p̄(1−p̄) = {pi.mean() * (1 - pi.mean()):.4f}）；"
+              f"重跑 SD 理论 {np.sqrt(sw2 / (n * K)):.4f} / 模拟 {reruns.std():.4f}；总 SE {np.sqrt(sb2 / n + sw2 / (n * K)):.4f}")
+
+# ======================================================================
+print("\n[3] 配对比较：McNemar 与功效")
+n10, n01, nn = 40, 60, 500
+pA, pB = 350 / nn, 370 / nn
+se_pair = np.sqrt((n10 + n01) - (n01 - n10) ** 2 / nn) / nn
+se_unp = np.sqrt(pA * (1 - pA) / nn + pB * (1 - pB) / nn)
+z_mc = (n01 - n10) / np.sqrt(n10 + n01)
+p_exact = stats.binomtest(n01, n10 + n01, 0.5).pvalue
+print(f"  算例：差 {pB - pA:.3f}；配对 SE {se_pair:.5f}（z = {(pB - pA) / se_pair:.3f}）；McNemar z = {z_mc:.3f}，"
+      f"p = {2 * stats.norm.sf(z_mc):.4f}，精确二项 p = {p_exact:.4f}；不配对 SE {se_unp:.5f}（z = {(pB - pA) / se_unp:.3f}，"
+      f"p = {2 * stats.norm.sf((pB - pA) / se_unp):.4f}）")
+
+
+def pair_moments(aA, aB, s):
+    f = lambda h: integrate.quad(lambda z: h(z) * stats.norm.pdf(z, 0, s), -12 * s - 5, 12 * s + 5)[0]
+    pa, pb = f(lambda z: sig(aA - z)), f(lambda z: sig(aB - z))
+    p10 = f(lambda z: sig(aA - z) * (1 - sig(aB - z)))
+    p01 = f(lambda z: sig(aB - z) * (1 - sig(aA - z)))
+    return pa, pb, p10, p01
+
+
+for s in [0.5, 2.0, 3.0]:
+    pa, pb, p10, p01 = pair_moments(0.8, 1.0, s)
+    vp, vu = p10 + p01 - (p01 - p10) ** 2, pa * (1 - pa) + pb * (1 - pb)
+    cov = (pa - p10) - pa * pb      # P(两者都对) − pA pB
+    corr = cov / np.sqrt(pa * (1 - pa) * pb * (1 - pb))
+    n80 = lambda v: (Z975 + stats.norm.ppf(0.8)) ** 2 * v / (pb - pa) ** 2
+    print(f"  难度 SD s={s}：pA={pa:.3f}，pB={pb:.3f}，对错相关 {corr:.3f}；80% 功效所需题数：配对 {n80(vp):.0f}，不配对 {n80(vu):.0f}（比 {vu / vp:.2f}）")
+s = 2.0
+for nq in [500, 1000, 2000]:
+    R = 3000
+    d = rng.normal(0, s, (R, nq))
+    A = rng.random((R, nq)) &lt; sig(0.8 - d)
+    B = rng.random((R, nq)) &lt; sig(1.0 - d)
+    b_, c_ = (A &amp; ~B).sum(1), (~A &amp; B).sum(1)
+    zp = (c_ - b_) / np.sqrt(np.maximum(b_ + c_, 1))
+    ha, hb = A.mean(1), B.mean(1)
+    zu = (hb - ha) / np.sqrt(ha * (1 - ha) / nq + hb * (1 - hb) / nq)
+    print(f"  n={nq}：功效（双侧 5%）McNemar {np.mean(np.abs(zp) &gt; Z975):.3f}，不配对 {np.mean(np.abs(zu) &gt; Z975):.3f}")
+# 配对 bootstrap
+d = rng.normal(0, s, 1000)
+A = (rng.random(1000) &lt; sig(0.8 - d)).astype(float)
+B = (rng.random(1000) &lt; sig(1.0 - d)).astype(float)
+idx = rng.integers(0, 1000, (4000, 1000))
+idx2 = rng.integers(0, 1000, (4000, 1000))
+bp = B[idx].mean(1) - A[idx].mean(1)
+bu = B[idx].mean(1) - A[idx2].mean(1)
+print(f"  一次 1000 题的模拟：差 {B.mean() - A.mean():.3f}；配对 bootstrap SE {bp.std():.4f}，不配对 bootstrap SE {bu.std():.4f}；"
+      f"配对公式 SE {np.sqrt(np.var(B - A, ddof=1) / 1000):.4f}")
+
+# ======================================================================
+print("\n[4] pass@k：无偏估计 1 − C(n−c,k)/C(n,k) 与朴素估计 1 − (1 − c/n)^k")
+
+
+def passk_unb(c, n, k):
+    c = np.asarray(c)
+    out = np.ones_like(c, float)
+    ok = n - c &gt;= k
+    out[ok] = 1 - np.exp(special.gammaln(n - c[ok] + 1) - special.gammaln(n - c[ok] - k + 1)
+                         - special.gammaln(n + 1) + special.gammaln(n - k + 1))
+    return out
+
+
+print(f"  算例 n=5,c=2,k=2：无偏 {passk_unb(np.array([2]), 5, 2)[0]:.4f}，朴素 {1 - (1 - 2 / 5) ** 2:.4f}")
+pp = 0.4
+cs = np.arange(6)
+w = stats.binom.pmf(cs, 5, pp)
+print(f"  p=0.4 时真值 1−0.6² = {1 - 0.6 ** 2:.4f}；E[无偏] = {np.sum(w * passk_unb(cs, 5, 2)):.4f}，E[朴素] = {np.sum(w * (1 - (1 - cs / 5) ** 2)):.4f}"
+      f"（= 1 − (1−p)² − p(1−p)/n = {1 - 0.36 - 0.4 * 0.6 / 5:.4f}）")
+al, be, P_, nS = 0.3, 0.7, 200, 10
+for k in [1, 5, 10]:
+    tru = 1 - np.exp(special.betaln(al, be + k) - special.betaln(al, be))
+    R = 3000
+    pi = rng.beta(al, be, (R, P_))
+    c = rng.binomial(nS, pi)
+    unb = passk_unb(c.ravel(), nS, k).reshape(R, P_).mean(1)
+    nai = (1 - (1 - c / nS) ** k).mean(1)
+    pool = 1 - (1 - c.mean(1) / nS) ** k
+    print(f"  Beta({al},{be}) 题库，{P_} 题 × n={nS} 次采样，k={k:2d}：真值 {tru:.4f}；无偏 {unb.mean():.4f}（SD {unb.std():.4f}），"
+          f"朴素 {nai.mean():.4f}，先合并再算 {pool.mean():.4f}")
+
+# ======================================================================
+print("\n[5] 多模型排行榜：赢家诅咒与模型置信集（MCS）")
+M, gap, s5 = 12, 0.3, 2.0
+ab = 1.0 + gap * np.arange(M) / (M - 1)
+tacc = np.array([pop_acc(x, s5) for x in ab])
+print(f"  12 个模型，能力 1.0–1.3，总体准确率 {tacc[0]:.3f}–{tacc[-1]:.3f}（相邻差约 {np.diff(tacc).mean():.4f}）")
+for N in [500, 2000, 10000]:
+    R = 600
+    hit, curse = 0, []
+    for r in range(R):
+        d = rng.normal(0, s5, N)
+        Y = rng.random((M, N)) &lt; sig(ab[:, None] - d)
+        acc = Y.mean(1)
+        j = acc.argmax()
+        hit += j == M - 1
+        curse.append(acc[j] - tacc[j])
+    print(f"  N={N:5d} 题：观测第一 = 真第一的概率 {hit / R:.3f}；第一名的观测准确率比其总体准确率平均高 {np.mean(curse):.4f}")
+
+
+def mcs(Y, alpha=0.1, B=500, rng=rng):
+    """Hansen–Lunde–Nason 的 T_max 版 MCS；损失 = 1 − 答对；题目独立，用 iid bootstrap。"""
+    L = 1 - Y.astype(float)
+    N = L.shape[1]
+    idx = rng.integers(0, N, (B, N))
+    Lb = np.stack([L[:, ii].mean(1) for ii in idx])           # B × M 的 bootstrap 平均损失
+    keep, pmax = list(range(L.shape[0])), 0.0
+    while len(keep) &gt; 1:
+        Lk = L[keep]
+        d = Lk.mean(1) - Lk.mean()
+        db = Lb[:, keep] - Lb[:, keep].mean(1, keepdims=True)
+        se = db.std(0)
+        t = d / se
+        tb = ((db - d) / se).max(1)
+        pv = np.mean(tb &gt;= t.max())
+        pmax = max(pmax, pv)
+        if pmax &gt;= alpha:
+            break
+        keep.pop(int(t.argmax()))
+    return keep
+
+
+for N in [2000, 10000]:
+    d = rng.normal(0, s5, N)
+    Y = rng.random((M, N)) &lt; sig(ab[:, None] - d)
+    print(f"  一次 N={N} 的 90% MCS：{[k + 1 for k in mcs(Y)]}（模型编号 1–12，12 最好）")
+
+# ======================================================================
+print("\n[6] 数据污染：偏差与「原题 vs 改写题」的检测")
+n6, aT, aR, s6 = 1000, 1.0, 1.2, 2.0
+for delta, lam in [(0.3, 0.7)]:
+    for cfrac in [0.0, 0.05, 0.1, 0.2]:
+        R = 1500
+        d = rng.normal(0, s6, (R, n6))
+        leak = rng.random((R, n6)) &lt; cfrac
+        pT = sig(aT - d)
+        pTo = np.where(leak, pT + lam * (1 - pT), pT)
+        To = rng.random((R, n6)) &lt; pTo
+        Tp = rng.random((R, n6)) &lt; sig(aT - d - delta)
+        Ro = rng.random((R, n6)) &lt; sig(aR - d)
+        Rp = rng.random((R, n6)) &lt; sig(aR - d - delta)
+        D1 = To.astype(float) - Tp
+        D2 = D1 - (Ro.astype(float) - Rp)
+        z1 = D1.mean(1) / (D1.std(1, ddof=1) / np.sqrt(n6))
+        z2 = D2.mean(1) / (D2.std(1, ddof=1) / np.sqrt(n6))
+        bias = To.mean(1).mean() - pop_acc(aT, s6)
+        print(f"  改写难度 +{delta}、记忆强度 λ={lam}、污染比例 c={cfrac:.2f}：原题准确率偏高 {bias:+.4f}；"
+              f"拒绝率（单侧 5%）只比原题 vs 改写 {np.mean(z1 &gt; 1.645):.3f}，双重差分（减去干净参照） {np.mean(z2 &gt; 1.645):.3f}")
+rx = np.random.default_rng(606)   # 独立的随机流，不影响后面各段
+for aR2 in [2.0, 3.0]:   # 平行趋势不成立：参照模型比被测模型强很多，c = 0
+    R = 1500
+    d = rx.normal(0, s6, (R, n6))
+    D2 = ((rx.random((R, n6)) &lt; sig(aT - d)).astype(float) - (rx.random((R, n6)) &lt; sig(aT - d - 0.3))
+          - (rx.random((R, n6)) &lt; sig(aR2 - d)) + (rx.random((R, n6)) &lt; sig(aR2 - d - 0.3)))
+    z2 = D2.mean(1) / (D2.std(1, ddof=1) / np.sqrt(n6))
+    print(f"  无污染、参照能力 {aR2}（被测 1.0）：δ_T − δ_R 均值 {D2.mean():+.4f}，双重差分拒绝率 {np.mean(z2 &gt; 1.645):.3f}")
+lam, delta = 0.7, 0.0
+print(f"  理论偏差 c·λ·E[1−p] = c × {lam * (1 - pop_acc(aT, s6)):.4f}")
+
+# ======================================================================
+print("\n[7] Bradley–Terry：极大似然、Fisher 信息与排名不确定性")
+ck = np.log(10) / 400
+el = np.array([0, 30, 60, 90, 120, 150, 180, 210], float)
+th = el * ck
+Km = len(th)
+
+
+def bt_fit(i, j, yw, K, iters=50):
+    """Newton 法；约束 Σθ = 0；返回 θ̂ 与 Fisher 信息的伪逆（协方差）。"""
+    t = np.zeros(K)
+    for _ in range(iters):
+        pr = sig(t[i] - t[j])
+        gvec = np.bincount(i, yw - pr, K) - np.bincount(j, yw - pr, K)
+        wv = pr * (1 - pr)
+        H = np.zeros((K, K))
+        np.add.at(H, (i, i), wv); np.add.at(H, (j, j), wv)
+        np.add.at(H, (i, j), -wv); np.add.at(H, (j, i), -wv)
+        J = np.ones((K, K)) / K
+        Hp = np.linalg.inv(H + J) - J
+        step = Hp @ gvec
+        t = t + step
+        t -= t.mean()
+        if np.abs(step).max() &lt; 1e-12:
+            break
+    return t, Hp
+
+
+print(f"  算例：A 胜 B 60/100：θ̂ = logit(0.6) = {special.logit(0.6):.4f}，SE = 1/√(n p(1−p)) = {1 / np.sqrt(100 * 0.24):.4f}；"
+      f"Elo 单位 {special.logit(0.6) / ck:.1f} ± {Z975 / np.sqrt(24) / ck:.1f}")
+Nb = 2000
+i = rng.integers(0, Km, Nb); j = (i + rng.integers(1, Km, Nb)) % Km
+yw = (rng.random(Nb) &lt; sig(th[i] - th[j])).astype(float)
+t_hat, Cov = bt_fit(i, j, yw, Km)
+X = np.zeros((Nb, Km)); X[np.arange(Nb), i] = 1; X[np.arange(Nb), j] = -1
+lr = LogisticRegression(C=np.inf, fit_intercept=False, tol=1e-12, max_iter=2000).fit(X[:, 1:], yw)
+t_sk = np.r_[0, lr.coef_[0]]; t_sk -= t_sk.mean()
+print(f"  {Nb} 场随机配对：手写 Newton 与 sklearn 逻辑回归最大差 {np.abs(t_hat - t_sk).max():.2e}")
+print("  θ̂（Elo 单位，中心化）：", np.round(t_hat / ck, 1), " 真值：", np.round((th - th.mean()) / ck, 1))
+print("  Fisher SE（Elo 单位）：", np.round(np.sqrt(np.diag(Cov)) / ck, 1))
+R = 600
+est, cover, allright = [], 0, 0
+for r in range(R):
+    i = rng.integers(0, Km, Nb); j = (i + rng.integers(1, Km, Nb)) % Km
+    yw = (rng.random(Nb) &lt; sig(th[i] - th[j])).astype(float)
+    t, C = bt_fit(i, j, yw, Km, 30)
+    est.append(t)
+    cover += np.mean(np.abs(t - (th - th.mean())) &lt;= Z975 * np.sqrt(np.diag(C)))
+    allright += np.all(np.argsort(t) == np.arange(Km))
+est = np.array(est)
+print(f"  {R} 次重复：模拟 SD（Elo）{np.round(est.std(0) / ck, 1)}；Fisher 95% 区间平均覆盖率 {cover / R:.3f}；"
+      f"8 个模型排序完全正确的概率 {allright / R:.3f}")
+ranks = np.argsort(np.argsort(-est, 1), 1)
+print("  P(模型名次 = 真名次)：", np.round([(ranks[:, m] == Km - 1 - m).mean() for m in range(Km)], 3))
+# Elo 的顺序依赖（C14）
+fin = []
+for perm in range(60):
+    o = rng.permutation(Nb)
+    Rt = np.full(Km, 1000.0)
+    for b in o:
+        Ea = 1 / (1 + 10 ** ((Rt[j[b]] - Rt[i[b]]) / 400))
+        Rt[i[b]] += 32 * (yw[b] - Ea); Rt[j[b]] -= 32 * (yw[b] - Ea)
+    fin.append(Rt - Rt.mean())
+fin = np.array(fin)
+print(f"  同一组对局换 60 种顺序，Elo（K=32）最强模型评分的 SD = {fin[:, -1].std():.1f}（BT 只有一个值，Fisher SE {np.sqrt(C[-1, -1]) / ck:.1f}）")
+
+# ======================================================================
+print("\n[8] 评审的长度偏差与长度控制")
+n8 = 4000
+for bq in [0.0, 0.5]:
+    R, raw, lc, tw = 300, [], [], []
+    for r in range(R):
+        dL = rng.normal(1.0, 1.0, n8)
+        dlt = 0.2 + bq * dL + rng.normal(0, 1, n8)
+        v = (rng.random(n8) &lt; sig(dlt + 0.5 * dL)).astype(float)
+        tw.append(sig(dlt).mean())
+        raw.append(v.mean())
+        m = LogisticRegression(C=np.inf).fit(dL[:, None], v)
+        lc.append(sig(m.intercept_[0]))
+    eq = integrate.quad(lambda e: sig(0.2 + e) * stats.norm.pdf(e), -10, 10)[0]
+    print(f"  质量–长度关联 β_q={bq}：人类真实胜率 {np.mean(tw):.4f}；评审原始胜率 {np.mean(raw):.4f}；长度控制胜率 {np.mean(lc):.4f}"
+          f"（「等长时」的真实胜率 {eq:.4f}）")
+
+# ======================================================================
+print("\n[9] Cohen κ 与患病率悖论")
+tab = np.array([[45, 5], [15, 35]])   # 行：人类 通过 / 不通过；列：评审 通过 / 不通过
+po = np.trace(tab) / tab.sum()
+ph_, pj_ = tab.sum(1)[0] / 100, tab.sum(0)[0] / 100
+pe = ph_ * pj_ + (1 - ph_) * (1 - pj_)
+hum = np.r_[np.ones(50), np.zeros(50)]
+jud = np.r_[np.ones(45), np.zeros(5), np.ones(15), np.zeros(35)]
+print(f"  算例：p_o = {po:.3f}，p_e = {pe:.3f}，κ = {(po - pe) / (1 - pe):.4f}；sklearn cohen_kappa_score = {cohen_kappa_score(hum, jud):.4f}")
+for pi_ in [0.5, 0.9, 0.98]:
+    Se = Sp = 0.9
+    jr = pi_ * Se + (1 - pi_) * (1 - Sp)
+    po_ = pi_ * Se + (1 - pi_) * Sp
+    pe_ = pi_ * jr + (1 - pi_) * (1 - jr)
+    print(f"  Se = Sp = 0.9，人类通过率 π = {pi_}：p_o = {po_:.3f}，p_e = {pe_:.4f}，κ = {(po_ - pe_) / (1 - pe_):.4f}")
+
+# ======================================================================
+print("\n[10] 预测驱动推断（PPI）：少量人工标注 + 大量评审打分")
+Yl = np.r_[np.ones(50), np.zeros(50)]   # 与 [9] 同一张表：人类标签
+fl = jud.copy()                          # 评审标签
+Nu, fu_mean = 2000, 0.60
+rect = (Yl - fl).mean()
+th_pp = fu_mean + rect
+v_pp = fu_mean * (1 - fu_mean) / Nu + np.var(Yl - fl) / 100     # 算例用分母 n 的样本方差
+v_cl = np.var(Yl) / 100
+cyf = np.mean(Yl * fl) - Yl.mean() * fl.mean()
+lam = cyf / (np.var(fl) * (1 + 100 / Nu))
+print(f"  算例：评审在 {Nu} 条未标注上的通过率 {fu_mean:.2f}，标注集上评审通过率 {fl.mean():.2f}、人工 {Yl.mean():.2f}，Y−f 的均值 {rect:.2f}，"
+      f"方差 {np.var(Yl - fl):.4f} → θ̂_PP = {th_pp:.3f}；SE_PP = {np.sqrt(v_pp):.4f}，只用人工 SE = {np.sqrt(v_cl):.4f}；"
+      f"等效标注量 {100 * v_cl / v_pp:.1f}；PPI++ 的 λ̂ = {lam:.4f}，其 SE = {np.sqrt(lam ** 2 * np.var(fl) / Nu + np.var(Yl - lam * fl) / 100):.4f}")
+th0, Se, Sp, nL, NU = 0.6, 0.9, 0.8, 200, 5000
+R = 3000
+res = {k: [] for k in ["只用人工", "只用评审", "PPI", "PPI++"]}
+for r in range(R):
+    Y = rng.random(nL) &lt; th0
+    f = np.where(Y, rng.random(nL) &lt; Se, rng.random(nL) &lt; 1 - Sp).astype(float)
+    Yu = rng.random(NU) &lt; th0
+    fu = np.where(Yu, rng.random(NU) &lt; Se, rng.random(NU) &lt; 1 - Sp).astype(float)
+    Y = Y.astype(float)
+    res["只用人工"].append((Y.mean(), np.sqrt(Y.var(ddof=1) / nL)))
+    res["只用评审"].append((fu.mean(), np.sqrt(fu.var(ddof=1) / NU)))
+    res["PPI"].append((fu.mean() + (Y - f).mean(), np.sqrt(fu.var(ddof=1) / NU + (Y - f).var(ddof=1) / nL)))
+    lm = np.cov(Y, f)[0, 1] / (f.var(ddof=1) * (1 + nL / NU))
+    res["PPI++"].append((lm * fu.mean() + (Y - lm * f).mean(), np.sqrt(lm ** 2 * fu.var(ddof=1) / NU + (Y - lm * f).var(ddof=1) / nL)))
+print(f"  模拟：真通过率 {th0}，评审 Se={Se}、Sp={Sp}（评审通过率 {th0 * Se + (1 - th0) * (1 - Sp):.2f}），{nL} 条人工 + {NU} 条评审，{R} 次：")
+for k, v in res.items():
+    v = np.array(v)
+    print(f"    {k:5s}：均值 {v[:, 0].mean():.4f}，SD {v[:, 0].std():.4f}，平均 SE {v[:, 1].mean():.4f}，95% 覆盖率 {np.mean(np.abs(v[:, 0] - th0) &lt;= Z975 * v[:, 1]):.3f}")
+
+# ======================================================================
+print("\n[11] 智能体：多步任务的成功率")
+for p_, L in [(0.95, 20), (0.99, 20), (0.95, 50)]:
+    print(f"  每步 p={p_}，{L} 步：p^L = {p_ ** L:.4f}；∂lnP/∂p = L/p = {L / p_:.1f}，即每步提高 0.01 使成功率相对提高约 {0.01 * L / p_:.3f}")
+mu, kap, L = 0.95, 20, 20
+a_, b_ = mu * kap, (1 - mu) * kap
+Ehet = np.prod((a_ + np.arange(L)) / (a_ + b_ + np.arange(L)))
+ps = rng.beta(a_, b_, 200000)
+print(f"  每个任务的步成功率 ~ Beta(均值 {mu}, 集中度 {kap})：E[p^L] = {Ehet:.4f}（模拟 {np.mean(ps ** L):.4f}），而 (E p)^L = {mu ** L:.4f}")
+r_ = 0.5
+pr_ = 0.95 + 0.05 * r_ * 0.95
+print(f"  失败能被发现并重试一次（概率 r={r_}）：有效步成功率 {pr_:.4f}，20 步成功率 {pr_ ** 20:.4f}")
+
+
+def passhat_unb(c, n, k):
+    """pass^k（k 次全部成功）的无偏估计 C(c,k)/C(n,k)。"""
+    c = np.asarray(c)
+    out = np.zeros_like(c, float)
+    ok = c &gt;= k
+    out[ok] = np.exp(special.gammaln(c[ok] + 1) - special.gammaln(c[ok] - k + 1) - special.gammaln(n + 1) + special.gammaln(n - k + 1))
+    return out
+
+
+q = rng.beta(a_, b_, (2000, 300)) ** L
+c = rng.binomial(8, q)
+for k in [1, 4, 8]:
+    print(f"  300 个任务 × 8 次试验，k={k}：pass@k 真值 {1 - np.mean((1 - q) ** k):.4f} / 无偏估计 {passk_unb(c.ravel(), 8, k).mean():.4f}；"
+          f"pass^k 真值 {np.mean(q ** k):.4f} / 无偏估计 {passhat_unb(c.ravel(), 8, k).mean():.4f}")
+
+# ======================================================================
+print("\n[12] 评估预算：任务数 n 与每个任务的重复次数 K")
+mq, phi = 0.45, 2.0                       # 任务成功率 q_t ~ Beta(均值 0.45, 集中度 φ = α + β = 2)
+sb2, sw2 = mq * (1 - mq) / (phi + 1), mq * (1 - mq) * phi / (phi + 1)
+qs = rng.beta(mq * phi, (1 - mq) * phi, 400000)
+print(f"  σ_b² = m(1−m)/(φ+1) = {sb2:.4f}（模拟 {qs.var():.4f}），σ_w² = m(1−m)φ/(φ+1) = {sw2:.4f}（模拟 {np.mean(qs * (1 - qs)):.4f}）")
+for c0, c1 in [(5.0, 1.0), (40.0, 1.0)]:
+    Kst = np.sqrt(c0 * sw2 / (c1 * sb2))
+    Cb = 2000.0
+    for K in sorted({1, max(1, int(round(Kst))), 8}):
+        nT = int(Cb // (c0 + K * c1))
+        V = sb2 / nT + sw2 / (nT * K)
+        qq = rng.beta(mq * phi, (1 - mq) * phi, (4000, nT))
+        sims = rng.binomial(K, qq).sum(1) / (nT * K)
+        print(f"  c0={c0:2.0f}, c1={c1:.0f}, 预算 {Cb:.0f}：K* = {Kst:.2f}；K={K}：n={nT}，SE 理论 {np.sqrt(V):.4f} / 模拟 {np.std(sims):.4f}，"
+              f"最小可检测差（80% 功效、两个独立智能体）{(Z975 + stats.norm.ppf(0.8)) * np.sqrt(2 * V):.4f}")
+
+print("\n[13] 组合：配对 + 聚类 + PPI，评审偏爱新智能体、提升随任务族变化时")
+G, m, su, se13, aA, dA, sv = 60, 10, 1.0, 1.0, 0.3, 0.3, 0.8
+Dtrue = integrate.dblquad(lambda v, z: (sig(aA + dA + v - z) - sig(aA - z)) * stats.norm.pdf(z, 0, np.hypot(su, se13)) * stats.norm.pdf(v, 0, sv),
+                          -10, 10, -10, 10)[0]
+Se13, Sp13, bias_B, GL = 0.9, 0.85, 0.15, 15
+gid = np.repeat(np.arange(G), m)
+
+
+def combo(R, nonrandom=False):
+    out = {k: [] for k in ["只用评审（iid）", "只用人工（聚类）", "PPI（iid SE）", "PPI（聚类 SE）"]}
+    for r in range(R):
+        u = rng.normal(0, su, (G, 1))
+        d = u + rng.normal(0, se13, (G, m))
+        v = rng.normal(0, sv, (G, 1))
+        YA = (rng.random((G, m)) &lt; sig(aA - d)).astype(float).ravel()
+        YB = (rng.random((G, m)) &lt; sig(aA + dA + v - d)).astype(float).ravel()
+        fA = np.where(YA == 1, rng.random(G * m) &lt; Se13, rng.random(G * m) &lt; 1 - Sp13).astype(float)
+        fB = np.where(YB == 1, rng.random(G * m) &lt; Se13, rng.random(G * m) &lt; 1 - Sp13 + bias_B).astype(float)
+        yd, fd = YB - YA, fB - fA
+        if nonrandom:   # 只标注「评审认为新智能体退步最多」的族
+            lab = np.argsort(np.bincount(gid, fd))[:GL]
+        else:
+            lab = rng.permutation(G)[:GL]
+        isL = np.isin(gid, lab)
+        gL = np.unique(gid[isL], return_inverse=True)[1]
+        gU = np.unique(gid[~isL], return_inverse=True)[1]
+        out["只用评审（iid）"].append((fd.mean(), np.sqrt(fd.var(ddof=1) / len(fd))))
+        out["只用人工（聚类）"].append((yd[isL].mean(), np.sqrt(cluster_var(yd[isL], gL) * GL / (GL - 1))))
+        est_ = fd[~isL].mean() + (yd - fd)[isL].mean()
+        v_i = fd[~isL].var(ddof=1) / (~isL).sum() + (yd - fd)[isL].var(ddof=1) / isL.sum()
+        v_c = cluster_var(fd[~isL], gU) * (G - GL) / (G - GL - 1) + cluster_var((yd - fd)[isL], gL) * GL / (GL - 1)
+        out["PPI（iid SE）"].append((est_, np.sqrt(v_i)))
+        out["PPI（聚类 SE）"].append((est_, np.sqrt(v_c)))
+    return out
+
+
+print(f"  {G} 个任务族 × {m} 个任务，提升的族间 SD {sv}（logit），真实提升 Δ = {Dtrue:.4f}；评审对新智能体额外宽松 {bias_B}；人工标注 {GL} 个族：")
+for lab_, nr in [("随机挑族标注", False), ("只标注评审判为退步最多的族", True)]:
+    print(f"   {lab_}：")
+    for k, v in combo(2000, nr).items():
+        v = np.array(v)
+        print(f"    {k:10s}：均值 {v[:, 0].mean():.4f}，SD {v[:, 0].std():.4f}，平均 SE {v[:, 1].mean():.4f}，"
+              f"95% 覆盖率 {np.mean(np.abs(v[:, 0] - Dtrue) &lt;= Z975 * v[:, 1]):.3f}")</code></pre>
+<div class="code-out" id="out-g12">[1] 聚类标准误：同一文档的题目不独立
+  算例：12 题 / 4 篇文档，p̂ = 0.500；iid SE = 0.1443，聚类 SE = 0.1863，乘 G/(G−1) 后 0.2152；设计效应 = 1.667
+  G= 50 篇 × m= 1 题：总体准确率 0.6563，SD(p̂) = 0.0667；iid SE 均值 0.0665（覆盖率 0.944），聚类 SE 均值 0.0671（覆盖率 0.944）
+  G= 50 篇 × m=10 题：总体准确率 0.6563，SD(p̂) = 0.0292；iid SE 均值 0.0212（覆盖率 0.851），聚类 SE 均值 0.0290（覆盖率 0.946）
+  G= 20 篇 × m=20 题：总体准确率 0.6563，SD(p̂) = 0.0407；iid SE 均值 0.0236（覆盖率 0.734），聚类 SE 均值 0.0397（覆盖率 0.927）
+
+[2] 多次采样（温度 / 种子）的方差分解：Var = σ_b²/n + σ_w²/(nK)
+  T=0.1 K=1：p̄=0.604，σ_b²=0.2202，σ_w²=0.0191（和 = p̄(1−p̄) = 0.2393）；重跑 SD 理论 0.0062 / 模拟 0.0062；总 SE 0.0219
+  T=0.1 K=5：p̄=0.604，σ_b²=0.2202，σ_w²=0.0191（和 = p̄(1−p̄) = 0.2393）；重跑 SD 理论 0.0028 / 模拟 0.0028；总 SE 0.0212
+  T=0.5 K=1：p̄=0.590，σ_b²=0.1546，σ_w²=0.0873（和 = p̄(1−p̄) = 0.2419）；重跑 SD 理论 0.0132 / 模拟 0.0132；总 SE 0.0220
+  T=0.5 K=5：p̄=0.590，σ_b²=0.1546，σ_w²=0.0873（和 = p̄(1−p̄) = 0.2419）；重跑 SD 理论 0.0059 / 模拟 0.0059；总 SE 0.0186
+  T=1.0 K=1：p̄=0.571，σ_b²=0.0997，σ_w²=0.1453（和 = p̄(1−p̄) = 0.2449）；重跑 SD 理论 0.0170 / 模拟 0.0170；总 SE 0.0221
+  T=1.0 K=5：p̄=0.571，σ_b²=0.0997，σ_w²=0.1453（和 = p̄(1−p̄) = 0.2449）；重跑 SD 理论 0.0076 / 模拟 0.0075；总 SE 0.0160
+  T=2.0 K=1：p̄=0.548，σ_b²=0.0456，σ_w²=0.2021（和 = p̄(1−p̄) = 0.2477）；重跑 SD 理论 0.0201 / 模拟 0.0200；总 SE 0.0223
+  T=2.0 K=5：p̄=0.548，σ_b²=0.0456，σ_w²=0.2021（和 = p̄(1−p̄) = 0.2477）；重跑 SD 理论 0.0090 / 模拟 0.0092；总 SE 0.0131
+
+[3] 配对比较：McNemar 与功效
+  算例：差 0.040；配对 SE 0.01992（z = 2.008）；McNemar z = 2.000，p = 0.0455，精确二项 p = 0.0569；不配对 SE 0.02837（z = 1.410，p = 0.1585）
+  难度 SD s=0.5：pA=0.681，pB=0.721，对错相关 0.048；80% 功效所需题数：配对 1967，不配对 2066（比 1.05）
+  难度 SD s=2.0：pA=0.619，pB=0.648，对错相关 0.386；80% 功效所需题数：配对 2756，不配对 4485（比 1.63）
+  难度 SD s=3.0：pA=0.591，pB=0.613，对错相关 0.536；80% 功效所需题数：配对 3540，不配对 7630（比 2.16）
+  n=500：功效（双侧 5%）McNemar 0.205，不配对 0.087
+  n=1000：功效（双侧 5%）McNemar 0.395，不配对 0.199
+  n=2000：功效（双侧 5%）McNemar 0.652，不配对 0.450
+  一次 1000 题的模拟：差 0.046；配对 bootstrap SE 0.0166，不配对 bootstrap SE 0.0211；配对公式 SE 0.0165
+
+[4] pass@k：无偏估计 1 − C(n−c,k)/C(n,k) 与朴素估计 1 − (1 − c/n)^k
+  算例 n=5,c=2,k=2：无偏 0.7000，朴素 0.6400
+  p=0.4 时真值 1−0.6² = 0.6400；E[无偏] = 0.6400，E[朴素] = 0.5920（= 1 − (1−p)² − p(1−p)/n = 0.5920）
+  Beta(0.3,0.7) 题库，200 题 × n=10 次采样，k= 1：真值 0.3000；无偏 0.3002（SD 0.0241），朴素 0.3002，先合并再算 0.3002
+  Beta(0.3,0.7) 题库，200 题 × n=10 次采样，k= 5：真值 0.5344；无偏 0.5338（SD 0.0317），朴素 0.5045，先合并再算 0.8295
+  Beta(0.3,0.7) 题库，200 题 × n=10 次采样，k=10：真值 0.6179；无偏 0.6172（SD 0.0351），朴素 0.5654，先合并再算 0.9701
+
+[5] 多模型排行榜：赢家诅咒与模型置信集（MCS）
+  12 个模型，能力 1.0–1.3，总体准确率 0.648–0.689（相邻差约 0.0037）
+  N=  500 题：观测第一 = 真第一的概率 0.262；第一名的观测准确率比其总体准确率平均高 0.0230
+  N= 2000 题：观测第一 = 真第一的概率 0.483；第一名的观测准确率比其总体准确率平均高 0.0078
+  N=10000 题：观测第一 = 真第一的概率 0.748；第一名的观测准确率比其总体准确率平均高 0.0020
+  一次 N=2000 的 90% MCS：[2, 4, 5, 6, 7, 8, 9, 10, 11, 12]（模型编号 1–12，12 最好）
+  一次 N=10000 的 90% MCS：[12]（模型编号 1–12，12 最好）
+
+[6] 数据污染：偏差与「原题 vs 改写题」的检测
+  改写难度 +0.3、记忆强度 λ=0.7、污染比例 c=0.00：原题准确率偏高 -0.0002；拒绝率（单侧 5%）只比原题 vs 改写 0.806，双重差分（减去干净参照） 0.047
+  改写难度 +0.3、记忆强度 λ=0.7、污染比例 c=0.05：原题准确率偏高 +0.0128；拒绝率（单侧 5%）只比原题 vs 改写 0.947，双重差分（减去干净参照） 0.167
+  改写难度 +0.3、记忆强度 λ=0.7、污染比例 c=0.10：原题准确率偏高 +0.0251；拒绝率（单侧 5%）只比原题 vs 改写 0.991，双重差分（减去干净参照） 0.289
+  改写难度 +0.3、记忆强度 λ=0.7、污染比例 c=0.20：原题准确率偏高 +0.0498；拒绝率（单侧 5%）只比原题 vs 改写 1.000，双重差分（减去干净参照） 0.680
+  无污染、参照能力 2.0（被测 1.0）：δ_T − δ_R 均值 +0.0071，双重差分拒绝率 0.094
+  无污染、参照能力 3.0（被测 1.0）：δ_T − δ_R 均值 +0.0187，双重差分拒绝率 0.231
+  理论偏差 c·λ·E[1−p] = c × 0.2466
+
+[7] Bradley–Terry：极大似然、Fisher 信息与排名不确定性
+  算例：A 胜 B 60/100：θ̂ = logit(0.6) = 0.4055，SE = 1/√(n p(1−p)) = 0.2041；Elo 单位 70.4 ± 69.5
+  2000 场随机配对：手写 Newton 与 sklearn 逻辑回归最大差 7.63e-10
+  θ̂（Elo 单位，中心化）： [-105.1  -90.2  -32.   -35.5   29.3   59.3   59.1  115.2]  真值： [-105.  -75.  -45.  -15.   15.   45.   75.  105.]
+  Fisher SE（Elo 单位）： [14.8 14.2 14.6 14.3 13.6 13.9 14.1 14.7]
+  600 次重复：模拟 SD（Elo）[14.1 14.2 13.6 14.  13.9 14.2 13.9 13.9]；Fisher 95% 区间平均覆盖率 0.954；8 个模型排序完全正确的概率 0.545
+  P(模型名次 = 真名次)： [0.918 0.843 0.845 0.843 0.838 0.84  0.855 0.935]
+  同一组对局换 60 种顺序，Elo（K=32）最强模型评分的 SD = 51.0（BT 只有一个值，Fisher SE 14.7）
+
+[8] 评审的长度偏差与长度控制
+  质量–长度关联 β_q=0.0：人类真实胜率 0.5414；评审原始胜率 0.6359；长度控制胜率 0.5399（「等长时」的真实胜率 0.5412）
+  质量–长度关联 β_q=0.5：人类真实胜率 0.6365；评审原始胜率 0.7068；长度控制胜率 0.5404（「等长时」的真实胜率 0.5412）
+
+[9] Cohen κ 与患病率悖论
+  算例：p_o = 0.800，p_e = 0.500，κ = 0.6000；sklearn cohen_kappa_score = 0.6000
+  Se = Sp = 0.9，人类通过率 π = 0.5：p_o = 0.900，p_e = 0.5000，κ = 0.8000
+  Se = Sp = 0.9，人类通过率 π = 0.9：p_o = 0.900，p_e = 0.7560，κ = 0.5902
+  Se = Sp = 0.9，人类通过率 π = 0.98：p_o = 0.900，p_e = 0.8686，κ = 0.2387
+
+[10] 预测驱动推断（PPI）：少量人工标注 + 大量评审打分
+  算例：评审在 2000 条未标注上的通过率 0.60，标注集上评审通过率 0.60、人工 0.50，Y−f 的均值 -0.10，方差 0.1900 → θ̂_PP = 0.500；SE_PP = 0.0449，只用人工 SE = 0.0500；等效标注量 123.8；PPI++ 的 λ̂ = 0.5952，其 SE = 0.0401
+  模拟：真通过率 0.6，评审 Se=0.9、Sp=0.8（评审通过率 0.62），200 条人工 + 5000 条评审，3000 次：
+    只用人工 ：均值 0.6000，SD 0.0345，平均 SE 0.0346，95% 覆盖率 0.953
+    只用评审 ：均值 0.6202，SD 0.0069，平均 SE 0.0069，95% 覆盖率 0.167
+    PPI  ：均值 0.6000，SD 0.0268，平均 SE 0.0272，95% 覆盖率 0.953
+    PPI++：均值 0.6000，SD 0.0246，平均 SE 0.0249，95% 覆盖率 0.962
+
+[11] 智能体：多步任务的成功率
+  每步 p=0.95，20 步：p^L = 0.3585；∂lnP/∂p = L/p = 21.1，即每步提高 0.01 使成功率相对提高约 0.211
+  每步 p=0.99，20 步：p^L = 0.8179；∂lnP/∂p = L/p = 20.2，即每步提高 0.01 使成功率相对提高约 0.202
+  每步 p=0.95，50 步：p^L = 0.0769；∂lnP/∂p = L/p = 52.6，即每步提高 0.01 使成功率相对提高约 0.526
+  每个任务的步成功率 ~ Beta(均值 0.95, 集中度 20)：E[p^L] = 0.4872（模拟 0.4868），而 (E p)^L = 0.3585
+  失败能被发现并重试一次（概率 r=0.5）：有效步成功率 0.9738，20 步成功率 0.5874
+  300 个任务 × 8 次试验，k=1：pass@k 真值 0.4871 / 无偏估计 0.4871；pass^k 真值 0.4871 / 无偏估计 0.4871
+  300 个任务 × 8 次试验，k=4：pass@k 真值 0.7864 / 无偏估计 0.7867；pass^k 真值 0.1919 / 无偏估计 0.1918
+  300 个任务 × 8 次试验，k=8：pass@k 真值 0.8779 / 无偏估计 0.8782；pass^k 真值 0.1061 / 无偏估计 0.1060
+
+[12] 评估预算：任务数 n 与每个任务的重复次数 K
+  σ_b² = m(1−m)/(φ+1) = 0.0825（模拟 0.0824），σ_w² = m(1−m)φ/(φ+1) = 0.1650（模拟 0.1651）
+  c0= 5, c1=1, 预算 2000：K* = 3.16；K=1：n=333，SE 理论 0.0273 / 模拟 0.0265，最小可检测差（80% 功效、两个独立智能体）0.1080
+  c0= 5, c1=1, 预算 2000：K* = 3.16；K=3：n=250，SE 理论 0.0235 / 模拟 0.0235，最小可检测差（80% 功效、两个独立智能体）0.0929
+  c0= 5, c1=1, 预算 2000：K* = 3.16；K=8：n=153，SE 理论 0.0260 / 模拟 0.0260，最小可检测差（80% 功效、两个独立智能体）0.1029
+  c0=40, c1=1, 预算 2000：K* = 8.94；K=1：n=48，SE 理论 0.0718 / 模拟 0.0698，最小可检测差（80% 功效、两个独立智能体）0.2845
+  c0=40, c1=1, 预算 2000：K* = 8.94；K=8：n=41，SE 理论 0.0502 / 模拟 0.0511，最小可检测差（80% 功效、两个独立智能体）0.1987
+  c0=40, c1=1, 预算 2000：K* = 8.94；K=9：n=40，SE 理论 0.0502 / 模拟 0.0511，最小可检测差（80% 功效、两个独立智能体）0.1989
+
+[13] 组合：配对 + 聚类 + PPI，评审偏爱新智能体、提升随任务族变化时
+  60 个任务族 × 10 个任务，提升的族间 SD 0.8（logit），真实提升 Δ = 0.0465；评审对新智能体额外宽松 0.15；人工标注 15 个族：
+   随机挑族标注：
+    只用评审（iid） ：均值 0.0944，SD 0.0284，平均 SE 0.0263，95% 覆盖率 0.546
+    只用人工（聚类）  ：均值 0.0469，SD 0.0599，平均 SE 0.0585，95% 覆盖率 0.924
+    PPI（iid SE）：均值 0.0448，SD 0.0572，平均 SE 0.0531，95% 覆盖率 0.926
+    PPI（聚类 SE）：均值 0.0448，SD 0.0572，平均 SE 0.0559，95% 覆盖率 0.936
+   只标注评审判为退步最多的族：
+    只用评审（iid） ：均值 0.0944，SD 0.0287，平均 SE 0.0263，95% 覆盖率 0.554
+    只用人工（聚类）  ：均值 -0.1512，SD 0.0528，平均 SE 0.0474，95% 覆盖率 0.025
+    PPI（iid SE）：均值 0.2140，SD 0.0515，平均 SE 0.0527，95% 覆盖率 0.102
+    PPI（聚类 SE）：均值 0.2140，SD 0.0515，平均 SE 0.0493，95% 覆盖率 0.096</div>
+<p>输出的各段按顺序对应第 3 节。最值得看的是四处：</p>
+<ul>
+  <li>[1] 题目成簇时，iid 区间的覆盖率不足；</li>
+  <li>[7] 每个评分的区间都覆盖良好，8 个名次却常常排错；</li>
+  <li>[10] 只用评审，区间很窄，却围着一个错的数；</li>
+  <li>[13] 标注的族不是随机挑的，换哪种标准误都救不回来。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>报告「5 次运行的均值 ± 标准差」当作误差棒。</strong>它只量了同一批题重跑的波动，也就是题内方差。要推断题库总体，还得加上换一批题的波动，也就是题间方差；贪心解码时，题间方差就是全部。应该用 3.1 节的总标准误。</li>
+  <li><strong>把同一篇文档的题当作独立题。</strong>同一篇的题往往一起对、一起错，500 道题可能只相当于一两百道独立题。应该用聚类标准误，并在报告中写明有多少个独立的文档或任务族。</li>
+  <li><strong>两个模型在同一组题上，却用独立样本检验。</strong>题目难易造成的共同起伏没有消掉，浪费了大量功效。应该用 McNemar 或配对 bootstrap。反过来，在不同的题上评估的两个模型无法配对。</li>
+  <li><strong>用 $1-(1-c/n)^k$ 或 $1-(1-\bar p)^k$ 报告 pass@k（试 $k$ 次至少对一次的概率）。</strong>前者把估计的通过率直接代入，偏低；后者先把所有题平均，题目难度差异大时严重偏高。应该用数组合的无偏估计。</li>
+  <li><strong>相信大样本的评审结果。</strong>评审的偏差不随样本量减小，样本越大区间越窄、越自信地错。应该用一份随机抽取的人工标注来校正，也就是预测驱动推断（PPI），并检查评审有没有位置、长度、自我偏好。</li>
+  <li><strong>用 $\kappa$ 或一致率证明「评审可以替代人工」。</strong>$\kappa$ 依赖通过率，也不保证评审的通过率无偏。应该直接看：在你关心的那个指标上，评审偏多少、波动多大。</li>
+  <li><strong>按观测排名宣布第一，或在多个基准中挑有利的报告。</strong>榜首的分数多半沾了运气，挑着报告又加了一层选择。应该预先确定主要指标，报告名次区间，或者报告模型置信集（MCS），也就是分不出高下的那一组模型。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>一个基准 1 200 道题来自 60 篇文档（每篇 20 道），模型准确率 0.65，估计同篇两题对错的相关系数 $\rho=0.08$。(a) 分别求把所有题当作独立（iid）与考虑成簇后的标准误（SE）。(b) 要把 SE 降到 0.01，增加文档还是增加每篇的题数？各需要多少？</p>
+  <details><summary>查看答案</summary>
+    <p>先算独立时的 SE，再乘设计效应 $\text{DE}=1+(m-1)\rho$ 的平方根，$m$ 是每篇题数。</p>
+    <p>(a) $\text{SE}_{\text{iid}}=\sqrt{0.65\times0.35/1200}=0.0138$；$\text{DE}=1+19\times0.08=2.52$，$\text{SE}=0.0138\times\sqrt{2.52}=0.0219$。</p>
+    <p>(b) 设有 $G$ 篇文档、每篇 $m$ 题，准确率为 $\theta$，把方差写成 $\Var=\frac{\theta(1-\theta)}{Gm}[1+(m-1)\rho]=\frac{0.2275}{G}\big(\frac1m+\rho\frac{m-1}m\big)$。目标是 $0.01^2=0.0001$。</p>
+    <p>增加文档：每篇仍是 20 题，需 $G=0.2275\times(0.05+0.076)/0.0001=287$ 篇。</p>
+    <p>只加题数：$m\to\infty$ 时括号里趋于 $\rho$，也只能到 $\Var=0.2275\times0.08/60=0.000303$，SE 0.0174，永远到不了 0.01。</p>
+    <p>所以必须增加文档。同一篇里再多出题，也只是反复测「模型有没有读懂这 60 篇」。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>一道随机抽取的题，模型单次答对的概率是 $p$，$\theta=\E[p]$。题间方差 $\sigma_b^2=\Var(p)$，题内方差 $\sigma_w^2=\E[p(1-p)]$。用 $n$ 道题、每题采样 $K$ 次估计 $\theta$。证明 $\sigma_b^2+\sigma_w^2=\theta(1-\theta)$，并说明：在总采样次数 $nK$ 固定时，$K=1$（更多题、每题一次）总是方差最小的设计。</p>
+  <details><summary>查看答案</summary>
+    <p>先把两个定义展开相加，再把方差写成 $K$ 的函数。</p>
+    <p>$\sigma_b^2=\E[p^2]-\theta^2$，$\sigma_w^2=\E[p]-\E[p^2]=\theta-\E[p^2]$，相加得 $\theta-\theta^2$。</p>
+    <p>设 $nK=S$ 固定，$n=S/K$：$\Var=\frac{\sigma_b^2}{n}+\frac{\sigma_w^2}{S}=\frac{K\sigma_b^2+\sigma_w^2}{S}$。只要 $\sigma_b^2\gt0$，它就随 $K$ 单调递增，$K=1$ 最小。</p>
+    <p>直观地说，每次采样花费相同时，与其重跑旧题，不如多抽一道新题。这与 3.8 节一致：准备任务的成本 $c_0=0$ 时，最优重复次数 $K^*\to0$，实际取 1。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>两个模型在 800 道题上：都对 520，都错 160，A 对 B 错 45，A 错 B 对 75。(a) 求准确率之差与配对 SE、McNemar 的 $z$。(b) 若错误地用不配对检验，$z$ 是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>先由四格数出各自答对多少题，再代入 3.2 节的公式。</p>
+    <p>(a) $\hat p_A=565/800=0.70625$，$\hat p_B=595/800=0.74375$，差 0.0375。不一致的题有 $45+75=120$ 道，配对 SE $=\sqrt{120-30^2/800}/800=\sqrt{118.875}/800=0.01363$，$z=2.75$；McNemar $z=30/\sqrt{120}=2.74$，$p\approx0.006$。</p>
+    <p>(b) $\text{SE}=\sqrt{0.70625\times0.29375/800+0.74375\times0.25625/800}=0.0223$，$z=1.68$，$p\approx0.09$。</p>
+    <p>同一份数据，配对分析结论清楚，不配对则查不出差别。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>一个任务单次成功的概率是 $q$，独立跑 $n$ 次，成功 $c$ 次，$c\sim\text{Bin}(n,q)$。(a) 设 $k\le n$，证明 $\binom{c}{k}/\binom nk$ 是 $q^k$ 的无偏估计，$q^k$ 就是这个任务的 pass^k（$k$ 次全成功的概率）。(b) 用 $k=2$ 直接验证：$\E\big[\frac{c(c-1)}{n(n-1)}\big]=q^2$。</p>
+  <details><summary>查看答案</summary>
+    <p>和 3.3 节同一个思路：先造一个粗糙的无偏估计，再对所有挑法取平均。</p>
+    <p>(a) 从 $n$ 次试验中随机取 $k$ 次，$W=\ind\{\text{全部成功}\}$，$\E W=q^k$。给定 $c$，$k$ 次全挑到成功的概率是 $\P(W=1\mid c)=\binom ck/\binom nk$。由全期望公式，它的期望等于 $\E W=q^k$。</p>
+    <p>(b) 二项分布的 $\E[c]=nq$，$\Var(c)=nq(1-q)$，所以 $\E[c^2]=nq(1-q)+n^2q^2$。于是 $\E[c(c-1)]=\E[c^2]-\E[c]=nq(1-q)+n^2q^2-nq=n(n-1)q^2$，除以 $n(n-1)$ 就得到 $q^2$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>三个模型 A、B、C 两两各对战 100 场：A 胜 B 60 场，B 胜 C 60 场，A 胜 C 69 场。Bradley–Terry（BT）模型说，胜率是两者实力分之差的 S 形函数，$\P(A\succ B)=\sigma(\theta_A-\theta_B)$，$\sigma(x)=1/(1+e^{-x})$。(a) 若 BT 成立且 $\theta_A-\theta_B=\theta_B-\theta_C=\text{logit}(0.6)$，A 胜 C 的期望胜率是多少？观测值与之相符吗？(b) 只看 A、B 的 100 场，$\theta_A-\theta_B$ 的 95% 区间是多少？换成 Elo 单位（乘 173.7）呢？</p>
+  <details><summary>查看答案</summary>
+    <p>BT 的分差可以相加：A 比 C 强的量，等于 A 比 B 强的量加上 B 比 C 强的量。</p>
+    <p>(a) $\sigma(2\times0.4055)=\sigma(0.811)=0.692$，观测 0.69 与之相符。三组对战一起做 BT 极大似然（数值优化），得 $\hat\theta_A-\hat\theta_B=\hat\theta_B-\hat\theta_C=0.402$，与 $\text{logit}(0.6)=0.405$ 很接近。</p>
+    <p>(b) 标准误是 $1/\sqrt{100\times0.6\times0.4}=0.204$，$0.405\pm1.96\times0.204=[0.005,0.806]$，乘 173.7 得 $[1,140]$ Elo，即 $70\pm70$。区间几乎碰到 0，100 场只够勉强说 A 更强。加上与 C 的对战后，A–B 的差也能通过 C 间接估计，区间会变窄。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>$Y$ 是人工标签，$f$ 是评审打分。$n$ 条样本两者都有，另外 $N$ 条只有 $f$，两组独立。PPI++ 的估计是 $\frac\lambda N\sum f_j+\frac1n\sum(Y_i-\lambda f_i)$，$\lambda^*$ 是让方差最小的 $\lambda$。(a) 推导 $\lambda^*$，并证明 $N\to\infty$ 时 $\Var(\hat\theta_{\lambda^*})=\Var(Y)(1-\rho^2)/n$，$\rho=\Corr(Y,f)$。(b) 若评审与人工独立（$\rho=0$），PPI（$\lambda=1$）的方差比只用人工大多少？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) $\lambda^*$ 的推导见 3.7 节：方差是 $\lambda$ 的二次函数，求导等于 0。$N\to\infty$ 时 $\lambda^*=\Cov/\Var(f)$，$\Cov$ 是 $\Cov(Y,f)$ 的简写。代入 $\Var(Y-\lambda f)/n=[\Var Y-\Cov^2/\Var f]/n=\Var(Y)(1-\rho^2)/n$，最后一步用了 $\rho^2=\Cov^2/(\Var Y\,\Var f)$。</p>
+    <p>(b) 独立时 $\Var(Y-f)=\Var Y+\Var f$，PPI 方差为 $\Var(f)/N+(\Var Y+\Var f)/n$，比只用人工多 $\Var(f)(1/N+1/n)$。评审毫无信息，PPI 却把它的噪声加了进来。PPI++ 此时 $\lambda^*=0$，不吃亏。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>一个智能体基准有 40 个任务，平均 25 步。论文报告新方法把成功率从 32% 提到 40%，每个方法跑 3 次取平均。(a) 列出你需要的额外信息。(b) 粗估这个差是否显著。假设任务间差异很大，题间方差 $\sigma_b^2\approx0.15$。</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 至少要问五件事：</p>
+    <ul>
+      <li>两个方法是否在同一批任务上，能不能配对；</li>
+      <li>每个任务的逐次结果，用来估计题内方差 $\sigma_w^2$ 和 pass^k；</li>
+      <li>任务是否成簇；</li>
+      <li>评审是否与某个方法同源；</li>
+      <li>是否在多个基准、配置中挑选过。</li>
+    </ul>
+    <p>(b) 只算题间项，这是最乐观的估计。单个方法的 $\text{SE}\approx\sqrt{0.15/40}=0.061$，两个独立方法的差 SE 约 0.087，8 个百分点的 $z\approx0.9$，远不显著。即使配对把方差减半，$z$ 也只有约 1.3。只有 40 个任务，跑再多次也看不清 8 个百分点。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>团队用新模型同时生成了改写题，并用改写题检测旧基准的污染：新模型在原题上 82%、改写题上 74%，于是断言「新模型被污染了 8 个百分点」。指出至少三个问题，并给出更好的设计。</p>
+  <details><summary>查看答案</summary>
+    <p>问题有四个：</p>
+    <ol>
+      <li>改写题可能更难，或者更含糊。8 个百分点里有多少是改写题更难造成的（$\delta_T$），无法区分。</li>
+      <li>改写题由被测模型自己生成，可能偏向它的风格。</li>
+      <li>「污染 8 个百分点」混淆了两件事：分数虚高的量 $c\lambda(1-\theta)$，和泄漏题的比例 $c$。前者还取决于记忆强度 $\lambda$ 与真实准确率 $\theta$。</li>
+      <li>没有给出区间，不知道 8 个百分点里有多少是随机误差。</li>
+    </ol>
+    <p>更好的设计：由独立来源生成改写题，并人工核对；加一个能力相近的干净参照模型，做双重差分；标准误按文档聚类；再辅以按发布时间切分题目等独立证据。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR / ESL / Murphy PML</strong> 都没有专门讲大模型评估的章节；抽样与方差分量的基础见 Cochran <em>Sampling Techniques</em>（3rd ed., Wiley, 1977，两阶段抽样）；McNemar 检验与 $\kappa$ 见 Agresti <em>Categorical Data Analysis</em>。</li>
+  <li>Miller (2024) Adding Error Bars to Evals: A Statistical Approach to Language Model Evaluations，arXiv：聚类标准误、方差分解、配对与功效在评估中的系统整理。</li>
+  <li>Dror, Baumer, Shlomov &amp; Reichart (2018) The Hitchhiker's Guide to Testing Statistical Significance in Natural Language Processing，<em>ACL</em>；Card et al. (2020) With Little Power Comes Great Responsibility，<em>EMNLP</em>。</li>
+  <li>Chen et al. (2021) Evaluating Large Language Models Trained on Code，arXiv：pass@k 的无偏估计量。Yao et al. (2024) τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains，arXiv：pass^k。</li>
+  <li>McNemar (1947) Note on the Sampling Error of the Difference Between Correlated Proportions or Percentages，<em>Psychometrika</em>。Hansen, Lunde &amp; Nason (2011) The Model Confidence Set，<em>Econometrica</em>。</li>
+  <li>Bradley &amp; Terry (1952) Rank Analysis of Incomplete Block Designs，<em>Biometrika</em>；Hunter (2004) MM Algorithms for Generalized Bradley–Terry Models，<em>Annals of Statistics</em>；Chiang et al. (2024) Chatbot Arena: An Open Platform for Evaluating LLMs by Human Preference，<em>ICML</em>。</li>
+  <li>Zheng et al. (2023) Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena，<em>NeurIPS Datasets and Benchmarks</em>；Dubois, Galambosi, Liang &amp; Hashimoto (2024) Length-Controlled AlpacaEval: A Simple Way to Debias Automatic Evaluators，arXiv。</li>
+  <li>Cohen (1960) A Coefficient of Agreement for Nominal Scales，<em>Educational and Psychological Measurement</em>；Feinstein &amp; Cicchetti (1990) High Agreement but Low Kappa: I. The Problems of Two Paradoxes，<em>Journal of Clinical Epidemiology</em>。</li>
+  <li>Angelopoulos, Bates, Fannjiang, Jordan &amp; Zrnic (2023) Prediction-Powered Inference，<em>Science</em>；Angelopoulos, Duchi &amp; Zrnic (2023) PPI++: Efficient Prediction-Powered Inference，arXiv。</li>
+  <li>污染检测：Shi et al. (2024) Detecting Pretraining Data from Large Language Models，<em>ICLR</em>（Min-K% Prob）；Oren et al. (2024) Proving Test Set Contamination in Black-Box Language Models，<em>ICLR</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ---------------- 通用工具 ---------------- */
+  const sig = x => 1 / (1 + Math.exp(-x));
+  const seedOf = R => Math.floor(R.random() * 1e9);
+  const Z = 1.959963984540054, Z80 = 0.8416212335729143, CE = Math.log(10) / 400;
+  const popAcc = (a, s) => (s < 1e-9 ? sig(a) : M.integrate(z => sig(a - z) * M.normPdf(z, 0, s), -10 * s - 6, 10 * s + 6, 1e-10));
+  const lnC = (n, k) => M.lgamma(n + 1) - M.lgamma(k + 1) - M.lgamma(n - k + 1);
+  const passkU = (c, n, k) => (n - c < k ? 1 : 1 - Math.exp(lnC(n - c, k) - lnC(n, k)));
+  const passhatU = (c, n, k) => (c < k ? 0 : Math.exp(lnC(c, k) - lnC(n, k)));
+  const lbeta = (a, b) => M.lgamma(a) + M.lgamma(b) - M.lgamma(a + b);
+  const mean = a => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s / a.length; };
+  const vr = (a, dd = 1) => { const m = mean(a); let s = 0; for (let i = 0; i < a.length; i++) s += (a[i] - m) ** 2; return s / (a.length - dd); };
+  function cvar(y, g, G) { const n = y.length, m = mean(y), s = new Float64Array(G); for (let i = 0; i < n; i++) s[g[i]] += y[i] - m; let t = 0; for (let k = 0; k < G; k++) t += s[k] * s[k]; return t / (n * n); }
+  function inv(A) { const n = A.length, a = A.map((r, i) => Array.from(r).concat(M.range(0, n).map(j => (i === j ? 1 : 0))));
+    for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; const d = a[c][c]; for (let k = 0; k < 2 * n; k++) a[c][k] /= d;
+      for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c]; if (f) for (let k = 0; k < 2 * n; k++) a[r][k] -= f * a[c][k]; } }
+    return a.map(r => r.slice(n)); }
+  function pinvLap(H) { const K = H.length, A = H.map(r => Array.from(r).map(v => v + 1 / K)), B = inv(A); return B.map(r => r.map(v => v - 1 / K)); }
+  /* BT：Newton 法，Σθ=0；lam 为极弱的 L2 惩罚（防止完全分离），以 λ(I−J/K) 加入，保持全 1 向量在零空间 */
+  function btFit(I, J, Y, K, t0, lam, iters) {
+    let t = t0 ? Float64Array.from(t0) : new Float64Array(K), Cov = null;
+    for (let it = 0; it < (iters || 40); it++) {
+      const g = new Float64Array(K), H = M.range(0, K).map(() => new Float64Array(K));
+      for (let b = 0; b < I.length; b++) { const i = I[b], j = J[b], p = sig(t[i] - t[j]), r = Y[b] - p, w = p * (1 - p); g[i] += r; g[j] -= r; H[i][i] += w; H[j][j] += w; H[i][j] -= w; H[j][i] -= w; }
+      for (let k = 0; k < K; k++) { g[k] -= lam * t[k]; for (let l = 0; l < K; l++) H[k][l] += lam * ((k === l ? 1 : 0) - 1 / K); }
+      Cov = pinvLap(H); let mx = 0; const st = Cov.map(r => r.reduce((a, v, l) => a + v * g[l], 0));
+      let cm = 0; for (let k = 0; k < K; k++) { t[k] += st[k]; cm += t[k] / K; mx = Math.max(mx, Math.abs(st[k])); } for (let k = 0; k < K; k++) t[k] -= cm;
+      if (mx < 1e-11) break; }
+    return { t, Cov }; }
+  function logit2(x, y) { let a = 0, b = 0, iv = [[0, 0], [0, 0]];
+    for (let it = 0; it < 40; it++) { let g0 = 0, g1 = 0, h00 = 0, h01 = 0, h11 = 0;
+      for (let i = 0; i < x.length; i++) { const p = sig(a + b * x[i]), r = y[i] - p, w = p * (1 - p); g0 += r; g1 += r * x[i]; h00 += w; h01 += w * x[i]; h11 += w * x[i] * x[i]; }
+      const det = h00 * h11 - h01 * h01; iv = [[h11 / det, -h01 / det], [-h01 / det, h00 / det]];
+      const da = iv[0][0] * g0 + iv[0][1] * g1, db = iv[1][0] * g0 + iv[1][1] * g1; a += da; b += db; if (Math.abs(da) + Math.abs(db) < 1e-12) break; }
+    return { a, b, va: iv[0][0] }; }
+  const ciTr = (P, names, est, se, col) => names.map((nm, k) => { const c = Array.isArray(col) ? col[k] : col; return { x: [est[k]], y: [nm], mode: 'markers', type: 'scatter', marker: { size: 10, color: c }, error_x: { type: 'data', array: [Z * se[k]], color: c, thickness: 2, width: 6 }, showlegend: false, hovertemplate: '%{y}: %{x:.4f}<extra></extra>' }; });
+
+  /* ====================== 图 1：聚类 ====================== */
+  (function () {
+    const s = { mode: 'sim', G: 50, m: 10, su: 1 }, ro = SC.readout('ro-clu'), A = 1.0, SE = 1.5, MS = [1, 2, 5, 10, 15, 20];
+    let R0, D;
+    SC.segmented('ctl-clu', { label: '数据', options: [{ value: 'sim', label: '模拟' }, { value: 'ex', label: '算例（4 篇 × 3 题）' }], value: 'sim', onChange: v => { s.mode = v; up(); } });
+    SC.slider('ctl-clu', { label: '文档数 G', min: 10, max: 200, step: 10, value: s.G, onInput: v => { s.G = v; comp(); up(); } });
+    SC.slider('ctl-clu', { label: '每篇题数 m', min: 1, max: 20, step: 1, value: s.m, onInput: v => { s.m = v; comp(); up(); } });
+    SC.slider('ctl-clu', { label: '文档效应 $\\sigma_u$', min: 0, max: 2, step: 0.1, value: s.su, fmt: v => v.toFixed(1), onInput: v => { s.su = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-clu', { seed: 1201, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function bench(R, G, m, su) { const n = G * m, y = new Float64Array(n), g = new Int32Array(n); let tot = 0;
+      for (let k = 0; k < G; k++) { const u = su * R.normal(); for (let i = 0; i < m; i++) { const d = u + SE * R.normal(), v = R.random() < sig(A - d) ? 1 : 0; y[k * m + i] = v; g[k * m + i] = k; tot += v; } }
+      const ph = tot / n; return { ph, si: Math.sqrt(ph * (1 - ph) / n), sc: Math.sqrt(cvar(y, g, G) * G / (G - 1)) }; }
+    function comp() { const R = SC.rng(R0), truth = popAcc(A, Math.hypot(s.su, SE)), reps = M.range(0, 40).map(() => bench(R, s.G, s.m, s.su));
+      const ms = Array.from(new Set(MS.concat([s.m]))).sort((a, b) => a - b);
+      const cov = ms.map(m => { let ci = 0, cc = 0, rs = 0, rc = 0; for (let r = 0; r < 300; r++) { const b = bench(R, s.G, m, s.su); ci += Math.abs(b.ph - truth) <= Z * b.si; cc += Math.abs(b.ph - truth) <= Z * b.sc; rs += b.si; rc += b.sc; } return { m, ci: ci / 300, cc: cc / 300, de: (rc / rs) ** 2 }; });
+      D = { truth, reps, ms, cov }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const EXY = [[1, 1, 1], [0, 0, 1], [1, 1, 0], [0, 0, 0]];
+    const chL = SC.chart('ch-clu-l', P => {
+      if (s.mode === 'ex') { const y = EXY.flat(), g = EXY.flatMap((r, k) => r.map(() => k)), ph = mean(y), vi = ph * (1 - ph) / 12, vc = cvar(y, g, 4);
+        ro.set(`算例：$\\hat\\theta=${F(ph, 3)}$ &nbsp;·&nbsp; iid SE $=${F(Math.sqrt(vi), 4)}$ &nbsp;·&nbsp; 聚类 SE $=${F(Math.sqrt(vc), 4)}$（乘 $G/(G-1)$ 后 $${F(Math.sqrt(vc * 4 / 3), 4)}$） &nbsp;·&nbsp; 设计效应 $${F(vc / vi, 3)}$`);
+        return { data: [{ type: 'bar', x: ['文档 1', '文档 2', '文档 3', '文档 4'], y: EXY.map(r => mean(r)), marker: { color: [0, 1, 2, 3].map(k => SC.alpha(P.c[1], 0.85)) }, text: EXY.map(r => r.join(', ')), textposition: 'outside', hovertemplate: '%{x}：%{y:.3f}<extra></extra>', showlegend: false }],
+          layout: { shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: ph, y1: ph, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '文档（柱上为 3 道题的对错）' } }, yaxis: { title: { text: '文档内准确率' }, range: [0, 1.2] } } }; }
+      const r = D.reps, xs = M.range(1, 41), mi = r.map(b => Math.abs(b.ph - D.truth) > Z * b.si), mc = r.map(b => Math.abs(b.ph - D.truth) > Z * b.sc), cur = D.cov.find(o => o.m === s.m);
+      ro.set(`题库总体准确率 $\\theta=${F(D.truth, 4)}$ &nbsp;·&nbsp; 当前 $m=${s.m}$（300 次）：iid 覆盖率 $${F(cur.ci, 3)}$，聚类覆盖率 $${F(cur.cc, 3)}$，平均（聚类 SE / iid SE）$^2=${F(cur.de, 2)}$ &nbsp;·&nbsp; 左图 40 次中未覆盖：iid ${mi.filter(Boolean).length} 次，聚类 ${mc.filter(Boolean).length} 次`);
+      return { data: [{ x: xs.map(v => v - 0.18), y: r.map(b => b.ph), mode: 'markers', marker: { size: 6, color: mi.map(v => (v ? P.c[7] : P.ink2)) }, error_y: { type: 'data', array: r.map(b => Z * b.si), color: SC.alpha(P.ink2, 0.7), thickness: 1.5, width: 0 }, name: 'iid 区间' },
+        { x: xs.map(v => v + 0.18), y: r.map(b => b.ph), mode: 'markers', marker: { size: 6, color: mc.map(v => (v ? P.c[7] : P.c[1])) }, error_y: { type: 'data', array: r.map(b => Z * b.sc), color: SC.alpha(P.c[1], 0.8), thickness: 1.5, width: 0 }, name: '聚类区间' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.truth, y1: D.truth, line: { color: P.ink, dash: 'dash' } }], xaxis: { title: { text: '第几次重新出题' } }, yaxis: { title: { text: '准确率 θ̂ 与 95% 区间' } } } }; });
+    const chR = SC.chart('ch-clu-r', P => ({ data: [{ x: D.ms, y: D.cov.map(o => o.ci), mode: 'lines+markers', line: { color: P.ink2, width: 2.5 }, name: 'iid SE' }, { x: D.ms, y: D.cov.map(o => o.cc), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '聚类 SE' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink, dash: 'dot' } }], xaxis: { title: { text: '每篇题数 m' } }, yaxis: { title: { text: '95% 区间的覆盖率' }, range: [0.3, 1.01] } } }));
+  })();
+
+  /* ====================== 图 2：方差分解 ====================== */
+  (function () {
+    const s = { T: 1, K: 1, n: 500 }, ro = SC.readout('ro-var'), A = 0.5, TS = M.linspace(0.05, 3, 60), NR = 250; let R0, D;
+    SC.slider('ctl-var', { label: '温度 T', min: 0.05, max: 3, step: 0.05, value: s.T, fmt: v => v.toFixed(2), onInput: v => { s.T = v; comp(); up(); } });
+    SC.slider('ctl-var', { label: '每题采样 K', min: 1, max: 20, step: 1, value: s.K, onInput: v => { s.K = v; comp(); up(); } });
+    SC.slider('ctl-var', { label: '题数 n', min: 100, max: 2000, step: 100, value: s.n, onInput: v => { s.n = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-var', { seed: 1202, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const comps = (d, T) => { const p = d.map(x => sig((A - x) / T)), pb = mean(p); let sb = 0, sw = 0; for (const v of p) { sb += (v - pb) ** 2; sw += v * (1 - v); } return { p, pb, sb2: sb / p.length, sw2: sw / p.length }; };
+    function comp() { const R = SC.rng(R0), d = M.range(0, s.n).map(() => 2 * R.normal()), c = comps(d, s.T), rer = [], fresh = [];
+      for (let r = 0; r < NR; r++) { let k = 0; for (let i = 0; i < s.n; i++) k += R.binomial(s.K, c.p[i]); rer.push(k / (s.n * s.K)); }
+      for (let r = 0; r < NR; r++) { let k = 0; for (let i = 0; i < s.n; i++) k += R.binomial(s.K, sig((A - 2 * R.normal()) / s.T)); fresh.push(k / (s.n * s.K)); }
+      D = { d, c, rer, fresh }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-var-l', P => { const c = D.c, n = s.n, K = s.K, seT = Math.sqrt(c.sw2 / (n * K)), toT = Math.sqrt(c.sb2 / n + c.sw2 / (n * K));
+      ro.set(`$\\bar p=${F(c.pb, 3)}$，$\\sigma_b^2=${F(c.sb2, 4)}$，$\\sigma_w^2=${F(c.sw2, 4)}$（和 $${F(c.sb2 + c.sw2, 4)}=\\bar p(1-\\bar p)$） &nbsp;·&nbsp; 重跑 SD：理论 $${F(seT, 4)}$ / 模拟 $${F(Math.sqrt(vr(D.rer)), 4)}$ &nbsp;·&nbsp; 总 SE：理论 $${F(toT, 4)}$ / 换题模拟 $${F(Math.sqrt(vr(D.fresh)), 4)}$ &nbsp;·&nbsp; 重跑 SD / 总 SE $=${F(seT / toT, 2)}$`);
+      return { data: [{ type: 'histogram', x: D.rer, name: '同一批题重跑', marker: { color: SC.alpha(P.c[0], 0.65) }, nbinsx: 40 }, { type: 'histogram', x: D.fresh, name: '换题 + 重跑', marker: { color: SC.alpha(P.c[1], 0.55) }, nbinsx: 40 }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '准确率' } }, yaxis: { title: { text: '次数（共 250 次）' } } } }; });
+    const chR = SC.chart('ch-var-r', P => { const n = s.n, K = s.K, cs = TS.map(T => comps(D.d, T)), c = D.c;
+      return { data: [{ x: TS, y: cs.map(o => Math.sqrt(o.sw2 / (n * K))), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '题内（重跑）' }, { x: TS, y: cs.map(o => Math.sqrt(o.sb2 / n)), mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: '题间' },
+        { x: TS, y: cs.map(o => Math.sqrt(o.sb2 / n + o.sw2 / (n * K))), mode: 'lines', line: { color: P.c[1], width: 3 }, name: '总 SE' },
+        { x: [s.T], y: [Math.sqrt(c.sb2 / n + c.sw2 / (n * K))], mode: 'markers', marker: { size: 11, color: P.c[1], line: { color: P.ink, width: 1.5 } }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '温度 T' } }, yaxis: { title: { text: '标准误' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 3：配对 vs 独立 ====================== */
+  function pairMom(aA, aB, sd) { const f = h => (sd < 1e-9 ? h(0) : M.integrate(z => h(z) * M.normPdf(z, 0, sd), -10 * sd - 6, 10 * sd + 6, 1e-10));
+    const pa = f(z => sig(aA - z)), pb = f(z => sig(aB - z)), p10 = f(z => sig(aA - z) * (1 - sig(aB - z))), p01 = f(z => sig(aB - z) * (1 - sig(aA - z)));
+    return { pa, pb, p10, p01, vp: p10 + p01 - (p01 - p10) ** 2, vu: pa * (1 - pa) + pb * (1 - pb) }; }
+  (function () {
+    const s = { sd: 2, dl: 0.2 }, ro = SC.readout('ro-pair'), A = 0.8, NS = [100, 250, 500, 1000, 1500, 2000, 3000, 4500, 6000], NR = 150; let R0, D;
+    SC.slider('ctl-pair', { label: '难度 SD s', min: 0, max: 3, step: 0.1, value: s.sd, fmt: v => v.toFixed(1), onInput: v => { s.sd = v; comp(); up(); } });
+    SC.slider('ctl-pair', { label: '能力差 Δ', min: 0.05, max: 0.6, step: 0.05, value: s.dl, fmt: v => v.toFixed(2), onInput: v => { s.dl = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-pair', { seed: 1203, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), mo = pairMom(A, A + s.dl, s.sd), eA = Math.exp(-A), eB = Math.exp(-(A + s.dl));
+      const sim = NS.map(n => { let rp = 0, ru = 0; for (let r = 0; r < NR; r++) { let b = 0, c = 0, ka = 0, kb = 0;
+        for (let i = 0; i < n; i++) { const ed = Math.exp(s.sd * R.normal()), a = R.random() < 1 / (1 + eA * ed) ? 1 : 0, bb = R.random() < 1 / (1 + eB * ed) ? 1 : 0; ka += a; kb += bb; if (a && !bb) b++; if (!a && bb) c++; }
+        if (b + c > 0 && Math.abs(c - b) / Math.sqrt(b + c) > Z) rp++; const ha = ka / n, hb = kb / n, se = Math.sqrt(ha * (1 - ha) / n + hb * (1 - hb) / n); if (se > 0 && Math.abs(hb - ha) / se > Z) ru++; }
+        return { rp: rp / NR, ru: ru / NR }; });
+      const SDS = M.linspace(0, 3, 25), ratio = SDS.map(sd => { const o = pairMom(A, A + s.dl, sd); return o.vu / o.vp; });
+      D = { mo, sim, SDS, ratio }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const powP = (o, n) => { const d = Math.abs(o.pb - o.pa) * Math.sqrt(n), sd = Math.sqrt(o.vp), h = Z * Math.sqrt(o.p10 + o.p01); return M.normCdf((d - h) / sd) + M.normCdf((-d - h) / sd); };
+    const powU = (o, n) => { const d = Math.abs(o.pb - o.pa) * Math.sqrt(n) / Math.sqrt(o.vu); return M.normCdf(d - Z) + M.normCdf(-d - Z); };
+    const chL = SC.chart('ch-pair-l', P => { const o = D.mo, xs = M.linspace(50, 6000, 120), dp = o.pb - o.pa, corr = ((o.pa - o.p10) - o.pa * o.pb) / Math.sqrt(o.pa * (1 - o.pa) * o.pb * (1 - o.pb));
+      const n80p = (Z * Math.sqrt(o.p10 + o.p01) + Z80 * Math.sqrt(o.vp)) ** 2 / dp ** 2, n80u = (Z + Z80) ** 2 * o.vu / dp ** 2;
+      ro.set(`$p_A=${F(o.pa, 3)}$，$p_B=${F(o.pb, 3)}$，差 $${F(dp, 4)}$ &nbsp;·&nbsp; 对错相关 $${F(corr, 3)}$ &nbsp;·&nbsp; 80% 功效所需题数：配对 $${Math.round(n80p)}$，不配对 $${Math.round(n80u)}$（比 $${F(o.vu / o.vp, 2)}$）`);
+      return { data: [{ x: xs, y: xs.map(n => powP(o, n)), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '配对（McNemar）' }, { x: xs, y: xs.map(n => powU(o, n)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '不配对' },
+        { x: NS, y: D.sim.map(v => v.rp), mode: 'markers', marker: { size: 8, color: P.c[1] }, showlegend: false }, { x: NS, y: D.sim.map(v => v.ru), mode: 'markers', marker: { size: 8, color: P.c[0], symbol: 'square' }, showlegend: false }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.8, y1: 0.8, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '题数 n' } }, yaxis: { title: { text: '功效（双侧 5%）' }, range: [0, 1.02] } } }; });
+    const chR = SC.chart('ch-pair-r', P => ({ data: [{ x: D.SDS, y: D.ratio, mode: 'lines', line: { color: P.c[2], width: 2.5 } }, { x: [s.sd], y: [D.mo.vu / D.mo.vp], mode: 'markers', marker: { size: 11, color: P.c[2], line: { color: P.ink, width: 1.5 } } }],
+      layout: { showlegend: false, xaxis: { title: { text: '难度 SD s' } }, yaxis: { title: { text: '不配对 / 配对 所需题数' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 4：pass@k ====================== */
+  (function () {
+    const LIB = { easy: [3, 1.5], mix: [0.3, 0.7], hard: [0.15, 1.35] }, s = { n: 10, k: 5, lib: 'mix' }, ro = SC.readout('ro-passk'), NP = 200, NB = 400; let R0, D, kS;
+    SC.segmented('ctl-passk', { label: '题库', options: [{ value: 'easy', label: '容易 Beta(3,1.5)' }, { value: 'mix', label: '混合 Beta(0.3,0.7)' }, { value: 'hard', label: '困难 Beta(0.15,1.35)' }], value: s.lib, onChange: v => { s.lib = v; comp(); up(); } });
+    SC.slider('ctl-passk', { label: '每题采样 n', min: 2, max: 50, step: 1, value: s.n, onInput: v => { s.n = v; if (s.k > v) { s.k = v; kS.set(v, false); } comp(); up(); } });
+    kS = SC.slider('ctl-passk', { label: 'k', min: 1, max: 50, step: 1, value: s.k, onInput: v => { s.k = Math.min(v, s.n); if (v > s.n) kS.set(s.n, false); up(); } });
+    const seeder = SC.seedControl('ctl-passk', { seed: 1204, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const truth = k => { const [a, b] = LIB[s.lib]; return 1 - Math.exp(lbeta(a, b + k) - lbeta(a, b)); };
+    function comp() { const R = SC.rng(R0), [a, b] = LIB[s.lib], C = []; for (let r = 0; r < NB; r++) { const c = new Int32Array(NP); for (let i = 0; i < NP; i++) c[i] = R.binomial(s.n, R.beta(a, b)); C.push(c); } D = { C }; }
+    comp();
+    const est = (c, k) => { let u = 0, v = 0, t = 0; for (let i = 0; i < c.length; i++) { u += passkU(c[i], s.n, k); v += 1 - Math.pow(1 - c[i] / s.n, k); t += c[i]; } return { u: u / c.length, v: v / c.length, pool: 1 - Math.pow(1 - t / (c.length * s.n), k) }; };
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-passk-l', P => { const ks = M.range(1, s.n + 1), e = ks.map(k => est(D.C[0], k));
+      return { data: [{ x: ks, y: ks.map(truth), mode: 'lines', line: { color: P.ink, width: 2.5 }, name: '真值' }, { x: ks, y: e.map(o => o.u), mode: 'lines+markers', line: { color: P.c[2], width: 2 }, marker: { size: 5 }, name: '无偏' },
+        { x: ks, y: e.map(o => o.v), mode: 'lines+markers', line: { color: P.c[0], width: 2 }, marker: { size: 5 }, name: '朴素' }, { x: ks, y: e.map(o => o.pool), mode: 'lines', line: { color: P.c[7], width: 2, dash: 'dash' }, name: '先合并再算' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', x0: s.k, x1: s.k, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: 'k' } }, yaxis: { title: { text: 'pass@k' }, range: [0, 1.02] } } }; });
+    const chR = SC.chart('ch-passk-r', P => { const k = s.k, e = D.C.map(c => est(c, k)), u = e.map(o => o.u), v = e.map(o => o.v), tr = truth(k);
+      const ex = s.n >= 2 ? `单题 $c=2$（共 $n=${s.n}$ 次）：无偏 $${F(passkU(2, s.n, k), 4)}$，朴素 $${F(1 - Math.pow(1 - 2 / s.n, k), 4)}$` : '';
+      ro.set(`$k=${k}$：真值 $${F(tr, 4)}$ &nbsp;·&nbsp; 400 个基准的平均：无偏 $${F(mean(u), 4)}$（SD $${F(Math.sqrt(vr(u)), 4)}$），朴素 $${F(mean(v), 4)}$（偏差 $${F(mean(v) - tr, 4)}$），先合并 $${F(mean(e.map(o => o.pool)), 4)}$ &nbsp;·&nbsp; ${ex}`);
+      const lo = Math.min(...u, ...v), hi = Math.max(...u, ...v), xb = { start: lo, end: hi + 1e-9, size: Math.max((hi - lo) / 50, 1e-4) };
+      return { data: [{ type: 'histogram', x: u, name: '无偏', marker: { color: SC.alpha(P.c[2], 0.6) }, xbins: xb, autobinx: false }, { type: 'histogram', x: v, name: '朴素', marker: { color: SC.alpha(P.c[0], 0.55) }, xbins: xb, autobinx: false }],
+        layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: tr, x1: tr, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash', width: 2 } }], xaxis: { title: { text: `pass@${k} 的估计` } }, yaxis: { title: { text: '基准个数' } } } }; });
+  })();
+
+  /* ====================== 图 5：排行榜与 MCS ====================== */
+  function mcs(Y, alpha, B, R) { const Mm = Y.length, N = Y[0].length, Lm = Y.map(y => 1 - mean(y)), Lb = [];
+    for (let b = 0; b < B; b++) { const sm = new Float64Array(Mm); for (let t = 0; t < N; t++) { const i = Math.floor(R.random() * N); for (let m = 0; m < Mm; m++) sm[m] += Y[m][i]; } Lb.push(Array.from(sm, v => 1 - v / N)); }
+    const keep = M.range(0, Mm); let pmax = 0;
+    while (keep.length > 1) { const Lk = keep.map(m => Lm[m]), av = mean(Lk), d = Lk.map(v => v - av);
+      const db = Lb.map(row => { const r = keep.map(m => row[m]), a = mean(r); return r.map(v => v - a); });
+      const se = d.map((_, j) => Math.sqrt(mean(db.map(r => r[j] * r[j])) - mean(db.map(r => r[j])) ** 2) || 1e-12);
+      const t = d.map((v, j) => v / se[j]), tm = Math.max(...t), tb = db.map(r => Math.max(...r.map((v, j) => (v - d[j]) / se[j])));
+      pmax = Math.max(pmax, mean(tb.map(v => (v >= tm ? 1 : 0)))); if (pmax >= alpha) break; keep.splice(t.indexOf(tm), 1); }
+    return keep; }
+  (function () {
+    const NS = [200, 500, 1000, 2000, 5000, 10000], s = { ni: 2, gap: 0.3 }, ro = SC.readout('ro-board'), MM = 12, SD = 2; let R0, DL, DR;
+    SC.slider('ctl-board', { label: '题数 N', min: 0, max: 5, step: 1, value: s.ni, fmt: v => String(NS[v]), onInput: v => { s.ni = v; compL(); chL.update(); } });
+    SC.slider('ctl-board', { label: '能力差距（首尾）', min: 0, max: 0.6, step: 0.05, value: s.gap, fmt: v => v.toFixed(2), onInput: v => { s.gap = v; compL(); compR(); up(); } });
+    const seeder = SC.seedControl('ctl-board', { seed: 1205, fixed: false, onResample: R => { R0 = seedOf(R); compL(); compR(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const abil = () => M.range(0, MM).map(m => 1 + s.gap * m / (MM - 1));
+    function draw(R, N, ea) { const Y = ea.map(() => new Uint8Array(N)); for (let i = 0; i < N; i++) { const ed = Math.exp(SD * R.normal()); for (let m = 0; m < MM; m++) Y[m][i] = R.random() < 1 / (1 + ea[m] * ed) ? 1 : 0; } return Y; }
+    function compL() { const R = SC.rng(R0 + 17 * s.ni), ab = abil(), ea = ab.map(a => Math.exp(-a)), Y = draw(R, NS[s.ni], ea), acc = Y.map(y => mean(y)), tacc = ab.map(a => popAcc(a, SD)), keep = mcs(Y, 0.1, 200, R); DL = { acc, tacc, keep }; }
+    function compR() { const R = SC.rng(R0 + 99), ab = abil(), ea = ab.map(a => Math.exp(-a)), tacc = ab.map(a => popAcc(a, SD)), RR = 80;
+      DR = NS.map(N => { let hit = 0, cu = 0; for (let r = 0; r < RR; r++) { const Y = draw(R, N, ea), acc = Y.map(y => mean(y)); let j = 0; for (let m = 1; m < MM; m++) if (acc[m] > acc[j]) j = m; if (j === MM - 1) hit++; cu += acc[j] - tacc[j]; } return { hit: hit / RR, cu: cu / RR }; }); }
+    compL(); compR();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-board-l', P => { const names = M.range(1, MM + 1).map(m => 'M' + m), inS = M.range(0, MM).map(m => DL.keep.includes(m)), j = DL.acc.indexOf(Math.max(...DL.acc));
+      ro.set(`$N=${NS[s.ni]}$：90% MCS 含 ${DL.keep.length} 个模型（${DL.keep.map(m => 'M' + (m + 1)).join('、')}）；真第一 M12 ${inS[MM - 1] ? '在' : '不在'}集合中 &nbsp;·&nbsp; 观测第一 M${j + 1}，观测 $${F(DL.acc[j], 4)}$，总体 $${F(DL.tacc[j], 4)}$`);
+      const lo = Math.min(...DL.acc, ...DL.tacc) - 0.02, hi = Math.max(...DL.acc, ...DL.tacc) + 0.01;
+      return { data: [{ type: 'bar', x: names, y: DL.acc, marker: { color: inS.map(v => (v ? P.c[1] : SC.alpha(P.ink2, 0.5))) }, name: '观测准确率', hovertemplate: '%{x}：%{y:.4f}<extra></extra>' }, { x: names, y: DL.tacc, mode: 'markers', marker: { size: 9, color: P.ink, symbol: 'diamond' }, name: '总体准确率' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '模型（M12 最强）' } }, yaxis: { title: { text: '准确率' }, range: [lo, hi] } } }; });
+    const chR = SC.chart('ch-board-r', P => ({ data: [{ x: NS, y: DR.map(o => o.hit), mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, name: '观测第一 = 真第一' }, { x: NS, y: DR.map(o => o.cu), mode: 'lines+markers', line: { color: P.c[7], width: 2.5, dash: 'dash' }, name: '第一名的高估量（右轴）', yaxis: 'y2' }],
+      layout: { legend: { orientation: 'h', y: 1.14 }, margin: { r: 60 }, xaxis: { title: { text: '题数 N（对数）' }, type: 'log' }, yaxis: { title: { text: '概率' }, range: [0, 1.02] }, yaxis2: Object.assign(SC.baseAxis(P), { overlaying: 'y', side: 'right', title: { text: '高估量', font: { color: P.ink2, size: 13 } }, rangemode: 'tozero', showgrid: false }) } }));
+  })();
+
+  /* ====================== 图 6：污染 ====================== */
+  (function () {
+    const s = { c: 0.1, lam: 0.7, dl: 0.3, n: 1000 }, ro = SC.readout('ro-contam'), AT = 1, AR = 1.2, SD = 2, CS = [0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5], NR = 150; let R0, D;
+    SC.slider('ctl-contam', { label: '污染比例 c', min: 0, max: 0.5, step: 0.01, value: s.c, fmt: v => v.toFixed(2), onInput: v => { s.c = v; compL(); up(); } });
+    SC.slider('ctl-contam', { label: '记忆强度 λ', min: 0, max: 1, step: 0.05, value: s.lam, fmt: v => v.toFixed(2), onInput: v => { s.lam = v; compL(); compR(); up(); } });
+    SC.slider('ctl-contam', { label: '改写更难 δ', min: 0, max: 0.6, step: 0.05, value: s.dl, fmt: v => v.toFixed(2), onInput: v => { s.dl = v; compL(); compR(); up(); } });
+    SC.slider('ctl-contam', { label: '题数 n', min: 200, max: 3000, step: 100, value: s.n, onInput: v => { s.n = v; compL(); compR(); up(); } });
+    const seeder = SC.seedControl('ctl-contam', { seed: 1206, fixed: false, onResample: R => { R0 = seedOf(R); compL(); compR(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const eT = Math.exp(-AT), eR = Math.exp(-AR);
+    function one(R, c) { const n = s.n, ed2 = Math.exp(s.dl); let to = 0, tp = 0, rO = 0, rP = 0, s1 = 0, q1 = 0, s2 = 0, q2 = 0;
+      for (let i = 0; i < n; i++) { const ed = Math.exp(SD * R.normal()); let pT = 1 / (1 + eT * ed); const pTp = 1 / (1 + eT * ed * ed2), pR = 1 / (1 + eR * ed), pRp = 1 / (1 + eR * ed * ed2);
+        if (R.random() < c) pT = pT + s.lam * (1 - pT);
+        const a = R.random() < pT ? 1 : 0, b = R.random() < pTp ? 1 : 0, cc = R.random() < pR ? 1 : 0, dd = R.random() < pRp ? 1 : 0, d1 = a - b, d2 = d1 - (cc - dd);
+        to += a; tp += b; rO += cc; rP += dd; s1 += d1; q1 += d1 * d1; s2 += d2; q2 += d2 * d2; }
+      const m1 = s1 / n, v1 = (q1 - n * m1 * m1) / (n - 1), m2 = s2 / n, v2 = (q2 - n * m2 * m2) / (n - 1);
+      return { acc: [to / n, tp / n, rO / n, rP / n], z1: v1 > 0 ? m1 / Math.sqrt(v1 / n) : 0, z2: v2 > 0 ? m2 / Math.sqrt(v2 / n) : 0 }; }
+    function compL() { D = Object.assign(D || {}, { one: one(SC.rng(R0), s.c), clean: popAcc(AT, SD) }); }
+    function compR() { const R = SC.rng(R0 + 7); D.rej = CS.map(c => { let a = 0, b = 0; for (let r = 0; r < NR; r++) { const o = one(R, c); a += o.z1 > 1.645; b += o.z2 > 1.645; } return [a / NR, b / NR]; }); }
+    compL(); compR();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-contam-l', P => { const o = D.one, n = s.n, se = o.acc.map(p => Math.sqrt(p * (1 - p) / n)), names = ['被测 · 原题', '被测 · 改写', '参照 · 原题', '参照 · 改写'];
+      ro.set(`被测原题准确率 $${F(o.acc[0], 4)}$，干净总体 $${F(D.clean, 4)}$，高出 $${F(o.acc[0] - D.clean, 4)}$（理论 $c\\lambda(1-\\theta)=${F(s.c * s.lam * (1 - D.clean), 4)}$） &nbsp;·&nbsp; 原题 − 改写 $z=${F(o.z1, 2)}$ &nbsp;·&nbsp; 双重差分 $z=${F(o.z2, 2)}$（单侧 5% 临界 1.645）`);
+      return { data: [{ type: 'bar', x: names, y: o.acc, error_y: { type: 'data', array: se.map(v => Z * v), color: P.ink2 }, marker: { color: [P.c[1], SC.alpha(P.c[1], 0.5), P.c[0], SC.alpha(P.c[0], 0.5)] }, hovertemplate: '%{x}：%{y:.4f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.clean, y1: D.clean, line: { color: P.ink, dash: 'dash' } }], yaxis: { title: { text: '准确率' }, range: [Math.min(...o.acc) - 0.08, Math.max(...o.acc) + 0.06] } } }; });
+    const chR = SC.chart('ch-contam-r', P => ({ data: [{ x: CS, y: D.rej.map(v => v[0]), mode: 'lines+markers', line: { color: P.c[7], width: 2.5 }, name: '只比原题 vs 改写' }, { x: CS, y: D.rej.map(v => v[1]), mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, name: '双重差分（减参照）' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dot' } }, { type: 'line', x0: s.c, x1: s.c, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '污染比例 c' } }, yaxis: { title: { text: '拒绝率（单侧 5%）' }, range: [0, 1.02] } } }));
+  })();
+
+  /* ====================== 图 7：BT 排名 ====================== */
+  (function () {
+    const s = { N: 2000, K: 8, gap: 30 }, ro = SC.readout('ro-bt'), NB = 100; let R0, D;
+    SC.slider('ctl-bt', { label: '对战数 N', min: 200, max: 20000, step: 200, value: s.N, onInput: v => { s.N = v; comp(); up(); } });
+    SC.slider('ctl-bt', { label: '模型数 K', min: 4, max: 12, step: 1, value: s.K, onInput: v => { s.K = v; comp(); up(); } });
+    SC.slider('ctl-bt', { label: '间距（Elo）', min: 10, max: 100, step: 10, value: s.gap, onInput: v => { s.gap = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-bt', { seed: 1207, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), K = s.K, N = s.N, th = M.range(0, K).map(k => s.gap * (k - (K - 1) / 2) * CE), I = new Int32Array(N), J = new Int32Array(N), Y = new Float64Array(N);
+      for (let b = 0; b < N; b++) { const i = Math.floor(R.random() * K), j = (i + 1 + Math.floor(R.random() * (K - 1))) % K; I[b] = i; J[b] = j; Y[b] = R.random() < sig(th[i] - th[j]) ? 1 : 0; }
+      const fit = btFit(I, J, Y, K, null, 0.01), rk = M.range(0, K).map(() => new Float64Array(K)); let allOK = 0, topOK = 0;
+      const I2 = new Int32Array(N), J2 = new Int32Array(N), Y2 = new Float64Array(N);
+      for (let b = 0; b < NB; b++) { for (let t = 0; t < N; t++) { const u = Math.floor(R.random() * N); I2[t] = I[u]; J2[t] = J[u]; Y2[t] = Y[u]; }
+        const f = btFit(I2, J2, Y2, K, fit.t, 0.01, 12).t; let ok = true;
+        for (let m = 0; m < K; m++) { let r = 0; for (let l = 0; l < K; l++) if (f[l] > f[m]) r++; rk[m][r] += 1 / NB; if (r !== K - 1 - m) ok = false; if (m === K - 1 && r === 0) topOK++; }
+        allOK += ok; }
+      D = { th, fit, rk, allOK: allOK / NB, topOK: topOK / NB }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-bt-l', P => { const K = s.K, names = M.range(0, K).map(k => 'M' + (k + 1)), est = Array.from(D.fit.t, v => v / CE), se = M.range(0, K).map(k => Math.sqrt(D.fit.Cov[k][k]) / CE), tr = D.th.map(v => v / CE);
+      const cov = est.filter((v, k) => Math.abs(v - tr[k]) <= Z * se[k]).length;
+      ro.set(`95% Fisher 区间覆盖真值：${cov} / ${K} &nbsp;·&nbsp; 平均半宽 $${F(Z * mean(se), 1)}$ Elo &nbsp;·&nbsp; bootstrap：全序正确的频率 $${F(D.allOK, 2)}$，最强模型排第一的频率 $${F(D.topOK, 2)}$`);
+      return { data: [...ciTr(P, names, est, se, P.c[1]), { x: tr, y: names, mode: 'markers', marker: { size: 11, color: P.ink, symbol: 'x' }, showlegend: false, hovertemplate: '真值 %{x:.0f}<extra></extra>' }],
+        layout: { xaxis: { title: { text: '评分（Elo 单位，中心化）' } }, yaxis: { title: { text: '模型（编号越大越强）' } } } }; });
+    const chR = SC.chart('ch-bt-r', P => { const K = s.K, names = M.range(0, K).map(k => 'M' + (k + 1));
+      return { data: [{ type: 'heatmap', z: D.rk.map(r => Array.from(r)), x: M.range(1, K + 1).map(String), y: names, colorscale: SC.sequentialScale(P), zmin: 0, zmax: 1, colorbar: { title: { text: '频率' }, thickness: 12 }, hovertemplate: '%{y} 排第 %{x} 名：%{z:.2f}<extra></extra>' }],
+        layout: { xaxis: { title: { text: '名次（1 = 最强）' } }, yaxis: { title: { text: '模型' } } } }; });
+  })();
+
+  /* ====================== 图 8：长度偏差 ====================== */
+  (function () {
+    const s = { g: 0.5, l: 1, bq: 0 }, ro = SC.readout('ro-len'), N = 3000, MU = 0.2; let R0, D;
+    SC.slider('ctl-len', { label: '评审长度偏好 γ', min: 0, max: 1.5, step: 0.05, value: s.g, fmt: v => v.toFixed(2), onInput: v => { s.g = v; comp(); up(); } });
+    SC.slider('ctl-len', { label: 'A 平均更长 ℓ', min: 0, max: 2, step: 0.1, value: s.l, fmt: v => v.toFixed(1), onInput: v => { s.l = v; comp(); up(); } });
+    SC.slider('ctl-len', { label: '质量–长度关联 $\\beta_q$', min: 0, max: 1, step: 0.05, value: s.bq, fmt: v => v.toFixed(2), onInput: v => { s.bq = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-len', { seed: 1208, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), x = new Float64Array(N), v = new Float64Array(N), h = new Float64Array(N);
+      for (let i = 0; i < N; i++) { const dL = s.l + R.normal(), dl = MU + s.bq * dL + R.normal(); x[i] = dL; h[i] = sig(dl); v[i] = R.random() < sig(dl + s.g * dL) ? 1 : 0; }
+      const lg = logit2(x, v), raw = mean(v); D = { x, v, h, lg, raw, hum: popAcc(MU + s.bq * s.l, Math.sqrt(s.bq * s.bq + 1)), eq: popAcc(MU, 1) }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-len-l', P => { const edges = M.linspace(-2.5, 4.5, 15), bc = [], jv = [], hv = [];
+      for (let b = 0; b < edges.length - 1; b++) { const idx = []; for (let i = 0; i < N; i++) if (D.x[i] >= edges[b] && D.x[i] < edges[b + 1]) idx.push(i); if (idx.length >= 25) { bc.push((edges[b] + edges[b + 1]) / 2); jv.push(mean(idx.map(i => D.v[i]))); hv.push(mean(idx.map(i => D.h[i]))); } }
+      const xs = M.linspace(-2.5, 4.5, 80);
+      return { data: [{ x: bc, y: jv, mode: 'markers', marker: { size: 9, color: P.c[1] }, name: '评审胜率（分箱）' }, { x: bc, y: hv, mode: 'markers', marker: { size: 9, color: P.c[0], symbol: 'square' }, name: '人类胜率（分箱）' },
+        { x: xs, y: xs.map(t => sig(D.lg.a + D.lg.b * t)), mode: 'lines', line: { color: P.c[1], width: 2 }, name: '评审的逻辑回归' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '长度差 ΔL（A − B，标准化）' } }, yaxis: { title: { text: 'A 胜的比例' }, range: [0, 1.02] } } }; });
+    const chR = SC.chart('ch-len-r', P => { const raw = D.raw, lc = sig(D.lg.a), seR = Math.sqrt(raw * (1 - raw) / N), seL = lc * (1 - lc) * Math.sqrt(D.lg.va);
+      ro.set(`人类真实胜率 $${F(D.hum, 4)}$ &nbsp;·&nbsp; 评审原始 $${F(raw, 4)}$（高出 $${F(raw - D.hum, 4)}$） &nbsp;·&nbsp; 长度控制 $${F(lc, 4)}\\pm${F(Z * seL, 4)}$（拟合斜率 $\\hat\\beta=${F(D.lg.b, 3)}$） &nbsp;·&nbsp; 等长时的真实胜率 $${F(D.eq, 4)}$`);
+      return { data: [{ type: 'bar', x: ['人类真实胜率', '评审原始', '长度控制', '等长时真实胜率'], y: [D.hum, raw, lc, D.eq], error_y: { type: 'data', array: [0, Z * seR, Z * seL, 0], color: P.ink2 }, marker: { color: [P.c[0], P.c[1], P.c[2], SC.alpha(P.c[0], 0.5)] }, hovertemplate: '%{x}：%{y:.4f}<extra></extra>' }],
+        layout: { showlegend: false, yaxis: { title: { text: 'A 的胜率' }, range: [0.3, Math.max(0.85, raw + 0.08)] } } }; });
+  })();
+
+  /* ====================== 图 9：Cohen κ ====================== */
+  const kapTh = (pi, se, sp) => { const j = pi * se + (1 - pi) * (1 - sp), po = pi * se + (1 - pi) * sp, pe = pi * j + (1 - pi) * (1 - j); return { j, po, pe, k: (po - pe) / (1 - pe) }; };
+  const kapTab = t => { const n = t[0] + t[1] + t[2] + t[3], po = (t[0] + t[3]) / n, h = (t[0] + t[1]) / n, j = (t[0] + t[2]) / n, pe = h * j + (1 - h) * (1 - j); return pe < 1 ? (po - pe) / (1 - pe) : NaN; };
+  (function () {
+    const s = { pi: 0.5, se: 0.9, sp: 0.9, n: 1000 }, ro = SC.readout('ro-kappa'); let R0, D;
+    SC.slider('ctl-kappa', { label: '人类通过率 π', min: 0.02, max: 0.98, step: 0.01, value: s.pi, fmt: v => v.toFixed(2), onInput: v => { s.pi = v; comp(); up(); } });
+    SC.slider('ctl-kappa', { label: '灵敏度 Se', min: 0.5, max: 1, step: 0.01, value: s.se, fmt: v => v.toFixed(2), onInput: v => { s.se = v; comp(); up(); } });
+    SC.slider('ctl-kappa', { label: '特异度 Sp', min: 0.5, max: 1, step: 0.01, value: s.sp, fmt: v => v.toFixed(2), onInput: v => { s.sp = v; comp(); up(); } });
+    SC.slider('ctl-kappa', { label: '样本量 n', min: 50, max: 2000, step: 50, value: s.n, onInput: v => { s.n = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-kappa', { seed: 1209, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function comp() { const R = SC.rng(R0), t = [0, 0, 0, 0];   // [人过评过, 人过评不过, 人不过评过, 人不过评不过]
+      for (let i = 0; i < s.n; i++) { const y = R.random() < s.pi, f = y ? R.random() < s.se : R.random() < 1 - s.sp; t[y ? (f ? 0 : 1) : (f ? 2 : 3)]++; }
+      const k = kapTab(t), cp = t.map(v => v / s.n), bs = [];
+      for (let b = 0; b < 300; b++) { const u = [0, 0, 0, 0]; for (let i = 0; i < s.n; i++) { const r = R.random(); u[r < cp[0] ? 0 : r < cp[0] + cp[1] ? 1 : r < cp[0] + cp[1] + cp[2] ? 2 : 3]++; } const kb = kapTab(u); if (Number.isFinite(kb)) bs.push(kb); }
+      bs.sort((a, b) => a - b); D = { t, k, lo: bs.length ? M.quantile(bs, 0.025) : NaN, hi: bs.length ? M.quantile(bs, 0.975) : NaN }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-kappa-l', P => { const ps = M.linspace(0.01, 0.99, 99), th = ps.map(p => kapTh(p, s.se, s.sp)), c = kapTh(s.pi, s.se, s.sp);
+      ro.set(`理论：$p_o=${F(c.po, 4)}$，$p_e=${F(c.pe, 4)}$，$\\kappa=${F(c.k, 4)}$；评审通过率 $${F(c.j, 3)}$（人类 $${F(s.pi, 2)}$） &nbsp;·&nbsp; 样本：$\\hat\\kappa=${F(D.k, 3)}$，bootstrap 95% 区间 $[${F(D.lo, 3)},\\ ${F(D.hi, 3)}]$`);
+      const ok = Number.isFinite(D.k);
+      return { data: [{ x: ps, y: th.map(o => o.po), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'p_o 一致率' }, { x: ps, y: th.map(o => o.pe), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: 'p_e 偶然一致' },
+        { x: ps, y: th.map(o => o.k), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'κ' },
+        { x: [s.pi], y: [ok ? D.k : null], mode: 'markers', marker: { size: 10, color: P.c[7] }, error_y: { type: 'data', symmetric: false, array: [ok ? D.hi - D.k : 0], arrayminus: [ok ? D.k - D.lo : 0], color: P.c[7], thickness: 2 }, name: '样本 κ̂' }],
+        layout: { legend: { orientation: 'h', y: -0.42, x: 0 }, margin: { b: 120 }, xaxis: { title: { text: '人类通过率 π' } }, yaxis: { title: { text: '取值' }, range: [-0.1, 1.02] } } }; });
+    const chR = SC.chart('ch-kappa-r', P => { const t = D.t, z = [[t[0], t[1]], [t[2], t[3]]];
+      return { data: [{ type: 'heatmap', z, x: ['评审：通过', '评审：不通过'], y: ['人工：通过', '人工：不通过'], colorscale: SC.sequentialScale(P), showscale: false, text: z.map(r => r.map(String)), texttemplate: '%{text}', textfont: { size: 18 }, hovertemplate: '%{y} / %{x}：%{z}<extra></extra>' }],
+        layout: { xaxis: { side: 'top' }, yaxis: { autorange: 'reversed' }, margin: { t: 40 } } }; });
+  })();
+
+  /* ====================== 图 10：PPI ====================== */
+  (function () {
+    const s = { th: 0.6, se: 0.9, sp: 0.8, n: 200, N: 5000 }, ro = SC.readout('ro-ppi'), NR = 400, NAMES = ['只用人工', '只用评审', 'PPI', 'PPI++']; let R0, D;
+    SC.slider('ctl-ppi', { label: '真通过率 θ', min: 0.1, max: 0.9, step: 0.05, value: s.th, fmt: v => v.toFixed(2), onInput: v => { s.th = v; comp(); up(); } });
+    SC.slider('ctl-ppi', { label: '评审 Se', min: 0.5, max: 1, step: 0.01, value: s.se, fmt: v => v.toFixed(2), onInput: v => { s.se = v; comp(); up(); } });
+    SC.slider('ctl-ppi', { label: '评审 Sp', min: 0.5, max: 1, step: 0.01, value: s.sp, fmt: v => v.toFixed(2), onInput: v => { s.sp = v; comp(); up(); } });
+    SC.slider('ctl-ppi', { label: '人工标注 n', min: 20, max: 1000, step: 10, value: s.n, onInput: v => { s.n = v; comp(); up(); } });
+    SC.slider('ctl-ppi', { label: '评审样本 N', min: 500, max: 20000, step: 500, value: s.N, onInput: v => { s.N = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-ppi', { seed: 1210, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    function one(R) { const n = s.n, N = s.N, Y = new Float64Array(n), f = new Float64Array(n); let fu = 0;
+      for (let i = 0; i < n; i++) { const y = R.random() < s.th; Y[i] = y ? 1 : 0; f[i] = (y ? R.random() < s.se : R.random() < 1 - s.sp) ? 1 : 0; }
+      for (let j = 0; j < N; j++) { const y = R.random() < s.th; fu += (y ? R.random() < s.se : R.random() < 1 - s.sp) ? 1 : 0; }
+      const mu = fu / N, vu = mu * (1 - mu) * N / (N - 1), my = mean(Y), mf = mean(f), vy = vr(Y), vf = vr(f), d = Array.from(Y, (v, i) => v - f[i]);
+      let cyf = 0; for (let i = 0; i < n; i++) cyf += (Y[i] - my) * (f[i] - mf); cyf /= n - 1;
+      const lam = vf > 0 ? cyf / (vf * (1 + n / N)) : 0, dl = Array.from(Y, (v, i) => v - lam * f[i]);
+      return [[my, Math.sqrt(vy / n)], [mu, Math.sqrt(vu / N)], [mu + mean(d), Math.sqrt(vu / N + vr(d) / n)], [lam * mu + mean(dl), Math.sqrt(lam * lam * vu / N + vr(dl) / n)]]; }
+    function comp() { const R = SC.rng(R0), first = one(R), cov = [0, 0, 0, 0], wid = [0, 0, 0, 0];
+      for (let r = 0; r < NR; r++) { const o = one(R); o.forEach((e, k) => { cov[k] += Math.abs(e[0] - s.th) <= Z * e[1]; wid[k] += 2 * Z * e[1]; }); }
+      D = { first, cov: cov.map(v => v / NR), wid: wid.map(v => v / NR) }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-ppi-l', P => { const th = s.th, j = th * s.se + (1 - th) * (1 - s.sp), vY = th * (1 - th), vf = j * (1 - j), pp = th * (1 - s.se), pm = (1 - th) * (1 - s.sp), vR = pp + pm - (pp - pm) ** 2, cv = th * s.se - th * j;
+      const lam = cv / ((1 + s.n / s.N) * vf), vPP = vf / s.N + vR / s.n, vPPP = lam * lam * vf / s.N + (vY - 2 * lam * cv + lam * lam * vf) / s.n;
+      ro.set(`评审通过率 $${F(j, 3)}$（偏差 $${F(j - th, 3)}$） &nbsp;·&nbsp; 理论 SE：只用人工 $${F(Math.sqrt(vY / s.n), 4)}$，PPI $${F(Math.sqrt(vPP), 4)}$，PPI++ $${F(Math.sqrt(vPPP), 4)}$（$\\lambda^*=${F(lam, 3)}$） &nbsp;·&nbsp; PPI 的等效人工标注量 $${F(vY / vPP, 1)}$`);
+      const e = D.first;
+      return { data: ciTr(P, NAMES, e.map(v => v[0]), e.map(v => v[1]), [P.c[0], P.c[7], P.c[1], P.c[2]]), layout: { shapes: [{ type: 'line', x0: th, x1: th, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash' } }], xaxis: { title: { text: '通过率的估计与 95% 区间' } }, yaxis: { autorange: 'reversed' } } }; });
+    const chR = SC.chart('ch-ppi-r', P => ({ data: [{ type: 'bar', x: NAMES, y: D.cov, marker: { color: [P.c[0], P.c[7], P.c[1], P.c[2]] }, name: '覆盖率', hovertemplate: '%{x} 覆盖率 %{y:.3f}<extra></extra>' },
+      { x: NAMES, y: D.wid, mode: 'markers', marker: { size: 12, color: P.ink, symbol: 'diamond' }, name: '平均宽度（右轴）', yaxis: 'y2', hovertemplate: '%{x} 宽度 %{y:.4f}<extra></extra>' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, margin: { r: 60 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dot' } }], yaxis: { title: { text: '95% 区间覆盖率' }, range: [0, 1.02] },
+        yaxis2: Object.assign(SC.baseAxis(P), { overlaying: 'y', side: 'right', title: { text: '平均宽度', font: { color: P.ink2, size: 13 } }, rangemode: 'tozero', showgrid: false }) } }));
+  })();
+
+  /* ====================== 图 11：智能体 ====================== */
+  (function () {
+    const HET = { none: 0, weak: 200, strong: 20 }, s = { p: 0.95, het: 'none', r: 0, L: 20 }, ro = SC.readout('ro-agent'), LS = [1, 5, 10, 15, 20, 30, 40, 50], NT = 300; let R0, D;
+    SC.slider('ctl-agent', { label: '每步成功率 p', min: 0.8, max: 0.999, step: 0.001, value: s.p, fmt: v => v.toFixed(3), onInput: v => { s.p = v; comp(); up(); } });
+    SC.segmented('ctl-agent', { label: '任务间异质性', options: [{ value: 'none', label: '无' }, { value: 'weak', label: '弱（集中度 200）' }, { value: 'strong', label: '强（集中度 20）' }], value: s.het, onChange: v => { s.het = v; comp(); up(); } });
+    SC.slider('ctl-agent', { label: '重试概率 r', min: 0, max: 1, step: 0.05, value: s.r, fmt: v => v.toFixed(2), onInput: v => { s.r = v; comp(); up(); } });
+    SC.slider('ctl-agent', { label: '右图步数 L', min: 1, max: 50, step: 1, value: s.L, onInput: v => { s.L = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-agent', { seed: 1211, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const eff = p => p + (1 - p) * s.r * p;
+    function draws(R, n) { const phi = HET[s.het]; return M.range(0, n).map(() => (phi ? R.beta(s.p * phi, (1 - s.p) * phi) : s.p)); }
+    function th(L) { const phi = HET[s.het]; if (!phi) return Math.pow(eff(s.p), L); if (s.r === 0) { const a = s.p * phi, b = (1 - s.p) * phi; let v = 1; for (let j = 0; j < L; j++) v *= (a + j) / (a + b + j); return v; } return mean(D.pool.map(p => Math.pow(eff(p), L))); }
+    function trial(R, p, L) { for (let st = 0; st < L; st++) { if (R.random() < p) continue; if (s.r > 0 && R.random() < s.r && R.random() < p) continue; return 0; } return 1; }
+    function comp() { const R = SC.rng(R0); D = { pool: draws(SC.rng(4242), 20000) };
+      D.sim = LS.map(L => { const ps = draws(R, NT); return mean(ps.map(p => trial(R, p, L))); });
+      const ps = draws(R, NT), c = ps.map(p => { let k = 0; for (let t = 0; t < 10; t++) k += trial(R, p, s.L); return k; });
+      const qs = HET[s.het] ? D.pool.map(p => Math.pow(eff(p), s.L)) : [Math.pow(eff(s.p), s.L)];
+      D.ks = M.range(1, 11); D.at = D.ks.map(k => 1 - mean(qs.map(q => Math.pow(1 - q, k)))); D.hat = D.ks.map(k => mean(qs.map(q => Math.pow(q, k))));
+      D.atE = D.ks.map(k => mean(c.map(v => passkU(v, 10, k)))); D.hatE = D.ks.map(k => mean(c.map(v => passhatU(v, 10, k)))); }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-agent-l', P => { const xs = M.range(1, 51), L = 20;
+      ro.set(`$p^{20}=${F(Math.pow(s.p, 20), 4)}$，当前设置下 20 步成功率 $${F(th(20), 4)}$ &nbsp;·&nbsp; 有效步成功率（重试后，按均值）$${F(eff(s.p), 4)}$ &nbsp;·&nbsp; 敏感度 $L/p=${F(L / s.p, 1)}$（$L=20$） &nbsp;·&nbsp; $L=${s.L}$：pass@1 $=${F(D.at[0], 3)}$，pass@10 $=${F(D.at[9], 3)}$，pass^10 $=${F(D.hat[9], 3)}$`);
+      return { data: [{ x: xs, y: xs.map(l => th(l)), mode: 'lines', line: { color: P.c[1], width: 3 }, name: '当前设置（理论）' }, { x: xs, y: xs.map(l => Math.pow(s.p, l)), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: 'p^L' },
+        { x: LS, y: D.sim, mode: 'markers', marker: { size: 9, color: P.c[1], line: { color: P.ink, width: 1 } }, name: '300 个任务的模拟' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '步数 L' } }, yaxis: { title: { text: '任务成功率' }, range: [0, 1.02] } } }; });
+    const chR = SC.chart('ch-agent-r', P => ({ data: [{ x: D.ks, y: D.at, mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: 'pass@k' }, { x: D.ks, y: D.hat, mode: 'lines', line: { color: P.c[7], width: 2.5 }, name: 'pass^k' },
+      { x: D.ks, y: D.atE, mode: 'markers', marker: { size: 8, color: P.c[2] }, showlegend: false }, { x: D.ks, y: D.hatE, mode: 'markers', marker: { size: 8, color: P.c[7], symbol: 'square' }, showlegend: false }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'k' }, dtick: 1 }, yaxis: { title: { text: `概率（L = ${s.L}）` }, range: [0, 1.02] } } }));
+  })();
+
+  /* ====================== 图 12：预算 ====================== */
+  (function () {
+    const s = { C: 2000, c0: 5, phi: 2 }, ro = SC.readout('ro-budget'), MQ = 0.45, KS = [1, 2, 3, 5, 8, 13], NR = 120; let R0, D;
+    SC.slider('ctl-budget', { label: '预算 C', min: 500, max: 10000, step: 100, value: s.C, onInput: v => { s.C = v; comp(); up(); } });
+    SC.slider('ctl-budget', { label: '任务准备成本 $c_0$', min: 0, max: 100, step: 1, value: s.c0, onInput: v => { s.c0 = v; comp(); up(); } });
+    SC.slider('ctl-budget', { label: '集中度 φ', min: 0.2, max: 50, step: 0.1, value: s.phi, fmt: v => v.toFixed(1), onInput: v => { s.phi = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-budget', { seed: 1212, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const comps = () => { const v = MQ * (1 - MQ); return { sb2: v / (s.phi + 1), sw2: v * s.phi / (s.phi + 1) }; };
+    const nOf = K => Math.floor(s.C / (s.c0 + K) + 1e-9);
+    const seOf = K => { const c = comps(), n = nOf(K); return n > 0 ? Math.sqrt(c.sb2 / n + c.sw2 / (n * K)) : NaN; };
+    function comp() { const R = SC.rng(R0), a = MQ * s.phi, b = (1 - MQ) * s.phi;
+      D = { sim: KS.map(K => { const n = nOf(K); if (n < 2) return null; const xs = []; for (let r = 0; r < NR; r++) { let k = 0; for (let t = 0; t < n; t++) k += R.binomial(K, R.beta(a, b)); xs.push(k / (n * K)); } return Math.sqrt(vr(xs)); }) }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const chL = SC.chart('ch-budget-l', P => { const c = comps(), Ks = s.c0 > 0 ? Math.sqrt(s.c0 * c.sw2 / c.sb2) : 0, Kr = Math.max(1, Math.round(Ks)), xs = M.range(1, 31);
+      ro.set(`$\\sigma_b^2=${F(c.sb2, 4)}$，$\\sigma_w^2=${F(c.sw2, 4)}$ &nbsp;·&nbsp; $K^*=${F(Ks, 2)}$ → $K=${Kr}$：$n=${nOf(Kr)}$，SE $=${F(seOf(Kr), 4)}$；$K=1$：$n=${nOf(1)}$，SE $=${F(seOf(1), 4)}$ &nbsp;·&nbsp; MDE（$K=${Kr}$）$=${F((Z + Z80) * Math.sqrt(2) * seOf(Kr), 4)}$`);
+      return { data: [{ x: xs, y: xs.map(seOf), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '理论 SE' }, { x: KS, y: D.sim, mode: 'markers', marker: { size: 9, color: P.c[0] }, name: '模拟（120 次）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: Ks >= 1 ? [{ type: 'line', x0: Ks, x1: Ks, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dash' } }] : [], xaxis: { title: { text: '每个任务的重复次数 K' } }, yaxis: { title: { text: '成功率估计的 SE' }, rangemode: 'tozero' } } }; });
+    const chR = SC.chart('ch-budget-r', P => { const c = comps(), Ks = s.c0 > 0 ? Math.sqrt(s.c0 * c.sw2 / c.sb2) : 0, Kr = Math.max(1, Math.round(Ks)), Cs = M.linspace(500, 10000, 60);
+      const mde = (C, K) => { const n = Math.floor(C / (s.c0 + K) + 1e-9); return n > 0 ? (Z + Z80) * Math.sqrt(2 * (c.sb2 / n + c.sw2 / (n * K))) : null; };
+      return { data: [{ x: Cs, y: Cs.map(C => mde(C, 1)), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'K = 1' }, { x: Cs, y: Cs.map(C => mde(C, Kr)), mode: 'lines', line: { color: P.c[1], width: 2.5, dash: Kr === 1 ? 'dash' : 'solid' }, name: `K = ${Kr}（≈K*）` }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', x0: s.C, x1: s.C, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '预算 C' } }, yaxis: { title: { text: '最小可检测差' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 13：组合 ====================== */
+  (function () {
+    const s = { b: 0.15, GL: 15, sv: 0.8, nr: false }, ro = SC.readout('ro-combo'), G = 60, m = 10, SU = 1, SE_ = 1, AA = 0.3, DA = 0.3, SEJ = 0.9, SPJ = 0.85, NR = 300;
+    const NAMES = ['只用评审（iid）', '只用人工（聚类）', 'PPI（iid SE）', 'PPI（聚类 SE）'];
+    let R0, D, truthCache = {};
+    SC.slider('ctl-combo', { label: '评审偏爱 B 的程度 b', min: 0, max: 0.25, step: 0.01, value: s.b, fmt: v => v.toFixed(2), onInput: v => { s.b = v; comp(); up(); } });
+    SC.slider('ctl-combo', { label: '人工标注的族数 $G_L$', min: 4, max: 40, step: 1, value: s.GL, onInput: v => { s.GL = v; comp(); up(); } });
+    SC.slider('ctl-combo', { label: '提升的族间差异 $s_v$', min: 0, max: 2, step: 0.1, value: s.sv, fmt: v => v.toFixed(1), onInput: v => { s.sv = v; comp(); up(); } });
+    SC.checkbox('ctl-combo', { label: '只标注评审判为退步最多的族', value: s.nr, onChange: v => { s.nr = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-combo', { seed: 1213, fixed: false, onResample: R => { R0 = seedOf(R); comp(); up(); } });
+    R0 = seedOf(seeder.rng());
+    const truth = sv => { const key = sv.toFixed(2); if (truthCache[key] === undefined) { const sz = Math.hypot(SU, SE_); truthCache[key] = (sv < 1e-9 ? popAcc(AA + DA, sz) : M.integrate(v => popAcc(AA + DA + v, sz) * M.normPdf(v, 0, sv), -8 * sv, 8 * sv, 1e-8)) - popAcc(AA, sz); } return truthCache[key]; };
+    function one(R) { const n = G * m, yd = new Float64Array(n), fd = new Float64Array(n), gid = new Int32Array(n), fsum = new Float64Array(G);
+      for (let g = 0; g < G; g++) { const u = SU * R.normal(), v = s.sv * R.normal();
+        for (let i = 0; i < m; i++) { const t = g * m + i, d = u + SE_ * R.normal(), ya = R.random() < sig(AA - d) ? 1 : 0, yb = R.random() < sig(AA + DA + v - d) ? 1 : 0;
+          const fa = (ya ? R.random() < SEJ : R.random() < 1 - SPJ) ? 1 : 0, fb = (yb ? R.random() < SEJ : R.random() < 1 - SPJ + s.b) ? 1 : 0;
+          yd[t] = yb - ya; fd[t] = fb - fa; gid[t] = g; fsum[g] += fd[t]; } }
+      const order = s.nr ? M.range(0, G).sort((a, b) => fsum[a] - fsum[b]) : R.shuffle(M.range(0, G)), isL = new Uint8Array(G); for (let k = 0; k < s.GL; k++) isL[order[k]] = 1;
+      const mapL = new Int32Array(G).fill(-1), mapU = new Int32Array(G).fill(-1); let nl = 0, nu = 0; for (let g = 0; g < G; g++) { if (isL[g]) mapL[g] = nl++; else mapU[g] = nu++; }
+      const L = [], Lg = [], Lr = [], U = [], Ug = []; for (let t = 0; t < n; t++) { const g = gid[t]; if (isL[g]) { L.push(yd[t]); Lr.push(yd[t] - fd[t]); Lg.push(mapL[g]); } else { U.push(fd[t]); Ug.push(mapU[g]); } }
+      const GL = s.GL, GU = G - GL, est = mean(U) + mean(Lr), vI = vr(U) / U.length + vr(Lr) / Lr.length, vC = cvar(U, Ug, GU) * GU / (GU - 1) + cvar(Lr, Lg, GL) * GL / (GL - 1);
+      return [[mean(fd), Math.sqrt(vr(fd) / n)], [mean(L), Math.sqrt(cvar(L, Lg, GL) * GL / (GL - 1))], [est, Math.sqrt(vI)], [est, Math.sqrt(vC)]]; }
+    function comp() { const R = SC.rng(R0), tr = truth(s.sv), first = one(R), cov = [0, 0, 0, 0], wid = [0, 0, 0, 0];
+      for (let r = 0; r < NR; r++) { const o = one(R); o.forEach((e, k) => { cov[k] += Math.abs(e[0] - tr) <= Z * e[1]; wid[k] += 2 * Z * e[1]; }); }
+      D = { tr, first, cov: cov.map(v => v / NR), wid: wid.map(v => v / NR) }; }
+    comp();
+    function up() { chL.update(); chR.update(); }
+    const COL = P => [P.c[7], P.c[0], SC.alpha(P.c[1], 0.6), P.c[1]];
+    const chL = SC.chart('ch-combo-l', P => { const e = D.first;
+      ro.set(`真实提升 $\\Delta=${F(D.tr, 4)}$ &nbsp;·&nbsp; 300 次覆盖率：${NAMES.map((nm, k) => `${nm} $${F(D.cov[k], 3)}$`).join('，')} &nbsp;·&nbsp; 平均宽度：${NAMES.map((nm, k) => `$${F(D.wid[k], 3)}$`).join(' / ')}`);
+      return { data: ciTr(P, NAMES, e.map(v => v[0]), e.map(v => v[1]), COL(P)), layout: { shapes: [{ type: 'line', x0: D.tr, x1: D.tr, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink, dash: 'dash' } }, { type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '提升 Δ 的估计与 95% 区间' } }, yaxis: { autorange: 'reversed' } } }; });
+    const chR = SC.chart('ch-combo-r', P => ({ data: [{ type: 'bar', x: NAMES, y: D.cov, marker: { color: COL(P) }, name: '覆盖率', hovertemplate: '%{x} 覆盖率 %{y:.3f}<extra></extra>' },
+      { x: NAMES, y: D.wid, mode: 'markers', marker: { size: 12, color: P.ink, symbol: 'diamond' }, name: '平均宽度（右轴）', yaxis: 'y2', hovertemplate: '%{x} 宽度 %{y:.4f}<extra></extra>' }],
+      layout: { legend: { orientation: 'h', y: 1.12 }, margin: { r: 60 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.95, y1: 0.95, line: { color: P.ink2, dash: 'dot' } }], yaxis: { title: { text: '95% 区间覆盖率' }, range: [0, 1.02] },
+        yaxis2: Object.assign(SC.baseAxis(P), { overlaying: 'y', side: 'right', title: { text: '平均宽度', font: { color: P.ink2, size: 13 } }, rangemode: 'tozero', showgrid: false }) } }));
+  })();
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a01', label: 'A01 概率基础', x: 9, y: 8, chapter: 'A01', tip: '全方差公式 → 题间 / 题内方差分解' },
+    { id: 'a08', label: 'A08 区间与检验', x: 9, y: 27, chapter: 'A08', tip: '二项区间、Wilson、功效与样本量' },
+    { id: 'a09', label: 'A09 多重检验', x: 9, y: 46, chapter: 'A09', tip: 'Holm、BH、赢家诅咒：排行榜第一名的高估' },
+    { id: 'a10', label: 'A10 重抽样', x: 9, y: 65, chapter: 'A10', tip: '配对 bootstrap、名次 bootstrap、按文档重抽' },
+    { id: 'c09', label: 'C09 缺失数据', x: 9, y: 84, chapter: 'C09', tip: 'PPI 要求标注集是随机样本（完全随机缺失）' },
+    { id: 'self', label: 'G12 大模型评测', x: 48, y: 50, self: true, tip: '方差分解、聚类 SE、McNemar、pass@k、MCS、污染、BT 不确定性、评审偏差、κ、PPI、智能体预算' },
+    { id: 'c14', label: 'C14 LLM 训练 II', x: 48, y: 12, chapter: 'C14', tip: 'BT、Elo、位置偏差、配对差、污染偏差：本章的起点' },
+    { id: 'g13', label: 'G13 模拟与元分析', x: 48, y: 88, chapter: 'G13', tip: '覆盖率等模拟结果本身的蒙特卡洛误差' },
+    { id: 'c03', label: 'C03 实验设计', x: 87, y: 8, chapter: 'C03', tip: '设计效应；CUPED 就是 PPI；偷看与序贯' },
+    { id: 'g01', label: 'G01 混合效应', x: 87, y: 27, chapter: 'G01', tip: '方差分量与聚类稳健标准误' },
+    { id: 'e10', label: 'E10 预测评估', x: 87, y: 46, chapter: 'E10', tip: '模型置信集用于排行榜' },
+    { id: 'g02', label: 'G02 准实验', x: 87, y: 65, chapter: 'G02', tip: '污染检测的双重差分与「平行趋势」' },
+    { id: 'f04', label: 'F04 e 值与置信序列', x: 87, y: 84, chapter: 'F04', tip: '边评估边决定何时停止' },
+  ], [
+    { from: 'a01', to: 'self' }, { from: 'a08', to: 'self' }, { from: 'a09', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'c09', to: 'self' },
+    { from: 'c14', to: 'self' }, { from: 'self', to: 'g13' }, { from: 'c03', to: 'self' }, { from: 'g01', to: 'self' }, { from: 'e10', to: 'self' }, { from: 'g02', to: 'self' }, { from: 'self', to: 'f04' },
+  ], { height: 380 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-g12', () => {
+    const rows = [];
+    { const y = [1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0], g = y.map((_, i) => Math.floor(i / 3));
+      rows.push({ name: '算例 1：$\\text{SE}_{\\text{iid}}=\\sqrt{0.25/12}$', analytic: Math.sqrt(0.25 / 12), numeric: Math.sqrt(mean(y) * (1 - mean(y)) / 12), tol: 1e-12 });
+      rows.push({ name: '算例 1：$\\widehat\\Var_{\\text{CR}}=5/144$', analytic: 5 / 144, numeric: cvar(y, g, 4), tol: 1e-12 }); }
+    { const R = SC.rng(12001), G = 400, m = 5, rho = 0.3, xs = []; for (let r = 0; r < 3000; r++) { let s = 0; for (let k = 0; k < G; k++) { const u = Math.sqrt(rho) * R.normal(); for (let i = 0; i < m; i++) s += u + Math.sqrt(1 - rho) * R.normal(); } xs.push(s / (G * m)); }
+      rows.push({ name: '设计效应：$\\Var(\\bar Y)=\\frac{\\sigma^2}{n}[1+(m-1)\\rho]$（$m=5,\\rho=0.3$，模拟）', analytic: (1 + 4 * rho) / (G * m), numeric: vr(xs), tol: 0.06, relative: true }); }
+    { const R = SC.rng(12002), p = M.range(0, 5000).map(() => sig((0.5 - 2 * R.normal()) / 0.7)), pb = mean(p), sb = vr(p, 0), sw = mean(p.map(v => v * (1 - v)));
+      rows.push({ name: '恒等式 $\\sigma_b^2+\\sigma_w^2=\\bar p(1-\\bar p)$', analytic: pb * (1 - pb), numeric: sb + sw, tol: 1e-12 });
+      const n = 300, K = 3, pp = p.slice(0, n), sw3 = mean(pp.map(v => v * (1 - v))), xs = []; for (let r = 0; r < 3000; r++) { let k = 0; for (let i = 0; i < n; i++) k += R.binomial(K, pp[i]); xs.push(k / (n * K)); }
+      rows.push({ name: '重跑方差 $=\\sigma_w^2/(nK)$（固定 300 题、$K=3$，模拟）', analytic: sw3 / (n * K), numeric: vr(xs), tol: 0.07, relative: true }); }
+    { const n10 = 40, n01 = 60, n = 500, d = [].concat(Array(n10).fill(-1), Array(n01).fill(1), Array(n - n10 - n01).fill(0));
+      rows.push({ name: 'McNemar：$z=(60-40)/\\sqrt{100}=2$', analytic: 2, numeric: (n01 - n10) / Math.sqrt(n10 + n01), tol: 1e-12 });
+      rows.push({ name: '配对 SE 公式 = 差值的样本方差 $/n$（分母 $n$）', analytic: Math.sqrt((n10 + n01) - (n01 - n10) ** 2 / n) / n, numeric: Math.sqrt(vr(d, 0) / n), tol: 1e-12 });
+      let pv = 0; for (let k = 60; k <= 100; k++) pv += M.binomPmf(k, 100, 0.5); rows.push({ name: 'McNemar 精确二项 $p=2\\P(X\\ge60)$，$X\\sim\\text{Bin}(100,0.5)$', analytic: 0.0569, numeric: 2 * pv, tol: 1e-4 }); }
+    rows.push({ name: '算例 2：$1-\\binom32/\\binom52=0.7$', analytic: 0.7, numeric: passkU(2, 5, 2), tol: 1e-12 });
+    { let eu = 0, en = 0; for (let c = 0; c <= 5; c++) { const w = M.binomPmf(c, 5, 0.4); eu += w * passkU(c, 5, 2); en += w * (1 - (1 - c / 5) ** 2); }
+      rows.push({ name: '无偏性：$\\E[\\widehat{\\text{pass@}2}]=1-0.6^2$（$n=5$，精确求和）', analytic: 0.64, numeric: eu, tol: 1e-12 });
+      rows.push({ name: '朴素估计：$\\E=1-(1-p)^2-p(1-p)/n=0.592$', analytic: 0.592, numeric: en, tol: 1e-12 }); }
+    { let e = 0; for (let c = 0; c <= 12; c++) e += M.binomPmf(c, 12, 0.3) * passkU(c, 12, 7); rows.push({ name: '无偏性：$n=12,k=7,p=0.3$ 时 $\\E=1-0.7^7$（精确求和）', analytic: 1 - 0.7 ** 7, numeric: e, tol: 1e-12 }); }
+    { let e = 0; for (let c = 0; c <= 8; c++) e += M.binomPmf(c, 8, 0.6) * passhatU(c, 8, 3); rows.push({ name: 'pass^k 无偏性：$\\E[\\binom c3/\\binom83]=0.6^3$', analytic: 0.216, numeric: e, tol: 1e-12 }); }
+    { const R = SC.rng(12003), a = 0.3, b = 0.7, k = 5, N = 60000; let s = 0; for (let i = 0; i < N; i++) s += 1 - (1 - R.beta(a, b)) ** k;
+      rows.push({ name: '题库真值 $1-\\text{B}(\\alpha,\\beta+k)/\\text{B}(\\alpha,\\beta)$（Beta(0.3,0.7)、$k=5$，模拟）', analytic: 1 - Math.exp(lbeta(a, b + k) - lbeta(a, b)), numeric: s / N, tol: 0.006 }); }
+    { const I = new Int32Array(100), J = new Int32Array(100).fill(1), Y = new Float64Array(100); for (let t = 0; t < 60; t++) Y[t] = 1; const f = btFit(I, J, Y, 2, null, 0);
+      rows.push({ name: 'BT 两模型：$\\hat\\theta_A-\\hat\\theta_B=\\text{logit}(0.6)$（Newton）', analytic: Math.log(1.5), numeric: f.t[0] - f.t[1], tol: 1e-9 });
+      const vd = f.Cov[0][0] + f.Cov[1][1] - 2 * f.Cov[0][1]; rows.push({ name: 'BT 两模型：$\\Var(\\hat\\theta_A-\\hat\\theta_B)=1/(n p(1-p))$（拉普拉斯伪逆）', analytic: 1 / 24, numeric: vd, tol: 1e-9 }); }
+    { const H = [[3, -1, -2], [-1, 2, -1], [-2, -1, 3]], Hp = pinvLap(H);
+      let err = 0; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let v = 0; for (let k = 0; k < 3; k++) for (let l = 0; l < 3; l++) v += H[i][k] * Hp[k][l] * H[l][j]; err = Math.max(err, Math.abs(v - H[i][j])); }
+      rows.push({ name: '伪逆性质 $\\mathcal I\\mathcal I^+\\mathcal I=\\mathcal I$（3 节点拉普拉斯）', analytic: 0, numeric: err, tol: 1e-12 }); }
+    { const Ra = 1500, Rb = 1600, Ea = 1 / (1 + 10 ** ((Rb - Ra) / 400)); rows.push({ name: 'Elo 期望得分 $=\\sigma\\big(c(R_A-R_B)\\big)$，$c=\\ln10/400$', analytic: sig(CE * (Ra - Rb)), numeric: Ea, tol: 1e-12 }); }
+    { const R = SC.rng(12004), K = 4, th = [-0.6, -0.2, 0.2, 0.6], N = 3000, est = [];
+      let Cf = null; for (let r = 0; r < 300; r++) { const I = new Int32Array(N), J = new Int32Array(N), Y = new Float64Array(N); for (let b = 0; b < N; b++) { const i = Math.floor(R.random() * K), j = (i + 1 + Math.floor(R.random() * (K - 1))) % K; I[b] = i; J[b] = j; Y[b] = R.random() < sig(th[i] - th[j]) ? 1 : 0; } const f = btFit(I, J, Y, K, null, 0, 20); est.push(f.t[3]); Cf = f.Cov; }
+      rows.push({ name: 'BT：Fisher SE 与 300 次模拟 SD 一致（4 个模型、3 000 场，$\\theta_4$）', analytic: Math.sqrt(Cf[3][3]), numeric: Math.sqrt(vr(est)), tol: 0.12, relative: true }); }
+    rows.push({ name: '算例 3：$\\kappa=(0.8-0.5)/(1-0.5)=0.6$', analytic: 0.6, numeric: kapTab([45, 5, 15, 35]), tol: 1e-12 });
+    rows.push({ name: '患病率悖论：$Se=Sp=0.9,\\pi=0.98$ 时 $\\kappa=0.2387$', analytic: 0.2387, numeric: kapTh(0.98, 0.9, 0.9).k, tol: 1e-4 });
+    rows.push({ name: '图 9 理论值复现算例 3（$\\pi=0.5,Se=0.9,Sp=0.7$）', analytic: 0.6, numeric: kapTh(0.5, 0.9, 0.7).k, tol: 1e-12 });
+    { const vPP = 0.24 / 2000 + 0.19 / 100; rows.push({ name: '算例 4：$\\text{SE}_{\\text{PP}}=\\sqrt{0.24/2000+0.19/100}$', analytic: 0.0449444, numeric: Math.sqrt(vPP), tol: 1e-6 });
+      rows.push({ name: '算例 4：PPI++ 的 $\\lambda^*=0.15/(0.24\\times1.05)$', analytic: 0.15 / (0.24 * 1.05), numeric: (() => { const Y = [].concat(Array(50).fill(1), Array(50).fill(0)), f = [].concat(Array(45).fill(1), Array(5).fill(0), Array(15).fill(1), Array(35).fill(0)); const c = mean(Y.map((v, i) => v * f[i])) - mean(Y) * mean(f); return c / (vr(f, 0) * (1 + 100 / 2000)); })(), tol: 1e-12 }); }
+    { const R = SC.rng(12005), th = 0.6, se = 0.9, sp = 0.8, n = 150, N = 3000, xs = []; for (let r = 0; r < 2500; r++) { let fu = 0, d = 0; for (let j = 0; j < N; j++) { const y = R.random() < th; fu += (y ? R.random() < se : R.random() < 1 - sp) ? 1 : 0; } for (let i = 0; i < n; i++) { const y = R.random() < th, f = (y ? R.random() < se : R.random() < 1 - sp); d += (y ? 1 : 0) - (f ? 1 : 0); } xs.push(fu / N + d / n); }
+      const j = th * se + (1 - th) * (1 - sp), pp = th * (1 - se), pm = (1 - th) * (1 - sp), vR = pp + pm - (pp - pm) ** 2;
+      rows.push({ name: 'PPI 无偏：$\\E[\\hat\\theta_{\\text{PP}}]=\\theta=0.6$（模拟 2 500 次）', analytic: th, numeric: mean(xs), tol: 0.003 });
+      rows.push({ name: 'PPI 方差 $=\\Var(f)/N+\\Var(Y-f)/n$（模拟）', analytic: j * (1 - j) / N + vR / n, numeric: vr(xs), tol: 0.08, relative: true }); }
+    { const vY = 0.25, vf = 0.24, cv = 0.15, n = 100, N = 2000, V = l => l * l * vf / N + (vY - 2 * l * cv + l * l * vf) / n, grid = M.linspace(0, 1.5, 15001), vals = grid.map(V);
+      rows.push({ name: 'PPI++：$\\lambda^*$ 公式 = 方差的网格最小点', analytic: cv / ((1 + n / N) * vf), numeric: grid[vals.indexOf(Math.min(...vals))], tol: 1e-4 }); }
+    rows.push({ name: '智能体：$0.95^{20}=0.3585$', analytic: 0.3585, numeric: 0.95 ** 20, tol: 1e-4 });
+    { const R = SC.rng(12006), a = 19, b = 1, L = 20, N = 80000; let s = 0; for (let i = 0; i < N; i++) s += R.beta(a, b) ** L; let pr = 1; for (let j = 0; j < L; j++) pr *= (a + j) / (a + b + j);
+      rows.push({ name: '异质性：$\\E[p^{20}]=\\prod_j\\frac{a+j}{a+b+j}$（Beta(19,1)，模拟）', analytic: pr, numeric: s / N, tol: 0.005 }); }
+    rows.push({ name: '重试：$p\'=0.95+0.05\\times0.5\\times0.95=0.97375$', analytic: 0.97375, numeric: 0.95 + 0.05 * 0.5 * 0.95, tol: 1e-12 });
+    { const sb2 = 0.0825, sw2 = 0.165, c0 = 5, C = 2000, V = K => (c0 + K) * (sb2 + sw2 / K) / C, grid = M.linspace(0.5, 20, 19501), vals = grid.map(V);
+      rows.push({ name: '最优重复次数 $K^*=\\sqrt{c_0\\sigma_w^2/(c_1\\sigma_b^2)}=\\sqrt{10}$ = 网格最小点', analytic: Math.sqrt(10), numeric: grid[vals.indexOf(Math.min(...vals))], tol: 2e-3 });
+      rows.push({ name: '算例 5：$K=3$、$n=250$ 时 SE $=\\sqrt{0.0825/250+0.165/750}$', analytic: 0.0234521, numeric: Math.sqrt(sb2 / 250 + sw2 / 750), tol: 1e-6 }); }
+    { const R = SC.rng(12007), a = 0.9, b = 1.1, N = 80000, q = M.range(0, N).map(() => R.beta(a, b)); rows.push({ name: 'Beta 方差 $\\bar q(1-\\bar q)/(\\phi+1)$（均值 0.45、$\\phi=2$，模拟）', analytic: 0.0825, numeric: vr(q), tol: 0.002 }); }
+    { const R = SC.rng(12008), N = 40000; let s = 0; for (let i = 0; i < N; i++) s += Math.max(R.normal(), R.normal()); rows.push({ name: '赢家诅咒：$\\E[\\max(Z_1,Z_2)]=1/\\sqrt\\pi$（模拟）', analytic: 1 / Math.sqrt(Math.PI), numeric: s / N, tol: 0.015 }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

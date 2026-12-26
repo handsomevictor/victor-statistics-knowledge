@@ -1,0 +1,1906 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F09 分布距离、最优传输与双样本检验 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="F09">
+<main>
+
+<h1>F09 分布距离、最优传输与双样本检验：两个分布到底差多远</h1>
+<p class="subtitle">牛市和熊市的日收益分布有什么不同？上个月训练模型用的特征，这个月还是同一个分布吗？生成模型造出来的假行情，和真实行情像不像？这些问题都在比较两个分布，而不是两个数。只比均值和方差不够，它们只是分布的两个侧面。画两张直方图来比也不可靠，结果会随箱子的划法而变。本章系统地讲怎样给「两个分布差多远」一个数。量法有两大类：一类逐点比较密度的比值，叫 f 散度，KL 散度就是其中之一；另一类比较各种统计量的平均值，叫积分概率度量，Wasserstein 距离、MMD 和 KS 都属于它。重点是最优传输：把一堆沙子搬成另一堆的形状，最少要花多少力气？一维时有简单的公式，高维时可以写成线性规划，也可以用 Sinkhorn 迭代快速近似。最后把这些距离变成检验：用打乱标签的办法得到 $p$ 值，比较哪种检验更灵敏，并看清它们在序列相关、高维、超大样本下各自怎样出错。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>「两个分布差多少」有哪些量法？它们之间什么关系？</td><td>f 散度（KL、TV、χ²、Hellinger、JS）与积分概率度量（IPM）</td><td>3.1</td></tr>
+<tr><td>两个分布没有重叠时，为什么 KL、JS 失去意义？</td><td>f 散度只看密度比，不看「差多远」</td><td>3.1</td></tr>
+<tr><td>把一个分布「搬」成另一个，最少花多少成本？</td><td>Monge 与 Kantorovich 问题，线性规划</td><td>3.2</td></tr>
+<tr><td>一维时怎么算？</td><td>$W_p$ 的分位数公式，$W_1=\int|F-G|$，正态的闭式</td><td>3.3</td></tr>
+<tr><td>Wasserstein 距离与生成模型 WGAN（Wasserstein GAN）里的「评论家」网络有什么关系？</td><td>Kantorovich–Rubinstein 对偶：1-Lipschitz 见证函数</td><td>3.4</td></tr>
+<tr><td>高维、大样本时怎样快速近似？</td><td>熵正则最优传输与 Sinkhorn 迭代</td><td>3.5</td></tr>
+<tr><td>只有样本，怎样比较两个分布？</td><td>核均值嵌入、MMD、无偏 U 统计量、中位数带宽</td><td>3.6</td></tr>
+<tr><td>怎样把距离变成检验？哪种检验功效最高？</td><td>置换检验、能量距离、分类器检验、功效比较</td><td>3.7–3.8</td></tr>
+<tr><td>检验在实践中怎样出错？怎样监控特征漂移？</td><td>序列相关、维数、PSI 的零分布、窗口监控</td><td>3.9</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">KL 散度与 Jensen 不等式（<a href="B16-generative-models.html">B16</a>、<a href="A05-transformations-moments.html">A05</a>）</div>
+  <p>数据真正来自 $p$，你却拿 $q$ 来描述它，平均要付多大代价？KL 散度回答这个问题：</p>
+  $$\mathrm{KL}(p\|q)=\int p(x)\log\frac{p(x)}{q(x)}\,\d x$$
+  <p>在每个位置看 $p$ 是 $q$ 的几倍，取对数，再按 $p$ 加权平均。例如 $p=(0.5,0.5)$、$q=(0.9,0.1)$，$\mathrm{KL}(p\|q)=0.5\log\frac{0.5}{0.9}+0.5\log\frac{0.5}{0.1}=0.51$。两者交换再算是 0.37，所以它不对称。它也不满足三角不等式。</p>
+  <p>它不会是负的。理由是 Jensen 不等式：$\log$ 是凹函数，先取对数再平均，不超过先平均再取对数，也就是 $\E\log Z\le\log\E Z$。取 $Z=q/p$，得 $-\mathrm{KL}=\E_p\log\frac qp\le\log\E_p\frac qp=\log\int q=0$。</p>
+  <p>它可以是无穷大：只要存在 $p\gt0$ 而 $q=0$ 的区域，它就是 $+\infty$。</p>
+  <p>B16 里它出现过两次。变分自编码器（VAE）优化的是对数似然的一个下界，叫 ELBO，两者之差就是一个 KL。生成对抗网络（GAN）在判别器最优时，目标是 $-\log4+2\,\mathrm{JS}(p_d\|p_g)$，$p_d$ 是数据的分布，$p_g$ 是生成的分布。JS 散度是 KL 的对称版本，让两个分布各自和它们的平均 $m=\frac{p+q}2$ 比：$\mathrm{JS}(p\|q)=\frac12\mathrm{KL}(p\|m)+\frac12\mathrm{KL}(q\|m)$。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">分布函数、分位数函数与逆变换（<a href="A03-continuous-distributions.html">A03</a>）</div>
+  <p>分布函数（CDF）$F(x)=\P(X\le x)$ 回答「不超过 $x$ 的概率是多少」。分位数函数反过来问「概率为 $u$ 的位置在哪里」：$F^{-1}(u)=\inf\{x:F(x)\ge u\}$，$u\in(0,1)$。正态分布的分位数是 $F^{-1}(u)=\mu+\sigma\Phi^{-1}(u)$。例如日收益服从 $\N(0.15\%,2.6\%^2)$，1% 分位是 $0.15-2.6\times2.326=-5.90$，也就是最差的 1% 的日子跌幅超过 5.9%。</p>
+  <p>逆变换采样：若 $U\sim U(0,1)$，则 $F^{-1}(U)\sim F$。现在用<em>同一个</em> $U$ 同时生成 $X=F^{-1}(U)$ 与 $Y=G^{-1}(U)$。单独看，$X$ 和 $Y$ 的分布都对；合起来看，它们「同涨同跌」，因为总是取各自分布的第 $u$ 分位。3.3 节会看到，这个构造就是一维的最优搬运方案。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">经验分布函数与两样本 KS 检验（<a href="C10-nonparametric.html">C10</a>）</div>
+  <p>经验 CDF 是样本中不超过 $x$ 的比例，$\hat F_n(x)=\frac1n\sum_i\ind\{X_i\le x\}$，画出来是一级一级的台阶。两样本 KS（Kolmogorov–Smirnov）统计量是两条台阶曲线竖直方向上差得最远的那一处：$D=\sup_x|\hat F_m(x)-\hat G_n(x)|$。</p>
+  <p>差多大才算显著？如果两个分布相同而且连续，$D$ 的分布与 $F$ 是什么无关，所以有现成的临界值可用。大样本时 $\sqrt{mn/(m+n)}\,D$ 收敛到 Kolmogorov 分布，$\P(K\gt\lambda)=2\sum_{k\ge1}(-1)^{k-1}e^{-2k^2\lambda^2}$，它的 95% 分位约是 1.358。所以两组各 100 个观测时，$D$ 要超过 $1.358/\sqrt{50}\approx0.19$ 才在 5% 水平上显著。</p>
+  <p>C10 已经说明：$t$ 检验只看均值，Mann–Whitney 秩检验主要看「一组是否系统性地偏大」，两样本 KS 能看到波动率的差别。本章的 $W_1$ 与能量距离也是两条 CDF 之间的「距离」，只是换了一种量法。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">置换检验的精确性（<a href="A10-resampling.html">A10</a>）</div>
+  <p>如果两组没有差别，「谁属于哪一组」的标签就可以随便换。置换检验反复打乱标签，看真实的统计量在打乱后的结果里排在哪里。</p>
+  <p>它要求的条件叫<strong>可交换</strong>：原假设下，打乱组标签后数据的联合分布不变。设观测到的统计量是 $T_0$，$B$ 次随机置换得到 $T_1,\dots,T_B$，$p$ 值取 $p=\frac{1+\#\{b:T_b\ge T_0\}}{1+B}$。它满足 $\P_{H_0}(p\le\alpha)\le\alpha$，样本再少也成立，不需要假设数据服从什么分布。</p>
+  <p>A10 也提醒过：收益有自相关时，简单打乱标签会破坏可交换性，要整块置换。本章 3.9 节会实测这个失效有多严重。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">核函数与半正定 Gram 矩阵（<a href="B05-svm-kernels.html">B05</a>）</div>
+  <p>核函数 $k(x,y)$ 给两个点的相似程度打分。最常用的是高斯（RBF）核 $k(x,y)=\exp\!\big(-\frac{\|x-y\|^2}{2\sigma^2}\big)$：同一个点得 1 分，离得越远越接近 0 分，$\sigma$ 决定多近才算相似。B05 中写成 $e^{-\gamma\|x-y\|^2}$，$\gamma=1/(2\sigma^2)$。</p>
+  <p>核的好处是，它等于把点映到某个特征空间以后的内积 $\langle\phi(x),\phi(y)\rangle$，而你不用真的算出特征 $\phi$。什么样的函数有这个性质？当且仅当在任意一组点上，两两打分排成的 Gram 矩阵 $K_{ij}=k(x_i,x_j)$ 对称半正定。高斯核对应的 $\phi$ 是无穷维的。</p>
+  <p>B05 用核做分类。本章用它把一整个<em>分布</em>映成特征空间中的一个点，也就是特征的平均值，再量两个点相距多远。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">线性规划与拉格朗日对偶（<a href="E01-game-theory-1.html">E01</a>）</div>
+  <p>线性规划是在线性约束下让一个线性目标最小：$\min_x c\T x$，s.t. $Ax=b$，$x\ge0$。对偶是换一个角度看同一个问题：不直接找最小成本，而是找最好的下界。</p>
+  <p>怎样得到下界？给约束配上乘子 $y$，写出拉格朗日函数 $c\T x-y\T(Ax-b)$，再让 $x\ge0$ 随便取，看它最小能到多少。只要 $c-A\T y$ 有一个分量是负的，把对应的 $x_j$ 取得很大，函数值就跌到负无穷，这个下界没有用。所以要求 $c-A\T y\ge0$，这时最小值是 $b\T y$。挑最大的下界，就是对偶问题 $\max_y b\T y$，s.t. $A\T y\le c$。</p>
+  <p>弱对偶说，下界总是下界：$b\T y\le c\T x$ 对任意可行解成立。强对偶说，线性规划有可行解且最优值有限时，两边的最优值相等。这时还满足互补松弛：$x_j\gt0\Rightarrow(A\T y)_j=c_j$，用到的变量，对应的约束刚好卡住。</p>
+  <p>算一个最小的：在 $x_1+x_2=1$ 下让 $2x_1+3x_2$ 最小，最优是 $x=(1,0)$，成本 2。对偶是在 $y\le2$、$y\le3$ 下让 $y$ 最大，答案也是 2。$x_1$ 被用到了，它的约束 $y\le2$ 刚好卡住。E01 的零和博弈、B05 的支持向量机（SVM）对偶、带约束最优点要满足的 KKT 条件，都用这套工具。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">AUC 与逻辑回归（<a href="B02-model-evaluation.html">B02</a>、<a href="B04-classification.html">B04</a>）</div>
+  <p>怎样衡量一个二分类器？可以看它在留出集上的准确率，也可以看 AUC，也就是 ROC 曲线下的面积。AUC $=\P(S^+\gt S^-)$：随机挑一个正例和一个负例，正例打分 $S^+$ 高于负例打分 $S^-$ 的概率。随机打分时它是 0.5。逻辑回归 $\P(y=1\mid x)=\sigma(\beta\T x)$ 输出「属于类别 1」的概率，用交叉熵损失拟合。</p>
+  <p>B18 的「对抗验证」训练一个分类器，区分样本来自训练期还是测试期。AUC 明显高于 0.5，说明两个时期分得开，也就是分布漂移了。这就是 3.8 节分类器双样本检验的雏形。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>支撑</td><td>support</td><td>分布可能取到值的范围。$U(0,1)$ 的支撑是 0 到 1 这一段</td></tr>
+<tr><td>f 散度</td><td>f-divergence</td><td>逐点比较两个密度的比值，再加权平均：$D_f(P\|Q)=\int q\,f(p/q)$，$f$ 凸且 $f(1)=0$</td></tr>
+<tr><td>总变差距离</td><td>total variation (TV)</td><td>同一个事件，两个分布给出的概率最多差多少：$\sup_A|P(A)-Q(A)|=\frac12\int|p-q|$</td></tr>
+<tr><td>Hellinger 距离</td><td>Hellinger distance</td><td>比较密度的平方根：$H^2=\frac12\int(\sqrt p-\sqrt q)^2$，取值 $[0,1]$</td></tr>
+<tr><td>积分概率度量</td><td>integral probability metric (IPM)</td><td>在一族「检测函数」里，找两边平均值差得最多的那个：$\sup_{f\in\mathcal F}|\E_Pf-\E_Qf|$</td></tr>
+<tr><td>见证函数</td><td>witness function</td><td>上一行里差得最多的那个 $f$。它告诉你两个分布差在哪里</td></tr>
+<tr><td>耦合</td><td>coupling</td><td>一个「运输方案」：从哪里运多少到哪里。数学上是边际分别为 $P$ 和 $Q$ 的联合分布 $\pi$</td></tr>
+<tr><td>最优传输</td><td>optimal transport (OT)</td><td>在所有运输方案里找平均成本 $\E_\pi c(X,Y)$ 最小的</td></tr>
+<tr><td>Wasserstein 距离</td><td>Wasserstein / earth mover's distance</td><td>把一堆沙子搬成另一堆的形状，最少要花多少力气：$W_p=(\inf_\pi\E_\pi\|X-Y\|^p)^{1/p}$，单位与 $X$ 相同</td></tr>
+<tr><td>推前测度</td><td>push-forward</td><td>$T_\#P$：把每个 $X\sim P$ 都搬到 $T(X)$ 以后得到的分布</td></tr>
+<tr><td>Lipschitz 函数</td><td>Lipschitz function</td><td>变化速度有上限的函数：$|f(x)-f(y)|\le L\|x-y\|$；$L=1$ 时称 1-Lipschitz，一维时就是斜率不超过 1</td></tr>
+<tr><td>熵正则</td><td>entropic regularization</td><td>在 OT 目标上减去 $\varepsilon$ 倍的方案熵，鼓励把货分散着运，使解变得光滑、唯一、易算</td></tr>
+<tr><td>Sinkhorn 迭代</td><td>Sinkhorn–Knopp iterations</td><td>轮流缩放矩阵的行与列，直到行和、列和都对</td></tr>
+<tr><td>再生核希尔伯特空间</td><td>reproducing kernel Hilbert space (RKHS)</td><td>由核函数的「小山包」加权拼出来的所有函数，连同它们的极限；它的范数 $\|f\|_{\mathcal H}$ 量函数有多起伏</td></tr>
+<tr><td>核均值嵌入</td><td>kernel mean embedding</td><td>$\mu_P=\E_P\,k(X,\cdot)$：在每个样本上放一个小山包再取平均，把分布变成 RKHS 中的一个点</td></tr>
+<tr><td>最大均值差异</td><td>maximum mean discrepancy (MMD)</td><td>两个嵌入之间的距离 $\|\mu_P-\mu_Q\|_{\mathcal H}$；也是 RKHS 单位球上的 IPM</td></tr>
+<tr><td>特征核</td><td>characteristic kernel</td><td>不同的分布一定映到不同的点（$P\mapsto\mu_P$ 是单射）的核，如高斯核。此时 MMD $=0\iff P=Q$</td></tr>
+<tr><td>U 统计量</td><td>U-statistic</td><td>对所有「两个不同观测」的组合取平均，不让观测和自己配对，因此无偏</td></tr>
+<tr><td>能量距离</td><td>energy distance</td><td>组间平均距离比组内平均距离大多少：$2\E|X-Y|-\E|X-X'|-\E|Y-Y'|$；一维时等于 $2\int(F-G)^2$</td></tr>
+<tr><td>分类器双样本检验</td><td>classifier two-sample test (C2ST)</td><td>训练分类器区分两组样本，留出集准确率显著高于 1/2 即拒绝「分布相同」</td></tr>
+<tr><td>群体稳定性指数</td><td>population stability index (PSI)</td><td>分箱后的对称 KL：$\sum(q_i-p_i)\log(q_i/p_i)$，业界常用的漂移指标</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A03：CDF、分位数函数、逆变换采样</li>
+      <li>A08、A10：假设检验、功效、置换检验</li>
+      <li>B05：核函数、Gram 矩阵、拉格朗日对偶</li>
+      <li>C10：经验分布函数与两样本 KS 检验</li>
+      <li>B16：KL 散度、GAN 与 JS 散度</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>说出 f 散度与 IPM 两类距离各自看到什么、看不到什么，写出它们之间的不等式</li>
+      <li>手算离散分布的 KL、TV、Hellinger、χ² 与 $W_1$，写出并求解小规模的最优传输线性规划</li>
+      <li>用分位数公式算一维 $W_p$，推导正态分布的 $W_2$ 闭式，解释 Kantorovich–Rubinstein 对偶</li>
+      <li>推导并实现 Sinkhorn 迭代，理解 $\varepsilon$ 在偏差与速度之间的权衡</li>
+      <li>计算 MMD 与能量距离的无偏估计，做置换检验，选择核带宽</li>
+      <li>为漂移监控选择检验，识别序列相关、维数和超大样本造成的误判</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：比较两个分布，而不是两个数</h2>
+<p>假设你手里有 BTC 在一段「牛市」和一段「熊市」里各 500 天的日收益。数据是模拟的：牛市日波动约 2.6%，对应年化约 50%；熊市日波动约 4.0%，年化约 76%。两段都用自由度 5 的 $t$ 分布生成，极端涨跌比正态分布多。均值只差 0.25 个百分点。风控同事问：「两个时期的收益分布一样吗？差多少？」</p>
+<p>最常见的三种回答都有问题。</p>
+<ol>
+  <li><strong>对均值做 $t$ 检验。</strong>Python [1] 中 $p=0.22$，「没有显著差别」。但两份样本里，熊市的波动率是牛市的 1.6 倍，任何做仓位管理的人都不会说它们一样。</li>
+  <li><strong>分别估计均值、方差、偏度、峰度，再逐个比较。</strong>这等于做了四次检验，而且它们只是分布的几个侧面。3.8 节有一个例子，两个分布的均值、方差都相同，形状却完全不同。</li>
+  <li><strong>各画一个直方图，再算 KL 散度。</strong>结果取决于箱子怎么分。只要某个箱子里熊市有观测、牛市没有，$\mathrm{KL}(\text{熊}\|\text{牛})$ 就是无穷大。</li>
+</ol>
+<p>本章的回答分两步。</p>
+<p><strong>第一步，给「两个分布之间的距离」一个有含义的数。</strong>最自然的一种是<strong>搬土距离</strong>。把牛市的收益分布想象成一堆沙子，熊市的分布是另一堆形状不同的沙子。现在把前一堆重新堆成后一堆的形状，每粒沙子要移动若干个百分点。用最省力的搬法，每粒沙子平均移动的距离就是 Wasserstein 距离 $W_1$。它的单位就是收益的单位。Python [1] 中 $W_1=1.26\%$，意思是：平均而言，要把每一天的收益挪动 1.26 个百分点，才能让牛市的收益分布变成熊市的。</p>
+<p><strong>第二步，判断这个距离是不是只是抽样噪声。</strong>就算两个时期的分布完全相同，抽出来的两份样本也不会一模一样，算出的距离总大于 0。所以要问：如果分布相同，距离通常会有多大？办法是把时期标签打乱，重算很多次距离，看真实的那个数在里面算不算大。本章的几种距离都可以这样做成检验。也有不用打乱的：KS 检验比较两条分布函数，有现成的临界值。Python [1] 中 KS 检验的 $p=4\times10^{-6}$，明确拒绝了「分布相同」。</p>
+<p>与传统市场相比，加密市场的分布比较有两点特殊，它们贯穿本章：</p>
+<ul>
+  <li><strong>体制切换更频繁、更剧烈。</strong>杠杆清算、交易所事件、监管消息，都能让收益的波动率与尾部在几周内改变。因此人们更常问「分布是否变了」，而不只是「均值是否变了」。</li>
+  <li><strong>样本量很大。</strong>7×24 小时交易，分钟级数据动辄几十万条。这时任何微小的差别都会「显著」，需要一个有单位、可解释的距离，来判断差别到底大不大。</li>
+</ul>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 两大家族：f 散度与积分概率度量</h3>
+<p>比较两个分布的量法有很多，名字也多。好在它们大都来自两条思路。先看一个小例子。收益只有三档：跌、平、涨，记作 0、1、2。$P$ 给三档的概率是 $(0.5,0.3,0.2)$，$Q$ 给的是 $(0.2,0.3,0.5)$。</p>
+<ul>
+  <li><strong>纵向</strong>比较：站在每一档上，看两个概率的比值。「跌」这一档，$P$ 是 $Q$ 的 $0.5/0.2=2.5$ 倍；「涨」这一档是 0.4 倍。把各档的比值汇总成一个数，就是 f 散度。</li>
+  <li><strong>横向</strong>比较：选一个统计量，看它在两个分布下的平均值差多少。选「收益本身」，平均值是 0.7 和 1.3，差 0.6。选「是不是跌」，平均值是 0.5 和 0.2，差 0.3。在一族统计量里挑差得最多的那个，就是积分概率度量。</li>
+</ul>
+<p>写成一般形式。设 $P,Q$ 是同一空间上的两个概率分布，密度（或概率质量）为 $p,q$。纵向比较看比值 $p(x)/q(x)$。横向比较找一个「检测函数」，看它的平均值差。</p>
+
+<div class="box def" id="fx-1">
+  <div class="box-title">f 散度</div>
+  <p>设 $f:(0,\infty)\to\R$ 为凸函数且 $f(1)=0$。$P$ 相对于 $Q$ 的 f 散度为</p>
+  $$D_f(P\|Q)=\int q(x)\,f\!\Big(\frac{p(x)}{q(x)}\Big)\,\d x .$$
+  <p>常见的取法：</p>
+  <ul>
+    <li>$f(t)=t\log t$ 得 KL$(P\|Q)$；$f(t)=-\log t$ 得 KL$(Q\|P)$。</li>
+    <li>$f(t)=\frac12|t-1|$ 得总变差 $\mathrm{TV}=\frac12\int|p-q|$。</li>
+    <li>$f(t)=(t-1)^2$ 得 $\chi^2(P\|Q)=\int\frac{(p-q)^2}{q}$。</li>
+    <li>$f(t)=\frac12(\sqrt t-1)^2$ 得 Hellinger 平方 $H^2=\frac12\int(\sqrt p-\sqrt q)^2$。</li>
+    <li>$f(t)=\frac12\big[t\log t-(1+t)\log\frac{1+t}2\big]$ 得 JS 散度，也就是前置回顾里两个分布各自和平均分布比的那个量。</li>
+  </ul>
+</div>
+<p>这个式子分三步读：先算密度比 $t=p/q$，再用 $f$ 给这个比值打分，最后按 $q$ 加权平均。比值等于 1，说明两边在这里一样，$f(1)=0$，不扣分。换一个 $f$，只是换一种打分规则。TV 最好解释：它等于「同一个事件，两个分布给出的概率最多差多少」。上面的例子里 TV 是 0.3，事件「跌」就达到了这个差距。</p>
+<p>为什么 f 散度总是非负、且 $P=Q$ 时为 0？关键是 $f$ 是凸的，可以用 Jensen 不等式：对碗形的函数，先代入再平均，不会小于先平均再代入。</p>
+<div class="derive">
+$$
+\begin{aligned}
+D_f(P\|Q) &= \E_Q\Big[f\Big(\frac{p(X)}{q(X)}\Big)\Big] && \text{定义，期望对 }X\sim Q\text{ 取（先假设 }q\gt0\text{ 处处成立）} \\
+&\ge f\Big(\E_Q\Big[\frac{p(X)}{q(X)}\Big]\Big) && \text{Jensen 不等式：}f\text{ 是凸的} \\
+&= f\Big(\int q\,\frac pq\,\d x\Big)=f(1)=0 && q\text{ 约掉，剩下 }p\text{ 的积分，等于 1}
+\end{aligned}
+$$
+</div>
+<p>当 $f$ 严格凸时，等号成立当且仅当 $p/q$ 几乎处处是常数。两个密度的积分都是 1，这个常数只能是 1，所以 $P=Q$。</p>
+<p>如果有一块区域 $p\gt0$、$q=0$ 呢？这时比值 $t=p/q$ 是无穷大。把 $q\,f(p/q)$ 改写成 $p\cdot f(t)/t$，再让 $t$ 趋于无穷，按惯例就取 $p\cdot\lim_{t\to\infty}f(t)/t$。对 KL 和 χ²，这个极限是 $+\infty$。对 TV 和 Hellinger，它是 $\frac12p$。所以 TV 和 $H^2$ 永远有界（$\le1$），KL 和 χ² 可以是无穷大。</p>
+<p>几种 f 散度的数值不同，但不是互不相干。下面这串不等式说明，知道其中一个很小，能推出别的什么（$P,Q$ 任意）：</p>
+<div class="box prop" id="fx-2">
+  <div class="box-title">f 散度之间的不等式</div>
+  $$H^2\le\mathrm{TV}\le\sqrt2\,H,\qquad \mathrm{TV}\le\sqrt{\tfrac12\mathrm{KL}(P\|Q)}\ \ (\text{Pinsker}),\qquad \mathrm{KL}(P\|Q)\le\log\big(1+\chi^2(P\|Q)\big)\le\chi^2(P\|Q).$$
+  <p>含义：KL 或 χ² 小，就保证 TV 小，也就是任何事件的概率都差不多。反过来不成立：TV 很小时，KL 仍可以是无穷大。</p>
+</div>
+<p>最后一个不等式只要用一次 Jensen。先把对数移到期望外面：</p>
+$$\mathrm{KL}(P\|Q)=\E_P\log\frac pq\le\log\E_P\frac pq=\log\int\frac{p^2}{q}=\log(1+\chi^2)$$
+<p>最后一步用到 $\int\frac{p^2}q=\int\frac{(p-q)^2}{q}+2\int p-\int q=\chi^2+1$，把 $(p-q)^2$ 展开就能核对。再由 $\log(1+u)\le u$ 得到第二个不等号。Pinsker 不等式的证明较长，要先对两点分布证明，再推广到一般分布，这里只用它的结论。</p>
+
+<p>现在看横向比较。注意下面框里的 $f$ 和 f 散度里的 $f$ 不是同一个东西。f 散度的 $f$ 给比值 $p/q$ 打分；这里的 $f$ 是检测函数，直接作用在数据 $x$ 上，例如 $f(x)=x$ 就是看均值。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">积分概率度量（IPM）</div>
+  <p>给定一族实值函数 $\mathcal F$，</p>
+  $$\gamma_{\mathcal F}(P,Q)=\sup_{f\in\mathcal F}\big|\E_Pf(X)-\E_Qf(Y)\big|.$$
+  <p>不同的 $\mathcal F$ 给出不同的距离：</p>
+  <ul>
+    <li>$\mathcal F=\{f:\|f\|_\infty\le\frac12\}$，取值不超出 $\pm\frac12$ 的函数，得 TV。它同时是 f 散度和 IPM。</li>
+    <li>$\mathcal F=\{\ind\{\cdot\le t\}:t\in\R\}$，「是否不超过 $t$」，得 KS 距离 $\sup_t|F(t)-G(t)|$。</li>
+    <li>$\mathcal F=\{f:f\text{ 是 1-Lipschitz}\}$，斜率不超过 1 的函数，得 Wasserstein-1 距离 $W_1$（3.4 节）。</li>
+    <li>$\mathcal F=\{f:\|f\|_{\mathcal H}\le1\}$，RKHS 单位球，也就是由核函数拼成、起伏受限的光滑函数，得 MMD（3.6 节）。</li>
+  </ul>
+</div>
+<p>可以把 $\mathcal F$ 想成你手里的一套检测工具，距离就是其中最灵敏的那件测出的差别。为什么要限制 $\mathcal F$？因为不设限的话，把 $f$ 放大一千倍，期望差也放大一千倍，没有意义。</p>
+<p>$\mathcal F$ 越大，能看出的差别越多，但也越难从有限样本估计准：工具太多，总有一件会把抽样噪声当成差别。3.9 节会看到，$W_1$ 的 $\mathcal F$ 在高维时太大，估计误差随维数爆炸。MMD 的 $\mathcal F$ 受 RKHS 范数约束，核有界时估计误差始终是 $n^{-1/2}$ 的量级。</p>
+<p>两类距离还有一个根本差别：用不用「$x$ 与 $y$ 相距多远」这个信息。f 散度只比较同一点 $x$ 上的两个密度，把 $x$ 挪到别处，结果不变。Lipschitz 函数和光滑的核函数则不同，它们在相邻的点上取值相近，所以「搬到隔壁」和「搬到很远」不一样。下面的算例和两个图把这一点具体化。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：三点分布上的五种距离</div>
+  <p>收益被离散成三档 $\{0,1,2\}$（例如「跌 / 平 / 涨」，档距 1 个单位）。$P=(0.5,0.3,0.2)$，$Q=(0.2,0.3,0.5)$。</p>
+  <p class="step"><b>第 1 步</b>KL：$\mathrm{KL}(P\|Q)=0.5\log\frac{0.5}{0.2}+0.3\log1+0.2\log\frac{0.2}{0.5}=0.5(0.9163)+0.2(-0.9163)=0.2749$。由于 $P,Q$ 恰好互为反序，$\mathrm{KL}(Q\|P)$ 也是 0.2749。这是巧合，一般两者不等。</p>
+  <p class="step"><b>第 2 步</b>TV：$\frac12(|0.5-0.2|+0+|0.2-0.5|)=0.3$。Hellinger：$H^2=\frac12\cdot2(\sqrt{0.5}-\sqrt{0.2})^2=(0.7071-0.4472)^2=0.0675$。χ²：$\frac{0.3^2}{0.2}+\frac{0.3^2}{0.5}=0.45+0.18=0.63$。</p>
+  <p class="step"><b>第 3 步</b>检查不等式：$H^2=0.068\le\mathrm{TV}=0.3\le\sqrt2H=0.368$；Pinsker $\sqrt{0.2749/2}=0.371\ge0.3$；$\log(1+0.63)=0.489\ge0.2749$。全部成立。</p>
+  <p class="step"><b>第 4 步</b>$W_1$。3.3 节会推导一维公式 $W_1=\sum|F-G|\times$ 档距，$F$、$G$ 是累积概率：$F=(0.5,0.8,1)$，$G=(0.2,0.5,1)$，$W_1=|0.5-0.2|+|0.8-0.5|=0.6$。直接想也一样：要把 0.3 的质量从「跌」挪到「涨」，距离 2，成本 $0.3\times2=0.6$。</p>
+  <p class="step"><b>第 5 步</b>把三档的位置改成 $\{0,1,10\}$，第三档是极端上涨。所有 f 散度都不变，因为它们只看每一档的概率。$W_1$ 变成 $0.3\times1+0.3\times9=3.0$：「涨」搬远了，要多花力气。这就是「f 散度对几何视而不见」。图 3 中可以复现第 1–4 步的数值，Python [2] 也算了一次。</p>
+</div>
+
+<div class="viz" id="viz-dist">
+  <p class="viz-title"><span class="viz-no">图 1</span>同一对分布，各种距离</p>
+  <p class="viz-desc">这张图让你看到：不同的距离对「哪一种差别」的敏感程度不同。$P=\N(0,1)$ 固定（灰）。$Q$（橙）的均值 $\delta$、标准差 $s$ 与形状可调；三种形状都标准化到均值 $\delta$、标准差 $s$。左：两条密度。右：在细网格上数值计算的 11 种距离，纵轴是对数刻度，数值超过 $10^4$ 的记为 ∞。蓝柱是 f 散度。橙柱是其余几种，不全是 IPM：KS、$W_1$ 是 IPM；MMD 也是，但画的是平方；能量距离是一种 MMD²（3.7 节）；$W_2$ 来自最优传输，不是 IPM。MMD 用高斯核，$\sigma=1$。</p>
+  <div class="controls" id="ctl-dist"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dist-d"></div>
+    <div class="sc-chart" id="ch-dist-b"></div>
+  </div>
+  <div id="ro-dist"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>形状选「正态」，$s$ 设为 1，只拖动 $\delta$。再把 $\delta$ 设为 0，只拖动 $s$。两次都比较读数中的 $\mathrm{KL}(P\|Q)$ 与 $\mathrm{KL}(Q\|P)$。</li>
+      <li>$\delta=0$、$s=1$，在「正态」「$t_3$」「双峰」之间切换。这时均值、方差都与 $P$ 相同，只有形状不同。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>只平移时，两个 KL 相等，都是 $\delta^2/2$；$W_1=W_2=|\delta|$，正好是搬动的距离。</li>
+      <li>只改标准差时，两个 KL 不等。$s=2$ 时 $\mathrm{KL}(P\|Q)=0.32$，$\mathrm{KL}(Q\|P)=0.81$。原因是 $Q$ 更宽，它常落在 $P$ 认为几乎不可能的地方，用 $P$ 去描述 $Q$ 的代价更大。这时 $W_2=|s-1|=1$。</li>
+      <li>换成 $t_3$ 或双峰，所有距离都从 0 变成正数，但谁更远，各有说法。$W_2$ 认为 $t_3$ 更远：$t_3$ 时 $W_2=0.42$，双峰时只有 $W_2=0.24$，因为 $t_3$ 的极端值要搬很远，平方又把它放大。TV 认为双峰更远：0.26 对 0.19，因为双峰在 0 附近挖了一个坑，很多概率被挪动，只是挪得不远。$W_1$ 认为差不多：$t_3$ 时 $W_1=0.22$，双峰约 0.21。</li>
+      <li>KS 比较的是累积概率。密度有高有低，累积起来会抵消一部分，所以数值小得多：$t_3$ 时 KS $=0.087$，不到 TV 的一半。</li>
+      <li>尾部也决定了 KL 和 χ²。$t_3$ 的尾部比 $P$ 厚，所以 $\mathrm{KL}(Q\|P)=0.19$ 大于 $\mathrm{KL}(P\|Q)=0.10$。双峰由两个窄峰组成，尾部比 $P$ 薄得多，$\chi^2(P\|Q)$ 是无穷大。</li>
+      <li>读数中的不等式（Pinsker、$H^2\le\mathrm{TV}\le\sqrt2H$）在任何设置下都成立。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-geo">
+  <p class="viz-title"><span class="viz-no">图 2</span>支撑不重叠时，f 散度失去「远近」</p>
+  <p class="viz-desc">两个分布分开以后再拉远，哪些距离还会继续变大？$P=U(0,1)$，$Q=U(\theta,\theta+1)$，$\theta$ 是平移量。两者都可以加上一点高斯噪声 $\N(0,\tau^2)$ 来「抹平」边界。左：两个密度。右：横轴是 $\theta$，曲线是 TV、$H^2$、$\mathrm{JS}/\log2$ 与 $W_1$。前三个用左轴，都在 $[0,1]$ 内；$W_1$ 用右轴。竖线是当前的 $\theta$。</p>
+  <div class="controls" id="ctl-geo"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-geo-d"></div>
+    <div class="sc-chart" id="ch-geo-c"></div>
+  </div>
+  <div id="ro-geo"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\tau=0$，把 $\theta$ 从 0.5 拖到 1.5 再到 3。</li>
+      <li>把 $\tau$ 调到 0.2，重复一次。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\tau=0$ 时，只要 $\theta\gt0$，就有一段是 $P$ 有而 $Q$ 没有的，$\mathrm{KL}=\infty$。$\theta\ge1$ 后两段完全分开，TV、$H^2$、JS 都卡在最大值，$\theta=1.5$ 与 $\theta=3$「一样远」。$W_1=\theta$ 则一直线性增长。</li>
+      <li>这就是 B16 讲过的「饱和」，换成距离来看。判别器最优时，GAN 的目标由 JS 散度决定（见前置回顾）。生成分布与数据分布不重叠时，把生成分布挪近一点，JS 散度也不变，它对生成器参数的梯度是 0，生成器不知道该往哪边改。WGAN 改用 $W_1$，挪近一点距离就变小一点，梯度始终指向「把分布挪过去」的方向。</li>
+      <li>加噪声 $\tau=0.2$ 后，两边处处都有一点密度，KL 变成有限值，曲线在 $\theta=1$ 附近变得光滑。但 $\theta$ 大于约 2 后 TV、JS 仍然饱和。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) $\mathrm{TV}(P,Q)=0.02$ 能否推出 KL 很小？反过来呢？(b) KS 距离是 f 散度还是 IPM？它对应的函数族是什么？(c) 为什么 Hellinger 距离和 TV 总是有限的，而 KL 可以无穷？</p>
+  <p><strong>答</strong>：(a) 不能。在 $q=0$ 的小区域上放 0.02 的 $p$ 质量，TV $=0.02$，而 KL $=\infty$。反过来可以：由 Pinsker，$\mathrm{KL}\le\epsilon$ 推出 $\mathrm{TV}\le\sqrt{\epsilon/2}$。(b) IPM，函数族是「是否不超过 $t$」这类指示函数 $\{\ind\{x\le t\}\}$，它的期望就是 CDF 在 $t$ 处的值。(c) 看 $q=0$ 处每单位 $p$ 质量扣多少分，也就是 $t\to\infty$ 时的 $f(t)/t$。TV、Hellinger 都趋于 $\frac12$，有界；KL 的 $t\log t/t=\log t\to\infty$。</p>
+</details>
+
+<h3>3.2 最优传输：Monge 与 Kantorovich</h3>
+<p>上一节看到，想让距离反映「远近」，就要把搬动的路程算进去。这一节把「搬」这件事写成数学。</p>
+<p>Monge（1781）的问题是：把一堆土（分布 $P$）搬到一个坑里（分布 $Q$），每单位土从 $x$ 搬到 $y$ 花费 $c(x,y)$，例如 $|x-y|$。怎样搬最省力？他用一个<strong>运输映射</strong> $T$ 描述搬法：$x$ 处的土全部搬到 $T(x)$。约束是搬完以后的形状恰好是 $Q$，也就是 $X\sim P$ 时 $T(X)\sim Q$，记作 $T_\#P=Q$。在所有这样的搬法里，让平均花费最小：</p>
+$$\text{(Monge)}\qquad\inf_{T:\,T_\#P=Q}\ \E_P\,c\big(X,T(X)\big).$$
+<p>Monge 问题有时没有解。例如所有的土都堆在 0 处，$P$ 是一个点质量 $\delta_0$；而目标是左右各一半，$Q$ 是 $\frac12\delta_{-1}+\frac12\delta_1$。一个映射只能把 0 送到一个地方，无法把这堆土「拆开」。</p>
+<p>Kantorovich（1942）允许拆分。他用一个联合分布 $\pi(x,y)$ 表示「从 $x$ 运到 $y$ 的质量」。要求只有两条：从每个 $x$ 运出的总量等于 $P$ 在那里的量，运到每个 $y$ 的总量等于 $Q$ 在那里的量。也就是说，$\pi$ 的两个边际分别是 $P$ 和 $Q$。</p>
+
+<div class="box def" id="fx-4">
+  <div class="box-title">Kantorovich 问题与 Wasserstein 距离</div>
+  <p>记 $\Pi(P,Q)$ 为所有边际为 $P$、$Q$ 的联合分布（耦合）。对 $p\ge1$ 和距离 $d$，</p>
+  $$W_p(P,Q)=\Big(\inf_{\pi\in\Pi(P,Q)}\E_{(X,Y)\sim\pi}\,d(X,Y)^p\Big)^{1/p}.$$
+  <p>在 $p$ 阶矩有限的分布上，$W_p$ 是一个真正的距离（非负、对称、$W_p=0\iff P=Q$、满足三角不等式），并且 $W_p(P_n,P)\to0$ 等价于 $P_n$ 依分布收敛到 $P$ 且 $p$ 阶矩收敛。离散情形 $P=\sum_ia_i\delta_{x_i}$，$Q=\sum_jb_j\delta_{y_j}$，它是一个线性规划：</p>
+  $$\min_{\pi\in\R^{m\times n}}\ \sum_{i,j}C_{ij}\pi_{ij}\quad\text{s.t.}\quad\sum_j\pi_{ij}=a_i,\ \ \sum_i\pi_{ij}=b_j,\ \ \pi_{ij}\ge0,\qquad C_{ij}=d(x_i,y_j)^p .$$
+</div>
+<p>这里的 $p$ 是次方数，常取 1 或 2，和 3.1 节的密度 $p(x)$ 无关。$W_p$ 的意思是：用最省的方案搬，搬运距离的 $p$ 次方平均是多少，最后开 $p$ 次方根，把单位变回距离。$p=1$ 就是平均搬运距离。$p=2$ 更怕长途：同样的总路程，一次搬很远比分几次搬近要贵。框里还有一句「依分布收敛且 $p$ 阶矩收敛」：前一半说 CDF 逐点靠近，后一半说没有少量质量偷偷跑到很远的地方。所以 $W_p$ 小，形状和尾部都要接近。</p>
+<p>框里的线性规划把 $\pi$ 写成一张表。行是 $P$ 的各个点，列是 $Q$ 的各个点，格子 $\pi_{ij}$ 是从 $x_i$ 运到 $y_j$ 的量，$C_{ij}$ 是单价。行和必须等于 $a_i$，列和必须等于 $b_j$，目标是总运费最小。</p>
+<p>最优方案长什么样？这张表有 $mn$ 个格子，$m+n$ 个等式约束。行和加起来是 1，列和加起来也是 1，所以有一个约束是多余的，真正独立的是 $m+n-1$ 个。满足约束的方案组成一个多面体，叫「运输多面体」。线性目标的最优值一定能在它的某个顶点取到，而顶点上非零的格子不会比独立约束多，最多 $m+n-1$ 个。所以总有一个很稀疏的最优方案。</p>
+<p>特别地，两边点数相同（$m=n$）且权重都为 $1/n$ 时，把表乘以 $n$，顶点恰好是置换矩阵：每行每列只有一个 1（Birkhoff–von Neumann 定理）。这时每个点整个搬到另一个点，不需要拆分，Monge 映射存在。问题变成「给 $n$ 个人分配 $n$ 件工作」，叫<strong>指派问题</strong>，可以用匈牙利算法以 $O(n^3)$ 求解。Python [3] 用 <code>scipy.optimize.linprog</code> 解了 8 对 8 个二维点的问题，线性规划（LP）的方案恰有 8 个非零元素，与 <code>linear_sum_assignment</code> 的成本一致。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：最优方案何时唯一</div>
+  <p>沿用算例 1：$P=(0.5,0.3,0.2)$，$Q=(0.2,0.3,0.5)$，位置 $\{0,1,2\}$。考虑一族可行方案，行是 $P$ 的点，列是 $Q$ 的点，$t\in[0,0.3]$：</p>
+  $$\pi(t)=\begin{pmatrix}0.2&0.3-t&t\\0&t&0.3-t\\0&0&0.2\end{pmatrix}.$$
+  <p>右上角的 $t$ 是「直接从 0 运到 2」的量，其余的分两段接力。</p>
+  <p class="step"><b>第 1 步</b>检查边际：行和 $0.5,\ 0.3,\ 0.2$；列和 $0.2,\ 0.3,\ 0.5$。对任意 $t$ 都可行。</p>
+  <p class="step"><b>第 2 步</b>$p=1$ 的成本（$C_{ij}=|i-j|$）：$(0.3-t)\cdot1+t\cdot2+t\cdot0+(0.3-t)\cdot1=0.6$，与 $t$ 无关。「先把 0.3 从 0 挪到 1，再把另外 0.3 从 1 挪到 2」与「直接把 0.3 从 0 挪到 2」花费相同。$W_1=0.6$，最优方案不唯一。</p>
+  <p class="step"><b>第 3 步</b>$p=2$ 的成本（$C_{ij}=(i-j)^2$）：$(0.3-t)\cdot1+t\cdot4+(0.3-t)\cdot1=0.6+2t$，在 $t=0$ 处唯一最小，$W_2^2=0.6$，$W_2=0.775$。平方成本惩罚长距离运输，所以「接力」比「一步到位」便宜。</p>
+  <p class="step"><b>第 4 步</b>换个办法核对 $W_1$（道理见 3.4 节）。取函数 $f=(2,1,0)$，它每走一档下降 1，斜率是 $-1$，满足 1-Lipschitz。它的期望差是 $\E_Pf-\E_Qf=(1+0.3+0)-(0.4+0.3+0)=0.6=W_1$。Python [3] 中 <code>linprog</code> 返回的对偶变量恰好是 $f=(2,1,0)$、$g=-f$。</p>
+  <p>在图 3 中拖动 $t$ 并切换 $p$ 可以复现这些数字。</p>
+</div>
+
+<div class="viz" id="viz-lp">
+  <p class="viz-title"><span class="viz-no">图 3</span>离散最优传输：方案、成本与边际</p>
+  <p class="viz-desc">算例 2 的三点问题，看看「怎么搬」和「花多少」的关系。左：上排是 $P$ 的三个点，下排是 $Q$ 的三个点，圆越大质量越多。连线是方案 $\pi(t)$ 中的运输，线越宽运得越多，旁边标着数值；竖直灰线是原地不动的质量。右：方案矩阵的热图。读数给出成本、边际检查与算例 1 的各种散度。</p>
+  <div class="controls" id="ctl-lp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-lp-a"></div>
+    <div class="sc-chart" id="ch-lp-h"></div>
+  </div>
+  <div id="ro-lp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>成本选 $p=1$，把 $t$ 从 0 拖到 0.3，看读数里的成本。</li>
+      <li>切到 $p=2$ 重复。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p=1$ 时成本恒为 0.6 $=\sum|F-G|$，所有 $t$ 都是最优方案。$p=2$ 时成本是 $0.6+2t$，只有 $t=0$ 最优，也就是两次「接力」的方案。</li>
+      <li>$t=0$ 的方案在两种 $p$ 下都最优。它是「按顺序配对」的方案：左边的土去左边的坑，右边的土去右边的坑，路线不交叉。一维、凸成本时，这样搬永远最优，3.3 节会证明。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 一维：分位数公式</h3>
+<p>比较收益这样的单个变量时，不用解线性规划。一维的最优搬法有现成的答案：按顺序配对，最差的 1% 对最差的 1%，中位数对中位数。这是本章在实践中最常用的结论。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">一维 Wasserstein 距离</div>
+  <p>设 $P,Q$ 是 $\R$ 上 $p$ 阶矩有限的分布，CDF 为 $F,G$，$p\ge1$。则单调（同分位）耦合 $(F^{-1}(U),G^{-1}(U))$，$U\sim U(0,1)$，是最优的，并且</p>
+  $$W_p^p(P,Q)=\int_0^1\big|F^{-1}(u)-G^{-1}(u)\big|^p\,\d u,\qquad W_1(P,Q)=\int_{-\infty}^{\infty}\big|F(x)-G(x)\big|\,\d x .$$
+  <p>两个等样本量的样本 $x_1,\dots,x_n$ 与 $y_1,\dots,y_n$：$W_p^p(\hat P_n,\hat Q_n)=\frac1n\sum_i|x_{(i)}-y_{(i)}|^p$，也就是各自排序后逐对配对。条件 $p\ge1$（成本 $|x-y|^p$ 是 $x-y$ 的凸函数）是必要的：$p\lt1$ 时单调耦合不一定最优。</p>
+</div>
+<p>为什么不交叉就最省？先看四个数。$x$ 是 0 和 1，$y$ 是 2 和 4，成本取平方。顺序配对的成本是 $(0-2)^2+(1-4)^2=13$，交叉配对是 $(0-4)^2+(1-2)^2=17$。交叉时有一趟特别远，平方把它放大了。下面把这件事推广成证明。思路是：先说明单调耦合是一个合格的方案，再说明任何交叉都可以拆掉而不加价，最后把 $W_1$ 换成 CDF 的写法。</p>
+<p><strong>(i) 单调耦合可行。</strong>由逆变换（A03），$F^{-1}(U)\sim P$，$G^{-1}(U)\sim Q$，所以它属于 $\Pi(P,Q)$。它的成本为 $\int_0^1|F^{-1}(u)-G^{-1}(u)|^p\d u$。最优成本不会比它高，这给出 $W_p^p$ 的上界。</p>
+<p><strong>(ii) 交叉配对总可以改进。</strong>取凸函数 $h$（这里 $h(z)=|z|^p$）和 $x_1\lt x_2$、$y_1\lt y_2$。要证明顺序配对的两个差 $s,r$，成本之和不超过交叉配对的两个差 $a,b$：</p>
+<div class="derive">
+$$
+\begin{aligned}
+&\text{令 }a=x_1-y_2,\ b=x_2-y_1,\ s=x_1-y_1,\ r=x_2-y_2 && \text{则 }a\le s,r\le b\text{ 且 }s+r=a+b\text{：和相同，但 }a,b\text{ 分得更开} \\
+&s=\lambda a+(1-\lambda)b,\ \ r=(1-\lambda)a+\lambda b,\ \ \lambda=\tfrac{b-s}{b-a}\in[0,1] && s\text{ 在 }a,b\text{ 之间，写成加权平均；}r=a+b-s\text{，权重正好对调} \\
+&h(s)+h(r)\le\lambda h(a)+(1-\lambda)h(b)+(1-\lambda)h(a)+\lambda h(b) && h\text{ 是凸的，对 }s\text{ 和 }r\text{ 各用一次 Jensen} \\
+&\Rightarrow\ h(x_1-y_1)+h(x_2-y_2)\le h(x_1-y_2)+h(x_2-y_1) && \text{右边合并：}\lambda\text{ 与 }1-\lambda\text{ 相加为 1，得 }h(a)+h(b)
+\end{aligned}
+$$
+</div>
+<p>也就是说，如果方案里有一对「交叉」的运输，小的 $x$ 运到大的 $y$、大的 $x$ 运到小的 $y$，把它们换成顺序配对，成本不增。反复交换，任何离散方案都可以变成单调方案而成本不增，所以单调方案最优。连续情形用离散逼近。</p>
+<p><strong>(iii) $W_1$ 的 CDF 形式。</strong>$\int_0^1|F^{-1}(u)-G^{-1}(u)|\d u$ 是两条分位数曲线之间的面积。分位数函数就是 CDF 把横轴和纵轴对调。把图形沿对角线翻转，分位数曲线变成 CDF 曲线，面积不变，等于 $\int|F(x)-G(x)|\d x$。图 4 左图的阴影面积就是 $W_1$。右图的阴影只画到 $u\in[0.005,0.995]$，把两端补全后也是同一个数。</p>
+<p>用这个公式可以得到正态分布的闭式。设两个正态的分位数是 $F^{-1}(u)=\mu_1+\sigma_1z_u$，$G^{-1}(u)=\mu_2+\sigma_2z_u$，$z_u=\Phi^{-1}(u)$ 是标准正态的分位数。记 $\Delta\mu=\mu_1-\mu_2$，$\Delta\sigma=\sigma_1-\sigma_2$。两条分位数曲线相减，只剩一个标准正态变量的线性函数：</p>
+<div class="derive">
+$$
+\begin{aligned}
+W_2^2 &= \int_0^1\big[(\mu_1-\mu_2)+(\sigma_1-\sigma_2)z_u\big]^2\d u && \text{代入分位数公式，}p=2 \\
+&= \E\big[(\Delta\mu+\Delta\sigma\,Z)^2\big],\quad Z\sim\N(0,1) && u\sim U(0,1)\Rightarrow z_u\sim\N(0,1) \\
+&= \Delta\mu^2+2\Delta\mu\Delta\sigma\,\E Z+\Delta\sigma^2\,\E Z^2=\Delta\mu^2+\Delta\sigma^2 && \E Z=0,\ \E Z^2=1 \\
+W_1 &= \E|\Delta\mu+\Delta\sigma Z|=|\Delta\sigma|\sqrt{\tfrac2\pi}\,e^{-\Delta\mu^2/(2\Delta\sigma^2)}+\Delta\mu\big(1-2\Phi(-\Delta\mu/|\Delta\sigma|)\big) && \text{正态变量取绝对值后的均值，有现成公式（折叠正态）}
+\end{aligned}
+$$
+</div>
+<p>$W_2$ 的结论很好记：位置差与尺度差像直角三角形的两条边，「勾股相加」，两者的单位都是收益的单位。</p>
+<p>多元正态也有闭式：</p>
+$$W_2^2=\|\mu_1-\mu_2\|^2+\mathrm{tr}\big(\Sigma_1+\Sigma_2-2(\Sigma_2^{1/2}\Sigma_1\Sigma_2^{1/2})^{1/2}\big)$$
+<p>第一项是均值差，第二项是协方差的差；只有一维时，第二项就是 $(\sigma_1-\sigma_2)^2$。评估图像生成模型常用的 FID（Fréchet inception distance）就来自这个公式：先用神经网络把真图和假图变成特征向量，再把两组特征的均值与协方差代进去。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：牛熊体制的 $W_1$ 与 $W_2$</div>
+  <p>把牛市日收益近似为 $\N(0.15\%,\,2.6\%^2)$，熊市为 $\N(-0.10\%,\,4.0\%^2)$。</p>
+  <p class="step"><b>第 1 步</b>$\Delta\mu=0.25$，$\Delta\sigma=-1.4$（单位：百分点）。$W_2=\sqrt{0.25^2+1.4^2}=\sqrt{0.0625+1.96}=\sqrt{2.0225}=1.422\%$。尺度差贡献了 $1.96/2.0225=97\%$ 的 $W_2^2$：两个时期的差别几乎全在波动上。</p>
+  <p class="step"><b>第 2 步</b>$W_1$ 的第一项：$1.4\times\sqrt{2/\pi}\times e^{-0.0625/3.92}=1.4\times0.7979\times0.9842=1.0994$。其中 $3.92=2\times1.4^2$。</p>
+  <p class="step"><b>第 3 步</b>第二项：$\Delta\mu/|\Delta\sigma|=0.1786$，$\Phi(-0.1786)=0.4291$，$0.25\times(1-0.8583)=0.0354$。$W_1=1.0994+0.0354=1.135\%$。</p>
+  <p class="step"><b>第 4 步</b>解释。$W_1=1.135\%$ 的意思是：按分位数一一对应时，牛市第 $u$ 分位的收益平均要挪动 1.135 个百分点，才能成为熊市的第 $u$ 分位。尾部挪得多：熊市的 1% 分位比牛市低 $0.25+1.4\times2.326=3.5$ 个百分点；中间挪得少。</p>
+  <p>第 2 节的 1.26% 与它不同，因为那里比的是从 $t_5$ 分布抽出的两份 500 天样本，形状不是正态，还带着抽样误差；这里是两个正态分布本身的距离。</p>
+  <p>另外 $W_1\le W_2$ 总成立，因为 $\E|D|\le\sqrt{\E D^2}$（Jensen）。</p>
+  <p>Python [4] 中分位数数值积分给出 $W_2=1.4221$、$\int|F-G|=1.1348$，与闭式一致；图 4 选「正态」并保持默认参数可以看到同样的数。</p>
+</div>
+
+<div class="viz" id="viz-q">
+  <p class="viz-title"><span class="viz-no">图 4</span>一维 $W$：CDF 之间的面积 = 分位数曲线之间的面积</p>
+  <p class="viz-desc">$W_1$ 可以在两张图上读出来，是同一块面积。$P$：牛市 $\N(0.15,\,2.6^2)$（蓝，单位：%）。$Q$：熊市，位置 $\mu_2$、尺度 $\sigma_2$、形状可调，$t_\nu$ 已标准化到标准差 $\sigma_2$。左：两条 CDF，阴影面积 $=W_1$。右：两条分位数曲线，画出 $u\in[0.005,0.995]$ 的部分，整条曲线之间的面积同样是 $W_1$。点是各抽 $n$ 个样本后排序配对的经验分位数。</p>
+  <div class="controls" id="ctl-q"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-q-c"></div>
+    <div class="sc-chart" id="ch-q-q"></div>
+  </div>
+  <div id="ro-q"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认（正态、$\mu_2=-0.10$、$\sigma_2=4.0$），对照算例 3。</li>
+      <li>把形状换成 $t_3$，$\sigma_2$ 不变。</li>
+      <li>形状换回「正态」，把每组样本 $n$ 从 50 调到 2000，多次重新采样，看读数里样本的 $\hat W_1$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认参数下读数 $W_1=1.135$、$W_2=1.422$，两种算法（CDF 面积、分位数积分）一致。</li>
+      <li>换成 $t_3$ 后方差不变，两个距离却往相反的方向走：$W_2$ 从 1.42 增大到 1.97（$t_5$ 为 1.54），$W_1$ 从 1.13 降到约 0.64。图上的积分没有算到最远的尾部，读数是 0.63。一升一降的原因是 $t_3$ 的大部分日子比较平静，中间的分位更接近牛市，只有尾部离得很远。$W_1$ 主要反映中间，$W_2$ 的平方放大了尾部。分位数图中也能看到，差别集中在两端。</li>
+      <li>$n=50$ 时，经验 $W_1$ 在 1.0 到 1.9 之间大幅波动（实测 5 次）；$n=2000$ 时在 1.08–1.20 之间，误差约 ±0.06。样本少时，$W_1$ 的数值不能太当真。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.2–3.3</summary>
+  <p>(a) 两组各 3 个数 $\{1,4,7\}$ 与 $\{2,2,9\}$，$W_1$ 与 $W_2$ 是多少？(b) $\N(0,1)$ 与 $\N(0,4)$ 的 $W_2$ 是多少？KL 呢？(c) 为什么 $m=n$、等权重时离散 OT 的解是一个置换？</p>
+  <p><strong>答</strong>：(a) 排序后配对 $(1,2),(4,2),(7,9)$，差是 1、2、2。$W_1=(1+2+2)/3=1.667$，$W_2=\sqrt{(1+4+4)/3}=1.732$。(b) 标准差是 1 和 2，$W_2=|1-2|=1$；$\mathrm{KL}(\N(0,1)\|\N(0,4))=\log2+\frac18-\frac12=0.318$。(c) 把方案乘以 $n$，行和、列和都是 1，这种表叫双随机矩阵。3.2 节的 Birkhoff–von Neumann 定理说，它们组成的多面体，顶点恰好是置换矩阵。所以可行集（双随机矩阵 $\times\frac1n$）的顶点是置换矩阵除以 $n$，而线性目标在顶点取到最优。这类约束的系数矩阵叫全单模矩阵，它保证右端为整数时，顶点也都是整数。</p>
+</details>
+
+<h3>3.4 Kantorovich–Rubinstein 对偶：1-Lipschitz 见证函数</h3>
+<p>前面算 $W_1$，是在所有搬运方案里找最便宜的。这一节换一个角度：不找方案，而是找一个最能区分 $P$ 和 $Q$ 的函数。两条路会得到同一个数。这也解释了为什么 $W_1$ 属于 3.1 节的积分概率度量，以及 WGAN 是怎样估计它的。</p>
+<p>出发点是 3.2 节的线性规划。照前置回顾里的办法写出它的对偶：每个行约束配一个乘子 $f_i$，每个列约束配一个乘子 $g_j$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{原问题：}&\min_{\pi\ge0}\sum_{ij}C_{ij}\pi_{ij}\quad\text{s.t. }\textstyle\sum_j\pi_{ij}=a_i,\ \sum_i\pi_{ij}=b_j && \\
+\text{对偶：}&\max_{f,g}\ \textstyle\sum_ia_if_i+\sum_jb_jg_j\quad\text{s.t. }f_i+g_j\le C_{ij}\ \ \forall i,j && A\T y\le c\text{：每个变量 }\pi_{ij}\text{ 对应一条约束} \\
+&\text{强对偶：两者最优值相等} && \text{LP 有可行解，最优值也有限} \\
+&\text{若 }C_{ij}=d(x_i,y_j)\text{（}p=1\text{，}d\text{ 为距离），可取 }g=-f\text{，}f\text{ 为 1-Lipschitz} && \text{理由见下文} \\
+\Rightarrow\ &W_1(P,Q)=\max_{f:\ |f(x)-f(y)|\le d(x,y)}\ \E_Pf(X)-\E_Qf(Y) && \text{代入 }g=-f\text{，加权和就是两个期望之差}
+\end{aligned}
+$$
+</div>
+<p>对偶可以想成一笔外包生意。你要把土从 $P$ 搬到 $Q$，一个承运商来报价：在 $x$ 处装一单位土收 $f(x)$，在 $y$ 处卸一单位土收 $g(y)$，负数表示他倒贴给你。约束 $f(x)+g(y)\le d(x,y)$ 说，任何一条路线，他的总收费都不超过你自己搬的成本，所以你没有理由拒绝外包。在这个限制下，他能赚到的最大收入，恰好等于你自己搬运的最小成本。这就是强对偶。</p>
+<p>为什么 $p=1$ 时可以取 $g=-f$？分两步看。</p>
+<ul>
+  <li><strong>先固定 $f$，找最好的 $g$。</strong>$g$ 越大收入越高，但每条约束都要满足，所以最好的是 $g(y)=\min_x[d(x,y)-f(x)]$，叫作 $f$ 的 $c$-变换。若 $f$ 是 1-Lipschitz，则 $d(x,y)-f(x)\ge-f(y)$，且 $x=y$ 时取等号，所以 $g=-f$。</li>
+  <li><strong>再说明只看 1-Lipschitz 的 $f$ 就够了。</strong>任给一对可行的 $(f,g)$，先把 $g$ 换成上面那个最好的，收入不减。换出来的 $g$ 是 1-Lipschitz 的：它是许多个斜率不超过 1 的函数 $d(x,\cdot)-f(x)$ 的最小值。再反过来固定这个 $g$，最好的 $f$ 就是 $-g$，收入又不减。把这个 $f$ 记作最终的函数，得到的正是一对「1-Lipschitz 的 $f$ 与 $-f$」。</li>
+</ul>
+<p>代入 $g=-f$，约束变成 $f(x)-f(y)\le d(x,y)$，也就是 1-Lipschitz。这个结论不限于离散情形：</p>
+
+<div class="box thm" id="fx-6">
+  <div class="box-title">Kantorovich–Rubinstein 对偶</div>
+  <p>设 $(\mathcal X,d)$ 为可分度量空间，$P,Q$ 的一阶矩有限。则</p>
+  $$W_1(P,Q)=\sup_{\|f\|_{\mathrm{Lip}}\le1}\big(\E_Pf(X)-\E_Qf(Y)\big).$$
+  <p>一维时最优的 $f^*$ 可以显式写出：$f^{*\prime}(x)=\mathrm{sign}\big(G(x)-F(x)\big)$。</p>
+</div>
+<p>$W_1$ 因此有了第二种读法：在所有斜率不超过 1 的统计量里，挑最能区分 $P$ 与 $Q$ 的那个，它的期望差就是 $W_1$。取到最大的 $f^*$ 叫见证函数，它「作证」两个分布差在哪里。只看均值，等于把 $f$ 限制为 $f(x)=x$，得到 $|\E X-\E Y|\le W_1$。</p>
+<p>一维时，$f^*$ 的每一小段该往上走还是往下走，可以直接看出来。思路是把 $f$ 写成斜率的累加，看每一点的斜率对期望差贡献多少。$f$ 是 1-Lipschitz 时几乎处处可导，$|f'|\le1$。$f(X)$ 等于 $f(a)$ 加上从 $a$ 到 $X$ 一路累加的斜率。$x$ 处的斜率只有在 $X\gt x$ 时才算进去，概率是 $1-F(x)$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E_Pf(X) &= f(a)+\int_a^\infty f'(x)\big(1-F(x)\big)\d x && \text{累加斜率；}\P(X\gt x)=1-F(x) \\
+\E_Pf(X)-\E_Qf(Y) &= \int f'(x)\big(G(x)-F(x)\big)\d x && \text{对 }Q\text{ 同样写，相减，}f(a)\text{ 与 }\int f'\text{ 抵消} \\
+&\le\int|f'(x)|\,|G(x)-F(x)|\,\d x\le\int|F-G|\,\d x=W_1 && |f'|\le1 \\
+&\text{等号成立}\iff f'(x)=\mathrm{sign}(G(x)-F(x))\ \text{（在 }F\ne G\text{ 处）} && \text{斜率取满，符号与 }G-F\text{ 相同}
+\end{aligned}
+$$
+</div>
+<p>第一行里的 $a$ 取在支撑下界以左，支撑没有下界时取极限。最后一行的意思是：$G\gt F$ 的地方，$P$ 有更多质量在右边，$f^*$ 就往上走；$G\lt F$ 的地方反过来，往下走。</p>
+<p>WGAN 用的就是这个对偶。它的判别器叫「评论家」，是一个神经网络 $f_w$，被约束为（近似）1-Lipschitz。评论家最大化 $\E_{\text{数据}}f_w-\E_{\text{生成}}f_w$，得到的最大值就是对 $W_1$ 的估计；生成器再最小化这个估计值。实践中用两种办法近似 Lipschitz 约束：把网络权重截断在小范围内，或者加上梯度惩罚 $\E(\|\nabla f\|-1)^2$，让斜率靠近 1。</p>
+
+<div class="viz" id="viz-kr">
+  <p class="viz-title"><span class="viz-no">图 5</span>对偶：1-Lipschitz 见证函数</p>
+  <p class="viz-desc">试几个斜率不超过 1 的函数，看谁最能区分两个分布。$P=\N(0,1)$（灰），$Q$（橙）可选；双峰为 $\frac12\N(\pm1.5,\,0.5^2)$。实线是候选函数 $f$（右轴）。读数比较 $\E_Pf-\E_Qf$ 与 $W_1$。最优的 $f^*$ 在 $G\gt F$ 处斜率为 $+1$，在 $G\lt F$ 处为 $-1$。</p>
+  <div class="controls" id="ctl-kr"></div>
+  <div class="sc-chart" id="ch-kr" style="height:340px"></div>
+  <div id="ro-kr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$Q$ 选「平移」，候选 $f$ 在 $f^*$ 与 $-x$ 之间切换。</li>
+      <li>$Q$ 选「放大波动」，在 $f^*$、$-x$、$-|x|$、$\sin x$ 之间切换。</li>
+      <li>$Q$ 选「双峰」，比较 $f^*$ 与 $-|x|$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>平移时 $f^*(x)=-x$，因为 $Q$ 在右边，$f$ 要一路往下走才能让 $P$ 的平均更高。$\E_Pf-\E_Qf=W_1=\delta$，这里 $\delta=1$：均值差已经是全部信息。</li>
+      <li>放大波动时，$f(x)=-x$ 与 $\sin x$ 给出 0，因为两个分布都对称、均值相同，左右两边的贡献互相抵消。$f^*$ 恰好就是倒 V 形的 $-|x|$，它比较的是「离 0 多远」，期望差 $=W_1=0.798$。</li>
+      <li>双峰时 $f^*$ 呈 W 形，达到 $W_1=0.704$。简单的 $-|x|$ 也有 0.703，是最大值的 0.998 倍，说明这里的差别几乎全在「离 0 多远」上。</li>
+      <li>任何候选函数的期望差都不超过 $W_1$，这就是对偶给出的上限。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 用对偶说明 $|\E_PX-\E_QY|\le W_1(P,Q)$。(b) 若某个 $f$ 的 Lipschitz 常数是 3，$\E_Pf-\E_Qf$ 最多是多少？(c) WGAN 中如果评论家网络没有 Lipschitz 约束，会发生什么？</p>
+  <p><strong>答</strong>：(a) $f(x)=x$ 与 $f(x)=-x$ 都是 1-Lipschitz，代入对偶，两个方向的均值差都不超过 $W_1$。(b) $f/3$ 是 1-Lipschitz，它的期望差不超过 $W_1$，所以 $f$ 的期望差最多是 $3W_1$。(c) 把 $f$ 放大多少倍，期望差就放大多少倍，$\sup$ 可以变成无穷大。目标不再是距离，训练发散。</p>
+</details>
+
+<h3>3.5 熵正则最优传输与 Sinkhorn 迭代</h3>
+<p>高维时没有分位数公式，只能解线性规划。它有两个麻烦。第一是慢：$n$ 对 $n$ 个点有 $n^2$ 个变量，用网络单纯形法约为 $O(n^3\log n)$，几千个点就很吃力。第二是不光滑：最优方案是稀疏的「顶点」，数据稍微一动，就可能突然跳到另一个顶点，对数据很敏感，也不可微。Cuturi（2013）的做法是在目标里加一个熵惩罚，让方案「模糊」一点。</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">熵正则最优传输</div>
+  $$\mathrm{OT}_\varepsilon(a,b)=\min_{\pi\in\Pi(a,b)}\ \sum_{ij}C_{ij}\pi_{ij}-\varepsilon H(\pi),\qquad H(\pi)=-\sum_{ij}\pi_{ij}(\log\pi_{ij}-1),\quad\varepsilon\gt0 .$$
+  <p>$\varepsilon\to0$ 时回到原来的 OT（选熵最大的那个最优方案）；$\varepsilon\to\infty$ 时 $\pi\to ab\T$（独立耦合，熵最大）。</p>
+</div>
+<p>$H(\pi)$ 是方案的熵，量货物分得有多散：每个点只运到一处，熵小；每个点都往所有地方运一点，熵大。减去 $\varepsilon H(\pi)$，就是给「分散」一点奖励。$\varepsilon$ 是奖励的力度，太大时只顾分散，成了 $ab\T$：不管远近，按目的地的需求比例平摊。</p>
+<p>加了熵以后，最优方案有一个很简单的形式。推导的思路是：写出拉格朗日函数，令导数为 0，解出 $\pi_{ij}$，再用行和、列和的约束定出剩下的未知数。两组等式约束的乘子是 $f_i$、$g_j$。$\pi_{ij}\gt0$ 不用单独要求：熵项在 0 处的导数为 $-\infty$，把一个格子从 0 增大一点总是划算的，最优解不会停在 0。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L &= \sum_{ij}C_{ij}\pi_{ij}+\varepsilon\sum_{ij}\pi_{ij}(\log\pi_{ij}-1)-\sum_if_i\Big(\sum_j\pi_{ij}-a_i\Big)-\sum_jg_j\Big(\sum_i\pi_{ij}-b_j\Big) && \text{拉格朗日函数} \\
+\frac{\partial\mathcal L}{\partial\pi_{ij}} &= C_{ij}+\varepsilon\log\pi_{ij}-f_i-g_j=0 && \text{用到 }(\pi\log\pi-\pi)'=\log\pi \\
+\pi_{ij} &= e^{f_i/\varepsilon}\,e^{-C_{ij}/\varepsilon}\,e^{g_j/\varepsilon}=u_iK_{ij}v_j && \text{解出 }\pi_{ij}\text{；记 }u_i=e^{f_i/\varepsilon},\ K_{ij}=e^{-C_{ij}/\varepsilon},\ v_j=e^{g_j/\varepsilon} \\
+\sum_j\pi_{ij}=a_i &\iff u_i(Kv)_i=a_i\iff u=a\oslash(Kv) && \text{行和要对。}\oslash\text{ 是逐元素相除} \\
+\sum_i\pi_{ij}=b_j &\iff v_j(K\T u)_j=b_j\iff v=b\oslash(K\T u) && \text{列和要对}
+\end{aligned}
+$$
+</div>
+<p>也就是说，最优方案是把一张固定的表 $K$ 的每一行乘一个数、每一列乘一个数，写成 $\mathrm{diag}(u)K\mathrm{diag}(v)$。$K_{ij}=e^{-C_{ij}/\varepsilon}$ 在便宜的路线上大，在昂贵的路线上小。未知数从 $mn$ 个减少到 $m+n$ 个。</p>
+<p><strong>Sinkhorn 迭代</strong>就是交替执行最后两行：先缩放各行，让行和正确；这时列和会偏一点，再缩放各列，让列和正确；行和又会偏一点，但偏得更少。如此往复。每步只是一次矩阵–向量乘法，$O(mn)$，可以并行。结果也可以对 $C$ 求导，因此能嵌入神经网络的训练。</p>
+<p>用最小的例子走一遍。两个点对两个点，各占一半：$a=b=(\frac12,\frac12)$。原地不动成本 0，换位置成本 1：$C=\begin{pmatrix}0&1\\1&0\end{pmatrix}$。取 $\varepsilon=1$，得 $K=\begin{pmatrix}1&e^{-1}\\e^{-1}&1\end{pmatrix}$。</p>
+<ul>
+  <li>从 $v=(1,1)$ 出发，缩放行：$u=\frac{0.5}{1+e^{-1}}(1,1)=(0.3655,0.3655)$。</li>
+  <li>缩放列：$v=\frac{0.5}{0.3655(1+e^{-1})}=1$，没有变。这个例子左右对称，一步就收敛。</li>
+  <li>方案是 $\pi_{11}=0.3655$，$\pi_{12}=0.3655e^{-1}=0.1345$，每行加起来是 0.5。</li>
+</ul>
+<p>精确 OT 的成本是 0，因为原地不动就行。熵正则方案硬是换了一部分位置，成本是 $2\times0.1345=0.269$，这就是「模糊」的代价。$\varepsilon$ 越小，$\pi_{12}=\frac{0.5e^{-1/\varepsilon}}{1+e^{-1/\varepsilon}}$ 以指数速度趋于 0，代价也随之消失。</p>
+<p><strong>一定会收敛吗？</strong>条件是 $a,b$ 的元素全为正，$K$ 的元素全为正，而只要 $C$ 有限，$K$ 就为正。这时每次行缩放，都是在「行和 = $a$」的所有方案里，找离当前方案最近的那个，远近用 KL 散度量；列缩放同理。这叫 KL 投影。轮流投影到两个约束集上，会收敛到同时满足两者的唯一方案 $\pi_\varepsilon$。</p>
+<p><strong>多快？</strong>Franklin–Lorenz（1989）用一种只看比例、不管整体大小的距离（Hilbert 射影度量）证明，每一轮之后，误差最多剩下原来的 $\tanh^2\!\big(\frac{\kappa}{4\varepsilon}\big)$ 倍。$\kappa$ 由成本 $C$ 决定，不超过 $C$ 的最大值与最小值之差的 2 倍。$\kappa/\varepsilon=2$ 时这个上界是 0.21，几轮就够；$\kappa/\varepsilon=20$ 时是 0.9998，几乎保证不了什么。所以：<strong>线性收敛，但 $\varepsilon$ 越小，系数越接近 1，迭代次数越多</strong>。这里「线性收敛」指每一轮之后，误差最多剩下一个固定的比例，而且这个比例小于 1。</p>
+<p>上界说的是最坏情形，实际往往快得多。Python [5] 里 $\varepsilon=0.03$ 时，$\kappa/\varepsilon$ 约是 29，上界已经贴着 1，但不超过 30 次就收敛了。</p>
+<p><strong>$\varepsilon$ 很小时还有数值问题。</strong>$e^{-C/\varepsilon}$ 会小到计算机当成 0，叫下溢，接着就出现除以 0。办法是不算 $u,v$，直接更新它们的对数。行约束 $\sum_j\pi_{ij}=a_i$ 两边取对数，给出 $f_i\leftarrow\varepsilon\log a_i-\varepsilon\log\sum_je^{(g_j-C_{ij})/\varepsilon}$，$g_j$ 同理。算「先取指数、求和、再取对数」时，先把最大的一项提出来，就不会下溢，这叫 log-sum-exp 技巧。Python 用等价参数化 $\pi_{ij}=a_ib_je^{(f_i+g_j-C_{ij})/\varepsilon}$。</p>
+<p>$\varepsilon$ 该取多大？Python [5] 用 40 对 40 个点试过，成本归一化到 $[0,1]$。$\varepsilon=0.1$ 时不超过 10 次迭代，但成本比精确 OT 高 23%。$\varepsilon=0.003$ 时成本只高 1%，迭代却要 1670 次。快和准不能兼得。</p>
+
+<div class="viz" id="viz-sk">
+  <p class="viz-title"><span class="viz-no">图 6</span>二维最优传输：精确指派 vs Sinkhorn</p>
+  <p class="viz-desc">看 $\varepsilon$ 怎样在「准」和「快」之间取舍。两个各 $n$ 个点的二维点云（蓝 → 橙），可以想成两个时期的「收益–成交量」特征。成本为平方欧氏距离，除以最大值归一化到 $[0,1]$。左：虚线是匈牙利算法求出的精确最优指派，实线是 Sinkhorn 方案，线的不透明度 $\propto\pi_{ij}$。右：横轴是 $\varepsilon$，左轴是熵正则方案的运输成本 $\langle C,\pi_\varepsilon\rangle=\sum_{ij}C_{ij}\pi_{ij}$，右轴是收敛所需的迭代次数（对数刻度），虚线为精确 OT 成本。</p>
+  <div class="controls" id="ctl-sk"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-sk-p" style="height:380px"></div>
+    <div class="sc-chart" id="ch-sk-c" style="height:380px"></div>
+  </div>
+  <div id="ro-sk"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\log_{10}\varepsilon$ 从 0 拖到 −2.5，也就是 $\varepsilon$ 从 1 降到约 0.003。</li>
+      <li>重新采样几次，看右图曲线的形状是否稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\varepsilon=1$ 时，每个蓝点都向所有橙点「撒」质量，方案熵与独立耦合的几乎一样。成本比精确 OT 高 15%–60%，多数约 30%（Python [5] 为 32%）。</li>
+      <li>$\varepsilon=0.01$ 时，方案收缩到精确指派的那些线上，成本只高约 2%–5%，多数约 3%。</li>
+      <li>右图里两条曲线方向相反。$\varepsilon$ 减小时，成本单调下降，趋近虚线；迭代次数在 $\varepsilon$ 小于约 0.03 后迅速上升，个别样本在最小的 $\varepsilon$ 上达到 20000 次的上限仍未收敛。这就是偏差与计算量的权衡。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.5</summary>
+  <p>(a) Sinkhorn 方案的非零元素有多少个？精确 OT 呢？(b) 为什么 $\varepsilon$ 小时要在对数域计算？(c) $\varepsilon\to\infty$ 时 $\langle C,\pi_\varepsilon\rangle$ 趋于什么？</p>
+  <p><strong>答</strong>：(a) Sinkhorn 方案 $u_iK_{ij}v_j$ 是三个正数相乘，处处为正，全部 $mn$ 个非零；精确 OT 的顶点解至多 $m+n-1$ 个。(b) $K_{ij}=e^{-C_{ij}/\varepsilon}$ 在 $C/\varepsilon$ 超过约 745 时下溢为 0，导致除以 0。(c) $\pi\to ab\T$，成本趋于 $\sum_{ij}a_ib_jC_{ij}$，也就是从两个分布里各自独立抽一个点，平均要搬多远的成本。</p>
+</details>
+
+<h3>3.6 核均值嵌入与最大均值差异（MMD）</h3>
+<p>$W_1$ 的函数族是所有 1-Lipschitz 函数。这个族很大，好处是什么差别都看得出来，坏处是高维时难以从样本估计准。MMD 换一族更小、更光滑的函数，估计起来容易得多，而且只要算样本两两之间的相似度。</p>
+<p>先说它在做什么。在 $P$ 的每个样本点上放一个小山包，也就是以该点为中心的核函数 $k(x,\cdot)$，再把所有小山包平均，得到一条曲线 $\mu_P$。样本密集的地方，曲线就高。对 $Q$ 也这样做，得到 $\mu_Q$。两条曲线差多远，就是 MMD。曲线 $\mu_P$ 叫 $P$ 的<strong>核均值嵌入</strong>：把一整个分布变成了一个函数。</p>
+<p>「两条曲线差多远」需要一把尺子。设 $k$ 是正定核，$\mathcal H$ 是它的再生核希尔伯特空间（RKHS）。$\mathcal H$ 里装的是用小山包加权拼出来的函数，连同它们的极限。它的内积有一个特别方便的性质，叫<strong>再生性</strong>：$f(x)=\langle f,k(x,\cdot)\rangle_{\mathcal H}$。也就是说，拿 $f$ 和放在 $x$ 处的小山包做内积，得到的就是 $f$ 在 $x$ 处的值。</p>
+<p>现在取函数族为 RKHS 单位球，也就是 $\|f\|_{\mathcal H}\le1$ 的函数，求期望差最大能到多少。思路是：先用再生性把期望写成内积，再用 Cauchy–Schwarz 不等式求最大值（两个向量同方向时，内积最大），最后把平方展开，化成核函数的平均。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E_Pf(X) &= \E_P\langle f,k(X,\cdot)\rangle=\big\langle f,\ \E_Pk(X,\cdot)\big\rangle=\langle f,\mu_P\rangle && \text{再生性；期望与内积交换（需 }\E\sqrt{k(X,X)}\lt\infty\text{）} \\
+\sup_{\|f\|\le1}\big(\E_Pf-\E_Qf\big) &= \sup_{\|f\|\le1}\langle f,\mu_P-\mu_Q\rangle=\|\mu_P-\mu_Q\|_{\mathcal H} && \text{Cauchy–Schwarz，取 }f=(\mu_P-\mu_Q)/\|\mu_P-\mu_Q\| \\
+\mathrm{MMD}^2 &= \langle\mu_P-\mu_Q,\mu_P-\mu_Q\rangle=\langle\mu_P,\mu_P\rangle+\langle\mu_Q,\mu_Q\rangle-2\langle\mu_P,\mu_Q\rangle && \text{像 }(a-b)^2\text{ 一样展开} \\
+&= \E\,k(X,X')+\E\,k(Y,Y')-2\,\E\,k(X,Y) && \langle k(x,\cdot),k(y,\cdot)\rangle=k(x,y)\text{；}X'\text{、}Y'\text{ 为独立副本}
+\end{aligned}
+$$
+</div>
+<p>最后一行很好读：$P$ 组内两点的平均相似度，加上 $Q$ 组内的平均相似度，减去两倍的组间平均相似度。两组来自同一个分布时，组内和组间一样像，三项正好抵消成 0。组间不如组内像，结果就大于 0。计算时只需要核函数的平均值，不需要写出特征映射，也不需要密度。3.7 节的算例 4 会用四个点手算一遍。</p>
+<p>最能区分两组的函数，也就是见证函数，是 $f^*\propto\mu_P-\mu_Q$，写开就是 $f^*(t)\propto\E_Pk(X,t)-\E_Qk(Y,t)$。在 $P$ 的样本比 $Q$ 密的地方它为正，反之为负，图 7 会画出来。</p>
+<p>有两件事还要弄清楚：什么样的核能保证「MMD 为 0 就是分布相同」？手上只有样本时怎么估计？</p>
+
+<div class="box thm" id="fx-8">
+  <div class="box-title">MMD 是度量的条件；无偏估计</div>
+  <p>若核 $k$ 有界且是<strong>特征核</strong>（characteristic），则 $\mathrm{MMD}_k(P,Q)=0\iff P=Q$。$\R^d$ 上的高斯核、Laplace 核是特征核；线性核 $k(x,y)=x\T y$ 不是（此时 $\mathrm{MMD}^2=\|\E X-\E Y\|^2$，只比较均值）；$r$ 次多项式核只比较前 $r$ 阶矩。给定 $x_1,\dots,x_m\sim P$，$y_1,\dots,y_n\sim Q$ 独立，</p>
+  $$\widehat{\mathrm{MMD}}{}^2_u=\frac{1}{m(m-1)}\sum_{i\ne i'}k(x_i,x_{i'})+\frac{1}{n(n-1)}\sum_{j\ne j'}k(y_j,y_{j'})-\frac{2}{mn}\sum_{i,j}k(x_i,y_j)$$
+  <p>是 $\mathrm{MMD}^2$ 的无偏估计（U 统计量），可以为负；有界核下误差为 $O_p(m^{-1/2}+n^{-1/2})$，<strong>与维数无关</strong>。把对角项也算进去、分母换成 $m^2$、$n^2$ 得到有偏的 V 统计量 $\widehat{\mathrm{MMD}}{}^2_b\ge0$。</p>
+</div>
+<p>「特征核」的意思是：不同的分布，一定嵌入成不同的曲线。线性核做不到。它眼里一个分布只剩下均值，两个均值相同、波动率不同的分布，在它看来完全一样。</p>
+<p>估计式就是把三个期望换成三个样本平均。框里的 $O_p(m^{-1/2}+n^{-1/2})$ 说的是误差的量级：两组样本都变成 4 倍，误差大约减半，数据是 1 维还是 100 维，这个速度都一样。</p>
+<p>为什么前两项要去掉 $i=i'$？$i\ne i'$ 时，$x_i,x_{i'}$ 独立同分布，$\E k(x_i,x_{i'})=\E k(X,X')$，对 $m(m-1)$ 个有序对平均后，期望不变；交叉项同理，所以无偏。如果让一个点和自己配对，相似度永远是满分，高斯核下 $k(x,x)=1$，组内相似度就被抬高了，平均多出 $\frac1m\big(\E k(X,X)-\E k(X,X')\big)$。高斯核下 $\E k(X,X)=1$，所以这个偏差总是正的。</p>
+<p>代价是无偏估计可以为负。真值是 0 时，估计值会在 0 上下摆动，出现负数是正常的。</p>
+<p><strong>带宽怎么选？</strong>高斯核 $k(x,y)=\exp(-\|x-y\|^2/(2\sigma^2))$ 的 $\sigma$ 叫带宽，决定「多近才算相似」。两个极端都不好。</p>
+<ul>
+  <li><strong>太小。</strong>$\sigma\to0$ 时，任何两个不同的点都「不相似」，$k(x_i,x_j)\to0$（$i\ne j$），三项都趋于 0，统计量只剩噪声。</li>
+  <li><strong>太大。</strong>$\sigma\to\infty$ 时，任何两点都「几乎一样」，核值都接近 1，只剩下很粗的差别。</li>
+</ul>
+<p>太大时剩下的是什么，可以算出来。把核在 $\|x-y\|^2/\sigma^2$ 很小时展开，$k\approx1-\frac{\|x-y\|^2}{2\sigma^2}$，代入 MMD 的公式。第二行要用到：两个独立变量之差，平方的平均等于两边方差之和，加上均值差的平方。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathrm{MMD}^2 &\approx -\frac{1}{2\sigma^2}\Big(\E\|X-X'\|^2+\E\|Y-Y'\|^2-2\E\|X-Y\|^2\Big) && \text{三项里的常数 1 抵消：}1+1-2=0 \\
+&= -\frac1{2\sigma^2}\Big(2\mathrm{tr}\Sigma_X+2\mathrm{tr}\Sigma_Y-2\big(\mathrm{tr}\Sigma_X+\mathrm{tr}\Sigma_Y+\|\mu_X-\mu_Y\|^2\big)\Big) && \E\|X-Y\|^2=\mathrm{tr}\Sigma_X+\mathrm{tr}\Sigma_Y+\|\Delta\mu\|^2 \\
+&= \frac{\|\mu_X-\mu_Y\|^2}{\sigma^2} && \text{方差项全部抵消}
+\end{aligned}
+$$
+</div>
+<p>所以带宽很大时，MMD 退化为均值差，看不到波动率的差别。波动率的差别不是没有，而是要到 $\sigma^{-4}$ 阶才出现，小得多。Python [6] 取 $\sigma=50$ 比过：均值差 0.5 时 MMD² 约 $10^{-4}$，波动率差一倍时只有约 $10^{-6}$。</p>
+<p>常用的折中叫<strong>中位数启发式</strong>：$\sigma$ 取合并样本两两距离的中位数。距离恰好等于中位数的两点，核值是 $e^{-1/2}\approx0.61$。于是大约一半的点对，核值高于 0.61，另一半低于 0.61，核值不会都挤在 0 或 1 附近。它不一定最优，因为最优的带宽取决于两个分布的差别在什么尺度上，但很稳健。</p>
+<p>带宽选错的后果有多大？Python [6] 用牛熊各 150 天的数据试过。$\sigma$ 取中位数的 1 倍、1/4、1/20，置换 $p$ 值都是 0.005，这是 199 次置换能给出的最小值。不要因此以为带宽小也没关系：1/20 时 $\widehat{\mathrm{MMD}}{}^2_u$ 已经从 0.020 降到 0.008，这一份数据还能检出，换一份数据就多半检不出。放大到 4 倍，$p=0.135$；20 倍，$p=0.5$，检验已经什么都看不出来。</p>
+<p>对正态分布和高斯核，所有期望都有闭式。若 $X\sim\N(\mu_1,s_1^2)$、$Y\sim\N(\mu_2,s_2^2)$ 独立，则</p>
+$$\E k(X,Y)=\frac{\sigma}{\sqrt{\sigma^2+s_1^2+s_2^2}}\exp\!\big(-\frac{(\mu_1-\mu_2)^2}{2(\sigma^2+s_1^2+s_2^2)}\big)$$
+<p>理由是 $X-Y\sim\N(\mu_1-\mu_2,s_1^2+s_2^2)$，而对高斯函数求期望，就是两个正态密度的卷积，习题 7 会推一遍。图 1 的 $Q$ 可以不是正态，所以那里的 MMD 是数值积分算的，页面底部的验证表用这个公式核对了正态的情形。Python [6] 拿它核对过估计式：3000 对样本的 U 统计量是 0.02666，闭式是 0.02663。</p>
+
+<div class="viz" id="viz-mmd">
+  <p class="viz-title"><span class="viz-no">图 7</span>核均值嵌入与见证函数</p>
+  <p class="viz-desc">看见证函数怎样指出两组样本差在哪里，以及带宽怎样影响它。$x_i\sim P$（牛市，蓝），$y_j\sim Q$（橙，情形可选），各 $n$ 个，单位：%。曲线是经验均值嵌入 $\hat\mu_P(t)=\frac1m\sum_ik(x_i,t)$、$\hat\mu_Q(t)$，以及见证函数 $\hat\mu_P-\hat\mu_Q$（绿）；底部短线是样本。带宽 $=$ 中位数启发式 $\times$ 倍数。</p>
+  <div class="controls" id="ctl-mmd"></div>
+  <div class="sc-chart" id="ch-mmd" style="height:360px"></div>
+  <div id="ro-mmd"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$Q$ 选「熊市」：带宽倍数取 1，再取 0.05 和 20。</li>
+      <li>$Q$ 选「同分布」，多次重新采样，留意 $\widehat{\mathrm{MMD}}{}^2_u$ 的符号。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>倍数 1：见证函数在 0 附近为正，因为牛市的样本集中在中间；两侧为负，因为熊市的尾部更宽。一个函数就把「波动率不同」画了出来。</li>
+      <li>倍数 0.05：小山包太窄，嵌入变成一根根尖刺，见证函数只反映单个样本点，MMD 的估计以噪声为主。</li>
+      <li>倍数 20：小山包太宽，嵌入几乎是平的，见证函数近似一条直线，只剩均值差，MMD 很小。</li>
+      <li>同分布时，$\widehat{\mathrm{MMD}}{}^2_u$ 在 0 附近正负摆动，这是无偏的表现；$\widehat{\mathrm{MMD}}{}^2_b$ 始终为正，这是有偏。读数还验证了一个等式：见证函数在两组样本上的平均值之差，正好是 $\widehat{\mathrm{MMD}}{}^2_b=\frac1m\sum_i\hat w(x_i)-\frac1n\sum_j\hat w(y_j)$，其中 $\hat w=\hat\mu_P-\hat\mu_Q$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.6</summary>
+  <p>(a) 用线性核 $k(x,y)=xy$ 计算 $\mathrm{MMD}^2$。(b) 为什么 MMD 的估计误差与维数无关，而 $W_1$ 不是？(c) 高斯核下，$\N(0,1)$ 与 $\N(0,1.5^2)$ 在 $\sigma\to\infty$ 时 MMD 趋于多少？</p>
+  <p><strong>答</strong>：(a) $\E XX'+\E YY'-2\E XY=(\E X)^2+(\E Y)^2-2\E X\E Y=(\E X-\E Y)^2$，只剩均值差。(b) MMD 是核函数的样本平均，有界核下每一项都是有界随机变量的平均，按 $n^{-1/2}$ 收敛，与数据有几维无关。$W_1$ 要在所有 1-Lipschitz 函数上取上确界，这个函数族在高维时「太大」，经验分布与真分布的距离按 $n^{-1/d}$ 收敛（$d\ge3$）。(c) 趋于 0，因为均值相同；而且 $\mathrm{MMD}^2$ 以 $\sigma^{-4}$ 的速度趋于 0，比均值不同时的 $\sigma^{-2}$ 快。</p>
+</details>
+<h3>3.7 从距离到检验：置换零分布与能量距离</h3>
+<p>算出一个距离还不够。原假设 $H_0:P=Q$ 成立时，两份样本也不会一模一样，样本距离 $\hat D$ 不是正好等于 0。这里 $\hat D$ 可以是 MMD、能量距离、KS 等。要判断 $\hat D$ 算不算大，得知道 $H_0$ 下它通常有多大，也就是它的零分布。</p>
+<p>MMD 的零分布没有现成的表可查。一般的平均值，误差按 $1/\sqrt n$ 缩小，近似正态。但 $H_0$ 下，MMD 的无偏统计量里这个主要的误差项恰好为 0，叫作<strong>退化</strong>的 U 统计量。原因是：这一项由各个样本点上的见证函数值加起来，而 $P=Q$ 时 $\mu_P=\mu_Q$，见证函数处处为 0。于是这个统计量比 $1/\sqrt n$ 更快地趋于 0：乘以 $\sqrt n$ 仍趋于 0，要乘以 $n$ 才稳定下来。稳定下来的也不是正态，而是无穷多个加权 $\chi^2$ 的和 $\sum_l\lambda_l(Z_l^2-1)$。$Z_l$ 是独立的标准正态，权重 $\lambda_l$ 取决于未知的 $P$。</p>
+<p>置换检验绕过了这一切。$H_0$ 下，$m+n$ 个观测都从同一个分布独立抽出，因而可交换（A10）。打乱组标签，重算 $\hat D$，重复很多次，就得到零分布，不依赖大样本近似。计算也不贵：先算一次 $(m+n)\times(m+n)$ 的 Gram 矩阵，存下所有两两相似度，每次置换只是重新决定哪些格子算组内、哪些算组间。</p>
+
+<div class="box example">
+  <div class="box-title">算例 4：2 + 2 个点的 MMD 与精确置换 $p$ 值</div>
+  <p>$x=\{0,1\}$，$y=\{2,3\}$，高斯核 $\sigma=1$：$k(a,b)=e^{-(a-b)^2/2}$。</p>
+  <p class="step"><b>第 1 步</b>核值：距离 1 → $e^{-0.5}=0.6065$；距离 2 → $e^{-2}=0.1353$；距离 3 → $e^{-4.5}=0.0111$。</p>
+  <p class="step"><b>第 2 步</b>组内（$i\ne i'$）：$x$ 组只有一对（0,1），平均 0.6065；$y$ 组（2,3）也是 0.6065。组间 4 对：$k(0,2)=0.1353$，$k(0,3)=0.0111$，$k(1,2)=0.6065$，$k(1,3)=0.1353$，平均 0.2221。组内比组间像得多。</p>
+  <p class="step"><b>第 3 步</b>$\widehat{\mathrm{MMD}}{}^2_u=0.6065+0.6065-2\times0.2221=0.7689$。</p>
+  <p class="step"><b>第 4 步</b>精确置换：4 个点分成两组共 $\binom42=6$ 种。分组 $\{0,1\}|\{2,3\}$ 与 $\{2,3\}|\{0,1\}$ 都得 0.7689；$\{0,3\}|\{1,2\}$ 两种得 $-0.1242$；$\{0,2\}|\{1,3\}$ 两种得 $-0.6447$。至少与观测一样大的有 2 种，$p=2/6=0.333$。这里不用前置回顾里分子分母都「加 1」的公式：那是随机抽一部分置换时，把观测分组自己补进去；现在 6 种分组全部列出，观测分组已经在里面了。</p>
+  <p class="step"><b>第 5 步</b>结论：即使两组完全分开，2 + 2 个点的置换检验最小也只能得到 $p=1/3$，无法在 5% 水平上拒绝。原因是 MMD、能量距离、KS 都对两组互换对称：$m=n$ 时，观测分组与它的互换给出同一个值，至少有 2 种分组并列。所以最小 $p$ 是 $2/\binom{m+n}{m}$，第 4 步正是 $2/6$。每组至少要 4 个点（$2/\binom84=0.029$）才可能拒绝。图 8「算例 2+2」与 Python [6] 都复现了这 6 个值。</p>
+</div>
+
+<p>MMD 要选核、选带宽。有没有不用选的？有，直接用距离本身就行。</p>
+<div class="box def" id="fx-9">
+  <div class="box-title">能量距离</div>
+  <p>设 $X,X'\iid P$，$Y,Y'\iid Q$ 相互独立，一阶矩有限，</p>
+  $$\mathcal E(P,Q)=2\E\|X-Y\|-\E\|X-X'\|-\E\|Y-Y'\|\ \ge0,\qquad\text{等号}\iff P=Q .$$
+  <p>一维时 $\mathcal E(P,Q)=2\int_{-\infty}^{\infty}\big(F(x)-G(x)\big)^2\d x$（Cramér 距离的 2 倍）。$\mathcal E$ 就是核 $k(x,y)=\|x\|+\|y\|-\|x-y\|$ 的 $\mathrm{MMD}^2$。</p>
+</div>
+<p>读法和 MMD 一样，只是把「像不像」换成了「远不远」：组间的平均距离，如果比组内的平均距离大，两个分布就不同。</p>
+<p>为什么它就是一种 MMD？把框里的核代入 $\E k(X,X')+\E k(Y,Y')-2\E k(X,Y)$。三项分别是</p>
+<ul>
+  <li>$\E k(X,X')=2\E\|X\|-\E\|X-X'\|$</li>
+  <li>$\E k(Y,Y')=2\E\|Y\|-\E\|Y-Y'\|$</li>
+  <li>$\E k(X,Y)=\E\|X\|+\E\|Y\|-\E\|X-Y\|$</li>
+</ul>
+<p>前两项相加，减去第三项的两倍，$\E\|X\|$、$\E\|Y\|$ 全部抵消，剩下 $2\E\|X-Y\|-\E\|X-X'\|-\E\|Y-Y'\|$，正是能量距离。</p>
+<p>一维的 CDF 形式来自一个恒等式：$a$ 和 $b$ 的距离，等于落在它们中间的那一段的长度，$|a-b|=\int\big(\ind\{a\le x\lt b\}+\ind\{b\le x\lt a\}\big)\d x$。思路是：把三个平均距离都写成这种积分，再相加。取期望后，指示函数变成「$x$ 夹在 $X$、$Y$ 中间」的概率：一个不超过 $x$，另一个超过 $x$，两者独立，概率相乘。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E|X-Y| &= \int\big[F(x)(1-G(x))+G(x)(1-F(x))\big]\d x && x\text{ 夹在 }X,Y\text{ 中间的概率} \\
+\E|X-X'| &= \int2F(x)(1-F(x))\,\d x,\quad\E|Y-Y'|=\int2G(1-G)\,\d x && \text{同样的算法，两个变量的 CDF 相同} \\
+\mathcal E &= \int\big[2F+2G-4FG-2F+2F^2-2G+2G^2\big]\d x=2\int(F-G)^2\d x && \text{第一行乘 2，减去第二行两项}
+\end{aligned}
+$$
+</div>
+<p>到这里，一维有了三种基于 CDF 的距离，量的都是同一条 $F-G$ 曲线：</p>
+<ul>
+  <li><strong>KS</strong> 取 $|F-G|$ 的<strong>最大值</strong>。它对中部的局部差别最敏感，对尾部迟钝。抽样时，$\hat F$ 在中部晃动得最厉害，临界值要容得下这些晃动，尾部的小差距就够不到这条线。</li>
+  <li><strong>$W_1$</strong> 取 $|F-G|$ 的<strong>积分</strong>。它按横轴的长度加权，在厚尾数据上会被少数极端值主导。</li>
+  <li><strong>能量距离</strong>取 $(F-G)^2$ 的积分，再乘 2。它介于两者之间，还能推广到多维，把 $|\cdot|$ 换成 $\|\cdot\|$ 就行。MMD 的所有工具，包括 U 统计量和置换检验，它都能用。</li>
+</ul>
+<p>Python [7] 用三种算法算同一组数据的能量距离：两两距离、距离核的 MMD、$2\int(\hat F-\hat G)^2$，结果都是 0.195979。注意 <code>scipy.stats.energy_distance</code> 返回的是 $\sqrt{\mathcal E}$。</p>
+
+<div class="viz" id="viz-perm">
+  <p class="viz-title"><span class="viz-no">图 8</span>MMD 的置换零分布</p>
+  <p class="viz-desc">看观测值在「标签打乱后」的分布里排在哪里。两组样本各 $n$ 个，合并成 $2n$ 个观测，随机打乱标签 500 次；「算例 2+2」则枚举全部 6 种分组。直方图是置换得到的 $\widehat{\mathrm{MMD}}{}^2_u$，竖线是观测值。竖线越靠右，$p$ 值越小。核可选高斯（中位数带宽）或线性。</p>
+  <div class="controls" id="ctl-perm"></div>
+  <div class="sc-chart" id="ch-perm" style="height:340px"></div>
+  <div id="ro-perm"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>情形「算例 2+2」，对照算例 4。</li>
+      <li>情形「同分布」，重新采样 10 次，数一下 $p\lt0.05$ 出现几次。</li>
+      <li>情形「只差波动率」，在高斯核与线性核之间切换。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例：6 个置换值是 0.7689（2 个）、$-0.1242$（2 个）、$-0.6447$（2 个），$p=0.333$。</li>
+      <li>同分布时，观测值多数落在零分布中间。$p$ 值在 $(0,1)$ 上大致均匀，约 1/20 的次数小于 0.05，这些就是误报。零分布向右拖着尾巴，不是正态，因为它是退化的 U 统计量。</li>
+      <li>只差波动率（$n=100$，标准差 1 vs 1.5）时，两种核的结果完全不同。高斯核的观测值通常远在零分布右侧，实测 10 次中 7 次 $p\lt0.05$。线性核只比较均值，而两组均值相同，观测值就落在零分布中间。这就是「核必须是特征核」的实际后果。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-cdf">
+  <p class="viz-title"><span class="viz-no">图 9</span>KS、$W_1$、能量距离：同一条 $\hat F-\hat G$ 的三种量法</p>
+  <p class="viz-desc">同一份数据，三种量法的结论可以不同。$x\sim\N(0,1)$，$y$ 来自所选情形，各 $n$ 个。左：实线是经验 CDF 之差 $\hat F-\hat G$。KS 是它的最大绝对值（圆点），$W_1$ 是 $|\hat F-\hat G|$ 下的面积（浅色），能量距离是 $2(\hat F-\hat G)^2$ 下的面积（深色）。右：三个统计量各自用 300 次置换得到的 $p$ 值，纵轴是对数刻度，虚线为 0.05。</p>
+  <div class="controls" id="ctl-cdf"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cdf-l"></div>
+    <div class="sc-chart" id="ch-cdf-r"></div>
+  </div>
+  <div id="ro-cdf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「均值平移 0.4」与「波动率 ×1.5」各重新采样几次，比较三个 $p$ 值的排序。</li>
+      <li>情形「一个极端值」：$y$ 与 $x$ 同分布，但其中一个观测被换成 +15，例如一次插针或错误报价。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>均值平移时，三个统计量的 $p$ 值多数时候都小，KS 的往往最大。</li>
+      <li>波动率放大时，$\hat F-\hat G$ 先负后正，因为 $y$ 更分散，在左侧累积得更早。正负两段都不高，KS 只看最高的一点，所以 $p$ 值通常最大，多数时候在 0.02–0.4，大约五次里只有一次小于 0.05。$W_1$ 与能量距离把整条曲线的差别都加起来，$p$ 值更小。</li>
+      <li>出现一个极端值时，$\hat F-\hat G$ 在约 2.5 到 15 之间有一段 $1/n$ 高的平台。平台又长又矮：$W_1$ 算面积，因此增加约 $12/n$，$n=100$ 时约 0.12；KS 只看最大值，能量距离在这一段是 $1/n^2$ 量级，几乎都不受影响。</li>
+      <li>但 $W_1$ 的置换 $p$ 值并没有因此变小：多次采样时，它在 0 到 1 之间大致均匀，小于 0.05 的仍只有约 5%。置换时，这个极端值总在某一组里，零分布同样被抬高。所以有极端值时，$W_1$ 的数值不能再当作「差别有多大」来读，但置换检验不会因此误报。「差别有多大」这种数叫效应量，它和「差别是不是噪声」是两个问题，3.9 节会用到。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 每组 3 个观测，置换检验能得到的最小 $p$ 值是多少？(b) 为什么不能直接用正态分布近似 $\widehat{\mathrm{MMD}}{}^2_u$ 的零分布？(c) 对 $\{0,1\}$ 与 $\{0,2\}$ 两个两点等权分布，手算能量距离。</p>
+  <p><strong>答</strong>：(a) $2/\binom63=0.1$，5% 水平无法拒绝。统计量对两组互换对称，观测分组与其互换会同时达到最大。只有单侧的方向性统计量（如 $\bar y-\bar x$）才能达到 $1/20=0.05$。(b) $H_0$ 下它是退化 U 统计量，一阶项为 0，$n\widehat{\mathrm{MMD}}{}^2_u$ 收敛到加权 $\chi^2$ 的和，右偏，也可以为负，不是正态。(c) 用 CDF：$F-G$ 在 $[1,2)$ 上为 $0.5$，其余为 0，$\mathcal E=2\times0.25\times1=0.5$。用定义核对：$2\E|X-Y|=2\times\frac{0+2+1+1}{4}=2$，$\E|X-X'|=0.5$，$\E|Y-Y'|=1$，$2-0.5-1=0.5$。</p>
+</details>
+
+<h3>3.8 功效比较与分类器双样本检验</h3>
+<p>前面的检验都要先选一种距离。数据是高维的、结构复杂的，例如文本、图像、订单簿快照，用什么距离就不好说了。<strong>分类器双样本检验</strong>（Lopez-Paz &amp; Oquab，2017）换了一个问法：能不能训练一个分类器，把两组样本区分开？</p>
+<p>做法是给 $x$ 样本贴标签 0，$y$ 样本贴标签 1，用一半数据训练任意分类器，在另一半数据上计算准确率 $\hat A$。如果两个分布相同，标签与特征无关，任何分类器在独立的测试集上都只能猜，和抛硬币一样。所以两组样本量相等时，$H_0$ 下猜对的个数近似服从二项分布：$n_{\text{te}}\hat A\sim\mathrm{Binomial}(n_{\text{te}},\frac12)$，$n_{\text{te}}$ 是测试样本数。$p$ 值直接由它给出。它不是精确分布：两组总数固定时，检验略偏保守，原因见下面功效表后的说明。</p>
+<p>好处是可以用上任何机器学习模型，例如梯度提升、神经网络。B18 的对抗验证就是它的非正式版本。</p>
+<p>分得多准，和分布差多远有什么关系？两类样本各占一半时，最好的分类器在每个 $x$ 处都判给密度更大的那一类，叫 Bayes 分类器。它的准确率是</p>
+<div class="derive">
+$$
+\begin{aligned}
+A^* &= \tfrac12\int\max(p,q)\,\d x && \text{各占一半，每个 }x\text{ 判给密度更大者，判对的就是较大的那份密度} \\
+&= \tfrac12\int\tfrac{p+q+|p-q|}{2}\,\d x && \text{两个数中较大的，等于平均数加上差的一半：}\max(a,b)=\tfrac{a+b+|a-b|}2 \\
+&= \tfrac12\big(1+\mathrm{TV}(P,Q)\big) && \textstyle\int p=\int q=1,\ \mathrm{TV}=\frac12\int|p-q|
+\end{aligned}
+$$
+</div>
+<p>例如 TV $=0.1$ 时，最好的分类器准确率也只有 55%。实际训练出来的分类器不会比它更好，所以分类器检验是在估计 TV 的一个下界。</p>
+<p>用它时有三个要注意的地方：</p>
+<ul>
+  <li><strong>训练集与测试集必须分开。</strong>在训练集上算的准确率会因过拟合而偏高，检验会失去水平，也就是误报率超过 5%。</li>
+  <li><strong>切一半数据拿去训练，会损失功效。</strong></li>
+  <li><strong>特征必须能表达两个分布的差别。</strong>只用 $x$ 一个特征的逻辑回归是线性分类器，只会问「偏大还是偏小」，看不到「波动率不同」。所以 Python [8] 给它加了 $x^2$、$|x|$ 两个特征。</li>
+</ul>
+<p>该用哪种检验？没有一种在所有情况下都最有效。Python [8] 用每组 100 个观测做了比较，每种情形重复 400 次。表中是拒绝原假设的比例：第一行是误报率，应接近 0.05；其余各行是功效，越大越好，每行最高的加粗。Welch $t$ 是不要求两组方差相等的 $t$ 检验（A08），下文简称 $t$ 检验。「均值平移 $0.4\sigma$」里的 $\sigma$ 是数据的标准差，不是核的带宽。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>Welch $t$</th><th>KS</th><th>MMD（中位数带宽）</th><th>能量</th><th>分类器</th></tr></thead>
+<tbody>
+<tr><td>原假设（都是 $t_5$）</td><td>0.048</td><td>0.035</td><td>0.052</td><td>0.050</td><td>0.020</td></tr>
+<tr><td>均值平移 $0.4\sigma$</td><td><strong>0.792</strong></td><td>0.595</td><td>0.618</td><td>0.725</td><td>0.217</td></tr>
+<tr><td>波动率 ×1.5</td><td>0.043</td><td>0.220</td><td><strong>0.772</strong></td><td>0.535</td><td>0.425</td></tr>
+<tr><td>同方差：$t_3$ vs 正态</td><td>0.045</td><td>0.200</td><td><strong>0.545</strong></td><td>0.305</td><td>0.370</td></tr>
+<tr><td>双峰 vs 单峰（同均值、同方差）</td><td>0.072</td><td>0.360</td><td>0.273</td><td>0.228</td><td><strong>0.655</strong></td></tr>
+</tbody></table></div>
+<p>从上往下看：</p>
+<ol>
+  <li><strong>原假设成立时，所有检验都守住了 5% 水平。</strong>KS 和分类器偏保守，误报率低于 5%。一个原因是统计量只能取有限个值，凑不到正好 5%。分类器还有第二个原因：两组各 100 个是固定的，训练的一半里 1 多了几个，测试的一半里 1 就少几个。分类器学到「多猜 1」，到测试时正好偏反，准确率平均略低于一半。</li>
+  <li><strong>只有位置变化时，针对均值的 $t$ 检验最强。</strong>其他检验什么都管，要为通用性付出功效的代价。</li>
+  <li><strong>尺度、尾部变化时，$t$ 检验毫无功效，MMD 最强。</strong>第二名在波动率变化时是能量距离，在厚尾时是分类器。KS 较弱。</li>
+  <li><strong>双峰对单峰时，带 $|x|$ 特征的分类器最强。</strong>差别集中在 0 附近，单峰在那里密度高，双峰在那里凹下去，$|x|$ 正好能分辨「离 0 近不近」。</li>
+</ol>
+<p>实践建议：只关心均值这样的明确方向，就用针对性的检验；监控「任何变化」，用 MMD 或能量距离；高维或结构化数据，用分类器检验。</p>
+
+<div class="viz" id="viz-pow">
+  <p class="viz-title"><span class="viz-no">图 10</span>功效曲线：哪种检验先发现差别？</p>
+  <p class="viz-desc">横轴是两个分布差多大，越往右差得越多，最左端的点就是原假设；纵轴是拒绝比例。哪条曲线先升起来，哪种检验就更灵敏。横轴的量随情形变：「平移」是均值差；「波动率」是标准差的倍数，从 1 开始；「厚尾」是 $1/\nu$，$\nu$ 是 $t$ 分布的自由度，0 就是正态，越大尾部越厚；「双峰」是两个峰离中心多远。每组 $n$ 个观测，$P=\N(0,1)$，$Q$ 按所选情形变化。每个点 100 次重复，$\alpha=0.05$。Welch $t$、KS、分类器用各自的理论零分布（$t$ 分布、Kolmogorov 渐近分布、二项分布）。MMD 与能量距离的临界值由 200 次「$P$ 对 $P$」模拟得到，等于假装 $P$ 已知，比每次都做置换快得多。</p>
+  <div class="controls" id="ctl-pow"></div>
+  <div class="sc-chart" id="ch-pow" style="height:360px"></div>
+  <div id="ro-pow"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在四种情形之间切换（$n=100$）。</li>
+      <li>情形「波动率」，把 $n$ 从 100 调到 30 和 200。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>最左端，也就是读数里的「效应量 0」处，所有曲线大多在 0.05 附近。偶尔会到 0.1 左右，因为每点只有 100 次重复，MMD 与能量的临界值也只用了 200 次模拟。</li>
+      <li>「平移」：$t$ 检验与能量距离最高，MMD 与 KS 接近，分类器最低。「波动率」与「厚尾」：$t$ 检验贴着 0.05 不动，MMD 最高。「双峰」：分类器领先。这与上表的排序一致。</li>
+      <li>$n$ 增大，凡是能看到差别的检验，曲线都左移，更小的差别也能发现。波动率 ×1.6 时，MMD 的功效在 $n=30$ 只有约 0.3，每次采样会在 0.25–0.45 之间变，$n=200$ 时接近 1。$t$ 检验看不到尺度变化，数据再多也没有功效。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 分类器检验在 200 个测试样本上准确率 56%，单侧 $p$ 值约是多少？对应的 TV 至少约多少？(b) 为什么不能在训练集上计算准确率？(c) 为什么 $t$ 检验对波动率差异没有功效？</p>
+  <p><strong>答</strong>：(a) $H_0$ 下准确率近似 $\N(0.5,\,0.25/200)$，标准差 0.0354，$z=1.70$，$p\approx0.045$。但 56% 就是猜对 112 个，精确二项概率 $\P(X\ge112)=0.052$，结论翻转为不显著，所以边界附近应用精确值。再看 TV。最好的分类器不会比手上这个差，按 $A^*\ge\hat A$ 代入 $A^*=\frac12(1+\mathrm{TV})$，得 $\mathrm{TV}\ge2\times0.56-1=0.12$。$\hat A$ 本身有抽样误差，所以这只是粗略的点估计。(b) 分类器会记住训练样本。即使 $P=Q$，训练准确率也大于 1/2，$H_0$ 下的二项分布不再成立。(c) 它的统计量只依赖两组样本均值之差。均值相同时，均值差的期望为 0，与方差是否相同无关。</p>
+</details>
+<h3>3.9 条件不满足时：序列相关、维数与超大样本</h3>
+<p>前面的检验都默认样本独立、维数不高、样本量适中。实际监控数据时，这三条经常被打破。这一节逐个看会出什么问题，怎么补救。</p>
+<p><strong>序列相关。</strong>置换检验的精确性只靠一个条件，就是可交换性。对时间序列，这个条件几乎总是不成立：收益的波动率有聚集（A15 的 GARCH），资金费率、成交量、价差等特征本身有很强的自相关。把一段序列切成「前半段 vs 后半段」再打乱标签，等于假装每个观测都独立。</p>
+<p>为什么这会出错？序列正相关时，相邻的观测几乎是同一条信息的重复，200 个观测远没有 200 份信息。以 AR(1) 序列 $x_t=\phi x_{t-1}+e_t$ 为例，序列较长时，样本均值的方差约是独立数据的 $\frac{1+\phi}{1-\phi}$ 倍。$\phi=0.9$ 时是 19 倍，200 个观测大约只顶 11 个独立观测。前后两段的均值、分位数因此本来就会差很多。而打乱标签以后，这种成段的起伏被搅匀，得到的零分布太窄。真实的距离和太窄的零分布一比，就频繁地「发现」并不存在的漂移。</p>
+<p>Python [9] 量过误报有多严重。序列是平稳的 AR(1)，前后两段来自同一个过程，原假设为真。用能量距离比较前 200 个和后 200 个观测，每次拒绝都是误报。误报的比例也叫第一类错误率，本来应该是 0.05：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>自相关 $\phi$</th><th>普通置换的第一类错误</th><th>块置换（块长 20）</th><th>块置换（块长 50）</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>0.048</td><td>0.035</td><td>0.025</td></tr>
+<tr><td>0.5</td><td>0.215</td><td>0.050</td><td>0.030</td></tr>
+<tr><td>0.9</td><td>0.755</td><td>0.117</td><td>0.045</td></tr>
+</tbody></table></div>
+<p>$\phi=0.9$ 时，明明没有漂移，普通置换也有四分之三的时候报警。表的右两列是补救办法，<strong>块置换</strong>：把序列切成长度 $L$ 的块，只在块之间打乱，块内的相关得以保留。它不再是精确检验：相邻的块之间仍有相关，只有块足够长、块数也够多时，误报率才接近 5%。</p>
+<p>块要切多长？要明显超过序列的相关长度。AR(1) 相隔 $h$ 步的相关是 $\phi^h$，大约在 $1/(1-\phi)$ 步后明显衰减。$\phi=0.9$ 时约 10 步，但这时相关还有 $0.9^{10}\approx0.35$，20 步后仍有 0.12，所以块长 20 还不够。块也不能太长：块数变少，能打乱的方式变少，功效就下降。</p>
+<p>另一种做法是先拟合时间序列模型（A14、A15），把相关的部分解释掉，再对标准化残差做检验。</p>
+<p><strong>维数。</strong>同样多的点，放在高维空间里会很稀疏，点与点之间都离得远。结果是：从同一个 $d$ 维分布抽两份各 $n$ 个点的样本，它们之间的距离也不小，而且随 $n$ 降得很慢。$W_1$ 按 $n^{-1/d}$ 的速度趋于 0，条件是 $d\ge3$，分布有足够多阶矩。一般的 $W_p$ 要 $d\gt2p$，所以 $W_2$ 要 $d\ge5$（Fournier &amp; Guillin，2015）。</p>
+<p>$n^{-1/d}$ 有多慢？$d=10$ 时，想把误差减半，样本量要变成 $2^{10}=1024$ 倍。Python [10] 让 $n$ 从 100 增加到 1600，比较两份同分布样本的经验 $W_2$。$d=1$ 时从 0.16 降到 0.05；$d=10$ 时只从 2.71 降到 1.95，而真值是 0。</p>
+<p>所以在高维上直接比较经验 Wasserstein 距离，估计误差会淹没真实的差别。常用的对策有三种：</p>
+<ul>
+  <li><strong>切片 Wasserstein。</strong>把数据随机投影到一维，用分位数公式算距离，换很多个方向取平均。</li>
+  <li><strong>熵正则。</strong>Sinkhorn 散度（定义见第 8 节）所需的样本量，对维数的依赖较温和。</li>
+  <li><strong>改用 MMD。</strong>同一实验中，MMD$^2_u$ 在所有 $d$ 与 $n$ 下都在 $\pm0.007$ 以内，离真值 0 很近，每组最多取 800 个点来算。但估得准不等于看得出差别。如果只有少数几个维度变了，其他维度会把差别冲淡：维数越高，MMD$^2$ 的真值本身也越小，检验的功效照样会下降。</li>
+</ul>
+<p><strong>超大样本与漂移监控。</strong>模型上线后，要盯着输入特征的分布有没有变。业界常用群体稳定性指数（PSI）。做法是把参考期样本按分位数分成 $k$ 箱，常取 10。$p_i$、$q_i$ 是参考期与当前期落在第 $i$ 箱的比例，</p>
+$$\mathrm{PSI}=\sum_i(q_i-p_i)\log(q_i/p_i)=\mathrm{KL}(q\|p)+\mathrm{KL}(p\|q)$$
+<p>也就是分箱后的对称 KL。例如只分两箱，参考期各占 0.5，当前期是 0.6 和 0.4，$\mathrm{PSI}=0.1\log1.2-0.1\log0.8=0.041$。</p>
+<p>经验阈值是「0.1 轻微、0.25 显著」。它的主要问题是与样本量无关：样本少时，光是抽样噪声就能让 PSI 接近 0.1；样本多时，确凿的漂移 PSI 也可能很小。</p>
+<p>没有漂移时，PSI 应该有多大？思路是：先把 PSI 近似成「比例之差的平方」的加权和，再算这个差的方差，最后认出它就是卡方统计量。原假设下，$p_i,q_i$ 都接近真实比例 $r_i$，可以对 $\log(q_i/p_i)$ 做一阶展开：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathrm{PSI} &= \sum_i(q_i-p_i)\log\frac{q_i}{p_i}\approx\sum_i\frac{(q_i-p_i)^2}{r_i} && q/p\text{ 接近 1 时，}\log\frac qp\approx\frac{q-p}{r} \\
+\Var(q_i-p_i) &\approx r_i(1-r_i)\Big(\frac1m+\frac1n\Big) && \text{两组独立，比例的方差相加} \\
+\frac{mn}{m+n}\,\mathrm{PSI} &\ \stackrel{H_0}{\approx}\ \chi^2_{k-1},\qquad\E[\mathrm{PSI}]\approx(k-1)\Big(\frac1m+\frac1n\Big) && \text{与两样本 }\chi^2\text{ 齐性检验相同；}\textstyle\sum_i(1-r_i)=k-1
+\end{aligned}
+$$
+</div>
+<p>这里 $m$、$n$ 是参考期与当前期的样本数。结论是：没有漂移时，PSI 也平均在 $(k-1)(\frac1m+\frac1n)$ 左右，样本越少越大。要判断显著性，应该把 PSI 乘以 $\frac{mn}{m+n}$，再和卡方分布比，而不是和固定的 0.1 比。</p>
+<p>还是上面两箱的例子，PSI 都是 0.041，5% 临界值是 $\chi^2_1$ 的 3.84。两期各 100 个观测，乘以 50 得 2.0，不显著。各 1000 个观测，乘以 500 得 20.3，非常显著。</p>
+<p>Python [11] 验证了这个近似。$m=n=500$、$k=10$ 时，原假设下 PSI 的平均值是 0.0355，公式给出 0.036；用 $\chi^2_9$ 的 95% 分位作临界值，实际拒绝率 0.048。它还展示了固定阈值的两种失败：</p>
+<ul>
+  <li><strong>把噪声当漂移。</strong>$n=200$ 时，平移 0.05 个标准差的 PSI 是 0.158，平移 0.3 个的反而是 0.136，连大小顺序都被噪声打乱了。没有漂移时也有 0.058。</li>
+  <li><strong>统计显著，但实际很小。</strong>$n=200000$ 时平移 0.05 个标准差，PSI 只有 0.002，远低于任何经验阈值，而 KS 的 $p$ 值是 $3\times10^{-38}$。</li>
+</ul>
+<p>所以大样本下，更好的做法是同时报告两样东西。一个是有单位的效应量，例如 $W_1$，回答「分布整体移动了多少」，用业务上的阈值判断要不要重训模型。另一个是检验，例如 MMD、能量距离或 KS，回答「差别是不是噪声」。</p>
+<p><strong>反复监控本身也是多重检验</strong>（A09）。每天用 $\alpha=0.05$ 检验一次，没有漂移时，平均每 20 天也会报警一次。可以按监控窗口数做 Bonferroni 修正，也就是把 $\alpha$ 除以检验次数。也可以直接用更小的 $\alpha$，或使用随时有效的序贯检验，每来一批数据都能看，误报率仍然受控（F04 的 e 值与检验鞅）。</p>
+
+<div class="viz" id="viz-ac">
+  <p class="viz-title"><span class="viz-no">图 11</span>序列相关让置换检验失去水平</p>
+  <p class="viz-desc">明明没有漂移，检验会误报多少次？平稳的 AR(1) 序列 $x_t=\phi x_{t-1}+e_t$，长度 300，前 150 个与后 150 个比较，原假设为真。左：一条样本路径，前半段蓝、后半段橙。右：150 次重复中，能量距离检验的拒绝比例（$\alpha=0.05$，99 次置换），虚线是 0.05，误差线为 ±2 个二项标准误。</p>
+  <div class="controls" id="ctl-ac"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ac-p"></div>
+    <div class="sc-chart" id="ch-ac-r"></div>
+  </div>
+  <div id="ro-ac"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把自相关 $\phi$ 设为 0，然后 0.5、0.9，看右图「普通置换」那根柱子。</li>
+      <li>$\phi=0.9$，把块长 $L$ 从 5 调到 30，看「块置换」那根柱子。再调到 50 和 75。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\phi=0$ 时，两种置换的拒绝率都在 0.05 附近，实测 0.02–0.07。$\phi=0.5$ 时普通置换约 0.21–0.27，$\phi=0.9$ 时约 0.75。看左图就明白原因：$\phi=0.9$ 的路径长时间偏在一边，前后两段「看起来」确实不同。</li>
+      <li>块置换把拒绝率拉回来，块越长越接近 0.05。$\phi=0.9$ 时，块长 5 仍有 0.31–0.38，块长 25 约 0.09–0.12，块长 30 约 0.05–0.09。</li>
+      <li>块长 50、75 时拒绝率为 0，这不是好事。每段只有 3、2 块，算上互换对称，全部排列都列出来时，最小 $p$ 值也有 0.1、1/3；随机抽 99 次置换，$p$ 值也几乎不可能小于 0.05，检验等于没有功效。Python [9] 每段有 4 块，块长 50 时拒绝率是 0.045。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-drift">
+  <p class="viz-title"><span class="viz-no">图 12</span>特征漂移监控：PSI、KS 与 $W_1$</p>
+  <p class="viz-desc">看三种指标在小窗口和大窗口下各自怎样判断漂移。模拟一个特征的数据流，例如标准化后的资金费率或订单簿不平衡。参考窗口有 2000 个观测，之后是 40 个监控窗口，每个 $w$ 个观测；第 20 个窗口之后，分布发生所选的漂移。上：每个窗口的 KS 检验 $-\log_{10}p$，柱子越高 $p$ 越小；虚线为 $p=0.05$，点线为 Bonferroni 修正后的 $0.05/40$。下：PSI（10 箱）与 $W_1$ 画在同一根纵轴上。虚线是 PSI 的经验阈值 0.1，只用来看 PSI；$W_1$ 要和它自己在漂移前的高度比。</p>
+  <div class="controls" id="ctl-drift"></div>
+  <div class="sc-chart" id="ch-drift" style="height:420px"></div>
+  <div id="ro-drift"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>漂移量 0（无漂移），窗口 $w=100$，多次重新采样：数一数假警报。</li>
+      <li>「均值平移 δ」，漂移量 0.2，窗口从 100 调到 2000。</li>
+      <li>「波动率 ×(1+δ)」，漂移量 0.3，也就是波动率变成 1.3 倍，对比 PSI 与 KS。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li><strong>无漂移、$w=100$</strong>（实测 5 次）：KS 在 40 个窗口中有 0–3 次 $p\lt0.05$，从不越过 Bonferroni 线。PSI 却平均约 0.1，漂移前 20 个窗口中有 6–12 个越过 0.1 的「经验阈值」。这正是公式预言的噪声水平：$9\times(1/2000+1/100)=0.0945$。</li>
+      <li><strong>平移 0.2、$w=100$</strong>：漂移后 20 个窗口中只有 2–10 个被 KS 检出，PSI 在噪声中难以分辨。</li>
+      <li><strong>平移 0.2、$w=2000$</strong>：漂移后几乎每个窗口都越过 Bonferroni 线，实测 18–20 个，而 PSI 只有 0.03–0.05，低于 0.1。固定阈值漏掉了确凿的漂移。</li>
+      <li>$W_1$ 也有噪声底，就是没有漂移时的数值。$w=100$ 时约 0.13，漂移后升到 0.18–0.25，不容易分开；$w=2000$ 时约 0.04，漂移后 0.15–0.21，一眼就能看出，而且接近真实的平移量 0.2。</li>
+      <li><strong>波动率 ×1.3</strong>：漂移后 $W_1$ 约 0.23–0.31。$w=2000$ 时，KS 在几乎全部 20 个窗口都越过 Bonferroni 线。PSI 平均约 0.07–0.11，只有一部分窗口越过 0.1，有时一个也没有。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.9</summary>
+  <p>(a) 资金费率 8 小时一个观测、自相关很强。比较本月与上月的分布时应怎样做置换？(b) 参考期、当前期各 1000 个观测，10 箱 PSI 在原假设下的期望约是多少？(c) 为什么高维时不宜直接比较两份样本的经验 Wasserstein 距离？</p>
+  <p><strong>答</strong>：(a) 块置换，块长超过相关长度，例如以天或周为块；或先用时间序列模型取残差。块太少时功效很低，「没有拒绝」不能当成「没有变化」。(b) $9\times(1/1000+1/1000)=0.018$。(c) 它的估计误差按 $n^{-1/d}$ 下降，同分布的两份样本之间的距离也很大，真实差别被淹没；改用切片 Wasserstein、Sinkhorn 散度或 MMD。</p>
+</details>
+
+<details class="verify" id="verify-f09">
+  <summary>验证：算例 1–4 的数值、f 散度不等式、一维分位数公式与正态闭式、KR 对偶、匈牙利算法 vs 枚举、Sinkhorn 的边际与 ε→0、MMD 闭式与无偏估计、能量距离的三种算法、Bayes 准确率与 TV、PSI 的零分布、置换检验的水平</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；蒙特卡洛项使用固定种子。Python 参考值来自 <code>code/F09_optimal_transport.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-10">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>f 散度</strong> $\int q f(p/q)$ 只比较同一点的密度比，不管点与点相距多远。支撑不重叠时，KL、χ² 为无穷，TV、Hellinger、JS 停在最大值不动。不等式：$H^2\le\mathrm{TV}\le\sqrt2H$，$\mathrm{TV}\le\sqrt{\mathrm{KL}/2}$，$\mathrm{KL}\le\log(1+\chi^2)$。</li>
+    <li><strong>IPM</strong> $\sup_{f\in\mathcal F}|\E_Pf-\E_Qf|$ 在一族函数里找期望差最大的那个。函数族取指示函数得 KS，取 1-Lipschitz 函数得 $W_1$，取 RKHS 单位球得 MMD。TV 既是 f 散度，也是 IPM。</li>
+    <li><strong>$W_p$</strong> 来自最优传输的最小成本，单位与数据相同。离散时是线性规划，两边点数相等且等权时是指派问题。一维且 $p\ge1$ 时有公式：$W_p^p=\int_0^1|F^{-1}-G^{-1}|^p$，$W_1=\int|F-G|$，两个等量样本就是排序后配对。正态：$W_2^2=\Delta\mu^2+\Delta\sigma^2$。</li>
+    <li><strong>KR 对偶</strong>：$W_1=\sup_{\mathrm{Lip}\le1}(\E_Pf-\E_Qf)$。一维最优的 $f^{*\prime}=\mathrm{sign}(G-F)$。WGAN 的评论家近似这个 $f^*$。</li>
+    <li><strong>熵正则 OT</strong> 的解是 $\mathrm{diag}(u)K\mathrm{diag}(v)$，Sinkhorn 交替缩放行和列，线性收敛。$\varepsilon$ 越小越接近 OT，但迭代越多，还需要在对数域计算。</li>
+    <li><strong>MMD</strong>：$\mathrm{MMD}^2=\E k(X,X')+\E k(Y,Y')-2\E k(X,Y)$，组内相似减去组间相似。用特征核时，为 0 就等于分布相同。核有界时，U 统计量无偏，误差 $O(n^{-1/2})$ 与维数无关，但功效仍可能随维数下降。带宽过大只看均值，过小只剩噪声。</li>
+    <li><strong>能量距离</strong>是距离核的 $\mathrm{MMD}^2$，一维等于 $2\int(F-G)^2$。KS、$W_1$、能量距离，分别是 $|F-G|$ 的上确界、积分、平方积分的 2 倍。</li>
+    <li><strong>置换检验</strong>在可交换时精确，序列相关下要用块置换近似补救。没有处处最优的检验：位置变化用 $t$，尺度或尾部变化用 MMD 或能量，复杂结构用分类器检验。最好的分类器准确率 $=\frac12(1+\mathrm{TV})$。</li>
+    <li><strong>PSI</strong> 是分箱的对称 KL，没有漂移时 $\frac{mn}{m+n}\mathrm{PSI}\approx\chi^2_{k-1}$。固定阈值在小样本下报假警，在大样本下漏掉显著漂移。监控时同时报告效应量与检验，并处理多重检验。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>KL / χ² / Hellinger</td><td>有密度模型（似然、变分推断、信息论下界）</td><td>支撑相同或可控</td><td>支撑不重叠（无穷）；样本估计需分箱或密度估计</td><td>$W_p$、MMD；加噪声平滑</td></tr>
+<tr><td>TV</td><td>需要「任何事件的概率差」的保证</td><td>—</td><td>两份连续数据没有相同的数值，样本之间的 TV 总是 1</td><td>分类器检验估计其下界</td></tr>
+<tr><td>一维 $W_1$ / $W_2$</td><td>收益、特征的单变量分布比较；需要有单位的效应量</td><td>一阶 / 二阶矩有限</td><td>厚尾、极端值主导 $W_1$；$W_2$ 对尾部更敏感</td><td>去掉两端极端分位后再算 $W$、能量距离、KS</td></tr>
+<tr><td>多维精确 OT（LP / 指派）</td><td>几百到几千个点、需要显式匹配</td><td>成本矩阵合理（尺度一致）</td><td>$n^3$ 计算量；高维时 $n^{-1/d}$ 的估计误差</td><td>Sinkhorn、切片 Wasserstein</td></tr>
+<tr><td>Sinkhorn</td><td>大规模、需要可微、GPU 并行</td><td>$\varepsilon\gt0$；边际为正</td><td>$\varepsilon$ 太小下溢或收敛慢；太大偏差大</td><td>在对数域计算；$\varepsilon$ 从大到小逐步调（退火）；用 Sinkhorn 散度去偏</td></tr>
+<tr><td>MMD 检验</td><td>任意维度、只想知道「是否不同」</td><td>特征核；样本独立；可交换</td><td>带宽不当；序列相关；线性核看不到高阶差别；维数高而只有少数维度变化时功效低</td><td>多带宽 / 优化带宽、块置换</td></tr>
+<tr><td>能量距离 / KS</td><td>一维或低维、无调参</td><td>独立同分布</td><td>KS 对尾部迟钝；序列相关</td><td>Anderson–Darling、MMD</td></tr>
+<tr><td>分类器检验</td><td>高维、结构化数据；想知道「哪里不同」</td><td>训练 / 测试分开</td><td>样本小时损失一半数据；分类器表达力不足</td><td>MMD；交叉拟合：两半数据轮流训练和测试</td></tr>
+<tr><td>PSI</td><td>与既有风控流程对接</td><td>分箱合理</td><td>固定阈值不随样本量调整；对自相关敏感</td><td>用 $\chi^2$ 定临界值的 PSI；$W_1$ 加检验</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>从哪里来。</strong>KS 检验与经验分布函数（C10）是本章一维距离的起点：KS、$W_1$、能量距离是同一条 $F-G$ 曲线的三种量法。置换检验（A10）给这些距离提供零分布。它要求可交换，时间序列不满足。可以用块长足够的块置换近似补救，或者回到 A14、A15 的模型取残差。</li>
+  <li><strong>和核方法。</strong>B05 用 Gram 矩阵与特征映射做分类，这里用它们把分布嵌入成一个点。B10 高斯过程用的也是同一类核。</li>
+  <li><strong>和生成模型。</strong>B16 中 GAN 的最优判别器给出 JS 散度，WGAN 把它换成 $W_1$ 的对偶形式。FID 用的是多元正态 $W_2$ 的闭式。</li>
+  <li><strong>和漂移检测。</strong>分类器双样本检验是 B18 对抗验证的正式化。最优准确率与 TV 的关系，又把它和 f 散度连在一起。</li>
+  <li><strong>在 Part F 内。</strong>F01 的 KL 与本章的 f 散度属于同一族，互信息也是一种 KL。F02 的 Le Cam 两点法要用到 TV 与 Pinsker 不等式。F04 的 e 值与检验鞅，为「反复监控漂移」提供随时有效的检验。F10 的影响函数是给估计量算标准误的通用办法。一维 $W_1$ 也可以这样做，条件是在有数据的范围内，两条分布函数只在个别点上相等；F10 没有专门讲这个例子。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>F09 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C10」「B16」与「F04」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C10：KS 与经验分布函数；B16：GAN 与判别器饱和（WGAN 见本章 3.4）；F04：反复监控需要随时有效的检验。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码按本章的顺序走一遍，共 11 段，输出的编号就是正文里的 Python [n]：</p>
+<ul>
+  <li>[1]–[4] 距离怎么算：牛熊体制收益的 $t$、KS、$W_1$、能量距离；算例 1 的各种散度；<code>scipy.optimize.linprog</code> 求解 Kantorovich 线性规划及其对偶，与 <code>linear_sum_assignment</code> 对照；一维分位数公式与正态闭式。</li>
+  <li>[5]–[7] 近似与核方法：对数域 Sinkhorn 随 $\varepsilon$ 的变化；MMD 的算例、闭式对照、置换检验与带宽；能量距离的三种算法。</li>
+  <li>[8]–[11] 检验的表现：五种双样本检验的功效；自相关下的第一类错误与块置换；维数对经验 $W_2$ 与 MMD 的影响；PSI 的零分布与漂移检测。</li>
+</ul>
+<p>只用 numpy / scipy / scikit-learn。完整脚本见 <a href="code/F09_optimal_transport.py"><code>code/F09_optimal_transport.py</code></a>。</p>
+<pre><code class="language-python" id="code-f09">"""F09 分布距离、最优传输与双样本检验：f 散度与 IPM、Wasserstein（线性规划、一维分位数公式、KR 对偶）、
+Sinkhorn、MMD（U 统计量、置换检验、中位数启发式）、能量距离、双样本检验的功效、自相关下的失效、漂移监控。
+
+只用 numpy / scipy / scikit-learn。收益单位：日对数收益（%）。
+"""
+import numpy as np
+from scipy import stats, optimize, integrate
+from sklearn.linear_model import LogisticRegression
+
+rng = np.random.default_rng(9)
+np.set_printoptions(precision=4, suppress=True)
+
+
+def w_sorted(x, y, p=1):
+    """等样本量的一维 W_p：排序后逐对配对（分位数耦合）。"""
+    return np.mean(np.abs(np.sort(x) - np.sort(y)) ** p) ** (1 / p)
+
+
+def mmd2_u(x, y, s):
+    """高斯核 k(a,b)=exp(-(a-b)^2/(2 s^2)) 的无偏 MMD²（U 统计量）。x, y 形状 (n, d)。"""
+    x = np.atleast_2d(x.T).T; y = np.atleast_2d(y.T).T
+    def K(a, b): return np.exp(-((a[:, None, :] - b[None, :, :]) ** 2).sum(-1) / (2 * s * s))
+    m, n = len(x), len(y)
+    kxx, kyy, kxy = K(x, x), K(y, y), K(x, y)
+    return (kxx.sum() - np.trace(kxx)) / (m * (m - 1)) + (kyy.sum() - np.trace(kyy)) / (n * (n - 1)) - 2 * kxy.mean()
+
+
+def mmd2_from_gram(Kz, idx_x, idx_y):
+    m, n = len(idx_x), len(idx_y)
+    kxx = Kz[np.ix_(idx_x, idx_x)]; kyy = Kz[np.ix_(idx_y, idx_y)]; kxy = Kz[np.ix_(idx_x, idx_y)]
+    return (kxx.sum() - np.trace(kxx)) / (m * (m - 1)) + (kyy.sum() - np.trace(kyy)) / (n * (n - 1)) - 2 * kxy.mean()
+
+
+def energy1d(x, y):
+    """一维能量距离 2E|X-Y| - E|X-X'| - E|Y-Y'|（V 统计量，= 2∫(F̂-Ĝ)²）。"""
+    z = np.sort(np.r_[x, y]); Fx = np.searchsorted(np.sort(x), z[:-1], side="right") / len(x)
+    Gy = np.searchsorted(np.sort(y), z[:-1], side="right") / len(y)
+    return 2 * np.sum((Fx - Gy) ** 2 * np.diff(z))
+
+
+def median_bw(z):
+    z = np.asarray(z).reshape(len(z), -1)
+    d = np.sqrt(((z[:, None, :] - z[None, :, :]) ** 2).sum(-1))
+    return np.median(d[np.triu_indices(len(z), 1)])
+
+
+def gram_stats(K, A, unbiased):
+    """一次算出多组标签下的 MMD²。K: N×N Gram 矩阵；A: N×B 的 0/1 矩阵（1 = 属于第一组）。"""
+    Bm = 1 - A; m = A.sum(0); n = Bm.sum(0); dg = np.diag(K)
+    KA, KB = K @ A, K @ Bm
+    sxx, syy, sxy = (A * KA).sum(0), (Bm * KB).sum(0), (A * KB).sum(0)
+    if unbiased:
+        return (sxx - dg @ A) / (m * (m - 1)) + (syy - dg @ Bm) / (n * (n - 1)) - 2 * sxy / (m * n)
+    return sxx / m ** 2 + syy / n ** 2 - 2 * sxy / (m * n)
+
+
+def gram_perm(K, m, B=199, unbiased=True, perms=None, rng=rng):
+    """基于 Gram 矩阵的置换检验：第一列是观测分组，其余 B 列是随机置换（或给定的分组）。"""
+    N = len(K)
+    if perms is None:
+        perms = np.argsort(rng.random((B, N)), axis=1)
+    A = np.zeros((N, len(perms) + 1)); A[:m, 0] = 1
+    for b, p in enumerate(perms): A[p[:m], b + 1] = 1
+    T = gram_stats(K, A, unbiased)
+    return T[0], (1 + np.sum(T[1:] &gt;= T[0] - 1e-12)) / (1 + len(perms))
+
+
+def mmd_perm(x, y, s, B=199):
+    z = np.r_[x, y]; return gram_perm(np.exp(-(z[:, None] - z[None]) ** 2 / (2 * s * s)), len(x), B)
+
+
+def energy_perm(x, y, B=199, perms=None):
+    """能量距离 = 核 −|x−y| 的 V 统计量 MMD²（|x|+|y| 项在 V 统计量中抵消）。"""
+    z = np.r_[x, y]; return gram_perm(-np.abs(z[:, None] - z[None]), len(x), B, unbiased=False, perms=perms)
+
+
+# ---------------------------------------------------------------
+print("[1] 牛熊体制的日收益：均值接近、波动与尾部不同")
+nb = 500
+bull = 0.15 + 2.6 * rng.standard_t(5, nb) / np.sqrt(5 / 3)     # 年化波动约 50%，t5 厚尾
+bear = -0.10 + 4.0 * rng.standard_t(5, nb) / np.sqrt(5 / 3)    # 年化波动约 76%
+print(f"    样本均值 牛 {bull.mean():+.3f}%，熊 {bear.mean():+.3f}%；标准差 {bull.std(ddof=1):.3f}%，{bear.std(ddof=1):.3f}%")
+print(f"    Welch t 检验 p = {stats.ttest_ind(bull, bear, equal_var=False).pvalue:.3f}（只看均值）")
+ks = stats.ks_2samp(bull, bear)
+print(f"    KS 统计量 {ks.statistic:.4f}，p = {ks.pvalue:.2e}")
+print(f"    W1 = {w_sorted(bull, bear):.4f}%（scipy: {stats.wasserstein_distance(bull, bear):.4f}%），W2 = {w_sorted(bull, bear, 2):.4f}%")
+print(f"    能量距离 2∫(F−G)² = {energy1d(bull, bear):.4f}（scipy.energy_distance 返回 √(2∫(F−G)²)，平方后：{stats.energy_distance(bull, bear) ** 2:.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[2] 算例：{0,1,2} 上的 P=(0.5,0.3,0.2) 与 Q=(0.2,0.3,0.5)")
+P = np.array([0.5, 0.3, 0.2]); Q = np.array([0.2, 0.3, 0.5]); xs = np.array([0, 1, 2])
+kl_pq = np.sum(P * np.log(P / Q)); kl_qp = np.sum(Q * np.log(Q / P))
+tv = 0.5 * np.abs(P - Q).sum(); h2 = 0.5 * np.sum((np.sqrt(P) - np.sqrt(Q)) ** 2); chi2 = np.sum((P - Q) ** 2 / Q)
+Mx = (P + Q) / 2; js = 0.5 * np.sum(P * np.log(P / Mx)) + 0.5 * np.sum(Q * np.log(Q / Mx))
+print(f"    KL(P‖Q) = {kl_pq:.4f}，KL(Q‖P) = {kl_qp:.4f}（scipy.stats.entropy: {stats.entropy(P, Q):.4f}）")
+print(f"    TV = {tv:.4f}，Hellinger² = {h2:.4f}，χ²(P‖Q) = {chi2:.4f}，JS = {js:.4f}")
+print(f"    Pinsker：TV = {tv:.3f} ≤ √(KL/2) = {np.sqrt(kl_pq / 2):.3f}；H² ≤ TV ≤ √2·H：{h2:.3f} ≤ {tv:.3f} ≤ {np.sqrt(2 * h2):.3f}；KL ≤ log(1+χ²) = {np.log(1 + chi2):.4f}")
+FP, FQ = np.cumsum(P), np.cumsum(Q)
+print(f"    W1 = Σ|F−G| = {np.sum(np.abs(FP - FQ)[:-1]):.4f}（scipy: {stats.wasserstein_distance(xs, xs, P, Q):.4f}）；能量距离 2Σ(F−G)² = {2 * np.sum((FP - FQ)[:-1] ** 2):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[3] Kantorovich 线性规划（scipy.optimize.linprog）与对偶")
+def ot_lp(a, b, C):
+    m, n = C.shape
+    Aeq = np.vstack([np.kron(np.eye(m), np.ones(n)), np.kron(np.ones(m), np.eye(n))])
+    res = optimize.linprog(C.ravel(), A_eq=Aeq, b_eq=np.r_[a, b], bounds=(0, None), method="highs")
+    return res.fun, res.x.reshape(m, n), res.eqlin.marginals
+for p in (1, 2):
+    C = np.abs(xs[:, None] - xs[None, :]) ** p
+    cost, plan, dual = ot_lp(P, Q, C)
+    print(f"    p={p}：最优成本 {cost:.4f}，方案（行=P 的点，列=Q 的点）\n{plan}")
+    f, g = dual[:3], dual[3:]
+    print(f"      对偶变量 f={f}，g={g}；Σa f + Σb g = {P @ f + Q @ g:.4f}；约束 f_i+g_j ≤ C_ij 最大违反 {np.max(f[:, None] + g[None, :] - C):.1e}")
+# 二维小点云：均匀权重时 LP 的解是一个置换 → 与匈牙利算法对照
+X2 = rng.normal(size=(8, 2)); Y2 = rng.normal(size=(8, 2)) + [2.0, 0.5]
+C2 = ((X2[:, None] - Y2[None]) ** 2).sum(-1)
+cost_lp, plan2, _ = ot_lp(np.full(8, 1 / 8), np.full(8, 1 / 8), C2)
+r, c = optimize.linear_sum_assignment(C2)
+print(f"    8 对 8 点（平方欧氏成本）：LP 成本 {cost_lp:.4f}，匈牙利算法 {C2[r, c].mean():.4f}；LP 方案非零元素 {np.sum(plan2 &gt; 1e-9)} 个（= 一个置换）")
+
+# ---------------------------------------------------------------
+print("\n[4] 一维闭式：W_p^p = ∫₀¹ |F⁻¹(u) − G⁻¹(u)|^p du")
+m1, s1, m2, s2 = 0.15, 2.6, -0.10, 4.0
+w2_closed = np.sqrt((m1 - m2) ** 2 + (s1 - s2) ** 2)
+w2_int = np.sqrt(integrate.quad(lambda u: (stats.norm.ppf(u, m1, s1) - stats.norm.ppf(u, m2, s2)) ** 2, 0, 1, limit=200)[0])
+a, b = m1 - m2, abs(s1 - s2)
+w1_closed = b * np.sqrt(2 / np.pi) * np.exp(-a * a / (2 * b * b)) + a * (1 - 2 * stats.norm.cdf(-a / b))
+w1_cdf = integrate.quad(lambda x: abs(stats.norm.cdf(x, m1, s1) - stats.norm.cdf(x, m2, s2)), -60, 60, limit=400)[0]
+print(f"    正态 N({m1},{s1}²) vs N({m2},{s2}²)：W2 闭式 √(Δμ²+Δσ²) = {w2_closed:.4f}，分位数积分 {w2_int:.4f}")
+print(f"    W1 闭式（折叠正态均值）= {w1_closed:.4f}，∫|F−G|dx = {w1_cdf:.4f}")
+for n in (100, 1000, 10000, 100000):
+    xx = rng.normal(m1, s1, n); yy = rng.normal(m2, s2, n)
+    print(f"    n={n:&gt;6}：排序配对的经验 W1 = {w_sorted(xx, yy):.4f}，W2 = {w_sorted(xx, yy, 2):.4f}")
+
+# ---------------------------------------------------------------
+print("\n[5] 熵正则 OT：Sinkhorn（对数域）随 ε 的变化")
+def sinkhorn_log(a, b, C, eps, tol=1e-9, it_max=200000):
+    f = np.zeros(len(a)); g = np.zeros(len(b)); la, lb = np.log(a), np.log(b)
+    from scipy.special import logsumexp
+    for it in range(1, it_max + 1):
+        f = -eps * logsumexp((g[None, :] - C) / eps + lb[None, :], axis=1)
+        g = -eps * logsumexp((f[:, None] - C) / eps + la[:, None], axis=0)
+        if it % 10 == 0:
+            Pl = np.exp((f[:, None] + g[None, :] - C) / eps + la[:, None] + lb[None, :])
+            if np.abs(Pl.sum(1) - a).sum() &lt; tol: break
+    Pl = np.exp((f[:, None] + g[None, :] - C) / eps + la[:, None] + lb[None, :])
+    return Pl, it
+n5 = 40
+X5 = rng.normal(0, 1, (n5, 2)); Y5 = rng.normal(0, 1, (n5, 2)) * [1.5, 0.5] + [3, 0]
+C5 = ((X5[:, None] - Y5[None]) ** 2).sum(-1); C5n = C5 / C5.max()
+a5 = np.full(n5, 1 / n5)
+ex, _, _ = ot_lp(a5, a5, C5n)
+print(f"    40 对 40 点，成本归一化到 [0,1]；精确 OT 成本 {ex:.5f}")
+for eps in (1.0, 0.3, 0.1, 0.03, 0.01, 0.003):
+    Pl, it = sinkhorn_log(a5, a5, C5n, eps)
+    H = -np.sum(Pl[Pl &gt; 0] * np.log(Pl[Pl &gt; 0]))
+    print(f"    ε={eps:&lt;6}：⟨C,π_ε⟩ = {np.sum(Pl * C5n):.5f}，迭代 ≤{it:&gt;6} 次（每 10 步检查一次），方案熵 {H:.3f}（独立耦合 {np.log(n5 * n5):.3f}，置换 {np.log(n5):.3f}）")
+
+# ---------------------------------------------------------------
+print("\n[6] MMD：手算算例、无偏估计、置换检验、带宽")
+xh, yh = np.array([0.0, 1.0]), np.array([2.0, 3.0])
+v = mmd2_u(xh, yh, 1.0)
+zz = np.r_[xh, yh]; Kh = np.exp(-(zz[:, None] - zz[None]) ** 2 / 2)
+import itertools
+allv = [mmd2_from_gram(Kh, list(s), [i for i in range(4) if i not in s]) for s in itertools.combinations(range(4), 2)]
+print(f"    x={{0,1}}，y={{2,3}}，σ=1：MMD²_u = {v:.4f}；6 种分组的 MMD²_u = {np.round(sorted(allv, reverse=True), 4)}，精确置换 p = {np.mean(np.array(allv) &gt;= v - 1e-12):.4f}")
+def mmd2_normal(m1, s1, m2, s2, s):
+    E = lambda ma, sa, mb, sb: s / np.sqrt(s * s + sa * sa + sb * sb) * np.exp(-(ma - mb) ** 2 / (2 * (s * s + sa * sa + sb * sb)))
+    return E(m1, s1, m1, s1) + E(m2, s2, m2, s2) - 2 * E(m1, s1, m2, s2)
+x6 = rng.normal(0, 1, 3000); y6 = rng.normal(0.3, 1.3, 3000)
+print(f"    N(0,1) vs N(0.3,1.3²)，σ=1：总体 MMD² 闭式 {mmd2_normal(0, 1, 0.3, 1.3, 1):.5f}，n=3000 的 U 统计量 {mmd2_u(x6, y6, 1.0):.5f}")
+xs6 = rng.normal(0, 1, 50); ys6 = rng.normal(0, 1, 50)
+print(f"    同分布、n=50：MMD²_u = {mmd2_u(xs6, ys6, 1.0):+.5f}（无偏估计可以为负）")
+x7 = bull[:150]; y7 = bear[:150]; bw = median_bw(np.r_[x7, y7])
+for s in (bw / 20, bw / 4, bw, 4 * bw, 20 * bw):
+    t0, pv = mmd_perm(x7, y7, s)
+    print(f"    牛熊各 150 天，σ = {s:7.3f}{'（中位数启发式）' if s == bw else ''}：MMD²_u = {t0:.5f}，置换 p = {pv:.3f}")
+print(f"    大 σ 极限：MMD² ≈ Δμ²/σ²；σ=50 时 闭式 {mmd2_normal(0, 1, 0.5, 1, 50):.3e}，Δμ²/σ² = {0.25 / 2500:.3e}；纯尺度差异 N(0,1) vs N(0,2²)：{mmd2_normal(0, 1, 0, 2, 50):.3e}")
+
+# ---------------------------------------------------------------
+print("\n[7] 能量距离 = 距离诱导核的 MMD；一维 = 2∫(F−G)²")
+xe = rng.normal(0, 1, 400); ye = rng.normal(0.5, 1.5, 300)
+dxy = np.abs(xe[:, None] - ye[None]).mean(); dxx = np.abs(xe[:, None] - xe[None]).mean(); dyy = np.abs(ye[:, None] - ye[None]).mean()
+Ev = 2 * dxy - dxx - dyy
+kd = lambda a, b: np.abs(a)[:, None] + np.abs(b)[None] - np.abs(a[:, None] - b[None])
+Mv = kd(xe, xe).mean() + kd(ye, ye).mean() - 2 * kd(xe, ye).mean()
+print(f"    2E|X−Y|−E|X−X'|−E|Y−Y'| = {Ev:.6f}；核 k=|x|+|y|−|x−y| 的 MMD²（V 统计量）= {Mv:.6f}；2∫(F̂−Ĝ)² = {energy1d(xe, ye):.6f}")
+
+# ---------------------------------------------------------------
+print("\n[8] 双样本检验的功效（每组 n=100，α=0.05，置换 B=199，每格 400 次重复）")
+def c2st(x, y, rng=rng):
+    """分类器双样本检验：一半训练逻辑回归（特征 x, x², |x|），另一半测准确率，零分布 Binomial(n_te, 1/2)。"""
+    z = np.r_[x, y]; lab = np.r_[np.zeros(len(x)), np.ones(len(y))]
+    p = rng.permutation(len(z)); tr, te = p[: len(z) // 2], p[len(z) // 2:]
+    F = np.c_[z, z ** 2, np.abs(z)]; mu, sd = F[tr].mean(0), F[tr].std(0) + 1e-12; F = (F - mu) / sd
+    clf = LogisticRegression(C=10.0).fit(F[tr], lab[tr])
+    k = int(np.sum(clf.predict(F[te]) == lab[te]))
+    return stats.binom.sf(k - 1, len(te), 0.5)
+def power(gen, R=400, n=100):
+    hits = np.zeros(5)
+    for _ in range(R):
+        x, y = gen(n)
+        s = median_bw(np.r_[x, y])
+        pv = [stats.ttest_ind(x, y, equal_var=False).pvalue, stats.ks_2samp(x, y).pvalue,
+              mmd_perm(x, y, s)[1], energy_perm(x, y)[1], c2st(x, y)]
+        hits += np.array(pv) &lt; 0.05
+    return hits / R
+scen = {"零假设（同分布 t5）": lambda n: (rng.standard_t(5, n), rng.standard_t(5, n)),
+        "均值平移 0.4σ": lambda n: (rng.normal(0, 1, n), rng.normal(0.4, 1, n)),
+        "波动率 ×1.5": lambda n: (rng.normal(0, 1, n), rng.normal(0, 1.5, n)),
+        "同方差、厚尾 t3 vs 正态": lambda n: (rng.normal(0, 1, n), rng.standard_t(3, n) / np.sqrt(3)),
+        "双峰 vs 单峰（同均值同方差）": lambda n: (rng.normal(0, 1, n), rng.choice([-0.9, 0.9], n) + rng.normal(0, np.sqrt(1 - 0.81), n))}
+print("    情形                          Welch t   KS     MMD    能量   分类器")
+for k, g in scen.items():
+    pw = power(g)
+    print(f"    {k:&lt;28}" + "  ".join(f"{v:.3f}" for v in pw))
+
+# ---------------------------------------------------------------
+print("\n[9] 条件不满足：序列相关让置换检验失去水平（零假设为真：前后两段来自同一平稳过程）")
+def ar1(n, phi, rng=rng):
+    e = rng.normal(0, 1, n + 200); x = np.zeros(n + 200)
+    for t in range(1, n + 200): x[t] = phi * x[t - 1] + e[t]
+    return x[200:]
+def block_perm_p(x, y, L, B=199, rng=rng):
+    """块置换：把序列切成长度 L 的块，只在块之间打乱，块内的相关结构保留。"""
+    N = len(x) + len(y); nb_ = N // L
+    perms = [(rng.permutation(nb_)[:, None] * L + np.arange(L)).ravel() for _ in range(B)]
+    return energy_perm(x, y, perms=perms)[1]
+for phi in (0.0, 0.5, 0.9):
+    rej_n = rej_b = rej_c = 0; R = 400
+    for _ in range(R):
+        s = ar1(400, phi); x, y = s[:200], s[200:]
+        rej_n += energy_perm(x, y)[1] &lt; 0.05
+        rej_b += block_perm_p(x, y, 20) &lt; 0.05
+        rej_c += block_perm_p(x, y, 50) &lt; 0.05
+    print(f"    AR(1) φ={phi}：普通置换的第一类错误 {rej_n / R:.3f}，块置换 块长 20：{rej_b / R:.3f}，块长 50：{rej_c / R:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[10] 维数的代价：同一分布 N(0, I_d) 的两份样本，经验距离应趋于 0")
+print("     d    n     经验 W2（精确指派）   MMD²_u（中位数带宽）")
+for d in (1, 2, 10):
+    for n in (100, 400, 1600):
+        xa = rng.normal(size=(n, d)); ya = rng.normal(size=(n, d))
+        Cd = ((xa[:, None] - ya[None]) ** 2).sum(-1); r, c = optimize.linear_sum_assignment(Cd)
+        sub = np.r_[xa[:200], ya[:200]]; s = median_bw(sub)
+        print(f"     {d:&lt;4} {n:&lt;5} {np.sqrt(Cd[r, c].mean()):.4f}                {mmd2_u(xa[:800], ya[:800], s):+.6f}")
+
+# ---------------------------------------------------------------
+print("\n[11] 特征漂移：PSI（参考样本的 10 个分位数分箱）= KL(p‖q)+KL(q‖p)，及其零分布")
+def psi(ref, cur, k=10):
+    edges = np.quantile(ref, np.linspace(0, 1, k + 1)); edges[0], edges[-1] = -np.inf, np.inf
+    p = np.histogram(ref, edges)[0] / len(ref); q = np.histogram(cur, edges)[0] / len(cur)
+    p, q = np.clip(p, 1e-6, None), np.clip(q, 1e-6, None)
+    return np.sum((q - p) * np.log(q / p))
+print("    n（参考 = 当前）  平移    PSI      PSI·n/2 的 χ²₉ p 值   KS p      W1")
+for n in (200, 5000, 200000):
+    for shift in (0.0, 0.05, 0.3):
+        ref = rng.normal(0, 1, n); cur = rng.normal(shift, 1, n); v = psi(ref, cur)
+        print(f"    {n:&lt;16} {shift:&lt;6} {v:.4f}   {stats.chi2.sf(v * n / 2, 9):&lt;20.3g} {stats.ks_2samp(ref, cur).pvalue:&lt;9.3g} {stats.wasserstein_distance(ref, cur):.4f}")
+sims = np.array([psi(rng.normal(size=500), rng.normal(size=500)) for _ in range(2000)])
+print(f"    零假设下（n=m=500，2000 次）：E[PSI] = {sims.mean():.4f}，近似 (k−1)(1/n+1/m) = {9 * (2 / 500):.4f}；P(PSI·n/2 &gt; χ²₉ 的 95% 分位) = {np.mean(sims * 250 &gt; stats.chi2.ppf(0.95, 9)):.3f}")</code></pre>
+<div class="code-out" id="out-f09">[1] 牛熊体制的日收益：均值接近、波动与尾部不同
+    样本均值 牛 +0.345%，熊 +0.065%；标准差 2.706%，4.331%
+    Welch t 检验 p = 0.221（只看均值）
+    KS 统计量 0.1620，p = 3.83e-06
+    W1 = 1.2575%（scipy: 1.2575%），W2 = 1.8058%
+    能量距离 2∫(F−G)² = 0.1944（scipy.energy_distance 返回 √(2∫(F−G)²)，平方后：0.1944）
+
+[2] 算例：{0,1,2} 上的 P=(0.5,0.3,0.2) 与 Q=(0.2,0.3,0.5)
+    KL(P‖Q) = 0.2749，KL(Q‖P) = 0.2749（scipy.stats.entropy: 0.2749）
+    TV = 0.3000，Hellinger² = 0.0675，χ²(P‖Q) = 0.6300，JS = 0.0664
+    Pinsker：TV = 0.300 ≤ √(KL/2) = 0.371；H² ≤ TV ≤ √2·H：0.068 ≤ 0.300 ≤ 0.368；KL ≤ log(1+χ²) = 0.4886
+    W1 = Σ|F−G| = 0.6000（scipy: 0.6000）；能量距离 2Σ(F−G)² = 0.3600
+
+[3] Kantorovich 线性规划（scipy.optimize.linprog）与对偶
+    p=1：最优成本 0.6000，方案（行=P 的点，列=Q 的点）
+[[ 0.2 -0.   0.3]
+ [ 0.   0.3  0. ]
+ [ 0.   0.   0.2]]
+      对偶变量 f=[ 2.  1. -0.]，g=[-2. -1. -0.]；Σa f + Σb g = 0.6000；约束 f_i+g_j ≤ C_ij 最大违反 0.0e+00
+    p=2：最优成本 0.6000，方案（行=P 的点，列=Q 的点）
+[[ 0.2  0.3  0. ]
+ [ 0.  -0.   0.3]
+ [ 0.   0.   0.2]]
+      对偶变量 f=[ 2.  1. -0.]，g=[-2. -1. -0.]；Σa f + Σb g = 0.6000；约束 f_i+g_j ≤ C_ij 最大违反 0.0e+00
+    8 对 8 点（平方欧氏成本）：LP 成本 9.1032，匈牙利算法 9.1032；LP 方案非零元素 8 个（= 一个置换）
+
+[4] 一维闭式：W_p^p = ∫₀¹ |F⁻¹(u) − G⁻¹(u)|^p du
+    正态 N(0.15,2.6²) vs N(-0.1,4.0²)：W2 闭式 √(Δμ²+Δσ²) = 1.4221，分位数积分 1.4221
+    W1 闭式（折叠正态均值）= 1.1348，∫|F−G|dx = 1.1348
+    n=   100：排序配对的经验 W1 = 1.5373，W2 = 1.9006
+    n=  1000：排序配对的经验 W1 = 1.1328，W2 = 1.5395
+    n= 10000：排序配对的经验 W1 = 1.0845，W2 = 1.3613
+    n=100000：排序配对的经验 W1 = 1.1301，W2 = 1.4132
+
+[5] 熵正则 OT：Sinkhorn（对数域）随 ε 的变化
+    40 对 40 点，成本归一化到 [0,1]；精确 OT 成本 0.15520
+    ε=1.0   ：⟨C,π_ε⟩ = 0.20424，迭代 ≤    10 次（每 10 步检查一次），方案熵 7.377（独立耦合 7.378，置换 3.689）
+    ε=0.3   ：⟨C,π_ε⟩ = 0.20015，迭代 ≤    10 次（每 10 步检查一次），方案熵 7.368（独立耦合 7.378，置换 3.689）
+    ε=0.1   ：⟨C,π_ε⟩ = 0.19030，迭代 ≤    10 次（每 10 步检查一次），方案熵 7.304（独立耦合 7.378，置换 3.689）
+    ε=0.03  ：⟨C,π_ε⟩ = 0.17330，迭代 ≤    30 次（每 10 步检查一次），方案熵 6.973（独立耦合 7.378，置换 3.689）
+    ε=0.01  ：⟨C,π_ε⟩ = 0.16184，迭代 ≤    90 次（每 10 步检查一次），方案熵 6.317（独立耦合 7.378，置换 3.689）
+    ε=0.003 ：⟨C,π_ε⟩ = 0.15681，迭代 ≤  1670 次（每 10 步检查一次），方案熵 5.459（独立耦合 7.378，置换 3.689）
+
+[6] MMD：手算算例、无偏估计、置换检验、带宽
+    x={0,1}，y={2,3}，σ=1：MMD²_u = 0.7689；6 种分组的 MMD²_u = [ 0.7689  0.7689 -0.1242 -0.1242 -0.6447 -0.6447]，精确置换 p = 0.3333
+    N(0,1) vs N(0.3,1.3²)，σ=1：总体 MMD² 闭式 0.02663，n=3000 的 U 统计量 0.02666
+    同分布、n=50：MMD²_u = -0.01457（无偏估计可以为负）
+    牛熊各 150 天，σ =   0.143：MMD²_u = 0.00799，置换 p = 0.005
+    牛熊各 150 天，σ =   0.714：MMD²_u = 0.02524，置换 p = 0.005
+    牛熊各 150 天，σ =   2.857（中位数启发式）：MMD²_u = 0.02010，置换 p = 0.005
+    牛熊各 150 天，σ =  11.428：MMD²_u = 0.00104，置换 p = 0.135
+    牛熊各 150 天，σ =  57.140：MMD²_u = -0.00002，置换 p = 0.500
+    大 σ 极限：MMD² ≈ Δμ²/σ²；σ=50 时 闭式 9.988e-05，Δμ²/σ² = 1.000e-04；纯尺度差异 N(0,1) vs N(0,2²)：1.075e-06
+
+[7] 能量距离 = 距离诱导核的 MMD；一维 = 2∫(F−G)²
+    2E|X−Y|−E|X−X'|−E|Y−Y'| = 0.195979；核 k=|x|+|y|−|x−y| 的 MMD²（V 统计量）= 0.195979；2∫(F̂−Ĝ)² = 0.195979
+
+[8] 双样本检验的功效（每组 n=100，α=0.05，置换 B=199，每格 400 次重复）
+    情形                          Welch t   KS     MMD    能量   分类器
+    零假设（同分布 t5）                 0.048  0.035  0.052  0.050  0.020
+    均值平移 0.4σ                   0.792  0.595  0.618  0.725  0.217
+    波动率 ×1.5                    0.043  0.220  0.772  0.535  0.425
+    同方差、厚尾 t3 vs 正态             0.045  0.200  0.545  0.305  0.370
+    双峰 vs 单峰（同均值同方差）            0.072  0.360  0.273  0.228  0.655
+
+[9] 条件不满足：序列相关让置换检验失去水平（零假设为真：前后两段来自同一平稳过程）
+    AR(1) φ=0.0：普通置换的第一类错误 0.048，块置换 块长 20：0.035，块长 50：0.025
+    AR(1) φ=0.5：普通置换的第一类错误 0.215，块置换 块长 20：0.050，块长 50：0.030
+    AR(1) φ=0.9：普通置换的第一类错误 0.755，块置换 块长 20：0.117，块长 50：0.045
+
+[10] 维数的代价：同一分布 N(0, I_d) 的两份样本，经验距离应趋于 0
+     d    n     经验 W2（精确指派）   MMD²_u（中位数带宽）
+     1    100   0.1599                -0.006470
+     1    400   0.1109                +0.000208
+     1    1600  0.0505                -0.000587
+     2    100   0.5391                -0.001779
+     2    400   0.2801                -0.000399
+     2    1600  0.1796                +0.001199
+     10   100   2.7098                -0.000005
+     10   400   2.2985                +0.000171
+     10   1600  1.9464                -0.000168
+
+[11] 特征漂移：PSI（参考样本的 10 个分位数分箱）= KL(p‖q)+KL(q‖p)，及其零分布
+    n（参考 = 当前）  平移    PSI      PSI·n/2 的 χ²₉ p 值   KS p      W1
+    200              0.0    0.0584   0.755                0.328     0.1389
+    200              0.05   0.1581   0.0709               0.0878    0.1215
+    200              0.3    0.1363   0.136                0.27      0.1451
+    5000             0.0    0.0055   0.129                0.34      0.0311
+    5000             0.05   0.0065   0.0643               0.0145    0.0658
+    5000             0.3    0.0849   9.34e-41             6.65e-29  0.2896
+    200000           0.0    0.0001   0.816                0.808     0.0036
+    200000           0.05   0.0023   7.37e-44             3e-38     0.0478
+    200000           0.3    0.0891   0                    0         0.3059
+    零假设下（n=m=500，2000 次）：E[PSI] = 0.0355，近似 (k−1)(1/n+1/m) = 0.0360；P(PSI·n/2 &gt; χ²₉ 的 95% 分位) = 0.048</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 只看均值，牛熊两段没有显著差别：Welch $t$ 的 $p=0.22$。看整个分布，差别很明确：KS 的 $p=4\times10^{-6}$。$W_1=1.26\%$，$W_2=1.81\%$。两段收益是同一种 $t_5$ 形状，只差平移和放大，所以总体 $W_2$ 仍是算例 3 的 $\sqrt{\Delta\mu^2+\Delta\sigma^2}=1.42\%$。样本算出来更高，是抽样波动：这两段样本的标准差是 2.706% 与 4.331%，相差约 1.6 个百分点，比设定的 1.4 大；尾部的几个极端值又被平方放大。</li>
+  <li>[2] 与算例 1 一致：KL 0.2749、TV 0.3、$H^2$ 0.0675、χ² 0.63、$W_1$ 0.6。</li>
+  <li>[3] $p=1$ 时，LP 返回了「直接从 0 运到 2」的方案，也就是算例 2 中 $t=0.3$ 的那个；$p=2$ 时返回单调方案。两者成本都是 0.6，对偶变量都是 $f=(2,1,0)$。</li>
+  <li>[4] 正态闭式与数值积分一致；经验 $W$ 随 $n$ 增大收敛到真值。</li>
+  <li>[5] $\varepsilon$ 从 1 降到 0.003，熵正则成本从 0.204 降到 0.157，精确值是 0.155；代价是迭代次数从不超过 10 增加到 1670。</li>
+  <li>[6] 算例 4 的 0.7689 与 $p=1/3$ 得到复现；带宽过大（中位数的 20 倍）时检验失去功效。[7] 能量距离三种算法的结果相同。</li>
+  <li>[8]–[11] 功效表、自相关下的第一类错误、维数的代价与 PSI 的零分布，见 3.8–3.9 节。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用 KL 比较样本分布。</strong>只有样本时，要先画直方图才能算 KL，结果就取决于箱子怎么分。某个箱子空了，KL 变成无穷；给空箱加一个小常数，结果又取决于那个常数。比较样本时，优先用 $W_1$、MMD、能量距离或 KS。</li>
+  <li><strong>「检验不显著 = 分布相同」。</strong>不显著只说明这个检验在这个样本量下没看到差别。每种检验都有盲区：$t$ 检验看不到波动率差别，线性核 MMD 看不到形状差别，KS 对尾部迟钝。报告时要写明用了哪种检验、每组多少样本，再附上距离的大小。</li>
+  <li><strong>对时间序列直接做置换检验。</strong>自相关破坏可交换性，第一类错误可以从 5% 涨到 70% 以上。用块置换或先取残差，并对结论保持保守。</li>
+  <li><strong>大样本下只看 $p$ 值，或小样本下只看 PSI。</strong>几十万个观测时，任何微小漂移都显著。每组一两百个观测时，没有漂移 PSI 也常常超过 0.1。应该同时报告有单位的效应量（$W_1$）与校准过的检验。</li>
+  <li><strong>忽视单位与尺度。</strong>$W_p$ 与 MMD 都依赖坐标的尺度。多维特征不标准化时，数值范围大的特征会主导成本矩阵和核距离，其他特征的漂移就看不见了，所以要先标准化。报告 $W_1$ 时也要写明单位：收益用百分比还是小数，数值相差 100 倍。</li>
+  <li><strong>把 Sinkhorn 的结果当作精确 OT。</strong>$\langle C,\pi_\varepsilon\rangle$ 系统性地高于 OT 成本，$\pi_\varepsilon$ 也是稠密的，每个格子都不为 0。需要精确匹配时，减小 $\varepsilon$ 或改用精确算法。需要一个「两边相同就等于 0」的距离时，用 Sinkhorn 散度 $\mathrm{OT}_\varepsilon(a,b)-\frac12\mathrm{OT}_\varepsilon(a,a)-\frac12\mathrm{OT}_\varepsilon(b,b)$，它把熵带来的偏差减掉了。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>某模型原来预测 BTC 日收益服从 $\N(0,3\%^2)$。现在加入极端崩盘的可能：以 0.999 的概率仍从 $\N(0,3\%^2)$ 抽取，以 0.001 的概率直接等于 −20%，也就是混入一个点质量 $\delta_{-20\%}$。新旧两个分布之间的 KL、TV 与 $W_1$ 分别是多大？哪个距离最能反映这次修改的「风险含义」？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：看改动了多少概率，再看这些概率被搬了多远。记原分布为 $P$，新分布 $Q=0.999P+0.001\delta_{-20}$，单位是百分点。</p>
+    <ul>
+      <li>$\mathrm{KL}(Q\|P)=\infty$，因为 $Q$ 在 $-20$ 处有一个点质量，而 $P$ 在任何单独一点上的概率都是 0。</li>
+      <li>反过来，$\mathrm{KL}(P\|Q)=\log\frac1{0.999}\approx0.001$：在 $P$ 取值的地方，$Q$ 的密度只是处处打了 0.999 折。</li>
+      <li>$\mathrm{TV}=0.001$，只有千分之一的概率被挪动。</li>
+      <li>$W_1\approx0.001\times\E|{-20}-X|\approx0.02$ 个百分点，要把 0.1% 的质量从 $P$ 的主体挪到 $-20$，平均距离约 20。</li>
+    </ul>
+    <p>TV 只说「改动很小」，KL 从一个方向看是无穷大，从另一个方向看几乎为 0。$W_1$ 与收益同单位，崩盘幅度加倍，它也大约加倍，所以最能反映风险含义。但对尾部风险，更直接的是比较风险价值（VaR）与期望损失（ES），见 C06。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>随机变量只取 0 和 1。两个分布给它们的概率是 $P=(0.6,0.4)$、$Q=(0.3,0.7)$。计算 KL$(P\|Q)$、KL$(Q\|P)$、TV、$H^2$、χ²$(P\|Q)$ 与 $W_1$，并检查 Pinsker 不等式 $\mathrm{TV}\le\sqrt{\mathrm{KL}(P\|Q)/2}$。</p>
+  <details><summary>查看答案</summary>
+    <p>逐项代入 3.1 节的公式，对 0 和 1 两个点求和：</p>
+    <ul>
+      <li>$\mathrm{KL}(P\|Q)=0.6\log2+0.4\log\frac47=0.4159-0.2239=0.1920$</li>
+      <li>$\mathrm{KL}(Q\|P)=0.3\log\frac12+0.7\log\frac74=-0.2079+0.3917=0.1838$</li>
+      <li>TV $=0.3$</li>
+      <li>$H^2=\frac12[(\sqrt{0.6}-\sqrt{0.3})^2+(\sqrt{0.4}-\sqrt{0.7})^2]=\frac12(0.05147+0.04170)=0.0466$</li>
+      <li>χ² $=0.09/0.3+0.09/0.7=0.4286$</li>
+      <li>$W_1=|0.6-0.3|=0.3$，也就是把 0.3 的质量从 0 挪到 1</li>
+    </ul>
+    <p>Pinsker：$\sqrt{0.192/2}=0.310\ge0.3$，成立，而且两边几乎相等，说明这个上界在这里很准。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>两组各 4 个收益（%）：$x=\{-3,-1,0,2\}$，$y=\{-6,-1,1,5\}$。求 $W_1$、$W_2$、两样本 KS 统计量与能量距离 $2\int(\hat F-\hat G)^2$，其中 $\hat F$、$\hat G$ 是 $x$、$y$ 的经验 CDF。</p>
+  <details><summary>查看答案</summary>
+    <p>$W_1$、$W_2$ 用排序配对。配对是 $(-3,-6),(-1,-1),(0,1),(2,5)$，差 $3,0,1,3$。$W_1=7/4=1.75$，$W_2=\sqrt{(9+0+1+9)/4}=2.179$。</p>
+    <p>KS 与能量距离要先写出 $\hat F-\hat G$。每遇到一个 $x$ 加 0.25，每遇到一个 $y$ 减 0.25：</p>
+    <ul>
+      <li>$[-6,-3)$：$0-0.25=-0.25$</li>
+      <li>$[-3,-1)$：$0.25-0.25=0$</li>
+      <li>$[-1,0)$：$0.5-0.5=0$</li>
+      <li>$[0,1)$：$0.75-0.5=0.25$</li>
+      <li>$[1,2)$：$0.75-0.75=0$</li>
+      <li>$[2,5)$：$1-0.75=0.25$</li>
+    </ul>
+    <p>KS 是最大绝对值，$=0.25$。面积 $\int|\hat F-\hat G|=0.25\times3+0.25\times1+0.25\times3=1.75$，与排序配对得到的 $W_1$ 一致。能量 $=2\times0.0625\times(3+1+3)=0.875$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>记 $\Pi(P,Q)$ 为边际分别是 $P$、$Q$ 的所有联合分布（耦合）。证明：对任意耦合 $\pi\in\Pi(P,Q)$ 和任意事件 $A$，$|P(A)-Q(A)|\le\P_\pi(X\ne Y)$，从而 $\mathrm{TV}(P,Q)\le\inf_\pi\P_\pi(X\ne Y)$。（事实上等号成立：TV 是成本为 $\ind\{x\ne y\}$ 的最优传输。）</p>
+  <details><summary>查看答案</summary>
+    <p>思路：$X$ 和 $Y$ 相等时，它们对事件 $A$ 的回答一样；两边概率的差，只能来自 $X\ne Y$ 的时候。</p>
+    <p>耦合的边际是 $P$、$Q$，所以 $P(A)-Q(A)=\P_\pi(X\in A)-\P_\pi(Y\in A)$。两项都含有「$X,Y$ 同在 $A$ 中」的概率，抵消后得</p>
+    $$\P_\pi(X\in A,Y\notin A)-\P_\pi(X\notin A,Y\in A)\le\P_\pi(X\in A,Y\notin A)\le\P_\pi(X\ne Y)$$
+    <p>最后一步是因为：$X$ 在 $A$ 里而 $Y$ 不在，两者必然不等。对 $Q(A)-P(A)$ 同理。对 $A$ 取上确界，左边变成 TV；再对 $\pi$ 取下确界即得。</p>
+    <p>等号由「最大耦合」达到，也就是让 $X=Y$ 的机会尽量大。以概率 $1-\mathrm{TV}$ 从两个密度重叠的部分 $\min(p,q)/(1-\mathrm{TV})$ 抽一个值，同时作为 $X$、$Y$；否则从两个剩余部分分别抽。含义是：TV 等于「最少有多少质量必须挪动」，不管挪多远。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>设 $P$、$Q$ 的均值为 $\mu_P$、$\mu_Q$，减去各自均值后的分布记作 $\tilde P,\tilde Q$。证明 $W_2^2(P,Q)=\|\mu_P-\mu_Q\|^2+W_2^2(\tilde P,\tilde Q)$。由此说明 $W_2$ 可以分解为「位置差」与「形状差」。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：在任意一个耦合下，把 $X$、$Y$ 都拆成「均值 + 偏离」，再展开平方。令 $X=\mu_P+\tilde X$，$Y=\mu_Q+\tilde Y$，</p>
+    $$\E\|X-Y\|^2=\|\mu_P-\mu_Q\|^2+2(\mu_P-\mu_Q)\T\E(\tilde X-\tilde Y)+\E\|\tilde X-\tilde Y\|^2$$
+    <p>中间项为 0，因为 $\E\tilde X=\E\tilde Y=0$。第一项与怎么耦合无关，只有第三项可以优化。$(X,Y)$ 的每个耦合恰好对应 $(\tilde X,\tilde Y)$ 的一个耦合，所以对耦合取下确界，第三项就变成 $W_2^2(\tilde P,\tilde Q)$，得证。</p>
+    <p>第一项是位置差，第二项是去掉位置后剩下的差别，包括尺度和形状。一维正态时 $W_2^2(\tilde P,\tilde Q)=(\sigma_1-\sigma_2)^2$，与 3.3 节一致。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>用 Sinkhorn 迭代解一个 2×2 的熵正则最优传输。两边的质量是 $a=(0.5,0.5)$，$b=(0.25,0.75)$，成本 $C=\begin{pmatrix}0&1\\1&0\end{pmatrix}$，$\varepsilon=1$。记 $K_{ij}=e^{-C_{ij}/\varepsilon}$，方案是 $\pi_{ij}=u_iK_{ij}v_j$。从 $v=(1,1)$ 出发做一次行缩放 $u=a\oslash(Kv)$、一次列缩放 $v=b\oslash(K\T u)$，写出得到的方案，并检查哪个边际已经满足。</p>
+  <details><summary>查看答案</summary>
+    <p>先算 $K=\begin{pmatrix}1&0.3679\\0.3679&1\end{pmatrix}$。</p>
+    <ul>
+      <li>行缩放：$Kv=(1.3679,1.3679)$，$u=(0.3655,0.3655)$。</li>
+      <li>列缩放：$K\T u=(0.5,0.5)$，$v=(0.25/0.5,\ 0.75/0.5)=(0.5,1.5)$。</li>
+      <li>方案 $\pi_{ij}=u_iK_{ij}v_j$：$\begin{pmatrix}0.1828&0.2017\\0.0672&0.5483\end{pmatrix}$。</li>
+    </ul>
+    <p>列和 $(0.25,0.75)$ 满足，因为刚做完列缩放。行和 $(0.3845,0.6155)\ne a$，被列缩放弄偏了，需要继续迭代。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>对高斯核 $k(x,y)=e^{-(x-y)^2/(2\sigma^2)}$ 与 $X\sim\N(\mu_1,s_1^2)$、$Y\sim\N(\mu_2,s_2^2)$ 独立，推导 $\E k(X,Y)=\frac{\sigma}{\sqrt{\sigma^2+s^2}}e^{-\Delta^2/(2(\sigma^2+s^2))}$，其中 $s^2=s_1^2+s_2^2$，$\Delta=\mu_1-\mu_2$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：核函数只差一个常数就是正态密度，而两个正态密度的卷积仍是正态密度。</p>
+    <p>两个独立正态之差仍是正态：$D=X-Y\sim\N(\Delta,s^2)$。把核写成密度：$k=\sqrt{2\pi}\sigma\,\varphi_\sigma(D)$，其中 $\varphi_\sigma$ 是 $\N(0,\sigma^2)$ 的密度。于是要算的是</p>
+    $$\E\varphi_\sigma(D)=\int\varphi_\sigma(d)\varphi_s(d-\Delta)\d d$$
+    <p>这是两个正态密度的卷积在 $\Delta$ 处的值，也就是「两个独立正态变量之和」的密度。方差相加，所以它等于 $\N(0,\sigma^2+s^2)$ 的密度在 $\Delta$ 处的值 $\frac{1}{\sqrt{2\pi(\sigma^2+s^2)}}e^{-\Delta^2/(2(\sigma^2+s^2))}$。乘以 $\sqrt{2\pi}\sigma$ 即得。</p>
+    <p>读结果：两个均值离得越远，平均相似度越低。均值相同时，分布越分散，相似度也越低。但当 $\Delta^2\gt\sigma^2+s^2$，也就是均值离得很远时，分散一点反而让两组的点更有机会碰近，相似度会上升。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>你负责监控一个做市模型的 30 个输入特征（盘口价差、深度、短期波动率、资金费率等），每小时有约 3600 个新观测，参考期为过去 30 天。设计一个漂移监控方案：用什么距离与检验？怎样处理自相关、多个特征和反复检验？什么时候触发重训？</p>
+  <details><summary>查看答案</summary>
+    <p>没有唯一答案，一种合理的方案是：</p>
+    <ol>
+      <li><strong>距离与检验。</strong>每个特征先标准化，每小时计算一维 $W_1$ 作为效应量，再做能量距离或 KS 检验。30 个特征合起来，用 MMD 或分类器检验看联合分布；分类器的特征重要性还能指出漂移来源。</li>
+      <li><strong>自相关。</strong>同一小时内的观测几乎不独立。可以用块置换，块长取分钟级以上；可以把每分钟聚合成一个观测；也可以在参考期上滚动窗口，看「正常波动」下统计量通常多大，当作经验零分布。</li>
+      <li><strong>多重检验。</strong>30 个特征 × 每小时一次，检验数量很大。对特征用 Bonferroni 或 BH 方法（A09，后者控制误报占全部报警的比例），对时间用更小的 $\alpha$ 或序贯方法（F04）。</li>
+      <li><strong>何时重训。</strong>以效应量为主。例如某关键特征的 $W_1$ 超过其历史日间波动的若干倍、检验显著、且持续若干小时，三条都满足才触发。再结合模型自身的表现确认，例如预测误差、成交后的盈亏。</li>
+    </ol>
+    <p>核心是分工：检验回答「是不是噪声」，效应量回答「值不值得动手」。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>、<strong>ESL</strong> 不涉及最优传输与 MMD。<strong>Murphy PML</strong> 第 2 卷（<em>Advanced Topics</em>）有专门讨论分布散度（f 散度、IPM、MMD、Wasserstein）的章节，可以作为本章的概率视角补充。</li>
+  <li>Peyré &amp; Cuturi (2019) <em>Computational Optimal Transport</em>（Foundations and Trends in ML）：离散 OT、线性规划、Sinkhorn、熵正则与 Sinkhorn 散度的标准参考，免费在线。</li>
+  <li>Villani (2009) <em>Optimal Transport: Old and New</em>；Santambrogio (2015) <em>Optimal Transport for Applied Mathematicians</em>：理论（Kantorovich 对偶、Brenier 定理、一维情形）。</li>
+  <li>Cuturi (2013) Sinkhorn Distances: Lightspeed Computation of Optimal Transport，<em>NeurIPS</em>；Arjovsky, Chintala &amp; Bottou (2017) Wasserstein GAN，<em>ICML</em>。</li>
+  <li>Gretton, Borgwardt, Rasch, Schölkopf &amp; Smola (2012) A Kernel Two-Sample Test，<em>JMLR</em>：MMD、U 统计量与检验。Sejdinovic, Sriperumbudur, Gretton &amp; Fukumizu (2013) Equivalence of Distance-Based and RKHS-Based Statistics in Hypothesis Testing，<em>Annals of Statistics</em>：能量距离与 MMD 的等价。</li>
+  <li>Székely &amp; Rizzo (2013) Energy Statistics: A Class of Statistics Based on Distances，<em>Journal of Statistical Planning and Inference</em>；Lopez-Paz &amp; Oquab (2017) Revisiting Classifier Two-Sample Tests，<em>ICLR</em>。</li>
+  <li>Fournier &amp; Guillin (2015) On the Rate of Convergence in Wasserstein Distance of the Empirical Measure，<em>Probability Theory and Related Fields</em>：$n^{-1/d}$ 速率。Rabanser, Günnemann &amp; Lipton (2019) Failing Loudly: An Empirical Study of Methods for Detecting Dataset Shift，<em>NeurIPS</em>：漂移检测方法的实证比较。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  const SQ2PI = Math.sqrt(2 * Math.PI);
+  const fmtE = v => (!isFinite(v) ? '\\infty' : Math.abs(v) >= 1e4 ? '\\gt 10^4' : Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(1).replace(/e([+-]\d+)/, (m, e) => '\\times10^{' + (+e) + '}') : F(v, 4));
+  /* ---------- 分布族：均值 mu、标准差 s，形状 normal / t(nu) / bimodal ---------- */
+  const BI_A = 0.9, BI_S = Math.sqrt(1 - BI_A * BI_A);
+  function dens(shape, mu, s, nu) {
+    if (shape === 'n') return { shape, mu, s, pdf: x => M.normPdf(x, mu, s), cdf: x => M.normCdf(x, mu, s), q: u => mu + s * M.normInv(u) };
+    if (shape === 't') { const c = Math.sqrt(nu / (nu - 2)); return { shape, mu, s, pdf: x => M.tPdf((x - mu) / s * c, nu) * c / s, cdf: x => M.tCdf((x - mu) / s * c, nu), q: u => mu + s * M.tInv(u, nu) / c }; }
+    const a = BI_A * s, b = BI_S * s, cdf = x => 0.5 * M.normCdf(x, mu - a, b) + 0.5 * M.normCdf(x, mu + a, b);
+    return { shape, mu, s, pdf: x => 0.5 * M.normPdf(x, mu - a, b) + 0.5 * M.normPdf(x, mu + a, b), cdf, q: u => M.quantile_(cdf, u, mu - 10 * s, mu + 10 * s) };
+  }
+  /* P 为正态、Q 关于 mu 对称（三种分布族都是）时，带尾部的精确积分。
+     W2² = Δμ² + σP² + σQ² − 2σP·I，I = ∫(y−μQ)Φ⁻¹(G(y))g(y)dy = 2∫₀^∞ w·(−Φ⁻¹(G(μQ−w)))·g(μQ+w)dw（用左尾避免 1−G 的舍入）；
+     KL(Q‖P) = −h(Q) + ½log(2πσP²) + (σQ²+Δμ²)/(2σP²)，熵 h(Q) 同样在半轴上积分。分段积分到 10⁵σQ，t₃ 的尾部 ∝ w⁻³ 的贡献可忽略。 */
+  function halfInt(f, s) { const b = [0, 1, 3, 10, 30, 100, 1e3, 1e4, 1e5].map(v => v * s); let t = 0; for (let k = 0; k < b.length - 1; k++) t += M.integrate(f, b[k], b[k + 1], 1e-11); return t; }
+  function exactNormalP(dP, dQ) {
+    const m = dQ.mu, I = 2 * halfInt(w => { const G = dQ.cdf(m - w); return G > 0 ? w * -M.normInv(G) * dQ.pdf(m + w) : 0; }, dQ.s);
+    const h = -2 * halfInt(w => { const g = dQ.pdf(m + w); return g > 1e-300 ? g * Math.log(g) : 0; }, dQ.s), dm = dP.mu - m;
+    return { w2: Math.sqrt(Math.max(dm * dm + dP.s * dP.s + dQ.s * dQ.s - 2 * dP.s * I, 0)), klqp: -h + 0.5 * Math.log(2 * Math.PI * dP.s * dP.s) + (dQ.s * dQ.s + dm * dm) / (2 * dP.s * dP.s) };
+  }
+  /* 网格上的各种距离 */
+  function distances(dP, dQ, lo, hi, N) {
+    const dx = (hi - lo) / (N - 1), xs = M.linspace(lo, hi, N);
+    let klpq = 0, klqp = 0, tv = 0, h2 = 0, chi = 0, js = 0, w1 = 0, ks = 0, en = 0;
+    for (const x of xs) {
+      const p = dP.pdf(x), q = dQ.pdf(x), m = (p + q) / 2, Fx = dP.cdf(x), Gx = dQ.cdf(x);
+      if (p > 1e-300) { klpq += q > 0 ? p * Math.log(p / q) * dx : Infinity; js += 0.5 * p * Math.log(p / m) * dx; }
+      if (q > 1e-300) { klqp += p > 0 ? q * Math.log(q / p) * dx : Infinity; js += 0.5 * q * Math.log(q / m) * dx; }
+      tv += 0.5 * Math.abs(p - q) * dx; h2 += 0.5 * (Math.sqrt(p) - Math.sqrt(q)) ** 2 * dx;
+      chi += q > 1e-300 ? (p - q) ** 2 / q * dx : (p > 1e-300 ? Infinity : 0);
+      w1 += Math.abs(Fx - Gx) * dx; en += 2 * (Fx - Gx) ** 2 * dx; ks = Math.max(ks, Math.abs(Fx - Gx));
+    }
+    let w2 = 0; const K = 2000; for (let k = 0; k < K; k++) { const u = (k + 0.5) / K; w2 += (dP.q(u) - dQ.q(u)) ** 2 / K; }
+    const g = M.linspace(-8, 8, 321), gd = g[1] - g[0], dd = g.map(x => dP.pdf(x) - dQ.pdf(x)); let mmd = 0;
+    for (let i = 0; i < g.length; i++) for (let j = 0; j < g.length; j++) mmd += Math.exp(-((g[i] - g[j]) ** 2) / 2) * dd[i] * dd[j] * gd * gd;
+    const ex = dP.shape === 'n' ? exactNormalP(dP, dQ) : { w2: Math.sqrt(w2), klqp };
+    return { klpq, klqp: ex.klqp, tv, h2, chi, js, w1, w2: ex.w2, ks, en, mmd: Math.max(mmd, 0) };
+  }
+  /* ---------- 样本工具 ---------- */
+  const bullR = R => 0.15 + 2.6 * R.studentT(5) / Math.sqrt(5 / 3), bearR = R => -0.10 + 4.0 * R.studentT(5) / Math.sqrt(5 / 3);
+  function medianBw(z, R) { const n = z.length, d = []; if (n * (n - 1) / 2 <= 4000) { for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) d.push(Math.abs(z[i] - z[j])); }
+    else for (let k = 0; k < 4000; k++) { const i = Math.floor(R.random() * n); let j = Math.floor(R.random() * (n - 1)); if (j >= i) j++; d.push(Math.abs(z[i] - z[j])); } return M.quantile(d, 0.5); }
+  function gram(z, ker) { const N = z.length, K = new Float64Array(N * N); for (let i = 0; i < N; i++) for (let j = i; j < N; j++) { const v = ker(z[i], z[j]); K[i * N + j] = v; K[j * N + i] = v; } return K; }
+  /* 给定 Gram 与分组标签（1 = x 组），无偏 / 有偏 MMD² */
+  function mmdLab(K, N, lab, unb) { let sxx = 0, syy = 0, sxy = 0, dx = 0, dy = 0, m = 0;
+    for (let i = 0; i < N; i++) { const li = lab[i]; if (li) { m++; dx += K[i * N + i]; } else dy += K[i * N + i];
+      for (let j = 0; j < N; j++) { const v = K[i * N + j]; if (li && lab[j]) sxx += v; else if (!li && !lab[j]) syy += v; else if (li) sxy += v; } }
+    const n = N - m; return unb ? (sxx - dx) / (m * (m - 1)) + (syy - dy) / (n * (n - 1)) - 2 * sxy / (m * n) : sxx / (m * m) + syy / (n * n) - 2 * sxy / (m * n); }
+  const gauss = s => (a, b) => Math.exp(-((a - b) ** 2) / (2 * s * s));
+  function mmdU(x, y, ker) { const z = x.concat(y), N = z.length, lab = z.map((_, i) => (i < x.length ? 1 : 0)); return mmdLab(gram(z, ker), N, lab, true); }
+  /* 一维能量距离：合并排序后按标签累计，O(N) */
+  function energySorted(zs, lab, m) { const N = zs.length, n = N - m; let cx = 0, cy = 0, e = 0; for (let k = 0; k < N - 1; k++) { if (lab[k]) cx++; else cy++; const D = cx / m - cy / n; e += 2 * D * D * (zs[k + 1] - zs[k]); } return e; }
+  function cdfStats(zs, lab, m) { const N = zs.length, n = N - m; let cx = 0, cy = 0, e = 0, w = 0, ks = 0; for (let k = 0; k < N - 1; k++) { if (lab[k]) cx++; else cy++; const D = cx / m - cy / n, g = zs[k + 1] - zs[k]; e += 2 * D * D * g; w += Math.abs(D) * g; ks = Math.max(ks, Math.abs(D)); } return { ks, w1: w, en: e }; }
+  function sortPooled(x, y) { const o = x.map((v, i) => [v, 1]).concat(y.map(v => [v, 0])).sort((a, b) => a[0] - b[0]); return { zs: o.map(v => v[0]), lab: o.map(v => v[1]) }; }
+  function ksP(D, m, n) { const ne = m * n / (m + n), l = (Math.sqrt(ne) + 0.12 + 0.11 / Math.sqrt(ne)) * D; if (l < 0.3) return 1; let s = 0; for (let k = 1; k <= 100; k++) s += 2 * (k % 2 ? 1 : -1) * Math.exp(-2 * k * k * l * l); return Math.min(1, Math.max(0, s)); }
+  function welchP(x, y) { const m1 = M.mean(x), m2 = M.mean(y), v1 = M.variance(x) / x.length, v2 = M.variance(y) / y.length, t = (m1 - m2) / Math.sqrt(v1 + v2), df = (v1 + v2) ** 2 / (v1 * v1 / (x.length - 1) + v2 * v2 / (y.length - 1)); return 2 * (1 - M.tCdf(Math.abs(t), df)); }
+  const binomSf = (k, n) => (k <= 0 ? 1 : M.betaI(k, n - k + 1, 0.5)); /* P(X ≥ k)，X ~ Bin(n, 1/2) */
+  /* 分类器双样本检验：特征 (x, x², |x|) 的逻辑回归（Newton + 小岭惩罚），一半训练一半测试 */
+  function c2st(x, y, R) { const z = x.concat(y), lab = z.map((_, i) => (i < x.length ? 0 : 1)), idx = R.shuffle(M.range(0, z.length)), tr = idx.slice(0, z.length >> 1), te = idx.slice(z.length >> 1);
+    const feat = v => [v, v * v, Math.abs(v)], Ft = tr.map(i => feat(z[i])), mu = [0, 1, 2].map(j => M.mean(Ft.map(f => f[j]))), sd = [0, 1, 2].map(j => M.sd(Ft.map(f => f[j])) + 1e-12);
+    const X = i => [1].concat(feat(z[i]).map((v, j) => (v - mu[j]) / sd[j])); let w = [0, 0, 0, 0];
+    for (let it = 0; it < 15; it++) { const g = [0, 0, 0, 0], H = [0, 1, 2, 3].map(() => [0, 0, 0, 0]);
+      for (const i of tr) { const xi = X(i), p = 1 / (1 + Math.exp(-M.sum(xi.map((v, j) => v * w[j])))); for (let a = 0; a < 4; a++) { g[a] += (p - lab[i]) * xi[a]; for (let b = 0; b < 4; b++) H[a][b] += p * (1 - p) * xi[a] * xi[b]; } }
+      for (let a = 0; a < 4; a++) { g[a] += 1e-2 * w[a]; H[a][a] += 1e-2; } const st = solve(H, g); w = w.map((v, j) => v - st[j]); if (Math.max(...st.map(Math.abs)) < 1e-8) break; }
+    let k = 0; for (const i of te) { const s = M.sum(X(i).map((v, j) => v * w[j])); if ((s > 0 ? 1 : 0) === lab[i]) k++; } return { acc: k / te.length, p: binomSf(k, te.length) }; }
+  function solve(A, y) { const n = y.length, a = A.map((r, i) => r.concat([y[i]])); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c] / a[c][c]; for (let k = c; k <= n; k++) a[r][k] -= f * a[c][k]; } } return a.map((r, i) => r[n] / r[i]); }
+  /* 匈牙利算法（最小成本指派），C 为 n×n 数组，返回 assign[i] = j */
+  function hungarian(C) { const n = C.length, INF = 1e18, u = new Array(n + 1).fill(0), v = new Array(n + 1).fill(0), p = new Array(n + 1).fill(0), way = new Array(n + 1).fill(0);
+    for (let i = 1; i <= n; i++) { p[0] = i; let j0 = 0; const minv = new Array(n + 1).fill(INF), used = new Array(n + 1).fill(false);
+      do { used[j0] = true; const i0 = p[j0]; let d = INF, j1 = 0; for (let j = 1; j <= n; j++) if (!used[j]) { const cur = C[i0 - 1][j - 1] - u[i0] - v[j]; if (cur < minv[j]) { minv[j] = cur; way[j] = j0; } if (minv[j] < d) { d = minv[j]; j1 = j; } }
+        for (let j = 0; j <= n; j++) { if (used[j]) { u[p[j]] += d; v[j] -= d; } else minv[j] -= d; } j0 = j1; } while (p[j0] !== 0);
+      do { const j1 = way[j0]; p[j0] = p[j1]; j0 = j1; } while (j0); }
+    const as = new Array(n); for (let j = 1; j <= n; j++) as[p[j] - 1] = j - 1; return as; }
+  /* 对数域 Sinkhorn */
+  function lse(arr) { const m = Math.max(...arr); if (!isFinite(m)) return m; let s = 0; for (const v of arr) s += Math.exp(v - m); return m + Math.log(s); }
+  function sinkhorn(a, b, C, eps, tol = 1e-6, itMax = 20000) { const m = a.length, n = b.length, la = a.map(Math.log), lb = b.map(Math.log); let f = new Array(m).fill(0), g = new Array(n).fill(0), it = 0, err = 1;
+    const plan = () => C.map((r, i) => r.map((c, j) => Math.exp((f[i] + g[j] - c) / eps + la[i] + lb[j])));
+    for (it = 1; it <= itMax; it++) { f = f.map((_, i) => -eps * lse(g.map((gj, j) => (gj - C[i][j]) / eps + lb[j])));
+      g = g.map((_, j) => -eps * lse(f.map((fi, i) => (fi - C[i][j]) / eps + la[i])));
+      if (it % 5 === 0) { const P = plan(); err = M.sum(P.map((r, i) => Math.abs(M.sum(r) - a[i]))); if (err < tol) break; } }
+    const P = plan(); return { P, it: Math.min(it, itMax), err: M.sum(P.map((r, i) => Math.abs(M.sum(r) - a[i]))), cost: M.sum(P.map((r, i) => M.sum(r.map((v, j) => v * C[i][j])))) }; }
+  const newSeed = R => Math.floor(R.random() * 1e9);
+
+  /* ====================== 图 1：各种距离 ====================== */
+  (function () {
+    const s = { d: 0.5, sc: 1.5, sh: 'n' }, ro = SC.readout('ro-dist');
+    SC.slider('ctl-dist', { label: '$Q$ 的均值 $\\delta$', min: -3, max: 3, step: 0.1, value: s.d, fmt: v => v.toFixed(1), onInput: v => { s.d = v; up(); } });
+    SC.slider('ctl-dist', { label: '$Q$ 的标准差 $s$', min: 0.5, max: 3, step: 0.1, value: s.sc, fmt: v => v.toFixed(1), onInput: v => { s.sc = v; up(); } });
+    SC.segmented('ctl-dist', { label: '$Q$ 的形状', options: [{ value: 'n', label: '正态' }, { value: 't', label: '$t_3$' }, { value: 'b', label: '双峰' }], value: s.sh, onChange: v => { s.sh = v; up(); } });
+    let D, dP, dQ;
+    function comp() { dP = dens('n', 0, 1); dQ = dens(s.sh, s.d, s.sc, 3); D = distances(dP, dQ, -14, 14, 2801); }
+    function up() { comp(); chD.update(); chB.update(); }
+    comp();
+    const xs = M.linspace(-7, 7, 400);
+    const chD = SC.chart('ch-dist-d', P => ({ data: [{ x: xs, y: xs.map(dP.pdf), mode: 'lines', line: { color: P.ink2, width: 2.5 }, name: 'P = N(0,1)' }, { x: xs, y: xs.map(dQ.pdf), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'Q' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '密度' } } } }));
+    const chB = SC.chart('ch-dist-b', P => { const names = ['KL(P‖Q)', 'KL(Q‖P)', 'TV', 'H²', 'χ²(P‖Q)', 'JS', 'KS', 'W₁', 'W₂', '能量', 'MMD²'], vals = [D.klpq, D.klqp, D.tv, D.h2, D.chi, D.js, D.ks, D.w1, D.w2, D.en, D.mmd];
+      const shown = vals.map(v => (!isFinite(v) || v > 1e4 ? 1e4 : Math.max(v, 1e-6))), cols = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1].map(k => P.c[k]);
+      const pin = D.tv <= Math.sqrt(D.klpq / 2) + 1e-9, hel = D.h2 <= D.tv + 1e-9 && D.tv <= Math.sqrt(2 * D.h2) + 1e-9;
+      ro.set(`$\\mathrm{KL}(P\\|Q)=${fmtE(D.klpq)}$，$\\mathrm{KL}(Q\\|P)=${fmtE(D.klqp)}$，TV $=${fmtE(D.tv)}$，$H^2=${fmtE(D.h2)}$，$\\chi^2=${fmtE(D.chi)}$，JS $=${fmtE(D.js)}$ &nbsp;·&nbsp; KS $=${fmtE(D.ks)}$，$W_1=${fmtE(D.w1)}$，$W_2=${fmtE(D.w2)}$，能量 $=${fmtE(D.en)}$，$\\mathrm{MMD}^2=${fmtE(D.mmd)}$ &nbsp;·&nbsp; Pinsker $\\mathrm{TV}\\le\\sqrt{\\mathrm{KL}/2}$：${pin ? '✓' : '✗'}；$H^2\\le\\mathrm{TV}\\le\\sqrt2H$：${hel ? '✓' : '✗'}`);
+      return { data: [{ type: 'bar', x: names, y: shown, marker: { color: cols }, text: vals.map(v => (!isFinite(v) || v > 1e4 ? '∞' : v < 1e-9 ? '0' : v < 1e-4 ? v.toExponential(0) : v.toPrecision(2))), textposition: 'outside', hovertemplate: '%{x}: %{y:.4g}<extra></extra>' }],
+        layout: { showlegend: false, yaxis: { type: 'log', title: { text: '距离（对数轴；蓝 = f 散度，橙 = 其他距离）' }, range: [-6, 4.6] }, margin: { b: 70 } } }; });
+  })();
+
+  /* ====================== 图 2：不重叠支撑 ====================== */
+  function logPhi(z) { if (z > -8) return Math.log(M.normCdf(z)); const z2 = z * z; return -0.5 * z2 - Math.log(-z) - 0.5 * Math.log(2 * Math.PI) + Math.log(1 - 1 / z2 + 3 / (z2 * z2) - 15 / (z2 * z2 * z2) + 105 / (z2 * z2 * z2 * z2)); }
+  function logDiff(a, b) { if (a < 0) { const la = logPhi(a), lb = logPhi(b); return la + Math.log1p(-Math.exp(lb - la)); } if (b > 0) { const la = logPhi(-b), lb = logPhi(-a); return la + Math.log1p(-Math.exp(lb - la)); } return Math.log(M.normCdf(a) - M.normCdf(b)); }
+  function geoDist(th, tau) { if (tau === 0) { const t = Math.min(th, 1); return { tv: t, h2: t, js: t * Math.log(2), kl: th > 0 ? Infinity : 0, w1: th }; }
+    const xs = M.linspace(-1.5, 5, 1300), dx = xs[1] - xs[0]; let tv = 0, h2 = 0, js = 0, kl = 0;
+    for (const x of xs) { const lp = logDiff(x / tau, (x - 1) / tau), lq = logDiff((x - th) / tau, (x - th - 1) / tau), p = Math.exp(lp), q = Math.exp(lq), m = (p + q) / 2;
+      tv += 0.5 * Math.abs(p - q) * dx; h2 += 0.5 * (Math.sqrt(p) - Math.sqrt(q)) ** 2 * dx; if (p > 1e-300) { kl += p * (lp - lq) * dx; js += 0.5 * p * Math.log(p / m) * dx; } if (q > 1e-300) js += 0.5 * q * Math.log(q / m) * dx; }
+    return { tv, h2, js, kl, w1: th }; }
+  (function () {
+    const s = { th: 0.5, tau: 0 }, ro = SC.readout('ro-geo');
+    SC.slider('ctl-geo', { label: '平移 $\\theta$', min: 0, max: 3, step: 0.05, value: s.th, fmt: v => v.toFixed(2), onInput: v => { s.th = v; chD.update(); chC.update(); } });
+    SC.slider('ctl-geo', { label: '平滑噪声 $\\tau$', min: 0, max: 0.5, step: 0.02, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; chD.update(); chC.update(); } });
+    const pdfU = (x, a, tau) => (tau === 0 ? (x >= a && x <= a + 1 ? 1 : 0) : M.normCdf((x - a) / tau) - M.normCdf((x - a - 1) / tau));
+    const xs = M.linspace(-1, 5, 601);
+    const chD = SC.chart('ch-geo-d', P => ({ data: [{ x: xs, y: xs.map(x => pdfU(x, 0, s.tau)), mode: 'lines', line: { color: P.c[0], width: 2.5, shape: s.tau ? 'linear' : 'hv' }, name: 'P' }, { x: xs, y: xs.map(x => pdfU(x, s.th, s.tau)), mode: 'lines', line: { color: P.c[1], width: 2.5, shape: s.tau ? 'linear' : 'hv' }, name: 'Q' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '密度' }, range: [0, 1.2] } } }));
+    const chC = SC.chart('ch-geo-c', P => { const ths = M.linspace(0, 3, 61), R = ths.map(t => geoDist(t, s.tau)), c = geoDist(s.th, s.tau);
+      ro.set(`$\\theta=${F(s.th, 2)}$，$\\tau=${F(s.tau, 2)}$ &nbsp;·&nbsp; TV $=${F(c.tv, 4)}$，$H^2=${F(c.h2, 4)}$，$\\mathrm{JS}/\\log2=${F(c.js / Math.log(2), 4)}$，$\\mathrm{KL}(P\\|Q)=${fmtE(c.kl)}$ &nbsp;·&nbsp; $W_1=${F(c.w1, 3)}$`);
+      return { data: [{ x: ths, y: R.map(r => r.tv), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'TV' }, { x: ths, y: R.map(r => r.h2), mode: 'lines', line: { color: P.c[2], width: 2.5, dash: 'dash' }, name: 'H²' }, { x: ths, y: R.map(r => r.js / Math.log(2)), mode: 'lines', line: { color: P.c[3], width: 2.5, dash: 'dot' }, name: 'JS/log2' }, { x: ths, y: R.map(r => r.w1), mode: 'lines', line: { color: P.c[1], width: 3 }, name: 'W₁（右轴）', yaxis: 'y2' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, shapes: [{ type: 'line', x0: s.th, x1: s.th, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: '平移量 θ' } }, yaxis: { title: { text: 'TV、H²、JS/log2' }, range: [0, 1.05] }, yaxis2: { overlaying: 'y', side: 'right', title: { text: 'W₁' }, range: [0, 3.15], showgrid: false }, margin: { r: 56 } } }; });
+  })();
+
+  /* ====================== 图 3：离散 OT ====================== */
+  const EXP = [0.5, 0.3, 0.2], EXQ = [0.2, 0.3, 0.5];
+  const planT = t => [[0.2, 0.3 - t, t], [0, t, 0.3 - t], [0, 0, 0.2]];
+  const planCost = (pl, p) => { let c = 0; pl.forEach((r, i) => r.forEach((v, j) => (c += v * Math.abs(i - j) ** p))); return c; };
+  (function () {
+    const s = { t: 0, p: 1 }, ro = SC.readout('ro-lp');
+    SC.slider('ctl-lp', { label: '方案参数 $t$（直接从 0 运到 2 的质量）', min: 0, max: 0.3, step: 0.01, value: s.t, fmt: v => v.toFixed(2), onInput: v => { s.t = v; up(); } });
+    SC.segmented('ctl-lp', { label: '成本', options: [{ value: 1, label: '$p=1$：$|i-j|$' }, { value: 2, label: '$p=2$：$(i-j)^2$' }], value: s.p, onChange: v => { s.p = +v; up(); } });
+    function up() { chA.update(); chH.update(); }
+    const chA = SC.chart('ch-lp-a', P => { const pl = planT(s.t), tr = [];
+      pl.forEach((r, i) => r.forEach((v, j) => { if (v > 1e-9) tr.push({ x: [i, j], y: [1, 0], mode: 'lines', line: { color: i === j ? P.ink2 : P.c[2], width: 2 + 40 * v }, hoverinfo: 'skip', showlegend: false }); }));
+      const lab = []; pl.forEach((r, i) => r.forEach((v, j) => { if (v > 1e-9) lab.push({ x: i + (j - i) * 0.5 + (i === j ? 0.08 : 0), y: 0.5 + (i === j ? 0 : 0.06 * (j - i)), text: v.toFixed(2), showarrow: false, font: { size: 12, color: P.ink }, bgcolor: SC.alpha(P.surface, 0.8) }); }));
+      tr.push({ x: [0, 1, 2], y: [1, 1, 1], mode: 'markers+text', marker: { size: EXP.map(v => 18 + 60 * v), color: P.c[0] }, text: EXP.map(v => 'P ' + v), textposition: 'top center', name: 'P', hoverinfo: 'skip' });
+      tr.push({ x: [0, 1, 2], y: [0, 0, 0], mode: 'markers+text', marker: { size: EXQ.map(v => 18 + 60 * v), color: P.c[1] }, text: EXQ.map(v => 'Q ' + v), textposition: 'bottom center', name: 'Q', hoverinfo: 'skip' });
+      return { data: tr, layout: { showlegend: false, annotations: lab, xaxis: { title: { text: '位置' }, range: [-0.5, 2.5], tickvals: [0, 1, 2] }, yaxis: { range: [-0.45, 1.45], tickvals: [0, 1], ticktext: ['Q', 'P'] } } }; });
+    const chH = SC.chart('ch-lp-h', P => { const pl = planT(s.t), c = planCost(pl, s.p), FP = M.cumsum(EXP), FQ = M.cumsum(EXQ), w1 = Math.abs(FP[0] - FQ[0]) + Math.abs(FP[1] - FQ[1]);
+      const rs = pl.map(r => M.sum(r)), cs = [0, 1, 2].map(j => M.sum(pl.map(r => r[j])));
+      const kl = M.sum(EXP.map((p, i) => p * Math.log(p / EXQ[i]))), tv = 0.5 * M.sum(EXP.map((p, i) => Math.abs(p - EXQ[i]))), h2 = 0.5 * M.sum(EXP.map((p, i) => (Math.sqrt(p) - Math.sqrt(EXQ[i])) ** 2)), chi = M.sum(EXP.map((p, i) => (p - EXQ[i]) ** 2 / EXQ[i]));
+      ro.set(`方案成本 $\\sum C_{ij}\\pi_{ij}=${F(c, 4)}$（$p=${s.p}$；最优值 $0.6$${s.p === 2 ? '，$W_2=\\sqrt{0.6}=0.775$' : ''}） &nbsp;·&nbsp; $\\sum|F-G|=${F(w1, 4)}$ &nbsp;·&nbsp; 行和 $(${rs.map(v => F(v, 2)).join(',')})$，列和 $(${cs.map(v => F(v, 2)).join(',')})$ &nbsp;·&nbsp; 算例 1：$\\mathrm{KL}=${F(kl, 4)}$，TV $=${F(tv, 3)}$，$H^2=${F(h2, 4)}$，$\\chi^2=${F(chi, 3)}$`);
+      return { data: [{ type: 'heatmap', z: pl, x: ['Q@0', 'Q@1', 'Q@2'], y: ['P@0', 'P@1', 'P@2'], colorscale: SC.sequentialScale(P), zmin: 0, zmax: 0.3, text: pl.map(r => r.map(v => v.toFixed(2))), texttemplate: '%{text}', textfont: { size: 14 }, showscale: false, hovertemplate: '%{y} → %{x}: %{z:.2f}<extra></extra>' }],
+        layout: { xaxis: { title: { text: '运到（Q 的点）' }, side: 'bottom' }, yaxis: { title: { text: '运出（P 的点）' }, autorange: 'reversed' } } }; });
+  })();
+
+  /* ====================== 图 4：分位数图 ====================== */
+  (function () {
+    const s = { mu: -0.10, sg: 4.0, sh: 'n', n: 200 }, ro = SC.readout('ro-q');
+    let R0, Qc = null;
+    SC.slider('ctl-q', { label: '熊市位置 $\\mu_2$（%）', min: -1, max: 1, step: 0.05, value: s.mu, fmt: v => v.toFixed(2), onInput: v => { s.mu = v; Qc = null; up(); } });
+    SC.slider('ctl-q', { label: '熊市尺度 $\\sigma_2$（%）', min: 1, max: 6, step: 0.1, value: s.sg, fmt: v => v.toFixed(1), onInput: v => { s.sg = v; Qc = null; up(); } });
+    SC.segmented('ctl-q', { label: '形状', options: [{ value: 'n', label: '正态' }, { value: 't5', label: '$t_5$' }, { value: 't3', label: '$t_3$' }], value: s.sh, onChange: v => { s.sh = v; Qc = null; up(); } });
+    SC.slider('ctl-q', { label: '每组样本 $n$', min: 20, max: 3000, step: 10, value: s.n, onInput: v => { s.n = v; up(); } });
+    const seeder = SC.seedControl('ctl-q', { seed: 94, fixed: false, onResample: R => { R0 = newSeed(R); up(); } });
+    R0 = newSeed(seeder.rng());
+    const dP = dens('n', 0.15, 2.6), dq = () => (s.sh === 'n' ? dens('n', s.mu, s.sg) : dens('t', s.mu, s.sg, s.sh === 't5' ? 5 : 3));
+    function theory() { if (Qc) return Qc; const dQ = dq(), xs = M.linspace(-40, 40, 4001), dx = xs[1] - xs[0]; let w1 = 0; xs.forEach(x => (w1 += Math.abs(dP.cdf(x) - dQ.cdf(x)) * dx));
+      const K = 4000; let w1q = 0, w2 = 0; for (let k = 0; k < K; k++) { const u = (k + 0.5) / K, d = dP.q(u) - dQ.q(u); w1q += Math.abs(d) / K; w2 += d * d / K; }
+      let cf = null; if (s.sh === 'n') { const a = 0.15 - s.mu, b = Math.abs(2.6 - s.sg); cf = { w2: Math.sqrt(a * a + b * b), w1: b > 0 ? b * Math.sqrt(2 / Math.PI) * Math.exp(-a * a / (2 * b * b)) + a * (1 - 2 * M.normCdf(-a / b)) : Math.abs(a) }; }
+      const us = M.linspace(0.005, 0.995, 199); Qc = { dQ, w1, w1q, w2: exactNormalP(dP, dQ).w2, cf, us, qp: us.map(dP.q), qq: us.map(dQ.q) }; return Qc; }
+    let S;
+    function samp() { const R = SC.rng(R0), dQ = dq(), x = M.range(0, s.n).map(() => 0.15 + 2.6 * R.normal()), nu = s.sh === 't5' ? 5 : 3, c = Math.sqrt(nu / (nu - 2)), y = M.range(0, s.n).map(() => (s.sh === 'n' ? s.mu + s.sg * R.normal() : s.mu + s.sg * R.studentT(nu) / c));
+      x.sort((a, b) => a - b); y.sort((a, b) => a - b); let w1 = 0, w2 = 0; for (let i = 0; i < s.n; i++) { w1 += Math.abs(x[i] - y[i]) / s.n; w2 += (x[i] - y[i]) ** 2 / s.n; } const o = sortPooled(x, y); S = { x, y, w1, w2: Math.sqrt(w2), ks: cdfStats(o.zs, o.lab, s.n).ks }; }
+    function up() { samp(); chC.update(); chQ.update(); }
+    samp();
+    const chC = SC.chart('ch-q-c', P => { const T = theory(), xs = M.linspace(-15, 15, 400), Fp = xs.map(dP.cdf), Gq = xs.map(T.dQ.cdf);
+      ro.set(`$W_1=\\int|F-G|=${F(T.w1, 4)}$，分位数积分 $${F(T.w1q, 4)}$；$W_2=${F(T.w2, 4)}$` + (T.cf ? ` &nbsp;·&nbsp; 正态闭式：$W_1=${F(T.cf.w1, 4)}$，$W_2=\\sqrt{\\Delta\\mu^2+\\Delta\\sigma^2}=${F(T.cf.w2, 4)}$` : '') + ` &nbsp;·&nbsp; 样本（$n=${s.n}$，排序配对）：$\\hat W_1=${F(S.w1, 4)}$，$\\hat W_2=${F(S.w2, 4)}$，KS $=${F(S.ks, 3)}$`);
+      return { data: [{ x: xs.concat(xs.slice().reverse()), y: Fp.concat(Gq.slice().reverse()), mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.c[2], 0.25), line: { width: 0 }, hoverinfo: 'skip', showlegend: false }, { x: xs, y: Fp, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'F（牛市）' }, { x: xs, y: Gq, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'G（熊市）' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '日收益（%）' } }, yaxis: { title: { text: 'CDF' }, range: [0, 1] } } }; });
+    const chQ = SC.chart('ch-q-q', P => { const T = theory(), n = s.n, step = Math.max(1, Math.floor(n / 300)), ui = [], xi = [], yi = []; for (let i = 0; i < n; i += step) { ui.push((i + 0.5) / n); xi.push(S.x[i]); yi.push(S.y[i]); }
+      return { data: [{ x: T.us.concat(T.us.slice().reverse()), y: T.qp.concat(T.qq.slice().reverse()), mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.c[2], 0.25), line: { width: 0 }, hoverinfo: 'skip', showlegend: false }, { x: T.us, y: T.qp, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'F⁻¹' }, { x: T.us, y: T.qq, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'G⁻¹' },
+        { x: ui, y: xi, mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[0], 0.5) }, name: '牛市样本', hoverinfo: 'skip' }, { x: ui, y: yi, mode: 'markers', marker: { size: 4, color: SC.alpha(P.c[1], 0.5) }, name: '熊市样本', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '分位水平 u' }, range: [0, 1] }, yaxis: { title: { text: '分位数（%）' }, range: [-16, 16] } } }; });
+  })();
+
+  /* ====================== 图 5：KR 对偶 ====================== */
+  (function () {
+    const s = { q: 'shift', f: 'opt' }, ro = SC.readout('ro-kr');
+    SC.segmented('ctl-kr', { label: '$Q$', options: [{ value: 'shift', label: '平移 N(1,1)' }, { value: 'scale', label: '放大波动 N(0,2²)' }, { value: 'bi', label: '双峰' }], value: s.q, onChange: v => { s.q = v; ch.update(); } });
+    SC.segmented('ctl-kr', { label: '候选 $f$', options: [{ value: 'opt', label: '$f^*$' }, { value: 'neg', label: '$-x$' }, { value: 'nabs', label: '$-|x|$' }, { value: 'sin', label: '$\\sin x$' }], value: s.f, onChange: v => { s.f = v; ch.update(); } });
+    const xs = M.linspace(-10, 10, 4001), dx = xs[1] - xs[0];
+    const Qd = { shift: { pdf: x => M.normPdf(x, 1, 1), cdf: x => M.normCdf(x, 1, 1) }, scale: { pdf: x => M.normPdf(x, 0, 2), cdf: x => M.normCdf(x, 0, 2) }, bi: { pdf: x => 0.5 * M.normPdf(x, -1.5, 0.5) + 0.5 * M.normPdf(x, 1.5, 0.5), cdf: x => 0.5 * M.normCdf(x, -1.5, 0.5) + 0.5 * M.normCdf(x, 1.5, 0.5) } };
+    const ch = SC.chart('ch-kr', P => { const q = Qd[s.q], p = xs.map(x => M.normPdf(x)), qq = xs.map(q.pdf), Fx = xs.map(x => M.normCdf(x)), Gx = xs.map(q.cdf);
+      let w1 = 0; for (let i = 0; i < xs.length; i++) w1 += Math.abs(Fx[i] - Gx[i]) * dx;
+      const fo = [0]; for (let i = 1; i < xs.length; i++) fo.push(fo[i - 1] + Math.sign(Gx[i] - Fx[i]) * dx); const i0 = Math.floor(xs.length / 2), off = fo[i0]; const fstar = fo.map(v => v - off);
+      const fv = s.f === 'opt' ? fstar : xs.map(x => (s.f === 'neg' ? -x : s.f === 'nabs' ? -Math.abs(x) : Math.sin(x)));
+      let gap = 0; for (let i = 0; i < xs.length; i++) gap += fv[i] * (p[i] - qq[i]) * dx;
+      ro.set(`$\\E_Pf-\\E_Qf=${F(gap, 4)}$ &nbsp;·&nbsp; $W_1=\\int|F-G|=${F(w1, 4)}$ &nbsp;·&nbsp; 比值 $${F(gap / w1, 3)}$（1-Lipschitz 函数的比值不会超过 1）`);
+      const keep = xs.map((x, i) => i).filter(i => Math.abs(xs[i]) <= 5 && i % 10 === 0);
+      return { data: [{ x: keep.map(i => xs[i]), y: keep.map(i => p[i]), mode: 'lines', line: { color: P.ink2, width: 2 }, name: 'p（P）' }, { x: keep.map(i => xs[i]), y: keep.map(i => qq[i]), mode: 'lines', line: { color: P.c[1], width: 2 }, name: 'q（Q）' }, { x: keep.map(i => xs[i]), y: keep.map(i => fv[i]), mode: 'lines', line: { color: P.c[2], width: 3.5 }, name: '候选 f（右轴）', yaxis: 'y2' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: '密度' } }, yaxis2: { overlaying: 'y', side: 'right', title: { text: 'f(x)' }, showgrid: false }, margin: { r: 56 } } }; });
+  })();
+
+  /* ====================== 图 6：Sinkhorn ====================== */
+  (function () {
+    const s = { n: 20, le: -1 }, ro = SC.readout('ro-sk');
+    let R0, D;
+    SC.slider('ctl-sk', { label: '每组点数 $n$', min: 5, max: 40, step: 1, value: s.n, onInput: v => { s.n = v; comp(true); up(); } });
+    SC.slider('ctl-sk', { label: '$\\log_{10}\\varepsilon$', min: -2.5, max: 0, step: 0.1, value: s.le, fmt: v => v.toFixed(1), onInput: v => { s.le = v; comp(false); chP.update(); chC.update(); } });
+    const seeder = SC.seedControl('ctl-sk', { seed: 96, fixed: false, onResample: R => { R0 = newSeed(R); comp(true); up(); } });
+    R0 = newSeed(seeder.rng());
+    function comp(all) { if (all) { const R = SC.rng(R0), n = s.n, X = M.range(0, n).map(() => [R.normal(), R.normal()]), Y = M.range(0, n).map(() => [3 + 1.5 * R.normal(), 0.5 * R.normal()]);
+        let C = X.map(a => Y.map(b => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2)); const mx = Math.max(...C.map(r => Math.max(...r))); C = C.map(r => r.map(v => v / mx));
+        const as = hungarian(C), ex = M.mean(as.map((j, i) => C[i][j])), a = new Array(n).fill(1 / n), grid = M.linspace(-2.5, 0, 11).map(l => ({ l, ...sinkhorn(a, a, C, Math.pow(10, l)) }));
+        D = { X, Y, C, as, ex, a, grid }; }
+      D.cur = sinkhorn(D.a, D.a, D.C, Math.pow(10, s.le)); }
+    function up() { chP.update(); chC.update(); }
+    comp(true);
+    const chP = SC.chart('ch-sk-p', P => { const { X, Y, as, cur } = D, n = X.length, mxp = Math.max(...cur.P.map(r => Math.max(...r))), bins = [[], [], [], [], []];
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const r = cur.P[i][j] / mxp; if (r < 0.02) continue; const b = Math.min(4, Math.floor(r * 5)); bins[b].push([i, j]); }
+      const tr = bins.map((bb, k) => { const x = [], y = []; bb.forEach(([i, j]) => { x.push(X[i][0], Y[j][0], null); y.push(X[i][1], Y[j][1], null); }); return { x, y, mode: 'lines', line: { color: SC.alpha(P.c[2], 0.12 + 0.2 * k), width: 1 + 0.6 * k }, hoverinfo: 'skip', showlegend: k === 4, name: 'Sinkhorn 方案' }; });
+      const ex = { x: [], y: [] }; as.forEach((j, i) => { ex.x.push(X[i][0], Y[j][0], null); ex.y.push(X[i][1], Y[j][1], null); });
+      tr.push({ x: ex.x, y: ex.y, mode: 'lines', line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '精确指派', hoverinfo: 'skip' });
+      tr.push({ x: X.map(v => v[0]), y: X.map(v => v[1]), mode: 'markers', marker: { size: 8, color: P.c[0] }, name: 'P' }, { x: Y.map(v => v[0]), y: Y.map(v => v[1]), mode: 'markers', marker: { size: 8, color: P.c[1] }, name: 'Q' });
+      const H = -M.sum(cur.P.map(r => M.sum(r.map(v => (v > 0 ? v * Math.log(v) : 0)))));
+      ro.set(`$\\varepsilon=${F(Math.pow(10, s.le), 4)}$：$\\langle C,\\pi_\\varepsilon\\rangle=${F(cur.cost, 4)}$，精确 OT $=${F(D.ex, 4)}$（高出 $${F(100 * (cur.cost / D.ex - 1), 1)}\\%$） &nbsp;·&nbsp; 迭代 ${cur.it} 次，行边际误差 $${cur.err.toExponential(1)}$ &nbsp;·&nbsp; 方案熵 $${F(H, 3)}$（独立耦合 $${F(Math.log(n * n), 3)}$，置换 $${F(Math.log(n), 3)}$）`);
+      return { data: tr, layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '特征 1' } }, yaxis: { title: { text: '特征 2' }, scaleanchor: 'x' } } }; });
+    const chC = SC.chart('ch-sk-c', P => { const g = D.grid, eps = g.map(o => Math.pow(10, o.l));
+      return { data: [{ x: eps, y: g.map(o => o.cost), mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, name: '⟨C,π_ε⟩' }, { x: eps, y: g.map(o => o.it), mode: 'lines+markers', line: { color: P.c[3], width: 2, dash: 'dot' }, name: '迭代次数（右轴）', yaxis: 'y2' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: D.ex, y1: D.ex, line: { color: P.ink2, dash: 'dash' } }, { type: 'line', x0: Math.pow(10, s.le), x1: Math.pow(10, s.le), yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }],
+          xaxis: { type: 'log', title: { text: 'ε（对数）' } }, yaxis: { title: { text: '运输成本（归一化）' } }, yaxis2: { overlaying: 'y', side: 'right', type: 'log', title: { text: '迭代次数' }, showgrid: false }, margin: { r: 60 } } }; });
+  })();
+
+  /* ====================== 图 7：均值嵌入与见证函数 ====================== */
+  (function () {
+    const s = { sc: 'bear', n: 150, lm: 0 }, ro = SC.readout('ro-mmd');
+    let R0, D;
+    SC.segmented('ctl-mmd', { label: '$Q$', options: [{ value: 'bear', label: '熊市' }, { value: 'same', label: '同分布' }, { value: 'mean', label: '只差均值（+1.5）' }], value: s.sc, onChange: v => { s.sc = v; comp(); ch.update(); } });
+    SC.slider('ctl-mmd', { label: '每组 $n$', min: 20, max: 500, step: 10, value: s.n, onInput: v => { s.n = v; comp(); ch.update(); } });
+    SC.slider('ctl-mmd', { label: '带宽倍数 $\\log_{10}$', min: -1.5, max: 1.5, step: 0.1, value: s.lm, fmt: v => '×' + Math.pow(10, v).toPrecision(2), onInput: v => { s.lm = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-mmd', { seed: 97, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0), x = M.range(0, s.n).map(() => bullR(R)), y = M.range(0, s.n).map(() => (s.sc === 'bear' ? bearR(R) : s.sc === 'same' ? bullR(R) : bullR(R) + 1.5)); D = { x, y, med: medianBw(x.concat(y), R) }; }
+    comp();
+    const ts = M.linspace(-20, 20, 401);
+    const ch = SC.chart('ch-mmd', P => { const { x, y, med } = D, sg = med * Math.pow(10, s.lm), k = gauss(sg), emb = (S, t) => M.mean(S.map(v => k(v, t))), ep = ts.map(t => emb(x, t)), eq = ts.map(t => emb(y, t));
+      const z = x.concat(y), N = z.length, K = gram(z, k), lab = z.map((_, i) => (i < x.length ? 1 : 0)), mu = mmdLab(K, N, lab, true), mb = mmdLab(K, N, lab, false), wit = t => emb(x, t) - emb(y, t), ident = M.mean(x.map(wit)) - M.mean(y.map(wit));
+      ro.set(`带宽 $\\sigma=${F(sg, 3)}$（中位数启发式 $${F(med, 3)}$） &nbsp;·&nbsp; $\\widehat{\\mathrm{MMD}}{}^2_u=${F(mu, 5)}$，$\\widehat{\\mathrm{MMD}}{}^2_b=${F(mb, 5)}$ &nbsp;·&nbsp; $\\frac1m\\sum\\hat w(x_i)-\\frac1n\\sum\\hat w(y_j)=${F(ident, 5)}$`);
+      const rug = (S, yv, c) => ({ x: S.flatMap(v => [v, v, null]), y: S.flatMap(() => [yv, yv + 0.04, null]), mode: 'lines', line: { color: SC.alpha(c, 0.5), width: 1 }, hoverinfo: 'skip', showlegend: false });
+      return { data: [{ x: ts, y: ep, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: 'μ̂_P(t)' }, { x: ts, y: eq, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'μ̂_Q(t)' }, { x: ts, y: ep.map((v, i) => v - eq[i]), mode: 'lines', line: { color: P.c[2], width: 3 }, name: '见证函数 μ̂_P − μ̂_Q' }, rug(x, -0.38, P.c[0]), rug(y, -0.32, P.c[1])],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 't（日收益 %）' }, range: [-20, 20] }, yaxis: { title: { text: '核均值嵌入' }, range: [-0.4, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 8：置换零分布 ====================== */
+  (function () {
+    const s = { sc: 'same', n: 100, ker: 'g' }, ro = SC.readout('ro-perm');
+    let R0, D;
+    SC.segmented('ctl-perm', { label: '情形', options: [{ value: 'ex', label: '算例 2+2' }, { value: 'same', label: '同分布' }, { value: 'vol', label: '只差波动率' }, { value: 'bb', label: '牛熊' }], value: s.sc, onChange: v => { s.sc = v; comp(); ch.update(); } });
+    SC.slider('ctl-perm', { label: '每组 $n$', min: 10, max: 200, step: 10, value: s.n, onInput: v => { s.n = v; comp(); ch.update(); } });
+    SC.segmented('ctl-perm', { label: '核', options: [{ value: 'g', label: '高斯' }, { value: 'l', label: '线性 $xy$' }], value: s.ker, onChange: v => { s.ker = v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-perm', { seed: 98, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0); let x, y, sg;
+      if (s.sc === 'ex') { x = [0, 1]; y = [2, 3]; sg = 1; }
+      else { const n = s.n; if (s.sc === 'bb') { x = M.range(0, n).map(() => bullR(R)); y = M.range(0, n).map(() => bearR(R)); } else { x = M.range(0, n).map(() => R.normal()); y = M.range(0, n).map(() => R.normal() * (s.sc === 'vol' ? 1.5 : 1)); } sg = medianBw(x.concat(y), R); }
+      const z = x.concat(y), N = z.length, m = x.length, K = gram(z, s.ker === 'g' ? gauss(sg) : (a, b) => a * b), lab0 = z.map((_, i) => (i < m ? 1 : 0)), t0 = mmdLab(K, N, lab0, true), null_ = [];
+      if (s.sc === 'ex') { for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) null_.push(mmdLab(K, N, [0, 1, 2, 3].map(i => (i === a || i === b ? 1 : 0)), true)); }
+      else for (let b = 0; b < 500; b++) { const pr = R.shuffle(M.range(0, N)), lab = new Array(N).fill(0); for (let i = 0; i < m; i++) lab[pr[i]] = 1; null_.push(mmdLab(K, N, lab, true)); }
+      const p = s.sc === 'ex' ? null_.filter(v => v >= t0 - 1e-12).length / null_.length : (1 + null_.filter(v => v >= t0 - 1e-12).length) / (1 + null_.length);
+      D = { t0, null_, p, sg }; }
+    comp();
+    const ch = SC.chart('ch-perm', P => { const { t0, null_, p, sg } = D;
+      ro.set(`观测 $\\widehat{\\mathrm{MMD}}{}^2_u=${F(t0, 5)}$ &nbsp;·&nbsp; 置换 $p=${F(p, 4)}$${s.sc === 'ex' ? '（全部 6 种分组：' + null_.map(v => F(v, 4)).join('，') + '）' : '（500 次置换）'} &nbsp;·&nbsp; ${s.ker === 'g' ? `高斯核 $\\sigma=${F(sg, 3)}$` : '线性核：$\\mathrm{MMD}^2$ 只比较均值'}`);
+      const lo = Math.min(...null_, t0), hi = Math.max(...null_, t0), pad = 0.05 * (hi - lo + 1e-9);
+      return { data: [{ type: 'histogram', x: null_, nbinsx: s.sc === 'ex' ? 12 : 40, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '置换分布' }],
+        layout: { showlegend: false, bargap: 0.05, shapes: [{ type: 'line', x0: t0, x1: t0, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[1], width: 3 } }], annotations: [{ x: t0, yref: 'paper', y: 1, text: '观测值', showarrow: false, yanchor: 'bottom', font: { color: P.c[1] } }], xaxis: { title: { text: 'MMD²_u（置换后）' }, range: [lo - pad, hi + pad] }, yaxis: { title: { text: '次数' } } } }; });
+  })();
+
+  /* ====================== 图 9：KS / W1 / 能量 ====================== */
+  (function () {
+    const s = { sc: 'shift', n: 100 }, ro = SC.readout('ro-cdf');
+    let R0, D;
+    SC.segmented('ctl-cdf', { label: '情形', options: [{ value: 'shift', label: '均值平移 0.4' }, { value: 'vol', label: '波动率 ×1.5' }, { value: 'out', label: '一个极端值' }], value: s.sc, onChange: v => { s.sc = v; comp(); up(); } });
+    SC.slider('ctl-cdf', { label: '每组 $n$', min: 20, max: 500, step: 10, value: s.n, onInput: v => { s.n = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-cdf', { seed: 99, fixed: false, onResample: R => { R0 = newSeed(R); comp(); up(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0), n = s.n, x = M.range(0, n).map(() => R.normal()), y = M.range(0, n).map(() => (s.sc === 'shift' ? 0.4 + R.normal() : s.sc === 'vol' ? 1.5 * R.normal() : R.normal()));
+      if (s.sc === 'out') y[0] = 15;
+      const o = sortPooled(x, y), st = cdfStats(o.zs, o.lab, n), cnt = { ks: 0, w1: 0, en: 0 };
+      for (let b = 0; b < 300; b++) { const lab = R.shuffle(o.lab), t = cdfStats(o.zs, lab, n); ['ks', 'w1', 'en'].forEach(k => { if (t[k] >= st[k] - 1e-12) cnt[k]++; }); }
+      D = { o, st, p: { ks: (1 + cnt.ks) / 301, w1: (1 + cnt.w1) / 301, en: (1 + cnt.en) / 301 } }; }
+    function up() { chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-cdf-l', P => { const { zs, lab } = D.o, n = s.n, xs = [], ds = []; let cx = 0, cy = 0, best = 0, bx = 0, by = 0;
+      for (let k = 0; k < zs.length; k++) { if (lab[k]) cx++; else cy++; const d = cx / n - cy / n; xs.push(zs[k]); ds.push(d); if (Math.abs(d) > best) { best = Math.abs(d); bx = zs[k]; by = d; } }
+      ro.set(`KS $=${F(D.st.ks, 4)}$（$p=${F(D.p.ks, 4)}$） &nbsp;·&nbsp; $W_1=\\int|\\hat F-\\hat G|=${F(D.st.w1, 4)}$（$p=${F(D.p.w1, 4)}$） &nbsp;·&nbsp; 能量 $2\\int(\\hat F-\\hat G)^2=${F(D.st.en, 4)}$（$p=${F(D.p.en, 4)}$） &nbsp;·&nbsp; 300 次置换`);
+      const sx = [], sa = [], se = []; for (let k = 0; k < xs.length - 1; k++) { sx.push(xs[k], xs[k + 1]); sa.push(Math.abs(ds[k]), Math.abs(ds[k])); se.push(2 * ds[k] * ds[k], 2 * ds[k] * ds[k]); }
+      return { data: [{ x: sx, y: sa, mode: 'lines', line: { width: 0.5, color: SC.alpha(P.c[3], 0.6) }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[3], 0.3), name: '|F̂−Ĝ|（W₁ 面积）', hoverinfo: 'skip' }, { x: sx, y: se, mode: 'lines', line: { width: 0.5, color: P.c[1] }, fill: 'tozeroy', fillcolor: SC.alpha(P.c[1], 0.6), name: '2(F̂−Ĝ)²（能量面积）', hoverinfo: 'skip' },
+        { x: xs, y: ds, mode: 'lines', line: { color: P.c[0], width: 2, shape: 'hv' }, name: 'F̂−Ĝ' }, { x: [bx], y: [by], mode: 'markers', marker: { size: 11, color: P.c[7] }, name: 'KS' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'x' } }, yaxis: { title: { text: 'F̂ − Ĝ' } } } }; });
+    const chR = SC.chart('ch-cdf-r', P => ({ data: [{ type: 'bar', x: ['KS', 'W₁', '能量'], y: [D.p.ks, D.p.w1, D.p.en], marker: { color: [P.c[7], P.c[3], P.c[1]] }, text: [D.p.ks, D.p.w1, D.p.en].map(v => v.toFixed(3)), textposition: 'outside' }],
+      layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], yaxis: { type: 'log', title: { text: '置换 p 值（对数）' }, range: [-2.7, 0.15] } } }));
+  })();
+
+  /* ====================== 图 10：功效曲线 ====================== */
+  const POW = {
+    shift: { lab: '均值平移 δ', vals: [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6], gen: (R, v) => R.normal() + v },
+    vol: { lab: '标准差倍数 s', vals: [1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6], gen: (R, v) => v * R.normal() },
+    tail: { lab: '1/ν（t 分布，已标准化；0 = 正态）', vals: [0, 0.05, 0.1, 1 / 6, 0.25, 1 / 3, 0.4], gen: (R, v) => (v === 0 ? R.normal() : R.studentT(1 / v) / Math.sqrt((1 / v) / (1 / v - 2))) },
+    bi: { lab: '双峰分离 a（0.5N(±a, 1−a²)）', vals: [0, 0.3, 0.5, 0.7, 0.8, 0.9, 0.95], gen: (R, v) => (R.random() < 0.5 ? -v : v) + Math.sqrt(1 - v * v) * R.normal() },
+  };
+  function powStats(x, y, R) { const n = x.length, o = sortPooled(x, y), cs = cdfStats(o.zs, o.lab, n), sg = medianBw(o.zs, R); return { t: welchP(x, y), ks: ksP(cs.ks, n, n), mmd: mmdU(x, y, gauss(sg)), en: cs.en, cl: c2st(x, y, R).p }; }
+  (function () {
+    const s = { sc: 'shift', n: 100 }, ro = SC.readout('ro-pow');
+    let R0, D;
+    SC.segmented('ctl-pow', { label: '情形', options: [{ value: 'shift', label: '平移' }, { value: 'vol', label: '波动率' }, { value: 'tail', label: '厚尾' }, { value: 'bi', label: '双峰' }], value: s.sc, onChange: v => { s.sc = v; comp(); ch.update(); } });
+    SC.slider('ctl-pow', { label: '每组 $n$', min: 30, max: 200, step: 10, value: s.n, onInput: v => { s.n = v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-pow', { seed: 910, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0), n = s.n, nm = [], ne = [];
+      for (let r = 0; r < 200; r++) { const x = M.range(0, n).map(() => R.normal()), y = M.range(0, n).map(() => R.normal()), o = sortPooled(x, y); ne.push(cdfStats(o.zs, o.lab, n).en); nm.push(mmdU(x, y, gauss(medianBw(o.zs, R)))); }
+      const cm = M.quantile(nm, 0.95), ce = M.quantile(ne, 0.95), sc = POW[s.sc];
+      const pw = sc.vals.map(v => { const h = { t: 0, ks: 0, mmd: 0, en: 0, cl: 0 }, Rr = 100; for (let r = 0; r < Rr; r++) { const x = M.range(0, n).map(() => R.normal()), y = M.range(0, n).map(() => sc.gen(R, v)), st = powStats(x, y, R); h.t += st.t < 0.05; h.ks += st.ks < 0.05; h.mmd += st.mmd > cm; h.en += st.en > ce; h.cl += st.cl < 0.05; } Object.keys(h).forEach(k => (h[k] /= Rr)); return h; });
+      D = { pw, cm, ce }; }
+    comp();
+    const names = { t: 'Welch t', ks: 'KS', mmd: 'MMD', en: '能量', cl: '分类器' }, cols = { t: 0, ks: 7, mmd: 2, en: 1, cl: 6 };
+    const ch = SC.chart('ch-pow', P => { const sc = POW[s.sc], last = D.pw[D.pw.length - 1], first = D.pw[0];
+      ro.set(`效应量 0 处的拒绝率：` + Object.keys(names).map(k => `${names[k]} $${F(first[k], 2)}$`).join('，') + ` &nbsp;·&nbsp; 最大效应量处：` + Object.keys(names).map(k => `${names[k]} $${F(last[k], 2)}$`).join('，'));
+      return { data: Object.keys(names).map(k => ({ x: sc.vals, y: D.pw.map(h => h[k]), mode: 'lines+markers', line: { color: P.c[cols[k]], width: 2.5, dash: k === 'cl' ? 'dot' : k === 't' ? 'dash' : 'solid' }, marker: { size: 7 }, name: names[k] })),
+        layout: { legend: { orientation: 'h', y: 1.1 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dot' } }], xaxis: { title: { text: sc.lab } }, yaxis: { title: { text: '功效（拒绝比例）' }, range: [0, 1.02] } } }; });
+  })();
+
+  /* ====================== 图 11：自相关 ====================== */
+  const BL = [5, 10, 15, 25, 30, 50, 75];
+  function ar1(R, n, phi) { let x = R.normal() / Math.sqrt(1 - phi * phi); const out = []; for (let t = 0; t < n; t++) { x = phi * x + R.normal(); out.push(x); } return out; }
+  (function () {
+    const s = { phi: 0.5, bi: 3 }, ro = SC.readout('ro-ac');
+    let R0, D;
+    SC.slider('ctl-ac', { label: '自相关 $\\phi$', min: 0, max: 0.95, step: 0.05, value: s.phi, fmt: v => v.toFixed(2), onInput: v => { s.phi = v; comp(); up(); } });
+    SC.slider('ctl-ac', { label: '块长 $L$', min: 0, max: BL.length - 1, step: 1, value: s.bi, fmt: v => String(BL[v]), onInput: v => { s.bi = v; comp(); up(); } });
+    const seeder = SC.seedControl('ctl-ac', { seed: 911, fixed: false, onResample: R => { R0 = newSeed(R); comp(); up(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0), N = 300, m = 150, L = BL[s.bi], nb = N / L, reps = 150; let rn = 0, rb = 0, path = null;
+      for (let r = 0; r < reps; r++) { const z = ar1(R, N, s.phi); if (!r) path = z; const ord = M.range(0, N).sort((a, b) => z[a] - z[b]), zs = ord.map(i => z[i]), labOf = g => ord.map(i => g[i]);
+        const g0 = z.map((_, i) => (i < m ? 1 : 0)), t0 = energySorted(zs, labOf(g0), m); let cn = 0, cb = 0;
+        for (let b = 0; b < 99; b++) { const pr = R.shuffle(M.range(0, N)), g = new Array(N).fill(0); for (let i = 0; i < m; i++) g[pr[i]] = 1; if (energySorted(zs, labOf(g), m) >= t0 - 1e-12) cn++;
+          const pb = R.shuffle(M.range(0, nb)), gb = new Array(N).fill(0); for (let k = 0; k < nb / 2; k++) for (let j = 0; j < L; j++) gb[pb[k] * L + j] = 1; if (energySorted(zs, labOf(gb), m) >= t0 - 1e-12) cb++; }
+        rn += (1 + cn) / 100 < 0.05; rb += (1 + cb) / 100 < 0.05; }
+      D = { path, rn: rn / reps, rb: rb / reps, reps }; }
+    function up() { chP.update(); chR.update(); }
+    comp();
+    const chP = SC.chart('ch-ac-p', P => { const t = M.range(0, 300); return { data: [{ x: t.slice(0, 150), y: D.path.slice(0, 150), mode: 'lines', line: { color: P.c[0], width: 1.5 }, name: '前 150' }, { x: t.slice(150), y: D.path.slice(150), mode: 'lines', line: { color: P.c[1], width: 1.5 }, name: '后 150' }], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: 'x_t' } } } }; });
+    const chR = SC.chart('ch-ac-r', P => { const se = v => 2 * Math.sqrt(Math.max(v * (1 - v), 0.05 * 0.95) / D.reps);
+      ro.set(`$\\phi=${F(s.phi, 2)}$，块长 $L=${BL[s.bi]}$（每段 ${150 / BL[s.bi]} 块） &nbsp;·&nbsp; 第一类错误：普通置换 $${F(D.rn, 3)}$，块置换 $${F(D.rb, 3)}$（名义 0.05，${D.reps} 次重复）`);
+      return { data: [{ type: 'bar', x: ['普通置换', `块置换（L=${BL[s.bi]}）`], y: [D.rn, D.rb], marker: { color: [P.c[1], P.c[2]] }, error_y: { type: 'data', array: [se(D.rn), se(D.rb)], color: P.ink2 }, text: [D.rn, D.rb].map(v => v.toFixed(3)), textposition: 'outside' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.05, y1: 0.05, line: { color: P.ink2, dash: 'dash' } }], yaxis: { title: { text: '拒绝比例（原假设为真）' }, range: [0, 1] } } }; });
+  })();
+
+  /* ====================== 图 12：漂移监控 ====================== */
+  const WS = [50, 100, 200, 500, 1000, 2000];
+  function psiOf(refSorted, cur, k = 10) { const edges = M.range(1, k).map(i => refSorted[Math.floor(i * refSorted.length / k)]), cnt = new Array(k).fill(0), cr = new Array(k).fill(0);
+    const bin = v => { let i = 0; while (i < k - 1 && v >= edges[i]) i++; return i; }; refSorted.forEach(v => cr[bin(v)]++); cur.forEach(v => cnt[bin(v)]++);
+    let s = 0; for (let i = 0; i < k; i++) { const p = Math.max(cr[i] / refSorted.length, 1e-6), q = Math.max(cnt[i] / cur.length, 1e-6); s += (q - p) * Math.log(q / p); } return s; }
+  (function () {
+    const s = { ty: 'mean', d: 0.2, wi: 1 }, ro = SC.readout('ro-drift');
+    let R0, D;
+    SC.segmented('ctl-drift', { label: '漂移类型', options: [{ value: 'mean', label: '均值平移 δ' }, { value: 'vol', label: '波动率 ×(1+δ)' }], value: s.ty, onChange: v => { s.ty = v; comp(); ch.update(); } });
+    SC.slider('ctl-drift', { label: '漂移量 $\\delta$', min: 0, max: 0.5, step: 0.05, value: s.d, fmt: v => v.toFixed(2), onInput: v => { s.d = v; comp(); ch.update(); } });
+    SC.slider('ctl-drift', { label: '窗口 $w$', min: 0, max: WS.length - 1, step: 1, value: s.wi, fmt: v => String(WS[v]), onInput: v => { s.wi = v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-drift', { seed: 912, fixed: false, onResample: R => { R0 = newSeed(R); comp(); ch.update(); } });
+    R0 = newSeed(seeder.rng());
+    function comp() { const R = SC.rng(R0), w = WS[s.wi], ref = M.range(0, 2000).map(() => R.normal()).sort((a, b) => a - b), out = [];
+      for (let k = 0; k < 40; k++) { const dr = k >= 20, cur = M.range(0, w).map(() => (dr ? (s.ty === 'mean' ? s.d + R.normal() : (1 + s.d) * R.normal()) : R.normal())), o = sortPooled(ref, cur);
+        let cx = 0, cy = 0, ks = 0, w1 = 0; for (let i = 0; i < o.zs.length - 1; i++) { if (o.lab[i]) cx++; else cy++; const dd = cx / 2000 - cy / w; ks = Math.max(ks, Math.abs(dd)); w1 += Math.abs(dd) * (o.zs[i + 1] - o.zs[i]); }
+        out.push({ p: ksP(ks, 2000, w), psi: psiOf(ref, cur), w1 }); }
+      D = out; }
+    comp();
+    const ch = SC.chart('ch-drift', P => { const k = M.range(1, 41), lp = D.map(o => -Math.log10(Math.max(o.p, 1e-30))), pre = D.slice(0, 20), post = D.slice(20), bonf = 0.05 / 40;
+      const c = (arr, f) => arr.filter(f).length;
+      ro.set(`漂移前 20 个窗口：KS $p\\lt0.05$ 共 ${c(pre, o => o.p < 0.05)} 次，越过 Bonferroni ${c(pre, o => o.p < bonf)} 次，PSI $\\gt0.1$ ${c(pre, o => o.psi > 0.1)} 次，平均 PSI $${F(M.mean(pre.map(o => o.psi)), 3)}$，平均 $W_1$ $${F(M.mean(pre.map(o => o.w1)), 3)}$ &nbsp;·&nbsp; 漂移后 20 个：KS $p\\lt0.05$ ${c(post, o => o.p < 0.05)} 次，越过 Bonferroni ${c(post, o => o.p < bonf)} 次，PSI $\\gt0.1$ ${c(post, o => o.psi > 0.1)} 次，平均 PSI $${F(M.mean(post.map(o => o.psi)), 3)}$，平均 $W_1$ $${F(M.mean(post.map(o => o.w1)), 3)}$`);
+      return { data: [{ type: 'bar', x: k, y: lp, marker: { color: k.map(i => (i > 20 ? P.c[1] : P.c[0])) }, name: 'KS −log₁₀ p', xaxis: 'x', yaxis: 'y' },
+        { x: k, y: D.map(o => o.psi), mode: 'lines+markers', line: { color: P.c[2], width: 2 }, name: 'PSI', xaxis: 'x', yaxis: 'y2' }, { x: k, y: D.map(o => o.w1), mode: 'lines+markers', line: { color: P.c[6], width: 2, dash: 'dot' }, name: 'W₁', xaxis: 'x', yaxis: 'y2' }],
+        layout: { legend: { orientation: 'h', y: 1.08 }, grid: { rows: 2, columns: 1, pattern: 'independent' },
+          shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: -Math.log10(0.05), y1: -Math.log10(0.05), line: { color: P.ink2, dash: 'dash' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y', y0: -Math.log10(bonf), y1: -Math.log10(bonf), line: { color: P.ink2, dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, yref: 'y2', y0: 0.1, y1: 0.1, line: { color: P.c[2], dash: 'dash', width: 1 } }, { type: 'line', x0: 20.5, x1: 20.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[7], width: 1.5 } }],
+          xaxis: { anchor: 'y2', title: { text: '监控窗口（竖线后开始漂移）' } }, yaxis: { domain: [0.55, 1], title: { text: 'KS −log₁₀ p' } }, yaxis2: { domain: [0, 0.42], title: { text: 'PSI、W₁' }, rangemode: 'tozero' } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a03', label: 'A03 连续分布', x: 9, y: 10, chapter: 'A03', tip: '分位数函数与逆变换：一维最优传输方案' },
+    { id: 'a10', label: 'A10 重抽样', x: 9, y: 37, chapter: 'A10', tip: '置换检验给出所有距离检验的零分布' },
+    { id: 'c10', label: 'C10 非参数', x: 9, y: 64, chapter: 'C10', tip: 'KS 检验与经验分布函数：KS、W₁、能量是 F−G 的三种量法' },
+    { id: 'b05', label: 'B05 SVM 与核', x: 9, y: 91, chapter: 'B05', tip: '核函数、Gram 矩阵 → 核均值嵌入与 MMD；LP 对偶' },
+    { id: 'self', label: 'F09 分布距离与 OT', x: 45, y: 50, self: true, tip: 'f 散度、Wasserstein、Sinkhorn、MMD、双样本检验' },
+    { id: 'b16', label: 'B16 生成模型', x: 82, y: 10, chapter: 'B16', tip: 'GAN 与判别器饱和 → 本章补充：不重叠支撑下 JS 无梯度、WGAN 的 W₁ 对偶；FID 是正态 W₂' },
+    { id: 'b18', label: 'B18 金融 ML', x: 82, y: 32, chapter: 'B18', tip: '对抗验证 = 分类器双样本检验；分布漂移' },
+    { id: 'f01', label: 'F01 信息论 I', x: 82, y: 54, chapter: 'F01', tip: 'KL、互信息与 f 散度同族' },
+    { id: 'f04', label: 'F04 高维推断 II', x: 82, y: 76, chapter: 'F04', tip: '反复监控漂移需要随时有效的检验（e 值、检验鞅）' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 45, y: 92, chapter: 'A15', tip: '波动率聚集破坏可交换性：块置换或先取残差' },
+  ], [
+    { from: 'a03', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'c10', to: 'self' }, { from: 'b05', to: 'self' }, { from: 'a15', to: 'self' },
+    { from: 'self', to: 'b16' }, { from: 'self', to: 'b18' }, { from: 'f01', to: 'self' }, { from: 'self', to: 'f04' },
+  ], { height: 360 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-f09', () => {
+    const rows = [], R = SC.rng(9091), P3 = EXP, Q3 = EXQ;
+    const kl = M.sum(P3.map((p, i) => p * Math.log(p / Q3[i]))), tv = 0.5 * M.sum(P3.map((p, i) => Math.abs(p - Q3[i]))), h2 = 0.5 * M.sum(P3.map((p, i) => (Math.sqrt(p) - Math.sqrt(Q3[i])) ** 2)), chi = M.sum(P3.map((p, i) => (p - Q3[i]) ** 2 / Q3[i]));
+    rows.push({ name: '算例 1：$\\mathrm{KL}(P\\|Q)=0.3\\log2.5=0.2749$', analytic: 0.3 * Math.log(2.5), numeric: kl, tol: 1e-12 });
+    rows.push({ name: '算例 1：$H^2=(\\sqrt{0.5}-\\sqrt{0.2})^2=0.0675$', analytic: (Math.sqrt(0.5) - Math.sqrt(0.2)) ** 2, numeric: h2, tol: 1e-12 });
+    rows.push({ name: '算例 1：$\\chi^2=0.63$，TV $=0.3$（和）', analytic: 0.93, numeric: chi + tv, tol: 1e-12 });
+    rows.push({ name: '算例 1：Pinsker 与 $H^2\\le\\mathrm{TV}\\le\\sqrt2H$、$\\mathrm{KL}\\le\\log(1+\\chi^2)$ 同时成立（1 = 成立）', analytic: 1, numeric: (tv <= Math.sqrt(kl / 2) && h2 <= tv && tv <= Math.sqrt(2 * h2) && kl <= Math.log(1 + chi)) ? 1 : 0, tol: 0 });
+    rows.push({ name: '算例 2：$p=1$ 时所有 $\\pi(t)$ 的成本 = $\\sum|F-G|=0.6$（$t=0.17$）', analytic: 0.6, numeric: planCost(planT(0.17), 1), tol: 1e-12 });
+    rows.push({ name: '算例 2：$p=2$ 时成本 $0.6+2t$（$t=0.17$）', analytic: 0.94, numeric: planCost(planT(0.17), 2), tol: 1e-12 });
+    rows.push({ name: '算例 2：对偶 $f=(2,1,0)$，$\\E_Pf-\\E_Qf=W_1$', analytic: 0.6, numeric: M.sum(P3.map((p, i) => p * (2 - i))) - M.sum(Q3.map((q, i) => q * (2 - i))), tol: 1e-12 });
+    { const a = 0.25, b = 1.4, cf = b * Math.sqrt(2 / Math.PI) * Math.exp(-a * a / (2 * b * b)) + a * (1 - 2 * M.normCdf(-a / b));
+      rows.push({ name: '算例 3：$W_1$ 折叠正态闭式 = $\\int|F-G|\\,dx$（数值积分）', analytic: cf, numeric: M.integrate(x => Math.abs(M.normCdf(x, 0.15, 2.6) - M.normCdf(x, -0.10, 4.0)), -60, 60, 1e-10), tol: 1e-6 });
+      rows.push({ name: '算例 3：$W_2^2=\\Delta\\mu^2+\\Delta\\sigma^2=2.0225$ = 分位数积分', analytic: 2.0225, numeric: M.integrate(u => (0.15 + 2.6 * M.normInv(u) - (-0.10 + 4.0 * M.normInv(u))) ** 2, 1e-12, 1 - 1e-12, 1e-10), tol: 1e-5 });
+      rows.push({ name: '算例 3：$W_1=1.135$', analytic: 1.135, numeric: cf, tol: 5e-4 }); }
+    rows.push({ name: '$t_3$ vs 正态：$\\int|F-G|dx=\\int_0^1|F^{-1}-G^{-1}|du$', analytic: M.integrate(x => Math.abs(M.normCdf(x) - M.tCdf(x * Math.sqrt(3), 3)), -80, 80, 1e-10), numeric: M.integrate(u => Math.abs(M.normInv(u) - M.tInv(u, 3) / Math.sqrt(3)), 1e-9, 1 - 1e-9, 1e-9), tol: 2e-4 });
+    { const n = 20000, x = M.range(0, n).map(() => 0.15 + 2.6 * R.normal()).sort((a, b) => a - b), y = M.range(0, n).map(() => -0.10 + 4.0 * R.normal()).sort((a, b) => a - b); rows.push({ name: '经验 $W_2$（$n=20000$，排序配对）≈ 1.4221', analytic: Math.sqrt(2.0225), numeric: Math.sqrt(M.mean(x.map((v, i) => (v - y[i]) ** 2))), tol: 0.03 }); }
+    { const d = distances(dens('n', 0, 1), dens('n', 0.7, 1.6), -14, 14, 2801), kl = Math.log(1.6) + (1 + 0.49) / (2 * 2.56) - 0.5, hel = 1 - Math.sqrt(2 * 1.6 / (1 + 2.56)) * Math.exp(-0.49 / (4 * (1 + 2.56)));
+      rows.push({ name: '正态 KL 闭式 $\\log\\frac{s_2}{s_1}+\\frac{s_1^2+\\Delta^2}{2s_2^2}-\\frac12$ vs 网格', analytic: kl, numeric: d.klpq, tol: 1e-5 });
+      rows.push({ name: '正态 Hellinger 闭式 vs 网格', analytic: hel, numeric: d.h2, tol: 1e-5 });
+      rows.push({ name: '正态 $W_2$ 闭式 vs 网格分位数', analytic: Math.sqrt(0.49 + 0.36), numeric: d.w2, tol: 1e-3 });
+      const sg = 1, E = (m1, s1, m2, s2) => sg / Math.sqrt(sg * sg + s1 * s1 + s2 * s2) * Math.exp(-((m1 - m2) ** 2) / (2 * (sg * sg + s1 * s1 + s2 * s2)));
+      rows.push({ name: '高斯核 MMD² 闭式 vs 网格二重积分（图 1）', analytic: E(0, 1, 0, 1) + E(0.7, 1.6, 0.7, 1.6) - 2 * E(0, 1, 0.7, 1.6), numeric: d.mmd, tol: 1e-5 }); }
+    rows.push({ name: '$\\mathrm{TV}(\\N(0,1),\\N(\\delta,1))=2\\Phi(\\delta/2)-1$（$\\delta=1.2$，网格）', analytic: 2 * M.normCdf(0.6) - 1, numeric: distances(dens('n', 0, 1), dens('n', 1.2, 1), -14, 14, 2801).tv, tol: 2e-5, note: '网格步长 0.01，交点处的折角带来约 $3\\times10^{-6}$ 的离散误差' });
+    rows.push({ name: 'Bayes 分类器准确率 $\\frac12\\int\\max(p,q)=\\frac12(1+\\mathrm{TV})$', analytic: 0.5 * (1 + 2 * M.normCdf(0.6) - 1), numeric: 0.5 * M.integrate(x => Math.max(M.normPdf(x), M.normPdf(x, 1.2, 1)), -15, 16, 1e-10), tol: 1e-6 });
+    rows.push({ name: '图 2：$\\tau=0.1$、$\\theta=3$（两个支撑相距 $20\\tau$）时 JS 饱和于 $\\log2$', analytic: Math.log(2), numeric: geoDist(3, 0.1).js, tol: 1e-4 });
+    { let best = Infinity; const C = M.range(0, 6).map(() => M.range(0, 6).map(() => R.random())); const perm = a => { if (a.length <= 1) return [a]; return a.flatMap((v, i) => perm(a.slice(0, i).concat(a.slice(i + 1))).map(p => [v].concat(p))); };
+      perm([0, 1, 2, 3, 4, 5]).forEach(p => { best = Math.min(best, M.sum(p.map((j, i) => C[i][j]))); }); const as = hungarian(C); rows.push({ name: '匈牙利算法 = 枚举全部 720 个置换（6×6 随机成本）', analytic: best, numeric: M.sum(as.map((j, i) => C[i][j])), tol: 1e-12 }); }
+    { const a = [0.5, 0.5], r = sinkhorn(a, a, [[0, 1], [1, 0]], 1, 1e-12); rows.push({ name: 'Sinkhorn 2×2 算例：$\\pi_{12}=0.5e^{-1}/(1+e^{-1})=0.1345$', analytic: 0.5 * Math.exp(-1) / (1 + Math.exp(-1)), numeric: r.P[0][1], tol: 1e-9 }); }
+    { const n = 8, X = M.range(0, n).map(() => [R.normal(), R.normal()]), Y = M.range(0, n).map(() => [2 + R.normal(), R.normal()]); const C = X.map(p => Y.map(q => ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2) / 20)), as = hungarian(C), ex = M.mean(as.map((j, i) => C[i][j])), a = new Array(n).fill(1 / n), r = sinkhorn(a, a, C, 0.002, 1e-10, 200000);
+      rows.push({ name: 'Sinkhorn 收敛后列边际误差（$\\varepsilon=0.002$）', analytic: 0, numeric: M.sum(M.range(0, n).map(j => Math.abs(M.sum(r.P.map(row => row[j])) - 1 / n))), tol: 1e-8 });
+      rows.push({ name: 'Sinkhorn：$\\varepsilon\\to0$ 时 $\\langle C,\\pi_\\varepsilon\\rangle\\to$ 精确 OT', analytic: ex, numeric: r.cost, tol: 0.01 * ex + 1e-3 }); }
+    { const K = gram([0, 1, 2, 3], gauss(1)); rows.push({ name: '算例 4：$\\widehat{\\mathrm{MMD}}{}^2_u=0.7689$', analytic: 0.7689, numeric: mmdLab(K, 4, [1, 1, 0, 0], true), tol: 1e-4 });
+      let c = 0; for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) c += mmdLab(K, 4, [0, 1, 2, 3].map(i => (i === a || i === b ? 1 : 0)), true) >= 0.7689 - 1e-4; rows.push({ name: '算例 4：精确置换 $p=2/6$', analytic: 1 / 3, numeric: c / 6, tol: 1e-12 }); }
+    { const x = M.range(0, 1500).map(() => R.normal()), y = M.range(0, 1500).map(() => 0.3 + 1.3 * R.normal()), sg = 1, E = (m1, s1, m2, s2) => sg / Math.sqrt(sg * sg + s1 * s1 + s2 * s2) * Math.exp(-((m1 - m2) ** 2) / (2 * (sg * sg + s1 * s1 + s2 * s2)));
+      rows.push({ name: 'MMD² 闭式 vs 无偏 U 统计量（各 1500，固定种子）', analytic: E(0, 1, 0, 1) + E(0.3, 1.3, 0.3, 1.3) - 2 * E(0, 1, 0.3, 1.3), numeric: mmdU(x, y, gauss(1)), tol: 0.012, note: '该规模下 U 统计量的抽样标准差约 0.004（不同种子实测），容差取 3 倍' });
+      rows.push({ name: '大带宽：$\\sigma=50$ 时 $\\mathrm{MMD}^2\\approx\\Delta\\mu^2/\\sigma^2$（相对误差）', analytic: 0.25 / 2500, numeric: (() => { const s2 = 50; const e = (m1, s1, m2, t2) => s2 / Math.sqrt(s2 * s2 + s1 * s1 + t2 * t2) * Math.exp(-((m1 - m2) ** 2) / (2 * (s2 * s2 + s1 * s1 + t2 * t2))); return e(0, 1, 0, 1) + e(0.5, 1, 0.5, 1) - 2 * e(0, 1, 0.5, 1); })(), tol: 0.01, relative: true }); }
+    { const x = M.range(0, 200).map(() => R.normal()), y = M.range(0, 150).map(() => 0.5 + 1.5 * R.normal()); let dxy = 0, dxx = 0, dyy = 0; x.forEach(a => y.forEach(b => (dxy += Math.abs(a - b)))); x.forEach(a => x.forEach(b => (dxx += Math.abs(a - b)))); y.forEach(a => y.forEach(b => (dyy += Math.abs(a - b))));
+      const en = 2 * dxy / 30000 - dxx / 40000 - dyy / 22500, o = sortPooled(x, y), kd = (a, b) => Math.abs(a) + Math.abs(b) - Math.abs(a - b), z = x.concat(y), K = gram(z, kd);
+      rows.push({ name: '能量距离：两两距离公式 = $2\\int(\\hat F-\\hat G)^2$', analytic: en, numeric: energySorted(o.zs, o.lab, 200), tol: 1e-10 });
+      rows.push({ name: '能量距离 = 核 $|x|+|y|-|x-y|$ 的 V 统计量 MMD²', analytic: en, numeric: mmdLab(K, z.length, z.map((_, i) => (i < 200 ? 1 : 0)), false), tol: 1e-10 }); }
+    rows.push({ name: '算例 1 的能量距离 $2\\sum(F-G)^2=0.36$ = 定义式', analytic: 0.36, numeric: (() => { let e = 0; const pts = [0, 1, 2]; pts.forEach((a, i) => pts.forEach((b, j) => (e += 2 * P3[i] * Q3[j] * Math.abs(a - b) - P3[i] * P3[j] * Math.abs(a - b) - Q3[i] * Q3[j] * Math.abs(a - b)))); return e; })(), tol: 1e-12 });
+    rows.push({ name: 'PSI = $\\mathrm{KL}(q\\|p)+\\mathrm{KL}(p\\|q)$（算例 1 的分布）', analytic: M.sum(Q3.map((q, i) => (q - P3[i]) * Math.log(q / P3[i]))), numeric: 2 * kl, tol: 1e-12 });
+    { let s = 0; const T = 1000; for (let r = 0; r < T; r++) { const ref = M.range(0, 500).map(() => R.normal()).sort((a, b) => a - b), cur = M.range(0, 500).map(() => R.normal()); s += psiOf(ref, cur); } rows.push({ name: '零假设下 $\\E[\\mathrm{PSI}]\\approx(k-1)(1/m+1/n)=0.036$（1000 次）', analytic: 0.036, numeric: s / T, tol: 0.003 }); }
+    { let rej = 0; const T = 300; for (let r = 0; r < T; r++) { const x = M.range(0, 40).map(() => R.normal()), y = M.range(0, 40).map(() => R.normal()), o = sortPooled(x, y), t0 = energySorted(o.zs, o.lab, 40); let c = 0; for (let b = 0; b < 99; b++) if (energySorted(o.zs, R.shuffle(o.lab), 40) >= t0 - 1e-12) c++; rej += (1 + c) / 100 <= 0.05; }
+      rows.push({ name: '独立同分布下能量距离置换检验的水平 ≈ 0.05（300 次）', analytic: 0.05, numeric: rej / T, tol: 3 * Math.sqrt(0.05 * 0.95 / T) }); }
+    rows.push({ name: '习题 2：$H^2=0.0466$', analytic: 0.0466, numeric: 0.5 * ((Math.sqrt(0.6) - Math.sqrt(0.3)) ** 2 + (Math.sqrt(0.4) - Math.sqrt(0.7)) ** 2), tol: 1e-4 });
+    { const o = sortPooled([-3, -1, 0, 2], [-6, -1, 1, 5]), st = cdfStats(o.zs, o.lab, 4); rows.push({ name: '习题 3：$W_1=1.75$、KS $=0.25$、能量 $=0.875$（三者之和）', analytic: 2.875, numeric: st.w1 + st.ks + st.en, tol: 1e-12 }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

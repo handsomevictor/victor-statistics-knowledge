@@ -1,0 +1,1922 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C15 表示学习与检索 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="C15">
+<main><h1>C15 表示学习与检索：对比学习、向量空间与检索增强生成</h1>
+<p class="subtitle">大语言模型没读过你公司内部的研报，不知道昨天的链上事件，也说不清答案的出处。常用的解决办法是先查资料再回答。第一步，把每段文本变成一串数字，也就是向量（embedding），让意思相近的文本靠得近。第二步，提问时在海量向量里找出离问题最近的几个。第三步，把找到的原文连同问题一起交给生成模型作答。这套做法叫检索增强生成（retrieval-augmented generation，RAG）。本章依次讲清楚四件事：这样的向量怎样训练出来，向量空间有哪些特点，怎样在上亿个向量里快速找到最近的几个，以及为什么检索的召回率是答案准确率的天花板。召回率就是「该找到的资料，找到了多少」。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>方法</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>没有标签，怎样学到「有用」的向量？</td><td>自监督学习：把同一个样本随机改动两次，让模型知道这两份是一对</td><td>3.1</td></tr>
+<tr><td>对比学习到底在优化什么？</td><td>InfoNCE 损失：$N$ 选 1 的 softmax 交叉熵；它的梯度</td><td>3.2–3.3</td></tr>
+<tr><td>好的向量空间长什么样？</td><td>对齐性（alignment）与均匀性（uniformity），Wang &amp; Isola 2020</td><td>3.4</td></tr>
+<tr><td>温度 $\tau$、batch 大小有什么作用？</td><td>温度的两个极限；互信息下界 $\log N-\mathcal L$</td><td>3.5–3.6</td></tr>
+<tr><td>用点积还是余弦？维数很高时，「最近邻」还有意义吗？</td><td>归一化、距离集中</td><td>3.7</td></tr>
+<tr><td>一亿个向量里，怎样在毫秒级找到最近的 10 个？</td><td>四种近似最近邻索引：IVF、LSH、乘积量化、HNSW</td><td>3.8</td></tr>
+<tr><td>怎样评估一个检索系统？检索怎样影响最终答案？</td><td>recall@k、MRR、nDCG 三个指标；RAG 的准确率上界</td><td>3.9–3.10</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">softmax 与交叉熵（<a href="B04-classification.html">B04</a>、<a href="B12-neural-networks.html">B12</a>）</div>
+  <p>模型要在 $K$ 个类别里选一个，先给每一类打一个分，记作 $a_1,\dots,a_K$，英文叫 logit。分数可正可负，还不是概率。softmax 把它们变成加起来等于 1 的概率：$p_k=e^{a_k}/\sum_{l}e^{a_l}$。分数高的类占得多。</p>
+  <p>真实类别是 $y$ 时，交叉熵损失就是「模型给正确答案的概率」取负对数：$-\log p_y=-a_y+\log\sum_le^{a_l}$。给得越高，损失越小。它对每个分数的导数很简单：$\partial(-\log p_y)/\partial a_k=p_k-\mathbb 1[k=y]$。这里 $\mathbb 1[k=y]$ 在 $k=y$ 时取 1，否则取 0，所以导数就是「预测概率减去正确答案」。</p>
+  <p>算一次。三个分数是 $(2,1,0)$，正确答案是第 1 类。softmax 概率约为 $(0.665,\ 0.245,\ 0.090)$，损失是 $-\log0.665=0.408$，导数是 $(-0.335,\ 0.245,\ 0.090)$。训练沿导数的反方向走，所以第 1 类的分数会被抬高，另外两类被压低。</p>
+  <p>式子里的 $\log\sum_le^{a_l}$ 叫 log-sum-exp。它和最大的那个分数差不多，最多多出 $\log K$：$\max_l a_l\le\log\sum_le^{a_l}\le\max_la_l+\log K$。上面的例子里它是 2.408，确实在 2 和 $2+\log3$ 之间。3.2 和 3.5 节会用到这个性质。本章的主角 InfoNCE 就是一个「类别数 = batch 大小」的 softmax 交叉熵。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">熵、KL 散度与互信息（<a href="B06-decision-trees.html">B06</a>、<a href="B16-generative-models.html">B16</a>）</div>
+  <p>这三个量只在 3.6 节用到，读到那里再回来看也可以。</p>
+  <p><strong>熵</strong>衡量一个结果平均来说有多难猜：$H(C)=-\sum_cp(c)\log p(c)$。如果 $C$ 在 $N$ 个值上机会均等，那么 $H(C)=\log N$，这是 $N$ 个值能达到的最大熵。本章的 $\log$ 都是自然对数，单位叫 nat，1 nat 约等于 1.44 比特。</p>
+  <p><strong>KL 散度</strong>衡量「真实分布是 $p$，你却当成 $q$」要多付出的代价：$\mathrm{KL}(p\|q)=\E_p[\log p/q]\ge0$，等号当且仅当 $p=q$。B16 推导变分自编码器的下界时用过它。交叉熵可以拆成熵加上这份代价，所以交叉熵不会小于熵：$\E_p[-\log q]=H(p)+\mathrm{KL}(p\|q)\ge H(p)$。</p>
+  <p><strong>互信息</strong> $I(X;Y)$ 衡量知道 $X$ 之后，$Y$ 的不确定性减少了多少。B06 的信息增益就是一种互信息。它有几种等价的写法：$I(X;Y)=\mathrm{KL}\big(p(x,y)\,\|\,p(x)p(y)\big)=\E\big[\log\frac{p(y\mid x)}{p(y)}\big]=H(Y)-H(Y\mid X)$。$X,Y$ 独立时互信息为 0。如果 $Y$ 是一次公平抛硬币的结果，而 $X$ 完整记录了这个结果，那么 $I(X;Y)=H(Y)=\log2\approx0.693$ nat。</p>
+  <p>还要用一条<strong>链式法则</strong>：$I(X;Y,Z)=I(X;Y)+I(X;Z\mid Y)$。意思是，$Y$ 和 $Z$ 合起来透露的关于 $X$ 的信息，等于 $Y$ 先透露的部分，加上知道 $Y$ 之后 $Z$ 又补充的部分。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">内积、余弦与 PCA / SVD（<a href="A16-multivariate.html">A16</a>、<a href="B09-dimensionality-reduction.html">B09</a>）</div>
+  <p>两个向量像不像，常用内积来量：$\bm u\T\bm v=\|\bm u\|\|\bm v\|\cos\theta$。内积同时受两件事影响：方向是否一致，以及两个向量有多长。除掉长度，只看方向，就是余弦相似度：$\cos\theta=\bm u\T\bm v/(\|\bm u\|\|\bm v\|)\in[-1,1]$。</p>
+  <p>对长度为 1 的向量，距离和内积可以互相换算：$\|\bm u-\bm v\|^2=2-2\bm u\T\bm v$。例如 $\bm u=(1,0)$、$\bm v=(0.6,0.8)$，内积是 0.6，距离的平方是 $2-1.2=0.8$。所以「欧氏距离最近」与「余弦最大」是同一件事。本章会反复用到这个换算。</p>
+  <p>主成分分析（PCA）找数据散布最大的几个方向，用它们代替原来的很多变量。具体算法是：对中心化后的数据矩阵做奇异值分解 $X=U\Sigma V\T$，前 $r$ 个右奇异向量 $V_r$ 就是主成分方向，样本在这些方向上的坐标是 $U_r\Sigma_r$。PCA 只看方差大小，分不清哪些是信号、哪些是噪声。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">k-means 与 K 近邻（<a href="B08-clustering.html">B08</a>、<a href="B04-classification.html">B04</a>）</div>
+  <p>k-means 把一堆点分成几个簇，目标是让每个点离自己簇的中心尽量近，也就是最小化组内平方和 $\sum_i\|\bm x_i-\bm c_{a(i)}\|^2$，其中 $a(i)$ 是第 $i$ 个点所属的簇。常用的 Lloyd 算法交替做两步：每个点分给最近的中心，每个中心更新为组内均值。每一步都不会让目标函数变大。</p>
+  <p>$K$ 近邻分类更直接：在训练集里找离 $\bm x$ 最近的 $K$ 个点，让它们投票。最朴素的做法是，每次预测都把 $n$ 个距离全算一遍，代价是 $O(nd)$，其中 $d$ 是向量的维数。</p>
+  <p>本章 3.8 节的两种索引都建立在 k-means 上：IVF 用它把向量库分成格子，乘积量化把向量切成几段，对每一段各做一次 k-means。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">注意力中的点积与 $\sqrt d$ 缩放（<a href="B15-transformer.html">B15</a>）</div>
+  <p>Transformer 的注意力是 $\text{softmax}(QK\T/\sqrt{d_k})V$：先用点积给每个词打分，再用 softmax 变成权重，最后取加权平均。为什么要除以 $\sqrt{d_k}$？若 $\bm q,\bm k$ 的分量独立、均值 0、方差 1，则 $\bm q\T\bm k$ 的方差为 $d_k$。维数一高，分数的差距就很大，softmax 容易把几乎全部权重给一个词，梯度也会变得很小。</p>
+  <p>InfoNCE 里的温度 $\tau$ 起同样的作用：分数先除以 $\tau$ 再进 softmax，$\tau$ 决定权重有多集中。另外，本章里「把一句话变成向量」的编码器通常就是一个 Transformer，常见做法是把它输出的各个 token 的向量取平均。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>表示 / 嵌入向量</td><td>representation / embedding</td><td>用一串数字代表一段文本或一张图，记作 $f(x)\in\R^d$。做转换的函数 $f$ 叫编码器。后面的任务只用这个向量</td></tr>
+<tr><td>自监督学习</td><td>self-supervised learning</td><td>从数据本身造出训练用的答案，不需要人工标签</td></tr>
+<tr><td>视图 / 数据增强</td><td>view / augmentation</td><td>数据增强是不改变意思的随机改动。同一个样本改动两次，得到两个视图，它们互为正样本</td></tr>
+<tr><td>锚点</td><td>anchor</td><td>当前拿来做比较的那个样本。正样本、负样本都是相对它说的</td></tr>
+<tr><td>正样本 / 负样本</td><td>positive / negative</td><td>与锚点来自同一个样本的视图 / 来自其他样本、应该被推远的视图</td></tr>
+<tr><td>对比学习</td><td>contrastive learning</td><td>把正样本对拉近、把负样本推远，用这种办法学向量</td></tr>
+<tr><td>InfoNCE</td><td>information noise-contrastive estimation</td><td>对比学习的损失：从 1 个正样本与 $N-1$ 个负样本中认出正样本的 softmax 交叉熵。名字里的 Info 指互信息（3.6 节）；NCE 是「噪声对比估计」，靠分辨真配对和随机配对来学习</td></tr>
+<tr><td>温度</td><td>temperature $\tau$</td><td>相似度先除以 $\tau$ 再做 softmax。$\tau$ 小，训练就只盯着最难分的负样本</td></tr>
+<tr><td>表示坍缩</td><td>representation collapse</td><td>所有样本都被映射到同一个点，向量失去作用</td></tr>
+<tr><td>对齐性 / 均匀性</td><td>alignment / uniformity</td><td>一对正样本平均离得多近 / 所有向量在球面上铺得多开</td></tr>
+<tr><td>kNN 准确率 / 线性探针</td><td>kNN accuracy / linear probe</td><td>检验向量好坏的两种考试。编码器固定不动，前者用最近的几个样本投票猜类别，后者只在向量上训练一个线性分类器</td></tr>
+<tr><td>余弦相似度</td><td>cosine similarity</td><td>两个向量夹角的余弦，等于归一化后的内积</td></tr>
+<tr><td>最大内积搜索</td><td>maximum inner product search, MIPS</td><td>找内积最大的向量。向量没有归一化时，它和最近邻的结果不同</td></tr>
+<tr><td>近似最近邻</td><td>approximate nearest neighbour, ANN</td><td>不逐个比较，用索引快速找到「差不多最近」的向量，允许漏掉几个</td></tr>
+<tr><td>倒排文件索引</td><td>IVF (inverted file)</td><td>用 k-means 把库分成 nlist 个格子，查询时只搜最近的 nprobe 个格子</td></tr>
+<tr><td>局部敏感哈希</td><td>locality-sensitive hashing, LSH</td><td>一种随机的分桶规则：越相近的向量，越可能落进同一个桶</td></tr>
+<tr><td>乘积量化</td><td>product quantization, PQ</td><td>把向量切成 $M$ 段，每段只记一个编号，占用的内存大减，算距离靠查表</td></tr>
+<tr><td>HNSW</td><td>hierarchical navigable small world</td><td>把相近的向量连成多层的图，从顶层出发，一步步走向查询点</td></tr>
+<tr><td>TF-IDF / BM25</td><td>term frequency–inverse document frequency / Best Match 25</td><td>按词匹配打分的检索方法：一个词在这篇里常见、在别的篇里少见，分量就重。BM25 是它的改进版，还会照顾文档长短</td></tr>
+<tr><td>潜在语义分析</td><td>latent semantic analysis, LSA</td><td>对 TF-IDF 矩阵做截断的奇异值分解，把每篇文章压成一个短向量</td></tr>
+<tr><td>召回率@k</td><td>recall@k</td><td>该找到的东西里，有多少出现在前 $k$ 个结果中</td></tr>
+<tr><td>倒数排名</td><td>reciprocal rank, MRR</td><td>第一个相关结果排名的倒数。对很多查询取平均，就是 MRR</td></tr>
+<tr><td>nDCG</td><td>normalized discounted cumulative gain</td><td>相关结果排得越靠后，得分打折越多。总分再除以理想排序的得分</td></tr>
+<tr><td>检索增强生成</td><td>retrieval-augmented generation, RAG</td><td>先查资料，再把资料和问题一起交给生成模型回答</td></tr>
+<tr><td>双塔 / 交叉编码器</td><td>bi-encoder / cross-encoder</td><td>前者把查询与文档分别变成向量，再算内积；后者把两段文字拼在一起读，直接打分，更准但更慢</td></tr>
+<tr><td>块</td><td>chunk</td><td>长文档切成的片段，是检索的最小单位</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>B04 / B12：softmax、交叉熵及其梯度；K 近邻</li>
+      <li>B06 / B16：熵、KL 散度</li>
+      <li>A16 / B09：内积、PCA 与 SVD；B08：k-means</li>
+      <li>B15：注意力与 Transformer（作为编码器）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>手算一个 batch 的 InfoNCE 损失和梯度，说清温度与负样本数的作用</li>
+      <li>证明 $\log N-\mathcal L_{\text{InfoNCE}}\le I(X;Y)$，并解释为什么它被 $\log N$ 封顶</li>
+      <li>用对齐性和均匀性诊断一个向量空间</li>
+      <li>为一个向量库选择 IVF / PQ / HNSW 的参数，并画出召回–代价曲线</li>
+      <li>用 recall@k、MRR、nDCG 评估检索，并判断 RAG 系统的瓶颈在检索还是在生成</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：用「意思」而不是「字面」找资料</h2>
+<p>你在一家加密基金做研究，内部积累了几千篇笔记。同事问：「以太坊什么时候从 PoW 换成了 PoS？」笔记里写的是「以太坊在 2022 年 9 月完成了合并，共识机制从工作量证明切换为权益证明」。用关键词搜「PoW」「PoS」，一个也匹配不上，因为笔记用的是中文说法。他又问「开十倍多单，币价大概跌多少就爆仓」，笔记里写的却是「10 倍杠杆的多头仓位在价格下跌约 10% 时保证金基本耗尽」。</p>
+<p>意思相同，用词不同，这是关键词搜索的软肋。我们需要一个函数 $f$，把每段文本变成一个向量，让意思相同的两段文本向量相近，哪怕字面上没有一个词重合。这个函数怎么来？</p>
+<p><strong>办法一：人工标注。</strong>找人标出大量同义句，训练一个分类器。这样做很贵，而且换一个领域往往要重来。</p>
+<p><strong>办法二：主成分分析（PCA）这类降维方法。</strong>它不需要标签，但只看哪个方向变化大。变化最大的方向未必是我们关心的：文本的长度和语气、价格序列的波动水平，往往比「讲的是什么」变化更大。Python [3] 造了一份这样的数据，共 6 个类别。每个样本由「内容」和「风格」混合而成，类别只由内容决定，但风格的方差是内容的好几倍。用 PCA 降到 3 维，再让最近的 10 个样本投票猜类别，准确率只有 0.15，和瞎猜的 0.17 差不多。PCA 留下的几乎全是风格。</p>
+<p><strong>自监督的想法。</strong>我们不知道每个样本的标签，但知道<em>哪些改动不改变意思</em>：同一句话换个说法，同一张图裁掉一角，同一段 K 线加一点噪声。于是对同一个样本随机改动两次，得到两个「视图」，要求模型把它们变成相近的向量。只有这一条还不够，因为把所有东西都变成同一个向量，就能「完美」满足它。这种失败叫坍缩。所以还要加上第二条：不同样本的视图要分开。把同源的拉近，把不同源的推远，这就是对比学习。</p>
+<p>随机改动什么，就等于告诉模型什么不重要。在 Python [3] 中，每次改动都重新抽取风格，内容基本不变。模型由此学会忽略风格、保留内容，同样是 3 维，准确率达到 0.90。</p>
+<p><strong>有了向量，还要找得快。</strong>一亿个 768 维向量逐个比较，要做 $7.7\times10^{10}$ 次乘加。近似的查找方法愿意偶尔漏掉几个，换来上百倍的加速。</p>
+<p><strong>最后把找到的段落交给生成模型。</strong>这里有一个贯穿全章的结论：<em>正确的段落没被检索出来，生成模型再聪明也只能猜</em>。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 自监督：从数据本身造标签</h3>
+<p>监督学习需要「题目 + 答案」。现在只有题目，没有答案，怎么办？自监督学习的办法是自己造一道题：把一个样本随机改动两次，再问模型「这两份是不是同一个东西」。答案不用人标，因为改动是我们自己做的。先把这件事里的几个角色定义清楚。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">编码器、视图与正负样本</div>
+  <p><strong>编码器</strong> $f_\theta:\mathcal X\to\R^d$ 把一个样本变成 $d$ 维向量，$\theta$ 是要训练的参数。通常最后做 $\ell_2$ 归一化，也就是把向量除以自己的长度，使 $f(x)$ 落在单位球面 $\mathbb S^{d-1}=\{\bm z:\|\bm z\|=1\}$ 上。</p>
+  <p><strong>数据增强</strong>是一个随机变换的分布 $\mathcal T$。对样本 $x$ 抽取两个变换 $t,t'\sim\mathcal T$，得到两个<strong>视图</strong> $x^{(1)}=t(x)$、$x^{(2)}=t'(x)$。它们构成<strong>正样本对</strong>，正样本对的联合分布记为 $p_{\text{pos}}$。来自不同样本 $x_j\ne x$ 的视图是<strong>负样本</strong>。</p>
+  <p>文本中「视图」也可以是天然配对：（问题，答案段落）、（标题，正文）。</p>
+</div>
+<p>只把正样本对拉近，会怎样？损失写成 $\E\|f(x^{(1)})-f(x^{(2)})\|^2$，也就是一对视图之间的平均平方距离。如果编码器不管输入是什么，都输出同一个向量，写成 $f\equiv\bm z_0$，这个损失就是 0，已经是最小值。可是这样的向量什么都分不清。这就是<strong>坍缩</strong>。</p>
+<p>避免坍缩有两条路。</p>
+<ul>
+  <li><strong>对比方法</strong>明确地把负样本推开。这是本章的主线。代表方法有处理图像的 SimCLR 和 MoCo，把图像和文字配对的 CLIP，以及为问答检索段落的 DPR（dense passage retrieval）。</li>
+  <li><strong>非对比方法</strong>不用负样本。BYOL、SimSiam 让两个视图走结构不同的两条路，VICReg、Barlow Twins 约束各个维度的协方差，不让它们缩到一起。本章不展开。</li>
+</ul>
+
+<h3>3.2 InfoNCE：$N$ 选 1 的分类</h3>
+<p>「拉近正样本、推远负样本」还只是一句口号，要变成一个能求导的损失。InfoNCE 的办法是把它改写成一道选择题。</p>
+<p>一个 batch 中有 $N$ 个样本，每个样本取两个视图，编码并归一化。第 $i$ 个样本得到两个向量：$\bm u_i=f(x_i^{(1)})$ 叫<strong>锚点</strong>，$\bm v_i=f(x_i^{(2)})$ 是它的<strong>正样本</strong>，$i=1,\dots,N$。锚点 $i$ 与候选 $j$ 的相似度是 $s_{ij}=\bm u_i\T\bm v_j\in[-1,1]$。因为都是单位向量，内积就是余弦。</p>
+<p>选择题是这样的：给你锚点 $\bm u_i$，再给你 $N$ 个候选 $\bm v_1,\dots,\bm v_N$，请认出哪一个和它是一对。这是一个 $N$ 类分类问题，「类别」就是候选的下标，正确答案是 $i$。其余 $N-1$ 个候选都是负样本。它们就是同一个 batch 里其他样本的视图，不用另外去找，英文叫 in-batch negatives。</p>
+<p>分类问题有现成的损失：把相似度当作分数，过一遍 softmax，再取交叉熵。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">InfoNCE 损失（van den Oord, Li &amp; Vinyals 2018）</div>
+  $$\ell_i=-\log\frac{\exp(s_{ii}/\tau)}{\sum_{j=1}^N\exp(s_{ij}/\tau)},\qquad \mathcal L=\frac1N\sum_{i=1}^N\ell_i,$$
+  <p>其中 $\tau>0$ 是温度。$\ell_i\ge0$；所有 $s_{ij}$ 相等时，表示毫无区分能力，$\ell_i=\log N$。</p>
+</div>
+<p>分子只有正样本，分母是全部候选。想让 $\ell_i$ 变小，要么提高和正样本的相似度 $s_{ii}$，要么压低和负样本的相似度，这正是「拉近」和「推远」。</p>
+<p>常见的几种方法都是这个结构，只在细节上不同。SimCLR（Chen et al. 2020）把 $2N$ 个视图都当锚点，每个锚点的负样本取其余 $2N-2$ 个视图，它的损失叫 NT-Xent（normalized temperature-scaled cross entropy，归一化、带温度的交叉熵）。CLIP 从图像找文本、从文本找图像，两个方向各算一次再平均。</p>
+<p>下面把定义一步步展开，看清三件事：它为什么是交叉熵，为什么不小于 0，以及毫无区分能力时为什么等于 $\log N$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+a_{ij} &= s_{ij}/\tau && \text{第 }i\text{ 道选择题里，第 }j\text{ 个候选的分数（logit）} \\
+p_{ij} &= \frac{e^{a_{ij}}}{\sum_{k=1}^Ne^{a_{ik}}} && \text{softmax：模型认为 }\bm v_j\text{ 是 }\bm u_i\text{ 的正样本的概率} \\
+\ell_i &= -\log p_{ii} && \text{正确答案是 }i\text{，所以交叉熵只看 }p_{ii} \\
+&= -\frac{s_{ii}}{\tau}+\log\sum_{j=1}^Ne^{s_{ij}/\tau} && \text{商的对数 = 分子的对数 − 分母的对数} \\
+\ell_i &\ge -\frac{s_{ii}}{\tau}+\max_j\frac{s_{ij}}\tau\ \ge 0 && \text{log-sum-exp 不小于最大值；最大值又不小于 }s_{ii}/\tau \\
+s_{ij}\equiv s\ \Rightarrow\ \ell_i &= -\frac s\tau+\log\big(Ne^{s/\tau}\big)=\log N && N\text{ 个相同的项相加；}s/\tau\text{ 正好抵消}
+\end{aligned}
+$$
+</div>
+<p>所以 $\log N$ 是一个参照点：在 $N$ 个候选里均匀瞎猜，损失正好是它。损失比它低得越多，认得越准；比它还高，说明模型常把概率压在错误的候选上，还不如瞎猜。</p>
+<p><strong>训练时，每个向量会往哪边动？</strong>这要看梯度。思路是：先求损失对分数的导数，再用链式法则一层层传回相似度和锚点向量。第一行直接用前置回顾里「预测概率减去正确答案」的结论。第三行把正样本 $j=i$ 那一项单独写了出来，因为只有它的系数是负的。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial\ell_i}{\partial a_{ij}} &= p_{ij}-\mathbb 1[j=i] && \text{softmax 交叉熵对分数的导数（B04）} \\
+\frac{\partial\ell_i}{\partial s_{ij}} &= \frac{p_{ij}-\mathbb 1[j=i]}{\tau} && a_{ij}=s_{ij}/\tau\text{，链式法则多出一个 }1/\tau \\
+\frac{\partial\ell_i}{\partial\bm u_i} &= \sum_j\frac{\partial\ell_i}{\partial s_{ij}}\,\bm v_j=\frac1\tau\Big[-(1-p_{ii})\,\bm v_i+\sum_{j\ne i}p_{ij}\,\bm v_j\Big] && s_{ij}=\bm u_i\T\bm v_j\text{，对 }\bm u_i\text{ 求导得 }\bm v_j \\
+\text{沿负梯度更新：}\ \Delta\bm u_i &\propto (1-p_{ii})\,\bm v_i-\sum_{j\ne i}p_{ij}\,\bm v_j && \text{朝 }\bm v_i\text{ 走，背离每个 }\bm v_j \\
+\sum_{j\ne i}p_{ij} &= 1-p_{ii} && \text{概率和为 1：推力总量 = 拉力总量}
+\end{aligned}
+$$
+</div>
+<p>第四行就是「拉近、推远」的精确含义：锚点被拉向正样本 $\bm v_i$，同时被每个负样本 $\bm v_j$ 推开，推力的大小是 $p_{ij}$。$p_{ij}$ 大，说明模型差点把这个负样本认成正样本。所以<strong>和锚点越相似的负样本被推得越狠</strong>，这种负样本叫难负样本。早已离得很远的负样本几乎不贡献梯度。推力有多集中，由温度 $\tau$ 控制，见 3.5 节。</p>
+<p><strong>还差最后一层：归一化。</strong>在 3.3 节的例子里，编码器先算 $\bm h=W\bm x$，再除以自己的长度得到 $\bm z=\bm h/\|\bm h\|$。要更新参数 $W$，梯度还得穿过这次归一化。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial\bm z}{\partial\bm h} &= \frac{1}{\|\bm h\|}\Big(I-\frac{\bm h\bm h\T}{\|\bm h\|^2}\Big)=\frac{1}{\|\bm h\|}\big(I-\bm z\bm z\T\big) && \text{商的求导法则，其中 }\partial\|\bm h\|/\partial\bm h=\bm h/\|\bm h\| \\
+\frac{\partial\mathcal L}{\partial\bm h} &= \frac{1}{\|\bm h\|}\Big(\bm g-(\bm g\T\bm z)\,\bm z\Big),\quad \bm g=\frac{\partial\mathcal L}{\partial\bm z} && \text{上一行的矩阵乘以 }\bm g\text{：减掉 }\bm g\text{ 沿 }\bm z\text{ 的分量} \\
+\frac{\partial\mathcal L}{\partial W} &= \sum_{\text{样本}}\frac{\partial\mathcal L}{\partial\bm h}\,\bm x\T && \bm h=W\bm x\text{，对 }W\text{ 求导得「误差乘输入」}
+\end{aligned}
+$$
+</div>
+<p>矩阵 $I-\bm z\bm z\T$ 的作用是去掉沿 $\bm z$ 方向的部分，只留下和 $\bm z$ 垂直的部分。这很合理：沿 $\bm z$ 的方向改变 $\bm h$，只会让它变长或变短，归一化之后还是同一个点，对损失没有影响。</p>
+<p>最后一行的求和要包括一个 batch 的全部 $2N$ 个视图，不只是锚点，因为 $\bm v_j$ 也是用同一个 $W$ 算出来的。$\bm v_j$ 的梯度用同样的办法求，只是一个候选会出现在每个锚点的选择题里，所以要对 $i$ 求和：</p>
+$$\frac{\partial\mathcal L}{\partial\bm v_j}=\frac1{N\tau}\sum_{i=1}^N\big(p_{ij}-\mathbb 1[i=j]\big)\,\bm u_i$$
+<p>式子里的 $1/N$ 来自 $\mathcal L$ 是 $N$ 个 $\ell_i$ 的平均，锚点的梯度也要乘上它。Python [3] 用有限差分检验了整个梯度：把一个参数改动一点点，看损失实际变化多少，两者一致。</p>
+
+<div class="box example">
+  <div class="box-title">手算：3 对样本的 InfoNCE（$\tau=0.5$）</div>
+  <p class="step"><b>第 1 步，列出向量。</b>全部是二维单位向量。锚点 $\bm u_1=(1,0)$，$\bm u_2=(0.6,0.8)$，$\bm u_3=(-0.8,0.6)$；正样本 $\bm v_1=(0.8,0.6)$，$\bm v_2=(0,1)$，$\bm v_3=(-0.6,0.8)$。</p>
+  <p class="step"><b>第 2 步，算相似度矩阵</b> $s_{ij}=\bm u_i\T\bm v_j$。第 1 行 $(0.80,\ 0,\ -0.60)$；第 2 行 $(0.96,\ 0.80,\ 0.28)$；第 3 行 $(-0.28,\ 0.60,\ 0.96)$。注意第 2 行：负样本 $\bm v_1$ 与 $\bm u_2$ 的相似度是 0.96，<em>高于</em>正样本的 0.80。$\bm v_1$ 就是一个难负样本。</p>
+  <p class="step"><b>第 3 步，算第 1 行的损失。</b>除以 $\tau=0.5$ 得到分数 $(1.6,\ 0,\ -1.2)$，代入展开式：$\ell_1=-1.6+\log(e^{1.6}+e^{0}+e^{-1.2})=-1.6+\log(4.953+1+0.301)=-1.6+1.833=0.233$。</p>
+  <p class="step"><b>第 4 步，算另外两行。</b>第 2 行分数 $(1.92,\ 1.6,\ 0.56)$：$\ell_2=-1.6+\log(6.821+4.953+1.751)=-1.6+2.605=1.005$，softmax 概率为 $(0.504,\ 0.366,\ 0.129)$。模型更相信 $\bm v_1$ 是正样本，选错了，所以损失大。第 3 行分数 $(-0.56,\ 1.2,\ 1.92)$：$\ell_3=-1.92+\log(0.571+3.320+6.821)=0.451$。</p>
+  <p class="step"><b>第 5 步，取平均。</b>$\mathcal L=(0.233+1.005+0.451)/3=0.563$。瞎猜的损失是 $\log N=\log3=1.099$，所以模型比瞎猜好了 $\log N-\mathcal L=0.536$ nats。3.6 节会看到，这个差是互信息的一个下界。</p>
+  <p class="step"><b>第 6 步，看梯度。</b>第 2 行对相似度的梯度是 $(p_{2j}-\mathbb 1[j=2])/\tau=(1.009,\ -1.268,\ 0.259)$。正的要压低，负的要抬高。难负样本的 $s_{21}$ 被压低的力度，是 $s_{23}$ 的约 4 倍。图 1 的默认设置与 Python [1] 都复现这些数。</p>
+</div>
+
+<div class="viz" id="viz-nce">
+  <p class="viz-title"><span class="viz-no">图 1</span>InfoNCE 就是对相似度矩阵逐行做 softmax 分类</p>
+  <p class="viz-desc">这张图把上面的手算画了出来，你可以转动锚点 $\bm u_2$，看概率怎样重新分配。左：单位圆上的 3 个锚点 $\bm u_i$（实心）与 3 个正样本 $\bm v_i$（空心），同色为一对。右：概率矩阵 $p_{ij}$，第 $i$ 行是锚点 $i$ 对 3 个候选的 softmax 概率，对角线上是正确答案的概率。</p>
+  <div class="controls" id="ctl-nce"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-nce-c"></div>
+    <div class="sc-chart" id="ch-nce-p"></div>
+  </div>
+  <div id="ro-nce"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认设置（$\bm u_2$ 的角度 53.13°，$\tau=0.5$），在图下的读数里核对手算的 $\ell_2=1.005$、$\mathcal L=0.563$。</li>
+      <li>把「$\bm u_2$ 的角度」转到 90°，让它与自己的正样本 $\bm v_2$ 重合；再转到 20°，让它贴近负样本 $\bm v_1$。看右图第 2 行。</li>
+      <li>角度回到 53.13° 附近，把「温度 $\tau$」调到 0.05，再调到 3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>转到 90° 时，第 2 行对角线上的概率变成这一行最大的，$\ell_2$ 从 1.005 降到 0.75。它没有降到 0，因为 $\bm v_1,\bm v_3$ 离得也不远，仍然分走不少概率。转到 20° 时，$p_{21}$ 远超 $p_{22}$，$\ell_2$ 增大到 1.5 左右。</li>
+      <li>$\tau=0.05$ 时，每一行的概率几乎全给了相似度最大的候选。第 2 行最大的是负样本，所以 $\ell_2$ 变得很大，约等于相似度之差除以 $\tau$，也就是 $0.16/0.05=3.2$。</li>
+      <li>$\tau=3$ 时，每一行都变得比较均匀，靠近 $1/3$，因为分数的差距被温度压平了。损失随之升向瞎猜的水平。滑块最大只到 3，这时 $\mathcal L\approx0.96$；$\tau$ 再增大下去，$\mathcal L\to\log3=1.099$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 训练一个对比编码器</h3>
+<p>损失和梯度都有了，下面真的训练一个编码器。数据是第 2 节提到的「内容 + 风格」，好处是我们知道哪部分有用、哪部分没用，能检查模型学到的是什么。</p>
+<p><strong>数据怎样生成。</strong>共 6 个类别。每个样本先有一个 3 维的「内容」，围绕所属类别的中心散开：$\bm c=\bm\mu_y+0.35\,\bm\varepsilon$，其中 $\bm\mu_y$ 是类中心，长度 1.5。我们看不到内容本身，只能看到一个 12 维的观测：</p>
+$$\bm x=A\bm c+B\bm n+0.1\,\bm e$$
+<p>第一项把内容放进 12 维空间，第二项放进 4 维的「风格」 $\bm n\sim\N(0,4I)$，第三项是一点小噪声。矩阵 $A$（$12\times3$）与 $B$（$12\times4$）的列互相正交，所以内容和风格占据不同的方向。每个风格方向的方差是 4，而内容平均到每个方向不到 1。</p>
+<p><strong>数据增强怎样做。</strong>保持内容 $\bm c$ 基本不变，只加一点抖动 $0.15\,\bm\varepsilon'$，同时重新抽取风格 $\bm n$。这就告诉模型：风格不重要。</p>
+<p><strong>编码器长什么样。</strong>一个线性映射加归一化：$\bm z=W\bm x/\|W\bm x\|$，$W$ 为 $3\times12$，所以输出落在三维空间的单位球面 $\mathbb S^2$ 上。训练不用类别标签，类别只在评估时使用。</p>
+<p><strong>怎样评估。</strong>编码器训练好后固定不动，用两种简单的分类器检验向量。kNN 准确率：让最近的 10 个训练样本投票。线性探针：在向量上训练一个逻辑回归。瞎猜都是约 0.17。表里另外两列是 3.4 节要讲的对齐性和均匀性，都是越小越好，可以先跳过。</p>
+<p>Python [3]（InfoNCE 两行是 3 个随机种子的平均）：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>表示</th><th>kNN 准确率</th><th>线性探针</th><th>对齐性 alignment</th><th>均匀性 uniformity</th></tr></thead>
+<tbody>
+<tr><td>原始 12 维（归一化）</td><td>0.768</td><td>0.896</td><td>1.626</td><td>−2.775</td></tr>
+<tr><td>PCA 3 维</td><td>0.152</td><td>0.162</td><td>1.989</td><td>−2.084</td></tr>
+<tr><td>InfoNCE（$\tau=0.2$，$N=128$）</td><td>0.901</td><td>0.905</td><td>0.091</td><td>−1.904</td></tr>
+<tr><td>InfoNCE（$\tau=0.2$，$N=2$）</td><td>0.788</td><td>0.802</td><td>0.223</td><td>−1.675</td></tr>
+</tbody></table></div>
+<p>先看 kNN 那一列。PCA 抓住的是方差最大的风格方向，类别信息几乎全丢了，和瞎猜一样。对比学习只用 3 维，就超过了原始的 12 维。</p>
+<p>再看最后两行。batch 只有 2 时，每个锚点只有 1 个负样本，学到的向量明显更差。那是不是越大越好？在这个例子里不是：batch 从 16 增加到 256，准确率基本不变，因为这个问题太简单。真实的大规模训练就不同了，SimCLR 依赖数千的大 batch。MoCo 换了个办法：用一个很长的队列存下过去许多个 batch 的向量，拿它们当负样本。这样 batch 本身不大，负样本也很多。</p>
+
+<div class="viz" id="viz-sphere">
+  <p class="viz-title"><span class="viz-no">图 2</span>对比学习把样本排布到球面上</p>
+  <p class="viz-desc">这张图让你看着同类样本在训练中慢慢聚到一起，尽管模型从没见过类别标签。每个点是一个测试样本的向量 $f(\bm x)\in\mathbb S^2$，共 300 个，颜色是类别。球面可以拖动旋转。训练在浏览器里进行，用的就是上面的线性编码器（12 → 3 维，归一化），梯度手写，优化器是 Adam。</p>
+  <div class="controls" id="ctl-sphere"></div>
+  <div class="sc-chart" id="ch-sphere" style="height:440px"></div>
+  <div id="ro-sphere"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「训练步数」从 0 拖到 300，看颜色怎样逐渐分开。</li>
+      <li>勾选「PCA 对照」。</li>
+      <li>取消勾选，把 batch 大小依次改为 2、64、256，比较读数里的 kNN 准确率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>0 步时 $W$ 是随机的，颜色混在一起，kNN 准确率通常在 0.2–0.5。300 步后同类样本聚成团，不同类分散在球面各处，准确率通常升到 0.65–0.95。每次重新采样，6 个类中心的位置都不同，有时分得开，有时挨得近，所以数值差别很大。Python [3] 约为 0.90，主要也是因为那份数据的类别分得开。它训练了 400 步、batch 用 128，这点差别几乎不影响结果。</li>
+      <li>PCA 对照的颜色完全混杂，kNN 准确率接近瞎猜的 $1/6\approx0.17$。原因是方差最大的方向是风格，不是内容。</li>
+      <li>batch = 2 时准确率明显更低，我们试的几次采样中低 0.03–0.2，因为负样本太少。batch = 64 与 256 相差不到 0.04，说明在这个简单问题上，64 已经够用。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1–3.3</summary>
+  <p>(a) 一个 batch 有 $N=256$ 对，向量毫无区分能力，所有相似度都相等。InfoNCE 等于多少？(b) 为什么只最小化 $\E\|f(x^{(1)})-f(x^{(2)})\|^2$ 不行？(c) 某负样本的 $p_{ij}=0.001$，它对 $\bm u_i$ 的梯度贡献大吗？</p>
+  <p><strong>答</strong>：(a) $\log256=5.545$，等于在 256 个候选里均匀瞎猜。(b) 编码器只要永远输出同一个向量，这个损失就是 0，也就是坍缩。需要负样本或其他约束，把不同样本推开。(c) 很小。推力的大小就是 $p_{ij}$，已经很远的负样本几乎不贡献梯度。这也是为什么训练需要「难」负样本。</p>
+</details>
+<h3>3.4 alignment 与 uniformity</h3>
+<p>InfoNCE 的数值本身不太好解读：2.5 算好还是不好？我们更想知道的是，学出来的向量空间长什么样。Wang &amp; Isola（2020）指出，对比学习其实同时在做两件事，每一件都能单独量出来：</p>
+<ul>
+  <li><strong>对齐性</strong>（alignment）：一对正样本靠得多近。</li>
+  <li><strong>均匀性</strong>（uniformity）：所有样本在球面上铺得多开。</li>
+</ul>
+<div class="box def" id="fx-3">
+  <div class="box-title">对齐性与均匀性</div>
+  $$\mathcal L_{\text{align}}=\E_{(x,x^+)\sim p_{\text{pos}}}\big\|f(x)-f(x^+)\big\|^2,\qquad \mathcal L_{\text{uniform}}=\log\E_{x,y\stackrel{\text{iid}}{\sim}p_{\text{data}}}\,e^{-t\|f(x)-f(y)\|^2}\quad(t=2).$$
+  <p>两者都越小越好。$\mathcal L_{\text{align}}\in[0,4]$ 是正样本对的平均平方距离。$\mathcal L_{\text{uniform}}\le0$：表示越均匀地铺满球面越小；全部坍缩到一点时为 0。在 $\mathbb S^2$ 上的均匀分布达到 $\log\frac{1-e^{-8}}{8}=-2.080$（习题 4 推导）。</p>
+</div>
+<p>第一个式子好懂。用 3.2 节手算的三对向量算一次：三对的平方距离是 0.4、0.4、0.08，平均是 0.293，这就是它们的 $\mathcal L_{\text{align}}$。最大值 4 出现在一对向量正好方向相反的时候，那时距离是球的直径 2。</p>
+<p>第二个式子可以看成「拥挤程度」。随机抽两个样本 $x,y$，给它们打一个拥挤分 $e^{-2\|f(x)-f(y)\|^2}$。两点重合，分数是 1；两个向量垂直，距离平方是 2，分数是 $e^{-4}\approx0.018$；方向相反，分数只有 $e^{-8}\approx0.0003$。对所有样本对取平均，再取对数，就是 $\mathcal L_{\text{uniform}}$。大家离得越开，平均拥挤分越低，它就越负。</p>
+<p>为什么偏偏是这两个量？因为负样本足够多时，InfoNCE 自己就会分解成它们。思路是：先从损失里减掉一个随负样本个数增长的常数，再让负样本数 $M=N-1$ 趋于无穷，最后把内积换成距离。式子里 $s^+$ 是正样本的相似度，$s_j^-$ 是第 $j$ 个负样本的相似度。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell &= -\frac{s^+}{\tau}+\log\Big(e^{s^+/\tau}+\sum_{j=1}^{M}e^{s_j^-/\tau}\Big) && s^+=f(x)\T f(x^+)\text{，}s_j^-=f(x)\T f(x_j^-) \\
+\ell-\log M &= -\frac{s^+}{\tau}+\log\Big(\frac{e^{s^+/\tau}}{M}+\frac1M\sum_{j=1}^{M}e^{s_j^-/\tau}\Big) && \text{减 }\log M\text{ 等于在对数里面除以 }M \\
+&\xrightarrow{M\to\infty} -\frac{s^+}{\tau}+\log\E_{x^-}\big[e^{f(x)\T f(x^-)/\tau}\big] && |s|\le1\text{，第一项}\to0\text{；第二项用大数定律} \\
+-\frac{s^+}{\tau} &= \frac{\|f(x)-f(x^+)\|^2}{2\tau}-\frac1\tau && \text{单位向量：}\|\bm a-\bm b\|^2=2-2\bm a\T\bm b\text{，解出内积} \\
+\log\E_{x^-}e^{f(x)\T f(x^-)/\tau} &= \frac1\tau+\log\E_{x^-}e^{-\|f(x)-f(x^-)\|^2/(2\tau)} && \text{同一个换算；常数提到对数外面} \\
+\E[\ell]-\log M &\to \frac{1}{2\tau}\mathcal L_{\text{align}}+\E_x\log\E_{x^-}e^{-\|f(x)-f(x^-)\|^2/(2\tau)} && \text{两式相加，}\pm\frac1\tau\text{ 相消，再对 }x\text{ 取期望}
+\end{aligned}
+$$
+</div>
+<p>最后一行有两项。第一项就是 $\mathcal L_{\text{align}}$，乘了一个系数 $1/(2\tau)$。第二项和 $\mathcal L_{\text{uniform}}$ 的样子相同，取 $t=1/(2\tau)$ 就对上了。差别在于先后顺序：这里先对每个 $x$ 各取一次对数，再求平均；$\mathcal L_{\text{uniform}}$ 是先把所有样本对平均，再取一次对数。Wang &amp; Isola 证明，第二项也在向量均匀铺满球面时最小。</p>
+<p>所以大 batch 的 InfoNCE 近似等于「对齐正样本」加上「在球面上铺开」。前一项让同源的靠近，后一项防止坍缩。</p>
+
+<div class="viz" id="viz-au">
+  <p class="viz-title"><span class="viz-no">图 3</span>alignment–uniformity 平面</p>
+  <p class="viz-desc">这张图比较不同的训练设置学出了什么样的向量空间。横轴是均匀性 $\mathcal L_{\text{uniform}}$，越靠左铺得越开；纵轴是对齐性 $\mathcal L_{\text{align}}$，用对数刻度，越靠下正样本对越近。在图 2 的问题上，每训练一次，就在 $(\mathcal L_{\text{uniform}},\mathcal L_{\text{align}})$ 平面上画一个点：蓝色的点改变温度（$N=64$），橙色的点改变 batch 大小（$\tau=0.2$）。灰色方块是对照，即 PCA 与原始 12 维。悬停可以看 kNN 准确率。</p>
+  <div class="controls" id="ctl-au"></div>
+  <div class="sc-chart" id="ch-au" style="height:380px"></div>
+  <div id="ro-au"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先看灰色方块和彩色的点分别在哪里。</li>
+      <li>点「重新采样」几次，观察哪些点的位置稳定。</li>
+      <li>悬停 $N=2$ 与 $N=256$ 的点，比较 kNN 准确率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>对比学习的点都在灰色方块的下方很远处：alignment 从 1.6–2.0 降到 0.1 左右，因为训练教会了编码器忽略风格。它们也比 PCA 更靠右，也就是铺得没那么开。这说明只看均匀性不够：PCA 的点铺得很匀，铺开的却是风格，kNN 准确率接近瞎猜。原始特征的横坐标约为 −2.7，比三维空间里球面的极限 −2.08 还小。原因是 12 维空间的方向多得多，随便两个点都容易离得很远，所以它的横坐标不能和 3 维的直接比。</li>
+      <li>$N=2$ 的点通常离群，kNN 准确率也常常是 batch 系列中最低的，因为每个锚点只有 1 个负样本，「铺开」的力量太弱。$N\ge16$ 的点大体挤在一起。</li>
+      <li>温度系列呈一条弧线。最均匀的常常是 $\tau=0.2$ 或 $0.5$，两头的 $\tau=0.02$ 与 $\tau=3$ 通常铺得最差。原因在 3.5 节细讲，先记结论：$\tau$ 太小，负样本只要没有超过正样本就几乎不再被推，铺到一半就停了；$\tau$ 太大，推力不分远近，只能让所有向量的平均接近 0，做不到处处铺匀。</li>
+      <li>$\tau=0.02$ 的 alignment 却通常最小或接近最小。铺得开和贴得近，两者之间存在取舍。同一次采样中，温度系列的 kNN 准确率多数时候相差 0.1 左右或更小；差得多的时候，往往是 $\tau=3$ 偏低。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 温度 $\tau$</h3>
+<p>InfoNCE 的公式里有一个要自己定的数，就是温度 $\tau$。3.2 节说过，负样本按 $p_{ij}$ 分到推力，而 $p_{ij}$ 是相似度除以 $\tau$ 之后的 softmax。所以 $\tau$ 决定了推力是集中在少数几个负样本上，还是平均分给所有负样本。</p>
+<p>要看清它的作用，最直接的办法是看两个极端。固定一个锚点，设正样本相似度为 $s^+$，$M$ 个负样本的相似度为 $s_1,\dots,s_M$，所以候选总数 $N=M+1$。$\tau$ 很小时，把最大的那一项提出来，其余的都会消失；$\tau$ 很大时，每个指数都接近 1，可以做泰勒展开。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(\tau) &= -\frac{s^+}{\tau}+\log\Big(e^{s^+/\tau}+\sum_{j=1}^Me^{s_j/\tau}\Big) && \text{单个锚点的 InfoNCE} \\
+\text{记 }s^\ast &= \max(s^+,s_1,\dots,s_M) && \text{所有候选中最大的相似度} \\
+\log\Big(e^{s^+/\tau}+\sum_je^{s_j/\tau}\Big) &= \frac{s^\ast}{\tau}+\log\Big(e^{(s^+-s^\ast)/\tau}+\sum_je^{(s_j-s^\ast)/\tau}\Big) && \text{从每一项提出 }e^{s^\ast/\tau}\text{，剩下的指数都}\le0 \\
+\tau\to0:\quad &\to \frac{s^\ast}\tau+\log m && \text{只剩并列最大的项，每项是 1，共 }m\text{ 个} \\
+\Rightarrow\ \tau\,\ell(\tau) &\to s^\ast-s^+=\max\big(0,\ \max_js_j-s^+\big) && \text{代回第一行，两边乘以 }\tau\text{；}\tau\log m\to0 \\
+\tau\to\infty:\quad e^{s/\tau} &= 1+\frac s\tau+O(\tau^{-2}) && \text{泰勒展开，}|s|\le1\text{，所以 }s/\tau\text{ 很小} \\
+\log\sum_{\text{全部 }N=M+1\text{ 个}}e^{s/\tau} &= \log N+\log\Big(1+\frac{\bar s}{\tau}+O(\tau^{-2})\Big)=\log N+\frac{\bar s}\tau+O(\tau^{-2}) && \text{提出 }N\text{；}\bar s\text{ 是 }N\text{ 个相似度的均值} \\
+\Rightarrow\ \ell(\tau) &= \log N-\frac{s^+-\bar s}{\tau}+O(\tau^{-2}) && \text{代回第一行}
+\end{aligned}
+$$
+</div>
+<p>两个极端对应两种完全不同的训练方式。</p>
+<ul>
+  <li><strong>$\tau\to0$，只看最难的负样本。</strong>损失 $\approx\frac1\tau\max(0,\ \max_js_j-s^+)$。只要最像的那个负样本还没有超过正样本，损失就接近 0；一旦超过，超出多少就罚多少，再除以 $\tau$。这等于间隔为 0 的三元组损失，也就是只要求「正样本比最难的负样本更近」。好处是，彼此很像的样本也会被严格分开。坏处是对<strong>假负样本</strong>非常敏感：同一个 batch 里可能有和锚点意思相同的样本，它们本不该被推开，却和锚点最相似，所以被推得最狠。训练也更不稳定。</li>
+  <li><strong>$\tau\to\infty$，所有负样本一视同仁。</strong>损失 $\approx\log N-(s^+-\bar s)/\tau$，对相似度是<em>线性</em>的，每个负样本的权重都是 $1/N$，不再区分难易。这时损失里和负样本有关的只剩平均相似度 $\bar s$。对所有锚点再取一次平均，得到的是两两内积的总平均，它约等于「平均向量」和自己的内积，也就是平均向量长度的平方。所以推开负样本，只等价于让所有向量的平均趋于 0。平均为 0 不等于铺得均匀：一半样本挤在北极，一半挤在南极，平均也是 0。</li>
+</ul>
+<p>实际常用的 $\tau$ 在 0.05–0.5 之间，CLIP 把 $\tau$ 当成可学习的参数。</p>
+<p>用 3.2 节的手算例子检验一下。$\tau=0.05$ 时，三行里只有第 2 行的负样本超过了正样本，超出 $0.96-0.80=0.16$。除以 0.05 得 3.2，再对三行取平均得 $1.067$，而 Python [1] 算出的精确值是 $\mathcal L=1.080$，很接近。$\tau=50$ 时，大温度的近似和精确值 $\mathcal L=1.0894$ 四位小数都相同，与瞎猜的 $\log3=1.0986$ 只差一点点。</p>
+
+<div class="viz" id="viz-temp">
+  <p class="viz-title"><span class="viz-no">图 4</span>温度决定梯度分给哪些负样本</p>
+  <p class="viz-desc">推力怎样在负样本之间分配？这里只有一个锚点，正样本相似度是 $s^+$，另有 15 个负样本，相似度固定，从 −0.6 到 0.85，由小到大排列。左：每根柱子是一个负样本得到的梯度权重 $p_j$，也就是 $\tau\,\partial\ell/\partial s_j$；虚线是均匀权重 $1/N$。右：损失 $\ell(\tau)$ 随 $\tau$ 的变化（对数横轴），以及两个极限近似。</p>
+  <div class="controls" id="ctl-temp"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-temp-w"></div>
+    <div class="sc-chart" id="ch-temp-l"></div>
+  </div>
+  <div id="ro-temp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $s^+$ 从 0.9 降到 0.5，让最难的负样本（0.85）超过正样本。</li>
+      <li>把 $\log_{10}\tau$ 拖到最右边的 1，再慢慢拖到 −2，观察左图的柱子。拖到 −2 时损失约为 35，超出了右图的纵轴（只画到 6），请看图下读数里的 $\ell$。</li>
+      <li>停在 −2，把 $s^+$ 拖回 0.9，看柱子和读数怎样变。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\tau=10$ 时每根柱子都贴近虚线，权重几乎平均。$\tau=0.01$ 时，几乎全部权重落在最右边的最难负样本上。读数里的「有效负样本数」$1/\sum_jw_j^2$ 说的是同一件事，其中 $w_j$ 是每个负样本占负样本总权重的比例。15 个负样本平分时它等于 15，全压在一个上时它等于 1。</li>
+      <li>$\tau=0.01$ 而 $s^+=0.9$ 时，左图的柱子几乎都看不见，损失也接近 0。原因是正样本已经比所有负样本更像，选择题答对了，也就没有什么要推的。</li>
+      <li>右图中，$\tau$ 小的一段，实线贴着图例里「τ→0」那条虚线。它的算法是：最难负样本的相似度 0.85（图例写作 s⁻max）减去 $s^+$，小于 0 就取 0，再除以 $\tau$。所以 $s^+>0.85$ 时它是 0，损失也趋于 0。$\tau$ 大的一段，实线贴着「τ→∞」那条虚线 $\log N-(s^+-\bar s)/\tau$，最终趋于瞎猜的 $\log16=2.77$。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.6 InfoNCE 与互信息</h3>
+<p>InfoNCE 的名字里为什么有 <em>Info</em>？因为它和互信息有关。两个视图来自同一个样本，看到其中一个，就能猜到另一个的一部分，互信息衡量的就是能猜到多少。van den Oord 等（2018）指出，最小化 InfoNCE 等价于最大化这个互信息的一个下界。</p>
+<p>直觉是这样的：如果两个视图毫无关系，再好的模型在 $N$ 个候选里也只能瞎猜，损失就是 $\log N$。平均损失比 $\log N$ 低多少，两个视图之间就至少有多少信息。下面把这句话证明出来，思路来自 Poole 等 2019。</p>
+<p><strong>先把训练过程写成一个猜位置的游戏。</strong>设锚点是 $x$。正样本从条件分布抽取，$y_1\sim p(y\mid x)$；负样本与 $x$ 无关，$y_2,\dots,y_N\stackrel{\text{iid}}{\sim}p(y)$。把这 $N$ 个候选随机打乱，正样本所在的位置记为 $C$，它在 $\{1,\dots,N\}$ 上均匀分布。模型看到 $x$ 和打乱后的候选，要猜出 $C$。</p>
+<p>模型靠一个评分函数 $f(x,y)$ 来猜，$f$ 可以任意选，例如 $f=\bm u\T\bm v/\tau$。注意这一小节里 $f$ 指评分函数，不是前面的编码器。分数过一遍 softmax，就是模型对每个位置的把握：</p>
+$$q_f(c\mid x,y_{1:N})=e^{f(x,y_c)}/\sum_je^{f(x,y_j)}$$
+<p>InfoNCE 就是用 $q_f$ 去猜 $C$ 的交叉熵。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">InfoNCE 的互信息下界</div>
+  $$I(X;Y)\ \ge\ \log N-\mathcal L_{\text{InfoNCE}}(f)\qquad\text{对任意评分函数 }f\text{ 成立，}$$
+  <p>等号的必要条件是 $f(x,y)=\log\frac{p(y\mid x)}{p(y)}+c(x)$。另一方面 $\mathcal L\ge0$，所以下界永远不超过 $\log N$。</p>
+</div>
+<p>证明分三步：先用「交叉熵不小于熵」，把损失和 $C$ 的剩余不确定性联系起来；再说明只看候选、不看 $x$，猜不出 $C$；最后说明 $x$ 能帮上的忙，不会超过 $x$ 和正样本之间的互信息。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L(f) &= \E\big[-\log q_f(C\mid X,Y_{1:N})\big] && \text{InfoNCE 是猜 }C\text{ 的交叉熵} \\
+&\ge H(C\mid X,Y_{1:N}) && \text{交叉熵}\ge\text{熵，差的是一个 KL 散度，}\ge0 \\
+&= H(C)-I(C;X,Y_{1:N})=\log N-I(C;X,Y_{1:N}) && \text{互信息的定义；}C\text{ 均匀，所以 }H(C)=\log N \\
+I(C;X,Y_{1:N}) &= I(C;Y_{1:N})+I(C;X\mid Y_{1:N}) && \text{互信息的链式法则} \\
+I(C;Y_{1:N}) &= 0 && \text{不看 }x\text{ 时，每个 }Y_j\text{ 都像是从 }p(y)\text{ 独立抽的，与 }C\text{ 无关} \\
+I(C;X\mid Y_{1:N}) &\le I(C,Y_{1:N};X) && \text{链式法则：右边多出 }I(Y_{1:N};X)\ge0 \\
+I(C,Y_{1:N};X) &= I(Y_C;X)=I(X;Y) && \text{给定正样本 }Y_C\text{，}X\text{ 与 }(C,\text{其余 }Y)\text{ 独立} \\
+\Rightarrow\ \log N-\mathcal L(f) &\le I(X;Y) && \text{把上面几行连起来，移项}
+\end{aligned}
+$$
+</div>
+<p>倒数第二行值得再看一眼：$X$ 只和正样本有联系。一旦知道了正样本 $Y_C$ 是什么，它排在第几位、其他候选长什么样，都不会再透露关于 $X$ 的信息。所以左边那一大串，只剩下 $X$ 和正样本之间的互信息。</p>
+<p>这一串算下来，结论是：不管用什么评分函数，$\log N-\mathcal L$ 都不会超过真实的互信息。损失降得越低，能「证明」存在的互信息就越多。</p>
+<p><strong>最好的评分函数是什么？</strong>看第二行：交叉熵等于熵，当且仅当 $q_f$ 等于真实的后验概率。所以只要算出真实后验。候选里第 $c$ 个是正样本时，它来自 $p(y\mid x)$，其余的来自 $p(y)$。由贝叶斯公式，</p>
+$$\P(C=c\mid x,y_{1:N})\propto p(y_c\mid x)\prod_{j\ne c}p(y_j)\propto\frac{p(y_c\mid x)}{p(y_c)}$$
+<p>第二个正比号是同时除以全部 $p(y_j)$ 的乘积，它和 $c$ 无关。所以最优的评分函数是 $\log\frac{p(y\mid x)}{p(y)}$。它衡量的是：看到 $x$ 之后，$y$ 出现的可能性变成了原来的几倍，再取对数。外加任何只依赖 $x$ 的常数 $c(x)$ 都可以，因为它在 softmax 里会消掉。</p>
+<p><strong>$\log N$ 天花板。</strong>因为 $\mathcal L\ge0$，所以下界 $\le\log N$。一道 $N$ 选 1 的选择题，全部答对也只能说明有 $\log N$ 的信息。要让下界接近 $I$，需要 $N\gtrsim e^I$ 个候选。McAllester &amp; Stratos（2020）证明，如果不对分布作假设，任何基于样本的高置信互信息下界都有类似的 $\log N$ 限制。所以 InfoNCE 的数值不是互信息的<em>估计</em>，只是一个训练目标。</p>
+<p>Python [2] 用一对相关的正态向量验证，这时真实互信息算得出来，最优评分函数也已知。真实值是 $I=3.321$（$\rho=0.9$、$d=4$）。$N=8$ 时，下界只有 1.777，因为它被 $\log8=2.079$ 挡住了；$N=512$ 时天花板抬高，下界升到 3.211，接近真实值。</p>
+
+<div class="viz" id="viz-mi">
+  <p class="viz-title"><span class="viz-no">图 5</span>InfoNCE 下界被 $\log N$ 封顶</p>
+  <p class="viz-desc">batch 越大，下界越高，但始终被 $\log N$ 挡住。横轴是 $N$，纵轴是互信息。蓝线是下界 $\log N-\mathcal L$，橙线是真实的互信息 $I$，虚线是天花板 $\log N$。设置：$X,Y\in\R^d$，每一维独立、相关系数 $\rho$，此时 $I=-\frac d2\log(1-\rho^2)$。评分函数用最优的 $f=\log p(y\mid x)/p(y)$，每个 $N$ 用约 8 000 个锚点做蒙特卡洛估计。</p>
+  <div class="controls" id="ctl-mi"></div>
+  <div class="sc-chart" id="ch-mi" style="height:340px"></div>
+  <div id="ro-mi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用默认的 $\rho=0.5$、$d=2$，这时 $I=0.29$，看蓝线多快贴近橙线。</li>
+      <li>改成 $\rho=0.95$、$d=8$，这时 $I=9.3$，再看蓝线贴着谁走。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>互信息小时，$N=32$ 左右下界就很接近 $I$，平均只低约 0.01，和图上的模拟误差差不多大，所以不一定看得出来；$N$ 再大，这点差距也会基本消失。天花板 $\log32=3.47$ 远高于 0.29，根本挡不住它。</li>
+      <li>互信息大时，下界紧贴 $\log N$ 虚线往上爬，到 $N=512$（$\log512=6.24$）也远达不到 $I=9.3$。要「测到」9 nats，需要约 $e^9\approx8000$ 个候选。这说明 InfoNCE 的数值反映的可能是 batch 大小，而不是真实的互信息。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4–3.6</summary>
+  <p>(a) 所有向量坍缩到同一点时，$\mathcal L_{\text{align}}$ 与 $\mathcal L_{\text{uniform}}$ 各是多少？(b) $\tau\to\infty$ 时 InfoNCE 对每个负样本的梯度权重是多少？(c) batch 大小 $N=1024$，InfoNCE 能「证明」的互信息最多是多少？</p>
+  <p><strong>答</strong>：(a) $\mathcal L_{\text{align}}=0$，这是最好的值；$\mathcal L_{\text{uniform}}=\log e^0=0$，这是最差的值。只看对齐性会被坍缩骗过，所以两个都要看。(b) 都是 $1/N$，不分难易。(c) $\log1024=6.93$ nats，约合 10 比特。</p>
+</details>
+<h3>3.7 embedding 的几何：归一化、余弦与高维</h3>
+<p>编码器训练好了，每段文本都有了向量。检索时要给向量两两打分，这里有两个绕不开的问题：用点积还是用余弦？向量动辄几百上千维，「最近」这个词还有意义吗？</p>
+<p><strong>点积还是余弦？</strong>没有归一化的向量，内积 $\bm q\T\bm x=\|\bm q\|\|\bm x\|\cos\theta$ 同时奖励两件事：方向一致，以及长度大。推荐系统里，热门商品的向量往往更长，用内积检索，热门商品就容易出现在每个人的结果里。</p>
+<p>选哪一个，看模型是怎样训练的，训练和检索要用同一种相似度。大多数句向量模型和本章的对比学习用余弦训练，就用余弦检索。DPR 这类用内积训练的模型，就用内积检索。后者叫最大内积搜索（MIPS）。</p>
+<p>很多现成的索引只会找「距离最近」，不会找「内积最大」。有一个小技巧能把后者变成前者：给每个库向量补一维，让它们的长度全都一样。具体说，取 $R=\max\|\bm x\|$，也就是库里最长的长度。库向量补成 $\big(\bm x,\ \sqrt{R^2-\|\bm x\|^2}\big)$，记作 $\tilde{\bm x}$；查询补一个 0，记作 $\tilde{\bm q}$。补过之后，每个库向量的长度都是 $R$。查询补的是 0，所以多出来的那一维对内积没有贡献，$\tilde{\bm q}\T\tilde{\bm x}=\bm q\T\bm x$。把距离的平方展开：</p>
+$$\|\tilde{\bm q}-\tilde{\bm x}\|^2=\|\bm q\|^2+R^2-2\bm q\T\bm x$$
+<p>前两项对所有库向量都一样，只有最后一项不同。所以最小化距离就是最大化内积。</p>
+
+<div class="box example">
+  <div class="box-title">手算：余弦与点积给出不同的排序</div>
+  <p class="step"><b>第 1 步，列出向量。</b>查询 $\bm q=(3,4,0)$，$\|\bm q\|=5$。文档 $\bm d_1=(4,3,0)$，$\bm d_2=(1,2,2)$，$\bm d_3=(8,4,4)$，$\bm d_4=(0,0,1)$，$\bm d_5=(2,1,2)$。</p>
+  <p class="step"><b>第 2 步，算点积和长度。</b>五个点积是 $24,\ 11,\ 40,\ 0,\ 10$。五个文档的长度是 $5,\ 3,\ \sqrt{96}=9.798,\ 1,\ 3$。</p>
+  <p class="step"><b>第 3 步，算余弦。</b>余弦 = 点积 /（$5\times$文档长度）：$24/25=0.960$，$11/15=0.733$，$40/48.99=0.816$，$0$，$10/15=0.667$。</p>
+  <p class="step"><b>第 4 步，排序。</b>按余弦排是 $d_1,d_3,d_2,d_5,d_4$；按点积排是 $d_3,d_1,d_2,d_5,d_4$。$d_3$ 的方向不如 $d_1$ 准，但它几乎有 $d_1$ 的两倍长，点积就把它推到了第一。3.9 节会用这两个排序计算检索指标。</p>
+</div>
+
+<div class="viz" id="viz-cos">
+  <p class="viz-title"><span class="viz-no">图 6</span>点积检索偏爱长向量</p>
+  <p class="viz-desc">一个向量只要够长，就能在点积排序里「霸榜」。左：平面上 10 个文档向量，9 个长度为 1（灰色箭头），$\bm d_\star$（橙色）长度可调，模拟一个「热门」或「冗长」的文档；蓝色箭头是查询，长度为 1。右：每个文档与查询的余弦和点积，两种排序的前 3 名写在读数里。</p>
+  <div class="controls" id="ctl-cos"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-cos-v"></div>
+    <div class="sc-chart" id="ch-cos-r"></div>
+  </div>
+  <div id="ro-cos"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\|\bm d_\star\|=1$，转动「查询方向」，比较读数里的两个前 3 名。</li>
+      <li>把 $\|\bm d_\star\|$ 从 1 调到 4，再转动查询方向。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\|\bm d_\star\|=1$ 时两种排序一致，因为所有向量都在单位圆上，点积就是余弦。</li>
+      <li>$\|\bm d_\star\|=4$ 时，即使查询方向与 $\bm d_\star$ 相差 60°，点积排序里 $\bm d_\star$ 仍是第一：它的余弦只有 0.5，乘上长度 4 之后是 2，而其他文档的点积最多是 1。夹角要超过约 75°，它才让出第一。余弦排序只在查询转到它附近时，才把它排到前面。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>高维中的距离集中。</strong>embedding 的维数通常是几百到几千，而高维空间和我们熟悉的平面很不一样：随机点之间的距离几乎都相等。如果所有文档离查询都差不多远，「最近的 10 个」就没有意义了。</p>
+<p>为什么会这样？距离的平方是 $d$ 个坐标差的平方加起来。项数越多，总和越大，但随机波动会互相抵消，所以相对来说总和越来越稳定。下面把它算出来。思路是：先求距离平方 $D^2$ 的均值和方差，再看波动占均值的几分之几，最后换算成距离 $D$ 本身。设 $\bm x,\bm q\stackrel{\text{iid}}{\sim}\N(0,I_d)$，先把查询 $\bm q$ 固定住，让 $\bm x$ 随机：</p>
+<div class="derive">
+$$
+\begin{aligned}
+D^2 &= \|\bm x-\bm q\|^2=\sum_{i=1}^d(x_i-q_i)^2 && \text{给定 }\bm q\text{，各项独立，均值和方差都能逐项相加} \\
+x_i-q_i\mid\bm q &\sim\N(-q_i,1) && x_i\sim\N(0,1)\text{，减去常数只移动均值} \\
+\E[D^2\mid\bm q] &= \sum_i(1+q_i^2)=d+\|\bm q\|^2\approx2d && \E(Z+a)^2=1+a^2\text{；}\|\bm q\|^2\approx d \\
+\Var(D^2\mid\bm q) &= \sum_i(2+4q_i^2)=2d+4\|\bm q\|^2\approx6d && \Var(Z+a)^2=\Var(Z^2)+4a^2\Var(Z)=2+4a^2 \\
+\frac{\text{sd}(D^2)}{\E D^2} &\approx\frac{\sqrt{6d}}{2d}=\sqrt{\frac{3}{2d}} && \text{标准差除以均值，叫变异系数} \\
+\frac{\text{sd}(D)}{\E D} &\approx\frac12\cdot\sqrt{\frac{3}{2d}}=\sqrt{\frac{3}{8d}} && \text{delta 方法：}\sqrt{1+\epsilon}\approx1+\epsilon/2\text{，开根号后相对误差减半}
+\end{aligned}
+$$
+</div>
+<p>右栏里的 $Z$ 是标准正态变量，$a$ 是常数。第四行没有交叉项，是因为 $\text{Cov}(Z^2,Z)=\E Z^3=0$。最后的结论是：距离的相对波动按 $1/\sqrt d$ 缩小，$d=1000$ 时只有约 2%。</p>
+<p>余弦也有同样的现象。两个独立、均匀的单位向量，余弦 $\bm u\T\bm v$ 的均值为 0、方差是 $1/d$。理由很简单：把 $\bm v$ 转到第一条坐标轴上，余弦就是 $u_1$；而 $u_1^2,\dots,u_d^2$ 加起来是 1，由对称性，每一个的平均都是 $\E u_1^2=1/d$。所以维数越高，随机的两个向量越接近垂直。</p>
+<p>Python [4] 用 2000 个点看得更直观，算的是「(最远 − 最近)/最近」。$d=2$ 时它是 83.7，因为最近的点几乎贴着查询，而最远的点很远。$d=1000$ 时只有 0.134：最远的点只比最近的点远 13%。Beyer 等（1999）指出，这个比值趋于 0 时，「最近邻」就失去了意义。</p>
+<p><strong>那为什么向量检索仍然有效？</strong>因为真实的 embedding 不是往各个方向均匀散开的高斯点。它们集中在低维、成簇的结构上：名义上有几百维，真正在变化的方向少得多，这叫内在维数低。相关的样本落在同一簇里，相似度明显高于随机样本。下一节的快速查找也依赖这一点：在没有结构的均匀数据上，同样的索引召回率会明显变差。</p>
+
+<div class="viz" id="viz-conc">
+  <p class="viz-title"><span class="viz-no">图 7</span>维数升高，距离变得几乎一样</p>
+  <p class="viz-desc">维数升高时，所有距离会「挤」到一起；有簇结构时，还能分出远近。左：1 000 个标准正态点到一个随机查询点的距离，除以平均距离之后的直方图。右：「(最远 − 最近)/最近」与距离的变异系数随维数的变化，两个轴都是对数刻度，虚线为理论值 $\sqrt{3/(8d)}$。</p>
+  <div class="controls" id="ctl-conc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-conc-h"></div>
+    <div class="sc-chart" id="ch-conc-c"></div>
+  </div>
+  <div id="ro-conc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「维数 $d$」从 2 拖到 1000，看左边的直方图。</li>
+      <li>停在 1000，勾选「点集有簇结构」（10 个簇，簇内标准差 0.3）。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>维数升高时，直方图向 1 收缩成一根细针，也就是每个点的距离都接近平均距离。$d\ge20$ 后，右图的变异系数紧贴虚线。$d=2$ 时有明显偏差，因为公式是 $d$ 很大时的近似。</li>
+      <li>有簇结构时，查询所在簇的点在直方图左侧单独形成一团。即使在高维，同簇的点也比其他点近得多，所以「最近邻」仍然有意义。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.8 近似最近邻：IVF、LSH、PQ、HNSW</h3>
+<p>最直接的检索办法是把查询和库里的 $n$ 个向量逐个比较，代价是 $O(nd)$。库大了就撑不住：一亿个 768 维向量，用 float32 存储需要约 300 GB 内存。每次查询都要把这些数据读一遍，一台普通服务器通常要一秒左右，甚至更久。</p>
+<p>近似最近邻（ANN）索引从两个方向省钱。一是<strong>只计算少数候选的距离</strong>，省计算；二是<strong>压缩向量</strong>，省内存。代价是可能漏掉一些真正的近邻。漏了多少，用 recall@k 衡量：索引返回的 $k$ 个里，有多少个真的属于精确结果的前 $k$ 名。一个索引好不好，要看它的 recall@k 随查询代价怎样上升。</p>
+<p>下面讲四种办法。IVF 和 LSH 减少候选，乘积量化压缩向量，HNSW 换一种方式找候选。</p>
+
+<h4>IVF：先粗分格子</h4>
+<p>IVF 的想法像图书馆找书：先走到相关的几个书架，只在那里翻找。「书架」就是 k-means 分出来的簇。</p>
+<div class="box def" id="fx-5">
+  <div class="box-title">倒排文件索引（IVF）</div>
+  <p><strong>建索引</strong>：用 k-means 把库向量聚成 $n_{\text{list}}$ 个簇。这组簇中心叫粗量化器，因为它把每个向量粗略地归到最近的中心。每个簇维护一个列表，存放属于它的向量，这个列表叫「倒排表」。</p>
+  <p><strong>查询</strong>：先计算查询到 $n_{\text{list}}$ 个中心的距离，取最近的 $n_{\text{probe}}$ 个簇，再在这些簇的向量中精确排序。簇的大小均衡时，距离计算次数 $\approx n_{\text{list}}+n_{\text{probe}}\cdot n/n_{\text{list}}$。</p>
+</div>
+<p>格子该分多少个？分得太少，每个格子里的向量太多，扫描很慢；分得太多，光是和各个中心比较就很慢。把两部分代价加起来，求最小值：</p>
+<div class="derive">
+$$
+\begin{aligned}
+c(n_{\text{list}}) &= n_{\text{list}}+\frac{n_{\text{probe}}\,n}{n_{\text{list}}} && \text{和每个中心比较一次，再扫描 }n_{\text{probe}}\text{ 个列表} \\
+c'(n_{\text{list}}) &= 1-\frac{n_{\text{probe}}\,n}{n_{\text{list}}^2}=0 && \text{对 }n_{\text{list}}\text{ 求导，令其为 0} \\
+n_{\text{list}}^\ast &= \sqrt{n_{\text{probe}}\,n},\qquad c^\ast=2\sqrt{n_{\text{probe}}\,n} && \text{解出最优格子数；代回第一行，两部分代价正好相等}
+\end{aligned}
+$$
+</div>
+<p>代入数字：$n=10^8$、$n_{\text{probe}}=16$ 时，$n_{\text{list}}^\ast=4\times10^4$，每次查询约 $8\times10^4$ 次距离计算，是精确检索的 $1/1250$。</p>
+<p>IVF 为什么会漏？查询靠近格子的边界时，真正的近邻可能落在隔壁没被搜索的格子里。多搜几个格子，也就是增大 $n_{\text{probe}}$，就能找回来。</p>
+<p>要搜多少个格子才够，取决于数据有没有结构。Python [5] 用 2 万个 32 维单位向量、$n_{\text{list}}=100$ 做了对比。数据分成 50 个簇时，$n_{\text{probe}}=1$ 只算 1.8% 的距离，recall@10 是 0.738；$n_{\text{probe}}=4$ 算 4.8% 的距离，recall@10 就到了 0.998。同样大小、没有结构的均匀数据上，$n_{\text{probe}}=8$ 只有 0.549，$n_{\text{probe}}=32$ 才到 0.894，这时已经扫了约三分之一的库。</p>
+
+<div class="viz" id="viz-ivf">
+  <p class="viz-title"><span class="viz-no">图 8</span>IVF 的格子与 nprobe</p>
+  <p class="viz-desc">看 IVF 什么时候会漏掉近邻。二维平面上有 1 200 个点（8 个簇），k-means 把它们分成 $n_{\text{list}}$ 个格子，颜色表示格子，× 是格子中心。被搜索的格子颜色深，其余淡化。黑色菱形是查询，红圈是精确的 10 个最近邻。红圈落在淡化的点上，就是漏掉了。</p>
+  <div class="controls" id="ctl-ivf"></div>
+  <div class="sc-chart" id="ch-ivf" style="height:440px"></div>
+  <div id="ro-ivf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $n_{\text{probe}}=1$，拖动「查询 x」「查询 y」到各处，找出 recall@10 &lt; 1 的位置。</li>
+      <li>在这些位置增大 $n_{\text{probe}}$，看读数里的 recall@10 与距离计算次数。</li>
+      <li>把 $n_{\text{list}}$ 从 8 调到 64，重复上面两步。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>默认位置在簇的中心，$n_{\text{list}}=8$、$n_{\text{probe}}=1$ 就找回全部 10 个近邻。我们在平面上试了 25 个网格位置，三成多的 recall &lt; 1。它们都靠近格子边界，部分红圈落在没搜索的格子里。$n_{\text{probe}}=2$ 时几乎全部找回。</li>
+      <li>$n_{\text{list}}=64$ 时，格子变小，近邻更容易跨格，$n_{\text{probe}}=1$ 的平均 recall 降到约 0.65–0.7，要 $n_{\text{probe}}=4$ 才回到约 1。但总代价反而更低：这时平均只算约 140 次距离，而 $n_{\text{list}}=8$、$n_{\text{probe}}=2$ 要约 300 次。这和上面的公式一致：$n_{\text{probe}}=4$ 时，最优格子数是 $\sqrt{4\times1200}\approx69$，64 已经很接近。再往细分，和中心比较的代价又会占上风。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>LSH：随机超平面哈希</h4>
+<p>IVF 要先对整个库做 k-means，数据一变，格子就可能过时。局部敏感哈希（locality-sensitive hashing，LSH）完全不看数据，靠随机规则分桶。普通的哈希函数要把相近的输入打散，LSH 正好相反，它希望相近的向量以高概率得到相同的哈希值。</p>
+<p>对余弦相似度，最经典的做法是随机超平面（Charikar 2002）：随机画一个过原点的平面，看向量在平面的哪一侧。写成公式是 $h(\bm x)=\text{sign}(\bm r\T\bm x)$，其中 $\bm r\sim\N(0,I_d)$ 是这个平面的法向量。两个向量夹角越小，越不容易被一刀切开。</p>
+<p>下面算出它们落在同一侧的概率。思路是：把问题压到 $\bm x,\bm y$ 所在的二维平面上，再数一数哪些方向的 $\bm r$ 会把它们分开。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P\big(h(\bm x)=h(\bm y)\big) &= \P\big(\bm r\T\bm x\text{ 与 }\bm r\T\bm y\text{ 同号}\big) && \text{哈希值就是内积的正负号} \\
+&\text{只依赖 }\bm r\text{ 在 }\text{span}(\bm x,\bm y)\text{ 上的投影 }\bm r_\parallel && \bm r\T\bm x=\bm r_\parallel\T\bm x\text{，垂直于平面的部分与 }\bm x,\bm y\text{ 内积为 0} \\
+&\bm r_\parallel\text{ 的方向在该平面内均匀} && \text{标准正态转一个角度，分布不变} \\
+\text{异号} &\iff \bm r_\parallel\text{ 的垂线把 }\bm x,\bm y\text{ 分在两侧} && \text{内积的符号由向量在垂线哪一侧决定} \\
+\P(\text{异号}) &= \frac{2\theta}{2\pi}=\frac\theta\pi && \text{一整圈 }2\pi\text{ 里，这样的方向占两段长 }\theta\text{ 的圆弧} \\
+\P\big(h(\bm x)=h(\bm y)\big) &= 1-\frac{\theta}{\pi},\qquad \theta=\arccos\frac{\bm x\T\bm y}{\|\bm x\|\|\bm y\|} && \text{用 1 减去异号的概率}
+\end{aligned}
+$$
+</div>
+<p>倒数第二行为什么是「两段」？$\bm r_\parallel$ 转一圈，它的垂线也跟着转一圈。垂线穿过 $\bm x$ 和 $\bm y$ 之间的夹角时，才会把它们分开，这个夹角是 $\theta$，所以要转过 $\theta$ 那么多。垂线有两头，转一圈时两头各穿过一次，合计 $2\theta$。</p>
+<p>两个向量落在同一侧，叫一次「碰撞」。夹角 $\theta=60°$ 时碰撞概率是 $2/3$，Python [5] 模拟得到 0.667，一致。但 $\theta=90°$、毫不相关时，概率仍有 $1/2$。只切一刀，分不清远近。</p>
+<p><strong>放大差距要分两步。</strong>设一刀的碰撞概率是 $p$。</p>
+<ul>
+  <li><strong>先收紧（AND）</strong>：切 $b$ 刀，每刀得到一个比特，$b$ 个比特拼成一个桶号，全部相同才算同桶。碰撞概率变成 $p^b$，远处的点几乎不会进同一个桶。但近的点也容易错过。</li>
+  <li><strong>再放宽（OR）</strong>：独立地建 $L$ 张这样的表，只要在任一张表中同桶，就算候选。$L$ 张表全都错过的概率是 $(1-p^b)^L$，所以成为候选的概率是 $1-(1-p^b)^L$。</li>
+</ul>
+<p>取 $b=10$、$L=16$ 算一次。夹角 20° 的一对，$p=1-20/180=0.889$，一张表同桶的概率是 $0.889^{10}\approx0.31$，16 张表里至少中一次的概率约 0.997。夹角 90° 的一对，$p=0.5$，一张表同桶的概率约 0.001，16 张表合起来也只有约 0.016。原来 0.889 对 0.5 的差距被拉到了几乎「是」与「否」。$b$ 越大，混进来的远点越少；$L$ 越大，漏掉的近点越少。</p>
+<p>查询时，把查询向量也按同样的规则算出 $L$ 个桶号，取出这些桶里的候选，只对候选逐个算真实的相似度，再排出前 10 名。所以候选占全库的比例，大致就是要付的计算代价。Python [5] 在有簇的数据上取 $b=10$：1 张表的 recall@10 只有 0.278，16 张表升到 0.986，而候选只占全库的 4.3%。</p>
+
+<h4>乘积量化：把向量压缩成几个字节</h4>
+<p>前两种办法省的是计算，向量还得原样放在内存里。乘积量化（product quantization，PQ）省的是内存。先想最简单的压缩：用 k-means 找一批代表向量，每个向量只记「离我最近的代表是几号」。问题是，要压得准就需要天文数字那么多的代表。乘积量化的办法是把向量切成几段，每段各用一小批代表。代表向量叫<strong>码字</strong>，一批码字叫<strong>码本</strong>。</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">乘积量化与非对称距离（Jégou, Douze &amp; Schmid 2011）</div>
+  <p><strong>切段</strong>：把 $\bm x\in\R^d$ 切成 $M$ 段 $\bm x=(\bm x^1,\dots,\bm x^M)$，每段 $d/M$ 维。这里的上标是段号，不是次方。</p>
+  <p><strong>学码本</strong>：在每个子空间分别用 k-means 学一本码本 $\{\bm c^m_1,\dots,\bm c^m_{K}\}$，通常 $K=256$。</p>
+  <p><strong>编码</strong>：每段换成最近码字的编号 $k_m(\bm x)=\arg\min_k\|\bm x^m-\bm c^m_k\|$，只存储 $M$ 个编号。$K=256$ 时每个编号占 1 字节。需要还原时，把对应的码字拼起来，得到重构 $\tilde{\bm x}=(\bm c^1_{k_1},\dots,\bm c^M_{k_M})$。</p>
+  <p><strong>算距离</strong>：只压缩库向量，查询保持原样，所以叫非对称距离（asymmetric distance computation，ADC）：</p>
+  $$\tilde D^2(\bm q,\bm x)=\|\bm q-\tilde{\bm x}\|^2=\sum_{m=1}^M\big\|\bm q^m-\bm c^m_{k_m(\bm x)}\big\|^2=\sum_{m=1}^MT_m\big[k_m(\bm x)\big].$$
+</div>
+<p>式子最右边的 $T_m$ 是一张提前算好的小表，$T_m[k]$ 记着「查询的第 $m$ 段到第 $k$ 个码字的距离平方」。算距离就变成查 $M$ 次表再相加。下面看它为什么成立，以及误差有多大。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\|\bm q-\tilde{\bm x}\|^2 &= \sum_{i=1}^d(q_i-\tilde x_i)^2=\sum_{m=1}^M\sum_{i\in\text{段 }m}(q_i-\tilde x_i)^2 && \text{逐坐标相加，可以按段分组} \\
+&= \sum_{m=1}^M\|\bm q^m-\bm c^m_{k_m}\|^2 && \tilde{\bm x}\text{ 第 }m\text{ 段就是码字 }\bm c^m_{k_m} \\
+T_m[k] &:= \|\bm q^m-\bm c^m_k\|^2,\ \ k=1..K && \text{预先算 }M\text{ 张表，每张 }K\text{ 个数，代价 }K\,d \\
+\text{每个库向量} &: M\text{ 次查表 + }M-1\text{ 次加法} && \text{不再需要 }d\text{ 次乘加} \\
+\big|\,\|\bm q-\bm x\|-\|\bm q-\tilde{\bm x}\|\,\big| &\le \|\bm x-\tilde{\bm x}\| && \text{三角不等式：误差不超过压缩的偏移}
+\end{aligned}
+$$
+</div>
+<p>用一个 4 维的小例子走一遍，切成 $M=2$ 段，每段 2 个码字。</p>
+<ul>
+  <li>第 1 段的码字是 $(1,0)$ 和 $(0,1)$，第 2 段的码字是 $(0,1)$ 和 $(1,1)$。</li>
+  <li>库向量 $\bm x=(0.9,\ 0.1,\ 0.8,\ 1)$。前半段离 $(1,0)$ 最近，后半段离 $(1,1)$ 最近，所以只存两个编号：1 和 2。</li>
+  <li>查询 $\bm q=(1,0,0,1)$。第 1 段到两个码字的距离平方是 $(0,2)$，第 2 段是 $(0,1)$，这就是两张表。</li>
+  <li>按编号查表：第 1 张取第 1 个数 0，第 2 张取第 2 个数 1，近似的距离平方是 $0+1=1$。真实值是 0.66。</li>
+</ul>
+<p>差得不少，因为码字太少。真实系统每段有 256 个码字，会准得多。$M$ 本码本各 $K$ 个码字，自由组合能表示 $K^M$ 种不同的重构，$M=8$、$K=256$ 时是 $2^{64}$ 种，而码本本身只占 $K\cdot d$ 个浮点数。「乘积」指的就是这种组合。</p>
+<p>近似距离够用吗？Python [5] 对 32 维向量取 $M=8$，每个向量从 128 字节压到 8 字节，近似距离与真实距离的相关约 0.97。听起来很高，可是直接按近似距离取前 10 个，recall@10 只有 0.336。原因是离查询最近的许多点都挤在同一个簇里，彼此的距离相差很小，一点误差就会打乱名次。</p>
+<p>补救办法是两步走：先用近似距离取前 100 个，再用原始向量给这 100 个重新排序，叫精排。recall@10 回到 0.927。实践中常把 IVF 和乘积量化组合起来，叫 IVF-PQ，它是开源向量检索库 Faiss 的核心索引之一。</p>
+
+<h4>HNSW：在近邻图上「走」过去</h4>
+<p>HNSW（Malkov &amp; Yashunin 2018，本章只描述不实现）不分格子，也不分桶，而是把向量连成一张图。每个向量是一个节点，与若干近邻相连。查询时从一个入口节点出发，每一步都移到邻居中离查询最近的那个，直到没有更近的邻居为止。这叫贪心搜索。</p>
+<p>如果图里只有短边，要走很多步才能到。所以 HNSW 建多层图：底层包含全部节点；越往上节点越少，边越长，每个节点出现在更高层的概率按固定比例递减。查询从顶层开始，先大步靠近目标，再逐层下降、逐步细化。这和跳表这种数据结构的思路类似。</p>
+<p>有两个主要参数。第一个是候选队列大小 $ef$。上面说的走法每次只记住一个节点，容易停在局部最近的地方：它的邻居都比它远，真正的近邻却在另一边。所以实际搜索到底层时，会同时记住 $ef$ 个最有希望的节点，轮流从它们往外找。$ef$ 越大越准，也越慢。第二个是连接数 $M$，也就是每个节点连多少条边，它决定图的密度与内存。这个 $M$ 和乘积量化的段数 $M$ 不是一回事。</p>
+<p>怎么选？HNSW 的召回–速度曲线在很多基准上领先，但它要存原始向量和图，内存大，也不便删除。IVF-PQ 内存小，适合十亿级的库。</p>
+
+<div class="viz" id="viz-rc">
+  <p class="viz-title"><span class="viz-no">图 9</span>召回率–代价曲线：IVF vs LSH</p>
+  <p class="viz-desc">这张图比较「花多少计算，换多少召回」。横轴是每个查询的距离计算次数占 $n$ 的比例（对数刻度），纵轴是 recall@10，曲线越靠左上越好。IVF 固定 $n_{\text{list}}=64$，曲线上的点对应 $n_{\text{probe}}$ 从 1 到 64；LSH 每张表 $b$ 位，点对应表数 $L$ 从 1 到 32。数据是 4 000 个 32 维单位向量，40 个查询，目标为精确的前 10 名。</p>
+  <div class="controls" id="ctl-rc"></div>
+  <div class="sc-chart" id="ch-rc" style="height:360px"></div>
+  <div id="ro-rc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「有簇结构」与「无结构」两种数据之间切换，看整条曲线怎样移动。</li>
+      <li>改变「LSH 每表位数 $b$」，比较 6 与 14。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>有簇结构时，两种方法都只需计算一小部分距离就能达到 recall 0.9。无结构时整条曲线右移，达到同样的 recall 要扫描大得多的比例。原因就是 3.7 节的距离集中：「近」与「远」本来就难以区分。</li>
+      <li>$b$ 小，每个桶就大，单张表的召回高、代价也大。$b$ 大，桶就小，单张表召回低，要更多的表。默认的有簇数据上，达到 0.9 所需的代价在 $b=6,10,14$ 之间相差不到 2 倍。所以 $b$ 主要是在曲线上移动工作点，不会让曲线本身好很多。切到无结构的数据，$b=10$ 和 $14$ 用满 32 张表也到不了 0.9。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-pq">
+  <p class="viz-title"><span class="viz-no">图 10</span>乘积量化的距离近似</p>
+  <p class="viz-desc">压缩之后的距离有多准？每个点是一个库向量：横轴是到查询的真实平方距离，纵轴是 ADC 近似距离，落在对角线上就是完全准确。红点是真实的 10 个最近邻。数据是 3 000 个 16 维单位向量（20 个簇），读数中的 recall 对 30 个查询平均。</p>
+  <div class="controls" id="ctl-pq"></div>
+  <div class="sc-chart" id="ch-pq" style="height:380px"></div>
+  <div id="ro-pq"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>码本大小保持 $K=256$，比较子空间数 $M=2,4,8$。</li>
+      <li>保持 $M=4$，把码本大小 $K$ 从 256 降到 16。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$M$ 越大，每段维数越少、字节数越多，点就越贴近对角线，相关越高。直接取前 10 的 recall 明显低于「取前 50 再精排」，因为红点挤在左下角一小块里，纵向的一点误差就会让别的点插进来。</li>
+      <li>$K$ 降到 16 时，每段只用 4 比特，存储再减半。代价是散点变宽、recall 下降，因为码字少了，每段都表示得更粗。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7–3.8</summary>
+  <p>(a) $d=768$ 时，两个随机单位向量余弦的标准差约多少？若两个句向量的余弦是 0.3，这算高吗？(b) IVF 中 $n=10^6$、$n_{\text{probe}}=10$，最优 $n_{\text{list}}$ 约多少？(c) PQ 中 $d=128$、$M=16$、$K=256$，一亿个向量需要多少内存？</p>
+  <p><strong>答</strong>：(a) $1/\sqrt{768}=0.036$。0.3 约是 8 倍标准差，如果向量真的均匀散开，这非常显著。但很多句向量模型的向量都偏向同一个方向，叫「各向异性」，随便两句话的余弦都不低。所以要和该模型的随机句子对比较。(b) $\sqrt{10^7}\approx3200$。(c) 每个向量 16 字节，共 1.6 GB，另加很小的码本。原始 float32 要 51.2 GB。</p>
+</details>
+<h3>3.9 检索的评估指标</h3>
+<p>两个检索系统，哪个更好？要先说清楚「好」是什么意思：是该找的都找到了，还是第一条就对，还是整个排序都合理。三种要求对应三个指标。</p>
+<p>先定记号。给定一个查询，它的相关文档集合是 $\mathcal R$，共 $|\mathcal R|=R$ 篇，由人事先标好。检索系统返回一个排序 $d_{(1)},d_{(2)},\dots$。第 $i$ 名是相关文档，就记 $\text{rel}_i=1$，否则记 0，写成 $\text{rel}_i=\mathbb 1[d_{(i)}\in\mathcal R]$。</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">recall@k、MRR、nDCG@k</div>
+  $$\text{recall@}k=\frac{\sum_{i=1}^k\text{rel}_i}{R},\qquad \text{RR}=\frac{1}{\min\{i:\text{rel}_i=1\}},\qquad \text{nDCG@}k=\frac{\sum_{i=1}^k\text{rel}_i/\log_2(i+1)}{\sum_{i=1}^{\min(k,R)}1/\log_2(i+1)}.$$
+  <p>MRR 是 RR 对所有查询的平均；precision@k $=\sum_{i\le k}\text{rel}_i/k$。nDCG 的分子叫 DCG，按位置打折累加相关度；分母叫 IDCG，是把相关文档全排在最前面时的值。所以 nDCG $\in[0,1]$。相关程度分等级时，把 $\text{rel}_i$ 换成 $2^{g_i}-1$，$g_i$ 为等级。</p>
+</div>
+<ul>
+  <li><strong>recall@k</strong> 问：该找到的文档，有多少进了前 $k$ 名？它不管前 $k$ 名内部的顺序。检索增强生成把前 $k$ 段都交给生成模型，所以最看重它。</li>
+  <li><strong>RR 和 MRR</strong> 只看第一个相关结果排第几。排第 1 得 1 分，排第 2 得 1/2 分。适合「找到一个就够」的场景。</li>
+  <li><strong>nDCG</strong> 看整个排序。同一篇相关文档，排第 1 得 1 分，排第 3 只得 $1/\log_24=0.5$ 分，排得越靠后，分数越低。</li>
+</ul>
+<p>这里的 recall@k 和 3.8 节的有一点不同。3.8 节的「正确答案」是精确检索的前 $k$ 名，检查的是索引有没有漏；这里的「正确答案」是人标的相关文档，检查的是整个检索系统找得准不准。</p>
+<div class="box example">
+  <div class="box-title">手算：两种排序的指标</div>
+  <p class="step"><b>第 1 步，把排序写成 0 和 1。</b>沿用 3.7 节的例子，设相关文档 $\mathcal R=\{d_1,d_5\}$，$R=2$。余弦排序 $d_1,d_3,d_2,d_5,d_4$，相关性序列是 $(1,0,0,1,0)$；点积排序 $d_3,d_1,d_2,d_5,d_4$，序列是 $(0,1,0,1,0)$。</p>
+  <p class="step"><b>第 2 步，recall。</b>余弦排序：recall@1 $=1/2$，recall@3 $=1/2$，recall@5 $=1$。点积排序：recall@1 $=0$，recall@3 $=1/2$。</p>
+  <p class="step"><b>第 3 步，RR。</b>余弦排序的第一个相关文档在第 1 位，RR $=1$；点积排序的在第 2 位，RR $=0.5$。</p>
+  <p class="step"><b>第 4 步，nDCG@3。</b>理想情况是两篇相关文档排在第 1、2 位，IDCG@3 $=1/\log_22+1/\log_23=1+0.6309=1.6309$。余弦排序的前 3 名里只有第 1 位相关，DCG $=1/\log_22=1$，nDCG@3 $=1/1.6309=0.6131$。点积排序只有第 2 位相关，DCG $=1/\log_23=0.6309$，nDCG@3 $=0.3869$。</p>
+  <p class="step"><b>第 5 步，余弦排序的 nDCG@5。</b>第 4 位的相关文档也算进来，DCG $=1+1/\log_25=1+0.4307=1.4307$，除以 1.6309 得 0.8772。图 11 的默认设置（相关文档在第 1、4 位，$k=3$）复现余弦排序的数值。</p>
+</div>
+
+<div class="viz" id="viz-metric">
+  <p class="viz-title"><span class="viz-no">图 11</span>同一个排序，不同的指标</p>
+  <p class="viz-desc">相关文档挪动一位，有的指标会变，有的不变。设定是一个查询有 2 个相关文档，检索返回 10 个结果，用滑块决定它们排第几。左：每个名次的折扣 $1/\log_2(i+1)$，橙色是相关文档。右：各个指标的值。</p>
+  <div class="controls" id="ctl-metric"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-metric-l"></div>
+    <div class="sc-chart" id="ch-metric-b"></div>
+  </div>
+  <div id="ro-metric"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认（排名 1 与 4，截断 $k=3$），核对手算的 recall@3 = 0.5、RR = 1、nDCG@3 = 0.6131。</li>
+      <li>把相关文档 A 从第 1 位移到第 2 位，这就是点积排序的情形。</li>
+      <li>把 A、B 分别放在第 6、8 位，再改变 $k$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>移到第 2 位后，RR 从 1 降到 0.5，nDCG@3 从 0.613 降到 0.387，recall@3 却不变。原因是 A 仍在前 3 名里，而 recall 不关心前 $k$ 名内部的顺序。</li>
+      <li>放在第 6、8 位时，$k\le5$ 的 precision、recall、nDCG 都是 0，因为前 5 名里一个相关的都没有。$k=8$ 时 recall 跳到 1，而 RR 只有 0.167、nDCG@8 约 0.41。它们说的是：都找到了，但排得很靠后。图中的 RR 与 AP 按全部 10 个结果计算，不随 $k$ 变。AP 是平均精确率，即在每个相关文档出现的位置算一次 precision，再取平均。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.10 检索增强生成（RAG）</h3>
+<p>现在把前面的零件装到一起。检索增强生成（RAG，Lewis 等 2020）由两部分组成：检索器负责找资料，生成器负责看着资料作答。</p>
+<p>检索器是<strong>双塔模型</strong>：一个编码器 $q(\cdot)$ 处理查询，另一个编码器 $d(\cdot)$ 处理文档，两边各出一个向量。问题 $x$ 与文档 $z$ 的相关性分数是内积 $d(z)\T q(x)$，用最大内积搜索取前 $k$ 个文档。生成器再根据问题 $x$ 与检索到的文档写出答案 $y$。</p>
+<p>检索到好几个文档时，听谁的？原论文的 RAG-Sequence 版本是按相关性加权平均：对每个文档，先算「只看这一篇时，写出答案 $y$ 的概率」，再乘上这篇文档的权重，最后加起来。</p>
+$$p(y\mid x)\approx\sum_{z\in\text{top-}k(x)}p_\eta(z\mid x)\,p_\theta(y\mid x,z),\qquad p_\eta(z\mid x)\propto\exp\big(d(z)\T q(x)\big).$$
+<p>其中 $p_\eta$ 是检索器给每篇文档的权重，又是一个 softmax；$p_\theta$ 是生成器。写成约等号，是因为只加了前 $k$ 篇，没有加全部文档。</p>
+<p><strong>检索器怎样训练？</strong>就用本章的 InfoNCE。DPR（Karpukhin 等 2020）收集（问题，正确段落）对，训练两个编码器，都用预训练好的 Transformer 模型 BERT 作起点。batch 里其他问题的段落作负样本，再加一个难负样本：用 BM25 检索出来、但不含答案的段落。BM25 是传统的关键词检索方法，按词的重合程度打分，常见词的分量轻，少见词的分量重。结果是，DPR 在「前 20 段里有没有答案」这个指标上，比 BM25 高 9–19 个百分点。</p>
+<p><strong>双塔快，交叉编码器准。</strong>双塔可以提前把全部文档变成向量、建好索引，查询时只算一个向量。<strong>交叉编码器</strong>把问题与文档拼在一起读，能看到两边的词怎样对应，更准，但每一对都要重新跑一遍模型。所以它只用来给少量候选<strong>重排序</strong>。常见的流水线是：关键词检索与向量检索一起召回候选，交叉编码器重排，前几段交给大模型。</p>
+<p><strong>检索召回率是准确率的天花板。</strong>一个 RAG 系统最多能答对多少？记 $H$ 为「含答案的段落在前 $k$ 个中」，$A$ 为「最终答案正确」，$\bar H$ 是 $H$ 没有发生。这一段的 $H$ 是事件，不是熵。假设每个问题的答案只在一个段落里，那么 $\P(H)$ 就是 recall@k。答对有两条路：找到了而且读对了，或者没找到但蒙对了。第二条路的答对率记作 $\varepsilon$，相当于闭卷考试。如果生成器是<strong>抽取式</strong>的，答案只能从检索到的原文里摘，那么没找到就一定答错，$\varepsilon=0$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\P(A) &= \P(A\mid H)\,\P(H)+\P(A\mid\bar H)\,\P(\bar H) && \text{全概率公式：两条路的概率相加} \\
+&\le \P(H)+\varepsilon\,\big(1-\P(H)\big) && \P(A\mid H)\le1\text{；}\varepsilon:=\P(A\mid\bar H)\text{，「闭卷」答对率} \\
+\varepsilon=0\ \Rightarrow\ \P(A) &\le \P(H)=\text{recall@}k && \text{抽取式生成器：没找到就一定答错} \\
+\P(A) &= \text{recall@}k\times\P(A\mid H) && \varepsilon=0\text{ 时第一行只剩前一项：检索 × 阅读}
+\end{aligned}
+$$
+</div>
+<p>算一次。召回率 60%，找到时读对的概率 90%，闭卷答对率 10%。答对的概率是 $0.6\times0.9+0.4\times0.1=0.58$。就算换一个完美的生成器，把 90% 提到 100%，也只有 $0.6+0.04=0.64$。比召回率 60% 多出的 4 个百分点，全靠没找到资料时蒙对。所以严格地说，「召回率就是天花板」只在 $\varepsilon=0$ 时成立；$\varepsilon$ 不为 0 时，天花板要再高出 $\varepsilon\,(1-\text{recall@}k)$。想再往上，只能去改检索，或者提高闭卷答对率。</p>
+<p>最后一行还给了一个诊断办法。RAG 的错误分成两种：检索没找到，比例是 $1-$recall；在找到的那些问题里没读对，比例是 $1-\P(A\mid H)$。注意两个比例的分母不同：前者是全部问题，后者只是找到了的那些。要比较哪种错误更多，先把后者乘上 recall，换成占全部问题的比例，再决定改哪一环。</p>
+<p>有两个旋钮要在两种错误之间权衡。</p>
+<ul>
+  <li><strong>取多少段（$k$）。</strong>$k$ 增大时 recall 只升不降，但 $\P(A\mid H)$ 可能下降：无关段落越多，生成器越容易被干扰。Liu 等（2024）发现，长上下文中间位置的信息最容易被忽略。</li>
+  <li><strong>块切多大。</strong>块越大，答案越容易被包进来，recall 往往越高。但块里无关的句子也越多，向量被「稀释」，生成器更难定位答案。</li>
+</ul>
+<p><strong>用一个小系统看这些取舍。</strong>Python [6] 搭了一个玩具 RAG：24 篇金融 / 加密短文，每篇 2–4 句；38 个问题，用词常与原文不同，例如「PoW」对「工作量证明」、「爆仓」对「强制平仓」。</p>
+<p>检索器有三种：</p>
+<ul>
+  <li><strong>TF-IDF</strong>：按字面匹配。把文本拆成单个字和相邻两个字的组合，一个组合在这一块里常见、在别的块里少见，权重就高。</li>
+  <li><strong>LSA</strong>（潜在语义分析）：对 TF-IDF 矩阵做截断的奇异值分解，每块压成 $r=16$ 维的向量，相当于一个简陋的「稠密检索」。用 embedding 做检索叫稠密检索，因为向量的每一维几乎都不是 0；TF-IDF 的向量绝大部分是 0，所以叫稀疏检索。</li>
+  <li><strong>混合检索</strong>：前两者的分数取平均。</li>
+</ul>
+<p>生成器是抽取式的：在检索到的块中，选出与问题共享「相邻两字组合」最多的一句。答案字符串出现在这句中就算答对。</p>
+<p>Python [6] 输出了 45 种配置（3 种检索器、3 种块大小、5 个 $k$），每一种都满足 答对率 ≤ 召回率。四个结论：</p>
+<ul>
+  <li><strong>找得到，不等于读得对。</strong>用 TF-IDF，1 句一块时 recall@1 = 0.947，答对率也是 0.947。改成整篇一块，recall@1 升到 0.974，答对率却掉到 0.816：找到了文章，却选错了句子。</li>
+  <li><strong>小语料上，按字面匹配已经够用。</strong>第 2 节说过，用词不同是关键词搜索的软肋，TF-IDF 在这里为什么还这么好？因为问题虽然换了一些关键词，大多数仍和原文共享「以太坊」「永续合约」这样的词，而库里总共只有 71 句，靠这几个词就能认出来。如果有成千上万句都提到「以太坊」，这个办法就不够了。</li>
+  <li><strong>小语料上，LSA 的检索不占优。</strong>1 句一块时，LSA 的 recall@1 只有 0.711。奇异值分解只能从 24 篇文章里哪些字常一起出现来学「语义」，材料太少；降维还丢掉了具体的数字与名称。维数再压到 $r=4$，整篇一块的 recall@1 只有 0.526。真正的稠密检索器是在海量（问题，段落）对上用 InfoNCE 训练的，不能和这里的 LSA 等同。</li>
+  <li><strong>两种检索可以互补。</strong>关键词检索擅长精确匹配，例如编号和人名；向量检索擅长同义改写。1 句一块时，混合检索的 recall@1 是 0.895，介于两者之间，到 $k=2$ 时答对率就与 TF-IDF 持平（0.947）。2 句一块时，两者的 recall@1 都是 0.842，混合之后反而升到 0.895。所以实际系统常常两个都用。</li>
+</ul>
+
+<div class="viz" id="viz-rag">
+  <p class="viz-title"><span class="viz-no">图 12</span>玩具 RAG：召回率是答对率的上界</p>
+  <p class="viz-desc">亲手调一个小 RAG，看召回率和答对率怎样一起变、又在哪里拉开差距。语料、检索器与抽取式生成器都与 Python [6] 相同。左：recall@k 与答对率随 $k$ 的变化。右：9 种「检索器 × 块大小」在所选 $k$ 下的 recall（浅色）与答对率（深色）。下拉框选一个问题，可以看到检索出了哪几块。</p>
+  <div class="controls" id="ctl-rag"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-rag-k"></div>
+    <div class="sc-chart" id="ch-rag-b"></div>
+  </div>
+  <div id="ro-rag"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>检索器选 LSA，把维数 $r$ 从 16 降到 4，再升到 23。</li>
+      <li>检索器选 TF-IDF，块大小在「1 句」「2 句」「整篇」之间切换。</li>
+      <li>选 Q3（以太坊什么时候从 PoW 换成了 PoS？），块大小用「1 句」，LSA 的 $r$ 放回 16，比较三种检索器的排序；再把块大小改成「2 句」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>每一种配置、每一个 $k$，深色柱（答对率）都不高于浅色柱（召回率），因为抽取式生成器只能从检索到的原文里摘答案。</li>
+      <li>1 句一块时，LSA 的 recall@1 在 $r=4$ 时只有约 0.18，$r=16$ 时是 0.71，$r=23$ 时升到 0.76，答对率跟着一起变。维数越多，保留的原文细节越多，但仍低于 TF-IDF 的 0.947。</li>
+      <li>看左图最左边 $k=1$ 的点，或者把「右图的 $k$」拖到 1。TF-IDF 下，整篇一块的 recall@1 最高（0.974），但答对率只有 0.816；2 句一块时差距也大（0.842 对 0.711）。原因是块里有好几句，生成器选错了句子。1 句一块、$k=1$ 时没有选错的余地，两者相等。</li>
+      <li>$k$ 增大时 recall 只升不降，答对率却不一定。召回已经很高的配置里，答对率基本持平；召回低的配置（LSA、$r=4$），答对率随 recall 一起上升。混合检索、1 句一块时，$k$ 从 2 增到 3，答对率反而从 0.947 降到 0.921：新加进来的块里有一句和问题的字面更像，「抢走」了正确的句子。</li>
+      <li>选 Q3、1 句一块、$r=16$ 时，三种检索器都把正确的句子排在第 1。「PoW」「PoS」确实匹配不上，但问题和原文都有「以太坊」「从」「换」这些字，已经够用了。改成 2 句一块，三种都掉到第 2：讲能耗的那一块也提到「以太坊」，而且更短，无关的字少，分数反而略高。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.9–3.10</summary>
+  <p>(a) 一个查询只有 1 个相关文档，排在第 3 位。recall@1、recall@5、RR、nDCG@5 各是多少？(b) 某 RAG 系统 recall@5 = 0.8，最终准确率 0.6。生成器在检索命中时的准确率是多少？优先改进哪一环？(c) 为什么 DPR 的负样本要加入 BM25 检索出来的段落？</p>
+  <p><strong>答</strong>：(a) 0、1、1/3、$1/\log_24=0.5$。只有 1 个相关文档，所以 IDCG 是 1。(b) 若闭卷答对率 $\approx0$，则 $\P(A\mid H)=0.6/0.8=0.75$。阅读错的 25% 只是占「找到了」的那 80%，要换成占全部问题的比例再比：总错误是 40%，其中检索没找到占 20%，找到了却没读对占 $0.8\times0.25=20\%$，两边一样多。所以可以先看错误样例中哪一类更容易修。(c) 随机的 in-batch 负样本大多与问题毫不相关，太容易分辨，梯度很小。BM25 找来的段落与问题用词相近但不含答案，是难负样本，迫使模型学会真正的语义匹配，而不只是看用词。</p>
+</details>
+
+<details class="verify" id="verify-c15">
+  <summary>验证：InfoNCE 算例与梯度、温度极限、互信息下界、球面均匀性、距离集中、LSH 碰撞概率与放大、PQ 的 ADC 分解、检索指标算例、RAG 的召回上界</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值结果对照；Python 参考值来自 <code>code/C15_retrieval.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-8">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>InfoNCE 是一道选择题。</strong>它是「在 $N$ 个候选中认出正样本」的 softmax 交叉熵。梯度是 $\partial\ell_i/\partial s_{ij}=(p_{ij}-\mathbb 1[i=j])/\tau$，负样本按 $p_{ij}$ 分配推力，越难的负样本推得越狠。</li>
+    <li><strong>它同时做两件事。</strong>负样本数 $M\to\infty$ 时，InfoNCE $-\log M\to\frac{1}{2\tau}\mathcal L_{\text{align}}+$（均匀性项）：对齐正样本，同时在球面上铺开，防止坍缩。</li>
+    <li><strong>温度决定盯着谁推。</strong>$\tau\to0$：只罚最难的负样本，而且只在它比正样本更近时才罚。$\tau\to\infty$：对相似度线性，所有负样本等权。</li>
+    <li><strong>它是互信息的下界，但有天花板。</strong>$\log N-\mathcal L\le I(X;Y)$，且 $\le\log N$。InfoNCE 不是互信息的好估计量，只是好的训练目标。</li>
+    <li><strong>几何。</strong>单位向量上欧氏最近邻 = 余弦最大；未归一化的内积偏爱长向量。高维的标准正态数据中，距离的变异系数约 $\sqrt{3/(8d)}$，远近几乎分不出来，最近邻失去意义。真实 embedding 的内在维数低，检索才可行。</li>
+    <li><strong>近似最近邻。</strong>IVF 的最优格子数 $\approx\sqrt{n_{\text{probe}}n}$。LSH 一刀的碰撞概率是 $1-\theta/\pi$，用「全部相同」（AND）和「任一相同」（OR）放大差距。PQ 在每段 256 个码字时用 $M$ 字节编码、查表计算距离，距离的误差不超过量化误差。</li>
+    <li><strong>RAG 的上限由检索决定。</strong>准确率 $\le$ recall@k $+\ \varepsilon(1-$recall@k$)$，$\varepsilon$ 是没检索到时的答对率。抽取式生成器下 $\varepsilon=0$，准确率 = recall × 命中时的阅读准确率。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>对比学习（InfoNCE）</td><td>大量无标签数据，有不改变意思的增强或天然配对</td><td>增强不改变语义；负样本大多不相关</td><td>增强破坏关键信息；假负样本多；batch 太小</td><td>监督微调；BYOL、VICReg 等不用负样本的方法</td></tr>
+<tr><td>PCA / LSA 作为表示</td><td>需要快速、可解释的线性降维；语料小</td><td>信号所在的方向方差大</td><td>无关因素方差更大（3.3 的例子）；同义词从不在相似的上下文里出现</td><td>训练好的句向量模型</td></tr>
+<tr><td>TF-IDF / BM25</td><td>精确词匹配重要（代码、编号、人名、数字）</td><td>查询与文档用词一致</td><td>同义改写、跨语言</td><td>稠密检索或混合检索</td></tr>
+<tr><td>稠密双塔检索</td><td>按意思匹配、跨语言、海量文档</td><td>训练分布与使用场景相近</td><td>训练时没见过的领域；需要精确匹配的稀有实体</td><td>混合检索 + 交叉编码器重排</td></tr>
+<tr><td>精确 kNN（暴力）</td><td>$n\lesssim10^5$，或需要标准答案来检验近似索引</td><td>无</td><td>库大时太慢</td><td>IVF / HNSW</td></tr>
+<tr><td>IVF / IVF-PQ</td><td>大库、内存受限（十亿级）</td><td>数据有聚类结构</td><td>数据分布变化后格子过时；无结构数据召回低</td><td>HNSW；定期重建索引</td></tr>
+<tr><td>HNSW</td><td>中大型库、追求高召回低延迟</td><td>内存放得下原始向量 + 图</td><td>内存开销大；频繁删除</td><td>IVF-PQ；磁盘图索引</td></tr>
+<tr><td>LSH</td><td>流式数据、需要理论保证</td><td>所用的相似度有对应的 LSH 哈希函数</td><td>高召回需要大量表</td><td>IVF、HNSW</td></tr>
+<tr><td>RAG</td><td>知识常更新、需要出处、私有数据</td><td>答案在库中且能检索到</td><td>召回低；切块切断答案；无关段落干扰</td><td>微调；更好的切分与重排</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>分类（B04、B02）。</strong>InfoNCE 就是 B04 的 softmax 逻辑回归，只是「类别」换成了 batch 里的候选。精确检索就是 B04 的 K 近邻。B02 的 precision / recall 在检索中变成 precision@k / recall@k。</li>
+  <li><strong>注意力（B15）。</strong>温度与 $\sqrt{d_k}$ 缩放作用相同。注意力本身就是一种软检索：用查询去比对键，再按 softmax 权重读取值。RAG 可以看成把注意力扩展到外部文档上。</li>
+  <li><strong>生成模型（B16）。</strong>变分自编码器（VAE）也学向量，但目标是把原样本还原出来；对比学习只要求能分辨，不必建模全部细节。「交叉熵 ≥ 熵」与 B16 推导的下界，用的是同一个事实：KL 散度 ≥ 0。</li>
+  <li><strong>熵与互信息（B06）。</strong>决策树的信息增益就是一种互信息。</li>
+  <li><strong>降维与聚类（B09、B08）。</strong>B09 的 PCA 只看方差，没有办法告诉它「哪些变化不重要」，对比学习正是靠数据增强把这一点告诉模型。IVF 与乘积量化都是 B08 的 k-means 的应用。</li>
+  <li><strong>大语言模型（C13）。</strong>C13 讲怎样训练大语言模型。RAG 是给它补充知识的另一条路，不用改动参数。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>C15 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B15」与「B08」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B15：注意力是对键的软检索，温度与 $\sqrt{d_k}$ 缩放同理；B08：IVF 的格子与 PQ 的码本都由 k-means 得到。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码分六段，编号与正文里的 Python [1]–[6] 对应。</p>
+<ul>
+  <li>[1] 手算 InfoNCE 与检索指标。</li>
+  <li>[2] 在相关的正态向量上检验互信息下界。</li>
+  <li>[3] 用 numpy 手写梯度训练线性对比编码器，与 PCA 对照，并比较不同的温度与 batch。</li>
+  <li>[4] 距离集中。</li>
+  <li>[5] 近似最近邻：手写 k-means 的 IVF（与 sklearn KMeans 对照）、随机超平面 LSH、乘积量化。</li>
+  <li>[6] TF-IDF / LSA / 混合检索的玩具 RAG，手写的奇异值分解与 sklearn TruncatedSVD 对照。</li>
+</ul>
+<p>完整脚本见 <a href="code/C15_retrieval.py"><code>code/C15_retrieval.py</code></a>。</p>
+<pre><code class="language-python" id="code-c15">"""C15 表示学习与检索：InfoNCE（手算、梯度、互信息下界、温度）、对比学习训练线性编码器、
+alignment / uniformity、距离集中、近似最近邻（IVF、LSH、PQ）、检索指标与一个玩具 RAG。
+
+只用 numpy / scipy / sklearn。
+"""
+import re
+import time
+import numpy as np
+from scipy.special import logsumexp
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA, TruncatedSVD
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import NearestNeighbors
+
+rng = np.random.default_rng(15)
+np.set_printoptions(precision=4, suppress=True)
+T0 = time.time()
+
+
+def info_nce(Za, Zb, tau):
+    """InfoNCE（单向）：第 i 行的正样本是 Zb[i]，其余 Zb[j] 为负样本。返回平均损失与概率矩阵。"""
+    S = Za @ Zb.T / tau
+    lse = logsumexp(S, axis=1)
+    P = np.exp(S - lse[:, None])
+    return np.mean(lse - np.diag(S)), P
+
+
+# ---------------------------------------------------------------
+print("[1] 手算：一个 batch 的 3 对样本，τ = 0.5")
+U = np.array([[1, 0], [0.6, 0.8], [-0.8, 0.6]])         # 锚点 u_i（已是单位向量）
+V = np.array([[0.8, 0.6], [0, 1], [-0.6, 0.8]])         # 正样本 v_i（已是单位向量）
+S = U @ V.T
+print("    相似度矩阵 s_ij = u_i·v_j：\n" + "\n".join("      " + "  ".join(f"{v:+.2f}" for v in row) for row in S))
+L, P = info_nce(U, V, 0.5)
+for i in range(3):
+    li = -np.log(P[i, i])
+    print(f"    第 {i + 1} 行 logits = {S[i] / 0.5}，softmax = {P[i]}，ℓ_{i + 1} = {li:.4f}")
+print(f"    平均损失 L = {L:.4f}；log N = log 3 = {np.log(3):.4f}；互信息下界 log N − L = {np.log(3) - L:.4f} nats")
+print("    梯度 ∂ℓ_i/∂s_ij = (p_ij − 1[i=j])/τ，第 2 行：", (P[1] - np.eye(3)[1]) / 0.5)
+for tau in [0.05, 0.5, 5, 50]:
+    print(f"    τ = {tau:&gt;5}：L = {info_nce(U, V, tau)[0]:.4f}", end="")
+    print(f"；τ→0 近似 mean(max(0, max_负 s − s_正))/τ = {np.mean([max(0, max(np.delete(S[i], i)) - S[i, i]) for i in range(3)]) / tau:.4f}" if tau &lt; 0.1 else
+          f"；τ→∞ 近似 log N − mean(s_正 − s̄)/τ = {np.log(3) - np.mean(np.diag(S) - S.mean(1)) / tau:.4f}" if tau &gt; 1 else "")
+
+print("\n    手算 2：余弦相似度与检索指标。查询 q 与 5 篇文档（相关文档为 d1、d5）")
+q = np.array([3.0, 4.0, 0.0])
+D = np.array([[4, 3, 0], [1, 2, 2], [8, 4, 4], [0, 0, 1], [2, 1, 2]], float)
+cos = D @ q / (np.linalg.norm(D, axis=1) * np.linalg.norm(q)); dot = D @ q
+order = np.argsort(-cos); order_dot = np.argsort(-dot); rel = {0, 4}
+print(f"    余弦 = {cos.round(4)}；点积 = {dot}")
+print(f"    按余弦的排序：{['d' + str(i + 1) for i in order]}；按点积的排序：{['d' + str(i + 1) for i in order_dot]}（d3 很长，点积把它排到第一）")
+
+
+def metrics(ranked, rel, k):
+    hits = [1 if d in rel else 0 for d in ranked]
+    rec = sum(hits[:k]) / len(rel)
+    rr = next((1 / (i + 1) for i, h in enumerate(hits) if h), 0.0)
+    dcg = sum(h / np.log2(i + 2) for i, h in enumerate(hits[:k]))
+    idcg = sum(1 / np.log2(i + 2) for i in range(min(k, len(rel))))
+    return rec, rr, dcg / idcg
+
+
+for nm, od in [("余弦", order), ("点积", order_dot)]:
+    for k in [1, 3, 5]:
+        r_, m_, n_ = metrics(list(od), rel, k)
+        print(f"    {nm}排序 k = {k}：recall@{k} = {r_:.3f}，RR = {m_:.3f}，nDCG@{k} = {n_:.4f}")
+
+# ---------------------------------------------------------------
+print("\n[2] InfoNCE 是互信息的下界：相关高斯对，最优评分函数 f = log p(y|x)/p(y)")
+
+
+def gauss_bound(rho, d, N, reps, rng):
+    Ls = []
+    for _ in range(reps):
+        x = rng.standard_normal((N, d)); y = rho * x + np.sqrt(1 - rho ** 2) * rng.standard_normal((N, d))
+        # f(x_i, y_j) = Σ_k [−½log(1−ρ²) − (y_jk − ρx_ik)²/(2(1−ρ²)) + y_jk²/2]
+        F = (-0.5 * d * np.log(1 - rho ** 2)
+             - ((y[None, :, :] - rho * x[:, None, :]) ** 2).sum(-1) / (2 * (1 - rho ** 2))
+             + 0.5 * (y ** 2).sum(-1)[None, :])
+        Ls.append(np.mean(logsumexp(F, axis=1) - np.diag(F)))
+    return np.mean(Ls), np.std(Ls) / np.sqrt(reps)
+
+
+for rho, d in [(0.5, 2), (0.9, 4)]:
+    I = -0.5 * d * np.log(1 - rho ** 2)
+    row = []
+    for N in [2, 8, 32, 128, 512]:
+        L, se = gauss_bound(rho, d, N, max(16, 16384 // N), rng)
+        row.append(f"N={N}: {np.log(N) - L:.3f}±{se:.3f}")
+    print(f"    ρ = {rho}，d = {d}：真实 I = {I:.3f} nats；log N − L：" + "，".join(row))
+print("    下界（期望意义下）≤ min(I, log N)；± 为蒙特卡洛标准误")
+
+# ---------------------------------------------------------------
+print("\n[3] 用 InfoNCE 训练线性编码器（numpy 手写梯度 + Adam）")
+K, dc, dn, dx = 6, 3, 4, 12
+Q, _ = np.linalg.qr(rng.standard_normal((dx, dc + dn)))
+A, Bn = Q[:, :dc], Q[:, dc:]                              # 内容方向 A、无关（风格）方向 B
+mu = rng.standard_normal((K, dc)); mu = 1.5 * mu / np.linalg.norm(mu, axis=1, keepdims=True)
+
+
+def sample(n, rng):
+    y = rng.integers(0, K, n)
+    c = mu[y] + 0.35 * rng.standard_normal((n, dc))
+    return y, c
+
+
+def view(c, rng):
+    """一次「数据增强」：重新抽取风格噪声（方差 4，比内容大），并轻微扰动内容。"""
+    n = len(c)
+    return (c + 0.15 * rng.standard_normal(c.shape)) @ A.T + 2.0 * rng.standard_normal((n, dn)) @ Bn.T + 0.1 * rng.standard_normal((n, dx))
+
+
+def encode(W, X):
+    H = X @ W.T
+    return H / np.linalg.norm(H, axis=1, keepdims=True), H
+
+
+def loss_grad(W, Xa, Xb, tau):
+    Za, Ha = encode(W, Xa); Zb, Hb = encode(W, Xb)
+    L, P = info_nce(Za, Zb, tau)
+    G = (P - np.eye(len(Xa))) / (len(Xa) * tau)            # ∂L/∂s_ij（s 为余弦）
+    gZa, gZb = G @ Zb, G.T @ Za
+    proj = lambda g, Z, H: (g - (g * Z).sum(1, keepdims=True) * Z) / np.linalg.norm(H, axis=1, keepdims=True)
+    gW = proj(gZa, Za, Ha).T @ Xa + proj(gZb, Zb, Hb).T @ Xb
+    return L, gW
+
+
+# 梯度检验
+W0 = rng.standard_normal((3, dx)); _, c0 = sample(16, rng); Xa0, Xb0 = view(c0, rng), view(c0, rng)
+L0, g0 = loss_grad(W0, Xa0, Xb0, 0.3); E = np.zeros_like(W0); E[1, 4] = 1e-6
+fd = (loss_grad(W0 + E, Xa0, Xb0, 0.3)[0] - loss_grad(W0 - E, Xa0, Xb0, 0.3)[0]) / 2e-6
+print(f"    梯度检验 ∂L/∂W[1,4]：解析 {g0[1, 4]:.6f}，有限差分 {fd:.6f}")
+
+
+def train(tau, B, steps, rng, lr=0.05):
+    W = 0.3 * rng.standard_normal((3, dx)); m = np.zeros_like(W); v = np.zeros_like(W)
+    for t in range(1, steps + 1):
+        _, c = sample(B, rng); L, g = loss_grad(W, view(c, rng), view(c, rng), tau)
+        m = 0.9 * m + 0.1 * g; v = 0.999 * v + 0.001 * g ** 2
+        W -= lr * (m / (1 - 0.9 ** t)) / (np.sqrt(v / (1 - 0.999 ** t)) + 1e-8)
+    return W
+
+
+ytr, ctr = sample(2000, rng); yte, cte = sample(1000, rng)                 # 所有方法共用同一份评估数据
+Xtr_, Xte_, Xte2_ = view(ctr, rng), view(cte, rng), view(cte, rng)
+
+
+def evaluate(f):
+    Ztr, Zte, Zte2 = f(Xtr_), f(Xte_), f(Xte2_)
+    idx = NearestNeighbors(n_neighbors=10).fit(Ztr).kneighbors(Zte, return_distance=False)
+    acc = np.mean([np.bincount(ytr[i], minlength=K).argmax() == y for i, y in zip(idx, yte)])
+    probe = LogisticRegression(max_iter=2000).fit(Ztr, ytr).score(Zte, yte)
+    align = np.mean(((Zte - Zte2) ** 2).sum(1))                            # E‖f(x)−f(x⁺)‖²
+    D2 = ((Zte[:500, None, :] - Zte[None, :500, :]) ** 2).sum(-1); iu = np.triu_indices(500, 1)
+    unif = np.log(np.mean(np.exp(-2 * D2[iu])))                            # log E exp(−2‖f(x)−f(y)‖²)
+    return np.array([acc, probe, align, unif])
+
+
+nrm = lambda Z: Z / np.linalg.norm(Z, axis=1, keepdims=True)
+_, cp = sample(3000, rng); pca = PCA(3).fit(view(cp, rng))
+print("    方法（InfoNCE 行为 3 个种子的平均）  kNN 准确率  线性探针  alignment  uniformity")
+for nm, f in [("原始 12 维（归一化）", nrm), ("PCA 3 维（归一化）", lambda X: nrm(pca.transform(X)))]:
+    a, p, al, un = evaluate(f)
+    print(f"    {nm:&lt;28}  {a:.3f}      {p:.3f}     {al:.3f}      {un:.3f}")
+for tau, B in [(t, 128) for t in [0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 3.0]] + [(0.2, b) for b in [2, 4, 16, 64, 256]]:
+    a, p, al, un = np.mean([evaluate(lambda X: encode(train(tau, B, 400, np.random.default_rng(sd)), X)[0]) for sd in range(3)], axis=0)
+    print(f"    InfoNCE τ={tau:&lt;4} B={B:&lt;4}                 {a:.3f}      {p:.3f}     {al:.3f}      {un:.3f}")
+print(f"    （球面 S² 上均匀分布的 uniformity 理论值 = log E e^(−2‖u−v‖²) = {np.log((1 - np.exp(-8)) / 8):.3f}）")
+
+# ---------------------------------------------------------------
+print("\n[4] 距离集中：2000 个标准正态点到随机查询点的距离；CV = 变异系数")
+for d in [2, 10, 100, 1000]:
+    X = rng.standard_normal((2000, d)); qv = rng.standard_normal(d)
+    dist = np.linalg.norm(X - qv, axis=1)
+    Xn = nrm(X); cs = Xn @ nrm(qv[None])[0]
+    print(f"    d={d:&gt;4}：(max−min)/min = {(dist.max() - dist.min()) / dist.min():7.3f}，CV = {dist.std() / dist.mean():.4f}"
+          f"（√(3/(8d)) = {np.sqrt(3 / (8 * d)):.4f}），余弦 sd = {cs.std():.4f}（1/√d = {1 / np.sqrt(d):.4f}）")
+
+# ---------------------------------------------------------------
+print("\n[5] 近似最近邻：n = 20000 个 32 维单位向量（50 个簇），200 个查询，目标 top-10")
+n, d, nq = 20000, 32, 200
+cent = rng.standard_normal((50, d))
+Xb = nrm(cent[rng.integers(0, 50, n)] + 0.35 * rng.standard_normal((n, d)))
+Xq = nrm(cent[rng.integers(0, 50, nq)] + 0.35 * rng.standard_normal((nq, d)))
+Xu = nrm(rng.standard_normal((n, d))); Xuq = nrm(rng.standard_normal((nq, d)))      # 无结构对照组
+gt = np.argsort(-(Xq @ Xb.T), axis=1)[:, :10]
+gt_sk = NearestNeighbors(n_neighbors=10).fit(Xb).kneighbors(Xq, return_distance=False)
+print(f"    精确检索（内积排序）与 sklearn NearestNeighbors（欧氏距离）的 top-10 一致率：{np.mean([len(set(a) &amp; set(b)) / 10 for a, b in zip(gt, gt_sk)]):.3f}"
+      f"（单位向量上 ‖x−q‖² = 2 − 2x·q）")
+
+
+def kmeans(X, k, iters, rng):
+    C = X[rng.choice(len(X), k, replace=False)].copy()
+    for _ in range(iters):
+        a = np.argmin(((X ** 2).sum(1)[:, None] - 2 * X @ C.T + (C ** 2).sum(1)[None]), axis=1)
+        for j in range(k):
+            if np.any(a == j): C[j] = X[a == j].mean(0)
+    a = np.argmin(((X ** 2).sum(1)[:, None] - 2 * X @ C.T + (C ** 2).sum(1)[None]), axis=1)
+    return C, a
+
+
+def ivf_eval(Xb, Xq, gt, nlist, nprobes, rng):
+    C, a = kmeans(Xb, nlist, 15, rng)
+    lists = [np.where(a == j)[0] for j in range(nlist)]
+    out = []
+    for npb in nprobes:
+        rec, cost = 0, 0
+        for i, qv in enumerate(Xq):
+            cells = np.argsort(-(C @ qv))[:npb]
+            cand = np.concatenate([lists[j] for j in cells])
+            top = cand[np.argsort(-(Xb[cand] @ qv))[:10]]
+            rec += len(set(top) &amp; set(gt[i])) / 10; cost += nlist + len(cand)
+        out.append((npb, rec / len(Xq), cost / len(Xq) / len(Xb)))
+    return out, C
+
+
+res, C = ivf_eval(Xb, Xq, gt, 100, [1, 2, 4, 8, 16, 32], rng)
+km = KMeans(100, n_init=1, random_state=0).fit(Xb)
+a_own = np.argmin((Xb ** 2).sum(1)[:, None] - 2 * Xb @ C.T + (C ** 2).sum(1)[None], axis=1)
+print(f"    k-means 粗量化器（nlist=100）：手写 Lloyd 的组内平方和 {np.sum((Xb - C[a_own]) ** 2):.1f}，sklearn KMeans {km.inertia_:.1f}")
+print("    IVF（有簇；括号内为 recall@10 / 距离计算占比）：" + "，".join(f"nprobe={p} ({r:.3f}/{c:.3f})" for p, r, c in res))
+gtu = np.argsort(-(Xuq @ Xu.T), axis=1)[:, :10]
+resu, _ = ivf_eval(Xu, Xuq, gtu, 100, [1, 8, 32], rng)
+print("    IVF（无结构的均匀球面数据）：" + "，".join(f"nprobe={p} ({r:.3f}/{c:.3f})" for p, r, c in resu))
+
+print("    随机超平面 LSH（每张表 b=10 位，命中任一张表的桶即为候选）：")
+for L in [1, 4, 16, 32]:
+    rec, cost = 0, 0
+    Hs = [rng.standard_normal((10, d)) for _ in range(L)]
+    pw = 1 &lt;&lt; np.arange(10)
+    codes_b = [((Xb @ H.T) &gt; 0) @ pw for H in Hs]
+    for i, qv in enumerate(Xq):
+        m = np.zeros(n, bool)
+        for H, cb in zip(Hs, codes_b): m |= cb == ((H @ qv) &gt; 0) @ pw
+        cand = np.where(m)[0]
+        top = cand[np.argsort(-(Xb[cand] @ qv))[:10]] if len(cand) else cand
+        rec += len(set(top) &amp; set(gt[i])) / 10; cost += len(cand)
+    print(f"      L={L:&gt;2}：recall@10={rec / nq:.3f}，候选占比={cost / nq / n:.3f}")
+# 单个超平面上碰撞概率 = 1 − θ/π
+xa = nrm(rng.standard_normal((1, d)))[0]; e2 = rng.standard_normal(d); e2 = nrm((e2 - (e2 @ xa) * xa)[None])[0]
+th = np.pi / 3; xb2 = np.cos(th) * xa + np.sin(th) * e2              # 与 xa 夹角 60° 的单位向量
+Hh = rng.standard_normal((200000, d))
+print(f"    单个随机超平面把夹角 60° 的两个向量分到同侧的概率：模拟 {np.mean(np.sign(Hh @ xa) == np.sign(Hh @ xb2)):.4f}，理论 1 − θ/π = {1 - 1 / 3:.4f}")
+
+print("    乘积量化 PQ（M 个子空间 × 256 个码字，非对称距离 ADC）：")
+for M in [4, 8, 16]:
+    ds = d // M; cbs = []; codes = np.zeros((n, M), np.int64)
+    for m_ in range(M):
+        kmq = KMeans(256, n_init=1, max_iter=25, random_state=m_).fit(Xb[:, m_ * ds:(m_ + 1) * ds])
+        cbs.append(kmq.cluster_centers_); codes[:, m_] = kmq.labels_
+    rec, rec_rr, errs = 0, 0, []
+    for i, qv in enumerate(Xq):
+        T = np.stack([((cbs[m_] - qv[m_ * ds:(m_ + 1) * ds]) ** 2).sum(1) for m_ in range(M)])   # M × 256 查表
+        dapx = T[np.arange(M), codes].sum(1)
+        dtrue = ((Xb - qv) ** 2).sum(1)
+        top = np.argsort(dapx)[:10]; rec += len(set(top) &amp; set(gt[i])) / 10
+        top100 = np.argsort(dapx)[:100]; rr = top100[np.argsort(dtrue[top100])[:10]]; rec_rr += len(set(rr) &amp; set(gt[i])) / 10
+        if i &lt; 20: errs.append(np.corrcoef(dapx, dtrue)[0, 1])
+    print(f"      M={M:&gt;2}：{M} 字节/向量（原始 {4 * d}），ADC 与真实距离的相关 {np.mean(errs):.3f}，"
+          f"recall@10 = {rec / nq:.3f}，前 100 精排后 = {rec_rr / nq:.3f}")
+
+# ---------------------------------------------------------------
+print("\n[6] 玩具 RAG：24 篇金融 / 加密短文，38 个问题；检索器 × 块大小 × top-k")
+DOCS = [
+    "比特币的区块奖励大约每 210000 个区块减半一次，按约 10 分钟一个区块计算约为四年。2024 年 4 月的第四次减半后，每个区块的奖励降为 3.125 枚比特币。比特币的总量上限为 2100 万枚。减半降低了新币的发行速度，但它对价格的影响在学术上仍有争议。",
+    "以太坊在 2022 年 9 月完成了合并，共识机制从工作量证明切换为权益证明。合并后验证者需要质押 32 枚 ETH 才能独立运行一个验证节点。官方估计合并使以太坊的能耗下降了约 99.95%。",
+    "2021 年 8 月的伦敦升级引入了 EIP-1559。每笔交易的手续费分为基础费用和小费两部分，其中基础费用被销毁而不是支付给出块者。基础费用根据上一个区块的拥堵程度自动调整，每个区块最多变化 12.5%。",
+    "2022 年 5 月，算法稳定币 UST 失去了与美元的锚定，其姊妹代币 LUNA 在几天内几乎归零。UST 依靠与 LUNA 之间的套利铸造和销毁机制维持价格，没有足额的美元储备。这次崩盘被认为是死亡螺旋的典型案例。",
+    "USDC 由 Circle 公司发行，属于法币抵押型稳定币，储备主要是现金和短期美国国债。2023 年 3 月硅谷银行倒闭时，Circle 披露约 33 亿美元储备存放在该行。消息传出后 USDC 的价格一度明显低于 1 美元。",
+    "Uniswap V2 采用恒定乘积做市，池中两种代币数量的乘积在交易前后保持不变。每笔兑换收取 0.3% 的手续费，手续费留在池中归流动性提供者所有。当价格偏离初始比例时，流动性提供者相对于单纯持币会产生无常损失。",
+    "永续合约没有到期日，交易所通过资金费率让合约价格贴近现货价格。当合约价格高于现货时资金费率为正，多头向空头支付费用。很多交易所每 8 小时结算一次资金费率。",
+    "使用杠杆的仓位在保证金率跌到维持保证金率以下时会被强制平仓。10 倍杠杆的多头仓位在价格下跌约 10% 时保证金基本耗尽。连环清算会放大价格波动，形成瀑布行情。",
+    "夏普比率等于投资组合的超额收益除以收益的标准差，用来衡量单位风险的回报。年化时，日度夏普比率通常乘以根号 252。夏普比率隐含地假设收益近似正态，对厚尾和偏度不敏感。",
+    "风险价值 VaR 是在给定置信水平下一段时间内的最大预期损失，例如 99% 的一日 VaR。巴塞尔协议的市场风险资本曾长期基于 99% 置信水平、10 天持有期的 VaR。VaR 不满足次可加性，因此后来的监管框架转向预期短缺 ES。",
+    "VIX 指数由芝加哥期权交易所编制，用标普 500 指数期权价格计算未来 30 天的隐含波动率。VIX 常被称为恐慌指数，在市场急跌时通常飙升。2020 年 3 月新冠冲击期间，VIX 收盘价曾超过 80。",
+    "Black–Scholes 期权定价公式发表于 1973 年。公式假设标的价格服从几何布朗运动且波动率为常数。实际市场中不同行权价的隐含波动率并不相同，形成波动率微笑。",
+    "债券的修正久期衡量价格对收益率变化的敏感度。修正久期为 7 的债券，在收益率上升 1 个百分点时价格约下跌 7%。久期越长，利率风险越大。",
+    "美联储通过调整联邦基金利率的目标区间实施货币政策。2022 年 3 月起美联储开始加息，到 2023 年 7 月把目标区间提高到 5.25% 至 5.5%。加息提高了无风险收益率，通常会压低高估值资产和加密资产的价格。",
+    "FTX 交易所在 2022 年 11 月申请破产保护。事件的导火索是外界发现其关联公司 Alameda 的资产负债表中大量持有 FTX 自己发行的 FTT 代币。用户挤兑后交易所无法兑付提款。",
+    "交易所通常把大部分用户资产存放在离线的冷钱包中，只在热钱包里保留满足日常提款的少量资金。冷钱包的私钥不接触互联网，降低了被黑客窃取的风险。多重签名要求若干把私钥共同签名才能转出资金。",
+    "智能合约无法直接读取链外数据，需要预言机把价格等信息写到链上。Chainlink 等去中心化预言机汇总多个数据源的报价，以降低被操纵的风险。预言机价格被操纵曾导致借贷协议出现恶意清算。",
+    "闪电贷允许用户在同一笔交易内无抵押借入资金，只要在交易结束前归还，否则整笔交易回滚。闪电贷常被用于套利和清算，也被用来放大预言机操纵攻击。",
+    "最大可提取价值 MEV 指出块者通过对交易排序、插入或剔除所能获得的额外收益。三明治攻击在受害者的大额兑换前后各插入一笔交易，从滑点中获利。",
+    "滑点是预期成交价与实际成交价之间的差。订单簿越薄、订单越大，滑点越大。做市商同时挂出买单和卖单，赚取买卖价差并承担存货风险。",
+    "2024 年 1 月，美国证券交易委员会批准了首批现货比特币 ETF。ETF 通过授权参与者的申购和赎回机制，使份额价格贴近基金净值。与期货 ETF 不同，现货 ETF 直接持有比特币。",
+    "加密资产与美股的相关性在 2020 年之后明显上升。危机期间资产之间的相关性往往同时升高，使分散化在最需要的时候失效。滚动窗口估计的相关系数本身噪声很大，窗口越短越不稳定。",
+    "凯利公式给出使长期对数财富增长率最大的下注比例。对胜率为 p、赔率为 b 的赌局，最优比例为 p 减去 (1−p)/b。实践中常用半凯利以降低回撤。",
+    "市值加权指数按成分股的市值分配权重，标普 500 是典型例子。等权指数给每个成分相同的权重，需要定期再平衡。市值加权指数天然地追涨，权重会集中到大市值公司。",
+]
+QA = [  # (问题, 金标准文档, 答案字符串)
+    ("第四次减半之后矿工每出一个块能拿到多少 BTC？", 0, "3.125"), ("比特币最多会有多少枚？", 0, "2100 万"),
+    ("以太坊什么时候从 PoW 换成了 PoS？", 1, "2022 年 9 月"), ("独立当一个以太坊验证者要锁定多少币？", 1, "32 枚"),
+    ("以太坊交易费里哪一部分会被烧掉？", 2, "基础费用被销毁"), ("相邻两个区块之间 base fee 最多能变动多少？", 2, "12.5%"),
+    ("UST 是在哪个月脱钩的？", 3, "2022 年 5 月"), ("UST 靠什么维持与美元挂钩？", 3, "套利铸造和销毁"),
+    ("USDC 背后的发行方是谁？", 4, "Circle 公司发行"), ("硅谷银行出事时 USDC 有多少储备被困？", 4, "33 亿美元"),
+    ("Uniswap 第二版每笔兑换扣多少手续费？", 5, "0.3%"), ("给 AMM 提供流动性、价格变化后相对拿着不动的亏损叫什么？", 5, "无常损失"),
+    ("永续合约价格高于现货的时候谁付钱给谁？", 6, "多头向空头支付"), ("资金费率一般多久结算一次？", 6, "每 8 小时"),
+    ("开十倍多单，币价大概跌多少就爆仓？", 7, "约 10%"), ("日频的夏普要年化应该乘以什么？", 8, "根号 252"),
+    ("巴塞尔框架下计算 VaR 用的持有期是几天？", 9, "10 天"), ("监管后来用什么风险指标替代了 VaR？", 9, "预期短缺"),
+    ("恐慌指数衡量的是未来多少天的波动？", 10, "30 天"), ("疫情暴跌时 VIX 收盘最高到了多少？", 10, "超过 80"),
+    ("BS 期权模型是哪一年提出的？", 11, "1973"), ("不同行权价隐含波动率不一样形成的形状叫什么？", 11, "波动率微笑"),
+    ("修正久期 7 年的债券，利率涨一个点价格大概跌多少？", 12, "约下跌 7%"),
+    ("这一轮紧缩周期里联邦基金利率最高加到多少？", 13, "5.25% 至 5.5%"), ("美联储这一轮加息从什么时候开始？", 13, "2022 年 3 月"),
+    ("FTX 哪个月申请破产？", 14, "2022 年 11 月"), ("和 FTX 关系密切、持有大量 FTT 的公司叫什么？", 14, "Alameda"),
+    ("需要好几把钥匙一起签名才能转账的机制叫什么？", 15, "多重签名"),
+    ("链上合约怎样拿到外部的价格？", 16, "预言机把价格"), ("不用抵押就能借钱、但必须同一笔交易里还上的是什么？", 17, "闪电贷允许"),
+    ("在别人大单前后各夹一笔交易赚滑点的做法叫什么？", 18, "三明治攻击"), ("做市商主要靠什么赚钱？", 19, "买卖价差"),
+    ("美国现货比特币 ETF 何时获批？", 20, "2024 年 1 月"), ("为什么分散投资会在危机时失灵？", 21, "相关性往往同时升高"),
+    ("想让对数财富长期增长最快，下注比例用什么公式？", 22, "凯利公式"), ("实际中为减少回撤常用凯利的几分之几？", 22, "半凯利"),
+    ("标普 500 是怎么给成分股分配权重的？", 23, "按成分股的市值分配权重"), ("币价被预言机操纵后借贷协议会出现什么？", 16, "恶意清算"),
+]
+for qq, di, ans in QA:
+    assert ans in DOCS[di] and sum(ans in d_ for d_ in DOCS) == 1, ans
+
+
+def clean(s): return "".join(re.findall(r"[一-鿿A-Za-z0-9.%]", s.lower()))
+def analyzer(s): c = clean(s); return list(c) + [c[i:i + 2] for i in range(len(c) - 1)]
+def sents(doc): return [x + "。" for x in doc.split("。") if x]
+
+
+def chunks_of(size):
+    out = []
+    for di, doc in enumerate(DOCS):
+        ss = sents(doc)
+        for j in range(0, len(ss), size): out.append((di, "".join(ss[j:j + size])))
+    return out
+
+
+def generate(question, retrieved):
+    """「生成器」：在检索到的块中，选与问题共享字二元组最多的一句（并列取排名靠前者）。"""
+    qb = set(b for b in analyzer(question) if len(b) == 2); best, bs = "", -1
+    for ch in retrieved:
+        for s_ in sents(ch):
+            sc = len(qb &amp; set(b for b in analyzer(s_) if len(b) == 2))
+            if sc &gt; bs: best, bs = s_, sc
+    return best
+
+
+def run_rag(size, kind, ks, r=16):
+    CH = chunks_of(size); texts = [t for _, t in CH]
+    vec = TfidfVectorizer(analyzer=analyzer); X = vec.fit_transform(texts); Qm = vec.transform([q_ for q_, _, _ in QA])
+    St = (Qm @ X.T).toarray()
+    if kind != "tfidf":
+        Uu, Ss, Vt = np.linalg.svd(X.toarray(), full_matrices=False)
+        Dr = nrm(Uu[:, :r] * Ss[:r]); Qr = Qm.toarray() @ Vt[:r].T; Qr = Qr / np.maximum(np.linalg.norm(Qr, axis=1, keepdims=True), 1e-12)
+        Sd = Qr @ Dr.T
+        St = Sd if kind == "lsa" else 0.5 * St + 0.5 * Sd
+    out = {}
+    for k in ks:
+        rec = acc = 0
+        for qi, (qq, di, ans) in enumerate(QA):
+            top = np.argsort(-St[qi], kind="stable")[:k]
+            hit = any(CH[j][0] == di and ans in CH[j][1] for j in top)
+            a_ = ans in generate(qq, [CH[j][1] for j in top])
+            assert not (a_ and not hit)
+            rec += hit; acc += a_
+        out[k] = (rec / len(QA), acc / len(QA))
+    return out, len(CH)
+
+
+print(f"    块大小 = 1 句时共 {len(chunks_of(1))} 块；2 句 {len(chunks_of(2))} 块；整篇 {len(chunks_of(99))} 块")
+CH1 = [t for _, t in chunks_of(99)]; Xs = TfidfVectorizer(analyzer=analyzer).fit_transform(CH1)
+tsvd = TruncatedSVD(16, algorithm="arpack").fit(Xs); Uu, Ss, Vt = np.linalg.svd(Xs.toarray(), full_matrices=False)
+print(f"    LSA 校验：手写 SVD 的前 16 个奇异值与 sklearn TruncatedSVD 的最大差 {np.max(np.abs(np.sort(tsvd.singular_values_)[::-1] - Ss[:16])):.2e}")
+ks = [1, 2, 3, 5, 8]
+print("    检索器  块大小   " + "  ".join(f"k={k}: 召回/答对" for k in ks))
+for kind in ["tfidf", "lsa", "hybrid"]:
+    for size, nm in [(1, "1 句"), (2, "2 句"), (99, "整篇")]:
+        o, _ = run_rag(size, kind, ks)
+        print(f"    {kind:&lt;7} {nm:&lt;5}  " + "   ".join(f"{o[k][0]:.3f}/{o[k][1]:.3f}" for k in ks))
+for r in [4, 8, 16, 23]:
+    o, _ = run_rag(99, "lsa", [1, 3], r=r)
+    print(f"    LSA 维数 r={r:&gt;2}（整篇）：recall@1 = {o[1][0]:.3f}，recall@3 = {o[3][0]:.3f}")
+print("    每一行都满足 答对率 ≤ 召回率")
+print(f"\n总耗时 {time.time() - T0:.1f} 秒")</code></pre>
+<div class="code-out" id="out-c15">[1] 手算：一个 batch 的 3 对样本，τ = 0.5
+    相似度矩阵 s_ij = u_i·v_j：
+      +0.80  +0.00  -0.60
+      +0.96  +0.80  +0.28
+      -0.28  +0.60  +0.96
+    第 1 行 logits = [ 1.6  0.  -1.2]，softmax = [0.7919 0.1599 0.0482]，ℓ_1 = 0.2333
+    第 2 行 logits = [1.92 1.6  0.56]，softmax = [0.5043 0.3662 0.1294]，ℓ_2 = 1.0045
+    第 3 行 logits = [-0.56  1.2   1.92]，softmax = [0.0533 0.3099 0.6367]，ℓ_3 = 0.4514
+    平均损失 L = 0.5631；log N = log 3 = 1.0986；互信息下界 log N − L = 0.5356 nats
+    梯度 ∂ℓ_i/∂s_ij = (p_ij − 1[i=j])/τ，第 2 行： [ 1.0087 -1.2676  0.2589]
+    τ =  0.05：L = 1.0802；τ→0 近似 mean(max(0, max_负 s − s_正))/τ = 1.0667
+    τ =   0.5：L = 0.5631
+    τ =     5：L = 1.0107；τ→∞ 近似 log N − mean(s_正 − s̄)/τ = 1.0062
+    τ =    50：L = 1.0894；τ→∞ 近似 log N − mean(s_正 − s̄)/τ = 1.0894
+
+    手算 2：余弦相似度与检索指标。查询 q 与 5 篇文档（相关文档为 d1、d5）
+    余弦 = [0.96   0.7333 0.8165 0.     0.6667]；点积 = [24. 11. 40.  0. 10.]
+    按余弦的排序：['d1', 'd3', 'd2', 'd5', 'd4']；按点积的排序：['d3', 'd1', 'd2', 'd5', 'd4']（d3 很长，点积把它排到第一）
+    余弦排序 k = 1：recall@1 = 0.500，RR = 1.000，nDCG@1 = 1.0000
+    余弦排序 k = 3：recall@3 = 0.500，RR = 1.000，nDCG@3 = 0.6131
+    余弦排序 k = 5：recall@5 = 1.000，RR = 1.000，nDCG@5 = 0.8772
+    点积排序 k = 1：recall@1 = 0.000，RR = 0.500，nDCG@1 = 0.0000
+    点积排序 k = 3：recall@3 = 0.500，RR = 0.500，nDCG@3 = 0.3869
+    点积排序 k = 5：recall@5 = 1.000，RR = 0.500，nDCG@5 = 0.6509
+
+[2] InfoNCE 是互信息的下界：相关高斯对，最优评分函数 f = log p(y|x)/p(y)
+    ρ = 0.5，d = 2：真实 I = 0.288 nats；log N − L：N=2: 0.134±0.003，N=8: 0.252±0.005，N=32: 0.268±0.005，N=128: 0.283±0.005，N=512: 0.289±0.005
+    ρ = 0.9，d = 4：真实 I = 3.321 nats；log N − L：N=2: 0.643±0.002，N=8: 1.777±0.005，N=32: 2.588±0.009，N=128: 3.012±0.012，N=512: 3.211±0.015
+    下界（期望意义下）≤ min(I, log N)；± 为蒙特卡洛标准误
+
+[3] 用 InfoNCE 训练线性编码器（numpy 手写梯度 + Adam）
+    梯度检验 ∂L/∂W[1,4]：解析 -0.199495，有限差分 -0.199495
+    方法（InfoNCE 行为 3 个种子的平均）  kNN 准确率  线性探针  alignment  uniformity
+    原始 12 维（归一化）                  0.768      0.896     1.626      -2.775
+    PCA 3 维（归一化）                  0.152      0.162     1.989      -2.084
+    InfoNCE τ=0.02 B=128                  0.902      0.904     0.056      -1.683
+    InfoNCE τ=0.05 B=128                  0.904      0.905     0.070      -1.809
+    InfoNCE τ=0.1  B=128                  0.900      0.904     0.083      -1.880
+    InfoNCE τ=0.2  B=128                  0.901      0.905     0.091      -1.904
+    InfoNCE τ=0.5  B=128                  0.900      0.907     0.088      -1.898
+    InfoNCE τ=1.0  B=128                  0.902      0.905     0.080      -1.872
+    InfoNCE τ=3.0  B=128                  0.902      0.904     0.057      -1.686
+    InfoNCE τ=0.2  B=2                    0.788      0.802     0.223      -1.675
+    InfoNCE τ=0.2  B=4                    0.883      0.888     0.127      -1.770
+    InfoNCE τ=0.2  B=16                   0.897      0.902     0.111      -1.905
+    InfoNCE τ=0.2  B=64                   0.899      0.902     0.092      -1.898
+    InfoNCE τ=0.2  B=256                  0.899      0.903     0.089      -1.906
+    （球面 S² 上均匀分布的 uniformity 理论值 = log E e^(−2‖u−v‖²) = -2.080）
+
+[4] 距离集中：2000 个标准正态点到随机查询点的距离；CV = 变异系数
+    d=   2：(max−min)/min =  83.693，CV = 0.5065（√(3/(8d)) = 0.4330），余弦 sd = 0.7080（1/√d = 0.7071）
+    d=  10：(max−min)/min =   3.285，CV = 0.2110（√(3/(8d)) = 0.1936），余弦 sd = 0.3210（1/√d = 0.3162）
+    d= 100：(max−min)/min =   0.525，CV = 0.0632（√(3/(8d)) = 0.0612），余弦 sd = 0.1002（1/√d = 0.1000）
+    d=1000：(max−min)/min =   0.134，CV = 0.0190（√(3/(8d)) = 0.0194），余弦 sd = 0.0311（1/√d = 0.0316）
+
+[5] 近似最近邻：n = 20000 个 32 维单位向量（50 个簇），200 个查询，目标 top-10
+    精确检索（内积排序）与 sklearn NearestNeighbors（欧氏距离）的 top-10 一致率：1.000（单位向量上 ‖x−q‖² = 2 − 2x·q）
+    k-means 粗量化器（nlist=100）：手写 Lloyd 的组内平方和 2307.7，sklearn KMeans 2298.5
+    IVF（有簇；括号内为 recall@10 / 距离计算占比）：nprobe=1 (0.738/0.018)，nprobe=2 (0.942/0.027)，nprobe=4 (0.998/0.048)，nprobe=8 (1.000/0.088)，nprobe=16 (1.000/0.171)，nprobe=32 (1.000/0.330)
+    IVF（无结构的均匀球面数据）：nprobe=1 (0.157/0.015)，nprobe=8 (0.549/0.085)，nprobe=32 (0.894/0.326)
+    随机超平面 LSH（每张表 b=10 位，命中任一张表的桶即为候选）：
+      L= 1：recall@10=0.278，候选占比=0.005
+      L= 4：recall@10=0.727，候选占比=0.017
+      L=16：recall@10=0.986，候选占比=0.043
+      L=32：recall@10=1.000，候选占比=0.071
+    单个随机超平面把夹角 60° 的两个向量分到同侧的概率：模拟 0.6672，理论 1 − θ/π = 0.6667
+    乘积量化 PQ（M 个子空间 × 256 个码字，非对称距离 ADC）：
+      M= 4：4 字节/向量（原始 128），ADC 与真实距离的相关 0.965，recall@10 = 0.159，前 100 精排后 = 0.684
+      M= 8：8 字节/向量（原始 128），ADC 与真实距离的相关 0.972，recall@10 = 0.336，前 100 精排后 = 0.927
+      M=16：16 字节/向量（原始 128），ADC 与真实距离的相关 0.996，recall@10 = 0.750，前 100 精排后 = 1.000
+
+[6] 玩具 RAG：24 篇金融 / 加密短文，38 个问题；检索器 × 块大小 × top-k
+    块大小 = 1 句时共 71 块；2 句 46 块；整篇 24 块
+    LSA 校验：手写 SVD 的前 16 个奇异值与 sklearn TruncatedSVD 的最大差 2.00e-15
+    检索器  块大小   k=1: 召回/答对  k=2: 召回/答对  k=3: 召回/答对  k=5: 召回/答对  k=8: 召回/答对
+    tfidf   1 句    0.947/0.947   0.974/0.947   0.974/0.947   0.974/0.947   1.000/0.947
+    tfidf   2 句    0.842/0.711   1.000/0.816   1.000/0.816   1.000/0.816   1.000/0.816
+    tfidf   整篇     0.974/0.816   1.000/0.816   1.000/0.816   1.000/0.816   1.000/0.816
+    lsa     1 句    0.711/0.711   0.842/0.842   0.921/0.895   0.974/0.921   0.974/0.921
+    lsa     2 句    0.842/0.763   0.974/0.868   0.974/0.868   1.000/0.868   1.000/0.868
+    lsa     整篇     0.921/0.763   1.000/0.816   1.000/0.816   1.000/0.816   1.000/0.816
+    hybrid  1 句    0.895/0.895   0.947/0.947   0.974/0.921   0.974/0.921   0.974/0.921
+    hybrid  2 句    0.895/0.763   1.000/0.868   1.000/0.868   1.000/0.868   1.000/0.868
+    hybrid  整篇     0.947/0.789   1.000/0.816   1.000/0.816   1.000/0.816   1.000/0.816
+    LSA 维数 r= 4（整篇）：recall@1 = 0.526，recall@3 = 0.868
+    LSA 维数 r= 8（整篇）：recall@1 = 0.816，recall@3 = 0.947
+    LSA 维数 r=16（整篇）：recall@1 = 0.921，recall@3 = 1.000
+    LSA 维数 r=23（整篇）：recall@1 = 0.974，recall@3 = 1.000
+    每一行都满足 答对率 ≤ 召回率
+
+总耗时 32.0 秒</div>
+<p>读输出时重点看这几处：</p>
+<ul>
+  <li>[1] 平均损失 $\mathcal L=0.5631$。三行里第 2 行的 $\ell_2=1.0045$ 最大，因为它有一个难负样本。温度取 0.05 和 50 时，极限近似与精确值接近。</li>
+  <li>[2] 互信息大时，下界被 $\log N$ 压住，$N$ 要很大才追得上。</li>
+  <li>[3] 手写的梯度与有限差分一致。PCA 几乎是瞎猜，InfoNCE 约 0.90，$N=2$ 明显变差。温度对准确率影响很小，对 uniformity 的影响呈 U 形：中间的温度铺得最开。</li>
+  <li>[4] 维数高时，变异系数与 $\sqrt{3/(8d)}$ 吻合。</li>
+  <li>[5] IVF 在有簇数据上用约 5% 的计算达到 recall 0.998。PQ 直接排序召回低，用原始向量精排后大部分恢复。</li>
+  <li>[6] 每一行都满足 答对率 ≤ 召回率。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>把 InfoNCE 的数值当成互信息的估计。</strong>它给出的只是一个下界，而且被 $\log N$ 封顶。损失下降，不等于互信息上升了那么多，也不等于下游任务变好。向量好不好，要用下游任务的指标来检验。</li>
+  <li><strong>用余弦训练的模型却用内积检索，或反过来。</strong>向量没有归一化时，两种排序不同，长文档或热门条目可能霸占结果。检索用的相似度要与训练时一致，并检查向量是否已经归一化。</li>
+  <li><strong>只看近似索引的速度，不测召回。</strong>换了模型或数据分布变化后，原来的 $n_{\text{probe}}$、$ef$ 可能不够，漏掉的近邻不会报错。要定期抽样，用精确检索的结果来测 recall@k。</li>
+  <li><strong>RAG 效果不好就换大模型。</strong>瓶颈可能在检索。召回只有 60% 时，生成器再强也最多答对约 60%，外加闭卷能猜对的部分。先分别测 recall@k 与命中时的阅读准确率，再决定改哪里。</li>
+  <li><strong>以为块切得越大越好，或越小越好。</strong>大块提高召回，但会稀释向量、增加干扰。小块可能把答案与它的主语、时间切开。常用的做法是带重叠的中等块，再用评估集调大小。</li>
+  <li><strong>忽视假负样本。</strong>batch 里的「负样本」中，可能有和锚点意思相同的样本，小温度会把它们硬推开。训练前先去掉重复和近似重复的样本，温度也不要一味调小。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>batch 中只有 2 对，温度 $\tau=1$，相似度矩阵为 $\begin{pmatrix}0.9&0.1\\0.3&0.5\end{pmatrix}$，第 $i$ 行是锚点 $i$ 与两个候选的相似度，对角线上是正样本。求两个锚点的 InfoNCE 损失 $\ell_1$、$\ell_2$ 和平均值 $\mathcal L$，以及 $\partial\ell_2/\partial s_{21}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：用展开式 $\ell_i=-s_{ii}/\tau+\log\sum_je^{s_{ij}/\tau}$，再把第一项并进对数里。</p>
+    <p>$\ell_1=-0.9+\log(e^{0.9}+e^{0.1})=\log(1+e^{-0.8})=0.3711$。$\ell_2=-0.5+\log(e^{0.3}+e^{0.5})=\log(1+e^{-0.2})=0.5981$。平均 $\mathcal L=0.4846$。</p>
+    <p>负样本的梯度就是它的概率除以 $\tau$：$p_{21}=e^{0.3}/(e^{0.3}+e^{0.5})=0.4502$，$\partial\ell_2/\partial s_{21}=p_{21}/\tau=0.4502$。</p>
+    <p>含义：第 2 个锚点只是勉强选对，所以损失更大，负样本受到的推力也很大。瞎猜的损失是 $\log2=0.693$，可以拿来对比。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 2</div>
+  <p>编码器先算出 $\bm h$，再归一化成 $\bm z=\bm h/\|\bm h\|$。记 $\bm g=\partial\mathcal L/\partial\bm z$。以锚点为例，$\bm z$ 就是 $\bm u_i$，$\bm g$ 就是 $\partial\ell_i/\partial\bm u_i$。证明：$\bm g$ 沿 $\bm z$ 方向的分量经过归一化这一步之后被消去，即 $\bm z\T\frac{\partial\mathcal L}{\partial\bm h}=0$。这说明了什么？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：写出 3.2 节穿过归一化的梯度，左乘 $\bm z\T$，再用 $\bm z$ 的长度是 1。</p>
+    <p>$\frac{\partial\mathcal L}{\partial\bm h}=\frac1{\|\bm h\|}(I-\bm z\bm z\T)\bm g$，左乘 $\bm z\T$：$\frac1{\|\bm h\|}(\bm z\T\bm g-\bm z\T\bm z\,\bm z\T\bm g)=0$，因为 $\bm z\T\bm z=1$，括号里两项相等。</p>
+    <p>含义有两层。第一，梯度只让向量沿球面的切线方向移动，不管它的长短，所以 $\|\bm h\|$ 的大小不受损失约束。第二，梯度与 $\|\bm h\|$ 成反比。$\|\bm h\|$ 越大，同样的学习率能转动的角度越小，相当于有效学习率越小。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>一个锚点与正样本的相似度是 $s^+=0.6$，与 3 个负样本的相似度是 $s=(0.7,\ 0.2,\ -0.1)$。用 3.5 节的两个极限近似，分别计算 $\tau=0.02$（按 $\tau\to0$）与 $\tau=20$（按 $\tau\to\infty$）时的损失。</p>
+  <details><summary>查看答案</summary>
+    <p>小温度只看最难的负样本，这里是 0.7，它比正样本高 0.1。$\tau=0.02$：$\ell\approx\max(0,0.7-0.6)/0.02=5.0$，精确值是 $5.0067$。</p>
+    <p>大温度要用全部 $N=4$ 个相似度的均值，$\bar s=(0.6+0.7+0.2-0.1)/4=0.35$。$\tau=20$：$\ell\approx\log4-(0.6-0.35)/20=1.3863-0.0125=1.3738$，精确值是 1.3740。</p>
+    <p>含义：同一组相似度，小温度下因为一个难负样本就罚得很重，大温度下几乎等于瞎猜的 $\log4$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>$\bm u,\bm v$ 独立均匀分布在三维空间的单位球面 $\mathbb S^2$ 上。已知 $\bm u\T\bm v$ 在 $[-1,1]$ 上均匀分布（阿基米德的「帽子定理」），求均匀性指标 $\mathcal L_{\text{uniform}}=\log\E e^{-2\|\bm u-\bm v\|^2}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把距离换成内积，期望就变成一个一维积分。</p>
+    <p>记内积为 $c$，则 $\|\bm u-\bm v\|^2=2-2c$，$c\sim U(-1,1)$，密度是 $\frac12$。所以 $\E e^{-2(2-2c)}=e^{-4}\cdot\frac12\int_{-1}^1e^{4c}\d c=e^{-4}\cdot\frac{e^4-e^{-4}}{8}=\frac{1-e^{-8}}{8}$，取对数得 $\mathcal L_{\text{uniform}}=\log\frac{1-e^{-8}}{8}=-2.0797$。</p>
+    <p>含义：这是在 $\mathbb S^2$ 上能铺到的最匀的程度。训练出的向量越接近 −2.08，铺得越开。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>用随机超平面 LSH 找相近的向量。每张表有 $b=8$ 位，8 位全部相同才算同桶；共有 $L=10$ 张独立的表。两个向量夹角 $45°$，求它们至少在一张表中同桶的概率。若另一对向量夹角 $90°$ 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先算一位相同的概率 $p=1-\theta/\pi$，再算一张表同桶的概率 $p^8$，最后用 1 减去「10 张表全都错过」的概率。</p>
+    <p>$45°$：$p=1-45/180=0.75$，$p^8=0.1001$，$1-(1-0.1001)^{10}=0.652$。</p>
+    <p>$90°$：$p=0.5$，$p^8=0.0039$，$1-(0.9961)^{10}=0.038$。</p>
+    <p>含义：近的一对有 65% 的机会成为候选，远的一对只有 3.8%。想让近的更少漏掉，就增加表数 $L$。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>你的 RAG 客服在「上个月的手续费调整」类问题上经常答错。检索评估显示 recall@5 = 0.95，也就是 95% 的问题，正确段落都在前 5 段里；而生成器的答案常引用另一个月份的公告。问题最可能出在哪里？怎么改？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把错误分成「没找到」和「找到了没读对」两类。召回很高，所以问题在后者。前 5 段里混有其他月份的相似公告，生成器选错了。</p>
+    <p>对策有四条：按时间等元数据过滤，先去掉别的月份；用交叉编码器重排并减小 $k$，让干扰段落更少；切块时保留日期与标题，让生成器看得出是哪个月；要求引用出处，方便核对。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>一个查询有 3 个相关文档，检索结果中它们的排名为 2、3、7。求 recall@5、precision@5、第一个相关结果的倒数排名 RR，以及 nDCG@5。</p>
+  <details><summary>查看答案</summary>
+    <p>前 5 名里有 2 个相关文档，所以 recall@5 $=2/3$，precision@5 $=2/5$。第一个相关的在第 2 位，RR $=1/2$。</p>
+    <p>nDCG 要算实际得分和理想得分。实际：DCG@5 $=1/\log_23+1/\log_24=0.6309+0.5=1.1309$。理想情况是 3 个相关文档排在第 1、2、3 位：IDCG@5 $=1+0.6309+0.5=2.1309$。两者相除，nDCG@5 $=0.5307$。</p>
+    <p>含义：只拿到理想排序约一半的分，丢分有两个原因：第 1 名不相关，两篇相关的都往后错了一位；还有一个相关文档没进前 5。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>SimCLR 的负样本取自同一个 batch，需要很大的 batch；MoCo 不需要。为什么？从 InfoNCE 的互信息下界与负样本的角度解释。</p>
+  <details><summary>查看答案</summary>
+    <p>SimCLR 的负样本只来自 batch 内，所以 batch 小，负样本就少。后果有两个：互信息下界被 $\log N$ 封顶，天花板就低；batch 里碰上难负样本的机会也少，梯度信号弱。</p>
+    <p>MoCo（He 等 2020）把过去 batch 的向量存进一个队列作负样本，负样本的数量由队列长度决定，与 batch 大小无关。这样做有一个麻烦：队列里的向量是旧编码器算出来的，和现在的不一致。MoCo 的办法是用两个编码器。算负样本的那个叫键编码器，它的参数是查询编码器参数的滑动平均，变化很慢，所以队列中的旧向量与当前向量基本一致。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>Murphy PML</strong> 第 2 卷 <em>Advanced Topics</em>（2023）第 32 章「Representation learning」（自监督与对比学习）。<strong>ESL</strong> §2.5（高维中的局部方法与维数灾难）、§13.3（K 近邻）、§14.3（聚类与 k-means）。ISLR 不涉及向量检索。</li>
+  <li>van den Oord, Li &amp; Vinyals (2018) Representation Learning with Contrastive Predictive Coding（CPC，InfoNCE 的出处）。</li>
+  <li>Chen, Kornblith, Norouzi &amp; Hinton (2020) A Simple Framework for Contrastive Learning of Visual Representations（SimCLR）；He et al. (2020) Momentum Contrast（MoCo）；Radford et al. (2021) CLIP。</li>
+  <li>Wang &amp; Isola (2020) Understanding Contrastive Representation Learning through Alignment and Uniformity on the Hypersphere；Wang &amp; Liu (2021) Understanding the Behaviour of Contrastive Loss（温度与难负样本）。</li>
+  <li>Poole et al. (2019) On Variational Bounds of Mutual Information；McAllester &amp; Stratos (2020) Formal Limitations on the Measurement of Mutual Information。</li>
+  <li>Beyer et al. (1999) When Is「Nearest Neighbor」Meaningful?；Charikar (2002) Similarity Estimation Techniques from Rounding Algorithms。</li>
+  <li>Jégou, Douze &amp; Schmid (2011) Product Quantization for Nearest Neighbor Search；Malkov &amp; Yashunin (2018) Efficient and Robust Approximate Nearest Neighbor Search Using Hierarchical Navigable Small World Graphs（HNSW）；Johnson, Douze &amp; Jégou (2019) Billion-scale Similarity Search with GPUs（Faiss）。</li>
+  <li>Karpukhin et al. (2020) Dense Passage Retrieval for Open-Domain Question Answering（DPR）；Lewis et al. (2020) Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks（RAG）；Liu et al. (2024) Lost in the Middle: How Language Models Use Long Contexts。</li>
+  <li>Manning, Raghavan &amp; Schütze (2008) <em>Introduction to Information Retrieval</em>（TF-IDF、BM25、检索指标）。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+  /* ====================== 通用工具 ====================== */
+  const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+  const nrm = a => Math.sqrt(dot(a, a));
+  const unit = a => { const n = nrm(a) || 1; return a.map(v => v / n); };
+  const lse = arr => { let m = -Infinity; for (const v of arr) if (v > m) m = v; let s = 0; for (const v of arr) s += Math.exp(v - m); return m + Math.log(s); };
+  const softmax = arr => { const l = lse(arr); return arr.map(v => Math.exp(v - l)); };
+  /* InfoNCE：S 为 N×N 相似度矩阵，第 i 行的正样本在第 i 列 */
+  function nce(S, tau) { const P = [], ell = []; S.forEach((r, i) => { const a = r.map(v => v / tau), l = lse(a); P.push(a.map(v => Math.exp(v - l))); ell.push(l - a[i]); }); return { P, ell, L: M.mean(ell) }; }
+  /* 对称矩阵的 Jacobi 特征分解：返回按特征值降序的 {vals, vecs}，vecs[k] 为第 k 个特征向量 */
+  function jacobiEig(A0) {
+    const n = A0.length, A = A0.map(r => r.slice()), V = M.range(0, n).map(i => M.range(0, n).map(j => (i === j ? 1 : 0)));
+    for (let sw = 0; sw < 60; sw++) {
+      let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] * A[p][q];
+      if (off < 1e-24) break;
+      for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) {
+        if (Math.abs(A[p][q]) < 1e-300) continue;
+        const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < n; k++) { const akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
+        for (let k = 0; k < n; k++) { const apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
+        for (let k = 0; k < n; k++) { const vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; }
+      }
+    }
+    const o = M.range(0, n).sort((i, j) => A[j][j] - A[i][i]);
+    return { vals: o.map(i => A[i][i]), vecs: o.map(i => M.range(0, n).map(k => V[k][i])) };
+  }
+  /* 扁平数组上的 k-means（k-means++ 初始化 + Lloyd） */
+  function kmeansFlat(X, n, d, k, iters, R) {
+    const C = new Float64Array(k * d), a = new Int32Array(n), dmin = new Float64Array(n).fill(Infinity);
+    const d2 = (i, j) => { let s = 0; for (let t = 0; t < d; t++) { const u = X[i * d + t] - C[j * d + t]; s += u * u; } return s; };
+    let first = Math.floor(R.random() * n); for (let t = 0; t < d; t++) C[t] = X[first * d + t];
+    for (let j = 1; j < k; j++) {
+      let tot = 0; for (let i = 0; i < n; i++) { const v = d2(i, j - 1); if (v < dmin[i]) dmin[i] = v; tot += dmin[i]; }
+      let r = R.random() * tot, pick = n - 1; for (let i = 0; i < n; i++) { r -= dmin[i]; if (r <= 0) { pick = i; break; } }
+      for (let t = 0; t < d; t++) C[j * d + t] = X[pick * d + t];
+    }
+    for (let it = 0; it <= iters; it++) {
+      for (let i = 0; i < n; i++) { let b = 0, bv = Infinity; for (let j = 0; j < k; j++) { const v = d2(i, j); if (v < bv) { bv = v; b = j; } } a[i] = b; }
+      if (it === iters) break;
+      const S = new Float64Array(k * d), cnt = new Int32Array(k);
+      for (let i = 0; i < n; i++) { cnt[a[i]]++; for (let t = 0; t < d; t++) S[a[i] * d + t] += X[i * d + t]; }
+      for (let j = 0; j < k; j++) if (cnt[j]) for (let t = 0; t < d; t++) C[j * d + t] = S[j * d + t] / cnt[j];
+    }
+    return { C, a };
+  }
+  const topK = (scores, k) => M.range(0, scores.length).sort((i, j) => scores[j] - scores[i] || i - j).slice(0, k);
+
+  /* ====================== 图 1：InfoNCE 的概率矩阵 ====================== */
+  (function () {
+    const s = { ang: Math.atan2(0.8, 0.6) * 180 / Math.PI, tau: 0.5 };
+    const V = [[0.8, 0.6], [0, 1], [-0.6, 0.8]];
+    const U = () => [[1, 0], [Math.cos(s.ang * Math.PI / 180), Math.sin(s.ang * Math.PI / 180)], [-0.8, 0.6]];
+    const ro = SC.readout('ro-nce');
+    SC.slider('ctl-nce', { label: '$\\bm u_2$ 的角度', min: 0, max: 180, step: 0.01, value: s.ang, fmt: v => v.toFixed(2) + '°', onInput: v => { s.ang = v; up(); } });
+    SC.slider('ctl-nce', { label: '温度 $\\tau$', min: 0.05, max: 3, step: 0.05, value: s.tau, fmt: v => v.toFixed(2), onInput: v => { s.tau = v; up(); } });
+    function up() { chC.update(); chP.update(); }
+    const chC = SC.chart('ch-nce-c', P => { const u = U(), th = M.linspace(0, 2 * Math.PI, 121);
+      const arrows = []; u.forEach((p, i) => arrows.push({ x: [0, p[0]], y: [0, p[1]], mode: 'lines+markers', line: { color: P.c[i], width: 3 }, marker: { size: [0, 12], color: P.c[i], symbol: 'circle' }, name: 'u' + (i + 1), hovertemplate: `u${i + 1} = (%{x:.2f}, %{y:.2f})<extra></extra>` }));
+      V.forEach((p, i) => arrows.push({ x: [0, p[0]], y: [0, p[1]], mode: 'lines+markers', line: { color: P.c[i], width: 1.5, dash: 'dot' }, marker: { size: [0, 12], color: P.surface, line: { color: P.c[i], width: 2 }, symbol: 'circle' }, name: 'v' + (i + 1), hovertemplate: `v${i + 1} = (%{x:.2f}, %{y:.2f})<extra></extra>` }));
+      return { data: [{ x: th.map(Math.cos), y: th.map(Math.sin), mode: 'lines', line: { color: P.ink2, width: 1 }, hoverinfo: 'skip', showlegend: false }, ...arrows], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { range: [-1.25, 1.25], title: { text: '第 1 维' } }, yaxis: { range: [-0.4, 1.25], scaleanchor: 'x', title: { text: '第 2 维' } } } }; });
+    const chP = SC.chart('ch-nce-p', P => { const u = U(), S = u.map(a => V.map(b => dot(a, b))), r = nce(S, s.tau), g2 = r.P[1].map((p, j) => (p - (j === 1 ? 1 : 0)) / s.tau);
+      ro.set(`相似度第 2 行 $(${S[1].map(v => F(v, 3)).join(',\\ ')})$ &nbsp;·&nbsp; $\\ell_1=${F(r.ell[0], 4)}$，$\\ell_2=${F(r.ell[1], 4)}$，$\\ell_3=${F(r.ell[2], 4)}$ &nbsp;·&nbsp; $\\mathcal L=${F(r.L, 4)}$，$\\log3-\\mathcal L=${F(Math.log(3) - r.L, 4)}$ &nbsp;·&nbsp; 第 2 行梯度 $\\partial\\ell_2/\\partial s_{2j}=(${g2.map(v => F(v, 3)).join(',\\ ')})$`);
+      return { data: [{ type: 'heatmap', z: r.P, x: ['v1', 'v2', 'v3'], y: ['u1', 'u2', 'u3'], zmin: 0, zmax: 1, colorscale: SC.sequentialScale(P), texttemplate: '%{z:.3f}', textfont: { size: 14 }, hovertemplate: 'p(%{y} → %{x}) = %{z:.4f}<extra></extra>', colorbar: { title: { text: 'p_ij' } } }], layout: { xaxis: { title: { text: '候选 v_j' } }, yaxis: { title: { text: '锚点 u_i' }, autorange: 'reversed' } } }; });
+  })();
+
+  /* ====================== 对比学习的玩具世界（图 2、图 3 共用） ====================== */
+  const KC = 6, DX = 12;
+  function makeWorld(R) {
+    const Q = []; while (Q.length < 7) { let v = M.range(0, DX).map(() => R.normal()); for (const q of Q) { const c = dot(v, q); v = v.map((x, i) => x - c * q[i]); } Q.push(unit(v)); }
+    const mu = M.range(0, KC).map(() => unit([R.normal(), R.normal(), R.normal()]).map(v => 1.5 * v));
+    return { A: Q.slice(0, 3), Bn: Q.slice(3), mu };
+  }
+  function sampleC(Wd, R, n) { const y = [], c = []; for (let i = 0; i < n; i++) { const k = Math.floor(R.random() * KC); y.push(k); c.push(Wd.mu[k].map(v => v + 0.35 * R.normal())); } return { y, c }; }
+  function view(Wd, c, R) { const x = new Array(DX).fill(0);
+    for (let k = 0; k < 3; k++) { const ck = c[k] + 0.15 * R.normal(); for (let i = 0; i < DX; i++) x[i] += ck * Wd.A[k][i]; }
+    for (let k = 0; k < 4; k++) { const nk = 2 * R.normal(); for (let i = 0; i < DX; i++) x[i] += nk * Wd.Bn[k][i]; }
+    for (let i = 0; i < DX; i++) x[i] += 0.1 * R.normal(); return x; }
+  const enc = (W, x) => { const h = W.map(w => dot(w, x)), n = nrm(h); return { z: h.map(v => v / n), n }; };
+  /* InfoNCE 的损失与对 W 的梯度（与 Python loss_grad 相同） */
+  function lossGrad(W, Xa, Xb, tau) {
+    const B = Xa.length, Ea = Xa.map(x => enc(W, x)), Eb = Xb.map(x => enc(W, x));
+    const gZa = M.range(0, B).map(() => [0, 0, 0]), gZb = M.range(0, B).map(() => [0, 0, 0]); let L = 0;
+    for (let i = 0; i < B; i++) { const a = Eb.map(e => dot(Ea[i].z, e.z) / tau), l = lse(a); L += (l - a[i]) / B;
+      for (let j = 0; j < B; j++) { const g = (Math.exp(a[j] - l) - (i === j ? 1 : 0)) / (B * tau); for (let t = 0; t < 3; t++) { gZa[i][t] += g * Eb[j].z[t]; gZb[j][t] += g * Ea[i].z[t]; } } }
+    const gW = M.range(0, 3).map(() => new Array(DX).fill(0));
+    const acc = (E, gZ, X) => E.forEach((e, i) => { const gz = gZ[i], c = dot(gz, e.z); for (let r = 0; r < 3; r++) { const gh = (gz[r] - c * e.z[r]) / e.n; for (let q = 0; q < DX; q++) gW[r][q] += gh * X[i][q]; } });
+    acc(Ea, gZa, Xa); acc(Eb, gZb, Xb);
+    return { L, gW };
+  }
+  /* Adam 训练；snapEvery>0 时返回快照 */
+  function trainNCE(Wd, tau, B, steps, R, snapEvery) {
+    let W = M.range(0, 3).map(() => M.range(0, DX).map(() => 0.3 * R.normal()));
+    const m = W.map(r => r.map(() => 0)), v = W.map(r => r.map(() => 0)), snaps = [W.map(r => r.slice())], losses = [];
+    for (let t = 1; t <= steps; t++) {
+      const { c } = sampleC(Wd, R, B), Xa = c.map(ci => view(Wd, ci, R)), Xb = c.map(ci => view(Wd, ci, R)), { L, gW } = lossGrad(W, Xa, Xb, tau);
+      losses.push(L);
+      for (let r = 0; r < 3; r++) for (let q = 0; q < DX; q++) { const g = gW[r][q]; m[r][q] = 0.9 * m[r][q] + 0.1 * g; v[r][q] = 0.999 * v[r][q] + 0.001 * g * g;
+        W[r][q] -= 0.05 * (m[r][q] / (1 - 0.9 ** t)) / (Math.sqrt(v[r][q] / (1 - 0.999 ** t)) + 1e-8); }
+      if (snapEvery && t % snapEvery === 0) snaps.push(W.map(r => r.slice()));
+    }
+    return { W, snaps, losses };
+  }
+  function makeEval(Wd, R) { const tr = sampleC(Wd, R, 600), te = sampleC(Wd, R, 300);
+    return { ytr: tr.y, yte: te.y, Xtr: tr.c.map(c => view(Wd, c, R)), Xte: te.c.map(c => view(Wd, c, R)), Xte2: te.c.map(c => view(Wd, c, R)), Xfit: sampleC(Wd, R, 1000).c.map(c => view(Wd, c, R)) }; }
+  function evalRep(E, f) { const Ztr = E.Xtr.map(f), Zte = E.Xte.map(f), Zte2 = E.Xte2.map(f);
+    let hit = 0; Zte.forEach((z, i) => { const sims = Ztr.map(w => dot(z, w)), nb = topK(sims, 10), cnt = new Array(KC).fill(0); nb.forEach(j => cnt[E.ytr[j]]++); let b = 0; for (let k = 1; k < KC; k++) if (cnt[k] > cnt[b]) b = k; if (b === E.yte[i]) hit++; });
+    const align = M.mean(Zte.map((z, i) => { let s = 0; for (let t = 0; t < z.length; t++) s += (z[t] - Zte2[i][t]) ** 2; return s; }));
+    let su = 0, np = 0; for (let i = 0; i < Zte.length; i++) for (let j = i + 1; j < Zte.length; j++) { let s = 0; for (let t = 0; t < Zte[i].length; t++) s += (Zte[i][t] - Zte[j][t]) ** 2; su += Math.exp(-2 * s); np++; }
+    return { acc: hit / Zte.length, align, unif: Math.log(su / np), Zte }; }
+  function pcaRep(E) { const n = E.Xfit.length, mean = M.range(0, DX).map(q => M.mean(E.Xfit.map(x => x[q]))), C = M.range(0, DX).map(() => new Array(DX).fill(0));
+    E.Xfit.forEach(x => { for (let p = 0; p < DX; p++) for (let q = 0; q < DX; q++) C[p][q] += (x[p] - mean[p]) * (x[q] - mean[q]) / (n - 1); });
+    const ev = jacobiEig(C).vecs.slice(0, 3); return x => unit(ev.map(v => dot(v, x.map((u, q) => u - mean[q])))); }
+  const UNIF_S2 = Math.log((1 - Math.exp(-8)) / 8);
+
+  /* ====================== 图 2：球面上的表示 ====================== */
+  (function () {
+    const s = { tau: 0.2, B: 64, step: 300, pca: false };
+    const ro = SC.readout('ro-sphere');
+    let Wd, E, TR, R0;
+    SC.segmented('ctl-sphere', { label: '温度 $\\tau$', options: [0.02, 0.1, 0.2, 0.5, 3].map(v => ({ value: v, label: String(v) })), value: s.tau, onChange: v => { s.tau = +v; retrain(); } });
+    SC.segmented('ctl-sphere', { label: 'batch 大小 $N$', options: [2, 4, 16, 64, 256].map(v => ({ value: v, label: String(v) })), value: s.B, onChange: v => { s.B = +v; retrain(); } });
+    SC.slider('ctl-sphere', { label: '训练步数', min: 0, max: 300, step: 25, value: s.step, onInput: v => { s.step = v; ch.update(); } });
+    SC.checkbox('ctl-sphere', { label: 'PCA 对照', value: s.pca, onChange: v => { s.pca = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-sphere', { seed: 151, fixed: false, onResample: R => { init(R); retrain(); } });
+    function init(R) { Wd = makeWorld(R); E = makeEval(Wd, R); R0 = Math.floor(R.random() * 1e9); }
+    function retrain() { TR = trainNCE(Wd, s.tau, s.B, 300, SC.rng(R0), 25); ch.update(); }
+    init(seeder.rng()); TR = trainNCE(Wd, s.tau, s.B, 300, SC.rng(R0), 25);
+    const sph = (() => { const u = M.linspace(0, 2 * Math.PI, 25), v = M.linspace(0, Math.PI, 13); return { x: v.map(b => u.map(a => Math.cos(a) * Math.sin(b))), y: v.map(b => u.map(a => Math.sin(a) * Math.sin(b))), z: v.map(b => u.map(() => Math.cos(b))) }; })();
+    const ch = SC.chart('ch-sphere', P => { const W = TR.snaps[s.step / 25], f = s.pca ? pcaRep(E) : (x => enc(W, x).z), ev = evalRep(E, f), Z = ev.Zte;
+      const lossNow = s.step > 0 ? M.mean(TR.losses.slice(Math.max(0, s.step - 25), s.step)) : NaN;
+      ro.set(`${s.pca ? 'PCA 前 3 个主成分（归一化）' : `第 ${s.step} 步（$\\tau=${s.tau}$，$N=${s.B}$）`} &nbsp;·&nbsp; kNN 准确率 $${F(ev.acc, 3)}$（瞎猜 $0.167$） &nbsp;·&nbsp; $\\mathcal L_{\\text{align}}=${F(ev.align, 3)}$ &nbsp;·&nbsp; $\\mathcal L_{\\text{uniform}}=${F(ev.unif, 3)}$（$\\mathbb S^2$ 上均匀分布为 $${F(UNIF_S2, 3)}$）${!s.pca && s.step > 0 ? ` &nbsp;·&nbsp; 最近 25 步的平均 InfoNCE $${F(lossNow, 3)}$（$\\log N=${F(Math.log(s.B), 3)}$）` : ''}`);
+      const tr = M.range(0, KC).map(k => { const ii = M.range(0, Z.length).filter(i => E.yte[i] === k); return { type: 'scatter3d', mode: 'markers', x: ii.map(i => Z[i][0]), y: ii.map(i => Z[i][1]), z: ii.map(i => Z[i][2]), marker: { size: 3.5, color: P.c[k] }, name: '类别 ' + (k + 1), hoverinfo: 'skip' }; });
+      return { data: [{ type: 'surface', x: sph.x, y: sph.y, z: sph.z, opacity: 0.08, showscale: false, colorscale: [[0, P.ink2], [1, P.ink2]], hoverinfo: 'skip' }, ...tr],
+        layout: { legend: { orientation: 'h', y: 1.05 }, margin: { l: 0, r: 0, t: 30, b: 0 }, scene: { aspectmode: 'cube', xaxis: { range: [-1.1, 1.1], title: { text: 'z1' } }, yaxis: { range: [-1.1, 1.1], title: { text: 'z2' } }, zaxis: { range: [-1.1, 1.1], title: { text: 'z3' } } } } }; });
+  })();
+
+  /* ====================== 图 3：alignment–uniformity 平面 ====================== */
+  (function () {
+    const s = { steps: 250 };
+    const ro = SC.readout('ro-au');
+    let Wd, E, R0, pts;
+    SC.segmented('ctl-au', { label: '训练步数', options: [100, 250, 400].map(v => ({ value: v, label: String(v) })), value: s.steps, onChange: v => { s.steps = +v; comp(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-au', { seed: 152, fixed: false, onResample: R => { init(R); comp(); ch.update(); } });
+    function init(R) { Wd = makeWorld(R); E = makeEval(Wd, R); R0 = Math.floor(R.random() * 1e9); }
+    function comp() { pts = { tau: [], B: [] };
+      [0.02, 0.05, 0.1, 0.2, 0.5, 1, 3].forEach((t, i) => { const W = trainNCE(Wd, t, 64, s.steps, SC.rng(R0 + i)).W; pts.tau.push(Object.assign({ lab: 'τ=' + t, v: t }, evalRep(E, x => enc(W, x).z))); });
+      [2, 4, 16, 64, 256].forEach((b, i) => { const W = trainNCE(Wd, 0.2, b, s.steps, SC.rng(R0 + 100 + i)).W; pts.B.push(Object.assign({ lab: 'N=' + b, v: b }, evalRep(E, x => enc(W, x).z))); });
+      pts.base = [Object.assign({ lab: 'PCA 3 维' }, evalRep(E, pcaRep(E))), Object.assign({ lab: '原始 12 维' }, evalRep(E, unit))]; }
+    init(seeder.rng()); comp();
+    const ch = SC.chart('ch-au', P => {
+      const tr = (arr, nm, col, sym) => ({ x: arr.map(p => p.unif), y: arr.map(p => p.align), text: arr.map(p => p.lab), customdata: arr.map(p => p.acc), mode: 'markers+text', textposition: 'top center', marker: { size: 11, color: col, symbol: sym }, textfont: { color: col, size: 11 }, name: nm, hovertemplate: '%{text}<br>uniformity %{x:.3f}<br>alignment %{y:.3f}<br>kNN 准确率 %{customdata:.3f}<extra></extra>' });
+      const mostU = pts.tau.reduce((a, b) => (b.unif < a.unif ? b : a));
+      ro.set(`温度系列中最均匀的是 ${mostU.lab}（$\\mathcal L_{\\text{uniform}}=${F(mostU.unif, 3)}$），$\\tau=0.02$ 与 $\\tau=3$ 分别为 $${F(pts.tau[0].unif, 3)}$、$${F(pts.tau[6].unif, 3)}$ &nbsp;·&nbsp; 温度系列 kNN 准确率 $${F(Math.min(...pts.tau.map(p => p.acc)), 3)}$–$${F(Math.max(...pts.tau.map(p => p.acc)), 3)}$ &nbsp;·&nbsp; batch 系列：$N=2$ 准确率 $${F(pts.B[0].acc, 3)}$、alignment $${F(pts.B[0].align, 3)}$；$N=256$ 准确率 $${F(pts.B[4].acc, 3)}$、alignment $${F(pts.B[4].align, 3)}$ &nbsp;·&nbsp; PCA alignment $${F(pts.base[0].align, 3)}$`);
+      return { data: [tr(pts.tau, '温度系列（N=64）', P.c[0], 'circle'), tr(pts.B, 'batch 系列（τ=0.2）', P.c[1], 'diamond'), tr(pts.base, '对照', P.ink2, 'square')],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: 'uniformity（越小越均匀）' } }, yaxis: { title: { text: 'alignment（越小越对齐）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 4：温度与负样本权重 ====================== */
+  (function () {
+    const s = { lt: 0, sp: 0.9 }, neg = M.linspace(-0.6, 0.85, 15), N = 16;
+    const ro = SC.readout('ro-temp');
+    SC.slider('ctl-temp', { label: '$\\log_{10}\\tau$', min: -2, max: 1, step: 0.05, value: s.lt, fmt: v => `${v.toFixed(2)}（τ = ${SC.fmt(10 ** v, 3)}）`, onInput: v => { s.lt = v; up(); } });
+    SC.slider('ctl-temp', { label: '正样本相似度 $s^+$', min: 0, max: 1, step: 0.01, value: s.sp, fmt: v => v.toFixed(2), onInput: v => { s.sp = v; up(); } });
+    const lossAt = (tau, sp) => { const a = [sp, ...neg].map(v => v / tau); return lse(a) - a[0]; };
+    function up() { chW.update(); chL.update(); }
+    const chW = SC.chart('ch-temp-w', P => { const tau = 10 ** s.lt, p = softmax([s.sp, ...neg].map(v => v / tau)), pn = p.slice(1), sn = M.sum(pn), w = pn.map(v => v / sn), neff = 1 / M.sum(w.map(v => v * v));
+      ro.set(`$\\tau=${F(tau, 3)}$ &nbsp;·&nbsp; $\\ell=${F(lossAt(tau, s.sp), 4)}$ &nbsp;·&nbsp; $p^+=${F(p[0], 4)}$ &nbsp;·&nbsp; 最难负样本（$s=0.85$）的权重 $p=${F(pn[14], 4)}$，占负样本总权重的 $${F(w[14], 3)}$ &nbsp;·&nbsp; 有效负样本数 $1/\\sum_jw_j^2=${F(neff, 2)}$（共 15 个）`);
+      return { data: [{ type: 'bar', x: neg.map(v => v.toFixed(2)), y: pn, marker: { color: neg.map(v => (v > s.sp ? P.c[3] : P.c[0])) }, hovertemplate: 's = %{x}: p = %{y:.4f}<extra></extra>' }], layout: { showlegend: false, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1 / N, y1: 1 / N, line: { color: P.ink2, dash: 'dash' } }], xaxis: { title: { text: '负样本的相似度 s_j' }, type: 'category' }, yaxis: { title: { text: '梯度权重 p_j' }, range: [0, 1] } } }; });
+    const chL = SC.chart('ch-temp-l', P => { const ts = M.linspace(-2.5, 2, 120).map(v => 10 ** v), sbar = M.mean([s.sp, ...neg]), hinge = Math.max(0, 0.85 - s.sp), tau = 10 ** s.lt;
+      return { data: [{ x: ts, y: ts.map(t => lossAt(t, s.sp)), mode: 'lines', line: { color: P.c[0], width: 3 }, name: '精确 ℓ(τ)' },
+        { x: ts, y: ts.map(t => hinge / t), mode: 'lines', line: { color: P.c[3], dash: 'dash' }, name: 'τ→0：max(0, s⁻max − s⁺)/τ' },
+        { x: ts, y: ts.map(t => Math.log(N) - (s.sp - sbar) / t), mode: 'lines', line: { color: P.c[2], dash: 'dot' }, name: 'τ→∞：log N − (s⁺ − s̄)/τ' },
+        { x: [tau], y: [lossAt(tau, s.sp)], mode: 'markers', marker: { size: 11, color: P.c[1] }, name: '当前 τ' }],
+        layout: { legend: { orientation: 'h', y: 1.2 }, xaxis: { type: 'log', title: { text: '温度 τ（对数）' } }, yaxis: { title: { text: '损失 ℓ' }, range: [0, 6] } } }; });
+  })();
+
+  /* ====================== 图 5：互信息下界 ====================== */
+  function gaussBound(rho, d, N, anchors, R) {
+    const reps = Math.max(1, Math.round(anchors / N)), c0 = -0.5 * d * Math.log(1 - rho * rho), k = 1 / (2 * (1 - rho * rho)), sq = Math.sqrt(1 - rho * rho), Ls = [];
+    for (let r = 0; r < reps; r++) {
+      const x = M.range(0, N).map(() => M.range(0, d).map(() => R.normal())), y = x.map(xi => xi.map(v => rho * v + sq * R.normal())), yy = y.map(v => 0.5 * dot(v, v));
+      let L = 0; for (let i = 0; i < N; i++) { const f = y.map((yj, j) => { let s = 0; for (let t = 0; t < d; t++) { const u = yj[t] - rho * x[i][t]; s += u * u; } return c0 - k * s + yy[j]; }); L += lse(f) - f[i]; }
+      Ls.push(L / N);
+    }
+    return { L: M.mean(Ls), se: Ls.length > 1 ? M.sd(Ls) / Math.sqrt(Ls.length) : NaN };
+  }
+  (function () {
+    const s = { rho: 0.5, d: 2 }, Ns = [2, 4, 8, 16, 32, 64, 128, 256, 512];
+    const ro = SC.readout('ro-mi');
+    let R0, res;
+    SC.slider('ctl-mi', { label: '相关系数 $\\rho$', min: 0.1, max: 0.99, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-mi', { label: '维数 $d$', min: 1, max: 8, step: 1, value: s.d, onInput: v => { s.d = v; up(); } });
+    const seeder = SC.seedControl('ctl-mi', { seed: 153, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0); res = Ns.map(N => gaussBound(s.rho, s.d, N, 8192, R)); }
+    function up() { comp(); ch.update(); }
+    comp();
+    const ch = SC.chart('ch-mi', P => { const I = -0.5 * s.d * Math.log(1 - s.rho * s.rho), lb = res.map((r, i) => Math.log(Ns[i]) - r.L);
+      ro.set(`真实 $I=${F(I, 3)}$ nats &nbsp;·&nbsp; ${[0, 2, 4].map(i => `$N=${Ns[i]}$：$${F(lb[i], 3)}$（$\\log N=${F(Math.log(Ns[i]), 3)}$）`).join('，')}，$N=512$：$${F(lb[8], 3)}\\pm${F(res[8].se, 3)}$（$\\log N=${F(Math.log(512), 3)}$） &nbsp;·&nbsp; $e^I=${F(Math.exp(I), 3)}$：$N$ 小于它时 $\\log N<I$，下界必然达不到 $I$`);
+      return { data: [{ x: Ns, y: lb, mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 8 }, error_y: { type: 'data', array: res.map(r => 2 * (r.se || 0)), color: P.c[0], thickness: 1 }, name: 'log N − L（±2 标准误）' },
+        { x: Ns, y: Ns.map(() => I), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '真实 I(X;Y)' }, { x: Ns, y: Ns.map(n => Math.log(n)), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'log N' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { type: 'log', title: { text: 'batch 大小 N（对数）' } }, yaxis: { title: { text: '互信息（nats）' }, range: [0, Math.max(I, Math.log(512)) * 1.08] } } }; });
+  })();
+
+  /* ====================== 图 6：余弦 vs 点积 ====================== */
+  (function () {
+    const s = { qa: 120, ns: 1 }, angs = [10, 40, 75, 100, 130, 175, 220, 260, 310], star = 150;
+    const ro = SC.readout('ro-cos');
+    SC.slider('ctl-cos', { label: '查询方向（度）', min: 0, max: 359, step: 1, value: s.qa, onInput: v => { s.qa = v; up(); } });
+    SC.slider('ctl-cos', { label: '$\\|\\bm d_\\star\\|$', min: 1, max: 4, step: 0.1, value: s.ns, fmt: v => v.toFixed(1), onInput: v => { s.ns = v; up(); } });
+    const docs = () => angs.map((a, i) => ({ nm: 'd' + (i + 1), v: [Math.cos(a * Math.PI / 180), Math.sin(a * Math.PI / 180)] })).concat([{ nm: 'd⋆', v: [s.ns * Math.cos(star * Math.PI / 180), s.ns * Math.sin(star * Math.PI / 180)] }]);
+    function up() { chV.update(); chR.update(); }
+    const chV = SC.chart('ch-cos-v', P => { const D = docs(), q = [Math.cos(s.qa * Math.PI / 180), Math.sin(s.qa * Math.PI / 180)], th = M.linspace(0, 2 * Math.PI, 121), L = Math.max(1.3, s.ns + 0.3);
+      return { data: [{ x: th.map(Math.cos), y: th.map(Math.sin), mode: 'lines', line: { color: P.ink2, width: 1, dash: 'dot' }, hoverinfo: 'skip', showlegend: false },
+        ...D.map(d => ({ x: [0, d.v[0]], y: [0, d.v[1]], mode: 'lines+markers+text', text: ['', d.nm], textposition: 'top center', line: { color: d.nm === 'd⋆' ? P.c[1] : P.ink2, width: d.nm === 'd⋆' ? 3 : 1.5 }, marker: { size: [0, 7], color: d.nm === 'd⋆' ? P.c[1] : P.ink2 }, showlegend: false, hoverinfo: 'skip' })),
+        { x: [0, q[0]], y: [0, q[1]], mode: 'lines+markers', line: { color: P.c[0], width: 4 }, marker: { size: [0, 10], color: P.c[0] }, name: '查询 q' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { range: [-L, L], title: { text: '第 1 维' } }, yaxis: { range: [-L, L], scaleanchor: 'x', title: { text: '第 2 维' } } } }; });
+    const chR = SC.chart('ch-cos-r', P => { const D = docs(), q = [Math.cos(s.qa * Math.PI / 180), Math.sin(s.qa * Math.PI / 180)], dp = D.map(d => dot(q, d.v)), cs = D.map((d, i) => dp[i] / nrm(d.v)), tc = topK(cs, 3), td = topK(dp, 3);
+      let diff = Math.abs(((s.qa - star) % 360 + 540) % 360 - 180);
+      ro.set(`查询与 $\\bm d_\\star$ 的夹角 $${diff.toFixed(0)}°$ &nbsp;·&nbsp; 余弦前 3：${tc.map(i => D[i].nm).join('、')} &nbsp;·&nbsp; 点积前 3：${td.map(i => D[i].nm).join('、')}${tc[0] !== td[0] ? ' &nbsp;·&nbsp; <b>两种排序的第一名不同</b>' : ''}`);
+      return { data: [{ type: 'bar', x: D.map(d => d.nm), y: cs, name: '余弦', marker: { color: P.c[0] } }, { type: 'bar', x: D.map(d => d.nm), y: dp, name: '点积', marker: { color: P.c[1] } }], layout: { barmode: 'group', legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '文档' } }, yaxis: { title: { text: '相似度' } } } }; });
+  })();
+
+  /* ====================== 图 7：距离集中 ====================== */
+  (function () {
+    const ds = [2, 5, 10, 20, 50, 100, 200, 500, 1000], s = { di: 0, cl: false };
+    const ro = SC.readout('ro-conc');
+    let R0, cur, curve;
+    SC.slider('ctl-conc', { label: '维数 $d$', min: 0, max: 8, step: 1, value: s.di, fmt: v => String(ds[v]), onInput: v => { s.di = v; cur = distOf(ds[s.di], SC.rng(R0 + s.di)); chH.update(); chC.update(); } });
+    SC.checkbox('ctl-conc', { label: '点集有簇结构（10 个簇，簇内标准差 0.3）', value: s.cl, onChange: v => { s.cl = v; up(); } });
+    const seeder = SC.seedControl('ctl-conc', { seed: 154, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function distOf(d, R) { const n = 1000; let pts, q, lab = null;
+      if (!s.cl) { q = M.range(0, d).map(() => R.normal()); pts = M.range(0, n).map(() => M.range(0, d).map(() => R.normal())); }
+      else { const C = M.range(0, 10).map(() => M.range(0, d).map(() => R.normal())); lab = M.range(0, n).map(() => Math.floor(R.random() * 10)); pts = lab.map(c => C[c].map(v => v + 0.3 * R.normal())); q = C[0].map(v => v + 0.3 * R.normal()); }
+      const dist = pts.map(p => { let s2 = 0; for (let t = 0; t < d; t++) s2 += (p[t] - q[t]) ** 2; return Math.sqrt(s2); });
+      const mx = Math.max(...dist), mn = Math.min(...dist), m = M.mean(dist);
+      return { dist, lab, rc: (mx - mn) / mn, cv: M.sd(dist, 0) / m, m }; }
+    function up() { curve = ds.map((d, i) => distOf(d, SC.rng(R0 + i))); cur = curve[s.di]; chH.update(); chC.update(); }
+    curve = ds.map((d, i) => distOf(d, SC.rng(R0 + i))); cur = curve[s.di];
+    const chH = SC.chart('ch-conc-h', P => { const d = ds[s.di], r = cur.dist.map(v => v / cur.m);
+      ro.set(`$d=${d}$：(最远 − 最近)/最近 $=${F(cur.rc, 3)}$ &nbsp;·&nbsp; 距离的变异系数 $${F(cur.cv, 4)}$（$\\sqrt{3/(8d)}=${F(Math.sqrt(3 / (8 * d)), 4)}$${s.cl ? '，有簇时不适用' : ''}）${s.cl ? ` &nbsp;·&nbsp; 同簇点的平均相对距离 $${F(M.mean(r.filter((_, i) => cur.lab[i] === 0)), 3)}$，其他点 $${F(M.mean(r.filter((_, i) => cur.lab[i] !== 0)), 3)}$` : ''}`);
+      const tr = s.cl ? [{ type: 'histogram', x: r.filter((_, i) => cur.lab[i] === 0), xbins: { start: 0, end: 2.5, size: 0.02 }, marker: { color: P.c[1] }, name: '与查询同簇' }, { type: 'histogram', x: r.filter((_, i) => cur.lab[i] !== 0), xbins: { start: 0, end: 2.5, size: 0.02 }, marker: { color: SC.alpha(P.c[0], 0.7) }, name: '其他簇' }]
+        : [{ type: 'histogram', x: r, xbins: { start: 0, end: 2.5, size: 0.02 }, marker: { color: P.c[0] }, name: '全部点' }];
+      return { data: tr, layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '距离 / 平均距离' }, range: [0, 2.5] }, yaxis: { title: { text: '点数' } } } }; });
+    const chC = SC.chart('ch-conc-c', P => ({ data: [{ x: ds, y: curve.map(c => c.rc), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: '(最远 − 最近)/最近' }, { x: ds, y: curve.map(c => c.cv), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '变异系数' }, { x: ds, y: ds.map(d => Math.sqrt(3 / (8 * d))), mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: '√(3/(8d))' }, { x: [ds[s.di]], y: [cur.rc], mode: 'markers', marker: { size: 13, color: P.c[3], symbol: 'circle-open', line: { width: 3 } }, name: '当前 d' }],
+      layout: { legend: { orientation: 'h', y: 1.15 }, xaxis: { type: 'log', title: { text: '维数 d（对数）' } }, yaxis: { type: 'log', title: { text: '相对差异（对数）' } } } }));
+  })();
+
+  /* ====================== 图 8：IVF 二维示意 ====================== */
+  (function () {
+    const CEN = [[-1.6, -1.2], [-1.5, 1.3], [0, 1.8], [1.5, 1.2], [1.7, -1.0], [0.2, -1.8], [-0.1, 0.1], [0.9, -0.1]];
+    const s = { nlist: 8, nprobe: 1, qx: -1.6, qy: -1.2 }, n = 1200;
+    const ro = SC.readout('ro-ivf');
+    let X, KM, R0;
+    SC.slider('ctl-ivf', { label: '$n_{\\text{list}}$', min: 4, max: 64, step: 4, value: s.nlist, onInput: v => { s.nlist = v; build(); ch.update(); } });
+    SC.slider('ctl-ivf', { label: '$n_{\\text{probe}}$', min: 1, max: 16, step: 1, value: s.nprobe, onInput: v => { s.nprobe = v; ch.update(); } });
+    SC.slider('ctl-ivf', { label: '查询 x', min: -2.5, max: 2.5, step: 0.05, value: s.qx, fmt: v => v.toFixed(2), onInput: v => { s.qx = v; ch.update(); } });
+    SC.slider('ctl-ivf', { label: '查询 y', min: -2.5, max: 2.5, step: 0.05, value: s.qy, fmt: v => v.toFixed(2), onInput: v => { s.qy = v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-ivf', { seed: 155, fixed: false, onResample: R => { gen(R); build(); ch.update(); } });
+    function gen(R) { X = new Float64Array(2 * n); for (let i = 0; i < n; i++) { const c = CEN[i % 8]; X[2 * i] = c[0] + 0.35 * R.normal(); X[2 * i + 1] = c[1] + 0.35 * R.normal(); } R0 = Math.floor(R.random() * 1e9); }
+    function build() { KM = kmeansFlat(X, n, 2, s.nlist, 25, SC.rng(R0)); }
+    gen(seeder.rng()); build();
+    const ch = SC.chart('ch-ivf', P => { const q = [s.qx, s.qy], k = s.nlist, npb = Math.min(s.nprobe, k);
+      const dc = M.range(0, k).map(j => (KM.C[2 * j] - q[0]) ** 2 + (KM.C[2 * j + 1] - q[1]) ** 2), cells = topK(dc.map(v => -v), npb), inC = new Set(cells);
+      const dq = M.range(0, n).map(i => (X[2 * i] - q[0]) ** 2 + (X[2 * i + 1] - q[1]) ** 2), gt = topK(dq.map(v => -v), 10);
+      const cand = M.range(0, n).filter(i => inC.has(KM.a[i])), got = new Set(topK(cand.map(i => -dq[i]), 10).map(j => cand[j]));
+      const rec = gt.filter(i => got.has(i)).length / 10;
+      ro.set(`探测 ${npb} / ${k} 个格子 &nbsp;·&nbsp; recall@10 $=${F(rec, 2)}$ &nbsp;·&nbsp; 距离计算 $${k}+${cand.length}=${k + cand.length}$ 次（精确检索 ${n} 次，占 $${F((k + cand.length) / n, 3)}$）`);
+      const pal = P.c, col = M.range(0, n).map(i => SC.alpha(pal[KM.a[i] % pal.length], inC.has(KM.a[i]) ? 0.85 : 0.15));
+      return { data: [{ x: M.range(0, n).map(i => X[2 * i]), y: M.range(0, n).map(i => X[2 * i + 1]), mode: 'markers', marker: { size: 5, color: col }, hoverinfo: 'skip', name: '库向量' },
+        { x: M.range(0, k).map(j => KM.C[2 * j]), y: M.range(0, k).map(j => KM.C[2 * j + 1]), mode: 'markers', marker: { size: 9, symbol: 'x', color: P.ink, line: { width: 1 } }, name: '格子中心' },
+        { x: gt.map(i => X[2 * i]), y: gt.map(i => X[2 * i + 1]), mode: 'markers', marker: { size: 13, symbol: 'circle-open', color: P.c[7], line: { width: 2.5 } }, name: '精确 top-10' },
+        { x: [q[0]], y: [q[1]], mode: 'markers', marker: { size: 14, symbol: 'diamond', color: P.ink }, name: '查询' }],
+        layout: { legend: { orientation: 'h', y: 1.08 }, xaxis: { range: [-3, 3], title: { text: 'x' } }, yaxis: { range: [-3, 3], scaleanchor: 'x', title: { text: 'y' } } } }; });
+  })();
+
+  /* ====================== 图 9：召回–代价曲线 ====================== */
+  (function () {
+    const n = 4000, d = 32, nq = 40, nlist = 64, s = { data: 'clu', b: 10 };
+    const ro = SC.readout('ro-rc');
+    let R0, D, res;
+    SC.segmented('ctl-rc', { label: '数据', options: [{ value: 'clu', label: '有簇结构' }, { value: 'uni', label: '无结构（球面均匀）' }], value: s.data, onChange: v => { s.data = v; full(); } });
+    SC.slider('ctl-rc', { label: 'LSH 每表位数 $b$', min: 6, max: 14, step: 1, value: s.b, onInput: v => { s.b = v; res.lsh = lshCurve(); ch.update(); } });
+    const seeder = SC.seedControl('ctl-rc', { seed: 156, fixed: false, onResample: R => { R0 = Math.floor(R.random() * 1e9); full(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function genData() { const R = SC.rng(R0 + (s.data === 'clu' ? 0 : 7)), X = new Float64Array(n * d), Q = new Float64Array(nq * d), cent = M.range(0, 40).map(() => M.range(0, d).map(() => R.normal()));
+      const fill = (A, i) => { const v = s.data === 'clu' ? cent[Math.floor(R.random() * 40)].map(c => c + 0.35 * R.normal()) : M.range(0, d).map(() => R.normal()), u = unit(v); for (let t = 0; t < d; t++) A[i * d + t] = u[t]; };
+      for (let i = 0; i < n; i++) fill(X, i); for (let i = 0; i < nq; i++) fill(Q, i);
+      const ip = (qi, i) => { let s2 = 0; for (let t = 0; t < d; t++) s2 += Q[qi * d + t] * X[i * d + t]; return s2; };
+      const gt = M.range(0, nq).map(qi => new Set(topK(M.range(0, n).map(i => ip(qi, i)), 10)));
+      return { X, Q, ip, gt, R }; }
+    function ivfCurve() { const { X, Q, ip, gt } = D, km = kmeansFlat(X, n, d, nlist, 10, SC.rng(R0 + 11)), lists = M.range(0, nlist).map(() => []); for (let i = 0; i < n; i++) lists[km.a[i]].push(i);
+      return [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64].map(npb => { let rec = 0, cost = 0;
+        for (let qi = 0; qi < nq; qi++) { const cs = M.range(0, nlist).map(j => { let s2 = 0; for (let t = 0; t < d; t++) s2 += Q[qi * d + t] * km.C[j * d + t]; return s2; }), cells = topK(cs, npb), cand = [].concat(...cells.map(j => lists[j])), top = topK(cand.map(i => ip(qi, i)), 10).map(j => cand[j]);
+          rec += top.filter(i => gt[qi].has(i)).length / 10; cost += nlist + cand.length; }
+        return { p: npb, rec: rec / nq, cost: cost / nq / n }; }); }
+    function lshCurve() { const { X, Q, ip, gt } = D, R = SC.rng(R0 + 13 + s.b), b = s.b, Lmax = 32, H = M.range(0, Lmax * b).map(() => M.range(0, d).map(() => R.normal()));
+      const code = (A, i, l) => { let c = 0; for (let k = 0; k < b; k++) { const h = H[l * b + k]; let s2 = 0; for (let t = 0; t < d; t++) s2 += h[t] * A[i * d + t]; if (s2 > 0) c |= 1 << k; } return c; };
+      const cb = M.range(0, Lmax).map(l => Int32Array.from(M.range(0, n), i => code(X, i, l))), cq = M.range(0, nq).map(qi => M.range(0, Lmax).map(l => code(Q, qi, l)));
+      return [1, 2, 4, 8, 16, 32].map(L => { let rec = 0, cost = 0;
+        for (let qi = 0; qi < nq; qi++) { const m = new Uint8Array(n); for (let l = 0; l < L; l++) { const c = cq[qi][l], arr = cb[l]; for (let i = 0; i < n; i++) if (arr[i] === c) m[i] = 1; }
+          const cand = M.range(0, n).filter(i => m[i]), top = topK(cand.map(i => ip(qi, i)), 10).map(j => cand[j]);
+          rec += top.filter(i => gt[qi].has(i)).length / 10; cost += cand.length + L * b; }
+        return { p: L, rec: rec / nq, cost: cost / nq / n }; }); }
+    function full() { D = genData(); res = { ivf: ivfCurve(), lsh: lshCurve() }; ch.update(); }
+    D = genData(); res = { ivf: ivfCurve(), lsh: lshCurve() };
+    const ch = SC.chart('ch-rc', P => { const at = arr => { const h = arr.find(r => r.rec >= 0.9); return h ? `$${F(h.cost, 3)}$（${h.p}）` : '未达到'; };
+      ro.set(`达到 recall@10 ≥ 0.9 所需的距离计算占比：IVF ${at(res.ivf)}（括号内为 $n_{\\text{probe}}$），LSH ${at(res.lsh)}（括号内为表数 $L$） &nbsp;·&nbsp; IVF $n_{\\text{probe}}=1$：recall $${F(res.ivf[0].rec, 3)}$，占比 $${F(res.ivf[0].cost, 3)}$ &nbsp;·&nbsp; LSH $L=1$：recall $${F(res.lsh[0].rec, 3)}$`);
+      return { data: [{ x: res.ivf.map(r => r.cost), y: res.ivf.map(r => r.rec), text: res.ivf.map(r => 'nprobe=' + r.p), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: 'IVF（nlist=64）', hovertemplate: '%{text}<br>占比 %{x:.3f}<br>recall %{y:.3f}<extra></extra>' },
+        { x: res.lsh.map(r => r.cost), y: res.lsh.map(r => r.rec), text: res.lsh.map(r => 'L=' + r.p), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: `LSH（b=${s.b}）`, hovertemplate: '%{text}<br>占比 %{x:.3f}<br>recall %{y:.3f}<extra></extra>' },
+        { x: [1], y: [1], mode: 'markers', marker: { size: 12, symbol: 'star', color: P.ink }, name: '精确检索' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0.9, y1: 0.9, line: { color: P.ink2, dash: 'dot' } }], xaxis: { type: 'log', title: { text: '距离计算次数 / n（对数）' }, range: [-3, 0.1] }, yaxis: { title: { text: 'recall@10' }, range: [0, 1.03] } } }; });
+  })();
+
+  /* ====================== 图 10：乘积量化 ====================== */
+  function pqBuild(X, n, d, Msub, K, R) { const ds = d / Msub, books = [], codes = M.range(0, Msub).map(() => new Int32Array(n));
+    for (let m = 0; m < Msub; m++) { const S = new Float64Array(n * ds); for (let i = 0; i < n; i++) for (let t = 0; t < ds; t++) S[i * ds + t] = X[i * d + m * ds + t]; const km = kmeansFlat(S, n, ds, K, 10, R); books.push(km.C); codes[m] = km.a; }
+    return { ds, books, codes, Msub, K }; }
+  function pqADC(pq, q) { const { ds, books, codes, Msub, K } = pq, T = M.range(0, Msub).map(m => Float64Array.from(M.range(0, K), k => { let s = 0; for (let t = 0; t < ds; t++) s += (q[m * ds + t] - books[m][k * ds + t]) ** 2; return s; }));
+    const n = codes[0].length, out = new Float64Array(n); for (let m = 0; m < Msub; m++) { const c = codes[m], Tm = T[m]; for (let i = 0; i < n; i++) out[i] += Tm[c[i]]; } return out; }
+  (function () {
+    const n = 3000, d = 16, nq = 30, s = { M: 4, K: 256 };
+    const ro = SC.readout('ro-pq');
+    let R0, X, Q, cache = {};
+    SC.segmented('ctl-pq', { label: '子空间数 $M$', options: [2, 4, 8].map(v => ({ value: v, label: String(v) })), value: s.M, onChange: v => { s.M = +v; ch.update(); } });
+    SC.segmented('ctl-pq', { label: '码本大小 $K$', options: [16, 64, 256].map(v => ({ value: v, label: String(v) })), value: s.K, onChange: v => { s.K = +v; ch.update(); } });
+    const seeder = SC.seedControl('ctl-pq', { seed: 157, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    function gen(R) { const cent = M.range(0, 20).map(() => M.range(0, d).map(() => R.normal())); X = new Float64Array(n * d); Q = [];
+      for (let i = 0; i < n; i++) { const u = unit(cent[Math.floor(R.random() * 20)].map(c => c + 0.35 * R.normal())); for (let t = 0; t < d; t++) X[i * d + t] = u[t]; }
+      for (let i = 0; i < nq; i++) Q.push(unit(cent[Math.floor(R.random() * 20)].map(c => c + 0.35 * R.normal())));
+      R0 = Math.floor(R.random() * 1e9); cache = {}; }
+    gen(seeder.rng());
+    const ch = SC.chart('ch-pq', P => { const key = s.M + '_' + s.K; if (!cache[key]) cache[key] = pqBuild(X, n, d, s.M, s.K, SC.rng(R0 + s.M * 1000 + s.K)); const pq = cache[key];
+      let rec = 0, recR = 0, cor = 0; let first;
+      Q.forEach((q, qi) => { const apx = pqADC(pq, q), tru = Float64Array.from(M.range(0, n), i => { let s2 = 0; for (let t = 0; t < d; t++) s2 += (q[t] - X[i * d + t]) ** 2; return s2; });
+        const gt = new Set(topK(Array.from(tru, v => -v), 10)), ta = topK(Array.from(apx, v => -v), 10), t50 = topK(Array.from(apx, v => -v), 50), rr = topK(t50.map(i => -tru[i]), 10).map(j => t50[j]);
+        rec += ta.filter(i => gt.has(i)).length / 10; recR += rr.filter(i => gt.has(i)).length / 10; cor += M.corr(Array.from(tru), Array.from(apx)) / nq; if (qi === 0) first = { apx, tru, gt }; });
+      const bytes = s.M * Math.log2(s.K) / 8;
+      ro.set(`每个向量 $${F(bytes, 2)}$ 字节（原始 float32 为 64 字节，压缩 $${F(64 / bytes, 1)}$ 倍） &nbsp;·&nbsp; ADC 与真实距离的平均相关 $${F(cor, 3)}$ &nbsp;·&nbsp; recall@10：ADC 直接取前 10 为 $${F(rec / nq, 3)}$，取前 50 精排后 $${F(recR / nq, 3)}$`);
+      const gi = Array.from(first.gt), mx = Math.max(...first.tru, ...first.apx);
+      return { data: [{ x: Array.from(first.tru), y: Array.from(first.apx), mode: 'markers', marker: { size: 3, color: SC.alpha(P.c[0], 0.35) }, name: '库向量', hoverinfo: 'skip' }, { x: gi.map(i => first.tru[i]), y: gi.map(i => first.apx[i]), mode: 'markers', marker: { size: 8, color: P.c[7] }, name: '真实 top-10' }, { x: [0, mx], y: [0, mx], mode: 'lines', line: { color: P.ink2, dash: 'dash' }, name: 'y = x' }],
+        layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '真实平方距离 ‖q − x‖²' } }, yaxis: { title: { text: 'ADC 近似 ‖q − x̃‖²' } } } }; });
+  })();
+
+  /* ====================== 图 11：检索指标 ====================== */
+  function metricsOf(rels, R, k) { const rel = i => (rels.includes(i) ? 1 : 0); let hit = 0, dcg = 0, ap = 0;
+    for (let i = 1; i <= 10; i++) { if (rel(i)) { hit++; ap += hit / i; } if (i <= k && rel(i)) dcg += 1 / Math.log2(i + 1); }
+    let idcg = 0; for (let i = 1; i <= Math.min(k, R); i++) idcg += 1 / Math.log2(i + 1);
+    const atk = rels.filter(r => r <= k).length, first = Math.min(...rels);
+    return { P: atk / k, Rk: atk / R, RR: first <= 10 ? 1 / first : 0, AP: ap / R, nDCG: dcg / idcg }; }
+  (function () {
+    const s = { r1: 1, r2: 4, k: 3 };
+    const ro = SC.readout('ro-metric');
+    SC.slider('ctl-metric', { label: '相关文档 A 的排名', min: 1, max: 10, step: 1, value: s.r1, onInput: v => { s.r1 = v; up(); } });
+    SC.slider('ctl-metric', { label: '相关文档 B 的排名', min: 1, max: 10, step: 1, value: s.r2, onInput: v => { s.r2 = v; up(); } });
+    SC.slider('ctl-metric', { label: '截断 $k$', min: 1, max: 10, step: 1, value: s.k, onInput: v => { s.k = v; up(); } });
+    const rels = () => { let a = s.r1, b = s.r2; if (a === b) b = a < 10 ? a + 1 : a - 1; return [a, b]; };
+    function up() { chL.update(); chB.update(); }
+    const chL = SC.chart('ch-metric-l', P => { const r = rels(), xs = M.range(1, 11);
+      return { data: [{ type: 'bar', x: xs, y: xs.map(i => 1 / Math.log2(i + 1)), marker: { color: xs.map(i => (r.includes(i) ? P.c[1] : SC.alpha(P.ink2, 0.3))) }, hovertemplate: '第 %{x} 位：折扣 1/log₂(i+1) = %{y:.4f}<extra></extra>' }],
+        layout: { showlegend: false, shapes: [{ type: 'line', x0: s.k + 0.5, x1: s.k + 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.c[0], dash: 'dash', width: 2 } }], annotations: [{ x: s.k + 0.5, y: 1.05, text: `k = ${s.k}`, showarrow: false, font: { color: P.c[0] } }], xaxis: { title: { text: '排名 i（橙色 = 相关文档）' }, dtick: 1 }, yaxis: { title: { text: '位置折扣 1/log₂(i+1)' }, range: [0, 1.12] } } }; });
+    const chB = SC.chart('ch-metric-b', P => { const r = rels(), m = metricsOf(r, 2, s.k);
+      ro.set(`相关文档排名 ${r[0]}、${r[1]}${s.r1 === s.r2 ? '（两者不能同名次，B 已顺移）' : ''} &nbsp;·&nbsp; precision@${s.k} $=${F(m.P, 4)}$，recall@${s.k} $=${F(m.Rk, 4)}$，RR $=${F(m.RR, 4)}$，AP $=${F(m.AP, 4)}$，nDCG@${s.k} $=${F(m.nDCG, 4)}$`);
+      const lab = [`P@${s.k}`, `R@${s.k}`, 'RR', 'AP', `nDCG@${s.k}`], val = [m.P, m.Rk, m.RR, m.AP, m.nDCG];
+      return { data: [{ type: 'bar', x: lab, y: val, marker: { color: [P.c[2], P.c[0], P.c[3], P.c[4], P.c[1]] }, text: val.map(v => v.toFixed(3)), textposition: 'outside' }], layout: { showlegend: false, yaxis: { range: [0, 1.15], title: { text: '指标值' } } } }; });
+  })();
+
+  /* ====================== 图 12：玩具 RAG ====================== */
+  const DOCS = ["比特币的区块奖励大约每 210000 个区块减半一次，按约 10 分钟一个区块计算约为四年。2024 年 4 月的第四次减半后，每个区块的奖励降为 3.125 枚比特币。比特币的总量上限为 2100 万枚。减半降低了新币的发行速度，但它对价格的影响在学术上仍有争议。", "以太坊在 2022 年 9 月完成了合并，共识机制从工作量证明切换为权益证明。合并后验证者需要质押 32 枚 ETH 才能独立运行一个验证节点。官方估计合并使以太坊的能耗下降了约 99.95%。", "2021 年 8 月的伦敦升级引入了 EIP-1559。每笔交易的手续费分为基础费用和小费两部分，其中基础费用被销毁而不是支付给出块者。基础费用根据上一个区块的拥堵程度自动调整，每个区块最多变化 12.5%。", "2022 年 5 月，算法稳定币 UST 失去了与美元的锚定，其姊妹代币 LUNA 在几天内几乎归零。UST 依靠与 LUNA 之间的套利铸造和销毁机制维持价格，没有足额的美元储备。这次崩盘被认为是死亡螺旋的典型案例。", "USDC 由 Circle 公司发行，属于法币抵押型稳定币，储备主要是现金和短期美国国债。2023 年 3 月硅谷银行倒闭时，Circle 披露约 33 亿美元储备存放在该行。消息传出后 USDC 的价格一度明显低于 1 美元。", "Uniswap V2 采用恒定乘积做市，池中两种代币数量的乘积在交易前后保持不变。每笔兑换收取 0.3% 的手续费，手续费留在池中归流动性提供者所有。当价格偏离初始比例时，流动性提供者相对于单纯持币会产生无常损失。", "永续合约没有到期日，交易所通过资金费率让合约价格贴近现货价格。当合约价格高于现货时资金费率为正，多头向空头支付费用。很多交易所每 8 小时结算一次资金费率。", "使用杠杆的仓位在保证金率跌到维持保证金率以下时会被强制平仓。10 倍杠杆的多头仓位在价格下跌约 10% 时保证金基本耗尽。连环清算会放大价格波动，形成瀑布行情。", "夏普比率等于投资组合的超额收益除以收益的标准差，用来衡量单位风险的回报。年化时，日度夏普比率通常乘以根号 252。夏普比率隐含地假设收益近似正态，对厚尾和偏度不敏感。", "风险价值 VaR 是在给定置信水平下一段时间内的最大预期损失，例如 99% 的一日 VaR。巴塞尔协议的市场风险资本曾长期基于 99% 置信水平、10 天持有期的 VaR。VaR 不满足次可加性，因此后来的监管框架转向预期短缺 ES。", "VIX 指数由芝加哥期权交易所编制，用标普 500 指数期权价格计算未来 30 天的隐含波动率。VIX 常被称为恐慌指数，在市场急跌时通常飙升。2020 年 3 月新冠冲击期间，VIX 收盘价曾超过 80。", "Black–Scholes 期权定价公式发表于 1973 年。公式假设标的价格服从几何布朗运动且波动率为常数。实际市场中不同行权价的隐含波动率并不相同，形成波动率微笑。", "债券的修正久期衡量价格对收益率变化的敏感度。修正久期为 7 的债券，在收益率上升 1 个百分点时价格约下跌 7%。久期越长，利率风险越大。", "美联储通过调整联邦基金利率的目标区间实施货币政策。2022 年 3 月起美联储开始加息，到 2023 年 7 月把目标区间提高到 5.25% 至 5.5%。加息提高了无风险收益率，通常会压低高估值资产和加密资产的价格。", "FTX 交易所在 2022 年 11 月申请破产保护。事件的导火索是外界发现其关联公司 Alameda 的资产负债表中大量持有 FTX 自己发行的 FTT 代币。用户挤兑后交易所无法兑付提款。", "交易所通常把大部分用户资产存放在离线的冷钱包中，只在热钱包里保留满足日常提款的少量资金。冷钱包的私钥不接触互联网，降低了被黑客窃取的风险。多重签名要求若干把私钥共同签名才能转出资金。", "智能合约无法直接读取链外数据，需要预言机把价格等信息写到链上。Chainlink 等去中心化预言机汇总多个数据源的报价，以降低被操纵的风险。预言机价格被操纵曾导致借贷协议出现恶意清算。", "闪电贷允许用户在同一笔交易内无抵押借入资金，只要在交易结束前归还，否则整笔交易回滚。闪电贷常被用于套利和清算，也被用来放大预言机操纵攻击。", "最大可提取价值 MEV 指出块者通过对交易排序、插入或剔除所能获得的额外收益。三明治攻击在受害者的大额兑换前后各插入一笔交易，从滑点中获利。", "滑点是预期成交价与实际成交价之间的差。订单簿越薄、订单越大，滑点越大。做市商同时挂出买单和卖单，赚取买卖价差并承担存货风险。", "2024 年 1 月，美国证券交易委员会批准了首批现货比特币 ETF。ETF 通过授权参与者的申购和赎回机制，使份额价格贴近基金净值。与期货 ETF 不同，现货 ETF 直接持有比特币。", "加密资产与美股的相关性在 2020 年之后明显上升。危机期间资产之间的相关性往往同时升高，使分散化在最需要的时候失效。滚动窗口估计的相关系数本身噪声很大，窗口越短越不稳定。", "凯利公式给出使长期对数财富增长率最大的下注比例。对胜率为 p、赔率为 b 的赌局，最优比例为 p 减去 (1−p)/b。实践中常用半凯利以降低回撤。", "市值加权指数按成分股的市值分配权重，标普 500 是典型例子。等权指数给每个成分相同的权重，需要定期再平衡。市值加权指数天然地追涨，权重会集中到大市值公司。"];
+  const QA = [["第四次减半之后矿工每出一个块能拿到多少 BTC？", 0, "3.125"], ["比特币最多会有多少枚？", 0, "2100 万"], ["以太坊什么时候从 PoW 换成了 PoS？", 1, "2022 年 9 月"], ["独立当一个以太坊验证者要锁定多少币？", 1, "32 枚"], ["以太坊交易费里哪一部分会被烧掉？", 2, "基础费用被销毁"], ["相邻两个区块之间 base fee 最多能变动多少？", 2, "12.5%"], ["UST 是在哪个月脱钩的？", 3, "2022 年 5 月"], ["UST 靠什么维持与美元挂钩？", 3, "套利铸造和销毁"], ["USDC 背后的发行方是谁？", 4, "Circle 公司发行"], ["硅谷银行出事时 USDC 有多少储备被困？", 4, "33 亿美元"], ["Uniswap 第二版每笔兑换扣多少手续费？", 5, "0.3%"], ["给 AMM 提供流动性、价格变化后相对拿着不动的亏损叫什么？", 5, "无常损失"], ["永续合约价格高于现货的时候谁付钱给谁？", 6, "多头向空头支付"], ["资金费率一般多久结算一次？", 6, "每 8 小时"], ["开十倍多单，币价大概跌多少就爆仓？", 7, "约 10%"], ["日频的夏普要年化应该乘以什么？", 8, "根号 252"], ["巴塞尔框架下计算 VaR 用的持有期是几天？", 9, "10 天"], ["监管后来用什么风险指标替代了 VaR？", 9, "预期短缺"], ["恐慌指数衡量的是未来多少天的波动？", 10, "30 天"], ["疫情暴跌时 VIX 收盘最高到了多少？", 10, "超过 80"], ["BS 期权模型是哪一年提出的？", 11, "1973"], ["不同行权价隐含波动率不一样形成的形状叫什么？", 11, "波动率微笑"], ["修正久期 7 年的债券，利率涨一个点价格大概跌多少？", 12, "约下跌 7%"], ["这一轮紧缩周期里联邦基金利率最高加到多少？", 13, "5.25% 至 5.5%"], ["美联储这一轮加息从什么时候开始？", 13, "2022 年 3 月"], ["FTX 哪个月申请破产？", 14, "2022 年 11 月"], ["和 FTX 关系密切、持有大量 FTT 的公司叫什么？", 14, "Alameda"], ["需要好几把钥匙一起签名才能转账的机制叫什么？", 15, "多重签名"], ["链上合约怎样拿到外部的价格？", 16, "预言机把价格"], ["不用抵押就能借钱、但必须同一笔交易里还上的是什么？", 17, "闪电贷允许"], ["在别人大单前后各夹一笔交易赚滑点的做法叫什么？", 18, "三明治攻击"], ["做市商主要靠什么赚钱？", 19, "买卖价差"], ["美国现货比特币 ETF 何时获批？", 20, "2024 年 1 月"], ["为什么分散投资会在危机时失灵？", 21, "相关性往往同时升高"], ["想让对数财富长期增长最快，下注比例用什么公式？", 22, "凯利公式"], ["实际中为减少回撤常用凯利的几分之几？", 22, "半凯利"], ["标普 500 是怎么给成分股分配权重的？", 23, "按成分股的市值分配权重"], ["币价被预言机操纵后借贷协议会出现什么？", 16, "恶意清算"]];
+  const clean = t => (t.toLowerCase().match(/[一-鿿a-z0-9.%]/g) || []).join('');
+  const analyzer = t => { const c = Array.from(clean(t)), out = c.slice(); for (let i = 0; i + 1 < c.length; i++) out.push(c[i] + c[i + 1]); return out; };
+  const sents = doc => doc.split('。').filter(x => x).map(x => x + '。');
+  const chunksOf = size => { const out = []; DOCS.forEach((doc, di) => { const ss = sents(doc); for (let j = 0; j < ss.length; j += size) out.push({ di, t: ss.slice(j, j + size).join('') }); }); return out; };
+  function tfidfIndex(size) { const CH = chunksOf(size), n = CH.length, vocab = new Map(), df = [];
+    const toks = CH.map(c => analyzer(c.t)); toks.forEach(ts => { new Set(ts).forEach(w => { if (!vocab.has(w)) { vocab.set(w, df.length); df.push(0); } df[vocab.get(w)]++; }); });
+    const idf = df.map(v => Math.log((1 + n) / (1 + v)) + 1);
+    const vec = ts => { const m = new Map(); ts.forEach(w => { if (vocab.has(w)) { const j = vocab.get(w); m.set(j, (m.get(j) || 0) + 1); } }); let s = 0; m.forEach((v, j) => { const w = v * idf[j]; m.set(j, w); s += w * w; }); s = Math.sqrt(s) || 1; m.forEach((v, j) => m.set(j, v / s)); return m; };
+    const X = toks.map(vec), sp = (a, b) => { let s = 0; const [p, q] = a.size < b.size ? [a, b] : [b, a]; p.forEach((v, j) => { const w = q.get(j); if (w) s += v * w; }); return s; };
+    const G = X.map(a => X.map(b => sp(a, b))), eg = jacobiEig(G);
+    const St = QA.map(([qq]) => { const qv = vec(analyzer(qq)); return X.map(x => sp(qv, x)); });
+    return { CH, n, St, eg }; }
+  function scoresOf(ix, kind, r) { if (kind === 'tfidf') return ix.St;
+    const rr = Math.min(r, ix.n), S = ix.eg.vals.slice(0, rr).map(v => Math.sqrt(Math.max(v, 0))), U = ix.eg.vecs.slice(0, rr);
+    const Dr = M.range(0, ix.n).map(j => unit(U.map((u, k) => u[j] * S[k])));
+    return ix.St.map(st => { const qr = U.map((u, k) => dot(st, u) / S[k]), nq = Math.max(nrm(qr), 1e-12), sd = Dr.map(dv => dot(qr, dv) / nq); return kind === 'lsa' ? sd : sd.map((v, j) => 0.5 * st[j] + 0.5 * v); }); }
+  const bigr = t => new Set(analyzer(t).filter(b => b.length === 2));
+  function generate(qq, texts) { const qb = bigr(qq); let best = '', bs = -1; texts.forEach(ch => sents(ch).forEach(s2 => { let sc = 0; bigr(s2).forEach(b => { if (qb.has(b)) sc++; }); if (sc > bs) { bs = sc; best = s2; } })); return best; }
+  function ragEval(ix, Sc, ks) { const out = {}; ks.forEach(k => { let rec = 0, acc = 0, viol = 0; QA.forEach(([qq, di, ans], qi) => { const top = topK(Sc[qi], k), hit = top.some(j => ix.CH[j].di === di && ix.CH[j].t.includes(ans)), a = generate(qq, top.map(j => ix.CH[j].t)).includes(ans); rec += hit; acc += a; if (a && !hit) viol++; }); out[k] = { rec: rec / QA.length, acc: acc / QA.length, viol }; }); return out; }
+  const RAGIX = {};
+  const ragIndex = size => (RAGIX[size] || (RAGIX[size] = tfidfIndex(size)));
+  (function () {
+    const s = { kind: 'tfidf', size: 1, r: 16, k: 3, q: 2 }, KS = [1, 2, 3, 4, 5, 6, 7, 8];
+    const ro = SC.readout('ro-rag');
+    SC.segmented('ctl-rag', { label: '检索器', options: [{ value: 'tfidf', label: 'TF-IDF' }, { value: 'lsa', label: 'LSA' }, { value: 'hybrid', label: '混合' }], value: s.kind, onChange: v => { s.kind = v; up(); } });
+    SC.segmented('ctl-rag', { label: '块大小', options: [{ value: 1, label: '1 句' }, { value: 2, label: '2 句' }, { value: 99, label: '整篇' }], value: s.size, onChange: v => { s.size = +v; up(); } });
+    SC.slider('ctl-rag', { label: 'LSA 维数 $r$', min: 2, max: 23, step: 1, value: s.r, onInput: v => { s.r = v; up(); } });
+    SC.slider('ctl-rag', { label: '右图的 $k$', min: 1, max: 8, step: 1, value: s.k, onInput: v => { s.k = v; chB.update(); } });
+    SC.select('ctl-rag', { label: '问题', options: QA.map((q, i) => ({ value: i, label: `Q${i + 1} ${q[0].length > 9 ? q[0].slice(0, 9) + '…' : q[0]}` })), value: s.q, onChange: v => { s.q = +v; chK.update(); } });
+    function up() { chK.update(); chB.update(); }
+    const chK = SC.chart('ch-rag-k', P => { const ix = ragIndex(s.size), Sc = scoresOf(ix, s.kind, s.r), ev = ragEval(ix, Sc, KS);
+      const [qq, di, ans] = QA[s.q], top = topK(Sc[s.q], 3), gen = generate(qq, top.map(j => ix.CH[j].t)), esc = t => t.replace(/</g, '&lt;'), short = t => esc(t.length > 46 ? t.slice(0, 46) + '…' : t);
+      ro.set(`<b>${esc(qq)}</b>（答案：${esc(ans)}）<br>${top.map((j, i) => `${i + 1}. ${ix.CH[j].di === di && ix.CH[j].t.includes(ans) ? '✅' : '·'} ${short(ix.CH[j].t)}（分数 ${Sc[s.q][j].toFixed(3)}）`).join('<br>')}<br>抽取（$k=3$）：${esc(gen)} ${gen.includes(ans) ? '✅ 答对' : '❌ 答错'} &nbsp;·&nbsp; 当前配置共 ${ix.n} 块；recall@1 $=${F(ev[1].rec, 3)}$，答对率 $${F(ev[1].acc, 3)}$；违反「答对 ≤ 召回」的问题数 ${M.sum(KS.map(k => ev[k].viol))}`);
+      return { data: [{ x: KS, y: KS.map(k => ev[k].rec), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: 'recall@k' }, { x: KS, y: KS.map(k => ev[k].acc), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '答对率' }],
+        layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '检索的块数 k' }, dtick: 1 }, yaxis: { title: { text: '比例' }, range: [0, 1.05] } } }; });
+    const chB = SC.chart('ch-rag-b', P => { const lab = [], rec = [], acc = [];
+      [['tfidf', 'TF-IDF'], ['lsa', 'LSA'], ['hybrid', '混合']].forEach(([kd, kn]) => [[1, '1句'], [2, '2句'], [99, '整篇']].forEach(([sz, sn]) => { const ix = ragIndex(sz), ev = ragEval(ix, scoresOf(ix, kd, s.r), [s.k]); lab.push(kn + '·' + sn); rec.push(ev[s.k].rec); acc.push(ev[s.k].acc); }));
+      return { data: [{ type: 'bar', x: lab, y: rec, name: `recall@${s.k}`, marker: { color: SC.alpha(P.c[0], 0.45) } }, { type: 'bar', x: lab, y: acc, name: '答对率', marker: { color: P.c[1] } }], layout: { barmode: 'group', legend: { orientation: 'h', y: 1.12 }, yaxis: { title: { text: '比例' }, range: [0, 1.05] }, xaxis: { tickangle: -30 } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'b04', label: 'B04 分类基础', x: 9, y: 12, chapter: 'B04', tip: 'softmax 交叉熵 = InfoNCE 的骨架；K 近邻 = 精确检索' },
+    { id: 'b06', label: 'B06 决策树', x: 9, y: 38, chapter: 'B06', tip: '熵与信息增益 → 互信息下界' },
+    { id: 'b08', label: 'B08 聚类', x: 9, y: 64, chapter: 'B08', tip: 'k-means：IVF 的粗量化器、PQ 的码本' },
+    { id: 'b09', label: 'B09 降维', x: 9, y: 90, chapter: 'B09', tip: 'PCA / SVD：LSA 与「只看方差」的表示' },
+    { id: 'self', label: 'C15 表示学习与检索', x: 45, y: 50, self: true, tip: 'InfoNCE、alignment/uniformity、ANN、RAG' },
+    { id: 'b15', label: 'B15 Transformer', x: 80, y: 12, chapter: 'B15', tip: '注意力 = 对键的软检索；温度 ↔ √d 缩放；Transformer 作编码器' },
+    { id: 'b16', label: 'B16 生成模型', x: 80, y: 38, chapter: 'B16', tip: 'VAE：生成式表示学习；KL ≥ 0' },
+    { id: 'b02', label: 'B02 模型评估', x: 80, y: 64, chapter: 'B02', tip: 'precision / recall → precision@k / recall@k' },
+    { id: 'c13', label: 'C13 大语言模型 I', x: 80, y: 90, chapter: 'C13', tip: 'RAG：不改参数地给 LLM 补充知识' },
+  ], [
+    { from: 'b04', to: 'self' }, { from: 'b06', to: 'self' }, { from: 'b08', to: 'self' }, { from: 'b09', to: 'self' },
+    { from: 'b15', to: 'self' }, { from: 'b16', to: 'self' }, { from: 'b02', to: 'self' }, { from: 'self', to: 'c13' },
+  ], { height: 330 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-c15', () => {
+    const rows = [], R = SC.rng(1501);
+    const U = [[1, 0], [0.6, 0.8], [-0.8, 0.6]], V = [[0.8, 0.6], [0, 1], [-0.6, 0.8]], S = U.map(a => V.map(b => dot(a, b))), r = nce(S, 0.5);
+    rows.push({ name: '3.2 算例：$\\mathcal L=0.5631$（Python [1]）', analytic: 0.5631, numeric: r.L, tol: 5e-5 });
+    rows.push({ name: '3.2 算例：$\\ell_2=1.0045$', analytic: 1.0045, numeric: r.ell[1], tol: 5e-5 });
+    { const h = 1e-6, j = 0, S2 = S.map(x => x.slice()); S2[1][j] += h; const S3 = S.map(x => x.slice()); S3[1][j] -= h; const fd = (nce(S2, 0.5).ell[1] - nce(S3, 0.5).ell[1]) / (2 * h);
+      rows.push({ name: '梯度 $\\partial\\ell_2/\\partial s_{21}=(p_{21}-0)/\\tau=1.0087$：有限差分', analytic: r.P[1][0] / 0.5, numeric: fd, tol: 1e-6 }); }
+    { const Wd = makeWorld(R), Rb = SC.rng(9), { c } = sampleC(Wd, Rb, 8), Xa = c.map(ci => view(Wd, ci, Rb)), Xb = c.map(ci => view(Wd, ci, Rb)), W = M.range(0, 3).map(() => M.range(0, DX).map(() => R.normal())), g = lossGrad(W, Xa, Xb, 0.3).gW[2][5];
+      const h = 1e-6, Wp = W.map(x => x.slice()), Wm = W.map(x => x.slice()); Wp[2][5] += h; Wm[2][5] -= h;
+      rows.push({ name: '$\\partial\\mathcal L/\\partial W_{3,6}$：解析 vs 有限差分', analytic: g, numeric: (lossGrad(Wp, Xa, Xb, 0.3).L - lossGrad(Wm, Xa, Xb, 0.3).L) / (2 * h), tol: 1e-6 }); }
+    rows.push({ name: '温度 $\\tau=50$：$\\mathcal L\\approx\\log N-\\overline{(s^+-\\bar s)}/\\tau$', analytic: Math.log(3) - M.mean(S.map((row, i) => row[i] - M.mean(row))) / 50, numeric: nce(S, 50).L, tol: 2e-4 });
+    rows.push({ name: '温度 $\\tau=0.005$：$\\tau\\mathcal L\\to$ 平均 hinge $=0.16/3$', analytic: 0.16 / 3, numeric: 0.005 * nce(S, 0.005).L, tol: 2e-3 });
+    rows.push({ name: '习题 1：$\\mathcal L=0.4846$', analytic: 0.4846, numeric: nce([[0.9, 0.1], [0.3, 0.5]], 1).L, tol: 5e-5 });
+    { const l = t => { const a = [0.6, 0.7, 0.2, -0.1].map(v => v / t); return lse(a) - a[0]; }; rows.push({ name: '习题 3：$\\tau=0.02$ 时精确值 5.0067', analytic: 5.0067, numeric: l(0.02), tol: 5e-4 }); rows.push({ name: '习题 3：$\\tau=20$ 时精确值 1.3740', analytic: 1.374, numeric: l(20), tol: 5e-4 }); }
+    { const rho = 0.9, d = 4, I = -0.5 * d * Math.log(1 - rho * rho), b = gaussBound(rho, d, 64, 16384, R), lb = Math.log(64) - b.L; rows.push({ name: '下界 $\\le\\min(I,\\log N)$（$\\rho=0.9,d=4,N=64$；记为 $\\min(0,\\min(I,\\log N)-\\text{下界}+3\\text{se})$）', analytic: 0, numeric: Math.min(0, Math.min(I, Math.log(64)) - lb + 3 * b.se), tol: 0 }); }
+    { const rho = 0.3, d = 2, I = -0.5 * d * Math.log(1 - rho * rho), b = gaussBound(rho, d, 256, 16384, R); rows.push({ name: '$\\rho=0.3,d=2,N=256$：$\\log N-\\mathcal L\\approx I=0.0943$', analytic: I, numeric: Math.log(256) - b.L, tol: 0.012 }); }
+    { let s = 0; const B = 200000; for (let i = 0; i < B; i++) { const u = unit([R.normal(), R.normal(), R.normal()]), v = unit([R.normal(), R.normal(), R.normal()]); s += Math.exp(-2 * ((u[0] - v[0]) ** 2 + (u[1] - v[1]) ** 2 + (u[2] - v[2]) ** 2)); } rows.push({ name: '习题 4：$\\mathbb S^2$ 上均匀分布的 uniformity $=\\log\\frac{1-e^{-8}}8=-2.0797$', analytic: UNIF_S2, numeric: Math.log(s / B), tol: 0.01 }); }
+    { const d = 50, c = M.range(0, 20000).map(() => dot(unit(M.range(0, d).map(() => R.normal())), unit(M.range(0, d).map(() => R.normal())))); rows.push({ name: '随机单位向量余弦的方差 $=1/d$（$d=50$）', analytic: 1 / d, numeric: M.variance(c), tol: 0.0012 }); }
+    { const d = 500, q = M.range(0, d).map(() => R.normal()), D = M.range(0, 3000).map(() => { let s = 0; for (let t = 0; t < d; t++) s += (R.normal() - q[t]) ** 2; return Math.sqrt(s); }); rows.push({ name: '距离的变异系数 $\\approx\\sqrt{3/(8d)}$（$d=500$）', analytic: Math.sqrt(3 / 4000), numeric: M.sd(D) / M.mean(D), tol: 0.0025 }); }
+    rows.push({ name: '单位向量：$\\|\\bm x-\\bm q\\|^2=2-2\\bm x\\T\\bm q$', analytic: 2 - 2 * dot(unit([1, 2, 3]), unit([-1, 0.5, 2])), numeric: (() => { const a = unit([1, 2, 3]), b = unit([-1, 0.5, 2]); return a.reduce((s, v, i) => s + (v - b[i]) ** 2, 0); })(), tol: 1e-12 });
+    { const d = 32, xa = unit(M.range(0, d).map(() => R.normal())); let e = M.range(0, d).map(() => R.normal()); const c0 = dot(e, xa); e = unit(e.map((v, i) => v - c0 * xa[i])); const xb = xa.map((v, i) => Math.cos(Math.PI / 3) * v + Math.sin(Math.PI / 3) * e[i]);
+      let same = 0, same8 = 0; const B = 40000; for (let i = 0; i < B; i++) { const h = M.range(0, d).map(() => R.normal()); if (Math.sign(dot(h, xa)) === Math.sign(dot(h, xb))) same++; }
+      for (let i = 0; i < 20000; i++) { let ok = true; for (let k = 0; k < 4; k++) { const h = M.range(0, d).map(() => R.normal()); if (Math.sign(dot(h, xa)) !== Math.sign(dot(h, xb))) { ok = false; break; } } if (ok) same8++; }
+      rows.push({ name: 'LSH：$\\theta=60°$ 时单比特碰撞概率 $1-\\theta/\\pi=2/3$', analytic: 2 / 3, numeric: same / B, tol: 0.008 });
+      rows.push({ name: 'LSH 放大：$b=4$ 位同桶的概率 $p^4=(2/3)^4$', analytic: (2 / 3) ** 4, numeric: same8 / 20000, tol: 0.01 }); }
+    rows.push({ name: '习题 5：$45°$、$b=8$、$L=10$ 时成为候选的概率 0.652', analytic: 0.6518, numeric: 1 - (1 - 0.75 ** 8) ** 10, tol: 5e-4 });
+    { const n = 200, d = 8, X = new Float64Array(n * d); for (let i = 0; i < n * d; i++) X[i] = R.normal(); const pq = pqBuild(X, n, d, 4, 8, R), q = M.range(0, d).map(() => R.normal()), apx = pqADC(pq, q), i0 = 17;
+      const rec = M.range(0, d).map(t => { const m = Math.floor(t / 2); return pq.books[m][pq.codes[m][i0] * 2 + (t % 2)]; });
+      rows.push({ name: 'PQ：ADC 查表之和 $=\\|\\bm q-\\tilde{\\bm x}\\|^2$', analytic: rec.reduce((s, v, t) => s + (q[t] - v) ** 2, 0), numeric: apx[i0], tol: 1e-10 });
+      const x0 = M.range(0, d).map(t => X[i0 * d + t]), dtrue = Math.sqrt(x0.reduce((s, v, t) => s + (q[t] - v) ** 2, 0)), dap = Math.sqrt(apx[i0]), qe = Math.sqrt(x0.reduce((s, v, t) => s + (v - rec[t]) ** 2, 0));
+      rows.push({ name: 'PQ：$|\\,\\|\\bm q-\\bm x\\|-\\|\\bm q-\\tilde{\\bm x}\\|\\,|\\le\\|\\bm x-\\tilde{\\bm x}\\|$（记为 $\\min(0,\\text{右}-\\text{左})$）', analytic: 0, numeric: Math.min(0, qe - Math.abs(dtrue - dap)), tol: 0 }); }
+    rows.push({ name: 'IVF：最优 $n_{\\text{list}}=\\sqrt{n_{\\text{probe}}n}$（$n=10^8$，$n_{\\text{probe}}=16$）为 40 000', analytic: 40000, numeric: (() => { let best = 1, bc = Infinity; for (let c = 1000; c <= 100000; c += 100) { const v = c + 16e8 / c; if (v < bc) { bc = v; best = c; } } return best; })(), tol: 0 });
+    { const q = [3, 4, 0], D = [[4, 3, 0], [1, 2, 2], [8, 4, 4], [0, 0, 1], [2, 1, 2]], cs = D.map(d => dot(q, d) / (nrm(q) * nrm(d)));
+      rows.push({ name: '3.7 算例：$\\cos(\\bm q,\\bm d_3)=40/(5\\sqrt{96})=0.8165$', analytic: 0.8165, numeric: cs[2], tol: 5e-5 });
+      const oc = topK(cs, 5).map(i => i + 1), od = topK(D.map(d => dot(q, d)), 5).map(i => i + 1), posC = [1, 5].map(t => oc.indexOf(t) + 1), posD = [1, 5].map(t => od.indexOf(t) + 1);
+      rows.push({ name: '3.9 算例：余弦排序 nDCG@3 $=0.6131$', analytic: 0.6131, numeric: metricsOf(posC, 2, 3).nDCG, tol: 5e-5 });
+      rows.push({ name: '3.9 算例：余弦排序 nDCG@5 $=0.8772$', analytic: 0.8772, numeric: metricsOf(posC, 2, 5).nDCG, tol: 5e-5 });
+      rows.push({ name: '3.9 算例：点积排序 nDCG@3 $=0.3869$，RR $=0.5$（两者之和 0.8869）', analytic: 0.8869, numeric: metricsOf(posD, 2, 3).nDCG + metricsOf(posD, 2, 3).RR, tol: 5e-5 }); }
+    rows.push({ name: '习题 7：nDCG@5 $=0.5307$（相关排名 2、3、7）', analytic: 0.5307, numeric: (1 / Math.log2(3) + 1 / Math.log2(4)) / (1 + 1 / Math.log2(3) + 0.5), tol: 5e-5 });
+    rows.push({ name: '自测 3.9(a)：单个相关文档在第 3 位，nDCG@5 $=0.5$', analytic: 0.5, numeric: metricsOf([3], 1, 5).nDCG, tol: 1e-12 });
+    { const ix = ragIndex(1), ev = ragEval(ix, scoresOf(ix, 'tfidf', 16), [1]); rows.push({ name: 'Python [6]：TF-IDF、1 句一块的 recall@1 $=0.947$', analytic: 0.947, numeric: ev[1].rec, tol: 6e-4 }); }
+    { const ix = ragIndex(99), ev = ragEval(ix, scoresOf(ix, 'tfidf', 16), [1]); rows.push({ name: 'Python [6]：TF-IDF、整篇一块的答对率@1 $=0.816$', analytic: 0.816, numeric: ev[1].acc, tol: 6e-4 }); }
+    { const ix = ragIndex(99), ev = ragEval(ix, scoresOf(ix, 'lsa', 16), [1]); rows.push({ name: 'Python [6]：LSA（$r=16$）、整篇一块的 recall@1 $=0.921$', analytic: 0.921, numeric: ev[1].rec, tol: 6e-4 }); }
+    { let viol = 0; [1, 2, 99].forEach(sz => ['tfidf', 'lsa', 'hybrid'].forEach(kd => { const ix = ragIndex(sz), ev = ragEval(ix, scoresOf(ix, kd, 16), [1, 3, 5, 8]); [1, 3, 5, 8].forEach(k => { viol += ev[k].viol; }); })); rows.push({ name: 'RAG：所有配置下「答对但未召回」的问题数 = 0', analytic: 0, numeric: viol, tol: 0 }); }
+    return rows;
+  });
+});
+
+</script>
+</body>
+</html>

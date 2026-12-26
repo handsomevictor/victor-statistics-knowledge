@@ -1,0 +1,2050 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D08 统计套利与配对交易 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="D08">
+<main>
+
+<h1>D08 统计套利与配对交易：把「两个价格之差」当作一个会回家的随机过程</h1>
+<p class="subtitle">BTC 现货与永续合约几乎同步跳动；ETH 和可以按 1:1 赎回成 ETH 的质押代币，长期贴在一起；两个同类公链代币常常同涨同跌。如果两者的价差总会回到某个平均水平，就可以在价差高时做空它、低时做多它，而不用猜市场往哪边走。这叫配对交易（pairs trading），推广到很多资产就是统计套利。难点全在统计：一起动不等于会回来；两边各买卖多少；回来得多快，估得准不准；偏离多大才值得付成本去交易；关系什么时候已经断了；从很多对里挑出的「最好的一对」，有多少是运气。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>收益高度相关的两个代币，价差一定会回来吗？</td><td>相关 vs 协整</td><td>2</td></tr>
+<tr><td>价差怎么构造？对冲比率用 $y$ 对 $x$ 还是 $x$ 对 $y$ 回归？</td><td>最小二乘（OLS）的方向不对称、总最小二乘</td><td>3.1</td></tr>
+<tr><td>怎么检验价差是平稳的？为什么不能用普通 ADF 临界值？</td><td>伪回归、Engle–Granger 两步法、MacKinnon 临界值、Johansen 概述</td><td>3.2</td></tr>
+<tr><td>价差回复有多快？估计有多准？</td><td>OU 过程、AR(1) 精确离散化、半衰期、Kendall 偏差、bootstrap 区间</td><td>3.3</td></tr>
+<tr><td>开仓阈值定多少？</td><td>OU 首达时间、更新–报酬定理、最优阈值（Bertram 思路）</td><td>3.4</td></tr>
+<tr><td>关系断了怎么办？成本、资金费率、借币成本怎么进模型？</td><td>止损、结构断裂、持仓成本</td><td>3.5–3.6</td></tr>
+<tr><td>对冲比率在漂移怎么办？</td><td>滚动 OLS、卡尔曼滤波</td><td>3.7</td></tr>
+<tr><td>回测里的好结果有多少是挑出来的？多资产怎么做？</td><td>多重检验、样本外衰减、PCA 残差套利</td><td>3.8–3.9</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">平稳性、AR(1) 与半衰期（<a href="A14-time-series-1.html">A14</a>）</div>
+  <p>配对交易需要价差「有家可回」。平稳就是这个意思：均值、方差不随时间变，两个时刻之间的协方差只看它们隔了多久。</p>
+  <p>最简单的例子是一阶自回归，记作 AR(1)：$x_t=c+\phi x_{t-1}+\varepsilon_t$。今天的值 = 常数 + 昨天的 $\phi$ 倍 + 新冲击 $\varepsilon_t$。冲击独立同分布，均值 0、方差 $\sigma_\varepsilon^2$。$|\phi|\lt1$ 时它平稳：</p>
+  <ul>
+    <li>均值 $\mu=c/(1-\phi)$，方差 $\sigma_\varepsilon^2/(1-\phi^2)$，相隔 $k$ 期的自相关 $\rho_k=\phi^k$。</li>
+    <li>每过一期，偏离均值的部分平均只剩 $\phi$ 倍。$0\lt\phi\lt1$ 时，缩小一半所需的期数叫半衰期，等于 $\ln0.5/\ln\phi$。</li>
+  </ul>
+  <p>$\phi=1$ 时是随机游走：方差随时间线性增长，没有可以「回去」的均值。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">单位根检验（<a href="A14-time-series-1.html">A14</a>）</div>
+  <p>怎么判断一个序列会往回走，还是随机游走？Dickey–Fuller（DF）检验看它偏高之后，下一步是不是倾向于下跌。做法是回归 $\Delta x_t=c+\gamma x_{t-1}+e_t$，其中 $\gamma=\phi-1$。检验 $H_0:\gamma=0$（随机游走，也叫有单位根）对 $H_1:\gamma\lt0$（会往回走）。</p>
+  <p>统计量是 $t_{\hat\gamma}$，越负越支持「会往回走」。它在原假设下不服从平常的 $t$ 分布，而是整体偏左。所以带常数时 5% 临界值约 $-2.86$，不是 $-1.645$。增广 DF（ADF）在回归里再加入 $\Delta x_{t-1},\dots,\Delta x_{t-k}$，把短期自相关吸收掉。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">协整与误差修正（<a href="A15-time-series-2.html">A15</a>）</div>
+  <p>协整说的是：两个序列各自到处漂，但它们的某个组合不漂。先认识两个记号。I(1) 指本身不平稳、差分一次就平稳的序列，价格多半如此；I(0) 指已经平稳的序列。若 $x_t,y_t$ 都是 I(1)，而存在 $\beta$ 使 $y_t-\beta x_t$ 是 I(0)，则二者协整。</p>
+  <p>检验用 Engle–Granger 两步法：先用 OLS 估计 $y_t=\alpha+\beta x_t+u_t$，再对残差做 ADF。临界值要用更严格的，两个变量时 5% 约 $-3.34$。</p>
+  <p>Granger 表示定理说，协整的序列可以写成误差修正形式 $\Delta y_t=c+\gamma(y_{t-1}-\beta x_{t-1})+\dots$。括号里是昨天的偏离，$\gamma\lt0$ 表示今天会修正掉其中一部分，$|\gamma|$ 越大修正越快。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">OU 过程与 AR(1) 离散化（<a href="D03-stochastic-calculus.html">D03</a> 系统讲授；这里把要用的部分讲完整）</div>
+  <p>AR(1) 按天跳，Ornstein–Uhlenbeck（OU）过程是它的连续时间版本，可以想成带弹簧的随机游走：</p>
+  $$\d S_t=\kappa(\theta-S_t)\,\d t+\sigma\,\d W_t$$
+  <p>第一项是弹簧。$\theta$ 是长期均值，$S$ 高于 $\theta$ 时向下拉，低于时向上拉，偏离越大拉力越大；$\kappa\gt0$ 是弹簧的硬度，也就是回复速度，单位是 1/天。第二项是随机扰动。$\sigma\gt0$ 是瞬时波动率，$W_t$ 是布朗运动：增量 $W_{t+\Delta}-W_t\sim\N(0,\Delta)$，不重叠的增量相互独立。</p>
+  <p>每隔 $\Delta$ 看它一次，得到的<strong>恰好</strong>是一个 AR(1)：</p>
+  $$S_{t+\Delta}=\theta+(S_t-\theta)e^{-\kappa\Delta}+\eta_t,\qquad \eta_t\sim\N\!\Big(0,\ \sigma^2\frac{1-e^{-2\kappa\Delta}}{2\kappa}\Big).$$
+  <p>式子说：过了 $\Delta$ 天，原来的偏离 $S_t-\theta$ 只剩 $e^{-\kappa\Delta}$ 倍，再加上这段时间的新冲击 $\eta_t$。所以 AR(1) 的系数是 $b=e^{-\kappa\Delta}$，截距是 $a=\theta(1-b)$。平稳方差是 $\sigma^2/(2\kappa)$，半衰期是 $\ln2/\kappa$。反过来，对价差做 AR(1) 回归得到 $\hat a,\hat b,\hat\sigma_\eta$，就能换算出 $\hat\kappa,\hat\theta,\hat\sigma$，3.3 节会逐行推导。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">卡尔曼滤波与动态 β（<a href="C04-state-space-kalman.html">C04</a>）</div>
+  <p>$\beta$ 看不见，而且每天可能挪一点，怎么跟踪它？先写下两条假设：$\beta_t=\beta_{t-1}+w_t$，$w_t\sim\N(0,q)$，说 $\beta$ 每天随机挪一小步；$y_t=H_t\beta_t+v_t$，$v_t\sim\N(0,r)$，说我们只能看到带噪声的 $y_t$。$H_t$ 是已知的数，本章里就是另一个代币的对数价格。</p>
+  <p>卡尔曼滤波每来一个观测做两件事，$P$ 表示对 $\beta$ 的估计有多不确定：</p>
+  <ul>
+    <li>预测：$P_t^-=P_{t-1}+q$。过了一天，不确定性增加一点。</li>
+    <li>更新：$K_t=P_t^-H_t/(H_t^2P_t^-+r)$，$\hat\beta_t=\hat\beta_{t-1}+K_t(y_t-H_t\hat\beta_{t-1})$，$P_t=(1-K_tH_t)P_t^-$。括号 $y_t-H_t\hat\beta_{t-1}$ 是预测误差，叫新息；增益 $K_t$ 决定用它把估计改多少。</li>
+  </ul>
+  <p>$q/r$ 越大，跟得越快，也越嘈杂。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Bootstrap 与多重检验（<a href="A10-resampling.html">A10</a>、<a href="A09-multiple-testing.html">A09</a>）</div>
+  <p>Bootstrap 回答「换一批样本，估计值会晃多少」：从手上的数据重抽很多次，看估计值怎么变。时间序列不能把日子打乱了抽，A10 用的是一次抽一整段的块 bootstrap。本章用另一种，叫残差 bootstrap：先拟合模型，再重抽残差、递推出新序列，见 3.3 节。</p>
+  <p>多重检验提醒你：试得多了，总有一个看起来很好。同时做 $M$ 个独立的 5% 检验，即使原假设全都成立，至少一个「显著」的概率也有 $1-0.95^M$，$M=20$ 时约 64%。挑回测也一样。回测好坏常用夏普比率来量：平均收益除以收益的标准差，再换算成年化。一个毫无优势的策略，真实夏普是 0，但用几年数据算出来的数会在 0 附近晃，晃动的标准差约为 $1/\sqrt{\text{年数}}$。</p>
+  <p>所以，从 $N$ 个毫无优势的策略里挑回测最好的一个，它的夏普平均约为 $\E[\max_{i\le N}Z_i]/\sqrt{\text{年数}}$，$Z_i$ 是独立的标准正态。$N\to\infty$ 时 $\E[\max Z_i]\sim\sqrt{2\ln N}$。这个近似偏大，而且靠拢得很慢：$N=10$ 时它给出 2.15，实际是 1.54；$N=200$ 时给出 3.26，实际是 2.75。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>配对交易</td><td>pairs trading</td><td>做多一个、按对冲比率做空另一个，押注价差回归</td></tr>
+<tr><td>统计套利</td><td>statistical arbitrage</td><td>靠历史上的统计关系赚相对涨跌的钱。关系可能失效，所以有风险，不是真正的无风险套利</td></tr>
+<tr><td>价差</td><td>spread</td><td>$s_t=\ln P^y_t-\beta\ln P^x_t$（本章默认用对数价格）。和盘口的买卖价差不是一回事</td></tr>
+<tr><td>对冲比率</td><td>hedge ratio</td><td>每 1 美元 $y$ 配多少美元 $x$，也就是 $\beta$</td></tr>
+<tr><td>I(1) / I(0)</td><td>integrated of order 1 / 0</td><td>I(1)：到处漂，差分一次才平稳，例如对数价格。I(0)：本身就平稳</td></tr>
+<tr><td>协整</td><td>cointegration</td><td>两个 I(1) 序列各自到处漂，但它们的某个线性组合平稳</td></tr>
+<tr><td>超相合</td><td>superconsistent</td><td>估计误差按 $1/n$ 缩小，比通常的 $1/\sqrt n$ 快</td></tr>
+<tr><td>伪回归</td><td>spurious regression</td><td>两个毫无关系的 I(1) 序列，直接用价格水平回归，却得到「显著」的结果</td></tr>
+<tr><td>Engle–Granger 两步法（EG）</td><td>Engle–Granger two-step</td><td>先 OLS 求价差，再做 ADF，用 EG 专用临界值</td></tr>
+<tr><td>总最小二乘 / 正交回归</td><td>total least squares (TLS)</td><td>让各点到直线的垂直距离的平方和最小，得到的就是第一主成分方向</td></tr>
+<tr><td>OU 过程</td><td>Ornstein–Uhlenbeck process</td><td>带弹簧的随机游走：$\d S=\kappa(\theta-S)\d t+\sigma\d W$</td></tr>
+<tr><td>半衰期</td><td>half-life</td><td>偏离平均缩小一半所需的时间，$\ln2/\kappa$</td></tr>
+<tr><td>z 分数</td><td>z-score</td><td>价差离均值有几个标准差：$z_t=(s_t-\hat\theta)/\hat\sigma_{\text{eq}}$</td></tr>
+<tr><td>首达时间</td><td>first passage time</td><td>第一次到达某水平的时刻</td></tr>
+<tr><td>更新–报酬定理</td><td>renewal–reward theorem</td><td>同样的事一轮轮重复时，长期每天赚多少 = 每轮平均赚多少 / 每轮平均多长</td></tr>
+<tr><td>Sharpe（夏普比率）</td><td>Sharpe ratio</td><td>平均收益除以收益的标准差，本章都是年化的。每承担一份波动，换来多少收益</td></tr>
+<tr><td>资金费率</td><td>funding rate</td><td>永续合约多空定期互付的费用，为正时多头付</td></tr>
+<tr><td>结构断裂</td><td>structural break</td><td>均值、回复速度或 β 的持久改变</td></tr>
+<tr><td>新息</td><td>innovation</td><td>今天的观测减去昨天对它的预测。3.7 节拿它当价差来交易</td></tr>
+<tr><td>s 分数（PCA 残差）</td><td>s-score</td><td>去掉共同因子后的累计残差，拟合 OU 后标准化</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A11：OLS 的公式与标准误</li>
+      <li>A14 / A15：平稳性、AR(1)、单位根、协整</li>
+      <li>C04：卡尔曼滤波</li>
+      <li>A09 / A10 / B18：多重检验、bootstrap、回测过拟合</li>
+      <li>A16：主成分分析（PCA，只在 3.9 用到）</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>区分「相关」和「协整」，解释为什么前者不足以支撑配对交易</li>
+      <li>手算对冲比率与价差，说明 OLS 方向的影响，必要时改用总最小二乘</li>
+      <li>做 Engle–Granger 检验，并用模拟得到正确的临界值</li>
+      <li>由 AR(1) 回归换算 OU 参数与半衰期，量化并校正小样本偏差</li>
+      <li>由 OU 首达时间算出不同阈值的期望持有期、交易频率与单位时间收益，在成本下选阈值</li>
+      <li>用卡尔曼滤波跟踪漂移的对冲比率，识别选择偏差与关系断裂</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一起跳舞的醉汉和被狗绳拴住的狗</h2>
+<p>先看三类常见的加密「配对」。把它们拴在一起的力量，强弱各不相同：</p>
+<ul>
+  <li><strong>BTC 现货与永续合约。</strong>永续合约没有到期日，靠资金费率把价格拉回现货。合约价高于现货时，费率通常为正，多头付钱给空头。于是有人「做空合约、买入现货」去收这笔钱，顺手把价差压了回来。一份合约对应一份现货，所以对冲比率是 1 对 1，不用估计。这是三类里拴得最紧的。</li>
+  <li><strong>ETH 与流动性质押代币（stETH 一类）。</strong>赎回通道畅通时，它可以按约 1:1 换回 ETH，所以价格比长期贴近 1。但这根绳子靠赎回通道撑着。2022 年 stETH 还不能提款，从 5 月起出现折价，持续了数月；开放提款之后，赎回也要排队。绳子很结实，但有时会被拉得很长。</li>
+  <li><strong>两个同类公链代币。</strong>它们受同样的情绪和板块轮动驱动，日收益相关可以很高，但没有任何机制保证价格比会回来。一个生态起飞、另一个停滞，价差就一去不回。这一类完全靠统计规律，也最容易失效。</li>
+</ul>
+<p>第三类的问题在于，相关和协整是两回事。<strong>相关</strong>说的是<em>收益</em>是否同步，也就是每一步是不是往同一边迈。<strong>协整</strong>说的是<em>价格水平</em>是否拴在一起，也就是走了很多步之后，两者的位置还离得近不近。</p>
+<p>两个醉汉一起跳舞，每一步的方向大致相同，但每一步都差一点点。没有什么把他们拉回来，这些小差别会越积越多，跳得越久离得越远。这是相关。醉汉牵着一条狗就不同了：狗也到处乱走，可绳子一绷紧就把它拉回来，走多久都不会离得太远。这是协整。</p>
+<p>「越积越多」可以算出来。两个代币的日波动率都是 $\sigma$，收益相关为 $\rho$，价格都是随机游走。价差 $y_t-x_t$ 每天变动的方差是 $\sigma^2+\sigma^2-2\rho\sigma^2$，也就是 $2\sigma^2(1-\rho)$。每天的变动互不相关，方差可以直接相加，所以 $t$ 天后价差的标准差是</p>
+$$\sigma\sqrt{2(1-\rho)t}$$
+<p>只要 $\rho$ 不等于 1，它就<strong>随时间无限增长</strong>。取 $\rho=0.95$、$\sigma=4\%$（年化约 76%）：价差一天只动约 1.26%，看起来几乎贴在一起；两年是 730 天，乘以 $\sqrt{730}\approx27$，标准差就到了约 34%。</p>
+<p>Python [1] 模拟了两对代币来对照。第一对是收益相关 0.95 的随机游走，第 730 天价差的标准差是 0.336，和理论值 0.342 接近。第二对是协整的，收益相关反而低一点，只有 0.91，价差的标准差却始终约为 0.050。再用 DF 检验问「价差会不会往回走」：第一对只有 5.4% 的时候回答「会」，差不多就是检验本身的误报率；第二对 100% 回答「会」。</p>
+<p>所以配对交易的第一条纪律是：<strong>不要用相关系数挑配对。</strong>相关系数告诉你几天之内两者是否一起动，对几个月后价差会不会回来，它什么也没说。要检验的是价差本身是否平稳。</p>
+
+<div class="viz" id="viz-corr">
+  <p class="viz-title"><span class="viz-no">图 1</span>相关 ≠ 协整</p>
+  <p class="viz-desc">这张图对比两种「看起来在一起」。代币 $x$ 是随机游走，日波动 4%。对 A 只有相关：$y^A$ 的日收益与 $x$ 的相关系数为 $\rho$，但它自己也是随机游走。对 B 是协整：$y^B=x+u$，价差 $u$ 会回到均值，平稳标准差 5%，半衰期可调。左图是三条累计对数收益（%），右图是两个价差 $y^A-x$ 与 $y^B-x$，横轴都是天数。</p>
+  <div class="controls" id="ctl-corr"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-corr-p"></div>
+    <div class="sc-chart" id="ch-corr-s"></div>
+  </div>
+  <div id="ro-corr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先看默认设置下的读数：哪一对的收益相关更高，哪一对的价差更稳？</li>
+      <li>把 $\rho$ 拉到 0.99，多次重新采样，看对 A 的价差。</li>
+      <li>把对 B 的半衰期从 10 天拉到 120 天。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>对 A 的收益相关约 0.95，高于对 B 的约 0.91。可是对 A 的价差越漂越远，两年里最高和最低常差几十个百分点；对 B 的价差一直在 0 附近来回，两年极差约 25–30%，大致是上下各 3 个平稳标准差。收益相关更高的那一对，反而不能做配对。</li>
+      <li>$\rho\to0.99$ 时，对 A 的价差漂得更慢，因为理论标准差 $\propto\sqrt{1-\rho}$（成正比）。但它依然没有回来的趋势：两年极差仍常有 15–35%，读数里的 DF 统计量通常高于 $-2.86$，说明检验看不出它会往回走。</li>
+      <li>对 B 的半衰期越长，价差看上去越像随机游走，两年数据里 DF 检验也越难认出它会回来。「协整但回得很慢」和「不协整」，在短样本里很难分清。3.3 节会讲这个问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>加密配对和传统市场的配对有几点不同。它 24/7 交易，没有收盘价，也没有隔夜跳空。波动率高数倍：股票年化 15–30%，主流代币 50–100%。做空主要靠永续合约，持仓期间要付或收资金费率。交易所分散，每一家都有对手方风险，也就是交易所自己出事的风险。最后，靠赎回、清算这类协议规则维持的关系，一旦失效，断裂会非常突然。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 价差构造与对冲比率</h3>
+<p>要交易价差，先得把它写成一个数，还要能用真实的买卖把它「持有」在手里。设 $x_t=\ln P^x_t$、$y_t=\ln P^y_t$ 为两个代币的对数价格，$\beta$ 是对冲比率，价差定义为</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">价差与价差头寸</div>
+  $$s_t=y_t-\alpha-\beta x_t .$$
+  <p>「做多 1 单位价差」= 买入 1 美元 $y$、卖出 $\beta$ 美元 $x$。一天的收益约为 $r^y_t-\beta r^x_t\approx\Delta y_t-\beta\Delta x_t=\Delta s_t$，$r$ 是简单收益。这里用对数收益 $\Delta\ln P$ 代替了 $r$，两者的差为 $O(r^2)$，日频下可忽略：涨 2% 时只差约 0.02%。</p>
+</div>
+<p>所以价差涨了多少，这个头寸就赚了多少，单位是「每 1 美元 $y$ 名义本金的收益」。价差高于均值时反过来做空它，等它回落，回落的幅度就是盈利。$\alpha$ 只是把价差整体上下平移，不影响买卖多少。</p>
+<p>$\beta$ 怎么定？最常见的做法是用对数价格做最小二乘：选 $\alpha,\beta$，让 $\sum_t(y_t-\alpha-\beta x_t)^2$ 最小。分别对 $\alpha$ 和 $\beta$ 求导，令导数为 0：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\frac{\partial}{\partial\alpha}:\ \sum_t(y_t-\alpha-\beta x_t) &= 0\ \Rightarrow\ \hat\alpha=\bar y-\hat\beta\bar x && \text{截距让残差均值为 0} \\
+\frac{\partial}{\partial\beta}:\ \sum_t(y_t-\bar y-\beta(x_t-\bar x))(x_t-\bar x) &= 0 && \text{代入 }\hat\alpha\text{ 后对 }\beta\text{ 求导} \\
+\hat\beta_{y|x} &= \frac{S_{xy}}{S_{xx}},\quad S_{xy}=\sum_t(x_t-\bar x)(y_t-\bar y),\ S_{xx}=\sum_t(x_t-\bar x)^2 && \text{解出 }\beta\text{，就是 A11 的 OLS 公式}
+\end{aligned}
+$$
+</div>
+<p>但为什么是 $y$ 对 $x$，而不是 $x$ 对 $y$？两个代币地位相同，没有谁天生该放在左边。反过来回归 $x_t=\gamma+\delta y_t+e_t$，得到 $\hat\delta_{x|y}=S_{xy}/S_{yy}$，其中 $S_{yy}=\sum_t(y_t-\bar y)^2$。它的意思是「每 1 美元 $x$ 配多少 $y$」，取倒数 $1/\hat\delta_{x|y}$，才能和 $\hat\beta_{y|x}$ 比。两者并不相等：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat\beta_{y|x}\cdot\hat\delta_{x|y} &= \frac{S_{xy}}{S_{xx}}\cdot\frac{S_{xy}}{S_{yy}}=\frac{S_{xy}^2}{S_{xx}S_{yy}}=r^2 && r\text{ 为样本相关系数} \\
+\Rightarrow\ \frac{1}{\hat\delta_{x|y}} &= \frac{\hat\beta_{y|x}}{r^2}\ \ge\ \hat\beta_{y|x} && \text{设 }S_{xy}\gt0\text{；}r^2\le1\text{，等号仅在点完全共线时成立}
+\end{aligned}
+$$
+</div>
+<p>$r$ 越低，两个答案差得越多。注意这里的 $r$ 是用对数价格的水平算的，不是第 2 节说的日收益相关。两个答案不同，原因是 OLS 只看<em>竖直</em>距离，把偏离全部算在左边那个变量头上，默认右边的变量没有误差。如果右边的变量其实也带噪声，估出的斜率就会偏向 0，这叫变量误差，D07 的 3.6 节推导过。换个方向，偏向 0 的就是另一个斜率。</p>
+<p>想对称地对待两边，可以用<strong>总最小二乘</strong>（TLS，也叫正交回归）。它让各点到直线的垂直距离的平方和最小。这里的垂直，是指和直线成直角，不是竖直方向。推导的思路是：先写出距离，再对 $\beta$ 求导，最后解一个二次方程。</p>
+<p>先看垂直距离怎么算。直线和水平方向的夹角记作 $\omega$，斜率就是 $\beta=\tan\omega$。从点向直线作垂线，垂直距离等于竖直距离乘以 $\cos\omega$，而 $\cos^2\omega=1/(1+\beta^2)$。所以垂直距离的平方，等于竖直距离的平方除以 $1+\beta^2$。直线是水平的时候，两种距离相等；直线越陡，垂直距离比竖直距离小得越多。</p>
+<div class="derive">
+$$
+\begin{aligned}
+d_t^2 &= \frac{\big((y_t-\bar y)-\beta(x_t-\bar x)\big)^2}{1+\beta^2} && \text{点到过均值点、斜率为 }\beta\text{ 的直线的距离平方：竖直距离的平方除以 }1+\beta^2 \\
+f(\beta)=\sum_td_t^2 &= \frac{S_{yy}-2\beta S_{xy}+\beta^2S_{xx}}{1+\beta^2} && \text{把平方展开，再对 }t\text{ 求和} \\
+f'(\beta)=0\ &\Leftrightarrow\ S_{xy}\beta^2+(S_{xx}-S_{yy})\beta-S_{xy}=0 && \text{令「分子的导数 × 分母 = 分子 × 分母的导数」，两边的 }\beta^3S_{xx}\text{ 抵消} \\
+\hat\beta_{\text{TLS}} &= \frac{(S_{yy}-S_{xx})+\sqrt{(S_{yy}-S_{xx})^2+4S_{xy}^2}}{2S_{xy}} && \text{求根公式；取使 }f\text{ 最小的根，}S_{xy}\gt0\text{ 时为正根}
+\end{aligned}
+$$
+</div>
+<p>第三行展开来看：约掉因子 2 之后，左边是 $(\beta S_{xx}-S_{xy})(1+\beta^2)$，右边是 $\beta(S_{yy}-2\beta S_{xy}+\beta^2S_{xx})$，移项合并就得到那个二次方程。</p>
+<p>这条直线正是样本协方差矩阵第一主成分的方向，也就是点云最长的那根轴（A16）。交换 $x,y$ 后，斜率恰好变成倒数，所以 TLS 与方向无关。它总落在 $\hat\beta_{y|x}$ 与 $1/\hat\delta_{x|y}$ 之间。代价是 TLS 隐含假设两边的噪声方差相等。单位相同并不保证这一点，两边噪声相差很大时，TLS 也会偏。</p>
+<p>方向问题在什么时候要紧？如果两者<strong>确实协整</strong>，样本够长就不要紧，因为 OLS 的 $\hat\beta$ 是「超相合」的（Stock 1987）。平常的估计，误差按 $1/\sqrt n$ 缩小，数据变成 4 倍，误差减半；这里按 $1/n$ 缩小，数据变成 4 倍，误差只剩四分之一。原因是 $x_t$ 会漂得很远，方差随时间增长。$\beta$ 只要偏一点，乘上很大的 $x_t$ 就会在残差里留下一大块，OLS 很容易发现。所以长样本下三种估计趋于一致，方向问题主要出现在样本短、噪声大的时候。</p>
+<p>如果两者不协整，用价格水平估出的 $\hat\beta$ 就不会收敛到任何固定的数，上面三种估计都一样。改用日收益回归，可以得到一个稳定的短期 β，但不管 β 取多少，价差都不会平稳。</p>
+<p>也可以干脆不估计，直接取 $\beta=1$。现货和永续合约本来就是 1 对 1。别的配对这样取，意思是两边买卖的金额相等，叫美元中性。它不保证价差平稳，好处是没有估计误差。</p>
+
+<div class="box example">
+  <div class="box-title">算例 1：6 个点的对冲比率与价差</div>
+  <p>两个公链代币自第 0 天起的累计对数收益（单位 %）：$x=(0,2,1,4,5,6)$，$y=(0,2,3,4,6,9)$。</p>
+  <p class="step"><b>第 1 步</b>均值 $\bar x=18/6=3$，$\bar y=24/6=4$。离差 $x-\bar x=(-3,-1,-2,1,2,3)$，$y-\bar y=(-4,-2,-1,0,2,5)$。</p>
+  <p class="step"><b>第 2 步</b>离差平方相加：$S_{xx}=9+1+4+1+4+9=28$，$S_{yy}=16+4+1+0+4+25=50$。对应相乘再相加：$S_{xy}=12+2+2+0+4+15=35$。</p>
+  <p class="step"><b>第 3 步</b>$y$ 对 $x$：$\hat\beta=35/28=1.25$，$\hat\alpha=4-1.25\times3=0.25$。$x$ 对 $y$：$\hat\delta=35/50=0.70$，换算 $1/\hat\delta=1.4286$。乘积 $1.25\times0.70=0.875=r^2$。</p>
+  <p class="step"><b>第 4 步</b>TLS：$S_{yy}-S_{xx}=22$，$\sqrt{22^2+4\times35^2}=\sqrt{5384}=73.376$，$\hat\beta_{\text{TLS}}=(22+73.376)/70=1.3625$，落在 1.25 与 1.4286 之间。</p>
+  <p class="step"><b>第 5 步</b>价差 $s_t=y_t-0.25-1.25x_t=(-0.25,-0.75,1.50,-1.25,-0.50,1.25)$，和为 0，因为 OLS 的截距让残差均值为 0。第 3 个点的价差是 +1.5%，偏高，应该做空价差：卖出 1 美元 $y$、买入 1.25 美元 $x$。</p>
+  <p>若用 $1/\hat\delta=1.43$ 作对冲比率，这时每 1 美元 $y$ 要多配 0.18 美元的 $x$，价差序列也随之不同。选哪个方向回归，直接改变了交易。</p>
+</div>
+
+<div class="viz" id="viz-hedge">
+  <p class="viz-title"><span class="viz-no">图 2</span>对冲比率：OLS 的两个方向与总最小二乘</p>
+  <p class="viz-desc">这张图看三种方法画出的直线差多少，以及什么时候差别会消失。每个点是一天的 $(x_t,y_t)$，直线的斜率就是对冲比率。橙线是 $y$ 对 $x$ 的 OLS；蓝线是 $x$ 对 $y$ 的 OLS，换算成同一张图上的直线，斜率是 $1/\hat\delta$；绿线是 TLS。「模拟」模式下，$x$ 是日波动 4% 的随机游走，$y=0.2+1.2x+u$，$u$ 是半衰期 10 天的 OU 价差，平稳标准差可调，单位均为 %。</p>
+  <div class="controls" id="ctl-hedge"></div>
+  <div class="sc-chart" id="ch-hedge" style="height:360px"></div>
+  <div id="ro-hedge"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「算例 1」模式下核对三个斜率与 $r^2$。</li>
+      <li>切到「模拟」，把价差标准差从 5% 拉到 30%。</li>
+      <li>价差标准差 20% 时，把样本长度从 60 天拉到 1000 天。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>算例模式：1.25、1.4286、1.3625，$r^2=0.875$，与手算一致。</li>
+      <li>价差噪声越大，$r^2$ 越低，两条 OLS 线张开得越大，TLS 夹在中间。真值是 1.2，不一定被哪一条精确命中。</li>
+      <li>样本越长，三条线越靠拢。因为 $x$ 是随机游走，越走越远，点云被拉得越来越长，价差那点噪声就不算什么了。这就是协整下 OLS 的超相合。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.1</summary>
+  <p>(a) $\hat\beta_{y|x}=0.9$，$r=0.8$，$1/\hat\delta_{x|y}$ 是多少？(b) 为什么不能用日收益的回归斜率直接当作价格水平的对冲比率？(c) 做多 1 单位价差、$\beta=1.25$，当天 $y$ 涨 2%、$x$ 涨 1%，收益约多少？</p>
+  <p><strong>答</strong>：(a) 用 $1/\hat\delta_{x|y}=\hat\beta_{y|x}/r^2$，得 $0.9/0.64=1.406$。(b) 收益回归的 β 说的是「短期内一起动多少」，只保证短期对冲。价差会不会回来，由价格水平之间的关系决定，两个 β 可以不同；收益回归的 β 也会因为噪声而偏向 0。实务中两者常接近，但检验平稳性必须用价格水平。(c) $2\%-1.25\times1\%=0.75\%$（每 1 美元 $y$ 名义本金）。</p>
+</details>
+<h3>3.2 伪回归与 Engle–Granger 检验</h3>
+<p>有了价差，下一个问题是：它会不会回来？这需要检验，而检验有两个陷阱。第一个是看到回归「显著」就以为两者有关系。第二个是检验残差时用错了临界值。</p>
+
+<h4>陷阱一：伪回归</h4>
+<p>Granger &amp; Newbold (1974) 发现，拿两个毫无关系的随机游走，直接用价格水平做回归，$t$ 统计量经常大到「高度显著」。原因出在标准误上。OLS 的标准误公式假设残差独立同分布，而这里的残差自己也是随机游走，今天偏高，明天多半还偏高。公式以为有 $n$ 份独立的信息，实际远没有那么多，算出的标准误就小得离谱。</p>
+<p>离谱到什么程度，可以数一数量级。下面的 $O_p(n^2)$ 读作「大小和 $n^2$ 同一量级」；$O_p(1)$ 表示它是随机的，但不随 $n$ 变大或变小。思路是先看斜率有多大，再看标准误有多大，最后相除。</p>
+<div class="derive">
+$$
+\begin{aligned}
+S_{xx}=\sum_t(x_t-\bar x)^2 &= O_p(n^2) && x_t\text{ 的大小约为 }\sqrt t\text{，平方约为 }t\text{，从 1 加到 }n\text{ 约为 }n^2/2 \\
+\hat\beta=S_{xy}/S_{xx} &= O_p(1) && \text{分子分母同一量级：收敛到一个随机变量而不是 0（Phillips 1986）} \\
+s^2=\tfrac1{n-2}\sum_t\hat e_t^2 &= O_p(n) && \text{残差也是 I(1)，平方和是 }O_p(n^2)\text{，再除以 }n \\
+\text{se}(\hat\beta)=\sqrt{s^2/S_{xx}} &= O_p(n^{-1/2}) && \text{代入第一、三行：}\sqrt{n/n^2} \\
+t=\hat\beta/\text{se}(\hat\beta) &= O_p(\sqrt n) && |t|\text{ 随样本量发散}
+\end{aligned}
+$$
+</div>
+<p>斜率不会随样本变长而趋于 0，标准误却一直在缩小，所以 $|t|$ 按 $\sqrt n$ 变大，样本越长越「显著」。Python [3] 的结果正是这样：$n=250$ 时，名义 5% 的检验把 84% 的独立随机游走对判为有关系，$|t|$ 的中位数是 7.1；$n$ 变成 4 倍到 1000，中位数翻倍到 14.6，拒绝率升到 93%。$R^2$ 的中位数一直在 0.17–0.18，也不会随样本变长而消失。</p>
+<p>换成差分，也就是用每天的收益做回归，一切正常，拒绝率约 5%。对配对交易来说，这意味着：<strong>两个代币价格的回归「显著」、$R^2$ 很高，完全不说明它们的价差会回来。</strong></p>
+
+<div class="viz" id="viz-spur">
+  <p class="viz-title"><span class="viz-no">图 3</span>伪回归：独立随机游走的 $t$ 统计量</p>
+  <p class="viz-desc">这张图看两条毫无关系的随机游走，回归起来有多容易「显著」。左图是其中一次模拟的 $x$ 和 $y$，两者相互独立。右图是 800 次模拟里，$y$ 对 $x$ 回归斜率的 $t$ 统计量的直方图，可以选水平回归或差分回归。灰线是 $\N(0,1)$ 密度，$t$ 检验正常工作时，直方图应该和它重合。</p>
+  <div class="controls" id="ctl-spur"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-spur-p"></div>
+    <div class="sc-chart" id="ch-spur-h"></div>
+  </div>
+  <div id="ro-spur"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「水平回归」下把 $n$ 从 50 拉到 1000。</li>
+      <li>切换到「差分回归」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>水平回归的 $t$ 分布远宽于 $\N(0,1)$，而且 $n$ 越大越宽。$|t|$ 中位数约按 $\sqrt n$ 增长，拒绝率从 $n=50$ 时约 0.65 升到 $n=1000$ 时约 0.93。加数据不能纠正这个错误，只会让它更严重。</li>
+      <li>差分回归的直方图与 $\N(0,1)$ 重合，拒绝率约 0.05。随机游走的每日变动相互独立，标准误公式的假设重新成立了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>陷阱二：残差 ADF 的临界值</h4>
+<p>既然不能看回归显不显著，就直接检验残差：它会不会往回走？这就是 Engle–Granger 两步法。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">Engle–Granger 两步法（两个变量）</div>
+  <p><b>第 1 步</b>OLS 估计 $y_t=\alpha+\beta x_t+u_t$，得残差 $\hat u_t$。</p>
+  <p><b>第 2 步</b>对残差做（无常数项的）ADF 回归 $\Delta\hat u_t=\gamma\hat u_{t-1}+\sum_{j=1}^k\delta_j\Delta\hat u_{t-j}+e_t$，用 $t_{\hat\gamma}$ 检验 $H_0$：不协整（$\gamma=0$）。$t_{\hat\gamma}$ 低于 <strong>EG 临界值</strong>时拒绝 $H_0$。</p>
+</div>
+<p>第 2 步的 $\gamma$ 回答的是：昨天的残差偏高，今天是不是倾向于下跌？后面的求和项用来吸收短期自相关。第 2 步不加常数，因为第 1 步的截距已经让残差均值为 0。</p>
+<p>临界值为什么要换？普通的 DF 检验，序列是现成的。这里的残差却是挑出来的：OLS 在所有 $\beta$ 里，专门选了让 $\sum\hat u_t^2$ 最小的那个，也就是「看起来最平稳」的那个。即使两个代币毫无关系，挑出来的残差也比普通的随机游走更像会往回走，统计量会更偏负。仍用 $-2.86$，就会把太多无关的配对判为协整。</p>
+<p>那该用多少？Phillips &amp; Ouliaris (1990) 推出了样本无限长时的分布，它依赖 I(1) 变量的个数。MacKinnon (1991, 2010) 做了大规模模拟，把有限样本的临界值拟合成样本长度 $T$ 的一个简单公式，叫响应面：</p>
+<div class="box prop" id="fx-3">
+  <div class="box-title">MacKinnon 响应面临界值</div>
+  $$C(p,T)=\beta_\infty+\frac{\beta_1}{T}+\frac{\beta_2}{T^2}.$$
+  <p>两个变量、带常数（EG）：5% 水平 $\beta_\infty=-3.33613$，$\beta_1=-6.1101$，$\beta_2=-6.823$；1% 与 10% 的渐近值为 $-3.89644$、$-3.04445$。对照：单变量带常数的 DF，5% 渐近值 $-2.86154$。变量越多，临界值越负（每多一个 I(1) 回归元，OLS 就多一个系数可调，更容易把残差调得像平稳的）。</p>
+</div>
+<p>$p$ 是显著性水平。$\beta_\infty$ 是样本无限长时的临界值，后两项是样本有限时的修正，这几个 $\beta$ 只是拟合出来的常数，和对冲比率无关。例如 $T=500$，5% 临界值是 $-3.33613-6.1101/500-6.823/500^2\approx-3.348$。</p>
+<p>Python [4] 用 2 万次模拟直接验证。$n=500$ 时，EG 的 1%、5%、10% 分位数是 $-3.900$、$-3.342$、$-3.044$，MacKinnon 给出 $-3.918$、$-3.348$、$-3.053$，相差不到 0.02。单变量 DF 是 $-3.426$、$-2.863$、$-2.567$，明显宽松。如果误用 $-2.86$ 去检验 EG 残差，约 15% 的独立随机游走会被判为「协整」，是名义水平的三倍。</p>
+
+<div class="viz" id="viz-eg">
+  <p class="viz-title"><span class="viz-no">图 4</span>Engle–Granger 残差 DF 的零分布与检验功效</p>
+  <p class="viz-desc">这张图看两件事：临界值为什么要更负，以及真协整的一对有多大机会被认出来。认得出来的概率叫功效。横轴是 DF 统计量，越靠左越像会往回走。灰色是单条随机游走的 DF 统计量（带常数）。橙色是两条独立随机游走做 EG 两步法得到的统计量，也就是「不协整」时的情形。绿色是真协整的 $y=x+u$，$u$ 为 AR(1)，系数 $\phi$。竖线有三条：灰虚线是 $-2.86$，橙实线是模拟的 EG 5% 分位数，黑点线是 MacKinnon 的 EG 5% 临界值。三组分别模拟 1 200、1 200、500 次。</p>
+  <div class="controls" id="ctl-eg"></div>
+  <div class="sc-chart" id="ch-eg" style="height:360px"></div>
+  <div id="ro-eg"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>比较灰、橙两个直方图的位置；读出误用 $-2.86$ 的错误拒绝率。</li>
+      <li>把 $n$ 从 100 拉到 1000，看模拟临界值与 MacKinnon 值。</li>
+      <li>把 $\phi$ 设为 0.95（半衰期约 13.5 天），比较 $n=250$ 与 $n=1000$ 的功效，也就是读数里 $\phi=0.95$ 时的拒绝率。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>橙色整体比灰色靠左约 0.5，这就是 OLS「挑出最平稳的残差」造成的。所以用 $-2.86$ 时，错误拒绝率在 0.13–0.17 之间，而名义上只该有 0.05。</li>
+      <li>模拟的 EG 5% 分位数与 MacKinnon 值通常相差 0.1 以内，只模拟 1 200 次，这样的误差是正常的。1% 分位数只靠约 12 个最靠左的样本决定，可差到 0.2。</li>
+      <li>$\phi=0.95$ 时，$n=250$ 的功效只有约 0.2–0.35，$n=500$ 约 0.85–0.9，$n=1000$ 接近 1。一对代币真的协整，250 天的数据也多半认不出来。回复慢的价差，需要很长的样本才能确认。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>Johansen 方法（概述）</h4>
+<p>EG 法有两个不便。结果依赖于把谁放在左边；资产多于两个时，可能存在好几个互相独立的协整关系，EG 只能找到一个。Johansen (1988, 1991) 的办法是不分左右，把所有对数价格排成一个向量 $\mathbf z_t$，让每个价格今天的变动，都可以依赖昨天所有的价格水平：</p>
+$$\Delta\mathbf z_t=\Pi\mathbf z_{t-1}+\sum_{i=1}^{k-1}\Gamma_i\Delta\mathbf z_{t-i}+\boldsymbol\varepsilon_t,\qquad \Pi=\mathbf a\mathbf b^\top .$$
+<p>这叫向量误差修正模型（vector error correction model，VECM）。中间的求和项是短期动态，和 ADF 里加滞后项的作用一样，关键在 $\Pi\mathbf z_{t-1}$。把 $\Pi$ 拆成 $\mathbf a\mathbf b^\top$ 就容易读了：$\mathbf b$ 的每一列是一个协整向量，$\mathbf b^\top\mathbf z_{t-1}$ 就是昨天的各个价差；$\mathbf a$ 是调整速度，说明每个价格今天会为这些价差修正多少。两个代币、恰好有一个协整关系时，把 $y$ 的系数规定为 1，$\mathbf b$ 就是 $(1,-\beta)^\top$，$\mathbf b^\top\mathbf z_{t-1}=y_{t-1}-\beta x_{t-1}$，正是前置回顾里的误差修正形式。</p>
+<p>所以 $\Pi$ 的秩 $r$ 就是协整关系的个数。这里的 $r$ 不是相关系数。估计时要在「秩为 $r$」的限制下做回归，叫降秩回归。</p>
+<p>秩怎么估？看昨天的价格水平能不能预测今天的变动。先从两边剔除短期滞后项的影响，再各配一组权重：一组把昨天的价格水平加成一个数，另一组把今天的变动加成一个数。挑选权重，让这两个数的相关尽量大，相关系数的平方就是 $\hat\lambda_1$。再找下一对与前面不相关的组合，得到 $\hat\lambda_2$，依次做下去，共有 $K$ 个，$K$ 是资产个数。它们叫典型相关系数平方，都在 0 到 1 之间，从大到小排列：$\hat\lambda_1\ge\dots\ge\hat\lambda_K$。$\hat\lambda_i$ 接近 0，说明昨天的水平几乎预测不了今天的变动，那个价格组合没有回头的倾向。</p>
+<p>迹统计量 $-T\sum_{i=r+1}^K\ln(1-\hat\lambda_i)$ 检验「秩至多为 $r$」，$T$ 是样本长度。$\hat\lambda_i$ 接近 0 时，$\ln(1-\hat\lambda_i)$ 也接近 0，几乎不加分；$\hat\lambda_i$ 越大，加得越多。所以统计量很大，说明第 $r$ 个以后还有会回头的组合，就拒绝。临界值同样要查专门的表。</p>
+<p>用的时候从 $r=0$ 开始。拒绝了，再检验 $r=1$，这样一个个往上，直到第一次不能拒绝。那个 $r$ 就是估出的协整关系个数。</p>
+<p>Johansen 对方向对称，又能处理多资产。代价是要先设定滞后阶数，小样本下也容易过度拒绝。本章的多资产部分（3.9）走另一条路：PCA 残差。</p>
+
+<details class="quiz"><summary>自测 3.2</summary>
+  <p>(a) EG 统计量为 $-3.1$、$n=500$，按 5% 水平结论是什么？若误用 DF 临界值呢？(b) 为什么 EG 的第 2 步不加常数项？(c) 三个资产做 EG 回归（$y$ 对 $x_1,x_2$），临界值比两资产时更负还是更正？</p>
+  <p><strong>答</strong>：(a) $-3.1\gt-3.35$，不够负，不能拒绝「不协整」。误用 $-2.86$ 会拒绝，得出错误的「协整」结论。(b) 第 1 步含截距，OLS 残差均值恒为 0，再加常数没有意义。MacKinnon 的「带常数」指的是第 1 步的协整回归含常数。(c) 更负：多一个回归元，OLS 多一个系数可调，更容易让残差看起来平稳。</p>
+</details>
+
+<h3>3.3 价差的 OU 建模：回复速度与半衰期</h3>
+<p>检验只回答价差会不会回来。能不能交易，还要看回来得多快：等三天和等三个月，是完全不同的生意。前置回顾里的 OU 过程正好有一个参数管这件事，就是回复速度 $\kappa\gt0$，单位 1/天。把 3.1 节的价差 $s_t$ 看成一条连续变化的路径，记作 $S_t$，假设它满足 $\d S_t=\kappa(\theta-S_t)\d t+\sigma\d W_t$。</p>
+<p>可是我们每隔 $\Delta$ 才看一次价差，手上只有离散的数据。下面证明，这样看到的 OU 恰好是一个 AR(1)，于是估计 $\kappa$ 就变成做一次普通回归。思路是：先给 $S_t$ 乘上 $e^{\kappa t}$，把弹簧那一项消掉；再从 $t$ 积分到 $t+\Delta$；最后算新冲击的方差。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\d\big(e^{\kappa t}S_t\big) &= \kappa e^{\kappa t}S_t\,\d t+e^{\kappa t}\d S_t=\kappa\theta e^{\kappa t}\d t+\sigma e^{\kappa t}\d W_t && \text{乘积法则；}e^{\kappa t}\text{ 不是随机的，所以没有二阶项。代入 }\d S_t\text{ 后，两个 }\kappa S_t\text{ 项相消} \\
+e^{\kappa(t+\Delta)}S_{t+\Delta}-e^{\kappa t}S_t &= \theta\big(e^{\kappa(t+\Delta)}-e^{\kappa t}\big)+\sigma\int_t^{t+\Delta}e^{\kappa u}\d W_u && \text{从 }t\text{ 积分到 }t+\Delta \\
+S_{t+\Delta} &= \theta+(S_t-\theta)e^{-\kappa\Delta}+\underbrace{\sigma\int_t^{t+\Delta}e^{-\kappa(t+\Delta-u)}\d W_u}_{\eta_t} && \text{两边乘 }e^{-\kappa(t+\Delta)}\text{，把 }S_t\text{ 移到右边} \\
+\Var(\eta_t) &= \sigma^2\int_0^\Delta e^{-2\kappa v}\d v=\sigma^2\frac{1-e^{-2\kappa\Delta}}{2\kappa} && \text{Itô 等距（D03）：被积函数不随机时，积分是正态的，方差等于被积函数平方的积分；}v=t+\Delta-u
+\end{aligned}
+$$
+</div>
+<p>$\eta_t$ 是 $(t,t+\Delta]$ 这段时间里所有扰动的加权和，越早的扰动权重越小，因为弹簧已经拉回了一部分。它只用到这段时间的布朗增量，与过去独立，这正是 AR(1) 误差项的要求。把第三行和 $S_{t+\Delta}=a+bS_t+\eta_t$ 逐项对照，就得到换算公式：</p>
+<div class="box prop" id="fx-4">
+  <div class="box-title">AR(1) 系数与 OU 参数的换算（采样间隔 $\Delta$）</div>
+  $$b=e^{-\kappa\Delta},\quad a=\theta(1-b),\quad \sigma_\eta^2=\sigma^2\frac{1-b^2}{2\kappa}\qquad\Longleftrightarrow\qquad \kappa=-\frac{\ln b}{\Delta},\quad \theta=\frac{a}{1-b},\quad \sigma_{\text{eq}}=\frac{\sigma_\eta}{\sqrt{1-b^2}},\quad \sigma=\sigma_{\text{eq}}\sqrt{2\kappa}.$$
+  <p>平稳标准差 $\sigma_{\text{eq}}=\sigma/\sqrt{2\kappa}$；半衰期 $h_{1/2}=\ln2/\kappa$：由 $\E[S_{t+h}-\theta\mid S_t]=(S_t-\theta)e^{-\kappa h}$ 令其等于 $\tfrac12(S_t-\theta)$ 解出。只有 $0\lt b\lt1$ 时才有意义；$\hat b\ge1$ 意味着样本中看不出回复。</p>
+</div>
+<p>两个标准差不要弄混。$\sigma_\eta$ 是一期新冲击的大小；$\sigma_{\text{eq}}$ 是价差长期在均值附近晃多宽，后面所有的 z 分数都用它。弹簧越软，$b$ 越接近 1，冲击积累得越多，$\sigma_{\text{eq}}$ 就比 $\sigma_\eta$ 大得越多。</p>
+<p>实际做法很简单：用价差对它自己的前一期做 OLS，得到 $\hat a,\hat b,\hat\sigma_\eta$，再按上式换算。冲击是正态的、把第一个观测当作已知时，这也就是最大似然估计，因为 A11 讲过，正态误差下最小二乘就是最大似然。</p>
+<p>有人用近似 $\kappa\approx(1-b)/\Delta$，它来自 $-\ln b\approx1-b$，只在 $\kappa\Delta$ 很小时成立。日频数据、半衰期只有几天时，误差已经看得见，见下面的算例。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：从 AR(1) 系数到 κ 与半衰期</div>
+  <p>某 ETH / 质押代币价差（日数据，$\Delta=1$ 天）的 AR(1) 回归给出 $\hat a=0.0013$，$\hat b=0.87$，残差标准差 $\hat\sigma_\eta=0.01$。</p>
+  <p class="step"><b>第 1 步</b>$\hat\kappa=-\ln0.87=0.1393$ / 天。</p>
+  <p class="step"><b>第 2 步</b>半衰期 $\ln2/0.1393=4.977$ 天：价差偏离均衡 4%，约 5 天后平均只剩 2%。若误用近似 $\kappa\approx1-b=0.13$，半衰期变成 5.33 天，高估 7%。</p>
+  <p class="step"><b>第 3 步</b>均值 $\hat\theta=0.0013/(1-0.87)=0.0100$，也就是价差的均衡水平为 1%。</p>
+  <p class="step"><b>第 4 步</b>平稳标准差 $\hat\sigma_{\text{eq}}=0.01/\sqrt{1-0.87^2}=0.01/0.4931=0.02028$；OU 波动率 $\hat\sigma=0.02028\times\sqrt{2\times0.1393}=0.01070$（每 $\sqrt{\text{天}}$）。</p>
+  <p class="step"><b>第 5 步</b>于是 $z$ 分数 $z_t=(s_t-0.01)/0.02028$；价差为 5.06% 时 $z=2$，偏离均值 2 个标准差。在图 5 中把 $b$ 设为 0.870，读数的「真值换算」一行给出同样的 0.1393、4.977、2.028%、1.070%。</p>
+</div>
+
+<div class="viz" id="viz-ou">
+  <p class="viz-title"><span class="viz-no">图 5</span>OU 价差、z 分数与开平仓</p>
+  <p class="viz-desc">这张图把算例 2 的价差拿来交易，看回复速度和开仓阈值怎样影响交易次数与收益。日频价差 $s_t=0.01+b(s_{t-1}-0.01)+\eta_t$，$\eta_t\sim\N(0,0.01^2)$，共 730 天。先对整段样本拟合 AR(1)，再按 $z=(s-\hat\theta)/\hat\sigma_{\text{eq}}$ 交易：$z\ge a$ 做空价差，$z\le-a$ 做多，$z$ 回到 $\pm$平仓线以内时平仓。左图是价差与开平仓点：▲ 开多，▼ 开空，● 平仓。右图是累计收益，已扣除每次往返 22 bp（1 bp 是万分之一）的成本，以及 10%/年的持仓成本。</p>
+  <div class="controls" id="ctl-ou"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ou-s"></div>
+    <div class="sc-chart" id="ch-ou-p"></div>
+  </div>
+  <div id="ro-ou"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$b=0.870$：核对算例 2 的换算。</li>
+      <li>把 $b$ 从 0.70 拉到 0.99，保持 $a=2$。</li>
+      <li>$b=0.87$ 时把开仓阈值 $a$ 从 0.5 拉到 3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>真值换算一行与算例 2 完全一致。拟合值在真值附近波动：730 天的样本，$\hat b$ 的标准误约 0.02。</li>
+      <li>$b$ 越接近 1，半衰期越长，价差走得越慢，两年里开仓越少，每次持有越久。$b=0.99$（半衰期约 69 天）时，两年里通常只有一到三次交易，每次持有两三个月。</li>
+      <li>$a$ 小时交易频繁，但每次利润小，成本吃掉很大一部分；$a$ 大时每次利润大，但机会稀少。最好的 $a$ 在中间，3.4 节会算出来。</li>
+      <li>这里的 $\hat\theta,\hat\sigma_{\text{eq}}$ 来自整段样本，等于开仓时已经知道了未来，所以这条收益曲线是偏乐观的「样本内」结果（3.8 节）。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>κ 的小样本偏差</h4>
+<p>用短样本估出的半衰期，平均来说偏短。一个原因是，均值也是用同一段数据估的。任何一段有限的路径，看上去都在围绕它自己的样本均值来回，哪怕它其实在漂。于是价差显得比实际更爱回头，$\hat b$ 偏小，$\hat\kappa$ 偏大。</p>
+<p>偏多少？Kendall (1954) 与 Marriott &amp; Pope (1954) 给出了含截距时的一阶近似 $\E[\hat b]-b\approx-(1+3b)/n$。下面把它传到 $\kappa$ 上：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\E[\hat b] &\approx b-\frac{1+3b}{n} && \text{Kendall 近似，}n\text{ 为观测数} \\
+\E[\hat\kappa]=\E\Big[-\frac{\ln\hat b}{\Delta}\Big] &\approx -\frac1\Delta\ln\Big(b-\frac{1+3b}{n}\Big)\approx\kappa+\frac{1+3b}{nb\Delta} && \ln(b-\epsilon)\approx\ln b-\epsilon/b\text{；这里用 }\ln\E[\hat b]\text{ 代替 }\E[\ln\hat b]\text{，忽略了两者的差（Jensen 项）} \\
+&\approx \kappa+\frac{4}{n\Delta}=\kappa+\frac4T && b=e^{-\kappa\Delta}\approx1\text{ 时 }(1+3b)/b\approx4\text{；}T=n\Delta\text{ 为样本的日历长度}
+\end{aligned}
+$$
+</div>
+<p>算一个例子。真实半衰期 10 天，$b=0.933$，只有 $n=120$ 天的日数据。$\hat b$ 平均偏低 $(1+3\times0.933)/120\approx0.032$，变成约 0.901，换算出的 $\kappa$ 约 0.104，而真值是 0.069。0.104 对应的半衰期只有 6.7 天。</p>
+<p>由此有两个实际后果。</p>
+<ul>
+  <li><strong>方向</strong>：$\hat\kappa$ 平均偏高，半衰期被低估，策略显得比实际更好。</li>
+  <li><strong>大小取决于日历长度 $T$，而不是观测数 $n$</strong>。日数据换成小时数据，$n$ 增加 24 倍，偏差几乎不变。样本能告诉你多少回复速度，要看这段时间里价差来回了几趟，看得更密并不会多出一趟。</li>
+</ul>
+<p>Python [6] 验证了这两点，真值仍是 $\kappa=0.069$。120 天的日数据，$\E[\hat\kappa]=0.109$，偏高 0.040；同样 120 天的小时数据，平均是 0.106，偏高 0.037。两者差不多，都超过真值的一半；近似公式给出 $4/T=0.033$。样本拉长到 500 天，偏差才降到 0.0085。Phillips &amp; Yu (2009) 和 Tang &amp; Chen (2009) 系统研究过这个问题。</p>
+
+<h4>置信区间</h4>
+<p>只报一个半衰期不够，还要说它有多不确定。常用的「估计值加减 1.96 个标准误」在这里不可靠，因为它要求估计值近似服从正态分布，至少左右要对称。短样本里 $\hat\kappa$ 的分布明显右偏，半衰期 $\ln2/\hat\kappa$ 更偏：$\hat b$ 接近 1 时，半衰期趋于无穷。残差 bootstrap 不需要这个条件，做法是用拟合出的模型反复生成假数据，看估计值怎么晃：</p>
+<ol>
+  <li>拟合 AR(1)，得 $\hat a,\hat b$ 与残差 $\hat\eta_t$；</li>
+  <li>从 $\{\hat\eta_t\}$ 中有放回地抽样，按 $S^*_t=\hat a+\hat bS^*_{t-1}+\eta^*_t$ 递推出与原样本等长的序列（起点取 $S_0$）；</li>
+  <li>对 $S^*$ 重新拟合，得 $\hat b^*$ 与半衰期 $h^*$；重复 $B$ 次，取 $h^*$ 的 2.5% 与 97.5% 分位数。</li>
+</ol>
+<p>它能反映分布的偏斜，但有一个短处：生成假数据时，它把有偏的 $\hat b$ 当成真值，所以也继承了偏差。Python [6] 在 200 个 250 天的样本上试过，名义 95% 的区间，只有 85% 套住了真值。</p>
+<p>偏差可以用同一批 bootstrap 结果来估计。在假数据的世界里，真值是 $\hat b$，估计值平均是 $\bar b^*$，所以偏差约为 $\bar b^*-\hat b$。从 $\hat b$ 里减掉它，得到校正后的 $\hat b_{\text{bc}}=2\hat b-\bar b^*$。那 200 个样本里，$\hat\kappa$ 的均值从 0.0858 校正到 0.0690，几乎就是真值 0.0693。</p>
+<p>但校正只在平均意义上有效，单独一个样本可能越校越远。Python [6] 单独列出的那个 250 天样本，$\hat b$ 恰好偏高，半衰期估成 18.5 天，校正后成了 32.66 天，反而更远离真值 10 天。</p>
+
+<div class="viz" id="viz-bias">
+  <p class="viz-title"><span class="viz-no">图 6</span>κ 的小样本偏差与半衰期的 bootstrap 区间</p>
+  <p class="viz-desc">这张图看短样本估出的回复速度偏多少、有多不确定。左图是 600 个价差样本上 $\hat\kappa$ 的直方图，每个样本是长 $T$ 天的日频 OU 路径，从平稳分布出发。灰虚线是真值，橙线是这些 $\hat\kappa$ 的平均，绿点线是 Kendall 近似预测的平均。右图只看其中第一个样本：残差 bootstrap（$B=400$）得到的半衰期分布，灰虚线是真值，两条橙点线之间是 95% 百分位区间，蓝线是这个样本估出的半衰期。</p>
+  <div class="controls" id="ctl-bias"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bias-k"></div>
+    <div class="sc-chart" id="ch-bias-b"></div>
+  </div>
+  <div id="ro-bias"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>真实半衰期 10 天，把 $T$ 从 60 拉到 1000。</li>
+      <li>$T=250$ 时多次重新采样，看右图的区间是否覆盖 10。</li>
+      <li>把真实半衰期拉到 40 天，$T=120$。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$T$ 小时，左图的直方图右偏，橙线明显在灰虚线右边，偏差约为 $4/T$ 的量级。$T=60$ 时偏差约 0.08，比近似值 0.067 还大一些，因为那只是一阶近似。$T$ 增大后，橙线向真值靠拢。</li>
+      <li>bootstrap 区间很宽，而且右偏：$T=250$ 时上限约是下限的 3–5 倍，$T=60$ 时多在 5–8 倍，个别样本达到十几倍。多数时候能套住真值，但不到 95%；$T=60$ 时常常套不住。</li>
+      <li>半衰期 40 天、$T=120$ 天时，半衰期估计的中位数只有约 13–15 天，bootstrap 区间围着这个偏小的数，常常套不住 40。样本只覆盖三个半衰期，价差还没来回几趟，回复速度无法可靠地估计。至于 $\hat b\ge1$、完全看不出回复的样本，只占约 1–2%，不是主要问题。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.3</summary>
+  <p>(a) 小时数据 AR(1) 系数 $\hat b=0.995$，半衰期多少天？(b) 想把 $\hat\kappa$ 的偏差降到 0.01/天以下，大约需要多长的样本？改成分钟数据有帮助吗？(c) 为什么 bootstrap 百分位区间的覆盖率低于名义水平？</p>
+  <p><strong>答</strong>：(a) 一小时是 $\Delta=1/24$ 天。$\kappa=-\ln0.995/(1/24)=0.1203$ / 天，半衰期 5.76 天。(b) $4/T\lt0.01\Rightarrow T\gt400$ 天；提高频率几乎没有帮助，偏差由日历长度决定。(c) bootstrap 以有偏的 $\hat b$ 生成数据，$\hat b^*$ 的分布围绕一个更偏的中心，区间整体偏离真值。改进的办法有两种：可以先按正文的办法校正 $\hat b$，再用校正后的值生成假数据；也可以改用 A10 讲过的 bootstrap-t，它看的是「估计误差除以标准误」的分布，而不是估计值本身的分布。</p>
+</details>
+<h3>3.4 交易规则与最优阈值</h3>
+<p>知道价差会回来、回得多快之后，要定一条规则：偏离多大才动手？最常见的规则建立在 z 分数上，$z_t$ 表示价差离均值有几个标准差。$z_t\ge a$ 时做空价差，$z_t\le-a$ 时做多；$z_t$ 回到 0（或某个平仓线 $m$）时平仓。阈值 $a$ 是一个权衡：</p>
+<ul>
+  <li>$a$ 越大，每次赚得越多：从 $a$ 回到 0，毛利是 $a\sigma_{\text{eq}}$；</li>
+  <li>$a$ 越大，价差越难走到 $\pm a$，等得越久，单位时间内的交易次数越少；</li>
+  <li>每次交易都要付往返成本 $c$，持仓期间还要付持仓成本，所以 $a$ 也不能太小。</li>
+</ul>
+<p>要找最好的 $a$，得先知道两个时间：平均要等多久才能开仓，开仓后平均要持有多久。</p>
+
+<h4>平均要多久：列出方程</h4>
+<p>先把价差标准化为 $z_t=(S_t-\theta)/\sigma_{\text{eq}}$，这样长期均值是 0、标准差是 1。把 OU 方程两边除以 $\sigma_{\text{eq}}=\sigma/\sqrt{2\kappa}$，得到 $\d z=-\kappa z\,\d t+\sqrt{2\kappa}\,\d W$。</p>
+<p>记 $T(z_0)$ 为从 $z_0$ 出发，首次到达目标平均要花的时间。关键的想法是：先走一小步，花掉 $\d t$；剩下的平均时间，就是从新位置出发的平均时间。把这句话写成式子，再展开：</p>
+<div class="derive">
+$$
+\begin{aligned}
+T(z) &= \d t+\E\big[T(z+\d z)\big] && \text{先走一小步，再从新位置出发；以后怎么走只看现在的位置（马尔可夫性）} \\
+&= \d t+T(z)+T'(z)\E[\d z]+\tfrac12T''(z)\E[(\d z)^2] && \text{泰勒展开到二阶} \\
+&= \d t+T(z)-\kappa zT'(z)\d t+\kappa T''(z)\d t && \E[\d z]=-\kappa z\d t,\ \E[(\d z)^2]=2\kappa\d t \\
+\Rightarrow\ \kappa T''(z)-\kappa zT'(z) &= -1 && \text{两边消去 }T(z)\text{ 后除以 }\d t
+\end{aligned}
+$$
+</div>
+<p>方程里只有 $T'$ 和 $T''$，没有 $T$ 本身。令 $g=T'$，它就变成一阶线性方程：$g'-zg=-1/\kappa$。两边乘上积分因子 $e^{-z^2/2}$，左边正好是一个乘积的导数：$\big(ge^{-z^2/2}\big)'=-e^{-z^2/2}/\kappa$。积分一次得到 $g$，再积分一次就得到 $T$。</p>
+
+<h4>解出持有时间和等待时间</h4>
+<p>两种时间用的是同一个方程，只是起点和目标不同。持有是从 $a$ 走回 0，等待是从 0 走到 $\pm a$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\textbf{持有：}&\ z_0=a\gt0,\ \text{目标 }0 && T(0)=0\text{；}z\to\infty\text{ 时 }g\text{ 不能指数爆炸} \\
+g(z) &= \frac1\kappa e^{z^2/2}\int_z^\infty e^{-u^2/2}\d u=\frac1\kappa\,\frac{1-\Phi(z)}{\varphi(z)} && \text{从 }z\text{ 积分到 }\infty\text{；多出的 }Ce^{z^2/2}\text{ 会爆炸，所以 }C=0 \\
+\E[\tau_{\text{持有}}](a) &= T(a)=\frac1\kappa\int_0^a\frac{1-\Phi(u)}{\varphi(u)}\d u && T(0)=0\text{，把 }g\text{ 从 0 积分到 }a \\
+\textbf{等待：}&\ z_0=0,\ \text{目标 }\pm a && T(\pm a)=0\text{；左右对称，}T\text{ 在 0 处最大，所以 }g(0)=0 \\
+g(z) &= -\frac1\kappa e^{z^2/2}\int_0^ze^{-u^2/2}\d u=-\frac1\kappa\,\frac{\Phi(z)-\frac12}{\varphi(z)} && \text{从 0 积分到 }z \\
+\E[\tau_{\text{等待}}](a) &= T(0)=-\int_0^ag(z)\d z=\frac1\kappa\int_0^a\frac{\Phi(u)-\frac12}{\varphi(u)}\d u && T(0)=T(a)-\int_0^ag\text{，而 }T(a)=0
+\end{aligned}
+$$
+</div>
+<p>$\Phi$ 和 $\varphi$ 是标准正态的分布函数和密度。为什么持有时 $g$ 不能爆炸？离均值很远时，弹簧的拉力远大于随机扰动，偏离近似按指数缩小，多走一段并不需要多花很多时间。$g$ 是起点每往外挪一点、平均时间增加多少，所以它不可能随 $z$ 指数增长。</p>
+<p>两个被积函数的性格完全不同。</p>
+<ul>
+  <li>持有时间里的 $\frac{1-\Phi(u)}{\varphi(u)}$ 叫 Mills 比，它随 $u$ 变小：$u=0$ 时是 1.25，$u=2$ 时只有 0.42。起点越远，弹簧拉得越狠，多出来的那一段很快就走完。所以持有时间随 $a$ 增长得很慢。</li>
+  <li>等待时间里的分母 $\varphi(u)$ 随 $u$ 很快趋近 0，被积函数越来越大。要顶着弹簧走到远处，等待时间增长得比指数还快。</li>
+</ul>
+<p>完整的一轮交易，是等到开仓、再持有到平仓，两项相加。被积函数的分子是 $1-\Phi+\Phi-\tfrac12=\tfrac12$，$\Phi$ 全部消掉，得到一个很干净的结果：</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">一个完整交易周期的期望长度（对称阈值 $\pm a$，回到 0 平仓）</div>
+  $$\E[\tau_{\text{周期}}](a)=\frac1\kappa\int_0^a\frac{\d u}{2\varphi(u)}=\frac{\sqrt{2\pi}}{2\kappa}\int_0^ae^{u^2/2}\d u=\frac{\pi}{2\kappa}\operatorname{erfi}\Big(\frac a{\sqrt2}\Big),$$
+  <p>其中 $\operatorname{erfi}(x)=\frac2{\sqrt\pi}\int_0^xe^{t^2}\d t$。周期由「等待」（0 到 $\pm a$）和「持有」（$\pm a$ 到 0）组成。所有时间都与 $1/\kappa$ 成正比：半衰期翻倍，一切时间翻倍。</p>
+</div>
+<p>$\operatorname{erfi}$ 只是给这个积分起的名字，scipy 里有现成的函数。用 Python [7] 的数字感受一下，半衰期都是 5 天：$a=1$ 时平均等 4.3 天、持有 6.5 天，一轮 10.8 天；$a=2$ 时要等 32.5 天、持有 10.3 天，一轮 42.8 天。阈值翻倍，持有时间只多了约六成，等待时间却变成七倍多。</p>
+
+<h4>哪个阈值每天赚得最多</h4>
+<p>每一轮从 0 出发、回到 0 结束，下一轮重新开始，和前面无关。这样一轮轮重复的过程，长期平均每天赚多少，等于每轮平均赚多少，除以每轮平均多长。这就是<strong>更新–报酬定理</strong>。</p>
+<p>每轮赚多少？毛利是 $a\sigma_{\text{eq}}$，减去往返成本 $c$，再减去持仓成本。$c$ 用价差的单位，也就是每 1 美元 $y$ 名义本金要付多少；$h$ 是持仓期间每天的成本。</p>
+<div class="box thm" id="fx-6">
+  <div class="box-title">单位时间期望收益与最优阈值</div>
+  $$\mu(a)=\frac{a\sigma_{\text{eq}}-c-h\,\E[\tau_{\text{持有}}](a)}{\E[\tau_{\text{周期}}](a)} .$$
+  <p>$h=0$ 时，$\mu(a)$ 中的 $\kappa$ 只是一个整体因子，<strong>最优阈值只取决于 $c/\sigma_{\text{eq}}$</strong>：由 $\mu'(a)=0$ 与 $\E[\tau_{\text{周期}}]'(a)=1/(2\kappa\varphi(a))$ 得</p>
+  $$a^*-\varphi(a^*)\int_0^{a^*}\frac{\d u}{\varphi(u)}=\frac{c}{\sigma_{\text{eq}}},\qquad c\ll\sigma_{\text{eq}}\text{ 时 }a^*\approx\Big(\frac{3c}{\sigma_{\text{eq}}}\Big)^{1/3}.$$
+</div>
+<p>比较两个阈值就能看出权衡。取半衰期 5 天、$\sigma_{\text{eq}}=2\%$、往返成本 22 bp、持仓成本 10%/年。$a=2$ 时每轮净赚约 3.5%，一年约 8.5 轮，合计约 30%。$a=1$ 时每轮只赚约 1.6%，不到一半，但一年有约 34 轮，合计约 54%。这里薄利多销更划算。</p>
+<p>框里的第二个式子是怎么来的？记周期长度为 $L(a)=\frac1{2\kappa}\int_0^a\frac{\d u}{\varphi(u)}$。$h=0$ 时 $\mu=(a\sigma_{\text{eq}}-c)/L$，令导数为 0，就是 $\sigma_{\text{eq}}L(a)=(a\sigma_{\text{eq}}-c)\,L'(a)$，其中 $L'(a)=\frac1{2\kappa\varphi(a)}$。两边约掉 $\frac1{2\kappa}$，乘以 $\varphi(a)$，再除以 $\sigma_{\text{eq}}$，移项即得。</p>
+<p>这个方程没有简单的解，要用计算机求根。成本很小时 $a^*$ 也很小，可以展开：$\varphi(a)/\varphi(u)=e^{(u^2-a^2)/2}\approx1+(u^2-a^2)/2$，从 0 积分到 $a$ 得 $a-a^3/3$，于是左边约为 $a^3/3$，解出立方根。它的含义是：成本增到 8 倍，最优阈值才翻倍。零成本时 $a^*\to0$，也就是稍有偏离就交易。这只是理想情形，它假设你能连续不断地盯着价格，并且立刻成交。</p>
+<p>这一思路来自 Bertram (2010)。他处理的是单边规则：在 $a$ 开仓、在 $m$ 平仓、再等回 $a$。本节是双边版本，$\pm a$ 两边都能开仓。单边、$m=0$ 时，周期是 $\frac{\pi}{\kappa}\operatorname{erfi}(a/\sqrt2)$，恰为本节的两倍：价差从 0 出发，先碰到 $+a$ 和先碰到 $-a$ 的机会各一半，只做一边，平均要走两轮才等到一次。</p>
+<p>成本把最优阈值推高多少？Python [7] 取半衰期 5 天、$\sigma_{\text{eq}}=2\%$，没有持仓成本时：往返 10 bp，$a^*=0.542$；22 bp，0.714；100 bp，1.264。前两个用立方根近似，得到 0.531 和 0.691，已经很接近。再加上 10%/年的持仓成本，22 bp 时 $a^*$ 升到 0.772，每年期望收益从 0.626 降到 0.555（每 1 美元 $y$ 名义本金）。</p>
+<p>持仓成本为什么也把阈值往上推？单看一笔，确实是阈值越高，持有越久，付得越多。可是一年总共付多少，要看有多少时间手里拿着仓位：$a=0.5$ 时约 80% 的时间在持仓，$a=2$ 时只有约 24%，其余时间都在等。低阈值一年付得更多，吃亏更大，最优点就往高处移。</p>
+<p>「每年 50% 以上」听起来很诱人，但它来自一个参数完全已知、永不失效、半衰期只有 5 天的价差。现实中参数要估计，关系会断，见下面几节。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：一次从开仓到平仓的盈亏（含成本）</div>
+  <p>价差半衰期 5 天（$\kappa=0.1386$/天），$\sigma_{\text{eq}}=2\%$，对冲比率 $\beta=1.2$。两条腿，也就是 $y$ 和 $x$ 这两边，每次成交的手续费都是 5 bp。做空 $y$ 需要借币，借币年利率 10%。</p>
+  <p class="step"><b>第 1 步</b>开仓：$z=+2$，价差高于均值 $2\times2\%=4\%$。做空价差 = 卖出 1 美元 $y$、买入 1.2 美元 $x$。</p>
+  <p class="step"><b>第 2 步</b>平仓：$z$ 回到 0，价差收敛 4%，毛利 $0.0400$（每 1 美元 $y$）。</p>
+  <p class="step"><b>第 3 步</b>手续费：开、平各一次，每次两条腿名义本金 $1+1.2=2.2$ 美元，$c=2\times0.0005\times2.2=0.0022$。</p>
+  <p class="step"><b>第 4 步</b>期望持有时间：$\E[\tau_{\text{持有}}](2)=\frac1{0.1386}\int_0^2\frac{1-\Phi(u)}{\varphi(u)}\d u=10.281$ 天；借币成本 $0.10\times10.281/365=0.00282$。</p>
+  <p class="step"><b>第 5 步</b>净收益 $0.0400-0.0022-0.00282=0.03498$，按两条腿合计的名义本金 2.2 美元算，是 1.59%。</p>
+  <p class="step"><b>第 6 步</b>期望周期 $\frac{\pi}{2\times0.1386}\operatorname{erfi}(2/\sqrt2)=42.75$ 天，每年约 8.54 个周期，年化期望收益 $8.54\times0.03498=0.2987$。在图 7 中设 $a=2$、往返成本 22 bp、持仓成本 10%/年，读数给出同样的 10.28 天、0.0350 与 29.87%。</p>
+  <p>反过来做多价差时，要借的是 $\beta$ 美元的 $x$，借币成本须乘 $\beta$。</p>
+</div>
+
+<div class="viz" id="viz-thr">
+  <p class="viz-title"><span class="viz-no">图 7</span>阈值 → 交易次数、每笔利润与单位时间收益</p>
+  <p class="viz-desc">这张图让你看到最优阈值从哪里来：每笔利润在涨，交易次数在跌，两者相乘在中间最高。价差是半衰期 5 天、$\sigma_{\text{eq}}=2\%$ 的 OU，横轴都是开仓阈值 $a$。左图是每笔净利润（bp，左轴）与每年交易次数（右轴）。右图是每年期望收益（%），★ 为最优阈值，竖线为当前 $a$。曲线是理论值，假设连续盯盘；点是在一条 20 年、每小时一个价格的模拟路径上，实际执行规则的结果。</p>
+  <div class="controls" id="ctl-thr"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-thr-l"></div>
+    <div class="sc-chart" id="ch-thr-r"></div>
+  </div>
+  <div id="ro-thr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$a=2$、往返成本 22 bp、持仓成本 10%：核对算例 3。</li>
+      <li>把持仓成本设为 0，再把往返成本从 0 拉到 100 bp，看 ★ 的位置。</li>
+      <li>把往返成本设为 0、持仓成本设为 30%，看 ★ 在哪里；再把往返成本调回 22 bp。和第 2 步同样往返成本下的位置比一比。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图：每笔利润随 $a$ 近似线性上升，交易次数急剧下降。$a$ 从 1 到 3，每年交易从约 34 次降到约 1.1 次，因为等待时间涨得太快。</li>
+      <li>没有持仓成本时，往返成本为 0，★ 贴近 0；往返成本升到 22 bp、100 bp，★ 移到约 0.71、1.26，最优收益下降。每次都要付一笔固定的钱，就得等偏离更大才值得动手。</li>
+      <li>持仓成本也把 ★ 往右推。设为 30% 时，往返成本 0 对应的 ★ 在约 0.45，不再贴着 0；往返成本 22 bp 对应的 ★ 在约 0.92。右图曲线被压低最多的是左边，因为低阈值大部分时间都拿着仓位。往返成本 22 bp 时，把持仓成本从 0 加到 10%，$a=0.5$ 处的年收益少约 8 个百分点，$a=2$ 处只少约 2.4 个。</li>
+      <li>模拟点系统性地偏离理论。每小时只看一次，会错过一部分短暂的穿越；看到时价差已经越过阈值，这段多出来的叫「过冲」，约 $0.06\sigma_{\text{eq}}$，也就是约 12 bp。开仓时多走一段，平仓时越过 0 又多走一段，合起来每笔约多赚 20 多个 bp。代价是交易次数变少，$a\ge1$ 时少一成多。两者大致抵消，年化收益仍在理论附近；$a$ 很小时偏离更大。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>持有时间的分布</h4>
+<p>上面用的都是平均持有时间，但单独一笔交易可能比平均久得多。Python [7] 中 $a=1$ 时，一半的交易 4.6 天内就结束了，平均却要 6.9 天，还有一成超过 15.9 天。$a=2$ 时也一样：中位数 8.6 天，平均 10.7 天，一成超过 20.6 天。少数交易会持有很久。它们占着保证金，不断付资金费率，也更可能撞上下一节要讲的结构断裂。</p>
+
+<div class="viz" id="viz-hold">
+  <p class="viz-title"><span class="viz-no">图 8</span>持有时间与等待时间的分布</p>
+  <p class="viz-desc">这张图看一笔交易可能拖多久，以及提高阈值时，时间花在了哪里。左图是从 $z=a$ 出发、首次回到 0 的时间的直方图，模拟 2 000 次，步长为半衰期的 1/100。右图是期望持有、期望等待与期望周期随 $a$ 的变化，纵轴是对数刻度，曲线是理论值，圆圈是模拟均值。</p>
+  <div class="controls" id="ctl-hold"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-hold-h"></div>
+    <div class="sc-chart" id="ch-hold-c"></div>
+  </div>
+  <div id="ro-hold"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$a$ 从 0.5 拉到 3，看持有时间的均值与中位数。</li>
+      <li>把半衰期从 5 天拉到 20 天。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图右偏，均值总比中位数大：$a=2$ 时约大 25%，$a=1$ 时约大 50–60%，$a=0.5$ 时超过一倍。起点离 0 越近，多数交易很快就碰到 0，少数一开始就走反了，要绕很久，均值就是被它们拉高的。</li>
+      <li>右图：$a$ 从 1 到 3，持有时间只增加约一倍，等待时间却从约 4 天涨到约 307 天，变成 70 多倍。在这一段里，等待时间在对数刻度上接近一条直线，也就是大约按指数增长；$a$ 再大，它涨得比指数还快。高阈值的代价主要是等待。</li>
+      <li>所有时间都与半衰期成正比。模拟均值比理论高：持有时间约高 5–15%，等待时间约高 10–35%，都是 $a$ 很小时差得最多。原因和图 7 一样，隔一段时间才看一次，会漏掉一部分穿越。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.4</summary>
+  <p>(a) 半衰期从 5 天变为 10 天，最优阈值（$h=0$）和每年期望收益如何变化？(b) $c/\sigma_{\text{eq}}=0.02$，用立方根近似估计 $a^*$。(c) 为什么 $\E[\tau_{\text{周期}}]$ 不依赖于 $\sigma_{\text{eq}}$？</p>
+  <p><strong>答</strong>：(a) $a^*$ 不变，它只依赖 $c/\sigma_{\text{eq}}$；所有时间翻倍，每轮赚的钱不变，每年期望收益减半。(b) $(0.06)^{1/3}=0.39$。(c) 阈值是用 $z$ 定的，时间只取决于 $z$ 怎么走，而 $z$ 的方程里只有 $\kappa$。</p>
+</details>
+
+<h3>3.5 止损与结构断裂</h3>
+<p>上面一直假设价差的均值不变。现实中它可能突然而持久地移动：赎回通道受阻，一方被下架，协议升级改变了代币的供给。这叫结构断裂。你还以旧均值为目标持仓，价差却围着新均值转，头寸越亏越多，可能很久都等不到「回到 0」。</p>
+<p>常见的保护是止损：$|z|\ge s$（$s\gt a$）时平仓认赔，并且<strong>本期不再交易这一对</strong>，等重新检验过关系再说。它有没有用，取决于你在哪个世界里：</p>
+<ul>
+  <li><strong>关系仍然成立时</strong>，止损是纯粹的成本。偏离最大时，弹簧拉力最强，价差最可能回头，止损却恰好在这时认赔，之后还放弃了这一对的后续机会。$s$ 越接近 $a$，误伤越多。</li>
+  <li><strong>关系断了时</strong>，止损限制损失。不止损，浮亏会达到新旧均值之差的量级。</li>
+</ul>
+<p>Python [9] 把两个世界混在一起：$a=2$，每条路径一年，其中 30% 在随机时刻均值上移 $4\sigma_{\text{eq}}$。表中是年收益，每 1 美元 $y$：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>规则</th><th>没有断裂的路径，平均</th><th>断裂的路径，平均</th><th>断裂的路径，最差 5% 的门槛</th></tr></thead>
+<tbody>
+<tr><td>不止损</td><td>+0.285</td><td>+0.080</td><td>−0.086</td></tr>
+<tr><td>$|z|\ge4$ 止损</td><td>+0.277</td><td>+0.116</td><td>−0.016</td></tr>
+<tr><td>$|z|\ge3$ 止损</td><td>+0.150</td><td>+0.081</td><td>−0.023</td></tr>
+</tbody></table></div>
+<p>止损设在 4，正常世界里几乎没有损失，断裂时的最坏情形明显改善。设在 3 就太紧了，在正常世界里送掉近一半收益，断裂时的平均收益也没有变好。</p>
+<p>差别在于，正常的价差多久会碰到止损线。按 3.4 节的等待公式，半衰期 5 天时，从 0 出发走到 $\pm3$ 平均约 307 天，一年里碰到并不罕见；走到 $\pm4$ 平均约 7 270 天，将近 20 年。所以止损线应该设在「关系没断就极不可能到达」的地方。</p>
+
+<div class="viz" id="viz-stop">
+  <p class="viz-title"><span class="viz-no">图 9</span>止损的作用：结构断裂模拟</p>
+  <p class="viz-desc">这张图比较止损和不止损的结果，看止损保护了什么、又花了多少代价。共 300 条一年的价差路径（4 小时步长，半衰期 5 天，$\sigma_{\text{eq}}=2\%$），按「断裂概率」在随机时刻让均值上移 $J\sigma_{\text{eq}}$，交易者始终以为均值是 0。$|z|\ge2$ 开仓，回到 0 平仓；$|z|$ 已超过止损线时不开仓。往返成本 22 bp，持仓成本 10%/年，期末还没平的仓位按当时价格计算盈亏。左图是一条断裂路径与止损操作，右图是两种做法的年收益分布。</p>
+  <div class="controls" id="ctl-stop"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-stop-p"></div>
+    <div class="sc-chart" id="ch-stop-h"></div>
+  </div>
+  <div id="ro-stop"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>断裂概率 0：比较两种策略在无断裂世界的收益，把止损线从 2.5 拉到 5。</li>
+      <li>断裂概率 0.3、跳变 4：看左尾与断裂路径的平均收益。</li>
+      <li>把跳变调到 1.5（小断裂），止损线分别设为 4 和 3。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>没有断裂时，止损线越靠近 2，收益损失越大。平均年收益从约 26% 降下来：止损 3 时约 15%，止损 2.5 时只剩约 4%。止损线在 4–5 时几乎无损，因为正常的价差很少走那么远。</li>
+      <li>有大断裂时，不止损的直方图左边拖着一条大幅亏损的尾巴。止损线 3.5–4.5 能减轻它，断裂路径的平均收益提高约 2–4 个百分点。全体的 5% 分位在止损 4–4.5 时提高约 3–6 个百分点；止损 3.5 时改善较小，也不稳定，约 0–3 个百分点。改善有限，因为止损只能在断裂之后止血，已经发生的亏损救不回来。</li>
+      <li>小断裂（$J=1.5$）时，不止损的断裂路径仍有约 22% 的年收益，只比无断裂少几个点。这时止损反而更差：设在 4 会偶尔触发，停掉一个仍然能赚钱的配对，断裂路径平均降到约 18%，5% 分位从约 12% 降到 4–7%；设在 3 更糟。均值只是小幅移动时，应该重新估计均值，用滚动窗口或卡尔曼滤波，而不是止损。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>能不能比止损更早发现断裂？这本身是一个统计问题。可以滚动地重做协整检验，但它功效低、滞后长。可以对价差做变点检测（D10），也就是判断序列的规律从哪一刻起变了。还可以用体制切换模型（C05），随时算出「关系仍然有效」的后验概率。止损是其中最粗糙的一种，好处是简单、不依赖模型。Leung &amp; Li (2015) 在 OU 模型下，把止损和「什么时候开仓、什么时候平仓」放在一起求最优。</p>
+<h3>3.6 交易成本、资金费率与借币成本</h3>
+<p>上一节的公式里有两个成本：每轮付一次的往返成本 $c$，和持仓期间每天付的 $h$。真实市场里它们从哪里来？</p>
+<p>往返成本要按<em>两条腿</em>计算。每条腿每次成交要付三样东西：手续费，每边几个基点的量级，挂单可能更低甚至为负；半个买卖价差；冲击成本，也就是自己的单子把价格推开的部分（D06）。每 1 美元 $y$ 要配 $\beta$ 美元 $x$，一开一平各付一次，所以 $c\approx2(f_y+\beta f_x)$，$f$ 为单边成本率。$\beta$ 越大，$x$ 腿的金额越大，成本越高。</p>
+<p>持仓成本 $h$ 在加密市场主要来自两处：</p>
+<ul>
+  <li><strong>永续合约的资金费率。</strong>常见每 8 小时结算（也有 1 或 4 小时），为正时多头付给空头。基准常设为每 8 小时 0.01%，年化约 11%；极端行情下可高出数倍，或大幅转负。费率为正时，用永续做空的那条腿<em>收钱</em>（$h\lt0$），做多的那条腿<em>付钱</em>。两条腿都用永续时，净费率是两者按金额加权后的差，会随时变化，本身就需要预测。</li>
+  <li><strong>现货借币。</strong>在杠杆账户中借币卖出，要付利息。利率随供需浮动，小市值代币可能年化数十个百分点，还可能根本借不到，这和传统市场「难借券」的问题相同。</li>
+</ul>
+<p>传统股票配对也有对应的成本：佣金与买卖价差、借券费、由做空方支付的分红，再加上交易时段的限制。加密配对有一点特别：资金费率跟着整个市场的多空情绪走。所以就算两条腿对冲得很好、看起来「市场中性」，盈亏仍会受市场情绪影响。</p>
+<p>成本怎样影响阈值，3.4 节已经算过。往返成本推高 $a^*$，看的是 $c/\sigma_{\text{eq}}$，成本小时大致按它的立方根增长。持仓成本让每一轮多付 $h\,\E[\tau_{\text{持有}}]$，也会把 $a^*$ 略微推高，因为低阈值大部分时间都在持仓，一年付的总数更多。实际选配对时可以做两个检查：</p>
+<ul>
+  <li>$c/\sigma_{\text{eq}}$ 有没有超过 0.5？超过时 $a^*$ 已超过 1.26，机会稀少，对参数误差也更敏感。</li>
+  <li>资金费率的波动，是不是已经和价差的期望收益一样大？如果是，你主要在赌资金费率，而不是价差回归。</li>
+</ul>
+
+<details class="quiz"><summary>自测 3.5–3.6</summary>
+  <p>(a) 为什么在 OU 成立的世界里，止损总是降低期望收益？(b) 用永续合约做空 $y$、现货做多 $x$，资金费率为每 8 小时 +0.03%，持仓 10 天，资金费率贡献多少（每 1 美元 $y$）？(c) $\beta=0.5$ 与 $\beta=2$ 的配对，在单边成本相同时哪个往返成本高？</p>
+  <p><strong>答</strong>：(a) OU 下价差偏离越大，期望回复越快。止损在最有利的时候认赔，还放弃了之后的交易，自己又不产生任何收益。只要持仓成本没有高到把回归的收益都吃掉，继续持有平均来说总是更好。(b) 费率为正，空头收钱。一天结算 3 次，$0.0003\times3\times10=0.009$，也就是 +0.9%（忽略费率变化）。(c) $\beta=2$：$x$ 腿名义本金是 $y$ 腿的两倍，$c\propto1+\beta$。</p>
+</details>
+
+<h3>3.7 动态对冲比率</h3>
+<p>代币之间的关系会慢慢变，例如流通量在释放，两个生态的相对规模在改变。如果真实的 $\beta_t$ 在漂，你却一直用旧的 $\beta_0$，算出来的价差是</p>
+$$y_t-\beta_0x_t=(\beta_t-\beta_0)x_t+u_t$$
+<p>第一项是对冲比率的误差乘以 $x_t$。$x_t$ 是会漂很远的对数价格，所以误差很小也会被放大，而且这一项不平稳。假设 $\beta$ 只偏了 0.1，$x$ 的累计对数收益走了 50%，价差就被带偏 5%。而 $u_t$ 的正常波动可能只有 3%，信号完全被淹没。</p>
+<p>让 $\beta$ 跟着数据走，有两种办法：</p>
+<ul>
+  <li><strong>滚动 OLS</strong>：每天只用过去 $W$ 天估计 $(\alpha_t,\beta_t)$。$W$ 短则噪声大，$W$ 长则反应慢。</li>
+  <li><strong>卡尔曼滤波</strong>（C04）：把 $(\alpha_t,\beta_t)$ 当作每天随机挪一小步的隐藏状态，每来一个新价格就更新一次。</li>
+</ul>
+<p>卡尔曼滤波的公式和前置回顾里的一样，只是状态从一个数变成两个数，写成向量 $\boldsymbol\xi_t$。下标 $t|t-1$ 表示「只用到 $t-1$ 为止的数据」，$t|t$ 表示「已经用上今天的数据」。注意，这一节的 $S_t$ 是新息的方差，不是 3.3 节的价差。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\boldsymbol\xi_t=\begin{pmatrix}\alpha_t\\\beta_t\end{pmatrix} &= \boldsymbol\xi_{t-1}+\mathbf w_t,\quad \mathbf w_t\sim\N(\mathbf 0,Q),\ Q=\operatorname{diag}(q_\alpha,q_\beta) && \text{状态方程：系数每天随机挪一小步，}q\text{ 越大步子越大} \\
+y_t &= \mathbf H_t\boldsymbol\xi_t+v_t,\quad \mathbf H_t=(1,\ x_t),\ v_t\sim\N(0,r) && \text{观测方程：就是 }y_t=\alpha_t+\beta_tx_t+v_t \\
+\hat{\boldsymbol\xi}_{t|t-1}=\hat{\boldsymbol\xi}_{t-1|t-1},\quad P_{t|t-1} &= P_{t-1|t-1}+Q && \text{预测：估计不动，不确定性 }P\text{ 增加} \\
+e_t=y_t-\mathbf H_t\hat{\boldsymbol\xi}_{t|t-1},\quad S_t &= \mathbf H_tP_{t|t-1}\mathbf H_t^\top+r && \text{新息（只用 }t\text{ 之前的系数算出的价差）及其方差} \\
+\mathbf K_t=P_{t|t-1}\mathbf H_t^\top/S_t,\quad \hat{\boldsymbol\xi}_{t|t} &= \hat{\boldsymbol\xi}_{t|t-1}+\mathbf K_te_t,\quad P_{t|t}=(I-\mathbf K_t\mathbf H_t)P_{t|t-1} && \text{更新：新息越大，系数改得越多}
+\end{aligned}
+$$
+</div>
+<p>交易用的价差是新息 $e_t$，或者标准化后的 $e_t/\sqrt{S_t}$。它只用 $t$ 之前估出的系数，没有偷看未来。</p>
+<p>这个模型有一处和现实不符。它把 $v_t$ 当作白噪声，也就是今天的偏离和明天无关；而真实的价差是 OU，今天偏高，明天多半还偏高。滤波器看到价差连续几天偏高，会以为是 $\beta$ 变了。$q_\beta$ 越大，它越倾向于这样解释，结果是<strong>把要交易的信号当作系数漂移吸收掉</strong>。反过来，$q_\alpha=q_\beta=0$ 且初始方差很大时，系数被认为永远不变，滤波就退化为递推 OLS，也就是每来一个数据就更新一次的普通回归。</p>
+<p>$q_\beta$ 该取多大？可以像 C04 那样用似然估计 $q_\beta/r$。但似然奖励的是预测误差小，不直接奖励「价差可以交易」。所以实务中应该把它当作一个超参数，拿样本外的数据来检验。</p>
+<p>Python [10] 比较了五种做法：固定 $\beta$，用前 180 天估一次就不再改；滚动 60 天和滚动 180 天的 OLS；卡尔曼滤波，$q_\beta$ 取真实的漂移大小；还有把 $q_\beta$ 放大 25 倍的卡尔曼滤波。模拟里 $x$ 日波动 3%，$\beta$ 每年漂移的标准差是 0.2，真实价差 $u$ 半衰期 5 天、$\sigma_{\text{eq}}=3\%$。共模拟 200 次，只看第 240 天之后。</p>
+<ul>
+  <li><strong>谁把 $\beta$ 跟得最准？</strong>卡尔曼滤波。它的均方根误差（RMSE）是 0.064，其余都在 0.09–0.19。</li>
+  <li><strong>谁的价差最像真实价差？</strong>滚动 OLS 和卡尔曼滤波差不多，与 $u$ 的相关约 0.63。固定 $\beta$ 是 0.47，因为混进了一条慢漂移。把卡尔曼滤波的 $q_\beta$ 调大 25 倍，相关只剩 0.43，因为信号被吸收了。</li>
+  <li><strong>ADF 统计量能选出好价差吗？</strong>不能。最「显著」的恰恰是 $q_\beta$ 放大 25 倍、价差最差的那个，中位数 $-13.9$。固定 $\beta$ 只有 $-2.92$，接近不拒绝。<strong>ADF 更显著不等于价差更好</strong>：把慢慢回归的部分吸收掉，剩下的当然更像白噪声，但也没什么可赚的了。</li>
+  <li><strong>谁赚得最多？</strong>用第 180–240 天的均值与标准差算 z 分数、之后不再改，Sharpe 从高到低是：卡尔曼 2.06，滚动 60 天 1.78，滚动 180 天 1.53，$q_\beta$ 放大 25 倍的卡尔曼 1.47，固定 $\beta$ 1.10。如果改用最近 60 天滚动计算 z 分数，固定 $\beta$ 也有 1.76，因为滚动均值顺手去掉了慢漂移。这时各方法差别变小，$q_\beta$ 过大的仍然最差。</li>
+</ul>
+
+<div class="viz" id="viz-dyn">
+  <p class="viz-title"><span class="viz-no">图 10</span>固定 β、滚动 OLS 与卡尔曼 β</p>
+  <p class="viz-desc">这张图看三种方法谁跟得上漂移的 $\beta$，以及跟得不好时价差会变成什么样。$x$ 为随机游走（日波动 3%），$\beta_t$ 也是随机游走，每年的标准差可调。$y_t=0.1+\beta_tx_t+u_t$，$u_t$ 为 OU（半衰期 5 天，$\sigma_{\text{eq}}=3\%$），共 730 天。左图是真实 $\beta_t$ 与三种估计。右图是第 180 天之后的真实 $u_t$、固定 $\beta$ 价差与卡尔曼新息，都减去了第 180–240 天的均值。读数为 20 条路径的平均，只算第 240 天之后。卡尔曼的 $q_\beta=$ 倍数 $\times\max(\text{漂移}^2,0.05^2)/365$，倍数为 1 时，除非漂移小于 0.05，用的就是真实的漂移大小。</p>
+  <div class="controls" id="ctl-dyn"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-dyn-b"></div>
+    <div class="sc-chart" id="ch-dyn-s"></div>
+  </div>
+  <div id="ro-dyn"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>漂移 0：三种方法的 Sharpe 是否接近？</li>
+      <li>漂移 0.2：比较固定 $\beta$ 价差与真实 $u$。</li>
+      <li>漂移 0.2 时把卡尔曼倍数从 1 拉到 100，再拉到 0.01。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>漂移为 0 时，固定 $\beta$ 本来就是对的，与卡尔曼不相上下，Sharpe 都约 2.3–2.9；滚动 60 天的 RMSE 最大，因为窗口短，估计噪声大。漂移越大，卡尔曼的优势越明显：漂移 0.4 时，固定 $\beta$ 的 Sharpe 约 0.7–1.0，卡尔曼约 1.4–1.6。</li>
+      <li>漂移 0.2 时，固定 $\beta$ 的价差带着一条慢漂移，就是上面的 $(\beta_t-\beta_0)x_t$。所以它与 $u$ 的相关明显低于自适应方法。</li>
+      <li>卡尔曼倍数过大时，$\hat\beta$ 抖动，新息变小，与 $u$ 的相关和 Sharpe 都下降，因为信号被吸收了。倍数过小（×0.01）时，$\hat\beta$ 反应迟缓，RMSE 升到约 0.10，但 Sharpe 不一定变差，价差里仍保留了大部分回复信号。两个方向的代价并不对称：在这个设置下，偏慢比偏快安全。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.7</summary>
+  <p>(a) 为什么固定 $\beta$ 的微小误差在价格水平上会造成非平稳的价差？(b) 卡尔曼的新息与「用滤波后的 $\hat\beta_{t|t}$ 算出的残差」有什么区别？交易该用哪个？(c) 怎样判断 $q_\beta$ 设得太大？</p>
+  <p><strong>答</strong>：(a) 价差里多出一项 $(\beta_t-\hat\beta)x_t$，而 $x_t$ 是随机游走。就算真实的 $\beta$ 不变，只是 $\hat\beta$ 估偏了一点，这一项也是「非零常数 × 随机游走」，仍是随机游走，不会回来。$\beta_t$ 自己还在漂时，差值往往还会越来越大，这一项晃得更厉害。(b) 新息用 $t-1$ 时刻的估计，不含 $y_t$ 的信息。滤波后的残差已经用 $y_t$ 调整过系数，会系统性地偏小：把更新公式代入，它等于 $e_t\,r/S_t$，而 $S_t\gt r$。它用到了今天的价格，属于前视。交易用新息。(c) $\hat\beta_t$ 剧烈抖动；新息几乎没有自相关（半衰期极短）、幅度远小于价差的合理量级；样本外交易表现下降。</p>
+</details>
+
+<h3>3.8 过拟合与样本外</h3>
+<p>到这里，单独一对该怎么做都讲完了。可是实际研究时，你不会只看一对。50 个代币有 $\binom{50}{2}=1225$ 个候选对，还要选方向、窗口、阈值，每一次选择都是一次隐藏的检验。就算全部不协整，1 225 次 5% 的检验，平均也会冒出约 61 个「协整」对。从里面挑最强的那个，样本内表现几乎必然很好。</p>
+<p>样本内是用来估参数、挑配对的那段数据，样本外是之后没见过的数据。样本内 Sharpe 虚高，有两个来源：</p>
+<ol>
+  <li><strong>参数是用同一段数据估的。</strong>哪怕只有一对、不做任何挑选，也会虚高。用整段样本算出均值 $\theta$ 和 $\sigma_{\text{eq}}$，再回到同一段上交易，等于提前知道了价差会围着哪个数转。Python [11] 用随机游走对试过，它根本没有可赚的回归：只有一对时（$N=1$），样本内 Sharpe 平均却有 1.63，样本外只有 0.12。</li>
+  <li><strong>从 $N$ 个候选里挑了最大的。</strong>这是 A09 讲过的赢家诅咒：选出来的第一名，多半是运气最好的那个。候选从 1 对增加到 200 对，按 EG 统计量挑，样本内 Sharpe 从 1.63 升到 2.72；按样本内 Sharpe 挑，从 1.69 升到 3.86。样本外却始终在 0 附近（0.02–0.22），平均年收益与 0 的差别都不超过两个标准误。</li>
+</ol>
+<p>可以这样应对：</p>
+<ul>
+  <li>筛选时用多重检验校正（Bonferroni / BH，A09），把误报压下去。</li>
+  <li>严格做前推验证（walk-forward，B18）：在训练窗口选对、估参数，只在其后的窗口交易，再一起往前推。Gatev, Goetzmann &amp; Rouwenhorst (2006) 用 12 个月选对、其后 6 个月交易，两段严格分开，正是为了避免这类偏差。</li>
+  <li>报告「一共试了多少个」，并据此给 Sharpe 打折。Bailey &amp; López de Prado (2014) 的 Deflated Sharpe 就是做这件事的。</li>
+  <li>优先选择有经济锚的配对，也就是有赎回、资金费率这类机制把价差拉回来的。</li>
+</ul>
+
+<div class="viz" id="viz-mt">
+  <p class="viz-title"><span class="viz-no">图 11</span>从 N 个候选对中挑「最好」的：样本内 vs 样本外</p>
+  <p class="viz-desc">这张图看挑得越多，样本内的好成绩有多少能留到样本外。每个候选对的 $x,y$ 为随机游走（日波动 3%）；其中比例为 $f$ 的对是真协整的（$y=x+u$，$u$ 为 OU，半衰期 10 天，$\sigma_{\text{eq}}=5\%$）。前 365 天做 EG 回归、估计 $\theta,\sigma_{\text{eq}}$，按 $|z|\ge2$ 交易；后 365 天用同样的参数做样本外。左图是一次抽样中的 $N$ 个对，横轴样本内 Sharpe，纵轴样本外 Sharpe，★ 是被选中的，绿色是真协整对。右图是被选中者的平均 Sharpe 随 $N$ 的变化，每个 $N$ 重复 15 次。</p>
+  <div class="controls" id="ctl-mt"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mt-s"></div>
+    <div class="sc-chart" id="ch-mt-n"></div>
+  </div>
+  <div id="ro-mt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$f=0$，把 $N$ 从 1 拉到 200，两种选择标准都试。</li>
+      <li>$f=0.05$：被选中的还是假配对吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$f=0$ 时，左图的点在纵轴方向上围绕 0 散开，和横轴几乎无关：样本内好，不代表样本外好。右图中，被选中者的样本内 Sharpe 随 $N$ 上升，样本外在 0 附近，两条线的缺口越来越大，按样本内 Sharpe 挑时大得更快。</li>
+      <li>$f\gt0$ 且按 EG 统计量挑时，$N$ 足够大，被选中的多半是真协整对。$N=200$ 时约 80–90%，样本外 Sharpe 约 1.7–2.2，因为真协整对的 EG 统计量远比随机对极端。</li>
+      <li>改按样本内 Sharpe 挑，只有约 30–40% 选中真协整对，样本外约 0.9–1.1，更容易被运气好的假配对抢走。$N$ 小（如 10）时，池子里常常根本没有真协整对，怎么挑都没用。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>真的协整，也可能以后不协整。</strong>除了 3.5 节的结构断裂，还有体制切换：牛市中两个代币一起被资金推着涨，熊市中按各自的基本面分化（C05、D10）。对策是让模型只记得最近的数据，用滚动窗口或卡尔曼滤波，并持续监控。</p>
+
+<details class="quiz"><summary>自测 3.8</summary>
+  <p>(a) 30 个代币两两做 EG 检验（5% 水平），全部不协整时期望有多少对被判为协整？至少一对的概率约是多少（假设独立）？(b) 为什么即使只检验一对，样本内 Sharpe 也偏高？(c) 一个只在样本内用于选对的 12 个月，和在其后交易的 6 个月，分别对应 B18 中的什么概念？</p>
+  <p><strong>答</strong>：(a) $\binom{30}{2}=435$ 对，期望 $21.75$ 对；$1-0.95^{435}\approx1$。(b) $\theta,\sigma_{\text{eq}}$ 用同一段数据估计，等于把「价差最终回到哪里」的信息提前告诉了策略。(c) 训练集与测试集；滚动前进就是 walk-forward 验证。</p>
+</details>
+
+<h3>3.9 多资产统计套利：PCA 残差</h3>
+<p>资产一多，两两配对就不好用了：候选对的数量按平方增长，检查不过来，也更容易挑中运气。Avellaneda &amp; Lee (2010) 换了一个思路：不再问「谁和谁是一对」，而是让每个资产和「整个市场」配对。</p>
+<p>一个代币今天涨了 5%，其中多少是跟着大盘涨的？假设它对市场因子的敏感度是 1.2，市场因子今天涨了 3%，那么 3.6% 来自大盘，剩下的 1.4% 才是它自己的。把每天「自己的」部分累加起来，就像一条去掉了大盘的价格。如果这条线会均值回复，就可以像交易价差那样交易它。</p>
+<p>共同因子从哪来？用主成分分析（PCA，A16）从所有资产的收益里提取，前几个主成分就是能同时解释很多资产涨跌的共同来源。写成式子：</p>
+<div class="derive">
+$$
+\begin{aligned}
+r_{it} &= \sum_{k=1}^K\ell_{ik}F_{kt}+\varepsilon_{it} && \text{因子模型：}F_{kt}\text{ 为第 }k\text{ 个主成分在第 }t\text{ 天的收益，载荷 }\ell_{ik}\text{ 是资产 }i\text{ 对它的敏感度} \\
+X_{it} &= \sum_{s\le t}\varepsilon_{is} && \text{累计残差：去掉共同因子后，资产 }i\text{ 自己的「特质价格」} \\
+X_{it} &\approx \text{OU}(\kappa_i,\theta_i,\sigma_i) && \text{在最近 60 天上用 AR(1) 拟合（3.3 节）} \\
+s_{it} &= \frac{X_{it}-\hat\theta_i}{\hat\sigma_{\text{eq},i}} && \text{s 分数，就是特质价格的 z 分数：}s\gt1.25\text{ 做空、}s\lt-1.25\text{ 做多，回到 }\pm0.5\text{ 平仓}
+\end{aligned}
+$$
+</div>
+<p>$\pm0.5$ 的平仓线是本章的简化，原论文对多头和空头用了不同的数。</p>
+<p>做空资产 $i$ 的特质部分，要卖出 $i$，同时买入一篮子资产，这个篮子对各个因子的敏感度和 $i$ 一样，也就是 $\ell_{i\cdot}$。这样共同因子的涨跌基本抵消，只留下特质部分的盈亏。$N$ 个资产只需 $N$ 个模型，不需要 $N(N-1)/2$ 个。各个资产的残差近似独立，很多笔小机会合在一起，风险就分散了。</p>
+<p>关键在于去掉几个因子。去得不够，残差里还混着大盘的随机游走，不会回复。Python [12] 模拟了 20 个代币、两个真实因子，特质部分是 OU 加上不回复的噪声，开仓和平仓各付 10 bp，重复 20 次。不去因子时，样本外 Sharpe 平均是 −0.28；去掉 1 个，0.96；去掉 2 个，和真实因子的个数一致，2.57，最高；去掉 3 个略降到 2.29，多去的那一个主要是噪声。</p>
+<p>这是理想化的上限。真实市场的因子结构会随市场状态变化，小币的「特质」部分常常是一次跳跃，而不是会回来的偏离。</p>
+
+<div class="viz" id="viz-pca">
+  <p class="viz-title"><span class="viz-no">图 12</span>PCA 残差统计套利</p>
+  <p class="viz-desc">这张图看去掉不同个数的共同因子后，剩下的部分能不能赚钱。20 个代币、730 天，每个代币的收益由三部分组成：两个共同因子，会回复的特质 OU（平稳标准差 4%，半衰期可调），以及不回复的特质噪声。前 365 天估计主成分，后 365 天交易，每天用最近 60 天重估 OU，开仓和平仓各付 10 bp。成本只算了残差这条腿，也没有资金费率，所以结果是理想上界。左图是去掉 $k$ 个主成分时的样本外累计收益（等权）。右图是所选 $k$ 下第一个代币的 s 分数，虚线是 ±1.25 的开仓线，点线是 ±0.5 的平仓线。</p>
+  <div class="controls" id="ctl-pca"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-pca-c"></div>
+    <div class="sc-chart" id="ch-pca-s"></div>
+  </div>
+  <div id="ro-pca"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>不回复噪声 1%：比较 $k=0$ 与 $k=2$ 的累计收益，多次重新采样。</li>
+      <li>把不回复噪声加到 3%，或把特质半衰期拉到 40 天。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>左图：$k=0$ 时，什么都没去掉，价格由大盘主导，走远了没有什么把它拉回来，所以没有稳定的钱可赚。换着抽样，Sharpe 有正有负，多在 −1 到 1.5 之间，默认种子这一次特别差，是 −1.89。$k=2$ 恰好等于真实因子个数，Sharpe 多在 1.3–3.4 之间，平均明显高于 $k=0$ 与 $k=1$。</li>
+      <li>只看一次抽样，名次可能不同。大约每八次就有一次，$k=1$ 反而比 $k=2$ 高，默认种子正是这样：2.13 对 1.47。所以要多采样几次再下结论。</li>
+      <li>右图看不出这个差别：$k=0$ 时，s 分数同样来回穿越 0。因为均值每天用最近 60 天重估，会追着价格走。s 分数回到 0，常常是均值移过去了，不是价格回来了，这样的「回归」赚不到钱。</li>
+      <li>$k=3$ 平均来说与 $k=2$ 接近（Python [12]：2.29 vs 2.57），单次抽样中谁更高不一定。</li>
+      <li>不回复噪声或特质半衰期增大时，所有 $k$ 的收益都下降，常常转负。能赚钱的，只是残差中确实会回来的那部分。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="quiz"><summary>自测 3.9</summary>
+  <p>(a) 为什么对原始价格做均值回复交易通常不赚钱，而对 PCA 残差可能赚钱？(b) 去掉的主成分过多会有什么问题？</p>
+  <p><strong>答</strong>：(a) 原始价格由共同因子主导，共同因子近似随机游走，不回复；去掉共同因子后剩下的特质部分才可能平稳。(b) 多余的「主成分」是对噪声的拟合，它们会把一部分特质的回复信号也当作因子去掉，并引入估计噪声；残差变小、交易机会减少。</p>
+</details>
+
+<details class="verify" id="verify-d08">
+  <summary>验证：对冲比率算例、TLS 与 PCA、OU 换算与精确离散化、首达时间公式、最优阈值条件、Kendall 偏差、EG / DF 临界值、伪回归、卡尔曼与递推 OLS、P&amp;L 算例</summary>
+  <p class="verify-intro muted">页面内的解析公式与数值积分、蒙特卡洛（固定种子）对照；Python 参考值来自 <code>code/D08_stat_arb.py</code>。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-7">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>相关不等于协整。</strong>相关说的是收益同步，协整说的是价格水平有一个平稳的组合。收益相关 0.95 的两条随机游走，价差标准差仍按 $\sigma\sqrt{2(1-\rho)t}$ 增长。</li>
+    <li><strong>OLS 对冲比率依赖回归方向。</strong>$\hat\beta_{y|x}\hat\delta_{x|y}=r^2$；TLS（第一主成分方向）对称。协整时 OLS 超相合，长样本下方向问题减弱。</li>
+    <li><strong>检验要用对临界值。</strong>独立随机游走的水平回归 $|t|=O_p(\sqrt n)$，样本越长越「显著」。EG 残差检验需要专用临界值（两变量 5% 约 $-3.34$），误用 $-2.86$ 会把约 15% 的无关配对判为协整。</li>
+    <li><strong>OU 在离散采样下精确为 AR(1)。</strong>$\kappa=-\ln b/\Delta$，$\sigma_{\text{eq}}=\sigma_\eta/\sqrt{1-b^2}$，半衰期 $\ln2/\kappa$。</li>
+    <li><strong>短样本低估半衰期。</strong>$\hat\kappa$ 平均偏高约 $4/T$，由日历长度决定，加密采样没有用；bootstrap 区间右偏且覆盖不足。</li>
+    <li><strong>阈值是「每笔赚多少」和「多久一笔」的权衡。</strong>对称阈值 $\pm a$、回到 0 平仓时，$\E[\tau_{\text{周期}}]=\frac{\pi}{2\kappa}\operatorname{erfi}(a/\sqrt2)$，单位时间收益 $(a\sigma_{\text{eq}}-c-h\E[\tau_{\text{持有}}])/\E[\tau_{\text{周期}}]$。无持仓成本时 $a^*$ 只依赖 $c/\sigma_{\text{eq}}$，小成本时 $a^*\approx(3c/\sigma_{\text{eq}})^{1/3}$。</li>
+    <li><strong>止损在 OU 成立时是纯成本，在断裂时限制尾部损失。</strong>止损线应远离开仓线。</li>
+    <li><strong>卡尔曼滤波能跟踪漂移的 $\beta$</strong>，但 $q_\beta$ 过大时会吸收价差信号；更显著的 ADF 不代表更好的价差。</li>
+    <li><strong>挑选配对是多重检验。</strong>样本内 Sharpe 随候选数上升，样本外不随之上升；必须做前推验证。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>适用条件</th><th>前提假设</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>固定 β 的配对交易</td><td>有经济锚、关系稳定（现货–永续、可赎回的衍生代币）</td><td>价差平稳，参数不变</td><td>锚失效（赎回暂停、脱锚）；β 漂移</td><td>动态 β、止损、变点监控</td></tr>
+<tr><td>Engle–Granger 检验</td><td>两个资产，样本覆盖多个半衰期</td><td>两者 I(1)；残差检验用 EG 临界值</td><td>回复很慢时，真协整也认不出来；结果依赖方向；一次检验很多对时误报多</td><td>Johansen、两方向都检验并校正</td></tr>
+<tr><td>Johansen 检验</td><td>多个资产、可能有多个协整关系</td><td>模型的滞后阶数等设定正确</td><td>小样本过度拒绝；对滞后阶数敏感</td><td>EG、PCA 残差</td></tr>
+<tr><td>AR(1) / OU 拟合</td><td>价差近似只有一个回复速度</td><td>冲击是正态的、参数恒定</td><td>短样本 κ 偏高；价差会跳；快慢几种回复混在一起</td><td>偏差校正、bootstrap、带跳跃的 OU</td></tr>
+<tr><td>解析最优阈值</td><td>快速比较成本与阈值的影响</td><td>OU 已知、连续监控</td><td>参数估计误差；离散执行；断裂</td><td>模拟回测、稳健（偏保守）的阈值</td></tr>
+<tr><td>卡尔曼动态 β</td><td>β 缓慢漂移</td><td>系数随机游走、观测噪声是白噪声</td><td>$q_\beta$ 过大吞掉信号；β 突然跳变</td><td>滚动 OLS、体制切换（C05）</td></tr>
+<tr><td>PCA 残差套利</td><td>资产多、因子结构稳定</td><td>残差回复、收益是因子的线性组合</td><td>因子结构随市场状态变化；小币跳跃</td><td>在同一板块内做横截面回复：买近期跌得多的，卖涨得多的</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>这一章几乎每一步都是把前面学过的工具拿来用：</p>
+<ul>
+  <li><strong>价差会不会回来。</strong>协整与 EG 检验来自 A15，单位根与伪回归来自 A14。</li>
+  <li><strong>回来得多快。</strong>OU 过程是 D03 的主角之一，本章只用它的精确离散化与首达时间。κ 的小样本偏差是 A07 讲的「最大似然估计在小样本里可能有偏」的实例，bootstrap 来自 A10。首达时间和 C08 的生存时间是同一类量，都是「等到某件事发生要多久」。</li>
+  <li><strong>关系会变。</strong>动态 β 是 C04 的时变回归；断裂检测通向 C05 的体制切换与 D10 的变点检测。</li>
+  <li><strong>成本。</strong>D06 的冲击成本是往返成本 $c$ 的一部分。</li>
+  <li><strong>挑配对与多资产。</strong>选择偏差是 A09、B18 的主题。PCA 残差用到 A16，也和 D05 的协方差估计相连。「只交易残差」对应 D07 的因子分解：收益 = 共同因子的部分 + 自己的部分。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 13</span>D08 在全课中的位置</p>
+  <p class="viz-desc">悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A15」「C04」与「A09」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A15：协整与 EG 检验的来源；C04：动态 β 的卡尔曼滤波；A09：挑配对的多重检验与赢家诅咒。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码用模拟数据核对本章的结论，共十二组，和正文引用的 Python [1] 到 [12] 对应。只用 numpy / scipy（ADF 回归手写），总运行时间约 20 秒。完整脚本见 <a href="code/D08_stat_arb.py"><code>code/D08_stat_arb.py</code></a>。</p>
+<pre><code class="language-python" id="code-d08">"""D08 统计套利与配对交易：相关 vs 协整、对冲比率（OLS 两个方向与总最小二乘）、伪回归、
+Engle–Granger 检验与模拟临界值、价差的 OU 拟合与半衰期、κ 的小样本偏差与 bootstrap 区间、
+OU 首达时间与最优开仓阈值（含交易成本与持仓成本）、止损与结构断裂、卡尔曼动态对冲比率、
+多重检验与样本外衰减、PCA 残差统计套利。
+
+只用 numpy / scipy（ADF 回归手写）。数据全部为模拟：时间单位为「天」，加密市场全天交易，年化按 365 天。
+运行：python D08_stat_arb.py
+"""
+import numpy as np
+from scipy import integrate, optimize, special, stats
+
+rng = np.random.default_rng(808)
+np.set_printoptions(precision=4, suppress=True)
+
+
+# ------------------------------------------------------------------ 工具函数
+def ols(y, X):
+    """OLS：返回系数、残差、系数标准误（经典公式）。"""
+    b, *_ = np.linalg.lstsq(X, y, rcond=None)
+    e = y - X @ b
+    s2 = e @ e / (len(y) - X.shape[1])
+    se = np.sqrt(np.diag(s2 * np.linalg.inv(X.T @ X)))
+    return b, e, se
+
+
+def adf_t(u, lags=0, const=True):
+    """手写 ADF：Δu_t = [c] + γ u_{t-1} + Σ δ_j Δu_{t-j} + e_t，返回 γ 的 t 统计量。"""
+    du = np.diff(u)
+    Y = du[lags:]
+    cols = [u[lags:-1]]
+    for j in range(1, lags + 1):
+        cols.append(du[lags - j:len(du) - j])
+    if const:
+        cols.append(np.ones(len(Y)))
+    X = np.column_stack(cols)
+    b, _, se = ols(Y, X)
+    return b[0] / se[0]
+
+
+def df_t_batch(U, const):
+    """对矩阵 U 的每一行做无滞后 DF 回归（向量化），返回 t 统计量。"""
+    ylag, dy = U[:, :-1], np.diff(U, axis=1)
+    if const:
+        ylag = ylag - ylag.mean(1, keepdims=True)
+        dy = dy - dy.mean(1, keepdims=True)
+    g = np.sum(ylag * dy, 1) / np.sum(ylag ** 2, 1)
+    e = dy - g[:, None] * ylag
+    s2 = np.sum(e ** 2, 1) / (dy.shape[1] - 1 - const)
+    return g / np.sqrt(s2 / np.sum(ylag ** 2, 1))
+
+
+def eg_batch(Y, X):
+    """Engle–Granger 第一步（带常数的 OLS）+ 第二步（残差的无常数 DF），对每一行向量化。"""
+    xc, yc = X - X.mean(1, keepdims=True), Y - Y.mean(1, keepdims=True)
+    beta = np.sum(xc * yc, 1) / np.sum(xc ** 2, 1)
+    U = yc - beta[:, None] * xc
+    return df_t_batch(U, const=False), beta, U
+
+
+def ar1_fit(s):
+    """价差的 AR(1)：s_t = a + b s_{t-1} + ε_t。返回 a, b, 残差标准差。"""
+    X = np.column_stack([np.ones(len(s) - 1), s[:-1]])
+    (a, b), e, _ = ols(s[1:], X)
+    return a, b, np.sqrt(e @ e / (len(e) - 2))
+
+
+def ou_from_ar1(a, b, sig_e, dt):
+    """精确离散化反推 OU 参数：b = e^{-κΔ}，a = θ(1-b)，σ_ε² = σ²(1-b²)/(2κ)。"""
+    kappa = -np.log(b) / dt
+    theta = a / (1 - b)
+    sig_eq = sig_e / np.sqrt(1 - b * b)          # 平稳标准差 σ/√(2κ)
+    sigma = sig_eq * np.sqrt(2 * kappa)
+    return kappa, theta, sigma, sig_eq, np.log(2) / kappa
+
+
+def ou_paths(R, n, kappa, sig_eq, dt, rng, s0=None):
+    """R 条精确离散化 OU 路径（θ = 0），每条 n 个点；默认从平稳分布出发。"""
+    b = np.exp(-kappa * dt)
+    se = sig_eq * np.sqrt(1 - b * b)
+    S = np.empty((R, n))
+    S[:, 0] = sig_eq * rng.standard_normal(R) if s0 is None else s0
+    Z = rng.standard_normal((R, n - 1)) * se
+    for t in range(1, n):
+        S[:, t] = b * S[:, t - 1] + Z[:, t - 1]
+    return S
+
+
+mills = lambda x: special.erfcx(x / np.sqrt(2)) * np.sqrt(np.pi / 2)        # (1-Φ(x))/φ(x)
+def E_hold(a, kappa):
+    """标准化 OU（平稳方差 1）从 a 首次到达 0 的期望时间：(1/κ)∫₀ᵃ (1-Φ)/φ。"""
+    return integrate.quad(mills, 0, a)[0] / kappa
+def E_wait(a, kappa):
+    """从 0 出发首次到达 ±a 的期望时间：(1/κ)∫₀ᵃ (Φ-1/2)/φ。"""
+    return integrate.quad(lambda x: (stats.norm.cdf(x) - 0.5) / stats.norm.pdf(x), 0, a)[0] / kappa
+def E_cycle(a, kappa):
+    """一个完整周期 0 → ±a → 0 的期望时间 = (π/2κ)·erfi(a/√2)。"""
+    return np.pi / (2 * kappa) * special.erfi(a / np.sqrt(2))
+
+
+# ================================================================== [1]
+print("[1] 相关 ≠ 协整：两对模拟的代币，730 天，日波动率 4%（年化约 76%）")
+n, sd = 730, 0.04
+R = 2000
+# 对 A：收益高度相关（ρ = 0.95）但各自是随机游走 → 价差 y - x 也是随机游走
+dx = sd * rng.standard_normal((R, n))
+dyA = 0.95 * dx + np.sqrt(1 - 0.95 ** 2) * sd * rng.standard_normal((R, n))
+spA = np.cumsum(dyA - dx, 1)
+# 对 B：y = x + u，u 为 OU（半衰期 10 天，平稳标准差 5%）
+kB = np.log(2) / 10
+uB = ou_paths(R, n + 1, kB, 0.05, 1.0, rng)
+dyB = dx + np.diff(uB, axis=1)
+cA = np.mean([np.corrcoef(dx[i], dyA[i])[0, 1] for i in range(200)])
+cB = np.mean([np.corrcoef(dx[i], dyB[i])[0, 1] for i in range(200)])
+print(f"    日收益相关系数：A = {cA:.3f}，B = {cB:.3f}（B 反而更低）")
+print(f"    第 730 天价差的标准差：A = {spA[:, -1].std():.3f}（理论 √(2(1-ρ))·σ·√t = {np.sqrt(2 * 0.05) * sd * np.sqrt(n):.3f}），"
+      f"B = {uB[:, -1].std():.3f}（理论 0.05，不随时间增长）")
+tA = df_t_batch(spA, True); tB = df_t_batch(uB, True)
+print(f"    价差的 DF 检验（5% 临界值 -2.86）拒绝单位根的比例：A = {np.mean(tA &lt; -2.86):.3f}，B = {np.mean(tB &lt; -2.86):.3f}")
+
+# ================================================================== [2]
+print("\n[2] 算例 1：6 个点的对冲比率（x、y 为两个代币自第 0 天起的累计对数收益，单位 %）")
+x6 = np.array([0, 2, 1, 4, 5, 6.]); y6 = np.array([0, 2, 3, 4, 6, 9.])
+xc, yc = x6 - x6.mean(), y6 - y6.mean()
+Sxx, Sxy, Syy = xc @ xc, xc @ yc, yc @ yc
+b_yx, b_xy = Sxy / Sxx, Sxy / Syy
+alpha = y6.mean() - b_yx * x6.mean()
+print(f"    均值 x̄ = {x6.mean():.0f}，ȳ = {y6.mean():.0f}；Sxx = {Sxx:.0f}，Sxy = {Sxy:.0f}，Syy = {Syy:.0f}")
+print(f"    y 对 x：β̂ = Sxy/Sxx = {b_yx:.4f}，α̂ = {alpha:.4f}；x 对 y：β̂' = Sxy/Syy = {b_xy:.4f}，1/β̂' = {1 / b_xy:.4f}")
+print(f"    β̂·β̂' = {b_yx * b_xy:.4f} = r² = {np.corrcoef(x6, y6)[0, 1] ** 2:.4f}")
+b_tls = ((Syy - Sxx) + np.sqrt((Syy - Sxx) ** 2 + 4 * Sxy ** 2)) / (2 * Sxy)
+ev = np.linalg.eigh(np.cov(np.vstack([x6, y6])))[1][:, -1]
+print(f"    总最小二乘（正交回归）斜率 = {b_tls:.4f}（第一主成分方向 {ev[1] / ev[0]:.4f}）")
+print(f"    价差 s = y - α̂ - β̂x：{y6 - alpha - b_yx * x6}，和 = {np.sum(y6 - alpha - b_yx * x6):.1e}")
+
+# ================================================================== [3]
+print("\n[3] 伪回归（Granger–Newbold）：两个独立随机游走做回归，|t| &gt; 1.96 的比例")
+print("       n  水平:拒绝率  |t|中位数  R²中位数  差分:拒绝率")
+for nn in [50, 250, 1000]:
+    X = np.cumsum(rng.standard_normal((4000, nn)), 1); Y = np.cumsum(rng.standard_normal((4000, nn)), 1)
+    xc, yc = X - X.mean(1, keepdims=True), Y - Y.mean(1, keepdims=True)
+    bb = np.sum(xc * yc, 1) / np.sum(xc ** 2, 1)
+    e = yc - bb[:, None] * xc
+    tt = bb / np.sqrt(np.sum(e ** 2, 1) / (nn - 2) / np.sum(xc ** 2, 1))
+    r2 = 1 - np.sum(e ** 2, 1) / np.sum(yc ** 2, 1)
+    dX, dY = np.diff(X, axis=1), np.diff(Y, axis=1)
+    dxc, dyc = dX - dX.mean(1, keepdims=True), dY - dY.mean(1, keepdims=True)
+    bd = np.sum(dxc * dyc, 1) / np.sum(dxc ** 2, 1); ed = dyc - bd[:, None] * dxc
+    td = bd / np.sqrt(np.sum(ed ** 2, 1) / (nn - 3) / np.sum(dxc ** 2, 1))
+    print(f"    {nn:4d}       {np.mean(np.abs(tt) &gt; 1.96):.3f}    {np.median(np.abs(tt)):6.2f}     {np.median(r2):.3f}        {np.mean(np.abs(td) &gt; 1.96):.3f}")
+
+# ================================================================== [4]
+print("\n[4] Engle–Granger 残差 DF 的零分布：模拟临界值 vs 普通 DF vs MacKinnon")
+mk = {"DF（带常数）": ([-3.43035, -2.86154, -2.56677], [-6.5393, -2.8903, -1.5384], [-16.786, -4.234, -2.809]),
+      "EG（2 个变量，带常数）": ([-3.89644, -3.33613, -3.04445], [-10.9519, -6.1101, -4.2412], [-22.527, -6.823, -2.720])}
+for nn in [100, 500]:
+    R = 20000
+    X = np.cumsum(rng.standard_normal((R, nn)), 1); Y = np.cumsum(rng.standard_normal((R, nn)), 1)
+    t_eg, _, _ = eg_batch(Y, X)
+    t_df = df_t_batch(Y, True)
+    for name, tt in [("DF（带常数）", t_df), ("EG（2 个变量，带常数）", t_eg)]:
+        q = np.quantile(tt, [0.01, 0.05, 0.10])
+        b0, b1, b2 = (np.array(v) for v in mk[name])
+        mac = b0 + b1 / nn + b2 / nn ** 2
+        print(f"    n = {nn}，{name}：模拟 1%/5%/10% = {q}，MacKinnon = {mac}")
+    print(f"      误用 -2.86 检验 EG 残差：独立随机游走被判「协整」的比例 {np.mean(t_eg &lt; -2.86):.3f}")
+
+# ================================================================== [5]
+print("\n[5] 算例 2：AR(1) 系数 → OU 参数（日数据，Δ = 1 天）")
+a_, b_, s_ = 0.0013, 0.87, 0.01
+kap, th, sig, seq, hl = ou_from_ar1(a_, b_, s_, 1.0)
+print(f"    â = {a_}，b̂ = {b_}，σ̂_ε = {s_}")
+print(f"    κ = -ln b̂ = {kap:.4f}/天，半衰期 ln2/κ = {hl:.3f} 天，θ = â/(1-b̂) = {th:.5f}")
+print(f"    平稳标准差 σ_ε/√(1-b̂²) = {seq:.5f}，OU 波动率 σ = σ_eq·√(2κ) = {sig:.5f}（每 √天）")
+print(f"    若误用近似 κ ≈ 1-b̂ = {1 - b_:.4f}，半衰期 {np.log(2) / (1 - b_):.3f} 天")
+S = ou_paths(1, 200000, kap, seq, 1.0, rng)[0] + th
+aa, bb, ss = ar1_fit(S)
+print(f"    模拟 20 万天再拟合：b̂ = {bb:.4f}，κ̂ = {-np.log(bb):.4f}，θ̂ = {aa / (1 - bb):.5f}，σ̂_eq = {ss / np.sqrt(1 - bb * bb):.5f}")
+
+# ================================================================== [6]
+print("\n[6] κ 的小样本偏差：真实半衰期 10 天（κ = 0.0693/天），平稳标准差 2%")
+k_true = np.log(2) / 10
+print("       T   Δ     E[b̂]   Kendall   E[κ̂]    偏差    4/T  半衰期中位数  P(b̂≥1)")
+for T, dt in [(60, 1), (120, 1), (250, 1), (500, 1), (1000, 1), (120, 1 / 24)]:
+    nn = int(T / dt) + 1; R = 4000 if dt == 1 else 600
+    Sx = ou_paths(R, nn, k_true, 0.02, dt, rng)
+    ylag, yy = Sx[:, :-1], Sx[:, 1:]
+    yl, yd = ylag - ylag.mean(1, keepdims=True), yy - yy.mean(1, keepdims=True)
+    bh = np.sum(yl * yd, 1) / np.sum(yl ** 2, 1)
+    kh = -np.log(np.clip(bh, 1e-12, None)) / dt
+    kh[bh &gt;= 1] = 0.0
+    btrue = np.exp(-k_true * dt)
+    hlh = np.where(bh &lt; 1, np.log(2) / np.maximum(kh, 1e-12), np.inf)
+    print(f"    {T:5d} {'1天' if dt == 1 else '1时'} {bh.mean():.5f} {btrue - (1 + 3 * btrue) / (nn - 1):.5f} {kh.mean():.4f} {kh.mean() - k_true:+.4f} {4 / T:.4f}    {np.median(hlh):6.2f}      {np.mean(bh &gt;= 1):.3f}")
+# 一个样本上的残差 bootstrap 区间
+T = 250
+s1 = ou_paths(1, T + 1, k_true, 0.02, 1.0, rng)[0]
+a1, b1, e1s = ar1_fit(s1)
+res1 = s1[1:] - a1 - b1 * s1[:-1]
+B = 2000
+Sb = np.empty((B, T + 1)); Sb[:, 0] = s1[0]
+E = rng.choice(res1, size=(B, T))
+for t in range(1, T + 1):
+    Sb[:, t] = a1 + b1 * Sb[:, t - 1] + E[:, t - 1]
+yl, yd = Sb[:, :-1] - Sb[:, :-1].mean(1, keepdims=True), Sb[:, 1:] - Sb[:, 1:].mean(1, keepdims=True)
+bstar = np.sum(yl * yd, 1) / np.sum(yl ** 2, 1)
+hl_star = np.where(bstar &lt; 1, -np.log(2) / np.log(np.clip(bstar, 1e-12, 0.999999999)), np.inf)
+lo, hi = np.quantile(hl_star, [0.025, 0.975])
+bias_b = bstar.mean() - b1
+b_bc = b1 - bias_b
+print(f"    一个 250 天样本：b̂ = {b1:.4f}，半衰期 {np.log(2) / -np.log(b1):.2f} 天；残差 bootstrap（B = {B}）95% 百分位区间 [{lo:.2f}, {hi:.2f}] 天")
+print(f"    bootstrap 偏差校正：b̂ - (mean b* - b̂) = {b_bc:.4f}，校正后半衰期 {np.log(2) / -np.log(b_bc):.2f} 天（真值 10；单个样本的校正方向取决于 b̂ 本身）")
+# 覆盖率：200 个 250 天样本，各做 500 次残差 bootstrap
+cover, kap_raw, kap_bc = 0, [], []
+for rep in range(200):
+    s1 = ou_paths(1, T + 1, k_true, 0.02, 1.0, rng)[0]
+    a1, b1, _ = ar1_fit(s1); res1 = s1[1:] - a1 - b1 * s1[:-1]
+    Sb = np.empty((500, T + 1)); Sb[:, 0] = s1[0]; E = rng.choice(res1, size=(500, T))
+    for t in range(1, T + 1):
+        Sb[:, t] = a1 + b1 * Sb[:, t - 1] + E[:, t - 1]
+    yl, yd = Sb[:, :-1] - Sb[:, :-1].mean(1, keepdims=True), Sb[:, 1:] - Sb[:, 1:].mean(1, keepdims=True)
+    bstar = np.sum(yl * yd, 1) / np.sum(yl ** 2, 1)
+    hl_star = np.where(bstar &lt; 1, -np.log(2) / np.log(np.clip(bstar, 1e-12, 0.999999999)), np.inf)
+    lo, hi = np.quantile(hl_star, [0.025, 0.975]); cover += lo &lt;= 10 &lt;= hi
+    kap_raw.append(-np.log(b1)); kap_bc.append(-np.log(min(2 * b1 - bstar.mean(), 0.9999)))
+print(f"    200 个样本：半衰期百分位区间覆盖真值 10 天的比例 {cover / 200:.3f}；κ̂ 均值 {np.mean(kap_raw):.4f} → 偏差校正后 {np.mean(kap_bc):.4f}（真值 {k_true:.4f}）")
+
+# ================================================================== [7]
+print("\n[7] OU 首达时间与最优阈值（标准化价差 z，开仓 |z| ≥ a，z 回到 0 平仓）")
+hl0, seq0 = 5.0, 0.02
+k0 = np.log(2) / hl0
+print(f"    半衰期 {hl0} 天（κ = {k0:.4f}/天），价差平稳标准差 {seq0:.0%}")
+for a in [1.0, 2.0]:
+    print(f"    a = {a}：E[持有] = {E_hold(a, k0):.3f} 天，E[等待] = {E_wait(a, k0):.3f} 天，"
+          f"E[周期] = {E_cycle(a, k0):.3f} 天（两者之和 {E_hold(a, k0) + E_wait(a, k0):.3f}）")
+# 蒙特卡洛：1 小时步长、精确离散化，检验持有时间公式
+dt = 1 / 48
+for a in [1.0, 2.0]:
+    R = 4000; z = np.full(R, a); tau = np.zeros(R); alive = np.ones(R, bool)
+    b = np.exp(-k0 * dt); se = np.sqrt(1 - b * b)
+    while alive.any():
+        z[alive] = b * z[alive] + se * rng.standard_normal(alive.sum()); tau[alive] += dt
+        alive &amp;= z &gt; 0
+    print(f"    MC（半小时步长，{R} 次）a = {a}：平均持有 {tau.mean():.3f} 天，中位数 {np.median(tau):.3f}，90% 分位 {np.quantile(tau, 0.9):.3f}")
+
+
+def mu_per_day(a, k, seq, c, h):
+    """每天期望收益（价差单位）：(aσ_eq - c - h·E[持有]) / E[周期]。"""
+    return (a * seq - c - h * E_hold(a, k)) / E_cycle(a, k)
+
+
+print("    往返成本(bp) 持仓成本(/年)   a*   每年期望收益  每年交易")
+for c_bp in [0, 10, 22, 50, 100]:
+    for h_yr in [0.0, 0.10]:
+        c, h = c_bp / 1e4, h_yr / 365
+        r = optimize.minimize_scalar(lambda a: -mu_per_day(a, k0, seq0, c, h), bounds=(0.01, 4), method="bounded")
+        a_opt = r.x
+        print(f"        {c_bp:3d}         {h_yr:4.0%}      {a_opt:.3f}    {365 * mu_per_day(a_opt, k0, seq0, c, h):.4f}    {365 / E_cycle(a_opt, k0):7.1f}")
+# 蒙特卡洛检验：一条 40 年、步长 1 小时的路径上执行阈值策略
+dt = 1 / 24; N = int(40 * 365 / dt)
+b = np.exp(-k0 * dt); se = np.sqrt(1 - b * b)
+zp = np.empty(N); zp[0] = 0.0; eps = rng.standard_normal(N) * se
+for t in range(1, N):
+    zp[t] = b * zp[t - 1] + eps[t]
+
+
+def backtest(z, a, seq, c, h, dt, exit_z=0.0, stop=np.inf):
+    """在标准化价差路径上执行：|z| ≥ a 开仓（z&gt;0 做空价差），穿过 exit_z 平仓，|z| ≥ stop 止损。
+    止损后本期不再开仓；期末未平仓头寸按市价计入。返回总收益（价差单位）、完成的交易次数、持仓时间列表。"""
+    pos, entry, t0, pnl, holds, dead = 0, 0.0, 0, 0.0, [], False
+    for t in range(len(z)):
+        zt = z[t]
+        if pos == 0:
+            if not dead and abs(zt) &gt;= a and abs(zt) &lt; stop:
+                pos = -1 if zt &gt; 0 else 1; entry = zt; t0 = t; pnl -= c
+        else:
+            if (pos == -1 and zt &lt;= exit_z) or (pos == 1 and zt &gt;= -exit_z) or abs(zt) &gt;= stop:
+                pnl += pos * (zt - entry) * seq - h * (t - t0) * dt
+                holds.append((t - t0) * dt); pos = 0
+                if abs(zt) &gt;= stop:
+                    dead = True                      # 止损后视为关系断裂，本期不再交易这一对
+    if pos != 0:                                     # 期末按市价计算未平仓头寸
+        pnl += pos * (z[-1] - entry) * seq - h * (len(z) - 1 - t0) * dt
+    return pnl, len(holds), holds
+
+
+print("    MC（40 年，1 小时步长，c = 22 bp，持仓 10%/年），括号内为理论值")
+for a in [0.5, 1.0, 1.5, 2.0, 2.5]:
+    pnl, ntr, holds = backtest(zp, a, seq0, 0.0022, 0.10 / 365, dt)
+    th_n = 365 / E_cycle(a, k0); th_mu = 365 * mu_per_day(a, k0, seq0, 0.0022, 0.10 / 365)
+    print(f"    a = {a}：每年交易 {ntr / 40:.1f}（{th_n:.1f}），每年收益 {pnl / 40:.4f}（{th_mu:.4f}），平均持有 {np.mean(holds):.2f} 天（{E_hold(a, k0):.2f}）")
+
+# ================================================================== [8]
+print("\n[8] 算例 3：一次开仓到平仓的 P&amp;L（每 1 美元 y 名义本金，β = 1.2）")
+a, beta = 2.0, 1.2
+fee = 0.0005                                        # 每条腿每次成交 5 bp
+c = 2 * fee * (1 + beta)
+hold = E_hold(a, k0); h = 0.10 / 365
+gross = a * seq0
+print(f"    开仓 z = +{a} → 价差高于均值 {gross:.4f}；做空价差 = 卖出 1 美元 y、买入 {beta} 美元 x")
+print(f"    往返手续费 c = 2 × 5bp × (1 + {beta}) = {c:.4f}")
+print(f"    期望持有 E[τ] = {hold:.3f} 天；借币（做空 y）成本 10%/年 → {h * hold:.5f}")
+net = gross - c - h * hold
+print(f"    净收益 = {gross:.4f} - {c:.4f} - {h * hold:.5f} = {net:.5f}（毛名义本金 {1 + beta} 美元上的收益率 {net / (1 + beta):.4%}）")
+cyc = E_cycle(a, k0)
+print(f"    期望周期 {cyc:.3f} 天 → 每年约 {365 / cyc:.2f} 次，每年期望收益 {365 * net / cyc:.4f}")
+
+# ================================================================== [9]
+print("\n[9] 止损与结构断裂：1 年、1 小时步长，a = 2，z 回 0 平仓；30% 的路径在随机时刻均值跳变 +4σ_eq")
+R, days = 600, 365
+dt = 1 / 24; nn = int(days / dt)
+b = np.exp(-k0 * dt); se = np.sqrt(1 - b * b)
+paths = ou_paths(R, nn, k0, 1.0, dt, rng)
+brk = rng.random(R) &lt; 0.3
+tb = rng.integers(int(nn * 0.1), int(nn * 0.9), R)
+for i in np.where(brk)[0]:
+    paths[i, tb[i]:] += 4.0                          # 断裂后真实均值上移 4 个标准差，交易者仍以 0 为均值
+print("                  无断裂:平均  断裂:平均  断裂:5%分位  全部:5%分位")
+for stop in [np.inf, 4.0, 3.0]:
+    res = np.array([backtest(paths[i], 2.0, seq0, 0.0022, 0.10 / 365, dt, stop=stop)[0] for i in range(R)])
+    lab = "不止损     " if np.isinf(stop) else f"|z|≥{stop:.0f} 止损"
+    print(f"    {lab}    {res[~brk].mean():+.4f}    {res[brk].mean():+.4f}     {np.quantile(res[brk], 0.05):+.4f}      {np.quantile(res, 0.05):+.4f}")
+
+# ================================================================== [10]
+print("\n[10] 动态对冲比率：x 日波动 3%，β 随机游走（每年标准差 0.2），价差 OU（半衰期 5 天，σ_eq = 3%），730 天；统计第 240 天之后（200 次模拟）")
+
+
+def kalman_ab(y, x, qa, qb, r, m0=None, P0=1.0):
+    """状态 [α_t, β_t] 随机游走，y_t = α_t + β_t x_t + v_t。返回预测（只用 t 之前数据）的状态、新息及其方差。"""
+    n = len(y); m = np.zeros(2) if m0 is None else m0.copy(); P = np.eye(2) * P0; Q = np.diag([qa, qb])
+    mp = np.empty((n, 2)); innov = np.empty(n); Sv = np.empty(n)
+    for t in range(n):
+        P = P + Q                                     # 预测：状态随机游走
+        H = np.array([1.0, x[t]])
+        mp[t] = m
+        S = H @ P @ H + r; K = P @ H / S              # 新息方差与增益
+        innov[t] = y[t] - H @ m; Sv[t] = S
+        m = m + K * innov[t]; P = P - np.outer(K, H) @ P
+    return mp, innov, Sv
+
+
+def positions(z, a=2.0):
+    """|z| ≥ a 开仓（z 高做空价差），z 穿过 0 平仓。"""
+    pos = np.zeros(len(z)); p = 0
+    for t in range(len(z)):
+        if p == 0 and z[t] &gt;= a: p = -1
+        elif p == 0 and z[t] &lt;= -a: p = 1
+        elif (p == -1 and z[t] &lt;= 0) or (p == 1 and z[t] &gt;= 0): p = 0
+        pos[t] = p
+    return pos
+
+
+sharpe = lambda r: 0.0 if r.std() == 0 else r.mean() / r.std() * np.sqrt(365)
+R = 200; n = 730; bsd = 0.2; seq_u = 0.03
+names = ["固定 β（前180天）", "滚动 60 天", "滚动 180 天", "卡尔曼 q_β 真值", "卡尔曼 q_β×25"]
+rows = {k: [] for k in names}
+for r_ in range(R):
+    x = np.cumsum(0.03 * rng.standard_normal(n))
+    bt = 1.0 + np.cumsum(bsd / np.sqrt(365) * rng.standard_normal(n))
+    u = ou_paths(1, n, k0, seq_u, 1.0, rng)[0]
+    y = 0.1 + bt * x + u
+    b0_, _, _ = ols(y[:180], np.column_stack([np.ones(180), x[:180]]))
+    est = {names[0]: (np.full(n, b0_[0]), np.full(n, b0_[1]))}
+    for W, nm in [(60, names[1]), (180, names[2])]:
+        aw, bw = np.full(n, np.nan), np.full(n, np.nan)
+        for t in range(W, n):                         # 只用 t 之前的 W 天
+            xs, ys = x[t - W:t], y[t - W:t]; xs_c = xs - xs.mean()
+            bw[t] = xs_c @ (ys - ys.mean()) / (xs_c @ xs_c); aw[t] = ys.mean() - bw[t] * xs.mean()
+        est[nm] = (aw, bw)
+    for nm, mult in [(names[3], 1), (names[4], 25)]:
+        mp, innov, Sv = kalman_ab(y, x, 1e-6, mult * bsd ** 2 / 365, seq_u ** 2, m0=np.array([0.0, 1.0]), P0=1.0)
+        est[nm] = (mp[:, 0], mp[:, 1])
+    idx = np.arange(240, n)                          # 评估期：第 240 天之后
+    for k, (av, bv) in est.items():
+        sp = y - av - bv * x                          # 用 t 之前的估计构造的价差
+        res = [np.sqrt(np.mean((bv[idx] - bt[idx]) ** 2)), adf_t(sp[idx], 0, True), np.corrcoef(sp[idx], u[idx])[0, 1]]
+        ref = sp[180:240]                             # 标准化方式 1：第 180–240 天的均值与标准差，之后固定
+        mu60 = np.array([sp[t - 60:t].mean() for t in idx]); sd60 = np.array([sp[t - 60:t].std() for t in idx])
+        for z in [(sp[idx] - ref.mean()) / ref.std(), (sp[idx] - mu60) / sd60]:   # 方式 2：过去 60 天滚动
+            pnl = positions(z)[:-1] * (np.diff(y[idx]) - bv[idx[:-1]] * np.diff(x[idx]))   # 实际持仓 y − β̂x 的收益
+            res.append(sharpe(pnl))
+        rows[k].append(res)
+print("    方法                 β 的 RMSE  ADF t 中位数  与 u 的相关  Sharpe（固定 / 滚动标准化）")
+for k, v in rows.items():
+    v = np.array(v)
+    print(f"    {k:&lt;14s}   {v[:, 0].mean():.3f}     {np.median(v[:, 1]):6.2f}       {np.mean(v[:, 2]):.2f}       {np.mean(v[:, 3]):+.2f} / {np.mean(v[:, 4]):+.2f}")
+
+# ================================================================== [11]
+print("\n[11] 多重检验与样本外衰减：N 个候选对（全部不协整：独立随机游走），样本内 365 天挑最好的一个，样本外 365 天")
+
+
+def trade_pnl(s, theta, sd, a=2.0):
+    """按 z = (s-θ)/sd 交易，返回日收益序列。"""
+    return positions((s - theta) / sd, a)[:-1] * np.diff(s)
+
+
+n_is, n_oos = 365, 365
+print("    选择标准             N   EG t   样本内 Sharpe  样本外 Sharpe  样本外年收益（± 标准误）")
+for crit in ["EG t 最小", "样本内 Sharpe 最大"]:
+    for N in [1, 10, 50, 200]:
+        out = []
+        for rep in range(200 if N &lt; 200 else 60):
+            X = np.cumsum(0.03 * rng.standard_normal((N, n_is + n_oos)), 1)
+            Y = np.cumsum(0.03 * rng.standard_normal((N, n_is + n_oos)), 1)
+            t_eg, beta_, _ = eg_batch(Y[:, :n_is], X[:, :n_is])
+            S = Y - beta_[:, None] * X
+            th_, sd_ = S[:, :n_is].mean(1), S[:, :n_is].std(1)
+            if crit.startswith("EG"):
+                i = np.argmin(t_eg)
+            else:
+                i = np.argmax([sharpe(trade_pnl(S[j, :n_is], th_[j], sd_[j])) for j in range(N)])
+            r_is, r_oos = trade_pnl(S[i, :n_is], th_[i], sd_[i]), trade_pnl(S[i, n_is:], th_[i], sd_[i])
+            out.append((t_eg[i], sharpe(r_is), sharpe(r_oos), r_oos.sum()))
+        out = np.array(out)
+        print(f"    {crit:&lt;12s} {N:3d}  {out[:, 0].mean():.2f}     {out[:, 1].mean():.2f}          {out[:, 2].mean():+.2f}        {out[:, 3].mean():+.3f} ± {out[:, 3].std() / np.sqrt(len(out)):.3f}")
+ez = lambda N: integrate.quad(lambda z: z * N * stats.norm.pdf(z) * stats.norm.cdf(z) ** (N - 1), -10, 10)[0]
+print(f"    参照（A09）：N 个独立标准正态的最大值期望 E[max] = {ez(10):.3f}（N=10），{ez(50):.3f}（N=50），{ez(200):.3f}（N=200）")
+
+# ================================================================== [12]
+print("\n[12] PCA 残差统计套利：20 个代币，2 个共同因子；特质部分 = OU（半衰期 10 天，σ_eq 4%）+ 不回复的噪声（日 1%）；20 次模拟")
+
+
+def rolling_s(Xc, W):
+    """对每一天 t，用 Xc[t-W+1..t] 拟合 AR(1)，返回 s 分数 (X_t − θ̂)/σ̂_eq（向量化）。"""
+    win = np.lib.stride_tricks.sliding_window_view(Xc, W)          # (T-W+1, W)
+    x0, x1 = win[:, :-1], win[:, 1:]
+    x0c, x1c = x0 - x0.mean(1, keepdims=True), x1 - x1.mean(1, keepdims=True)
+    b = np.minimum(np.sum(x0c * x1c, 1) / np.sum(x0c ** 2, 1), 0.99)
+    a = x1.mean(1) - b * x0.mean(1)
+    e = x1 - a[:, None] - b[:, None] * x0
+    se = np.sqrt(np.sum(e ** 2, 1) / (W - 3))
+    return (win[:, -1] - a / (1 - b)) / (se / np.sqrt(1 - b * b))
+
+
+def s_positions(s, a_in=1.25, a_out=0.5):
+    pos = np.zeros(len(s)); p = 0
+    for t in range(len(s)):
+        if p == 0 and s[t] &gt; a_in: p = -1
+        elif p == 0 and s[t] &lt; -a_in: p = 1
+        elif (p == -1 and s[t] &lt; a_out) or (p == 1 and s[t] &gt; -a_out): p = 0
+        pos[t] = p
+    return pos
+
+
+nA, n, n_is, W = 20, 730, 365, 60
+res = {k: [] for k in range(4)}; share = {k: [] for k in range(4)}
+for rep in range(20):
+    F = rng.standard_normal((n, 2)) * np.array([0.035, 0.02])      # 市场因子、板块因子的日收益
+    L = np.column_stack([rng.uniform(0.7, 1.3, nA), rng.choice([-1, 1], nA) * rng.uniform(0.3, 1.0, nA)])
+    Xid = ou_paths(nA, n + 1, np.log(2) / 10, 0.04, 1.0, rng).T
+    Rt = F @ L.T + np.diff(Xid, axis=0) + 0.01 * rng.standard_normal((n, nA))
+    w, V = np.linalg.eigh(np.cov((Rt[:n_is] - Rt[:n_is].mean(0)).T)); w, V = w[::-1], V[:, ::-1]
+    for k in range(4):
+        Vk = V[:, :k]
+        resid = Rt - (Rt @ Vk) @ Vk.T                                # 去掉前 k 个主成分方向（k = 0 时就是原始收益）
+        Xc = np.cumsum(resid, 0)
+        pnl = np.zeros(n - n_is - 1)
+        for j in range(nA):
+            s = rolling_s(Xc[:, j], W)[n_is - W + 1:]                # 第 t 天的 s 分数只用最近 60 天
+            pos = s_positions(s)
+            pnl += (pos[:-1] * np.diff(Xc[n_is:, j]) - 0.001 * np.abs(np.diff(pos))) / nA   # 每次开或平收 10 bp
+        res[k].append(sharpe(pnl)); share[k].append(w[:k].sum() / w.sum())
+print("    去掉主成分数  解释样本内方差  样本外 Sharpe 均值（标准差）")
+for k in range(4):
+    print(f"         {k}            {np.mean(share[k]):5.1%}          {np.mean(res[k]):+.2f}（{np.std(res[k]):.2f}）")</code></pre>
+<div class="code-out" id="out-d08">[1] 相关 ≠ 协整：两对模拟的代币，730 天，日波动率 4%（年化约 76%）
+    日收益相关系数：A = 0.950，B = 0.910（B 反而更低）
+    第 730 天价差的标准差：A = 0.336（理论 √(2(1-ρ))·σ·√t = 0.342），B = 0.050（理论 0.05，不随时间增长）
+    价差的 DF 检验（5% 临界值 -2.86）拒绝单位根的比例：A = 0.054，B = 1.000
+
+[2] 算例 1：6 个点的对冲比率（x、y 为两个代币自第 0 天起的累计对数收益，单位 %）
+    均值 x̄ = 3，ȳ = 4；Sxx = 28，Sxy = 35，Syy = 50
+    y 对 x：β̂ = Sxy/Sxx = 1.2500，α̂ = 0.2500；x 对 y：β̂' = Sxy/Syy = 0.7000，1/β̂' = 1.4286
+    β̂·β̂' = 0.8750 = r² = 0.8750
+    总最小二乘（正交回归）斜率 = 1.3625（第一主成分方向 1.3625）
+    价差 s = y - α̂ - β̂x：[-0.25 -0.75  1.5  -1.25 -0.5   1.25]，和 = 0.0e+00
+
+[3] 伪回归（Granger–Newbold）：两个独立随机游走做回归，|t| &gt; 1.96 的比例
+       n  水平:拒绝率  |t|中位数  R²中位数  差分:拒绝率
+      50       0.676      3.23     0.179        0.054
+     250       0.843      7.14     0.171        0.054
+    1000       0.926     14.56     0.175        0.048
+
+[4] Engle–Granger 残差 DF 的零分布：模拟临界值 vs 普通 DF vs MacKinnon
+    n = 100，DF（带常数）：模拟 1%/5%/10% = [-3.4919 -2.883  -2.5784]，MacKinnon = [-3.4974 -2.8909 -2.5824]
+    n = 100，EG（2 个变量，带常数）：模拟 1%/5%/10% = [-3.9963 -3.4025 -3.0918]，MacKinnon = [-4.0082 -3.3979 -3.0871]
+      误用 -2.86 检验 EG 残差：独立随机游走被判「协整」的比例 0.155
+    n = 500，DF（带常数）：模拟 1%/5%/10% = [-3.4258 -2.8634 -2.5668]，MacKinnon = [-3.4435 -2.8673 -2.5699]
+    n = 500，EG（2 个变量，带常数）：模拟 1%/5%/10% = [-3.8997 -3.3417 -3.0439]，MacKinnon = [-3.9184 -3.3484 -3.0529]
+      误用 -2.86 检验 EG 残差：独立随机游走被判「协整」的比例 0.146
+
+[5] 算例 2：AR(1) 系数 → OU 参数（日数据，Δ = 1 天）
+    â = 0.0013，b̂ = 0.87，σ̂_ε = 0.01
+    κ = -ln b̂ = 0.1393/天，半衰期 ln2/κ = 4.977 天，θ = â/(1-b̂) = 0.01000
+    平稳标准差 σ_ε/√(1-b̂²) = 0.02028，OU 波动率 σ = σ_eq·√(2κ) = 0.01070（每 √天）
+    若误用近似 κ ≈ 1-b̂ = 0.1300，半衰期 5.332 天
+    模拟 20 万天再拟合：b̂ = 0.8688，κ̂ = 0.1407，θ̂ = 0.00987，σ̂_eq = 0.02020
+
+[6] κ 的小样本偏差：真实半衰期 10 天（κ = 0.0693/天），平稳标准差 2%
+       T   Δ     E[b̂]   Kendall   E[κ̂]    偏差    4/T  半衰期中位数  P(b̂≥1)
+       60 1天 0.86322 0.86971 0.1517 +0.0824 0.0667      5.38      0.003
+      120 1天 0.89765 0.90137 0.1093 +0.0400 0.0333      7.01      0.000
+      250 1天 0.91710 0.91784 0.0870 +0.0177 0.0160      8.42      0.000
+      500 1天 0.92531 0.92543 0.0778 +0.0085 0.0080      9.17      0.000
+     1000 1天 0.92908 0.92923 0.0736 +0.0043 0.0040      9.56      0.000
+      120 1时 0.99559 0.99573 0.1061 +0.0368 0.0333      7.06      0.000
+    一个 250 天样本：b̂ = 0.9633，半衰期 18.54 天；残差 bootstrap（B = 2000）95% 百分位区间 [6.39, 34.39] 天
+    bootstrap 偏差校正：b̂ - (mean b* - b̂) = 0.9790，校正后半衰期 32.66 天（真值 10；单个样本的校正方向取决于 b̂ 本身）
+    200 个样本：半衰期百分位区间覆盖真值 10 天的比例 0.850；κ̂ 均值 0.0858 → 偏差校正后 0.0690（真值 0.0693）
+
+[7] OU 首达时间与最优阈值（标准化价差 z，开仓 |z| ≥ a，z 回到 0 平仓）
+    半衰期 5.0 天（κ = 0.1386/天），价差平稳标准差 2%
+    a = 1.0：E[持有] = 6.506 天，E[等待] = 4.297 天，E[周期] = 10.803 天（两者之和 10.803）
+    a = 2.0：E[持有] = 10.281 天，E[等待] = 32.472 天，E[周期] = 42.753 天（两者之和 42.753）
+    MC（半小时步长，4000 次）a = 1.0：平均持有 6.938 天，中位数 4.604，90% 分位 15.896
+    MC（半小时步长，4000 次）a = 2.0：平均持有 10.656 天，中位数 8.562，90% 分位 20.629
+    往返成本(bp) 持仓成本(/年)   a*   每年期望收益  每年交易
+          0           0%      0.010    0.8074     4034.9
+          0          10%      0.148    0.7104      271.2
+         10           0%      0.542    0.6973       70.9
+         10          10%      0.599    0.6200       63.4
+         22           0%      0.714    0.6256       51.7
+         22          10%      0.772    0.5552       47.1
+         50           0%      0.964    0.5072       35.5
+         50          10%      1.025    0.4468       32.6
+        100           0%      1.264    0.3630       23.7
+        100          10%      1.332    0.3144       21.7
+    MC（40 年，1 小时步长，c = 22 bp，持仓 10%/年），括号内为理论值
+    a = 0.5：每年交易 63.9（77.4），每年收益 0.5794（0.5236），平均持有 4.50 天（3.78）
+    a = 1.0：每年交易 29.6（33.8），每年收益 0.5426（0.5412），平均持有 7.08 天（6.51）
+    a = 1.5：每年交易 15.4（17.4），每年收益 0.4266（0.4434），平均持有 9.03 天（8.60）
+    a = 2.0：每年交易 7.5（8.5），每年收益 0.2793（0.2987），平均持有 10.44 天（10.28）
+    a = 2.5：每年交易 2.9（3.5），每年收益 0.1344（0.1576），平均持有 11.28 天（11.67）
+
+[8] 算例 3：一次开仓到平仓的 P&amp;L（每 1 美元 y 名义本金，β = 1.2）
+    开仓 z = +2.0 → 价差高于均值 0.0400；做空价差 = 卖出 1 美元 y、买入 1.2 美元 x
+    往返手续费 c = 2 × 5bp × (1 + 1.2) = 0.0022
+    期望持有 E[τ] = 10.281 天；借币（做空 y）成本 10%/年 → 0.00282
+    净收益 = 0.0400 - 0.0022 - 0.00282 = 0.03498（毛名义本金 2.2 美元上的收益率 1.5902%）
+    期望周期 42.753 天 → 每年约 8.54 次，每年期望收益 0.2987
+
+[9] 止损与结构断裂：1 年、1 小时步长，a = 2，z 回 0 平仓；30% 的路径在随机时刻均值跳变 +4σ_eq
+                  无断裂:平均  断裂:平均  断裂:5%分位  全部:5%分位
+    不止损         +0.2846    +0.0801     -0.0857      -0.0330
+    |z|≥4 止损    +0.2765    +0.1158     -0.0161      +0.0116
+    |z|≥3 止损    +0.1496    +0.0805     -0.0230      -0.0240
+
+[10] 动态对冲比率：x 日波动 3%，β 随机游走（每年标准差 0.2），价差 OU（半衰期 5 天，σ_eq = 3%），730 天；统计第 240 天之后（200 次模拟）
+    方法                 β 的 RMSE  ADF t 中位数  与 u 的相关  Sharpe（固定 / 滚动标准化）
+    固定 β（前180天）      0.180      -2.92       0.47       +1.10 / +1.76
+    滚动 60 天          0.189      -5.60       0.63       +1.78 / +1.74
+    滚动 180 天         0.138      -4.51       0.63       +1.53 / +1.93
+    卡尔曼 q_β 真值       0.064      -8.57       0.62       +2.06 / +1.84
+    卡尔曼 q_β×25       0.094     -13.86       0.43       +1.47 / +1.26
+
+[11] 多重检验与样本外衰减：N 个候选对（全部不协整：独立随机游走），样本内 365 天挑最好的一个，样本外 365 天
+    选择标准             N   EG t   样本内 Sharpe  样本外 Sharpe  样本外年收益（± 标准误）
+    EG t 最小        1  -2.08     1.63          +0.12        +0.008 ± 0.040
+    EG t 最小       10  -3.29     2.38          +0.17        +0.061 ± 0.039
+    EG t 最小       50  -3.90     2.62          +0.15        +0.033 ± 0.039
+    EG t 最小      200  -4.29     2.72          +0.22        +0.115 ± 0.065
+    样本内 Sharpe 最大   1  -2.01     1.69          +0.02        -0.038 ± 0.040
+    样本内 Sharpe 最大  10  -2.64     2.97          +0.03        -0.013 ± 0.042
+    样本内 Sharpe 最大  50  -2.83     3.50          +0.07        +0.001 ± 0.038
+    样本内 Sharpe 最大 200  -2.96     3.86          +0.20        +0.057 ± 0.068
+    参照（A09）：N 个独立标准正态的最大值期望 E[max] = 1.539（N=10），2.249（N=50），2.746（N=200）
+
+[12] PCA 残差统计套利：20 个代币，2 个共同因子；特质部分 = OU（半衰期 10 天，σ_eq 4%）+ 不回复的噪声（日 1%）；20 次模拟
+    去掉主成分数  解释样本内方差  样本外 Sharpe 均值（标准差）
+         0             0.0%          -0.28（1.03）
+         1            73.3%          +0.96（0.81）
+         2            84.0%          +2.57（1.13）
+         3            85.3%          +2.29（1.09）</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 收益相关 0.95 的随机游走对，价差标准差到了 0.336（理论 0.342）；收益相关只有 0.91 的协整对，价差标准差停在 0.050。</li>
+  <li>[2] 与算例 1 一致：1.25、0.70、$r^2=0.875$、TLS 1.3625。TLS 等于第一主成分方向。</li>
+  <li>[3] 水平回归的拒绝率随 $n$ 从 0.68 升到 0.93，数据越多错得越多；差分回归约 0.05，正常。</li>
+  <li>[4] 模拟的 EG 临界值与 MacKinnon 响应面相差不超过 0.02；误用 $-2.86$ 的错误拒绝率约 0.15。</li>
+  <li>[5] 与算例 2 一致；用真实参数模拟 20 万天再拟合，全部参数都能找回来。</li>
+  <li>[6] $\hat\kappa$ 的偏差约 $4/T$，小时数据与日数据几乎相同。百分位区间的覆盖率只有 0.85，偏差校正后 $\hat\kappa$ 均值 0.0690，接近真值。</li>
+  <li>[7] 首达时间公式：持有 + 等待 = 周期。模拟的平均持有比理论长 3–7%，因为模拟每半小时才看一次。最优阈值随成本上升，成本小时接近立方根律。</li>
+  <li>[8] 与算例 3 一致：净收益 0.03498，年化 0.2987。</li>
+  <li>[9] $|z|\ge4$ 止损让断裂路径与全体的最差 5% 都变好了；$|z|\ge3$ 太紧，在无断裂路径上损失近一半收益。</li>
+  <li>[10] 卡尔曼的 β 跟踪误差最小、固定标准化下 Sharpe 最高；$q_\beta\times25$ 的 ADF 最显著，价差却最差。</li>
+  <li>[11] 样本内 Sharpe 随 $N$ 上升到 2.7–3.9，样本外在 0 附近。</li>
+  <li>[12] 去掉 0 / 1 / 2 / 3 个主成分，样本外 Sharpe 为 −0.28 / 0.96 / 2.57 / 2.29。去掉 2 个最好，正好是真实因子的个数。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用相关系数挑配对。</strong>收益相关高，只说明短期一起动，不说明价差会回来。相关 0.95 的随机游走对，两年后价差的标准差仍有三成以上。应该直接对价差做协整检验。</li>
+  <li><strong>用普通 ADF 临界值检验 EG 残差。</strong>残差是 OLS 挑出来的「最平稳」的组合，不是现成的序列。还用 $-2.86$，错误拒绝率是名义水平的三倍。应该用 EG / MacKinnon 临界值。</li>
+  <li><strong>相信短样本的半衰期。</strong>$\hat\kappa$ 平均偏高约 $4/T$，换成更高频的数据也没用。用一两个月的数据估计出「3 天半衰期」，很可能有一大部分是偏差。应该拉长样本、做偏差校正，并报告区间。</li>
+  <li><strong>用样本内的均值和标准差回测。</strong>这等于告诉策略价差最终会回到哪里。每一天的参数，必须只用那一天之前的数据估计。</li>
+  <li><strong>忽略多重检验与回测偏差。</strong>从上千个候选对里挑出的「最协整」的一对，样本内表现大部分是选择出来的。还有两个陷阱：候选池只含仍存活的代币，归零的早已不在名单里（幸存者偏差）；小币容量有限，冲击成本随规模上升（D06）。也不要被一年的样本外成绩说服：年化 Sharpe 的标准误约为 $\sqrt{(1+SR^2/2)/\text{年数}}\approx1$（Lo 2002），其中 $SR$ 是日频夏普，很小，所以主要由年数决定。一年里做出 1 的 Sharpe，和 0 还分不开。</li>
+  <li><strong>止损线贴着开仓线。</strong>以为止损越紧越安全，其实 OU 成立时，它总在价差最可能回头的时候认赔。止损要留给「关系没断就极不可能出现」的偏离。</li>
+  <li><strong>忘了第二条腿的成本与资金费率。</strong>往返成本要算两条腿，$x$ 那条按对冲比率加权。永续合约的资金费率可能是收入，也可能是持续的成本，要按持有天数算进去。</li>
+  <li><strong>把更显著的 ADF 当作更好的价差。</strong>自适应过强的对冲比率会把价差的慢成分吸收掉，统计量更显著，可交易的利润反而更少。比较价差要看样本外的交易结果。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>两个代币 A、B 的日收益相关 0.92，另一对 C、D 的日收益相关 0.75，但用 $n=500$ 天数据做 Engle–Granger（EG）协整检验，统计量为 $-4.5$。你会选哪一对做配对交易？还需要哪些检查？</p>
+  <details><summary>查看答案</summary>
+    <p>选 C、D。$-4.5$ 比 EG 的 1% 临界值（约 $-3.92$）还低，有很强的证据说明价差会回来；A、B 的高相关只说明短期同步，不保证价差回复。</p>
+    <p>还需检查价差本身：半衰期是否短到可以交易，样本是否覆盖足够多个半衰期，两个方向的 EG 结果是否一致，有没有经济锚。也要检查策略：前推验证表现如何，扣掉成本与资金费率还剩多少。最后要问，这一对是不是从大量候选中挑出来的（多重检验）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>两个代币的累计对数收益（%）为 $x=(1,2,3,4)$，$y=(2,3,5,6)$。求 $y$ 对 $x$ 的 OLS 斜率 $\hat\beta_{y|x}$、$x$ 对 $y$ 的 OLS 斜率 $\hat\delta_{x|y}$、相关系数的平方 $r^2$，以及总最小二乘（TLS）斜率。</p>
+  <details><summary>查看答案</summary>
+    <p>先算离差的平方和与乘积和。$\bar x=2.5$，$\bar y=4$；$S_{xx}=5$，$S_{xy}=(-1.5)(-2)+(-0.5)(-1)+(0.5)(1)+(1.5)(2)=7$，$S_{yy}=10$。</p>
+    <p>用 $S_{xy}/S_{xx}$ 得 $\hat\beta=1.4$，用 $S_{xy}/S_{yy}$ 得 $\hat\delta=0.7$。两者相乘，$r^2=0.98$。取倒数，$1/\hat\delta=1.4286$。</p>
+    <p>TLS 用 3.1 节的公式 $\hat\beta_{\text{TLS}}=\frac{(S_{yy}-S_{xx})+\sqrt{(S_{yy}-S_{xx})^2+4S_{xy}^2}}{2S_{xy}}$。这里 $S_{yy}-S_{xx}=10-5=5$，$4S_{xy}^2=4\times49=196$，$2S_{xy}=14$，代入得 $(10-5+\sqrt{25+196})/14=(5+14.866)/14=1.419$，落在 1.4 与 1.4286 之间。这里相关很高，三种斜率几乎一样。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 3</div>
+  <p>用 4 小时数据（$\Delta=1/6$ 天）对价差拟合 AR(1)，得到系数 $\hat b=0.96$，残差标准差 $\hat\sigma_\eta=0.004$。求回复速度 $\kappa$（每天）、半衰期、平稳标准差 $\sigma_{\text{eq}}$ 与 OU 波动率 $\sigma$。</p>
+  <details><summary>查看答案</summary>
+    <p>用 3.3 节的换算公式，注意 $\Delta$ 的单位是天。$\kappa=-\ln0.96/(1/6)=0.04082\times6=0.2449$ / 天，半衰期 $0.6931/0.2449=2.83$ 天。</p>
+    <p>$\sigma_{\text{eq}}=0.004/\sqrt{1-0.9216}=0.004/0.2800=0.01429$，其中 $0.9216=0.96^2$。再乘 $\sqrt{2\kappa}$，$\sigma=0.01429\times\sqrt{0.4898}=0.01000$（每 $\sqrt{\text{天}}$）。</p>
+    <p>也就是说，价差长期在均值上下约 1.4% 的范围里晃，偏离后约 3 天回来一半。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>OU 过程 $\d S=\kappa(\theta-S)\d t+\sigma\d W$ 每隔 $\Delta$ 采样一次，是系数为 $b=e^{-\kappa\Delta}$、误差方差为 $\sigma_\eta^2=\sigma^2(1-e^{-2\kappa\Delta})/(2\kappa)$ 的 AR(1)。由 AR(1) 的平稳方差 $\sigma_\eta^2/(1-b^2)$ 出发，证明 OU 的平稳方差为 $\sigma^2/(2\kappa)$。</p>
+  <details><summary>查看答案</summary>
+    <p>分母是 $1-b^2=1-e^{-2\kappa\Delta}$，和 $\sigma_\eta^2$ 里的那个因子相同。相除时抵消，得 $\sigma^2/(2\kappa)$。</p>
+    <p>结果与 $\Delta$ 无关，这也应该如此：价差长期晃多宽，不取决于我们多久看它一次。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>3.4 节得到，期望持有时间和期望等待时间分别是 $\frac{1-\Phi(u)}{\varphi(u)}$ 与 $\frac{\Phi(u)-1/2}{\varphi(u)}$ 从 0 到 $a$ 的积分，再乘以 $1/\kappa$；$\Phi,\varphi$ 是标准正态的分布函数与密度。证明 $\E[\tau_{\text{持有}}](a)+\E[\tau_{\text{等待}}](a)=\frac{\sqrt{2\pi}}{2\kappa}\int_0^ae^{u^2/2}\d u$，并用 $\operatorname{erfi}(x)=\frac2{\sqrt\pi}\int_0^xe^{t^2}\d t$ 写出。再证明小 $a$ 时 $\E[\tau_{\text{周期}}]\approx\sqrt{\pi/2}\,a/\kappa$。</p>
+  <details><summary>查看答案</summary>
+    <p>先把两个被积函数相加，$\Phi$ 消掉；再代入 $\varphi(u)=e^{-u^2/2}/\sqrt{2\pi}$：$\frac{1-\Phi(u)+\Phi(u)-1/2}{\varphi(u)}=\frac{1}{2\varphi(u)}=\frac{\sqrt{2\pi}}2e^{u^2/2}$。从 0 积分到 $a$，乘以 $1/\kappa$，就是第一个式子。</p>
+    <p>为了写成 $\operatorname{erfi}$，代换 $u=\sqrt2t$：$\int_0^ae^{u^2/2}\d u=\sqrt2\int_0^{a/\sqrt2}e^{t^2}\d t=\sqrt2\cdot\frac{\sqrt\pi}2\operatorname{erfi}(a/\sqrt2)$，乘以 $\frac{\sqrt{2\pi}}{2\kappa}$ 得 $\frac{\pi}{2\kappa}\operatorname{erfi}(a/\sqrt2)$。</p>
+    <p>小 $a$ 时 $e^{u^2/2}\approx1$，$\int_0^ae^{u^2/2}\d u\approx a$，周期 $\approx\frac{\sqrt{2\pi}}{2\kappa}a=\sqrt{\pi/2}\,a/\kappa$。阈值很小时，周期与阈值成正比；阈值大了，周期的增长比指数还快。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>价差的平稳标准差 $\sigma_{\text{eq}}=3\%$，往返成本 $c$ 为 30 bp，无持仓成本。用立方根近似 $a^*\approx(3c/\sigma_{\text{eq}})^{1/3}$ 求最优开仓阈值（以标准差为单位）；若成本降到 10 bp 呢？两者之比是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>30 bp 是 0.3%，$c/\sigma_{\text{eq}}=0.1$：$a^*\approx(0.3)^{1/3}=0.669$。10 bp 时 $c/\sigma_{\text{eq}}=1/30$：$a^*\approx(0.1)^{1/3}=0.464$。</p>
+    <p>比值 $3^{1/3}=1.442$。成本降为三分之一，阈值只降约 31%：最优阈值对成本并不敏感。</p>
+    <p>精确解略大于近似值，可以在图 7 里核对：把持仓成本设为 0、往返成本设为 20 bp。图里 $\sigma_{\text{eq}}=2\%$，所以 $c/\sigma_{\text{eq}}$ 也是 0.1。读数给出 $a^*=0.691$，立方根近似是 0.669。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>AR(1) 系数的 OLS 估计有小样本偏差，Kendall 近似给出 $\E[\hat b]-b\approx-(1+3b)/n$，$n$ 是观测数。用它说明：把同一段 180 天的数据从日频换成 5 分钟频，回复速度 $\hat\kappa=-\ln\hat b/\Delta$ 的偏差几乎不变。偏差约是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>3.3 节把偏差传到 $\kappa$ 上，得到 $\E[\hat\kappa]-\kappa\approx\frac{1+3b}{nb\Delta}$。采样越密，$\Delta\to0$，$b=e^{-\kappa\Delta}\to1$，$(1+3b)/b\to4$，而 $n\Delta=T$ 固定，所以偏差 $\to4/T=4/180=0.022$ / 天，与频率无关。</p>
+    <p>直观上，回复速度的信息来自「看到价差回去多少次」，这只取决于日历时间覆盖了多少个半衰期。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>某研究员报告：「从 200 个公链代币对中挑出 EG 统计量最显著的 5 对，样本内年化 Sharpe 3.1，样本外（同期的后半段）Sharpe 2.8。」列出你会追问的问题。</p>
+  <details><summary>查看答案</summary>
+    <p>先看这个「样本外」是不是真的没被看过，再看结果能不能在真实市场里拿到。</p>
+    <ul>
+      <li><strong>有没有偷看：</strong>样本外的参数是否只用样本内数据确定？挑这 5 对时，是否用了包括后半段在内的全样本？</li>
+      <li><strong>试了多少次：</strong>200 对之外，还试过多少窗口、阈值、方向？</li>
+      <li><strong>能不能实现：</strong>成本、资金费率、借币成本是否计入？执行价格是否真能成交？</li>
+      <li><strong>证据够不够：</strong>样本外有多少笔独立交易，Sharpe 的标准误多大？结果是否集中在少数交易，或某一种市场状态？</li>
+      <li><strong>有没有漏掉失败者：</strong>后来断裂的配对是否被排除了（幸存者偏差）？</li>
+    </ul>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li>Vidyamurthy (2004) <em>Pairs Trading: Quantitative Methods and Analysis</em>：以协整框架系统讲配对交易的实务书。</li>
+  <li>Hamilton (1994) <em>Time Series Analysis</em>：第 19 章协整、第 20 章 Johansen 的完全信息极大似然方法。</li>
+  <li>Engle &amp; Granger (1987) Co-integration and Error Correction: Representation, Estimation, and Testing，<em>Econometrica</em>；Granger &amp; Newbold (1974) Spurious Regressions in Econometrics，<em>Journal of Econometrics</em>；Phillips &amp; Ouliaris (1990) Asymptotic Properties of Residual Based Tests for Cointegration，<em>Econometrica</em>。</li>
+  <li>MacKinnon (2010) Critical Values for Cointegration Tests，Queen's Economics Department Working Paper（1991 年版本收于 Engle &amp; Granger 编的 <em>Long-Run Economic Relationships</em>）。</li>
+  <li>Johansen (1991) Estimation and Hypothesis Testing of Cointegration Vectors in Gaussian Vector Autoregressive Models，<em>Econometrica</em>。</li>
+  <li>Bertram (2010) Analytic Solutions for Optimal Statistical Arbitrage Trading，<em>Physica A</em>；Leung &amp; Li (2015) Optimal Mean Reversion Trading with Transaction Costs and Stop-Loss Exit，<em>International Journal of Theoretical and Applied Finance</em>。</li>
+  <li>Gatev, Goetzmann &amp; Rouwenhorst (2006) Pairs Trading: Performance of a Relative-Value Arbitrage Rule，<em>Review of Financial Studies</em>；Avellaneda &amp; Lee (2010) Statistical Arbitrage in the US Equities Market，<em>Quantitative Finance</em>；Krauss (2017) Statistical Arbitrage Pairs Trading Strategies: Review and Outlook，<em>Journal of Economic Surveys</em>。</li>
+  <li>Kendall (1954) Note on Bias in the Estimation of Autocorrelation，<em>Biometrika</em>；Phillips &amp; Yu (2009) Maximum Likelihood and Gaussian Estimation of Continuous Time Models in Finance（<em>Handbook of Financial Time Series</em>）；Tang &amp; Chen (2009) Parameter Estimation and Bias Correction for Diffusion Processes，<em>Journal of Econometrics</em>。</li>
+  <li>Chan (2013) <em>Algorithmic Trading: Winning Strategies and Their Rationale</em>：用卡尔曼滤波做动态对冲比率的配对交易实例。Bailey &amp; López de Prado (2014) The Deflated Sharpe Ratio，<em>Journal of Portfolio Management</em>。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex, LN2 = Math.LN2, SQ2PI = Math.sqrt(2 * Math.PI);
+  const pct = (x, d) => F(100 * x, d === undefined ? 2 : d) + '\\%';
+  /* ====================== 公共工具 ====================== */
+  const normals = (R, n) => { const e = new Float64Array(n); for (let i = 0; i < n; i++) e[i] = R.normal(); return e; };
+  function rwalk(R, n, sd) { const x = new Float64Array(n); for (let t = 1; t < n; t++) x[t] = x[t - 1] + sd * R.normal(); return x; }
+  /** 精确离散化的 OU（均值 0）：平稳标准差 seq，s0 缺省时从平稳分布出发 */
+  function ouPath(R, n, kap, seq, dt, s0) { const b = Math.exp(-kap * dt), se = seq * Math.sqrt(1 - b * b), s = new Float64Array(n); s[0] = s0 === undefined ? seq * R.normal() : s0; for (let t = 1; t < n; t++) s[t] = b * s[t - 1] + se * R.normal(); return s; }
+  /** y = a + b x 在 [i0, i1) 上的 OLS */
+  function reg(x, y, i0, i1) { i0 = i0 || 0; i1 = i1 === undefined ? x.length : i1; const n = i1 - i0; let mx = 0, my = 0; for (let i = i0; i < i1; i++) { mx += x[i]; my += y[i]; } mx /= n; my /= n;
+    let sxx = 0, sxy = 0, syy = 0; for (let i = i0; i < i1; i++) { const dx = x[i] - mx, dy = y[i] - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+    const b = sxy / sxx, sse = Math.max(syy - b * sxy, 0); return { a: my - b * mx, b, sxx, sxy, syy, mx, my, n, se: Math.sqrt(sse / (n - 2) / sxx), r2: sxy * sxy / (sxx * syy) }; }
+  /** 无滞后 DF：Δu_t = [c] + γ u_{t-1} + e_t，返回 γ 的 t 统计量 */
+  function dfT(u, cst) { const n = u.length - 1; let ml = 0, md = 0; if (cst) { for (let t = 0; t < n; t++) { ml += u[t]; md += u[t + 1] - u[t]; } ml /= n; md /= n; }
+    let sxx = 0, sxy = 0, syy = 0; for (let t = 0; t < n; t++) { const l = u[t] - ml, d = u[t + 1] - u[t] - md; sxx += l * l; sxy += l * d; syy += d * d; }
+    const g = sxy / sxx, sse = Math.max(syy - g * sxy, 1e-300); return g / Math.sqrt(sse / (n - 1 - (cst ? 1 : 0)) / sxx); }
+  /** Engle–Granger：带常数的 OLS + 残差的无常数 DF */
+  function eg(y, x, i0, i1) { i0 = i0 || 0; i1 = i1 === undefined ? x.length : i1; const r = reg(x, y, i0, i1), u = new Float64Array(i1 - i0); for (let i = i0; i < i1; i++) u[i - i0] = y[i] - r.a - r.b * x[i]; return { t: dfT(u, false), a: r.a, b: r.b }; }
+  /** 价差 AR(1)：s_t = a + b s_{t-1}，用 [i0, i1) 中的点 */
+  function ar1(s, i0, i1) { i0 = i0 || 0; i1 = i1 === undefined ? s.length : i1; const n = i1 - i0 - 1; let mx = 0, my = 0; for (let t = i0 + 1; t < i1; t++) { mx += s[t - 1]; my += s[t]; } mx /= n; my /= n;
+    let sxx = 0, sxy = 0, syy = 0; for (let t = i0 + 1; t < i1; t++) { const dx = s[t - 1] - mx, dy = s[t] - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+    const b = sxy / sxx; return { a: my - b * mx, b, se: Math.sqrt(Math.max(syy - b * sxy, 0) / (n - 2)) }; }
+  function ouOf(f, dt) { const kap = -Math.log(f.b) / dt, seq = f.se / Math.sqrt(1 - f.b * f.b); return { kap, th: f.a / (1 - f.b), seq, sig: seq * Math.sqrt(2 * kap), hl: LN2 / kap }; }
+  /* 首达时间（乘以 κ 之后的无量纲形式） */
+  const mills = u => (1 - M.normCdf(u)) / M.normPdf(u);
+  const kEh = a => (a <= 0 ? 0 : M.integrate(mills, 0, a));
+  const kEw = a => (a <= 0 ? 0 : M.integrate(u => (M.normCdf(u) - 0.5) / M.normPdf(u), 0, a));
+  const kEc = a => (a <= 0 ? 0 : SQ2PI / 2 * M.integrate(u => Math.exp(u * u / 2), 0, a));
+  function erfi(x) { let s = 0, term = x, k = 0; for (;;) { const add = term / (2 * k + 1); s += add; k++; term *= x * x / k; if (Math.abs(add) < 1e-17 * Math.abs(s) || k > 300) break; } return 2 / Math.sqrt(Math.PI) * s; }
+  /** 阈值规则回测：|z| ≥ a 开仓，穿过 ex 平仓，|z| ≥ stop 止损后本期停止；期末未平仓按市价计入 */
+  function bt(z, a, ex, stop, keep) { let p = 0, ent = 0, t0 = 0, gross = 0, n = 0, hold = 0, dead = false, open = 0; const L = z.length, ev = keep ? [] : null, pos = keep ? new Float64Array(L) : null;
+    for (let t = 0; t < L; t++) { const zt = z[t];
+      if (p === 0) { if (!dead && Math.abs(zt) >= a && Math.abs(zt) < stop) { p = zt > 0 ? -1 : 1; ent = zt; t0 = t; n++; if (ev) ev.push([t, p > 0 ? 'L' : 'S']); } }
+      else if ((p === -1 && zt <= ex) || (p === 1 && zt >= -ex) || Math.abs(zt) >= stop) { gross += p * (zt - ent); hold += t - t0; const st = Math.abs(zt) >= stop; if (st) dead = true; if (ev) ev.push([t, st ? 'X' : 'C']); p = 0; }
+      if (pos) pos[t] = p; }
+    if (p !== 0) { gross += p * (z[L - 1] - ent); hold += L - 1 - t0; open = 1; }
+    return { gross, n, hold, ev, pos, open }; }
+  const sharpe = r => { const m = M.mean(r), sd = Math.sqrt(M.variance(r, 1)); return sd > 0 ? m / sd * Math.sqrt(365) : 0; };
+  const MK = { df: [[-3.43035, -6.5393, -16.786], [-2.86154, -2.8903, -4.234], [-2.56677, -1.5384, -2.809]], eg: [[-3.89644, -10.9519, -22.527], [-3.33613, -6.1101, -6.823], [-3.04445, -4.2412, -2.720]] };
+  const mk = (type, lev, T) => { const c = MK[type][lev]; return c[0] + c[1] / T + c[2] / (T * T); };
+  const vline = (x, P, dash, color) => ({ type: 'line', x0: x, x1: x, yref: 'paper', y0: 0, y1: 1, line: { color: color || P.ink2, dash: dash || 'dash', width: 1.5 } });
+  const hline = (y, P, dash, color) => ({ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: y, y1: y, line: { color: color || P.ink2, dash: dash || 'dash', width: 1.2 } });
+  const arr = a => Array.from(a);
+  /** 对称矩阵的 Jacobi 特征分解：返回 {values, vectors（列）} */
+  function jacobi(A0) { const n = A0.length, A = A0.map(r => r.slice()), V = A0.map((_, i) => A0.map((_, j) => (i === j ? 1 : 0)));
+    for (let sw = 0; sw < 100; sw++) { let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += A[p][q] * A[p][q]; if (off < 1e-22) break;
+      for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) { if (Math.abs(A[p][q]) < 1e-300) continue;
+        const th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let k = 0; k < n; k++) { const akp = A[k][p], akq = A[k][q]; A[k][p] = c * akp - s * akq; A[k][q] = s * akp + c * akq; }
+        for (let k = 0; k < n; k++) { const apk = A[p][k], aqk = A[q][k]; A[p][k] = c * apk - s * aqk; A[q][k] = s * apk + c * aqk; }
+        for (let k = 0; k < n; k++) { const vkp = V[k][p], vkq = V[k][q]; V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq; } } }
+    const idx = M.range(0, n).sort((i, j) => A[j][j] - A[i][i]); return { values: idx.map(i => A[i][i]), vectors: V.map(r => idx.map(i => r[i])) }; }
+  const tlsSlope = (sxx, sxy, syy) => ((syy - sxx) + Math.sqrt((syy - sxx) ** 2 + 4 * sxy * sxy)) / (2 * sxy);
+
+  /* ====================== 图 1：相关 vs 协整 ====================== */
+  (function () {
+    const s = { rho: 0.95, hl: 10 }, n = 730, sd = 0.04, ro = SC.readout('ro-corr'); let R0, Z, D;
+    SC.slider('ctl-corr', { label: '对 A 的收益相关 $\\rho$', min: 0.5, max: 0.99, step: 0.01, value: s.rho, fmt: v => v.toFixed(2), onInput: v => { s.rho = v; up(); } });
+    SC.slider('ctl-corr', { label: '对 B 的价差半衰期（天）', min: 2, max: 120, step: 1, value: s.hl, onInput: v => { s.hl = v; up(); } });
+    const seeder = SC.seedControl('ctl-corr', { seed: 801, onResample: R => { R0 = Math.floor(R.random() * 1e9); draw(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function draw() { const R = SC.rng(R0); Z = { e1: normals(R, n), e2: normals(R, n), e3: normals(R, n), z0: R.normal() }; }
+    function comp() { const kap = LN2 / s.hl, b = Math.exp(-kap), se = 0.05 * Math.sqrt(1 - b * b), x = new Float64Array(n), yA = new Float64Array(n), u = new Float64Array(n);
+      u[0] = 0.05 * Z.z0; const dx = [], dA = [], dB = [];
+      for (let t = 1; t < n; t++) { const ex = sd * Z.e1[t], ea = s.rho * ex + Math.sqrt(1 - s.rho * s.rho) * sd * Z.e2[t]; x[t] = x[t - 1] + ex; yA[t] = yA[t - 1] + ea; u[t] = b * u[t - 1] + se * Z.e3[t]; dx.push(ex); dA.push(ea); dB.push(ex + u[t] - u[t - 1]); }
+      const yB = x.map((v, t) => v + u[t] - u[0]), sA = yA.map((v, t) => v - x[t]), sB = yB.map((v, t) => v - x[t]);
+      const rng_ = a => Math.max(...a) - Math.min(...a);
+      D = { x, yA, yB, sA, sB, cA: M.corr(dx, dA), cB: M.corr(dx, dB), cBth: sd / Math.sqrt(sd * sd + 2 * 0.0025 * (1 - b)), rA: rng_(sA), rB: rng_(sB), tA: dfT(sA, true), tB: dfT(sB, true), sdA: sd * Math.sqrt(2 * (1 - s.rho) * (n - 1)) }; }
+    function up() { comp(); chP.update(); chS.update(); }
+    draw(); comp();
+    const days = M.range(0, n);
+    const chP = SC.chart('ch-corr-p', P => ({ data: [{ x: days, y: arr(D.x).map(v => 100 * v), mode: 'lines', line: { color: P.ink2, width: 1.6 }, name: 'x' }, { x: days, y: arr(D.yA).map(v => 100 * v), mode: 'lines', line: { color: P.c[1], width: 1.6 }, name: 'y（对 A）' }, { x: days, y: arr(D.yB).map(v => 100 * v), mode: 'lines', line: { color: P.c[0], width: 1.6 }, name: 'y（对 B）' }],
+      layout: { xaxis: { title: { text: '天' } }, yaxis: { title: { text: '累计对数收益（%）' } } } }));
+    const chS = SC.chart('ch-corr-s', P => { ro.set(`日收益相关：对 A $${F(D.cA, 3)}$，对 B $${F(D.cB, 3)}$（理论 $${F(D.cBth, 3)}$） &nbsp;·&nbsp; 两年价差极差：A $${pct(D.rA, 1)}$，B $${pct(D.rB, 1)}$ &nbsp;·&nbsp; 价差 DF 统计量：A $${F(D.tA, 2)}$，B $${F(D.tB, 2)}$（5% 临界值 $-2.86$） &nbsp;·&nbsp; 第 730 天价差的理论标准差：A $${pct(D.sdA, 1)}$，B $5\\%$`);
+      return { data: [{ x: days, y: arr(D.sA).map(v => 100 * v), mode: 'lines', line: { color: P.c[1], width: 1.6 }, name: '价差 A：随机游走' }, { x: days, y: arr(D.sB).map(v => 100 * v), mode: 'lines', line: { color: P.c[0], width: 1.6 }, name: '价差 B：OU' }],
+        layout: { shapes: [hline(0, P)], xaxis: { title: { text: '天' } }, yaxis: { title: { text: '价差（%）' } } } }; });
+  })();
+
+  /* ====================== 图 2：对冲比率 ====================== */
+  const EXX = [0, 2, 1, 4, 5, 6], EXY = [0, 2, 3, 4, 6, 9];
+  (function () {
+    const s = { mode: 'ex', n: 200, su: 5 }, ro = SC.readout('ro-hedge'); let R0, Z;
+    const seg = SC.segmented('ctl-hedge', { label: '数据', options: [{ value: 'ex', label: '算例 1（6 点）' }, { value: 'sim', label: '模拟' }], value: s.mode, onChange: v => { s.mode = v; ch.update(); } });
+    const toSim = () => { if (s.mode !== 'sim') { s.mode = 'sim'; seg.set('sim', false); } ch.update(); };
+    SC.slider('ctl-hedge', { label: '样本长度（天）', min: 20, max: 1000, step: 10, value: s.n, onInput: v => { s.n = v; toSim(); } });
+    SC.slider('ctl-hedge', { label: '价差平稳标准差（%）', min: 1, max: 30, step: 1, value: s.su, onInput: v => { s.su = v; toSim(); } });
+    const seeder = SC.seedControl('ctl-hedge', { seed: 802, onResample: R => { R0 = Math.floor(R.random() * 1e9); draw(); if (s.mode === 'sim') ch.update(); else toSim(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function draw() { const R = SC.rng(R0); Z = { ex: normals(R, 1000), eu: normals(R, 1000), z0: R.normal() }; }
+    draw();
+    function data() { if (s.mode === 'ex') return { x: EXX, y: EXY };
+      const n = s.n, b = Math.exp(-LN2 / 10), su = s.su, se = su * Math.sqrt(1 - b * b), x = [0], u = [su * Z.z0];
+      for (let t = 1; t < n; t++) { x.push(x[t - 1] + 4 * Z.ex[t]); u.push(b * u[t - 1] + se * Z.eu[t]); }
+      return { x, y: x.map((v, t) => 0.2 + 1.2 * v + u[t]) }; }
+    const ch = SC.chart('ch-hedge', P => { const { x, y } = data(), r = reg(x, y), rr = reg(y, x), bt_ = tlsSlope(r.sxx, r.sxy, r.syy), lo = Math.min(...x), hi = Math.max(...x), xs = [lo, hi];
+      ro.set(`$y$ 对 $x$：$\\hat\\beta=${F(r.b, 4)}$，$\\hat\\alpha=${F(r.a, 3)}$ &nbsp;·&nbsp; $x$ 对 $y$：$\\hat\\delta=${F(rr.b, 4)}$，$1/\\hat\\delta=${F(1 / rr.b, 4)}$ &nbsp;·&nbsp; $\\hat\\beta\\hat\\delta=${F(r.b * rr.b, 4)}=r^2=${F(r.r2, 4)}$ &nbsp;·&nbsp; TLS $${F(bt_, 4)}$` + (s.mode === 'sim' ? ' &nbsp;·&nbsp; 真值 $1.2$' : ` &nbsp;·&nbsp; 价差 $(${x.map((v, i) => F(y[i] - r.a - r.b * v, 2)).join(',\\ ')})$`));
+      return { data: [{ x, y, mode: 'markers', marker: { size: s.mode === 'ex' ? 11 : 5, color: SC.alpha(P.ink2, s.mode === 'ex' ? 0.9 : 0.5) }, name: '数据', hovertemplate: 'x=%{x:.2f}, y=%{y:.2f}<extra></extra>' },
+        { x: xs, y: xs.map(v => r.a + r.b * v), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: 'OLS y|x' },
+        { x: xs, y: xs.map(v => (v - rr.a) / rr.b), mode: 'lines', line: { color: P.c[0], width: 2.5, dash: 'dash' }, name: 'OLS x|y' },
+        { x: xs, y: xs.map(v => r.my + bt_ * (v - r.mx)), mode: 'lines', line: { color: P.c[2], width: 2.5, dash: 'dot' }, name: 'TLS' }],
+        layout: { xaxis: { title: { text: 'x：累计对数收益（%）' } }, yaxis: { title: { text: 'y：累计对数收益（%）' } } } }; });
+  })();
+
+  /* ====================== 图 3：伪回归 ====================== */
+  (function () {
+    const s = { n: 250, mode: 'lev' }, K = 800, ro = SC.readout('ro-spur'); let R0, D;
+    SC.slider('ctl-spur', { label: '样本长度 $n$', min: 50, max: 1000, step: 50, value: s.n, onInput: v => { s.n = v; up(); } });
+    SC.segmented('ctl-spur', { label: '回归', options: [{ value: 'lev', label: '水平回归' }, { value: 'dif', label: '差分回归' }], value: s.mode, onChange: v => { s.mode = v; up(); } });
+    const seeder = SC.seedControl('ctl-spur', { seed: 803, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), n = s.n, ts = [], r2 = []; let x0, y0;
+      for (let k = 0; k < K; k++) { const x = rwalk(R, n, 1), y = rwalk(R, n, 1); if (k === 0) { x0 = x; y0 = y; }
+        let r; if (s.mode === 'lev') r = reg(x, y); else { const dx = new Float64Array(n - 1), dy = new Float64Array(n - 1); for (let t = 1; t < n; t++) { dx[t - 1] = x[t] - x[t - 1]; dy[t - 1] = y[t] - y[t - 1]; } r = reg(dx, dy); }
+        ts.push(r.b / r.se); r2.push(r.r2); }
+      D = { ts, r2, x0, y0, rej: M.mean(ts.map(t => (Math.abs(t) > 1.96 ? 1 : 0))), med: M.quantile(ts.map(Math.abs), 0.5), mr2: M.quantile(r2, 0.5) }; }
+    function up() { comp(); chP.update(); chH.update(); }
+    comp();
+    const chP = SC.chart('ch-spur-p', P => ({ data: [{ x: M.range(0, s.n), y: arr(D.x0), mode: 'lines', line: { color: P.c[0], width: 1.6 }, name: 'x' }, { x: M.range(0, s.n), y: arr(D.y0), mode: 'lines', line: { color: P.c[1], width: 1.6 }, name: 'y（与 x 独立）' }], layout: { xaxis: { title: { text: 't' } }, yaxis: { title: { text: '水平' } } } }));
+    const chH = SC.chart('ch-spur-h', P => { const lim = Math.max(6, M.quantile(D.ts.map(Math.abs), 0.98)), g = M.linspace(-lim, lim, 200);
+      ro.set(`${s.mode === 'lev' ? '水平' : '差分'}回归，$n=${s.n}$：$|t|\\gt1.96$ 的比例 $${F(D.rej, 3)}$（名义 0.05） &nbsp;·&nbsp; $|t|$ 中位数 $${F(D.med, 2)}$ &nbsp;·&nbsp; $R^2$ 中位数 $${F(D.mr2, 3)}$ &nbsp;·&nbsp; 左图这一对的 $t=${F(D.ts[0], 2)}$`);
+      return { data: [{ type: 'histogram', x: D.ts, histnorm: 'probability density', xbins: { start: -lim, end: lim, size: lim / 30 }, marker: { color: SC.alpha(P.c[1], 0.65) }, name: 't 统计量' }, { x: g, y: g.map(v => M.normPdf(v)), mode: 'lines', line: { color: P.ink2, width: 2 }, name: 'N(0,1)' }],
+        layout: { shapes: [vline(-1.96, P, 'dot'), vline(1.96, P, 'dot')], xaxis: { title: { text: '斜率的 t 统计量' }, range: [-lim, lim] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 4：EG 零分布 ====================== */
+  (function () {
+    const s = { n: 250, phi: 0.95 }, K0 = 1200, K1 = 500, ro = SC.readout('ro-eg'); let R0, D, A;
+    SC.slider('ctl-eg', { label: '样本长度 $n$', min: 50, max: 1000, step: 50, value: s.n, onInput: v => { s.n = v; up(true); } });
+    SC.slider('ctl-eg', { label: '备择：价差 AR 系数 $\\phi$', min: 0.8, max: 1, step: 0.01, value: s.phi, fmt: v => v.toFixed(2), onInput: v => { s.phi = v; up(false); } });
+    const seeder = SC.seedControl('ctl-eg', { seed: 804, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(true); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function nullDist() { const R = SC.rng(R0), n = s.n, te = [], td = []; for (let k = 0; k < K0; k++) { const x = rwalk(R, n, 1), y = rwalk(R, n, 1), z = rwalk(R, n, 1); te.push(eg(y, x).t); td.push(dfT(z, true)); }
+      D = { te, td, q: [0.01, 0.05, 0.1].map(p => M.quantile(te, p)), qd: M.quantile(td, 0.05) }; }
+    function alt() { const R = SC.rng(R0 + 7), n = s.n, ta = []; for (let k = 0; k < K1; k++) { const x = rwalk(R, n, 1), u = new Float64Array(n); u[0] = s.phi < 1 ? R.normal() / Math.sqrt(1 - s.phi * s.phi) : 0; for (let t = 1; t < n; t++) u[t] = s.phi * u[t - 1] + R.normal(); const y = x.map((v, t) => v + u[t]); ta.push(eg(y, x).t); } A = ta; }
+    function up(all) { if (all) nullDist(); alt(); ch.update(); }
+    nullDist(); alt();
+    const ch = SC.chart('ch-eg', P => { const mk5 = mk('eg', 1, s.n), lo = -7, hi = 2, bins = { start: lo, end: hi, size: 0.15 };
+      const fr = M.mean(D.te.map(t => (t < -2.86 ? 1 : 0))), pw = M.mean(A.map(t => (t < D.q[1] ? 1 : 0))), pwm = M.mean(A.map(t => (t < mk5 ? 1 : 0)));
+      ro.set(`EG 零分布 1% / 5% / 10%：模拟 $${F(D.q[0], 3)}$ / $${F(D.q[1], 3)}$ / $${F(D.q[2], 3)}$，MacKinnon $${F(mk('eg', 0, s.n), 3)}$ / $${F(mk5, 3)}$ / $${F(mk('eg', 2, s.n), 3)}$ &nbsp;·&nbsp; 单变量 DF 5%：模拟 $${F(D.qd, 3)}$，MacKinnon $${F(mk('df', 1, s.n), 3)}$ &nbsp;·&nbsp; 误用 $-2.86$ 的错误拒绝率 $${F(fr, 3)}$ &nbsp;·&nbsp; $\\phi=${s.phi.toFixed(2)}$ 时的拒绝率：用模拟临界值 $${F(pw, 3)}$，用 MacKinnon $${F(pwm, 3)}$` + (s.phi >= 1 ? '（$\\phi=1$ 即原假设）' : `（价差半衰期 $${F(LN2 / -Math.log(s.phi), 1)}$ 期）`));
+      return { data: [{ type: 'histogram', x: D.td, histnorm: 'probability density', xbins: bins, marker: { color: SC.alpha(P.ink2, 0.45) }, name: '单变量 DF（原假设）' },
+        { type: 'histogram', x: D.te, histnorm: 'probability density', xbins: bins, marker: { color: SC.alpha(P.c[1], 0.55) }, name: 'EG 残差（原假设）' },
+        { type: 'histogram', x: A, histnorm: 'probability density', xbins: bins, marker: { color: SC.alpha(P.c[2], 0.45) }, name: `EG（备择 φ=${s.phi.toFixed(2)}）` }],
+        layout: { barmode: 'overlay', shapes: [vline(-2.86, P, 'dash'), vline(D.q[1], P, 'solid', P.c[1]), vline(mk5, P, 'dot', P.ink)], xaxis: { title: { text: 'DF 型 t 统计量' }, range: [lo, hi] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 5：OU 价差与交易 ====================== */
+  (function () {
+    const s = { b: 0.87, a: 2, m: 0 }, n = 730, cost = 0.0022, hday = 0.10 / 365, ro = SC.readout('ro-ou'); let R0, Z, D;
+    SC.slider('ctl-ou', { label: '日 AR 系数 $b$', min: 0.5, max: 0.995, step: 0.005, value: s.b, fmt: v => v.toFixed(3), onInput: v => { s.b = v; up(); } });
+    SC.slider('ctl-ou', { label: '开仓阈值 $a$', min: 0.5, max: 3, step: 0.1, value: s.a, fmt: v => v.toFixed(1), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-ou', { label: '平仓线 $|z|$', min: 0, max: 1, step: 0.1, value: s.m, fmt: v => v.toFixed(1), onInput: v => { s.m = v; up(); } });
+    const seeder = SC.seedControl('ctl-ou', { seed: 805, onResample: R => { R0 = Math.floor(R.random() * 1e9); draw(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function draw() { const R = SC.rng(R0); Z = { e: normals(R, n), z0: R.normal() }; }
+    function comp() { const b = s.b, seqT = 0.01 / Math.sqrt(1 - b * b), S = new Float64Array(n); S[0] = 0.01 + seqT * Z.z0; for (let t = 1; t < n; t++) S[t] = 0.01 + b * (S[t - 1] - 0.01) + 0.01 * Z.e[t];
+      const f = ar1(S), ok = f.b < 0.9999, o = ok ? ouOf(f, 1) : { th: M.mean(arr(S)), seq: M.sd(arr(S)), kap: 0, hl: Infinity, sig: NaN };
+      const z = S.map(v => (v - o.th) / o.seq), r = bt(z, s.a, s.m, Infinity, true), cum = [0];
+      for (let t = 1; t < n; t++) { const p = r.pos[t - 1]; cum.push(cum[t - 1] + p * (S[t] - S[t - 1]) - (p !== 0 ? hday : 0)); }
+      r.ev.forEach(([t, k]) => { if (k === 'L' || k === 'S') for (let u = t; u < n; u++) cum[u] -= cost; });
+      const kap = -Math.log(b), seqT2 = 0.01 / Math.sqrt(1 - b * b);
+      D = { S, f, o, ok, z, r, cum, tru: { kap, hl: LN2 / kap, seq: seqT2, sig: seqT2 * Math.sqrt(2 * kap) } }; }
+    function up() { comp(); chS.update(); chP.update(); }
+    draw(); comp();
+    const days = M.range(0, n);
+    const chS = SC.chart('ch-ou-s', P => { const { S, o, r, tru } = D, mkr = (k, sym, col) => { const e = r.ev.filter(v => k.includes(v[1])); return { x: e.map(v => v[0]), y: e.map(v => 100 * S[v[0]]), mode: 'markers', marker: { size: 9, symbol: sym, color: col }, showlegend: false, hoverinfo: 'skip' }; };
+      const lines = [0, s.a, -s.a].concat(s.m > 0 ? [s.m, -s.m] : []).map((k, i) => hline(100 * (o.th + k * o.seq), P, i === 0 ? 'solid' : i < 3 ? 'dash' : 'dot'));
+      const hold = r.n ? r.hold / r.n : NaN;
+      ro.set(`真值换算（$\\Delta=1$ 天）：$\\kappa=-\\ln b=${F(tru.kap, 4)}$，半衰期 $${F(tru.hl, 3)}$ 天，$\\sigma_{\\text{eq}}=${pct(tru.seq, 3)}$，$\\sigma=${pct(tru.sig, 3)}$ &nbsp;·&nbsp; 拟合：$\\hat b=${F(D.f.b, 4)}$，` + (D.ok ? `$\\hat\\kappa=${F(o.kap, 4)}$，半衰期 $${F(o.hl, 2)}$ 天，$\\hat\\theta=${pct(o.th, 2)}$，$\\hat\\sigma_{\\text{eq}}=${pct(o.seq, 2)}$` : '$\\hat b\\ge1$：样本中看不出回复，改用样本均值与标准差') + ` &nbsp;·&nbsp; 交易 ${r.n} 次，平均持有 $${F(hold, 1)}$ 天 &nbsp;·&nbsp; 两年净收益 $${pct(D.cum[n - 1], 2)}$（每 1 美元 $y$）`);
+      return { data: [{ x: days, y: arr(S).map(v => 100 * v), mode: 'lines', line: { color: P.c[0], width: 1.4 }, name: '价差', hovertemplate: '第 %{x} 天：%{y:.2f}%<extra></extra>' }, mkr(['L'], 'triangle-up', P.c[2]), mkr(['S'], 'triangle-down', P.c[1]), mkr(['C'], 'circle', P.ink)],
+        layout: { showlegend: false, shapes: lines, xaxis: { title: { text: '天' } }, yaxis: { title: { text: '价差（%）' } } } }; });
+    const chP = SC.chart('ch-ou-p', P => ({ data: [{ x: days, y: D.cum.map(v => 100 * v), mode: 'lines', line: { color: P.c[2], width: 2.2 }, name: '累计净收益' }], layout: { showlegend: false, shapes: [hline(0, P)], xaxis: { title: { text: '天' } }, yaxis: { title: { text: '累计净收益（%，每 1 美元 y）' } } } }));
+  })();
+
+  /* ====================== 图 6：κ 偏差与 bootstrap ====================== */
+  (function () {
+    const s = { T: 120, hl: 10 }, K = 600, B = 400, ro = SC.readout('ro-bias'); let R0, D;
+    SC.slider('ctl-bias', { label: '样本长度 $T$（天）', min: 30, max: 1000, step: 10, value: s.T, onInput: v => { s.T = v; up(); } });
+    SC.slider('ctl-bias', { label: '真实半衰期（天）', min: 2, max: 60, step: 1, value: s.hl, onInput: v => { s.hl = v; up(); } });
+    const seeder = SC.seedControl('ctl-bias', { seed: 806, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), kap = LN2 / s.hl, T = s.T, kh = [], hls = []; let nb1 = 0, first;
+      for (let k = 0; k < K; k++) { const S = ouPath(R, T + 1, kap, 0.02, 1), f = ar1(S); if (k === 0) first = { S, f }; if (f.b >= 1) nb1++; kh.push(f.b < 1 ? -Math.log(Math.max(f.b, 1e-12)) : 0); hls.push(f.b < 1 ? LN2 / -Math.log(Math.max(f.b, 1e-12)) : Infinity); }
+      const { S, f } = first, res = []; for (let t = 1; t <= T; t++) res.push(S[t] - f.a - f.b * S[t - 1]);
+      const hb = [], Sb = new Float64Array(T + 1); Sb[0] = S[0];
+      for (let j = 0; j < B; j++) { for (let t = 1; t <= T; t++) Sb[t] = f.a + f.b * Sb[t - 1] + res[Math.floor(R.random() * T)]; const g = ar1(Sb); hb.push(g.b < 1 ? LN2 / -Math.log(Math.max(g.b, 1e-12)) : Infinity); }
+      const b = Math.exp(-kap), kend = -Math.log(b - (1 + 3 * b) / T);
+      D = { kap, kh, mk: M.mean(kh), kend, med: M.quantile(hls, 0.5), p1: nb1 / K, f, hl1: f.b < 1 ? LN2 / -Math.log(f.b) : Infinity, hb, lo: M.quantile(hb, 0.025), hi: M.quantile(hb, 0.975) }; }
+    function up() { comp(); chK.update(); chB.update(); }
+    comp();
+    const fh = v => (Number.isFinite(v) ? F(v, 2) : '\\infty');
+    const chK = SC.chart('ch-bias-k', P => { const top = Math.max(4 * D.kap, M.quantile(D.kh, 0.99));
+      ro.set(`真值 $\\kappa=${F(D.kap, 4)}$ &nbsp;·&nbsp; $\\E[\\hat\\kappa]=${F(D.mk, 4)}$（偏差 $${F(D.mk - D.kap, 4)}$；近似 $4/T=${F(4 / s.T, 4)}$；Kendall 预测均值 $${F(D.kend, 4)}$） &nbsp;·&nbsp; 半衰期中位数 $${fh(D.med)}$ 天（真值 ${s.hl}） &nbsp;·&nbsp; $\\hat b\\ge1$ 的比例 $${F(D.p1, 3)}$ &nbsp;·&nbsp; 右图样本：半衰期 $${fh(D.hl1)}$ 天，bootstrap 95% 区间 $[${fh(D.lo)},\\ ${fh(D.hi)}]$ ${D.lo <= s.hl && s.hl <= D.hi ? '覆盖' : '<b>未覆盖</b>'}真值`);
+      return { data: [{ type: 'histogram', x: D.kh, histnorm: 'probability density', xbins: { start: 0, end: top, size: top / 50 }, marker: { color: SC.alpha(P.c[0], 0.6) }, name: 'κ̂' }],
+        layout: { showlegend: false, shapes: [vline(D.kap, P, 'dash'), vline(D.mk, P, 'solid', P.c[1]), vline(D.kend, P, 'dot', P.c[2])], xaxis: { title: { text: 'κ̂（1/天）' }, range: [0, top] }, yaxis: { title: { text: '密度' } } } }; });
+    const chB = SC.chart('ch-bias-b', P => { const cap = 6 * s.hl, xs = D.hb.map(v => Math.min(v, cap));
+      return { data: [{ type: 'histogram', x: xs, histnorm: 'probability density', xbins: { start: 0, end: cap, size: cap / 50 }, marker: { color: SC.alpha(P.c[1], 0.6) }, name: 'h*' }],
+        layout: { showlegend: false, shapes: [vline(s.hl, P, 'dash'), vline(Math.min(D.lo, cap), P, 'dot', P.c[1]), vline(Math.min(D.hi, cap), P, 'dot', P.c[1]), vline(Math.min(D.hl1, cap), P, 'solid', P.c[0])], xaxis: { title: { text: `bootstrap 半衰期（天，> ${cap} 记在最右端）` }, range: [0, cap] }, yaxis: { title: { text: '密度' } } } }; });
+  })();
+
+  /* ====================== 图 7：阈值权衡 ====================== */
+  (function () {
+    const kap = LN2 / 5, seq = 0.02, dtH = 1 / 24, YRS = 20, N = YRS * 365 * 24, s = { a: 2, c: 22, h: 10 }, ro = SC.readout('ro-thr'); let R0, MC;
+    SC.slider('ctl-thr', { label: '开仓阈值 $a$', min: 0.25, max: 3, step: 0.05, value: s.a, fmt: v => v.toFixed(2), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-thr', { label: '往返成本 $c$（bp）', min: 0, max: 100, step: 1, value: s.c, onInput: v => { s.c = v; up(); } });
+    SC.slider('ctl-thr', { label: '持仓成本（%/年）', min: 0, max: 30, step: 1, value: s.h, onInput: v => { s.h = v; up(); } });
+    const seeder = SC.seedControl('ctl-thr', { seed: 807, onResample: R => { R0 = Math.floor(R.random() * 1e9); sim(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const AG = M.linspace(0.02, 3, 150), EH = AG.map(a => kEh(a) / kap), EC = AG.map(a => kEc(a) / kap), AM = M.range(1, 13).map(i => 0.25 * i);
+    function sim() { const R = SC.rng(R0), b = Math.exp(-kap * dtH), se = Math.sqrt(1 - b * b), z = new Float64Array(N); for (let t = 1; t < N; t++) z[t] = b * z[t - 1] + se * R.normal(); MC = AM.map(a => bt(z, a, 0, Infinity)); }
+    sim();
+    const mu = (a, c, h) => (a * seq - c - h * kEh(a) / kap) / (kEc(a) / kap);
+    function opt(c, h) { let bi = 0, bv = -Infinity; AG.forEach((a, i) => { const v = (a * seq - c - h * EH[i]) / EC[i]; if (v > bv) { bv = v; bi = i; } });
+      let lo = Math.max(0.005, AG[bi] - 0.03), hi = AG[bi] + 0.03; const g = (3 - Math.sqrt(5)) / 2; for (let it = 0; it < 40; it++) { const m1 = lo + g * (hi - lo), m2 = hi - g * (hi - lo); if (mu(m1, c, h) > mu(m2, c, h)) hi = m2; else lo = m1; } const a = (lo + hi) / 2; return { a, v: mu(a, c, h) }; }
+    let st;
+    function comp() { const c = s.c / 1e4, h = s.h / 100 / 365, o = opt(c, h), eh = kEh(s.a) / kap, ec = kEc(s.a) / kap, net = s.a * seq - c - h * eh;
+      st = { c, h, o, eh, ec, net, th: AG.map((a, i) => ({ per: a * seq - c - h * EH[i], n: 365 / EC[i], yr: 365 * (a * seq - c - h * EH[i]) / EC[i] })), mc: MC.map(r => { const tot = r.gross * seq - r.n * c - h * r.hold * dtH; return { n: r.n / YRS, per: r.n ? tot / r.n : NaN, yr: tot / YRS }; }) };
+      ro.set(`$a=${s.a.toFixed(2)}$：$\\E[\\tau_{\\text{持有}}]=${F(eh, 3)}$ 天，$\\E[\\tau_{\\text{周期}}]=${F(ec, 3)}$ 天，每年 $${F(365 / ec, 2)}$ 次 &nbsp;·&nbsp; 每笔净利 $a\\sigma_{\\text{eq}}-c-h\\E[\\tau]=${F(s.a * seq, 4)}-${F(c, 4)}-${F(h * eh, 5)}=${F(net, 5)}$ &nbsp;·&nbsp; 年化 $${pct(365 * net / ec, 2)}$ &nbsp;·&nbsp; 最优 $a^*=${F(o.a, 3)}$，年化 $${pct(365 * o.v, 2)}$` + (s.h === 0 && s.c > 0 ? `（立方根近似 $${F(Math.cbrt(3 * c / seq), 3)}$）` : '')); }
+    function up() { comp(); chL.update(); chR.update(); }
+    comp();
+    const chL = SC.chart('ch-thr-l', P => ({ data: [{ x: AG, y: st.th.map(o => 1e4 * o.per), mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '每笔净利（理论）' }, { x: AM, y: st.mc.map(o => 1e4 * o.per), mode: 'markers', marker: { size: 8, color: P.c[1], symbol: 'circle-open', line: { width: 2 } }, name: '每笔（模拟）' },
+        { x: AG, y: st.th.map(o => o.n), mode: 'lines', line: { color: P.c[0], width: 2.5, dash: 'dash' }, name: '每年交易（理论）', yaxis: 'y2' }, { x: AM, y: st.mc.map(o => o.n), mode: 'markers', marker: { size: 8, color: P.c[0], symbol: 'square-open', line: { width: 2 } }, name: '每年交易（模拟）', yaxis: 'y2' }],
+      layout: { legend: { font: { size: 11 } }, shapes: [vline(s.a, P, 'dot')], xaxis: { title: { text: '开仓阈值 a' } }, yaxis: { title: { text: '每笔净利（bp）' } }, yaxis2: { title: { text: '每年交易次数' }, overlaying: 'y', side: 'right', type: 'log', dtick: 1, showgrid: false } } }));
+    const chR = SC.chart('ch-thr-r', P => ({ data: [{ x: AG, y: st.th.map(o => 100 * o.yr), mode: 'lines', line: { color: P.c[2], width: 2.5 }, name: '年化期望收益（理论）' }, { x: AM, y: st.mc.map(o => 100 * o.yr), mode: 'markers', marker: { size: 8, color: P.c[2], symbol: 'circle-open', line: { width: 2 } }, name: '模拟（20 年）' }, { x: [st.o.a], y: [100 * 365 * st.o.v], mode: 'markers', marker: { size: 16, symbol: 'star', color: P.c[3] }, name: '最优 a*' }],
+      layout: { shapes: [vline(s.a, P, 'dot'), hline(0, P)], xaxis: { title: { text: '开仓阈值 a' } }, yaxis: { title: { text: '每年收益（%，每 1 美元 y）' }, range: (() => { const v = st.th.map(o => 100 * o.yr).concat(st.mc.map(o => 100 * o.yr)), hi = Math.max(...v, 100 * 365 * st.o.v); return [Math.max(Math.min(-20, Math.min(...st.mc.map(o => 100 * o.yr)) - 5), Math.min(...v) - 5), hi * 1.1 + 2]; })() } } }));
+  })();
+
+  /* ====================== 图 8：持有时间分布 ====================== */
+  (function () {
+    const s = { a: 2, hl: 5 }, K = 2000, Kw = 400, ro = SC.readout('ro-hold'); let R0, D;
+    SC.slider('ctl-hold', { label: '开仓阈值 $a$', min: 0.5, max: 3, step: 0.1, value: s.a, fmt: v => v.toFixed(1), onInput: v => { s.a = v; up(); } });
+    SC.slider('ctl-hold', { label: '半衰期（天）', min: 1, max: 30, step: 1, value: s.hl, onInput: v => { s.hl = v; up(); } });
+    const seeder = SC.seedControl('ctl-hold', { seed: 808, onResample: R => { R0 = Math.floor(R.random() * 1e9); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function comp() { const R = SC.rng(R0), kap = LN2 / s.hl, dt = s.hl / 100, b = Math.exp(-kap * dt), se = Math.sqrt(1 - b * b), a = s.a, hs = [], ws = [];
+      for (let k = 0; k < K; k++) { let z = a, n = 0; while (z > 0) { z = b * z + se * R.normal(); n++; } hs.push(n * dt); }
+      for (let k = 0; k < Kw; k++) { let z = 0, n = 0; while (Math.abs(z) < a) { z = b * z + se * R.normal(); n++; } ws.push(n * dt); }
+      D = { kap, hs, ws, mh: M.mean(hs), md: M.quantile(hs, 0.5), q9: M.quantile(hs, 0.9), mw: M.mean(ws), th: kEh(a) / kap, tw: kEw(a) / kap }; }
+    function up() { comp(); chH.update(); chC.update(); }
+    comp();
+    const chH = SC.chart('ch-hold-h', P => { const cap = M.quantile(D.hs, 0.99);
+      ro.set(`持有时间：模拟均值 $${F(D.mh, 2)}$ 天（理论 $${F(D.th, 2)}$），中位数 $${F(D.md, 2)}$，90% 分位 $${F(D.q9, 2)}$ &nbsp;·&nbsp; 等待时间：模拟均值 $${F(D.mw, 2)}$ 天（理论 $${F(D.tw, 2)}$） &nbsp;·&nbsp; 期望周期 $${F(D.th + D.tw, 2)}$ 天 $=\\frac{\\pi}{2\\kappa}\\operatorname{erfi}(a/\\sqrt2)=${F(Math.PI / (2 * D.kap) * erfi(s.a / Math.SQRT2), 2)}$`);
+      return { data: [{ type: 'histogram', x: D.hs.filter(v => v <= cap), histnorm: 'probability density', xbins: { start: 0, end: cap, size: cap / 50 }, marker: { color: SC.alpha(P.c[0], 0.6) }, name: '持有时间' }],
+        layout: { showlegend: false, shapes: [vline(D.th, P, 'dash'), vline(D.mh, P, 'solid', P.c[1]), vline(D.md, P, 'dot', P.c[2])], xaxis: { title: { text: '持有时间（天）；虚线 理论均值，实线 模拟均值，点线 中位数' } }, yaxis: { title: { text: '密度' } } } }; });
+    const ag = M.linspace(0.05, 3, 60);
+    const chC = SC.chart('ch-hold-c', P => { const k = D.kap, eh = ag.map(a => kEh(a) / k), ew = ag.map(a => kEw(a) / k);
+      return { data: [{ x: ag, y: eh, mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '期望持有' }, { x: ag, y: ew, mode: 'lines', line: { color: P.c[1], width: 2.5 }, name: '期望等待' }, { x: ag, y: eh.map((v, i) => v + ew[i]), mode: 'lines', line: { color: P.ink2, width: 2, dash: 'dash' }, name: '期望周期' },
+        { x: [s.a, s.a], y: [D.mh, D.mw], mode: 'markers', marker: { size: 10, color: [P.c[0], P.c[1]], symbol: 'circle-open', line: { width: 2.5 } }, name: '模拟均值' }],
+        layout: { shapes: [vline(s.a, P, 'dot')], xaxis: { title: { text: '开仓阈值 a' } }, yaxis: { title: { text: '天（对数）' }, type: 'log' } } }; });
+  })();
+
+  /* ====================== 图 9：止损与结构断裂 ====================== */
+  (function () {
+    const s = { stop: 4, p: 0.3, J: 4 }, NP = 300, dt = 1 / 6, n = 365 * 6, kap = LN2 / 5, seq = 0.02, cost = 0.0022, hc = 0.10 / 365, ro = SC.readout('ro-stop'); let R0, Z, D;
+    SC.slider('ctl-stop', { label: '止损线 $|z|$', min: 2.5, max: 6, step: 0.25, value: s.stop, fmt: v => v.toFixed(2), onInput: v => { s.stop = v; up(); } });
+    SC.slider('ctl-stop', { label: '断裂概率', min: 0, max: 1, step: 0.05, value: s.p, fmt: v => v.toFixed(2), onInput: v => { s.p = v; up(); } });
+    SC.slider('ctl-stop', { label: '均值跳变 $J$（$\\sigma_{\\text{eq}}$ 倍）', min: 0, max: 8, step: 0.5, value: s.J, fmt: v => v.toFixed(1), onInput: v => { s.J = v; up(); } });
+    const seeder = SC.seedControl('ctl-stop', { seed: 809, onResample: R => { R0 = Math.floor(R.random() * 1e9); draw(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function draw() { const R = SC.rng(R0); Z = []; for (let i = 0; i < NP; i++) Z.push({ z: ouPath(R, n, kap, 1, dt), u: R.random(), tb: Math.floor(n * (0.1 + 0.8 * R.random())) }); }
+    function comp() { const res = { ns: [], st: [] }, brk = []; let ex = null;
+      Z.forEach((P_, i) => { const b = P_.u < s.p, z = b && s.J > 0 ? P_.z.map((v, t) => (t >= P_.tb ? v + s.J : v)) : P_.z; brk.push(b);
+        const r0 = bt(z, 2, 0, Infinity), r1 = bt(z, 2, 0, s.stop, ex === null && b); res.ns.push(r0.gross * seq - r0.n * cost - hc * r0.hold * dt); res.st.push(r1.gross * seq - r1.n * cost - hc * r1.hold * dt);
+        if (ex === null && b) ex = { z, tb: P_.tb, ev: r1.ev }; });
+      if (ex === null) { const z = Z[0].z, r1 = bt(z, 2, 0, s.stop, true); ex = { z, tb: null, ev: r1.ev }; }
+      const pick = (a, f) => a.filter((_, i) => f(i)), q = a => (a.length ? M.quantile(a, 0.05) : NaN), mn = a => (a.length ? M.mean(a) : NaN);
+      D = { res, brk, ex, nb: brk.filter(Boolean).length,
+        sum: ['ns', 'st'].map(k => ({ ok: mn(pick(res[k], i => !brk[i])), bk: mn(pick(res[k], i => brk[i])), q: q(res[k]) })) }; }
+    function up() { comp(); chP.update(); chH.update(); }
+    draw(); comp();
+    const fp = v => (Number.isFinite(v) ? pct(v, 1) : '\\text{—}');
+    const chP = SC.chart('ch-stop-p', P => { const { z, tb, ev } = D.ex, tt = M.range(0, n).map(t => t * dt), m = (k, sym, col) => { const e = ev.filter(v => k.includes(v[1])); return { x: e.map(v => v[0] * dt), y: e.map(v => z[v[0]]), mode: 'markers', marker: { size: 10, symbol: sym, color: col }, showlegend: false, hoverinfo: 'skip' }; };
+      const sh = [hline(2, P, 'dash'), hline(-2, P, 'dash'), hline(s.stop, P, 'dot', P.c[7] || P.c[1]), hline(-s.stop, P, 'dot', P.c[7] || P.c[1]), hline(0, P, 'solid')]; if (tb !== null) sh.push(vline(tb * dt, P, 'dash', P.c[3]));
+      ro.set(`断裂路径 ${D.nb} / ${NP} &nbsp;·&nbsp; 不止损：无断裂路径平均 $${fp(D.sum[0].ok)}$，断裂路径平均 $${fp(D.sum[0].bk)}$，全体 5% 分位 $${fp(D.sum[0].q)}$ &nbsp;·&nbsp; 止损 $|z|\\ge${s.stop.toFixed(2)}$：$${fp(D.sum[1].ok)}$，$${fp(D.sum[1].bk)}$，$${fp(D.sum[1].q)}$（年收益，每 1 美元 $y$）`);
+      return { data: [{ x: tt, y: arr(z), mode: 'lines', line: { color: P.c[0], width: 1.2 }, name: 'z', hoverinfo: 'skip' }, m(['L'], 'triangle-up', P.c[2]), m(['S'], 'triangle-down', P.c[1]), m(['C'], 'circle', P.ink), m(['X'], 'x', P.c[7] || P.c[1])],
+        layout: { showlegend: false, shapes: sh, xaxis: { title: { text: tb !== null ? '天（橙虚线：断裂时刻；× 止损）' : '天（本次抽样没有断裂路径）' } }, yaxis: { title: { text: 'z（以旧均值为基准）' } } } }; });
+    const chH = SC.chart('ch-stop-h', P => { const all = D.res.ns.concat(D.res.st).map(v => 100 * v), lo = Math.min(...all), hi = Math.max(...all), bins = { start: lo, end: hi + 1e-9, size: (hi - lo) / 40 || 1 };
+      return { data: [{ type: 'histogram', x: D.res.ns.map(v => 100 * v), xbins: bins, marker: { color: SC.alpha(P.c[1], 0.55) }, name: '不止损' }, { type: 'histogram', x: D.res.st.map(v => 100 * v), xbins: bins, marker: { color: SC.alpha(P.c[0], 0.55) }, name: `止损 |z|≥${s.stop.toFixed(2)}` }],
+        layout: { barmode: 'overlay', shapes: [vline(0, P, 'dot')], xaxis: { title: { text: '一年收益（%，每 1 美元 y）' } }, yaxis: { title: { text: '路径数' } } } }; });
+  })();
+
+  /* ====================== 图 10：动态 β ====================== */
+  function kalman2(y, x, qa, qb, r, m0) { const n = y.length, A = new Float64Array(n), Bt = new Float64Array(n), E = new Float64Array(n); let m0_ = m0[0], m1 = m0[1], P00 = 1, P01 = 0, P11 = 1;
+    for (let t = 0; t < n; t++) { P00 += qa; P11 += qb; const xt = x[t], h0 = P00 + P01 * xt, h1 = P01 + P11 * xt, S = h0 + h1 * xt + r, K0 = h0 / S, K1 = h1 / S, e = y[t] - m0_ - m1 * xt;
+      A[t] = m0_; Bt[t] = m1; E[t] = e; m0_ += K0 * e; m1 += K1 * e; P00 -= K0 * h0; P01 -= K0 * h1; P11 -= K1 * h1; }
+    return { A, B: Bt, E }; }
+  function rollOLS(y, x, W) { const n = y.length, A = new Float64Array(n).fill(NaN), Bt = new Float64Array(n).fill(NaN); let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let t = 0; t < n; t++) { if (t >= W) { const bb = (sxy - sx * sy / W) / (sxx - sx * sx / W); Bt[t] = bb; A[t] = (sy - bb * sx) / W; }
+      sx += x[t]; sy += y[t]; sxx += x[t] * x[t]; sxy += x[t] * y[t]; if (t >= W) { const o = t - W; sx -= x[o]; sy -= y[o]; sxx -= x[o] * x[o]; sxy -= x[o] * y[o]; } }
+    return { A, B: Bt }; }
+  (function () {
+    const s = { bsd: 0.2, lq: 0, W: 60 }, n = 730, NP = 20, kap = LN2 / 5, su = 0.03, ro = SC.readout('ro-dyn'); let R0, Z, D;
+    SC.slider('ctl-dyn', { label: 'β 漂移（每年标准差）', min: 0, max: 0.5, step: 0.05, value: s.bsd, fmt: v => v.toFixed(2), onInput: v => { s.bsd = v; up(); } });
+    SC.slider('ctl-dyn', { label: '卡尔曼 $q_\\beta$ 倍数（对数）', min: -2, max: 2, step: 0.25, value: s.lq, fmt: v => '×' + SC.fmt(Math.pow(10, v), 3), onInput: v => { s.lq = v; up(); } });
+    SC.slider('ctl-dyn', { label: '滚动窗口 $W$（天）', min: 30, max: 240, step: 10, value: s.W, onInput: v => { s.W = v; up(); } });
+    const seeder = SC.seedControl('ctl-dyn', { seed: 810, onResample: R => { R0 = Math.floor(R.random() * 1e9); draw(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function draw() { const R = SC.rng(R0); Z = M.range(0, NP).map(() => ({ ex: normals(R, n), eb: normals(R, n), eu: normals(R, n), z0: R.normal() })); }
+    function onePath(z) { const x = new Float64Array(n), bt_ = new Float64Array(n), u = new Float64Array(n), y = new Float64Array(n), b = Math.exp(-kap), se = su * Math.sqrt(1 - b * b);
+      bt_[0] = 1; u[0] = su * z.z0; for (let t = 1; t < n; t++) { x[t] = x[t - 1] + 0.03 * z.ex[t]; bt_[t] = bt_[t - 1] + s.bsd / Math.sqrt(365) * z.eb[t]; u[t] = b * u[t - 1] + se * z.eu[t]; }
+      for (let t = 0; t < n; t++) y[t] = 0.1 + bt_[t] * x[t] + u[t];
+      const f = reg(x, y, 0, 180), fixed = { A: new Float64Array(n).fill(f.a), B: new Float64Array(n).fill(f.b) }, roll = rollOLS(y, x, s.W);
+      const qb = Math.pow(10, s.lq) * Math.max(s.bsd, 0.05) ** 2 / 365, kal = kalman2(y, x, 1e-6, qb, su * su, [0, 1]);
+      const ests = { fixed, roll, kal }, met = {};
+      for (const k in ests) { const e = ests[k], sp = new Float64Array(n); for (let t = 0; t < n; t++) sp[t] = y[t] - e.A[t] - e.B[t] * x[t];
+        const ref = arr(sp.subarray(180, 240)), mu = M.mean(ref), sd = M.sd(ref), ii = M.range(240, n), z_ = ii.map(t => (sp[t] - mu) / sd), r = bt(z_, 2, 0, Infinity, true), pnl = [];
+        for (let j = 0; j < ii.length - 1; j++) { const t = ii[j]; pnl.push(r.pos[j] * (y[t + 1] - y[t] - e.B[t] * (x[t + 1] - x[t]))); }
+        met[k] = { rmse: Math.sqrt(M.mean(ii.map(t => (e.B[t] - bt_[t]) ** 2))), cor: M.corr(ii.map(t => sp[t]), ii.map(t => u[t])), sh: sharpe(pnl), sp, mu }; }
+      return { x, y, u, bt: bt_, ests, met }; }
+    function comp() { const paths = Z.map(onePath), avg = k => ['rmse', 'cor', 'sh'].map(q => M.mean(paths.map(p => p.met[k][q]))); D = { p0: paths[0], avg: { fixed: avg('fixed'), roll: avg('roll'), kal: avg('kal') } }; }
+    function up() { comp(); chB.update(); chS.update(); }
+    draw(); comp();
+    const days = M.range(0, n);
+    const chB = SC.chart('ch-dyn-b', P => { const p = D.p0, a = D.avg, row = (nm, v) => `${nm}：RMSE $${F(v[0], 3)}$，与 $u$ 的相关 $${F(v[1], 2)}$，Sharpe $${F(v[2], 2)}$`;
+      ro.set(`20 条路径平均（第 240 天之后） &nbsp;·&nbsp; ${row('固定 β', a.fixed)} &nbsp;·&nbsp; ${row(`滚动 ${s.W} 天`, a.roll)} &nbsp;·&nbsp; ${row('卡尔曼', a.kal)}`);
+      return { data: [{ x: days, y: arr(p.bt), mode: 'lines', line: { color: P.ink, width: 2.5 }, name: '真实 β' }, { x: days, y: arr(p.ests.fixed.B), mode: 'lines', line: { color: P.c[1], width: 2, dash: 'dash' }, name: '固定（前 180 天）' }, { x: days, y: arr(p.ests.roll.B), mode: 'lines', line: { color: P.c[3], width: 1.6 }, name: `滚动 ${s.W} 天` }, { x: days, y: arr(p.ests.kal.B), mode: 'lines', line: { color: P.c[0], width: 2 }, name: '卡尔曼' }],
+        layout: { shapes: [vline(180, P, 'dot')], xaxis: { title: { text: '天' } }, yaxis: { title: { text: 'β' } } } }; });
+    const chS = SC.chart('ch-dyn-s', P => { const p = D.p0, ii = M.range(180, n), um = M.mean(ii.slice(0, 60).map(t => p.u[t]));
+      return { data: [{ x: ii, y: ii.map(t => 100 * (p.u[t] - um)), mode: 'lines', line: { color: P.ink2, width: 1.4 }, name: '真实 u' }, { x: ii, y: ii.map(t => 100 * (p.met.fixed.sp[t] - p.met.fixed.mu)), mode: 'lines', line: { color: P.c[1], width: 1.6 }, name: '固定 β 价差' }, { x: ii, y: ii.map(t => 100 * (p.met.kal.sp[t] - p.met.kal.mu)), mode: 'lines', line: { color: P.c[0], width: 1.6 }, name: '卡尔曼新息' }],
+        layout: { shapes: [hline(0, P)], xaxis: { title: { text: '天' } }, yaxis: { title: { text: '价差（%）' } } } }; });
+  })();
+
+  /* ====================== 图 11：多重检验与样本外 ====================== */
+  (function () {
+    const s = { N: 50, f: 0, crit: 'eg' }, NI = 365, NO = 365, REPS = 15, POOL = 200, NG = [1, 2, 5, 10, 20, 50, 100, 200], ro = SC.readout('ro-mt'); let R0, D;
+    SC.slider('ctl-mt', { label: '候选对数 $N$', min: 1, max: 200, step: 1, value: s.N, onInput: v => { s.N = v; chS.update(); chN.update(); } });
+    SC.slider('ctl-mt', { label: '真协整对比例 $f$', min: 0, max: 0.2, step: 0.01, value: s.f, fmt: v => v.toFixed(2), onInput: v => { s.f = v; comp(); chS.update(); chN.update(); } });
+    SC.segmented('ctl-mt', { label: '选择标准', options: [{ value: 'eg', label: 'EG 统计量最小' }, { value: 'sh', label: '样本内 Sharpe 最大' }], value: s.crit, onChange: v => { s.crit = v; chS.update(); chN.update(); } });
+    const seeder = SC.seedControl('ctl-mt', { seed: 811, onResample: R => { R0 = Math.floor(R.random() * 1e9); comp(); chS.update(); chN.update(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    const kB = LN2 / 10, bB = Math.exp(-kB), seB = 0.05 * Math.sqrt(1 - bB * bB);
+    function pair(seed) { const R = SC.rng(seed), n = NI + NO, tru = R.random() < s.f, x = new Float64Array(n), y = new Float64Array(n); let u = 0.05 * R.normal();
+      for (let t = 1; t < n; t++) { x[t] = x[t - 1] + 0.03 * R.normal(); if (tru) { u = bB * u + seB * R.normal(); y[t] = x[t] + u; } else y[t] = y[t - 1] + 0.03 * R.normal(); }
+      if (tru) y[0] = 0.05 * R.normal();
+      const g = eg(y, x, 0, NI), S = y.map((v, t) => v - g.b * x[t]), ins = arr(S.subarray(0, NI)), mu = M.mean(ins), sd = Math.sqrt(M.variance(ins, 0));
+      const shp = (i0, i1) => { const z = []; for (let t = i0; t < i1; t++) z.push((S[t] - mu) / sd); const r = bt(z, 2, 0, Infinity, true), pnl = []; for (let j = 0; j < z.length - 1; j++) pnl.push(r.pos[j] * (S[i0 + j + 1] - S[i0 + j])); return sharpe(pnl); };
+      return { t: g.t, is: shp(0, NI), oos: shp(NI, n), tru }; }
+    function comp() { D = M.range(0, REPS).map(r => M.range(0, POOL).map(i => pair(R0 + r * 1000 + i))); }
+    comp();
+    const pickIdx = (L, N) => { let bi = 0; for (let i = 1; i < N; i++) { if (s.crit === 'eg' ? L[i].t < L[bi].t : L[i].is > L[bi].is) bi = i; } return bi; };
+    const chS = SC.chart('ch-mt-s', P => { const L = D[0].slice(0, s.N), bi = pickIdx(L, s.N), sel = L[bi];
+      const curve = s2 => D.map(L2 => L2[pickIdx(L2, s2)]), cur = curve(s.N);
+      ro.set(`本次被选中：EG $t=${F(sel.t, 2)}$，样本内 Sharpe $${F(sel.is, 2)}$，样本外 $${F(sel.oos, 2)}$，${sel.tru ? '<b>真协整对</b>' : '假配对'} &nbsp;·&nbsp; ${REPS} 次重复平均：样本内 $${F(M.mean(cur.map(o => o.is)), 2)}$，样本外 $${F(M.mean(cur.map(o => o.oos)), 2)}$，选中真协整对的比例 $${F(M.mean(cur.map(o => (o.tru ? 1 : 0))), 2)}$`);
+      return { data: [{ x: L.filter(o => !o.tru).map(o => o.is), y: L.filter(o => !o.tru).map(o => o.oos), mode: 'markers', marker: { size: 7, color: SC.alpha(P.c[0], 0.55) }, name: '随机游走对' }, { x: L.filter(o => o.tru).map(o => o.is), y: L.filter(o => o.tru).map(o => o.oos), mode: 'markers', marker: { size: 8, color: P.c[2] }, name: '真协整对' }, { x: [sel.is], y: [sel.oos], mode: 'markers', marker: { size: 18, symbol: 'star', color: P.c[3], line: { color: P.ink, width: 1 } }, name: '被选中' }],
+        layout: { shapes: [hline(0, P, 'dot'), vline(0, P, 'dot')], xaxis: { title: { text: '样本内 Sharpe' } }, yaxis: { title: { text: '样本外 Sharpe' } } } }; });
+    const chN = SC.chart('ch-mt-n', P => { const c = NG.map(N => { const sel = D.map(L => L[pickIdx(L, N)]); return { is: M.mean(sel.map(o => o.is)), oos: M.mean(sel.map(o => o.oos)) }; });
+      return { data: [{ x: NG, y: c.map(o => o.is), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: '被选中者：样本内' }, { x: NG, y: c.map(o => o.oos), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: '被选中者：样本外' }],
+        layout: { shapes: [vline(s.N, P, 'dot'), hline(0, P)], xaxis: { title: { text: '候选对数 N（对数）' }, type: 'log' }, yaxis: { title: { text: `平均 Sharpe（${REPS} 次）` } } } }; });
+  })();
+
+  /* ====================== 图 12：PCA 残差 ====================== */
+  (function () {
+    const s = { k: 2, eta: 1, hl: 10 }, nA = 20, n = 730, NI = 365, W = 60, ro = SC.readout('ro-pca'); let R0, Z, D;
+    SC.segmented('ctl-pca', { label: '去掉的主成分 $k$', options: [0, 1, 2, 3].map(k => ({ value: k, label: String(k) })), value: s.k, onChange: v => { s.k = +v; chC.update(); chS.update(); } });
+    SC.slider('ctl-pca', { label: '不回复噪声（日 %）', min: 0, max: 3, step: 0.25, value: s.eta, fmt: v => v.toFixed(2), onInput: v => { s.eta = v; up(); } });
+    SC.slider('ctl-pca', { label: '特质半衰期（天）', min: 3, max: 40, step: 1, value: s.hl, onInput: v => { s.hl = v; up(); } });
+    const seeder = SC.seedControl('ctl-pca', { seed: 812, onResample: R => { R0 = Math.floor(R.random() * 1e9); draw(); up(); } });
+    R0 = Math.floor(seeder.rng().random() * 1e9);
+    function draw() { const R = SC.rng(R0); Z = { f1: normals(R, n), f2: normals(R, n), L: M.range(0, nA).map(() => [0.7 + 0.6 * R.random(), (R.random() < 0.5 ? -1 : 1) * (0.3 + 0.7 * R.random())]), ou: M.range(0, nA).map(() => normals(R, n + 1)), eta: M.range(0, nA).map(() => normals(R, n)) }; }
+    function comp() { const kap = LN2 / s.hl, b = Math.exp(-kap), se = 0.04 * Math.sqrt(1 - b * b), Rt = M.range(0, nA).map(() => new Float64Array(n));
+      for (let i = 0; i < nA; i++) { let x = 0.04 * Z.ou[i][0]; for (let t = 0; t < n; t++) { const xn = b * x + se * Z.ou[i][t + 1]; Rt[i][t] = Z.L[i][0] * 0.035 * Z.f1[t] + Z.L[i][1] * 0.02 * Z.f2[t] + (xn - x) + s.eta / 100 * Z.eta[i][t]; x = xn; } }
+      const mu = Rt.map(r => M.mean(arr(r.subarray(0, NI)))), C = M.range(0, nA).map(i => M.range(0, nA).map(j => { let c = 0; for (let t = 0; t < NI; t++) c += (Rt[i][t] - mu[i]) * (Rt[j][t] - mu[j]); return c / (NI - 1); }));
+      const E = jacobi(C), tot = M.sum(E.values), out = [];
+      for (let k = 0; k <= 3; k++) { const X = M.range(0, nA).map(() => new Float64Array(n));
+        for (let t = 0; t < n; t++) { const proj = new Float64Array(k); for (let q = 0; q < k; q++) { let v = 0; for (let i = 0; i < nA; i++) v += Rt[i][t] * E.vectors[i][q]; proj[q] = v; }
+          for (let i = 0; i < nA; i++) { let r = Rt[i][t]; for (let q = 0; q < k; q++) r -= proj[q] * E.vectors[i][q]; X[i][t] = (t ? X[i][t - 1] : 0) + r; } }
+        const pnl = new Float64Array(n - NI - 1); let s0 = null;
+        for (let i = 0; i < nA; i++) { const sc = [], pos = []; let p = 0;
+          for (let t = NI; t < n; t++) { const f = ar1(X[i], t - W + 1, t + 1), bb = Math.min(f.b, 0.99), sv = (X[i][t] - f.a / (1 - bb)) / (f.se / Math.sqrt(1 - bb * bb)); sc.push(sv);
+            if (p === 0 && sv > 1.25) p = -1; else if (p === 0 && sv < -1.25) p = 1; else if ((p === -1 && sv < 0.5) || (p === 1 && sv > -0.5)) p = 0; pos.push(p); }
+          for (let j = 0; j < pos.length - 1; j++) pnl[j] += (pos[j] * (X[i][NI + j + 1] - X[i][NI + j]) - 0.001 * Math.abs(pos[j + 1] - pos[j])) / nA;
+          if (i === 0) s0 = sc; }
+        out.push({ cum: M.cumsum(arr(pnl)), sh: sharpe(arr(pnl)), share: M.sum(E.values.slice(0, k)) / tot, s0 }); }
+      D = out; }
+    function up() { comp(); chC.update(); chS.update(); }
+    draw(); comp();
+    const chC = SC.chart('ch-pca-c', P => { ro.set(D.map((o, k) => `$k=${k}$：Sharpe $${F(o.sh, 2)}$（解释方差 $${pct(o.share, 1)}$）`).join(' &nbsp;·&nbsp; ') + ' &nbsp;·&nbsp; 样本外 365 天，已扣成本');
+      return { data: D.map((o, k) => ({ x: M.range(1, o.cum.length + 1), y: o.cum.map(v => 100 * v), mode: 'lines', line: { color: P.c[k], width: k === s.k ? 3.2 : 1.3 }, opacity: k === s.k ? 1 : 0.6, name: `k=${k}` })),
+        layout: { shapes: [hline(0, P)], xaxis: { title: { text: '样本外天数' } }, yaxis: { title: { text: '累计收益（%，等权）' } } } }; });
+    const chS = SC.chart('ch-pca-s', P => { const sc = D[s.k].s0;
+      return { data: [{ x: M.range(0, sc.length), y: sc, mode: 'lines', line: { color: P.c[s.k], width: 1.4 }, name: 's 分数' }], layout: { showlegend: false, shapes: [hline(1.25, P, 'dash'), hline(-1.25, P, 'dash'), hline(0.5, P, 'dot'), hline(-0.5, P, 'dot')], xaxis: { title: { text: '样本外天数' } }, yaxis: { title: { text: `代币 1 的 s 分数（k=${s.k}）` }, range: [-5, 5] } } }; });
+  })();
+
+  /* ====================== 图 13：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a14', label: 'A14 时间序列 I', x: 10, y: 8, chapter: 'A14', tip: 'AR(1)、半衰期、单位根检验、伪回归' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 10, y: 27, chapter: 'A15', tip: '协整、Engle–Granger、误差修正' },
+    { id: 'd03', label: 'D03 随机微积分', x: 10, y: 46, chapter: 'D03', tip: 'OU 过程、Itô 积分与精确离散化' },
+    { id: 'a10', label: 'A10 重抽样', x: 10, y: 65, chapter: 'A10', tip: 'bootstrap 思想（A10 讲块 bootstrap；本章用残差 bootstrap）与偏差校正' },
+    { id: 'c04', label: 'C04 卡尔曼滤波', x: 10, y: 84, chapter: 'C04', tip: '时变回归跟踪动态对冲比率' },
+    { id: 'self', label: 'D08 统计套利', x: 50, y: 46, self: true, tip: '协整价差、OU、最优阈值、动态 β、样本外' },
+    { id: 'a09', label: 'A09 多重检验', x: 90, y: 6, chapter: 'A09', tip: '挑配对 = 多重检验；赢家诅咒' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 90, y: 21, chapter: 'B18', tip: '前推验证、回测过拟合' },
+    { id: 'c05', label: 'C05 HMM / 体制', x: 90, y: 36, chapter: 'C05', tip: '关系随体制改变' },
+    { id: 'd10', label: 'D10 变点检测', x: 90, y: 51, chapter: 'D10', tip: '检测协整关系的断裂' },
+    { id: 'a16', label: 'A16 多元统计', x: 90, y: 66, chapter: 'A16', tip: 'PCA：TLS 方向与残差套利的因子' },
+    { id: 'd05', label: 'D05 组合构建', x: 90, y: 81, chapter: 'D05', tip: '协方差估计误差影响 PCA 残差' },
+    { id: 'd07', label: 'D07 因子模型', x: 90, y: 95, chapter: 'D07', tip: '用共同因子解释收益，只交易残差' },
+  ], [
+    { from: 'a14', to: 'self' }, { from: 'a15', to: 'self' }, { from: 'd03', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'c04', to: 'self' },
+    { from: 'self', to: 'a09' }, { from: 'self', to: 'b18' }, { from: 'self', to: 'c05' }, { from: 'self', to: 'd10' }, { from: 'a16', to: 'self' }, { from: 'self', to: 'd05' }, { from: 'd07', to: 'self' },
+  ], { height: 440 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-d08', () => {
+    const rows = [], R = SC.rng(8808);
+    { const r = reg(EXX, EXY), rr = reg(EXY, EXX);
+      rows.push({ name: '算例 1：$\\hat\\beta_{y|x}=S_{xy}/S_{xx}=35/28$', analytic: 1.25, numeric: r.b, tol: 1e-12 });
+      rows.push({ name: '算例 1：$\\hat\\delta_{x|y}=35/50$', analytic: 0.7, numeric: rr.b, tol: 1e-12 });
+      rows.push({ name: '算例 1：$\\hat\\beta\\hat\\delta=r^2=0.875$', analytic: 0.875, numeric: r.b * rr.b, tol: 1e-12 });
+      const tl = tlsSlope(r.sxx, r.sxy, r.syy), E = jacobi([[r.sxx, r.sxy], [r.sxy, r.syy]]), v = E.vectors.map(row => row[0]);
+      rows.push({ name: '算例 1：TLS 斜率 1.3625 = 第一主成分方向（Jacobi 特征分解）', analytic: tl, numeric: v[1] / v[0], tol: 1e-9 });
+      rows.push({ name: 'TLS 对称：交换 $x,y$ 后斜率为倒数', analytic: 1 / tl, numeric: tlsSlope(r.syy, r.sxy, r.sxx), tol: 1e-12 }); }
+    { const o = ouOf({ a: 0.0013, b: 0.87, se: 0.01 }, 1);
+      rows.push({ name: '算例 2：$\\kappa=-\\ln0.87=0.1393$', analytic: 0.1393, numeric: o.kap, tol: 5e-5 });
+      rows.push({ name: '算例 2：半衰期 $4.977$ 天', analytic: 4.977, numeric: o.hl, tol: 5e-4 });
+      rows.push({ name: '算例 2：$\\sigma_{\\text{eq}}=0.02028$，$\\sigma=0.01070$（相加比较）', analytic: 0.02028 + 0.0107, numeric: o.seq + o.sig, tol: 1e-5 }); }
+    { const kap = 0.3, sig = 0.02, dt = 0.5, b = Math.exp(-kap * dt), se = sig * Math.sqrt((1 - b * b) / (2 * kap)); let x = 0, s2 = 0; const n = 200000;
+      for (let t = 0; t < n; t++) { x = b * x + se * R.normal(); s2 += x * x; }
+      rows.push({ name: '精确离散化：AR(1) 的平稳方差 = $\\sigma^2/(2\\kappa)$（20 万步）', analytic: sig * sig / (2 * kap), numeric: s2 / n, tol: 0.03, relative: true }); }
+    { const kap = LN2 / 5, dt = 0.05, b = Math.exp(-kap * dt), se = Math.sqrt(1 - b * b), steps = Math.round(5 / dt); let m = 0; const K = 4000;
+      for (let k = 0; k < K; k++) { let z = 1; for (let t = 0; t < steps; t++) z = b * z + se * R.normal(); m += z; }
+      rows.push({ name: '半衰期：$\\E[z_{h}\\mid z_0=1]=0.5$（4 000 条路径）', analytic: 0.5, numeric: m / K, tol: 0.035 }); }
+    { const kap = LN2 / 5, dt = 0.005, b = Math.exp(-kap * dt), se = Math.sqrt(1 - b * b); let m = 0; const K = 1500;
+      for (let k = 0; k < K; k++) { let z = 1, n = 0; while (z > 0) { z = b * z + se * R.normal(); n++; } m += n * dt; }
+      rows.push({ name: '持有时间：$\\E[\\tau_{1\\to0}]=\\frac1\\kappa\\int_0^1\\frac{1-\\Phi}{\\varphi}=6.506$ 天 vs 模拟（步长 0.005 天）', analytic: kEh(1) / kap, numeric: m / K, tol: 0.08, relative: true, note: '离散监控使模拟略长' }); }
+    { const kap = LN2 / 5, dt = 0.005, b = Math.exp(-kap * dt), se = Math.sqrt(1 - b * b); let m = 0; const K = 1500;
+      for (let k = 0; k < K; k++) { let z = 0, n = 0; while (Math.abs(z) < 1) { z = b * z + se * R.normal(); n++; } m += n * dt; }
+      rows.push({ name: '等待时间：$\\E[\\tau_{0\\to\\pm1}]=4.297$ 天 vs 模拟', analytic: kEw(1) / kap, numeric: m / K, tol: 0.08, relative: true }); }
+    rows.push({ name: '持有 + 等待 = 周期：$\\int\\frac{1-\\Phi}{\\varphi}+\\int\\frac{\\Phi-1/2}{\\varphi}=\\frac{\\pi}{2}\\operatorname{erfi}(a/\\sqrt2)$（$a=2$）', analytic: Math.PI / 2 * erfi(2 / Math.SQRT2), numeric: kEh(2) + kEw(2), tol: 1e-6 });
+    rows.push({ name: '算例 3：$\\E[\\tau_{\\text{持有}}](2)=10.281$ 天', analytic: 10.281, numeric: kEh(2) / (LN2 / 5), tol: 5e-4 });
+    { const eh = kEh(2) / (LN2 / 5), net = 0.04 - 0.0022 - 0.1 / 365 * eh, ec = kEc(2) / (LN2 / 5);
+      rows.push({ name: '算例 3：净收益 $0.04-0.0022-0.00282=0.03498$', analytic: 0.03498, numeric: net, tol: 1e-5 });
+      rows.push({ name: '算例 3：年化 $365\\times0.03498/42.75=0.2987$', analytic: 0.2987, numeric: 365 * net / ec, tol: 1e-4 }); }
+    { const r = 0.11, g = a => a - M.normPdf(a) * M.integrate(u => 1 / M.normPdf(u), 0, a); let lo = 0.01, hi = 3; for (let i = 0; i < 60; i++) { const m = (lo + hi) / 2; if (g(m) < r) lo = m; else hi = m; }
+      const mu = a => (a - r) / kEc(a); let best = 0, bv = -1; for (let a = 0.3; a < 1.5; a += 0.0005) { const v = mu(a); if (v > bv) { bv = v; best = a; } }
+      rows.push({ name: '最优阈值条件 $a-\\varphi(a)\\int_0^a1/\\varphi=c/\\sigma_{\\text{eq}}$ 的根 = 直接最大化 $\\mu(a)$（$c/\\sigma_{\\text{eq}}=0.11$）', analytic: (lo + hi) / 2, numeric: best, tol: 1e-3 });
+      rows.push({ name: 'Python [7]：$c=22$ bp、$\\sigma_{\\text{eq}}=2\\%$ 时 $a^*=0.714$', analytic: 0.714, numeric: (lo + hi) / 2, tol: 1e-3 });
+      let lo2 = 0.01, hi2 = 3; for (let i = 0; i < 60; i++) { const m = (lo2 + hi2) / 2; if (g(m) < 0.002) lo2 = m; else hi2 = m; }
+      rows.push({ name: '立方根近似：$c/\\sigma_{\\text{eq}}=0.002$ 时 $a^*\\approx(0.006)^{1/3}$', analytic: Math.cbrt(0.006), numeric: (lo2 + hi2) / 2, tol: 0.01 }); }
+    { const T = 250, kap = LN2 / 10, b = Math.exp(-kap); let mb = 0, mk_ = 0; const K = 2000; for (let k = 0; k < K; k++) { const f = ar1(ouPath(R, T + 1, kap, 0.02, 1)); mb += f.b; mk_ += -Math.log(f.b); }
+      rows.push({ name: 'Kendall：$\\E[\\hat b]\\approx b-(1+3b)/n$（$T=250$，2 000 次）', analytic: b - (1 + 3 * b) / T, numeric: mb / K, tol: 0.003 });
+      rows.push({ name: '$\\E[\\hat\\kappa]-\\kappa\\approx4/T$（$T=250$）', analytic: 4 / T, numeric: mk_ / K - kap, tol: 0.004 }); }
+    { const n = 500, K = 3000, te = [], td = []; for (let k = 0; k < K; k++) { const x = rwalk(R, n, 1), y = rwalk(R, n, 1); te.push(eg(y, x).t); td.push(dfT(rwalk(R, n, 1), true)); }
+      rows.push({ name: 'EG 5% 临界值：模拟（$n=500$，3 000 次）vs MacKinnon $-3.348$', analytic: mk('eg', 1, n), numeric: M.quantile(te, 0.05), tol: 0.08 });
+      rows.push({ name: 'DF 5% 临界值：模拟 vs MacKinnon $-2.867$', analytic: mk('df', 1, n), numeric: M.quantile(td, 0.05), tol: 0.08 });
+      rows.push({ name: '误用 $-2.86$ 检验 EG 残差的错误拒绝率 ≈ Python [4] 的 0.146', analytic: 0.146, numeric: M.mean(te.map(t => (t < -2.86 ? 1 : 0))), tol: 0.025 }); }
+    { const n = 250, K = 1500; let rej = 0; for (let k = 0; k < K; k++) { const r = reg(rwalk(R, n, 1), rwalk(R, n, 1)); if (Math.abs(r.b / r.se) > 1.96) rej++; }
+      rows.push({ name: '伪回归：$n=250$ 的拒绝率 ≈ Python [3] 的 0.843', analytic: 0.843, numeric: rej / K, tol: 0.03 }); }
+    { const n = 300, x = rwalk(R, n, 0.03), y = x.map(v => 0.1 + 1.3 * v + 0.02 * R.normal()), k = kalman2(y, x, 0, 0, 0.0004, [0, 0]), r = reg(x, y);
+      const fa = k.A[n - 1] + 0, fb = k.B[n - 1]; // 预测状态：用到 t-1 为止；与前 n-1 个点的 OLS 比较
+      const r2 = reg(x, y, 0, n - 1);
+      rows.push({ name: '$q=0$ 的卡尔曼 = 递推最小二乘：$\\hat\\beta_{n|n-1}$ ≈ 前 $n-1$ 点 OLS（先验方差 1 的轻微收缩）', analytic: r2.b, numeric: fb, tol: 2e-3 });
+      rows.push({ name: '同上：截距', analytic: r2.a, numeric: fa, tol: 2e-3, note: `全样本 OLS β = ${r.b.toFixed(4)}` }); }
+    { const ez = N => M.integrate(z => z * N * M.normPdf(z) * Math.pow(M.normCdf(z), N - 1), -10, 10); let m = 0; const K = 20000; for (let k = 0; k < K; k++) { let mx = -Infinity; for (let i = 0; i < 10; i++) mx = Math.max(mx, R.normal()); m += mx; }
+      rows.push({ name: 'A09：10 个独立标准正态最大值的期望 1.539', analytic: ez(10), numeric: m / K, tol: 0.015 }); }
+    { const ry = 0.012, rx = -0.008, beta = 1.25, ds = Math.log(1 + ry) - beta * Math.log(1 + rx);
+      rows.push({ name: '价差头寸收益 $r^y-\\beta r^x$ ≈ $\\Delta s$（$r^y=1.2\\%$，$r^x=-0.8\\%$，误差为 $O(r^2)$）', analytic: ry - beta * rx, numeric: ds, tol: 2e-4 }); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,1099 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B07 集成学习 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B07">
+<main><h1>B07 集成学习：Bagging、随机森林、AdaBoost、梯度提升、XGBoost / LightGBM</h1>
+<p class="subtitle">B06 的单棵树有两个毛病。深树能抓住细节，但换一批数据就变样，也就是方差大。浅树很稳，但太粗糙，也就是偏差大。集成学习（ensemble learning）不再依赖某一棵树，而是把许多棵树组合起来。组合的办法有两类，分别对付这两个毛病。<strong>Bagging 与随机森林</strong>各自独立地训练很多棵深树，再取平均，用来降低方差。<strong>Boosting</strong> 一棵接一棵地训练浅树，每一棵都去修正前面所有树合起来还剩下的错误，用来降低偏差。表格数据就是每行一个样本、每列一个特征的数据。在这类数据上，梯度提升树至今仍是最强的通用方法之一，XGBoost 和 LightGBM 是它的两个常用软件。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表是本章的五种方法。前两种是「各干各的，最后平均」，后三种是「一个接一个，不断修正」。被组合的单个模型叫基学习器，本章里都是树。表里的符号现在不用记，第 3 节会逐个讲。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>基学习器</th><th>训练方式</th><th>主要降低</th><th>关键超参数</th></tr></thead>
+<tbody>
+<tr><td>Bagging</td><td>深树</td><td>并行。每棵树用一份有放回重抽的数据（自助样本）</td><td>方差</td><td>树的数量 $B$</td></tr>
+<tr><td>随机森林</td><td>深树</td><td>并行。自助样本，再加上每次分裂只看随机选出的 $m$ 个特征</td><td>方差。它还让树与树之间不那么像，所以降得更多</td><td>$m$（<code>max_features</code>）、$B$</td></tr>
+<tr><td>AdaBoost</td><td>树桩 / 浅树</td><td>串行。每一轮加大分错样本的权重</td><td>偏差</td><td>轮数 $M$</td></tr>
+<tr><td>梯度提升</td><td>浅树（深度 2–8）</td><td>串行。每棵树拟合损失的负梯度，对平方损失来说就是残差</td><td>偏差。每步只走一小段时，也能控制方差</td><td>学习率 $\eta$、$M$、深度、子采样</td></tr>
+<tr><td>XGBoost / LightGBM</td><td>浅树</td><td>串行。在梯度提升上加了二阶信息、惩罚项，并把特征值分箱来提速</td><td>同上，且更快</td><td>同上，再加惩罚强度 $\lambda$、叶子数 <code>num_leaves</code></td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">和的方差（<a href="A01-probability.html">A01</a>）</div>
+  <p>两个随机变量相加，$\Var(X+Y)=\Var(X)+\Var(Y)+2\Cov(X,Y)$。前面乘一个常数 $c$，方差乘 $c^2$。协方差和相关系数的关系是 $\Cov(X,Y)=\rho\,\sigma_X\sigma_Y$。</p>
+  <p>例子：两个预测的方差都是 1，相关系数是 0.4，所以协方差也是 0.4。取平均就是相加再乘 $\frac12$，方差是 $\frac14\times(1+1+2\times0.4)=0.7$。如果两者不相关，结果是 0.5；如果相关系数是 1，结果还是 1，平均等于没做。3.1 就是把这个计算推广到 $B$ 棵树。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">树的偏差与方差（<a href="B01-learning-framework.html">B01</a>、<a href="B06-decision-trees.html">B06</a>）</div>
+  <p>设想换很多批训练数据，每批都训练一次。所有预测的平均和真值差多少，叫<strong>偏差</strong>；单次预测围着这个平均晃得多厉害，叫<strong>方差</strong>。</p>
+  <p>决策树把特征空间切成许多小块，每块叫一个叶子，报一个常数。切得很深的树，偏差小、方差大。只切一两刀的树，偏差大、方差小。只切一刀、只有两个叶子的树叫<strong>树桩</strong>。预测数值的树叫回归树，每个叶子报的是这一块里 $y$ 的均值。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">自助法与袋外观测（<a href="A10-resampling.html">A10</a>）</div>
+  <p>从 $n$ 个样本里有放回地抽 $n$ 次，得到一份<strong id="gl-2">自助样本</strong>（bootstrap sample）。有的样本被抽中好几次，有的一次也没被抽中。没被抽中的叫<strong>袋外观测</strong>。</p>
+  <p>某个样本每次没被抽中的概率是 $1-\frac1n$，连续 $n$ 次都没抽中的概率是 $(1-\frac1n)^n$。$n=10$ 时是 0.349，$n$ 很大时接近 $e^{-1}\approx0.368$。所以每份自助样本大约漏掉三分之一多的数据。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">对数几率与对数损失（<a href="B04-classification.html">B04</a>）</div>
+  <p>概率 $p$ 限制在 0 到 1 之间，不方便直接一点一点往上加。所以把它换成<strong>对数几率</strong> $F=\log\frac{p}{1-p}$，取值可以是任意实数。反过来，$p=\sigma(F)=\frac{1}{1+e^{-F}}$。例如 $p=0.5$ 对应 $F=0$，$p=0.75$ 对应 $F=\log3\approx1.10$。本章的 $\log$ 都是自然对数。</p>
+  <p><strong>对数损失</strong>给概率预测打分：真发生了，罚 $-\log p$；没发生，罚 $-\log(1-p)$。事情真的发生了，你事先说 0.9，只罚 0.105；你说 0.1，要罚 2.303。越自信地猜错，罚得越重。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">梯度下降与二阶近似（<a href="B11-optimization.html">B11</a>）</div>
+  <p>导数告诉我们函数往哪边上升。想让它变小，就往导数的反方向走一小步，步子的大小叫学习率。例如 $f(x)=\frac12(x-5)^2$，在 $x=1$ 处导数是 $-4$，反方向是 $+4$。学习率取 0.1，就走到 $1+0.1\times4=1.4$。</p>
+  <p>如果还知道二阶导数，就能在当前位置附近用一条抛物线代替原函数：$f(x+d)\approx f(x)+f'(x)d+\frac12f''(x)d^2$。抛物线的最低点在 $d=-f'(x)/f''(x)$，直接跳过去，叫一步<strong>牛顿法</strong>。上面的例子里 $f''=1$，一步就从 1 跳到 5。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>基学习器 / 弱分类器</td><td>base learner / weak classifier</td><td>被组合的单个模型。弱分类器指只比随机猜好一点的分类器，例如树桩</td></tr>
+<tr><td>Bagging</td><td>bootstrap aggregating</td><td>装袋法：在很多份自助样本上各训练一个模型，再平均或投票</td></tr>
+<tr><td>随机森林</td><td>random forest</td><td>用重抽的数据和随机的一部分特征种很多棵树，再取平均</td></tr>
+<tr><td>树间相关 $\rho$</td><td>correlation between trees</td><td>两棵树的预测有多同步。越同步，平均能抵消的越少</td></tr>
+<tr><td>袋外误差（OOB 误差）</td><td>out-of-bag error</td><td>每个样本只用没见过它的那些树来预测，由此算出的误差</td></tr>
+<tr><td>Boosting</td><td>boosting</td><td>提升法：一个接一个地加入弱模型，每个都修正前面剩下的错误</td></tr>
+<tr><td>加法模型</td><td>additive model</td><td>最后的预测是许多个小模型加权相加的结果</td></tr>
+<tr><td>前向分步</td><td>forward stagewise</td><td>每次只加一个新模型，已经加进去的不再改动</td></tr>
+<tr><td>加权误差 $\varepsilon_m$</td><td>weighted error</td><td>第 $m$ 轮的分类器，分错的样本占总权重的比例</td></tr>
+<tr><td>指数损失</td><td>exponential loss</td><td>$e^{-yF}$，标签 $y$ 记成 $\pm1$。错得越离谱，罚得越重，按指数增长</td></tr>
+<tr><td>AdaBoost</td><td>adaptive boosting</td><td>自适应提升：每轮把分错的样本权重加大，再训练下一个弱分类器</td></tr>
+<tr><td>伪残差</td><td>pseudo-residual</td><td>损失对当前预测的负导数，也就是「预测该往哪边调、调多少」。平方损失时就是普通残差</td></tr>
+<tr><td>梯度提升</td><td>gradient boosting</td><td>每一轮用一棵小树去拟合伪残差，加到模型上</td></tr>
+<tr><td>学习率 $\eta$ / 收缩</td><td>learning rate / shrinkage</td><td>每棵新树只采纳一部分，例如 10%。「收缩」是同一件事的另一个名字</td></tr>
+<tr><td>早停</td><td>early stopping</td><td>盯着验证集的误差，不再改善就停止加树</td></tr>
+<tr><td>子采样</td><td>subsampling</td><td>每一轮只随机抽一部分样本来种树</td></tr>
+<tr><td>牛顿步</td><td>Newton step</td><td>用一阶导数和二阶导数算出的一步，等于直接跳到近似抛物线的最低点</td></tr>
+<tr><td>直方图分箱</td><td>histogram binning</td><td>把特征的数值归进有限个箱子，找分裂时只看箱子的边界，速度快很多</td></tr>
+<tr><td>贝叶斯误差</td><td>Bayes error</td><td>已知真实概率时能做到的最低误差。剩下的错误来自数据自身的随机性</td></tr>
+<tr><td>交互</td><td>interaction</td><td>一个特征的作用，要看另一个特征取什么值。例如负债率高本身不要紧，收入低时才危险</td></tr>
+<tr><td>置换重要性</td><td>permutation importance</td><td>把一个特征的数值打乱，看模型变差多少</td></tr>
+<tr><td>PDP / SHAP</td><td>partial dependence plot / Shapley additive explanations</td><td>两种解释模型的工具。部分依赖图看一个特征改变时平均预测怎样变；SHAP 把一次预测拆成各个特征的贡献</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A10 的自助法（Bootstrap）；A01 方差与协方差的运算</li>
+      <li>B01 偏差–方差分解；B02 交叉验证；B05 图 3 里指数损失与 hinge 损失的比较；B06 决策树，本章处处要用</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>用 $\rho\sigma^2+\frac{1-\rho}{B}\sigma^2$ 说明 bagging 能改进到什么程度，随机森林又为什么要那样设计</li>
+      <li>推导 AdaBoost 是指数损失下的前向分步加法模型，并能用 8 个样本手算几轮</li>
+      <li>写出梯度提升的一般算法，理解学习率、早停与子采样</li>
+      <li>说明 XGBoost / LightGBM 在梯度提升之上做了哪些改进</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：委员会与接力赛</h2>
+<p><strong>委员会</strong>对应 bagging。假设要判断一家公司会不会违约，请来 500 位分析师各自判断，再投票。每位分析师就是一棵深树，各看一份略有不同的数据。每个人都会犯一些随机的错误，有人偏高，有人偏低，合在一起就互相抵消。</p>
+<p>这个办法有一个前提：大家的错误不能一样。如果 500 个人读的是同一份研报，那份研报错了，大家就一起错，投票不比一个人强多少。所以随机森林故意让每位分析师在每一步只能看随机的一部分信息。单个人的判断会差一点，但大家的错误不再雷同，合起来往往更准。</p>
+<p>投票还有一件事做不到：如果所有人都朝同一个方向偏，平均之后仍然偏。要纠正这种共同的错误，得换一种办法。</p>
+<p><strong>接力赛</strong>对应 boosting。第一位分析师先给一个粗略的预测。第二位不从头预测，只研究第一位<em>错在哪里</em>，专门预测剩下的误差。第三位再修正前两位合起来的误差，这样一直接下去。每一位都很弱，只相当于一棵浅树，但误差一次次被削掉，最后加起来的模型可以很强。</p>
+<p>接力也有风险。误差里有一部分是纯噪声，没有规律可学，接力的人太多，就会开始修正噪声。所以每一位的修正都只采纳一小部分，这个比例就是学习率 $\eta$。另外还要盯着一份没参与训练的数据，看什么时候该停。</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 平均的力量与极限</h3>
+<p>深树的毛病是方差大。最直接的办法是多种几棵，取平均。这一节回答两个问题：平均能把方差降低多少？有没有降不下去的时候？</p>
+<p>先说清楚方差指什么。固定一个要预测的点，设想重新收集训练数据很多次，每次都种 $B$ 棵树。第 $b$ 棵树对这个点的预测记作 $\hat f_b$，它随数据变化，方差是 $\sigma^2$。每两棵树的预测之间，相关系数是 $\rho$。</p>
+<p>为什么会相关？因为这 $B$ 棵树用的是同一批原始数据。如果这批数据里违约的客户碰巧偏少，所有的树都会一起报低。$\rho$ 量的就是这种「一起错」的程度。</p>
+<p>下面计算平均值的方差。思路是：先展开成每棵树自己的方差，加上两两之间的协方差；再数一数各有多少项；最后合并。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\Var\Big(\frac1B\sum_{b=1}^B\hat f_b\Big) &= \frac1{B^2}\Big[\sum_b\Var(\hat f_b)+\sum_{b\ne b'}\Cov(\hat f_b,\hat f_{b'})\Big] && \text{各自的方差 + 所有协方差；}\tfrac1B\text{ 提出来要平方} \\
+&= \frac1{B^2}\big[B\sigma^2+B(B-1)\rho\sigma^2\big] && B\text{ 个方差；}B(B-1)\text{ 个协方差，每个是 }\rho\sigma^2 \\
+&= \rho\sigma^2+\frac{1-\rho}{B}\sigma^2\ \xrightarrow{B\to\infty}\ \rho\sigma^2 && \text{约去 }B\text{，再按有没有 }\tfrac1B\text{ 分成两项}
+\end{aligned}
+$$
+</div>
+<p>第二行的 $B(B-1)$ 这样数：先挑一棵树，有 $B$ 种选法；再挑另一棵，有 $B-1$ 种。第三行这样来：约去一个 $B$，剩下 $\frac1B\big[\sigma^2+(B-1)\rho\sigma^2\big]$。把 $(B-1)\rho\sigma^2$ 拆成 $B\rho\sigma^2$ 减 $\rho\sigma^2$，前一半除以 $B$ 就是 $\rho\sigma^2$，其余合成 $\frac{1-\rho}{B}\sigma^2$。</p>
+<p>结果分成两份。第二份 $\frac{1-\rho}{B}\sigma^2$ 是各棵树自己的晃动，树越多，抵消得越干净。第一份 $\rho\sigma^2$ 是大家共同的晃动，和 $B$ 无关，加再多树也消不掉。</p>
+<p>代几个数。设 $\sigma^2=1$，$\rho=0.4$。10 棵树平均，方差是 $0.4+0.6/10=0.46$，已经比单棵的 1 小了一半多。加到 100 棵，是 $0.4+0.6/100=0.406$，只再降了一点。加到无穷多棵，还有 0.4。前面 10 棵拿走了大部分好处。</p>
+<p>平均不改变偏差，因为 $\E[\bar f]=\E[\hat f_b]$：每棵树平均偏高 0.1，平均之后还是偏高 0.1。由此得到两条结论：</p>
+<ul>
+  <li>Bagging 适合<strong>低偏差、高方差</strong>的基学习器，深树正是这样。对本来就稳定的方法，例如线性回归，或者 $k$ 很大的 k 近邻（KNN），几乎没有帮助。</li>
+  <li>方差的下限是 $\rho\sigma^2$。树已经很多了还想改进，就得<strong>降低树间相关 $\rho$</strong>。这正是随机森林的设计动机。</li>
+</ul>
+
+<div class="viz" id="viz-var">
+  <p class="viz-title"><span class="viz-no">图 1</span>平均 $B$ 个相关估计量的方差</p>
+  <p class="viz-desc">这张图让你看到：增加 $B$ 能把方差压到哪里，又在哪里停住。横轴是取平均的个数 $B$，对数刻度；纵轴是平均值的方差，单个估计量的方差是 1。实线是公式 $\rho+(1-\rho)/B$，圆点是模拟结果，每个点来自 4000 次模拟。点线是极限 $\rho$。</p>
+  <div class="controls" id="ctl-var"></div>
+  <div class="sc-chart" id="ch-var"></div>
+  <div id="ro-var"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「树间相关 $\rho$」分别调到 $\rho=0$ 与 $\rho=0.5$，看读数：$B=100$ 时方差各降到多少？</li>
+      <li>勾选「比较 $\rho$ 降低（0.4 → 0.15）」。从 $\rho=0.4$ 降到 $0.15$ 的效果，相当于把 $B$ 增加到多少？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\rho=0$ 时，$B=100$ 的方差是 0.01，正好是 $1/B$，继续加还会继续降。$\rho=0.5$ 时是 0.505，几乎就是下限 0.5。只要 $\rho\gt0$，曲线最后都会变平，$\rho$ 越大平得越早。默认的 0.4 下，$B$ 超过几十以后几乎不再改善。</li>
+      <li>第 2 题的答案是：增加到多少都做不到。$\rho=0.15$ 时，10 个平均就有 0.235；$\rho=0.4$ 时，再多也低不过 0.4。降低 $\rho$ 是把整条曲线的「地板」往下移，增加 $B$ 只是让曲线更接近地板。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 Bagging 与随机森林</h3>
+<p>要平均很多棵树，就得有很多棵不一样的树。可是训练数据只有一份，同样的数据、同样的算法，种出来的树几乎一模一样，平均没有意义。Bagging 的办法是：每次从训练集里有放回地重抽一份自助样本，在上面种一棵树。</p>
+<p>只重抽数据还不够。如果有一个特征特别强，多数树的第一刀都会切它，后面的结构也就差不多，$\rho$ 仍然偏高。随机森林再加一道随机：每次分裂前，先随机选出 $m$ 个特征，只准在这 $m$ 个里挑。最强的特征常常不在候选里，别的特征就有机会出场，树与树之间的差别就大了。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">Bagging（bootstrap aggregating, Breiman 1996）与随机森林（Breiman 2001）</div>
+  <p style="margin:0">对 $b=1,\dots,B$：从训练集有放回地抽 $n$ 个样本，在其上训练一棵深树 $\hat f_b$，不剪枝。预测数值时取平均；预测类别时，平均各棵树给出的概率，或者按多数票决定。<strong>随机森林</strong>额外在每次分裂时，只从随机选出的 $m$ 个特征中挑最佳分裂。$p$ 是特征总数。分类常用 $m=\lfloor\sqrt p\rfloor$，回归常用 $m=\lfloor p/3\rfloor$；$m=p$ 就是 bagging。</p>
+</div>
+<p>框里的 $\lfloor\cdot\rfloor$ 是向下取整，例如 $p=10$ 时 $\lfloor\sqrt{10}\rfloor=3$。注意 $m$ 是每次分裂时重新抽的，不是每棵树抽一次。</p>
+<p>限制特征是有代价的：候选少了，每一刀都不一定是最好的，单棵树会变差。只要 $\rho$ 降得够多，平均之后仍然划算。习题 1 会算这笔账。</p>
+<p><strong>袋外（out-of-bag, OOB）误差</strong>是重抽带来的一个额外好处。每个自助样本约遗漏 $(1-1/n)^n\approx e^{-1}=36.8\%$ 的观测。换一个角度看：对观测 $i$ 来说，全部 $B$ 棵树里有三分之一多，约 $B/3$ 棵，训练时没有见过它。只用这些树来预测 $i$，就等于拿它当考题。对每个观测都这样做，算出的误差几乎等价于交叉验证误差，而且不需要额外训练任何模型。</p>
+<p>例如种 500 棵树，每个观测平均有大约 184 棵树没见过它，足够给出一个稳定的预测。</p>
+
+<div class="viz" id="viz-bag">
+  <p class="viz-title"><span class="viz-no">图 2</span>Bagging / 随机森林：树越多，边界越平滑</p>
+  <p class="viz-desc">这张图让你看一片森林怎样随着树的增加变好，以及什么时候再加也没用。左图的两个轴是特征 $x_1,x_2$，颜色是前 $B$ 棵深树的平均概率，黑线是概率等于 0.5 的边界，虚线是真实边界。右图横轴是树的数量，纵轴是误差率：一条是测试误差，在 3000 个新样本上计算；一条是 OOB 误差，只用训练数据就能算；水平的点线是贝叶斯误差，也就是谁都降不下去的部分。数据的生成公式与 B06 图 4 相同：$y=\mathbb 1(x_1+0.5x_2^2-0.5+0.6\varepsilon\gt0)$，$\varepsilon$ 是标准正态噪声，这里有 200 个训练点。</p>
+  <div class="controls" id="ctl-bag"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-bag-b"></div>
+    <div class="sc-chart" id="ch-bag-e"></div>
+  </div>
+  <div id="ro-bag"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把「树的数量 $B$」从 1 拖到 100，观察左图的边界与右图的两条曲线。</li>
+      <li>切换「Bagging（$m=2$）」与「随机森林（$m=1$）」，比较读数里的单棵树误差和 100 棵树的误差。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$B=1$ 是一棵很「碎」的深树，边界上到处是小块，那是在迁就个别的噪声点。$B$ 增大后，各棵树的小块位置不同，平均时互相抵消，边界逐渐平滑，接近真实的抛物线。</li>
+      <li>测试误差在前 20–30 棵树内快速下降，之后基本持平。默认设置下，1 棵树是 0.235，100 棵树是 0.198。树再多，误差只有小幅波动，不会一路回升：增加 $B$ 不会导致过拟合，只是好处越来越小。</li>
+      <li>OOB 误差与测试误差的走势和高低大致相同，通常只差两三个百分点，所以可以直接用来选择超参数。$B$ 很小时，每个点只有几棵树能给它打分，OOB 误差还不可靠。</li>
+      <li>这里只有两个特征，随机森林每次分裂只能看随机的一个。单棵树一般更弱一点，树间却更不相关，平均后与 bagging 相当，或略好一点。特征更多时，$m$ 的影响要看图 3。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-mtry">
+  <p class="viz-title"><span class="viz-no">图 3</span>随机森林的 $m$：用单棵树的强度换取树间的低相关</p>
+  <p class="viz-desc">这张图把「单棵变差」和「树间更不像」放在一起看，横轴都是每次分裂考虑的特征数 $m$。左图纵轴是测试误差率，一条线是单棵树的平均，一条线是 25 棵树的森林。右图纵轴是树间平均相关 $\bar\rho$：让两棵树给同一批测试点打分，算两列分数的相关系数，再对所有的配对取平均。数据有 $p=10$ 个特征，其中 5 个有用。它们和标签的关系里有弯曲，也有交互，也就是一个特征的作用要看另一个特征取什么值。生成公式与 Python 脚本相同。训练点 200 个，测试点 1000 个。</p>
+  <div class="controls" id="ctl-mtry"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-mtry-e"></div>
+    <div class="sc-chart" id="ch-mtry-r"></div>
+  </div>
+  <div id="ro-mtry"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次点「高亮 $m$」的 1、3、10，比较 $m=1$、$m=3$（$\approx\sqrt{10}$）与 $m=10$（bagging）的读数。</li>
+      <li>多次重新采样：最优的 $m$ 稳定吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$m$ 越小，单棵树越弱，误差越高；同时树间相关 $\bar\rho$ 越低。Python [2] 用 500 棵树，$m=1,3,10$ 时 $\bar\rho\approx0.14,0.29,0.39$。</li>
+      <li>森林的误差在 $m\ge2$ 之后对 $m$ 不太敏感。$m$ 变大，单棵树变强，但树也更像，两种效应相互抵消。在方差这一边，这正是 $\rho\sigma^2+\frac{1-\rho}B\sigma^2$ 中 $\rho$ 与 $\sigma^2$ 的权衡。所以重新采样时，最优的 $m$ 会跳来跳去，差别多半只是运气。</li>
+      <li>在这张图里 $m=1$ 通常最差。10 个特征里有 5 个是噪声，每次分裂只抽 1 个，有一半的机会抽到噪声，这一刀就基本白切了。单棵树的偏差也会因此变大，而平均消不掉偏差，这部分加再多树也没用。不过「$m=1$ 最差」不是普遍规律：Python [2] 有 600 个训练点、500 棵树，$m=1$ 的森林准确率是 0.805，与另外两种几乎一样。</li>
+    </ul></div>
+  </div>
+</div>
+<p>有一点要分清。3.1 的 $\rho$ 是固定一个点、换训练数据算出来的；图 3 的 $\bar\rho$ 是固定训练数据、换测试点算出来的。后一种容易计算，适合用来比较哪种森林的树更像，但不能把它的数值直接代进 3.1 的公式。</p>
+
+<h3>3.3 Boosting：前向分步加法模型</h3>
+<p>平均降低不了偏差。如果基学习器是只切一刀的树桩，种 1000 棵再平均，还是太粗糙。这一节换一种组合方式：不取平均，而是把很多个弱模型一个接一个地加起来。</p>
+<p>最后的模型是一个加权和，叫加法模型：$F_M(\bm x)=\sum_{m=1}^M\beta_mh_m(\bm x)$。其中 $h_m$ 是第 $m$ 棵小树，$\beta_m$ 是它的权重，$M$ 是一共加多少个。注意从这里开始，$m$ 表示第几轮，不再是随机森林里的特征数。</p>
+<p>最理想的是把所有的 $h_m$ 和 $\beta_m$ 放在一起找最优，但组合太多，算不动。Boosting 的做法叫<strong id="gl-1">前向分步</strong>（forward stagewise）：每一步固定已有的 $F_{m-1}$，只加一项，加进去之后不再回头修改。</p>
+<p>每一步加什么？加上去之后总损失最小的那个。下面第一行是一般写法，$L(y,F)$ 是真实值为 $y$、预测为 $F$ 时的损失，$\arg\min$ 表示「取最小值时的那个 $\beta$ 和 $h$」。第二、三行代入两种具体的损失，看它变成什么任务。</p>
+<div class="derive">
+$$
+\begin{aligned}
+(\beta_m,h_m) &= \arg\min_{\beta,h}\sum_{i=1}^nL\big(y_i,\ F_{m-1}(\bm x_i)+\beta h(\bm x_i)\big) && \text{一般形式：旧模型不动，只挑新加的一项} \\
+L=\tfrac12(y-F)^2 &\Rightarrow \arg\min_h\sum_i\big(\underbrace{y_i-F_{m-1}(\bm x_i)}_{r_{im}}-\beta h(\bm x_i)\big)^2 && \text{平方损失：用新树拟合残差 }r_{im} \\
+L=e^{-yF},\ y\in\{\pm1\} &\Rightarrow \sum_iw_i^{(m)}e^{-\beta y_ih(\bm x_i)},\quad w_i^{(m)}=e^{-y_iF_{m-1}(\bm x_i)} && \text{指数损失：}e^{a+b}=e^ae^b\text{，旧模型那部分成了权重}
+\end{aligned}
+$$
+</div>
+<p>平方损失的结论很直观：旧模型还差多少，就让新树去预测差的那部分。3.4 会沿着这条线往下走。</p>
+<p>指数损失用于二分类。标签记成 $y=+1$ 或 $-1$，$F$ 是分数，按 $F$ 的正负来判类。所以 $yF$ 为正就是分对，为负就是分错。$e^{-yF}$ 在分对时小于 1，分错时大于 1，而且错得越离谱涨得越快，例如 $yF=-3$ 时是 $e^3\approx20$。</p>
+<p>第三行说明，每个样本自动带上了一个权重 $w_i^{(m)}$，就是它在旧模型下的损失。旧模型分错的样本，权重大。新树面对的，就是一个加权的分类问题。</p>
+<p>沿着第三行继续算，得到的就是 AdaBoost（Friedman, Hastie &amp; Tibshirani 2000）。思路是：先把样本分成分对和分错两堆，求和就只剩两种指数；再看出该选哪个 $h$，解出 $\beta$；最后看权重怎样更新。式子里省去轮数，把 $w_i^{(m)}$ 写成 $w_i$，把 $h(\bm x_i)$ 写成 $h_i$，每个 $h_i$ 都是 $+1$ 或 $-1$。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\sum_iw_ie^{-\beta y_ih_i} &= e^{-\beta}\sum_{y_i=h_i}w_i+e^{\beta}\sum_{y_i\ne h_i}w_i=\Big[(e^\beta-e^{-\beta})\,\varepsilon+e^{-\beta}\Big]\textstyle\sum_iw_i && \varepsilon=\frac{\sum_{y_i\ne h_i}w_i}{\sum_iw_i}\text{：加权误差；分对的占 }1-\varepsilon \\
+\Rightarrow\ h_m &= \arg\min_h\varepsilon(h);\qquad \beta_m=\tfrac12\log\frac{1-\varepsilon_m}{\varepsilon_m} && \varepsilon\text{ 越小，上式越小；}\beta_m\text{ 见习题 3} \\
+w_i^{(m+1)} &= w_i^{(m)}e^{-\beta_my_ih_m(\bm x_i)}\ \propto\ w_i^{(m)}\times\begin{cases}e^{\beta_m}&\text{分错}\\e^{-\beta_m}&\text{分对}\end{cases} && \text{分错时 }y_ih_m=-1\text{，权重增大；分对时缩小}
+\end{aligned}
+$$
+</div>
+<p>第一行的方括号这样来：把权重总和 $\sum_iw_i$ 提到外面，分对的占 $1-\varepsilon$，分错的占 $\varepsilon$，剩下 $e^{-\beta}(1-\varepsilon)+e^{\beta}\varepsilon$。再把含 $\varepsilon$ 的两项合在一起，就是 $(e^\beta-e^{-\beta})\varepsilon+e^{-\beta}$。</p>
+<p>第二行为什么只看 $\varepsilon$？因为 $\beta\gt0$ 时，$\varepsilon$ 前面的系数 $e^\beta-e^{-\beta}$ 是正的，不管 $\beta$ 取多大，$\varepsilon$ 最小的那个 $h$ 都最好。选定 $h_m$ 之后，再对 $\beta$ 求导、令为 0，就得到 $\beta_m$。</p>
+<p>这一串算下来，AdaBoost 的每一轮只做三件事。第一，找加权误差最小的弱分类器。第二，按误差给它一个权重 $\beta_m$：误差越小，说话越有分量；误差是 0.5，和随机猜一样，权重就是 0。第三，把分错的样本权重乘以 $e^{\beta_m}$，分对的乘以 $e^{-\beta_m}$，再除以总和，让权重合计为 1。最后按 $F_M$ 的正负判类。</p>
+
+<div class="box example">
+  <div class="box-title">8 笔贷款，手算三轮 AdaBoost</div>
+  <p>还是 B06 用过的 8 笔贷款，只有负债率一个特征。标签 $+1$ 是违约，$-1$ 是正常。只切一刀分不清楚，因为 0.6 那一笔夹在两笔违约中间。</p>
+  <div class="table-wrap"><table class="std">
+  <thead><tr><th>负债率</th><th>0.1</th><th>0.2</th><th>0.3</th><th>0.4</th><th>0.5</th><th>0.6</th><th>0.7</th><th>0.8</th></tr></thead>
+  <tbody>
+  <tr><td>标签 $y$</td><td>−1</td><td>−1</td><td>−1</td><td>−1</td><td>+1</td><td>−1</td><td>+1</td><td>+1</td></tr>
+  <tr><td>第 1 轮的权重</td><td>1/8</td><td>1/8</td><td>1/8</td><td>1/8</td><td>1/8</td><td>1/8</td><td>1/8</td><td>1/8</td></tr>
+  <tr><td>第 2 轮的权重</td><td>1/14</td><td>1/14</td><td>1/14</td><td>1/14</td><td>1/14</td><td>1/2</td><td>1/14</td><td>1/14</td></tr>
+  <tr><td>第 3 轮的权重</td><td>1/26</td><td>1/26</td><td>1/26</td><td>1/26</td><td>1/2</td><td>7/26</td><td>1/26</td><td>1/26</td></tr>
+  <tr><td>三轮后的 $F_3$</td><td>−1.65</td><td>−1.65</td><td>−1.65</td><td>−1.65</td><td>+0.29</td><td>−0.91</td><td>+1.65</td><td>+1.65</td></tr>
+  </tbody></table></div>
+  <p class="step"><b>第 1 轮</b>权重都是 1/8。最好的一刀是「负债率大于 0.45 就判违约」，只错 0.6 那一笔，$\varepsilon_1=1/8$。切在 0.65 也只错一笔，并列时取靠左的。权重 $\beta_1=\frac12\log\frac{7/8}{1/8}=\frac12\log7\approx0.973$。</p>
+  <p class="step"><b>更新权重</b>分错的那笔乘以 $e^{0.973}=\sqrt7$，其余除以 $\sqrt7$。归一化之后，0.6 那笔独占 1/2，另外 7 笔平分剩下的 1/2，每笔 1/14。</p>
+  <p class="step"><b>第 2 轮</b>再犯同样的错，代价是 1/2，所以这一刀不能再错 0.6 那笔。最好的是「大于 0.65 就判违约」，只错 0.5 那笔，$\varepsilon_2=1/14$，$\beta_2=\frac12\log13\approx1.282$。更新之后，0.5 那笔的权重涨到 1/2。</p>
+  <p class="step"><b>第 3 轮</b>现在 0.5 和 0.6 两笔的权重都大。能把它们都分对的一刀，要把方向反过来：「不超过 0.55 就判违约」。它错了 0.1 到 0.4、0.7 和 0.8 这 6 笔，但每笔的权重只有 1/26，合计 $\varepsilon_3=6/26\approx0.231$。第 1 轮那一刀虽然只错 0.6 一笔，加权误差却是 7/26，反而更大。所以选反过来的这一刀，$\beta_3\approx0.602$。</p>
+  <p class="step"><b>加起来</b>负债率 0.5 的那笔，三个树桩分别说违约、正常、违约，$F_3=0.973-1.282+0.602\approx0.29$，判违约，对了。0.6 那笔是 $0.973-1.282-0.602\approx-0.91$，判正常，也对了。8 笔全部分对，而任何单独一刀都做不到。</p>
+</div>
+
+<p>例子里有一个规律：更新后，刚用过的分类器分错的那些样本，权重合计正好变成 1/2。一般情形也是这样，刚加入的 $h_m$ 在新权重下的加权误差恰为 $1/2$（习题 4），等于随机猜。所以下一轮再选同一个分类器毫无用处。算法只能换一个分类器，去照顾刚才分错的那些样本。</p>
+<p>训练误差会降多快？它不会超过下面这个上界：</p>
+$$\frac1n\sum\mathbb 1(y_iF_M(\bm x_i)\le0)\le\prod_{m=1}^M2\sqrt{\varepsilon_m(1-\varepsilon_m)}$$
+<p>左边是训练误差率。右边是很多个因子相乘，每轮贡献一个。$\varepsilon_m=0.5$ 时因子是 1，这一轮毫无进展；$\varepsilon_m=0.2$ 时因子是 0.8，这一轮让上界缩小两成。</p>
+<p>假设每一轮都比随机猜好出一截，而且这一截不会越来越小：$\varepsilon_m\lt\frac12-\gamma$，其中 $\gamma\gt0$ 是固定的优势。那么每个因子都小于同一个比 1 小的数，连乘起来，上界就按指数下降。</p>
+<p>训练误差率不可能是任意小的正数：错一个样本就是 $\frac1n$。所以上界一旦低于 $\frac1n$，训练误差就只能是 0。第 4 节会说明这个上界从哪里来。</p>
+
+<div class="viz" id="viz-ada">
+  <p class="viz-title"><span class="viz-no">图 4</span>AdaBoost：样本权重逐轮变化</p>
+  <p class="viz-desc">这张图让你看每一轮的注意力移到了哪些点上。左图的两个轴是两个特征，点的面积正比于下一轮的权重：比平均权重大的点会变大，比平均权重小的点会缩小。橙色虚线是本轮的树桩，背景颜色是当前加法模型 $F_m$ 偏向哪一类，黑线是它的边界 $F_m=0$。右图横轴是轮数，对数刻度，三条线是训练误差、测试误差与理论上界 $\prod2\sqrt{\varepsilon_k(1-\varepsilon_k)}$。数据是两团有重叠的点，每团 60 个，其中约 6% 的标签被故意翻错。弱分类器是树桩，也就是只切一刀。</p>
+  <div class="controls" id="ctl-ada"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-ada-p"></div>
+    <div class="sc-chart" id="ch-ada-e"></div>
+  </div>
+  <div id="ro-ada"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「⏭ 单步」，执行前 5 轮：每一轮后哪些点变大了？下一个树桩切在哪里？黑线动了吗？</li>
+      <li>点「▶ 播放」，一直到 200 轮。最大的点是什么样的点？测试误差在哪一段最低？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>每一轮被分错的点变大，下一个树桩会去照顾它们。默认数据下，前几轮黑线几乎不动。因为第 1 个树桩的 $\beta_1=0.72$ 最大，后面几个树桩的 $\beta$ 加起来超过它，才可能改变判断。</li>
+      <li>轮数多了以后，边界变成一级一级的台阶。每个树桩都只平行于坐标轴切一刀，叠加起来却能近似斜的、弯的边界。</li>
+      <li>理论上界一路下降，训练误差始终在它下面。测试误差则先降后升：默认数据下大约第 27 轮最低，约 0.23，到 200 轮回到约 0.26，而这时训练误差已经只有约 0.06。后面的轮次在学噪声。</li>
+      <li>轮数多了以后，权重最大的点大多落在对方那一团里。其中有些是<strong>标签错误的点</strong>，有些是标签没错、只是位置碰巧靠近对方。它们很难分对，每错一次，权重就被放大一次。所以 AdaBoost 对离群点和错误标签很敏感。</li>
+      <li>读数会数出权重最大的 5 个点里有几个在对方一侧。在对方一侧不等于标签错误：默认数据到第 200 轮有 4 个，其中真正被翻错标签的只有 2 个。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 梯度提升</h3>
+<p>上一节的两种损失各有各的巧算：平方损失变成拟合残差，指数损失变成重新加权。换一种损失，例如概率预测常用的对数损失，就没有现成的捷径了。梯度提升给出一个对任何可微损失都能用的办法。</p>
+<p>第 $m$ 步要找一个函数 $h$，让 $\sum_iL(y_i,F_{m-1}+h)$ 下降最多。先不管树，只看训练集上的 $n$ 个预测值 $F(\bm x_1),\dots,F(\bm x_n)$，把它们当成 $n$ 个可以自由调整的数。要让损失变小，就按梯度下降的办法，每个数都往负梯度的方向挪一点。这叫在函数空间做梯度下降：被调整的不是几个参数，而是函数在每个训练点上的取值。</p>
+<p>问题是，负梯度只在训练点上有定义，新来的点不知道该挪多少。解决办法是用一棵回归树去<strong>拟合负梯度</strong>。拟合好的树对任何 $\bm x$ 都能给出数值，这样就能推广到新点。</p>
+<p>用平方损失检查一下。$L=\frac12(y-F)^2$ 对 $F$ 求导是 $-(y-F)$，负梯度就是 $y-F$，正好是普通残差，所以上一节的「拟合残差」是这里的特例。换成别的损失，负梯度起的作用和残差一样，因此叫<strong>伪残差</strong>。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">梯度提升（gradient boosting, Friedman 2001）</div>
+  <ol style="margin:0">
+    <li>从一个常数开始：$F_0=\arg\min_c\sum_iL(y_i,c)$。平方损失时是均值 $\bar y$；对数损失时是整体比例的对数几率 $\log\frac{\bar y}{1-\bar y}$。</li>
+    <li>对 $m=1,\dots,M$，重复下面四步：
+      <ul>
+        <li>计算伪残差 $r_{im}=-\big[\partial L(y_i,F)/\partial F\big]_{F=F_{m-1}(\bm x_i)}$；</li>
+        <li>用深度为 $d$ 的回归树拟合 $\{(\bm x_i,r_{im})\}$，得到叶区域 $R_{jm}$，也就是第 $m$ 棵树的第 $j$ 个叶子；</li>
+        <li>每个叶子求最优常数 $\gamma_{jm}=\arg\min_\gamma\sum_{\bm x_i\in R_{jm}}L(y_i,F_{m-1}(\bm x_i)+\gamma)$；</li>
+        <li>更新 $F_m=F_{m-1}+\eta\sum_j\gamma_{jm}\mathbb 1(\bm x\in R_{jm})$。</li>
+      </ul>
+    </li>
+  </ol>
+</div>
+<p>每轮重复的四步里，第三步为什么要重新求叶子里的数？因为树拟合的是负梯度，负梯度只告诉我们往哪边走，不保证走多远最合适。所以树只负责把样本分成几组。每组具体加多少，要回到原来的损失，找出让这一组总损失最小的那个数。</p>
+<p>第四步的求和看着复杂，其实一个点只落进一个叶子，所以就是加上那个叶子的 $\gamma_{jm}$，再打一个折扣 $\eta$。这里的 $\gamma$ 是叶子的数值，和 3.3 上界里的优势 $\gamma$ 无关。</p>
+
+<div class="box example">
+  <div class="box-title">4 个点的梯度提升，手算两轮</div>
+  <p>用 B06 的 4 个点：$x=1,2,3,4$，$y=2,4,10,12$。平方损失，每轮一个树桩，学习率取 $\eta=0.5$。</p>
+  <p class="step"><b>起点</b>$F_0=\bar y=7$，四个点都预测 7。残差是 −5、−3、3、5，均方误差是 $(25+9+9+25)/4=17$。</p>
+  <p class="step"><b>第 1 轮</b>对残差种一个树桩，最好的一刀在 2.5。左边残差的均值是 −4，右边是 4。乘以 0.5 再加上去，预测变成 5、5、9、9。新的残差是 −3、−1、1、3，均方误差降到 5。</p>
+  <p class="step"><b>第 2 轮</b>最好的一刀还在 2.5，左右均值是 −2 和 2。预测变成 4、4、10、10，均方误差降到 2。</p>
+  <p class="step"><b>第 3 轮会怎样</b>残差只剩 −2、0、0、2，大的误差在两头。最好的一刀换了位置，改切在 1.5 或 3.5，这两处并列。这样继续下去，台阶越来越多，曲线越来越贴近数据。</p>
+</div>
+
+<p>不同的损失只影响两处：伪残差怎么算，叶子里填什么数。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>损失</th><th>伪残差 $r_i$</th><th>叶值 $\gamma_j$</th></tr></thead>
+<tbody>
+<tr><td>平方 $\frac12(y-F)^2$</td><td>$y_i-F(\bm x_i)$，普通残差</td><td>叶内残差均值</td></tr>
+<tr><td>绝对值 $|y-F|$</td><td>$\operatorname{sign}(y_i-F(\bm x_i))$，只看正负，所以不怕离群点</td><td>叶内残差中位数</td></tr>
+<tr><td>对数损失（$y\in\{0,1\}$）</td><td>$y_i-p_i$，$p_i=\sigma(F(\bm x_i))$</td><td>牛顿步 $\sum r_i/\sum p_i(1-p_i)$</td></tr>
+</tbody></table></div>
+<p>表里的求和都在一个叶子内部做。看最后一行时，注意标签的记法换了：3.3 的 AdaBoost 用 $+1$ 和 $-1$，这里的对数损失用 1 和 0。$F$ 的意思也更具体，它是对数几率，$F\gt0$ 对应概率大于 0.5。这样一来，伪残差就是「实际发生没有」减去「预测的概率」。它的最优叶值没有现成公式，所以用一步牛顿法近似，习题 5 会推导。</p>
+<p>算一个叶子看看。叶子里有 4 笔贷款，3 笔违约，1 笔正常，当前预测的概率都是 0.5。伪残差是三个 $0.5$ 和一个 $-0.5$，合计 1。分母是 $4\times0.5\times0.5=1$。所以叶值是 1，对数几率从 0 加到 1，概率从 0.5 升到 $\sigma(1)\approx0.73$，已经很接近叶子里的实际比例 0.75。这还没有乘 $\eta$。</p>
+
+<div class="viz" id="viz-gb">
+  <p class="viz-title"><span class="viz-no">图 5</span>梯度提升：每一轮用一棵浅树拟合残差</p>
+  <p class="viz-desc">这张图把每一轮拆成两步：先看还差多少，再补上一点。左上图是数据、当前模型 $F_m$（粗实线）和上一轮的 $F_{m-1}$（虚线），点线是真实曲线 $\sin x$。左下图是上一轮的残差 $r_i=y_i-F_{m-1}(x_i)$，阶梯线是本轮拟合这些残差的树 $h_m$，更新的规则是 $F_m=F_{m-1}+\eta h_m$。右图横轴是轮数，纵轴是均方误差（MSE），对数刻度，分训练和测试两条。水平的点线是噪声方差 $0.3^2=0.09$，再好的模型，测试 MSE 平均也低不过它。数据是 $y=\sin x+$ 噪声，噪声标准差 0.3，120 个训练点，平方损失。</p>
+  <div class="controls" id="ctl-gb"></div>
+  <div class="chart-row">
+    <div>
+      <div class="sc-chart" id="ch-gb-f" style="height:270px"></div>
+      <div class="sc-chart" id="ch-gb-r" style="height:230px"></div>
+    </div>
+    <div class="sc-chart" id="ch-gb-e" style="height:500px"></div>
+  </div>
+  <div id="ro-gb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「⏭ 单步」，执行前几轮，对照左边上下两图：下图的阶梯乘以 $\eta$，再加到上图的曲线上。</li>
+      <li>点「▶ 播放」到 300 轮，观察残差图：残差越来越像纯噪声。右图的测试 MSE 从哪一轮开始回升？</li>
+      <li>把「学习率 $\eta$」调到 1，点「↺ 重置」后再播放。然后把 $\eta$ 调回 0.1，再试「树深度」为 1（树桩）与 4，看读数里测试 MSE 的最低点在第几轮、有多低。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>前几轮的残差里还有明显的正弦形状，树把它一块块「挖」出来。之后残差只剩围绕 0 的噪声，没有规律可学，新树拟合的就是噪声。训练误差继续下降，测试误差开始缓慢上升。默认设置下，测试 MSE 在第 33 轮最低，约 0.101，到 300 轮升到约 0.127。</li>
+      <li>$\eta=1$ 时，几轮就拟合完，很快过拟合，最低点也更高，默认数据下约 0.116。原因是每棵树都把眼前的残差全部采纳，连里面的噪声也一起学了进去。$\eta$ 小的时候，每棵树只采纳一小部分，某一棵树碰巧学到的噪声影响就小，最后的模型由许多棵切法不同的树共同决定。</li>
+      <li>$\eta$ 小，需要更多轮，但最低点更低、更平坦，停早一点或晚一点差别不大，更容易选到好的停止点。所以说收缩是一种正则化。好处也有限度：这份数据上从 1 降到 0.3 改善明显，再往小调，最低点基本不变，只是需要的轮数更多。</li>
+      <li>树越深，每一轮学得越多，最低点来得越早。默认数据下 $\eta=0.1$ 时，深度 1、2、4 分别在第 227、33、22 轮最低。深度 1 和 2 的最低点差不多，约 0.10。深度 4 是 0.111，更高一些：每棵树的叶子多，一个叶子里只有几个点，更容易把噪声也学进去。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p>图 5 说明轮数太多会过拟合。实践中用<strong>早停</strong>：留出一份验证集，每加一棵树就看一次验证误差，连续若干轮没有改善就停。下一张图看分类问题里学习率和最佳轮数的关系，还会用到<strong>子采样</strong>：每轮只随机抽一部分样本来种树。加了子采样的梯度提升叫随机梯度提升。</p>
+
+<div class="viz" id="viz-lr">
+  <p class="viz-title"><span class="viz-no">图 6</span>学习率与早停：分类问题的测试对数损失</p>
+  <p class="viz-desc">这张图让你比较三种学习率各在第几轮最好，错过最佳轮数又会差多少。横轴是轮数，对数刻度；纵轴是测试对数损失，在 3000 个新样本上计算，越低越好。三条曲线对应 $\eta=1,0.3,0.1$，圆点标出各自的最低点。水平的点线是已知真实概率时的对数损失，可以看作能做到的最好水平。数据的生成公式与图 2 相同，这里有 300 个训练点。勾选「子采样 50%」，每轮就只用约一半样本拟合树。</p>
+  <div class="controls" id="ctl-lr"></div>
+  <div class="sc-chart" id="ch-lr"></div>
+  <div id="ro-lr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>比较三条曲线的最低点位置与高度，再看它们在第 300 轮差多少。</li>
+      <li>把「树深度」改为 1 与 4，看最低点提前还是推后；再打开「子采样 50%」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\eta$ 越小，最低点出现得越晚，底部也越宽。默认设置下分别在第 4、18、63 轮。$\eta=1$ 的曲线几轮后就开始上升，最低点也明显更高。$\eta=0.3$ 和 $0.1$ 的最低点则差不多高。</li>
+      <li>学习率越大，错过最佳轮数的代价越大。到第 300 轮，$\eta=1$ 的损失从最低的 0.39 涨到 1.55，$\eta=0.3$ 从 0.37 涨到 0.67，$\eta=0.1$ 只从 0.37 涨到 0.43。</li>
+      <li>Python [6] 用 10 个特征的数据，结论相同：$\eta=1$ 最优 2 轮，$\eta=0.1$ 最优约 120 轮，最低损失是 0.481 和 0.421。</li>
+      <li>树越浅，最低点越推后。默认数据下 $\eta=0.1$ 时，深度 4、2、1 的最低点分别在第 26、63、241 轮，而且树越浅，最低点越低。</li>
+      <li>浅树为什么在这里更好？真实边界由 $x_1$ 的一项加上 $x_2^2$ 的一项组成，两项各管各的，没有交互。深度 1 的树桩每棵只看一个特征，相加正好能表达这种形状的边界，概率也能近似得很好，所以比深树更不容易过拟合。深度 4 的树每轮能拟合很多交互，但这里没有交互可学，多出来的能力都用在噪声上。</li>
+      <li>子采样的作用要看学习率。每棵树只看到一半样本，树与树之间更不像，单棵树也更不准。$\eta=0.1$ 时，每棵树只占一小份，要几十棵才走到最低点，各棵树的偶然误差能互相抵消，和 bagging 的道理类似。所以深度 2 以上时，最低点通常会更低一些。$\eta=1$ 时，深度 2 的树只加几棵就到了最低点，每棵的误差都原样留在模型里，来不及抵消，结果反而更差。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 XGBoost 与 LightGBM</h3>
+<p>上一节的梯度提升有两个可以改进的地方。第一，树的结构只看一阶导数，叶子里的数要另外再算一次。第二，目标里没有对树的大小做任何限制，只能靠深度、学习率和早停来防过拟合。XGBoost（Chen &amp; Guestrin 2016）针对这两点做了改动，再加上大量工程优化，一共三件事：</p>
+<ul>
+  <li>用损失的<strong>二阶泰勒展开</strong>，同时决定树的结构与叶子的数值。</li>
+  <li>在目标中加入<strong>正则化</strong>：叶子越多、叶值越大，罚得越重。</li>
+  <li>工程优化：缺失值和 0 很多时，找切点只扫描有值的样本，其余样本统一分到左边或右边，哪边增益大就去哪边。另外提前把每列排好序存放，用多个 CPU 核心并行计算。</li>
+</ul>
+<p>先说它优化的目标。当前模型的损失是已知的，加上一棵新树 $h$ 之后会变多少？按第 1 节回顾的二阶近似，每个样本的变化约是「一阶导数乘 $h$，加上二阶导数乘 $\frac12h^2$」。一阶导数记作 $g_i$，二阶导数记作 $k_i$，都是损失对预测值 $F$ 求导，在当前模型的预测处计算，所以是已知的数。$g_i$ 就是 3.4 的伪残差加个负号。</p>
+<p>然后加上惩罚。一棵树有 $T$ 个叶子，每个叶子收费 $\gamma$。第 $j$ 个叶子填的数是 $w_j$，按平方收费，强度是 $\lambda$。</p>
+<p>有两个字母换了意思：这里的 $\gamma$ 是每个叶子的单价，不是 3.4 的叶值；$w_j$ 是叶值，不是 AdaBoost 的样本权重。</p>
+<p>推导的思路是：先写出近似的目标；一个叶子里所有样本得到同一个数，所以按叶子归并；然后逐个叶子求最小值；最后比较切一刀前后的目标，得到分裂的打分。当前模型的损失与 $h$ 无关，是常数，已经略去。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L^{(m)} &\approx \sum_i\big[g_ih(\bm x_i)+\tfrac12k_ih(\bm x_i)^2\big]+\gamma T+\tfrac\lambda2\sum_{j=1}^Tw_j^2 && g_i=\partial_FL,\ k_i=\partial_F^2L\text{；}T\text{ 为叶子数，}w_j\text{ 为叶值} \\
+&= \sum_{j=1}^T\Big[G_jw_j+\tfrac12(K_j+\lambda)w_j^2\Big]+\gamma T && \text{叶子 }j\text{ 里 }h=w_j\text{；}G_j=\textstyle\sum_{i\in j}g_i,\ K_j=\sum_{i\in j}k_i \\
+w_j^* &= -\frac{G_j}{K_j+\lambda},\qquad \mathcal L^*=-\frac12\sum_j\frac{G_j^2}{K_j+\lambda}+\gamma T && \text{每个叶子是 }w_j\text{ 的抛物线，取最低点} \\
+\text{分裂增益} &= \frac12\Big[\frac{G_L^2}{K_L+\lambda}+\frac{G_R^2}{K_R+\lambda}-\frac{(G_L+G_R)^2}{K_L+K_R+\lambda}\Big]-\gamma && \text{切之前的 }\mathcal L^*\text{ 减切之后的；多一个叶子，多付 }\gamma
+\end{aligned}
+$$
+</div>
+<p>第三行这样来。每个叶子的 $G_jw_j+\frac12(K_j+\lambda)w_j^2$ 是一条开口向上的抛物线。对 $w_j$ 求导、令为 0，得到 $G_j+(K_j+\lambda)w_j=0$，解出来就是 $w_j^*$。再把 $w_j^*$ 代回去：第一项是 $-\frac{G_j^2}{K_j+\lambda}$，第二项是 $+\frac12\frac{G_j^2}{K_j+\lambda}$，合起来是 $-\frac12\frac{G_j^2}{K_j+\lambda}$。这个数越负，这个叶子让损失降得越多。</p>
+<p>$w_j^*$ 就是叶子里该填的数。$\lambda=0$ 时，它就是 3.4 表里的牛顿步。$\lambda$ 在分母上，$\lambda$ 越大，叶值越往 0 靠。$K_j$ 小的叶子受影响最大，样本很少的叶子通常就是这样。所以少数几个样本不容易带来很大的修正。</p>
+<p>第四行给分裂打分，作用和 B06 的基尼增益一样，只是换了尺子。下标 $L$ 和 $R$ 指左右两个子节点。增益 $\lt0$，说明这一刀带来的改善抵不过多一个叶子的收费，就不分裂。这等于把剪枝写进了目标里。</p>
+
+<div class="box example">
+  <div class="box-title">还是 8 笔贷款，给一刀打分</div>
+  <p>用对数损失，标签记成 1（违约）和 0（正常），从 $F=0$ 出发，所以每笔的预测概率都是 0.5。习题 5 会推出 $g_i=p_i-y_i$，$k_i=p_i(1-p_i)$。因此正常的贷款 $g=0.5$，违约的 $g=-0.5$，所有的 $k$ 都是 0.25。</p>
+  <p class="step"><b>第 1 步</b>考虑切在负债率 0.45。左边 4 笔全部正常：$G_L=4\times0.5=2$，$K_L=1$。右边 3 笔违约、1 笔正常：$G_R=-1.5+0.5=-1$，$K_R=1$。</p>
+  <p class="step"><b>第 2 步</b>取 $\lambda=1$，算叶值。左边 $-2/(1+1)=-1$，右边 $1/(1+1)=0.5$。负数表示把违约概率往下调，从 0.5 调到 $\sigma(-1)\approx0.27$；右边往上调到 $\sigma(0.5)\approx0.62$。如果 $\lambda=0$，叶值是 $-2$ 和 $1$，正好是现在的两倍。惩罚让每一步更保守。</p>
+  <p class="step"><b>第 3 步</b>算增益：$\frac12\big[\frac{4}{2}+\frac{1}{2}-\frac{(2-1)^2}{1+1+1}\big]-\gamma\approx1.08-\gamma$。只要 $\gamma$ 小于 1.08，这一刀就值得切。</p>
+</div>
+
+<p>LightGBM（Ke et al. 2017）主要解决速度问题。数据有几百万行时，最花时间的是在每个节点上把每个特征的所有切法都试一遍。它有三个办法：</p>
+<ul>
+  <li><strong>直方图分箱</strong>：先把每个特征的取值归进最多 255 个箱子。找分裂时只需扫描箱子的边界，不用管箱子里有多少个不同的数值。</li>
+  <li><strong id="gl-3">叶子优先</strong>（leaf-wise）：每次只分裂当前增益最大的那个叶子，不要求同一层的节点一起分裂。同样的叶子数，损失通常降得更多，但树可能长得很深、很偏，所以用 <code>num_leaves</code> 限制叶子总数。</li>
+  <li>减少要算的样本和特征。梯度单边采样（GOSS）保留梯度大、还没学好的样本，其余的只抽一部分。互斥特征捆绑则把几乎不会同时非零的特征合并成一个。</li>
+</ul>
+<p>scikit-learn 的 <code>HistGradientBoostingClassifier</code> 实现了同样的直方图思路。Python [7] 在 $n=20000$ 的数据上比过：经典实现要 12.82 秒，直方图版本只要 0.65 秒，快一个数量级以上，本机约 20 倍，准确率相当。</p>
+
+<div class="viz" id="viz-cmp">
+  <p class="viz-title"><span class="viz-no">图 7</span>同一数据上的五种方法</p>
+  <p class="viz-desc">这张图把本章的方法和一棵树放在同一份数据上比较，看差距到底有多大。横轴是方法，纵轴是测试准确率，越高越好。虚线是贝叶斯准确率，也就是已知真实概率时能做到的最好水平。数据的生成方式与图 2 相同，300 个训练点，3000 个测试点。单棵树的深度限制为 4；Bagging 与随机森林各 100 棵深树；AdaBoost 用 200 个树桩；梯度提升用 150 轮、$\eta=0.1$、深度 2。</p>
+  <div class="controls" id="ctl-cmp"></div>
+  <div class="sc-chart" id="ch-cmp"></div>
+  <div id="ro-cmp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>先看默认结果，集成方法都比单棵树高吗？</li>
+      <li>多次重新采样，各方法的排序稳定吗？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>差距比想象的小。四种集成方法彼此通常只差 1–2 个百分点，排序随样本变化。限制了深度的单棵树也不差，默认数据下甚至略高于 Bagging。多次重新采样后看平均，随机森林、AdaBoost 和梯度提升比单棵树高约 1 个百分点，Bagging 只高一点点。</li>
+      <li>原因是这个问题太简单：只有两个特征，边界也平滑，一棵大小合适的树已经接近虚线了。Python [7] 有 10 个特征，还有交互，集成方法的优势就清楚得多：单棵树 0.765，集成 0.796–0.809。</li>
+      <li>在小数据上，集成方法之间的差异常常小于抽样误差，不要凭一次比较就下结论。数据大、特征多的表格问题上，调好参数的梯度提升通常略胜。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b07">
+  <summary>验证：平均的方差公式、OOB 比例、AdaBoost 的权重性质与训练误差上界、$\beta_m$ 的最优性、牛顿叶值、XGBoost 叶值公式、习题数值</summary>
+  <p class="verify-intro muted">页面内的手写 bagging / AdaBoost / 梯度提升与解析公式、数值优化、蒙特卡洛模拟对照（固定种子）；Python 参考值来自 <code>code/B07_ensembles.py</code>（手写 AdaBoost、梯度提升与 scikit-learn 逐项对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-3">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>随机森林不会因为树太多而过拟合。</strong>$B\to\infty$ 时，预测收敛到一个固定的极限，再加树只是更接近这个极限。但极限本身可能过拟合：单棵树太深、数据噪声又大时就会这样。这时把 <code>min_samples_leaf</code>（每个叶子最少几个样本）调大一点，常常有用。</li>
+    <li><strong>Boosting 会过拟合。</strong>轮数 $M$ 必须通过验证集或早停来选，而且要与 $\eta$ 一起调。每步小一半，就要多走一倍的步数：$\eta$ 减半，大约需要 $M$ 翻倍。</li>
+    <li>随机森林几乎不需要调参，是很强的默认选择。梯度提升调好后通常更准，但对超参数更敏感。</li>
+    <li>浅树的深度决定了能表达多复杂的交互。深度为 $d$ 的树，一条路径上最多问 $d$ 个不同的特征，所以 boosting 模型最多包含 $d$ 阶交互。树桩每棵只看一个特征，加起来就是「每个特征一条曲线，再相加」，类似广义可加模型（generalized additive model, GAM）。$d=2$ 允许两两交互。</li>
+    <li>集成之后，几百棵树没法像单棵树那样直接读懂。要用 B17 的工具来解释：置换重要性、部分依赖图（PDP）、SHAP。其中 TreeSHAP 是专门为树集成设计的 SHAP 算法，又快又精确。</li>
+  </ul>
+</div>
+<p>3.3 用过一个上界：只要每轮都比随机猜至少好一个固定的量，上界就按指数下降，训练误差很快会降到 0。下面是它的完整写法，其中 $\gamma_m$ 是第 $m$ 轮比随机猜好多少。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">AdaBoost 的训练误差界（Freund &amp; Schapire 1997）</div>
+  <p style="margin:0">$\displaystyle\frac1n\sum_i\mathbb 1\big(y_iF_M(\bm x_i)\le0\big)\le\frac1n\sum_ie^{-y_iF_M(\bm x_i)}=\prod_{m=1}^M2\sqrt{\varepsilon_m(1-\varepsilon_m)}\le\exp\Big(-2\sum_m\gamma_m^2\Big)$，其中 $\gamma_m=\frac12-\varepsilon_m$。</p>
+</div>
+<p>这一串从左往右有三步：</p>
+<ul>
+  <li>第一个 $\le$：分错的样本有 $yF\le0$，指数损失至少是 1；分对的样本，指数损失也大于 0。所以逐个样本比，指数损失都不小于「分错记 1、分对记 0」。</li>
+  <li>中间的等号：每加一轮，平均指数损失就乘以一个因子。选最优的 $\beta_m$ 时，这个因子是 $2\sqrt{\varepsilon_m(1-\varepsilon_m)}$，习题 3 会算出来。一开始 $F_0=0$，平均指数损失是 1，所以 $M$ 轮后就是 $M$ 个因子相乘。</li>
+  <li>最后一个 $\le$：代入 $\varepsilon_m=\frac12-\gamma_m$，有 $\varepsilon_m(1-\varepsilon_m)=(\frac12-\gamma_m)(\frac12+\gamma_m)=\frac14-\gamma_m^2$，所以因子变成 $\sqrt{1-4\gamma_m^2}$。再用 $1-x\le e^{-x}$，取 $x=4\gamma_m^2$，根号里不超过 $e^{-4\gamma_m^2}$。开平方，指数减半，就是 $e^{-2\gamma_m^2}$。</li>
+</ul>
+<p>例如每一轮的加权误差都是 0.4，只比随机猜好 0.1。100 轮后，右端是 $e^{-2\times100\times0.01}=e^{-2}\approx0.135$，训练误差不超过 13.5%。用 3.3 的 8 笔贷款核对：三轮的因子乘起来约 0.29，实际训练误差是 0，确实在上界之下。注意这个界只管训练误差，不保证测试误差。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>建议</th></tr></thead>
+<tbody>
+<tr><td>表格数据、想要一个不调参也很强的基准</td><td>随机森林：500 棵树，默认 $m$，看 OOB 误差</td></tr>
+<tr><td>表格数据、追求最高精度、有验证集</td><td>LightGBM / XGBoost / HistGradientBoosting，加早停；主要调 $\eta$、叶子数、子采样</td></tr>
+<tr><td>标签噪声大、离群点多</td><td>随机森林，或梯度提升配合不那么怕离群点的损失：回归用 Huber，分类用对数损失。避免 AdaBoost，因为指数损失会不断加大错误标签的权重</td></tr>
+<tr><td>图像、文本、语音等原始感知数据</td><td>神经网络（B12–B15）</td></tr>
+<tr><td>需要外推，也就是在训练数据范围之外做预测</td><td>不要直接用树集成：许多分段常数加起来仍是分段常数，出了范围就是一条水平线。考虑线性模型或 GAM</td></tr>
+<tr><td>需要平滑的响应，或要求「特征变大时预测只升不降」</td><td>要平滑，考虑线性模型或 GAM。只要求单调，可以用 LightGBM 的单调约束</td></tr>
+<tr><td>时间序列预测</td><td>可以用，但 OOB 与随机 K 折会泄漏：相邻日期的样本太像，等于提前看到答案。必须用前推验证，永远用过去训练、用未来检验（B18）</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>Bagging 这一支。</strong>它是 A10 自助法的直接应用。它为什么有效，由 B01 的偏差–方差分解解释。随机森林想降低的 $\rho$，来自 A01 的协方差运算。</li>
+  <li><strong>Boosting 这一支。</strong>它是 B11 中「梯度下降」在函数空间的版本。学习率 $\eta$ 也叫收缩，和 B03 的惩罚一样起正则化的作用。两者还有更深的联系：$\eta\to0$ 时，梯度提升逐轮走过的一系列模型，与 Lasso 的惩罚从强到弱时得到的一系列解，在一些条件下很接近（ESL §16.2）。</li>
+  <li><strong>损失函数。</strong>AdaBoost 的指数损失、B05 支持向量机（SVM）的 hinge 损失、B04 逻辑回归的对数损失，在标签都记成 $\pm1$ 时，都只由 $yF$ 决定。例如对数损失可以写成 $\log(1+e^{-yF})$。所以三者可以画在同一张图上比较，见 B05 图 3。差别有两处。对错得离谱的点，指数损失罚得最重，另外两种大致按直线增长。对分得足够好的点，只有 hinge 损失恰好是 0，另外两种只是很小。</li>
+  <li><strong>后面的章节。</strong>B17 的 SHAP 和置换重要性是解释树集成的标准工具。B18 讨论在金融时间序列上使用树集成时的泄漏问题。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B07 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的章节，右边是与本章相关或继续用到本章的章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B11」：梯度提升与优化方法有什么关系？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>提示写着「梯度提升 = 函数空间的梯度下降」。学习率 $\eta$ 的作用与 B11 中的步长相同，每轮的树就是下降的方向。子采样每轮只用一部分样本，对应 B11 的随机梯度下降。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码做四件事。第一，用模拟验证平均的方差公式。第二，看随机森林的 <code>max_features</code>（就是 $m$）怎样影响树间相关与 OOB 准确率。第三，手写 AdaBoost 与梯度提升，梯度提升分平方损失和对数损失两种，都与 scikit-learn 对照。第四，比较学习率与早停、五种方法的准确率，以及直方图梯度提升的速度。完整脚本见 <a href="code/B07_ensembles.py"><code>code/B07_ensembles.py</code></a>（运行约 30 秒）。</p>
+<pre><code class="language-python" id="code-b07">"""B07 集成学习 —— Bagging 的方差公式、随机森林（OOB、max_features 与树间相关）、AdaBoost（手写 vs scikit-learn）、
+梯度提升（平方损失 / 对数损失，手写 vs scikit-learn）、学习率与早停、直方图梯度提升（LightGBM / XGBoost 的思路）。
+运行：python B07_ensembles.py   （Python 3.13+，numpy、scikit-learn）
+xgboost / lightgbm 未安装时用 scikit-learn 的 HistGradientBoostingClassifier 代表同一类算法。数据均为模拟，非真实数据。
+"""
+import time
+
+import numpy as np
+from sklearn.ensemble import (AdaBoostClassifier, BaggingClassifier, GradientBoostingClassifier, GradientBoostingRegressor,
+                              HistGradientBoostingClassifier, RandomForestClassifier)
+from sklearn.metrics import log_loss
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+
+rng = np.random.default_rng(107)
+
+
+def make(n, p=10):
+    """10 个特征，其中 5 个有用（含交互与非线性）。"""
+    X = rng.normal(size=(n, p))
+    f = 1.2 * X[:, 0] - X[:, 1] + 0.8 * X[:, 2] * X[:, 3] + np.sin(2 * X[:, 4])
+    return X, (f + 0.8 * rng.normal(size=n) &gt; 0).astype(int)
+X, y = make(600); Xt, yt = make(10_000)
+
+# ---------- 1. 平均 B 个相关估计量的方差：ρσ² + (1 − ρ)σ²/B ----------
+B, rho, s2 = 25, 0.4, 1.0
+C = s2 * (rho * np.ones((B, B)) + (1 - rho) * np.eye(B))
+Z = rng.multivariate_normal(np.zeros(B), C, 200_000)
+print(f"[1] B = {B}, ρ = {rho}：模拟 Var(平均) = {Z.mean(1).var():.4f}   公式 ρσ² + (1−ρ)σ²/B = {rho * s2 + (1 - rho) * s2 / B:.4f}   B → ∞ 的下限 ρσ² = {rho * s2:.2f}")
+
+# ---------- 2. 随机森林：max_features 控制树间相关；OOB 误差 ≈ 测试误差 ----------
+print("[2] 随机森林（500 棵树）：")
+for mf in [1, 3, 10]:
+    rf = RandomForestClassifier(500, max_features=mf, oob_score=True, random_state=0, n_jobs=-1).fit(X, y)
+    P = np.array([t.predict_proba(Xt[:2000])[:, 1] for t in rf.estimators_])
+    r = np.corrcoef(P)[np.triu_indices(500, 1)].mean()
+    print(f"    max_features = {mf:&gt;2}{'（= bagging）' if mf == 10 else '':&lt;10}：树间预测相关 ρ̄ = {r:.3f}   单棵树测试准确率 {np.mean([np.mean((p &gt; .5) == yt[:2000]) for p in P[:50]]):.3f}   "
+          f"森林测试准确率 {rf.score(Xt, yt):.3f}   OOB 准确率 {rf.oob_score_:.3f}")
+bag = BaggingClassifier(DecisionTreeClassifier(), n_estimators=500, oob_score=True, random_state=0, n_jobs=-1).fit(X, y)
+print(f"    BaggingClassifier（深树）：测试 {bag.score(Xt, yt):.3f}   OOB {bag.oob_score_:.3f}   单棵深树 {DecisionTreeClassifier(random_state=0).fit(X, y).score(Xt, yt):.3f}")
+print(f"    每个样本不在某个自助样本中的概率 (1 − 1/n)^n = {(1 - 1 / 600) ** 600:.4f} → e⁻¹ = {np.exp(-1):.4f}")
+
+
+# ---------- 3. AdaBoost（离散，树桩）：手写 vs sklearn（SAMME，K = 2）----------
+def adaboost(X, y, M):
+    n = len(y); w = np.ones(n) / n; ys = 2 * y - 1; stumps = []
+    for _ in range(M):
+        st = DecisionTreeClassifier(max_depth=1, random_state=0).fit(X, y, sample_weight=w)
+        miss = st.predict(X) != y
+        err = w[miss].sum() / w.sum()
+        a = np.log((1 - err) / err)                                       # SAMME（K=2）：经典 AdaBoost 的 2 倍，不影响 sign
+        w = w * np.exp(a * miss); w /= w.sum()
+        stumps.append((a, st))
+    return stumps
+ada_mine = adaboost(X, y, 200)
+F = sum(a * (2 * st.predict(Xt) - 1) for a, st in ada_mine)
+ada_sk = AdaBoostClassifier(DecisionTreeClassifier(max_depth=1), n_estimators=200, random_state=0).fit(X, y)
+print(f"[3] AdaBoost（200 个树桩）：手写与 sklearn 预测一致比例 {np.mean((F &gt; 0) == ada_sk.predict(Xt)):.4f}   "
+      f"估计量权重最大差 {np.abs(np.array([a for a, _ in ada_mine]) - ada_sk.estimator_weights_).max():.1e}   测试准确率 {np.mean((F &gt; 0) == yt):.3f}")
+
+
+# ---------- 4. 梯度提升（平方损失）：每一轮用树拟合残差 ----------
+def gbr(x, yy, M, lr, depth):
+    F0 = yy.mean(); Fx = np.full(len(yy), F0); trees = []
+    for _ in range(M):
+        t = DecisionTreeRegressor(max_depth=depth, random_state=0).fit(x, yy - Fx)   # 负梯度 = 残差
+        Fx += lr * t.predict(x); trees.append(t)
+    return lambda z: F0 + lr * sum(t.predict(z) for t in trees)
+xr = rng.uniform(0, 6, (300, 1)); yr = np.sin(xr[:, 0]) + 0.3 * rng.normal(size=300)
+f_mine = gbr(xr, yr, 100, 0.1, 2)
+sk = GradientBoostingRegressor(n_estimators=100, learning_rate=0.1, max_depth=2, criterion="squared_error", random_state=0).fit(xr, yr)
+g = np.linspace(0, 6, 500)[:, None]
+print(f"[4] 梯度提升回归（100 轮，η = 0.1，深度 2）：手写与 sklearn 预测最大差 {np.abs(f_mine(g) - sk.predict(g)).max():.1e}")
+
+
+# ---------- 5. 梯度提升（对数损失）：伪残差 y − p，叶值用牛顿步 Σr / Σp(1 − p) ----------
+def gbc(X, y, M, lr, depth):
+    F0 = np.log(y.mean() / (1 - y.mean())); Fx = np.full(len(y), F0); trees = []
+    for _ in range(M):
+        p = 1 / (1 + np.exp(-Fx)); r = y - p
+        t = DecisionTreeRegressor(max_depth=depth, random_state=0).fit(X32 := X.astype(np.float32), r)   # 树结构：对伪残差做最小二乘（sklearn 内部用 float32）
+        leaf = t.apply(X32); vals = np.zeros(t.tree_.node_count)
+        for l in np.unique(leaf):                                             # 叶值：对数损失的一步牛顿更新
+            m = leaf == l; vals[l] = r[m].sum() / (p[m] * (1 - p[m])).sum()
+        Fx += lr * vals[leaf]; trees.append((t, vals))
+    return lambda Z: F0 + lr * sum(v[t.apply(Z.astype(np.float32))] for t, v in trees)
+f_mine = gbc(X, y, 100, 0.1, 3)
+skc = GradientBoostingClassifier(n_estimators=100, learning_rate=0.1, max_depth=3, criterion="squared_error", random_state=0).fit(X, y)
+print(f"[5] 梯度提升分类（100 轮）：训练集上手写与 sklearn 决策函数最大差 {np.abs(f_mine(X) - skc.decision_function(X)).max():.1e}；"
+      f"测试集预测类别一致比例 {np.mean((f_mine(Xt) &gt; 0) == skc.predict(Xt)):.4f}（深处节点有在训练集上等价的并列分裂，sklearn 每棵树用不同的随机特征顺序打破并列）   测试准确率 {skc.score(Xt, yt):.3f}")
+
+# ---------- 6. 学习率（收缩）与早停 ----------
+print("[6] 梯度提升分类（深度 3）：测试对数损失最低点")
+for lr in [1.0, 0.3, 0.1, 0.03]:
+    m = GradientBoostingClassifier(n_estimators=1000, learning_rate=lr, max_depth=3, random_state=0).fit(X, y)
+    L = np.array([log_loss(yt, p[:, 1]) for p in m.staged_predict_proba(Xt)])
+    print(f"    η = {lr:&lt;4}：最优轮数 {L.argmin() + 1:&gt;4}   最低测试对数损失 {L.min():.4f}   第 1000 轮 {L[-1]:.4f}")
+es = GradientBoostingClassifier(n_estimators=2000, learning_rate=0.1, max_depth=3, validation_fraction=0.2, n_iter_no_change=20, random_state=0).fit(X, y)
+print(f"    早停（20% 验证集，20 轮无改进即停）：停在第 {es.n_estimators_} 轮，测试准确率 {es.score(Xt, yt):.3f}")
+
+# ---------- 7. 方法比较 + 直方图梯度提升 ----------
+Xb, yb = make(20_000)
+res = {
+    "单棵树（剪枝 α=0.005）": DecisionTreeClassifier(ccp_alpha=0.005, random_state=0),
+    "Bagging（200 棵深树）": BaggingClassifier(DecisionTreeClassifier(), n_estimators=200, random_state=0, n_jobs=-1),
+    "随机森林（500 棵，mtry=3）": RandomForestClassifier(500, max_features=3, random_state=0, n_jobs=-1),
+    "AdaBoost（400 树桩）": AdaBoostClassifier(DecisionTreeClassifier(max_depth=1), n_estimators=400, random_state=0),
+    "梯度提升（300 轮，η=0.1，深度 3）": GradientBoostingClassifier(n_estimators=300, learning_rate=0.1, max_depth=3, random_state=0),
+}
+print("[7] n = 600 训练，测试准确率：" + "   ".join(f"{k} {v.fit(X, y).score(Xt, yt):.3f}" for k, v in res.items()))
+for name, mdl in [("GradientBoostingClassifier", GradientBoostingClassifier(n_estimators=300, max_depth=3, random_state=0)),
+                  ("HistGradientBoostingClassifier", HistGradientBoostingClassifier(max_iter=300, max_depth=3, early_stopping=False, random_state=0))]:
+    t0 = time.perf_counter(); mdl.fit(Xb, yb); t1 = time.perf_counter()
+    print(f"    n = 20000：{name:&lt;31} 训练 {t1 - t0:5.2f} 秒   测试准确率 {mdl.score(Xt, yt):.3f}")</code></pre>
+<div class="code-out" id="out-b07">[1] B = 25, ρ = 0.4：模拟 Var(平均) = 0.4252   公式 ρσ² + (1−ρ)σ²/B = 0.4240   B → ∞ 的下限 ρσ² = 0.40
+[2] 随机森林（500 棵树）：
+    max_features =  1          ：树间预测相关 ρ̄ = 0.141   单棵树测试准确率 0.623   森林测试准确率 0.805   OOB 准确率 0.803
+    max_features =  3          ：树间预测相关 ρ̄ = 0.285   单棵树测试准确率 0.678   森林测试准确率 0.809   OOB 准确率 0.822
+    max_features = 10（= bagging）：树间预测相关 ρ̄ = 0.393   单棵树测试准确率 0.711   森林测试准确率 0.803   OOB 准确率 0.805
+    BaggingClassifier（深树）：测试 0.802   OOB 0.805   单棵深树 0.713
+    每个样本不在某个自助样本中的概率 (1 − 1/n)^n = 0.3676 → e⁻¹ = 0.3679
+[3] AdaBoost（200 个树桩）：手写与 sklearn 预测一致比例 1.0000   估计量权重最大差 1.2e-15   测试准确率 0.797
+[4] 梯度提升回归（100 轮，η = 0.1，深度 2）：手写与 sklearn 预测最大差 1.6e-15
+[5] 梯度提升分类（100 轮）：训练集上手写与 sklearn 决策函数最大差 5.3e-15；测试集预测类别一致比例 0.9988（深处节点有在训练集上等价的并列分裂，sklearn 每棵树用不同的随机特征顺序打破并列）   测试准确率 0.802
+[6] 梯度提升分类（深度 3）：测试对数损失最低点
+    η = 1.0 ：最优轮数    2   最低测试对数损失 0.4812   第 1000 轮 1.5798
+    η = 0.3 ：最优轮数   26   最低测试对数损失 0.4175   第 1000 轮 1.6313
+    η = 0.1 ：最优轮数  119   最低测试对数损失 0.4207   第 1000 轮 0.7663
+    η = 0.03：最优轮数  406   最低测试对数损失 0.4197   第 1000 轮 0.4630
+    早停（20% 验证集，20 轮无改进即停）：停在第 143 轮，测试准确率 0.798
+[7] n = 600 训练，测试准确率：单棵树（剪枝 α=0.005） 0.765   Bagging（200 棵深树） 0.802   随机森林（500 棵，mtry=3） 0.809   AdaBoost（400 树桩） 0.796   梯度提升（300 轮，η=0.1，深度 3） 0.803
+    n = 20000：GradientBoostingClassifier      训练 12.82 秒   测试准确率 0.848
+    n = 20000：HistGradientBoostingClassifier  训练  0.65 秒   测试准确率 0.855</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 25 个估计量取平均，$\rho=0.4$。模拟方差 0.425 与公式 0.424 一致。即使 $B\to\infty$，也只能降到 0.4。</li>
+  <li>[2] $m$ 从 10 降到 1，树间相关从 0.39 降到 0.14，单棵树准确率也从 0.71 降到 0.62。一好一坏相互抵消，森林准确率三者相近，在 0.803–0.809 之间。OOB 准确率与测试准确率的差距都在 1–2 个百分点以内，而它没有用到测试集。</li>
+  <li>[3]–[5] 手写的算法与 scikit-learn 对得上。AdaBoost 和梯度提升回归完全一致，差别只是舍入误差。代码里 AdaBoost 的权重没有乘 $\frac12$，是 3.3 的 $\beta_m$ 的两倍，这是 scikit-learn 的写法。所有权重同时乘 2，$F_M$ 的正负不变，判类结果也不变。梯度提升分类在训练集上一致到 $10^{-15}$，测试集上 99.9% 的预测相同。剩下的差异来自深处的节点：样本很少，有时两种切法在训练集上一样好，两边选了不同的那个。</li>
+  <li>[6] $\eta=1$ 两轮后就开始过拟合，1000 轮时对数损失高达 1.58。$\eta=0.03$ 的最低点出现在约 400 轮，到 1000 轮也只从 0.420 升到 0.463，停晚了损失不大。$\eta=0.1$ 时用早停，自动停在 143 轮。</li>
+  <li>[7] 600 个训练样本时，集成方法比单棵树高 3–4 个百分点，集成方法之间相差很小。直方图梯度提升比经典实现快一个数量级以上，具体耗时因机器而异。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>用 bagging 包装稳定的模型</strong>，例如线性回归、逻辑回归，指望它更准。这些模型的方差本来就小。而且在各份自助样本上算出的结果，平均起来又近似回到原来的模型，几乎等于没做。Bagging 应该用在深树这类不稳定的模型上。</li>
+  <li><strong>以为梯度提升的轮数越多越好。</strong>随机森林加树不会过拟合，这个经验不能搬过来。梯度提升的每棵新树都在继续拟合残差，残差只剩噪声之后，它就会过拟合。应该用验证集早停，或用交叉验证选 $M$。</li>
+  <li><strong>先调大学习率省时间，然后直接上线。</strong>大 $\eta$ 的最低点更高、更尖，停早停晚几轮，结果就差很多。大 $\eta$ 可以用来快速试其他参数，最终模型应使用小 $\eta$ 加早停。</li>
+  <li><strong>在时间序列上相信 OOB 误差。</strong>自助样本打乱了时间顺序。某一天是袋外的，它的前一天和后一天却多半在训练数据里，而相邻日期的样本高度相关，等于漏了题。所以 OOB 会严重乐观（习题 8）。应该用前推验证。</li>
+  <li><strong>用 <code>feature_importances_</code> 解释集成模型。</strong>它算的是平均不纯度下降（mean decrease in impurity, MDI）。B06 讲过，这个指标在训练集上打分，又偏爱取值多的特征，纯噪声也可能排在前面。集成之后，这个偏差仍然在。应该用置换重要性或 SHAP。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>对同一个点，每棵树的预测方差是 $\sigma^2=1$，任意两棵树的预测相关系数是 $\rho=0.3$。把 $B$ 棵树取平均。$B=10$ 与 $B\to\infty$ 时，平均的方差各是多少？如果每次分裂只看随机的一部分特征，$\rho$ 降到 0.1，但单棵树变差，$\sigma^2$ 升到 1.2，$B=10$ 时方差是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>用公式 $\rho\sigma^2+\frac{1-\rho}{B}\sigma^2$，直接代入。</p>
+    <p>原来的设定：$B=10$ 时是 $0.3+0.7/10=0.37$；$B\to\infty$ 时第二项消失，剩 $0.3$。</p>
+    <p>新的设定：先把 $\sigma^2$ 提出来，$1.2\times(0.1+0.9/10)=1.2\times0.19=0.228$；$B\to\infty$ 时是 $1.2\times0.1=0.12$。</p>
+    <p>单棵树的方差变大了，但平均后从 0.37 降到 0.228。单棵树的方差只涨了两成，树间相关却降到原来的三分之一，所以合算。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 2</div>
+  <p>Bagging 是在很多份自助样本上各训练一个模型，再取平均。为什么它对深决策树效果很好，对最小二乘线性回归几乎没有效果？对 1-NN 分类呢？1-NN 就是找最近的一个训练点，直接照抄它的标签。</p>
+  <details><summary>查看答案</summary>
+    <p>Bagging 只降低方差。所以对每种模型都问两件事：它的方差大不大？在很多份自助样本上平均之后，得到的是一个更稳的新模型，还是又回到了原来的模型？</p>
+    <p>深树：偏差低、方差高，换一份自助样本就长得不一样（B06 图 5）。平均之后，零碎的小块互相抵消，得到一个平滑得多的新模型，收益大。</p>
+    <p>最小二乘：估计值是数据的光滑函数。各份自助样本上算出的估计，围着原来的估计上下波动，平均起来又近似等于原来的估计。也就是说，重抽先给每个模型多加了一份波动，平均只是把多加的这份消掉，最后得到的几乎就是一开始那条回归线。</p>
+    <p>可以用 3.1 的公式核对。单份自助样本上的估计，方差约是原来的两倍；两份之间的相关系数约 0.5。所以份数再多，$\rho\sigma^2$ 仍约是原来的 $0.5\times2=1$ 倍，没有降低。</p>
+    <p>1-NN 也是低偏差、高方差，但投票之后也差不多回到原来的模型。一个点原来的最近邻，约有 63% 的自助样本会包含它。超过一半的模型都照抄同一个标签，多数票的结果就和原来的 1-NN 相同，所以 bagging 的效果有限。可参见 Breiman (1996) 的讨论。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>AdaBoost 使用指数损失 $L=e^{-yF}$，标签 $y$ 是 $+1$ 或 $-1$。某一轮已经选好分类器 $h_m$，它的输出也是 $\pm1$。分错的样本占总权重的比例，也就是加权误差，是 $\varepsilon$。把 $\beta h_m$ 加进模型，推导使损失最小的步长 $\beta_m=\frac12\log\frac{1-\varepsilon}{\varepsilon}$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把加权指数损失写成 $\beta$ 的函数，求导令为 0，再代回去看最小值是多少。权重先归一化，让合计为 1。分对的样本 $yh_m=1$，损失乘以 $e^{-\beta}$，权重合计 $1-\varepsilon$；分错的样本 $yh_m=-1$，损失乘以 $e^{\beta}$，权重合计 $\varepsilon$。</p>
+    $$
+    \begin{aligned}
+    J(\beta) &= (1-\varepsilon)e^{-\beta}+\varepsilon e^{\beta} && \text{分对的部分 + 分错的部分} \\
+    J'(\beta) &= -(1-\varepsilon)e^{-\beta}+\varepsilon e^{\beta}=0\ \Rightarrow\ e^{2\beta}=\frac{1-\varepsilon}{\varepsilon} && \text{移项后两边乘 }e^{\beta}\text{；}J''\gt0\text{，所以是最小值} \\
+    \beta_m &= \tfrac12\log\frac{1-\varepsilon}{\varepsilon},\qquad J(\beta_m)=2\sqrt{\varepsilon(1-\varepsilon)} && \text{代回时 }e^{\beta_m}=\sqrt{(1-\varepsilon)/\varepsilon}\text{，两项都等于 }\sqrt{\varepsilon(1-\varepsilon)}
+    \end{aligned}
+    $$
+    <p>$\varepsilon$ 越小，步长越大；$\varepsilon=0.5$ 时步长是 0。最小值 $2\sqrt{\varepsilon(1-\varepsilon)}$ 就是这一轮损失缩小的倍数，也就是第 4 节训练误差界里的那个因子。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>某一轮 AdaBoost 的加权误差 $\varepsilon=0.2$，也就是分错的样本占总权重的 20%。求这个分类器的权重 $\beta=\frac12\ln\frac{1-\varepsilon}{\varepsilon}$。更新时，分错与分对样本的权重各乘以多少？归一化后分错样本的总权重是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>$\beta=\frac12\ln4=0.693$。分错的乘 $e^{\beta}=2$，分对的乘 $e^{-\beta}=0.5$。</p>
+    <p>更新后，分错的总权重是 $0.2\times2=0.4$，分对的是 $0.8\times0.5=0.4$，归一化后各为 0.5。也就是说，刚加入的分类器在新权重下等同于随机猜测，下一轮必须找一个不同的分类器。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>二分类的标签是 $y\in\{0,1\}$，模型的输出 $F$ 是对数几率，预测概率是 $p=\sigma(F)=\frac{1}{1+e^{-F}}$。对数损失是 $L=-[y\log p+(1-y)\log(1-p)]$。求伪残差，也就是 $-\partial_FL$，并推导单个叶子上的牛顿步叶值。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先把 $L$ 改写成 $F$ 的函数，求一阶和二阶导数；再在一个叶子里，对共同的增量 $\gamma$ 用二阶近似求最低点。</p>
+    <p>第一行要用到两个式子：$\log p=F-\log(1+e^F)$，$\log(1-p)=-\log(1+e^F)$。代进 $L$，把含 $y$ 的项合并即可。第二行用到 $\log(1+e^F)$ 的导数是 $\frac{e^F}{1+e^F}=\sigma(F)$。</p>
+    $$
+    \begin{aligned}
+    L &= \log(1+e^F)-yF && \text{代入 }p=\sigma(F) \\
+    \partial_FL &= \sigma(F)-y=p-y\ \Rightarrow\ r=-\partial_FL=y-p;\qquad \partial_F^2L=p(1-p) && \sigma'=\sigma(1-\sigma) \\
+    \gamma^* &\approx -\frac{\sum_{i\in j}\partial_FL_i}{\sum_{i\in j}\partial_F^2L_i}=\frac{\sum_{i\in j}(y_i-p_i)}{\sum_{i\in j}p_i(1-p_i)} && \text{在 }\gamma=0\text{ 处换成抛物线，取最低点}
+    \end{aligned}
+    $$
+    <p>伪残差就是「实际结果减去预测概率」。叶值的分子是叶子里一共差多少，分母是当前概率有多不确定。这正是 XGBoost 叶值 $-G_j/(K_j+\lambda)$ 在 $\lambda=0$ 时的特例，其中 $G_j$、$K_j$ 是叶子里一阶、二阶导数的和。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>随机森林有 $B=500$ 棵树，训练集有 $n=1000$ 个观测，每棵树用一份有放回抽 $n$ 次得到的自助样本。某个观测平均有多少棵树没有见过它？它被所有树都见过的概率是多少？</p>
+  <details><summary>查看答案</summary>
+    <p>每次抽样没抽中它的概率是 $1-1/1000$，抽 1000 次都没抽中，概率是 $(1-1/1000)^{1000}\approx0.3677$。所以平均 $500\times0.368\approx184$ 棵树没见过它，这些树可用于它的 OOB 预测。</p>
+    <p>一棵树见过它的概率约是 $1-0.368$。各棵树的抽样相互独立，所以 500 棵都见过的概率是 $(1-0.368)^{500}\approx e^{-229}$，可以忽略。也就是说，不用担心某个观测得不到 OOB 预测。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>一位同事说：「梯度提升的学习率只影响训练速度，不影响最终效果，反正多训练几轮就行。」你如何回应？</p>
+  <details><summary>查看答案</summary>
+    <p>不对。学习率 $\eta$ 也叫收缩，它本身就是一种正则化。$\eta$ 小，每棵树只修正一小部分，后面的树还有机会从别的角度再看同一处残差。许多小修正加起来，比少数几次大修正更平滑，在测试集上通常也更好。</p>
+    <p>看数字：Python [6] 里，$\eta=1$ 的最低对数损失是 0.481，$\eta\le0.3$ 的三种在 0.418–0.421 之间（图 6 的情况也一样）。这里比的是各自的最佳轮数，所以差距不是「训练不够久」造成的。但也不是越小越好：$\eta$ 从 0.3 再往下调，最低点基本不再下降，只是需要更多轮。</p>
+    <p>实践做法：选一个足够小的 $\eta$，例如 0.01–0.1，再用早停决定轮数。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>用随机森林预测日度收益的符号，特征是过去 1–20 日的滚动统计量，例如过去 20 日的平均收益。袋外（OOB）准确率是 61%，前推测试的准确率是 50.5%。前推测试是用过去训练、用未来检验。解释这个差异。</p>
+  <details><summary>查看答案</summary>
+    <p>应该相信 50.5%，它和随机猜几乎没有区别。61% 是假象，原因是 OOB 要求样本独立同分布，这里不满足。</p>
+    <p>滚动特征使相邻日期的样本几乎相同，因为今天和昨天的 20 日窗口有 19 天是重合的。标签如果用多日收益定义，相邻日期的标签也会重叠（B02、B18）。某天的观测不在某棵树的自助样本中，但它的前一天和后一天很可能在，树等于「看到了答案」。所以 OOB 估计严重乐观。</p>
+    <p>正确做法有三条。用前推验证。在训练段和测试段之间留出间隔：删掉标签与测试段重叠的样本，叫清洗（purging）；如果测试段后面的数据也拿来训练，再去掉紧跟在测试段后面的一段，叫禁区（embargo）。重抽时也按时间块来抽，不要一天一天地抽。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§8.2 Bagging、随机森林、Boosting 与 BART：§8.2.1 Bagging（含 OOB 误差估计、变量重要性）、§8.2.2 随机森林、§8.2.3 Boosting（算法 8.2）、§8.2.5 小结。</li>
+  <li><strong>ESL</strong>（2nd ed.）§8.7 Bagging；第 10 章 Boosting（§10.1 AdaBoost、§10.4 指数损失与前向分步、§10.10 梯度提升、§10.11 树的大小、§10.12 正则化：收缩与子采样、§10.13 解释）；第 15 章随机森林（§15.3.1 OOB、§15.4 方差与去相关分析）；§16.2 Boosting 与 $L_1$ 正则路径。</li>
+  <li><strong>Murphy PML</strong>（2022）第 18 章：§18.2 集成学习、§18.3 Bagging、§18.4 随机森林、§18.5 Boosting（§18.5.3 AdaBoost、§18.5.5 梯度提升，XGBoost 也在这一节里）、§18.6 解释树集成。</li>
+  <li>补充：Chen &amp; Guestrin (2016) XGBoost；Ke et al. (2017) LightGBM；Grinsztajn, Oyallon &amp; Varoquaux (2022) <em>Why do tree-based models still outperform deep learning on tabular data?</em></li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex, sig = t => 1 / (1 + Math.exp(-t));
+
+  /* ---------- CART（与 B06 相同，增加每次分裂的随机特征子集） ---------- */
+  const GINI = p => 2 * p * (1 - p);
+  function bestSplit(X, y, idx, crit, minLeaf, feats) {
+    const n = idx.length; let best = { gain: 1e-12, feat: -1, thr: 0 };
+    if (n < 2 * minLeaf) return best;
+    let S = 0, S2 = 0; for (const i of idx) { S += y[i]; S2 += y[i] * y[i]; }
+    const impP = crit === 'mse' ? S2 - S * S / n : n * GINI(S / n);
+    for (const j of feats) {
+      const o = idx.slice().sort((a, b) => X[a][j] - X[b][j]); let s = 0, s2 = 0;
+      for (let k = 0; k < n - 1; k++) {
+        const v = y[o[k]]; s += v; s2 += v * v; const nl = k + 1, nr = n - nl;
+        if (nl < minLeaf || nr < minLeaf || X[o[k + 1]][j] <= X[o[k]][j]) continue;
+        const g = crit === 'mse' ? impP - (s2 - s * s / nl) - ((S2 - s2) - (S - s) ** 2 / nr) : impP - nl * GINI(s / nl) - nr * GINI((S - s) / nr);
+        if (g > best.gain + 1e-12) best = { gain: g, feat: j, thr: (X[o[k]][j] + X[o[k + 1]][j]) / 2 };
+      }
+    }
+    return best;
+  }
+  function grow(X, y, o = {}) {
+    const crit = o.crit || 'gini', maxDepth = o.maxDepth ?? 99, minLeaf = o.minLeaf || 1, p = X[0].length, mtry = o.mtry || p, R = o.R;
+    const pick = () => { if (mtry >= p) return M.range(0, p); const a = M.range(0, p); for (let i = 0; i < mtry; i++) { const k = i + Math.floor(R.random() * (p - i)); [a[i], a[k]] = [a[k], a[i]]; } return a.slice(0, mtry); };
+    const leaves = [];
+    const rec = (idx, d) => { let s = 0; for (const i of idx) s += y[i]; const nd = { val: s / idx.length, n: idx.length, idx }; if (d < maxDepth) { const sp = bestSplit(X, y, idx, crit, minLeaf, pick()); if (sp.feat >= 0) { nd.feat = sp.feat; nd.thr = sp.thr; nd.left = rec(idx.filter(i => X[i][sp.feat] <= sp.thr), d + 1); nd.right = rec(idx.filter(i => X[i][sp.feat] > sp.thr), d + 1); return nd; } } leaves.push(nd); return nd; };
+    const root = rec(M.range(0, X.length), 0); root.leaves = leaves; return root;
+  }
+  function pred(nd, x) { while (nd.feat !== undefined) nd = x[nd.feat] <= nd.thr ? nd.left : nd.right; return nd.val; }
+  /* ---------- 数据 ---------- */
+  const fQ = x => x[0] + 0.5 * x[1] ** 2 - 0.5;
+  function dataQ(R, n) { const X = [], y = []; for (let i = 0; i < n; i++) { const x = [R.normal(), R.normal()]; X.push(x); y.push(fQ(x) + 0.6 * R.normal() > 0 ? 1 : 0); } return { X, y }; }
+  function data10(R, n) { const X = [], y = []; for (let i = 0; i < n; i++) { const x = M.range(0, 10).map(() => R.normal()), f = 1.2 * x[0] - x[1] + 0.8 * x[2] * x[3] + Math.sin(2 * x[4]); X.push(x); y.push(f + 0.8 * R.normal() > 0 ? 1 : 0); } return { X, y }; }
+  const bayesAcc = T => M.mean(T.X.map(x => { const p = M.normCdf(fQ(x) / 0.6); return Math.max(p, 1 - p); }));
+  const accOf = (f, D) => M.mean(D.X.map((x, i) => ((f(x) > 0.5 ? 1 : 0) === D.y[i] ? 1 : 0)));
+  const boot = (R, n) => M.range(0, n).map(() => Math.floor(R.random() * n));
+  function bagFit(R, D, B, mtry, o = {}) { return M.range(0, B).map(() => { const b = boot(R, D.X.length), inb = new Uint8Array(D.X.length); b.forEach(i => (inb[i] = 1)); return { t: grow(b.map(i => D.X[i]), b.map(i => D.y[i]), { mtry, R, ...o }), inb }; }); }
+  const scat = (P, D, sz = 5) => [0, 1].map(k => ({ x: D.X.filter((_, i) => D.y[i] === k).map(v => v[0]), y: D.X.filter((_, i) => D.y[i] === k).map(v => v[1]), mode: 'markers', marker: { color: P.c[k], size: sz, symbol: k ? 'diamond' : 'circle', line: { color: P.surface, width: 0.8 } }, name: `类别 ${k}`, hoverinfo: 'skip' }));
+  const trueB = P => { const t = M.linspace(-3, 3, 121); return { x: t.map(v => 0.5 - 0.5 * v * v), y: t, line: { color: P.ink, width: 2, dash: 'dash' }, name: '真实边界', hoverinfo: 'skip' }; };
+  const probCs = P => [[0, SC.alpha(P.c[0], 0.5)], [0.5, SC.alpha(P.surface, 0.1)], [1, SC.alpha(P.c[1], 0.5)]];
+
+  /* ====================== 图 1：平均的方差 ====================== */
+  (function () {
+    const s = { rho: 0.4, cmp: false }, BS = [1, 2, 5, 10, 25, 50, 100];
+    const ro = SC.readout('ro-var');
+    let seeder;
+    const sim = (R, rho) => BS.map(B => { const v = []; for (let r = 0; r < 4000; r++) { const c = R.normal(); let t = 0; for (let b = 0; b < B; b++) t += Math.sqrt(rho) * c + Math.sqrt(1 - rho) * R.normal(); v.push(t / B); } return M.variance(v); });
+    const gen = R => { s.sim = sim(R, s.rho); s.R = R; };
+    SC.slider('ctl-var', { label: '树间相关 $\\rho$', min: 0, max: 0.9, step: 0.05, value: s.rho, onInput: v => { s.rho = v; s.sim = sim(s.R, v); ch.update(); } });
+    SC.checkbox('ctl-var', { label: '比较 $\\rho$ 降低（0.4 → 0.15）', value: s.cmp, onChange: v => { s.cmp = v; ch.update(); } });
+    seeder = SC.seedControl('ctl-var', { seed: 31, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-var', P => {
+      const Bs = M.range(1, 101), f = r => Bs.map(B => r + (1 - r) / B), eq = s.cmp ? (() => { const target = 0.15 + 0.85 / 10; return target <= 0.4 ? '无论 $B$ 多大都做不到（$\\rho=0.4$ 的下限是 0.4）' : ''; })() : '';
+      ro.set(`$\\rho=${F(s.rho, 2)}$：$B=10$ 时方差 $${F(s.rho + (1 - s.rho) / 10, 3)}$（模拟 $${F(s.sim[3], 3)}$），$B=100$ 时 $${F(s.rho + (1 - s.rho) / 100, 3)}$（模拟 $${F(s.sim[6], 3)}$），极限 $${F(s.rho, 2)}$${s.cmp ? ` &nbsp;·&nbsp; $\\rho=0.15$、$B=10$ 的方差 $0.235$；要用 $\\rho=0.4$ 达到它：${eq}` : ''}`);
+      return { data: [
+        { x: Bs, y: f(s.rho), line: { color: P.c[0], width: 3 }, name: `公式（ρ = ${s.rho.toFixed(2)}）`, hovertemplate: 'B=%{x}<br>%{y:.3f}<extra></extra>' },
+        { x: BS, y: s.sim, mode: 'markers', marker: { color: P.c[1], size: 10, line: { color: P.surface, width: 1.5 } }, name: '模拟', hovertemplate: 'B=%{x}<br>%{y:.3f}<extra>模拟</extra>' },
+        { x: [1, 100], y: [s.rho, s.rho], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '极限 ρσ²', hoverinfo: 'skip' },
+        ...(s.cmp ? [{ x: Bs, y: f(0.4), line: { color: P.c[4], width: 2, dash: 'dash' }, name: 'ρ = 0.4', hoverinfo: 'skip' }, { x: Bs, y: f(0.15), line: { color: P.c[2], width: 2, dash: 'dash' }, name: 'ρ = 0.15', hoverinfo: 'skip' }] : []),
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '平均的个数 B（对数）' }, type: 'log', tickvals: BS }, yaxis: { title: { text: 'Var(平均) / σ²' }, range: [0, 1.05] } } };
+    });
+  })();
+
+  /* ====================== 图 2：Bagging / 随机森林 ====================== */
+  (function () {
+    const s = { B: 25, mtry: 2 }, G = M.linspace(-3, 3, 49);
+    const ro = SC.readout('ro-bag');
+    let seeder;
+    const gen = R => { s.R = R; s.D = dataQ(R, 200); s.T = dataQ(R, 3000); s.bayes = 1 - bayesAcc(s.T); fit(); };
+    const fit = () => {
+      s.trees = bagFit(s.R, s.D, 100, s.mtry);
+      s.grid = s.trees.map(({ t }) => G.map(yv => G.map(xv => pred(t, [xv, yv]))));
+      const tp = s.trees.map(({ t }) => s.T.X.map(x => pred(t, x))), n = s.D.X.length, oobS = new Float64Array(n), oobC = new Uint16Array(n), teS = new Float64Array(s.T.X.length);
+      s.curve = [];
+      s.trees.forEach(({ t, inb }, b) => { s.D.X.forEach((x, i) => { if (!inb[i]) { oobS[i] += pred(t, x); oobC[i]++; } }); tp[b].forEach((v, i) => (teS[i] += v)); let e = 0, c = 0; for (let i = 0; i < n; i++) if (oobC[i]) { c++; e += ((oobS[i] / oobC[i] > 0.5 ? 1 : 0) !== s.D.y[i]) ? 1 : 0; } s.curve.push({ B: b + 1, oob: c ? e / c : NaN, te: M.mean(s.T.y.map((yy, i) => ((teS[i] / (b + 1) > 0.5 ? 1 : 0) !== yy ? 1 : 0))), cover: c / n }); });
+    };
+    SC.slider('ctl-bag', { label: '树的数量 $B$', min: 1, max: 100, step: 1, value: s.B, fmt: v => v.toFixed(0), onInput: v => { s.B = v; up(); } });
+    SC.segmented('ctl-bag', { label: '方法', options: [{ value: 2, label: 'Bagging（m = 2）' }, { value: 1, label: '随机森林（m = 1）' }], value: s.mtry, onChange: v => { s.mtry = +v; fit(); up(); } });
+    seeder = SC.seedControl('ctl-bag', { seed: 32, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chB.update(); chE.update(); }
+    const chB = SC.chart('ch-bag-b', P => {
+      const Z = G.map((_, i) => G.map((_, j) => { let t = 0; for (let b = 0; b < s.B; b++) t += s.grid[b][i][j]; return t / s.B; }));
+      return { data: [
+        { type: 'contour', x: G, y: G, z: Z, zmin: 0, zmax: 1, colorscale: probCs(P), contours: { start: 0, end: 1, size: 0.1, coloring: 'heatmap', showlines: false }, line: { width: 0 }, showscale: false, hoverinfo: 'skip', name: 'p̂' },
+        { type: 'contour', x: G, y: G, z: Z, contours: { start: 0.5, end: 0.5, size: 1, coloring: 'none' }, line: { color: P.ink, width: 2.5 }, showscale: false, hoverinfo: 'skip', name: `${s.B} 棵树的边界`, showlegend: true },
+        trueB(P), ...scat(P, s.D),
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x₁' }, range: [-3, 3], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-3, 3], scaleanchor: 'x' } } };
+    });
+    const chE = SC.chart('ch-bag-e', P => {
+      const c = s.curve[s.B - 1], single = M.mean(s.curve.slice(0, 1).map(v => v.te));
+      ro.set(`$B=${s.B}$：测试误差 $${F(c.te, 3)}$，OOB 误差 $${Number.isNaN(c.oob) ? '—' : F(c.oob, 3)}$（${(c.cover * 100).toFixed(0)}% 的训练点有 OOB 预测）&nbsp;·&nbsp; 单棵树测试误差 $${F(single, 3)}$，100 棵 $${F(s.curve[99].te, 3)}$ &nbsp;·&nbsp; 贝叶斯误差 $${F(s.bayes, 3)}$`);
+      return { data: [
+        { x: s.curve.map(v => v.B), y: s.curve.map(v => v.te), line: { color: P.c[1], width: 2.5 }, name: '测试误差', hovertemplate: 'B=%{x}<br>%{y:.3f}<extra>测试</extra>' },
+        { x: s.curve.map(v => v.B), y: s.curve.map(v => v.oob), line: { color: P.c[2], width: 2.5, dash: 'dash' }, name: 'OOB 误差', hovertemplate: 'B=%{x}<br>%{y:.3f}<extra>OOB</extra>' },
+        { x: [1, 100], y: [s.bayes, s.bayes], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '贝叶斯误差', hoverinfo: 'skip' },
+        { x: [s.B], y: [c.te], mode: 'markers', marker: { size: 14, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 3 } }, name: '当前 B', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '树的数量 B' } }, yaxis: { title: { text: '误差率' }, rangemode: 'tozero' } } };
+    });
+  })();
+
+  /* ====================== 图 3：随机森林的 m ====================== */
+  (function () {
+    const MS = [1, 2, 3, 5, 7, 10], s = { m: 3 };
+    const ro = SC.readout('ro-mtry');
+    let seeder;
+    const gen = R => {
+      const D = data10(R, 200), T = data10(R, 1000);
+      s.res = MS.map(m => { const tr = bagFit(R, D, 25, m), P = tr.map(({ t }) => T.X.map(x => pred(t, x))), avg = T.X.map((_, i) => M.mean(P.map(p => p[i]))), err = p => M.mean(T.y.map((yy, i) => ((p[i] > 0.5 ? 1 : 0) !== yy ? 1 : 0))); let rs = 0, c = 0; for (let a = 0; a < P.length; a++) for (let b = a + 1; b < P.length; b++) { rs += M.corr(P[a], P[b]); c++; } return { m, single: M.mean(P.map(err)), forest: err(avg), rho: rs / c }; });
+    };
+    SC.segmented('ctl-mtry', { label: '高亮 $m$', options: MS.map(m => ({ value: m, label: m === 10 ? '10（bagging）' : String(m) })), value: s.m, onChange: v => { s.m = +v; up(); } });
+    seeder = SC.seedControl('ctl-mtry', { seed: 33, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chE.update(); chR.update(); }
+    const mark = (P, y) => ({ x: [s.m], y: [y], mode: 'markers', marker: { size: 16, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 3 } }, name: '当前 m', hoverinfo: 'skip' });
+    const chE = SC.chart('ch-mtry-e', P => {
+      const r = s.res.find(v => v.m === s.m), best = s.res.reduce((b, v) => (v.forest < b.forest ? v : b));
+      ro.set(`$m=${s.m}$：单棵树误差 $${F(r.single, 3)}$，25 棵树的森林 $${F(r.forest, 3)}$，树间平均相关 $\\bar\\rho=${F(r.rho, 3)}$ &nbsp;·&nbsp; 本样本中森林误差最低的 $m=${best.m}$（$${F(best.forest, 3)}$）&nbsp;·&nbsp; bagging（$m=10$）$${F(s.res[5].forest, 3)}$`);
+      return { data: [
+        { x: MS, y: s.res.map(v => v.single), mode: 'lines+markers', line: { color: P.c[4], width: 2.5, dash: 'dash' }, marker: { size: 8 }, name: '单棵树', hovertemplate: 'm=%{x}<br>%{y:.3f}<extra>单棵</extra>' },
+        { x: MS, y: s.res.map(v => v.forest), mode: 'lines+markers', line: { color: P.c[0], width: 3 }, marker: { size: 8 }, name: '森林（25 棵）', hovertemplate: 'm=%{x}<br>%{y:.3f}<extra>森林</extra>' },
+        mark(P, s.res.find(v => v.m === s.m).forest),
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '每次分裂考虑的特征数 m' }, tickvals: MS }, yaxis: { title: { text: '测试误差率' }, rangemode: 'tozero' } } };
+    });
+    const chR = SC.chart('ch-mtry-r', P => ({ data: [
+      { x: MS, y: s.res.map(v => v.rho), mode: 'lines+markers', line: { color: P.c[2], width: 3 }, marker: { size: 8 }, name: '树间平均相关 ρ̄', hovertemplate: 'm=%{x}<br>ρ̄=%{y:.3f}<extra></extra>' },
+      mark(P, s.res.find(v => v.m === s.m).rho),
+    ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '每次分裂考虑的特征数 m' }, tickvals: MS }, yaxis: { title: { text: '树间预测相关 ρ̄' }, rangemode: 'tozero' } } }));
+  })();
+
+  /* ====================== 图 4：AdaBoost ====================== */
+  function stump(X, y, w) { const n = y.length; let best = { err: Infinity }; const W = w.reduce((a, b) => a + b, 0); for (let j = 0; j < 2; j++) { const o = M.range(0, n).sort((a, b) => X[a][j] - X[b][j]); let wl1 = 0, wl0 = 0; const w1 = o.reduce((t, i) => t + (y[i] > 0 ? w[i] : 0), 0), w0 = W - w1; for (let k = -1; k < n; k++) { if (k >= 0) { if (y[o[k]] > 0) wl1 += w[o[k]]; else wl0 += w[o[k]]; } if (k >= 0 && k < n - 1 && X[o[k + 1]][j] <= X[o[k]][j]) continue; const thr = k < 0 ? X[o[0]][j] - 1 : k === n - 1 ? X[o[n - 1]][j] + 1 : (X[o[k]][j] + X[o[k + 1]][j]) / 2; const eA = (wl1 + (w0 - wl0)) / W, eB = (wl0 + (w1 - wl1)) / W; if (eA < best.err) best = { err: eA, j, thr, s: 1 }; if (eB < best.err) best = { err: eB, j, thr, s: -1 }; } } return best; }
+  const stumpH = (st, x) => (x[st.j] <= st.thr ? -st.s : st.s);
+  function adaRun(D, Mx) { const n = D.y.length, y = D.y.map(v => 2 * v - 1); let w = new Array(n).fill(1 / n); const hist = []; for (let m = 0; m < Mx; m++) { const st = stump(D.X, y, w), e = Math.min(Math.max(st.err, 1e-10), 1 - 1e-10), beta = 0.5 * Math.log((1 - e) / e); hist.push({ st, e, beta, w: w.slice() }); w = w.map((wi, i) => wi * Math.exp(-beta * y[i] * stumpH(st, D.X[i]))); const sw = w.reduce((a, b) => a + b, 0); w = w.map(v => v / sw); } return hist; }
+  (function () {
+    const s = { m: 1 }, G = M.linspace(-3.5, 3.5, 57), MX = 200;
+    const ro = SC.readout('ro-ada');
+    let seeder;
+    const mk = (R, n) => { const X = [], y = []; for (let i = 0; i < n; i++) { const k = i % 2, x = [R.normal() + (k ? 0.8 : -0.8), R.normal() + (k ? 0.8 : -0.8)]; X.push(x); y.push(R.random() < 0.06 ? 1 - k : k); } return { X, y }; };
+    const gen = R => { s.D = mk(R, 120); s.T = mk(R, 3000); s.h = adaRun(s.D, MX); const yD = s.D.y.map(v => 2 * v - 1), yT = s.T.y.map(v => 2 * v - 1), FD = new Float64Array(120), FT = new Float64Array(3000); let bound = 1; s.curve = s.h.map((h, m) => { s.D.X.forEach((x, i) => (FD[i] += h.beta * stumpH(h.st, x))); s.T.X.forEach((x, i) => (FT[i] += h.beta * stumpH(h.st, x))); bound *= 2 * Math.sqrt(h.e * (1 - h.e)); return { m: m + 1, tr: M.mean(Array.from(FD, (v, i) => (v * yD[i] <= 0 ? 1 : 0))), te: M.mean(Array.from(FT, (v, i) => (v * yT[i] <= 0 ? 1 : 0))), bound, expl: M.mean(Array.from(FD, (v, i) => Math.exp(-v * yD[i]))) }; }); };
+    const Fm = (x, m) => { let t = 0; for (let k = 0; k < m; k++) t += s.h[k].beta * stumpH(s.h[k].st, x); return t; };
+    const anim = SC.animator('ctl-ada', { interval: 120, step: () => { s.m = Math.min(MX, s.m + 1); up(); return s.m < MX; }, reset: () => { s.m = 1; up(); } });
+    seeder = SC.seedControl('ctl-ada', { seed: 34, fixed: false, onResample: R => { gen(R); s.m = 1; up(); } });
+    gen(seeder.rng());
+    function up() { chP.update(); chE.update(); }
+    const chP = SC.chart('ch-ada-p', P => {
+      const h = s.h[s.m - 1], wNext = s.m < MX ? s.h[s.m].w : h.w, Z = G.map(yv => G.map(xv => Fm([xv, yv], s.m))), st = h.st;
+      const line = st.j === 0 ? { x: [st.thr, st.thr], y: [-3.5, 3.5] } : { x: [-3.5, 3.5], y: [st.thr, st.thr] };
+      const top = M.range(0, wNext.length).sort((a, b) => wNext[b] - wNext[a]).slice(0, 5), flipped = top.filter(i => { const x = s.D.X[i]; return (x[0] + x[1] > 0 ? 1 : 0) !== s.D.y[i]; }).length;
+      ro.set(`第 $m=${s.m}$ 轮：树桩 $x_${st.j + 1}${st.s > 0 ? '\\gt' : '\\le'}${F(st.thr, 2)}\\Rightarrow+1$，加权误差 $\\varepsilon_m=${F(h.e, 3)}$，$\\beta_m=${F(h.beta, 3)}$ &nbsp;·&nbsp; 训练误差 $${F(s.curve[s.m - 1].tr, 3)}$，测试误差 $${F(s.curve[s.m - 1].te, 3)}$ &nbsp;·&nbsp; 下一轮权重最大的 5 个点中，${flipped} 个位于对方类别一侧（可能是错误标签，也可能只是位置靠近对方）`);
+      return { data: [
+        { type: 'contour', x: G, y: G, z: Z.map(r => r.map(v => Math.tanh(v))), zmin: -1, zmax: 1, colorscale: probCs(P), contours: { start: -1, end: 1, size: 0.2, coloring: 'heatmap', showlines: false }, line: { width: 0 }, showscale: false, hoverinfo: 'skip', name: 'F' },
+        { type: 'contour', x: G, y: G, z: Z, contours: { start: 0, end: 0, size: 1, coloring: 'none' }, line: { color: P.ink, width: 2.5 }, showscale: false, hoverinfo: 'skip', name: `F_${s.m} = 0`, showlegend: true },
+        { ...line, line: { color: P.c[1], width: 3, dash: 'dash' }, name: `第 ${s.m} 个树桩`, hoverinfo: 'skip' },
+        ...[0, 1].map(k => ({ x: s.D.X.filter((_, i) => s.D.y[i] === k).map(v => v[0]), y: s.D.X.filter((_, i) => s.D.y[i] === k).map(v => v[1]), mode: 'markers', marker: { color: P.c[k === 1 ? 3 : 0], size: s.D.X.map((_, i) => i).filter(i => s.D.y[i] === k).map(i => Math.min(34, 5 * Math.sqrt(wNext[i] * wNext.length))), symbol: k ? 'diamond' : 'circle', line: { color: P.surface, width: 1 } }, name: `类别 ${k}（大小 ∝ 下一轮权重）`, hoverinfo: 'skip' })),
+      ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: 'x₁' }, range: [-3.5, 3.5], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-3.5, 3.5], scaleanchor: 'x' } } };
+    });
+    const chE = SC.chart('ch-ada-e', P => ({ data: [
+      { x: s.curve.map(c => c.m), y: s.curve.map(c => c.tr), line: { color: P.c[0], width: 2.5 }, name: '训练误差', hovertemplate: 'm=%{x}<br>%{y:.3f}<extra>训练</extra>' },
+      { x: s.curve.map(c => c.m), y: s.curve.map(c => c.te), line: { color: P.c[1], width: 2.5 }, name: '测试误差', hovertemplate: 'm=%{x}<br>%{y:.3f}<extra>测试</extra>' },
+      { x: s.curve.map(c => c.m), y: s.curve.map(c => c.bound), line: { color: P.c[2], width: 2, dash: 'dash' }, name: '上界 ∏2√(ε(1−ε))', hovertemplate: 'm=%{x}<br>%{y:.3f}<extra>上界</extra>' },
+      { x: [s.m, s.m], y: [0, 1], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '当前轮', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.16 }, xaxis: { title: { text: '轮数 m（对数）' }, type: 'log', tickvals: [1, 2, 5, 10, 20, 50, 100, 200] }, yaxis: { title: { text: '误差率 / 上界' }, range: [0, 1] } } }));
+  })();
+
+  /* ====================== 图 5：梯度提升残差动画 ====================== */
+  (function () {
+    const s = { eta: 0.1, depth: 2, m: 0 }, MX = 300, xs = M.linspace(0, 6, 241);
+    const ro = SC.readout('ro-gb');
+    let seeder;
+    const gen = R => { s.x = M.range(0, 120).map(() => 6 * R.random()); s.y = s.x.map(v => Math.sin(v) + 0.3 * R.normal()); s.xt = M.range(0, 2000).map(() => 6 * R.random()); s.yt = s.xt.map(v => Math.sin(v) + 0.3 * R.normal()); run(); };
+    const run = () => { const F0 = M.mean(s.y), Fx = s.x.map(() => F0), Ft = s.xt.map(() => F0), Fg = xs.map(() => F0); s.F0 = F0; s.steps = []; s.err = [{ m: 0, tr: M.mean(s.y.map((v, i) => (v - Fx[i]) ** 2)), te: M.mean(s.yt.map((v, i) => (v - Ft[i]) ** 2)) }]; for (let m = 1; m <= MX; m++) { const r = s.y.map((v, i) => v - Fx[i]), t = grow(s.x.map(v => [v]), r, { crit: 'mse', maxDepth: s.depth }), prevG = Fg.slice(); s.x.forEach((v, i) => (Fx[i] += s.eta * pred(t, [v]))); s.xt.forEach((v, i) => (Ft[i] += s.eta * pred(t, [v]))); xs.forEach((v, i) => (Fg[i] += s.eta * pred(t, [v]))); s.steps.push({ r, hg: xs.map(v => pred(t, [v])), prevG, Fg: Fg.slice() }); s.err.push({ m, tr: M.mean(s.y.map((v, i) => (v - Fx[i]) ** 2)), te: M.mean(s.yt.map((v, i) => (v - Ft[i]) ** 2)) }); } };
+    SC.animator('ctl-gb', { interval: 90, step: () => { s.m = Math.min(MX, s.m + 1); up(); return s.m < MX; }, reset: () => { s.m = 0; up(); } });
+    SC.slider('ctl-gb', { label: '学习率 $\\eta$', min: 0.02, max: 1, step: 0.02, value: s.eta, onInput: v => { s.eta = v; run(); up(); } });
+    SC.slider('ctl-gb', { label: '树深度', min: 1, max: 4, step: 1, value: s.depth, fmt: v => v.toFixed(0), onInput: v => { s.depth = v; run(); up(); } });
+    SC.slider('ctl-gb', { label: '跳到第 $m$ 轮', min: 0, max: MX, step: 1, value: s.m, fmt: v => v.toFixed(0), onInput: v => { s.m = v; up(); } });
+    seeder = SC.seedControl('ctl-gb', { seed: 35, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chF.update(); chR.update(); chE.update(); }
+    const chF = SC.chart('ch-gb-f', P => {
+      const st = s.m ? s.steps[s.m - 1] : null, cur = st ? st.Fg : xs.map(() => s.F0), e = s.err[s.m], best = s.err.reduce((b, v) => (v.te < b.te ? v : b));
+      ro.set(`第 $m=${s.m}$ 轮（$\\eta=${F(s.eta, 2)}$，树深度 ${s.depth}）：训练 MSE $${F(e.tr, 4)}$，测试 MSE $${F(e.te, 4)}$ &nbsp;·&nbsp; 测试 MSE 最低在第 ${best.m} 轮（$${F(best.te, 4)}$）&nbsp;·&nbsp; 噪声方差 0.09 是测试 MSE 的下限`);
+      return { data: [
+        { x: s.x, y: s.y, mode: 'markers', marker: { color: SC.alpha(P.ink2, 0.5), size: 5 }, name: '数据', hoverinfo: 'skip' },
+        ...(st ? [{ x: xs, y: st.prevG, line: { color: P.c[0], width: 1.5, dash: 'dash' }, name: 'F_{m−1}', hoverinfo: 'skip' }] : []),
+        { x: xs, y: cur, line: { color: P.c[0], width: 3 }, name: `F_${s.m}`, hovertemplate: 'x=%{x:.2f}<br>F=%{y:.3f}<extra></extra>' },
+        { x: xs, y: xs.map(Math.sin), line: { color: P.ink2, width: 1.2, dash: 'dot' }, name: 'sin x', hoverinfo: 'skip' },
+      ], layout: { margin: { t: 30, b: 40 }, legend: { orientation: 'h', y: 1.2 }, xaxis: { title: { text: 'x' }, range: [0, 6] }, yaxis: { title: { text: 'y' }, range: [-2, 2] } } };
+    });
+    const chR = SC.chart('ch-gb-r', P => {
+      const st = s.m ? s.steps[s.m - 1] : null;
+      return { data: st ? [
+        { x: s.x, y: st.r, mode: 'markers', marker: { color: P.c[1], size: 5, opacity: 0.7 }, name: `残差 y − F_${s.m - 1}`, hoverinfo: 'skip' },
+        { x: xs, y: st.hg, line: { color: P.c[2], width: 3, shape: 'hv' }, name: `树 h_${s.m}`, hoverinfo: 'skip' },
+        { x: [0, 6], y: [0, 0], line: { color: P.ink2, width: 1, dash: 'dot' }, showlegend: false, hoverinfo: 'skip' },
+      ] : [{ x: s.x, y: s.y.map(v => v - s.F0), mode: 'markers', marker: { color: P.c[1], size: 5, opacity: 0.7 }, name: '残差 y − F₀（点「单步」开始）', hoverinfo: 'skip' }],
+        layout: { margin: { t: 30, b: 40 }, legend: { orientation: 'h', y: 1.25 }, xaxis: { title: { text: 'x' }, range: [0, 6] }, yaxis: { title: { text: '残差' }, range: [-1.6, 1.6] } } };
+    });
+    const chE = SC.chart('ch-gb-e', P => ({ data: [
+      { x: s.err.map(e => e.m), y: s.err.map(e => e.tr), line: { color: P.c[0], width: 2.5 }, name: '训练 MSE', hovertemplate: 'm=%{x}<br>%{y:.4f}<extra>训练</extra>' },
+      { x: s.err.map(e => e.m), y: s.err.map(e => e.te), line: { color: P.c[1], width: 2.5 }, name: '测试 MSE', hovertemplate: 'm=%{x}<br>%{y:.4f}<extra>测试</extra>' },
+      { x: [0, MX], y: [0.09, 0.09], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '噪声方差', hoverinfo: 'skip' },
+      { x: [s.m], y: [s.err[s.m].te], mode: 'markers', marker: { size: 14, color: 'rgba(0,0,0,0)', line: { color: P.c[1], width: 3 } }, name: '当前轮', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.08 }, xaxis: { title: { text: '轮数 m' } }, yaxis: { title: { text: '均方误差（对数）' }, type: 'log' } } }));
+  })();
+
+  /* ====================== 图 6：学习率与早停 ====================== */
+  function gbcRun(R, D, T, eta, depth, Mx, sub) {
+    const n = D.y.length, F0 = Math.log(M.mean(D.y) / (1 - M.mean(D.y))), Fx = new Float64Array(n).fill(F0), Ft = new Float64Array(T.y.length).fill(F0), out = [];
+    for (let m = 0; m < Mx; m++) {
+      const p = Array.from(Fx, sig), r = D.y.map((v, i) => v - p[i]), I = sub ? M.range(0, n).filter(() => R.random() < 0.5) : M.range(0, n);
+      const t = grow(I.map(i => D.X[i]), I.map(i => r[i]), { crit: 'mse', maxDepth: depth });
+      t.leaves.forEach(l => { let a = 0, b = 0; l.idx.forEach(k => { const i = I[k]; a += r[i]; b += p[i] * (1 - p[i]); }); l.val = a / Math.max(b, 1e-12); });
+      D.X.forEach((x, i) => (Fx[i] += eta * pred(t, x))); T.X.forEach((x, i) => (Ft[i] += eta * pred(t, x)));
+      out.push(-M.mean(T.y.map((yy, i) => { const q = Math.min(Math.max(sig(Ft[i]), 1e-12), 1 - 1e-12); return yy ? Math.log(q) : Math.log(1 - q); })));
+    }
+    return out;
+  }
+  (function () {
+    const s = { depth: 2, sub: false }, ETAS = [1, 0.3, 0.1], MX = 300;
+    const ro = SC.readout('ro-lr');
+    let seeder;
+    const gen = R => { s.R = R; s.D = dataQ(R, 300); s.T = dataQ(R, 3000); fit(); };
+    const fit = () => { s.L = ETAS.map(e => gbcRun(s.R, s.D, s.T, e, s.depth, MX, s.sub)); s.bayesLL = -M.mean(s.T.X.map((x, i) => { const p = Math.min(Math.max(M.normCdf(fQ(x) / 0.6), 1e-12), 1 - 1e-12); return s.T.y[i] ? Math.log(p) : Math.log(1 - p); })); };
+    SC.segmented('ctl-lr', { label: '树深度', options: [{ value: 1, label: '1（树桩）' }, { value: 2, label: '2' }, { value: 4, label: '4' }], value: s.depth, onChange: v => { s.depth = +v; fit(); ch.update(); } });
+    SC.checkbox('ctl-lr', { label: '子采样 50%（随机梯度提升）', value: s.sub, onChange: v => { s.sub = v; fit(); ch.update(); } });
+    seeder = SC.seedControl('ctl-lr', { seed: 36, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-lr', P => {
+      const mins = s.L.map(L => { let k = 0; L.forEach((v, i) => { if (v < L[k]) k = i; }); return { k: k + 1, v: L[k] }; }), cols = [P.c[1], P.c[2], P.c[0]];
+      ro.set(ETAS.map((e, i) => `$\\eta=${e}$：最低 $${F(mins[i].v, 4)}$（第 ${mins[i].k} 轮），第 300 轮 $${F(s.L[i][MX - 1], 4)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 已知真实概率时的对数损失 $${F(s.bayesLL, 4)}$`);
+      return { data: [
+        ...ETAS.map((e, i) => ({ x: M.range(1, MX + 1), y: s.L[i], line: { color: cols[i], width: 2.5 }, name: `η = ${e}`, hovertemplate: 'm=%{x}<br>%{y:.4f}<extra>η=' + e + '</extra>' })),
+        ...ETAS.map((e, i) => ({ x: [mins[i].k], y: [mins[i].v], mode: 'markers', marker: { color: cols[i], size: 11, line: { color: P.surface, width: 2 } }, showlegend: false, hoverinfo: 'skip' })),
+        { x: [1, MX], y: [s.bayesLL, s.bayesLL], line: { color: P.ink2, width: 1.5, dash: 'dot' }, name: '真实概率的对数损失', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '轮数 m（对数）' }, type: 'log', tickvals: [1, 2, 5, 10, 20, 50, 100, 300] }, yaxis: { title: { text: '测试对数损失' }, range: [Math.max(0, s.bayesLL - 0.05), 0.9] } } };
+    });
+  })();
+
+  /* ====================== 图 7：方法比较 ====================== */
+  (function () {
+    const s = {};
+    const ro = SC.readout('ro-cmp');
+    let seeder;
+    const gen = R => {
+      const D = dataQ(R, 300), T = dataQ(R, 3000), tree = grow(D.X, D.y, { maxDepth: 4 }), bag = bagFit(R, D, 100, 2), rf = bagFit(R, D, 100, 1), ah = adaRun(D, 200);
+      const n = D.y.length, F0 = Math.log(M.mean(D.y) / (1 - M.mean(D.y))), Fx = new Float64Array(n).fill(F0), gb = [];
+      for (let m = 0; m < 150; m++) { const p = Array.from(Fx, sig), r = D.y.map((v, i) => v - p[i]), t = grow(D.X, r, { crit: 'mse', maxDepth: 2 }); t.leaves.forEach(l => { let a = 0, b = 0; l.idx.forEach(i => { a += r[i]; b += p[i] * (1 - p[i]); }); l.val = a / Math.max(b, 1e-12); }); D.X.forEach((x, i) => (Fx[i] += 0.1 * pred(t, x))); gb.push(t); }
+      s.res = [
+        ['单棵树（深度 4）', accOf(x => pred(tree, x), T)],
+        ['Bagging（100）', accOf(x => M.mean(bag.map(b => pred(b.t, x))), T)],
+        ['随机森林（100，m=1）', accOf(x => M.mean(rf.map(b => pred(b.t, x))), T)],
+        ['AdaBoost（200 树桩）', accOf(x => (ah.reduce((t, h) => t + h.beta * stumpH(h.st, x), 0) > 0 ? 1 : 0), T)],
+        ['梯度提升（150 轮）', accOf(x => sig(F0 + 0.1 * gb.reduce((t, g) => t + pred(g, x), 0)), T)],
+      ];
+      s.bayes = bayesAcc(T);
+    };
+    seeder = SC.seedControl('ctl-cmp', { seed: 37, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-cmp', P => {
+      ro.set(s.res.map(([k, v]) => `${k} $${F(v, 3)}$`).join(' &nbsp;·&nbsp; ') + ` &nbsp;·&nbsp; 贝叶斯准确率 $${F(s.bayes, 3)}$`);
+      return { data: [
+        { type: 'bar', x: s.res.map(r => r[0]), y: s.res.map(r => r[1]), marker: { color: s.res.map((_, i) => (i ? P.c[0] : P.c[4])) }, text: s.res.map(r => r[1].toFixed(3)), textposition: 'outside', textfont: { color: P.ink }, name: '测试准确率', hovertemplate: '%{x}<br>%{y:.3f}<extra></extra>' },
+        { x: [-0.5, 4.5], y: [s.bayes, s.bayes], line: { color: P.ink, width: 2, dash: 'dash' }, name: '贝叶斯准确率', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '方法' } }, yaxis: { title: { text: '测试准确率' }, range: [0.6, Math.max(0.95, s.bayes + 0.03)] } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a08', label: 'A10 自助法', x: 9, y: 15, chapter: 'A10', tip: 'Bagging = 自助样本上的平均' },
+    { id: 'b01', label: 'B01 学习框架', x: 9, y: 50, chapter: 'B01', tip: '偏差–方差：bagging 降方差，boosting 降偏差' },
+    { id: 'b06', label: 'B06 决策树', x: 9, y: 85, chapter: 'B06', tip: '基学习器；B06 图 5 的不稳定性' },
+    { id: 'self', label: 'B07 集成学习', x: 38, y: 50, self: true, tip: 'Bagging、随机森林、AdaBoost、梯度提升' },
+    { id: 'b05', label: 'B05 SVM', x: 68, y: 10, chapter: 'B05', tip: '间隔损失：指数 vs hinge vs 对数' },
+    { id: 'b11', label: 'B11 优化方法', x: 68, y: 37, chapter: 'B11', tip: '梯度提升 = 函数空间的梯度下降' },
+    { id: 'b17', label: 'B17 可解释性', x: 68, y: 64, chapter: 'B17', tip: '置换重要性、PDP、TreeSHAP' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 68, y: 90, chapter: 'B18', tip: 'OOB 与随机 K 折在时间序列上的泄漏' },
+  ], [
+    { from: 'a08', to: 'self' }, { from: 'b01', to: 'self' }, { from: 'b06', to: 'self' },
+    { from: 'self', to: 'b05' }, { from: 'self', to: 'b11' }, { from: 'self', to: 'b17' }, { from: 'self', to: 'b18' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b07', () => {
+    const rows = [];
+    { const R = SC.rng(701), B = 25, rho = 0.4, v = []; for (let r = 0; r < 40000; r++) { const c = R.normal(); let t = 0; for (let b = 0; b < B; b++) t += Math.sqrt(rho) * c + Math.sqrt(1 - rho) * R.normal(); v.push(t / B); }
+      rows.push({ name: 'Python [1]：$\\Var(\\bar f)=\\rho+(1-\\rho)/B=0.424$（模拟）', analytic: rho + (1 - rho) / B, numeric: M.variance(v), tol: 0.01 }); }
+    rows.push({ name: 'Python [2]：$(1-1/600)^{600}=0.3676$', analytic: 0.3676, numeric: (1 - 1 / 600) ** 600, tol: 1e-4 });
+    { const R = SC.rng(702), n = 300; let c = 0; for (let r = 0; r < 2000; r++) { const inb = new Uint8Array(n); for (let k = 0; k < n; k++) inb[Math.floor(R.random() * n)] = 1; c += inb.reduce((a, b) => a + (b ? 0 : 1), 0) / n; } rows.push({ name: '自助样本遗漏的比例 ≈ $e^{-1}$（模拟）', analytic: Math.exp(-1), numeric: c / 2000, tol: 0.003 }); }
+    { const R = SC.rng(703), mk = n => { const X = [], y = []; for (let i = 0; i < n; i++) { const k = i % 2; X.push([R.normal() + (k ? 0.8 : -0.8), R.normal() + (k ? 0.8 : -0.8)]); y.push(R.random() < 0.06 ? 1 - k : k); } return { X, y }; }, D = mk(100), h = adaRun(D, 60), ys = D.y.map(v => 2 * v - 1);
+      const k = 10, wN = h[k + 1].w, eNew = D.X.reduce((t, x, i) => t + (stumpH(h[k].st, x) !== ys[i] ? wN[i] : 0), 0);
+      rows.push({ name: '习题 4：更新后，上一轮树桩在新权重下的加权误差 = 1/2', analytic: 0.5, numeric: eNew, tol: 1e-10 });
+      let F = new Float64Array(100), bound = 1; h.forEach(hh => { D.X.forEach((x, i) => (F[i] += hh.beta * stumpH(hh.st, x))); bound *= 2 * Math.sqrt(hh.e * (1 - hh.e)); });
+      const tr = M.mean(Array.from(F, (v, i) => (v * ys[i] <= 0 ? 1 : 0))), expL = M.mean(Array.from(F, (v, i) => Math.exp(-v * ys[i])));
+      rows.push({ name: '训练误差 ≤ 平均指数损失', analytic: 1, numeric: tr <= expL + 1e-12 ? 1 : 0, tol: 0, note: `${tr.toFixed(3)} ≤ ${expL.toFixed(3)}` });
+      rows.push({ name: '平均指数损失 = $\\prod_m2\\sqrt{\\varepsilon_m(1-\\varepsilon_m)}$', analytic: bound, numeric: expL, tol: 1e-9 * Math.max(1, bound) });
+      const w = h[5].w, st = h[5].st, J = b => D.X.reduce((t, x, i) => t + w[i] * Math.exp(-b * ys[i] * stumpH(st, x)), 0); let bb = 0, bj = Infinity; for (let b = 0; b < 3; b += 1e-5) if (J(b) < bj) { bj = J(b); bb = b; }
+      rows.push({ name: '习题 3：$\\beta_m=\\frac12\\log\\frac{1-\\varepsilon}{\\varepsilon}$ = 数值最小化', analytic: h[5].beta, numeric: bb, tol: 2e-5 });
+      rows.push({ name: '习题 3：最小值 $=2\\sqrt{\\varepsilon(1-\\varepsilon)}$', analytic: 2 * Math.sqrt(h[5].e * (1 - h[5].e)), numeric: bj, tol: 1e-8 }); }
+    { const ys = [1, 0, 1, 1, 0], Fv = [0.3, -0.2, 1.1, -0.5, 0.4], L = g => ys.reduce((t, y, i) => { const f = Fv[i] + g; return t + Math.log1p(Math.exp(f)) - y * f; }, 0), h = 1e-4, gN = (L(h) - L(-h)) / (2 * h), hN = (L(h) - 2 * L(0) + L(-h)) / (h * h), p = Fv.map(sig);
+      rows.push({ name: '习题 5：伪残差之和 $\\sum(y_i-p_i)=-\\partial_\\gamma L$', analytic: ys.reduce((t, y, i) => t + y - p[i], 0), numeric: -gN, tol: 1e-7 });
+      rows.push({ name: '习题 5：二阶导 $\\sum p_i(1-p_i)$', analytic: p.reduce((t, q) => t + q * (1 - q), 0), numeric: hN, tol: 1e-5 });
+      const lam = 1, wStar = -gN / (hN + lam), Q = w => gN * w + 0.5 * (hN + lam) * w * w; let bw = 0, bq = Infinity; for (let w = -3; w < 3; w += 1e-5) if (Q(w) < bq) { bq = Q(w); bw = w; }
+      rows.push({ name: 'XGBoost 叶值 $w^*=-G/(K+\\lambda)$ = 二次近似的数值最小点', analytic: wStar, numeric: bw, tol: 2e-5 }); }
+    { const R = SC.rng(704), x = M.range(0, 80).map(() => 6 * R.random()), y = x.map(v => Math.sin(v) + 0.3 * R.normal()), m = M.mean(y), t = grow(x.map(v => [v]), y.map(v => v - m), { crit: 'mse', maxDepth: 3 }), r1 = y.map((v, i) => v - (m + pred(t, [x[i]])));
+      rows.push({ name: '平方损失 + $\\eta=1$：一轮后残差在每个叶子内均值为 0', analytic: 0, numeric: Math.max(...t.leaves.map(l => Math.abs(M.mean(l.idx.map(i => r1[i]))))), tol: 1e-12 }); }
+    rows.push({ name: '习题 1：$0.3+0.7/10=0.37$', analytic: 0.37, numeric: 0.3 + 0.7 / 10, tol: 1e-12 });
+    rows.push({ name: '习题 1：$1.2\\times(0.1+0.9/10)=0.228$', analytic: 0.228, numeric: 1.2 * (0.1 + 0.09), tol: 1e-12 });
+    rows.push({ name: '习题 4：$\\beta=\\frac12\\ln4=0.693$', analytic: 0.693, numeric: 0.5 * Math.log(0.8 / 0.2), tol: 5e-4 });
+    rows.push({ name: '习题 6：$500\\times(1-1/1000)^{1000}\\approx184$', analytic: 184, numeric: 500 * (1 - 1 / 1000) ** 1000, tol: 0.5 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

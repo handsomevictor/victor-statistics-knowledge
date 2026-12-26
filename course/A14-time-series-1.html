@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A14 时间序列 I · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="A14">
+<main>
+
+<h1>A14 时间序列 I：平稳性、ARMA 与单位根</h1>
+<p class="subtitle">前面各章大多假设每个数据都独立，互不影响。金融数据常常不是这样：今天的价格紧跟着昨天的价格，两个资产的价差（价格之差）会慢慢回到平均水平，波动大的日子会连在一起。时间序列分析研究的就是这种「现在依赖过去」的数据。本章回答三个问题：一个序列的统计规律会不会随时间改变？怎样量出它的记忆有多长，并用这份记忆做预测？怎样检验它有没有「单位根」，也就是判断它会回到平均水平，还是像随机游走一样一直漂走？</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p><strong>要解决的问题：</strong></p>
+<ul>
+  <li>股票价格是随机游走吗？也就是说，每一步怎么走，和以前的走势无关吗？</li>
+  <li>两只股票的价差会不会回到平均水平？偏离缩小一半要多久？</li>
+  <li>已知今天的利差（两个利率之差），未来 20 天的预测区间有多宽？</li>
+  <li>为什么把两个毫无关系的价格序列做回归，常常得到「高度显著」的系数？</li>
+</ul>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>概念</th><th>一句话</th><th>典型金融例子</th></tr></thead>
+<tbody>
+<tr><td>（弱）平稳</td><td>均值、方差、前后几期之间的协方差都不随时间变化</td><td>日收益、利差、波动率的对数</td></tr>
+<tr><td>自相关函数 ACF</td><td>$\rho_k=\Corr(x_t,x_{t-k})$：序列和它自己 $k$ 期之前的相关系数，用来量「记忆」</td><td>收益的 ACF 接近 0；价差的 ACF 缓慢衰减</td></tr>
+<tr><td>AR($p$)</td><td>今天 = 过去 $p$ 天的加权和 + 今天的新冲击</td><td>会回到均值的价差、利率</td></tr>
+<tr><td>MA($q$)</td><td>今天 = 今天的冲击 + 最近 $q$ 个旧冲击的加权和</td><td>成交价在买价和卖价之间来回跳（bid-ask bounce），使相邻两次价格变动负相关</td></tr>
+<tr><td>单位根 / I(1)</td><td>冲击永久保留，方差随时间一直增长</td><td>对数价格、汇率</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">协方差的两条计算规则（<a href="A01-probability.html">A01</a>）</div>
+  <p>协方差 $\Cov(X,Y)$ 衡量两个量是否倾向于一起偏高、一起偏低。它和自己的协方差就是方差：$\Cov(X,X)=\Var(X)$。</p>
+  <p>第一条：协方差可以像乘法一样展开。$\Cov(aX+bY,\ Z)=a\Cov(X,Z)+b\Cov(Y,Z)$。它直接来自定义 $\Cov(X,Z)=\E[(X-\mu_X)(Z-\mu_Z)]$：把 $X$ 换成 $aX+bY$，再用「和的期望等于期望的和」拆开。</p>
+  <p>第二条：两两不相关的量相加，方差按系数的平方相加。$\Var(aX+bY)=a^2\Var(X)+b^2\Var(Y)$。例如 $X$、$Y$ 不相关，方差都是 1，那么 $X+0.5Y$ 的方差是 $1+0.25=1.25$。</p>
+  <p>本章的多数推导只用这两条，再加一个事实：今天的新冲击和过去的一切都不相关。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">等比数列求和</div>
+  <p>每一项都是前一项的 $r$ 倍，前 $h$ 项的和是：</p>
+  $$1+r+r^2+\dots+r^{h-1}=\frac{1-r^h}{1-r}\quad(r\ne1)$$
+  <p>如果 $|r|\lt1$，$r^h$ 会缩到 0，无穷多项加起来是 $\frac1{1-r}$。例如 $r=0.25$：前三项的和是 $1+0.25+0.0625=1.3125$，全部加起来是 $\frac1{0.75}\approx1.333$。如果 $r=1$，每一项都是 1，$h$ 项的和就是 $h$，会一直增长。平稳序列和随机游走的差别，就来自这里。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">复数与单位圆</div>
+  <p>有的二次方程没有实数解。例如 $\lambda^2-1.2\lambda+0.5=0$，根号里是 $1.44-2=-0.56$。规定 $i^2=-1$，解就写成 $\lambda=0.6\pm0.374i$。</p>
+  <p>把复数 $a+bi$ 画成平面上的点 $(a,b)$。它到原点的距离叫模，是 $\sqrt{a^2+b^2}$；它和横轴正方向的夹角叫辐角，记作 $\omega$。上面的根，模是 $\sqrt{0.36+0.14}\approx0.707$。</p>
+  <p>模等于 1 的点围成单位圆。复数每自乘一次，模就再乘一遍，角度就再转一个 $\omega$。所以模小于 1 的数，越乘越小，同时绕着原点转圈。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">检验与临界值（<a href="A08-interval-testing.html">A08</a>）</div>
+  <p>原假设是默认成立、等着被数据推翻的说法。$t$ 统计量 =（估计值 − 假设的值）÷ 标准误，看估计值离假设有几个标准误远。</p>
+  <p>按 5% 的水平，如果 $t$ 近似标准正态，双侧检验的临界值是 $\pm1.96$，只看左边的单侧检验是 $-1.645$。原假设为真却被拒绝，叫误报；真的有效应时能查出来的概率，叫功效。</p>
+  <p>这些临界值有前提：$t$ 真的近似标准正态。3.6 和 3.7 节讲的就是前提不成立的两种情形。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>平稳</td><td>stationary</td><td>统计规律不随时间变：均值、方差、前后的相关性都保持不变</td></tr>
+<tr><td>冲击 / 新息 $\varepsilon_t$</td><td>shock / innovation</td><td>这一期新出现、用过去的信息预测不到的那部分变动</td></tr>
+<tr><td>白噪声</td><td>white noise</td><td>均值 0、方差不变、前后互不相关的序列，也就是没有（线性）记忆的序列</td></tr>
+<tr><td>滞后 $k$ 期</td><td>lag</td><td>往回数 $k$ 期。$x_{t-k}$ 是 $x_t$ 滞后 $k$ 期的值</td></tr>
+<tr><td>自相关函数</td><td>autocorrelation function, ACF</td><td>序列和它自己 $k$ 期之前的相关系数，$k$ 从 1 往后排成一列</td></tr>
+<tr><td>偏自相关函数</td><td>partial autocorrelation function, PACF</td><td>扣掉中间几期的影响后，$x_t$ 和 $x_{t-k}$ 还剩下的相关</td></tr>
+<tr><td>截尾 / 拖尾</td><td>cut off / tail off</td><td>截尾：过了某一阶，后面全是 0。拖尾：逐渐变小，但不会突然变成 0</td></tr>
+<tr><td>差分 $\Delta y_t$</td><td>differencing</td><td>用今天减昨天：$\Delta y_t=y_t-y_{t-1}$。对数价格的差分就是对数收益</td></tr>
+<tr><td>随机游走</td><td>random walk</td><td>今天的值 = 昨天的值 + 新冲击。每一步都累加下来，不会自己回头</td></tr>
+<tr><td>单位根</td><td>unit root</td><td>冲击的影响永远不消失，序列像随机游走一样到处漂。名字来自特征方程有一个根正好是 1</td></tr>
+<tr><td>一阶单整 I(1)</td><td>integrated of order one</td><td>本身不平稳，差分一次就平稳的序列</td></tr>
+<tr><td>AR 模型</td><td>autoregressive</td><td>自回归：用自己过去的值预测现在</td></tr>
+<tr><td>MA 模型</td><td>moving average</td><td>现在的值 = 平均水平 + 这一期和过去几期冲击的加权和。和画图用的移动平均线不是一回事</td></tr>
+<tr><td>ARMA / ARIMA</td><td>autoregressive (integrated) moving average</td><td>ARMA 是 AR 和 MA 合在一起；ARIMA 是先差分，再用 ARMA</td></tr>
+<tr><td>可逆</td><td>invertible</td><td>能从观测到的数据倒推出每一期的冲击</td></tr>
+<tr><td>半衰期</td><td>half-life</td><td>偏离平均水平之后，平均要过多久，偏离才缩小一半</td></tr>
+<tr><td>Ljung–Box 检验</td><td>Ljung–Box test</td><td>一次检验前 $m$ 个自相关是不是全为 0</td></tr>
+<tr><td>AIC / BIC</td><td>Akaike / Bayesian information criterion</td><td>给模型打分，越小越好：拟合得好就减分，参数多就加分。样本不太小时，BIC 对参数罚得更重</td></tr>
+<tr><td>DF / ADF 检验</td><td>(augmented) Dickey–Fuller</td><td>检验有没有单位根。原假设是「有」，拒绝了才说明序列会往回走</td></tr>
+<tr><td>KPSS 检验</td><td>Kwiatkowski–Phillips–Schmidt–Shin</td><td>和 ADF 反过来，原假设是「平稳」</td></tr>
+<tr><td>伪回归</td><td>spurious regression</td><td>两个毫无关系、各自到处漂的序列，做回归却得到「显著」的结果</td></tr>
+<tr><td>协整</td><td>cointegration</td><td>两个序列各自到处漂，但它们的某个组合不漂</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A01、A05 协方差、方差的线性组合；A06 相关数据的中心极限定理（CLT）与长期方差</li>
+      <li>A08 假设检验、$\chi^2$ 检验；A11 线性回归与 $t$ 统计量</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>判断平稳性，计算 AR / MA 模型的均值、方差与 ACF</li>
+      <li>用 ACF / PACF 识别模型阶数，用 AIC / BIC 和 Ljung–Box 检验选模型</li>
+      <li>做多步预测并给出预测区间</li>
+      <li>执行并解释 Dickey–Fuller 单位根检验，识别伪回归</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：一根橡皮筋的松紧</h2>
+<p>想象一个价差，被一根橡皮筋拴在它的平均水平上。为了简单，设平均水平是 0。每天发生两件事：橡皮筋把昨天的偏离拉回来一些，只留下比例 $\phi$；然后来一个新的随机冲击 $\varepsilon_t$。写成式子就是：</p>
+$$x_t=\phi x_{t-1}+\varepsilon_t$$
+<p>假设昨天偏离了 8，今后不再有新冲击。$\phi=0.5$ 时，偏离依次是 4、2、1，三天就所剩无几。$\phi=0.9$ 时，依次是 7.2、6.48、5.83，要六七天才缩小一半。所以 $\phi$ 就是橡皮筋的松紧，分三种情形：</p>
+<ul>
+  <li><strong>$\phi$ 小，橡皮筋很紧。</strong>冲击很快消失，序列在平均水平附近快速来回。</li>
+  <li><strong>$\phi$ 接近 1，橡皮筋很松。</strong>冲击残留很久，序列会长时间待在平均水平的一侧。</li>
+  <li><strong>$\phi=1$，橡皮筋断了。</strong>这就是随机游走。偏离 8 就一直是 8，每个冲击都永久保留，没有可以回去的「平均水平」。</li>
+</ul>
+
+<div class="viz" id="viz-paths">
+  <p class="viz-title"><span class="viz-no">图 1</span>AR(1) 路径：从白噪声到随机游走</p>
+  <p class="viz-desc">这张图让你看到：橡皮筋的松紧怎样决定序列能漂多远。横轴是时间，纵轴是 $x_t$。30 条细线是 30 条从 0 出发的路径，都按 $x_t=\phi x_{t-1}+\varepsilon_t$ 生成，这个模型叫 AR(1)。冲击 $\varepsilon_t\sim\N(0,1)$。橙色虚线是理论上的 $\pm2$ 个标准差 $\pm2\sqrt{\Var(x_t)}$，在任何一个时点，大约 95% 的路径落在两条虚线之间。</p>
+  <div class="controls" id="ctl-paths"></div>
+  <div class="sc-chart" id="ch-paths"></div>
+  <div id="ro-paths"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\phi$ 依次设成 0、0.5、0.9、0.99、1，看路径能走多远。纵轴的刻度会跟着变，记得看数字。</li>
+      <li>看橙色虚线：哪些 $\phi$ 下它会变平？</li>
+      <li>把 $\phi$ 拉到 $-0.9$，路径变成什么样？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$|\phi|\lt1$ 时，虚线先张开，然后变平，停在 $\pm2/\sqrt{1-\phi^2}$。先张开，是因为所有路径都从 0 出发，要过一阵才散开。之后每天新加进来的波动，和被橡皮筋拉回去的波动正好抵消，所以宽度不再变，这就是平稳。$\phi$ 越接近 1，停得越晚，范围也越宽：$\phi=0.5$ 时约 $\pm2.3$，0.9 时约 $\pm4.6$，0.99 时约 $\pm14$，要一百多期才接近变平。</li>
+      <li>$\phi=1$ 时，虚线按 $\pm2\sqrt t$ 一直张开。没有橡皮筋往回拉，每天的方差只加不减，所以方差和时间成正比，永远不会停在某个宽度。</li>
+      <li>$\phi$ 为负时，路径像锯齿一样上下跳。因为昨天偏高，今天就倾向于偏低，相邻两天负相关。</li>
+    </ul></div>
+  </div>
+</div>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 平稳性与自相关</h3>
+<p>估计一个平均数，通常要有很多个观测。可是历史只发生了一次：2020 年 3 月 12 日的收益只有一个，没法重来一遍。唯一的办法是把不同日子的数据放在一起用。这样做有个前提：不同日子遵守同一套统计规律。这个前提就叫平稳。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">弱平稳（weak / covariance stationarity）</div>
+  <p style="margin:0">序列 $\{x_t\}$ 称为弱平稳，若 $\E[x_t]=\mu$ 与 $t$ 无关，且 $\Cov(x_t,x_{t-k})=\gamma_k$ 只依赖于间隔 $k$。$\gamma_k$ 为<strong>自协方差函数</strong>，$\rho_k=\gamma_k/\gamma_0$ 为<strong>自相关函数</strong>（ACF）。<strong>白噪声</strong>：均值 0、方差 $\sigma^2$、所有 $\gamma_k=0\ (k\ne0)$ 的序列。</p>
+</div>
+<p>第一个条件说：平均水平不随时间变。第二个条件说：两天之间的联动只看隔了几天，不看是哪两天。1 月 1 日和 1 月 4 日之间的协方差，与 6 月 1 日和 6 月 4 日之间的一样，都是 $\gamma_3$。间隔取 0，得到 $\gamma_0=\Var(x_t)$，所以方差也不随时间变。名字里的「弱」，是说它只管均值、方差和协方差，不要求整个分布都不变。</p>
+<p>$\rho_k$ 就是普通的相关系数，只不过两个变量是同一个序列在相隔 $k$ 期的两个时点上的取值。它衡量序列的记忆：$\rho_1=0.8$，说明昨天偏高，今天也多半偏高。白噪声前后互不相关，它是后面所有模型的原材料：每一期的新冲击 $\varepsilon_t$ 就是白噪声。</p>
+
+<p><strong>从数据里估计 ACF。</strong>真正的 $\rho_k$ 看不见，只能用样本来估。做法是：把序列减去平均值，再和它自己错开 $k$ 期的样子对应相乘、相加，最后除以平方和：</p>
+$$\hat\rho_k=\frac{\sum_{t=k+1}^n(x_t-\bar x)(x_{t-k}-\bar x)}{\sum_t(x_t-\bar x)^2}$$
+
+<div class="box example">
+  <div class="box-title">五天的价差，手算 ACF</div>
+  <p>某个价差连续五天是 $3,4,2,1,0$。</p>
+  <p class="step"><b>第 1 步</b>减去平均值。平均是 2，偏离依次是 $1,2,0,-1,-2$。</p>
+  <p class="step"><b>第 2 步</b>分母：平方和是 $1+4+0+1+4=10$。</p>
+  <p class="step"><b>第 3 步</b>隔 1 天的分子：每一天的偏离乘前一天的偏离，$2\times1+0\times2+(-1)\times0+(-2)\times(-1)=4$。所以 $\hat\rho_1=4/10=0.4$。</p>
+  <p class="step"><b>第 4 步</b>隔 2 天的分子：$0\times1+(-1)\times2+(-2)\times0=-2$。所以 $\hat\rho_2=-0.2$。</p>
+  <p>$\hat\rho_1$ 是正的，说明相邻两天倾向于偏在同一侧。不过只有五个数，这个 0.4 很可能只是碰巧。下面就讲怎么判断。</p>
+</div>
+
+<p><strong>多大的 $\hat\rho_k$ 才算数？</strong>就算真值全是 0，样本自相关也不会正好是 0。如果序列是独立同分布的噪声，$n$ 又比较大，那么 $\hat\rho_k\ \dot\sim\ \N(0,1/n)$，标准差约为 $1/\sqrt n$。符号 $\dot\sim$ 读作「近似服从」。所以 ACF 图上常画 $\pm1.96/\sqrt n$ 两条虚线。落在虚线里面，就和纯噪声分不开。例如 $n=500$ 时，虚线在 $\pm0.088$。</p>
+<p>要小心一点：日收益往往前后不相关，但不是独立的，因为大涨大跌的日子会连在一起（波动率聚集，A15）。这时 $\hat\rho_k$ 实际的波动通常比 $1/\sqrt n$ 大，虚线画得偏窄，偶尔越线不必当真。</p>
+
+<p><strong>一次检验很多个。</strong>一个一个看，看得多了总会碰上越线的。<strong>Ljung–Box</strong> 检验把前 $m$ 个自相关合成一个数，一次检验它们是否全为零：</p>
+$$Q=n(n+2)\sum_{k=1}^m\frac{\hat\rho_k^2}{n-k}\ \dot\sim\ \chi^2_{m}\quad(\text{对 ARMA}(p,q)\text{ 的残差，自由度改为 }m-p-q).$$
+<p>先看它的骨架。$n$ 很大时，$\frac{n(n+2)}{n-k}\approx n$，所以 $Q\approx\sum_k(\sqrt n\,\hat\rho_k)^2$。在纯噪声下，每个 $\sqrt n\,\hat\rho_k$ 近似标准正态。$m$ 个近似独立的标准正态平方相加，就是自由度为 $m$ 的卡方分布 $\chi^2_m$。$Q$ 太大，说明自相关不像是碰巧。式子里的 $n+2$ 和 $n-k$ 是小样本的修正。</p>
+<p>括号里那句话，等到 3.4 节检查模型时才用得上。那时检验的不是原始数据，而是拟合 ARMA 模型之后剩下的残差。模型估计了 $p+q$ 个系数，已经把残差的自相关压小了一些，所以自由度要扣掉 $p+q$。</p>
+
+<p><strong>一个不平稳的例子：随机游走。</strong>今天的值等于昨天的值加一个新冲击：</p>
+$$y_t=y_{t-1}+\varepsilon_t=y_0+\sum_{s=1}^t\varepsilon_s$$
+<p>它是 $t$ 个冲击的累加。冲击互不相关，方差直接相加，所以从 $y_0$ 出发走了 $t$ 步之后，方差是 $t\sigma^2$，随时间一直增长，不满足平稳的定义。但是用今天减昨天，差分 $\Delta y_t=\varepsilon_t$ 就是白噪声，是平稳的。这类「本身不平稳、差分一次后平稳」的序列称为一阶单整，记 I(1)。对数价格常被当作 I(1)，它的差分就是对数收益。</p>
+
+<h3>3.2 AR(1)</h3>
+<p>现在给「橡皮筋」建一个正式的模型。最简单的一种是：今天只直接依赖昨天，叫一阶自回归，记作 AR(1)：$x_t=\phi x_{t-1}+\varepsilon_t$，$\varepsilon_t$ 是方差为 $\sigma^2$ 的白噪声。只要知道 $\phi$ 和 $\sigma$，就能算出它的方差、自相关和半衰期。</p>
+<p>思路是：先把 $x_t$ 一步步往回代，写成过去所有冲击的加权和；有了这个写法，方差用等比数列求和就能得到；然后求自协方差；最后算冲击减半要多久。</p>
+<div class="derive">
+$$
+\begin{aligned}
+x_t &= \phi x_{t-1}+\varepsilon_t=\phi(\phi x_{t-2}+\varepsilon_{t-1})+\varepsilon_t=\dots=\sum_{j=0}^{\infty}\phi^j\varepsilon_{t-j} && \text{反复代入；}|\phi|\lt1\text{ 时级数收敛} \\
+\Var(x_t) &= \sigma^2\sum_{j\ge0}\phi^{2j}=\frac{\sigma^2}{1-\phi^2} && \varepsilon\text{ 互不相关；等比数列，公比 }\phi^2 \\
+\gamma_k &= \Cov(\phi x_{t-1}+\varepsilon_t,\ x_{t-k})=\phi\gamma_{k-1}\ \Rightarrow\ \rho_k=\phi^k && k\ge1\text{，}\varepsilon_t\text{ 与过去的 }x\text{ 不相关} \\
+\text{半衰期} &= \frac{\ln0.5}{\ln\phi} && 0\lt\phi\lt1\text{ 时，解 }\phi^h=0.5\text{，两边取对数}
+\end{aligned}
+$$
+</div>
+<p>第 1 行代入 $k$ 次之后，还剩一项 $\phi^kx_{t-k}$。$|\phi|\lt1$ 时，这一项随 $k$ 增大缩到 0，所以只留下冲击。这种写法叫 MA($\infty$) 表示：现在的值，是现在和过去所有冲击的加权和。越久远的冲击权重越小，$j$ 期之前的冲击只剩 $\phi^j$。第 2 行说，$\phi$ 越接近 1，分母越小，序列的波动越大。第 3 行里，$x_{t-1}$ 和 $x_{t-k}$ 相隔 $k-1$ 期，协方差是 $\gamma_{k-1}$，所以每多隔一期就多乘一个 $\phi$，从 $\rho_0=1$ 开始乘 $k$ 次，得到 $\phi^k$。第 4 行是偏离缩小一半需要的期数。</p>
+
+<p>平均水平不是 0 时，把偏离量代进去就行：$x_t-\mu=\phi(x_{t-1}-\mu)+\varepsilon_t$。把括号展开，$\mu(1-\phi)$ 是一个常数，记作 $c$，就得到回归时常用的形式 $x_t=c+\phi x_{t-1}+\varepsilon_t$。反过来，估出 $c$ 和 $\phi$ 之后，平均水平是 $\mu=c/(1-\phi)$。</p>
+
+<div class="box example">
+  <div class="box-title">一个 $\phi=0.5$ 的价差</div>
+  <p>某个价差的平均水平是 0，$\phi=0.5$，每天的新冲击方差 $\sigma^2=1$。</p>
+  <p class="step"><b>第 1 步</b>方差：$\frac{1}{1-0.25}\approx1.333$，标准差约 1.155。它比冲击自己的标准差 1 大，因为旧冲击还没散完。</p>
+  <p class="step"><b>第 2 步</b>自相关：$\rho_1=0.5$，$\rho_2=0.25$，$\rho_3=0.125$，每隔一天减半。</p>
+  <p class="step"><b>第 3 步</b>半衰期：$\ln0.5/\ln0.5=1$ 天。如果换成 $\phi=0.9$，方差约 5.26，半衰期约 6.6 天。</p>
+  <p>3.5 节会接着用这个价差做预测。</p>
+</div>
+
+<h3>3.3 AR($p$)、MA($q$) 与 ARMA</h3>
+<p>AR(1) 只有一种记忆的样子：自相关按固定比例一路缩小。真实的序列有时会先涨后落、来回摆动，有时只记得一两期。要描述这些情形，可以往两个方向扩展：</p>
+<ul>
+  <li><strong>AR($p$)</strong>：直接依赖过去 $p$ 期的<em>值</em>。</li>
+  <li><strong>MA($q$)</strong>：直接依赖最近 $q$ 期的<em>冲击</em>。过了 $q$ 期，冲击就彻底消失。</li>
+</ul>
+<p>两者合在一起，就是自回归移动平均模型（ARMA）。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">ARMA($p,q$)</div>
+  <p style="margin:0">$x_t=\phi_1x_{t-1}+\dots+\phi_px_{t-p}+\varepsilon_t+\theta_1\varepsilon_{t-1}+\dots+\theta_q\varepsilon_{t-q}$。用滞后算子 $Lx_t=x_{t-1}$：$\Phi(L)x_t=\Theta(L)\varepsilon_t$，$\Phi(z)=1-\phi_1z-\dots-\phi_pz^p$，$\Theta(z)=1+\theta_1z+\dots+\theta_qz^q$。</p>
+</div>
+<p>滞后算子 $L$ 只是一个记号，意思是「往过去退一期」，$L^2x_t=x_{t-2}$ 就是退两期。用它写 AR(1)：把 $x_t=0.5x_{t-1}+\varepsilon_t$ 移项，得到 $x_t-0.5x_{t-1}=\varepsilon_t$，也就是 $(1-0.5L)x_t=\varepsilon_t$。括号里的多项式就是 $\Phi(L)$。把 $L$ 换成普通的数 $z$，就能对它求根，而根的位置决定了序列平不平稳。</p>
+<div class="box thm" id="fx-3">
+  <div class="box-title">平稳性与可逆性</div>
+  <p style="margin:0">ARMA 过程平稳，当且仅当 $\Phi(z)=0$ 的所有根都在单位圆<strong>外</strong>（等价地，特征方程 $\lambda^p-\phi_1\lambda^{p-1}-\dots-\phi_p=0$ 的根都在单位圆<strong>内</strong>）。可逆（能写成 AR($\infty$)、冲击可由过去观测恢复），当且仅当 $\Theta(z)=0$ 的根都在单位圆外。AR(2) 的平稳区域是三角形：$\phi_1+\phi_2\lt1$，$\phi_2-\phi_1\lt1$，$|\phi_2|\lt1$。</p>
+</div>
+<p><strong>为什么看根？</strong>假设今后不再有新冲击，看旧的偏离怎么变。设偏离按固定倍数变化，$x_t=\lambda^t$，代入 $x_t=\phi_1x_{t-1}+\dots+\phi_px_{t-p}$，两边除以 $\lambda^{t-p}$，得到的正是特征方程。所以每个特征根 $\lambda$，就是一种「每期乘以多少」的倍数。所有倍数的模都小于 1，偏离才会消失。只要有一个等于 1，就会有一部分偏离永远留下，这个根就叫单位根。</p>
+<p>框里有「外」和「内」两种说法，是因为两个方程的根互为倒数：$z=1/\lambda$。对 AR(1)，特征方程是 $\lambda-\phi=0$，根就是 $\phi$。$\phi=0.5$ 时，$\lambda=0.5$ 在圆内，$z=2$ 在圆外，说的是同一件事。另外，框里的「平稳」指能用现在和过去的冲击写出来的平稳序列，这是时间序列里通行的约定。</p>
+<p>AR(2) 的三角形也是这样来的：根刚好碰到单位圆时，就到了边界。AR(2) 的特征方程是 $\lambda^2-\phi_1\lambda-\phi_2=0$，碰到圆有三种情形：</p>
+<ul>
+  <li>有一个根是 1：把 $\lambda=1$ 代入，得到 $\phi_1+\phi_2=1$。</li>
+  <li>有一个根是 $-1$：把 $\lambda=-1$ 代入，得到 $\phi_2-\phi_1=1$。</li>
+  <li>一对共轭复根同时碰到圆。共轭的意思是实部相同，虚部一正一负。两个根的乘积总是等于 $-\phi_2$，而一对共轭复根的乘积等于模的平方，所以模是 1 时，$\phi_2=-1$。</li>
+</ul>
+<p>这三条直线正好围成三角形。框里的 $|\phi_2|\lt1$ 还包含 $\phi_2\lt1$，它不是新的限制，把前两个不等式相加就能得到。</p>
+<p><strong>可逆是什么意思？</strong>冲击本身看不见，要从数据里倒推。以 MA(1) $x_t=\varepsilon_t+\theta\varepsilon_{t-1}$ 为例，移项得 $\varepsilon_t=x_t-\theta\varepsilon_{t-1}$，再把 $\varepsilon_{t-1}$ 也这样代掉，一直做下去：</p>
+$$\varepsilon_t=x_t-\theta x_{t-1}+\theta^2x_{t-2}-\theta^3x_{t-3}+\dots$$
+<p>只有 $|\theta|\lt1$ 时，越久远的数据权重才越小，这个倒推才算得出来。这就是「冲击可由过去观测恢复」。</p>
+
+<p><strong>AR($p$) 的 ACF。</strong>用和 AR(1) 同样的办法：两边都和 $x_{t-k}$ 求协方差，新冲击 $\varepsilon_t$ 和过去无关，那一项是 0。再除以 $\gamma_0$，得到 Yule–Walker 方程：</p>
+$$\rho_k=\phi_1\rho_{k-1}+\dots+\phi_p\rho_{k-p}\qquad(k\ge1,\ \rho_{-k}=\rho_k)$$
+<p>$\rho_{-k}=\rho_k$ 是因为相关系数只看隔几期，不分先后。这个方程说：自相关自己也按 AR 的规则往下递推。以 AR(2) 为例，$k=1$ 时是 $\rho_1=\phi_1\rho_0+\phi_2\rho_{-1}=\phi_1+\phi_2\rho_1$，解出 $\rho_1=\frac{\phi_1}{1-\phi_2}$。</p>
+<p>取 $\phi_1=1.2$、$\phi_2=-0.5$，$\rho_1=1.2/1.5=0.8$。接着递推：$\rho_2=1.2\times0.8-0.5=0.46$，$\rho_3=1.2\times0.46-0.5\times0.8=0.152$，$\rho_4\approx-0.05$，已经变成负的。所以 AR 的自相关大体有两种衰减方式：要么按指数缩小，要么一边缩小一边像正弦波一样上下摆动（阻尼正弦）。两种情形都会逐渐变小，但不会在某一阶突然变成 0，这叫「拖尾」。</p>
+
+<p><strong>MA($q$) 的 ACF</strong> 正好相反，过了 $q$ 阶就全是 0，这叫「截尾」。道理是：$x_t$ 只含最近 $q+1$ 个冲击，隔得太远的两期，用到的冲击没有重叠。以 MA(1) 为例，用回顾框里的两条规则来算：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\gamma_0 &= \Var(\varepsilon_t+\theta\varepsilon_{t-1})=\sigma^2(1+\theta^2) && \text{MA(1)。两个冲击不相关，方差按系数的平方相加} \\
+\gamma_1 &= \Cov(\varepsilon_t+\theta\varepsilon_{t-1},\ \varepsilon_{t-1}+\theta\varepsilon_{t-2})=\theta\sigma^2 && \text{只有 }\varepsilon_{t-1}\text{ 两边都有，系数是 }\theta\times1 \\
+\gamma_k &= 0\ (k\ge2),\qquad \rho_1=\frac{\theta}{1+\theta^2}\in[-\tfrac12,\tfrac12] && \text{隔 2 期以上，没有共享的冲击}
+\end{aligned}
+$$
+</div>
+<p>$\rho_1$ 最大只到 $\frac12$，因为 $(1-|\theta|)^2\ge0$ 展开就是 $1+\theta^2\ge2|\theta|$。所以如果一个序列的 $\rho_1$ 明显超过 0.5，它就不可能是 MA(1)。</p>
+<p>还有一个麻烦：$\theta$ 与 $1/\theta$ 给出相同的 $\rho_1$。例如 $\theta=0.5$，$\rho_1=0.5/1.25=0.4$；$\theta=2$，$\rho_1=2/5=0.4$。光看 ACF 分不出是哪一个。可逆性条件 $|\theta|\lt1$ 就是用来挑出唯一的那个，这里选 0.5。</p>
+
+<p><strong>怎么看出 AR 的阶数？</strong>AR 的 ACF 一路拖尾，看不出 $p$ 是几。麻烦在于相关会「传话」：在 AR(1) 里，前天影响昨天，昨天影响今天，所以前天和今天也相关，其实没有直接联系。<strong id="gl-1">偏自相关函数</strong>（PACF）把传话的部分扣掉。第 $k$ 阶的偏自相关记作 $\phi_{kk}$，是控制了中间 $k-1$ 个滞后之后，$x_t$ 与 $x_{t-k}$ 的相关。它也等于「用过去 $k$ 期做回归，AR($k$)」时最后一个系数，可以用 Durbin–Levinson 递推从 ACF 直接算出来。第 2 阶的公式是：</p>
+$$\phi_{22}=\frac{\rho_2-\rho_1^2}{1-\rho_1^2}$$
+<p>分子里的 $\rho_1^2$，就是「前天传给昨天、昨天再传给今天」的那部分。分母 $1-\rho_1^2$ 是今天和前天各自扣掉昨天的影响之后，方差还剩下的比例。除以它，结果才重新成为一个在 $-1$ 和 1 之间的相关系数。两个例子：</p>
+<ul>
+  <li>AR(1)，$\phi=0.5$：$\rho_1=0.5$，$\rho_2=0.25$，分子是 $0.25-0.25=0$。前天的影响全靠传话，扣掉就没有了，所以 PACF 在第 1 阶后截尾。</li>
+  <li>MA(1)，$\theta=0.5$：$\rho_1=0.4$，$\rho_2=0$，$\phi_{22}=-0.16/0.84\approx-0.19$，不是 0。可逆的 MA 可以写成 AR($\infty$)，每一期过去的值都有直接作用，所以 PACF 会拖尾。</li>
+</ul>
+<p>于是得到一张识别表：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th></th><th>ACF</th><th>PACF</th></tr></thead>
+<tbody>
+<tr><td>AR($p$)</td><td>拖尾（指数 / 阻尼正弦衰减）</td><td>$p$ 阶后截尾</td></tr>
+<tr><td>MA($q$)</td><td>$q$ 阶后截尾</td><td>拖尾</td></tr>
+<tr><td>ARMA($p,q$)</td><td>拖尾</td><td>拖尾</td></tr>
+</tbody></table></div>
+<p>表里说的是理论值。真实数据里「截尾」的样子，是过了某一阶之后，柱子基本都落在 $\pm1.96/\sqrt n$ 的虚线以内。</p>
+
+<div class="viz" id="viz-acf">
+  <p class="viz-title"><span class="viz-no">图 2</span>ACF / PACF 识别器</p>
+  <p class="viz-desc">这张图让你练习上面那张识别表。先选模型和参数，页面会模拟一条长度为 $n$ 的路径。后两张图的横轴是滞后 $k$，柱子是从这条路径算出的样本 ACF 和样本 PACF，橙色点是理论值，灰色虚线是 $\pm1.96/\sqrt n$。两个参数滑块的含义随模型变化，看图下的读数就知道现在是哪个参数。</p>
+  <div class="controls" id="ctl-acf"></div>
+  <div class="sc-chart" id="ch-acf-x" style="height:220px"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-acf-a"></div>
+    <div class="sc-chart" id="ch-acf-p"></div>
+  </div>
+  <div id="ro-acf"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>点「MA(1)」，参数 1 是 0.6：ACF 在第几阶后落入虚线内？PACF 呢？</li>
+      <li>点「AR(2)」，参数是 $(1.2,-0.5)$：ACF 的形状有什么特点？PACF 从第几阶开始变小？</li>
+      <li>仍用 AR(2)，把 $n$ 从 500 降到 100：柱子和橙色点差多少？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>MA(1) 的 ACF 只有第 1 阶明显高出虚线，约 0.45。从第 2 阶起理论值是 0，因为隔两期就没有共享的冲击了。后面的柱子大多在虚线里，默认这条路径有 3 根靠后的稍稍越线，那是抽样的波动，不是真的相关。MA(1) 的 PACF 一正一负地慢慢变小，这是拖尾。AR(2) 反过来，PACF 只有前两阶明显，之后截尾。</li>
+      <li>这个 AR(2) 的 ACF 先降到负数，再回到 0 附近，像一个很快衰减的波。因为它的特征根是复数，偏离在缩小的同时来回摆动。这样的序列会有大致固定的起伏节奏，常被用来描述「商业周期」式的波动。</li>
+      <li>$n=100$ 时，柱子常常偏离橙色点一大截，例如理论上接近 0 的地方可能出现 $\pm0.2$。样本小，估计本来就晃得厉害。就算序列是纯噪声，每根柱子也有约 5% 的可能越过虚线，20 个滞后中平均有 1 个。所以别对单独一根越线的柱子编故事。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-tri">
+  <p class="viz-title"><span class="viz-no">图 3</span>AR(2) 的平稳三角形与特征根</p>
+  <p class="viz-desc">这张图把「系数」和「根」对应起来，让你看到什么样的 AR(2) 是平稳的、什么样的会摆动。左图横轴是 $\phi_1$，纵轴是 $\phi_2$，三角形里面是平稳区域。抛物线 $\phi_1^2+4\phi_2=0$ 下方，二次方程根号里是负数，特征根是复数，ACF 会摆动。右图画出特征方程 $\lambda^2-\phi_1\lambda-\phi_2=0$ 的两个根在复平面上的位置，横轴是实部，纵轴是虚部，两个根都在单位圆内，就是平稳。右图底部的小曲线是缩小了的 ACF。</p>
+  <div class="controls" id="ctl-tri"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-tri"></div>
+    <div class="sc-chart" id="ch-roots"></div>
+  </div>
+  <div id="ro-tri"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>用两个滑块把左图的点移到三角形的顶点附近。先设 $\phi_1=0$、$\phi_2=0.98$，也就是 $(\phi_1,\phi_2)\to(0,1)$；再设 $\phi_1=1.96$、$\phi_2=-0.98$，靠近顶点 $(2,-1)$。看右图，两个根各在哪里？</li>
+      <li>把 $\phi_1$ 固定在 1.2，$\phi_2$ 从 $-0.22$ 慢慢降到 $-0.5$，让点穿过抛物线。看右图：两个实根如何合并成一对共轭复根？</li>
+      <li>回到默认的 $(1.2,-0.5)$，在读数里找模和周期。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>点在三角形内 ⇔ 两个根都在单位圆内。点碰到三角形的边时，至少有一个根恰好落在单位圆上。在右边那条边上，有一个根是 1，也就是单位根。在左边那条边上，有一个根是 $-1$。在底边上（两个角除外），是一对复根同时到达圆周。靠近 $(0,1)$ 时，两个根靠近 $1$ 和 $-1$；靠近 $(2,-1)$ 时，两个根都靠近 1。</li>
+      <li>$\phi_2$ 降到 $-0.36$ 时，两个实根在 0.6 处相遇，然后一个往上、一个往下，离开横轴变成复根。</li>
+      <li>复根区内，偏离每过一期乘以根的模，同时转过辐角 $\omega$。模决定衰减得多快，转满一圈要 $2\pi/\omega$ 期，这就是 ACF 摆动的周期。默认参数下，模是 0.707，周期约 11.3 期：每期只剩约 70%，还没转完一圈就快看不见了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 估计、阶数选择与诊断（Box–Jenkins 流程）</h3>
+<p>手里有一段真实数据，不知道是 AR 还是 MA，也不知道几阶，怎么下手？Box 和 Jenkins 总结的流程分四步，走完发现不对，就回到第一步重来。</p>
+<ol>
+  <li><strong>识别：</strong>先画图。如果序列在到处漂，就差分，直到它看起来平稳。然后看 ACF / PACF，选几个候选阶数。差分 $d$ 次再用 ARMA($p,q$)，合起来写作 ARIMA($p,d,q$)，$d$ 就是差分次数。</li>
+  <li><strong>估计：</strong>AR($p$) 最简单，把 $x_t$ 对它自己的滞后值做最小二乘回归（OLS，A11）就行；也可以把样本 ACF 代入 Yule–Walker 方程，反解出系数。含 MA 项时麻烦一些，因为解释变量是看不见的冲击。一个办法叫条件平方和：假设开头的冲击是 0，对每个候选的 $\theta$，一期一期倒推出冲击，再选让冲击平方和最小的 $\theta$。另一个办法是假设冲击服从正态分布，算出精确的似然再求最大（MLE），计算时用 Kalman 滤波（C04）。</li>
+  <li><strong>选择：</strong>阶数越高，拟合总会越好，所以不能只看拟合。信息准则给每个参数定了一个罚分：
+  $$\text{AIC}=-2\ell+2k,\qquad \text{BIC}=-2\ell+k\ln n$$
+  $\ell$ 是这个模型能达到的最大对数似然，拟合越好越大；$k$ 为参数个数；$n$ 是样本量。两个准则都选最小的那个模型。</li>
+  <li><strong>诊断：</strong>模型如果抓住了所有（线性）记忆，剩下的残差就应该像白噪声。画残差的 ACF 图，再做 Ljung–Box 检验。没通过，说明还有记忆没用上，回到第一步加阶数。</li>
+</ol>
+<p><strong>AIC 和 BIC 会给出不同的答案吗？</strong>会。每多一个参数，AIC 罚 2 分，BIC 罚 $\ln n$ 分。$n\ge8$ 时 $\ln n$ 就超过 2，所以 BIC 罚得更重。Python [3] 里真实模型是 AR(2)，从 2 阶加到 3 阶，AIC 从 1356.6 降到 1355.1。这 1.5 分是这样来的：$-2\ell$ 降了 3.5，罚分加了 2。换成 BIC，用来比较的观测有 492 个，罚分要加 $\ln492\approx6.2$，超过 3.5，不划算。所以 AIC 选了 3 阶，BIC 选了真实的 2 阶。</p>
+<p>一般来说，只要真模型在候选名单里，样本越来越多时，BIC 选中它的概率趋于 1，这叫相合。AIC 不具备这个性质，它倾向于选略大的模型，但多出来的系数通常很小，所以预测上往往不差。</p>
+
+<div class="viz" id="viz-aic">
+  <p class="viz-title"><span class="viz-no">图 4</span>用 AIC / BIC 选择 AR 阶数</p>
+  <p class="viz-desc">这张图比较两个准则：哪个更容易选中真正的阶数，选错时往哪边错。真实模型是 AR(2)，$\phi=(0.5,0.3)$。左图是一条样本，横轴是 AR 阶数 $p$（$p=0,\dots,8$），纵轴是准则值减去最小值，碰到 0 的就是被选中的阶数。右图重复 200 条独立样本，柱高是每个阶数被选中的频率。</p>
+  <div class="controls" id="ctl-aic"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-aic-c"></div>
+    <div class="sc-chart" id="ch-aic-f"></div>
+  </div>
+  <div id="ro-aic"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $n$ 分别设成 100 和 1000，在右图和读数里看两种准则选中 $p=2$ 的频率。</li>
+      <li>把 $n$ 降到 50，看右图 $p=1$ 的柱子。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>BIC 选中真阶数 2 的频率随 $n$ 增大趋于 1：$n=100$ 时约七成，$n=1000$ 时约 99%。罚分 $\ln n$ 会随样本增大，多余的滞后越来越难混进来。</li>
+      <li>AIC 一直有两到三成的样本选得过大，即使 $n$ 很大。它的罚分固定是 2，而多余的滞后靠运气带来的改善不会随 $n$ 变小，总有一部分能越过这道门槛。</li>
+      <li>样本小的时候，两者都会漏掉第 2 阶。$n=50$ 时，BIC 有一半以上的样本选得过小：数据太少，0.3 这个系数带来的改善还抵不上罚分。$n$ 到了 200 以上，漏选就很少见了，因为少一个真实的滞后，拟合会明显变差。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.5 预测</h3>
+<p>模型估好了，就可以回答导览里的问题：未来第 $h$ 天的值大概是多少，可能偏多远？现在是 $T$ 时刻，用到目前为止的数据预测 $h$ 期之后，记作 $\hat x_{T+h\mid T}$。</p>
+<p>思路是：先用条件期望给出预测值；再看预测漏掉了什么，漏掉的只有未来的冲击；最后把这些冲击的方差加起来，就知道区间多宽。这里假设冲击独立、均值为 0，也就是说，知道过去也猜不出未来的冲击往哪边走。</p>
+<div class="derive">
+$$
+\begin{aligned}
+\hat x_{T+h\mid T} &= \E[x_{T+h}\mid x_T,x_{T-1},\dots]=\mu+\phi^h(x_T-\mu) && \text{AR(1)：迭代 }h\text{ 次，未来冲击的期望为 0} \\
+x_{T+h}-\hat x_{T+h\mid T} &= \sum_{j=0}^{h-1}\phi^j\varepsilon_{T+h-j} && \text{预测误差：}T\text{ 之后的 }h\text{ 个冲击，越早到的衰减越多} \\
+\Var(\text{预测误差}) &= \sigma^2\frac{1-\phi^{2h}}{1-\phi^2}\ \xrightarrow{h\to\infty}\ \frac{\sigma^2}{1-\phi^2} && \text{等比数列；极限就是 3.2 节的方差} \\
+\phi=1:\quad \hat y_{T+h\mid T} &= y_T,\quad \Var=h\sigma^2 && \text{随机游走：每个冲击都全数保留，区间按 }\sqrt h\text{ 张开}
+\end{aligned}
+$$
+</div>
+<p>两种序列的预测完全不同。平稳的 AR(1)，预测值每期向均值靠拢，不确定性有上限：很久以后的预测，就是「均值加减平时的波动」，和今天的值无关。随机游走，最好的预测就是现在的值，而不确定性没有上限。</p>
+<p>如果冲击服从正态分布，95% 预测区间就是「预测值 $\pm1.96\times$ 预测误差的标准差」。这个公式把 $\phi$、$\mu$、$\sigma$ 当作已知。实际中它们是估出来的，真正的不确定性还要再大一些。</p>
+
+<div class="box example">
+  <div class="box-title">价差今天是 4，接下来三天呢</div>
+  <p>接着用 3.2 节的价差：$\mu=0$，$\phi=0.5$，$\sigma=1$，今天 $x_T=4$。</p>
+  <p class="step"><b>第 1 步</b>预测值，每天减半：明天 2，后天 1，第 3 天 0.5。</p>
+  <p class="step"><b>第 2 步</b>预测误差的方差：明天是 1；后天是 $1+0.25=1.25$；第 3 天是 $1+0.25+0.0625=1.3125$，已经很接近上限 1.333。</p>
+  <p class="step"><b>第 3 步</b>第 3 天的 95% 区间：$0.5\pm1.96\times\sqrt{1.3125}\approx0.5\pm2.25$，也就是 $[-1.75,\ 2.75]$。</p>
+  <p class="step"><b>第 4 步</b>如果是随机游走，三天的预测值都是 4，第 3 天的误差方差是 3，区间是 $4\pm1.96\times\sqrt3\approx4\pm3.39$，也就是 $[0.61,\ 7.39]$。</p>
+  <p>同一个 4，在平稳的模型里说明价差多半会收窄，在随机游走里什么方向也没说。所以判断 $\phi$ 是不是 1 很重要，这是下一节的内容。</p>
+</div>
+
+<div class="viz" id="viz-fc">
+  <p class="viz-title"><span class="viz-no">图 5</span>预测与预测区间：均值回归 vs 随机游走</p>
+  <p class="viz-desc">这张图对比两种序列的预测：平稳序列的预测区间张开到一定宽度就停住，随机游走的预测区间会一直变宽。横轴是时间，蓝线是已经观测到的前 150 期。橙线是之后 60 期的预测值，阴影是 95% 预测区间，灰线是 20 条可能的真实未来路径。均值为 0。</p>
+  <div class="controls" id="ctl-fc"></div>
+  <div class="sc-chart" id="ch-fc"></div>
+  <div id="ro-fc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>$\phi=0.9$：点几次「重新采样」，找一条终点离 0 较远的路径，看预测线多快回到 0。区间最终有多宽？</li>
+      <li>$\phi=1$：预测线与区间变成什么形状？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>平稳 AR(1) 的预测按 $\phi^h$ 指数回到均值，$\phi=0.9$ 时大约每 6.6 期走完剩下路程的一半。区间宽度收敛到 $\pm1.96/\sqrt{1-\phi^2}$，这里是 $\pm4.5$。旧冲击会消失，所以不确定性不会无限累积。很远的预测，就是序列平时的分布。</li>
+      <li>随机游走的预测是一条水平线，区间按 $\sqrt h$ 一直张开，到 60 期已经是 $\pm15$ 左右。长期预测几乎没有信息。</li>
+      <li>两种情形下，对任何一个未来时点，平均约 95% 的灰色路径落在阴影内。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.6 单位根检验</h3>
+<p>$\phi\lt1$（例如 0.95）的序列会回到均值，$\phi=1$ 的随机游走没有均值可回。可是一年的数据画出来，两者看上去差不多。怎么用检验来区分？</p>
+<p>自然的想法是做回归。以 AR(1) $y_t=\alpha+\phi y_{t-1}+\varepsilon_t$ 为例，两边都减去 $y_{t-1}$，得到：</p>
+$$\Delta y_t=\alpha+\gamma y_{t-1}+\varepsilon_t,\qquad \gamma=\phi-1$$
+<p>这里的 $\gamma$ 是回归系数，和前面表示自协方差的 $\gamma_k$ 不是一回事。它的意思是：昨天的位置每高出 1，今天的变动平均会改变多少。例如 $\phi=0.95$ 时 $\gamma=-0.05$，昨天每高出 1，今天平均往回走 0.05。$\gamma=0$ 表示没有拉力，就是单位根；$\gamma$ 越负，橡皮筋拉得越紧。所以检验 $H_0:\gamma=0$（单位根）对 $H_1:\gamma\lt0$（平稳），看 $\hat\gamma$ 的 $t$ 统计量够不够负。这就是 Dickey–Fuller 检验，简称 DF 检验。</p>
+<p>问题在于：<strong>原假设下 $t$ 统计量不服从 $t$ 分布或正态分布</strong>，查平常的临界值会错得很厉害。原因是，在原假设下，解释变量 $y_{t-1}$ 自己就是随机游走，方差一直在涨，平常推导正态分布时用的大数定律和中心极限定理都不再适用。</p>
+<p>那它服从什么分布？推导的思路是：先把 $\hat\gamma$ 写成一个分数，再分别看分母和分子在 $n$ 很大时趋向什么，最后合成 $t$ 统计量。为了简单，先不带常数项，并设 $y_0=0$。需要一个新工具，叫布朗运动，记作 $W(r)$，$r$ 从 0 走到 1。把 $n$ 步的随机游走横向压缩到 $[0,1]$，纵向除以 $\sigma\sqrt n$，$n$ 越来越大时，整条路径的分布就趋近 $W$。它是中心极限定理的「整条曲线」版本，叫泛函中心极限定理，D03 会细讲。这里只要知道两点：$W$ 是一条随机的曲线，终点 $W(1)$ 服从 $\N(0,1)$。下面的 $\Rightarrow$ 表示分布趋近（依分布收敛）。</p>
+<div class="derive">
+$$
+\begin{aligned}
+n\hat\gamma &= \frac{n^{-1}\sum y_{t-1}\varepsilon_t}{n^{-2}\sum y_{t-1}^2} && \text{(无常数项时) OLS 公式 }\hat\gamma=\tfrac{\sum y_{t-1}\Delta y_t}{\sum y_{t-1}^2}\text{，原假设下 }\Delta y_t=\varepsilon_t\text{；上下同除以 }n^2 \\
+n^{-2}\textstyle\sum y_{t-1}^2 &\Rightarrow \sigma^2\int_0^1W(r)^2\,dr && y_{\lfloor rn\rfloor}/\sqrt n\Rightarrow\sigma W(r)\text{（泛函 CLT）；求和再除以 }n\text{ 就成了积分} \\
+n^{-1}\textstyle\sum y_{t-1}\varepsilon_t &\Rightarrow \tfrac{\sigma^2}{2}\big(W(1)^2-1\big) && y_t^2=y_{t-1}^2+2y_{t-1}\varepsilon_t+\varepsilon_t^2\text{ 求和，见下文} \\
+t_{\hat\gamma} &\Rightarrow \frac{\tfrac12(W(1)^2-1)}{\sqrt{\int_0^1W^2}} && t_{\hat\gamma}=\tfrac{\sum y_{t-1}\varepsilon_t}{\hat\sigma\sqrt{\sum y_{t-1}^2}}\text{，代入上面两行，}\sigma\text{ 全部约掉。Dickey–Fuller 分布：偏左、非正态}
+\end{aligned}
+$$
+</div>
+<p>第 2 行和第 3 行各补一步。第 2 行的 $n^2$ 要拆成两个 $n$ 来用：</p>
+$$\frac1{n^2}\sum y_{t-1}^2=\frac1n\sum\Big(\frac{y_{t-1}}{\sqrt n}\Big)^2$$
+<p>一个 $n$ 放进平方里，把路径的高度压到 $\sigma W$ 的尺度。另一个 $\frac1n$ 是压缩之后每一步在横轴上的宽度。高度的平方乘宽度，再加起来，就是曲线 $\sigma^2W(r)^2$ 下面的面积，也就是积分。式子里的 $\lfloor rn\rfloor$ 是 $rn$ 向下取整，表示走到全程的比例 $r$ 时是第几步。例如 $n=250$、$r=0.5$，就是第 125 步。</p>
+<p>再看第 3 行。把 $y_t^2=y_{t-1}^2+2y_{t-1}\varepsilon_t+\varepsilon_t^2$ 从 $t=1$ 加到 $n$，左右两边的 $y^2$ 大部分抵消，只剩终点，移项得：</p>
+$$\frac1n\sum y_{t-1}\varepsilon_t=\frac12\Big(\frac{y_n^2}{n}-\frac1n\sum\varepsilon_t^2\Big)$$
+<p>右边第一项趋于 $\sigma^2W(1)^2$，第二项由大数定律趋于 $\sigma^2$，正是第 3 行。</p>
+<p>从最后一行能直接看出为什么偏左。分母是平方根，总是正的，所以 $t$ 是正是负，只看分子 $W(1)^2-1$。$W(1)$ 是标准正态，落在 $-1$ 和 1 之间的概率约 68%，这时分子是负的。所以就算真的是随机游走，也有约三分之二的时候会得到负的 $\hat\gamma$，看上去像在回归。带上常数项之后，偏得更厉害。</p>
+<p>由此得到三个实际后果：</p>
+<ul>
+  <li><strong>临界值要换。</strong>换成多少，取决于回归里放了什么。如果序列没有明显的长期趋势，例如价差、利率，回归里放常数项，5% 临界值约为 $-2.86$（而非 $-1.645$）。如果序列有明显的上升或下降趋势，例如股指的对数价格，还要再放一个时间趋势，临界值约为 $-3.41$。</li>
+  <li><strong>$\hat\gamma$ 收敛得特别快。</strong>第 1 行说，$\hat\gamma$ 要乘以 $n$ 才有稳定的分布，所以它的误差按 $1/n$ 缩小，而平常的回归系数是 $1/\sqrt n$。这叫「超相合」。原因是随机游走散得很开，解释变量的波动特别大。但快归快，它的极限分布仍然偏向负值。</li>
+  <li><strong>前后相关要先吸收掉。</strong>如果 $\Delta y_t$ 本身还有短期自相关，$\varepsilon_t$ 就不是白噪声，上面的临界值也不对。<strong id="gl-2">增广 DF 检验</strong>（ADF）的办法是在回归中加入 $\Delta y_{t-1},\dots,\Delta y_{t-k}$，让它们吸收短期自相关。检验的仍是 $\gamma$，样本较大时临界值不变。</li>
+</ul>
+<p>算一次。用 $n=250$ 天的价差做带常数的 DF 回归，假设得到 $\hat\gamma=-0.05$，标准误 0.02，$t=-0.05/0.02=-2.5$。按正态的 $-1.645$，会说「显著，价差会回归」。按正确的 $-2.86$，还不能拒绝单位根。</p>
+<p>ADF 的原假设是「有单位根」，拒绝不了时，可能真有单位根，也可能只是数据不够。KPSS 检验把原假设反过来（$H_0$：平稳），常与 ADF 搭配使用。两个检验合起来有四种结果：</p>
+<ul>
+<li>ADF 拒绝，KPSS 不拒绝：都指向平稳。</li>
+<li>ADF 不拒绝，KPSS 拒绝：都指向单位根。</li>
+<li>两个都不拒绝：多半是数据太少，分不清。</li>
+<li>两个都拒绝：可能是模型设定有问题。例如中间有结构突变，也就是均值突然换了水平；或者自相关没有吸收干净。</li>
+</ul>
+
+<div class="viz" id="viz-df">
+  <p class="viz-title"><span class="viz-no">图 6</span>Dickey–Fuller 分布与检验功效</p>
+  <p class="viz-desc">这张图回答两件事：用错临界值会误报多少，用对临界值又能查出多少。每次生成一条长度为 $n$ 的 AR(1) 序列，$\phi$ 由滑块给定，做带常数的 DF 回归，记下 $t_{\hat\gamma}$，重复 2000 次，画成直方图。横轴是 $t$，纵轴是密度。$\phi=1$ 时，直方图就是原假设下的分布（DF 零分布）。橙线是 $\N(0,1)$ 的密度，两条竖线是 DF 5% 临界值 $-2.86$ 与正态临界值 $-1.645$。竖线左边的面积，就是拒绝率。</p>
+  <div class="controls" id="ctl-df"></div>
+  <div class="sc-chart" id="ch-df"></div>
+  <div id="ro-df"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「真实 $\phi$」设为 1：直方图的中心在哪里？用 $-1.645$ 作临界值，会错误拒绝多少次？</li>
+      <li>$\phi=0.95$，$n=250$（约一年日数据）：检验能识别出平稳性的概率是多少？把 $n$ 加到 1000 呢？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>DF 零分布的中心约为 $-1.5$，比橙色的正态曲线明显偏左。所以 $-1.645$ 离中心很近，一点也不极端。误用它，约 46% 的随机游走会被「判定为平稳」，而不是 5%。</li>
+      <li>$\phi=0.95$（半衰期约 13.5 天）时，一年数据的功效只有约 50%，跟抛硬币差不多。拉力每天只有 5%，一年里来回不了几趟，和随机游走很难分开。$n$ 加到 1000，几乎每次都能查出来。</li>
+      <li>所以「不能拒绝单位根」不等于「是随机游走」。$\phi$ 接近 1 时，单位根检验的功效很低，不拒绝常常只是数据不够。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.7 伪回归</h3>
+<p>单位根还会在另一个地方骗人。Granger 和 Newbold（1974）发现了一件怪事。拿两个<em>相互独立</em>的随机游走，直接用一个对另一个做回归，$t$ 检验经常「高度显著」，$R^2$ 也不小。这种「显著」是假的，所以叫伪回归。用价格本身、而不是用涨跌来做的回归，叫水平回归。</p>
+<p>先看直觉。随机游走会长时间待在高处或低处。两条各走各的路，在同一段时间里，总会碰巧一起往上，或者一个往上、一个往下。画成散点图，就像有关系。</p>
+<p>再看统计上错在哪里。真实的斜率是 0，所以残差里仍然装着整个 $y$ 的漂移，残差本身也是 I(1) 的，前后严重自相关。A11 的经典标准误假设误差前后不相关，把 250 个观测当成 250 份独立的信息，实际上远没有那么多。算出的标准误太小，$t$ 就太大。更糟的是，数据越多越错：随着 $n$ 增大，$|t|$ 以 $\sqrt n$ 的速度发散，也就是 $n$ 变成 4 倍，$|t|$ 大约变成 2 倍。</p>
+<p>换一个标准误行不行？Newey–West 标准误（A11）允许误差前后相关，但要求隔得越远，相关越小，最后消失。这里的残差自己就像随机游走，不满足这个要求。所以换了之后，误报率仍然远高于 5%，而且样本越大误报越多。</p>
+<p>对策有两个。第一，对 I(1) 变量先差分，用收益对收益做回归。第二，如果确实关心两个价格的长期关系，就检验它们是否<strong>协整</strong>，也就是能不能找到一个平稳的线性组合（A15）。</p>
+
+<div class="viz" id="viz-spur">
+  <p class="viz-title"><span class="viz-no">图 7</span>伪回归：两个毫不相关的随机游走</p>
+  <p class="viz-desc">这张图让你亲手制造「显著」的假关系。$y$ 与 $x$ 是相互独立的随机游走。左图是两条序列随时间的走势。右图横轴是 $x$，纵轴是 $y$，直线是 OLS 回归线。读数的前半句是眼前这一条样本，后半句的拒绝率来自 1000 次模拟。</p>
+  <div class="controls" id="ctl-spur"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-spur-t"></div>
+    <div class="sc-chart" id="ch-spur-s"></div>
+  </div>
+  <div id="ro-spur"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「水平回归」下多次重新采样，看读数里的 $t$ 统计量。</li>
+      <li>切换到「差分后回归」：结论变了吗？</li>
+      <li>切回「水平回归」，把 $n$ 从 100 加到 2000：拒绝率如何变化？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>第一条样本的 $t$ 不一定大，但多采样几次就会看到，$|t|$ 常常达到 5、10 甚至更大。号称误报率 5% 的检验，约 85% 的时候都拒绝。</li>
+      <li>$n$ 越大越糟：$n=100$ 时拒绝率约 77%，$n=2000$ 时约 95%。加数据救不了这个问题，因为毛病不在样本太少，而在残差自己也到处漂。</li>
+      <li>差分后回归恢复正常：拒绝率约 5%，$R^2\approx0$。差分去掉了累积的漂移，剩下的是互不相关的冲击，标准误又对了。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-a14">
+  <summary>验证：AR / MA 的矩与 ACF、Yule–Walker、PACF 截尾、预测方差、DF 临界值、伪回归与习题数值</summary>
+  <p class="verify-intro muted">理论公式与页面内的模拟、数值级数（$\psi$ 权重）对照；模拟用固定种子；Python 参考值来自 <code>code/A14_time_series_1.py</code>（numpy / scipy）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<p>为什么 ARMA 这么简单的模型，却能用在各种各样的平稳序列上？Wold 分解定理给了理由。</p>
+<div class="box thm" id="fx-4">
+  <div class="box-title">Wold 分解定理</div>
+  <p style="margin:0">任何零均值、弱平稳、纯非确定性的序列都可以写成 $x_t=\sum_{j\ge0}\psi_j\varepsilon_{t-j}$，$\psi_0=1$，$\sum\psi_j^2\lt\infty$，$\varepsilon_t$ 为用过去的值对 $x_t$ 做最佳线性预测的一步误差（白噪声）。ARMA 模型就是用少量参数近似这个无穷 MA 表示：$\psi(z)=\Theta(z)/\Phi(z)$。</p>
+</div>
+<p>定理说：不管一个平稳序列看起来多复杂，都能写成「现在和过去的冲击的加权和」，$\psi_j$ 是 $j$ 期之前那个冲击的权重。「纯非确定性」是说，序列里没有可以从很久以前就完全预测出来的成分，例如一条正弦波，它的高低和起点一开始就随机定好，之后永远照样重复。</p>
+<p>麻烦是权重有无穷多个，不可能一个个估。ARMA 的作用，是用几个参数生成一整串权重。AR(1) 只用一个 $\phi$，就给出了 $1,\phi,\phi^2,\phi^3,\dots$。式子 $\psi(z)=\Theta(z)/\Phi(z)$ 是它的一般写法：把 $\frac1{1-\phi z}$ 按等比数列展开成 $1+\phi z+\phi^2z^2+\dots$，各项的系数就是这些权重。</p>
+<div class="box prop" id="fx-5">
+  <div class="box-title">AR / 随机游走的关键数字</div>
+  <ul style="margin:0">
+    <li>AR(1)：$\Var=\sigma^2/(1-\phi^2)$，$\rho_k=\phi^k$，半衰期 $\ln0.5/\ln\phi$；样本均值的长期方差 $\frac{\sigma^2}{(1-\phi)^2}$（A06）。</li>
+    <li>随机游走：$\Var(y_t)=t\sigma^2$；$h$ 期收益的方差 $h\sigma^2$。这就是「波动率按 $\sqrt h$ 缩放」的前提。若收益有正（负）自相关，$h$ 期收益的方差大于（小于）$h\sigma^2$（方差比检验）。</li>
+    <li>单位根下 OLS 估计 $\hat\phi$ 超相合（$1/n$ 速度），但小样本向下偏（约 $-5.4/n$，带常数时）。</li>
+  </ul>
+</div>
+<p>框里有三处需要多说一句：</p>
+<ul>
+  <li><strong>长期方差</strong>用来算样本均值有多准。$n$ 较大时，$\bar x$ 的方差约等于长期方差除以 $n$。$\phi=0.5$、$\sigma=1$ 时，长期方差是 $1/0.25=4$，是序列自己的方差 1.333 的 3 倍。如果忘了前后相关，直接用 1.333 去算，均值的标准误就会小到只有应有的 $1/\sqrt3$，约 58%。</li>
+  <li><strong>波动率乘以 $\sqrt h$</strong> 只在各期收益互不相关、方差相同时成立。日波动率 2%，25 天的波动率就是 $2\%\times5=10\%$。如果收益有正自相关，涨了容易接着涨，多天累积的波动会比 10% 大。用 $h$ 期收益的实际方差除以 $h\sigma^2$，看比值离 1 多远，这就是方差比检验。</li>
+  <li><strong>向下偏</strong>的意思是：真值明明是 1，估出来平均比 1 小。$n=250$ 时，平均约为 $1-5.4/250=0.9784$。把 0.9784 代进半衰期公式，约 32 个交易日，也就是一个半月左右。所以从一年的数据里估出「半衰期一个半月」，完全可能只是一条随机游走。</li>
+</ul>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>先问数据是哪一类，再选做法：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>情形</th><th>做法</th><th>注意</th></tr></thead>
+<tbody>
+<tr><td>价格 / 汇率 / 指数的水平值</td><td>取对数差分，变成收益后再建模</td><td>不要直接用水平值做回归或算相关，会得到伪回归</td></tr>
+<tr><td>价差、利率、估值比率</td><td>用 AR(1) 估计回归速度与半衰期；用 ADF 检验有没有单位根</td><td>$\phi$ 接近 1 时功效低，很难下结论；样本期内均值可能突然换了水平（结构突变）</td></tr>
+<tr><td>日收益的均值预测</td><td>可以试 AR，但系数通常很小（$|\rho_1|\lt0.05$）</td><td>统计显著 ≠ 扣除成本后有利可图；试了很多个信号，还要考虑多重检验（A09）</td></tr>
+<tr><td>收益的方差 / 绝对收益</td><td>用专门预测波动大小的 GARCH 模型（A15）</td><td>这类数据的 ACF 显著，而且很多期之后仍然不小，这是波动率聚集。ARMA 描述的是平均水平，不管波动大小</td></tr>
+<tr><td>多个相关序列</td><td>向量自回归（VAR）、协整（A15）</td><td>单变量 ARMA 只看自己的过去，会漏掉别的序列带来的信息</td></tr>
+<tr><td>复杂非线性、大量协变量</td><td>树模型，或者循环神经网络（RNN）、Transformer 这类神经网络（B07、B14–B15）</td><td>先拿 AR 当基准比一比，它常常很难被打败</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<p>本章用到的工具，前面大多见过：</p>
+<ul>
+  <li>AR($p$) 就是把 $x_t$ 对它自己的滞后值做线性回归（A11）。</li>
+  <li>假设冲击服从正态分布来估计 ARMA，就是 A07 的最大似然估计（MLE）。</li>
+  <li>Ljung–Box 是一种 $\chi^2$ 检验，和 A08 里的那一类一样，看统计量是不是大得不像碰巧。</li>
+  <li>A06 的长期方差、A10 的块 Bootstrap（一次重抽连续的一整段，而不是单个观测），都是为了处理本章讨论的前后相关。</li>
+</ul>
+<p>往后有三个方向：</p>
+<ul>
+  <li>A15 把「预测平均水平」推广到「预测波动」（GARCH 模型），又从一个序列推广到多个序列（VAR、协整）。</li>
+  <li>B14 的循环神经网络，同样是用旧状态加新输入算出新状态，只是把 AR 的线性规则换成了可以学习的非线性规则。</li>
+  <li>给时间序列模型做交叉验证，必须尊重时间顺序，只能用过去预测未来（B02、B18）。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>A14 在全课中的位置</p>
+  <p class="viz-desc">这张图画出本章和哪些章有联系。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「A15」与「B14」：预测平均水平的模型，被推广到了哪两个方向？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>A15：从预测平均水平到预测方差，从单变量到多变量。B14：从线性的更新规则到非线性的更新规则。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>这段代码用模拟数据核对本章的结论，共九组，编号和输出里的 [1] 到 [9] 对应：平稳与非平稳序列的方差；AR(2) 与 MA(1) 的样本 / 理论 ACF、PACF；用 AIC / BIC 选阶；MA(1) 的条件平方和估计；Ljung–Box 诊断；Dickey–Fuller 零分布；DF 检验的功效；伪回归；预测方差。完整脚本见 <a href="code/A14_time_series_1.py"><code>code/A14_time_series_1.py</code></a>。</p>
+<pre><code class="language-python" id="code-a14">"""A14 时间序列 I —— 平稳性、ACF/PACF、AR/MA/ARMA、模型选择、Ljung–Box、单位根检验、伪回归、预测。
+运行：python A14_time_series_1.py   （Python 3.13+，numpy、scipy）
+市场参数均为示意值，非真实数据。
+"""
+import numpy as np
+from scipy import stats, optimize
+
+rng = np.random.default_rng(14)
+
+
+def acf(x, K):
+    x = np.asarray(x) - np.mean(x)
+    g0 = x @ x
+    return np.array([x[: len(x) - k] @ x[k:] / g0 for k in range(K + 1)])
+
+
+def pacf_from_acf(r, K):
+    """Durbin–Levinson 递推：由自相关得到偏自相关 φ_kk。"""
+    phi = np.zeros((K + 1, K + 1)); out = [1.0]
+    for k in range(1, K + 1):
+        num = r[k] - sum(phi[k - 1, j] * r[k - j] for j in range(1, k))
+        den = 1 - sum(phi[k - 1, j] * r[j] for j in range(1, k))
+        phi[k, k] = num / den
+        for j in range(1, k):
+            phi[k, j] = phi[k - 1, j] - phi[k, k] * phi[k - 1, k - j]
+        out.append(phi[k, k])
+    return np.array(out)
+
+
+def simulate_arma(phi, theta, n, burn=500, sigma=1.0):
+    p, q = len(phi), len(theta)
+    e = sigma * rng.standard_normal(n + burn)
+    x = np.zeros(n + burn)
+    for t in range(n + burn):
+        x[t] = e[t] + sum(phi[i] * x[t - 1 - i] for i in range(p) if t - 1 - i &gt;= 0) \
+                    + sum(theta[j] * e[t - 1 - j] for j in range(q) if t - 1 - j &gt;= 0)
+    return x[burn:]
+
+
+def fit_ar_ols(x, p):
+    """AR(p) 带常数的 OLS；返回系数、残差、AIC、BIC（用同一有效样本 n − pmax 以便比较时另行处理）。"""
+    y = x[p:]
+    X = np.column_stack([np.ones(len(y))] + [x[p - i - 1: len(x) - i - 1] for i in range(p)])
+    b = np.linalg.lstsq(X, y, rcond=None)[0]
+    e = y - X @ b
+    return b, e
+
+
+# ---------- 1. 平稳 vs 非平稳：方差随时间 ----------
+paths_ar = np.array([simulate_arma([0.9], [], 400, burn=0) for _ in range(2000)])
+paths_rw = np.cumsum(rng.standard_normal((2000, 400)), axis=1)
+print(f"[1] 2000 条路径在 t = 50/400 的横截面方差：AR(1) φ=0.9：{paths_ar[:, 49].var():.2f} / {paths_ar[:, 399].var():.2f}"
+      f"（平稳方差 1/(1−0.81) = {1 / (1 - 0.81):.2f}）   随机游走：{paths_rw[:, 49].var():.1f} / {paths_rw[:, 399].var():.1f}（理论 t·σ²）")
+
+# ---------- 2. ACF / PACF：AR(2) 与 MA(1) ----------
+n = 2000
+x_ar2 = simulate_arma([0.5, 0.3], [], n)
+x_ma1 = simulate_arma([], [0.6], n)
+r_ar2, r_ma1 = acf(x_ar2, 5), acf(x_ma1, 5)
+# AR(2) 理论 ACF：Yule–Walker 递推 ρ1 = φ1/(1−φ2)，ρk = φ1 ρ_{k−1} + φ2 ρ_{k−2}
+rho = [1, 0.5 / (1 - 0.3)]
+for k in range(2, 6):
+    rho.append(0.5 * rho[-1] + 0.3 * rho[-2])
+print("[2] AR(2) φ = (0.5, 0.3)：样本 ACF " + " ".join(f"{v:.3f}" for v in r_ar2[1:]) + "   理论 " + " ".join(f"{v:.3f}" for v in rho[1:]))
+print("    AR(2) 样本 PACF " + " ".join(f"{v:+.3f}" for v in pacf_from_acf(r_ar2, 5)[1:]) + f"   （第 2 阶后截尾；±1.96/√n = ±{1.96 / np.sqrt(n):.3f}）")
+print(f"    MA(1) θ = 0.6：样本 ACF " + " ".join(f"{v:+.3f}" for v in r_ma1[1:]) + f"   理论 ρ1 = θ/(1+θ²) = {0.6 / 1.36:.3f}，k ≥ 2 为 0")
+
+# ---------- 3. 阶数选择：AIC / BIC ----------
+n = 500
+x = simulate_arma([0.5, 0.3], [], n)
+pmax = 8
+res = []
+for p in range(pmax + 1):
+    xx = x[pmax - p:]                                   # 所有模型使用同一组因变量 x[pmax:]
+    b, e = fit_ar_ols(xx, p)
+    m = len(e); s2 = e @ e / m
+    ll = -0.5 * m * (np.log(2 * np.pi * s2) + 1)
+    res.append((p, -2 * ll + 2 * (p + 2), -2 * ll + np.log(m) * (p + 2), b))
+best_aic = min(res, key=lambda r: r[1]); best_bic = min(res, key=lambda r: r[2])
+print(f"[3] 真实 AR(2)，n = {n}：AIC 选 p = {best_aic[0]}，BIC 选 p = {best_bic[0]}   AR(2) 的 OLS 系数 " +
+      ", ".join(f"{v:.3f}" for v in res[2][3][1:]) + f"   AIC: " + " ".join(f"{r[1]:.1f}" for r in res))
+
+# ---------- 4. MA(1) 的条件平方和估计；可逆性 ----------
+x = simulate_arma([], [0.6], 1000)
+def css(theta):
+    e = np.zeros_like(x)
+    for t in range(len(x)):
+        e[t] = x[t] - theta * (e[t - 1] if t &gt; 0 else 0)
+    return e @ e
+th_hat = optimize.minimize_scalar(css, bounds=(-0.99, 0.99), method="bounded").x
+print(f"[4] MA(1) θ = 0.6 的 CSS 估计 θ̂ = {th_hat:.4f}   θ 与 1/θ 给出相同的 ACF：θ/(1+θ²) = {0.6 / 1.36:.4f} = {(1 / 0.6) / (1 + 1 / 0.36):.4f}（只有 |θ| &lt; 1 的那个可逆）")
+
+# ---------- 5. Ljung–Box 检验 ----------
+def ljung_box(e, m):
+    n = len(e); r = acf(e, m)
+    Q = n * (n + 2) * np.sum(r[1:] ** 2 / (n - np.arange(1, m + 1)))
+    return Q, stats.chi2.sf(Q, m)
+x = simulate_arma([0.5, 0.3], [], 500)
+_, e1 = fit_ar_ols(x, 1)
+_, e2 = fit_ar_ols(x, 2)
+for name, e, dof in [("AR(1) 残差", e1, 10 - 1), ("AR(2) 残差", e2, 10 - 2)]:
+    Q, _ = ljung_box(e, 10)
+    print(f"[5] Ljung–Box（m = 10）{name}：Q = {Q:.2f}   p = {stats.chi2.sf(Q, dof):.4f}（自由度 m − p = {dof}）")
+
+# ---------- 6. Dickey–Fuller 分布：单位根下 t 统计量不是正态 ----------
+def df_t(y):
+    dy, ylag = np.diff(y), y[:-1]
+    X = np.c_[np.ones(len(dy)), ylag]
+    b, *_ = np.linalg.lstsq(X, dy, rcond=None)
+    e = dy - X @ b
+    s2 = e @ e / (len(dy) - 2)
+    se = np.sqrt(s2 * np.linalg.inv(X.T @ X)[1, 1])
+    return b[1] / se
+n, reps = 250, 20_000
+tdf = np.array([df_t(np.cumsum(rng.standard_normal(n))) for _ in range(reps)])
+q = np.quantile(tdf, [0.01, 0.05, 0.10])
+print(f"[6] 单位根下 DF t 统计量（带常数，n = {n}）：分位数 1%/5%/10% = {q[0]:.3f} / {q[1]:.3f} / {q[2]:.3f}"
+      f"（渐近 −3.43 / −2.86 / −2.57）   均值 {tdf.mean():.3f}   用正态临界值 −1.645 的拒绝率 {np.mean(tdf &lt; -1.645):.3f}")
+
+# ---------- 7. DF 检验的功效：近单位根很难与单位根区分 ----------
+for phi in [0.99, 0.95, 0.9, 0.8]:
+    rej = np.mean([df_t(simulate_arma([phi], [], 250)) &lt; -2.86 for _ in range(2000)])
+    print(f"[7] φ = {phi}，n = 250：DF 检验在 5% 水平拒绝单位根的比例（功效）{rej:.3f}   半衰期 ln 0.5/ln φ = {np.log(0.5) / np.log(phi):.1f} 期")
+
+# ---------- 8. 伪回归：两个独立随机游走 ----------
+rej_lvl, rej_dif, r2s = 0, 0, []
+for _ in range(5000):
+    a, b = np.cumsum(rng.standard_normal((2, 250)), axis=1)
+    for yy, xx, key in [(a, b, "lvl"), (np.diff(a), np.diff(b), "dif")]:
+        X = np.c_[np.ones(len(xx)), xx]
+        beta = np.linalg.lstsq(X, yy, rcond=None)[0]
+        e = yy - X @ beta
+        se = np.sqrt(e @ e / (len(yy) - 2) * np.linalg.inv(X.T @ X)[1, 1])
+        if abs(beta[1] / se) &gt; 1.96:
+            if key == "lvl": rej_lvl += 1
+            else: rej_dif += 1
+        if key == "lvl": r2s.append(1 - e @ e / np.sum((yy - yy.mean()) ** 2))
+print(f"[8] 两个独立随机游走（n = 250）：水平回归 |t| &gt; 1.96 的比例 {rej_lvl / 5000:.3f}，R² 中位数 {np.median(r2s):.3f}   差分后回归 {rej_dif / 5000:.3f}")
+
+# ---------- 9. 预测：AR(1) 与随机游走的预测区间 ----------
+phi, s = 0.9, 1.0
+for h in [1, 5, 20, 100]:
+    v_ar = s**2 * (1 - phi ** (2 * h)) / (1 - phi**2)
+    print(f"[9] h = {h:&gt;3}：AR(1) φ = 0.9 预测误差方差 {v_ar:.3f}（→ 平稳方差 {1 / (1 - phi**2):.3f}）   随机游走 {h * s**2:.0f}")</code></pre>
+<div class="code-out" id="out-a14">[1] 2000 条路径在 t = 50/400 的横截面方差：AR(1) φ=0.9：5.37 / 5.55（平稳方差 1/(1−0.81) = 5.26）   随机游走：47.9 / 382.3（理论 t·σ²）
+[2] AR(2) φ = (0.5, 0.3)：样本 ACF 0.713 0.664 0.555 0.473 0.404   理论 0.714 0.657 0.543 0.469 0.397
+    AR(2) 样本 PACF +0.713 +0.317 +0.013 -0.024 -0.001   （第 2 阶后截尾；±1.96/√n = ±0.044）
+    MA(1) θ = 0.6：样本 ACF +0.443 +0.005 -0.004 +0.019 +0.033   理论 ρ1 = θ/(1+θ²) = 0.441，k ≥ 2 为 0
+[3] 真实 AR(2)，n = 500：AIC 选 p = 3，BIC 选 p = 2   AR(2) 的 OLS 系数 0.500, 0.306   AIC: 1768.3 1403.3 1356.6 1355.1 1357.1 1358.9 1359.3 1361.3 1363.0
+[4] MA(1) θ = 0.6 的 CSS 估计 θ̂ = 0.6031   θ 与 1/θ 给出相同的 ACF：θ/(1+θ²) = 0.4412 = 0.4412（只有 |θ| &lt; 1 的那个可逆）
+[5] Ljung–Box（m = 10）AR(1) 残差：Q = 37.16   p = 0.0000（自由度 m − p = 9）
+[5] Ljung–Box（m = 10）AR(2) 残差：Q = 9.06   p = 0.3374（自由度 m − p = 8）
+[6] 单位根下 DF t 统计量（带常数，n = 250）：分位数 1%/5%/10% = -3.449 / -2.858 / -2.567（渐近 −3.43 / −2.86 / −2.57）   均值 -1.529   用正态临界值 −1.645 的拒绝率 0.456
+[7] φ = 0.99，n = 250：DF 检验在 5% 水平拒绝单位根的比例（功效）0.089   半衰期 ln 0.5/ln φ = 69.0 期
+[7] φ = 0.95，n = 250：DF 检验在 5% 水平拒绝单位根的比例（功效）0.481   半衰期 ln 0.5/ln φ = 13.5 期
+[7] φ = 0.9，n = 250：DF 检验在 5% 水平拒绝单位根的比例（功效）0.974   半衰期 ln 0.5/ln φ = 6.6 期
+[7] φ = 0.8，n = 250：DF 检验在 5% 水平拒绝单位根的比例（功效）1.000   半衰期 ln 0.5/ln φ = 3.1 期
+[8] 两个独立随机游走（n = 250）：水平回归 |t| &gt; 1.96 的比例 0.858，R² 中位数 0.175   差分后回归 0.051
+[9] h =   1：AR(1) φ = 0.9 预测误差方差 1.000（→ 平稳方差 5.263）   随机游走 1
+[9] h =   5：AR(1) φ = 0.9 预测误差方差 3.428（→ 平稳方差 5.263）   随机游走 5
+[9] h =  20：AR(1) φ = 0.9 预测误差方差 5.185（→ 平稳方差 5.263）   随机游走 20
+[9] h = 100：AR(1) φ = 0.9 预测误差方差 5.263（→ 平稳方差 5.263）   随机游走 100</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 同时跑 2000 条路径，看同一时刻各条路径之间的方差。AR(1) 在 $t=50$ 时就稳定在 $1/(1-\phi^2)\approx5.3$ 附近。随机游走从 48 增长到 382：时间变成 8 倍，方差也约为 8 倍，两者成正比。</li>
+  <li>[2] 识别表在样本里也看得出来。AR(2) 的 PACF 从第 3 阶起都在 $\pm0.044$ 以内；MA(1) 的 ACF 从第 2 阶起接近 0，同样在虚线以内。</li>
+  <li>[3] 真实阶数是 2。这一次 AIC 选了 3 阶，BIC 选了 2 阶，和图 4 中「AIC 倾向选大」的规律一致。</li>
+  <li>[4] 条件平方和估出 $\hat\theta=0.603$，很接近真值 0.6。$\theta$ 和 $1/\theta$ 的 ACF 完全相同，靠可逆性才能选定一个。</li>
+  <li>[5] 数据是 AR(2) 生成的。只用 AR(1) 去拟合，残差没有通过 Ljung–Box（$p\approx0$），说明还有记忆没抓住。换成 AR(2) 就通过了（$p=0.34$）。</li>
+  <li>[6] 模拟出的 DF 分位数与 $n$ 趋于无穷时的临界值相差不到 0.02，所以 250 个观测已经可以用 $-2.86$。误用 $-1.645$ 会把 46% 的随机游走判为平稳。</li>
+  <li>[7] $\phi$ 越接近 1 越难识别。半衰期 13.5 天的序列，一年日数据只有 48% 的概率被识别为平稳；半衰期 3.1 天的，几乎每次都能识别。</li>
+  <li>[8] 独立随机游走的水平回归，86% 的时候「显著」，$R^2$ 的中位数是 0.18。差分后拒绝率回到 5.1%，接近应有的 5%。</li>
+  <li>[9] AR(1) 的预测误差方差涨到 5.26 就停住，随机游走的方差等于 $h$，一直涨。这就是图 5 里两种阴影形状的来历。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>对价格水平计算相关系数或做回归。</strong>两个都在上涨的资产，价格的「相关性 0.9」可能完全来自各自的趋势，和彼此有没有关系无关，这是伪相关。应该用收益来算。</li>
+  <li><strong>「ADF 不能拒绝 ⇒ 序列是随机游走」。</strong>错在把「没有证据反对」当成「证明了」。$\phi$ 接近 1 但小于 1 时，检验的功效很低，不拒绝只说明现有的数据不足以区分。应该加长样本，同时看半衰期和它的不确定性。</li>
+  <li><strong>过度差分。</strong>有人觉得差分总没坏处，不管平不平稳都先差分一次。其实对已平稳的 ARMA 序列再差分，不管原来是哪一种，都会多出一个 $\theta=-1$ 的 MA 部分，人为造出原来没有的相关。最简单的例子是白噪声：差分后是 $\varepsilon_t-\varepsilon_{t-1}$，这是 $\theta=-1$ 的 MA(1)，第 1 阶 ACF 是 $\frac{-1}{1+1}=-0.5$。$\theta=-1$ 叫 MA 单位根，它不可逆，冲击倒推不出来，估计和预测都会变差。应该先检验，确实有单位根再差分。差分后如果第 1 阶 ACF 接近 $-0.5$，多半是差分过头了。但没看到 $-0.5$，不能说明没有过头：平稳的 AR(1) 差分后，第 1 阶 ACF 是 $-(1-\phi)/2$，$\phi=0.9$ 时只有 $-0.05$。</li>
+  <li><strong>忽视重叠观测。</strong>每天都算一次过去 20 日的收益，相邻两个数共用了 19 天，前后自然高度相关。就算日收益完全独立，算出来的序列也带有 MA(19) 结构。如果把它们当独立数据检验均值，$t$ 统计量会虚高约 $\sqrt{20}$ 倍，也就是约 4.5 倍。应该用 Newey–West 标准误（A11），或者只取不重叠的样本。</li>
+  <li><strong>用 ACF 显著性判断「可预测」。</strong>显著只说明相关不是 0，不说明它有多大。$\rho_1=0.03$ 在 $n=5000$ 时显著，因为虚线在 $\pm0.028$。但用昨天预测今天，$R^2=\rho_1^2$ 仅 0.09%。而且收益的 ACF 在不同市场状态下并不稳定。应该看样本外的预测效果，再扣掉交易成本。</li>
+  <li><strong>用随机划分做时间序列交叉验证。</strong>随机划分会把未来的数据放进训练集，等于偷看了答案。应该按时间顺序来，用过去训练、用未来检验，训练窗口可以固定长度往前滚动，也可以越来越长（B02、B18）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>判断下列序列通常是否平稳，并说明理由：(a) 标普 500 指数的对数水平；(b) 它的日对数收益；(c) 两只同行业股票的对数价差，也就是对数价格之差；(d) 日收益的平方。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：问两件事。均值、方差和前后相关会不会随时间变？冲击会不会消失？</p>
+    <p>(a) 不平稳，近似 I(1)。它像随机游走再加上一个长期向上的趋势，今天的涨跌会一直留在价格里。</p>
+    <p>(b) 平稳。它是 (a) 的差分，均值、方差大致稳定。波动确实有时大、有时小，但那是「知道最近行情之后」的条件方差在变；长期来看的无条件方差是有限而固定的，平稳只要求后者。</p>
+    <p>(c) 不一定，要检验（A15）。协整是说两个对数价格的某个组合不漂，但比例不一定是 1:1。如果平稳的组合正好是 1:1 相减，这个价差就平稳，会回到均值，这正是配对交易的基础。如果两者不协整，或者平稳的组合是别的比例，例如 $y-0.8x$，直接相减的价差就仍然会一直漂走。</p>
+    <p>(d) 通常平稳，但有很强的正自相关，大波动后面往往还是大波动（波动率聚集，A15）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>某价差每天按 $x_t=0.8x_{t-1}+\varepsilon_t$ 变化，这是 $\phi=0.8$ 的 AR(1)。新冲击 $\varepsilon_t$ 相互独立，服从均值 0、标准差 $\sigma=1$ 的正态分布。求 (a) 平稳方差；(b) 相隔 3 天的自相关 $\rho_3$；(c) 半衰期；(d) 今天 $x_T=3$，5 天后的预测值与 95% 预测区间。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：前三问直接用 3.2 节的公式，最后一问用 3.5 节的预测公式。</p>
+    <p>(a) $\frac{\sigma^2}{1-\phi^2}=1/(1-0.64)\approx2.778$。</p>
+    <p>(b) $\rho_3=\phi^3=0.8^3=0.512$。</p>
+    <p>(c) $\ln0.5/\ln0.8\approx3.11$ 天。</p>
+    <p>(d) 预测值是 $3\times0.8^5\approx0.983$。预测误差的方差是 $\frac{1-0.8^{10}}{1-0.64}\approx2.48$，标准差约 1.575。区间是 $0.983\pm1.96\times1.575=[-2.10,4.07]$。</p>
+    <p>含义：价差多半会从 3 收窄到 1 附近，但五天里的新冲击也不小，区间跨过了 0，所以不能保证它还是正的。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>MA(2) 模型是 $x_t=\varepsilon_t+\theta_1\varepsilon_{t-1}+\theta_2\varepsilon_{t-2}$，$\varepsilon_t$ 是方差为 $\sigma^2$ 的白噪声。记 $\gamma_k=\Cov(x_t,x_{t-k})$，求 $\gamma_0,\gamma_1,\gamma_2$，并说明 $\gamma_k=0\ (k\ge3)$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：不同时刻的冲击互不相关，协方差是 0。所以只要找出两边都出现的冲击，把它们的系数相乘，再乘 $\sigma^2$，加起来就行。</p>
+    $$
+    \begin{aligned}
+    \gamma_0 &= \sigma^2(1+\theta_1^2+\theta_2^2) && \text{三个冲击互不相关，方差相加} \\
+    \gamma_1 &= \Cov(\varepsilon_t+\theta_1\varepsilon_{t-1}+\theta_2\varepsilon_{t-2},\ \varepsilon_{t-1}+\theta_1\varepsilon_{t-2}+\theta_2\varepsilon_{t-3})=\sigma^2(\theta_1+\theta_1\theta_2) && \text{共享 }\varepsilon_{t-1},\varepsilon_{t-2} \\
+    \gamma_2 &= \sigma^2\theta_2 && \text{只共享 }\varepsilon_{t-2}\text{，系数 }\theta_2\times1 \\
+    \gamma_k &= 0\ (k\ge3) && \text{两个窗口 }\{t,t-1,t-2\}\text{ 与 }\{t-k,\dots\}\text{ 不重叠}
+    \end{aligned}
+    $$
+    <p>第 2 行里，$\varepsilon_{t-1}$ 两边的系数是 $\theta_1$ 和 1，$\varepsilon_{t-2}$ 两边的系数是 $\theta_2$ 和 $\theta_1$，相乘再相加就是 $\theta_1+\theta_1\theta_2$。</p>
+    <p>含义：MA(2) 只记得两期，ACF 在第 2 阶后截尾。同样的数法可以推广到 MA($q$)。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>AR(2) 模型 $x_t=\phi_1x_{t-1}+\phi_2x_{t-2}+\varepsilon_t$，$\phi_1=0.5,\phi_2=0.3$。(a) 检查是否平稳；(b) 用 Yule–Walker 方程求前两阶自相关 $\rho_1,\rho_2$；(c) 求特征根，也就是 $\lambda^2-\phi_1\lambda-\phi_2=0$ 的解。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：(a) 用三角形的三个不等式；(b) 先求 $\rho_1$，再往下递推；(c) 用二次方程求根公式，顺便验证 (a)。</p>
+    <p>(a) $\phi_1+\phi_2=0.8\lt1$，$\phi_2-\phi_1=-0.2\lt1$，$|\phi_2|=0.3\lt1$：三条都满足，平稳。</p>
+    <p>(b) $\rho_1=\phi_1/(1-\phi_2)=0.5/0.7\approx0.714$；$\rho_2=\phi_1\rho_1+\phi_2=0.357+0.3=0.657$。</p>
+    <p>(c) $\lambda^2-0.5\lambda-0.3=0$，$\lambda=\frac{0.5\pm\sqrt{0.25+1.2}}{2}$，也就是 $0.852$ 与 $-0.352$，都在单位圆内，和 (a) 一致。</p>
+    <p>含义：两个根都是实数，所以 ACF 不会像正弦波那样摆动。较大的根 0.852 决定长期的衰减速度，过几期之后，自相关每期大约乘以 0.85。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 5</div>
+  <p>AR(1) 模型是 $x_t=\phi x_{t-1}+\varepsilon_t$，冲击独立、均值 0、方差 $\sigma^2$。今天是 $T$，预测 $h$ 期之后。证明 $h$ 步预测误差方差为 $\sigma^2\frac{1-\phi^{2h}}{1-\phi^2}$，并说明 $\phi=1$ 时的极限。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：先把 $x_{T+h}$ 拆成「今天已经知道的部分」和「未来的冲击」。前者就是预测，后者就是误差。然后算误差的方差。下面 $\mathcal F_T$ 表示到 $T$ 为止知道的全部信息。</p>
+    $$
+    \begin{aligned}
+    x_{T+h} &= \phi^hx_T+\sum_{j=0}^{h-1}\phi^j\varepsilon_{T+h-j} && \text{从 }T\text{ 迭代 }h\text{ 步} \\
+    \hat x_{T+h\mid T} &= \phi^hx_T && \E[\varepsilon_{T+s}\mid\mathcal F_T]=0\ (s\ge1) \\
+    \Var(x_{T+h}-\hat x_{T+h\mid T}) &= \sigma^2\sum_{j=0}^{h-1}\phi^{2j}=\sigma^2\frac{1-\phi^{2h}}{1-\phi^2} && \text{冲击互不相关，方差相加；等比数列，公比 }\phi^2 \\
+    \lim_{\phi\to1}\frac{1-\phi^{2h}}{1-\phi^2} &= h && \text{洛必达，或直接 }\textstyle\sum_{j\lt h}1=h
+    \end{aligned}
+    $$
+    <p>含义：$\phi=1$ 时误差方差是 $h\sigma^2$，和随机游走的结果接得上。橡皮筋越来越松，预测区间就从「有上限」变成「一直张开」。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 6</div>
+  <p>你对一年（250 天）的配对价差做带常数的 ADF 检验，统计量 $-2.4$，5% 临界值是 $-2.86$，所以不能在 5% 水平拒绝单位根。同事说「价差不回归，放弃这个配对」。请评价。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：问一句，如果价差真的会回归，这个检验有多大机会发现？</p>
+    <p>机会不大。若真实 $\phi=0.95$（半衰期约 13.5 天，对配对交易很有吸引力），一年数据的 ADF 功效只有约 50%（图 6、Python [7]）。也就是说，就算价差真的回归，也有一半的可能拒绝不了。不能拒绝不等于接受，同事的结论下得太早。</p>
+    <p>但也不能反过来说「它会回归」。应该结合更长的样本、经济逻辑（两者是否受相同的基本面驱动）、半衰期的置信区间与样本外表现来判断。还要警惕反方向的错误：从很多配对里挑出来的「回归」，常在样本外失效（A09）。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 7</div>
+  <p>某策略有 $n=500$ 个日收益，相隔 1、2、3 天的样本自相关为 $\hat\rho_1=0.10,\hat\rho_2=0.05,\hat\rho_3=-0.04$。计算 $m=3$ 的 Ljung–Box 统计量 $Q=n(n+2)\sum_{k=1}^m\frac{\hat\rho_k^2}{n-k}$ 与近似 $p$ 值。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：把三个自相关平方后代入公式，再和 $\chi^2_3$ 比较。这里检验的是原始收益，不是模型的残差，所以自由度就是 3。</p>
+    $$Q=500\times502\times\Big(\frac{0.01}{499}+\frac{0.0025}{498}+\frac{0.0016}{497}\Big)\approx251000\times2.828\times10^{-5}\approx7.10$$
+    <p>$\chi^2_3$ 超过 7.10 的概率是 $p\approx0.069$，大于 5%，所以不能拒绝「前三阶自相关全为零」。</p>
+    <p>可是 $\hat\rho_1=0.10$ 单独看，已经超过 $1.96/\sqrt{500}=0.088$，为什么合起来反而不显著？把 $Q$ 拆开看：第 1 阶贡献约 5.03，第 2、3 阶合起来约 2.07。就算没有任何自相关，这两阶平均也会贡献 2 左右，所以 2.07 算不上新证据。但多检验两阶，5% 的门槛从 $\chi^2_1$ 的 3.84 升到了 $\chi^2_3$ 的 7.81。分数增加得少，门槛抬高得多，第 1 阶的信号就被冲淡了。所以联合检验与单个检验的结论可以不同。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§10.5.2 Time Series Forecasting：用 NYSE 交易量数据比较线性 AR 模型与 RNN，强调滞后特征的构造与时间顺序的训练 / 测试划分。</li>
+  <li><strong>ESL</strong>（2nd ed.）没有专门的时间序列章节；§7.10–7.12 的交叉验证与 Bootstrap 在相关数据下需要按本章的思路修改（块结构、时间顺序）。</li>
+  <li><strong>Murphy PML</strong>：第一卷未系统讨论 ARMA；续作 <em>Probabilistic Machine Learning: Advanced Topics</em>（2023）的状态空间模型一章（第 29 章）把 AR / ARMA 放进线性高斯状态空间与 Kalman 滤波框架。</li>
+  <li>补充（本章的主要参考）：Hamilton, <em>Time Series Analysis</em>（1994）第 3 章（ARMA）、第 4 章（预测）、第 17 章（单位根）；Tsay, <em>Analysis of Financial Time Series</em>（3rd ed.）第 2 章；Hyndman &amp; Athanasopoulos, <em>Forecasting: Principles and Practice</em>（3rd ed.）第 9 章 ARIMA（免费在线）。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ---------- 工具 ---------- */
+  function arma(R, phi, theta, n, burn = 300, x0 = null) { const p = phi.length, q = theta.length, N = n + burn, x = new Array(N).fill(0), e = Array.from({ length: N }, () => R.normal()); for (let t = 0; t < N; t++) { let v = e[t]; for (let i = 0; i < p; i++) if (t - 1 - i >= 0) v += phi[i] * x[t - 1 - i]; for (let j = 0; j < q; j++) if (t - 1 - j >= 0) v += theta[j] * e[t - 1 - j]; x[t] = v; } return x.slice(burn); }
+  function acf(x, K) { const n = x.length, m = M.mean(x); let g0 = 0; for (const v of x) g0 += (v - m) ** 2; return M.range(0, K + 1).map(k => { let s = 0; for (let t = k; t < n; t++) s += (x[t] - m) * (x[t - k] - m); return s / g0; }); }
+  function pacfFromAcf(r, K) { const out = [1]; let prev = []; for (let k = 1; k <= K; k++) { let num = r[k], den = 1; for (let j = 1; j < k; j++) { num -= prev[j] * r[k - j]; den -= prev[j] * r[j]; } const pk = num / den, cur = [0]; for (let j = 1; j < k; j++) cur[j] = prev[j] - pk * prev[k - j]; cur[k] = pk; out.push(pk); prev = cur; } return out; }
+  function psiWeights(phi, theta, J) { const psi = [1]; for (let j = 1; j <= J; j++) { let v = j <= theta.length ? theta[j - 1] : 0; for (let i = 1; i <= phi.length; i++) if (j - i >= 0) v += phi[i - 1] * psi[j - i]; psi.push(v); } return psi; }
+  function theoAcf(phi, theta, K) { const psi = psiWeights(phi, theta, 3000); const g = k => { let s = 0; for (let j = 0; j + k < psi.length; j++) s += psi[j] * psi[j + k]; return s; }; const g0 = g(0); return M.range(0, K + 1).map(k => g(k) / g0); }
+  function ar2Stationary(p1, p2) { return p1 + p2 < 1 && p2 - p1 < 1 && Math.abs(p2) < 1; }
+  function matInv(A) { const n = A.length, a = A.map((r, i) => [...r, ...M.range(0, n).map(j => (i === j ? 1 : 0))]); for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; const d = a[c][c]; for (let j = 0; j < 2 * n; j++) a[c][j] /= d; for (let r = 0; r < n; r++) if (r !== c) { const f = a[r][c]; if (f) for (let j = 0; j < 2 * n; j++) a[r][j] -= f * a[c][j]; } } return a.map(r => r.slice(n)); }
+  function ols(X, y) { const p = X[0].length, A = M.range(0, p).map(() => new Array(p).fill(0)), r = new Array(p).fill(0); for (let i = 0; i < X.length; i++) for (let a = 0; a < p; a++) { r[a] += X[i][a] * y[i]; for (let c = 0; c < p; c++) A[a][c] += X[i][a] * X[i][c]; } const Ai = matInv(A), b = Ai.map(row => row.reduce((s, v, j) => s + v * r[j], 0)); let rss = 0; for (let i = 0; i < X.length; i++) { const f = X[i].reduce((s, v, j) => s + v * b[j], 0); rss += (y[i] - f) ** 2; } return { b, rss, Ai }; }
+  function slr(x, y) { const n = x.length, mx = M.mean(x), my = M.mean(y); let sxy = 0, sxx = 0, syy = 0; for (let i = 0; i < n; i++) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) ** 2; syy += (y[i] - my) ** 2; } const b = sxy / sxx, a = my - b * mx, rss = syy - b * sxy, se = Math.sqrt(rss / (n - 2) / sxx); return { a, b, t: b / se, r2: 1 - rss / syy }; }
+  function dfT(y) { const dy = [], yl = []; for (let t = 1; t < y.length; t++) { dy.push(y[t] - y[t - 1]); yl.push(y[t - 1]); } return slr(yl, dy).t; }
+  function arPath(R, phi, n) { const x = [0]; for (let t = 1; t < n; t++) x.push(phi * x[t - 1] + R.normal()); return x; }
+  function aicSel(R, n, pmax = 8) { const x = arma(R, [0.5, 0.3], [], n + pmax), y = x.slice(pmax), out = []; for (let p = 0; p <= pmax; p++) { const X = y.map((_, i) => { const r = [1]; for (let j = 1; j <= p; j++) r.push(x[pmax + i - j]); return r; }); const o = ols(X, y), m = y.length, ll = -0.5 * m * (Math.log(2 * Math.PI * o.rss / m) + 1); out.push({ p, aic: -2 * ll + 2 * (p + 2), bic: -2 * ll + Math.log(m) * (p + 2) }); } return out; }
+
+  /* ====================== 图 1：AR(1) 路径 ====================== */
+  (function () {
+    const s = { phi: 0.9, paths: [], seeds: null }, T = 300, NP = 30;
+    const ro = SC.readout('ro-paths');
+    let seeder;
+    const gen = R => { s.eps = Array.from({ length: NP }, () => Array.from({ length: T }, () => R.normal())); };
+    const build = () => { s.paths = s.eps.map(e => { const x = [0]; for (let t = 1; t < T; t++) x.push(s.phi * x[t - 1] + e[t]); return x; }); };
+    SC.slider('ctl-paths', { label: '$\\phi$', min: -0.9, max: 1, step: 0.01, value: s.phi, onInput: v => { s.phi = v; build(); ch.update(); } });
+    seeder = SC.seedControl('ctl-paths', { seed: 14, fixed: false, onResample: R => { gen(R); build(); ch.update(); } });
+    gen(seeder.rng()); build();
+    const ch = SC.chart('ch-paths', P => {
+      const ts = M.range(0, T), v = ts.map(t => (Math.abs(s.phi) >= 1 ? t : (1 - s.phi ** (2 * t)) / (1 - s.phi * s.phi))), env = v.map(x => 2 * Math.sqrt(x));
+      const last = s.paths.map(p => p[T - 1]);
+      ro.set(`$\\phi=${s.phi}$ &nbsp;·&nbsp; ${Math.abs(s.phi) < 1 ? `平稳方差 $1/(1-\\phi^2)=${F(1 / (1 - s.phi * s.phi), 3)}$ &nbsp;·&nbsp; $\\rho_1=\\phi$ &nbsp;·&nbsp; 半衰期 $${s.phi > 0 ? F(Math.log(0.5) / Math.log(s.phi), 2) : '—'}$ 期` : '单位根：$\\Var(x_t)=t$，无平稳分布'} &nbsp;·&nbsp; 30 条路径在 $t=299$ 的样本方差 $${F(M.variance(last), 2)}$（理论 $${F(v[T - 1], 2)}$）`);
+      const lim = Math.max(4, env[T - 1] * 1.25);
+      return { data: [
+        ...s.paths.map((p, i) => ({ x: ts, y: p, line: { color: SC.alpha(P.c[0], 0.35), width: 1 }, showlegend: i === 0, name: 'AR(1) 路径', hoverinfo: 'skip' })),
+        { x: ts, y: env, line: { color: P.c[1], width: 2.5, dash: 'dash' }, name: '±2 sd 包络', hoverinfo: 'skip' },
+        { x: ts, y: env.map(v => -v), line: { color: P.c[1], width: 2.5, dash: 'dash' }, showlegend: false, hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.1 }, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: 'x_t' }, range: [-lim, lim] } } };
+    });
+  })();
+
+  /* ====================== 图 2：ACF / PACF ====================== */
+  const MODELS = {
+    ar1: { label: 'AR(1)', d: [0.7, 0], pars: (a, b) => ({ phi: [a], theta: [] }), desc: (a) => `$\\phi=${a}$` },
+    ar2: { label: 'AR(2)', d: [1.2, -0.5], pars: (a, b) => ({ phi: [a, b], theta: [] }), desc: (a, b) => `$\\phi_1=${a},\\ \\phi_2=${b}$` },
+    ma1: { label: 'MA(1)', d: [0.6, 0], pars: (a) => ({ phi: [], theta: [a] }), desc: (a) => `$\\theta=${a}$` },
+    ma2: { label: 'MA(2)', d: [0.6, 0.4], pars: (a, b) => ({ phi: [], theta: [a, b] }), desc: (a, b) => `$\\theta_1=${a},\\ \\theta_2=${b}$` },
+    arma11: { label: 'ARMA(1,1)', d: [0.7, 0.4], pars: (a, b) => ({ phi: [a], theta: [b] }), desc: (a, b) => `$\\phi=${a},\\ \\theta=${b}$` },
+  };
+  (function () {
+    const s = { m: 'ar2', a: 1.2, b: -0.5, n: 500, x: [], R: null };
+    const ro = SC.readout('ro-acf');
+    let seeder, slA, slB;
+    const ok = () => { const { phi } = MODELS[s.m].pars(s.a, s.b); return phi.length === 0 || (phi.length === 1 ? Math.abs(phi[0]) < 1 : ar2Stationary(phi[0], phi[1])); };
+    const gen = R => { s.R = R; const { phi, theta } = MODELS[s.m].pars(s.a, s.b); s.x = ok() ? arma(R.fork ? R : R, phi, theta, s.n) : []; };
+    SC.segmented('ctl-acf', { label: '模型', options: Object.entries(MODELS).map(([k, d]) => ({ value: k, label: d.label })), value: s.m, onChange: v => { s.m = v; [s.a, s.b] = MODELS[v].d; slA.set(s.a, false); slB.set(s.b, false); gen(seeder.rng()); up(); } });
+    slA = SC.slider('ctl-acf', { label: '参数 1', min: -1.9, max: 1.9, step: 0.05, value: s.a, onInput: v => { s.a = v; gen(seeder.rng()); up(); } });
+    slB = SC.slider('ctl-acf', { label: '参数 2', min: -0.95, max: 0.95, step: 0.05, value: s.b, onInput: v => { s.b = v; gen(seeder.rng()); up(); } });
+    SC.slider('ctl-acf', { label: '$n$', min: 50, max: 3000, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-acf', { seed: 21, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chX.update(); chA.update(); chP.update(); }
+    const K = 20, ks = M.range(1, K + 1);
+    const chX = SC.chart('ch-acf-x', P => ({ data: [{ x: M.range(0, s.x.length), y: s.x, line: { color: P.c[0], width: 1 }, name: '路径', hovertemplate: 't=%{x}<br>%{y:.3f}<extra></extra>' }], layout: { margin: { t: 10, b: 40 }, showlegend: false, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: 'x_t' } } } }));
+    const band = P => [{ x: [0.5, K + 0.5], y: [1.96 / Math.sqrt(s.n), 1.96 / Math.sqrt(s.n)], line: { color: P.ink2, width: 1.5, dash: 'dash' }, name: '±1.96/√n', hoverinfo: 'skip' }, { x: [0.5, K + 0.5], y: [-1.96 / Math.sqrt(s.n), -1.96 / Math.sqrt(s.n)], line: { color: P.ink2, width: 1.5, dash: 'dash' }, showlegend: false, hoverinfo: 'skip' }];
+    const chA = SC.chart('ch-acf-a', P => {
+      const { phi, theta } = MODELS[s.m].pars(s.a, s.b);
+      if (!ok()) { ro.set(`${MODELS[s.m].desc(s.a, s.b)}：<strong>不平稳</strong>（特征根在单位圆上或圆外），无法模拟平稳序列——调整参数。`); return { data: band(P), layout: { xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: 'ACF' }, range: [-1, 1] } } }; }
+      const r = acf(s.x, K), th = theoAcf(phi, theta, K), out = r.slice(1).filter(v => Math.abs(v) > 1.96 / Math.sqrt(s.n)).length;
+      ro.set(`${MODELS[s.m].label}：${MODELS[s.m].desc(s.a, s.b)} &nbsp;·&nbsp; 理论 $\\rho_1=${F(th[1], 3)}$，样本 $\\hat\\rho_1=${F(r[1], 3)}$ &nbsp;·&nbsp; 20 个滞后中越过虚线的样本 ACF：${out} 个 ${theta.length && theta.some(t => Math.abs(t) >= 1) ? ' &nbsp;·&nbsp; 注意：MA 部分不可逆' : ''}`);
+      return { data: [{ type: 'bar', x: ks, y: r.slice(1), marker: { color: SC.alpha(P.c[0], 0.7) }, name: '样本 ACF', hovertemplate: 'k=%{x}<br>%{y:.3f}<extra></extra>' }, { x: ks, y: th.slice(1), mode: 'markers', marker: { color: P.c[1], size: 8 }, name: '理论', hoverinfo: 'skip' }, ...band(P)],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: 'ACF' }, range: [-1, 1] } } };
+    });
+    const chP = SC.chart('ch-acf-p', P => {
+      if (!ok()) return { data: band(P), layout: { xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: 'PACF' }, range: [-1, 1] } } };
+      const { phi, theta } = MODELS[s.m].pars(s.a, s.b), r = pacfFromAcf(acf(s.x, K), K), th = pacfFromAcf(theoAcf(phi, theta, K), K);
+      return { data: [{ type: 'bar', x: ks, y: r.slice(1), marker: { color: SC.alpha(P.c[2], 0.7) }, name: '样本 PACF', hovertemplate: 'k=%{x}<br>%{y:.3f}<extra></extra>' }, { x: ks, y: th.slice(1), mode: 'markers', marker: { color: P.c[1], size: 8 }, name: '理论', hoverinfo: 'skip' }, ...band(P)],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '滞后 k' } }, yaxis: { title: { text: 'PACF' }, range: [-1, 1] } } };
+    });
+  })();
+
+  /* ====================== 图 3：AR(2) 三角形 ====================== */
+  (function () {
+    const s = { p1: 1.2, p2: -0.5 };
+    const ro = SC.readout('ro-tri');
+    SC.slider('ctl-tri', { label: '$\\phi_1$', min: -2, max: 2, step: 0.02, value: s.p1, onInput: v => { s.p1 = v; up(); } });
+    SC.slider('ctl-tri', { label: '$\\phi_2$', min: -1, max: 1, step: 0.02, value: s.p2, onInput: v => { s.p2 = v; up(); } });
+    function up() { chT.update(); chR.update(); }
+    const roots = () => { const d = s.p1 * s.p1 + 4 * s.p2; if (d >= 0) return [{ re: (s.p1 + Math.sqrt(d)) / 2, im: 0 }, { re: (s.p1 - Math.sqrt(d)) / 2, im: 0 }]; return [{ re: s.p1 / 2, im: Math.sqrt(-d) / 2 }, { re: s.p1 / 2, im: -Math.sqrt(-d) / 2 }]; };
+    const chT = SC.chart('ch-tri', P => {
+      const a = M.linspace(-2, 2, 200), st = ar2Stationary(s.p1, s.p2), rs = roots(), mod = rs.map(r => Math.hypot(r.re, r.im)), cplx = rs[0].im !== 0;
+      ro.set(`$(\\phi_1,\\phi_2)=(${s.p1},${s.p2})$：${st ? '<strong>平稳</strong>' : '<strong>不平稳</strong>'} &nbsp;·&nbsp; 特征根 ${cplx ? `$${F(rs[0].re, 3)}\\pm${F(Math.abs(rs[0].im), 3)}i$，模 $${F(mod[0], 3)}$，周期 $2\\pi/\\omega=${F(2 * Math.PI / Math.atan2(Math.abs(rs[0].im), rs[0].re), 2)}$` : `$${F(rs[0].re, 3)}$ 与 $${F(rs[1].re, 3)}$`} &nbsp;·&nbsp; ${st ? `理论 $\\rho_1=${F(s.p1 / (1 - s.p2), 3)}$` : ''}`);
+      return { data: [
+        { x: [-2, 0, 2, -2], y: [-1, 1, -1, -1], fill: 'toself', fillcolor: SC.alpha(P.c[0], 0.12), line: { color: P.c[0], width: 2 }, name: '平稳区域', hoverinfo: 'skip' },
+        { x: a, y: a.map(v => -v * v / 4), line: { color: P.c[3], width: 2, dash: 'dash' }, name: '实根 / 复根分界', hoverinfo: 'skip' },
+        { x: [s.p1], y: [s.p2], mode: 'markers', marker: { color: st ? P.c[1] : P.ink2, size: 13, line: { color: P.surface, width: 2 } }, name: '当前参数', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'φ₁' }, range: [-2.1, 2.1] }, yaxis: { title: { text: 'φ₂' }, range: [-1.1, 1.1] } } };
+    });
+    const chR = SC.chart('ch-roots', P => {
+      const th = M.linspace(0, 2 * Math.PI, 200), rs = roots(), st = ar2Stationary(s.p1, s.p2);
+      const data = [
+        { x: th.map(Math.cos), y: th.map(Math.sin), line: { color: P.ink2, width: 1.5 }, name: '单位圆', hoverinfo: 'skip' },
+        { x: rs.map(r => r.re), y: rs.map(r => r.im), mode: 'markers', marker: { color: st ? P.c[1] : P.ink2, size: 12, symbol: 'x', line: { width: 2 } }, name: '特征根 λ', hovertemplate: '%{x:.3f} + %{y:.3f}i<extra></extra>' },
+      ];
+      if (st) { const r = theoAcf([s.p1, s.p2], [], 24); data.push({ x: M.range(0, 25).map(k => -1.6 + 3.2 * k / 24), y: r.map(v => -1.55 + 0.35 * v), mode: 'lines+markers', line: { color: P.c[0], width: 1.5 }, marker: { size: 4 }, name: 'ACF（缩略，k = 0…24）', hoverinfo: 'skip' }); }
+      return { data, layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '实部' }, range: [-1.9, 1.9] }, yaxis: { title: { text: '虚部' }, range: [-1.95, 1.4], scaleanchor: 'x' } } };
+    });
+  })();
+
+  /* ====================== 图 4：AIC / BIC ====================== */
+  (function () {
+    const s = { n: 200, one: null, freq: null };
+    const ro = SC.readout('ro-aic');
+    let seeder;
+    const gen = R => { s.one = aicSel(R, s.n); const fa = new Array(9).fill(0), fb = new Array(9).fill(0); for (let r = 0; r < 200; r++) { const o = aicSel(R, s.n); fa[o.reduce((b, c) => (c.aic < b.aic ? c : b)).p]++; fb[o.reduce((b, c) => (c.bic < b.bic ? c : b)).p]++; } s.freq = { a: fa.map(v => v / 200), b: fb.map(v => v / 200) }; };
+    SC.slider('ctl-aic', { label: '$n$', min: 50, max: 1500, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-aic', { seed: 3, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chC.update(); chF.update(); }
+    const chC = SC.chart('ch-aic-c', P => {
+      const a0 = Math.min(...s.one.map(o => o.aic)), b0 = Math.min(...s.one.map(o => o.bic)), ps = s.one.map(o => o.p);
+      ro.set(`本样本：AIC 选 $p=${s.one.find(o => o.aic === a0).p}$，BIC 选 $p=${s.one.find(o => o.bic === b0).p}$ &nbsp;·&nbsp; 200 次中选中真阶数 2 的比例：AIC $${F(s.freq.a[2], 3)}$，BIC $${F(s.freq.b[2], 3)}$；选得过大（$p\\gt2$）：AIC $${F(s.freq.a.slice(3).reduce((x, y) => x + y, 0), 3)}$，BIC $${F(s.freq.b.slice(3).reduce((x, y) => x + y, 0), 3)}$`);
+      return { data: [
+        { x: ps, y: s.one.map(o => o.aic - a0), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, name: 'AIC − min', hovertemplate: 'p=%{x}<br>%{y:.2f}<extra></extra>' },
+        { x: ps, y: s.one.map(o => o.bic - b0), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, name: 'BIC − min', hovertemplate: 'p=%{x}<br>%{y:.2f}<extra></extra>' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'AR 阶数 p' }, dtick: 1 }, yaxis: { title: { text: '准则值 − 最小值' }, range: [0, 40] } } };
+    });
+    const chF = SC.chart('ch-aic-f', P => ({ data: [
+      { type: 'bar', x: M.range(0, 9).map(p => p - 0.2), y: s.freq.a, width: 0.38, marker: { color: P.c[0] }, name: 'AIC', customdata: M.range(0, 9), hovertemplate: 'p=%{customdata}<br>%{y:.3f}<extra>AIC</extra>' },
+      { type: 'bar', x: M.range(0, 9).map(p => p + 0.2), y: s.freq.b, width: 0.38, marker: { color: P.c[1] }, name: 'BIC', customdata: M.range(0, 9), hovertemplate: 'p=%{customdata}<br>%{y:.3f}<extra>BIC</extra>' },
+    ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '选中的阶数 p' }, dtick: 1 }, yaxis: { title: { text: '频率（200 次）' }, range: [0, 1] } } }));
+  })();
+
+  /* ====================== 图 5：预测 ====================== */
+  (function () {
+    const s = { phi: 0.9, obs: [], fut: [], e: null, ef: null }, T = 150, H = 60;
+    const ro = SC.readout('ro-fc');
+    let seeder;
+    const gen = R => { s.e = Array.from({ length: T }, () => R.normal()); s.ef = Array.from({ length: 20 }, () => Array.from({ length: H }, () => R.normal())); };
+    const build = () => { const x = [3]; for (let t = 1; t < T; t++) x.push(s.phi * x[t - 1] + s.e[t]); s.obs = x; s.fut = s.ef.map(e => { const f = [x[T - 1]]; for (let h = 0; h < H; h++) f.push(s.phi * f[h] + e[h]); return f; }); };
+    SC.slider('ctl-fc', { label: '$\\phi$', min: 0, max: 1, step: 0.01, value: s.phi, onInput: v => { s.phi = v; build(); ch.update(); } });
+    seeder = SC.seedControl('ctl-fc', { seed: 9, fixed: false, onResample: R => { gen(R); build(); ch.update(); } });
+    gen(seeder.rng()); build();
+    const ch = SC.chart('ch-fc', P => {
+      const xT = s.obs[T - 1], hs = M.range(0, H + 1), fc = hs.map(h => xT * s.phi ** h), vr = hs.map(h => (s.phi >= 1 ? h : (1 - s.phi ** (2 * h)) / (1 - s.phi * s.phi))), up_ = fc.map((v, i) => v + 1.96 * Math.sqrt(vr[i])), lo = fc.map((v, i) => v - 1.96 * Math.sqrt(vr[i]));
+      const inside = s.fut.filter(f => Math.abs(f[H] - fc[H]) <= 1.96 * Math.sqrt(vr[H])).length;
+      ro.set(`$x_T=${F(xT, 2)}$ &nbsp;·&nbsp; $h=10$：预测 $${F(fc[10], 3)}$，区间半宽 $${F(1.96 * Math.sqrt(vr[10]), 2)}$ &nbsp;·&nbsp; $h=60$：预测 $${F(fc[H], 3)}$，半宽 $${F(1.96 * Math.sqrt(vr[H]), 2)}$${s.phi < 1 ? `（极限 $1.96/\\sqrt{1-\\phi^2}=${F(1.96 / Math.sqrt(1 - s.phi * s.phi), 2)}$）` : ''} &nbsp;·&nbsp; 20 条未来路径在 $h=60$ 落入区间：${inside} 条`);
+      const tf = hs.map(h => T - 1 + h);
+      return { data: [
+        { x: [...tf, ...tf.slice().reverse()], y: [...up_, ...lo.slice().reverse()], fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.15), line: { width: 0 }, name: '95% 预测区间', hoverinfo: 'skip' },
+        ...s.fut.map((f, i) => ({ x: tf, y: f, line: { color: SC.alpha(P.ink2, 0.35), width: 1 }, showlegend: i === 0, name: '可能的未来路径', hoverinfo: 'skip' })),
+        { x: M.range(0, T), y: s.obs, line: { color: P.c[0], width: 2 }, name: '观测', hovertemplate: 't=%{x}<br>%{y:.2f}<extra></extra>' },
+        { x: tf, y: fc, line: { color: P.c[1], width: 3 }, name: '点预测', hovertemplate: 'h=%{customdata}<br>%{y:.3f}<extra></extra>', customdata: hs },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: 'x_t' } } } };
+    });
+  })();
+
+  /* ====================== 图 6：DF 分布 ====================== */
+  function dfSim(R, phi, n, reps) { const out = []; for (let r = 0; r < reps; r++) out.push(dfT(arPath(R, phi, n))); return out; }
+  (function () {
+    const s = { phi: 1, n: 250, t: [] };
+    const ro = SC.readout('ro-df');
+    let seeder;
+    const gen = R => { s.t = dfSim(R, s.phi, s.n, 2000); };
+    SC.slider('ctl-df', { label: '真实 $\\phi$', min: 0.8, max: 1, step: 0.005, value: s.phi, fmt: v => v.toFixed(3), onInput: v => { s.phi = v; gen(seeder.rng()); ch.update(); } });
+    SC.slider('ctl-df', { label: '$n$', min: 50, max: 2000, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); ch.update(); } });
+    seeder = SC.seedControl('ctl-df', { seed: 5, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-df', P => {
+      const h = M.histogram(s.t, -8, 3, 66), xs = M.linspace(-8, 3, 300), r1 = s.t.filter(v => v < -2.86).length / s.t.length, r2 = s.t.filter(v => v < -1.645).length / s.t.length;
+      ro.set(`$\\phi=${s.phi}$，$n=${s.n}$ ${s.phi < 1 ? `（半衰期 $${F(Math.log(0.5) / Math.log(s.phi), 1)}$ 期）` : '（单位根，原假设为真）'} &nbsp;·&nbsp; $t$ 的均值 $${F(M.mean(s.t), 3)}$，5% 分位数 $${F(M.quantile(s.t, 0.05), 3)}$ &nbsp;·&nbsp; 拒绝率：用 DF 临界值 $-2.86$ ${s.phi < 1 ? '（功效）' : '（水平）'} $${F(r1, 3)}$，误用 $-1.645$ $${F(r2, 3)}$`);
+      return { data: [
+        { type: 'bar', x: h.centers, y: h.density, width: h.width * 0.92, marker: { color: SC.alpha(P.c[0], 0.6) }, name: `模拟的 t（φ = ${s.phi}）`, hovertemplate: '%{x:.2f}<br>密度 %{y:.3f}<extra></extra>' },
+        { x: xs, y: xs.map(v => M.normPdf(v)), line: { color: P.c[1], width: 2.5 }, name: 'N(0,1)', hoverinfo: 'skip' },
+        { x: [-2.86, -2.86], y: [0, 0.6], line: { color: P.c[2], width: 2, dash: 'dash' }, name: 'DF 5%：−2.86', hoverinfo: 'skip' },
+        { x: [-1.645, -1.645], y: [0, 0.6], line: { color: P.ink2, width: 2, dash: 'dot' }, name: '正态 5%：−1.645', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: 'DF 检验统计量 t' }, range: [-8, 3] }, yaxis: { title: { text: '密度' }, range: [0, 0.6] } } };
+    });
+  })();
+
+  /* ====================== 图 7：伪回归 ====================== */
+  function spurRate(R, n, reps, diff) { let rej = 0; for (let r = 0; r < reps; r++) { let a = [0], b = [0]; for (let t = 1; t < n; t++) { a.push(a[t - 1] + R.normal()); b.push(b[t - 1] + R.normal()); } if (diff) { a = a.slice(1).map((v, i) => v - a[i]); b = b.slice(1).map((v, i) => v - b[i]); } if (Math.abs(slr(b, a).t) > 1.96) rej++; } return rej / reps; }
+  (function () {
+    const s = { n: 250, diff: false, y: [], x: [], rate: null };
+    const ro = SC.readout('ro-spur');
+    let seeder;
+    const gen = R => { s.y = [0]; s.x = [0]; for (let t = 1; t < s.n; t++) { s.y.push(s.y[t - 1] + R.normal()); s.x.push(s.x[t - 1] + R.normal()); } s.rate = spurRate(R, s.n, 1000, s.diff); };
+    SC.segmented('ctl-spur', { label: '回归', options: [{ value: 'lvl', label: '水平回归' }, { value: 'dif', label: '差分后回归' }], value: 'lvl', onChange: v => { s.diff = v === 'dif'; gen(seeder.rng()); up(); } });
+    SC.slider('ctl-spur', { label: '$n$', min: 50, max: 2000, step: 50, value: s.n, fmt: v => v.toFixed(0), onInput: v => { s.n = v; gen(seeder.rng()); up(); } });
+    seeder = SC.seedControl('ctl-spur', { seed: 8, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chT.update(); chS.update(); }
+    const series = () => (s.diff ? { y: s.y.slice(1).map((v, i) => v - s.y[i]), x: s.x.slice(1).map((v, i) => v - s.x[i]) } : { y: s.y, x: s.x });
+    const chT = SC.chart('ch-spur-t', P => { const d = series(), ts = M.range(0, d.y.length); return { data: [{ x: ts, y: d.y, line: { color: P.c[0], width: 1.5 }, name: s.diff ? 'Δy' : 'y' }, { x: ts, y: d.x, line: { color: P.c[1], width: 1.5 }, name: s.diff ? 'Δx' : 'x' }], layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '时间 t' } }, yaxis: { title: { text: s.diff ? '差分值' : '水平值' } } } }; });
+    const chS = SC.chart('ch-spur-s', P => {
+      const d = series(), o = slr(d.x, d.y), xr = [Math.min(...d.x), Math.max(...d.x)];
+      ro.set(`本样本：$\\hat\\beta=${F(o.b, 3)}$，$t=${F(o.t, 2)}$${Math.abs(o.t) > 1.96 ? '（「显著」）' : ''}，$R^2=${F(o.r2, 3)}$ &nbsp;·&nbsp; 1000 次模拟中 $|t|>1.96$ 的比例：$${F(s.rate, 3)}$（名义 0.05）`);
+      return { data: [{ x: d.x, y: d.y, mode: 'markers', marker: { color: SC.alpha(P.c[0], 0.45), size: 5 }, name: '观测', hovertemplate: '%{x:.2f}, %{y:.2f}<extra></extra>' }, { x: xr, y: xr.map(v => o.a + o.b * v), line: { color: P.c[1], width: 2.5 }, name: 'OLS', hoverinfo: 'skip' }],
+        layout: { legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: s.diff ? 'Δx' : 'x' } }, yaxis: { title: { text: s.diff ? 'Δy' : 'y' } } } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a06', label: 'A06 极限定理', x: 9, y: 18, chapter: 'A06', tip: '相关数据的 CLT：长期方差' },
+    { id: 'a10', label: 'A10 重抽样', x: 9, y: 50, chapter: 'A10', tip: '块 Bootstrap 处理序列相关' },
+    { id: 'a11', label: 'A11 线性回归', x: 9, y: 82, chapter: 'A11', tip: 'AR = 对滞后值回归；Newey–West' },
+    { id: 'self', label: 'A14 时间序列 I', x: 38, y: 50, self: true, tip: '平稳性、ARMA、单位根' },
+    { id: 'a15', label: 'A15 时间序列 II', x: 66, y: 18, chapter: 'A15', tip: 'GARCH（条件方差）、协整、VAR' },
+    { id: 'b02', label: 'B02 模型评估', x: 66, y: 50, chapter: 'B02', tip: '时间序列交叉验证：滚动窗口' },
+    { id: 'b14', label: 'B14 序列模型', x: 66, y: 82, chapter: 'B14', tip: 'RNN / LSTM：非线性状态更新' },
+    { id: 'b18', label: 'B18 金融 ML', x: 92, y: 50, chapter: 'B18', tip: '收益预测、标签构造、泄漏' },
+  ], [
+    { from: 'a06', to: 'self' }, { from: 'a10', to: 'self' }, { from: 'a11', to: 'self' },
+    { from: 'self', to: 'a15' }, { from: 'self', to: 'b02' }, { from: 'self', to: 'b14' }, { from: 'b02', to: 'b18' }, { from: 'b14', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-a14', () => {
+    const rows = [];
+    // AR(1) 理论
+    const th1 = theoAcf([0.8], [], 5);
+    rows.push({ name: 'AR(1)：$\\psi$ 权重计算的 $\\rho_3=\\phi^3$', analytic: 0.512, numeric: th1[3], tol: 1e-10 });
+    const psi = psiWeights([0.8], [], 3000);
+    rows.push({ name: 'AR(1)：$\\sum\\psi_j^2=1/(1-\\phi^2)$（习题 2a）', analytic: 1 / 0.36, numeric: psi.reduce((s, v) => s + v * v, 0), tol: 1e-9 });
+    rows.push({ name: '习题 2c：半衰期 $\\ln0.5/\\ln0.8$', analytic: 3.106, numeric: Math.log(0.5) / Math.log(0.8), tol: 5e-4 });
+    rows.push({ name: '习题 2d：预测 $3\\times0.8^5$', analytic: 0.983, numeric: 3 * 0.8 ** 5, tol: 5e-4 });
+    rows.push({ name: '习题 2d：预测方差 $(1-0.8^{10})/0.36$', analytic: 2.48, numeric: (1 - 0.8 ** 10) / 0.36, tol: 0.005 });
+    // 模拟检验 AR(1) 方差与 ACF
+    { const x = arma(SC.rng(51), [0.8], [], 200000); rows.push({ name: 'AR(1) 模拟：样本方差 ≈ 2.778', analytic: 1 / 0.36, numeric: M.variance(x), tol: 0.06 }); rows.push({ name: 'AR(1) 模拟：$\\hat\\rho_1\\approx0.8$', analytic: 0.8, numeric: acf(x, 1)[1], tol: 0.01 }); }
+    // MA(1)
+    const tm = theoAcf([], [0.6], 3);
+    rows.push({ name: 'MA(1)：$\\rho_1=\\theta/(1+\\theta^2)$', analytic: 0.6 / 1.36, numeric: tm[1], tol: 1e-12 });
+    rows.push({ name: 'MA(1)：$\\rho_2=0$', analytic: 0, numeric: tm[2], tol: 1e-12 });
+    rows.push({ name: 'MA(1)：$\\theta$ 与 $1/\\theta$ 的 $\\rho_1$ 相同', analytic: theoAcf([], [0.6], 1)[1], numeric: theoAcf([], [1 / 0.6], 1)[1], tol: 1e-12 });
+    // MA(2)（习题 3）
+    { const t1 = 0.6, t2 = 0.4, th = theoAcf([], [t1, t2], 3), g0 = 1 + t1 * t1 + t2 * t2; rows.push({ name: '习题 3：MA(2) $\\rho_1=(\\theta_1+\\theta_1\\theta_2)/\\gamma_0$', analytic: (t1 + t1 * t2) / g0, numeric: th[1], tol: 1e-12 }); rows.push({ name: '习题 3：MA(2) $\\rho_2=\\theta_2/\\gamma_0$，$\\rho_3=0$', analytic: t2 / g0, numeric: th[2] + Math.abs(th[3]), tol: 1e-12 }); }
+    // AR(2) Yule–Walker（习题 4）
+    { const th = theoAcf([0.5, 0.3], [], 5); rows.push({ name: '习题 4：AR(2) $\\rho_1=0.5/0.7$', analytic: 0.5 / 0.7, numeric: th[1], tol: 1e-9 }); rows.push({ name: '习题 4：$\\rho_2=\\phi_1\\rho_1+\\phi_2=0.657$', analytic: 0.5 * 0.5 / 0.7 + 0.3, numeric: th[2], tol: 1e-9 });
+      rows.push({ name: 'Python [2]：理论 $\\rho_5=0.397$', analytic: 0.397, numeric: th[5], tol: 5e-4 });
+      const pc = pacfFromAcf(th, 5); rows.push({ name: 'AR(2) 理论 PACF：$\\phi_{22}=\\phi_2$', analytic: 0.3, numeric: pc[2], tol: 1e-9 }); rows.push({ name: 'AR(2) 理论 PACF：$\\phi_{33}=0$', analytic: 0, numeric: pc[3], tol: 1e-9 });
+      rows.push({ name: '习题 4：特征根 0.852', analytic: 0.852, numeric: (0.5 + Math.sqrt(0.25 + 1.2)) / 2, tol: 5e-4 }); }
+    // 预测方差公式 vs 模拟
+    { const R = SC.rng(52), phi = 0.9, h = 5, N = 40000; let s2 = 0; for (let r = 0; r < N; r++) { let x = 0; for (let j = 0; j < h; j++) x = phi * x + R.normal(); s2 += x * x; } rows.push({ name: 'Python [9]：$h=5$ 预测误差方差 3.428（模拟）', analytic: (1 - phi ** 10) / (1 - phi * phi), numeric: s2 / N, tol: 4 * 3.428 * Math.sqrt(2 / N) }); }
+    // DF 临界值
+    { const t = dfSim(SC.rng(53), 1, 250, 6000); rows.push({ name: 'Python [6]：DF 5% 分位数 ≈ −2.86', analytic: -2.858, numeric: M.quantile(t, 0.05), tol: 0.07 }); rows.push({ name: 'Python [6]：误用 −1.645 的拒绝率 ≈ 0.456', analytic: 0.456, numeric: t.filter(v => v < -1.645).length / t.length, tol: 0.03 }); rows.push({ name: 'Python [6]：DF $t$ 均值 ≈ −1.53', analytic: -1.529, numeric: M.mean(t), tol: 0.05 }); }
+    { const t = dfSim(SC.rng(54), 0.95, 250, 3000); rows.push({ name: 'Python [7]：$\\phi=0.95$ 功效 ≈ 0.481', analytic: 0.481, numeric: t.filter(v => v < -2.86).length / t.length, tol: 0.04 }); }
+    // 伪回归
+    rows.push({ name: 'Python [8]：独立随机游走水平回归拒绝率 ≈ 0.858', analytic: 0.858, numeric: spurRate(SC.rng(55), 250, 2000, false), tol: 0.035 });
+    rows.push({ name: 'Python [8]：差分后拒绝率 ≈ 0.05', analytic: 0.051, numeric: spurRate(SC.rng(56), 250, 2000, true), tol: 0.02 });
+    // AIC 选择
+    { const R = SC.rng(57); let hit = 0; for (let r = 0; r < 200; r++) { const o = aicSel(R, 1000); if (o.reduce((b, c) => (c.bic < b.bic ? c : b)).p === 2) hit++; } rows.push({ name: '图 4：$n=1000$ 时 BIC 选中 $p=2$ 的比例 ≥ 0.9', analytic: 1, numeric: hit / 200 >= 0.9 ? 1 : 0, tol: 0, note: `比例 ${hit / 200}` }); }
+    // Ljung–Box（习题 7）
+    { const Q = 500 * 502 * (0.01 / 499 + 0.0025 / 498 + 0.0016 / 497); rows.push({ name: '习题 7：Ljung–Box $Q\\approx7.10$', analytic: 7.10, numeric: Q, tol: 0.005 }); rows.push({ name: '习题 7：$p\\approx0.069$', analytic: 0.069, numeric: 1 - M.chi2Cdf(Q, 3), tol: 0.001 }); rows.push({ name: '习题 7：$1.96/\\sqrt{500}=0.088$', analytic: 0.088, numeric: 1.96 / Math.sqrt(500), tol: 5e-4 }); }
+    // 过度差分
+    rows.push({ name: '误区 3：白噪声差分后 $\\rho_1=-0.5$', analytic: -0.5, numeric: theoAcf([], [-1], 1)[1], tol: 1e-12 });
+    // 半衰期（Python [7]）
+    rows.push({ name: 'Python [7]：$\\phi=0.95$ 半衰期 13.5', analytic: 13.5, numeric: Math.log(0.5) / Math.log(0.95), tol: 0.05 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>

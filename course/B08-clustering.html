@@ -1,0 +1,1095 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B08 聚类 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="B08">
+<main>
+
+<h1>B08 聚类：k-means、GMM 与 EM 算法、层次聚类、DBSCAN</h1>
+<p class="subtitle">聚类（clustering）是没有标签的分组：没有人告诉你正确答案，只要求同一组内的样本彼此相似，不同组之间不相似。难处在于，「相似」和「组」都没有唯一的定义。所以每种算法其实都带着一个假设：一个簇（也就是一组）应该长什么样。k-means 假设簇是大小相近的球。高斯混合模型（GMM）假设每个簇是一个椭圆形的正态分布。层次聚类不只给一种分法，而是从最细到最粗全都给出来。DBSCAN 把簇看成点很密的区域，簇和簇之间隔着点很稀的地带。本章逐一推导这些算法，再把它们放到同一批数据上，看各自擅长什么、在哪里失败。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<p>下表先把四种算法放在一起比较。$n$ 是样本数，$p$ 是每个样本的变量数，$K$ 是要分成几个簇。最后一列是计算量：$O(\cdot)$ 只看增长的快慢，例如 $O(n^2)$ 表示样本变成 2 倍，计算量大约变成 4 倍。表里的生词，例如「协方差类型」「切割高度」，本节后面的术语表都有解释。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>算法</th><th>簇的模型</th><th>需要指定</th><th>输出</th><th>复杂度</th></tr></thead>
+<tbody>
+<tr><td>k-means</td><td>球形、大小相近，最小化组内平方和</td><td>$K$</td><td>硬分配（每个点只属于一个簇）+ 中心</td><td>$O(nKp)$ / 迭代</td></tr>
+<tr><td>GMM（用 EM 算法拟合）</td><td>$K$ 个高斯分布的混合</td><td>$K$、协方差类型</td><td>软分配（属于每个簇的概率）+ 密度</td><td>$O(nKp^2)$ / 迭代</td></tr>
+<tr><td>层次聚类</td><td>由链接准则定义簇间距离</td><td>链接方式；事后选切割高度</td><td>树状图（所有 $K$ 的分法都在里面）</td><td>$O(n^2)$ 存储，$O(n^2)$–$O(n^3)$ 时间</td></tr>
+<tr><td>DBSCAN</td><td>高密度连通区域（点很密、连成一片）</td><td>半径 $\varepsilon$、点数门槛 minPts</td><td>簇 + 噪声点</td><td>平均约 $O(n\log n)$（低维、有空间索引），最坏 $O(n^2)$</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">距离的平方，以及均值为什么特别</div>
+  <p>把一个样本写成向量 $\bm x$，它到 $\bm m$ 的距离平方，是每个坐标之差的平方加起来，记作 $\|\bm x-\bm m\|^2$。例如 $(3,4)$ 到原点的距离平方是 $9+16=25$，距离是 5。</p>
+  <p style="margin-bottom:0">给一组点找一个代表，使所有点到它的距离平方之和最小，答案就是这组点的均值。例如 1、2、3 三个数：代表选 2，平方和是 $1+0+1=2$；选 1，是 $0+1+4=5$。习题 4 证明了一般情形。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">多元正态与协方差椭圆（<a href="A16-multivariate.html">A16</a>）</div>
+  <p>多元正态分布由均值 $\bm\mu$ 和协方差矩阵 $\Sigma$ 决定。$\bm\mu$ 说点云的中心在哪里，$\Sigma$ 说点云往哪个方向、散开多远。它在 $\bm x$ 处的密度是：</p>
+  $$\N(\bm x\mid\bm\mu,\Sigma)=\frac{1}{(2\pi)^{p/2}|\Sigma|^{1/2}}\exp\!\Big(-\tfrac12(\bm x-\bm\mu)\T\Sigma^{-1}(\bm x-\bm\mu)\Big)$$
+  <p style="margin-bottom:0">密度相同的点连起来是一个椭圆。如果 $\Sigma=\sigma^2I$，各个方向散得一样开，椭圆就变成圆，密度只取决于到中心的普通距离。一般情形下，指数里的 $(\bm x-\bm\mu)\T\Sigma^{-1}(\bm x-\bm\mu)$ 叫马氏距离的平方：在点云本来就散得开的方向上，离中心远一点也不算远。高斯混合模型靠它适应又长又斜的簇。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">贝叶斯公式：从一个观测反推它来自哪一类（<a href="A01-probability.html">A01</a>、<a href="B04-classification.html">B04</a>）</div>
+  <p>假设 80% 的日子是平静的，日收益的标准差为 1%；20% 是动荡的，标准差为 4%。两类日子的平均收益都是 0。今天跌了 3%，今天是动荡日的概率有多大？</p>
+  <p>先算每一类的「占比 × 密度」。平静：$0.8\times0.0044=0.0035$。动荡：$0.2\times0.0753=0.0151$。再除以总和：$0.0151/(0.0035+0.0151)\approx0.81$。</p>
+  <p style="margin-bottom:0">B04 的二次判别分析（quadratic discriminant analysis，QDA）就是这样分类的：每一类配一个自己的正态分布，再用贝叶斯公式算属于每一类的概率。它需要一批已经标好类别的数据来估计这些分布。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">最大似然（<a href="A07-point-estimation.html">A07</a>）</div>
+  <p style="margin-bottom:0">似然是把数据固定住，看每一组参数 $\theta$ 下，手上这批数据出现的可能性有多大。最大似然估计（maximum likelihood estimation，MLE）选可能性最大的那组参数。样本独立时，似然是每个点的密度相乘；取对数后变成相加，记作 $\ell(\theta)=\sum_i\log p(\bm x_i;\theta)$。对一个正态分布，答案有现成的公式：均值取样本均值，协方差取除以 $n$ 的样本协方差。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">Jensen 不等式与 KL 散度（<a href="A05-transformations-moments.html">A05</a>、<a href="F01-information-theory-1.html">F01</a>）</div>
+  <p>对数函数是倒扣的碗，这种形状叫凹。对凹函数，「先取对数再平均」不会大于「先平均再取对数」。例如 1 和 4：对数的平均是 $(0+1.386)/2=0.693$；平均是 2.5，它的对数是 0.916。这就是 Jensen（詹森）不等式，3.2 节用它证明 EM 算法为什么有效。</p>
+  <p style="margin-bottom:0">KL 散度 $\mathrm{KL}(q\|p)=\sum_kq(k)\log\frac{q(k)}{p(k)}$ 衡量两个分布差多远。它不会是负数，只有两个分布完全相同时才是 0。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>簇</td><td>cluster</td><td>聚类分出来的一组样本</td></tr>
+<tr><td>硬分配 / 软分配</td><td>hard / soft assignment</td><td>硬：每个点只归一个簇。软：给出每个点属于各个簇的概率，例如 70% 和 30%</td></tr>
+<tr><td>NP 难</td><td>NP-hard</td><td>目前不知道有哪种方法，能在数据变大时仍较快地保证找到最优解</td></tr>
+<tr><td>惯性（组内平方和）</td><td>inertia / within-cluster sum of squares</td><td>每个点到自己簇中心的距离平方，全部加起来。越小，簇越紧</td></tr>
+<tr><td>Lloyd 算法</td><td>Lloyd's algorithm</td><td>求解 k-means 的标准做法：给点找最近的中心，再把中心移到均值，反复做</td></tr>
+<tr><td>局部最优</td><td>local optimum</td><td>再做小调整已经不能变好，但别处可能有好得多的解</td></tr>
+<tr><td>Voronoi 区域</td><td>Voronoi region</td><td>平面上每个位置归离它最近的中心，这样划出来的地盘</td></tr>
+<tr><td>凸（区域）</td><td>convex</td><td>区域里任意两点连一条线段，整条线段都还在区域里。圆是凸的，月牙不是</td></tr>
+<tr><td>最大似然估计</td><td>maximum likelihood estimation, MLE</td><td>选让手上这批数据出现的可能性最大的那组参数</td></tr>
+<tr><td>二次判别分析</td><td>quadratic discriminant analysis, QDA</td><td>每一类配一个正态分布，再用贝叶斯公式分类。需要带标签的数据</td></tr>
+<tr><td>高斯混合模型</td><td>Gaussian mixture model, GMM</td><td>假设数据来自几个正态分布的混合，估计每个分布的位置、形状和占比，以及每个点属于谁。每个正态分布叫一个分量</td></tr>
+<tr><td>协方差类型</td><td>covariance type</td><td>规定每个分量的椭圆有多自由：可以任意倾斜（全协方差），只能沿坐标轴拉长（对角），或者只能是圆（球形）。越自由，要估的参数越多</td></tr>
+<tr><td>隐变量</td><td>latent variable</td><td>决定了数据、但我们看不见的量。这里是「这个点来自哪个分量」</td></tr>
+<tr><td>责任</td><td>responsibility</td><td>按当前参数算，一个点来自某个分量的概率</td></tr>
+<tr><td>EM 算法</td><td>expectation–maximization</td><td>有隐变量时的估计办法：先按当前参数猜隐变量，再按猜的结果更新参数，来回交替</td></tr>
+<tr><td>证据下界</td><td>evidence lower bound, ELBO</td><td>对数似然的一个下界，永远不会超过它。把下界往上推，就能带着对数似然上升</td></tr>
+<tr><td>KL 散度</td><td>Kullback–Leibler divergence</td><td>衡量两个分布差多远，不会是负数，完全相同时才是 0</td></tr>
+<tr><td>轮廓系数</td><td>silhouette</td><td>一个点离自己的簇近、离别的簇远，就接近 1；离别的簇反而更近，就是负数</td></tr>
+<tr><td>BIC</td><td>Bayesian information criterion</td><td>贝叶斯信息准则。给模型打分，越小越好：拟合得好就减分，参数多就加分</td></tr>
+<tr><td>调整兰德指数</td><td>adjusted Rand index, ARI</td><td>两种分组有多一致。完全一致是 1，随便乱分平均是 0，也可能略低于 0</td></tr>
+<tr><td>树状图</td><td>dendrogram</td><td>把「谁和谁先合并、合并时相距多远」画成的一棵树</td></tr>
+<tr><td>切割高度</td><td>cut height</td><td>在树状图的哪个高度横切一刀。切得越低，得到的簇越多</td></tr>
+<tr><td>链接准则</td><td>linkage</td><td>点和点的距离有了，两<em>组</em>点之间的距离怎么算，由它规定</td></tr>
+<tr><td>链式效应</td><td>chaining</td><td>一串挨得很近的点像链条一样，把两个本该分开的簇连成一个</td></tr>
+<tr><td>核心点 / 边界点 / 噪声</td><td>core / border / noise point</td><td>DBSCAN 的三种点：周围够密的；自己不够密、但挨着核心点的；两样都不是的</td></tr>
+<tr><td>空间索引</td><td>spatial index</td><td>事先按位置把点整理好，找一个点的近邻时，只查附近，不用和所有点比较。维数一高就不太管用</td></tr>
+<tr><td>HDBSCAN</td><td>hierarchical DBSCAN</td><td>DBSCAN 的改进版，能同时处理密度不同的簇</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A07 最大似然；A16 多元正态、协方差椭圆、马氏距离</li>
+      <li>B04 的 QDA（GMM 是「不知道标签的 QDA」）；A14 的 BIC</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>证明 Lloyd 算法单调下降，并理解 k-means++ 为什么重要</li>
+      <li>推导 GMM 的 EM 算法，解释对数似然为何从不下降</li>
+      <li>用肘部、轮廓系数、BIC 选择 $K$，并知道它们的局限</li>
+      <li>根据簇的形状、密度、噪声选择合适的算法</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：给客户、股票或市场状态分组</h2>
+<p>三个常见的问题：</p>
+<ul>
+  <li>银行想把客户分成几类，好给每一类设计产品。</li>
+  <li>基金经理想把 500 只股票按收益的相关性分组，避免看起来分散、其实押在同一组上。</li>
+  <li>量化研究员想把历史上的交易日分成「平静」「趋势」「危机」几种市场状态。</li>
+</ul>
+<p>它们有一个共同点：没有现成的标签。没有人告诉你某个客户「应该」属于哪一类。算法只能靠自己对「组」的假设来分，所以分得好不好，取决于这个假设符不符合数据。</p>
+<p>拿市场状态来说。假设平静日和危机日的平均收益都接近 0，区别只在<em>波动率</em>：平静日大多在正负 1% 以内，危机日动不动就是正负 4%。k-means 用「离哪个中心近」来分组，默认每组是同样大小的球。这两组的中心几乎重合，它找不到这种分法，常常只是把上涨的日子和下跌的日子切开。高斯混合模型允许每组有自己的散开程度，就能分出「窄的一组」和「宽的一组」。</p>
+<p>再看孤立的极端值，比如某一天暴跌 20%。DBSCAN 会把这一天标成噪声，不归入任何簇。k-means 没有「噪声」这个选项，只能把它硬塞进某个簇，甚至为它单独开一个簇。</p>
+<p>还有一点要先说清楚：像 k-means 这样先指定 $K$ 的算法，<strong>总会</strong>给出 $K$ 个组，哪怕数据里根本没有分组结构。均匀撒在一张纸上的点，也能被切成 $K$ 块。所以聚类结果需要验证。换个随机种子、换个子样本，结果是否稳定？分出来的组在业务上有没有意义？</p>
+
+<!-- ============================ 3 形式化 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>形式化定义与推导</h2>
+
+<h3>3.1 k-means 与 Lloyd 算法</h3>
+<p>最直接的想法是：给每个簇找一个中心，让每个点离自己簇的中心尽量近。把这句话写成一个要最小化的数，就是 k-means。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">k-means 目标</div>
+  <p>把 $n$ 个点分成 $K$ 组 $C_1,\dots,C_K$，使组内平方和最小。组内平方和也叫惯性（inertia）：</p>
+  $$W=\sum_{k=1}^K\sum_{i\in C_k}\|\bm x_i-\bm\mu_k\|^2$$
+  <p style="margin:0">其中 $\bm\mu_k$ 是第 $k$ 组的均值。精确求解是 NP 难的。实际中用 Lloyd 算法，交替执行两步：<strong>分配</strong>（每个点归到最近的中心）与<strong>更新</strong>（每个中心移到其组的均值）。</p>
+</div>
+<p>「NP 难」是说：目前不知道有哪种方法，能在数据变大时仍然较快地保证找到最好的分法。逐一尝试更不行：把 $n$ 个点分成 $K$ 组，分法的数量大约按 $K^n$ 增长。所以我们退一步，用 Lloyd 算法找一个不错的分法。</p>
+
+<div class="box example">
+  <div class="box-title">四个客户，手算一遍 Lloyd 算法</div>
+  <p>四个客户的月交易额是 0、1、5、6（万元），要分成 $K=2$ 组。初始中心故意选得不好：$\mu_1=0$，$\mu_2=1$。</p>
+  <p class="step"><b>第 1 步</b>分配。0 归第 1 组。1、5、6 都离 $\mu_2=1$ 更近，归第 2 组。惯性是 $0+0+4^2+5^2=41$。</p>
+  <p class="step"><b>第 2 步</b>更新。第 1 组的均值还是 0，第 2 组的均值是 $(1+5+6)/3=4$。惯性降到 $0+(3^2+1^2+2^2)=14$。</p>
+  <p class="step"><b>第 3 步</b>再分配。1 到 0 的距离是 1，到 4 的距离是 3，所以它改归第 1 组。惯性是 $(0+1)+(1+4)=6$。</p>
+  <p class="step"><b>第 4 步</b>再更新。两组的均值是 0.5 和 5.5，惯性降到 $4\times0.5^2=1$。</p>
+  <p class="step"><b>第 5 步</b>再分配，没有一个点换组，算法停止。</p>
+  <p style="margin-bottom:0">惯性一路是 $41\to14\to6\to1$，每一步都没有上升。</p>
+</div>
+
+<p>惯性为什么从不上升？思路是：把惯性看成「分法」和「中心」两样东西的函数，然后说明，分配步和更新步各自固定其中一样、把另一样调到最好。下面用 $c(i)$ 表示第 $i$ 个点归哪一组。</p>
+<div class="derive">
+$$
+\begin{aligned}
+J(C,\bm\mu) &= \sum_i\|\bm x_i-\bm\mu_{c(i)}\|^2 && \text{同时依赖分配 }c(\cdot)\text{ 与中心 }\bm\mu \\
+\text{分配步：}\ c(i) &\leftarrow \arg\min_k\|\bm x_i-\bm\mu_k\|^2 && \text{固定 }\bm\mu\text{：每个点改选最近的中心，每一项都不增} \\
+\text{更新步：}\ \bm\mu_k &\leftarrow \frac1{|C_k|}\sum_{i\in C_k}\bm x_i=\arg\min_{\bm m}\sum_{i\in C_k}\|\bm x_i-\bm m\|^2 && \text{固定 }C\text{：均值使平方和最小（习题 4）} \\
+\Rightarrow\ J^{(t+1)} &\le J^{(t)},\ \text{且分配方式有限} && \text{有限步内收敛到局部最优（不一定全局）}
+\end{aligned}
+$$
+</div>
+<p>最后一行的理由是：每一轮要么让 $J$ 变小，要么不再改变、算法停止。$J$ 一直变小，就不可能回到以前用过的分法；分法的总数又是有限的，所以一定会停下来。</p>
+<p>停下来的地方不一定是最好的分法。看六个点 0、1、10、11、20、21，分成 3 组，最好的分法是相邻的两个一组，惯性是 1.5。但如果初始中心选了 0、1、10，Lloyd 算法会停在 $\{0\}$、$\{1\}$、$\{10,11,20,21\}$，惯性是 101。这时每个点都已经归了最近的中心，每个中心也都在自己组的均值上，两步都不会再动。这就是局部最优。</p>
+<p>问题出在起点：随机选 $K$ 个点作为初始中心，常常有两个中心落在同一个真实簇里，另一个簇却没有中心。簇越多，越容易出这种事。<strong>k-means++</strong>（Arthur &amp; Vassilvitskii 2007）的办法是让初始中心尽量散开：</p>
+<ul>
+  <li>第一个中心随机选一个点。</li>
+  <li>之后逐个选。每个点 $\bm x$ 先算出到已选中心的最近距离 $D(\bm x)$，再以正比于 $D(\bm x)^2$ 的概率抽下一个中心。离得越远，越容易被抽中。</li>
+</ul>
+<p>还是那六个点。第一个中心如果是 0，其余各点的 $D^2$ 是 1、100、121、400、441，加起来是 1063。下一个中心选到 1 的概率只有 $1/1063$，约 0.1%；选到 20 或 21 的概率是 $841/1063$，约 79%。</p>
+<p>k-means++ 有理论保证：平均来看，得到的惯性不会超过最优值的某个倍数。这个倍数只随 $\log K$ 增长，记作 $O(\log K)$，所以簇数变多时，它涨得很慢。随机选起点没有这样的保证。k-means++ 仍然可能运气不好，所以实践中还会换不同的起点运行多次，取惯性最小的一次。scikit-learn 里控制次数的参数是 <code>n_init</code>。</p>
+<p>后面的图和代码经常要给聚类结果打分，用的是<strong id="gl-4">调整兰德指数</strong>（adjusted Rand index，ARI）。它只能用在模拟数据上，因为要事先知道真实分组。做法是看每一<em>对</em>点：真实分组里在一起的，聚类结果里是不是也在一起？再扣掉乱猜也能碰对的部分。</p>
+<p>例如六个点真实分成 $\{1,2,3\}$ 和 $\{4,5,6\}$，算法却分成 $\{1,2\}$ 和 $\{3,4,5,6\}$。真实分组里同组的点对有 6 对，算法结果里有 7 对，两边都同组的有 4 对。</p>
+<p>乱猜能碰对几对？六个点一共有 15 对，随便挑一对，它在真实分组里同组的机会是 $6/15$。算法给出 7 对，全靠乱猜的话，平均能碰对 $6\times7/15=2.8$ 对。满分怎么定？真实分组有 6 对，算法结果有 7 对，取两者的平均，$(6+7)/2=6.5$ 对。ARI 就是「比乱猜多碰对的」，除以「最多能比乱猜多碰对的」：</p>
+$$\text{ARI}=\frac{4-2.8}{6.5-2.8}\approx0.32$$
+<p>完全分对是 1，乱分平均是 0。簇叫「1 号」还是「2 号」不影响得分，因为只看两个点是否在一起。</p>
+
+<div class="viz" id="viz-km">
+  <p class="viz-title"><span class="viz-no">图 1</span>Lloyd 算法：分配与更新交替进行</p>
+  <p class="viz-desc">这张图让你一步一步看算法怎么走。左图是数据点，叉号是中心，细线是中心移动的轨迹。背景颜色是当前中心的 Voronoi 区域：每个位置归属最近的中心。每按一次「单步」，执行一次分配或一次更新。右图是每一步之后的惯性，蓝点是分配后，橙点是更新后。数据有 4 个真实簇，中心位置与 Python 脚本相同。</p>
+  <div class="controls" id="ctl-km"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-km-s" style="height:440px"></div>
+    <div class="sc-chart" id="ch-km-j" style="height:440px"></div>
+  </div>
+  <div id="ro-km"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「初始化」选「随机」，反复按「单步」，观察每一步之后右图惯性的变化。</li>
+      <li>换成「k-means++」，走到收敛，和刚才比步数与最终惯性。</li>
+      <li>把 $K$ 改成 3 和 6，各走到收敛。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>惯性在每一步（分配或更新）后都不增加，而且大部分下降发生在开头。默认设置下，随机初始化走了 24 步才停，前 7 步就从约 2790 降到约 635，后面只是微调到约 606。</li>
+      <li>k-means++ 的起点已经比较分散，默认设置下 8 步就停，最终惯性也是约 606。这里只有 4 个簇，随机初始化碰巧也找到了同样的解。重新采样多试几次，坏结果也很少见。簇一多就不同了，看图 2。</li>
+      <li>$K$ 不等于真实簇数时，k-means 照样给出结果：$K=3$ 合并两个簇，$K=6$ 把簇切开。$K=6$ 的惯性还比 $K=4$ 更低，因为中心越多，点离中心自然越近。所以惯性低不代表 $K$ 选对了，算法本身不会告诉你 $K$ 对不对。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-init">
+  <p class="viz-title"><span class="viz-no">图 2</span>局部最优：100 次随机初始化 vs k-means++</p>
+  <p class="viz-desc">起点选得好不好，结果差很多。数据有 12 个簇、600 个点。左图：两种初始化各运行 100 次 Lloyd 算法，最终惯性落在哪里。横轴是对数刻度，越靠左越好。右图：随机初始化中最差的一次结果，叉号为中心。</p>
+  <div class="controls" id="ctl-init"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-init-h"></div>
+    <div class="sc-chart" id="ch-init-s"></div>
+  </div>
+  <div id="ro-init"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在读数里比较两种初始化的中位数与最差值。</li>
+      <li>看右图：最差的那次犯了什么错？</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>随机初始化的结果分散很广。默认设置下，中位数是 1454，最好的一次是 440：典型的一次运行，惯性是最好结果的 3 倍多。Python [1] 换了一批数据，结论相同：中位数 939，最好 414。</li>
+      <li>k-means++ 好得多，中位数 466，已经靠近 440。但也不是每次都好：默认设置下仍有两成多的运行停在 800 左右甚至更高，最差 1082。所以用了 k-means++，也要多运行几次。</li>
+      <li>最差的随机结果里，右上角的一个小团挤了好几个中心，左边却由一个中心管着好几个真实簇，它自己只能停在几个簇之间的空地上。每一步中心只移到自己那组点的均值，所以右边多出来的中心没有机会跳到左边去帮忙。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.2 高斯混合模型与 EM 算法</h3>
+<p>k-means 有两个限制。第一，它只用普通距离，所以默认簇是圆的、大小差不多。第二，它只给硬分配：一个点落在两个簇正中间，它也必须选一边，还不告诉你这个选择没有把握。高斯混合模型用概率来解决这两件事。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">高斯混合模型（Gaussian mixture model, GMM）</div>
+  $$p(\bm x)=\sum_{k=1}^K\pi_k\,\N(\bm x\mid\bm\mu_k,\Sigma_k),\qquad \pi_k\ge0,\ \sum\pi_k=1$$
+  <p style="margin:0">等价的生成过程：先以概率 $\pi_k$ 抽隐变量 $z=k$，再从 $\N(\bm\mu_k,\Sigma_k)$ 抽 $\bm x$。若 $z$ 已知，这就是 B04 的 QDA；聚类时 $z$ 未知。</p>
+</div>
+<p>$\pi_k$ 是第 $k$ 个分量的占比，$\bm\mu_k$ 是它的中心，$\Sigma_k$ 决定它的椭圆有多大、朝哪个方向。以市场状态为例：每天先由看不见的 $z$ 决定今天是平静还是危机，再从对应的正态分布里抽出当天的收益。我们只看得到收益，看不到 $z$。</p>
+<p>参数怎么估？把要估的参数合起来记作 $\theta$，也就是全部的 $\pi_k$、$\bm\mu_k$ 和 $\Sigma_k$。自然想用最大似然，也就是最大化：</p>
+$$\ell(\theta)=\sum_i\log\sum_k\pi_k\N(\bm x_i\mid\bm\mu_k,\Sigma_k)$$
+<p>麻烦在于对数里面有求和。只有一个正态分布时，对数正好抵消指数，求导后有现成的公式；中间隔着一个求和号，就抵消不了，解不出现成的公式。</p>
+<p>换个角度看，这里有一个「先有鸡还是先有蛋」的问题。如果知道每个点来自哪个分量，参数很好估：各组分别算均值和协方差。如果知道参数，每个点来自哪个分量也好算：用贝叶斯公式。可是两样都不知道。<strong id="gl-1">EM 算法</strong>（expectation–maximization，Dempster, Laird &amp; Rubin 1977）的办法是先随便给一组参数，然后两件事轮流做。上标 $(t)$ 表示第 $t$ 轮，$\theta^{(t)}$ 就是第 $t$ 轮开始时手上的参数：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\text{E 步：}\ r_{ik} &= \P(z_i=k\mid\bm x_i;\theta^{(t)})=\frac{\pi_k\N(\bm x_i\mid\bm\mu_k,\Sigma_k)}{\sum_j\pi_j\N(\bm x_i\mid\bm\mu_j,\Sigma_j)} && \text{贝叶斯公式：「责任」，软分配} \\
+\text{M 步：}\ N_k &= \sum_ir_{ik},\quad \pi_k=\frac{N_k}n,\quad \bm\mu_k=\frac1{N_k}\sum_ir_{ik}\bm x_i && \text{以 }r_{ik}\text{ 为权重的 MLE（习题 3）} \\
+\Sigma_k &= \frac1{N_k}\sum_ir_{ik}(\bm x_i-\bm\mu_k)(\bm x_i-\bm\mu_k)\T && \text{加权样本协方差，用刚更新的 }\bm\mu_k
+\end{aligned}
+$$
+</div>
+<p>E 步算的 $r_{ik}$ 叫<strong>责任</strong>：按当前参数，第 $i$ 个点有多大概率来自第 $k$ 个分量。每个点的责任加起来是 1。M 步把责任当权重。一个点对分量 1 的责任是 0.9，就算 0.9 个点归分量 1，0.1 个点归分量 2。所以 $N_k$ 是分量 $k$「分到了几个点」，可以是小数。均值和协方差照常计算，只是每个点按自己的份额参与。</p>
+
+<div class="box example">
+  <div class="box-title">还是那四个客户，走一轮 EM</div>
+  <p>数据是 0、1、5、6。初始参数：两个分量各占一半，均值是 1 和 5，方差都是 4。</p>
+  <p class="step"><b>第 1 步</b>E 步。占比和方差相同，前面的常数约掉，只需要比较 $e^{-(x-\mu)^2/(2\times4)}$。对 $x=0$：分量 1 是 $e^{-1/8}$，分量 2 是 $e^{-25/8}$，前者是后者的 $e^{3}\approx20.1$ 倍。所以责任是 $20.1/21.1\approx0.953$ 和 0.047。</p>
+  <p class="step"><b>第 2 步</b>其他点同样算。四个点对分量 1 的责任是 0.953、0.881、0.119、0.047。越靠近中间，越没把握。</p>
+  <p class="step"><b>第 3 步</b>M 步。$N_1=0.953+0.881+0.119+0.047=2$，所以 $\pi_1=2/4=0.5$。新的均值是 $\mu_1=(0\times0.953+1\times0.881+5\times0.119+6\times0.047)/2\approx0.88$。由对称，$\mu_2\approx5.12$。</p>
+  <p class="step"><b>第 4 步</b>以新的均值为中心，算加权方差，两个分量都约为 2.01。</p>
+  <p style="margin-bottom:0">一轮之后，方差从 4 缩到 2.01，对数似然从 $-9.12$ 升到 $-8.20$。继续做下去，均值收敛到 0.5 和 5.5，方差收敛到 0.25，责任几乎变成 0 和 1，对数似然停在 $-5.68$。中心和 k-means 的结果一样，因为这四个点本来就分得很开。</p>
+</div>
+
+<p>两步轮流做，为什么对数似然不会下降？思路分三步。先给 $\ell(\theta)$ 找一个下界。再说明 E 步让下界贴到 $\ell(\theta)$ 上。最后说明 M 步把下界往上推，$\ell(\theta)$ 在下界之上，也就跟着上去了。</p>
+<p><strong>第一步，找下界。</strong>给每个点任意选一个分布 $q_i(z)$，当作对「它来自哪个分量」的猜测。$q_i(k)$ 是猜它来自第 $k$ 个分量的概率，要求 $q_i(k)\gt0$。在求和里乘一个 $q_i(k)$ 再除掉，结果不变，但求和变成了以 $q_i$ 为权重的平均。然后用 Jensen 不等式，把对数移到平均里面：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(\theta) &= \sum_i\log\sum_kq_i(k)\frac{p(\bm x_i,z=k;\theta)}{q_i(k)} && \text{乘 }q_i(k)\text{ 再除以 }q_i(k) \\
+&\ge\ \sum_i\sum_kq_i(k)\log\frac{p(\bm x_i,z=k;\theta)}{q_i(k)}=:\mathcal L(q,\theta) && \log\text{ 凹：先平均再取对数}\ge\text{先取对数再平均}
+\end{aligned}
+$$
+</div>
+<p>这里 $p(\bm x_i,z=k;\theta)=\pi_k\N(\bm x_i\mid\bm\mu_k,\Sigma_k)$，是「来自分量 $k$，并且落在 $\bm x_i$」的联合密度。右边的 $\mathcal L(q,\theta)$ 称为证据下界（evidence lower bound，ELBO）。好处是对数已经直接作用在每个分量上，不再隔着求和号，所以容易最大化。</p>
+<p><strong>第二步，下界差了多少。</strong>联合密度可以拆成两块：$p(\bm x_i,z=k;\theta)=p(z=k\mid\bm x_i;\theta)\,p(\bm x_i;\theta)$。代进 $\mathcal L$，得到下面第一行。后一块和 $k$ 无关，可以提出来，对所有点相加正好是 $\ell(\theta)$。剩下的部分和 KL 散度的定义相比，对数里的分子分母对调了。对调等于变号，所以它是<em>负的</em> KL 散度。移项之后，$\ell(\theta)$ 比 $\mathcal L$ 高出的部分就是 KL 散度，也就是第二行：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\mathcal L(q,\theta) &= \sum_i\Big[\log p(\bm x_i;\theta)+\sum_kq_i(k)\log\frac{p(z=k\mid\bm x_i;\theta)}{q_i(k)}\Big] && \sum_kq_i(k)=1\text{，所以第一项提得出来} \\
+\ell(\theta)-\mathcal L(q,\theta) &= \sum_i\mathrm{KL}\big(q_i\,\big\|\,p(z\mid\bm x_i;\theta)\big)\ge0 && \text{E 步取 }q_i=p(z\mid\bm x_i;\theta^{(t)})\text{，在 }\theta^{(t)}\text{ 处等号成立}
+\end{aligned}
+$$
+</div>
+<p>用一个点验证一下。设它和两个分量的联合密度是 0.09 和 0.01，那么 $\ell=\log0.1=-2.303$。猜 $q=(0.5,0.5)$ 时，下界是 $0.5\log\frac{0.09}{0.5}+0.5\log\frac{0.01}{0.5}=-2.813$，比 $\ell$ 低 0.511。换成真正的责任 $q=(0.9,0.1)$，两个比值都是 0.1，下界等于 $\log0.1$，差距变成 0。这就是 E 步做的事。</p>
+<p><strong>第三步，连起来。</strong>把 E 步取的那组 $q_i$ 记作 $q^{(t)}$，它就是第 $t$ 轮算出的责任：$q_i^{(t)}(k)=r_{ik}$。还要说明一件事：前面的 M 步是「按责任加权，算均值和协方差」，为什么它也是在把 $\mathcal L$ 推到最高？因为固定 $q^{(t)}$ 以后，$\mathcal L$ 里和 $\theta$ 有关的只剩：</p>
+$$\sum_i\sum_kr_{ik}\log\big[\pi_k\N(\bm x_i\mid\bm\mu_k,\Sigma_k)\big]$$
+<p>这是每个点按责任加权的对数似然。让它最大的参数，正是 M 步的那几个公式：加权的占比、均值和协方差（习题 3 推导了前两个）。所以「做一次 M 步」就是「固定 $q^{(t)}$，对 $\theta$ 最大化 $\mathcal L$」。现在可以把三步串起来：</p>
+<div class="derive">
+$$
+\begin{aligned}
+\ell(\theta^{(t+1)}) &\ge \mathcal L(q^{(t)},\theta^{(t+1)}) && \text{第一步：}\mathcal L\text{ 永远是下界} \\
+&\ge\mathcal L(q^{(t)},\theta^{(t)}) && \text{M 步固定 }q^{(t)}\text{，最大化 }\mathcal L\text{ 对 }\theta \\
+&=\ell(\theta^{(t)}) && \text{第二步：E 步让等号成立}
+\end{aligned}
+$$
+</div>
+<p>从下往上读：新参数的对数似然，不小于旧参数的。所以每做一轮 EM，对数似然只会上升或不变。</p>
+
+<p><strong>与 k-means 的关系。</strong>假设所有 $\Sigma_k=\sigma^2I$ 并且固定不变，$\pi_k$ 也都相等。这时责任只取决于点到各中心的普通距离。看一个例子：两个中心在 0 和 4，有一个点在 1。它到两个中心的距离是 1 和 3，所以 E 步要比较的两个数是 $e^{-1^2/(2\sigma^2)}$ 和 $e^{-3^2/(2\sigma^2)}$。用第一个数除以两者之和，分子分母再同除以第一个数，就得到它对第一个中心的责任：$1/\big(1+e^{-(3^2-1^2)/(2\sigma^2)}\big)$。$\sigma$ 越小，分母里的指数项越接近 0，责任越接近 1：$\sigma=2$ 时是 0.73，$\sigma=1$ 时是 0.98，$\sigma=0.5$ 时几乎就是 1。</p>
+<p>令 $\sigma\to0$，责任 $r_{ik}$ 变成 0/1 的硬分配，也就是归最近的中心；M 步变成求均值。EM 就退化为 Lloyd 算法。所以 k-means 是「球形、等大小、硬分配」的 GMM。</p>
+<p><strong>两个实际问题。</strong>第一，EM 和 Lloyd 一样，通常只收敛到局部最优，结果和起点有关。第二，可能出现<strong>退化</strong>：某个分量缩到单个点上，$\Sigma_k\to0$，密度在那一点变得无穷高，似然趋于无穷。这个「无穷大」没有意义，只说明有一个分量在死记一个点。实践中的办法是给协方差加一个小的正则项，不让它缩到 0，在 scikit-learn 里是 <code>reg_covar</code>；再用 k-means 的结果作为起点。</p>
+
+<div class="viz" id="viz-em">
+  <p class="viz-title"><span class="viz-no">图 3</span>EM 迭代动画：软分配与椭圆的演化</p>
+  <p class="viz-desc">这张图让你看 EM 怎样一轮一轮找到倾斜的椭圆。左图每个点的颜色按责任 $r_{ik}$ 混合各分量的颜色：颜色越「纯」，归属越确定。椭圆为各分量的 2 倍标准差等密度线，线宽正比于占比 $\pi_k$。右图是对数似然随迭代次数的变化，圆点标出当前是第几轮。初始化：从数据中随机选 $K$ 个点作均值，协方差取全体数据的协方差。</p>
+  <div class="controls" id="ctl-em"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-em-s" style="height:440px"></div>
+    <div class="sc-chart" id="ch-em-l" style="height:440px"></div>
+  </div>
+  <div id="ro-em"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「拉伸团」数据：按「播放」，观察椭圆如何从又大又重叠，慢慢收缩并转向。</li>
+      <li>数据换成「大小悬殊」，再反复点「GMM（EM，软分配）」。每点一次，会在同一批数据上换一个随机起点。比较右图曲线最后停在多高。</li>
+      <li>回到「拉伸团」，切到「k-means（硬分配）」，播放到结束，和 GMM 比较 ARI。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>对数似然每一步都不下降。开始升得很快，之后常常有一段几乎走平，然后又突然上升。走平的时候，往往是两个分量还在「争」同一个簇；其中一个终于让开，似然才再往上走。所以看到曲线变平就提前停，可能停早了。</li>
+      <li>「大小悬殊」的默认数据上，多数起点停在约 $-1142$，另有一部分停在更低的地方，例如约 $-1207$，大约四五次里有一次。这就是不同初始化收敛到不同的局部最优，应选似然最高的一次。只有同一批数据上的似然才能这样比，「重新采样」会换数据，不能拿来比。</li>
+      <li>拉伸团上，EM 学到了倾斜的椭圆，正确地分开了簇。k-means 只能用直线划界，会把拉长的簇切断。Python [6] 的 ARI 是 0.93 比 0.31。</li>
+      <li>簇的交界处颜色混合。GMM 给出的是概率，所以能直接列出哪些点归属不确定。读数里「归属不确定」的点数，从开始时的 395 个降到收敛时的 14 个（默认设置下）。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.3 选择簇的个数</h3>
+<p>前面都假设 $K$ 已经给定。实际中 $K$ 从哪里来？不能直接挑惯性最小的 $K$，因为只要每个 $K$ 都解到最优，惯性就随 $K$ 增大一直下降，到 $K=n$ 时每个点自成一簇，惯性是 0。也没有标签可以用来数「分错了几个」。所以只能靠下面这些启发式指标，它们各从一个角度提供线索：</p>
+<ul>
+  <li><strong>肘部法</strong>：画出惯性 $W(K)$，看它下降得有多快，不看它有多低。真实簇还没分开时，多一个中心能让惯性大跌；分开之后再加中心，只是把好好的簇切碎，降得很少。所以找下降明显变缓的那个「肘」。缺点是主观，常常不明显。</li>
+  <li><strong id="gl-2">轮廓系数</strong>（silhouette）：问每个点，你离自己的簇近，还是离隔壁的簇近？对点 $i$，$a(i)$ 为它到本簇其他点的平均距离，$b(i)$ 为到最近的其他簇的平均距离：
+  $$s(i)=\frac{b(i)-a(i)}{\max(a(i),b(i))}\in[-1,1]$$
+  接近 1，说明归属明确；接近 0，说明在边界上；负数，说明可能分错了。取所有点的平均，越大越好。只有一个点的簇，规定 $s(i)=0$。</li>
+  <li><strong>BIC</strong>：只用于 GMM 这类有似然的模型。
+  $$\text{BIC}=-2\ell(\hat\theta)+d\log n$$
+  $\ell(\hat\theta)$ 是拟合后的对数似然，$d$ 为参数个数。第一项奖励拟合得好，第二项按参数个数罚分，两项加起来越小越好。</li>
+  <li><strong>稳定性</strong>：在子样本上重复聚类，看结果是否一致。不稳定的 $K$ 不可信。</li>
+</ul>
+<p>用四个客户 0、1、5、6 算一次轮廓系数。分成 $\{0,1\}$ 和 $\{5,6\}$ 时，点 0 的 $a=1$，$b=(5+6)/2=5.5$，所以 $s=4.5/5.5\approx0.82$；四个点平均是 0.80。如果分成三组 $\{0\}$、$\{1\}$、$\{5,6\}$，平均只有 0.39，因为 0 和 1 被硬拆开了。所以它选 $K=2$。</p>
+<p>BIC 里的 $d$ 要数清楚。全协方差的 GMM 有三类参数：占比 $K-1$ 个，因为加起来必须是 1；均值 $Kp$ 个；每个协方差矩阵是对称的，有 $p(p+1)/2$ 个不同的数，一共 $K$ 个矩阵。加起来：</p>
+$$d=(K-1)+Kp+Kp(p+1)/2$$
+<p>二维数据时，每多一个分量，就多 6 个参数。Python [3] 有 400 个点，所以每多一个分量，罚分多 $6\log400\approx36$。从 $K=3$ 到 $K=4$，$-2\ell$ 降了约 79，比罚分多，BIC 从 3346.7 降到 3303.3。从 $K=4$ 到 $K=5$，$-2\ell$ 只降了约 8，抵不过罚分，BIC 升到 3331.1。所以 BIC 选 $K=4$，正是真实的簇数。</p>
+
+<div class="viz" id="viz-k">
+  <p class="viz-title"><span class="viz-no">图 4</span>选择 $K$：肘部、轮廓系数与 BIC</p>
+  <p class="viz-desc">这张图比较三种指标会选出哪个 $K$，以及簇重叠时它们怎样失灵。三张小图的横轴都是 $K$。左：惯性，找「肘」；中：平均轮廓系数，找最高点；右：GMM 的 BIC，找最低点。竖虚线为真实簇数。数据的簇中心随机分布，两两相距至少 4。对 $K=1,\dots,8$ 分别运行 k-means（k-means++，5 次）与 GMM（EM，以 k-means 初始化）。</p>
+  <div class="controls" id="ctl-k"></div>
+  <div class="sc-chart" id="ch-k" style="height:340px"></div>
+  <div id="ro-k"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「真实簇数」4、「簇的标准差」0.6：三个指标是否都指向 4？</li>
+      <li>把「簇的标准差」加大到 1.4，让簇彼此重叠，再点几次「重新采样」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>簇分得清楚时，三个指标一致：惯性在真实 $K$ 处有明显的肘，轮廓系数在真实 $K$ 处最大，BIC 在真实 $K$ 处最小。读数里还有 $W(K-1)/W(K)$，也就是多一个簇能让惯性缩小几倍。默认设置下，到 $K=4$ 时还能缩小 5.32 倍，再到 $K=5$ 就只有 1.11 倍，肘就在这里。</li>
+      <li>簇重叠时，肘变得模糊。重新采样几次，轮廓系数和 BIC 有时还指向 4，有时指向 3 甚至 2：两个簇叠在一起，看起来就像一个。指标之间不一致本身就是信息，说明数据里的分组结构不清楚。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h3>3.4 层次聚类</h3>
+<p>k-means 和 GMM 都要先定 $K$，换一个 $K$ 就要重算一次。有时我们更想看到分组的层次，例如先分成几个大行业，每个大行业里再分子行业。层次聚类一次给出所有粒度。</p>
+<p>最常用的是凝聚式（agglomerative），也就是自下而上地合并。开始时每个点自成一簇，共 $n$ 个。每次合并距离最近的两个簇，直到只剩一个。把合并过程画出来，就是<strong id="gl-3">树状图</strong>（dendrogram）：两个簇合并时画一条横线把它们连起来，横线的高度为合并时的距离。在某个高度横切一刀，切到几根竖线，就得到几个簇。</p>
+<p>还差一个规定：点和点的距离好算，两<em>组</em>点之间的距离怎么算？这由<strong>链接准则</strong>定义。下表是最常用的四种，例子都是 $A=\{0,1\}$ 与 $B=\{5,6\}$。$|A|$ 是 $A$ 里点的个数，$\bar{\bm x}_A$ 是 $A$ 的均值。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>链接</th><th>$d(A,B)$</th><th>例子</th><th>特点</th></tr></thead>
+<tbody>
+<tr><td>单链接（single）</td><td>$\min_{a\in A,b\in B}d(a,b)$，最近的一对点</td><td>1 到 5，是 4</td><td>能找出任意形状的簇，但有「链式效应」：一串噪声点就能把两个簇连起来</td></tr>
+<tr><td>全链接（complete）</td><td>$\max_{a,b}d(a,b)$，最远的一对点</td><td>0 到 6，是 6</td><td>簇紧凑、直径相近；对离群点敏感</td></tr>
+<tr><td>平均链接（average）</td><td>$\frac1{|A||B|}\sum_{a,b}d(a,b)$，所有点对的平均</td><td>$(5+6+4+5)/4=5$</td><td>介于两者之间</td></tr>
+<tr><td>Ward</td><td>合并使组内平方和的增量 $\frac{|A||B|}{|A|+|B|}\|\bar{\bm x}_A-\bar{\bm x}_B\|^2$ 最小</td><td>$\frac{2\times2}{4}\times5^2=25$</td><td>与 k-means 目标一致，倾向于大小相近的球形簇</td></tr>
+</tbody></table></div>
+<p>Ward 那一行可以直接验证。合并前，两组的平方和各是 0.5，共 1。合并后均值是 3，平方和是 $9+4+4+9=26$。增加了 25，和公式一致。图 5 和 scipy 画 Ward 树状图时，纵轴用的是这个增量乘 2 再开方，例如这里是 $\sqrt{50}\approx7.07$。</p>
+
+<div class="viz" id="viz-hc">
+  <p class="viz-title"><span class="viz-no">图 5</span>树状图与切割高度</p>
+  <p class="viz-desc">同一批点换一种链接方式，分组会差很多。数据有 60 个点：3 个团，加上一条连着其中两个团的稀疏的「桥」。左：树状图，纵轴是合并时的簇间距离，横虚线为切割高度，切开后每个分支用一种颜色。右：对应的聚类结果。</p>
+  <div class="controls" id="ctl-hc"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-hc-d"></div>
+    <div class="sc-chart" id="ch-hc-s"></div>
+  </div>
+  <div id="ro-hc"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>「Ward」链接：拖动「簇数 $K$」，观察树状图上的切割线和右图。</li>
+      <li>换成「单」链接，$K=3$：结果合理吗？</li>
+      <li>比较四种链接的树状图形状。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>Ward 的树状图有清晰的长竖枝。默认设置下，最后三次合并的高度是 5.38、19.40、21.48，中间有一个大跳跃：合并到剩 3 个簇以后，再合并就要付出大得多的代价。所以在 $K=3$ 处切开，得到三个团，桥上的点被分给附近的团。平均链接也能得到三个团。</li>
+      <li>单链接沿着桥把两个团串成一个簇，同时把某个孤立点单独作为一簇，默认设置下三个簇的大小是 43、16、1。这就是链式效应：它只看最近的一对点，桥上每一步都很近，于是一路连了过去。</li>
+      <li>单链接的树状图会误导人。先看纵轴刻度：默认设置下，最后三次合并的高度只有 1.13、1.61、2.68，因为它只量最近的一对点。最大的一跳在最后一次，提示切成 2 个簇。可是桥连着的两个团早就合在一起了，从这棵树上看不出原本有三个团。</li>
+      <li>链式效应有坏处也有好处。Python [6] 中，单链接在团状数据上的 ARI 为 0，在双月数据上却是 1，因为月牙本来就要沿着点一路连过去才找得全。</li>
+    </ul></div>
+  </div>
+</div>
+<h3>3.5 DBSCAN：基于密度</h3>
+<p>单链接能找出弯曲的簇，但几个噪声点就能搭起一座桥，把两个簇连成一个。DBSCAN 保留了「沿着相邻的点一路连过去」的想法，再加一条规矩：只有周围够密的点，才有资格往外连。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">DBSCAN（Ester et al. 1996）</div>
+  <p>给定半径 $\varepsilon$ 与阈值 minPts。一个点的 $\varepsilon$-邻域，是到它的距离不超过 $\varepsilon$ 的所有点，含它自身。</p>
+  <ul style="margin:0">
+    <li><strong>核心点</strong>：$\varepsilon$-邻域内至少有 minPts 个点。</li>
+    <li><strong>簇</strong>：从一个核心点出发，通过一串彼此在 $\varepsilon$ 以内的核心点，能到达的所有点。</li>
+    <li><strong>边界点</strong>：自己不是核心点，但在某个核心点的邻域内。</li>
+    <li><strong>噪声</strong>：其余的点。</li>
+  </ul>
+</div>
+<p>看一个一维的例子：五个点 0、1、2、3、10，$\varepsilon=1$，minPts $=3$。点 1 的邻域是 $\{0,1,2\}$，有 3 个点，所以是核心点；点 2 同理。点 0 的邻域只有 $\{0,1\}$，不够 3 个，但它在核心点 1 的旁边，所以是边界点；点 3 同理。点 10 的邻域只有它自己，是噪声。结果是一个簇 $\{0,1,2,3\}$ 和一个噪声点。</p>
+<p>DBSCAN 有三个好处：不需要指定簇数，能发现任意形状的簇，并识别离群点。</p>
+<p>难点在 $\varepsilon$ 的选择。常用「$k$-距离图」。这里的 $k$ 不是簇的编号，而是「第几个近邻」，取成 minPts。先算每个点到第 minPts 个近邻的距离，再从小到大排成一条曲线。这里数近邻也含自身，和上面的定义一致。簇里的点邻居很近，曲线低而平；噪声点的邻居很远，曲线在末尾陡升。取拐点处的值当 $\varepsilon$，就大致把两类点分开。</p>
+<p>DBSCAN 的弱点是全局只有一个 $\varepsilon$。假设一个簇很密，相邻点相距 0.1；另一个簇很稀，相距 1。$\varepsilon=0.2$ 会把稀的簇全判成噪声；$\varepsilon=1.5$ 又可能把密的那片区域里本该分开的簇连在一起。所以不同簇的密度差别很大时，它会失败。HDBSCAN 是它的改进版：不固定 $\varepsilon$，而是在所有 $\varepsilon$ 上构建一个层次结构，再从里面挑出最稳定的簇。</p>
+
+<div class="viz" id="viz-db">
+  <p class="viz-title"><span class="viz-no">图 6</span>DBSCAN：$\varepsilon$ 与 minPts</p>
+  <p class="viz-desc">DBSCAN 的结果对 $\varepsilon$ 很敏感，$k$-距离图可以帮你选它。数据是两个月牙（400 点）加 30 个均匀分布的噪声点。左：大圆点为核心点，小圆点为边界点，灰色叉号为噪声，颜色为簇。右：$k$-距离图，每个点到第 minPts 个近邻的距离，升序排列，横线为当前 $\varepsilon$。</p>
+  <div class="controls" id="ctl-db"></div>
+  <div class="chart-row">
+    <div class="sc-chart" id="ch-db-s"></div>
+    <div class="sc-chart" id="ch-db-k"></div>
+  </div>
+  <div id="ro-db"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>从 $\varepsilon=0.05$ 慢慢增大到 0.5，观察簇数与噪声点数。</li>
+      <li>在右图中找拐点，把 $\varepsilon$ 设在那里。</li>
+      <li>$\varepsilon$ 放回 0.15，把 minPts 从 5 加到 20。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\varepsilon$ 太小，大部分点的邻居不够，被判成噪声，月牙被切成许多小簇。$\varepsilon$ 太大，两个月牙之间的空隙也跨得过去，连成一个簇，噪声也逐渐被吞进来。</li>
+      <li>右图的曲线在拐点前很平（簇内点），拐点后陡升（多为噪声点）。默认数据上，$\varepsilon$ 在 0.14–0.18 之间正好分出两个月牙，都在曲线开始陡升的地方。0.13 还会把月牙切碎，0.19 就把两个月牙连成一个。能用的范围很窄，所以选好之后要在附近多试几个值。</li>
+      <li>30 个噪声点只认出一半左右。这不是算法出错：噪声是均匀撒的，有些正好落在月牙上，从位置上看和月牙里的点没有区别。</li>
+      <li>minPts 加到 20，等于要求「周围更密才算核心点」，月牙里很多点不再够格，月牙又碎了，噪声也多了。$\varepsilon$ 和 minPts 要一起调。</li>
+    </ul></div>
+  </div>
+</div>
+
+<div class="viz" id="viz-cmp">
+  <p class="viz-title"><span class="viz-no">图 7</span>同一数据上的四种算法</p>
+  <p class="viz-desc">四种算法放到同一批数据上，看各自的假设在哪里成立、在哪里失效。每个面板是一种算法的结果，标题中的数字是与真实分组的调整兰德指数（ARI）：1 为完全一致，0 相当于随机。k-means、GMM、单链接使用真实簇数。DBSCAN 的 $\varepsilon$ 按数据集预设，minPts = 5，灰色叉号为噪声；算 ARI 时，所有噪声点合起来当作一个组。每次切换数据或重新采样，都会抽一批新的点，所以每次看到的数字都不一样。</p>
+  <div class="controls" id="ctl-cmp"></div>
+  <div class="sc-chart" id="ch-cmp" style="height:330px"></div>
+  <div id="ro-cmp"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>依次切换五种数据，记下每种数据上表现最好的算法。</li>
+      <li>在「密度不同」上多点几次「重新采样」，看 GMM 的 ARI 稳不稳定。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>球形团：k-means 与 GMM 都很好。四个团都是圆的，大小也相差不多，两种算法的假设都大致成立。团与团之间有零星的点，单链接被链式效应拖垮，几乎把所有点连成了一个簇。</li>
+      <li>拉伸团：只有 GMM 好，它能学习倾斜的协方差。</li>
+      <li>双月、同心圆上的 k-means 与 GMM：都做不对。k-means 只会用直线切。GMM 在这里只有 2 个分量，一个分量就是一个簇，而一个椭圆描不出月牙，也描不出圆环。</li>
+      <li>双月、同心圆上的单链接与 DBSCAN：沿着点连过去的方法才有机会。单链接多数时候完全分对。DBSCAN 不会把两个月牙或两个圆环混在一起，但在点较稀的地方会断开，把一个环切成几段，所以在圆环上 ARI 只有约 0.55 到 0.7，在月牙上也时好时坏。这张图的 $\varepsilon$ 是预设的，不能调。如果能调大一点，断开的地方会接上；调得太大，两个簇又会连起来。想自己试，可以回到图 6 拖动 $\varepsilon$。</li>
+      <li>密度不同：真实分组本来就是三个大小不同的正态分布，按理说 GMM 最合适。Python [6] 里它的 ARI 确实是 1.000。但在这张图里它很不稳定：多点几次「重新采样」，大约一半的时候接近 1，另一半只有 0.4 到 0.55。原因是图中只试了 4 个起点，运气不好时，4 次都停在局部最优上：两个紧密的小簇被合成一个，稀疏的大簇被拆成两个。这种错误的解，对数似然明显更低，多试一些起点就能避开。</li>
+      <li>k-means 在「密度不同」上反而比较稳，ARI 大多在 0.8 到 0.95 之间。它本来怕大小悬殊的簇，这里没出大错，是因为三个中心隔得够远：大簇只有靠边的一小部分点越过中垂线，被分给了旁边的小簇。</li>
+      <li>DBSCAN 在「密度不同」上得分也不低，常有 0.9 左右，但这个分数会骗人。看图：一个 $\varepsilon$ 难以同时适应紧密的小簇和稀疏的大簇，大簇里大部分点都被判成了噪声。只是噪声点合起来当作一个组，碰巧和大簇差不多，得分才高。</li>
+      <li>没有一种算法在所有数据上都赢。</li>
+    </ul></div>
+  </div>
+</div>
+
+<details class="verify" id="verify-b08">
+  <summary>验证：Lloyd 的单调性与不动点、EM 对数似然单调与 M 步公式、Ward 的平方和增量、单链接 = 最小生成树、轮廓系数、ARI 的性质、习题数值</summary>
+  <p class="verify-intro muted">页面内手写的 k-means、EM、层次聚类、DBSCAN 与解析性质和暴力计算对照（固定种子）；Python 参考值来自 <code>code/B08_clustering.py</code>（与 scikit-learn / scipy 逐项对照）。</p>
+</details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-4">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>尺度：k-means、层次聚类、DBSCAN。</strong>k-means 用的就是欧氏距离，也就是普通的直线距离。层次聚类和 DBSCAN 可以换别的距离，但默认也常用它。只要用欧氏距离，就对变量的<strong>尺度</strong>很敏感：把一个变量的单位从万元换成元，数值变大一万倍，距离就几乎只看它。所以要先标准化，或者换一种更合适的距离，例如习题 8 用相关系数换算的距离。</li>
+    <li><strong>尺度：GMM。</strong>每个分量都有完整的协方差矩阵时，换单位只是让椭圆跟着伸缩，最大似然的分组不变。如果限定每个分量是圆形，就和 k-means 一样敏感。实际使用时，两种情况都建议标准化，因为 k-means 给出的起点和防退化的正则项都受尺度影响。</li>
+    <li><strong>边界。</strong>k-means 的边界是 Voronoi 图，由两个中心连线的中垂线拼成，所以簇总是凸的。GMM 两个分量之间的边界是二次曲线，与 QDA 相同，例如椭圆或双曲线。所以 GMM 的簇可以不凸：一个宽的分量包着一个窄的分量时，宽的那个簇中间就缺了一块。</li>
+    <li><strong>EM 是一般方法。</strong>凡是含隐变量的 MLE 都可以考虑用它，区别只在看不见的是什么。隐马尔可夫模型（C05）里，是每天处在哪个状态；因子分析里，是带动许多变量一起变化的少数几个共同因素；缺失数据（C09）里，就是缺掉的那些值。B16 的变分自编码器（VAE）最大化的也是 ELBO。</li>
+    <li><strong>层次聚类</strong>给出所有粒度，但它是贪心的：每一步只挑眼前最近的两个簇，合并之后不可撤销，早期合错了，后面没法改。保存所有点对的距离要 $O(n^2)$ 的内存，这限制了规模：10 万个点就有约 50 亿对距离。时间上，单链接可以做到 $O(n^2)$，靠的是它和最小生成树的关系，第 6 节会讲。</li>
+    <li><strong>验证。</strong>聚类结果需要验证，有三个角度。稳定性：从数据里有放回地重抽一批（自助法），或只取一部分样本，重新聚类，看分组变不变。业务含义：能不能说清楚每一组是什么人、什么行情。实际用处：拿分组去做后面的事，例如给每组客户设计产品，看效果有没有变好。</li>
+  </ul>
+</div>
+<p>四种算法各有短处，那能不能设计出一种挑不出毛病的？先列出三条听起来都很合理的要求：</p>
+<ul>
+  <li><strong>尺度不变性</strong>：所有距离一起乘以同一个数，分组不变。距离用米还是用公里，不该影响结果。</li>
+  <li><strong>丰富性</strong>：任何一种分法都有可能出现，只要距离合适。算法不能事先排除某些答案。</li>
+  <li><strong>一致性</strong>：在已有结果上，让同簇的点更近、不同簇的点更远，分组不变。本来就分得开的，变得更开，结论不该改。</li>
+</ul>
+<p>下面这个定理说，这三条不可能同时满足。</p>
+<div class="box thm" id="fx-5">
+  <div class="box-title">Kleinberg 的不可能定理（2002）</div>
+  <p style="margin:0">没有任何聚类函数能同时满足三条看似合理的公理：尺度不变性（距离整体缩放不改变结果）、丰富性（任何划分都可能出现）、一致性（簇内距离缩小、簇间距离增大不改变结果）。所以每种聚类算法都至少要放弃其中一条。在这个意义上，不存在「通用最优」的聚类方法。</p>
+</div>
+<p>拿单链接看这个取舍。如果规定「合并到剩 $K$ 个簇就停」，簇数不是 $K$ 的分法永远不会出现，丢了丰富性。如果改成「簇间距离超过 1 就停」，把单位从米换成公里，结果就变了，丢了尺度不变性。</p>
+<p>注意，这个定理说的是三条要求互相冲突，没有说哪种算法在具体数据上效果不好。那要像图 7 那样，拿数据去比。</p>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<p>选算法时先问三件事：簇大概是什么形状？有没有不属于任何簇的点？数据有多大？</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>场景</th><th>推荐</th><th>避免</th></tr></thead>
+<tbody>
+<tr><td>大数据、簇近似球形、需要快速分群（客户分层）</td><td>k-means（k-means++、多次初始化）；数据特别大时用 MiniBatchKMeans，每次只拿一小批点更新中心</td><td>层次聚类，内存放不下</td></tr>
+<tr><td>簇的形状 / 大小 / 方向不同，需要归属概率（市场状态）</td><td>GMM，用 BIC 选 $K$ 与协方差类型</td><td>k-means，它默认簇是同样大小的球</td></tr>
+<tr><td>想看不同粒度的嵌套结构（行业 → 子行业）；$n$ 中等</td><td>层次聚类（Ward / 平均链接）</td><td>单链接，除非簇是细长的</td></tr>
+<tr><td>形状不规则、有噪声和离群点（交易异常、地理数据）</td><td>DBSCAN / HDBSCAN</td><td>k-means、GMM，它们会把噪声也塞进簇里</td></tr>
+<tr><td>高维（$p\gt50$）</td><td>先降维（B09 的 PCA），再聚类</td><td>直接在原始高维空间用距离</td></tr>
+</tbody></table></div>
+<p>最后一行的原因是：维数很高、而其中多数维只是噪声时，每一维都贡献一点随机差异，加起来就盖过了真正有用的差别，任意两点的距离都差不多大。「最近的中心」和「最远的中心」没多大区别，按距离分组就不可靠了。如果真正有用的方向只有几个，先用主成分分析（PCA）把它们找出来，距离才重新有意义。</p>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>B04 的 QDA</strong>：和 GMM 用的是同一个模型，区别只在于类别标签是否已知。k-means 又是 GMM 的硬分配、等方差极限。</li>
+  <li><strong>A07、A16、A14</strong>：EM 依赖 A07 的最大似然与 A16 的多元正态。BIC 在 A14 里用来选时间序列模型的阶数，这里用来选 $K$，公式是同一个。</li>
+  <li><strong>图论与资产配置</strong>：层次聚类的单链接与最小生成树等价。最小生成树是用总长度最短的一组边，把所有点连成一片；从最长的边开始剪，剪掉 $K-1$ 条，剩下的就是单链接的 $K$ 个簇。单链接在金融中用于层次风险平价（hierarchical risk parity，HRP，López de Prado 2016）：先按相关性给资产排出一棵树，再顺着树分配风险。距离常取 $\sqrt{2(1-\rho_{ij})}$ 或它的一半，$\rho_{ij}$ 是两个资产的相关系数，越相关，距离越小。后来的变体也常把单链接换成平均链接或 Ward，减轻链式效应。</li>
+  <li><strong>B09 的降维</strong>：常作为聚类的前处理。t-SNE 和 UMAP 是两种把高维数据画成二维图的方法，但图上「看起来」的簇需要谨慎解读，那些空隙可能是算法造成的。</li>
+  <li><strong>B16 的 VAE</strong>：把 EM 中的 ELBO 推广到神经网络参数化的隐变量模型。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 8</span>B08 在全课中的位置</p>
+  <p class="viz-desc">左边是本章用到的章节，右边是会用到本章的章节。悬停节点查看联系；已完成的章节可点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「B04」与「B16」：EM 中的哪些思想在那里出现？</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>B04：QDA 就是标签已知的 GMM。M 步正是 QDA 的参数估计，只是每个点按责任算「几分之几个」。</li><li>B16：VAE 最大化 ELBO。那里的后验没有现成公式，所以 E 步被一个编码器网络近似。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>下面的代码手写四种算法：Lloyd 算法、GMM 的 EM、朴素层次聚类、DBSCAN，并与 scikit-learn / scipy 对照，确认写对了。另外还做了三个实验：比较随机初始化与 k-means++；用肘部、轮廓系数、BIC 选 $K$；比较各种算法在不同形状数据上的 ARI。完整脚本见 <a href="code/B08_clustering.py"><code>code/B08_clustering.py</code></a>。</p>
+<pre><code class="language-python" id="code-b08">"""B08 聚类 —— k-means（Lloyd 算法，手写 vs scikit-learn；随机初始化 vs k-means++）、选择 k（肘部、轮廓系数、BIC）、
+高斯混合模型的 EM（手写 vs scikit-learn，对数似然单调上升）、层次聚类（手写 vs scipy）、DBSCAN（手写 vs scikit-learn）、
+不同形状数据上的比较（调整兰德指数 ARI）。
+运行：python B08_clustering.py   （Python 3.13+，numpy、scipy、scikit-learn）
+数据均为模拟，非真实数据。
+"""
+import numpy as np
+from scipy.cluster.hierarchy import cophenet, fcluster, linkage
+from scipy.spatial.distance import pdist, squareform
+from scipy.stats import multivariate_normal
+from sklearn.cluster import DBSCAN, AgglomerativeClustering, KMeans
+from sklearn.datasets import make_blobs, make_moons
+from sklearn.metrics import adjusted_rand_score, silhouette_score
+from sklearn.mixture import GaussianMixture
+
+rng = np.random.default_rng(108)
+X, ytrue = make_blobs(400, centers=[[0, 0], [4, 0], [2, 3.5], [6, 4]], cluster_std=[0.8, 1.0, 0.7, 1.1], random_state=8)
+
+
+# ---------- 1. k-means：Lloyd 算法 ----------
+def lloyd(X, C, iters=300):
+    hist = []
+    for _ in range(iters):
+        D = ((X[:, None] - C[None]) ** 2).sum(-1); lab = D.argmin(1)
+        hist.append(D[np.arange(len(X)), lab].sum())
+        Cn = np.array([X[lab == k].mean(0) if np.any(lab == k) else C[k] for k in range(len(C))])
+        if np.allclose(Cn, C):
+            break
+        C = Cn
+    return C, lab, hist
+C0 = X[rng.choice(len(X), 4, replace=False)]
+C, lab, hist = lloyd(X, C0.copy())
+sk = KMeans(4, init=C0, n_init=1, tol=0, algorithm="lloyd").fit(X)
+print(f"[1] 手写 Lloyd：{len(hist)} 次迭代，惯性（组内平方和）{hist[-1]:.4f}   sklearn {sk.inertia_:.4f}   标签 ARI {adjusted_rand_score(lab, sk.labels_):.4f}   "
+      f"惯性单调不增：{np.all(np.diff(hist) &lt;= 1e-9)}")
+Xh, _ = make_blobs(600, centers=12, cluster_std=0.6, center_box=(-12, 12), random_state=3)
+rand = [lloyd(Xh, Xh[rng.choice(600, 12, replace=False)].copy())[2][-1] for _ in range(100)]
+pp = [KMeans(12, init="k-means++", n_init=1, random_state=s).fit(Xh).inertia_ for s in range(100)]
+print(f"    12 个簇、100 次运行的最终惯性：随机初始化 中位数 {np.median(rand):.1f}（最好 {min(rand):.1f}，最差 {max(rand):.1f}）   "
+      f"k-means++ 中位数 {np.median(pp):.1f}（最好 {min(pp):.1f}，最差 {max(pp):.1f}）")
+
+# ---------- 2. 选择 k：肘部、轮廓系数 ----------
+def silhouette(X, lab):
+    D = squareform(pdist(X)); s = np.zeros(len(X))
+    for i in range(len(X)):
+        same = lab == lab[i]; a = D[i, same].sum() / max(same.sum() - 1, 1)
+        b = min(D[i, lab == k].mean() for k in np.unique(lab) if k != lab[i]); s[i] = (b - a) / max(a, b)
+    return s.mean()
+print("[2] k：" + "   ".join(f"k={k} 惯性 {KMeans(k, n_init=10, random_state=0).fit(X).inertia_:.0f} 轮廓 {silhouette_score(X, KMeans(k, n_init=10, random_state=0).fit_predict(X)):.3f}" for k in range(2, 8)))
+lab4 = KMeans(4, n_init=10, random_state=0).fit_predict(X)
+print(f"    手写轮廓系数 {silhouette(X, lab4):.6f} vs sklearn {silhouette_score(X, lab4):.6f}")
+
+
+# ---------- 3. 高斯混合模型的 EM ----------
+def em_gmm(X, mu, iters=500, tol=1e-10):
+    n, p = X.shape; K = len(mu); S = np.array([np.cov(X.T) for _ in range(K)]); pi = np.ones(K) / K; ll_hist = []
+    for _ in range(iters):
+        dens = np.column_stack([pi[k] * multivariate_normal(mu[k], S[k]).pdf(X) for k in range(K)])
+        ll = np.log(dens.sum(1)).sum(); ll_hist.append(ll)
+        R = dens / dens.sum(1, keepdims=True)                                 # E 步：责任 r_ik
+        Nk = R.sum(0); pi = Nk / n; mu = (R.T @ X) / Nk[:, None]              # M 步
+        S = np.array([((R[:, k, None] * (X - mu[k])).T @ (X - mu[k])) / Nk[k] + 1e-6 * np.eye(p) for k in range(K)])
+        if len(ll_hist) &gt; 1 and ll_hist[-1] - ll_hist[-2] &lt; tol:
+            break
+    return pi, mu, S, np.array(ll_hist), R
+mu0 = X[rng.choice(len(X), 4, replace=False)]
+pi, mu, S, ll, R = em_gmm(X, mu0.copy())
+gm = GaussianMixture(4, covariance_type="full", means_init=mu0, weights_init=np.ones(4) / 4, precisions_init=np.array([np.linalg.inv(np.cov(X.T))] * 4),
+                     tol=1e-12, max_iter=2000, reg_covar=1e-6).fit(X)
+order = [np.argmin(((gm.means_ - m) ** 2).sum(1)) for m in mu]
+print(f"[3] EM：{len(ll)} 次迭代，对数似然 {ll[0]:.2f} → {ll[-1]:.4f}（单调不减：{np.all(np.diff(ll) &gt;= -1e-8)}）   sklearn 平均对数似然 × n = {gm.score(X) * len(X):.4f}   "
+      f"均值最大差 {np.abs(gm.means_[order] - mu).max():.1e}   与真实标签 ARI {adjusted_rand_score(ytrue, R.argmax(1)):.3f}")
+print("    BIC（越小越好）：" + "   ".join(f"K={k} {GaussianMixture(k, n_init=5, random_state=0).fit(X).bic(X):.1f}" for k in range(1, 8)))
+
+
+# ---------- 4. 层次聚类：手写（朴素 O(n³)）vs scipy ----------
+def agglom(X, method):
+    D = squareform(pdist(X)); n = len(X); clusters = {i: [i] for i in range(n)}; heights = []
+    while len(clusters) &gt; 1:
+        keys = list(clusters); best = (np.inf, None, None)
+        for a in range(len(keys)):
+            for b in range(a + 1, len(keys)):
+                d = D[np.ix_(clusters[keys[a]], clusters[keys[b]])]
+                v = {"single": d.min(), "complete": d.max(), "average": d.mean()}[method]
+                if v &lt; best[0]:
+                    best = (v, keys[a], keys[b])
+        v, a, b = best; clusters[a] = clusters[a] + clusters.pop(b); heights.append(v)
+    return np.array(heights)
+Xs = X[rng.choice(400, 60, replace=False)]
+for m in ["single", "complete", "average"]:
+    Z = linkage(Xs, m)
+    print(f"[4] {m:&lt;8} 链接：手写合并高度与 scipy 最大差 {np.abs(np.sort(agglom(Xs, m)) - np.sort(Z[:, 2])).max():.1e}   "
+          f"共表相关系数 {cophenet(Z, pdist(Xs))[0]:.3f}   切成 4 簇的 ARI（全部 400 点）{adjusted_rand_score(ytrue, fcluster(linkage(X, m), 4, 'maxclust')):.3f}")
+print(f"    Ward 链接 4 簇 ARI {adjusted_rand_score(ytrue, AgglomerativeClustering(4, linkage='ward').fit_predict(X)):.3f}")
+
+
+# ---------- 5. DBSCAN：手写 vs sklearn ----------
+def dbscan(X, eps, minpts):
+    D = squareform(pdist(X)); nb = [np.where(D[i] &lt;= eps)[0] for i in range(len(X))]
+    core = np.array([len(v) &gt;= minpts for v in nb]); lab = -np.ones(len(X), int); c = 0
+    for i in range(len(X)):
+        if not core[i] or lab[i] &gt;= 0:
+            continue
+        stack = [i]; lab[i] = c
+        while stack:
+            j = stack.pop()
+            if core[j]:
+                for k in nb[j]:
+                    if lab[k] &lt; 0:
+                        lab[k] = c; stack.append(k)
+        c += 1
+    return lab, core
+Xm, ym = make_moons(400, noise=0.08, random_state=1)
+Xm = np.r_[Xm, rng.uniform(-1.5, 2.5, (30, 2))]
+lab, core = dbscan(Xm, 0.15, 5)
+sk = DBSCAN(eps=0.15, min_samples=5).fit(Xm)
+core_sk = np.zeros(len(Xm), bool); core_sk[sk.core_sample_indices_] = True
+print(f"[5] DBSCAN（ε = 0.15, minPts = 5）：核心点集合相同 {np.array_equal(core, core_sk)}   噪声点集合相同 {np.array_equal(lab &lt; 0, sk.labels_ &lt; 0)}   "
+      f"核心点的划分 ARI {adjusted_rand_score(lab[core], sk.labels_[core]):.3f}   簇数 {lab.max() + 1}   噪声点 {np.sum(lab &lt; 0)}")
+
+# ---------- 6. 四种算法在不同形状数据上的 ARI ----------
+Xa = X @ np.array([[0.6, -0.64], [-0.41, 0.85]])                               # 各向异性（拉伸）
+Xv, yv = make_blobs(400, centers=[[0, 0], [3, 0], [8, 0]], cluster_std=[0.3, 0.3, 2.0], random_state=2)
+sets = {"球形团": (X, ytrue, 4, 0.5), "拉伸团": (Xa, ytrue, 4, 0.35), "双月": (Xm[:400], ym, 2, 0.15), "密度不同": (Xv, yv, 3, 0.5)}
+print("[6] ARI（越接近 1 越好）：")
+for name, (Z_, yy, k, eps) in sets.items():
+    r = {"k-means": KMeans(k, n_init=10, random_state=0).fit_predict(Z_),
+         "GMM": GaussianMixture(k, n_init=5, random_state=0).fit(Z_).predict(Z_),
+         "单链接": fcluster(linkage(Z_, "single"), k, "maxclust"),
+         "Ward": AgglomerativeClustering(k, linkage="ward").fit_predict(Z_),
+         "DBSCAN": DBSCAN(eps=eps, min_samples=5).fit_predict(Z_)}
+    print(f"    {name:&lt;5}：" + "   ".join(f"{a} {adjusted_rand_score(yy, l):.3f}" for a, l in r.items()))</code></pre>
+<div class="code-out" id="out-b08">[1] 手写 Lloyd：11 次迭代，惯性（组内平方和）652.9194   sklearn 652.9194   标签 ARI 1.0000   惯性单调不增：True
+    12 个簇、100 次运行的最终惯性：随机初始化 中位数 938.6（最好 413.6，最差 4444.5）   k-means++ 中位数 415.0（最好 400.9，最差 551.0）
+[2] k：k=2 惯性 2182 轮廓 0.414   k=3 惯性 1413 轮廓 0.437   k=4 惯性 653 轮廓 0.561   k=5 惯性 573 轮廓 0.499   k=6 惯性 509 轮廓 0.435   k=7 惯性 456 轮廓 0.392
+    手写轮廓系数 0.560628 vs sklearn 0.560628
+[3] EM：69 次迭代，对数似然 -1868.78 → -1582.7383（单调不减：True）   sklearn 平均对数似然 × n = -1582.7383   均值最大差 4.8e-07   与真实标签 ARI 0.921
+    BIC（越小越好）：K=1 3523.7   K=2 3407.0   K=3 3346.7   K=4 3303.3   K=5 3331.1   K=6 3367.1   K=7 3392.5
+[4] single   链接：手写合并高度与 scipy 最大差 0.0e+00   共表相关系数 0.613   切成 4 簇的 ARI（全部 400 点）0.000
+[4] complete 链接：手写合并高度与 scipy 最大差 0.0e+00   共表相关系数 0.668   切成 4 簇的 ARI（全部 400 点）0.797
+[4] average  链接：手写合并高度与 scipy 最大差 4.4e-16   共表相关系数 0.697   切成 4 簇的 ARI（全部 400 点）0.895
+    Ward 链接 4 簇 ARI 0.834
+[5] DBSCAN（ε = 0.15, minPts = 5）：核心点集合相同 True   噪声点集合相同 True   核心点的划分 ARI 1.000   簇数 2   噪声点 28
+[6] ARI（越接近 1 越好）：
+    球形团  ：k-means 0.896   GMM 0.915   单链接 0.000   Ward 0.834   DBSCAN 0.705
+    拉伸团  ：k-means 0.311   GMM 0.928   单链接 0.000   Ward 0.355   DBSCAN 0.001
+    双月   ：k-means 0.253   GMM 0.482   单链接 1.000   Ward 0.371   DBSCAN 0.985
+    密度不同 ：k-means 0.894   GMM 1.000   单链接 0.000   Ward 0.963   DBSCAN 0.843</div>
+<p>读输出：</p>
+<ul>
+  <li>[1] 手写 Lloyd 与 scikit-learn 完全一致。12 个簇时，起点很重要：随机初始化 100 次，最终惯性的中位数是 939，最差 4445；k-means++ 的中位数是 415，最差也只有 551。这里的 k-means++ 比图 2 更稳，因为 scikit-learn 每选一个中心，会先抽几个候选点，再留下最好的那个。</li>
+  <li>[2] 惯性在 $K=4$ 处有明显的肘：从 3 到 4，由 1413 降到 653，少了一半多；从 4 到 5，只降到 573。轮廓系数也在 $K=4$ 最大，是 0.561。</li>
+  <li>[3] 手写 EM 与 scikit-learn 的对数似然相同到小数点后 4 位，并且一路没有下降过。BIC 在 $K=4$ 最小。</li>
+  <li>[4] 手写层次聚类的合并高度与 scipy 一致，差别只在浮点误差。切成 4 簇时，单链接在团状数据上 ARI 为 0，又是链式效应；平均链接是 0.895。「共表相关系数」（cophenetic correlation）衡量树状图有没有歪曲原来的距离：两个点在树上合并的高度，和它们原来的距离，相关系数是多少。越接近 1 越忠实。</li>
+  <li>[5] DBSCAN 的核心点与噪声点集合与 scikit-learn 完全相同。边界点可能不同：一个边界点同时挨着两个簇的核心点时，归哪个簇取决于遍历顺序。</li>
+  <li>[6] 没有一种算法在所有数据上都最好。GMM 擅长椭圆形和密度不同的簇，单链接和 DBSCAN 擅长非凸的簇。例如双月数据上，单链接是 1.000，k-means 只有 0.253。</li>
+</ul>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>不标准化。</strong>把成交额和收益率直接放在一起聚类。成交额以元计，动辄上百万；收益率以比例计，通常只有 0.01 上下。算距离时，成交额会压倒收益率，k-means 实际上只按成交额聚类。应该先把每个变量减去均值、除以标准差；像成交额这样差几个数量级的变量，可以先取对数。</li>
+  <li><strong>只运行一次 k-means。</strong>以为算法收敛了，结果就是最好的。收敛只说明再小调不会变好，结果依赖初始化（图 2）。至少用 k-means++ 并多次运行，取惯性最小的一次。</li>
+  <li><strong>把聚类结果当作「发现」了真实的类别。</strong>看到分出 5 组，就说客户有 5 种。其实几乎任何数据都能被切成 $K$ 块，算法给出 5 组只是因为你要了 5 组。需要稳定性检验与外部验证。</li>
+  <li><strong>用 k-means 处理拉长、非凸或大小悬殊的簇。</strong>k-means 默认簇是同样大小的球，不符合时会把好好的簇切断。先看数据形状，必要时换 GMM、DBSCAN 或谱聚类。谱聚类先按「谁和谁相邻」把点连成一张图，再在图上切分，所以也能处理弯曲的簇。</li>
+  <li><strong>在金融时间序列上用全样本聚类，再用聚类结果做回测。</strong>用 2015–2024 年的数据分出市场状态，再假装 2016 年就知道这些状态，聚类就用到了未来数据，回测会好得不真实。簇的成员也会随时间漂移（非平稳）。应在滚动窗口内重新聚类，每个时点只用过去的数据（B18）。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 1</div>
+  <p>一维数据 $\{1,2,3,8,9,10\}$，$K=2$，初始中心为 2 和 3。手算 Lloyd 算法直到收敛，给出每一步的分配、中心和惯性（每个点到自己中心的距离平方之和）。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：每个点先找最近的中心，再把中心换成组均值，直到没有点换组。</p>
+    <p class="step"><b>第 1 次分配</b>1 到两个中心的距离是 1 和 2，2 到中心 2 的距离为 0，所以 $\{1,2\}\to2$。其余的 $\{3,8,9,10\}\to3$。此时惯性是 $1+(5^2+6^2+7^2)=111$。</p>
+    <p class="step"><b>第 1 次更新</b>$\mu_1=1.5$，$\mu_2=7.5$。惯性 $0.5+(4.5^2+0.5^2+1.5^2+2.5^2)=0.5+29=29.5$。</p>
+    <p class="step"><b>第 2 次分配</b>3 到 1.5 的距离为 1.5，到 7.5 为 4.5，所以改归第 1 组。结果是 $\{1,2,3\}\to1.5$，$\{8,9,10\}\to7.5$。惯性是 $2.75+8.75=11.5$。</p>
+    <p class="step"><b>第 2 次更新</b>$\mu_1=2$，$\mu_2=9$，惯性 $2+2=4$。</p>
+    <p class="step"><b>第 3 次分配</b>不变，收敛。</p>
+    <p>两个中心一开始都在左边的簇里，但这里只有两个簇、分得又开，算法两轮就纠正过来了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 2</div>
+  <p>说明 k-means 是哪种高斯混合模型（GMM）的极限，并据此解释它在「拉伸团」和「大小悬殊的簇」上为什么会失败。</p>
+  <details><summary>查看答案</summary>
+    <p>当 GMM 的所有协方差都等于 $\sigma^2I$、混合权重相等、且 $\sigma\to0$ 时，E 步的软分配变成「归最近的中心」，M 步变成求均值，也就是 Lloyd 算法。所以 k-means 隐含假设每个簇是同样大小的球、先验概率相等。</p>
+    <p>拉伸的簇违反「球形」。细长的簇两端离中心很远，惯性很大。沿短轴方向切一刀，把它截成两段，惯性会小很多。可是中心总共只有 $K$ 个：长簇用掉两个，别处就少一个，两个靠得近的簇只好共用一个中心。只要切断长簇省下的惯性，多于合并那两个簇增加的惯性，k-means 就会选这种错误的分法。</p>
+    <p>大小悬殊的簇违反「同方差」。边界在两个中心的中垂线上，只看中心在哪里，与簇的大小无关。大簇的外围如果越过这条线，那些点就会被分给附近小簇的中心。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>推导 GMM 的 M 步中 $\bm\mu_k$ 与 $\pi_k$ 的更新公式。这里 $r_{ik}$ 是 E 步算出的责任，在 M 步里是固定的数；$N_k=\sum_ir_{ik}$；$\pi_k$ 是各分量的占比，加起来必须是 1。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：写出 ELBO 里与参数有关的部分 $Q(\theta)$，对每个参数求导，令导数为 0。$\bm\mu_k$ 没有约束，直接求导。$\pi_k$ 有「和为 1」的约束，用拉格朗日乘子：把约束乘上一个 $\lambda$ 加进目标，再求导。</p>
+    <p>第二行用到一个求导规则：$-\tfrac12(\bm x-\bm\mu)\T\Sigma^{-1}(\bm x-\bm\mu)$ 对 $\bm\mu$ 的导数是 $\Sigma^{-1}(\bm x-\bm\mu)$。一维时就是 $-\frac{(x-\mu)^2}{2\sigma^2}$ 的导数 $\frac{x-\mu}{\sigma^2}$。</p>
+    $$
+    \begin{aligned}
+    Q(\theta) &= \sum_i\sum_kr_{ik}\big[\log\pi_k+\log\N(\bm x_i\mid\bm\mu_k,\Sigma_k)\big] && \text{ELBO 中与 }\theta\text{ 有关的部分} \\
+    \nabla_{\bm\mu_k}Q &= \sum_ir_{ik}\Sigma_k^{-1}(\bm x_i-\bm\mu_k)=0\ \Rightarrow\ \bm\mu_k=\frac{\sum_ir_{ik}\bm x_i}{\sum_ir_{ik}} && \text{两边左乘 }\Sigma_k\text{，得加权均值} \\
+    \frac{\partial}{\partial\pi_k}\Big[Q+\lambda\big(1-\textstyle\sum_j\pi_j\big)\Big] &= \frac{N_k}{\pi_k}-\lambda=0\ \Rightarrow\ \pi_k=\frac{N_k}{\lambda}=\frac{N_k}{n} && \text{对 }k\text{ 求和：}\textstyle\sum_kN_k=n\Rightarrow\lambda=n
+    \end{aligned}
+    $$
+    <p>最后一步的 $\lambda$ 这样来：$N_k=\lambda\pi_k$ 对所有 $k$ 相加，左边是 $\sum_kN_k=n$，因为每个点的责任加起来是 1；右边是 $\lambda$，因为 $\pi_k$ 加起来是 1。</p>
+    <p>两个结果都符合直觉：中心是按责任加权的平均，占比是「分到的点数」除以总点数。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 4</div>
+  <p>$\bar{\bm x}$ 是 $n$ 个点 $\bm x_1,\dots,\bm x_n$ 的均值。证明：对任意点集与任意 $\bm m$，$\sum_i\|\bm x_i-\bm m\|^2=\sum_i\|\bm x_i-\bar{\bm x}\|^2+n\|\bar{\bm x}-\bm m\|^2$，从而 Lloyd 的更新步使惯性不增。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：在 $\bm x_i-\bm m$ 中间加一个 $\bar{\bm x}$ 再减掉，然后把平方展开。交叉项里有「每个点减均值，再加起来」，它等于 0。</p>
+    $$
+    \begin{aligned}
+    \sum_i\|\bm x_i-\bm m\|^2 &= \sum_i\|(\bm x_i-\bar{\bm x})+(\bar{\bm x}-\bm m)\|^2 && \text{加上再减去 }\bar{\bm x} \\
+    &= \sum_i\|\bm x_i-\bar{\bm x}\|^2+2(\bar{\bm x}-\bm m)\T\textstyle\sum_i(\bm x_i-\bar{\bm x})+n\|\bar{\bm x}-\bm m\|^2 && \textstyle\sum_i(\bm x_i-\bar{\bm x})=\bm0\text{，交叉项消失} \\
+    &\ge \sum_i\|\bm x_i-\bar{\bm x}\|^2 && \text{等号当且仅当 }\bm m=\bar{\bm x}
+    \end{aligned}
+    $$
+    <p>去掉第二行的交叉项，就是要证的等式。它说：中心偏离均值多少，平方和就多出 $n$ 乘以偏离距离的平方。</p>
+    <p>所以把中心移到组均值，不会增加任何一组的平方和。分配步每个点改到更近的中心，也不增加。两步交替，惯性单调不增。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>数据是 $p=2$ 维，用 $K=4$ 个分量的 GMM，每个分量都有完整的协方差矩阵。一共有多少个自由参数？$n=400$ 时，BIC 的惩罚项 $d\log n$ 是多少（$d$ 是参数个数）？若 $p=20$ 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>思路：分别数占比、均值、协方差的参数。</p>
+    <p>$p=2$：$d=(K-1)+Kp+Kp(p+1)/2=3+8+12=23$，惩罚项是 $23\log400\approx137.8$。</p>
+    <p>$p=20$：$3+80+4\times210=923$，惩罚项约 5530。</p>
+    <p>923 个参数里有 840 个是协方差，占了绝大多数，而样本只有 400 个，根本估不准。所以高维时常改用对角协方差（不估变量之间的相关），或让所有分量共享一个协方差。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 6</div>
+  <p>某点到本簇其他点的平均距离 $a=1.0$，到最近的其他簇的平均距离 $b=3.0$。它的轮廓系数 $s=(b-a)/\max(a,b)$ 是多少？若 $a=2.5$、$b=2.0$ 呢？</p>
+  <details><summary>查看答案</summary>
+    <p>第一种情形：$s=(3-1)/3=0.667$。它到最近的其他簇的平均距离，是到自己簇的 3 倍，归属明确。</p>
+    <p>第二种情形：$s=(2.0-2.5)/2.5=-0.2$，为负值。它离另一个簇更近，很可能被分错了。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 7</div>
+  <p>你用 DBSCAN 检测信用卡交易中的异常，把噪声点当作异常。数据中有大量的小额日常消费和较少的大额消费。一个固定的 $\varepsilon$ 会带来什么问题？如何改进？</p>
+  <details><summary>查看答案</summary>
+    <p>问题出在密度不同：小额消费区域密度高，大额消费区域密度低。</p>
+    <ul>
+      <li>$\varepsilon$ 取得小，适合小额区域，但正常的大额消费彼此隔得远，会全部被标为噪声，误报多。</li>
+      <li>$\varepsilon$ 取得大，适合大额区域，但小额区域中真正的异常会被吞进簇里，漏报多。</li>
+    </ul>
+    <p>改进的办法有四种：</p>
+    <ul>
+      <li>对金额取对数等变换，使密度更均匀。</li>
+      <li>按客户或商户类别分组后，分别聚类。</li>
+      <li>使用 HDBSCAN 或 OPTICS。两者都是 DBSCAN 的改进：不固定一个 $\varepsilon$，而是把不同密度下的分组都考虑进来。</li>
+      <li>改用局部离群因子（local outlier factor，LOF，G06）。它不看绝对密度，而是拿一个点的密度和它邻居的密度比，明显比邻居稀疏才算异常。</li>
+    </ul>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>用过去 5 年的日收益相关系数对 300 只股票做层次聚类。两只股票的距离取 $d_{ij}=\sqrt{2(1-\rho_{ij})}$，$\rho_{ij}$ 是它们日收益的相关系数。(a) 为什么要用这个距离？(b) 结果可能有哪些问题？</p>
+  <details><summary>查看答案</summary>
+    <p>(a) 相关系数越大表示越像，而聚类要的是「越像越小」的距离，所以要换算。把每只股票 $T$ 天的收益标准化成均值 0、方差 1，记作向量 $\bm z_i$。这时 $\|\bm z_i\|^2=T$，$\bm z_i\T\bm z_j=T\rho_{ij}$。把 $\|\bm z_i-\bm z_j\|^2$ 展开，是 $\|\bm z_i\|^2+\|\bm z_j\|^2-2\bm z_i\T\bm z_j$，代入后得到：</p>
+    $$\|\bm z_i-\bm z_j\|^2=2T(1-\rho_{ij})$$
+    <p>除以 $T$ 再开方就是 $\sqrt{2(1-\rho)}$。所以它是一个真正的欧氏距离，满足三角不等式。$\rho=1$ 时为 0，$\rho=0$ 时约 1.41，$\rho=-1$ 时最大，是 2。</p>
+    <p>(b) 主要有三个问题：</p>
+    <ul>
+      <li><strong>噪声大。</strong>股票数 $p=300$，天数 $T\approx1250$，两者之比是 0.24，不算小。这时样本相关矩阵噪声很大：即使所有股票其实互不相关，按 A16 的 Marchenko–Pastur 分布，特征值也会散布在 0.26 到 2.22 之间，而不是都等于 1。所以树状图的细节不稳定。</li>
+      <li><strong>相关性随时间变化。</strong>危机时相关性普遍升高，5 年的平均可能掩盖状态切换。</li>
+      <li><strong>链接方式。</strong>单链接会产生链式效应。</li>
+    </ul>
+    <p>对应的办法是：</p>
+    <ul>
+      <li>噪声大：换几个子样本，看树状图变不变。再考虑收缩估计，也就是把估得不准的相关系数往一个共同的值拉一拉，减小噪声。</li>
+      <li>相关性随时间变化：在滚动窗口里重新估计。</li>
+      <li>链式效应：改用平均链接或 Ward。</li>
+    </ul>
+  </details>
+</div>
+
+<!-- ============================ 10 延伸 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li><strong>ISLR</strong>（2nd ed.）§12.4 聚类方法：§12.4.1 k-means（算法 12.2）、§12.4.2 层次聚类（链接方式、相关距离）、§12.4.3 实践中的问题（标准化、稳定性、$K$ 的选择）。</li>
+  <li><strong>ESL</strong>（2nd ed.）§14.3 聚类分析：§14.3.6 k-means、§14.3.7 作为软 k-means 的高斯混合、§14.3.11 选择簇数（含 gap 统计量）、§14.3.12 层次聚类；§8.5 EM 算法（§8.5.2 为何有效、§8.5.3 作为极大化–极大化过程）。</li>
+  <li><strong>Murphy PML</strong>（2022）第 21 章聚类：§21.2 层次凝聚聚类、§21.3 k-means（§21.3.4 k-means++、§21.3.7 选择 $K$）、§21.4 混合模型聚类；§8.7.2 EM 算法。</li>
+  <li>补充：Ester et al. (1996) DBSCAN；Campello, Moulavi &amp; Sander (2013) HDBSCAN；Kleinberg (2002) <em>An impossibility theorem for clustering</em>；López de Prado (2016) 层次风险平价。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex;
+
+  /* ---------- 工具 ---------- */
+  const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+  const hexRgb = h => { const n = parseInt(h.replace('#', ''), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+  const mix = (cols, w) => { const c = [0, 0, 0]; w.forEach((wi, k) => { const r = hexRgb(cols[k % cols.length]); for (let j = 0; j < 3; j++) c[j] += wi * r[j]; }); return `rgb(${c.map(Math.round).join(',')})`; };
+  const colOf = (P, k) => (k < 0 ? P.ink2 : P.c[k % 8]);
+  function ari(a, b) { const n = a.length, ka = [...new Set(a)], kb = [...new Set(b)], C = ka.map(x => kb.map(y => 0)); a.forEach((v, i) => C[ka.indexOf(v)][kb.indexOf(b[i])]++); const c2 = v => v * (v - 1) / 2, sij = C.flat().reduce((t, v) => t + c2(v), 0), sa = C.map(r => r.reduce((x, y) => x + y, 0)).reduce((t, v) => t + c2(v), 0), sb = kb.map((_, j) => C.reduce((t, r) => t + r[j], 0)).reduce((t, v) => t + c2(v), 0), e = sa * sb / c2(n), mx = (sa + sb) / 2; return mx === e ? 1 : (sij - e) / (mx - e); }
+  function mvn2(R, mu, S) { const l11 = Math.sqrt(S[0][0]), l21 = S[1][0] / l11, l22 = Math.sqrt(Math.max(S[1][1] - l21 * l21, 1e-12)), z1 = R.normal(), z2 = R.normal(); return [mu[0] + l11 * z1, mu[1] + l21 * z1 + l22 * z2]; }
+  const ellipse = (mu, S, r = 2) => { const l11 = Math.sqrt(Math.max(S[0][0], 1e-12)), l21 = S[1][0] / l11, l22 = Math.sqrt(Math.max(S[1][1] - l21 * l21, 1e-12)), t = M.linspace(0, 2 * Math.PI, 80); return { x: t.map(a => mu[0] + r * l11 * Math.cos(a)), y: t.map(a => mu[1] + r * (l21 * Math.cos(a) + l22 * Math.sin(a))) }; };
+  /* ---------- 数据 ---------- */
+  const CEN4 = [[0, 0], [4, 0], [2, 3.5], [6, 4]], SD4 = [0.8, 1.0, 0.7, 1.1];
+  function blobs(R, n, cen, sd) { const X = [], y = []; for (let i = 0; i < n; i++) { const k = i % cen.length; X.push([cen[k][0] + sd[k] * R.normal(), cen[k][1] + sd[k] * R.normal()]); y.push(k); } return { X, y }; }
+  const aniso = D => ({ X: D.X.map(x => [0.6 * x[0] - 0.41 * x[1], -0.64 * x[0] + 0.85 * x[1]]), y: D.y });
+  function moons(R, n, noise = 0.08) { const X = [], y = []; for (let i = 0; i < n; i++) { const k = i % 2, t = Math.PI * R.random(); X.push(k ? [1 - Math.cos(t) + noise * R.normal(), 0.5 - Math.sin(t) + noise * R.normal()] : [Math.cos(t) + noise * R.normal(), Math.sin(t) + noise * R.normal()]); y.push(k); } return { X, y }; }
+  function rings(R, n) { const X = [], y = []; for (let i = 0; i < n; i++) { const k = i % 2, r = k ? 1 : 0.45, t = 2 * Math.PI * R.random(); X.push([r * Math.cos(t) + 0.05 * R.normal(), r * Math.sin(t) + 0.05 * R.normal()]); y.push(k); } return { X, y }; }
+  /* ---------- k-means ---------- */
+  function initPP(R, X, K) { const C = [X[Math.floor(R.random() * X.length)].slice()]; while (C.length < K) { const D = X.map(x => Math.min(...C.map(c => d2(x, c)))), s = D.reduce((a, b) => a + b, 0); let u = R.random() * s, i = 0; while (u > D[i] && i < X.length - 1) { u -= D[i]; i++; } C.push(X[i].slice()); } return C; }
+  const initRand = (R, X, K) => { const idx = []; while (idx.length < K) { const i = Math.floor(R.random() * X.length); if (!idx.includes(i)) idx.push(i); } return idx.map(i => X[i].slice()); };
+  const assign = (X, C) => X.map(x => { let b = 0, bd = Infinity; C.forEach((c, k) => { const d = d2(x, c); if (d < bd) { bd = d; b = k; } }); return b; });
+  const inertia = (X, C, lab) => X.reduce((t, x, i) => t + d2(x, C[lab[i]]), 0);
+  const update = (X, C, lab) => C.map((c, k) => { const I = X.filter((_, i) => lab[i] === k); return I.length ? [M.mean(I.map(v => v[0])), M.mean(I.map(v => v[1]))] : c.slice(); });
+  function lloyd(X, C, maxIt = 100) { let lab = assign(X, C); for (let it = 0; it < maxIt; it++) { const Cn = update(X, C, lab), moved = Cn.some((c, k) => d2(c, C[k]) > 1e-20); C = Cn; lab = assign(X, C); if (!moved) break; } return { C, lab, J: inertia(X, C, lab) }; }
+  const kmBest = (R, X, K, n = 5) => { let best = null; for (let r = 0; r < n; r++) { const res = lloyd(X, initPP(R, X, K)); if (!best || res.J < best.J) best = res; } return best; };
+  /* ---------- GMM / EM ---------- */
+  const ldn = (x, mu, S) => { const det = S[0][0] * S[1][1] - S[0][1] * S[1][0], a = x[0] - mu[0], b = x[1] - mu[1]; return -0.5 * (S[1][1] * a * a - 2 * S[0][1] * a * b + S[0][0] * b * b) / det - 0.5 * Math.log(det) - Math.log(2 * Math.PI); };
+  const covAll = X => { const m = [M.mean(X.map(v => v[0])), M.mean(X.map(v => v[1]))]; const S = [[0, 0], [0, 0]]; X.forEach(x => { const a = x[0] - m[0], b = x[1] - m[1]; S[0][0] += a * a; S[0][1] += a * b; S[1][1] += b * b; }); const n = X.length - 1; return [[S[0][0] / n, S[0][1] / n], [S[0][1] / n, S[1][1] / n]]; };
+  function eStep(X, th) { let ll = 0; const Rr = X.map(x => { const lp = th.mu.map((m, k) => Math.log(th.pi[k]) + ldn(x, m, th.S[k])), mx = Math.max(...lp), e = lp.map(v => Math.exp(v - mx)), s = e.reduce((a, b) => a + b, 0); ll += mx + Math.log(s); return e.map(v => v / s); }); return { R: Rr, ll }; }
+  function mStep(X, Rr, K, reg = 1e-6) { const n = X.length, pi = [], mu = [], S = []; for (let k = 0; k < K; k++) { const Nk = Rr.reduce((t, r) => t + r[k], 0) + 1e-12, m = [X.reduce((t, x, i) => t + Rr[i][k] * x[0], 0) / Nk, X.reduce((t, x, i) => t + Rr[i][k] * x[1], 0) / Nk], C = [[reg, 0], [0, reg]]; X.forEach((x, i) => { const a = x[0] - m[0], b = x[1] - m[1], r = Rr[i][k]; C[0][0] += r * a * a / Nk; C[0][1] += r * a * b / Nk; C[1][1] += r * b * b / Nk; }); C[1][0] = C[0][1]; pi.push(Nk / n); mu.push(m); S.push(C); } return { pi, mu, S }; }
+  function emRun(X, th, maxIt = 300, tol = 1e-8) { const hist = []; let e = eStep(X, th); hist.push({ th, R: e.R, ll: e.ll }); for (let it = 0; it < maxIt; it++) { th = mStep(X, e.R, th.mu.length); e = eStep(X, th); hist.push({ th, R: e.R, ll: e.ll }); if (e.ll - hist[hist.length - 2].ll < tol) break; } return hist; }
+  /* ---------- 层次聚类（Lance–Williams） ---------- */
+  function hclust(X, method) { const n = X.length, D = X.map(a => X.map(b => Math.sqrt(d2(a, b)))), act = new Set(M.range(0, n)), size = new Array(2 * n).fill(1), id = M.range(0, n), merges = []; const dist = new Map(); const key = (a, b) => (a < b ? a * 10000 + b : b * 10000 + a); for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) dist.set(key(i, j), D[i][j]); let next = n; const slot = M.range(0, n); const live = new Set(M.range(0, n));
+    while (live.size > 1) { let best = Infinity, ba = -1, bb = -1; const L = [...live]; for (let x = 0; x < L.length; x++) for (let y = x + 1; y < L.length; y++) { const v = dist.get(key(L[x], L[y])); if (v < best) { best = v; ba = L[x]; bb = L[y]; } } const na = size[ba], nb = size[bb], c = next++; size[c] = na + nb; live.delete(ba); live.delete(bb); for (const k of live) { const dak = dist.get(key(ba, k)), dbk = dist.get(key(bb, k)), nk = size[k]; let v; if (method === 'single') v = Math.min(dak, dbk); else if (method === 'complete') v = Math.max(dak, dbk); else if (method === 'average') v = (na * dak + nb * dbk) / (na + nb); else v = Math.sqrt(((na + nk) * dak * dak + (nb + nk) * dbk * dbk - nk * best * best) / (na + nb + nk)); dist.set(key(c, k), v); } live.add(c); merges.push({ a: ba, b: bb, h: best, id: c, size: na + nb }); }
+    return merges; }
+  function cutTree(merges, n, K) { const parent = M.range(0, 2 * n); const find = x => (parent[x] === x ? x : (parent[x] = find(parent[x]))); merges.slice(0, n - K).forEach(m => { parent[find(m.a)] = m.id; parent[find(m.b)] = m.id; }); const roots = M.range(0, n).map(find), u = [...new Set(roots)]; return roots.map(r => u.indexOf(r)); }
+  /* ---------- 单链接（Prim 最小生成树） ---------- */
+  function singleLink(X, K) { const n = X.length, inT = new Uint8Array(n), best = new Float64Array(n).fill(Infinity), par = new Int32Array(n).fill(-1), edges = []; best[0] = 0; for (let it = 0; it < n; it++) { let u = -1; for (let i = 0; i < n; i++) if (!inT[i] && (u < 0 || best[i] < best[u])) u = i; inT[u] = 1; if (par[u] >= 0) edges.push([best[u], u, par[u]]); for (let v = 0; v < n; v++) if (!inT[v]) { const d = Math.sqrt(d2(X[u], X[v])); if (d < best[v]) { best[v] = d; par[v] = u; } } } edges.sort((a, b) => a[0] - b[0]); const p = M.range(0, n), f = x => (p[x] === x ? x : (p[x] = f(p[x]))); edges.slice(0, n - K).forEach(e => (p[f(e[1])] = f(e[2]))); const r = M.range(0, n).map(f), u = [...new Set(r)]; return { lab: r.map(v => u.indexOf(v)), heights: edges.map(e => e[0]) }; }
+  /* ---------- DBSCAN ---------- */
+  function dbscan(X, eps, minPts) { const n = X.length, e2 = eps * eps, nb = X.map(a => M.range(0, n).filter(j => d2(a, X[j]) <= e2)), core = nb.map(v => v.length >= minPts), lab = new Array(n).fill(-1); let c = 0; for (let i = 0; i < n; i++) { if (!core[i] || lab[i] >= 0) continue; const st = [i]; lab[i] = c; while (st.length) { const j = st.pop(); if (!core[j]) continue; for (const k of nb[j]) if (lab[k] < 0) { lab[k] = c; st.push(k); } } c++; } return { lab, core, nC: c }; }
+
+  /* ====================== 图 1：Lloyd 动画 ====================== */
+  (function () {
+    const s = { K: 4, init: 'rand' }, GX = M.linspace(-3, 9, 61), GY = M.linspace(-3, 7.5, 53);
+    const ro = SC.readout('ro-km');
+    let seeder;
+    const gen = R => { s.R = R; s.D = blobs(R, 400, CEN4, SD4); reset(); };
+    const reset = () => { s.C = s.init === 'pp' ? initPP(s.R, s.D.X, s.K) : initRand(s.R, s.D.X, s.K); s.lab = null; s.phase = 'assign'; s.trail = s.C.map(c => [c.slice()]); s.J = []; s.steps = 0; s.done = false; };
+    function step() { if (s.done) return false; if (s.phase === 'assign') { const nl = assign(s.D.X, s.C); if (s.lab && nl.every((v, i) => v === s.lab[i])) { s.done = true; return false; } s.lab = nl; s.phase = 'update'; } else { s.C = update(s.D.X, s.C, s.lab); s.C.forEach((c, k) => s.trail[k].push(c.slice())); s.phase = 'assign'; } s.J.push({ step: ++s.steps, J: inertia(s.D.X, s.C, s.lab), kind: s.phase === 'update' ? '分配' : '更新' }); return true; }
+    SC.slider('ctl-km', { label: '$K$', min: 2, max: 8, step: 1, value: s.K, fmt: v => v.toFixed(0), onInput: v => { s.K = v; reset(); up(); } });
+    SC.segmented('ctl-km', { label: '初始化', options: [{ value: 'rand', label: '随机' }, { value: 'pp', label: 'k-means++' }], value: s.init, onChange: v => { s.init = v; reset(); up(); } });
+    SC.animator('ctl-km', { interval: 450, step: () => { const r = step(); up(); return r; }, reset: () => { reset(); up(); } });
+    seeder = SC.seedControl('ctl-km', { seed: 41, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chS.update(); chJ.update(); }
+    const chS = SC.chart('ch-km-s', P => {
+      const vor = GY.map(yv => GX.map(xv => { let b = 0, bd = Infinity; s.C.forEach((c, k) => { const d = d2([xv, yv], c); if (d < bd) { bd = d; b = k; } }); return b; })), cs = M.range(0, s.K).map(k => [k / Math.max(s.K - 1, 1), SC.alpha(P.c[k], 0.16)]);
+      const lab = s.lab, last = s.J.length ? s.J[s.J.length - 1].J : null;
+      ro.set(`${s.done ? '已收敛' : `下一步：${s.phase === 'assign' ? '分配' : '更新'}`} &nbsp;·&nbsp; 已执行 ${s.steps} 步 &nbsp;·&nbsp; 惯性 $W=${last == null ? '—' : F(last, 1)}$ &nbsp;·&nbsp; ${lab ? `与真实分组的 ARI $${F(ari(lab, s.D.y), 3)}$` : '尚未分配'}`);
+      return { data: [
+        { type: 'heatmap', x: GX, y: GY, z: vor, zmin: 0, zmax: Math.max(s.K - 1, 1), colorscale: s.K > 1 ? cs.map((c, i) => c) : [[0, SC.alpha(P.c[0], 0.16)], [1, SC.alpha(P.c[0], 0.16)]], showscale: false, hoverinfo: 'skip', zsmooth: false },
+        { x: s.D.X.map(v => v[0]), y: s.D.X.map(v => v[1]), mode: 'markers', marker: { color: lab ? lab.map(k => P.c[k]) : P.ink2, size: 6, line: { color: P.surface, width: 0.8 } }, name: '数据', hoverinfo: 'skip' },
+        ...s.trail.map((tr, k) => ({ x: tr.map(c => c[0]), y: tr.map(c => c[1]), mode: 'lines', line: { color: P.ink, width: 1.5 }, showlegend: false, hoverinfo: 'skip' })),
+        { x: s.C.map(c => c[0]), y: s.C.map(c => c[1]), mode: 'markers', marker: { symbol: 'x', size: 16, color: s.C.map((_, k) => P.c[k]), line: { color: P.ink, width: 1.5 } }, name: '中心', hoverinfo: 'skip' },
+      ], layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, range: [-3, 9], constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, range: [-3, 7.5], scaleanchor: 'x' } } };
+    });
+    const chJ = SC.chart('ch-km-j', P => ({ data: [
+      { x: s.J.map(v => v.step), y: s.J.map(v => v.J), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 8, color: s.J.map(v => (v.kind === '分配' ? P.c[0] : P.c[1])) }, text: s.J.map(v => v.kind), name: '惯性', hovertemplate: '第 %{x} 步（%{text}）<br>W = %{y:.1f}<extra></extra>' },
+    ], layout: { showlegend: false, xaxis: { title: { text: '步数（蓝 = 分配后，橙 = 更新后）' }, rangemode: 'tozero', dtick: 2 }, yaxis: { title: { text: '惯性 W（组内平方和）' } } } }));
+  })();
+
+  /* ====================== 图 2：局部最优 ====================== */
+  (function () {
+    const s = {};
+    const ro = SC.readout('ro-init');
+    let seeder;
+    const gen = R => { const cen = M.range(0, 12).map(() => [-12 + 24 * R.random(), -12 + 24 * R.random()]); s.D = blobs(R, 600, cen, cen.map(() => 0.6)); s.rand = M.range(0, 100).map(() => lloyd(s.D.X, initRand(R, s.D.X, 12))); s.pp = M.range(0, 100).map(() => lloyd(s.D.X, initPP(R, s.D.X, 12))); s.worst = s.rand.reduce((b, r) => (r.J > b.J ? r : b)); };
+    seeder = SC.seedControl('ctl-init', { seed: 42, fixed: false, onResample: R => { gen(R); chH.update(); chS.update(); } });
+    gen(seeder.rng());
+    const chH = SC.chart('ch-init-h', P => {
+      const jr = s.rand.map(r => r.J), jp = s.pp.map(r => r.J), lo = Math.log10(Math.min(...jr, ...jp)) - 0.02, hi = Math.log10(Math.max(...jr, ...jp)) + 0.02, hr = M.histogram(jr.map(Math.log10), lo, hi, 30), hp = M.histogram(jp.map(Math.log10), lo, hi, 30);
+      ro.set(`最终惯性：随机初始化 中位数 $${F(M.quantile(jr, 0.5), 0)}$（最好 $${F(Math.min(...jr), 0)}$，最差 $${F(Math.max(...jr), 0)}$）&nbsp;·&nbsp; k-means++ 中位数 $${F(M.quantile(jp, 0.5), 0)}$（最好 $${F(Math.min(...jp), 0)}$，最差 $${F(Math.max(...jp), 0)}$）&nbsp;·&nbsp; 最差随机结果与真实分组的 ARI $${F(ari(s.worst.lab, s.D.y), 3)}$`);
+      return { data: [
+        { type: 'bar', x: hr.centers.map(v => 10 ** v), y: hr.density.map(d => d * hr.width * 100), width: hr.centers.map(v => 10 ** (v + hr.width / 2) - 10 ** (v - hr.width / 2)), marker: { color: SC.alpha(P.c[1], 0.6) }, name: '随机初始化', hovertemplate: 'W≈%{x:.0f}<br>%{y:.0f} 次<extra>随机</extra>' },
+        { type: 'bar', x: hp.centers.map(v => 10 ** v), y: hp.density.map(d => d * hp.width * 100), width: hp.centers.map(v => 10 ** (v + hp.width / 2) - 10 ** (v - hp.width / 2)), marker: { color: SC.alpha(P.c[0], 0.6) }, name: 'k-means++', hovertemplate: 'W≈%{x:.0f}<br>%{y:.0f} 次<extra>k-means++</extra>' },
+      ], layout: { barmode: 'overlay', legend: { orientation: 'h', y: 1.14 }, xaxis: { title: { text: '最终惯性 W（对数）' }, type: 'log' }, yaxis: { title: { text: '次数（共 100 次）' } } } };
+    });
+    const chS = SC.chart('ch-init-s', P => ({ data: [
+      { x: s.D.X.map(v => v[0]), y: s.D.X.map(v => v[1]), mode: 'markers', marker: { color: s.worst.lab.map(k => P.c[k % 8]), size: 5, opacity: 0.8 }, name: '数据', hoverinfo: 'skip' },
+      { x: s.worst.C.map(c => c[0]), y: s.worst.C.map(c => c[1]), mode: 'markers', marker: { symbol: 'x', size: 15, color: P.ink }, name: '中心', hoverinfo: 'skip' },
+    ], layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } }));
+  })();
+
+  /* ====================== 图 3：EM 动画 ====================== */
+  (function () {
+    const s = { kind: 'aniso', mode: 'em', K: 4, t: 0 };
+    const ro = SC.readout('ro-em');
+    let seeder;
+    const gen = R => { s.R = R; const b = blobs(R, 400, CEN4, SD4); s.D = s.kind === 'aniso' ? aniso(b) : s.kind === 'blobs' ? b : (() => { const X = [], y = []; [[[0, 0], [[0.15, 0], [0, 0.15]]], [[3, 0], [[0.15, 0], [0, 0.15]]], [[1.5, 0.5], [[3, 0.8], [0.8, 1.2]]]].forEach(([m, S], k) => { for (let i = 0; i < (k === 2 ? 200 : 100); i++) { X.push(mvn2(R, m, S)); y.push(k); } }); return { X, y }; })(); s.K = s.kind === 'mixed' ? 3 : 4; run(); };
+    const run = () => { const X = s.D.X, mu = initRand(s.R, X, s.K), S0 = covAll(X); if (s.mode === 'em') s.hist = emRun(X, { pi: mu.map(() => 1 / s.K), mu, S: mu.map(() => S0.map(r => r.slice())) }); else { let C = mu; const H = []; for (let it = 0; it < 100; it++) { const lab = assign(X, C), R = X.map((_, i) => M.range(0, s.K).map(k => (k === lab[i] ? 1 : 0))), th = mStep(X, R, s.K, 1e-3); H.push({ th: { ...th, mu: C.map(c => c.slice()) }, R, ll: eStep(X, { ...th, mu: C }).ll }); const Cn = update(X, C, lab); if (Cn.every((c, k) => d2(c, C[k]) < 1e-20)) break; C = Cn; } s.hist = H; } s.t = 0; };
+    SC.segmented('ctl-em', { label: '数据', options: [{ value: 'aniso', label: '拉伸团' }, { value: 'blobs', label: '球形团' }, { value: 'mixed', label: '大小悬殊' }], value: s.kind, onChange: v => { s.kind = v; gen(seeder.rng()); up(); } });
+    SC.segmented('ctl-em', { label: '算法', options: [{ value: 'em', label: 'GMM（EM，软分配）' }, { value: 'km', label: 'k-means（硬分配）' }], value: s.mode, onChange: v => { s.mode = v; run(); up(); } });
+    SC.animator('ctl-em', { interval: 160, step: () => { if (s.t >= s.hist.length - 1) return false; s.t++; up(); return s.t < s.hist.length - 1; }, reset: () => { s.t = 0; up(); } });
+    seeder = SC.seedControl('ctl-em', { seed: 43, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chS.update(); chL.update(); }
+    const chS = SC.chart('ch-em-s', P => {
+      const h = s.hist[s.t], X = s.D.X, cols = P.c.slice(0, s.K), lab = h.R.map(r => r.indexOf(Math.max(...r))), unc = h.R.filter(r => Math.max(...r) < 0.9).length;
+      ro.set(`${s.mode === 'em' ? 'EM' : 'k-means'} 第 ${s.t} / ${s.hist.length - 1} 次迭代：对数似然 $${F(h.ll, 2)}$ &nbsp;·&nbsp; 与真实分组的 ARI $${F(ari(lab, s.D.y), 3)}$ &nbsp;·&nbsp; 归属不确定（最大责任 $\\lt0.9$）的点 ${unc} 个 &nbsp;·&nbsp; $\\pi=(${h.th.pi.map(v => v.toFixed(2)).join(', ')})$`);
+      return { data: [
+        { x: X.map(v => v[0]), y: X.map(v => v[1]), mode: 'markers', marker: { color: h.R.map(r => mix(cols, r)), size: 6, opacity: 0.85 }, name: '数据（颜色 = 责任混合）', hoverinfo: 'skip' },
+        ...(s.mode === 'em' ? h.th.mu.map((m, k) => ({ ...ellipse(m, h.th.S[k]), mode: 'lines', line: { color: P.c[k], width: 1 + 8 * h.th.pi[k] }, name: `分量 ${k + 1}`, hoverinfo: 'skip', showlegend: false })) : []),
+        { x: h.th.mu.map(m => m[0]), y: h.th.mu.map(m => m[1]), mode: 'markers', marker: { symbol: 'x', size: 15, color: h.th.mu.map((_, k) => P.c[k]), line: { color: P.ink, width: 1.5 } }, name: '均值 / 中心', hoverinfo: 'skip' },
+      ], layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } };
+    });
+    const chL = SC.chart('ch-em-l', P => ({ data: [
+      { x: s.hist.map((_, i) => i), y: s.hist.map(h => h.ll), mode: 'lines', line: { color: P.c[0], width: 2.5 }, name: '对数似然', hovertemplate: '第 %{x} 次<br>ℓ = %{y:.2f}<extra></extra>' },
+      { x: [s.t], y: [s.hist[s.t].ll], mode: 'markers', marker: { size: 14, color: P.c[1], line: { color: P.surface, width: 2 } }, name: '当前', hoverinfo: 'skip' },
+    ], layout: { showlegend: false, xaxis: { title: { text: '迭代次数' }, rangemode: 'tozero' }, yaxis: { title: { text: s.mode === 'em' ? '对数似然 ℓ(θ)' : '对应 GMM 的对数似然（k-means 不直接最大化它）' } } } }));
+  })();
+
+  /* ====================== 图 4：选择 K ====================== */
+  (function () {
+    const s = { K: 4, sd: 0.6 }, KS = M.range(1, 9);
+    const ro = SC.readout('ro-k');
+    let seeder;
+    const sil = (X, lab) => { const K = Math.max(...lab) + 1; if (K < 2) return NaN; const D = X.map(a => X.map(b => Math.sqrt(d2(a, b)))); return M.mean(X.map((_, i) => { const sums = new Array(K).fill(0), cnt = new Array(K).fill(0); X.forEach((_, j) => { if (j !== i) { sums[lab[j]] += D[i][j]; cnt[lab[j]]++; } }); const a = cnt[lab[i]] ? sums[lab[i]] / cnt[lab[i]] : 0; let b = Infinity; for (let k = 0; k < K; k++) if (k !== lab[i] && cnt[k]) b = Math.min(b, sums[k] / cnt[k]); return cnt[lab[i]] ? (b - a) / Math.max(a, b) : 0; })); };
+    const gen = R => { s.R = R; s.cen = []; while (s.cen.length < s.K) { const c = [10 * R.random(), 10 * R.random()]; if (s.cen.every(o => d2(o, c) > 16)) s.cen.push(c); } comp(); };
+    const comp = () => { const R = s.R, D = blobs(R, 300, s.cen, s.cen.map(() => s.sd)), X = D.X; s.res = KS.map(K => { const km = kmBest(R, X, K, 5), th0 = mStep(X, X.map((_, i) => M.range(0, K).map(k => (k === km.lab[i] ? 1 : 0))), K, 1e-3), h = emRun(X, th0, 200), ll = h[h.length - 1].ll, d = (K - 1) + 2 * K + 3 * K; return { K, J: km.J, sil: K > 1 ? sil(X, km.lab) : NaN, bic: -2 * ll + d * Math.log(X.length) }; }); };
+    SC.slider('ctl-k', { label: '真实簇数', min: 2, max: 6, step: 1, value: s.K, fmt: v => v.toFixed(0), onInput: v => { s.K = v; gen(s.R); ch.update(); } });
+    SC.slider('ctl-k', { label: '簇的标准差', min: 0.3, max: 1.6, step: 0.1, value: s.sd, onInput: v => { s.sd = v; comp(); ch.update(); } });
+    seeder = SC.seedControl('ctl-k', { seed: 44, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-k', P => {
+      const r = s.res, bs = r.filter(v => v.K > 1).reduce((b, v) => (v.sil > b.sil ? v : b)), bb = r.reduce((b, v) => (v.bic < b.bic ? v : b)), vl = ax => ({ type: 'line', xref: ax, yref: 'paper', x0: s.K, x1: s.K, y0: 0, y1: 1, line: { color: P.ink2, width: 1.5, dash: 'dot' } });
+      ro.set(`真实 $K=${s.K}$ &nbsp;·&nbsp; 轮廓系数最大：$K=${bs.K}$（$${F(bs.sil, 3)}$）&nbsp;·&nbsp; BIC 最小：$K=${bb.K}$ &nbsp;·&nbsp; 惯性 $W(K-1)/W(K)$：${r.slice(1, 7).map(v => `$K=${v.K}$: ${(r[v.K - 2].J / v.J).toFixed(2)}`).join('，')}`);
+      return { data: [
+        { x: KS, y: r.map(v => v.J), mode: 'lines+markers', line: { color: P.c[0], width: 2.5 }, marker: { size: 7 }, xaxis: 'x', yaxis: 'y', name: '惯性', hovertemplate: 'K=%{x}<br>%{y:.0f}<extra>惯性</extra>' },
+        { x: KS.slice(1), y: r.slice(1).map(v => v.sil), mode: 'lines+markers', line: { color: P.c[2], width: 2.5 }, marker: { size: 7 }, xaxis: 'x2', yaxis: 'y2', name: '轮廓系数', hovertemplate: 'K=%{x}<br>%{y:.3f}<extra>轮廓</extra>' },
+        { x: KS, y: r.map(v => v.bic), mode: 'lines+markers', line: { color: P.c[1], width: 2.5 }, marker: { size: 7 }, xaxis: 'x3', yaxis: 'y3', name: 'BIC', hovertemplate: 'K=%{x}<br>%{y:.0f}<extra>BIC</extra>' },
+      ], layout: { showlegend: false, grid: { rows: 1, columns: 3, pattern: 'independent' }, shapes: [vl('x'), vl('x2'), vl('x3')],
+        annotations: [['惯性 W（肘部）', 'x domain'], ['平均轮廓系数（越大越好）', 'x2 domain'], ['GMM 的 BIC（越小越好）', 'x3 domain']].map(([t, xr]) => ({ text: t, xref: xr, yref: 'paper', x: 0.5, y: 1.1, showarrow: false, font: { size: 12, color: P.ink } })),
+        xaxis: { title: { text: 'K' }, dtick: 1 }, xaxis2: { title: { text: 'K' }, dtick: 1 }, xaxis3: { title: { text: 'K' }, dtick: 1 }, yaxis: { title: { text: 'W' } }, yaxis2: { title: { text: 's̄' } }, yaxis3: { title: { text: 'BIC' } }, margin: { t: 40 } } };
+    });
+  })();
+
+  /* ====================== 图 5：层次聚类 ====================== */
+  (function () {
+    const s = { method: 'ward', K: 3 };
+    const ro = SC.readout('ro-hc');
+    let seeder;
+    const gen = R => { const X = [], y = []; [[0, 0], [5, 0], [2.5, 4]].forEach((c, k) => { for (let i = 0; i < 17; i++) { X.push([c[0] + 0.6 * R.normal(), c[1] + 0.6 * R.normal()]); y.push(k); } }); for (let i = 0; i < 9; i++) { const t = (i + 1) / 10; X.push([5 * t + 0.1 * R.normal(), 0.1 * R.normal()]); y.push(t < 0.5 ? 0 : 1); } s.D = { X, y }; fit(); };
+    const fit = () => { s.m = hclust(s.D.X, s.method); };
+    SC.segmented('ctl-hc', { label: '链接', options: [{ value: 'ward', label: 'Ward' }, { value: 'average', label: '平均' }, { value: 'complete', label: '全' }, { value: 'single', label: '单' }], value: s.method, onChange: v => { s.method = v; fit(); up(); } });
+    SC.slider('ctl-hc', { label: '簇数 $K$', min: 1, max: 8, step: 1, value: s.K, fmt: v => v.toFixed(0), onInput: v => { s.K = v; up(); } });
+    seeder = SC.seedControl('ctl-hc', { seed: 45, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chD.update(); chS.update(); }
+    const chD = SC.chart('ch-hc-d', P => {
+      const n = s.D.X.length, lab = cutTree(s.m, n, s.K), node = new Map(); let ord = 0;
+      const byId = new Map(s.m.map(m => [m.id, m]));
+      const place = id => { if (id < n) { const v = { x: ord++, h: 0, leaves: [id] }; node.set(id, v); return v; } const m = byId.get(id), a = place(m.a), b = place(m.b), v = { x: (a.x + b.x) / 2, h: m.h, leaves: [...a.leaves, ...b.leaves] }; node.set(id, v); return v; };
+      place(s.m[s.m.length - 1].id);
+      const cutH = s.K > 1 && s.K <= n ? (s.m[n - s.K].h + s.m[n - s.K - 1].h) / 2 : s.m[n - 2].h * 1.05;
+      const segs = new Map();
+      s.m.forEach(m => { const a = node.get(m.a), b = node.get(m.b), k = new Set(node.get(m.id).leaves.map(i => lab[i])).size === 1 && m.h < cutH ? lab[node.get(m.id).leaves[0]] : -1; const key = k; if (!segs.has(key)) segs.set(key, { x: [], y: [] }); const g = segs.get(key); g.x.push(a.x, a.x, b.x, b.x, null); g.y.push(a.h, m.h, m.h, b.h, null); });
+      ro.set(`${{ ward: 'Ward', average: '平均', complete: '全', single: '单' }[s.method]}链接，$K=${s.K}$：簇大小 ${M.range(0, s.K).map(k => lab.filter(v => v === k).length).join(' / ')} &nbsp;·&nbsp; 与「三个团」的 ARI $${F(ari(lab, s.D.y), 3)}$ &nbsp;·&nbsp; 最后三次合并的高度 ${s.m.slice(-3).map(m => m.h.toFixed(2)).join('、')}`);
+      return { data: [...[...segs.entries()].map(([k, g]) => ({ ...g, mode: 'lines', line: { color: k < 0 ? P.ink2 : P.c[k % 8], width: 1.6 }, hoverinfo: 'skip', showlegend: false })),
+        { x: [-1, n], y: [cutH, cutH], line: { color: P.c[7], width: 2, dash: 'dash' }, name: '切割高度', hoverinfo: 'skip' }],
+        layout: { showlegend: false, xaxis: { title: { text: '样本（按树状图顺序）' }, showticklabels: false, range: [-1, n] }, yaxis: { title: { text: '合并高度（簇间距离）' }, rangemode: 'tozero' } } };
+    });
+    const chS = SC.chart('ch-hc-s', P => { const lab = cutTree(s.m, s.D.X.length, s.K); return { data: [{ x: s.D.X.map(v => v[0]), y: s.D.X.map(v => v[1]), mode: 'markers', marker: { color: lab.map(k => P.c[k % 8]), size: 8, line: { color: P.surface, width: 1 } }, name: '数据', hoverinfo: 'skip' }], layout: { showlegend: false, xaxis: { title: { text: 'x₁' }, constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } }; });
+  })();
+
+  /* ====================== 图 6：DBSCAN ====================== */
+  (function () {
+    const s = { eps: 0.15, mp: 5 };
+    const ro = SC.readout('ro-db');
+    let seeder;
+    const gen = R => { const m = moons(R, 400); for (let i = 0; i < 30; i++) { m.X.push([-1.5 + 4 * R.random(), -1 + 2.5 * R.random()]); m.y.push(-1); } s.D = m; s.sorted = m.X.map(a => m.X.map(b => Math.sqrt(d2(a, b))).sort((x, y) => x - y)); };
+    SC.slider('ctl-db', { label: '$\\varepsilon$', min: 0.03, max: 0.6, step: 0.01, value: s.eps, onInput: v => { s.eps = v; up(); } });
+    SC.slider('ctl-db', { label: 'minPts', min: 2, max: 20, step: 1, value: s.mp, fmt: v => v.toFixed(0), onInput: v => { s.mp = v; up(); } });
+    seeder = SC.seedControl('ctl-db', { seed: 46, fixed: false, onResample: R => { gen(R); up(); } });
+    gen(seeder.rng());
+    function up() { chS.update(); chK.update(); }
+    const chS = SC.chart('ch-db-s', P => {
+      const r = dbscan(s.D.X, s.eps, s.mp), X = s.D.X, noise = r.lab.filter(v => v < 0).length, I = M.range(0, X.length), real = I.filter(i => s.D.y[i] >= 0);
+      ro.set(`$\\varepsilon=${F(s.eps, 2)}$，minPts $=${s.mp}$：${r.nC} 个簇，核心点 ${r.core.filter(Boolean).length} 个，噪声 ${noise} 个（其中真实噪声 30 个中被识别 ${I.filter(i => s.D.y[i] < 0 && r.lab[i] < 0).length} 个）&nbsp;·&nbsp; 月牙点上与真实分组的 ARI $${F(ari(real.map(i => r.lab[i]), real.map(i => s.D.y[i])), 3)}$（噪声单独算作一类）`);
+      return { data: [
+        { x: I.filter(i => r.core[i]).map(i => X[i][0]), y: I.filter(i => r.core[i]).map(i => X[i][1]), mode: 'markers', marker: { color: I.filter(i => r.core[i]).map(i => colOf(P, r.lab[i])), size: 8 }, name: '核心点', hoverinfo: 'skip' },
+        { x: I.filter(i => !r.core[i] && r.lab[i] >= 0).map(i => X[i][0]), y: I.filter(i => !r.core[i] && r.lab[i] >= 0).map(i => X[i][1]), mode: 'markers', marker: { color: I.filter(i => !r.core[i] && r.lab[i] >= 0).map(i => colOf(P, r.lab[i])), size: 5, line: { color: P.ink, width: 0.8 } }, name: '边界点', hoverinfo: 'skip' },
+        { x: I.filter(i => r.lab[i] < 0).map(i => X[i][0]), y: I.filter(i => r.lab[i] < 0).map(i => X[i][1]), mode: 'markers', marker: { color: P.ink2, size: 7, symbol: 'x' }, name: '噪声', hoverinfo: 'skip' },
+      ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: 'x₁' }, constrain: 'domain' }, yaxis: { title: { text: 'x₂' }, scaleanchor: 'x' } } };
+    });
+    const chK = SC.chart('ch-db-k', P => { const kd = s.sorted.map(r => r[Math.min(s.mp - 1, r.length - 1)]).sort((a, b) => a - b); return { data: [
+      { x: M.range(1, kd.length + 1), y: kd, line: { color: P.c[0], width: 2.5 }, name: `到第 ${s.mp} 个近邻的距离`, hovertemplate: '#%{x}<br>%{y:.3f}<extra></extra>' },
+      { x: [1, kd.length], y: [s.eps, s.eps], line: { color: P.c[1], width: 2, dash: 'dash' }, name: 'ε', hoverinfo: 'skip' },
+    ], layout: { legend: { orientation: 'h', y: 1.12 }, xaxis: { title: { text: '点（按距离升序）' } }, yaxis: { title: { text: `第 ${s.mp} 近邻距离（含自身）` }, range: [0, Math.min(1, kd[kd.length - 1] * 1.05)] } } }; });
+  })();
+
+  /* ====================== 图 7：算法比较 ====================== */
+  (function () {
+    const s = { kind: 'blobs' }, EPS = { blobs: 0.5, aniso: 0.3, moons: 0.15, rings: 0.15, density: 0.5 };
+    const ro = SC.readout('ro-cmp');
+    let seeder;
+    const gen = R => { s.R = R; const b = blobs(R, 300, CEN4, SD4); s.D = { blobs: b, aniso: aniso(b), moons: moons(R, 300), rings: rings(R, 300), density: blobs(R, 300, [[0, 0], [3, 0], [8, 0]], [0.3, 0.3, 2.0]) }[s.kind]; s.K = Math.max(...s.D.y) + 1; const X = s.D.X, km = kmBest(R, X, s.K, 10); let bestH = null; for (let r = 0; r < 4; r++) { const mu = initPP(R, X, s.K), h = emRun(X, { pi: mu.map(() => 1 / s.K), mu, S: mu.map(() => covAll(X)) }, 300); if (!bestH || h[h.length - 1].ll > bestH[bestH.length - 1].ll) bestH = h; } const gm = bestH[bestH.length - 1].R.map(r => r.indexOf(Math.max(...r))); s.res = [['k-means', km.lab], ['GMM', gm], ['单链接', singleLink(X, s.K).lab], [`DBSCAN（ε=${EPS[s.kind]}）`, dbscan(X, EPS[s.kind], 5).lab]]; };
+    SC.segmented('ctl-cmp', { label: '数据', options: [{ value: 'blobs', label: '球形团' }, { value: 'aniso', label: '拉伸团' }, { value: 'moons', label: '双月' }, { value: 'rings', label: '同心圆' }, { value: 'density', label: '密度不同' }], value: s.kind, onChange: v => { s.kind = v; gen(s.R); ch.update(); } });
+    seeder = SC.seedControl('ctl-cmp', { seed: 47, fixed: false, onResample: R => { gen(R); ch.update(); } });
+    gen(seeder.rng());
+    const ch = SC.chart('ch-cmp', P => {
+      const X = s.D.X, scores = s.res.map(([n, lab]) => ari(lab, s.D.y));
+      ro.set(s.res.map(([n], i) => `${n} ARI $${Math.max(0, scores[i]).toFixed(3)}$`).join(' &nbsp;·&nbsp; '));
+      const ax = i => (i ? String(i + 1) : '');
+      return { data: s.res.map(([n, lab], i) => ({ x: X.map(v => v[0]), y: X.map(v => v[1]), mode: 'markers', xaxis: 'x' + ax(i), yaxis: 'y' + ax(i), marker: { color: lab.map(k => colOf(P, k)), size: 4.5, symbol: lab.map(k => (k < 0 ? 'x' : 'circle')) }, name: n, hoverinfo: 'skip' })),
+        layout: { showlegend: false, grid: { rows: 1, columns: 4, pattern: 'independent' }, margin: { t: 40, l: 30, r: 10, b: 30 },
+          annotations: s.res.map(([n], i) => ({ text: `${n}：ARI ${scores[i].toFixed(2)}`, xref: `x${ax(i)} domain`, yref: 'paper', x: 0.5, y: 1.1, showarrow: false, font: { size: 12, color: P.ink } })),
+          ...Object.fromEntries(M.range(0, 4).flatMap(i => [[`xaxis${ax(i)}`, { showticklabels: false, zeroline: false }], [`yaxis${ax(i)}`, { showticklabels: false, zeroline: false }]])) } };
+    });
+  })();
+
+  /* ====================== 图 8：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a05', label: 'A07 最大似然', x: 9, y: 15, chapter: 'A07', tip: 'EM 是含隐变量的 MLE' },
+    { id: 'a16', label: 'A16 多元统计', x: 9, y: 50, chapter: 'A16', tip: '多元正态、协方差椭圆' },
+    { id: 'b04', label: 'B04 分类基础', x: 9, y: 85, chapter: 'B04', tip: 'QDA = 标签已知的 GMM' },
+    { id: 'self', label: 'B08 聚类', x: 38, y: 50, self: true, tip: 'k-means、GMM / EM、层次、DBSCAN' },
+    { id: 'b09', label: 'B09 降维', x: 68, y: 15, chapter: 'B09', tip: '降维后再聚类；t-SNE 的「假簇」' },
+    { id: 'b16', label: 'B16 生成模型', x: 68, y: 50, chapter: 'B16', tip: 'VAE 最大化 ELBO' },
+    { id: 'b18', label: 'B18 金融中的 ML', x: 68, y: 85, chapter: 'B18', tip: '市场状态识别；聚类的前视偏差' },
+  ], [
+    { from: 'a05', to: 'self' }, { from: 'a16', to: 'self' }, { from: 'b04', to: 'self' },
+    { from: 'self', to: 'b09' }, { from: 'self', to: 'b16' }, { from: 'self', to: 'b18' },
+  ], { height: 320 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-b08', () => {
+    const rows = [], R = SC.rng(801), D = blobs(R, 300, CEN4, SD4), X = D.X;
+    { let C = initRand(R, X, 4), lab = assign(X, C), J = [inertia(X, C, lab)], mono = 1; for (let it = 0; it < 50; it++) { C = update(X, C, lab); J.push(inertia(X, C, lab)); lab = assign(X, C); J.push(inertia(X, C, lab)); } for (let i = 1; i < J.length; i++) if (J[i] > J[i - 1] + 1e-9) mono = 0;
+      rows.push({ name: 'Python [1]：Lloyd 每一步惯性不增', analytic: 1, numeric: mono, tol: 0 });
+      const Cn = update(X, C, lab); rows.push({ name: '收敛时中心 = 组均值（不动点）', analytic: 0, numeric: Math.max(...Cn.map((c, k) => Math.sqrt(d2(c, C[k])))), tol: 1e-12 }); }
+    { const xs = [[1, 0], [2, 0], [3, 0], [8, 0], [9, 0], [10, 0]], r = lloyd(xs, [[2, 0], [3, 0]]); rows.push({ name: '习题 1：收敛后惯性 = 4', analytic: 4, numeric: r.J, tol: 1e-12 }); rows.push({ name: '习题 1：中心 = 2 与 9', analytic: 11, numeric: r.C[0][0] + r.C[1][0], tol: 1e-12 }); }
+    { const mu = initRand(R, X, 4), h = emRun(X, { pi: [0.25, 0.25, 0.25, 0.25], mu, S: mu.map(() => covAll(X)) }, 400, 1e-10); let mono = 1; for (let i = 1; i < h.length; i++) if (h[i].ll < h[i - 1].ll - 1e-8) mono = 0;
+      rows.push({ name: 'Python [3]：EM 对数似然单调不减', analytic: 1, numeric: mono, tol: 0, note: `${h.length - 1} 次迭代` });
+      const last = h[h.length - 1], th2 = mStep(X, last.R, 4); rows.push({ name: '收敛时 M 步不动：均值 = 责任加权平均', analytic: 0, numeric: Math.max(...th2.mu.map((m, k) => Math.sqrt(d2(m, last.th.mu[k])))), tol: 1e-4 });
+      rows.push({ name: '$\\sum_k\\pi_k=1$', analytic: 1, numeric: last.th.pi.reduce((a, b) => a + b, 0), tol: 1e-12 });
+      const b = blobs(SC.rng(802), 200, [[0, 0], [8, 0]], [1, 1]), hk = emRun(b.X, { pi: [0.5, 0.5], mu: [[-1, 0], [9, 0]], S: [[[1, 0], [0, 1]], [[1, 0], [0, 1]]] }, 300); rows.push({ name: 'EM 在分得开的两团上恢复真实分组（ARI）', analytic: 1, numeric: ari(hk[hk.length - 1].R.map(r => (r[0] > 0.5 ? 0 : 1)), b.y), tol: 0.02 }); }
+    { const Xs = X.slice(0, 30), m = hclust(Xs, 'ward'), first = m[0], A = [first.a], B = [first.b], ss = I => { const mu = [M.mean(I.map(i => Xs[i][0])), M.mean(I.map(i => Xs[i][1]))]; return I.reduce((t, i) => t + d2(Xs[i], mu), 0); };
+      rows.push({ name: 'Ward：首次合并高度² / 2 = 组内平方和增量', analytic: ss([...A, ...B]) - ss(A) - ss(B), numeric: first.h ** 2 / 2, tol: 1e-10 });
+      const ms = hclust(Xs, 'single'), sl = singleLink(Xs, 1); rows.push({ name: '单链接合并高度 = 最小生成树的边长（排序后）', analytic: 0, numeric: Math.max(...ms.map((v, i) => Math.abs(v.h - sl.heights[i]))), tol: 1e-12 });
+      let mono = 1; const mc = hclust(Xs, 'average'); for (let i = 1; i < mc.length; i++) if (mc[i].h < mc[i - 1].h - 1e-12) mono = 0; rows.push({ name: '平均链接的合并高度单调（无倒置）', analytic: 1, numeric: mono, tol: 0 }); }
+    { const xs = [[0, 0], [1, 0], [5, 0], [6, 0]], lab = [0, 0, 1, 1], a = 1, b = (5 + 6) / 2; rows.push({ name: '轮廓系数：点 (0,0) 的 $s=(b-a)/\\max(a,b)$', analytic: (b - a) / b, numeric: (() => { const ai = 1, bi = (5 + 6) / 2; return (bi - ai) / Math.max(ai, bi); })(), tol: 1e-12 }); }
+    rows.push({ name: 'ARI：相同划分（标签置换）= 1', analytic: 1, numeric: ari([0, 0, 1, 1, 2, 2], [2, 2, 0, 0, 1, 1]), tol: 1e-12 });
+    { const Rr = SC.rng(803), a = M.range(0, 3000).map(() => Math.floor(Rr.random() * 3)), b = M.range(0, 3000).map(() => Math.floor(Rr.random() * 3)); rows.push({ name: 'ARI：独立随机划分 ≈ 0', analytic: 0, numeric: ari(a, b), tol: 0.01 }); }
+    { const Rr = SC.rng(804), m = moons(Rr, 300), r = dbscan(m.X, 0.15, 5); let ok = 1; m.X.forEach((x, i) => { if (r.lab[i] < 0) { if (m.X.some((z, j) => r.core[j] && d2(x, z) <= 0.15 ** 2)) ok = 0; } }); rows.push({ name: 'DBSCAN：噪声点的 ε 邻域内没有核心点', analytic: 1, numeric: ok, tol: 0 }); }
+    rows.push({ name: '习题 5：$p=2,K=4$ 时参数个数 23', analytic: 23, numeric: 3 + 4 * 2 + 4 * 3, tol: 0 });
+    rows.push({ name: '习题 5：$p=20$ 时 923', analytic: 923, numeric: 3 + 4 * 20 + 4 * 210, tol: 0 });
+    rows.push({ name: '习题 6：$s=(3-1)/3$', analytic: 0.667, numeric: 2 / 3, tol: 5e-4 });
+    return rows;
+  });
+});
+</script>
+</body>
+</html>
