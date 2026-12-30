@@ -13,6 +13,7 @@
    * ------------------------------------------------------------------- */
   SC.CHAPTERS = [
     { id: 'P1', part: 'P', file: 'P1-template.html', title: '样板章节：组件演示', topics: '公式框、滑块图表、动画、折叠习题、代码块' },
+    { id: 'A00', part: 'A', file: 'A00-linear-algebra.html', title: '线性代数与矩阵求导', topics: '向量与投影、矩阵乘法、秩与逆、特征值、正定、SVD、梯度与 Hessian、拉格朗日乘子' },
     { id: 'A01', part: 'A', file: 'A01-probability.html', title: '概率基础', topics: '样本空间、条件概率、贝叶斯定理、独立性、期望、方差、协方差、全期望 / 全方差' },
     { id: 'A02', part: 'A', file: 'A02-discrete-distributions.html', title: '离散分布', topics: '伯努利、二项、泊松、几何、负二项、超几何' },
     { id: 'A03', part: 'A', file: 'A03-continuous-distributions.html', title: '连续分布', topics: '均匀、正态、指数、Gamma、Beta、对数正态、t、χ²、F、柯西、帕累托' },
@@ -73,6 +74,8 @@
     { id: 'D08', part: 'D', file: 'D08-statistical-arbitrage.html', title: '统计套利与配对交易', topics: '协整、OU 半衰期、交易阈值、交易成本、动态对冲比率' },
     { id: 'D09', part: 'D', file: 'D09-robust-quantile.html', title: '稳健统计与分位数回归', topics: '影响函数、崩溃点、M 估计、MAD、MCD、分位数回归' },
     { id: 'D10', part: 'D', file: 'D10-changepoint-smc.html', title: '变点检测与序贯蒙特卡洛', topics: 'CUSUM、平均运行长度、BOCPD、粒子滤波、随机波动率' },
+    { id: 'D11', part: 'D', file: 'D11-volatility-surface.html', title: '波动率曲面与波动率交易', topics: '曲面坐标、无套利条件、SVI、局部波动率、Heston、SABR、delta 对冲损益、方差互换' },
+    { id: 'D12', part: 'D', file: 'D12-volatility-forecasting.html', title: '波动率预测', topics: '已实现方差、跳跃、EWMA 与 GARCH 的多期预测、HAR、日内季节性、QLIKE、隐含波动率作预测' },
     { id: 'E01', part: 'E', file: 'E01-game-theory-1.html', title: '博弈论 I：均衡与零和博弈', topics: '纳什均衡、混合策略、不动点、零和与线性规划对偶、相关均衡、重复博弈' },
     { id: 'E02', part: 'E', file: 'E02-game-theory-2.html', title: '博弈论 II：信息、挤兑与学习', topics: '贝叶斯博弈、信号、全局博弈与挤兑、虚拟对弈、后悔匹配、乘性权重' },
     { id: 'E03', part: 'E', file: 'E03-auctions-mechanism.html', title: '拍卖与机制设计', topics: '显示原理、VCG、收益等价、Myerson 最优拍卖、赢家诅咒、从出价估计估值' },
@@ -85,6 +88,7 @@
     { id: 'E10', part: 'E', file: 'E10-forecast-evaluation.html', title: '预测评估与预测组合', topics: '打分规则、CRPS、pinball 损失、PIT 校准、Diebold–Mariano、MCS、预测组合' },
     { id: 'E11', part: 'E', file: 'E11-position-sizing.html', title: '仓位管理：Kelly、回撤与风险预算', topics: 'Kelly 与分数 Kelly、参数不确定性、回撤分布、波动率目标、风险预算' },
     { id: 'E12', part: 'E', file: 'E12-deep-time-series.html', title: '时间序列深度学习与预测基础模型', topics: 'N-BEATS、时序 Transformer、Patch、全局模型、基础模型、金融上的局限' },
+    { id: 'E13', part: 'E', file: 'E13-forecasting-practice.html', title: '预测实务：从单条序列到成批预测', topics: '基线、季节分解与 STL、指数平滑与 ETS、日历效应、间歇需求、层级预测与 MinT、MASE' },
     { id: 'F01', part: 'F', file: 'F01-information-theory-1.html', title: '信息论 I：熵、KL 与互信息', topics: '熵、交叉熵与对数损失、KL、互信息、数据处理不等式、编码与压缩、最大熵、熵与互信息的估计' },
     { id: 'F02', part: 'F', file: 'F02-information-theory-2.html', title: '信息论 II：Fisher 信息、下界与模型选择', topics: 'Fisher 信息与 KL 的局部展开、Cramér–Rao、Le Cam 两点法与 Fano 极小极大下界、AIC 推导、BIC 与 MDL' },
     { id: 'F03', part: 'F', file: 'F03-high-dim-inference-1.html', title: '高维推断 I：选择后推断与去偏 Lasso', topics: '选择性推断的问题、样本分割、多面体引理与截断正态、去偏 Lasso、后双重选择' },
@@ -113,7 +117,7 @@
     { id: 'Z2', part: 'Z', file: 'Z2-formula-sheet.html', title: '公式速查表', topics: '按章节分组、可搜索' },
     { id: 'Z3', part: 'Z', file: 'Z3-glossary.html', title: '术语表与索引', topics: '各章术语汇总：中 / 英 / 一句话 / 首次出现章节，可搜索' },
   ];
-  SC.DONE = ['P1', 'A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A08', 'A09', 'A10', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B09', 'B10', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16', 'B17', 'B18', 'Z1', 'Z2', 'C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'C09', 'C10', 'C11', 'C13', 'C12', 'C16', 'C14', 'C15', 'D06', 'D04', 'D03', 'D02', 'D10', 'D01', 'D07', 'D08', 'D09', 'D05', 'E03', 'E05', 'E01', 'E04', 'E02', 'E08', 'E12', 'E09', 'E11', 'E10', 'E07', 'E06', 'F01', 'F02', 'F07', 'F05', 'F08', 'F10', 'F09', 'F03', 'F04', 'F06', 'G03', 'G07', 'G06', 'G04', 'G02', 'G01', 'G10', 'G09', 'G05', 'G12', 'G11', 'G13', 'G08', 'G14', 'Z3'];
+  SC.DONE = ['P1', 'A00', 'A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A08', 'A09', 'A10', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B09', 'B10', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16', 'B17', 'B18', 'Z1', 'Z2', 'C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'C09', 'C10', 'C11', 'C13', 'C12', 'C16', 'C14', 'C15', 'D06', 'D04', 'D03', 'D02', 'D10', 'D01', 'D07', 'D08', 'D09', 'D05', 'E03', 'E05', 'E01', 'E04', 'E02', 'E08', 'E12', 'E09', 'E11', 'E10', 'E07', 'E06', 'F01', 'F02', 'F07', 'F05', 'F08', 'F10', 'F09', 'F03', 'F04', 'F06', 'G03', 'G07', 'G06', 'G04', 'G02', 'G01', 'G10', 'G09', 'G05', 'G12', 'G11', 'G13', 'G08', 'G14', 'Z3', 'D11', 'D12', 'E13'];
   SC.PARTS = { P: '准备', A: 'Part A · 统计学', B: 'Part B · 机器学习', C: 'Part C · 进阶专题', D: 'Part D · 量化金融', E: 'Part E · 博弈、机制与交易实务', F: 'Part F · 统计方法进阶', G: 'Part G · 综合与拔高', Z: '收尾' };
 
   SC.isDone = (id) => SC.DONE.includes(id);
@@ -873,7 +877,8 @@
     nav.className = 'topnav';
     const idx = SC.CHAPTERS.findIndex((c) => c.id === id);
     const cur = idx >= 0 ? SC.CHAPTERS[idx] : null;
-    const prev = idx > 0 ? SC.CHAPTERS[idx - 1] : null;
+    const before = idx > 0 ? SC.CHAPTERS[idx - 1] : null;
+    const prev = before && before.part !== 'P' ? before : null;   // 第一章前面是样板页，不给读者看
     const next = idx >= 0 && idx < SC.CHAPTERS.length - 1 ? SC.CHAPTERS[idx + 1] : null;
     const link = (c, txt, cls) => {
       if (!c) return `<span class="navlink disabled ${cls}">${txt}</span>`;

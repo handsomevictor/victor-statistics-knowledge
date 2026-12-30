@@ -1,6 +1,6 @@
 # 统计学 & 机器学习交互式教程
 
-一门中文的网页课程：从概率基础讲到因果推断、量化金融和大语言模型，共 96 章。每个概念按「直觉 → 公式 → 可以拖动的图 → 什么时候用」展开，例子优先取自金融和加密市场。
+一门中文的网页课程：从概率基础讲到因果推断、量化金融和大语言模型，共 100 章。每个概念按「直觉 → 公式 → 可以拖动的图 → 什么时候用」展开，例子优先取自金融和加密市场。
 
 **在线阅读：<https://handsomevictor.github.io/victor-statistics-knowledge/>**
 
@@ -10,7 +10,7 @@
 
 ## 从哪里开始
 
-- **想系统学一遍**：从 [A01 概率基础](https://handsomevictor.github.io/victor-statistics-knowledge/course/A01-probability.html) 开始，按 Part A 的顺序往下读。
+- **想系统学一遍**：从 [A01 概率基础](https://handsomevictor.github.io/victor-statistics-knowledge/course/A01-probability.html) 开始，按 Part A 的顺序往下读。矩阵和求导忘了，先看 [A00 线性代数与矩阵求导](https://handsomevictor.github.io/victor-statistics-knowledge/course/A00-linear-algebra.html)。
 - **手上有一个具体问题**：去 [Z1 模型选择总览](https://handsomevictor.github.io/victor-statistics-knowledge/course/Z1-model-selection.html)，按「你的问题 → 看哪几章」查。
 - **忘了某个词或某条公式**：查 [Z3 术语表](https://handsomevictor.github.io/victor-statistics-knowledge/course/Z3-glossary.html) 或 [Z2 公式速查表](https://handsomevictor.github.io/victor-statistics-knowledge/course/Z2-formula-sheet.html)，都可以搜索，也能跳回原文。
 - **想按兴趣挑着学**：[首页](https://handsomevictor.github.io/victor-statistics-knowledge/#paths) 有二十多条学习路线。
@@ -21,15 +21,15 @@
 
 | 部分 | 章数 | 讲什么 |
 |---|---|---|
-| **A 统计基础** | 16 | 概率、分布、估计与检验、线性回归、贝叶斯、时间序列、多元统计 |
+| **A 统计基础** | 17 | 线性代数复习、概率、分布、估计与检验、线性回归、贝叶斯、时间序列、多元统计 |
 | **B 机器学习** | 18 | 学习框架、模型评估、经典模型、聚类与降维、神经网络、Transformer、可解释性 |
 | **C 进阶专题** | 16 | 因果推断、实验设计、状态空间、极值、共形预测、生存分析、强化学习、大语言模型训练 |
-| **D 量化金融** | 10 | 区块链中的概率、永续合约与 AMM、随机微积分、期权、组合、微观结构、因子、统计套利 |
-| **E 博弈、机制与交易** | 12 | 博弈论、拍卖、链上机制、DeFi 借贷、最优控制、做市、数据质量、预测评估、仓位管理 |
+| **D 量化金融** | 12 | 区块链中的概率、永续合约与 AMM、随机微积分、期权、波动率曲面与预测、组合、微观结构、因子、统计套利 |
+| **E 博弈、机制与交易** | 13 | 博弈论、拍卖、链上机制、DeFi 借贷、最优控制、做市、数据质量、预测评估与实务、仓位管理 |
 | **F 理论进阶** | 10 | 信息论、高维推断、因果发现、异质效应、贝叶斯计算、最优传输、影响函数 |
 | **G 专题与综合** | 14 | 混合效应、准实验、Copula、Hawkes、蒙特卡洛、异常检测、信用与网络风险、模型评测，最后是一个从数据到上线的综合案例 |
 
-全课有 1052 个交互图、749 道带解答的习题，每章都附 Python 代码和数值验证。
+全课有 1108 个交互图、781 道带解答的习题，每章都附 Python 代码和数值验证。
 
 ## 每章长什么样
 

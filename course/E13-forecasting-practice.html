@@ -1,0 +1,2412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E13 预测实务：从单条序列到成批预测 · 统计 &amp; ML 交互教程</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-chapter="E13">
+<main>
+
+<h1>E13 预测实务：从单条序列到成批预测</h1>
+<p class="subtitle">运营同事来要三样东西：明天每小时的成交量，好安排服务器；下个月的日活跃地址，好写预算；几十个币在几家交易所的成交量，好分配做市资金。这三件事都不需要高深的模型，难的是一连串实际问题：拿什么当及格线，周末效应怎么拿掉，趋势敢外推多远，很多小时是 0 怎么办，各部门报上来的数加不到一起怎么办。本章按做事的顺序走一遍，每个方法都回答两个问题：什么时候用它，什么时候一条朴素基线就够了。</p>
+
+<div id="toc"></div>
+
+<!-- ============================ 1 本章导览 ============================ -->
+<h2 id="overview"><span class="sec-no">1</span>本章导览</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>问题</th><th>工具</th><th>小节</th></tr></thead>
+<tbody>
+<tr><td>模型做好了，凭什么说它有用？</td><td>朴素、季节朴素、漂移；滚动起点</td><td>3.1</td></tr>
+<tr><td>几百条序列大小不一，误差怎么放在一起比？</td><td>MASE、RMSSE；MAPE 和 sMAPE 的陷阱</td><td>3.2</td></tr>
+<tr><td>涨跌里有多少是「周末」，有多少是真的变化？</td><td>加法与乘法分解、经典分解、STL、多重季节性</td><td>3.3、3.4</td></tr>
+<tr><td>怎样用一条递推公式做出靠谱的预测？</td><td>简单指数平滑、Holt、阻尼趋势、Holt–Winters</td><td>3.5、3.6</td></tr>
+<tr><td>预测的上下限怎么给？</td><td>ETS 的状态空间写法，$h$ 步方差</td><td>3.7</td></tr>
+<tr><td>取了对数再变回来，为什么总是报低？</td><td>Box–Cox、偏差修正</td><td>3.8</td></tr>
+<tr><td>节假日、升级、行情这些外部信息怎么放进去？</td><td>傅里叶项、事件变量、未来取值未知的变量</td><td>3.9</td></tr>
+<tr><td>很多小时是 0 怎么预测？</td><td>Croston、SBA、TSB</td><td>3.10</td></tr>
+<tr><td>分项之和不等于总量怎么办？</td><td>求和矩阵、自下而上、MinT</td><td>3.11</td></tr>
+<tr><td>几百条序列每天自动预测，怎么管？</td><td>选模型的代价、组合、人工调整、监控</td><td>3.12</td></tr>
+<tr><td>全部串起来是什么样？</td><td>24 个币 × 3 家交易所，从基线走到对齐</td><td>3.13</td></tr>
+</tbody></table></div>
+
+<h3>前置回顾</h3>
+
+<div class="box recap">
+  <div class="box-title">ARIMA(0,1,1) 与 MA(1)（<a href="A14-time-series-1.html">A14</a>）</div>
+  <p>有的序列本身到处漂，相邻两天的<em>变化</em>却很有规律。ARIMA(0,1,1) 描述的就是这种情况：变化量等于今天的冲击，加上昨天冲击的一部分。</p>
+  $$\Delta y_t=y_t-y_{t-1}=\varepsilon_t+\theta\,\varepsilon_{t-1}$$
+  <p>$\varepsilon_t$ 是互不相关、均值为 0 的冲击。A14 的约定是 $\theta$ 前面写<strong>加号</strong>，本章照用。例如 $\theta=-0.7$，昨天的冲击是 $+10$，今天的变化里就先带着 $-7$：昨天跳上去的，今天大半要还回来。</p>
+  <p>变化量的一阶自相关是 $\theta/(1+\theta^2)$。3.5 节会证明，简单指数平滑就是它的预测公式。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">局部水平模型与稳态增益（<a href="C04-state-space-kalman.html">C04</a> 的 3.4 节）</div>
+  <p>看到一个新数据，该信它多少？C04 设想有一个看不见的水平在慢慢走，每天的观测是水平加噪声。水平每步变动的方差记为 $q$，观测噪声的方差记为 $r$。卡尔曼滤波算出一个增益 $K$：新数据和预测差多少，就把估计挪过去 $K$ 倍。</p>
+  <p>跑久了 $K$ 会稳定在一个常数 $K_\infty$，只由信噪比 $q/r$ 决定。例如 $q/r=0.1286$ 时 $K_\infty=0.3$：水平变得慢、观测噪声大，新数据就只信三成。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">损失函数、差距检验与组合（<a href="E10-forecast-evaluation.html">E10</a>）</div>
+  <p>E10 回答「怎样诚实地判断谁预测得更好」。本章要用三条结论：</p>
+  <ul>
+    <li><strong>用什么损失，就等于要求报什么数。</strong>平方误差奖励报均值，绝对误差奖励报中位数。</li>
+    <li><strong>平均误差低一点可能是运气。</strong>要看差距和它的标准误，这就是 Diebold–Mariano 检验做的事，简称 DM 检验。</li>
+    <li><strong>几个预测取平均，常常胜过逐个估权重。</strong>先剔掉明显差的，再等权平均。</li>
+  </ul>
+</div>
+
+<div class="box recap">
+  <div class="box-title">误差协方差已知时的回归：广义最小二乘（<a href="G01-mixed-models.html">G01</a> 第 1 节）；协方差收缩（<a href="D05-portfolio-covariance.html">D05</a>）</div>
+  <p>普通最小二乘把每个观测看得一样重。如果有的观测准、有的观测乱，或者它们的误差互相牵连，就该按准确程度加权。设 $\bm y=X\bm\beta+\bm e$，误差的协方差矩阵是 $W$，广义最小二乘（GLS）的答案是</p>
+  $$\hat{\bm\beta}=(X\T W^{-1}X)^{-1}X\T W^{-1}\bm y$$
+  <p>最简单的例子：同一个量测了两次，读数是 100 和 90，误差方差是 5 和 5，GLS 取 95；方差是 1 和 9，GLS 取 $0.9\times100+0.1\times90=99$。谁准就多听谁的。</p>
+  <p>$W$ 要从数据里估。变量多、样本少时，样本协方差矩阵很不稳，甚至不能求逆。D05 的办法是收缩：把它往一个简单的矩阵拉一截。3.11 节两件工具都要用。</p>
+</div>
+
+<div class="box recap">
+  <div class="box-title">局部线性回归（<a href="C10-nonparametric.html">C10</a> 的 3.10 节）；对数正态的均值（<a href="A03-continuous-distributions.html">A03</a> 的 3.6 节）</div>
+  <p>想在 $x_0$ 处画一条平滑曲线，就只用 $x_0$ 附近的点拟合一条小直线，离得越近权重越大，取直线在 $x_0$ 处的高度。对每个 $x_0$ 都做一遍，连起来就是曲线。STL 从头到尾都在用这一招。</p>
+  <p>如果 $\log Y$ 服从正态分布 $\mathcal N(\mu,\sigma^2)$，$Y$ 的中位数是 $e^\mu$，均值是 $e^{\mu+\sigma^2/2}$。均值更大，因为 $Y$ 右边拖着长尾巴。</p>
+</div>
+
+<h3>术语表</h3>
+<div class="table-wrap"><table class="std glossary" id="glossary">
+<thead><tr><th>术语</th><th>英文</th><th>一句话解释</th></tr></thead>
+<tbody>
+<tr><td>基线</td><td>baseline / benchmark</td><td>几乎不花力气的预测，用来当及格线</td></tr>
+<tr><td>季节朴素</td><td>seasonal naive</td><td>直接照抄上一个周期的同一位置，例如上周同一小时</td></tr>
+<tr><td>滚动起点</td><td>rolling origin</td><td>假装站在过去的某一天，只用当时的数据做预测，再把起点往后挪，反复多次</td></tr>
+<tr><td>MASE</td><td>mean absolute scaled error</td><td>平均绝对误差，除以训练期里照抄上个周期的平均绝对误差；没有季节就照抄昨天</td></tr>
+<tr><td>RMSSE</td><td>root mean squared scaled error</td><td>同样的思路，换成平方误差再开方</td></tr>
+<tr><td>分解</td><td>decomposition</td><td>把序列拆成趋势、季节、剩下的部分</td></tr>
+<tr><td>STL</td><td>seasonal-trend decomposition using LOESS</td><td>用局部回归反复估趋势和季节的分解方法</td></tr>
+<tr><td>多重季节性</td><td>multiple seasonality</td><td>同时有几个周期，例如 24 小时和 7 天</td></tr>
+<tr><td>指数平滑</td><td>exponential smoothing</td><td>过去数据的加权平均，越旧权重越小，每退一期乘一个固定的倍数</td></tr>
+<tr><td>阻尼趋势</td><td>damped trend</td><td>趋势往前延伸时一天比一天弱，最后走平</td></tr>
+<tr><td>ETS</td><td>error, trend, seasonal</td><td>给指数平滑配上概率模型，这样才算得出预测区间</td></tr>
+<tr><td>Box–Cox 变换</td><td>Box–Cox transformation</td><td>一族幂变换，取对数是其中一个，用来让波动大小稳定下来</td></tr>
+<tr><td>间歇序列</td><td>intermittent series</td><td>很多期是 0、偶尔冒出一个正数的序列</td></tr>
+<tr><td>Croston 法</td><td>Croston's method</td><td>把「多久来一次」和「一次有多大」分开平滑</td></tr>
+<tr><td>TSB</td><td>Teunter–Syntetos–Babai</td><td>把「多久来一次」换成「这一期会不会来」的概率，每期都更新</td></tr>
+<tr><td>求和矩阵 $S$</td><td>summing matrix</td><td>由 0 和 1 组成，说明每个汇总数由哪些分项加起来</td></tr>
+<tr><td>对齐</td><td>reconciliation</td><td>改动各层的预测，让分项之和等于总量</td></tr>
+<tr><td>自下而上 / 自上而下</td><td>bottom-up / top-down</td><td>只预测分项再加总；只预测总量再按比例拆</td></tr>
+<tr><td>MinT</td><td>minimum trace</td><td>在保持无偏的前提下，让对齐后误差方差之和最小的对齐方法</td></tr>
+<tr><td>跟踪信号</td><td>tracking signal</td><td>累计误差除以平均误差大小，用来发现预测一直偏向一边</td></tr>
+</tbody></table></div>
+
+<div class="two-col">
+  <div>
+    <h4>前置知识</h4>
+    <ul>
+      <li>A14：差分、ARIMA、预测区间</li>
+      <li>C04：局部水平模型、卡尔曼增益</li>
+      <li>E10：损失函数、DM 检验、预测组合</li>
+      <li>E12：局部模型与全局模型、傅里叶基</li>
+      <li>D05：协方差收缩</li>
+    </ul>
+  </div>
+  <div>
+    <h4>学完你能</h4>
+    <ul>
+      <li>给任何一条序列立一条合适的基线，并用滚动起点打分</li>
+      <li>从定义手写 STL、指数平滑、Croston、MinT</li>
+      <li>推导预测区间的方差，知道它为什么会偏窄</li>
+      <li>识别三种常见的自欺：偷看未来的变量、变换后忘了修正、用 MAE 评价很多 0 的序列</li>
+      <li>让几个层级的预测加得起来，并说清楚它能改善多少</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ============================ 2 直觉 ============================ -->
+<h2 id="intuition"><span class="sec-no">2</span>直觉：先看照抄昨天能得几分</h2>
+<p>假设有人给你一个小时成交量的预测，平均误差 18%。这算好还是坏？没法回答。如果照抄上周同一小时，误差也是 18%，那这个模型白做了。</p>
+<p>所以做预测的第一步是立一条<strong>基线</strong>，第二步才是建模。基线有三个用处：它是及格线；它是出错时的备用方案，因为它几乎不会坏；它还能告诉你这条序列本身好不好猜。</p>
+<p>加密市场的运营数据有几个共同点，本章的方法就是冲着它们来的：</p>
+<ul>
+  <li><strong>两重周期。</strong>市场 24 小时开着，但人要睡觉。欧美白天活跃，亚洲凌晨清淡；周末机构休息，量又低一截。</li>
+  <li><strong>水平会漂。</strong>行情一来，成交量可以翻几倍，然后很久不回去。去年的平均没有参考价值。</li>
+  <li><strong>噪声是按比例来的。</strong>大币每小时上下几百万，小币上下几千，但百分比差不多。这提示我们在对数上做。</li>
+  <li><strong>小币种很多时候是 0。</strong>一个小币种，几小时才有一次清算。</li>
+  <li><strong>数字要加得起来。</strong>财务看总量，做市团队看每个币、每家交易所，两边的预测必须一致。</li>
+</ul>
+<p>可以预测到什么程度，取决于提前多久。下一个小时的量和现在差不多，照抄现在就很难打败。下一周的同一小时，现在的高低已经没多大用，倒是「周三下午本来就忙」更有用。<strong>同一条序列，提前量不同，最好的方法也不同</strong>，这句话会在后面反复出现。</p>
+<p>全章和代码共用下面四组模拟数据。用模拟数据，是因为只有这样才知道真实的趋势和季节长什么样，能检查方法对不对。它们的参数按常见的量级来定，不对应任何真实的币或交易所。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>数据</th><th>内容</th><th>怎么生成</th><th>用在</th></tr></thead>
+<tbody>
+<tr><td>A</td><td>40 个币的小时成交量（百万美元，中等的币每小时约 2），12 周</td><td>对数值 = 缓慢漂移的水平 + 日内形状 + 周末比平日低约 24% + 自相关的噪声</td><td>3.1、3.4、3.8、3.9、3.11</td></tr>
+<tr><td>B</td><td>某条链的日活跃地址（万），从 50 起步，每天约 +0.25</td><td>水平、斜率、周内形状；斜率有的基本不变，有的后来慢慢归零</td><td>3.5–3.7</td></tr>
+<tr><td>C</td><td>60 个小币种每小时的清算次数，约八成的小时是 0</td><td>每小时以某个概率出现，出现时 1 次或几次</td><td>3.10</td></tr>
+<tr><td>D</td><td>24 个币 × 3 家交易所的日成交量，294 天</td><td>全市场一起冷热 + 各币自己的起落 + 交易所份额漂移 + 噪声</td><td>3.12、3.13</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 3 正式内容 ============================ -->
+<h2 id="formal"><span class="sec-no">3</span>正式内容</h2>
+
+<h3>3.1 基线与流程：先立及格线</h3>
+<p>这一节要解决两件事：基线怎么写，以及怎么公平地给它们打分。</p>
+<p>$y_1,\dots,y_T$ 是到今天为止的观测，$T$ 是今天。$\hat y_{T+h|T}$ 是站在今天、对 $h$ 步以后的预测，$h=1,2,\dots$ 叫提前量。$m$ 是周期的长度，小时数据的日内周期是 $m=24$，一周是 $m=168$。</p>
+<div class="box def" id="fx-1">
+  <div class="box-title">四条基线</div>
+  <ul style="margin:0">
+    <li><strong>历史平均</strong>：$\hat y_{T+h|T}=\bar y$，用过去一段时间的平均。</li>
+    <li><strong>朴素</strong>：$\hat y_{T+h|T}=y_T$，照抄最后一个数。</li>
+    <li><strong>漂移</strong>：$\hat y_{T+h|T}=y_T+h\,\dfrac{y_T-y_1}{T-1}$，在第一个点和最后一个点之间连一条直线，往前延长。</li>
+    <li><strong>季节朴素</strong>：照抄最近一个完整周期里的同一位置，例如明天 9 点照抄今天 9 点（$m=24$），或上周同一天 9 点（$m=168$）。</li>
+  </ul>
+</div>
+<p>打分用<strong>滚动起点</strong>：站在第 1 个起点，只用那之前的数据，预测后面一周，记下误差；再把起点挪到下一天，重来一遍。每个起点都重演一次「当时只知道这些」。这和 <a href="B18-finance-ml.html">B18</a> 的前推验证是同一件事。随机挑一些小时当测试集不行，因为相邻的小时太像，等于把答案泄漏给了模型。</p>
+<p>记误差时要<strong>按提前量分开</strong>。把 1 小时和 7 天的误差混成一个平均数，会把最有用的信息盖住。下表用数据 A 算出来，40 个币，后 5 周每天一个起点。数字是 MASE，下一节定义，现在只要知道越低越好。它的分母是前 7 周里照抄昨天同一小时（$m=24$）的平均绝对误差。括号里是 40 个币之间的标准误。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>提前 1–6 小时</th><th>7–24 小时</th><th>第 2–7 天</th></tr></thead>
+<tbody>
+<tr><td>历史平均</td><td>0.989 (0.021)</td><td>1.140 (0.043)</td><td>1.138 (0.038)</td></tr>
+<tr><td>朴素</td><td><strong>0.606</strong> (0.024)</td><td>1.359 (0.051)</td><td>1.264 (0.055)</td></tr>
+<tr><td>漂移</td><td>0.607 (0.024)</td><td>1.364 (0.051)</td><td>1.293 (0.053)</td></tr>
+<tr><td>季节朴素 24</td><td>0.773 (0.035)</td><td>1.061 (0.043)</td><td>1.057 (0.044)</td></tr>
+<tr><td>季节朴素 168</td><td>0.754 (0.030)</td><td><strong>1.043</strong> (0.040)</td><td><strong>0.971</strong> (0.040)</td></tr>
+</tbody></table></div>
+<p>前 6 小时，照抄现在最好；一天以后，照抄上周同一小时最好。中间那一段，两条季节朴素只差 0.018，分不出高下。判断的办法是在每个币上先相减，再算 40 个差值的标准误，得到 0.013，差距只有它的 1.4 倍。括号里的数不能用来比这两行：难猜的币，两种方法都错得多，相减才去得掉这部分。朴素在 7–24 小时垫底，因为它把凌晨的量抄给了下午。</p>
+<p>漂移和朴素几乎一样，因为成交量没有持续的方向，连出来的那条直线差不多是平的。漂移适合的是一直在长的数，例如累计地址数。</p>
+
+<div class="viz" id="viz-base">
+  <p class="viz-title"><span class="viz-no">图 1</span>四条基线：提前多久，谁赢</p>
+  <p class="viz-desc">先看右图，三组柱子对应三段提前量，柱子越矮越好。左图是其中一个币在一个起点上的预测，虚线是出发时刻。右图对 12 个币、每个币 15 个起点取平均，虚线 1 表示和训练期里「照抄昨天同一小时」一样准。</p>
+  <div class="controls" id="ctl-base"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-base-a" style="height:330px"></div><div class="sc-chart" id="ch-base-b" style="height:330px"></div></div>
+  <div id="ro-base"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持默认，点几次重新采样，看三组柱子里各是谁最矮。</li>
+      <li>把「周内起伏的强度」拉到 0，再拉到 2。</li>
+      <li>把「水平漂移」拉到 4%。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>第 1–6 小时朴素最矮，第 2–7 天季节朴素 168 最矮，换一批数据也几乎总是这样。近处最重要的是「现在的水平」，远处最重要的是「星期几、几点」。</li>
+      <li>周内起伏为 0 时，后两段都换成季节朴素 24 最好。没有周末效应，抄昨天和抄上周一样合适，而昨天离现在更近。拉到 2 时，168 明显领先，因为周一照抄周日会错得很远。</li>
+      <li>水平漂移拉到 4% 时，后两段也是季节朴素 24 最好，168 变差。水平一周就走远了，上周的数已经过时。</li>
+    </ul></div>
+  </div>
+</div>
+<p><strong>什么时候基线就够了？</strong>如果你的决定对误差不敏感，例如服务器反正按峰值的两倍准备，季节朴素就够了。如果做了模型也只比它好百分之一二，要不要上线，得算上维护的成本。</p>
+<details class="quiz"><summary>自测 3.1<p>要预测某条链「明天这一天」的手续费总额，数据是日数据，有周末效应。应该拿哪条基线当及格线？只用朴素行不行？</p></summary><p><strong>答</strong>：用季节朴素，$m=7$，照抄上周同一天；同时也算一下朴素，因为只提前一天，「昨天」也很有竞争力。两条里取好的那条当及格线。只用朴素的话，每到周六、周一它都会错，及格线定低了，模型看上去就比实际更好。</p></details>
+
+<h3>3.2 记分：不同大小的序列怎么放在一起比</h3>
+<p>大币每小时误差几百万，小币误差几千。直接平均，结果全由大币说了算。除以实际值变成百分比（MAPE）似乎很自然，但它有坑。这一节给出推荐的做法，再说清楚坑在哪。</p>
+<p>办法是把每条序列的误差，除以这条序列自己「有多难猜」。难猜的程度，用朴素法在训练期里的误差来量。</p>
+<div class="box def" id="fx-2">
+  <div class="box-title">MASE 与 RMSSE</div>
+  <p>设测试期有 $H$ 个点，$e_t=y_t-\hat y_t$ 是误差。分母只用训练期 $1,\dots,T$ 计算，$m$ 是周期，没有季节时 $m=1$。</p>
+  $$\text{MASE}=\frac{\frac1H\sum_{t=T+1}^{T+H}|e_t|}{\frac1{T-m}\sum_{t=m+1}^{T}|y_t-y_{t-m}|},\qquad \text{RMSSE}=\sqrt{\frac{\frac1H\sum_{t=T+1}^{T+H}e_t^2}{\frac1{T-m}\sum_{t=m+1}^{T}(y_t-y_{t-m})^2}}$$
+</div>
+<p>怎么读：MASE 等于 0.7，说明平均误差是「训练期里照抄上个周期」的七成。它没有单位，可以在几百条序列之间取平均。要注意，分母是训练期里提前一个周期的误差，分子可能是提前好几个周期的误差，所以大于 1 不一定说明模型比基线差。<strong>和基线比，要拿基线在同一个测试期、同一个提前量上的 MASE 来比</strong>，像上一节的表那样。</p>
+<p>用之前要定好三件事，本章的约定如下：</p>
+<ul>
+  <li><strong>$m$ 取哪个周期。</strong>小时数据取 24，日数据取 7。小时数据也可以取 168，但日内的起伏最大，而且取 24 时只有几天历史的新币也算得出分母。</li>
+  <li><strong>分母用哪段数据。</strong>滚动起点时，分母固定用第一个起点之前的数据，不跟着起点变。这样每个起点都用同一把尺子。</li>
+  <li><strong>先平均还是先开方。</strong>有很多起点、很多序列时，RMSSE 先把平方误差之比平均，最后再开方。</li>
+</ul>
+
+<div class="box example">
+  <div class="box-title">算例 1：五天训练、两天测试</div>
+  <p>某条链的日提款笔数（千笔），训练期是 10、12、9、13、11，接下来两天的实际值是 14、10，模型都报 12。取 $m=1$。</p>
+  <p class="step"><b>第 1 步</b>训练期相邻两天的差是 $2,-3,4,-2$。绝对值平均是 $11/4=2.75$，平方的平均是 $33/4=8.25$。这就是两个分母。</p>
+  <p class="step"><b>第 2 步</b>测试期的误差是 $14-12=2$ 和 $10-12=-2$。绝对误差平均是 2，平方误差平均是 4。</p>
+  <p class="step"><b>第 3 步</b>MASE $=2/2.75=0.727$，RMSSE $=\sqrt{4/8.25}=0.696$。</p>
+  <p class="step"><b>第 4 步</b>对照 MAPE，也就是误差除以实际值再平均：$2/14=14.3\%$，$2/10=20.0\%$，平均 17.1%。同样差 2 千笔，实际值小的那天罚得更重。</p>
+</div>
+
+<p>第 4 步已经露出了 MAPE 的毛病：它会系统性地奖励报低的模型。</p>
+<p>下面算清楚偏低多少。问题是：实际值 $Y$ 随机，只许报一个常数 $c$，报多少能让平均的 $|Y-c|/Y$ 最小？思路是把 $1/Y$ 看成权重，它就变回了一个绝对误差的问题。$f(y)$ 是 $Y$ 的密度。</p>
+<div class="derive">$$\begin{aligned}
+\E\frac{|Y-c|}{Y}&=\int|y-c|\,\frac{f(y)}{y}\,dy && \text{写成积分，把 }1/y\text{ 并到密度里}\\
+&\Rightarrow\ c^*=\text{以 }\tfrac{f(y)}{y}\text{ 为权重的中位数} && \text{绝对误差的最优点是中位数（E10），权重换了，仍然成立}
+\end{aligned}$$</div>
+<p>小的 $y$ 权重大，所以这个中位数偏小。偏多少？设 $w=\log Y$ 服从 $\mathcal N(\mu,\sigma^2)$。权重 $1/y$ 就是 $e^{-w}$，把它并进正态密度的指数，再配方：</p>
+$$-w-\frac{(w-\mu)^2}{2\sigma^2}=-\frac{\big(w-(\mu-\sigma^2)\big)^2}{2\sigma^2}+\text{和 }w\text{ 无关的常数}$$
+<p>右边还是一条正态曲线，只是中心往左移了 $\sigma^2$，所以 $c^*=e^{\mu-\sigma^2}$。真正的中位数是 $e^\mu$，均值是 $e^{\mu+\sigma^2/2}$。取 $\sigma=0.6$，最优的报法分别是中位数的 0.70 倍、1 倍、1.20 倍。用 MAPE 选模型，就是在选「打七折」的模型。</p>
+
+<div class="viz" id="viz-met">
+  <p class="viz-title"><span class="viz-no">图 2</span>不同的指标，鼓励你报几倍</p>
+  <p class="viz-desc">看每条曲线的最低点在哪里。横轴是「把中位数乘上 $k$ 倍再报出去」，纵轴是平均损失除以该指标能达到的最低值，圆点是各自的最低点。实际值服从对数正态分布，中位数是 1；竖虚线是你选的 $k$。</p>
+  <div class="controls" id="ctl-met"></div>
+  <div class="sc-chart" id="ch-met" style="height:340px"></div>
+  <div id="ro-met"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\sigma$ 从 0.6 拉到 0.2，再拉到 0.9。</li>
+      <li>把 $k$ 放在 MAPE 的最低点，读一读其他指标多付了多少。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>四条曲线的最低点不在一起。MAPE 在最左边，平方误差在最右边，绝对误差和 sMAPE 都在 1，两个点重叠。它们要求报的根本不是同一个数。</li>
+      <li>$\sigma=0.2$ 时四个点挤在 1 附近，用哪个指标差别不大。$\sigma=0.9$ 时 MAPE 要你报 0.44 倍，平方误差要你报 1.50 倍。波动越大，选指标越要紧。</li>
+      <li>默认的 $\sigma=0.6$ 下报 0.7 倍，MAPE 一分不多付，平方误差（开方后）多付约 18%。拿 MAPE 当目标，会一路选出偏低的预测。</li>
+    </ul></div>
+  </div>
+</div>
+
+<p><strong>sMAPE</strong> 的定义是 $2|y-\hat y|/(|y|+|\hat y|)$ 再平均，本意是让报高和报低对称。它也有两个坑：</p>
+<ul>
+  <li><strong>并不对称。</strong>实际值 100，报 150 是 40%，报 50 却是 66.7%。同样差 50，报低罚得更重。</li>
+  <li><strong>实际值为 0 时，报什么都是 200%。</strong>报 0.01 和报 100 得一样的分，间歇序列上它完全失效。MAPE 更糟，要除以 0。</li>
+</ul>
+<p>怎么选？<strong>要把预测加总，或者拿去算预算，用 RMSSE</strong>，因为均值才加得起来，中位数之和不等于总和的中位数。<strong>只关心典型的一天，或者数据里有很多极端值，用 MASE。</strong>给不懂统计的人看时，可以附上总误差除以总成交量的百分比。只要测试期里不全是 0，它的分母就不是 0。</p>
+<details class="quiz"><summary>自测 3.2<p>同事说：「换了新模型，MAPE 从 32% 降到 27%，可是每月预测的总成交量反而比实际低了 15%。」最可能发生了什么？</p></summary><p><strong>答</strong>：模型学会了报低。MAPE 奖励偏低的预测，成交量又右偏、波动大，于是 MAPE 变好的同时，总量系统性偏低。应该换成 RMSSE 选模型，并单独监控「预测总和除以实际总和」是不是接近 1。</p></details>
+
+<h3>3.3 分解：加法、乘法与经典做法</h3>
+<p>周六的成交量掉了 20%，要不要担心？先得知道平常的周六掉多少。分解就是把序列拆成三部分：慢慢走的趋势 $T_t$，按周期重复的季节 $S_t$，剩下的 $R_t$。本节和下一节里，$T$ 指趋势，不是「今天」。</p>
+$$\text{加法：}\ y_t=T_t+S_t+R_t,\qquad\qquad \text{乘法：}\ y_t=T_t\times S_t\times R_t$$
+<p>怎么选？看季节起伏的大小跟不跟着水平走。水平从 100 涨到 200，周末少掉的量如果还是 20，用加法；如果从 20 变成 40，用乘法。成交量、手续费几乎总是乘法。乘法两边取对数，$\log y_t=\log T_t+\log S_t+\log R_t$，就变回加法。所以<strong>通常的做法是先取对数，再做加法分解</strong>。</p>
+<p><strong>经典分解</strong>分三步：</p>
+<ol>
+  <li>用长度为 $m$ 的居中移动平均估趋势。正好平均掉一整个周期，季节就抵消了。$m$ 是偶数时，两端各取半个点，保持左右对称。</li>
+  <li>用 $y_t-T_t$ 去掉趋势，把所有周一平均成一个数，所有周二平均成一个数，依此类推，再减去它们的平均，得到季节。</li>
+  <li>剩下的是残差。</li>
+</ol>
+<p>举个极小的例子，周期 $m=3$，数据是 12、10、8、15、13、11。第二个点的趋势是 $(12+10+8)/3=10$，第三个点是 $(10+8+15)/3=11$，后面是 12、13。每步涨 1，去掉趋势后是 $0,-3,3,0$，季节就是三个位置上的 $3,0,-3$。</p>
+<p>它好懂，但有三个硬伤。两端各有半个周期算不出趋势，而最近几天恰恰是最想看的。季节被假定为永远不变。一个异常日会同时弄歪趋势和季节。STL 就是为了补这三点。</p>
+<details class="quiz"><summary>自测 3.3<p>某币的成交量在牛市里翻了四倍，周末的跌幅从 2 百万变成 8 百万。用加法分解原始数据，残差会出现什么样子？</p></summary><p><strong>答</strong>：加法分解只能给出一个固定的周末跌幅，大约在 2 和 8 之间。于是水平低时周末的残差偏正，水平高时周末的残差偏负，残差里仍然看得见「周末」。取对数后，跌幅的比例前后一样，这个形状就消失了。</p></details>
+
+<h3>3.4 STL 与多重季节性</h3>
+<p>STL 的思路是：趋势和季节互相挡住了对方，那就轮流来。先拿掉当前估的趋势，估季节；再拿掉季节，估趋势；来回几次就稳定了。每一次「估」，用的都是局部线性回归（LOESS）。</p>
+<div class="box def" id="fx-3">
+  <div class="box-title">LOESS</div>
+  <p>要算 $x$ 处的平滑值，取离它最近的 $q$ 个点。设其中最远的距离是 $d_q$，每个点 $x_i$ 的权重用三次方核：</p>
+  $$w_i=\Big(1-\Big(\frac{|x_i-x|}{d_q}\Big)^3\Big)^3$$
+  <p>用这些权重拟合一条直线，取它在 $x$ 处的高度。$q$ 叫窗口，越大越平滑。</p>
+</div>
+<div class="box def" id="fx-4">
+  <div class="box-title">STL 的一轮（周期 $m$，当前趋势 $T$，第一轮取 0）</div>
+  <ol style="margin:0">
+    <li><strong>去趋势</strong>：$y-T$。</li>
+    <li><strong>逐个位置平滑</strong>：把所有周一单独排成一列，用窗口 $n_s$ 做 LOESS，两头各多算一个点；周二、周三也一样。拼回原来的顺序，记为 $C$。</li>
+    <li><strong>去掉混进来的趋势</strong>：对 $C$ 依次做长度 $m$、$m$、3 的移动平均，再做一次 LOESS，得到 $L$。季节 $S=C-L$。</li>
+    <li><strong>估趋势</strong>：对 $y-S$ 用窗口 $n_t$ 做 LOESS，得到新的 $T$。</li>
+  </ol>
+</div>
+<p>第 2 步让每个「周一」可以慢慢变，所以季节不必固定不变，$n_s$ 管它变得多快。LOESS 在两端也能算，所以趋势没有缺口。</p>
+<p>第 3 步防止趋势偷偷跑进季节里。做两次长度 $m$ 的平均，季节就抵消了，剩下混进来的趋势，再用长度 3 的平均磨平一点。做两次还有一个原因：$m$ 是偶数时，一次平均的中心落在两个点之间，再做一次就回到点上。三次平均会让两头一共少掉 $(m-1)+(m-1)+2=2m$ 个点。第 2 步在每个位置的两头各多算一个点，正好多出 $2m$ 个，补上这个缺口。</p>
+<p>要抗异常值，就在外面再套一层。每轮结束后看残差 $R_t$，用 $h=6\times\text{median}|R_t|$ 当尺子，给每个点一个稳健权重 $(1-(|R_t|/h)^2)^2$，$|R_t|\ge h$ 的点权重是 0。下一轮的 LOESS 把这个权重乘进去，离谱的点就不再说话。</p>
+<p>检查实现对不对的办法：直线趋势加严格重复的季节，局部线性回归应该一分不差地还原。代码里残差最大是 $4\times10^{-15}$，只剩舍入误差。</p>
+<p>换成季节形状会慢慢变、还有 4 个异常日的数据，重复 200 次，季节项的平均误差是：经典分解 0.074，STL 0.064，稳健 STL 0.028。<strong>真正拉开差距的是稳健权重</strong>，普通的 STL 遇到异常值，只比经典分解好一点。</p>
+
+<h4>两个周期怎么办</h4>
+<p>小时数据里同时有 24 小时和 168 小时。如果只告诉 STL 周期是 24，周末的下降没地方放，就会被塞进趋势里，看上去每个周末「趋势」都在跌。数据 A 上，这个假的周末下降是 0.207，换算成百分比约 19%。</p>
+<p>办法还是轮流来：先用 24 做一次 STL，拿掉日内形状；剩下的用 168 做一次，拿掉周内形状；再回头用拿掉周内形状的数据重做 24。这是 MSTL 的思路。做完以后，趋势里的假下降只剩 0.011。</p>
+
+<div class="viz" id="viz-stl">
+  <p class="viz-title"><span class="viz-no">图 3</span>分解：真实的与估出来的</p>
+  <p class="viz-desc">逐行看「估计」有没有贴着「真实」。从上到下是对数数据、趋势、季节、残差；选「24 + 168」时季节分成两行。日数据里季节起伏逐渐变大，并混进几个异常日；小时数据里异常表现为持续几小时的放量。</p>
+  <div class="controls" id="ctl-stl"></div>
+  <div class="sc-chart" id="ch-stl" style="height:560px"></div>
+  <div id="ro-stl"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>日数据下，依次点「经典分解」「STL」「稳健 STL」，比较趋势和季节误差。</li>
+      <li>把异常点个数拉到 0，再比一次。</li>
+      <li>选「小时数据，只按 24」，盯住趋势那一行；再换成「24 + 168」。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>有 4 个异常日时，稳健 STL 的两项误差都最小。默认设置下，它的趋势误差约 0.01–0.03，另外两种约 0.04–0.08。没有稳健权重时，一个异常日会把旁边的趋势、同一个星期几的季节一起拉歪。</li>
+      <li>没有异常日时，三种方法的趋势都很准，季节上两种 STL 明显更好。经典分解的季节是固定的，跟不上起伏逐渐变大。</li>
+      <li>只按 24 分解时，趋势里出现一排周末的坑，读数里周末比平日低约 0.1–0.3。加上 168 后，这个数回到 0 附近，坑基本消失。趋势里的坑是方法造成的，不是市场变冷了。</li>
+    </ul></div>
+  </div>
+</div>
+<p>分解本身不是预测，但可以变成预测：把去掉季节的序列交给简单的方法往前推，再把季节加回来。季节的部分照抄最后一个周期就行。这个组合在 3.13 节里叫「STL + SES」。</p>
+<p><strong>什么时候用？</strong>想看清「去掉周末之后到底涨没涨」，或者要清洗异常值、画监控图，STL 是首选。只是要预测，周期又短又稳定，下一节的指数平滑更省事。<strong>不够两个完整周期的数据，任何分解都做不了</strong>，24 + 168 至少要攒几周。</p>
+<details class="quiz"><summary>自测 3.4<p>季节窗口 $n_s$ 选得很小，例如 5，会出现什么问题？选得极大呢？</p></summary><p><strong>答</strong>：每个「周一」只用附近 5 个周一来平滑，$n_s$ 太小，噪声会被当成季节的变化，残差看上去特别小，其实是过拟合。$n_s$ 极大时，每个位置拟合成一条直线，季节只能匀速变化，突然的改变跟不上。数据只有十几周时，宁可大一点。</p></details>
+
+<h3>3.5 简单指数平滑：在「照抄昨天」和「历史平均」之间</h3>
+<p>朴素法只信最后一天，历史平均把一年前和昨天看得一样重。两个极端都不太对：最近的更重要，但只看一天又太受噪声摆布。简单指数平滑（SES）在中间取一个位置。先不管趋势和季节，假设它们已经被拿掉了。</p>
+<p>它只记一个数，叫<strong>水平</strong> $\ell_t$，意思是「到今天为止，我认为正常值是多少」。每来一个新数据，就朝它挪一步：</p>
+$$\hat y_{t+1|t}=\ell_t,\qquad \ell_t=\ell_{t-1}+\alpha\,(y_t-\ell_{t-1})$$
+<p>括号里是今天的预测误差，$\alpha$ 在 0 到 1 之间，叫平滑系数，决定挪多大一步。$\alpha=0.3$ 就是把误差的三成吸收进来，另外七成当作噪声。对所有提前量 $h$，预测都是同一个 $\ell_T$，画出来是一条水平线。</p>
+
+<div class="box example">
+  <div class="box-title">算例 2：三天的指数平滑</div>
+  <p>起点 $\ell_0=10$，$\alpha=0.5$，三天的观测是 12、10、15。</p>
+  <p class="step"><b>第 1 步</b>第 1 天的预测是 10，误差 $+2$，水平变成 $10+0.5\times2=11$。</p>
+  <p class="step"><b>第 2 步</b>第 2 天的预测是 11，误差 $-1$，水平变成 $11-0.5=10.5$。</p>
+  <p class="step"><b>第 3 步</b>第 3 天的预测是 10.5，误差 $+4.5$，水平变成 $10.5+2.25=12.75$。这就是对第 4 天和以后每一天的预测。</p>
+  <p class="step"><b>第 4 步</b>换个算法核对：$0.5\times15+0.25\times10+0.125\times12+0.125\times10=12.75$。最近一天的权重是 0.5，每往前一天减半，剩下的 0.125 归起点。</p>
+</div>
+
+<h4>权重是几何衰减的</h4>
+<p>第 4 步的规律总是成立。证明的办法是把递推式一层一层代回去。</p>
+<div class="derive">$$\begin{aligned}
+\ell_T&=\alpha y_T+(1-\alpha)\ell_{T-1} && \text{把定义整理一下}\\
+&=\alpha y_T+\alpha(1-\alpha)y_{T-1}+(1-\alpha)^2\ell_{T-2} && \text{对 }\ell_{T-1}\text{ 再用一次定义}\\
+&=\sum_{k=0}^{T-1}\alpha(1-\alpha)^k\,y_{T-k}+(1-\alpha)^T\ell_0 && \text{一直代到起点}
+\end{aligned}$$</div>
+<p>$k$ 天前的数据，权重是 $\alpha(1-\alpha)^k$，每往前一天乘 $1-\alpha$。$\alpha$ 接近 1，权重全在最后一天，就是朴素法。$\alpha$ 接近 0，水平几乎不动，停在起点附近；起点取历史平均，它就是历史平均。</p>
+<p>$\alpha$ 用数据选：试不同的值，看哪个让一步预测误差的平方和最小。只有一个数要调，画条曲线就能看出来。</p>
+
+<h4>它就是 ARIMA(0,1,1) 的预测</h4>
+<p>指数平滑最早是仓库管理里的经验公式。它背后其实有一个概率模型。把一步误差记为 $\varepsilon_t$，假设它是互不相关、方差为 $\sigma^2$ 的冲击，上面的递推就写成两行：</p>
+$$y_t=\ell_{t-1}+\varepsilon_t,\qquad \ell_t=\ell_{t-1}+\alpha\varepsilon_t$$
+<p>要证明的是：$y_t$ 的变化量是一个 MA(1)。做法是把 $\ell$ 消掉。</p>
+<div class="derive">$$\begin{aligned}
+\Delta y_t&=(\ell_{t-1}+\varepsilon_t)-(\ell_{t-2}+\varepsilon_{t-1}) && \text{第一行，今天减昨天}\\
+&=\alpha\varepsilon_{t-1}+\varepsilon_t-\varepsilon_{t-1} && \text{第二行说 }\ell_{t-1}-\ell_{t-2}=\alpha\varepsilon_{t-1}\\
+&=\varepsilon_t-(1-\alpha)\varepsilon_{t-1} && \text{合并同类项}
+\end{aligned}$$</div>
+<div class="box thm" id="fx-5">
+  <div class="box-title">简单指数平滑 = ARIMA(0,1,1)</div>
+  <p>和 A14 的写法 $\Delta y_t=\varepsilon_t+\theta\varepsilon_{t-1}$ 对照，得到</p>
+  $$\theta=\alpha-1$$
+  <p>两者给出相同的预测，只差很久以前的起点留下的一点影响。条件是 MA 部分可逆，也就是 $|\theta|\lt1$，对应 $0\lt\alpha\lt2$。通常只用 $0\lt\alpha\le1$，这时 $\theta\le0$。</p>
+</div>
+<p>代码里用同一份数据，分别估 SES 的 $\alpha$ 和 ARIMA(0,1,1) 的 $\theta$，得到 0.2828 和 $-0.7172$，正好差 1。有的软件把 MA 的系数写成减号，那里会得到 $\theta=1-\alpha$，比较之前先看约定。</p>
+<p>它和 C04 的关系也很近。局部水平模型有两种噪声：水平自己的变动和观测的噪声。跑到稳态后，卡尔曼滤波就是指数平滑，$\alpha=K_\infty$。C04 的 3.4 节用同样的代数推出过 $\theta=-(1-K_\infty)$，和这里的 $\theta=\alpha-1$ 是同一个式子。反过来，给定 $\alpha\lt1$，对应的信噪比是 $q/r=\alpha^2/(1-\alpha)$，$\alpha=0.3$ 时是 0.129。这给了 $\alpha$ 一个含义：<strong>水平真的在动，$\alpha$ 就该大；只是观测很吵，$\alpha$ 就该小</strong>。</p>
+
+<div class="viz" id="viz-ses">
+  <p class="viz-title"><span class="viz-no">图 4</span>简单指数平滑：信多少新数据</p>
+  <p class="viz-desc">左图看蓝线跟得紧不紧，灰点是观测，今天之后的横线是预测。右图可以切换：一种显示过去每一天的权重，另一种显示一步误差随 $\alpha$ 怎么变，圆点是最低处，菱形是你用的 $\alpha$。</p>
+  <div class="controls" id="ctl-ses"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-ses-a" style="height:330px"></div><div class="sc-chart" id="ch-ses-b" style="height:330px"></div></div>
+  <div id="ro-ses"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\alpha$ 调到 0.5，在右图读出前三个权重，和算例 2 对照。再拉到 0.04 和 1。</li>
+      <li>右图切到「一步误差」，点几次重新采样，看最低点落在哪。</li>
+      <li>把生成数据的 $\alpha_0$ 调成 0，再调成 1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$\alpha=0.5$ 时权重是 0.5、0.25、0.125。$\alpha=1$ 时预测线就是把观测往右挪一天。$\alpha=0.04$ 时预测线很平滑，可是水平一动，它要很久才跟上。</li>
+      <li>误差最小的 $\alpha$ 在 0.3 附近晃动，偶尔偏得较远，因为只有 150 天。曲线底部很平，$\alpha$ 选偏一点，误差只增加一点点。不必纠结第二位小数。</li>
+      <li>$\alpha_0=0$ 时水平从不变，最低点靠近 0，应该用长期平均。$\alpha_0=1$ 时是随机游走，最低点靠近 1，照抄昨天就是最好的。</li>
+    </ul></div>
+  </div>
+</div>
+<p><strong>什么时候用？</strong>没有明显方向、水平会漂的序列，SES 是默认选择。估出来的 $\alpha$ 很接近 1，说明朴素法就够了。</p>
+<details class="quiz"><summary>自测 3.5<p>两条日手续费序列估出 $\alpha=0.9$ 和 $\alpha=0.1$。昨天两条都比预测高了 50。今天的预测各上调多少？这说明两条序列有什么不同？</p></summary><p><strong>答</strong>：分别上调 45 和 5。第一条的变化大多会留下来，水平真的在动；第二条的变化大多是一天的噪声，第二天就回去。</p></details>
+
+<h3>3.6 加上趋势和季节：Holt、阻尼、Holt–Winters</h3>
+<p>日活跃地址每天涨 0.25 万。SES 的预测是一条平线，提前 28 天就会少算 7 万。所以还要再记一个数：<strong>斜率</strong> $b_t$，意思是「最近每天涨多少」。水平每天先按斜率走一步，再按误差修正；斜率也按误差修正。这就是 Holt 法。</p>
+<p>把误差记为 $\varepsilon_t=y_t-\hat y_{t|t-1}$，几种方法可以写在同一组公式里。带周期 $m$ 的季节也一样处理：每个季节位置记一个数 $s_t$，轮到它时修正一次。</p>
+<div class="box def" id="fx-6">
+  <div class="box-title">Holt–Winters（加法季节，可带阻尼）</div>
+  $$\begin{aligned}
+  \hat y_{t|t-1}&=\ell_{t-1}+\phi b_{t-1}+s_{t-m}\\
+  \ell_t&=\ell_{t-1}+\phi b_{t-1}+\alpha\varepsilon_t\\
+  b_t&=\phi b_{t-1}+\beta\varepsilon_t\\
+  s_t&=s_{t-m}+\gamma\varepsilon_t
+  \end{aligned}$$
+  <p>$\alpha,\beta,\gamma$ 分别管水平、斜率、季节改得多快。$\phi$ 是阻尼系数，$0\lt\phi\le1$。</p>
+</div>
+<p>去掉一些行，就得到各个特例。没有 $b$ 和 $s$ 是 SES；只没有 $s$、$\phi=1$ 是 Holt；三行都在、$\phi=1$ 是 Holt–Winters。教科书里还有一种写法，斜率的系数是 $\beta^*$，和这里的关系是 $\beta=\alpha\beta^*$。看到软件报出的 $\beta$，先查它是哪一种。</p>
+<p>提前 $h$ 步的预测，把未来的误差都当成 0，一直往前推：</p>
+$$\hat y_{T+h|T}=\ell_T+(\phi+\phi^2+\dots+\phi^h)\,b_T+s_{\text{对应位置}}$$
+<p>$\phi=1$ 时括号里是 $h$，趋势一条直线走到底。$\phi\lt1$ 时括号里的和不会超过 $\phi/(1-\phi)$。例如 $\phi=0.94$，它的上限是 15.7，意思是不管提前多久，趋势最多再贡献 15.7 天的涨幅。</p>
+<p><strong>要不要让趋势停下来？</strong>没有万能的答案，要看世界是哪一种。下表用数据 B 做滚动起点，两种世界各 60 条序列，数字是 RMSSE，提前第 1 周和第 4 周。分母取 $m=7$，用第一个起点之前的 120 天。阻尼 HW 是带阻尼的 Holt–Winters 的简称。</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>斜率基本不变</th><th>斜率后来衰减</th></tr></thead>
+<tbody>
+<tr><td>季节朴素 7</td><td>1.075 / 3.228</td><td>0.845 / 1.573</td></tr>
+<tr><td>季节 SES（无趋势）</td><td>0.877 / 2.992</td><td>0.713 / 1.431</td></tr>
+<tr><td>Holt–Winters</td><td><strong>0.629 / 1.054</strong></td><td>0.655 / 1.510</td></tr>
+<tr><td>阻尼 HW</td><td>0.674 / 1.553</td><td><strong>0.642 / 1.073</strong></td></tr>
+<tr><td>用 AICc 自动选</td><td>0.631 / 1.071</td><td>0.654 / 1.508</td></tr>
+</tbody></table></div>
+<p>第 1 周里，带趋势的两种方法差别很小。第 4 周里，猜错世界的误差是猜对时的 1.4–1.5 倍，两个方向差不多。</p>
+<p>看最后一行。AICc 是 <a href="A14-time-series-1.html">A14</a> 的 AIC 加上小样本修正，它只看一步误差。斜率开始衰减时，一步误差几乎看不出区别，于是它仍然选了直线趋势，第 4 周的误差是 1.508，而阻尼只有 1.073。<strong>想预测 4 周后，就用 4 周后的误差来选模型</strong>，别用一步的。</p>
+
+<div class="viz" id="viz-holt">
+  <p class="viz-title"><span class="viz-no">图 5</span>趋势要不要一直外推</p>
+  <p class="viz-desc">右图看各条线越往后翘得多高，它是 30 条序列平均的 RMSSE，横轴是提前第几周。左图是其中一条序列：灰线是实际，彩线是从第 0 天出发的预测。</p>
+  <div class="controls" id="ctl-holt"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-holt-a" style="height:340px"></div><div class="sc-chart" id="ch-holt-b" style="height:340px"></div></div>
+  <div id="ro-holt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>在「一直涨下去」和「慢慢停下来」之间切换，比较第 1 周和第 8 周谁最低。</li>
+      <li>两种世界里，都把 $\phi$ 从 0.80 拉到 0.99。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>「一直涨」时 Holt–Winters 远远领先，第 8 周的误差约 1.2–2.3，阻尼 HW 约 3.8–5.3，没有趋势的约 5–6.6。真的有方向时，不外推就是一路落后。</li>
+      <li>「慢慢停」时名次反过来：Holt–Winters 第 8 周的误差约 3.3–4.4，比季节朴素还差。阻尼 HW 约 1.1–2，几乎总是最低。直线冲过了头，而且越远错得越多。</li>
+      <li>$\phi$ 越小，阻尼 HW 越像没有趋势的季节 SES；越接近 1，越像 Holt–Winters。在「慢慢停」里，0.94–0.97 附近通常最好。</li>
+    </ul></div>
+  </div>
+</div>
+<p><strong>经验的默认选择</strong>：提前一两个周期，带不带阻尼都行。提前更久，而且说不出趋势为什么会一直持续，就用阻尼。理由是真实的趋势很少一直持续。这是经验判断，不是上面模拟的结论：那里两种猜错的代价差不多大。如果连续几周的涨幅都很难看清，就别加趋势了，季节朴素或季节 SES 更稳。</p>
+<details class="quiz"><summary>自测 3.6<p>今天的水平是 60 万，斜率是每天 0.5 万。分别用 Holt 和 $\phi=0.9$ 的阻尼趋势，预测 30 天后。</p></summary><p><strong>答</strong>：Holt 是 $60+30\times0.5=75$。阻尼的倍数是 $0.9(1-0.9^{30})/0.1=8.62$，预测 $60+8.62\times0.5=64.3$。两者差了近 11 万，这就是「趋势会不会停」这个判断的价值。</p></details>
+
+<h3>3.7 ETS 与预测区间</h3>
+<p>「明天约 120 万」不够用。扩容要知道最多可能到多少，预算要知道最坏的情况。前两节只有点预测，这一节给出上下限。</p>
+<p>办法是把递推公式当成数据真实的生成过程，再问：从今天出发，未来的冲击会把 $y_{T+h}$ 推离点预测多远？这样配上概率模型的指数平滑叫 <strong>ETS</strong>，三个字母是误差（error）、趋势（trend）、季节（seasonal）。</p>
+<p>上一节的四行公式，加上 $\varepsilon_t\sim\mathcal N(0,\sigma^2)$ 且互相独立，就是加法误差的 ETS。它和 C04 的状态空间模型有一点不同：C04 里水平的变动和观测噪声是两个独立的来源，这里<strong>只有一个冲击 $\varepsilon_t$</strong>，同时推动观测、水平、斜率和季节。这种写法叫新息形式。好处是，参数和起点一旦定下，看到数据就能直接算出每一步的状态，不需要滤波方程。</p>
+
+<h4>$h$ 步的预测方差</h4>
+<p>推导的路线是：先数清楚一个冲击过了 $k$ 天还剩多大影响，再把各天的影响平方相加。</p>
+<p>设 $k$ 天前来了一个大小为 1 的冲击。记它对今天观测值的影响为 $c_k$：</p>
+<ul>
+  <li>SES：水平被永久抬高 $\alpha$，所以 $c_k=\alpha$。</li>
+  <li>Holt：水平抬高 $\alpha$，斜率抬高 $\beta$，斜率走了 $k$ 天又贡献 $k\beta$，所以 $c_k=\alpha+\beta k$。</li>
+  <li>阻尼：斜率的贡献一天比一天小，$c_k=\alpha+\beta(\phi+\dots+\phi^k)$。</li>
+  <li>带季节：$k$ 正好是 $m$ 的倍数时，还要再加 $\gamma$。</li>
+</ul>
+<div class="derive">$$\begin{aligned}
+y_{T+h}-\hat y_{T+h|T}&=\varepsilon_{T+h}+\sum_{k=1}^{h-1}c_k\,\varepsilon_{T+h-k} && \text{当天的冲击原样进来；}k\text{ 天前的冲击剩下 }c_k\text{ 倍}\\
+\Var(y_{T+h}-\hat y_{T+h|T})&=\sigma^2\Big(1+\sum_{k=1}^{h-1}c_k^2\Big) && \text{冲击互相独立，方差直接相加}
+\end{aligned}$$</div>
+<p>把 $c_k$ 代进去，SES 立刻得到结果。Holt 要展开平方，用到两个求和公式：$\sum_{k=1}^{h-1}k=\frac{h(h-1)}2$，$\sum_{k=1}^{h-1}k^2=\frac{(h-1)h(2h-1)}6$。</p>
+<div class="derive">$$\begin{aligned}
+\text{SES：}\quad v_h&=\sigma^2\big[1+(h-1)\alpha^2\big] && h-1\text{ 个 }\alpha^2\\
+\text{Holt：}\quad v_h&=\sigma^2\Big[1+\sum_{k=1}^{h-1}(\alpha^2+2\alpha\beta k+\beta^2k^2)\Big] && \text{展开平方}\\
+&=\sigma^2\Big[1+(h-1)\Big(\alpha^2+\alpha\beta h+\tfrac{\beta^2h(2h-1)}6\Big)\Big] && \text{代入两个求和公式，提出 }h-1
+\end{aligned}$$</div>
+<p>得到方差以后，95% 预测区间是 $\hat y_{T+h|T}\pm1.96\sqrt{v_h}$。读法：SES 的方差随 $h$ 匀速增长，$\alpha=1$ 时是 $h\sigma^2$，正是随机游走。Holt 的方差里有 $h^3$，因为斜率的一点误差会被距离放大。</p>
+<p>代个数看看。$\sigma=4$ 万，$\alpha=0.3$，提前 5 天。SES 的方差是 $16\times1.36=21.76$，标准差 4.66。Holt 取 $\beta=0.1$，$c_k$ 依次是 0.4、0.5、0.6、0.7，平方和 1.26，方差 $16\times2.26=36.16$，标准差 6.01。模拟得到 21.80 和 36.12。算例 2 的数据如果 $\sigma=2$，提前 4 天的方差是 $4\times(1+3\times0.25)=7$，区间就是 $12.75\pm5.19$。</p>
+
+<div class="viz" id="viz-pi">
+  <p class="viz-title"><span class="viz-no">图 6</span>预测区间：公式与模拟</p>
+  <p class="viz-desc">右图看圆点（模拟）是不是落在实线（公式）上，虚线是朴素法的 $\sigma\sqrt h$。左图把点预测放在 0，灰线是 25 条可能的未来，阴影是公式给出的 95% 区间。$\sigma=4$。$\beta$ 只对 Holt 和阻尼起作用，超过 $\alpha$ 时按 $\alpha$ 算；季节 SES 的 $\gamma$ 固定为 $0.5(1-\alpha)$。</p>
+  <div class="controls" id="ctl-pi"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-pi-a" style="height:330px"></div><div class="sc-chart" id="ch-pi-b" style="height:330px"></div></div>
+  <div id="ro-pi"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认的 SES、$h=5$，核对方差 21.76；切到 Holt，核对 36.16。</li>
+      <li>在 Holt 下把 $h$ 拉到 28，再换成阻尼。</li>
+      <li>选「季节 SES」，看右图曲线在第 8、15、22 天附近的样子。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>公式和 3000 条模拟路径的标准差吻合，落在区间里的比例在 95% 上下一个百分点。</li>
+      <li>Holt 的区间像喇叭一样张开，提前 28 天时比朴素法还宽；换成阻尼就窄得多。每天的冲击都改动了斜率，外推越远，这些改动放得越大。</li>
+      <li>季节 SES 的曲线每过 7 天跳高一级，因为一周前的冲击改动了同一个星期几的季节值。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>为什么实际用起来往往偏窄</h4>
+<p>公式假定三件事：模型选对了，参数已知，冲击是正态的。实际上一件都不能保证。用数据 B 检查 95% 区间的实际覆盖率，这批数据的斜率基本不变：</p>
+<ul>
+  <li>Holt–Winters，历史 60 天：第 1 周 91.9%，第 4 周 92.9%。模型类型对，参数是估的，略微偏窄。</li>
+  <li>季节 SES，历史 60 天：第 1 周 94.1%，第 4 周只有 64.7%。漏掉了趋势，近处看不出来，远处完全不对。</li>
+  <li>季节 SES，历史 180 天：第 4 周还是 64.6%。模型错了，数据再多也没用。</li>
+</ul>
+<p>所以区间也要用滚动起点检查：数一数实际值有多少次落在里面，每个提前量分开数。系统性偏窄时，可以直接用过去同一提前量的误差分位数来定上下限，或者用 <a href="C07-conformal-prediction.html">C07</a> 的共形预测。</p>
+<p><strong>什么时候不需要区间？</strong>没有人会因为上下限改变做法的时候。反过来，只要涉及扩容、库存、资金，区间往往比点预测更有用。</p>
+<details class="quiz"><summary>自测 3.7<p>SES 的 $\alpha=0.2$，$\sigma=10$。提前多少天，预测标准差会比提前 1 天大一倍？</p></summary><p><strong>答</strong>：要求 $1+(h-1)\times0.04=4$，得 $h-1=75$，提前 76 天。而朴素法（$\alpha=1$）提前 4 天就翻倍了。$\alpha$ 小说明水平很稳，远处并不比近处难猜多少。</p></details>
+
+<h3>3.8 对数与 Box–Cox：变换回来的偏差</h3>
+<p>成交量的噪声按比例走，水平越高晃得越厉害。前面的方法都假定误差大小不变，所以常先取对数，在对数上预测，最后再变回来。问题出在最后一步：<strong>直接取指数，得到的是中位数，不是均值</strong>。加总几百个小时以后，总量会一直偏低。</p>
+<p>对数是下面这族变换里的一个：</p>
+<div class="box def" id="fx-7">
+  <div class="box-title">Box–Cox 变换</div>
+  $$w=\frac{y^\lambda-1}{\lambda}\ (\lambda\ne0),\qquad w=\log y\ (\lambda=0)$$
+  <p>要求 $y\gt0$。$\lambda=1$ 相当于不变换，$\lambda=0.5$ 接近开平方，$\lambda=0$ 是对数。选 $\lambda$ 的目标是：变换以后，水平高低不同的时段晃动得一样大。</p>
+</div>
+<p>成交量、手续费一般直接用对数，好解释，也保证预测是正数。数据里有 0 时不能取对数，应该用 3.10 节的方法。</p>
+<p>现在算偏差。设对数上的预测误差是正态的，$W=\log Y\sim\mathcal N(\mu,\sigma^2)$，$\mu$ 是对数上的点预测，$\sigma^2$ 是上一节的 $h$ 步方差。</p>
+<div class="derive">$$\begin{aligned}
+\text{中位数}(Y)&=e^{\text{中位数}(W)}=e^{\mu} && \text{取指数不改变大小顺序，一半在上、一半在下仍然成立}\\
+\E[Y]&=\int e^{w}\,\frac{1}{\sqrt{2\pi}\sigma}e^{-\frac{(w-\mu)^2}{2\sigma^2}}dw && \text{均值的定义}\\
+&=e^{\mu+\sigma^2/2} && \text{在指数上配方，剩下的积分等于 1（A03）}
+\end{aligned}$$</div>
+<p>两者差 $e^{\sigma^2/2}$ 倍。提前越久，$\sigma^2$ 越大，少报得越多。</p>
+<p>一般的 $\lambda$ 没有这么干净的公式，用二阶泰勒展开近似。设 $f(w)=(\lambda w+1)^{1/\lambda}$ 是变回来的函数，则 $\E f(W)\approx f(\mu)+\frac12f''(\mu)\sigma^2$。求两次导数得 $f''(w)=(1-\lambda)(\lambda w+1)^{1/\lambda-2}$，它是 $f(w)$ 的 $\frac{1-\lambda}{(\lambda w+1)^2}$ 倍。代进去，提出 $f(\mu)$：</p>
+$$\E[Y]\approx f(\mu)\Big[1+\frac{(1-\lambda)\,\sigma^2}{2(\lambda\mu+1)^2}\Big]$$
+<p>$\lambda=0$ 时括号里是 $1+\sigma^2/2$，正是 $e^{\sigma^2/2}$ 的前两项。$\lambda=1$ 时修正消失，因为没有变换就没有偏差。</p>
+
+<div class="box example">
+  <div class="box-title">算例 3：从对数变回来</div>
+  <p>某币下一小时的对数成交量，点预测是 3，预测标准差 0.5，单位是百万美元。</p>
+  <p class="step"><b>第 1 步</b>直接取指数：$e^3=20.09$。这是中位数，实际值有一半机会比它高。</p>
+  <p class="step"><b>第 2 步</b>修正倍数：$e^{0.5^2/2}=e^{0.125}=1.133$。</p>
+  <p class="step"><b>第 3 步</b>均值：$20.09\times1.133=22.76$。模拟得到的均值是 22.78。</p>
+  <p class="step"><b>第 4 步</b>换成总量想一想。24 个这样的小时加起来，用中位数会报 482，平均的实际值是 546，少报 11.8%。</p>
+</div>
+<p>用哪个？要加总、算预算、比总量，报均值。要告诉别人「典型的一小时是多少」，报中位数。预测区间不用修正，直接把对数上的上下限取指数就行，因为分位数和中位数一样，跟着变换走。</p>
+<p>不相信误差是正态的，还有一种修正：把过去的对数误差 $e_i$ 都取指数再平均，用 $\frac1n\sum e^{e_i}$ 当倍数。它叫涂抹估计（smearing）。它不需要正态假设，但要求未来的误差和过去的误差分布一样。用 20 万条模拟序列预测未来 7 天的合计，直接取指数得到实际的 92.4%，两种修正都是 99.9%。数据 A 上用小时预测加总出一天，修正前是 96.6%，乘 $e^{\sigma^2/2}$ 后是 99.7%。</p>
+<p>要提醒一点：<strong>修正量来自你估的 $\sigma^2$，模型错了，修正也会错</strong>。例如 $\sigma$ 被几个异常日撑大，修正就会过头。</p>
+
+<div class="viz" id="viz-bt">
+  <p class="viz-title"><span class="viz-no">图 7</span>取对数再变回来，少了多少</p>
+  <p class="viz-desc">左图看蓝线（中位数）和虚线（均值）隔多远，灰色是一小时成交量的分布。右图是 4000 次模拟：把 $N$ 个小时加起来，画出实际合计除以「直接取指数」的预测合计，看柱子的中心落在 1 还是虚线 $e^{\sigma^2/2}$。各小时的误差互相独立。</p>
+  <div class="controls" id="ctl-bt"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-bt-a" style="height:330px"></div><div class="sc-chart" id="ch-bt-b" style="height:330px"></div></div>
+  <div id="ro-bt"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>保持 $\sigma=0.5$，把 $N$ 从 1 拉到 24，再拉到 168。</li>
+      <li>把 $\sigma$ 拉到 0.1，再拉到 1。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$N=1$ 时，实际比预测高的次数约占一半，看不出毛病。$N=168$ 时几乎每次都高，柱子紧紧围在 1.13 附近。逐个小时检查发现不了这个偏差，加总以后它才藏不住。</li>
+      <li>$\sigma=0.1$ 时只低估 0.5%，可以不管。$\sigma=1$ 时低估 39%，忘了修正就是大错。</li>
+    </ul></div>
+  </div>
+</div>
+<details class="quiz"><summary>自测 3.8<p>对数误差的标准差是 0.35。团队把 168 个小时的预测直接取指数后相加，当作一周的预算。预算大约会差多少？如果改在一周总量上直接建模，这个问题还在吗？</p></summary><p><strong>答</strong>：少报约 $1-e^{-0.35^2/2}=5.9\%$。在周总量上取对数建模，偏差仍然存在。如果各小时的误差大多独立，加总时会互相抵消，周总量的 $\sigma$ 就小得多，偏差可以忽略。如果误差常常整周一起偏高或偏低，$\sigma$ 降不了多少，还是要修正。</p></details>
+
+<h3>3.9 日历与外部变量</h3>
+<p>到目前为止，预测只用了序列自己的过去。可有些信息摆在日历上：几点、星期几、节假日、已经公布的网络升级。这一节讲怎么放进去，以及一个很多团队都踩过的坑。</p>
+<h4>用几条波代替 168 个开关</h4>
+<p>周内 168 个小时，每个小时设一个 0/1 开关，要估 167 个数。历史只有两周时，每个小时只见过两次，估出来全是噪声。更省的办法是用几条平滑的波去拼，叫<strong>傅里叶项</strong>：</p>
+$$\sum_{k=1}^{K}\Big[a_k\cos\frac{2\pi kt}{m}+b_k\sin\frac{2\pi kt}{m}\Big]$$
+<p>$k=1$ 是每个周期起伏一次的慢波，$k$ 越大波越急。<a href="E12-deep-time-series.html">E12</a> 的 3.3 节让网络输出这种波的系数，叫傅里叶基；这里把波当作回归的解释变量。两重周期就放两组，$m=24$ 和 $m=168$ 各取 3 条，一共 12 个数。</p>
+<p>做法是在对数上做回归，解释变量是这些波；去掉季节后剩下的水平交给 SES；最后两部分相加。数据 A 上，提前 1–168 小时的对数误差（RMSE）如下：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>季节怎么估</th><th>季节参数</th><th>历史 2 周</th><th>4 周</th><th>7 周</th></tr></thead>
+<tbody>
+<tr><td>傅里叶</td><td>12</td><td>0.316</td><td>0.308</td><td>0.306</td></tr>
+<tr><td>168 个开关</td><td>167</td><td>0.344</td><td>0.321</td><td>0.311</td></tr>
+<tr><td>季节朴素 168</td><td>0</td><td>0.383</td><td>0.383</td><td>0.383</td></tr>
+</tbody></table></div>
+<p>历史短时波占优，历史长了开关会追上来。这份数据的日内形状本来就是平滑的，对波有利。如果真实形状有尖角，例如整点结算时突然放量，几条波拼不出来，要在那个小时单独加一个开关。</p>
+<h4>事件</h4>
+<p>网络升级、代币解锁、交易大赛的日程常常提前公布。给它们加一个 0/1 变量，历史上发生过几次，就能估出平均影响。模拟里每周有一次 24 小时的活动，成交量多八成。不告诉模型，活动时段的对数误差是 0.641；告诉它，降到 0.302，平时的误差也从 0.367 降到 0.307，因为水平不再被活动拉歪。</p>
+<p>从来没发生过的事，数据帮不上忙。只能找最像的旧事件，或者由人来估，见 3.12 节的人工调整。</p>
+<h4>陷阱：未来的取值你并不知道</h4>
+<p>成交量和波动率关系密切，那就把波动率放进回归？回测漂亮极了。上线那天才发现：要预测明天的成交量，得先知道明天的波动率。</p>
+<p>日历和日程的未来取值是已知的，行情变量不是。先问一句：<strong>站在预测的那一刻，这个数我手上有没有？</strong>没有，就只能先预测它，它自己的误差会一路带进来。</p>
+<p>用一个简单的模型算算代价。设对数成交量 $y_t=\beta x_t+u_t$，$x_t$ 是标准化过的波动率，方差是 1，每小时按 $x_t=\rho x_{t-1}+\text{噪声}$ 变化；$u_t$ 是互相独立的其他噪声，方差 $\sigma_u^2$。</p>
+<div class="derive">$$\begin{aligned}
+\text{用真实的 }x_{t+h}:&\quad \sigma_u^2 && \beta x\text{ 完全抵消，只剩 }u\text{；这是回测里的假成绩}\\
+\text{先预测 }x:&\quad \sigma_u^2+\beta^2(1-\rho^{2h}) && x\text{ 的预测是 }\rho^hx_t\text{，误差方差是 }1-\rho^{2h}
+\end{aligned}$$</div>
+<p>取 $\beta=0.4$，$\sigma_u=0.2$，$\rho=0.9$，误差标准差是：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>做法</th><th>提前 1 小时</th><th>6 小时</th><th>24 小时</th></tr></thead>
+<tbody>
+<tr><td>回测时用真实的未来 $x$</td><td>0.200</td><td>0.200</td><td>0.200</td></tr>
+<tr><td>先预测 $x$，再预测 $y$</td><td>0.265</td><td>0.393</td><td>0.446</td></tr>
+<tr><td>不用 $x$，只看 $y$ 的历史</td><td>0.297</td><td>0.401</td><td>0.446</td></tr>
+</tbody></table></div>
+<p>第三行是用 C04 的滤波，从 $y$ 自己的历史里猜出现在的 $\beta x_t$，再往前推。诚实的做法在 1 小时处还有一点好处，6 小时就几乎没有了，24 小时和不用一样。回测里的 0.200 从来不存在。</p>
+
+<div class="viz" id="viz-xr">
+  <p class="viz-title"><span class="viz-no">图 8</span>外部变量的好处，隔多久就没了</p>
+  <p class="viz-desc">看两条实线隔多远：它们的差距就是外部变量真正带来的好处。虚线是回测时偷看未来得到的假成绩。线是公式，空心圆是 2 万小时的模拟。</p>
+  <div class="controls" id="ctl-xr"></div>
+  <div class="sc-chart" id="ch-xr" style="height:340px"></div>
+  <div id="ro-xr"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $\rho$ 从 0.9 调到 0.99，再调到 0.5。</li>
+      <li>把 $\beta$ 拉到 1，再拉到 0。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>虚线一直是平的，两条实线随提前量往上走，最后合在一起。远处的 $x$ 猜不出来，知道现在的 $x$ 也就没用了。</li>
+      <li>$\rho=0.99$ 时好处能维持到 24 小时，$\rho=0.5$ 时第 1 小时就只剩一点点，往后看不出来。外部变量变得越慢，越值得用。</li>
+      <li>$\beta$ 越大，虚线和实线隔得越开：关系越强，偷看未来的回测就越漂亮、越骗人。$\beta=0$ 时三条线重合。</li>
+    </ul></div>
+  </div>
+</div>
+<p><strong>什么时候用外部变量？</strong>日历和已公布的日程，放心用。行情变量只在提前量很短、它又变得慢的时候才值得；而且<strong>回测必须用当时能拿到的预测值</strong>，不能用事后的真实值。「如果波动率翻倍，成交量会怎样」是情景分析，可以用假设的 $x$，但要说清楚那不是预测。</p>
+<details class="quiz"><summary>自测 3.9<p>下面哪些可以直接当作未来已知的变量：（a）下周二的网络升级；（b）明天的 BTC 收益率；（c）每月第一天；（d）明天的链上手续费单价？</p></summary><p><strong>答</strong>：（a）和（c）可以。升级可能延期，延期时要重算预测。（b）和（d）不行，它们和要预测的量在同一时刻才揭晓，只能用预测值，或者用昨天的值。</p></details>
+
+<h3>3.10 间歇序列：很多小时是 0</h3>
+<p>一个小币种的清算次数，一天里大约二十个小时是 0，偶尔来一次，一次可能连着两三笔。把常用的流程套上去：用 MAE 选模型。结果选出来的冠军是「永远报 0」。</p>
+<p>原因在 3.2 节已经说过。MAE 要的是中位数，超过一半的小时是 0，中位数就是 0。报 0 的 MAE 确实最低，但没有任何用处：准备多少保证金缓冲，要看平均会来多少。所以间歇序列上<strong>用平方误差（RMSSE），或者直接比一段时间的合计</strong>。</p>
+
+<h4>Croston 法</h4>
+<p>直接做指数平滑会有什么问题？每来一次事件，预测就猛地跳高，然后慢慢降下来，忽高忽低。Croston 的想法是把两件事分开记：</p>
+<ul>
+  <li>$\hat z$：一次事件平均有多大。</li>
+  <li>$\hat p$：平均隔几个小时来一次。</li>
+</ul>
+<p>只在有事件的那个小时，用指数平滑更新这两个数；没有事件就都不动。每小时的平均次数是 $\hat z/\hat p$。</p>
+<h4>它为什么偏高</h4>
+<p>$\hat z$ 和 $\hat p$ 各自都没有偏差，相除以后却偏高。原因是 $1/\hat p$ 是一条向上弯的曲线：$\hat p$ 偏小一点，$1/\hat p$ 涨很多；偏大一点，只降一点点。平均下来就高了。</p>
+<p>算一算高多少。设每小时有事件的概率是 $1/p$，各小时独立，事件大小的均值是 $\mu$，和间隔无关。路线是：对 $1/\hat p$ 做二阶展开，再代入 $\hat p$ 的方差。</p>
+<div class="derive">$$\begin{aligned}
+\E\Big[\frac1{\hat p}\Big]&\approx\frac1p+\frac12\cdot\frac{2}{p^3}\Var(\hat p) && 1/x\text{ 的二阶导数是 }2/x^3\\
+\Var(\hat p)&=\sum_{k\ge0}\alpha^2(1-\alpha)^{2k}\,p(p-1) && \text{权重几何衰减（3.5 节）；间隔服从几何分布，方差是 }p(p-1)\\
+&=\frac{\alpha^2}{1-(1-\alpha)^2}\,p(p-1)=\frac{\alpha}{2-\alpha}\,p(p-1) && \text{等比级数求和；分母等于 }\alpha(2-\alpha)\\
+\E\Big[\frac{\hat z}{\hat p}\Big]&\approx\frac{\mu}{p}\Big[1+\frac{\alpha}{2-\alpha}\cdot\frac{p-1}{p}\Big] && \hat z\text{ 与 }\hat p\text{ 独立，均值可以分开乘}
+\end{aligned}$$</div>
+<p>$p$ 很大时，$\frac{p-1}p\approx1$，方括号变成 $\frac{2}{2-\alpha}$。乘上它的倒数 $1-\frac\alpha2$，偏差就消了。这就是 <strong>SBA</strong> 修正（Syntetos–Boylan 近似）：</p>
+$$\hat y^{\text{SBA}}=\Big(1-\frac\alpha2\Big)\frac{\hat z}{\hat p}$$
+<p>$p$ 不大时会修过头。把两个倍数相乘，看还剩多少：</p>
+$$\Big(1-\frac\alpha2\Big)\Big[1+\frac{\alpha}{2-\alpha}\cdot\frac{p-1}p\Big]=1-\frac\alpha2+\frac\alpha2\cdot\frac{p-1}p=1-\frac{\alpha}{2p}$$
+<p>例如 $p=4$，$\alpha=0.3$：Croston 高估 13%，SBA 低估 4%；代码模拟的结果是高 12.9% 和低 4.0%。</p>
+<div class="viz" id="viz-cro">
+  <p class="viz-title"><span class="viz-no">图 9</span>MAE 为什么选 0，Croston 偏高多少</p>
+  <p class="viz-desc">左图：每个小时都报同一个数 $c$，看 MAE 和 RMSE 各在哪里最低。右图：Croston 和 SBA 平均高估多少，线是近似公式，空心点是 3 万次事件的模拟，竖虚线是你选的 $\alpha$。每次事件的大小平均是 2。</p>
+  <div class="controls" id="ctl-cro"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-cro-a" style="height:330px"></div><div class="sc-chart" id="ch-cro-b" style="height:330px"></div></div>
+  <div id="ro-cro"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $p$ 从 5 拉到 1.5，看左图 MAE 的最低点。</li>
+      <li>右图比较 $\alpha=0.1$ 和 $0.4$，再把 $p$ 拉到 1.5 和 15。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>$p\gt2$ 时，MAE 的最低点一直在 0，RMSE 的最低点在真实平均 $2/p$。$p=1.5$ 时超过一半的小时有事件，MAE 的最低点才离开 0。</li>
+      <li>右图里 Croston 总在 0 上方，$\alpha$ 越大偏得越多。SBA 在 $p$ 较大时贴着 0；$p=1.5$ 时反而明显偏低，因为它的修正是按 $p$ 很大算的。$\alpha$ 大时模拟点和公式差几个百分点，因为公式只是二阶近似。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>TSB：没有事件也是信息</h4>
+<p>Croston 还有一个更实际的毛病。某个借贷协议不再接受这个币作抵押，清算从此归零。可是 Croston 只在有事件时更新，再也没有事件，它就永远停在最后那个数上。</p>
+<p>TSB 把间隔换成概率 $\hat q$，每个小时都更新：有事件就朝 1 挪，没有就朝 0 挪。预测是 $\hat q\,\hat z$。</p>
+$$\hat q_t=\hat q_{t-1}+\beta_q(o_t-\hat q_{t-1}),\qquad o_t=1\text{（有事件）或 }0$$
+
+<div class="box example">
+  <div class="box-title">算例 4：十个小时的清算次数</div>
+  <p>数据是 0、0、3、0、0、0、1、0、2、0，$\alpha=\beta_q=0.2$。第一次事件在第 3 小时，用它定起点：$\hat z=3$，$\hat p=3$，$\hat q=1/3$。</p>
+  <p class="step"><b>第 1 步</b>第 7 小时来了 1 次，隔了 4 小时。$\hat z=3+0.2(1-3)=2.6$，$\hat p=3+0.2(4-3)=3.2$。</p>
+  <p class="step"><b>第 2 步</b>第 9 小时来了 2 次，隔了 2 小时。$\hat z=2.6+0.2(2-2.6)=2.48$，$\hat p=3.2+0.2(2-3.2)=2.96$。第 10 小时没有事件，两个数都不动。</p>
+  <p class="step"><b>第 3 步</b>Croston 报 $2.48/2.96=0.838$，SBA 报 $0.9\times0.838=0.754$。</p>
+  <p class="step"><b>第 4 步</b>TSB 的 $\hat q$ 从第 4 小时起每小时更新，没有事件乘 0.8，有事件乘 0.8 再加 0.2。到第 10 小时是 0.332，预测 $2.48\times0.332=0.824$。</p>
+  <p>十个小时的平均是 0.6。三个数都偏高，主要是因为起点定在一次较大的事件上，数据又短。</p>
+</div>
+
+<div class="viz" id="viz-tsb">
+  <p class="viz-title"><span class="viz-no">图 10</span>情况变了，谁会跟着变</p>
+  <p class="viz-desc">看第 300 小时之后，两条彩线有没有朝虚线（真实平均）走。灰柱是每小时的清算次数，变化之前每小时有事件的概率是 0.2，每次平均 2 笔。</p>
+  <div class="controls" id="ctl-tsb"></div>
+  <div class="sc-chart" id="ch-tsb" style="height:340px"></div>
+  <div id="ro-tsb"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>默认的「停止抵押」，看两条线的结局，多重新采样几次。</li>
+      <li>换成「不变」，比较两条线谁更稳。</li>
+      <li>把 TSB 的 $\beta_q$ 拉到 0.3，再拉到 0.01。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>停止抵押以后，SBA 变成一条水平线，停在 0.2–0.6 之间的某个数上不动。TSB 几十个小时内降到 0 附近。没有事件也是信息，只有 TSB 用上了它。</li>
+      <li>情况不变时，SBA 通常更稳。TSB 每小时都在动，这是灵活的代价。</li>
+      <li>$\beta_q=0.3$ 时，TSB 归零很快，平时却上下乱跳；$\beta_q=0.01$ 时平时很稳，归零要几百个小时。又是「信多少新数据」的取舍。</li>
+    </ul></div>
+  </div>
+</div>
+<p>在数据 C 上比一比。60 个小币种，每天 0 点预测未来 24 小时，每小时报同一个数：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>MAE</th><th>RMSE</th><th>一天合计的 RMSE</th><th>预测合计 ÷ 实际合计</th></tr></thead>
+<tbody>
+<tr><td>全报 0</td><td><strong>0.488</strong></td><td>1.278</td><td>14.01</td><td>0</td></tr>
+<tr><td>朴素</td><td>0.803</td><td>1.603</td><td>27.11</td><td>0.963</td></tr>
+<tr><td>历史平均</td><td>0.768</td><td><strong>1.162</strong></td><td><strong>5.73</strong></td><td>0.996</td></tr>
+<tr><td>SES</td><td>0.770</td><td>1.190</td><td>8.45</td><td>1.004</td></tr>
+<tr><td>Croston</td><td>0.782</td><td>1.169</td><td>6.46</td><td>1.044</td></tr>
+<tr><td>SBA</td><td>0.767</td><td>1.168</td><td>6.36</td><td>0.991</td></tr>
+<tr><td>TSB</td><td>0.771</td><td>1.175</td><td>7.08</td><td>1.003</td></tr>
+</tbody></table></div>
+<p>两件事：Croston 高估约 4%，SBA 修掉了大部分；<strong>赢家是历史平均</strong>。这份数据里每个币的概率从头到尾不变，把全部历史平均起来当然最准。所以间歇序列的基线就是历史平均。只有当你怀疑频率会变时，才需要 Croston 一族；担心币种被下架，用 TSB。</p>
+<p>还有一条常被忽略的路：<strong>换个粒度</strong>。每小时预测不了，就预测每天；一天里 0 很少，普通方法又能用了。</p>
+<details class="quiz"><summary>自测 3.10<p>最后一次事件之后，某币的状态是 $\hat z=2$，$\hat p=5$，$\hat q=0.2$。接下来 60 个小时一次清算都没有。$\beta_q=0.05$，Croston 和 TSB 现在各报多少？</p></summary><p><strong>答</strong>：Croston 没有事件就不更新，还是 $2/5=0.4$。TSB 的 $\hat q$ 每小时乘 0.95，60 次以后是 $0.2\times0.95^{60}=0.0092$，报 $2\times0.0092=0.018$。如果这个币已经停止抵押，TSB 是对的；如果只是碰巧安静，它就报低了。</p></details>
+
+<h3>3.11 层级预测：让分项和总量对得上</h3>
+<p>财务组预测全市场明天的成交量是 100，做市组预测币 A 是 60、币 B 是 30。两组都认真做了，可是 $60+30\ne100$。开会时没人知道该信谁。</p>
+<p>原因很平常：每一层各自用最适合自己的模型，误差各不相同，加起来自然对不上。这一节要做的是<strong>对齐</strong>：把三个数都改动一点，让它们加得起来，而且改完以后尽量更准。</p>
+
+<h4>先手算一遍：1 个总量，2 个分项</h4>
+<p>关键是弄清每个预测有多准。假设从过去的误差估出，总量的误差方差是 5，A 是 4，B 是 1，三者的误差互不相关。</p>
+<div class="box example">
+  <div class="box-title">算例 5：对不上的 10 该由谁让</div>
+  <p class="step"><b>第 1 步</b>总量其实有两个独立的意见。总量组说 100，误差方差 5；分项组说 $60+30=90$，误差方差 $4+1=5$。</p>
+  <p class="step"><b>第 2 步</b>两个意见一样准，各信一半：总量定为 95。两个独立的意见按方差的倒数加权，合起来的方差是「倒数之和」的倒数：$1/(\frac15+\frac15)=2.5$。</p>
+  <p class="step"><b>第 3 步</b>分项之和要从 90 加到 95，多出来的 5 分给谁？谁越不准，谁让得越多。A 和 B 的方差是 4 比 1，A 加 4，B 加 1。</p>
+  <p class="step"><b>第 4 步</b>结果是 $95=64+31$。合起来看，差额 10 正好按 $5:4:1$ 分摊：总量让 5，A 让 4，B 让 1。</p>
+</div>
+<p>注意总量的方差减半了。对齐不只是凑数，它把分项组知道的信息也用上了。</p>
+
+<div class="viz" id="viz-rec">
+  <p class="viz-title"><span class="viz-no">图 11</span>对不上的部分怎么分摊</p>
+  <p class="viz-desc">左图是四种做法给出的三个数，看每组里 A 加 B 是否等于总量；右图是各自的误差方差，越低越好。默认值就是算例 5。右图里自上而下的柱子画了斜线：它只算了随机误差，没有算拆分比例不对带来的偏差。</p>
+  <div class="controls" id="ctl-rec"></div>
+  <div class="chart-row"><div class="sc-chart" id="ch-rec-a" style="height:340px"></div><div class="sc-chart" id="ch-rec-b" style="height:340px"></div></div>
+  <div id="ro-rec"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>核对默认值下的 95、64、31。</li>
+      <li>把总量的误差方差拉到 40，看 MinT 的结果靠近谁；再拉到 0.5。</li>
+      <li>把 B 的预测调到 40，让三个数本来就对得上。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>总量方差很大时，MinT 几乎等于自下而上：总量的预测没人信，就按分项加总。总量方差只有 0.5 时，总量几乎不动，A 和 B 让出差额。</li>
+      <li>MinT 的三根方差柱都不高于基础预测。这里 $W$ 是已知的，所以每个数都不会变差，下面会证明。</li>
+      <li>本来就对得上时，差额是 0，MinT 一个数都不改。但右图的方差照样更低：那是说平均而言，不是说这一次。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>写成矩阵</h4>
+<p>真实情况有几十个币、几家交易所，手算不过来。先把「谁由谁加起来」写成一个矩阵。</p>
+<p>最细的那一层排成向量 $\bm b$，这里是 $(\text A,\text B)$；所有层排在一起是 $\bm y$，这里是 $(\text{总量},\text A,\text B)$。它们的关系是</p>
+$$\bm y=S\bm b,\qquad S=\begin{pmatrix}1&1\\1&0\\0&1\end{pmatrix}$$
+<p>第一行的两个 1 说：总量等于 A 加 B。下面两行说：A 就是 A，B 就是 B。$S$ 叫<strong>求和矩阵</strong>，和 3.3 节的季节 $S_t$ 没有关系。不管层级多复杂，它都只有 0 和 1。</p>
+<p>记各层各自做出的预测为 $\hat{\bm y}$，叫<strong>基础预测</strong>。它不一定对得上。任何对齐方法都可以看成两步：先用一个矩阵 $G$ 从全部基础预测算出最细一层，再用 $S$ 加上去。</p>
+$$\tilde{\bm y}=S\,G\,\hat{\bm y}$$
+<p>最后乘的是 $S$，所以 $\tilde{\bm y}$ 一定加得起来。$G$ 的行数是最细一层的条数，列数是全部序列的条数，这里是 2 行 3 列。各种方法的差别只在 $G$：</p>
+<ul>
+  <li><strong>自下而上</strong>：$G=\begin{pmatrix}0&1&0\\0&0&1\end{pmatrix}$，只取分项，不看总量。</li>
+  <li><strong>自上而下</strong>：$G=\begin{pmatrix}0.6&0&0\\0.4&0&0\end{pmatrix}$，只取总量，按历史份额六四拆开。</li>
+  <li><strong>最优的 $G$</strong>：下面推导。</li>
+</ul>
+
+<h4>先保证不添新偏差：$SGS=S$</h4>
+<p>假如基础预测平均来说是对的，对齐以后也应该是对的。把「平均来说」写出来：$\E\hat{\bm y}=S\,\E\bm b$，所以 $\E\tilde{\bm y}=SGS\,\E\bm b$。要它对任何 $\E\bm b$ 都等于 $S\,\E\bm b$，就需要</p>
+$$SGS=S$$
+<p>$S$ 的下半截是单位矩阵，任何一列都不能由别的列拼出来（列满秩），所以两边左侧的 $S$ 可以约掉，条件变成 $GS=I$。意思是：<strong>本来就对得上的预测，对齐以后不应该改变</strong>。</p>
+<p>自下而上满足它。自上而下不满足：把 $(90,60,30)$ 这组对得上的数交给它，出来的是 $(90,54,36)$。只有真实份额恰好一直是六四，它才没有偏差。份额会变的市场，这是它的硬伤。</p>
+
+<h4>最小化误差：MinT</h4>
+<p>记基础预测的误差为 $\bm e=\bm y-\hat{\bm y}$，协方差矩阵是 $W=\Var(\bm e)$。目标是在 $GS=I$ 的条件下，让对齐后各个误差的方差之和最小。方差之和是协方差矩阵对角线之和，叫迹（trace），所以方法叫 MinT（minimum trace）。</p>
+<p>第一步，算对齐后的误差。</p>
+<div class="derive">$$\begin{aligned}
+\bm y-\tilde{\bm y}&=S\bm b-SG(S\bm b-\bm e) && \hat{\bm y}=\bm y-\bm e=S\bm b-\bm e\\
+&=S\bm b-S(GS)\bm b+SG\bm e=SG\bm e && GS=I\text{，前两项抵消}\\
+\Var(\bm y-\tilde{\bm y})&=SG\,W\,G\T S\T && \Var(A\bm x)=A\Var(\bm x)A\T
+\end{aligned}$$</div>
+<div class="box thm" id="fx-8">
+  <div class="box-title">MinT（Wickramasuriya、Athanasopoulos 与 Hyndman，2019）</div>
+  <p>设 $W$ 可逆，$S$ 列满秩。在所有满足 $GS=I$ 的 $G$ 里，使 $\operatorname{tr}(SGWG\T S\T)$ 最小的是</p>
+  $$G^*=(S\T W^{-1}S)^{-1}S\T W^{-1}$$
+</div>
+<p>第二步，证明它最小。路线是：任取一个合格的 $G$，把它写成 $G^*$ 加上一个差，说明这个差只会让方差变大。</p>
+<div class="derive">$$\begin{aligned}
+G^*S&=(S\T W^{-1}S)^{-1}(S\T W^{-1}S)=I && G^*\text{ 自己合格}\\
+G&=G^*+D,\quad DS=GS-G^*S=0 && \text{两个都合格，差乘 }S\text{ 是 }0\\
+DW(G^*)\T&=DW\,W^{-1}S(S\T W^{-1}S)^{-1} && \text{代入 }G^*\text{ 的转置，}W\text{ 是对称的}\\
+&=(DS)(S\T W^{-1}S)^{-1}=0 && W W^{-1}=I\text{，再用 }DS=0\\
+SGWG\T S\T&=SG^*W(G^*)\T S\T+SDWD\T S\T && \text{展开平方，两个交叉项都是 }0
+\end{aligned}$$</div>
+<p>最后一项 $SDWD\T S\T$ 是 $SD\bm e$ 的协方差矩阵，对角线上是方差，不可能小于 0。所以 $D=0$ 时最小。这里得到的比「迹最小」更多：<strong>对角线上每一个方差都同时达到最小</strong>，没有哪一层被牺牲。</p>
+<p>还差一步：上面只和别的对齐方法比过，没有和「不对齐」比。记 $P=SG^*$，也就是把 $\hat{\bm y}$ 变成 $\tilde{\bm y}$ 的矩阵。</p>
+<div class="derive">$$\begin{aligned}
+PW&=S(S\T W^{-1}S)^{-1}S\T && \text{代入 }G^*\text{；结果对称，所以 }PW=WP\T\\
+PWP\T&=P(PW)=PW && PP=SG^*SG^*=SG^*=P\\
+(I-P)W(I-P)\T&=W-PW-WP\T+PWP\T && \text{展开}\\
+&=W-PWP\T && \text{后三项都等于 }PW\text{，合并}
+\end{aligned}$$</div>
+<p>左边是 $(I-P)\bm e$ 的协方差矩阵，对角线不小于 0。所以 $W$ 已知时，对齐以后<strong>每个数的方差都不会比不对齐时大</strong>。</p>
+<p>代入算例 5，$W$ 的对角线是 5、4、1，算出</p>
+$$G^*=\begin{pmatrix}0.4&0.6&-0.4\\0.1&-0.1&0.9\end{pmatrix}$$
+<p>A 是 $0.4\times100+0.6\times60-0.4\times30=64$，B 是 $10-6+27=31$，和手算一样。</p>
+
+<h4>它就是广义最小二乘</h4>
+<p>前置回顾里见过这个公式。$\hat{\bm y}=S\bm b-\bm e$，就像一次回归。$\hat{\bm y}$ 是「观测」，$S$ 是解释变量，未来的 $\bm b$ 是要估的系数，误差的协方差是 $W$。三个预测是对两个未知数的三次带误差的测量，GLS 按准确程度加权，把两个未知数估出来。$GS=I$ 是「估计无偏」，上面的证明就是高斯–马尔可夫定理（<a href="A11-linear-regression.html">A11</a>）在误差不等权时的版本。</p>
+<p>几种常见做法，都是给 $W$ 取了特殊的样子：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>做法</th><th>$W$ 取什么</th><th>含义</th><th>算例 5 的方差（总量，A，B）</th></tr></thead>
+<tbody>
+<tr><td>自下而上</td><td>汇总层的方差趋于无穷</td><td>汇总层的预测完全不可信</td><td>5，4，1</td></tr>
+<tr><td>普通最小二乘（OLS）</td><td>单位矩阵 $I$</td><td>所有层一样准</td><td>2.78，2.44，1.44</td></tr>
+<tr><td>加权最小二乘（weighted least squares，WLS）</td><td>只留对角线</td><td>准确程度不同，误差互不相关</td><td>2.50，2.40，0.90</td></tr>
+<tr><td>MinT</td><td>完整的 $W$</td><td>还考虑误差之间的相关</td><td>2.50，2.40，0.90</td></tr>
+</tbody></table></div>
+<p>这个例子里误差不相关，WLS 就是 MinT。看 OLS 的最后一列：B 本来的方差是 1，对齐以后变成 1.44。把大小悬殊的序列当成一样准，小的那条会被大的那条的误差冲垮。</p>
+
+<h4>对齐到底能修好多少</h4>
+<p>把每一层的误差拆成两部分。一部分是大家都猜不到的未来，例如明天突然的行情：它自己是加得起来的，写成 $S\bm u$。另一部分是各层模型自己的毛病 $\bm v$，它们才加不起来。于是 $\bm e=S\bm u+\bm v$，对齐后是</p>
+$$SG\bm e=SGS\bm u+SG\bm v=S\bm u+SG\bm v$$
+<p>第一项原封不动。<strong>对齐只能修模型的毛病，修不了未来本身的不确定。</strong>基础预测越好，$\bm v$ 越小，对齐能带来的改善也越小。这时它的主要价值是让所有人看到同一套数。</p>
+
+<h4>$W$ 从哪里来</h4>
+<p>用过去的一步预测残差估。$h$ 步的 $W_h$ 很难单独估，通常假设它和一步的成比例，$W_h=k_hW_1$，$k_h$ 在公式里会约掉。</p>
+<p>麻烦在于序列多。100 条序列的 $W$ 有 5050 个数，只有一百来天的残差，样本协方差矩阵又吵又接近不可逆，而公式里偏偏要对它求逆。天数少于序列条数时，它根本不能求逆。办法是 D05 的收缩：相关系数统一打个折扣，方差不动。</p>
+$$\hat W_\delta=(1-\delta)\hat W+\delta\,\operatorname{diag}(\hat W),\qquad 0\le\delta\le1$$
+<p>$\delta=0$ 是样本协方差，$\delta=1$ 就是 WLS。D05 的 Ledoit–Wolf 往 $\nu I$ 收缩，这里往对角阵收缩，因为各条序列的大小差几百倍，不能拉成一样。$\delta$ 的选法思路相同：估计每个相关系数自己有多不准，越不准收得越多。</p>
+
+<div class="viz" id="viz-mint">
+  <p class="viz-title"><span class="viz-no">图 12</span>对齐后更准了吗：$W$ 怎么估最要紧</p>
+  <p class="viz-desc">低于虚线 1 表示比不对齐好。模拟的是 8 个币 × 3 家交易所，加上汇总共 36 条序列。每条序列的误差里，$\kappa$ 是「各自的毛病」占的比例，这部分各条序列互相独立。误差由公式算出，只有估 $W$ 用的残差是模拟的，重复 6 次取平均。OLS 太高的柱子会被截断。</p>
+  <div class="controls" id="ctl-mint"></div>
+  <div class="sc-chart" id="ch-mint" style="height:350px"></div>
+  <div id="ro-mint"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把残差天数从 60 拉到 40、再到 20，盯住「样本协方差」；然后拉到 400。</li>
+      <li>把 $\kappa$ 拉到 0.05，再拉到 0.7。</li>
+      <li>把大小币差距拉到 2，看 OLS。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>只有 60 天残差时，样本协方差对齐后和不对齐差不多，40 天时还不如不对齐，20 天时算不出来。收缩一直能用。400 天时两者几乎一样，都接近真实的 $W$。</li>
+      <li>残差天数留在 400，$\kappa=0.05$ 时，除 OLS 外的方法都在 1 附近，没什么可修的；$\kappa=0.7$ 时总量的误差能降到六成左右。能改善多少，取决于模型自己的毛病占多大。</li>
+      <li>大小悬殊时 OLS 会毁掉小币种，柱子高出图外。只有各层的误差方差差不多时它才合适，加总的层级里这很少见。</li>
+      <li>WLS 在这张图里几乎和真实的 $W$ 一样好，而且只要估方差，几十天就够。但图里的设定对它有利：各自的毛病互相独立，每条序列的 $\kappa$ 又相同。真实数据少了任何一条，它的权重就会偏，原因见习题 7。</li>
+    </ul></div>
+  </div>
+</div>
+
+<h4>时间也是一种层级</h4>
+<p>一天等于 4 个 6 小时，也等于 24 个小时。三个团队分别预测日、6 小时、小时，同样会对不上，同样可以写出 $S$，公式一个字都不用改。小时模型看得清日内形状，日模型看得清水平，对齐把两边的长处合起来。</p>
+<p>数据 A 上的结果（误差除以平均水平，RMSE）：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>做法</th><th>日</th><th>6 小时</th><th>小时</th></tr></thead>
+<tbody>
+<tr><td>各自预测，不对齐</td><td>0.168</td><td><strong>0.233</strong></td><td>0.304</td></tr>
+<tr><td>自下而上（小时加总）</td><td>0.178</td><td>0.245</td><td>0.304</td></tr>
+<tr><td>WLS</td><td>0.167</td><td>0.235</td><td><strong>0.296</strong></td></tr>
+<tr><td>MinT 收缩</td><td><strong>0.165</strong></td><td>0.234</td><td><strong>0.296</strong></td></tr>
+</tbody></table></div>
+<p>小时层好了约 3%，日层好了约 2%，6 小时层没有改善。直接把小时加总去预测一天，反而最差。改善不大，但代价也很小。</p>
+<p><strong>什么时候用对齐？</strong>几层的数字都有人看、必须一致时，一定要做，先用 WLS，残差够多再试 MinT 收缩。只有一层有人看，直接预测那一层就行。分项很多 0 时，自下而上要小心：每条都偏一点、方向又相同，加总后不会抵消。还要记得，MinT 不保证结果非负，小币种可能被减成负数，上线前要检查。</p>
+<details class="quiz"><summary>自测 3.11<p>有人说：「对齐以后，总量的预测一定比原来准。」这句话在什么条件下成立？</p></summary><p><strong>答</strong>：用 MinT，还要三个条件：基础预测无偏；用的 $W$ 就是真实的误差协方差；「更准」指平均的平方误差。实际的 $W$ 是估出来的，可能有误差，所以要用滚动起点检查。单看某一天，对齐后变差是很常见的事。</p></details>
+
+<h3>3.12 成批预测：几百条序列每天自动跑</h3>
+<p>一条序列可以慢慢看图、慢慢调。一百条序列每天都要出数，就得靠规则。这一节讲规则里最容易出错的几处。</p>
+<h4>选模型的代价</h4>
+<p>最自然的规则是：每条序列各自挑验证期误差最小的模型。但验证期很短时，挑出来的往往是运气最好的那个。候选越多、验证期越短，这个问题越重，和 <a href="A09-multiple-testing.html">A09</a> 说的多重检验是同一回事。</p>
+<p>数据 D 有 100 条序列（下一节细说）。给每条序列在四个方法里挑一个，再用后面 8 个没见过的起点检验。RMSSE 的分母取 $m=7$，用前 182 天，结果是：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>用几个起点来挑</th><th>每条各挑各的</th><th>全体共用一个</th><th>三种方法的平均</th></tr></thead>
+<tbody>
+<tr><td>1 个</td><td>1.291</td><td>1.207</td><td>1.234</td></tr>
+<tr><td>2 个</td><td>1.244</td><td>1.207</td><td>1.234</td></tr>
+<tr><td>8 个</td><td>1.218</td><td>1.207</td><td>1.234</td></tr>
+</tbody></table></div>
+<p>逐条挑一直没赢过「全体用同一个」，每次被选中共用的都是全局线性模型。最后一列不用挑，它好过用一两个起点来挑，但也输给共用一个。如果能事后知道每条序列的最佳方法，能做到 1.189，可见好处确实存在，只是 8 个起点还不够把它认出来。这张表把 100 条序列一起平均，只看后 8 个起点；下一节的表先算每一层，再对四层取平均，用全部 16 个起点。算法不同，两处的数字不能直接比。</p>
+
+<div class="viz" id="viz-sel">
+  <p class="viz-title"><span class="viz-no">图 13</span>逐条挑模型：看上去的成绩与真实的成绩</p>
+  <p class="viz-desc">先看虚线（验证期里看上去的误差）和实线（之后真实的误差）隔多远。模拟 100 条序列、$K$ 个候选模型，横轴是用几个起点来挑。谁也猜不到的部分方差为 1；每个模型还有自己的误差，这一部分彼此的相关系数是 0.3，加上共同的部分，总误差的相关约 0.77。$\eta$ 越大，各条序列适合的模型越不一样。</p>
+  <div class="controls" id="ctl-sel"></div>
+  <div class="sc-chart" id="ch-sel" style="height:360px"></div>
+  <div id="ro-sel"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol>
+      <li>把 $K$ 从 6 拉到 20，看最左边的虚线。</li>
+      <li>把 $\eta$ 拉到 0，再拉到 1.5。</li>
+    </ol></div>
+    <div class="see"><h4>你应该看到</h4><ul>
+      <li>只用 1 个起点挑，看上去的误差约 0.6–0.7，比「谁也猜不到的部分」还低，这不可能是真本事。真实的误差在 1.2 以上。$K=20$ 时看上去更低，实际却没有更好。</li>
+      <li>$\eta=0$ 时各条序列适合同一个模型，逐条挑到 64 个起点也很少胜过共用一个。$\eta=1.5$ 时差异真实存在，几个起点就够逐条挑反超。</li>
+      <li>真实的误差里，等权平均在大多数设置下最低。前提是各模型差不多准，各自那部分误差又不太相关，平均以后才能抵消。把 0.3 换成 0.8 重算，等权的误差从 1.10 升到 1.18，和共用一个打平。$\eta$ 很大、起点很多时，逐条挑也会赢过它。</li>
+    </ul></div>
+  </div>
+</div>
+<p>实务规则：<strong>先让全体共用一个稳妥的默认模型</strong>。要逐条选，至少用十来个起点，候选控制在三四个，而且新模型要明显好过默认才换。</p>
+
+<h4>局部还是全局</h4>
+<p>给每条序列各估一套参数，叫局部模型，ETS 就是。所有序列共用一套参数，叫全局模型，<a href="E12-deep-time-series.html">E12</a> 的 3.2 节比较过两者。历史很短、新上市的币很多时，全局模型占便宜，因为它能从别的币学到周末效应。历史足够长、各条序列脾气不同时，局部模型不吃亏。下一节里两者的平均成绩几乎一样。</p>
+<h4>组合</h4>
+<p>两三个原理不同的预测取平均，是最省心的改进，E10 的 3.7 节解释过原因和前提。图 13 里它在大多数设置里赢，因为那里假定各模型自己那部分误差的相关只有 0.3。真实的几个模型常常一起错，好处就小得多。数据 D 上三种方法总误差的相关约 0.93，相当于把图里的 0.3 换成 0.8。</p>
+<h4>人工调整</h4>
+<p>业务同事知道一些数据里没有的事，例如下周某家交易所要暂停提现。让他们改，但守三条规矩：</p>
+<ol>
+  <li><strong>只为具体、说得出名字的事件改</strong>。「感觉会高一点」不算。一项对四家公司的大规模研究发现，其中三家的人工调整平均而言提高了准确度，大的改动改善更多。小修小补常常越改越差，往上调比往下调更容易错。</li>
+  <li><strong>原始预测、调整后的预测、理由，三样都留底</strong>。</li>
+  <li><strong>定期算调整带来的好处</strong>：调整前的误差减去调整后的误差。长期看不是正数，就别再改了。</li>
+</ol>
+<h4>上线以后看什么</h4>
+<p>每天要自动检查四件事：</p>
+<ul>
+  <li><strong>数据到齐了没有。</strong>接口少传两小时，日成交量就会「暴跌」。先查数据，再怀疑模型。</li>
+  <li><strong>还比基线好吗。</strong>每天同时算季节朴素的误差。连续几周不如它，就退回基线。</li>
+  <li><strong>有没有一直偏向一边。</strong>用跟踪信号：最近 $n$ 天的误差之和，除以这些天的平均绝对误差。</li>
+  <li><strong>区间还盖得住吗。</strong>95% 的区间，最近的覆盖率是不是还接近 95%。</li>
+</ul>
+<p>跟踪信号多大算大？误差独立、没有偏向时，$n$ 天之和的标准差是 $\sigma\sqrt n$，正态误差的平均绝对值约 $0.8\sigma$，所以跟踪信号的标准差约 $1.25\sqrt n$。取 $n=14$，两倍标准差约 9.4。超过它就该看一眼。想更早发现小的偏移，可以用 <a href="D10-changepoint-smc.html">D10</a> 的 CUSUM；一次性的异常点交给 <a href="G06-anomaly-detection.html">G06</a>。</p>
+<details class="quiz"><summary>自测 3.12<p>某个币最近 14 天的误差（实际减预测）全是正的，每天约 $+3$。跟踪信号是多少？该做什么？</p></summary><p><strong>答</strong>：和是 42，平均绝对误差是 3，跟踪信号是 14，超过 9.4。预测持续偏低。先查数据口径有没有变，例如新接入了一个交易对；没有的话，多半是水平抬高了而 $\alpha$ 太小，或者忘了变换回来的偏差修正。</p></details>
+
+<h3>3.13 组合：24 个币 × 3 家交易所，从头走到尾</h3>
+<p>数据 D 是 24 个币在 3 家交易所的日成交量，294 天。最细一层 72 条，加上每个币、每家交易所和总量，一共 100 条。最大的币约是最小的 258 倍，第三家交易所的份额一直在涨。要预测未来 7 天，每一层都要。</p>
+<p>评估用滚动起点：4 份独立的模拟，每份 16 个起点，每周一个。所有选择都只用起点之前的数据。</p>
+<p><strong>第 1 步，立基线。</strong>季节朴素，照抄上周同一天。四层平均的 RMSSE 是 1.467。分母取 $m=7$，用前 182 天。基线大于 1，主要因为检验期的成交量水平更高，平均是训练期的 1.23 倍。噪声按比例走，换成美元就更大；对数上的波动只大了 9%。所以看相对大小就行。</p>
+<p><strong>第 2 步，分解。</strong>取对数，用周期 7 的 STL 拿掉星期几，看清每个币的水平在怎么走。把去季节的水平交给 SES 往前推，再加回季节，误差降到 1.291。</p>
+<p><strong>第 3 步，ETS。</strong>对数上的 Holt–Winters 一族，每条序列自己选参数，变回来时加上偏差修正，降到 1.211。再试一个全局的线性模型，以及三种方法的平均：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>基础预测</th><th>总量</th><th>交易所</th><th>币</th><th>币 × 交易所</th><th>四层平均</th></tr></thead>
+<tbody>
+<tr><td>季节朴素</td><td>1.439</td><td>1.660</td><td>1.302</td><td>1.466</td><td>1.467</td></tr>
+<tr><td>STL + SES</td><td>1.273</td><td>1.478</td><td>1.120</td><td>1.292</td><td>1.291</td></tr>
+<tr><td>ETS</td><td>1.229</td><td><strong>1.387</strong></td><td>1.052</td><td>1.176</td><td>1.211</td></tr>
+<tr><td>全局线性</td><td>1.261</td><td>1.405</td><td><strong>1.032</strong></td><td><strong>1.138</strong></td><td><strong>1.209</strong></td></tr>
+<tr><td>上面三种平均（不含季节朴素）</td><td><strong>1.223</strong></td><td>1.395</td><td>1.046</td><td>1.172</td><td><strong>1.209</strong></td></tr>
+</tbody></table></div>
+<p>后三行的平均几乎一样。全局模型在细的层更好，因为小币种噪声大，多条序列一起学更稳；ETS 在总量和交易所层更好。组合和全局线性并列，没有带来明显的好处；按上一节的算法，它还输了一点。三个模型面对的是同一批意外，错得很像。后面用 ETS，因为它最容易解释。</p>
+<p><strong>第 4 步，对齐。</strong>ETS 的总量预测和 72 个分项之和，平均差 3.1%。用过去的一步残差估 $W$，比较各种做法：</p>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>做法（都从 ETS 出发）</th><th>总量</th><th>交易所</th><th>币</th><th>币 × 交易所</th><th>四层平均</th></tr></thead>
+<tbody>
+<tr><td>不对齐</td><td>1.229</td><td>1.387</td><td>1.052</td><td>1.176</td><td>1.211</td></tr>
+<tr><td>自下而上</td><td>1.225</td><td>1.418</td><td>1.056</td><td>1.176</td><td>1.219</td></tr>
+<tr><td>自上而下</td><td>1.229</td><td>1.410</td><td>1.194</td><td>1.242</td><td>1.269</td></tr>
+<tr><td>OLS</td><td>1.220</td><td>1.406</td><td>1.513</td><td>1.513</td><td>1.413</td></tr>
+<tr><td>WLS</td><td>1.210</td><td>1.398</td><td>1.050</td><td>1.172</td><td>1.208</td></tr>
+<tr><td>MinT，样本协方差</td><td><strong>1.163</strong></td><td><strong>1.347</strong></td><td>1.118</td><td>1.244</td><td>1.218</td></tr>
+<tr><td>MinT，收缩</td><td>1.211</td><td>1.397</td><td><strong>1.048</strong></td><td><strong>1.171</strong></td><td><strong>1.207</strong></td></tr>
+</tbody></table></div>
+<p><strong>第 5 步，评估，如实说。</strong></p>
+<ul>
+  <li>MinT 收缩比不对齐只好了 0.3%。平方误差之差是 0.009，标准误 0.027，<strong>差距不显著</strong>。原因 3.11 节说过：加不起来的部分不大，约为总量误差的两成，其余主要是谁也猜不到的行情。</li>
+  <li>会出事的做法倒是很清楚。OLS 毁掉小币种；自上而下跟不上份额变化；样本协方差在总量上最好，细的层却变差。如果只用最近 110 天的残差，样本协方差的平均误差升到 1.378，WLS 和收缩还是 1.208 和 1.210。</li>
+  <li>从基线到 ETS，误差降了 17%；从 ETS 到对齐，降了 0.3%。<strong>精度主要来自把单条序列预测好，对齐主要换来口径一致。</strong></li>
+</ul>
+<p>这些名次只在这份模拟里成立。真实数据里，如果各层模型的毛病更大，例如汇总层漏了趋势，对齐的好处会更明显，图 12 的 $\kappa$ 演示的就是这一点。换到你的数据上，要把这五步重新跑一遍。</p>
+<details class="quiz"><summary>自测 3.13<p>老板看了上面的表，说：「既然对齐几乎不提高精度，就别做了。」你怎么回答？</p></summary><p><strong>答</strong>：不对齐，财务和做市会拿着两套差 3% 的数开会，每次都要先吵哪套对。对齐把这个问题消掉，精度没有变差，计算只是几次矩阵乘法。如果各层的数字从来不会放在一起看，那确实可以不做。</p></details>
+
+<!-- ============================ 4 性质 ============================ -->
+<h2 id="properties"><span class="sec-no">4</span>性质与关键结论</h2>
+<div class="box prop" id="fx-9">
+  <div class="box-title">要点</div>
+  <ul style="margin:0">
+    <li><strong>先有基线，再有模型。</strong>最好的基线随提前量变：近处是朴素，远处是季节朴素，间歇序列是历史平均。</li>
+    <li><strong>指标决定你会选出什么。</strong>RMSSE 对应均值，MASE 对应中位数，MAPE 对应更低的数；对数正态时三者是 $e^{\mu+\sigma^2/2}$、$e^\mu$、$e^{\mu-\sigma^2}$。</li>
+    <li><strong>简单指数平滑</strong>是权重 $\alpha(1-\alpha)^k$ 的加权平均，等于 ARIMA(0,1,1) 的预测，$\theta=\alpha-1$，也等于局部水平模型的稳态滤波。</li>
+    <li><strong>加法误差 ETS 的 $h$ 步方差</strong>是 $\sigma^2(1+\sum_{k\lt h}c_k^2)$。SES 的 $c_k=\alpha$，Holt 的 $c_k=\alpha+\beta k$。公式不含参数误差和选错模型的误差，实际往往偏窄。</li>
+    <li><strong>对数预测取指数得到中位数</strong>，均值要乘 $e^{\sigma^2/2}$。</li>
+    <li><strong>Croston 偏高约 $\frac{\alpha}{2-\alpha}\cdot\frac{p-1}p$</strong>，乘 $1-\frac\alpha2$ 大致修正。它不会自己归零，TSB 会。</li>
+    <li><strong>MinT</strong>：$G=(S\T W^{-1}S)^{-1}S\T W^{-1}$，就是广义最小二乘。它只能修正各层模型自己的毛病，效果取决于 $W$ 估得好不好。</li>
+    <li><strong>逐条选模型有代价。</strong>验证期短时，共用一个默认模型或等权平均往往更好。</li>
+  </ul>
+</div>
+
+<!-- ============================ 5 何时使用 ============================ -->
+<h2 id="when"><span class="sec-no">5</span>何时使用 / 何时不用</h2>
+<div class="table-wrap"><table class="std">
+<thead><tr><th>方法</th><th>什么时候用</th><th>什么时候基线就够</th><th>常见失败场景</th><th>替代方案</th></tr></thead>
+<tbody>
+<tr><td>朴素 / 季节朴素</td><td>永远先做；也当备用</td><td>决策对误差不敏感</td><td>上周同一天有活动或故障，被原样抄下来</td><td>最近几周同一天的中位数</td></tr>
+<tr><td>STL</td><td>看趋势、清洗异常、画监控图</td><td>只想预测，周期短而稳定</td><td>历史不到几个周期；漏写了一个周期</td><td>回归加傅里叶项</td></tr>
+<tr><td>SES</td><td>水平会漂、没有方向</td><td>估出的 $\alpha$ 接近 1，用朴素；接近 0，用历史平均</td><td>有明显趋势时一路落后</td><td>Holt、阻尼趋势</td></tr>
+<tr><td>Holt–Winters</td><td>趋势和季节都明显，历史至少几个周期</td><td>涨幅被噪声盖住</td><td>远期外推过头</td><td>阻尼趋势</td></tr>
+<tr><td>傅里叶项 + 回归</td><td>长周期、多重周期、要加事件</td><td>历史只有一两周</td><td>季节形状有尖角</td><td>关键时段单独加 0/1 变量</td></tr>
+<tr><td>外部变量</td><td>日历、已公布的日程</td><td>行情变量且提前量长</td><td>回测偷看了未来的真实值</td><td>只用序列自己的历史</td></tr>
+<tr><td>Croston / SBA / TSB</td><td>很多 0，且频率会变</td><td>频率稳定，用历史平均</td><td>用 MAE 评价；下架后 Croston 不归零</td><td>换到更粗的粒度；计数回归（<a href="A12-glm.html">A12</a>）</td></tr>
+<tr><td>对齐（WLS / MinT）</td><td>几层都有人看，必须一致</td><td>只有一层有人看</td><td>残差太少还用样本协方差；结果出现负数</td><td>直接预测需要的那一层</td></tr>
+<tr><td>逐条自动选模型</td><td>验证起点多、序列差异大</td><td>验证起点只有几个</td><td>挑中运气最好的</td><td>共用默认模型；等权平均</td></tr>
+</tbody></table></div>
+
+<!-- ============================ 6 关系 ============================ -->
+<h2 id="relations"><span class="sec-no">6</span>与其他方法的关系</h2>
+<ul>
+  <li><strong>和时间序列模型</strong>：SES 是 A14 的 ARIMA(0,1,1)，也是 C04 局部水平模型的稳态解。加法误差的 ETS 大多能写成某个 ARIMA，区别是 ETS 的参数能直接读懂：水平、斜率、季节各改得多快。</li>
+  <li><strong>和回归</strong>：STL 的每一步是 C10 的局部回归；MinT 是 G01 用过的广义最小二乘，$W$ 的估计来自 D05 的收缩。</li>
+  <li><strong>和预测评估</strong>：本章的比较都按 E10 的规矩来。E10 讲怎么打分，本章讲打分之前怎么做出值得打分的预测。</li>
+  <li><strong>和深度学习</strong>：E12 的模型在序列很多、历史很长时更有机会。它们要打败的基线，正是本章这些方法。</li>
+  <li><strong>和监控</strong>：预测误差是最好的监控指标之一。D10 的 CUSUM 看它有没有持续偏移，G06 看单个点是否反常。</li>
+</ul>
+<div class="viz" id="viz-rel">
+  <p class="viz-title"><span class="viz-no">图 14</span>E13 在全课中的位置</p>
+  <p class="viz-desc">箭头指向本章的，是本章用到的章节；从本章指出去的，是接着往下走的章节。悬停看说明，已完成的章节可以点击跳转。</p>
+  <div id="rel-map"></div>
+  <div class="guide">
+    <div class="try"><h4>试试看</h4><ol><li>悬停「C04」与「G01」。</li></ol></div>
+    <div class="see"><h4>你应该看到</h4><ul><li>C04 给出稳态增益等于平滑系数，G01 给出 MinT 用的广义最小二乘。两个看上去全新的方法，其实都是旧工具换了场景。</li></ul></div>
+  </div>
+</div>
+
+<!-- ============================ 7 代码 ============================ -->
+<h2 id="code"><span class="sec-no">7</span>代码实验</h2>
+<p>代码按本章的顺序走一遍。STL、指数平滑、Croston、MinT 都从定义写起，只用 numpy 和 scipy。</p>
+<ul>
+  <li>[1]–[2]：四条基线的滚动起点比较；MASE、RMSSE 与各指标的最优常数。</li>
+  <li>[3]：经典分解、STL、稳健 STL、双周期分解。</li>
+  <li>[4]–[6]：SES 与 ARIMA(0,1,1)、稳态增益；趋势会不会停；预测区间的公式、模拟和覆盖率。</li>
+  <li>[7]–[8]：变换偏差；傅里叶项、事件、未来取值未知的变量。</li>
+  <li>[9]：间歇序列。</li>
+  <li>[10]–[11]：1 + 2 的对齐、MinT 的最优性检查、时间层级。</li>
+  <li>[12]–[13]：100 条序列的完整流程。</li>
+</ul>
+<p>完整脚本见 <a href="code/E13_forecasting_practice.py"><code>code/E13_forecasting_practice.py</code></a>，运行约一分钟。</p>
+<pre><code class="language-python" id="code-e13">"""E13 预测实务：基线与评分、STL、指数平滑（ETS）、日历与外部变量、间歇序列、层级预测（MinT）、成批预测。
+
+只用 numpy / scipy。
+STL、ETS、Holt–Winters、Croston、MinT 都从定义写起。数据全部模拟，全章共用四组设定：
+  A 小时成交量（百万美元 / 小时）：日内 + 周内两重周期，中等市值的币平均每小时约 2；
+  B 日活跃地址（万）：有趋势，一周一个来回，水平约 50；
+  C 小币种每小时清算次数：大多数小时是 0；
+  D 日成交量（百万美元 / 天）：24 个币 × 3 家交易所，最大的币约是最小的几百倍。
+"""
+import numpy as np
+from scipy import optimize
+from scipy.signal import lfilter
+
+np.set_printoptions(precision=4, suppress=True, linewidth=150)
+rmse = lambda e: float(np.sqrt(np.mean(np.square(e))))
+mae = lambda e: float(np.mean(np.abs(e)))
+
+
+# ================================================================
+# 数据 A：小时成交量。log V = 水平(随机游走) + 日内形状 + 周末效应 + AR(1) 噪声
+def day_shape(h):
+    return 0.35 * np.cos(2 * np.pi * (h - 15) / 24) + 0.12 * np.cos(4 * np.pi * (h - 15) / 24)
+
+
+WEEK = np.array([0.08, 0.10, 0.10, 0.08, 0.04, -0.23, -0.17])          # 周一到周日，加起来是 0
+
+
+def sim_hourly(rng, weeks=12, sig_lv=0.012, phi=0.7, sig_u=0.18):
+    n = weeks * 168
+    t = np.arange(n)
+    lv = np.log(2.0) + np.cumsum(rng.normal(0, sig_lv, n))
+    u = np.zeros(n)
+    e = rng.normal(0, sig_u, n)
+    u[0] = e[0] / np.sqrt(1 - phi ** 2)
+    for i in range(1, n):
+        u[i] = phi * u[i - 1] + e[i]
+    D, W = day_shape(t % 24), WEEK[(t // 24) % 7]
+    return dict(y=np.exp(lv + D + W + u), lv=lv, D=D, W=W, u=u, t=t)
+
+
+print("[1] 四条基线：40 个币的小时成交量，12 周，后 5 周做滚动起点评估（每天 0 点出发，预测未来 168 小时）")
+rng = np.random.default_rng(1301)
+A = [sim_hourly(rng) for _ in range(40)]
+ORIG = np.arange(7 * 168, 11 * 168 + 1, 24)
+
+
+def baselines(y, T, H):
+    """y[:T] 是已知历史。返回五种基线的 H 步预测。"""
+    h = np.arange(1, H + 1)
+    past = y[:T]
+    return {"历史平均": np.full(H, past[-28 * 24:].mean()), "朴素": np.full(H, past[-1]),
+            "漂移": past[-1] + h * (past[-1] - past[0]) / (T - 1),
+            "季节朴素24": past[T - 24 + (h - 1) % 24], "季节朴素168": past[T - 168 + (h - 1) % 168]}
+
+
+buckets = [("1–6 小时", 0, 6), ("7–24 小时", 6, 24), ("第 2–7 天", 24, 168)]
+acc = {}
+for a in A:
+    y = a["y"]
+    scale = np.mean(np.abs(y[24:7 * 168] - y[:7 * 168 - 24]))              # MASE 的分母：训练期里「昨天同一小时」的平均绝对误差
+    per = {}
+    for T in ORIG:
+        for k, f in baselines(y, T, 168).items():
+            per.setdefault(k, []).append(np.abs(y[T:T + 168] - f) / scale)
+    for k, v in per.items():
+        v = np.mean(v, 0)
+        acc.setdefault(k, []).append([v[a_:b_].mean() for _, a_, b_ in buckets])
+print("    MASE（分母 = 前 7 周里季节朴素24 的平均绝对误差，m = 24），括号里是 40 个币之间的标准误")
+print("    " + "方法".ljust(8) + "".join(b[0].rjust(16) for b in buckets))
+for k, v in acc.items():
+    v = np.array(v)
+    print("    " + k.ljust(8) + "".join(f"{m:10.3f} ({s:.3f})" for m, s in zip(v.mean(0), v.std(0, ddof=1) / np.sqrt(len(v)))))
+df = np.array(acc["季节朴素24"]) - np.array(acc["季节朴素168"])                 # 同一个币上两种方法相减，再看 40 个差值
+print("    逐币相减，季节朴素24 − 季节朴素168：" + "，".join(f"{b[0]} {m:.3f}（标准误 {s:.3f}）" for b, m, s in zip(buckets, df.mean(0), df.std(0, ddof=1) / np.sqrt(len(df)))))
+
+# ================================================================
+print("\n[2] 误差怎么记分")
+tr, te, fc = np.array([10, 12, 9, 13, 11.]), np.array([14, 10.]), np.array([12, 12.])
+q1, q2 = np.mean(np.abs(np.diff(tr))), np.mean(np.diff(tr) ** 2)
+e = te - fc
+print(f"    算例 1：分母 平均绝对差 {q1:.3f}、平均平方差 {q2:.3f}；MASE = {mae(e) / q1:.4f}，RMSSE = {np.sqrt(np.mean(e ** 2) / q2):.4f}，"
+      f"MAPE = {np.mean(np.abs(e) / te) * 100:.2f}%（两天分别 {abs(e[0]) / te[0] * 100:.1f}%、{abs(e[1]) / te[1] * 100:.1f}%），sMAPE = {np.mean(200 * np.abs(e) / (te + fc)):.2f}%")
+sg = 0.6
+Z = np.random.default_rng(1302).normal(size=400_000)
+Y = np.exp(sg * Z)                                                          # 中位数 1 的对数正态
+ks = np.linspace(0.4, 2.2, 361)
+Ysub = Y[:60_000]
+best = {}
+for nm, f in [("MSE", lambda k: np.mean((Ysub - k) ** 2)), ("MAE", lambda k: np.mean(np.abs(Ysub - k))),
+              ("MAPE", lambda k: np.mean(np.abs(Ysub - k) / Ysub)), ("sMAPE", lambda k: np.mean(2 * np.abs(Ysub - k) / (Ysub + k)))]:
+    best[nm] = ks[np.argmin([f(k) for k in ks])]
+print(f"    对数正态（中位数 1，σ = {sg}）下，让各指标最小的常数预测：" + "，".join(f"{k} {v:.3f}" for k, v in best.items()))
+print(f"    理论值：均值 e^(σ²/2) = {np.exp(sg ** 2 / 2):.3f}，中位数 1，MAPE 对应 e^(−σ²) = {np.exp(-sg ** 2):.3f}")
+print(f"    实际值为 0 时 sMAPE：报 0.01 得 {200 * 0.01 / 0.01:.0f}%，报 100 也得 {200 * 100 / 100:.0f}%")
+
+
+# ================================================================
+def loess(y, q, xout=None, rw=None):
+    """等距点 0..n−1 上的局部线性回归（三次方核），返回 xout 处的拟合值；rw 是稳健权重。"""
+    n = len(y)
+    xo = np.arange(n, dtype=float) if xout is None else np.asarray(xout, float)
+    rw = np.ones(n) if rw is None else rw
+    k = min(q, n)
+    lo = np.clip(np.round(xo - (k - 1) / 2).astype(int), 0, n - k)
+    idx = lo[:, None] + np.arange(k)[None, :]
+    d = idx - xo[:, None]
+    hmax = np.abs(d).max(1) * (1.0 if q &lt;= n else q / n)                     # 窗口比数据还长时，把带宽按比例放大
+    w = np.clip(1 - np.clip(np.abs(d) / (hmax[:, None] * 1.0001), 0, 1) ** 3, 0, None) ** 3 * rw[idx]
+    yy = y[idx]
+    s0, s1, s2 = w.sum(1), (w * d).sum(1), (w * d * d).sum(1)
+    t0, t1 = (w * yy).sum(1), (w * d * yy).sum(1)
+    det = s0 * s2 - s1 ** 2
+    return np.where(det &gt; 1e-10 * s0 ** 2, (s2 * t0 - s1 * t1) / np.where(det == 0, 1, det), t0 / np.where(s0 == 0, 1, s0))
+
+
+ma = lambda x, k: np.convolve(x, np.ones(k) / k, "valid")
+odd = lambda v: int(np.ceil(v)) | 1
+
+
+def stl(y, m, n_s=7, n_t=None, n_i=2, n_o=0):
+    """Cleveland 等 (1990) 的 STL。m：周期；n_s：季节窗口；n_t：趋势窗口；n_i / n_o：内 / 外循环次数。"""
+    n = len(y)
+    n_t = odd(1.5 * m / (1 - 1.5 / n_s)) if n_t is None else n_t
+    n_l = odd(m)
+    T, S, rw = np.zeros(n), np.zeros(n), np.ones(n)
+    for outer in range(n_o + 1):
+        for _ in range(n_i):
+            det = y - T                                                         # 1 去趋势
+            C = np.zeros(n + 2 * m)
+            for j in range(m):                                                  # 2 每个「同一小时 / 同一星期几」单独平滑，两端各多外推一个周期
+                ii = np.arange(j, n, m)
+                C[j::m][:len(ii) + 2] = loess(det[ii], n_s, np.arange(-1, len(ii) + 1), rw[ii])
+            L = loess(ma(ma(ma(C, m), m), 3), n_l)                              # 3 低通：三次移动平均 + 一次 LOESS
+            S = C[m:m + n] - L                                                  # 4 减掉混进季节里的慢变部分
+            T = loess(y - S, n_t, rw=rw)                                        # 5 去季节后平滑，得到趋势
+        if outer &lt; n_o:                                                         # 外循环：残差大的点降权（双平方）
+            r = np.abs(y - T - S)
+            rw = np.clip(1 - np.clip(r / (6 * np.median(r) + 1e-12), 0, 1) ** 2, 0, None) ** 2
+    return T, S, y - T - S
+
+
+def classical(y, m):
+    """经典加法分解：2×m 居中移动平均 + 每个季节位置取平均。"""
+    w = np.ones(m) / m if m % 2 else np.r_[0.5, np.ones(m - 1), 0.5] / m
+    h = len(w) // 2
+    T = np.full(len(y), np.nan)
+    T[h:len(y) - h] = np.convolve(y, w, "valid")
+    d = y - T
+    s = np.array([np.nanmean(d[j::m]) for j in range(m)])
+    s -= s.mean()
+    S = s[np.arange(len(y)) % m]
+    return T, S, y - T - S
+
+
+def mstl(y, periods, n_s=(11, 15), iters=2, n_o=1):
+    """Bandara 等 (2021) 的思路：从短周期到长周期轮流做 STL，每次先把别的周期拿掉。"""
+    S = np.zeros((len(periods), len(y)))
+    T = None
+    for _ in range(iters):
+        for i, m in enumerate(periods):
+            z = y - S.sum(0) + S[i]
+            T, S[i], _r = stl(z, m, n_s=n_s[i], n_o=n_o)
+    return T, S, y - S.sum(0) - T
+
+
+print("\n[3] 分解：经典分解、STL、多重季节 STL（在对数上做加法分解）")
+t = np.arange(140)
+exact = 3 + 0.02 * t + np.tile(WEEK, 20)
+Tx, Sx, Rx = stl(exact, 7, n_s=7)
+print(f"    直线趋势 + 严格周期：STL 残差最大 {np.abs(Rx).max():.1e}，趋势最大误差 {np.abs(Tx - 3 - 0.02 * t).max():.1e}")
+rng = np.random.default_rng(1303)
+out = {k: [] for k in ["经典", "STL", "稳健 STL"]}
+for rep in range(200):                                                       # 日数据：周内形状慢慢变大，另有 4 个异常日
+    amp = np.linspace(1, 2.2, 140)
+    tru_S = amp * np.tile(WEEK, 20) * 1.5
+    tru_T = 3 + 0.25 * np.sin(2 * np.pi * t / 140 * 1.3)
+    y = tru_T + tru_S + rng.normal(0, 0.06, 140)
+    bad = rng.choice(np.arange(10, 130), 4, replace=False)
+    y[bad] += rng.choice([-1, 1], 4) * 1.0
+    ok = np.ones(140, bool); ok[bad] = False; ok[:4] = ok[-4:] = False
+    for k, (T_, S_, R_) in {"经典": classical(y, 7), "STL": stl(y, 7, n_s=9), "稳健 STL": stl(y, 7, n_s=9, n_o=6)}.items():
+        out[k].append([rmse((S_ - tru_S)[ok]), rmse((T_ - tru_T)[ok])])
+for k, v in out.items():
+    v = np.mean(v, 0)
+    print(f"    季节形状在变、有 4 个异常日（200 次平均）：{k:&lt;6} 季节项 RMSE {v[0]:.4f}，趋势 RMSE {v[1]:.4f}")
+ly = np.log(A[0]["y"])
+Tm, Sm, Rm = mstl(ly, (24, 168))
+T1, S1, R1 = stl(ly, 24, n_s=11, n_o=1)
+a0 = A[0]
+wkend = (a0["t"] // 24) % 7 &gt;= 5
+dip = lambda T: (T - a0["lv"])[wkend].mean() - (T - a0["lv"])[~wkend].mean()
+print(f"    小时成交量（对数）：趋势项里周末比平日低多少（真实水平里没有这个差别）：只按 24 小时分解 {dip(T1):.3f}；24 + 168 小时 {dip(Tm):.3f}")
+print(f"    日内项与真值的相关 {np.corrcoef(Sm[0], a0['D'])[0, 1]:.4f}，周内项 {np.corrcoef(Sm[1], a0['W'])[0, 1]:.4f}")
+Fs = lambda R, S: max(0, 1 - R.var() / (R + S).var())
+print(f"    季节强度 F = 1 − Var(R)/Var(S+R)：日内 {Fs(Rm, Sm[0]):.3f}，周内 {Fs(Rm, Sm[1]):.3f}")
+
+# ================================================================
+print("\n[4] 简单指数平滑 = ARIMA(0,1,1) = 稳态卡尔曼")
+
+
+def ses(y, a, l0):
+    l, f = l0, np.empty(len(y))
+    for i, v in enumerate(y):
+        f[i] = l
+        l = l + a * (v - l)
+    return f, l
+
+
+ex = np.array([12, 10, 15.])
+f, l = ses(ex, 0.5, 10.0)
+print(f"    算例 2：一步预测 {f}，误差 {ex - f}，最后的水平 {l}")
+wts = 0.5 * 0.5 ** np.arange(3)
+print(f"    展开成加权和：权重 {wts}（最新在前）+ 起点 {0.5 ** 3}，结果 {wts @ ex[::-1] + 0.5 ** 3 * 10}")
+rng = np.random.default_rng(1304)
+al, n = 0.3, 4000
+eps = rng.normal(size=n)
+lev = 50 + np.r_[0, np.cumsum(al * eps[:-1])]
+y = lev + eps
+
+
+def css_ma1(theta, dy):
+    """ARIMA(0,1,1) 的条件平方和：ε_t = Δy_t − θ ε_{t−1}（A14 的符号约定）。"""
+    e, s = 0.0, 0.0
+    for v in dy:
+        e = v - theta * e
+        s += e * e
+    return s
+
+
+dy = np.diff(y)
+th = optimize.minimize_scalar(css_ma1, bounds=(-0.99, 0.5), args=(dy,), method="bounded").x
+ah = optimize.minimize_scalar(lambda a: np.sum((y[1:] - ses(y[1:], a, y[0])[0]) ** 2), bounds=(0.01, 1.5), method="bounded").x
+r1 = np.corrcoef(dy[1:], dy[:-1])[0, 1]
+print(f"    α = 0.3 的数据：SES 估出 α = {ah:.4f}，ARIMA(0,1,1) 估出 θ = {th:.4f}，α − 1 = {ah - 1:.4f}")
+print(f"    Δy 的一阶自相关：样本 {r1:.4f}，公式 θ/(1+θ²) = {-0.7 / (1 + 0.49):.4f}")
+lam = 0.3 ** 2 / 0.7
+K = (lam + np.sqrt(lam ** 2 + 4 * lam)) / 2
+print(f"    C04 的稳态增益：α = 0.3 对应信噪比 q/r = α²/(1−α) = {lam:.4f}，代回公式 K = {K / (1 + K):.4f}")
+
+
+# ================================================================
+def init_states(y, m):
+    """用前两个周期定起点：水平、斜率、季节。"""
+    if m == 1:
+        return y[0], (y[min(10, len(y) - 1)] - y[0]) / 10, None
+    k = 2 * m
+    s = np.array([np.mean([y[j] - y[:m].mean(), y[j + m] - y[m:k].mean()]) for j in range(m)])
+    b0 = (y[m:k].mean() - y[:m].mean()) / m
+    return y[:m].mean() - b0 * (m + 1) / 2, b0, s
+
+
+def ets_filter(y, m, a, b, g, phi, l0, b0, s0):
+    """加法误差 ETS 的误差修正写法，只有一个冲击 e。返回一步误差和最后的状态。"""
+    l, bb = float(l0), float(b0)
+    S = [float(v) for v in s0] if m &gt; 1 else [0.0]
+    E = np.empty(len(y))
+    for i, v in enumerate(y.tolist()):
+        j = i % m if m &gt; 1 else 0
+        mu = l + phi * bb
+        e = v - mu - S[j]
+        E[i] = e
+        l = mu + a * e
+        bb = phi * bb + b * e
+        if m &gt; 1:
+            S[j] += g * e
+    return E, l, bb, S
+
+
+KINDS = {"SES": (0, 0), "Holt": (1, 0), "阻尼": (1, 1), "季节 SES": (0, 0), "Holt–Winters": (1, 0), "阻尼 HW": (1, 1)}
+
+
+def fit_ets(y, m, kind):
+    """最小化一步误差平方和。返回参数、状态、σ、AICc。季节项由 m&gt;1 决定。"""
+    tr, dm = KINDS[kind]
+    l0, b0, s0 = init_states(y, m)
+    b0 = b0 if tr else 0.0
+    sig = lambda z: 1 / (1 + np.exp(-np.clip(z, -30, 30)))
+
+    def unpack(z):
+        a = sig(z[0]); i = 1
+        b = 0.0; g = 0.0; ph = 1.0
+        if tr:
+            b = a * sig(z[i]); i += 1
+        if m &gt; 1:
+            g = (1 - a) * sig(z[i]); i += 1
+        if dm:
+            ph = 0.8 + 0.18 * sig(z[i]); i += 1
+        return a, b, g, ph
+
+    def sse(z):
+        a, b, g, ph = unpack(z)
+        E, *_ = ets_filter(y, m, a, b, g, ph, l0, b0, s0)
+        return np.sum(E ** 2)
+    k = 1 + tr + (m &gt; 1) + dm
+    z0 = np.array([-1.0, -2.5, -2.0, 0.0])[:k] if tr else np.array([-1.0, -2.0])[:k]
+    r = optimize.minimize(sse, z0, method="Nelder-Mead", options=dict(maxiter=160, xatol=1e-2, fatol=1e-6 * len(y) * y.var(),
+                                                                      initial_simplex=np.vstack([z0, z0 + 0.8 * np.eye(k)])))
+    p = unpack(r.x)
+    E, l, bb, S = ets_filter(y, m, *p, l0, b0, s0)
+    n = len(y)
+    npar = k + 1 + tr + (m - 1 if m &gt; 1 else 0) + 1
+    aicc = n * np.log(np.mean(E ** 2)) + 2 * npar + 2 * npar * (npar + 1) / (n - npar - 1)
+    return dict(p=p, l=l, b=bb, S=S, E=E, m=m, n=n, sig=np.sqrt(np.sum(E ** 2) / (n - k)), aicc=aicc)
+
+
+def ets_coef(a, b, g, phi, m, H):
+    """c_k：k 步之前的冲击对现在的影响，k = 1..H−1。"""
+    k = np.arange(1, H)
+    ph = np.cumsum(phi ** k)
+    return a + b * ph + (g * (k % m == 0) if m &gt; 1 else 0)
+
+
+def ets_forecast(fit, H):
+    a, b, g, phi = fit["p"]
+    k = np.arange(1, H + 1)
+    mu = fit["l"] + fit["b"] * np.cumsum(phi ** k)
+    if fit["m"] &gt; 1:
+        mu = mu + np.array([fit["S"][(fit["n"] + i) % fit["m"]] for i in range(H)])
+    c = ets_coef(a, b, g, phi, fit["m"], H)
+    return mu, fit["sig"] * np.sqrt(np.r_[1, 1 + np.cumsum(c ** 2)])
+
+
+print("\n[5] 日活跃地址（万）：趋势会不会停？滚动起点比较（每种世界 60 条序列，训练 120 天起，提前 1–28 天；m = 7，分母用前 120 天）")
+
+
+def sim_daily(rng, n, fade, sig=1.2):
+    """水平 50 万，每天约 +0.25；fade=True 时第 120 天前后斜率开始衰减。周内形状 ±3 万。"""
+    l, b, y = 50.0, 0.25, np.empty(n)
+    s = 20 * WEEK
+    for i in range(n):
+        e = rng.normal(0, sig)
+        y[i] = l + b + s[i % 7] + e
+        l = l + b + 0.25 * e
+        b = b * (0.97 if fade and i &gt; 110 else 1.0) + 0.004 * e
+    return y
+
+
+methods = ["季节 SES", "Holt–Winters", "阻尼 HW"]
+for fade in [False, True]:
+    rng = np.random.default_rng(1305)
+    res = {k: [] for k in ["季节朴素7"] + methods + ["AICc 自选"]}
+    for _ in range(60):
+        y = sim_daily(rng, 190, fade)
+        scale = np.mean((y[7:120] - y[:113]) ** 2)
+        for T in (120, 134, 148, 162):
+            yt, fu = y[:T], y[T:T + 28]
+            res["季节朴素7"].append((fu - yt[T - 7 + np.arange(28) % 7]) ** 2 / scale)
+            fits = {k: fit_ets(yt, 7, k) for k in methods}
+            for k in methods:
+                res[k].append((fu - ets_forecast(fits[k], 28)[0]) ** 2 / scale)
+            res["AICc 自选"].append(res[min(methods, key=lambda k: fits[k]["aicc"])][-1])
+    print(f"    {'斜率会衰减' if fade else '斜率基本不变'}：RMSSE（第 1 周 / 第 4 周） " + "；".join(
+        f"{k} {np.sqrt(np.mean(np.array(v)[:, :7])):.3f} / {np.sqrt(np.mean(np.array(v)[:, 21:])):.3f}" for k, v in res.items()))
+
+print("\n[6] 预测区间：公式与模拟")
+v_ses = lambda a, h: 1 + (h - 1) * a ** 2
+v_holt = lambda a, b, h: 1 + (h - 1) * (a ** 2 + a * b * h + b ** 2 * h * (2 * h - 1) / 6)
+rng = np.random.default_rng(1306)
+for nm, (a, b) in {"SES  α=0.3": (0.3, 0.0), "Holt α=0.3 β=0.1": (0.3, 0.1)}.items():
+    H, R = 5, 400_000
+    l, bb = np.zeros(R), np.zeros(R)
+    for h in range(H):
+        e = rng.normal(0, 4, R)
+        yv = l + bb + e
+        l, bb = l + bb + a * e, bb + b * e
+    print(f"    {nm}，σ = 4，h = 5：公式方差 {16 * v_holt(a, b, 5):.2f}（标准差 {4 * np.sqrt(v_holt(a, b, 5)):.2f}），模拟 {yv.var():.2f}；"
+          f"系数相加 {16 * (1 + np.sum(ets_coef(a, b, 0, 1, 1, 5) ** 2)):.2f}")
+print(f"    算例 2 的区间：σ = 2、α = 0.5，h = 4 的方差 {4 * v_ses(0.5, 4):.2f}，标准差 {2 * np.sqrt(v_ses(0.5, 4)):.3f}，95% 半宽 {1.96 * 2 * np.sqrt(v_ses(0.5, 4)):.2f}；朴素法的方差是 {4 * 4}")
+rng = np.random.default_rng(1307)
+for n in (60, 180):
+    for kind in ("季节 SES", "Holt–Winters"):
+        cov = np.zeros(28); cnt = 0
+        for _ in range(150):
+            y = sim_daily(rng, n + 28, False)
+            mu, sd = ets_forecast(fit_ets(y[:n], 7, kind), 28)
+            cov += np.abs(y[n:] - mu) &lt;= 1.96 * sd; cnt += 1
+        cov /= cnt
+        print(f"    95% 区间的实际覆盖率，{n:&gt;3} 天历史，{kind:&lt;12}：第 1 周 {cov[:7].mean():.3f}，第 4 周 {cov[21:].mean():.3f}")
+
+# ================================================================
+print("\n[7] 取对数再变回来：中位数和均值")
+mu_, s_ = 3.0, 0.5
+Zb = np.random.default_rng(1308).normal(mu_, s_, 1_000_000)
+print(f"    算例 3：对数预测 3、σ = 0.5：直接取指数 {np.exp(mu_):.2f}，加上 σ²/2 {np.exp(mu_ + s_ ** 2 / 2):.2f}；模拟的中位数 {np.median(np.exp(Zb)):.2f}，均值 {np.exp(Zb).mean():.2f}")
+lam_ = 0.3
+w0, sw = 4.0, 0.8
+inv = lambda w: (lam_ * w + 1) ** (1 / lam_)
+W_ = np.random.default_rng(1309).normal(w0, sw, 1_000_000)
+print(f"    Box–Cox λ = 0.3，w = 4，σ = 0.8：直接变回 {inv(w0):.2f}，二阶修正 {inv(w0) * (1 + sw ** 2 * (1 - lam_) / (2 * (lam_ * w0 + 1) ** 2)):.2f}，模拟均值 {inv(W_).mean():.2f}")
+
+
+def fourier(t, m, K):
+    return np.column_stack([f(2 * np.pi * k * t / m) for k in range(1, K + 1) for f in (np.cos, np.sin)])
+
+
+def season_design(t, kind):
+    if kind == "168 个虚拟变量":
+        X = np.zeros((len(t), 168)); X[np.arange(len(t)), t % 168] = 1
+        return X - 1 / 168
+    return np.column_stack([fourier(t, 24, 3), fourier(t, 168, 3)])
+
+
+def deseason_ses(ly, T, H, kind, L, a=0.1, ev=None):
+    """对数上：季节用回归估，水平用 SES 跟踪，再加回去。L 是训练长度（小时）；ev 是事先知道日程的 0/1 事件。"""
+    full = np.arange(T - L, T + H)
+    D = season_design(full, kind) if ev is None else np.column_stack([season_design(full, kind), ev[full]])
+    tt, D, Df = full[:L], D[:L], D[L:]
+    X = np.column_stack([np.ones(L), (tt - T) / 168, D])
+    b = np.linalg.lstsq(X, ly[tt], rcond=None)[0]
+    s = X[:, 2:] @ b[2:]
+    f, l = ses(ly[tt] - s, a, (ly[tt] - s)[:24].mean())
+    sd = np.std((ly[tt] - s - f)[48:])
+    return l + Df @ b[2:], sd * np.sqrt(1 + np.arange(H) * a * a)
+
+
+MULT = ("直接取指数", "乘 e^(σ²/2)", "乘过去误差的平均倍数")
+
+
+def sum7(rng, n_series, al=0.3, sig=0.35, n=120):
+    """模型写对时：对数水平按 SES 走，预测未来 7 天合计。"""
+    e = rng.normal(0, sig, (n_series, n + 7))
+    y = np.log(20) + np.column_stack([np.zeros(n_series), np.cumsum(al * e, 1)[:, :-1]]) + e
+    L_ = y - e                                                                 # 一步预测 = 水平
+    sh = sig * np.sqrt(1 + np.arange(7) * al ** 2)
+    pred = np.exp(L_[:, [n]])
+    past = np.array([np.exp(y[:, n - 30 + h] - L_[:, n - 30]).mean() for h in range(7)])       # 30 天前出发的预测，各步的 实际/预测 平均
+    act = np.exp(y[:, n:n + 7]).sum(1)
+    return [(pred * w).sum() / act.sum() for w in (np.ones((1, 7)), np.exp(sh ** 2 / 2)[None], past[None])]
+
+
+print("    未来 7 天合计，预测总和 / 实际总和（20 万条序列，模型写对，σ = 0.35）：" + "，".join(f"{k} {v:.3f}" for k, v in zip(MULT, sum7(np.random.default_rng(1315), 200_000))))
+rat = np.zeros(3)
+for a in A:
+    ly, y = np.log(a["y"]), a["y"]
+    for T in ORIG[::2]:
+        m_, sd_ = deseason_ses(ly, T, 24, "傅里叶", 6 * 168)
+        rat += [np.exp(m_).sum(), np.exp(m_ + sd_ ** 2 / 2).sum(), y[T:T + 24].sum()]
+print(f"    数据 A，用小时预测加总出一天：{MULT[0]} {rat[0] / rat[2]:.3f}，{MULT[1]} {rat[1] / rat[2]:.3f}")
+
+# ================================================================
+print("\n[8] 日历与外部变量")
+print("    季节项怎么估（对数 RMSE，提前 1–168 小时，40 个币）：历史长度 2 / 4 / 7 周")
+for kind in ("傅里叶", "168 个虚拟变量", "季节朴素168"):
+    row = []
+    for wk in (2, 4, 7):
+        er = []
+        for a in A:
+            ly = np.log(a["y"])
+            for T in ORIG[::3]:
+                f = baselines(ly, T, 168)["季节朴素168"] if kind == "季节朴素168" else deseason_ses(ly, T, 168, kind, wk * 168)[0]
+                er.append(np.mean((ly[T:T + 168] - f) ** 2))
+        row.append(np.sqrt(np.mean(er)))
+    npar = {"傅里叶": 12, "168 个虚拟变量": 167, "季节朴素168": 0}[kind]
+    print(f"      {kind:&lt;10}（{npar:&gt;3} 个季节参数） " + " / ".join(f"{v:.4f}" for v in row))
+
+rng = np.random.default_rng(1314)
+er = {"不告诉模型": np.zeros(4), "加一个 0/1 变量": np.zeros(4)}
+for a in A[:30]:
+    ev = np.zeros(12 * 168)
+    for w in range(12):                                                         # 每周一次、日程提前公布的活动，持续 24 小时，成交量约多 80%
+        d = rng.integers(0, 6) * 24
+        ev[w * 168 + d:w * 168 + d + 24] = 1
+    ly = np.log(a["y"]) + 0.6 * ev
+    for T in ORIG[:-7:3]:
+        for k, e_ in zip(er, (None, ev)):
+            d2 = (ly[T:T + 168] - deseason_ses(ly, T, 168, "傅里叶", 6 * 168, ev=e_)[0]) ** 2
+            on = ev[T:T + 168] &gt; 0
+            er[k] += [d2[on].sum(), on.sum(), d2[~on].sum(), (~on).sum()]
+print("    日程已知的活动（对数 RMSE，活动时段 / 平时）：" + "；".join(f"{k} {np.sqrt(v[0] / v[1]):.3f} / {np.sqrt(v[2] / v[3]):.3f}" for k, v in er.items()))
+
+
+def xreg_var(beta, rho, su, h):
+    """y = βx + u，x 是方差为 1 的 AR(1)，u 是白噪声。三种做法的 h 步误差方差。"""
+    s2, q, r = beta ** 2, beta ** 2 * (1 - rho ** 2), su ** 2
+    c = q - r * (1 - rho ** 2)                                                  # 稳态：Pm = ρ²·Pm·r/(Pm+r) + q，解二次方程
+    Pm = (c + np.sqrt(c * c + 4 * q * r)) / 2
+    P = Pm * r / (Pm + r)
+    return r, r + s2 * (1 - rho ** (2 * h)), r + s2 * (1 - rho ** (2 * h)) + rho ** (2 * h) * P
+
+
+rng = np.random.default_rng(1310)
+beta, rho, su, N_ = 0.4, 0.9, 0.2, 300_000
+x = lfilter([np.sqrt(1 - rho ** 2)], [1, -rho], rng.normal(size=N_))
+yx = beta * x + rng.normal(0, su, N_)
+Kx = (xreg_var(beta, rho, su, 0)[2] - su ** 2) / su ** 2                        # h = 0 时多出来的就是 P，而 K = P/r
+filt = lfilter([Kx], [1, -(1 - Kx) * rho], yx)                                 # 不用 x 时，只靠 y 自己的历史做稳态滤波
+print("    未来的外部变量（y = 0.4x + u，σ_u = 0.2，x 的一阶自相关 0.9）：误差标准差  公式 / 模拟")
+for h in (1, 6, 24):
+    tgt = yx[1000 + h:]
+    n_ = len(tgt)
+    sims = [rmse(tgt - beta * x[1000 + h:]), rmse(tgt - beta * rho ** h * x[1000:1000 + n_]), rmse(tgt - rho ** h * filt[1000:1000 + n_])]
+    print(f"      h = {h:&gt;2}：" + "；".join(f"{nm} {np.sqrt(v):.3f} / {s:.3f}" for nm, v, s in zip(["偷看未来的 x", "先预测 x", "不用 x"], xreg_var(beta, rho, su, h), sims)))
+
+# ================================================================
+print("\n[9] 间歇序列：小币种每小时清算次数")
+
+
+def croston(y, a, b=None):
+    """Croston：非零的大小 z 和间隔 p 分开平滑，只在有事件的那一期更新。返回每期结束后的 (z, p)。"""
+    z = p = None
+    gap, out = 0, np.full((len(y), 2), np.nan)
+    for i, v in enumerate(y):
+        gap += 1
+        if v &gt; 0:
+            z, p = (v, gap) if z is None else (z + a * (v - z), p + a * (gap - p))
+            gap = 0
+        if z is not None:
+            out[i] = z, p
+    return out
+
+
+def tsb(y, a, b, q0=None):
+    """TSB：每期都更新「有没有」的概率 q，只在有事件时更新大小 z。"""
+    k = int(np.argmax(y &gt; 0))
+    z, q = y[k], 1 / (k + 1) if q0 is None else q0
+    out = np.full((len(y), 2), np.nan)
+    out[k] = z, q
+    for i in range(k + 1, len(y)):
+        q += b * ((y[i] &gt; 0) - q)
+        if y[i] &gt; 0:
+            z += a * (y[i] - z)
+        out[i] = z, q
+    return out
+
+
+ex = np.array([0, 0, 3, 0, 0, 0, 1, 0, 2, 0.])
+c, tb = croston(ex, 0.2)[-1], tsb(ex, 0.2, 0.2)[-1]
+print(f"    算例 4（α = 0.2）：z = {c[0]:.3f}，p = {c[1]:.3f}；Croston {c[0] / c[1]:.4f}，SBA {0.9 * c[0] / c[1]:.4f}，TSB {tb[0]:.3f} × {tb[1]:.4f} = {tb[0] * tb[1]:.4f}；样本平均 {ex.mean()}")
+rng = np.random.default_rng(1311)
+print("    Croston 的偏差（每期平均 μ/p，事件大小的均值 μ = 2，40 万次事件）：模拟 / 公式 1 + α/(2−α)·(p−1)/p；乘上 SBA 因子之后")
+for p_ in (1.5, 4, 10):
+    for a_ in (0.1, 0.3):
+        G = rng.geometric(1 / p_, 400_000).astype(float)
+        zz = 1.0 + rng.poisson(1.0, 400_000)
+        ph = lfilter([a_], [1, -(1 - a_)], G, zi=[(1 - a_) * p_])[0][200:]
+        zh = lfilter([a_], [1, -(1 - a_)], zz, zi=[(1 - a_) * 2])[0][200:]
+        r_ = np.mean(zh / ph) / (2 / p_)
+        print(f"      p = {p_:&gt;4}，α = {a_}：{r_:.4f} / {1 + a_ / (2 - a_) * (p_ - 1) / p_:.4f}；SBA {r_ * (1 - a_ / 2):.4f}（公式 1 − α/(2p) = {1 - a_ / (2 * p_):.4f}）")
+
+rng = np.random.default_rng(1312)
+C = []
+for _ in range(60):                                                          # 60 个小币种，8 周，每小时有清算的概率 6%–30%
+    q_ = rng.uniform(0.06, 0.30)
+    C.append((rng.random(8 * 168) &lt; q_) * (1 + rng.poisson(rng.uniform(0.5, 2.5), 8 * 168)).astype(float))
+C = np.array(C)
+print(f"    60 个小币种：每小时为 0 的比例 {np.mean(C == 0):.3f}；后 4 周每天 0 点出发，预测未来 24 小时（每小时同一个数）")
+res = {}
+for y in C:
+    cr, tb_ = croston(y, 0.1), tsb(y, 0.1, 0.05)
+    f1, _l = ses(y, 0.1, y[:24].mean())
+    for T in range(4 * 168, 8 * 168, 24):
+        fu, pa = y[T:T + 24], y[:T]
+        z, p = cr[T - 1]
+        for k, v in {"全报 0": 0.0, "朴素": pa[-1], "历史平均": pa.mean(), "SES": f1[T], "Croston": z / p, "SBA": 0.95 * z / p, "TSB": tb_[T - 1].prod()}.items():
+            res.setdefault(k, []).append([np.abs(fu - v).mean(), np.square(fu - v).mean(), 24 * v, fu.sum()])
+for k, v in res.items():
+    v = np.array(v)
+    print(f"      {k:&lt;8} MAE {v[:, 0].mean():.4f}  RMSE {np.sqrt(v[:, 1].mean()):.4f}  一天合计的预测 / 实际 {v[:, 2].sum() / v[:, 3].sum():.3f}  一天合计的 RMSE {rmse(v[:, 2] - v[:, 3]):.3f}")
+y = np.r_[C[0][:672], np.zeros(200)]
+z, p = croston(y, 0.1)[-1]
+tt_ = tsb(y, 0.1, 0.05)
+print(f"    币种下架后又过了 200 小时（全是 0）：Croston 仍报每小时 {z / p:.3f}，TSB 从 {tt_[671].prod():.3f} 降到 {tt_[-1].prod():.6f}")
+
+# ================================================================
+print("\n[10] 层级预测：1 个总量 + 2 个分项")
+S3 = np.array([[1, 1], [1, 0], [0, 1.]])
+yh, W3 = np.array([100, 60, 30.]), np.diag([5, 4, 1.])
+
+
+def mint(S, W):
+    """G = (SᵀW⁻¹S)⁻¹SᵀW⁻¹。"""
+    WiS = np.linalg.solve(W, S)
+    return np.linalg.solve(S.T @ WiS, WiS.T)
+
+
+G = mint(S3, W3)
+print("    G =", np.array2string(G).replace("\n", " "), "  GS =", np.array2string(G @ S3).replace("\n", " "))
+print(f"    对齐后 {S3 @ G @ yh}；分项的误差协方差 {np.array2string(np.linalg.inv(S3.T @ np.linalg.inv(W3) @ S3)).replace(chr(10), ' ')}；总量的方差 {(S3 @ G @ W3 @ G.T @ S3.T)[0, 0]:.2f}")
+bu = np.array([[0, 1, 0], [0, 0, 1.]])
+td = np.array([[0.6, 0, 0], [0.4, 0, 0]])
+for nm, g in {"自下而上": bu, "自上而下 60/40": td, "OLS（W = I）": mint(S3, np.eye(3)), "MinT": G}.items():
+    V = S3 @ g @ W3 @ g.T @ S3.T
+    print(f"    {nm:&lt;12} 结果 {S3 @ g @ yh}，满足 SGS = S：{np.allclose(S3 @ g @ S3, S3)}，误差方差（总、A、B）{np.diag(V)}，迹 {np.trace(V):.3f}")
+W_inf = np.diag([1e8, 4, 1.])
+print(f"    总量的方差取 1e8：G 变成 {np.array2string(mint(S3, W_inf), suppress_small=True).replace(chr(10), ' ')}，就是自下而上")
+rng = np.random.default_rng(1313)
+q_ = rng.normal(size=(3, 3)); Wr = q_ @ q_.T + 0.3 * np.eye(3)
+Gs = mint(S3, Wr)
+N3 = np.eye(3) - S3 @ Gs
+worse = min(np.trace(S3 @ g @ Wr @ g.T @ S3.T) for g in (Gs + rng.normal(size=(2, 3)) @ N3 * 0.3 for _ in range(2000)))
+print(f"    随机的 W 下，2000 个满足 GS = I 的 G：最小的迹 {worse:.4f}，MinT 的迹 {np.trace(S3 @ Gs @ Wr @ Gs.T @ S3.T):.4f}")
+Lc = np.linalg.cholesky(Wr)
+beta_gls = np.linalg.lstsq(np.linalg.solve(Lc, S3), np.linalg.solve(Lc, yh), rcond=None)[0]
+print(f"    白化后做普通最小二乘 {beta_gls}，MinT 公式 {Gs @ yh}")
+
+
+# ================================================================
+def shrink_cov(E):
+    """往对角阵收缩（Schäfer–Strimmer 2005）：相关系数乘以 1 − λ，方差不动。E: T×n 的一步残差（不去均值）。"""
+    T = len(E)
+    sd = np.sqrt(np.mean(E ** 2, 0))
+    X = E / sd
+    R = X.T @ X / T
+    v = ((X ** 2).T @ (X ** 2) / T - R ** 2) / (T - 1)
+    off = ~np.eye(len(R), dtype=bool)
+    lam = min(1.0, v[off].sum() / (R[off] ** 2).sum())
+    R = (1 - lam) * R
+    np.fill_diagonal(R, 1)
+    return R * np.outer(sd, sd), lam
+
+
+print("\n[11] 时间上的层级：1 天 = 4 个 6 小时 = 24 个小时，三个层面各自预测，再对齐")
+St = np.vstack([np.ones(24), np.kron(np.eye(4), np.ones(6)), np.eye(24)])
+
+
+def level_ses(ly, X, T, H, L, a):
+    """去季节（X 是季节虚拟变量）+ SES，对数上做，返回原单位的均值预测。"""
+    tt = np.arange(T - L, T)
+    b = np.linalg.lstsq(X[tt], ly[tt], rcond=None)[0]
+    f, l = ses(ly[tt] - X[tt] @ b, a, 0.0)
+    return np.exp(l + X[T:T + H] @ b + np.var((ly[tt] - X[tt] @ b - f)[H:]) / 2)
+
+
+err = {k: [] for k in ("基础预测", "自下而上", "WLS 对齐", "MinT 收缩对齐")}
+for a in A:
+    y, ly = a["y"], np.log(a["y"])
+    y6, y24 = y.reshape(-1, 6).sum(1), y.reshape(-1, 24).sum(1)
+    d6, d24 = np.arange(len(y6)), np.arange(len(y24))
+    X6 = np.column_stack([np.eye(4)[d6 % 4], np.eye(7)[(d6 // 4) % 7][:, 1:]])
+    X24 = np.eye(7)[d24 % 7]
+    hist = []
+    for d in range(28, 84):
+        m_, sd_ = deseason_ses(ly, d * 24, 24, "傅里叶", 4 * 168)
+        base = np.r_[level_ses(np.log(y24), X24, d, 1, 28, 0.35), level_ses(np.log(y6), X6, 4 * d, 4, 112, 0.2), np.exp(m_ + sd_ ** 2 / 2)]
+        act = St @ y[d * 24:d * 24 + 24]
+        if d &gt;= 49:
+            Eh = np.array(hist)
+            for k, f in zip(err, (base, St @ base[5:], St @ mint(St, np.diag(np.mean(Eh ** 2, 0))) @ base, St @ mint(St, shrink_cov(Eh)[0]) @ base)):
+                err[k].append(((f - act) / np.repeat([y24.mean(), y6.mean(), y.mean()], [1, 4, 24])) ** 2)
+        hist.append(act - base)
+for k, v in err.items():
+    v = np.mean(v, 0)
+    print(f"    {k:&lt;9} 相对误差的 RMSE：日 {np.sqrt(v[0]):.4f}，6 小时 {np.sqrt(v[1:5].mean()):.4f}，小时 {np.sqrt(v[5:].mean()):.4f}")
+
+# ================================================================
+print("\n[12] 成批预测，成交量层级：24 个币 × 3 家交易所 = 72 条底层序列，加上汇总共 100 条")
+NC, NE, TD = 24, 3, 294
+MKT = np.array([0.04, 0.06, 0.06, 0.05, 0.02, -0.13, -0.10])
+
+
+def sim_panel(rng):
+    """日成交量（百万美元）。返回 T×72。"""
+    size = 900 / np.arange(1, NC + 1) ** 1.7
+    share = np.array([0.6, 0.27, 0.13])
+    ar = lambda phi, sd, k: lfilter([1.0], [1, -phi], rng.normal(0, sd, (TD + 200, k)), axis=0)[200:]
+    mk = ar(0.96, 0.06, 1)                                                      # 全市场一起冷热
+    co = ar(0.985, 0.07, NC)                                                    # 每个币自己的起落
+    ex = np.cumsum(rng.normal(0, 0.012, (TD, NE)), 0) + np.arange(TD)[:, None] * np.array([-0.0006, 0.0, 0.003])   # 交易所份额漂移，第三家在扩张
+    wk = MKT[np.arange(TD) % 7][:, None] * rng.uniform(0.6, 1.6, NC)
+    noise = rng.normal(0, 1, (TD, NC, NE)) * (0.12 + 0.05 * np.arange(NC) / 6)[None, :, None] * np.array([1, 1.2, 1.5])
+    cd = rng.normal(0, 0.12, (TD, NC))                                           # 某个币当天的消息，几家交易所一起放量
+    lb = np.log(size)[None, :, None] + np.log(share)[None, None, :] + mk[:, :, None] + co[:, :, None] + ex[:, None, :] + wk[:, :, None] + cd[:, :, None] + noise
+    return np.exp(lb).reshape(TD, -1)
+
+
+S = np.vstack([np.ones(NC * NE), np.tile(np.eye(NE), NC), np.kron(np.eye(NC), np.ones(NE)), np.eye(NC * NE)])
+LEVELS = {"总量": slice(0, 1), "交易所": slice(1, 4), "币": slice(4, 28), "币 × 交易所": slice(28, 100)}
+GRID = np.array([(a, b * a, g * (1 - a), ph) for a in (0.1, 0.2, 0.35, 0.5, 0.7) for g in (0.02, 0.08, 0.2) for b, ph in ((0, 1.0), (0.1, 0.9))]).T
+
+
+def panel_forecasts(Y, origins, H=7):
+    """Y: T×n。返回 {方法: (n_origin, H, n)} 和 ETS 的一步残差（原始单位）。"""
+    n, ly = Y.shape[1], np.log(Y)
+    out = {k: np.zeros((len(origins), H, n)) for k in ("季节朴素", "STL + SES", "ETS", "全局线性")}
+    # —— ETS：对数上的季节 SES / 阻尼 HW，30 组参数一起滤波，每个起点只按过去的误差选
+    a, b, g, ph = (v[:, None] for v in GRID)
+    ini = [init_states(ly[:, i], 7) for i in range(n)]
+    l = np.tile([i[0] for i in ini], (GRID.shape[1], 1)); bb = np.zeros_like(l)
+    Ss = [np.tile([i[2][j] for i in ini], (GRID.shape[1], 1)) for j in range(7)]
+    E, snap = np.empty((origins[-1],) + l.shape), {}
+    for i in range(origins[-1]):
+        mu = l + ph * bb
+        E[i] = ly[i] - mu - Ss[i % 7]
+        l, bb = mu + a * E[i], ph * bb + b * E[i]
+        Ss[i % 7] = Ss[i % 7] + g * E[i]
+        if i + 1 in origins:
+            snap[i + 1] = (l, bb, [s.copy() for s in Ss])
+    resid = []
+    col = np.arange(n)
+    for oi, T in enumerate(origins):
+        out["季节朴素"][oi] = Y[T - 7:T]
+        pick = np.argmin(np.sum(E[14:T] ** 2, 0), 0)
+        l, bb, Ss_ = (snap[T][0][pick, col], snap[T][1][pick, col], [s[pick, col] for s in snap[T][2]])
+        sg = np.sqrt(np.mean(E[14:T][:, pick, col] ** 2, 0))
+        fit1 = np.exp(ly[14:T] - E[14:T][:, pick, col] + sg ** 2 / 2)
+        resid.append(Y[14:T] - fit1)
+        pa, pb, pg, pp = GRID[:, pick]
+        for h in range(H):
+            cum = sum(pp ** j for j in range(1, h + 2))
+            vh = sg ** 2 * (1 + sum((pa + pb * sum(pp ** j for j in range(1, q + 1))) ** 2 for q in range(1, h + 1)))
+            out["ETS"][oi, h] = np.exp(l + bb * cum + Ss_[(T + h) % 7] + vh / 2)
+        for i in range(n):                                                      # —— STL 去季节 + SES（α 固定 0.35）
+            T_, S_, R_ = stl(ly[T - 84:T, i], 7, n_s=13)
+            f, lv = ses(ly[T - 84:T, i] - S_, 0.35, ly[T - 84, i] - S_[0])
+            s2 = np.var((ly[T - 84:T, i] - S_ - f)[7:])
+            out["STL + SES"][oi, :, i] = np.exp(lv + S_[-7:] + s2 * (1 + np.arange(H) * 0.35 ** 2) / 2)
+    # —— 全局线性：所有序列共用一套系数，输入是相对 28 天均值的滞后，每个步长一个回归
+    m28 = np.array([ly[max(0, i - 28):i].mean(0) if i else ly[0] for i in range(len(ly) + 1)])
+    lag = lambda i: np.stack([ly[i - j] - m28[i] for j in (1, 2, 3, 4, 5, 6, 7, 14)] + [ly[i - 7:i].mean(0) - m28[i]], -1)
+    rows = {i: lag(i) for i in range(28, len(ly) + 1)}
+    for oi, T in enumerate(origins):
+        for h in range(H):
+            use = np.arange(28, T - h)
+            X = np.concatenate([np.column_stack([rows[i], np.tile(np.eye(7)[(i + h) % 7], (n, 1))]) for i in use])
+            t_ = np.concatenate([ly[i + h] - m28[i] for i in use])
+            be = np.linalg.solve(X.T @ X + 1e-6 * np.eye(X.shape[1]), X.T @ t_)
+            s2 = np.mean((t_ - X @ be) ** 2)
+            out["全局线性"][oi, h] = np.exp(np.column_stack([rows[T], np.tile(np.eye(7)[(T + h) % 7], (n, 1))]) @ be + m28[T] + s2 / 2)
+    out["三种平均"] = np.mean([out[k] for k in ("STL + SES", "ETS", "全局线性")], 0)                 # 先剔掉明显差的基线，再等权
+    return out, resid
+
+
+def reconcile(f, resid, how, Yhist=None):
+    if how == "基础预测（不对齐）":
+        return f
+    if how == "自下而上":
+        return f[:, 28:] @ S.T
+    if how == "自上而下":
+        p = Yhist[-28:, 28:].sum(0) / Yhist[-28:, 0].sum()
+        return np.outer(f[:, 0], p) @ S.T
+    W = {"OLS（W = I）": lambda: np.eye(100), "WLS（只用方差）": lambda: np.diag(np.mean(resid ** 2, 0)),
+         "MinT 样本协方差": lambda: resid.T @ resid / len(resid), "MinT 收缩": lambda: shrink_cov(resid)[0]}[how]()
+    return f @ mint(S, W).T @ S.T
+
+
+HOW = ["基础预测（不对齐）", "自下而上", "自上而下", "OLS（W = I）", "WLS（只用方差）", "MinT 样本协方差", "MinT 收缩"]
+origins = list(range(182, 288, 7))
+base_tab, rec_tab, short, gap, lams, sel, shared, corr, regime = {}, {}, {}, [], [], [], [], [], []
+for rep in range(4):
+    Yb = sim_panel(np.random.default_rng(1320 + rep))
+    Y = Yb @ S.T
+    scale = np.mean((Y[7:182] - Y[:175]) ** 2, 0)
+    fc_, resid = panel_forecasts(Y, origins)
+    act = np.stack([Y[T:T + 7] for T in origins])
+    for k, f in fc_.items():
+        base_tab.setdefault(k, []).append(np.mean((f - act) ** 2, (0, 1)) / scale)
+    Q = np.stack([np.mean((fc_[k] - act) ** 2, 1) / scale for k in fc_])                   # (方法, 起点, 序列)，前 4 个是单个方法
+    for nv in (1, 2, 8):                                                                  # 用第 8 个起点之前的 nv 个起点给每条序列挑方法，后 8 个起点检验
+        va, te_ = Q[:4, 8 - nv:8].mean(1), Q[:, 8:].mean(1)
+        pk, i_ = va.argmin(0), np.arange(100)
+        sel.append([nv, te_[pk, i_].mean(), te_[va.mean(1).argmin()].mean(), te_[4].mean(), te_[:4].min(0).mean()])
+        shared.append(list(fc_)[va.mean(1).argmin()])
+    corr.append(np.corrcoef([((fc_[k] - act) / np.sqrt(scale)).ravel() for k in ("STL + SES", "ETS", "全局线性")])[np.triu_indices(3, 1)].mean())
+    d7 = np.log(Y[7:]) - np.log(Y[:-7])                                                   # 检验期和训练期比：水平高多少，对数上的 7 日变化大多少
+    per_lev = lambda r: np.mean([r[s].mean() for s in LEVELS.values()])
+    regime.append([per_lev(Y[182:].mean(0) / Y[:182].mean(0)), per_lev(d7[175:].std(0) / d7[:175].std(0))])
+    g_ = fc_["ETS"][:, :, 0] - fc_["ETS"][:, :, 28:].sum(-1)                              # 总量的预测 − 分项预测之和
+    gap.append([np.mean(np.abs(g_) / fc_["ETS"][:, :, 0]), rmse(g_) / rmse(fc_["ETS"][:, :, 0] - act[:, :, 0])])
+    for how in HOW:
+        r_ = np.stack([reconcile(fc_["ETS"][o], resid[o], how, Y[:T]) for o, T in enumerate(origins)])
+        rec_tab.setdefault(how, []).append(np.mean((r_ - act) ** 2, 1) / scale)            # (起点, 序列)
+        if how.startswith(("MinT", "WLS")):
+            r2 = np.stack([reconcile(fc_["ETS"][o], resid[o][-110:], how) for o, T in enumerate(origins)])
+            short.setdefault(how, []).append(np.mean((r2 - act) ** 2, (0, 1)) / scale)
+    lams.append(np.mean([shrink_cov(r)[1] for r in resid]))
+print(f"    最大的币约是最小的 {np.median(Yb.reshape(TD, NC, NE).sum(2)[:, 0] / Yb.reshape(TD, NC, NE).sum(2)[:, -1]):.0f} 倍；4 份模拟，每份 {len(origins)} 个起点、提前 1–7 天；"
+      f"ETS 的总量预测与 72 个分项预测之和平均差 {np.mean(gap, 0)[0] * 100:.1f}%，这个差的 RMS 是总量预测误差的 {np.mean(gap, 0)[1] * 100:.0f}%")
+lev = lambda v: "  ".join(f"{np.sqrt(np.mean(np.array(v)[..., s])):.3f}" for s in LEVELS.values())
+avg = lambda v: np.mean([np.sqrt(np.mean(np.array(v)[..., s])) for s in LEVELS.values()])
+print(f"    检验期 ÷ 训练期（四层平均）：成交量水平 {np.mean(regime, 0)[0]:.2f}，对数 7 日变化的标准差 {np.mean(regime, 0)[1]:.2f}")
+print("    [基础预测] RMSSE（m = 7，分母用前 182 天）：总量 / 交易所 / 币 / 币×交易所 ｜ 四层平均")
+for k, v in base_tab.items():
+    print(f"      {k:&lt;14} {lev(v)} ｜ {avg(v):.3f}")
+print(f"    STL + SES、ETS、全局线性，三者误差的两两相关平均 {np.mean(corr):.2f}")
+sel = np.array(sel)
+for nv in (1, 2, 8):
+    r_ = np.sqrt(sel[sel[:, 0] == nv].mean(0))
+    print(f"    [选模型] 用 {nv} 个起点挑，后 8 个起点检验（100 条序列平均的 RMSSE）：逐条各挑各的 {r_[1]:.3f}；全体共用一个 {r_[2]:.3f}；三种平均 {r_[3]:.3f}；事后才知道的逐条最优 {r_[4]:.3f}")
+print(f"    全体共用时，{len(shared)} 次挑选选中的模型：{'、'.join(sorted(set(shared)))}")
+z_ = np.random.default_rng(1330).normal(size=(200_000, 6))                                # 图 13 的设定：6 个候选，共同部分方差 1，各自部分的方差平均约 0.5
+t2 = 0.5 * np.exp(0.5 * (np.arange(6) / 5 - 0.5) + 0.6 * z_ - 0.18)
+eq = lambda r: np.sqrt(np.mean(1 + r * np.sqrt(t2).mean(1) ** 2 + (1 - r) * t2.sum(1) / 36))
+print("    图 13 的设定，各模型自己那部分误差的相关 → 总误差的相关、等权平均的误差：" + "；".join(f"{r} → {(1 + r * 0.5) / 1.5:.2f}、{eq(r):.2f}" for r in (0.3, 0.5, 0.8, 0.9))
+      + f"；共用最好的一个 {np.sqrt(1 + t2.mean(0).min()):.2f}")
+print("\n[13] 对齐与评估")
+print(f"    [对齐] 都以 ETS 为基础预测；W 用约 170–270 天的一步残差估计，平均收缩强度 {np.mean(lams):.2f}")
+for k, v in rec_tab.items():
+    v2 = np.array(v).mean(1)
+    print(f"      {k:&lt;14} {lev(v2)} ｜ {avg(v2):.3f}")
+print("    [W 只用最近 110 天残差估计]")
+for k, v in short.items():
+    print(f"      {k:&lt;14} {lev(v)} ｜ {avg(v):.3f}")
+A_, B_ = np.array(rec_tab["基础预测（不对齐）"]), np.array(rec_tab["MinT 收缩"])
+dd = np.mean([(A_ - B_)[..., s].mean(-1) for s in LEVELS.values()], 0).ravel()
+print(f"    MinT 收缩比不对齐：四层平均的平方误差之差 {dd.mean():.4f}，按 {len(dd)} 个起点算标准误 {dd.std(ddof=1) / np.sqrt(len(dd)):.4f}")</code></pre>
+<p>运行输出：</p>
+<div class="code-out" id="out-e13">[1] 四条基线：40 个币的小时成交量，12 周，后 5 周做滚动起点评估（每天 0 点出发，预测未来 168 小时）
+    MASE（分母 = 前 7 周里季节朴素24 的平均绝对误差，m = 24），括号里是 40 个币之间的标准误
+    方法                1–6 小时         7–24 小时         第 2–7 天
+    历史平均         0.989 (0.021)     1.140 (0.043)     1.138 (0.038)
+    朴素           0.606 (0.024)     1.359 (0.051)     1.264 (0.055)
+    漂移           0.607 (0.024)     1.364 (0.051)     1.293 (0.053)
+    季节朴素24       0.773 (0.035)     1.061 (0.043)     1.057 (0.044)
+    季节朴素168      0.754 (0.030)     1.043 (0.040)     0.971 (0.040)
+    逐币相减，季节朴素24 − 季节朴素168：1–6 小时 0.019（标准误 0.012），7–24 小时 0.018（标准误 0.013），第 2–7 天 0.086（标准误 0.010）
+
+[2] 误差怎么记分
+    算例 1：分母 平均绝对差 2.750、平均平方差 8.250；MASE = 0.7273，RMSSE = 0.6963，MAPE = 17.14%（两天分别 14.3%、20.0%），sMAPE = 16.78%
+    对数正态（中位数 1，σ = 0.6）下，让各指标最小的常数预测：MSE 1.195，MAE 0.995，MAPE 0.695，sMAPE 0.990
+    理论值：均值 e^(σ²/2) = 1.197，中位数 1，MAPE 对应 e^(−σ²) = 0.698
+    实际值为 0 时 sMAPE：报 0.01 得 200%，报 100 也得 200%
+
+[3] 分解：经典分解、STL、多重季节 STL（在对数上做加法分解）
+    直线趋势 + 严格周期：STL 残差最大 4.4e-15，趋势最大误差 3.6e-15
+    季节形状在变、有 4 个异常日（200 次平均）：经典     季节项 RMSE 0.0742，趋势 RMSE 0.0652
+    季节形状在变、有 4 个异常日（200 次平均）：STL    季节项 RMSE 0.0644，趋势 RMSE 0.0583
+    季节形状在变、有 4 个异常日（200 次平均）：稳健 STL 季节项 RMSE 0.0276，趋势 RMSE 0.0219
+    小时成交量（对数）：趋势项里周末比平日低多少（真实水平里没有这个差别）：只按 24 小时分解 -0.207；24 + 168 小时 -0.011
+    日内项与真值的相关 0.9475，周内项 0.7497
+    季节强度 F = 1 − Var(R)/Var(S+R)：日内 0.670，周内 0.347
+
+[4] 简单指数平滑 = ARIMA(0,1,1) = 稳态卡尔曼
+    算例 2：一步预测 [10.  11.  10.5]，误差 [ 2.  -1.   4.5]，最后的水平 12.75
+    展开成加权和：权重 [0.5   0.25  0.125]（最新在前）+ 起点 0.125，结果 12.75
+    α = 0.3 的数据：SES 估出 α = 0.2828，ARIMA(0,1,1) 估出 θ = -0.7172，α − 1 = -0.7172
+    Δy 的一阶自相关：样本 -0.4825，公式 θ/(1+θ²) = -0.4698
+    C04 的稳态增益：α = 0.3 对应信噪比 q/r = α²/(1−α) = 0.1286，代回公式 K = 0.3000
+
+[5] 日活跃地址（万）：趋势会不会停？滚动起点比较（每种世界 60 条序列，训练 120 天起，提前 1–28 天；m = 7，分母用前 120 天）
+    斜率基本不变：RMSSE（第 1 周 / 第 4 周） 季节朴素7 1.075 / 3.228；季节 SES 0.877 / 2.992；Holt–Winters 0.629 / 1.054；阻尼 HW 0.674 / 1.553；AICc 自选 0.631 / 1.071
+    斜率会衰减：RMSSE（第 1 周 / 第 4 周） 季节朴素7 0.845 / 1.573；季节 SES 0.713 / 1.431；Holt–Winters 0.655 / 1.510；阻尼 HW 0.642 / 1.073；AICc 自选 0.654 / 1.508
+
+[6] 预测区间：公式与模拟
+    SES  α=0.3，σ = 4，h = 5：公式方差 21.76（标准差 4.66），模拟 21.80；系数相加 21.76
+    Holt α=0.3 β=0.1，σ = 4，h = 5：公式方差 36.16（标准差 6.01），模拟 36.12；系数相加 36.16
+    算例 2 的区间：σ = 2、α = 0.5，h = 4 的方差 7.00，标准差 2.646，95% 半宽 5.19；朴素法的方差是 16
+    95% 区间的实际覆盖率， 60 天历史，季节 SES      ：第 1 周 0.941，第 4 周 0.647
+    95% 区间的实际覆盖率， 60 天历史，Holt–Winters：第 1 周 0.919，第 4 周 0.929
+    95% 区间的实际覆盖率，180 天历史，季节 SES      ：第 1 周 0.960，第 4 周 0.646
+    95% 区间的实际覆盖率，180 天历史，Holt–Winters：第 1 周 0.926，第 4 周 0.915
+
+[7] 取对数再变回来：中位数和均值
+    算例 3：对数预测 3、σ = 0.5：直接取指数 20.09，加上 σ²/2 22.76；模拟的中位数 20.09，均值 22.78
+    Box–Cox λ = 0.3，w = 4，σ = 0.8：直接变回 13.85，二阶修正 14.49，模拟均值 14.49
+    未来 7 天合计，预测总和 / 实际总和（20 万条序列，模型写对，σ = 0.35）：直接取指数 0.924，乘 e^(σ²/2) 0.999，乘过去误差的平均倍数 0.999
+    数据 A，用小时预测加总出一天：直接取指数 0.966，乘 e^(σ²/2) 0.997
+
+[8] 日历与外部变量
+    季节项怎么估（对数 RMSE，提前 1–168 小时，40 个币）：历史长度 2 / 4 / 7 周
+      傅里叶       （ 12 个季节参数） 0.3162 / 0.3080 / 0.3063
+      168 个虚拟变量 （167 个季节参数） 0.3443 / 0.3209 / 0.3112
+      季节朴素168   （  0 个季节参数） 0.3829 / 0.3829 / 0.3829
+    日程已知的活动（对数 RMSE，活动时段 / 平时）：不告诉模型 0.641 / 0.367；加一个 0/1 变量 0.302 / 0.307
+    未来的外部变量（y = 0.4x + u，σ_u = 0.2，x 的一阶自相关 0.9）：误差标准差  公式 / 模拟
+      h =  1：偷看未来的 x 0.200 / 0.200；先预测 x 0.265 / 0.265；不用 x 0.297 / 0.297
+      h =  6：偷看未来的 x 0.200 / 0.200；先预测 x 0.393 / 0.394；不用 x 0.401 / 0.401
+      h = 24：偷看未来的 x 0.200 / 0.200；先预测 x 0.446 / 0.446；不用 x 0.446 / 0.446
+
+[9] 间歇序列：小币种每小时清算次数
+    算例 4（α = 0.2）：z = 2.480，p = 2.960；Croston 0.8378，SBA 0.7541，TSB 2.480 × 0.3323 = 0.8241；样本平均 0.6
+    Croston 的偏差（每期平均 μ/p，事件大小的均值 μ = 2，40 万次事件）：模拟 / 公式 1 + α/(2−α)·(p−1)/p；乘上 SBA 因子之后
+      p =  1.5，α = 0.1：1.0139 / 1.0175；SBA 0.9632（公式 1 − α/(2p) = 0.9667）
+      p =  1.5，α = 0.3：1.0536 / 1.0588；SBA 0.8956（公式 1 − α/(2p) = 0.9000）
+      p =    4，α = 0.1：1.0383 / 1.0395；SBA 0.9863（公式 1 − α/(2p) = 0.9875）
+      p =    4，α = 0.3：1.1291 / 1.1324；SBA 0.9598（公式 1 − α/(2p) = 0.9625）
+      p =   10，α = 0.1：1.0498 / 1.0474；SBA 0.9973（公式 1 − α/(2p) = 0.9950）
+      p =   10，α = 0.3：1.1647 / 1.1588；SBA 0.9900（公式 1 − α/(2p) = 0.9850）
+    60 个小币种：每小时为 0 的比例 0.815；后 4 周每天 0 点出发，预测未来 24 小时（每小时同一个数）
+      全报 0     MAE 0.4881  RMSE 1.2782  一天合计的预测 / 实际 0.000  一天合计的 RMSE 14.008
+      朴素       MAE 0.8030  RMSE 1.6027  一天合计的预测 / 实际 0.963  一天合计的 RMSE 27.105
+      历史平均     MAE 0.7676  RMSE 1.1620  一天合计的预测 / 实际 0.996  一天合计的 RMSE 5.733
+      SES      MAE 0.7702  RMSE 1.1904  一天合计的预测 / 实际 1.004  一天合计的 RMSE 8.447
+      Croston  MAE 0.7822  RMSE 1.1686  一天合计的预测 / 实际 1.044  一天合计的 RMSE 6.455
+      SBA      MAE 0.7673  RMSE 1.1677  一天合计的预测 / 实际 0.991  一天合计的 RMSE 6.364
+      TSB      MAE 0.7706  RMSE 1.1748  一天合计的预测 / 实际 1.003  一天合计的 RMSE 7.081
+    币种下架后又过了 200 小时（全是 0）：Croston 仍报每小时 0.307，TSB 从 0.355 降到 0.000012
+
+[10] 层级预测：1 个总量 + 2 个分项
+    G = [[ 0.4  0.6 -0.4]  [ 0.1 -0.1  0.9]]   GS = [[ 1.  0.]  [-0.  1.]]
+    对齐后 [95. 64. 31.]；分项的误差协方差 [[ 2.4 -0.4]  [-0.4  0.9]]；总量的方差 2.50
+    自下而上         结果 [90. 60. 30.]，满足 SGS = S：True，误差方差（总、A、B）[5. 4. 1.]，迹 10.000
+    自上而下 60/40   结果 [100.  60.  40.]，满足 SGS = S：False，误差方差（总、A、B）[5.  1.8 0.8]，迹 7.600
+    OLS（W = I）   结果 [96.6667 63.3333 33.3333]，满足 SGS = S：True，误差方差（总、A、B）[2.7778 2.4444 1.4444]，迹 6.667
+    MinT         结果 [95. 64. 31.]，满足 SGS = S：True，误差方差（总、A、B）[2.5 2.4 0.9]，迹 5.800
+    总量的方差取 1e8：G 变成 [[ 0.  1. -0.]  [ 0. -0.  1.]]，就是自下而上
+    随机的 W 下，2000 个满足 GS = I 的 G：最小的迹 3.0632，MinT 的迹 3.0628
+    白化后做普通最小二乘 [58.8304 39.8779]，MinT 公式 [58.8304 39.8779]
+
+[11] 时间上的层级：1 天 = 4 个 6 小时 = 24 个小时，三个层面各自预测，再对齐
+    基础预测      相对误差的 RMSE：日 0.1678，6 小时 0.2330，小时 0.3039
+    自下而上      相对误差的 RMSE：日 0.1780，6 小时 0.2449，小时 0.3039
+    WLS 对齐    相对误差的 RMSE：日 0.1665，6 小时 0.2345，小时 0.2955
+    MinT 收缩对齐 相对误差的 RMSE：日 0.1649，6 小时 0.2338，小时 0.2962
+
+[12] 成批预测，成交量层级：24 个币 × 3 家交易所 = 72 条底层序列，加上汇总共 100 条
+    最大的币约是最小的 258 倍；4 份模拟，每份 16 个起点、提前 1–7 天；ETS 的总量预测与 72 个分项预测之和平均差 3.1%，这个差的 RMS 是总量预测误差的 22%
+    检验期 ÷ 训练期（四层平均）：成交量水平 1.23，对数 7 日变化的标准差 1.09
+    [基础预测] RMSSE（m = 7，分母用前 182 天）：总量 / 交易所 / 币 / 币×交易所 ｜ 四层平均
+      季节朴素           1.439  1.660  1.302  1.466 ｜ 1.467
+      STL + SES      1.273  1.478  1.120  1.292 ｜ 1.291
+      ETS            1.229  1.387  1.052  1.176 ｜ 1.211
+      全局线性           1.261  1.405  1.032  1.138 ｜ 1.209
+      三种平均           1.223  1.395  1.046  1.172 ｜ 1.209
+    STL + SES、ETS、全局线性，三者误差的两两相关平均 0.93
+    [选模型] 用 1 个起点挑，后 8 个起点检验（100 条序列平均的 RMSSE）：逐条各挑各的 1.291；全体共用一个 1.207；三种平均 1.234；事后才知道的逐条最优 1.189
+    [选模型] 用 2 个起点挑，后 8 个起点检验（100 条序列平均的 RMSSE）：逐条各挑各的 1.244；全体共用一个 1.207；三种平均 1.234；事后才知道的逐条最优 1.189
+    [选模型] 用 8 个起点挑，后 8 个起点检验（100 条序列平均的 RMSSE）：逐条各挑各的 1.218；全体共用一个 1.207；三种平均 1.234；事后才知道的逐条最优 1.189
+    全体共用时，12 次挑选选中的模型：全局线性
+    图 13 的设定，各模型自己那部分误差的相关 → 总误差的相关、等权平均的误差：0.3 → 0.77、1.10；0.5 → 0.83、1.13；0.8 → 0.93、1.18；0.9 → 0.97、1.20；共用最好的一个 1.18
+
+[13] 对齐与评估
+    [对齐] 都以 ETS 为基础预测；W 用约 170–270 天的一步残差估计，平均收缩强度 0.24
+      基础预测（不对齐）      1.229  1.387  1.052  1.176 ｜ 1.211
+      自下而上           1.225  1.418  1.056  1.176 ｜ 1.219
+      自上而下           1.229  1.410  1.194  1.242 ｜ 1.269
+      OLS（W = I）     1.220  1.406  1.513  1.513 ｜ 1.413
+      WLS（只用方差）      1.210  1.398  1.050  1.172 ｜ 1.208
+      MinT 样本协方差     1.163  1.347  1.118  1.244 ｜ 1.218
+      MinT 收缩        1.211  1.397  1.048  1.171 ｜ 1.207
+    [W 只用最近 110 天残差估计]
+      WLS（只用方差）      1.212  1.399  1.050  1.172 ｜ 1.208
+      MinT 样本协方差     1.340  1.507  1.266  1.399 ｜ 1.378
+      MinT 收缩        1.217  1.401  1.050  1.172 ｜ 1.210
+    MinT 收缩比不对齐：四层平均的平方误差之差 0.0089，按 64 个起点算标准误 0.0265</div>
+
+<details class="verify" id="verify-e13">
+  <summary>验证：公式与数值、模拟的对照</summary>
+  <p class="verify-intro muted">每一行比较公式给出的值，和页面里当场算出或模拟出的值。标注 MC 的是蒙特卡洛模拟，会有随机误差。算例的 Python 参考值来自 <code>code/E13_forecasting_practice.py</code>。</p>
+</details>
+
+<!-- ============================ 8 误区 ============================ -->
+<h2 id="pitfalls"><span class="sec-no">8</span>常见误区</h2>
+<ol>
+  <li><strong>「误差 15%，挺准的。」</strong>没有基线，这个数没有意义，照抄上周也许就是 14%。应该把模型和基线放在同一个测试期、同一个提前量上比。</li>
+  <li><strong>「用 MAPE 选模型，大家都看得懂。」</strong>它奖励偏低的预测（图 2），波动越大偏得越多。应该用 RMSSE 或 MASE 选，百分比只用来汇报。</li>
+  <li><strong>「加上波动率以后，回测误差少了一半。」</strong>多半是回测里用了未来的真实波动率（图 8）。应该换成当时能拿到的预测值重跑。</li>
+  <li><strong>「对数上预测得很准，变回来也一定准。」</strong>取指数得到的是中位数，加总后系统性偏低（图 7）。应该乘上修正倍数，并监控预测总和与实际总和之比。</li>
+  <li><strong>「最近两个月在涨，就一直往上画。」</strong>趋势停下来以后，直线会越错越远（图 5）。应该先问它凭什么一直涨；说不出理由就带阻尼，并用远处的误差来选。</li>
+  <li><strong>「MAE 最低的就是最好的。」</strong>大多数小时是 0 时，全报 0 的 MAE 最低（图 9）。应该看平方误差，或看一天的合计。</li>
+  <li><strong>「MinT 是最优的，所以一定更准。」</strong>最优的前提是 $W$ 已知。残差只有几十天时，样本协方差会让结果变差（图 12）。应该用 WLS 或收缩，并在样本外检查。</li>
+</ol>
+
+<!-- ============================ 9 习题 ============================ -->
+<h2 id="exercises"><span class="sec-no">9</span>习题</h2>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 1</div>
+  <p>某同事交来一份小时成交量的预测方案。他试了 12 个模型，用上周这一周的 MAPE 选出最好的一个；模型里用了同一小时的波动率；报告的误差是 1 到 168 小时的平均。请指出至少四个问题，并各给一个改法。</p>
+  <details><summary>查看答案</summary>
+    <p>先按「怎么选、用什么选、用了什么信息、怎么报告」的顺序查。</p>
+    <p>（1）只用一周选模型，12 个候选里很可能挑中运气最好的：改用十个以上的滚动起点，减少候选。（2）MAPE 偏爱偏低的预测：改用 RMSSE 或 MASE。（3）同一小时的波动率在预测时还不知道：改用当时可得的预测值，或去掉它。（4）不同提前量混在一起：按 1–6 小时、7–24 小时、第 2–7 天分开报告。（5）没有基线：加上朴素和季节朴素。（6）报告的误差就是用来选模型的误差：留一段没碰过的数据做最后检验。</p>
+    <p>含义：一份预测靠不靠谱，看的是评估流程，不是模型的名字。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 2</div>
+  <p>用简单指数平滑，$\ell_0=20$，$\alpha=0.2$，三天的观测是 25、15、30。求第 3 天之后的水平、等价的 ARIMA(0,1,1) 的 $\theta$，以及 $\sigma=5$ 时提前 10 天的 95% 预测区间。</p>
+  <details><summary>查看答案</summary>
+    <p>先逐天递推，再套方差公式。</p>
+    <p>$\ell_1=20+0.2\times5=21$；$\ell_2=21+0.2\times(-6)=19.8$；$\ell_3=19.8+0.2\times10.2=21.84$。$\theta=0.2-1=-0.8$。</p>
+    <p>方差 $25\times(1+9\times0.04)=34$，标准差 5.83，区间是 $21.84\pm11.43$，约 10.4 到 33.3。</p>
+    <p>含义：$\alpha$ 小，提前 10 天的不确定性只比提前 1 天大两成不到。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 3</div>
+  <p>阻尼趋势的一个冲击过了 $k$ 天后，对观测的影响是 $c_k=\alpha+\beta(\phi+\phi^2+\dots+\phi^k)$，$0\lt\phi\lt1$。证明：$h$ 很大时，点预测会走平，但预测方差仍然随 $h$ 匀速增长。求每多一天，方差增加多少。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是看等比级数的极限。$\phi+\dots+\phi^h\to\frac{\phi}{1-\phi}$，所以点预测 $\ell_T+(\phi+\dots+\phi^h)b_T$ 趋于常数 $\ell_T+\frac{\phi}{1-\phi}b_T$。</p>
+    <p>同理 $c_k\to c_\infty=\alpha+\frac{\beta\phi}{1-\phi}$。由 $v_{h+1}-v_h=\sigma^2c_h^2$，每多一天方差增加的量趋于 $\sigma^2c_\infty^2$。取 $\alpha=0.3$，$\beta=0.1$，$\phi=0.9$，$c_\infty=1.2$，每天增加 $1.44\sigma^2$。</p>
+    <p>含义：阻尼让预测线停下来，没有让未来变得更确定，区间照样越来越宽。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 4</div>
+  <p>某链每小时手续费的对数，点预测恒为 1，误差标准差 0.4，各小时独立，单位是万美元。直接取指数再把 24 小时相加，报多少？无偏的合计应该是多少？少报的比例和小时数有关吗？</p>
+  <details><summary>查看答案</summary>
+    <p>先算单个小时的中位数和均值，再乘 24。</p>
+    <p>中位数是 $e^1=2.718$，合计 65.2。均值是 $e^{1+0.08}=2.945$，合计 70.7。少报 $1-e^{-0.08}=7.7\%$。这个比例和加多少小时无关，因为每个小时都少报同样的比例。</p>
+    <p>含义：加总不会让偏差互相抵消，它抵消的是随机误差，于是偏差反而更显眼。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag calc">计算</span>习题 5</div>
+  <p>某小币种每小时有清算的概率是 0.2，各小时独立，每次大小的均值是 2。用 $\alpha=0.2$ 的 Croston 法。求它长期平均高估的比例，以及乘上 SBA 因子之后剩下的偏差。</p>
+  <details><summary>查看答案</summary>
+    <p>$p=1/0.2=5$，直接代入近似公式。</p>
+    <p>高估的比例是 $\frac{0.2}{1.8}\times\frac45=8.9\%$。真实平均每小时 $2/5=0.4$ 次，Croston 平均报约 0.436。乘 $1-0.1=0.9$ 以后，剩下的倍数是 $1-\frac{0.2}{2\times5}=0.98$，低估 2%。</p>
+    <p>含义：偏差和事件大小无关，只由 $\alpha$ 和 $p$ 决定，所以能用一个固定的因子修正。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 6</div>
+  <p>一个总量、两个分项的基础预测是 $\hat T,\hat A,\hat B$，这里 $T$ 指总量。误差互不相关，方差是 $w_T,w_A,w_B$。记差额 $d=\hat T-\hat A-\hat B$。用「两个意见加权平均」的办法证明，MinT 的结果是 $\tilde A=\hat A+d\,\dfrac{w_A}{w_T+w_A+w_B}$，并写出 $\tilde B$ 和 $\tilde T$。</p>
+  <details><summary>查看答案</summary>
+    <p>思路：对 $A$ 有两个独立的意见，按方差的倒数加权。这就是 MinT，因为误差互不相关时，广义最小二乘就是按方差的倒数加权。$\hat T$ 和 $\hat B$ 单独都说不出 $A$ 是多少，只有相减才行，所以两个意见已经用上了全部信息。</p>
+    <p>第一个意见是 $\hat A$，方差 $w_A$。第二个是 $\hat T-\hat B=\hat A+d$，方差 $w_T+w_B$。最优的加权平均里，第二个意见的权重是 $\frac{w_A}{w_A+(w_T+w_B)}$，所以 $\tilde A=\hat A+d\,\frac{w_A}{w_T+w_A+w_B}$。交换 A 和 B，得 $\tilde B=\hat B+d\,\frac{w_B}{w_T+w_A+w_B}$。相加得 $\tilde T=\hat T-d\,\frac{w_T}{w_T+w_A+w_B}$。</p>
+    <p>代入算例 5：$d=10$，三个数各让 5、4、1。含义：谁的误差方差大，谁就多让。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag derive">推导</span>习题 7</div>
+  <p>基础预测的误差是 $\bm e=S\bm u+\bm v$，$\bm u$ 是谁也猜不到的未来，协方差是 $\Sigma$；$\bm v$ 是各层模型自己的毛病，协方差是 $W_v$，两者独立。证明：用 $W=S\Sigma S\T+W_v$ 和只用 $W_v$，算出的 MinT 矩阵 $G$ 是同一个。</p>
+  <details><summary>查看答案</summary>
+    <p>思路是不去求逆，而是比较两个优化问题的目标函数。</p>
+    <p>对任何满足 $GS=I$ 的 $G$，有 $SG(S\Sigma S\T)G\T S\T=S(GS)\Sigma(GS)\T S\T=S\Sigma S\T$。所以 $\operatorname{tr}(SGWG\T S\T)=\operatorname{tr}(S\Sigma S\T)+\operatorname{tr}(SGW_vG\T S\T)$。第一项和 $G$ 无关，所以两个问题的最小点相同。$W_v$ 可逆时，正文里多出来的那一项 $SDW_vD\T S\T$ 只有 $D=0$ 时才是 0，最小点只有一个，所以 $G$ 相同。</p>
+    <p>含义：对齐的权重只由各层模型自己的毛病决定。WLS 用的是 $W$ 的对角线；$W_v$ 是对角矩阵、各条序列的 $\kappa$ 又相同时，这条对角线和 $W_v$ 成比例，所以图 12 里 WLS 几乎最优。未来有多难猜，影响误差的大小，不影响该怎么分摊。</p>
+  </details>
+</div>
+
+<div class="exercise">
+  <div class="ex-head"><span class="tag concept">概念</span>习题 8</div>
+  <p>对下面四条序列，各选一个首选方法和一条基线，并说一句理由：（a）某大币的小时成交量，预测下一小时；（b）某链的累计地址数，预测 90 天后；（c）某小币种每小时的清算次数，这个币可能随时被下架；（d）20 个币的日成交量和它们的总和，三个部门都要看。</p>
+  <details><summary>查看答案</summary>
+    <p>先问提前多久、有没有趋势、0 多不多、要不要对得上。</p>
+    <p>（a）基线是朴素；首选去掉日内形状后的 SES，提前 1 小时最重要的是当前水平。（b）基线是漂移；首选阻尼趋势，90 天很远，直线外推风险大。（c）基线是历史平均；首选 TSB，下架以后它会自己降到 0。（d）基线是季节朴素（$m=7$）；首选每条做 ETS 再用 WLS 对齐，三个部门才能看到同一套数。</p>
+    <p>含义：选方法看的是序列的样子和决策的用途，不是方法有多新。</p>
+  </details>
+</div>
+
+<!-- ============================ 10 阅读 ============================ -->
+<h2 id="reading"><span class="sec-no">10</span>延伸阅读</h2>
+<ul>
+  <li>Hyndman &amp; Athanasopoulos, <em>Forecasting: Principles and Practice</em>（第 3 版，有在线版）：本章大部分主题的标准教材，例子多。Hyndman, Koehler, Ord &amp; Snyder (2008) <em>Forecasting with Exponential Smoothing: The State Space Approach</em>：ETS 的完整理论，含各类预测方差。</li>
+  <li>误差指标：Hyndman &amp; Koehler (2006) Another Look at Measures of Forecast Accuracy，<em>International Journal of Forecasting</em>，提出 MASE。</li>
+  <li>分解：Cleveland, Cleveland, McRae &amp; Terpenning (1990) STL，<em>Journal of Official Statistics</em>；Bandara, Hyndman &amp; Bergmeir (2021) 的 MSTL 处理多重季节性。</li>
+  <li>阻尼趋势：Gardner &amp; McKenzie (1985) Forecasting Trends in Time Series，<em>Management Science</em>。变换偏差：Duan (1983) Smearing Estimate，<em>JASA</em>。</li>
+  <li>间歇序列：Croston (1972)，<em>Operational Research Quarterly</em>；Syntetos &amp; Boylan (2005)，<em>International Journal of Forecasting</em>；Teunter, Syntetos &amp; Babai (2011)，<em>European Journal of Operational Research</em>。</li>
+  <li>层级预测：Wickramasuriya, Athanasopoulos &amp; Hyndman (2019) Optimal Forecast Reconciliation for Hierarchical and Grouped Time Series Through Trace Minimization，<em>JASA</em>；Athanasopoulos, Hyndman, Kourentzes &amp; Petropoulos (2017) Forecasting with Temporal Hierarchies，<em>European Journal of Operational Research</em>；收缩方法见 Schäfer &amp; Strimmer (2005)。</li>
+  <li>人工调整：Fildes, Goodwin, Lawrence &amp; Nikolopoulos (2009)，<em>International Journal of Forecasting</em>。大规模比较：M4 与 M5 预测竞赛的总结文章，也发表在这本期刊上。</li>
+</ul>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/python.min.js"></script>
+<script src="assets/common.js"></script>
+<script>
+SC.ready(function () {
+  const M = SC.math, F = SC.fmtTex, fx = (x, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : '—');
+  const range = n => Array.from({ length: n }, (_, i) => i), rms = xs => Math.sqrt(M.mean(xs.map(x => x * x)));
+  /* ---------- 共用：数据 ---------- */
+  const DAY = h => 0.35 * Math.cos(2 * Math.PI * (h - 15) / 24) + 0.12 * Math.cos(4 * Math.PI * (h - 15) / 24);
+  const WEEK = [0.08, 0.10, 0.10, 0.08, 0.04, -0.23, -0.17];
+  function simHourly(R, weeks, o = {}) {
+    const n = weeks * 168, sl = o.sl ?? 0.012, kw = o.kw ?? 1, phi = 0.7, su = 0.18, y = [], lv = [], D = [], W = [];
+    let l = Math.log(2), u = R.normal(0, su / Math.sqrt(1 - phi * phi));
+    for (let t = 0; t < n; t++) { l += R.normal(0, sl); if (t) u = phi * u + R.normal(0, su); const d = DAY(t % 24), w = kw * WEEK[Math.floor(t / 24) % 7]; lv.push(l); D.push(d); W.push(w); y.push(l + d + w + u); }
+    return { ly: y, lv, D, W };
+  }
+  /** 日活跃地址（万）：水平约 50，周内 ±3 左右；fade 时第 110 天后斜率衰减 */
+  function simDaily(R, n, fade, sig = 1.2) {
+    let l = 50, b = 0.25; const y = [];
+    for (let i = 0; i < n; i++) { const e = R.normal(0, sig); y.push(l + b + 20 * WEEK[i % 7] + e); l += b + 0.25 * e; b = b * (fade && i > 110 ? 0.97 : 1) + 0.004 * e; }
+    return y;
+  }
+  /* ---------- LOESS、STL、经典分解 ---------- */
+  function loess(y, q, xout, rw) {
+    const n = y.length, k = Math.min(q, n), out = new Array(xout.length);
+    for (let j = 0; j < xout.length; j++) {
+      const x = xout[j], lo = Math.max(0, Math.min(n - k, Math.round(x - (k - 1) / 2)));
+      const h = Math.max(Math.abs(lo - x), Math.abs(lo + k - 1 - x)) * (q > n ? q / n : 1) * 1.0001;
+      let s0 = 0, s1 = 0, s2 = 0, t0 = 0, t1 = 0;
+      for (let i = lo; i < lo + k; i++) { const d = i - x, a = Math.abs(d) / h; let w = 1 - a * a * a; w = w > 0 ? w * w * w * (rw ? rw[i] : 1) : 0; s0 += w; s1 += w * d; s2 += w * d * d; t0 += w * y[i]; t1 += w * d * y[i]; }
+      const det = s0 * s2 - s1 * s1; out[j] = det > 1e-10 * s0 * s0 ? (s2 * t0 - s1 * t1) / det : (s0 > 0 ? t0 / s0 : 0);
+    }
+    return out;
+  }
+  const movavg = (x, k) => { let s = 0; const o = []; for (let i = 0; i < x.length; i++) { s += x[i]; if (i >= k) s -= x[i - k]; if (i >= k - 1) o.push(s / k); } return o; };
+  const odd = v => { const c = Math.ceil(v); return c % 2 ? c : c + 1; };
+  function stl(y, m, ns, nOut) {
+    const n = y.length, nt = odd(1.5 * m / (1 - 1.5 / ns)), nl = odd(m), xs = range(n); let T = new Array(n).fill(0), S = T.slice(), rw = null;
+    for (let out = 0; out <= nOut; out++) {
+      for (let it = 0; it < 2; it++) {
+        const C = new Array(n + 2 * m).fill(0);
+        for (let j = 0; j < m; j++) { const sub = [], sw = []; for (let i = j; i < n; i += m) { sub.push(y[i] - T[i]); sw.push(rw ? rw[i] : 1); } const g = loess(sub, ns, range(sub.length + 2).map(i => i - 1), sw); g.forEach((v, i) => { C[j + i * m] = v; }); }
+        const L = loess(movavg(movavg(movavg(C, m), m), 3), nl, xs, null);
+        S = xs.map(i => C[m + i] - L[i]); T = loess(xs.map(i => y[i] - S[i]), nt, xs, rw);
+      }
+      if (out < nOut) { const r = xs.map(i => Math.abs(y[i] - T[i] - S[i])), h = 6 * M.quantile(r, 0.5) + 1e-12; rw = r.map(v => { const a = Math.min(1, v / h); return (1 - a * a) ** 2; }); }
+    }
+    return { T, S };
+  }
+  function classical(y, m) {
+    const n = y.length, w = m % 2 ? new Array(m).fill(1 / m) : [0.5 / m].concat(new Array(m - 1).fill(1 / m), [0.5 / m]), h = (w.length - 1) / 2, T = new Array(n).fill(null);
+    for (let i = h; i < n - h; i++) { let s = 0; for (let k = 0; k < w.length; k++) s += w[k] * y[i - h + k]; T[i] = s; }
+    const s = range(m).map(j => { let a = 0, c = 0; for (let i = j; i < n; i += m) if (T[i] !== null) { a += y[i] - T[i]; c++; } return a / c; }), ms = M.mean(s);
+    return { T, S: range(n).map(i => s[i % m] - ms) };
+  }
+  /* ---------- 指数平滑（误差修正写法，一个冲击） ---------- */
+  function etsRun(y, m, a, b, g, ph, st) { // st: {l, b, s[]}；返回误差与末状态
+    let l = st.l, bb = st.b; const s = st.s ? st.s.slice() : [0], E = new Array(y.length), f = new Array(y.length);
+    for (let i = 0; i < y.length; i++) { const j = st.s ? i % m : 0, mu = l + ph * bb; f[i] = mu + s[j]; const e = y[i] - f[i]; E[i] = e; l = mu + a * e; bb = ph * bb + b * e; if (st.s) s[j] += g * e; }
+    return { E, f, l, b: bb, s, n: y.length };
+  }
+  function initSt(y, m, trend) { const a = M.mean(y.slice(0, m)), c = M.mean(y.slice(m, 2 * m)), b0 = (c - a) / m; return { l: a - b0 * (m + 1) / 2, b: trend ? b0 : 0, s: range(m).map(j => (y[j] - a + y[j + m] - c) / 2) }; }
+  const etsFc = (r, m, ph, H, seas) => { let c = 0, p = 1; return range(H).map(h => { p *= ph; c += p; return r.l + r.b * c + (seas ? r.s[(r.n + h) % m] : 0); }); };
+  function etsCoef(a, b, g, ph, m, k) { let c = 0, p = 1; for (let i = 0; i < k; i++) { p *= ph; c += p; } return a + b * c + (m > 1 && k % m === 0 ? g : 0); }
+  const etsVar = (a, b, g, ph, m, h) => { let v = 1; for (let k = 1; k < h; k++) v += etsCoef(a, b, g, ph, m, k) ** 2; return v; };
+  function gridEts(y, trend, ph) { let best = null; const st = initSt(y, 7, trend);
+    for (const a of [0.05, 0.1, 0.2, 0.3, 0.45, 0.65]) for (const br of trend ? [0.01, 0.04, 0.12, 0.3] : [0]) for (const g of [0.01, 0.08, 0.2]) { const p = [a, a * br, g * (1 - a), ph], r = etsRun(y, 7, ...p, st), q = M.sum(r.E.map(e => e * e)); if (!best || q < best.q) best = { q, p, r }; } return best; }
+  /* ---------- Croston / TSB ---------- */
+  function croston(y, a) { let z = null, p = null, gap = 0; return y.map(v => { gap++; if (v > 0) { if (z === null) { z = v; p = gap; } else { z += a * (v - z); p += a * (gap - p); } gap = 0; } return z === null ? null : [z, p]; }); }
+  function tsb(y, a, b) { const k = y.findIndex(v => v > 0); let z = y[k], q = 1 / (k + 1); return y.map((v, i) => { if (i < k) return null; if (i > k) { q += b * ((v > 0 ? 1 : 0) - q); if (v > 0) z += a * (v - z); } return [z, q]; }); }
+  /* ---------- 小矩阵 ---------- */
+  const tr = A => A[0].map((_, j) => A.map(r => r[j])), mul = (A, B) => { const Bt = tr(B); return A.map(r => Bt.map(c => { let s = 0; for (let i = 0; i < r.length; i++) s += r[i] * c[i]; return s; })); }, eye = n => range(n).map(i => range(n).map(j => (i === j ? 1 : 0)));
+  function solveM(A, B) { const n = A.length, a = A.map((r, i) => r.concat(B[i])), w = a[0].length; for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r; [a[c], a[p]] = [a[p], a[c]]; const d = a[c][c]; for (let k = c; k < w; k++) a[c][k] /= d; for (let r = 0; r < n; r++) if (r !== c && a[r][c] !== 0) { const f = a[r][c]; for (let k = c; k < w; k++) a[r][k] -= f * a[c][k]; } } return a.map(r => r.slice(n)); }
+  const mintG = (S, W) => { const X = solveM(W, S), St = tr(S); return solveM(mul(St, X), tr(X)); };
+  const axis = (t, o = {}) => Object.assign({ title: { text: t } }, o);
+
+  /* ====================== 图 1：四条基线 ====================== */
+  {
+    const s = { kw: 1, sl: 1.2, d: 60 }, ro = SC.readout('ro-base'), NAMES = ['历史平均', '朴素', '漂移', '季节朴素 24', '季节朴素 168'], BK = [['1–6 小时', 0, 6], ['7–24 小时', 6, 24], ['第 2–7 天', 24, 168]];
+    const fc = (y, T, H) => { const m = M.mean(y.slice(T - 672, T)), g = (y[T - 1] - y[0]) / (T - 1); return [range(H).map(() => m), range(H).map(() => y[T - 1]), range(H).map(h => y[T - 1] + (h + 1) * g), range(H).map(h => y[T - 24 + h % 24]), range(H).map(h => y[T - 168 + h % 168])]; };
+    function run() { const R = SC.rng(s.seed); s.C = range(12).map(() => simHourly(R, 12, { kw: s.kw, sl: s.sl / 100 }).ly.map(Math.exp)); const acc = NAMES.map(() => BK.map(() => []));
+      for (const y of s.C) { let sc = 0; for (let t = 24; t < 1176; t++) sc += Math.abs(y[t] - y[t - 24]); sc /= 1152;
+        for (let T = 1176; T <= 1848; T += 48) fc(y, T, 168).forEach((f, k) => BK.forEach(([, a, b], j) => { let e = 0; for (let h = a; h < b; h++) e += Math.abs(y[T + h] - f[h]); acc[k][j].push(e / (b - a) / sc); })); }
+      s.res = acc.map(r => r.map(M.mean)); }
+    const seed = SC.seedControl('ctl-base', { seed: 1301, fixed: false, onResample: () => { s.seed = seed.seed(); run(); upd(); } });
+    SC.slider('ctl-base', { label: '周内起伏的强度', min: 0, max: 2, step: 0.25, value: 1, onInput: v => { s.kw = v; run(); upd(); } });
+    SC.slider('ctl-base', { label: '水平漂移（每小时 %）', min: 0, max: 4, step: 0.2, value: 1.2, onInput: v => { s.sl = v; run(); upd(); } });
+    SC.slider('ctl-base', { label: '左图从第几天出发', min: 49, max: 77, step: 1, value: 60, onInput: v => { s.d = v; upd(); } });
+    s.seed = 1301; run();
+    const c1 = SC.chart('ch-base-a', P => { const y = s.C[0], T = s.d * 24, f = fc(y, T, 168), h = range(168).map(i => i + 1);
+      return { data: [{ x: M.range(-168, 169), y: y.slice(T - 168, T + 168).concat(), mode: 'lines', name: '实际', line: { color: P.ink2, width: 1.3 } }].concat([1, 3, 4].map((k, i) => ({ x: h, y: f[k], mode: 'lines', name: NAMES[k], line: { color: P.c[i], width: 1.8 } }))),
+        layout: { xaxis: axis('离出发时刻的小时数'), yaxis: axis('小时成交量（百万美元）', { rangemode: 'tozero' }), shapes: [{ type: 'line', x0: 0, x1: 0, yref: 'paper', y0: 0, y1: 1, line: { color: P.axis, dash: 'dash' } }] } }; });
+    const c2 = SC.chart('ch-base-b', P => ({ data: NAMES.map((n, k) => ({ x: BK.map(b => b[0]), y: s.res[k], type: 'bar', name: n, marker: { color: [P.ink2, P.c[0], P.c[3], P.c[1], P.c[2]][k] }, hovertemplate: `${n}<br>%{x}：%{y:.3f}<extra></extra>` })),
+      layout: { barmode: 'group', xaxis: axis('提前多久'), yaxis: axis('MASE（越低越好）', { rangemode: 'tozero' }), shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.axis, dash: 'dot' } }] } }));
+    function upd() { c1.update(); c2.update(); const b = BK.map((_, j) => { const v = s.res.map(r => r[j]); const k = v.indexOf(Math.min(...v)); return `${BK[j][0]}：${NAMES[k]} $${fx(v[k])}$`; }); ro.set(`每一段误差最小的基线 &nbsp;·&nbsp; ${b.join(' &nbsp;·&nbsp; ')}`); }
+    upd();
+  }
+
+  /* ====================== 图 2：误差指标鼓励你报几倍 ====================== */
+  {
+    const s = { sg: 0.6, k: 0.7 }, ro = SC.readout('ro-met'), Z = M.linspace(-6, 6, 601), PZ = Z.map(z => M.normPdf(z) * 0.02), KS = M.linspace(0.2, 2.6, 121), NM = ['平方误差（RMSSE）', '绝对误差（MASE）', 'MAPE', 'sMAPE'];
+    const L = (k, sg) => { let a = 0, b = 0, c = 0, d = 0; for (let i = 0; i < Z.length; i++) { const y = Math.exp(sg * Z[i]), e = Math.abs(y - k), p = PZ[i]; a += p * e * e; b += p * e; c += p * e / y; d += p * 2 * e / (y + k); } return [Math.sqrt(a), b, c, d]; };
+    const opt = sg => [Math.exp(sg * sg / 2), 1, Math.exp(-sg * sg), 1];
+    SC.slider('ctl-met', { label: '波动 $\\sigma$（对数标准差）', min: 0.2, max: 0.9, step: 0.05, value: 0.6, onInput: v => { s.sg = v; upd(); } });
+    SC.slider('ctl-met', { label: '报中位数的几倍 $k$', min: 0.2, max: 2.6, step: 0.02, value: 0.7, onInput: v => { s.k = v; upd(); } });
+    const ch = SC.chart('ch-met', P => { const V = KS.map(k => L(k, s.sg)), o = opt(s.sg), mn = o.map((k, j) => L(k, s.sg)[j]);
+      return { data: NM.map((n, j) => ({ x: KS, y: V.map(v => v[j] / mn[j]), mode: 'lines', name: n, line: { color: P.c[j], width: 2.4, dash: j === 3 ? 'dash' : 'solid' } })).concat([{ x: o, y: [1, 1, 1, 1], mode: 'markers', name: '各自的最低点', marker: { color: NM.map((_, j) => P.c[j]), size: 11, line: { color: P.surface, width: 1.5 } } }]),
+        layout: { xaxis: axis('预测 = 中位数的几倍 k'), yaxis: axis('平均损失 ÷ 该指标的最低值', { range: [0.97, 2.2] }), shapes: [{ type: 'line', x0: s.k, x1: s.k, yref: 'paper', y0: 0, y1: 1, line: { color: P.ink2, dash: 'dot' } }] } }; });
+    function upd() { ch.update(); const o = opt(s.sg), v = L(s.k, s.sg), mn = o.map((k, j) => L(k, s.sg)[j]); ro.set(`最划算的报法：平方误差 $${fx(o[0], 3)}$，绝对误差 $1$，MAPE $${fx(o[2], 3)}$，sMAPE $1$ &nbsp;·&nbsp; 报 $k=${fx(s.k)}$ 时，比各自最低值多付：${NM.map((n, j) => `${n} $${fx((v[j] / mn[j] - 1) * 100, 1)}\\%$`).join('，')}`); }
+    upd();
+  }
+
+  /* ====================== 图 3：分解 ====================== */
+  {
+    const s = { d: 'day', m: 'rob', ns: 9, k: 4 }, ro = SC.readout('ro-stl');
+    function gen() { const R = SC.rng(s.seed);
+      if (s.d === 'day') { const n = 140, T = [], S = [], y = []; for (let i = 0; i < n; i++) { T.push(3 + 0.25 * Math.sin(2 * Math.PI * i / n * 1.3)); S.push(1.5 * (1 + 1.2 * i / n) * WEEK[i % 7]); y.push(T[i] + S[i] + R.normal(0, 0.06)); }
+        const bad = R.shuffle(M.range(10, 130)).slice(0, 8), sg = bad.map(() => (R.bernoulli(0.5) ? 1 : -1)); bad.slice(0, s.k).forEach((i, j) => (y[i] += sg[j])); s.D = { y, T, S: [S], bad: bad.slice(0, s.k) }; }
+      else { const a = simHourly(R, 7), y = a.ly.slice(), bad = R.shuffle(M.range(100, 1070)).slice(0, 8); bad.slice(0, s.k).forEach(i => { for (let j = 0; j < 6; j++) y[i + j] += 1.2 * Math.exp(-j / 3); }); s.D = { y, T: a.lv, S: [a.D, a.W], bad: bad.slice(0, s.k) }; } }
+    function fit() { const y = s.D.y, one = (z, m) => (s.m === 'cls' ? classical(z, m) : stl(z, m, s.ns, s.m === 'rob' ? (s.d === 'day' ? 5 : 2) : 0));
+      if (s.d === 'day') { const r = one(y, 7); s.fit = { T: r.T, S: [r.S] }; } else if (s.d === 'h24') { const r = one(y, 24); s.fit = { T: r.T, S: [r.S] }; }
+      else { let S1 = y.map(() => 0), S2 = S1, r; for (let k = 0; k < 2; k++) { r = one(y.map((v, i) => v - S2[i]), 24); S1 = r.S; r = one(y.map((v, i) => v - S1[i]), 168); S2 = r.S; } s.fit = { T: r.T, S: [S1, S2] }; }
+      s.R = y.map((v, i) => (s.fit.T[i] === null ? null : v - s.fit.T[i] - M.sum(s.fit.S.map(q => q[i])))); }
+    const seed = SC.seedControl('ctl-stl', { seed: 7, fixed: false, onResample: () => { s.seed = seed.seed(); gen(); upd(); } }); s.seed = 7;
+    SC.segmented('ctl-stl', { label: '数据', options: [{ value: 'day', label: '日数据，周期 7' }, { value: 'h24', label: '小时数据，只按 24' }, { value: 'h2', label: '小时数据，24 + 168' }], value: 'day', onChange: v => { s.d = v; gen(); upd(); } });
+    SC.segmented('ctl-stl', { label: '方法', options: [{ value: 'cls', label: '经典分解' }, { value: 'stl', label: 'STL' }, { value: 'rob', label: '稳健 STL' }], value: 'rob', onChange: v => { s.m = v; upd(); } });
+    SC.slider('ctl-stl', { label: '季节窗口 $n_s$', min: 5, max: 41, step: 2, value: 9, onInput: v => { s.ns = v; upd(); } });
+    SC.slider('ctl-stl', { label: '异常点个数', min: 0, max: 8, step: 1, value: 4, onInput: v => { s.k = v; gen(); upd(); } });
+    gen(); fit();
+    const ch = SC.chart('ch-stl', P => { const n = s.D.y.length, x = s.d === 'day' ? range(n) : range(n).map(i => i / 24), two = s.d === 'h2', ln = (y, ax, name, col, w = 1.4, dash) => ({ x, y, yaxis: ax, mode: 'lines', name, showlegend: false, line: { color: col, width: w, dash }, connectgaps: false });
+      const doms = two ? [[0.82, 1], [0.62, 0.79], [0.41, 0.58], [0.2, 0.37], [0, 0.16]] : [[0.78, 1], [0.52, 0.74], [0.26, 0.48], [0, 0.22]], lab = two ? ['原始', '趋势', '日内', '周内', '残差'] : ['原始', '趋势', '季节', '残差'];
+      const trueS = s.d === 'h24' ? [s.D.S[0]] : s.D.S, data = [ln(s.D.y, 'y', '原始（对数）', P.ink2, 1.1), ln(s.D.T, 'y2', '真实', P.c[1], 2.2), ln(s.fit.T, 'y2', '估计', P.c[0], 1.6)];
+      s.fit.S.forEach((q, i) => data.push(ln(trueS[i], `y${3 + i}`, '真实', P.c[1], 1.8), ln(q, `y${3 + i}`, '估计', P.c[0], 1.2)));
+      data.push({ x, y: s.R, yaxis: `y${3 + s.fit.S.length}`, mode: 'markers', name: '残差', showlegend: false, marker: { size: s.d === 'day' ? 4 : 2.2, color: P.c[2] } });
+      data.push({ x: [null], y: [null], mode: 'lines', name: '真实', line: { color: P.c[1], width: 2.4 } }, { x: [null], y: [null], mode: 'lines', name: '估计', line: { color: P.c[0], width: 2 } });
+      const ax = SC.baseAxis(P), layout = { xaxis: axis('天', { anchor: `y${lab.length}` }), margin: { l: 66 } };
+      lab.forEach((t, i) => (layout[i ? `yaxis${i + 1}` : 'yaxis'] = SC.deepMerge(ax, { domain: doms[i], title: { text: t, font: { size: 12, color: P.ink2 } }, nticks: 4, tickfont: { size: 10, color: P.ink2 } })));
+      return { data, layout }; });
+    function upd() { fit(); ch.update(); const n = s.D.y.length, bad = new Set(s.D.bad), ok = range(n).filter(i => s.fit.T[i] !== null && !(s.d === 'day' && bad.has(i))), er = (a, b) => rms(ok.map(i => a[i] - b[i])); let msg = `趋势误差 RMSE $${fx(er(s.fit.T, s.D.T), 4)}$`;
+      if (s.d === 'day') msg += `，季节误差 $${fx(er(s.fit.S[0], s.D.S[0]), 4)}$`; else { const we = ok.filter(i => Math.floor(i / 24) % 7 >= 5), wd = ok.filter(i => Math.floor(i / 24) % 7 < 5), g = I => M.mean(I.map(i => s.fit.T[i] - s.D.T[i])); msg += ` &nbsp;·&nbsp; 趋势项里周末比平日低 $${fx(g(wd) - g(we), 3)}$（真实趋势里没有这个差别）`; }
+      const miss = n - s.fit.T.filter(v => v !== null).length; ro.set(msg + (miss ? ` &nbsp;·&nbsp; 两端共 ${miss} 个点没有趋势` : '')); }
+    upd();
+  }
+
+  /* ====================== 图 4：SES ====================== */
+  {
+    const s = { a: 0.3, a0: 0.3, v: 'w' }, ro = SC.readout('ro-ses'), N = 150;
+    const gen = () => { const R = SC.rng(s.seed); s.z = range(N).map(() => R.normal(0, 2)); };
+    const make = () => { let l = 50; s.y = s.z.map(e => { const v = l + e; l += s.a0 * e; return v; }); };
+    const run = a => { let l = s.y[0], q = 0; const f = [null]; for (let i = 1; i < N; i++) { f.push(l); const e = s.y[i] - l; if (i > 10) q += e * e; l += a * e; } return { f, l, r: Math.sqrt(q / (N - 11)) }; };
+    const seed = SC.seedControl('ctl-ses', { seed: 4, fixed: false, onResample: () => { s.seed = seed.seed(); gen(); make(); upd(); } }); s.seed = 4; gen(); make();
+    SC.slider('ctl-ses', { label: '你用的 $\\alpha$', min: 0.02, max: 1, step: 0.02, value: 0.3, onInput: v => { s.a = v; upd(); } });
+    SC.slider('ctl-ses', { label: '生成数据的 $\\alpha_0$', min: 0, max: 1, step: 0.05, value: 0.3, onInput: v => { s.a0 = v; make(); upd(); } });
+    SC.segmented('ctl-ses', { label: '右图', options: [{ value: 'w', label: '权重' }, { value: 'e', label: '一步误差随 $\\alpha$ 变化' }], value: 'w', onChange: v => { s.v = v; upd(); } });
+    const c1 = SC.chart('ch-ses-a', P => { const r = run(s.a); return { data: [{ x: range(N).map(i => i - N + 1), y: s.y, mode: 'lines+markers', name: '观测', marker: { size: 3.5, color: P.ink2 }, line: { color: SC.alpha(P.ink2, 0.45), width: 1 } }, { x: range(N).map(i => i - N + 1), y: r.f, mode: 'lines', name: '一步预测', line: { color: P.c[0], width: 2 } }, { x: [1, 20], y: [r.l, r.l], mode: 'lines', name: '往后的预测', line: { color: P.c[1], width: 2.6 } }], layout: { xaxis: axis('天（0 = 今天）'), yaxis: axis('日活跃地址（万）') } }; });
+    const AS = M.linspace(0.02, 1, 50);
+    const c2 = SC.chart('ch-ses-b', P => (s.v === 'w' ? { data: [{ x: range(25), y: range(25).map(k => s.a * (1 - s.a) ** k), type: 'bar', name: '权重', marker: { color: P.c[0] }, hovertemplate: '%{x} 天前：%{y:.4f}<extra></extra>' }], layout: { xaxis: axis('几天前的观测 k'), yaxis: axis('权重 α(1−α)^k', { range: [0, Math.max(0.35, s.a * 1.08)] }) } }
+      : (() => { const e = AS.map(a => run(a).r), i = e.indexOf(Math.min(...e)); return { data: [{ x: AS, y: e, mode: 'lines', name: '一步误差 RMSE', line: { color: P.c[0], width: 2.4 } }, { x: [AS[i]], y: [e[i]], mode: 'markers', name: '最低点', marker: { color: P.c[1], size: 11 } }, { x: [s.a], y: [run(s.a).r], mode: 'markers', name: '你用的 α', marker: { color: P.c[2], size: 11, symbol: 'diamond' } }], layout: { xaxis: axis('α'), yaxis: axis('一步预测 RMSE（万）') } }; })()));
+    function upd() { c1.update(); c2.update(); const a = s.a, th = a - 1, e = AS.map(v => run(v).r), i = e.indexOf(Math.min(...e)); ro.set(`$\\alpha=${fx(a)}$：等价的 ARIMA(0,1,1) 有 $\\theta=${fx(th)}$，等价的信噪比 $q/r=${a < 1 ? F(a * a / (1 - a), 3) : '\\infty'}$，半衰期 $${a < 1 ? fx(Math.log(0.5) / Math.log(1 - a), 1) : '0'}$ 天 &nbsp;·&nbsp; 一步误差 $${fx(run(a).r, 3)}$，这份数据上误差最小的 $\\alpha=${fx(AS[i])}$`); }
+    upd();
+  }
+
+  /* ====================== 图 5：趋势要不要外推 ====================== */
+  {
+    const s = { w: 'keep', ph: 0.94, H: 56 }, ro = SC.readout('ro-holt'), T = 134, H = 56, NM = ['季节朴素 7', '季节 SES', 'Holt–Winters', '阻尼 HW'];
+    const fcs = (y, ph) => { const p = y.slice(0, T), a = gridEts(p, false, 1), b = gridEts(p, true, 1), c = gridEts(p, true, ph); return [range(H).map(h => p[T - 7 + h % 7]), etsFc(a.r, 7, 1, H, true), etsFc(b.r, 7, 1, H, true), etsFc(c.r, 7, ph, H, true)]; };
+    function gen() { const R = SC.rng(s.seed), fade = s.w === 'fade'; s.Y = range(30).map(() => simDaily(R, T + H, fade)); run(); }
+    function run() { const acc = NM.map(() => new Array(8).fill(0)); s.Y.forEach((y, i) => { const f = fcs(y, s.ph); if (!i) s.f = f; let sc = 0; for (let t = 7; t < T; t++) sc += (y[t] - y[t - 7]) ** 2; sc /= T - 7; f.forEach((g, k) => { for (let h = 0; h < H; h++) acc[k][Math.floor(h / 7)] += (y[T + h] - g[h]) ** 2 / sc / 7 / s.Y.length; }); }); s.acc = acc.map(r => r.map(Math.sqrt)); }
+    const seed = SC.seedControl('ctl-holt', { seed: 5, fixed: false, onResample: () => { s.seed = seed.seed(); gen(); upd(); } }); s.seed = 5;
+    SC.segmented('ctl-holt', { label: '真实的趋势', options: [{ value: 'keep', label: '一直涨下去' }, { value: 'fade', label: '慢慢停下来' }], value: 'keep', onChange: v => { s.w = v; gen(); upd(); } });
+    SC.slider('ctl-holt', { label: '阻尼系数 $\\phi$', min: 0.8, max: 0.99, step: 0.01, value: 0.94, onInput: v => { s.ph = v; run(); upd(); } });
+    gen(); const col = P => [P.ink2, P.c[3], P.c[0], P.c[1]];
+    const c1 = SC.chart('ch-holt-a', P => ({ data: [{ x: range(T + H).map(i => i - T + 1).slice(70), y: s.Y[0].slice(70), mode: 'lines', name: '实际', line: { color: SC.alpha(P.ink2, 0.6), width: 1.3 } }].concat([1, 2, 3].map(k => ({ x: range(H).map(h => h + 1), y: s.f[k], mode: 'lines', name: NM[k], line: { color: col(P)[k], width: 2 } }))), layout: { xaxis: axis('天（0 = 出发日）'), yaxis: axis('日活跃地址（万）'), shapes: [{ type: 'line', x0: 0.5, x1: 0.5, yref: 'paper', y0: 0, y1: 1, line: { color: P.axis, dash: 'dash' } }] } }));
+    const c2 = SC.chart('ch-holt-b', P => ({ data: NM.map((n, k) => ({ x: range(8).map(i => i + 1), y: s.acc[k], mode: 'lines+markers', name: n, line: { color: col(P)[k], width: 2.2, dash: k ? 'solid' : 'dash' } })), layout: { xaxis: axis('提前第几周', { dtick: 1 }), yaxis: axis('RMSSE（30 条序列平均）', { rangemode: 'tozero' }) } }));
+    function upd() { c1.update(); c2.update(); ro.set(`30 条序列平均的 RMSSE，第 1 周 / 第 8 周：${NM.map((n, k) => `${n} $${fx(s.acc[k][0])}/${fx(s.acc[k][7])}$`).join('，')} &nbsp;·&nbsp; $\\phi=${fx(s.ph)}$ 时斜率的贡献封顶在 $\\phi/(1-\\phi)=${fx(s.ph / (1 - s.ph), 1)}$ 天`); }
+    upd();
+  }
+
+  /* ====================== 图 6：预测区间 ====================== */
+  {
+    const s = { k: 'ses', a: 0.3, b: 0.1, h: 5 }, ro = SC.readout('ro-pi'), H = 28, SG = 4, NP = 3000;
+    const par = () => { const b = Math.min(s.b, s.a); return ({ ses: [s.a, 0, 0, 1, 1], holt: [s.a, b, 0, 1, 1], damp: [s.a, b, 0, 0.9, 1], hw: [s.a, 0, 0.5 * (1 - s.a), 1, 7] })[s.k]; };
+    function sim() { const R = SC.rng(s.seed), [a, b, g, ph, m] = par(), X = range(H).map(() => new Array(NP)); s.paths = [];
+      for (let q = 0; q < NP; q++) { let l = 0, bb = 0; const se = new Array(m).fill(0), pt = []; for (let h = 0; h < H; h++) { const e = R.normal(0, SG), mu = l + ph * bb, v = mu + se[h % m] + e; X[h][q] = v; l = mu + a * e; bb = ph * bb + b * e; se[h % m] += g * e; if (q < 25) pt.push(v); } if (q < 25) s.paths.push(pt); }
+      s.sd = X.map(v => M.sd(v)); s.cov = X.map((v, h) => { const w = 1.96 * SG * Math.sqrt(etsVar(...par(), h + 1)); return v.filter(x => Math.abs(x) <= w).length / NP; }); }
+    const seed = SC.seedControl('ctl-pi', { seed: 6, fixed: false, onResample: () => { s.seed = seed.seed(); upd(true); } }); s.seed = 6;
+    SC.segmented('ctl-pi', { label: '模型', options: [{ value: 'ses', label: 'SES' }, { value: 'holt', label: 'Holt' }, { value: 'damp', label: '阻尼（$\\phi=0.9$）' }, { value: 'hw', label: '季节 SES（周期 7）' }], value: 'ses', onChange: v => { s.k = v; upd(true); } });
+    SC.slider('ctl-pi', { label: '$\\alpha$', min: 0, max: 1, step: 0.05, value: 0.3, onInput: v => { s.a = v; upd(true); } });
+    SC.slider('ctl-pi', { label: '$\\beta$（斜率的更新系数）', min: 0, max: 0.3, step: 0.02, value: 0.1, onInput: v => { s.b = v; upd(true); } });
+    SC.slider('ctl-pi', { label: '提前几天 $h$', min: 1, max: 28, step: 1, value: 5, onInput: v => { s.h = v; upd(false); } });
+    sim(); const hs = range(H).map(i => i + 1), vf = () => hs.map(h => Math.sqrt(etsVar(...par(), h)) * SG);
+    const c1 = SC.chart('ch-pi-a', P => { const w = vf().map(v => 1.96 * v); return { data: [{ x: hs.concat(hs.slice().reverse()), y: w.concat(w.slice().reverse().map(v => -v)), mode: 'lines', fill: 'toself', fillcolor: SC.alpha(P.c[1], 0.2), line: { width: 0 }, name: '95% 区间（公式）', hoverinfo: 'skip' }].concat(s.paths.map((p, i) => ({ x: hs, y: p, mode: 'lines', line: { color: SC.alpha(P.ink2, 0.4), width: 1 }, name: '可能的未来', showlegend: i === 0, hoverinfo: 'skip' })), [{ x: hs, y: hs.map(() => 0), mode: 'lines', name: '点预测', line: { color: P.c[1], width: 2.4 } }]), layout: { xaxis: axis('提前几天 h'), yaxis: axis('实际 − 点预测（万）') } }; });
+    const c2 = SC.chart('ch-pi-b', P => ({ data: [{ x: hs, y: vf(), mode: 'lines', name: '公式', line: { color: P.c[1], width: 2.6 } }, { x: hs, y: s.sd, mode: 'markers', name: `模拟（${NP} 条路径）`, marker: { color: P.c[0], size: 7 } }, { x: hs, y: hs.map(h => SG * Math.sqrt(h)), mode: 'lines', name: '朴素法 σ√h', line: { color: P.ink2, dash: 'dash', width: 1.6 } }], layout: { xaxis: axis('提前几天 h'), yaxis: axis('预测误差的标准差（万）', { rangemode: 'tozero' }), shapes: [{ type: 'line', x0: s.h, x1: s.h, yref: 'paper', y0: 0, y1: 1, line: { color: P.axis, dash: 'dot' } }] } }));
+    function upd(re) { if (re) sim(); c1.update(); c2.update(); const v = SG * SG * etsVar(...par(), s.h); ro.set(`$\\sigma=4$，$h=${s.h}$：公式方差 $${fx(v)}$，标准差 $${fx(Math.sqrt(v))}$，模拟 $${fx(s.sd[s.h - 1])}$，朴素法 $${fx(SG * Math.sqrt(s.h))}$ &nbsp;·&nbsp; 模拟里落在 95% 区间内的比例 $${fx(s.cov[s.h - 1] * 100, 1)}\\%$`); }
+    upd(false);
+  }
+
+  /* ====================== 图 7：变换回来的偏差 ====================== */
+  {
+    const s = { sg: 0.5, n: 24 }, ro = SC.readout('ro-bt'), NR = 4000;
+    const seed = SC.seedControl('ctl-bt', { seed: 8, fixed: false, onResample: () => { s.seed = seed.seed(); sim(); upd(); } }); s.seed = 8;
+    SC.slider('ctl-bt', { label: '对数预测的标准差 $\\sigma$', min: 0.1, max: 1, step: 0.05, value: 0.5, onInput: v => { s.sg = v; upd(); } });
+    SC.slider('ctl-bt', { label: '把几个小时加起来 $N$', min: 1, max: 168, step: 1, value: 24, onInput: v => { s.n = v; sim(); upd(); } });
+    function sim() { const R = SC.rng(s.seed); s.z = range(NR).map(() => { const o = new Float64Array(s.n); for (let i = 0; i < s.n; i++) o[i] = R.normal(); return o; }); } sim();
+    const c1 = SC.chart('ch-bt-a', P => { const mu = 3, x = M.linspace(0.3, 80, 400), pdf = x.map(v => M.normPdf(Math.log(v), mu, s.sg) / v), md = Math.exp(mu), mn = Math.exp(mu + s.sg ** 2 / 2), top = Math.max(...pdf); const vl = (v, n, c, dash) => ({ x: [v, v], y: [0, top * 1.05], mode: 'lines', name: n, line: { color: c, width: 2.2, dash } });
+      return { data: [{ x, y: pdf, mode: 'lines', name: '成交量的分布', line: { color: P.ink2, width: 2 }, fill: 'tozeroy', fillcolor: SC.alpha(P.ink2, 0.1) }, vl(md, '直接取指数 = 中位数', P.c[0]), vl(mn, '均值', P.c[1], 'dash')], layout: { xaxis: axis('小时成交量（百万美元）', { range: [0, 80] }), yaxis: axis('密度', { rangemode: 'tozero' }) } }; });
+    const c2 = SC.chart('ch-bt-b', P => { const r = s.z.map(o => { let q = 0; for (let i = 0; i < o.length; i++) q += Math.exp(s.sg * o[i]); return q / o.length; }); s.over = r.filter(v => v > 1).length / NR; const hi = Math.min(4, M.quantile(r, 0.995) * 1.1), lo = Math.min(0.9, M.quantile(r, 0.002) * 0.9), h = M.histogram(r, lo, hi, 50), top = Math.max(...h.density), m = Math.exp(s.sg ** 2 / 2);
+      return { data: [{ x: h.centers, y: h.density, type: 'bar', name: '实际合计 ÷ 预测合计', marker: { color: SC.alpha(P.c[0], 0.55) } }, { x: [1, 1], y: [0, top * 1.05], mode: 'lines', name: '没有偏差的位置 1', line: { color: P.ink2, width: 2 } }, { x: [m, m], y: [0, top * 1.05], mode: 'lines', name: 'e^(σ²/2)', line: { color: P.c[1], width: 2.2, dash: 'dash' } }], layout: { bargap: 0.02, xaxis: axis(`实际 ÷ 预测（${s.n} 小时合计，直接取指数）`), yaxis: axis('密度') } }; });
+    function upd() { c1.update(); c2.update(); const m = Math.exp(s.sg ** 2 / 2); ro.set(`对数预测是 3：直接取指数 $${fx(Math.exp(3))}$，乘上 $e^{\\sigma^2/2}=${fx(m, 3)}$ 后 $${fx(Math.exp(3) * m)}$ &nbsp;·&nbsp; ${s.n} 小时合计：实际比「直接取指数」的预测高的次数占 $${fx(s.over * 100, 0)}\\%$，平均低估 $${fx((1 - 1 / m) * 100, 1)}\\%$`); }
+    upd();
+  }
+
+  /* ====================== 图 8：未来取值未知的外部变量 ====================== */
+  const xregVar = (be, rh, su, h) => { const q = be * be * (1 - rh * rh), r = su * su, c = q - r * (1 - rh * rh), Pm = (c + Math.sqrt(c * c + 4 * q * r)) / 2, P = Pm * r / (Pm + r), f = be * be * (1 - rh ** (2 * h)); return { a: r, b: r + f, c: r + f + rh ** (2 * h) * P, K: Pm / (Pm + r) }; };
+  function xregSim(R, be, rh, su, N, hs) { const x = [R.normal()], y = []; for (let t = 1; t < N; t++) x.push(rh * x[t - 1] + Math.sqrt(1 - rh * rh) * R.normal()); for (let t = 0; t < N; t++) y.push(be * x[t] + R.normal(0, su)); const K = xregVar(be, rh, su, 1).K; let m = 0; const f = y.map(v => { m = rh * m; m += K * (v - m); return m; });
+    return hs.map(h => { let a = 0, b = 0, c = 0, n = 0; for (let t = 200; t + h < N; t++) { a += (y[t + h] - be * x[t + h]) ** 2; b += (y[t + h] - be * rh ** h * x[t]) ** 2; c += (y[t + h] - rh ** h * f[t]) ** 2; n++; } return [a, b, c].map(v => Math.sqrt(v / n)); }); }
+  {
+    const s = { be: 0.4, rh: 0.9, su: 0.2 }, ro = SC.readout('ro-xr'), HS = range(24).map(i => i + 1), HD = [1, 3, 6, 9, 12, 16, 20, 24], NM = ['回测时用真实的未来 x', '先预测 x，再预测 y', '不用 x，只看 y 的历史'];
+    const seed = SC.seedControl('ctl-xr', { seed: 9, fixed: false, onResample: () => { s.seed = seed.seed(); upd(); } }); s.seed = 9;
+    SC.slider('ctl-xr', { label: '$x$ 对成交量的影响 $\\beta$', min: 0, max: 1, step: 0.05, value: 0.4, onInput: v => { s.be = v; upd(); } });
+    SC.slider('ctl-xr', { label: '$x$ 的持续性 $\\rho$', min: 0, max: 0.99, step: 0.01, value: 0.9, onInput: v => { s.rh = v; upd(); } });
+    SC.slider('ctl-xr', { label: '其他噪声 $\\sigma_u$', min: 0.05, max: 0.6, step: 0.05, value: 0.2, onInput: v => { s.su = v; upd(); } });
+    const ch = SC.chart('ch-xr', P => { const v = HS.map(h => xregVar(s.be, s.rh, s.su, h)), d = xregSim(SC.rng(s.seed), s.be, s.rh, s.su, 20000, HD), cl = [P.c[7], P.c[0], P.c[3]];
+      return { data: NM.map((n, i) => ({ x: HS, y: v.map(q => Math.sqrt(q['abc'[i]])), mode: 'lines', name: n, line: { color: cl[i], width: 2.5, dash: i ? 'solid' : 'dash' } })).concat(NM.map((n, i) => ({ x: HD, y: d.map(q => q[i]), mode: 'markers', name: '模拟', showlegend: i === 0, marker: { color: cl[i], size: 7, symbol: 'circle-open', line: { width: 2 } } }))), layout: { xaxis: axis('提前几小时 h'), yaxis: axis('对数成交量的误差标准差', { rangemode: 'tozero' }) } }; });
+    function upd() { ch.update(); const g = h => { const v = xregVar(s.be, s.rh, s.su, h); return `$h=${h}$：$${fx(Math.sqrt(v.a), 3)}$ / $${fx(Math.sqrt(v.b), 3)}$ / $${fx(Math.sqrt(v.c), 3)}$`; }; ro.set(`误差标准差（用真实未来 $x$ / 先预测 $x$ / 不用 $x$） &nbsp;·&nbsp; ${[1, 6, 24].map(g).join(' &nbsp;·&nbsp; ')}`); }
+    upd();
+  }
+
+  /* ====================== 图 9：间歇序列的指标与 Croston 的偏差 ====================== */
+  {
+    const s = { p: 5, a: 0.1 }, ro = SC.readout('ro-cro'), MU = 2, CS = M.linspace(0, 2.5, 126), AS = M.linspace(0.01, 0.6, 60), AD = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    const dist = p => { const o = [[0, 1 - 1 / p]]; for (let k = 0; k < 14; k++) o.push([1 + k, M.poisPmf(k, MU - 1) / p]); return o; };
+    function sim() { const R = SC.rng(s.seed), n = 30000, g = range(n).map(() => (s.p <= 1 ? 1 : R.geometric(1 / s.p))), z = range(n).map(() => 1 + R.poisson(MU - 1)); s.sim = AD.map(a => { let pp = s.p, zz = MU, q = 0; for (let i = 0; i < n; i++) { zz += a * (z[i] - zz); pp += a * (g[i] - pp); if (i >= 300) q += zz / pp; } return q / (n - 300) / (MU / s.p); }); }
+    const seed = SC.seedControl('ctl-cro', { seed: 10, fixed: false, onResample: () => { s.seed = seed.seed(); sim(); upd(); } }); s.seed = 10;
+    SC.slider('ctl-cro', { label: '平均几小时有一次 $p$', min: 1, max: 15, step: 0.5, value: 5, onInput: v => { s.p = v; sim(); upd(); } });
+    SC.slider('ctl-cro', { label: '平滑系数 $\\alpha$', min: 0.02, max: 0.6, step: 0.02, value: 0.1, onInput: v => { s.a = v; upd(); } });
+    sim(); const bias = a => 1 + a / (2 - a) * (s.p - 1) / s.p;
+    const c1 = SC.chart('ch-cro-a', P => { const d = dist(s.p), ma = CS.map(c => M.sum(d.map(([v, w]) => w * Math.abs(v - c)))), rm = CS.map(c => Math.sqrt(M.sum(d.map(([v, w]) => w * (v - c) ** 2)))), i = ma.indexOf(Math.min(...ma)), j = rm.indexOf(Math.min(...rm)); s.best = [CS[i], CS[j]];
+      return { data: [{ x: CS, y: ma, mode: 'lines', name: 'MAE', line: { color: P.c[0], width: 2.4 } }, { x: CS, y: rm, mode: 'lines', name: 'RMSE', line: { color: P.c[1], width: 2.4 } }, { x: [CS[i], CS[j]], y: [ma[i], rm[j]], mode: 'markers', name: '各自的最低点', marker: { color: [P.c[0], P.c[1]], size: 12, line: { color: P.surface, width: 1.5 } } }], layout: { xaxis: axis('每小时都报同一个数 c（次）'), yaxis: axis('平均误差（次）', { rangemode: 'tozero' }) } }; });
+    const c2 = SC.chart('ch-cro-b', P => ({ data: [{ x: AS, y: AS.map(a => (bias(a) - 1) * 100), mode: 'lines', name: 'Croston（公式）', line: { color: P.c[0], width: 2.4 } }, { x: AD, y: s.sim.map(v => (v - 1) * 100), mode: 'markers', name: 'Croston（模拟）', marker: { color: P.c[0], size: 9, symbol: 'circle-open', line: { width: 2 } } }, { x: AS, y: AS.map(a => -a / (2 * s.p) * 100), mode: 'lines', name: 'SBA（公式）', line: { color: P.c[2], width: 2.4 } }, { x: AD, y: s.sim.map((v, i) => (v * (1 - AD[i] / 2) - 1) * 100), mode: 'markers', name: 'SBA（模拟）', marker: { color: P.c[2], size: 9, symbol: 'diamond-open', line: { width: 2 } } }], layout: { xaxis: axis('平滑系数 α'), yaxis: axis('平均高估多少（%）'), shapes: [{ type: 'line', x0: s.a, x1: s.a, yref: 'paper', y0: 0, y1: 1, line: { color: P.axis, dash: 'dot' } }, { type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 0, y1: 0, line: { color: P.axis } }] } }));
+    function upd() { c1.update(); c2.update(); ro.set(`真实平均每小时 $${fx(MU / s.p, 3)}$ 次，$${fx((1 - 1 / s.p) * 100, 0)}\\%$ 的小时是 0 &nbsp;·&nbsp; MAE 最小时报 $${fx(s.best[0])}$，RMSE 最小时报 $${fx(s.best[1])}$ &nbsp;·&nbsp; $\\alpha=${fx(s.a)}$：Croston 高估 $${fx((bias(s.a) - 1) * 100, 1)}\\%$，SBA 剩下 $${fx(-s.a / (2 * s.p) * 100, 1)}\\%$`); }
+    upd();
+  }
+
+  /* ====================== 图 10：Croston 与 TSB 面对变化 ====================== */
+  {
+    const s = { w: 'stop', a: 0.1, b: 0.05 }, ro = SC.readout('ro-tsb'), N = 480, T0 = 300;
+    const gen = () => { const R = SC.rng(s.seed), q1 = 0.2, q2 = { stop: 0, more: 0.5, same: 0.2 }[s.w]; s.y = range(N).map(t => { const u = R.random(), z = 1 + R.poisson(1); return u < (t < T0 ? q1 : q2) ? z : 0; }); s.mu = range(N).map(t => 2 * (t < T0 ? q1 : q2)); };
+    const seed = SC.seedControl('ctl-tsb', { seed: 11, fixed: false, onResample: () => { s.seed = seed.seed(); gen(); upd(); } }); s.seed = 11;
+    SC.segmented('ctl-tsb', { label: '第 300 小时之后', options: [{ value: 'stop', label: '停止抵押，不再有清算' }, { value: 'more', label: '清算变频繁' }, { value: 'same', label: '不变' }], value: 'stop', onChange: v => { s.w = v; gen(); upd(); } });
+    SC.slider('ctl-tsb', { label: '大小和间隔的 $\\alpha$', min: 0.02, max: 0.4, step: 0.02, value: 0.1, onInput: v => { s.a = v; upd(); } });
+    SC.slider('ctl-tsb', { label: 'TSB 的概率系数 $\\beta_q$', min: 0.01, max: 0.3, step: 0.01, value: 0.05, onInput: v => { s.b = v; upd(); } });
+    gen(); const calc = () => { const c = croston(s.y, s.a), t = tsb(s.y, s.a, s.b); s.fc = c.map(v => (v ? (1 - s.a / 2) * v[0] / v[1] : null)); s.ft = t.map(v => (v ? v[0] * v[1] : null)); };
+    calc(); const x = range(N);
+    const ch = SC.chart('ch-tsb', P => ({ data: [{ x, y: s.y, type: 'bar', name: '每小时清算次数', marker: { color: SC.alpha(P.ink2, 0.4) } }, { x, y: s.mu, mode: 'lines', name: '真实平均', line: { color: P.ink2, width: 1.8, dash: 'dash' } }, { x, y: s.fc, mode: 'lines', name: 'SBA', line: { color: P.c[0], width: 2.4 } }, { x, y: s.ft, mode: 'lines', name: 'TSB', line: { color: P.c[1], width: 2.4 } }], layout: { xaxis: axis('小时'), yaxis: axis('次 / 小时', { range: [0, 4] }), bargap: 0 } }));
+    function upd() { calc(); ch.update(); const e = f => rms(M.range(T0 + 1, N).map(t => f[t - 1] - s.mu[t])); ro.set(`最后一小时的预测：SBA $${fx(s.fc[N - 1], 3)}$，TSB $${fx(s.ft[N - 1], 3)}$，真实平均 $${fx(s.mu[N - 1], 3)}$ &nbsp;·&nbsp; 第 300 小时之后离真实平均的 RMSE：SBA $${fx(e(s.fc), 3)}$，TSB $${fx(e(s.ft), 3)}$`); }
+    upd();
+  }
+
+  /* ====================== 图 11：1 + 2 的对齐 ====================== */
+  const S3 = [[1, 1], [1, 0], [0, 1]], diag = v => v.map((x, i) => v.map((_, j) => (i === j ? x : 0)));
+  {
+    const s = { y: [100, 60, 30], w: [5, 4, 1] }, ro = SC.readout('ro-rec'), NM = ['基础预测', '自下而上', '自上而下 60/40', 'MinT'];
+    [['总量的预测', 0, 60, 140, 1], ['A 的预测', 1, 30, 90, 1], ['B 的预测', 2, 10, 60, 1]].forEach(([l, i, a, b, st]) => SC.slider('ctl-rec', { label: l, min: a, max: b, step: st, value: s.y[i], onInput: v => { s.y[i] = v; upd(); } }));
+    [['总量的误差方差 $w_T$', 0], ['A 的误差方差 $w_A$', 1], ['B 的误差方差 $w_B$', 2]].forEach(([l, i]) => SC.slider('ctl-rec', { label: l, min: 0.5, max: 40, step: 0.5, value: s.w[i], onInput: v => { s.w[i] = v; upd(); } }));
+    const calc = () => { const G = mintG(S3, diag(s.w)), Gs = [[[0, 1, 0], [0, 0, 1]], [[0.6, 0, 0], [0.4, 0, 0]], G]; s.G = G; s.out = [s.y.slice()].concat(Gs.map(g => mul(S3, mul(g, s.y.map(v => [v]))).map(r => r[0]))); s.V = [s.w.slice()].concat(Gs.map(g => { const A = mul(S3, g), V = mul(mul(A, diag(s.w)), tr(A)); return [0, 1, 2].map(i => V[i][i]); })); };
+    calc(); const col = P => [P.ink2, P.c[0], P.c[3], P.c[1]], X = ['总量', '币 A', '币 B'];
+    const c1 = SC.chart('ch-rec-a', P => ({ data: NM.map((n, k) => ({ x: X, y: s.out[k], type: 'bar', name: n, marker: { color: col(P)[k] }, text: s.out[k].map(v => fx(v, 1)), textposition: 'outside', textfont: { size: 10, color: P.ink2 }, cliponaxis: false })), layout: { barmode: 'group', xaxis: axis('序列'), yaxis: axis('预测成交量（百万美元）', { range: [0, Math.max(...s.out.map(o => Math.max(...o))) * 1.12] }) } }));
+    const c2 = SC.chart('ch-rec-b', P => ({ data: NM.map((n, k) => ({ x: X, y: s.V[k], type: 'bar', name: n, marker: { color: col(P)[k], pattern: k === 2 ? { shape: '/', fillmode: 'overlay', fgcolor: P.surface, size: 7, solidity: 0.3 } : undefined }, hovertemplate: '%{x}：%{y:.2f}<extra></extra>' })), layout: { barmode: 'group', xaxis: axis('序列'), yaxis: axis('误差方差', { rangemode: 'tozero' }) } }));
+    function upd() { calc(); c1.update(); c2.update(); const g = s.y[0] - s.y[1] - s.y[2], m = s.out[3], W = M.sum(s.w); ro.set(`差额 $${fx(g, 0)}$ 按方差分摊：总量让 $${fx(g * s.w[0] / W)}$，A 让 $${fx(g * s.w[1] / W)}$，B 让 $${fx(g * s.w[2] / W)}$ &nbsp;·&nbsp; MinT：$${fx(m[0])}=${fx(m[1])}+${fx(m[2])}$ &nbsp;·&nbsp; 总量的误差方差 $${fx(s.w[0])}\\to${fx(s.V[3][0], 2)}$，自下而上是 $${fx(s.V[1][0], 2)}$`); }
+    upd();
+  }
+
+  /* ====================== 图 12：W 怎么估 ====================== */
+  function shrinkCov(E) { const T = E.length, n = E[0].length, sd = range(n).map(j => Math.sqrt(M.mean(E.map(r => r[j] * r[j])))), X = E.map(r => r.map((v, j) => v / sd[j])), Rm = range(n).map(() => new Array(n).fill(0)), Q = range(n).map(() => new Array(n).fill(0));
+    for (const r of X) for (let i = 0; i < n; i++) for (let j = i; j < n; j++) { const p = r[i] * r[j]; Rm[i][j] += p / T; Q[i][j] += p * p / T; } let a = 0, b = 0; for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) { a += (Q[i][j] - Rm[i][j] ** 2) / (T - 1); b += Rm[i][j] ** 2; }
+    const lam = Math.min(1, a / b); const cov = l => range(n).map(i => range(n).map(j => (i === j ? 1 : (1 - l) * Rm[Math.min(i, j)][Math.max(i, j)]) * sd[i] * sd[j])); return { lam, W: cov(lam), W0: cov(0), D: diag(sd.map(v => v * v)) }; }
+  function chol(A) { const n = A.length, L = range(n).map(() => new Array(n).fill(0)); for (let i = 0; i < n; i++) for (let j = 0; j <= i; j++) { let q = A[i][j]; for (let k = 0; k < j; k++) q -= L[i][k] * L[j][k]; L[i][j] = i === j ? Math.sqrt(q) : q / L[j][j]; } return L; }
+  {
+    const s = { T: 60, k: 0.3, z: 1.2 }, ro = SC.readout('ro-mint'), NC = 8, NE = 3, NB = 24, N = 36, REP = 6;
+    const S = [new Array(NB).fill(1)].concat(range(NE).map(e => range(NB).map(b => (b % NE === e ? 1 : 0))), range(NC).map(c => range(NB).map(b => (Math.floor(b / NE) === c ? 1 : 0))), eye(NB)), LV = [['总量', 0, 1], ['交易所', 1, 4], ['币', 4, 12], ['币 × 交易所', 12, 36]], NM = ['自下而上', 'OLS（W = I）', 'WLS（只用方差）', '样本协方差', '收缩协方差', '真实的 W'];
+    function run() { const R = SC.rng(s.seed), sd = range(NB).map(b => (Math.floor(b / NE) + 1) ** -s.z * [0.6, 0.27, 0.13][b % NE]), Su = range(NB).map(i => range(NB).map(j => sd[i] * sd[j] * (i === j ? 1 : 0.3))), U = mul(mul(S, Su), tr(S)), W = U.map((r, i) => r.map((v, j) => (i === j ? v / (1 - s.k) : v))), L = chol(W), BU = range(NB).map(i => range(N).map(j => (j === N - NB + i ? 1 : 0)));
+      const ev = G => { const A = mul(S, G), AW = mul(A, W); return range(N).map(i => { let v = 0; for (let j = 0; j < N; j++) v += AW[i][j] * A[i][j]; return v / W[i][i]; }); }, lev = v => LV.map(([, a, b]) => Math.sqrt(M.mean(v.slice(a, b))));
+      const acc = NM.map(() => LV.map(() => 0)); let lam = 0, ok = true; const fixed = [ev(BU), ev(mintG(S, eye(N))), null, null, null, ev(mintG(S, W))];
+      for (let r = 0; r < REP; r++) { const E = range(s.T).map(() => { const z = range(N).map(() => R.normal()); return L.map((l, i) => { let q = 0; for (let j = 0; j <= i; j++) q += l[j] * z[j]; return q; }); }), c = shrinkCov(E); lam += c.lam / REP; const cand = fixed.slice(); cand[2] = ev(mintG(S, c.D)); cand[3] = s.T > N + 2 ? ev(mintG(S, c.W0)) : null; cand[4] = ev(mintG(S, c.W)); ok = !!cand[3]; cand.forEach((v, k) => v && lev(v).forEach((q, j) => (acc[k][j] += q / REP))); }
+      s.res = acc; s.lam = lam; s.ok = ok; }
+    const seed = SC.seedControl('ctl-mint', { seed: 12, fixed: false, onResample: () => { s.seed = seed.seed(); upd(); } }); s.seed = 12;
+    SC.slider('ctl-mint', { label: '估计 $W$ 用几天的残差', min: 20, max: 400, step: 5, value: 60, onInput: v => { s.T = v; upd(); } });
+    SC.slider('ctl-mint', { label: '误差里「各自的毛病」占比 $\\kappa$', min: 0.05, max: 0.7, step: 0.05, value: 0.3, onInput: v => { s.k = v; upd(); } });
+    SC.slider('ctl-mint', { label: '大小币差距（指数）', min: 0, max: 2, step: 0.2, value: 1.2, onInput: v => { s.z = v; upd(); } });
+    run();
+    const ch = SC.chart('ch-mint', P => ({ data: NM.map((n, k) => ({ x: LV.map(l => l[0]), y: k === 3 && !s.ok ? LV.map(() => null) : s.res[k], type: 'bar', name: n, marker: { color: [P.c[0], P.c[7], P.c[3], P.c[4], P.c[2], P.ink2][k] }, hovertemplate: `${n}<br>%{x}：%{y:.3f}<extra></extra>` })), layout: { barmode: 'group', xaxis: axis('层'), yaxis: axis('误差 ÷ 不对齐时的误差', { range: [0, 2] }), shapes: [{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: 1, y1: 1, line: { color: P.ink, dash: 'dot', width: 1.4 } }] } }));
+    function upd() { run(); ch.update(); const av = k => fx(M.mean(s.res[k]), 3); ro.set(`四层平均（1 = 和不对齐一样）：${NM.map((n, k) => (k === 3 && !s.ok ? `${n} 算不出（36 条序列，残差只有 ${s.T} 天）` : `${n} $${av(k)}$`)).join('，')} &nbsp;·&nbsp; 平均收缩强度 $${fx(s.lam)}$`); }
+    upd();
+  }
+
+  /* ====================== 图 13：逐条选模型的代价 ====================== */
+  {
+    const s = { K: 6, d: 0.6 }, ro = SC.readout('ro-sel'), NV = [1, 2, 4, 8, 16, 32, 64], NS = 100, REP = 6, NM = ['逐条挑：验证期看上去', '逐条挑：实际', '全体共用验证期最好的一个', '几个模型等权平均', '事后才知道的逐条最优'];
+    function run() { const R = SC.rng(s.seed), K = s.K, out = NM.map(() => NV.map(() => 0));
+      for (let rep = 0; rep < REP; rep++) { const g = range(K).map(k => 0.5 * (k / Math.max(1, K - 1) - 0.5)), tau = range(NS).map(() => g.map(v => Math.sqrt(0.5 * Math.exp(v + s.d * R.normal() - s.d * s.d / 2)))), cum = range(NS).map(() => new Float64Array(K)); let nv = 0;
+        for (let j = 0; j < NV.length; j++) { for (; nv < NV[j]; nv++) for (let i = 0; i < NS; i++) { const u = R.normal(), c = R.normal(); for (let k = 0; k < K; k++) cum[i][k] += (u + tau[i][k] * (0.55 * c + 0.835 * R.normal())) ** 2; }
+          const tot = range(K).map(k => M.sum(cum.map(v => v[k]))), kb = tot.indexOf(Math.min(...tot)); let a = 0, b = 0, c = 0, d = 0, e = 0;
+          for (let i = 0; i < NS; i++) { const v = Array.from(cum[i]), k = v.indexOf(Math.min(...v)), t = tau[i], st = M.sum(t); a += v[k] / nv; b += 1 + t[k] ** 2; c += 1 + t[kb] ** 2; d += 1 + 0.3025 * (st / K) ** 2 + 0.697 * M.sum(t.map(q => q * q)) / K / K; e += 1 + Math.min(...t) ** 2; }
+          [a, b, c, d, e].forEach((v, q) => (out[q][j] += Math.sqrt(v / NS) / REP)); } }
+      s.res = out; }
+    const seed = SC.seedControl('ctl-sel', { seed: 13, fixed: false, onResample: () => { s.seed = seed.seed(); upd(); } }); s.seed = 13;
+    SC.slider('ctl-sel', { label: '候选模型数 $K$', min: 2, max: 20, step: 1, value: 6, onInput: v => { s.K = v; upd(); } });
+    SC.slider('ctl-sel', { label: '各序列适合的模型有多不同 $\\eta$', min: 0, max: 1.5, step: 0.1, value: 0.6, onInput: v => { s.d = v; upd(); } });
+    run();
+    const ch = SC.chart('ch-sel', P => ({ data: NM.map((n, k) => ({ x: NV, y: s.res[k], mode: 'lines+markers', name: n, line: { color: [P.c[7], P.c[0], P.c[3], P.c[2], P.ink2][k], width: 2.3, dash: ['dash', 'solid', 'solid', 'solid', 'dot'][k] } })), layout: { xaxis: axis('用几个起点来挑（对数刻度）', { type: 'log', tickvals: NV, ticktext: NV.map(String) }), yaxis: axis('RMSE（谁也猜不到的部分 = 1）') } }));
+    function upd() { run(); ch.update(); const g = j => `${NV[j]} 个起点：看上去 $${fx(s.res[0][j], 3)}$，实际 $${fx(s.res[1][j], 3)}$`; const d = s.res[1].findIndex((v, j) => v < s.res[2][j]); ro.set(`${g(0)} &nbsp;·&nbsp; ${g(3)} &nbsp;·&nbsp; 共用一个（8 个起点） $${fx(s.res[2][3], 3)}$，等权 $${fx(s.res[3][3], 3)}$ &nbsp;·&nbsp; ${d < 0 ? '逐条挑到 64 个起点仍不如共用一个' : `逐条挑从 ${NV[d]} 个起点起胜过共用一个`}`); }
+    upd();
+  }
+
+  /* ====================== 图 14：关系图 ====================== */
+  SC.relmap('rel-map', [
+    { id: 'a14', label: 'A14 时间序列 I', x: 9, y: 12, chapter: 'A14', tip: 'ARIMA(0,1,1) 的预测 = 简单指数平滑，θ = α − 1' },
+    { id: 'c04', label: 'C04 状态空间', x: 9, y: 37, chapter: 'C04', tip: '局部水平模型的稳态增益 K∞ = 平滑系数 α' },
+    { id: 'c10', label: 'C10 局部回归', x: 9, y: 62, chapter: 'C10', tip: 'STL 的每一步平滑都是局部线性回归' },
+    { id: 'g01', label: 'G01 混合模型', x: 9, y: 88, chapter: 'G01', tip: '广义最小二乘：MinT 的公式就是它' },
+    { id: 'self', label: 'E13 预测实务', x: 45, y: 50, self: true, tip: '基线、STL、ETS、间歇序列、层级对齐、成批评估' },
+    { id: 'd05', label: 'D05 协方差估计', x: 45, y: 10, chapter: 'D05', tip: '收缩估计：MinT 的 W 要靠它才可逆、才稳' },
+    { id: 'a03', label: 'A03 连续分布', x: 45, y: 90, chapter: 'A03', tip: '对数正态的均值与中位数：变换回来的偏差' },
+    { id: 'e10', label: 'E10 预测评估', x: 81, y: 12, chapter: 'E10', tip: '损失函数、DM 检验、预测组合、数据窥探' },
+    { id: 'e12', label: 'E12 时序深度学习', x: 81, y: 50, chapter: 'E12', tip: '局部与全局模型、傅里叶基；那一章的模型要打败的基线，就是本章的方法' },
+    { id: 'd10', label: 'D10 变点检测', x: 81, y: 88, chapter: 'D10', tip: 'CUSUM：上线后监控误差有没有变坏' },
+  ], [
+    { from: 'a14', to: 'self' }, { from: 'c04', to: 'self' }, { from: 'c10', to: 'self' }, { from: 'g01', to: 'self' }, { from: 'd05', to: 'self' }, { from: 'a03', to: 'self' },
+    { from: 'e10', to: 'self' }, { from: 'e12', to: 'self' }, { from: 'self', to: 'd10' },
+  ], { height: 340 });
+
+  /* ====================== 验证 ====================== */
+  SC.verify('verify-e13', () => {
+    const rows = [], R = SC.rng(1313), add = (name, analytic, numeric, tol, note) => rows.push({ name, analytic, numeric, tol, note });
+    { const tr_ = [10, 12, 9, 13, 11], q = M.mean(range(4).map(i => Math.abs(tr_[i + 1] - tr_[i]))), q2 = M.mean(range(4).map(i => (tr_[i + 1] - tr_[i]) ** 2)); add('算例 1：MASE $=2/2.75$', 0.727273, M.mean([14 - 12, 12 - 10]) / q, 1e-5); add('算例 1：RMSSE $=\\sqrt{4/8.25}$', 0.696311, Math.sqrt(4 / q2), 1e-5); }
+    const n = 200000, Y = range(n).map(() => Math.exp(0.6 * R.normal()));
+    { const g = k => { let s = 0; for (const y of Y) s += (k > y ? 1 : -1) / y; return s; }; let a = 0.3, b = 1.5; for (let i = 0; i < 30; i++) { const m = (a + b) / 2; if (g(m) < 0) a = m; else b = m; } add('MAPE 的最优常数 $=e^{-\\sigma^2}$，$\\sigma=0.6$（MC）', Math.exp(-0.36), (a + b) / 2, 0.008); }
+    add('对数正态的均值 $e^{\\sigma^2/2}$，$\\sigma=0.6$（MC）', Math.exp(0.18), M.mean(Y), 0.012);
+    { const y = range(140).map(i => 3 + 0.02 * i + WEEK[i % 7]), r = stl(y, 7, 7, 0); add('STL：直线趋势 + 严格周期，最大残差', 0, Math.max(...y.map((v, i) => Math.abs(v - r.T[i] - r.S[i]))), 1e-9); add('STL：同一数据的趋势最大误差', 0, Math.max(...y.map((_, i) => Math.abs(r.T[i] - 3 - 0.02 * i))), 1e-9); }
+    { const y = [12, 10, 15]; let l = 10; y.forEach(v => (l += 0.5 * (v - l))); add('算例 2：递推的水平 = 加权和', 0.5 * 15 + 0.25 * 10 + 0.125 * 12 + 0.125 * 10, l, 1e-12); }
+    add('SES 的权重之和 + 起点的权重（$\\alpha=0.3$，20 期）', 1, M.sum(range(20).map(k => 0.3 * 0.7 ** k)) + 0.7 ** 20, 1e-12);
+    { let l = 50; const e = range(60000).map(() => R.normal()), y = e.map(v => { const o = l + v; l += 0.3 * v; return o; }), d = y.slice(1).map((v, i) => v - y[i]), mx = Math.max(...d.slice(1).map((v, i) => Math.abs(v - (e[i + 2] - 0.7 * e[i + 1])))); add('$\\Delta y_t=\\varepsilon_t+(\\alpha-1)\\varepsilon_{t-1}$：最大差', 0, mx, 1e-8); add('$\\Delta y$ 的一阶自相关 $\\theta/(1+\\theta^2)$，$\\theta=-0.7$（MC）', -0.7 / 1.49, M.corr(d.slice(1), d.slice(0, -1)), 0.012); }
+    { const la = 0.09 / 0.7, p = (la + Math.sqrt(la * la + 4 * la)) / 2; add('C04 稳态增益：$q/r=\\alpha^2/(1-\\alpha)$ 代回得 $\\alpha=0.3$', 0.3, p / (1 + p), 1e-12); }
+    const mc = (a, b, g, ph, m, h, N) => { const v = []; for (let q = 0; q < N; q++) { let l = 0, bb = 0, y = 0; const se = new Array(m).fill(0); for (let i = 0; i < h; i++) { const e = R.normal(), mu = l + ph * bb; y = mu + se[i % m] + e; l = mu + a * e; bb = ph * bb + b * e; se[i % m] += g * e; } v.push(y); } return M.mean(v.map(x => x * x)); };
+    add('SES 的 5 步方差 $1+(h-1)\\alpha^2$，$\\alpha=0.3$（MC）', 1 + 4 * 0.09, mc(0.3, 0, 0, 1, 1, 5, 60000), 0.03);
+    { const a = 0.3, b = 0.1, h = 5; add('Holt 的 5 步方差（闭式 vs MC）', 1 + (h - 1) * (a * a + a * b * h + b * b * h * (2 * h - 1) / 6), mc(a, b, 0, 1, 1, 5, 60000), 0.05); add('Holt：闭式 vs 逐项相加，$h=12$', 1 + 11 * (a * a + a * b * 12 + b * b * 12 * 23 / 6), etsVar(a, b, 0, 1, 1, 12), 1e-10); }
+    add('阻尼趋势的 8 步方差（$\\phi=0.9$，MC）', etsVar(0.3, 0.1, 0, 0.9, 1, 8), mc(0.3, 0.1, 0, 0.9, 1, 8, 60000), 0.1);
+    add('季节 SES 的 15 步方差（周期 7，$\\gamma=0.2$，MC）', etsVar(0.3, 0, 0.2, 1, 7, 15), mc(0.3, 0, 0.2, 1, 7, 15, 60000), 0.07);
+    { const la = 0.3, w = 4, sg = 0.8, inv = x => (la * x + 1) ** (1 / la), v = M.integrate(z => inv(w + sg * z) * M.normPdf(z), -7, 7); add('Box–Cox $\\lambda=0.3$ 的二阶修正 vs 数值积分', inv(w) * (1 + sg * sg * (1 - la) / (2 * (la * w + 1) ** 2)), v, 0.02); }
+    { const h = [1, 6], o = xregSim(R, 0.4, 0.9, 0.2, 80000, h), a = xregVar(0.4, 0.9, 0.2, 1), b = xregVar(0.4, 0.9, 0.2, 6); add('先预测 $x$：$h=6$ 的误差标准差（MC）', Math.sqrt(b.b), o[1][1], 0.012); add('不用 $x$：$h=1$ 的误差标准差（MC）', Math.sqrt(a.c), o[0][2], 0.006); }
+    { const y = [0, 0, 3, 0, 0, 0, 1, 0, 2, 0], c = croston(y, 0.2)[9], t = tsb(y, 0.2, 0.2)[9]; add('算例 4：Croston $2.48/2.96$', 0.837838, c[0] / c[1], 1e-5); add('算例 4：TSB', 0.824060, t[0] * t[1], 1e-4); }
+    { let pp = 4, zz = 2, q = 0; const N = 150000, a = 0.2; for (let i = 0; i < N; i++) { zz += a * (1 + R.poisson(1) - zz); pp += a * (R.geometric(0.25) - pp); q += zz / pp / 0.5; } q /= N; add('Croston 的相对偏差：$1+\\frac{\\alpha}{2-\\alpha}\\frac{p-1}{p}$，$\\alpha=0.2,p=4$（MC）', 1 + 0.2 / 1.8 * 0.75, q, 0.01, '公式是二阶近似'); add('乘上 $1-\\alpha/2$ 之后：$1-\\frac{\\alpha}{2p}$（MC）', 1 - 0.2 / 8, q * 0.9, 0.01); }
+    { const W = diag([5, 4, 1]), G = mintG(S3, W), b = mul(G, [[100], [60], [30]]), GS = mul(G, S3); add('算例 5：A 对齐后 64', 64, b[0][0], 1e-9); add('算例 5：B 对齐后 31', 31, b[1][0], 1e-9); add('$GS=I$（最大偏离）', 0, Math.max(...GS.flatMap((r, i) => r.map((v, j) => Math.abs(v - (i === j ? 1 : 0))))), 1e-10);
+      const V = mul(mul(mul(S3, G), W), tr(mul(S3, G))); add('算例 5：总量的方差 5 → 2.5', 2.5, V[0][0], 1e-10);
+      const Q = range(3).map(() => range(3).map(() => R.normal())), Wr = mul(Q, tr(Q)).map((r, i) => r.map((v, j) => v + (i === j ? 0.3 : 0))), Gr = mintG(S3, Wr), tcx = g => { const A = mul(S3, g), v = mul(mul(A, Wr), tr(A)); return v[0][0] + v[1][1] + v[2][2]; }; let lo = Infinity; const Nn = mul(S3, Gr).map((r, i) => r.map((v, j) => (i === j ? 1 : 0) - v)); for (let k = 0; k < 500; k++) { const Dl = mul([0, 1].map(() => range(3).map(() => R.normal(0, 0.3))), Nn); lo = Math.min(lo, tcx(Gr.map((r, i) => r.map((v, j) => v + Dl[i][j])))); } add('任意 $W$：500 个满足 $GS=I$ 的 $G$，迹的最小值不低于 MinT（差的负部）', 0, Math.max(0, tcx(Gr) - lo), 1e-9);
+      const Gb = mintG(S3, diag([1e9, 4, 1])); add('$w_T\\to\\infty$：$G$ 变成自下而上（最大偏离）', 0, Math.max(...Gb.flatMap((r, i) => r.map((v, j) => Math.abs(v - (j === i + 1 ? 1 : 0))))), 1e-6);
+      const Gt = [[0.6, 0, 0], [0.4, 0, 0]], P1 = mul(mul(S3, Gt), S3); add('自上而下不满足 $SGS=S$：第 (2,2) 个元素是 0.6 而不是 0', 0.6, P1[1][1], 1e-12); }
+    return rows;
+  });
+});
+</script>
+</body>
+</html>
