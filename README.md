@@ -45,6 +45,8 @@ git clone https://github.com/handsomevictor/victor-statistics-knowledge.git
 
 然后双击 `course/index.html`。不需要启动服务器，但要能联网：公式、图表和代码高亮的程序库从公共 CDN 加载。
 
+网站用 [GoatCounter](https://www.goatcounter.com/help/privacy) 统计每页的访问量，不用 cookie，不记录访客是谁。在自己电脑上打开时不统计。
+
 想运行每章的 Python 代码：
 
 ```bash
