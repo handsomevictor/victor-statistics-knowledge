@@ -1007,4 +1007,16 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
+
+  /* 访问统计（GoatCounter，不用 cookie）。只在正式网站上加载：本地打开、别人拷走的副本都不计数。
+     版本固定为 v5 并校验哈希，文件被改动时浏览器会拒绝运行。 */
+  if (location.hostname === 'handsomevictor.github.io') {
+    const s = document.createElement('script');
+    s.async = true;
+    s.dataset.goatcounter = 'https://statistics-knowledge.goatcounter.com/count';
+    s.crossOrigin = 'anonymous';
+    s.integrity = 'sha384-atnOLvQb9t+jTSipvd75X2yginT4PjVbqDdlJAmxMm+wYElFmeR6EmLP5bYeoRVQ';
+    s.src = 'https://gc.zgo.at/count.v5.js';
+    document.head.appendChild(s);
+  }
 })();
